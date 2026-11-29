@@ -9,7 +9,8 @@
 import { dirname } from "node:path";
 import { ensureDirContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { decodeStrict, readRecordFile } from "./io";
-import { controlPaths } from "./paths";
+import { withLedgerLock } from "./ledger";
+import { type Ledger, controlPaths } from "./paths";
 
 const KEY_BYTES = 32;
 const KEY_FILE_RE = /^[0-9a-f]{64}\n$/;
@@ -91,6 +92,40 @@ export async function ensureDigestKey(
   return winner.state === "absent"
     ? { state: "unreadable", reason: `${rel} disappeared while it was being created` }
     : winner;
+}
+
+/**
+ * Replace a root's digest key with a fresh random one, so no digest made under the old key
+ * joins one made under the new. The new key is written `0600` to a temporary file beside
+ * it and renamed into place, and no copy of the old key is kept. It runs under `lock`
+ * (relative to the root; the root's control lock by default), the lock the key's writers
+ * hold. A root with no key is left without one.
+ *
+ * First consumer: the person erasure, which rotates a harness's key and its session root's
+ * approvals key, so a person's stored digests join nothing written after it.
+ */
+export async function rotateDigestKey(
+  root: string,
+  options: DigestKeyOptions & { readonly lock?: string } = {},
+): Promise<{ readonly rotated: boolean } | { readonly ok: false; readonly reason: string }> {
+  const rel = keyRel(root, options);
+  const paths = controlPaths(root);
+  const ledger: Ledger = {
+    root,
+    records: { file: rel },
+    lock: options.lock ?? paths.lockFile,
+    claims: paths.claimsDir,
+  };
+  const answer = await withLedgerLock(ledger, async () => {
+    const existing = await readDigestKey(root, options);
+    if (existing.state === "absent") return { rotated: false };
+    const raw = crypto.getRandomValues(new Uint8Array(KEY_BYTES));
+    const written = writeFileSafe(root, rel, `${hexOf(raw)}\n`, { overwrite: true, mode: 0o600 });
+    if (!written.ok) return { ok: false as const, reason: written.reason };
+    return { rotated: true };
+  });
+  if ("rotated" in answer) return answer;
+  return { ok: false, reason: answer.reason };
 }
 
 /**

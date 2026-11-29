@@ -103,12 +103,29 @@ export const NOTE_SITUATION_MAX = 200;
 export const PERSON_LABEL_MAX = 120;
 export const AUDIENCE_WHO_MAX = 200;
 
-/** What an erasure leaves behind, by code. */
+/**
+ * What an erasure leaves behind, by code. The vault's own; then a copy kept with its
+ * people records and a harness that could not be read; then what the knowledge erasure
+ * reports for each harness the person used a profile in.
+ */
 export const ERASURE_RESIDUE = deepFreeze([
   "downloaded-export",
   "backups",
   "backups-unknown",
   "space-key-not-rotated",
+  "included-backup",
+  "included-archive",
+  "unread-harness",
+  "usage-lines",
+  "thredz",
+  "shared-retraction",
+  "origin-harness",
+  "dream-reports",
+  "unread-stores",
+  "shared-elsewhere",
+  "shared-unconfirmed",
+  "pulled-unconfirmed",
+  "shared-other-harness",
 ] as const);
 
 /** What the vault's activity log records, by event. Counts only, never a value. */
@@ -283,6 +300,10 @@ export type ErasureResidue = {
   readonly code: (typeof ERASURE_RESIDUE)[number];
   readonly until?: string;
   readonly at?: string;
+  /** The harness it is in, by id, when it is in one. */
+  readonly hrn?: string;
+  /** Another harness it names, by name, never a path. */
+  readonly harness?: string;
 };
 
 export type ErasureCounts = {
@@ -298,11 +319,17 @@ export type ErasurePlanView = {
   readonly residue: readonly ErasureResidue[];
   readonly nonce: string;
   readonly expiresAt: string;
+  /** The plan's digest, across the vault and every store it reaches: `--expect` takes a prefix. */
+  readonly planDigest?: string;
+  /** What it removes outside the vault, by store: counts only. */
+  readonly stores?: Readonly<Record<string, number>>;
 };
 
 export type ErasureRunRequest = {
   readonly nonce: string;
   readonly confirm: string;
+  /** A prefix of the dry run's plan digest: the run refuses when the plan moved since. */
+  readonly expect?: string;
 };
 
 const ULID = "ulid";

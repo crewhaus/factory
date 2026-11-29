@@ -1009,10 +1009,9 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
             // Another writer retired it first: complete its lines, and hand back its request.
             const winner = winnerClaim(touch, `supersede/${id}`, parseSupersedeClaim);
             await repairSupersede(touch, id, winner);
-            const asked =
-              winner.claim.reason === "run-cancelled"
-                ? undefined
-                : touch.records.get(winner.claim.supersededBy);
+            const asked = wasWithdrawn({ supersededReason: winner.claim.reason })
+              ? undefined
+              : touch.records.get(winner.claim.supersededBy);
             return refused(verdict.reason, asked);
           }
           await seam.afterClaim?.();
@@ -1275,5 +1274,179 @@ export async function expireOpenApprovals(
     );
     if (!written.ok) throw refusal("write", "the approvals log", written);
     return { expired };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// A person's erasure
+// ---------------------------------------------------------------------------
+
+/** Whether a request is still open: pending, or granted and unspent, and not ended. */
+function isOpen(record: PendingApproval, nowMs: number): boolean {
+  if (!expiresBeforeEviction(record)) return false;
+  return effectiveDecisionState(record, null, nowMs).state !== "expired";
+}
+
+/**
+ * The open requests (pending, or granted and unspent) of these conversations. A read: it
+ * takes no lock and writes nothing; a root with no approvals file has none.
+ *
+ * First consumer: the person erasure's plan.
+ */
+export function openApprovalsIn(
+  rootDir: string,
+  sessionIds: readonly string[],
+  nowMs: number,
+): readonly string[] {
+  const read = readApprovalsFile(rootDir);
+  if (read.state === "absent") return [];
+  if (read.state === "unreadable") {
+    throw new RuntimeError(
+      `session-store: refusing to read the approvals log at ${read.path}: ${read.reason} (code ${read.code})`,
+    );
+  }
+  const sessions = new Set(sessionIds);
+  return foldWithClaims(rootDir, read.objects, { select: (a) => sessions.has(a.sessionId) })
+    .records.filter((record) => sessions.has(record.sessionId) && isOpen(record, nowMs))
+    .map((record) => record.id)
+    .sort();
+}
+
+/** The records of a root, under the lock, in file order, repairs folded in. */
+function lockedOrder(touch: Touch): string[] {
+  const order = [...touch.order];
+  for (const id of touch.records.keys()) if (!order.includes(id)) order.push(id);
+  return order;
+}
+
+/**
+ * Withdraw these open requests because the person they were about is being erased: each
+ * one still pending, or granted and unspent, is superseded `people-erased` with a
+ * content-free decision-log line, and nothing is asked in its place. Idempotent: a request
+ * already ended, or gone, is left as it is. Answers the ids it withdrew.
+ *
+ * First consumer: the person erasure, through its supersede port.
+ */
+export async function supersedeErasedApprovals(
+  rootDir: string,
+  ids: readonly string[],
+  now: () => Date,
+): Promise<{ readonly superseded: readonly string[] }> {
+  if (readApprovalsFile(rootDir).state === "absent") return { superseded: [] };
+  const wanted = new Set(ids);
+  return locked(rootDir, async (touch) => {
+    await repairAll(touch);
+    const nowMs = now().getTime();
+    const at = now().toISOString();
+    const superseded: string[] = [];
+    for (const id of lockedOrder(touch)) {
+      const record = touch.records.get(id);
+      if (record === undefined || !wanted.has(id) || !isOpen(record, nowMs)) continue;
+      const claim: SupersedeClaim = {
+        supersededBy: generateApprovalId(),
+        reason: "people-erased",
+        parkedAt: at,
+      };
+      const published = publishClaim(touch.ledger, `supersede/${id}`, claim);
+      if (!published.ok) {
+        if (published.code !== "exists") throw refusal("claim", `supersede ${id}`, published);
+        const winner = winnerClaim(touch, `supersede/${id}`, parseSupersedeClaim);
+        await repairSupersede(touch, id, winner);
+        continue;
+      }
+      const withdrawn = applySupersedeClaim(record, claim);
+      await touch.log(withdrawn, {
+        event: "supersede",
+        at,
+        surface: "system",
+        reason: "people-erased",
+      });
+      touch.rendezvous(withdrawn);
+      touch.records.set(id, withdrawn);
+      superseded.push(id);
+    }
+    return { superseded };
+  });
+}
+
+/**
+ * Remove every request of these conversations from the approvals file, under the lock: a
+ * request still open is superseded `people-erased` first, then each one gets a
+ * content-free `evict` line with reason `erased`, and the file is rewritten with the rest.
+ * What a request held (the tool's input among it) is then in no file. Idempotent: a
+ * re-run finds nothing and writes nothing. Answers the ids it removed.
+ *
+ * First consumer: the person erasure (`@crewhaus/session-store/erasure`'s `purgeSessions`).
+ */
+export async function evictSessionApprovals(
+  rootDir: string,
+  sessionIds: readonly string[],
+  now: () => Date,
+): Promise<{ readonly evicted: readonly string[] }> {
+  const first = readApprovalsFile(rootDir);
+  if (first.state === "absent") return { evicted: [] };
+  if (first.state === "unreadable") {
+    throw new RuntimeError(
+      `session-store: refusing to erase from the approvals log at ${first.path}: ${first.reason} (code ${first.code})`,
+    );
+  }
+  const sessions = new Set(sessionIds);
+  const holds = first.objects.some(
+    (value) =>
+      typeof value === "object" &&
+      value !== null &&
+      sessions.has((value as Record<string, unknown>)["sessionId"] as string),
+  );
+  if (!holds) return { evicted: [] };
+  const open = foldWithClaims(rootDir, first.objects, {
+    select: (a) => sessions.has(a.sessionId),
+  }).records.filter((r) => sessions.has(r.sessionId) && isOpen(r, now().getTime()));
+  if (open.length > 0) {
+    await supersedeErasedApprovals(
+      rootDir,
+      open.map((r) => r.id),
+      now,
+    );
+  }
+  return locked(rootDir, async (touch) => {
+    await repairAll(touch);
+    const at = now().toISOString();
+    const evicted: string[] = [];
+    for (const id of lockedOrder(touch)) {
+      const record = touch.records.get(id);
+      if (record === undefined || !sessions.has(record.sessionId)) continue;
+      await touch.log(record, { event: "evict", at, surface: record.surface, reason: "erased" });
+      evicted.push(id);
+    }
+    // Every line of these conversations goes; every other line is kept as it was written.
+    const abs = approvalsFilePath(rootDir);
+    const read = readApprovalsFile(rootDir);
+    if (read.state === "unreadable") {
+      throw new RuntimeError(
+        `session-store: refusing to erase from the approvals log at ${read.path}: ${read.reason} (code ${read.code})`,
+      );
+    }
+    const lines = read.state === "read" ? read.lines : [];
+    const kept = lines.filter((line) => {
+      try {
+        const value = JSON.parse(line) as Record<string, unknown> | null;
+        return !(
+          typeof value === "object" &&
+          value !== null &&
+          sessions.has(value["sessionId"] as string)
+        );
+      } catch {
+        return true;
+      }
+    });
+    if (kept.length === lines.length) return { evicted };
+    const written = writeFileSafe(
+      dirname(abs),
+      basename(abs),
+      kept.length > 0 ? `${kept.join("\n")}\n` : "",
+      { overwrite: true, mode: 0o600 },
+    );
+    if (!written.ok) throw refusal("write", "the approvals log", written);
+    return { evicted };
   });
 }

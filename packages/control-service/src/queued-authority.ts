@@ -42,6 +42,11 @@ export function homeAuthorizeActor(
       harness === undefined
         ? ({ scope: "home" } as const)
         : { scope: "harness" as const, harness, groups: options.groupsOf(harness) };
+    // The one object a `home/<kind>/<id>` target names, for a domain that decides per object.
+    const ref =
+      "error" in parsed || parsed.scope !== "home" || parsed.kind === "harness"
+        ? undefined
+        : { kind: parsed.kind, id: parsed.id };
     return queuedActorHolds(
       read.snapshot,
       credentialRef !== undefined ? { actor, credentialRef } : { actor },
@@ -50,6 +55,7 @@ export function homeAuthorizeActor(
       {
         now: options.now(),
         ...(options.domains !== undefined ? { domains: options.domains } : {}),
+        ...(ref !== undefined ? { ref } : {}),
       },
     );
   };

@@ -42,6 +42,7 @@ import {
 import {
   type LedgerRecord,
   appendClaim,
+  controlPaths,
   ensureDigestKey,
   keyedDigest,
   readClaim,
@@ -931,7 +932,9 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
     kind: WorkSourceKind,
     ref: string,
   ): Promise<{ readonly claim: string; readonly digest: string } | WorkRefusal> {
-    const key = await ensureDigestKey(harnessDir);
+    // Named under the dedupe key, which a person's erasure never replaces: a source opens
+    // one item, before and after an erasure.
+    const key = await ensureDigestKey(harnessDir, { file: controlPaths(harnessDir).dedupeKeyFile });
     if (key.state !== "present") return refusal("unavailable", "digest_key", key.reason);
     const digest = await keyedDigest(key.hmac, WORK_SOURCE_LABEL, [kind, ref]);
     return { claim: `${WORK_SOURCE_CLAIM_KIND}/${digest}`, digest };

@@ -32,14 +32,25 @@ import {
   type Role,
   parseLinkSubject,
 } from "@crewhaus/control-contract";
-import { append, controlPaths, createApproverReader } from "@crewhaus/control-records";
+import {
+  type ApproverRead,
+  append,
+  controlPaths,
+  createApproverReader,
+} from "@crewhaus/control-records";
 import { ensureDirContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { type AccessTarget, coveringGrants, credentialHolds } from "./authorize";
 import { sealTornLine } from "./files";
 import { readOwnerSettings } from "./owner-settings";
 import { accessLedger, accessPaths } from "./paths";
 import { type GovernedRow, lineBytes } from "./records";
-import { type AccessSnapshot, isActivePrincipal, isLiveCredential, principalOf } from "./snapshot";
+import {
+  type AccessSnapshot,
+  type AccessSnapshotRead,
+  isActivePrincipal,
+  isLiveCredential,
+  principalOf,
+} from "./snapshot";
 
 /** A registered harness, as the projection writer needs it: its id, directory and groups. */
 export type AccessHarness = {
@@ -244,6 +255,49 @@ export function projectionContent(
     ...(homeUrl !== undefined ? { homeUrl } : {}),
     ...(accessRoot !== undefined ? { accessRoot } : {}),
   };
+}
+
+/**
+ * Who may decide on a harness, as Home's own access records say: for a harness they govern
+ * (it has a `governed.jsonl` row, or a change now governs it), exactly the projection the
+ * writer writes, built by the same `projectionContent`, so the two can never disagree.
+ * Records that cannot be read answer `unreadable` (Home cannot tell whether it governs);
+ * no records, no owner, or a harness they do not govern answer `undefined`. Never `absent`:
+ * a governed harness is never read as having one owner. It reads no harness file and
+ * writes nothing.
+ *
+ * First consumer: Home's decision service, on every harness these records govern.
+ */
+export function approverReadFromRecords(input: {
+  readonly root: string;
+  readonly snapshot: AccessSnapshotRead;
+  readonly harness: AccessHarness;
+  readonly now: number;
+}): ApproverRead | undefined {
+  const { snapshot: read, harness, now } = input;
+  if (read.state === "unreadable") return { state: "unreadable", reason: read.reason };
+  if (read.state !== "present") return undefined;
+  const snapshot = read.snapshot;
+  if (snapshot.owner === undefined) return undefined;
+  const row = snapshot.governed.find((governed) => governed.id === harness.id);
+  if (row === undefined && !governsNow(snapshot, harness, now)) return undefined;
+  const at = new Date(now).toISOString();
+  const content = projectionContent(
+    snapshot,
+    harness,
+    row?.since ?? at,
+    now,
+    ownerHomeUrl(input.root),
+    accessRootOf(input.root),
+  );
+  const projection: ApproverProjection = {
+    v: 1,
+    epoch: snapshot.epoch,
+    generatedAt: at,
+    harness: harness.id,
+    ...content,
+  };
+  return { state: "present", projection };
 }
 
 function normalize(content: Content): string {

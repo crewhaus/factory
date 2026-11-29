@@ -16,7 +16,12 @@
  */
 import { join } from "node:path";
 import { isId } from "@crewhaus/control-contract";
-import { ensureDigestKey, keyedDigest, publishClaim } from "@crewhaus/control-records";
+import {
+  controlPaths,
+  ensureDigestKey,
+  keyedDigest,
+  publishClaim,
+} from "@crewhaus/control-records";
 import { type CredentialProvider, assertCodehostOrigin } from "@crewhaus/tool-codehost/credentials";
 import {
   type PullInfo,
@@ -445,7 +450,9 @@ export async function applyPullEvent(
     if (!isId("wi", wi) || openedPull(list)?.pr !== pull.number) continue;
     const binding = bindings?.repositories.find((r) => r.name === workspaces.get(wi)?.binding);
     if (binding === undefined || binding.repo !== repository) continue;
-    const key = await ensureDigestKey(harnessDir);
+    // Named under the dedupe key, which a person's erasure never replaces: a delivery is
+    // applied once, before and after an erasure.
+    const key = await ensureDigestKey(harnessDir, { file: controlPaths(harnessDir).dedupeKeyFile });
     if (key.state !== "present") return nothing;
     const digest = await keyedDigest(key.hmac, "work-delivery", [deliveryId]);
     const claimed = publishClaim(outcomesLedger(harnessDir), `work-delivery/${digest}`, {

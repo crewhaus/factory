@@ -27,9 +27,12 @@ export {
 export {
   CUSTODIAN_WITHHELD,
   PERSON_PERMISSIONS,
+  type PeopleDomainRequest,
+  type PeopleDomainVerdict,
   type PersonPermission,
   type PersonVerdict,
   authorizePerson,
   authorizeSpace,
+  peopleDomainChecker,
   roleOn,
 } from "./policy";

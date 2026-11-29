@@ -132,6 +132,7 @@ import {
   NO_LAN_ADDRESS_REFUSAL,
   pickLanAddress,
 } from "./lan-address";
+import { peopleDomains } from "./people-domains";
 import { REMOTE_BIND_ENV, isLoopbackHost, remoteBindRefusal } from "./remote-bind";
 import type { CliFamily } from "./verbs";
 import { cliVersion } from "./version";
@@ -1171,6 +1172,7 @@ async function hangarServe(
     ...(lan !== undefined ? { hostname: lan.address, lanHost: lan.address } : {}),
     ...(flags.host !== undefined ? { hostname: flags.host } : {}),
     root: hangarRoot,
+    domains: peopleDomains(hangarRoot),
     ...(flags.noAuth ? { noAuth: true } : {}),
     ...(flags.readOnly ? { readOnly: true } : {}),
     ...(flags.readOnlyLocked ? { readOnlyLocked: true } : {}),

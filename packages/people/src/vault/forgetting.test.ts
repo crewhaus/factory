@@ -7,7 +7,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { cpSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
-import { aesKey, bytesOf, open, personKeyAad } from "./crypto";
+import { bytesOf, open, personKeyAad, wrapKey } from "./crypto";
 import { keyFileOf } from "./custody";
 import { OWNER, fakeSecrets, mustOpen, removeTempDirs, tempDir } from "./test-helpers";
 import type { ErasureMark, Vault, VaultStatus } from "./vault";
@@ -65,7 +65,7 @@ async function opensUnderLiveKey(
     kekVersion: number;
   };
   const opened = await open(
-    await aesKey(bytesOf(live as string) as Uint8Array),
+    await wrapKey(bytesOf(live as string) as Uint8Array),
     copied,
     personKeyAad(space, psn, copied.kekVersion),
   );
@@ -126,7 +126,7 @@ describe("shred", () => {
         readFileSync(join(base, "copy", "spaces", space, "persons", sam, "key.json"), "utf8"),
       ) as { iv: string; ct: string; kekVersion: number };
       const opened = await open(
-        await aesKey(bytesOf(current as string) as Uint8Array),
+        await wrapKey(bytesOf(current as string) as Uint8Array),
         copied,
         personKeyAad(space, sam, copied.kekVersion),
       );

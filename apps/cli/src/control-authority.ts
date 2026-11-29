@@ -2,17 +2,21 @@
  * The `authorizeActor` every CLI head passes `wireControl`: the one Home passes, over the
  * access records under this Home's root and the groups the machine's registry gives each
  * harness. A command the CLI dispatches from its receipt, when it submits or recovers it,
- * runs only while its actor still holds the permission. The CLI registers no permission
- * domain, so a domain's permission is refused here.
+ * runs only while its actor still holds the permission. A domain's permission is decided
+ * by the same checkers Home registers ({@link peopleDomains}).
  */
+import type { DomainChecker } from "@crewhaus/access-control";
 import { type ControlDeps, homeAuthorizeActor } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { peopleDomains } from "./people-domains";
 
 export type CliAuthorityOptions = {
   /** Home's root, where the access records live. */
   readonly hangarRoot: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly now?: () => number;
+  /** The permission domains' checkers; the ones Home registers by default. */
+  readonly domains?: Readonly<Record<string, DomainChecker>>;
 };
 
 export function cliAuthorizeActor(
@@ -34,5 +38,6 @@ export function cliAuthorizeActor(
       }
     },
     now: options.now ?? Date.now,
+    domains: new Map(Object.entries(options.domains ?? peopleDomains(options.hangarRoot))),
   });
 }

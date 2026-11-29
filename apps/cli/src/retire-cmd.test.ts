@@ -3,6 +3,7 @@
  * changes nothing, and a retirement stops, disables, records and archives.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import {
   type Dirent,
   appendFileSync,
@@ -32,6 +33,7 @@ import {
 import { commandsLedgerOf, retireSteps, workspaceCommandsLedger } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { ProcessOps, SpawnedProcess } from "@crewhaus/harness-supervisor";
+import { openVault } from "@crewhaus/people/vault";
 import {
   createPendingApprovalStore,
   foldReadOnly,
@@ -173,10 +175,12 @@ function setUp(
       dryRun?: boolean;
       harnessDir?: string;
       cwd?: string;
+      includePeople?: boolean;
       opts?: Parameters<typeof retireCommand>[0]["opts"];
     } = {},
   ) =>
     retireCommand({
+      ...(run.includePeople !== undefined ? { includePeople: run.includePeople } : {}),
       harnessDir: run.harnessDir ?? dir,
       specName: "concierge",
       archiveDir: join(root, "archive"),
@@ -191,6 +195,74 @@ function setUp(
     });
   return { root, dir, hangarRoot, registryRoot, row, ops, opts, calls, retire };
 }
+
+describe("the state a retire keeps holds no people record", () => {
+  const TOKENS = ["run/control-token", "run/gateway-jwt-secret", "run/mcp-token"];
+  const ORDINARY = "sess_00000000000000b2";
+
+  /** Three run tokens, one people record and an ordinary conversation. */
+  function seed(dir: string): string {
+    const state = join(dir, ".crewhaus");
+    mkdirSync(join(state, "run", "control", "people"), { recursive: true });
+    mkdirSync(join(state, "sessions"), { recursive: true });
+    for (const rel of TOKENS) writeFileSync(join(state, rel), randomBytes(24).toString("hex"));
+    writeFileSync(
+      join(state, "run", "control", "people", "touched.jsonl"),
+      `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: "sess_00000000000000a1", grant: mintId("pgr"), rev: 1 })}\n`,
+    );
+    writeFileSync(join(state, "sessions", `${ORDINARY}.jsonl`), "{}\n");
+    return state;
+  }
+
+  test("without --include-people the archive keeps the conversation, and neither the tokens nor the record", async () => {
+    const s = setUp();
+    seed(s.dir);
+    const out = await s.retire();
+    expect(out.exitCode).toBe(0);
+    const archived = join(s.root, "archive", "crewhaus-state");
+    expect(existsSync(join(archived, "sessions", `${ORDINARY}.jsonl`))).toBe(true);
+    for (const rel of TOKENS) expect(existsSync(join(archived, rel))).toBe(false);
+    expect(existsSync(join(archived, "run", "control", "people"))).toBe(false);
+    expect(out.lines.join("\n")).toContain("left 1 people file(s) out of the archived state");
+  });
+
+  test("with --include-people the record stays, a warning names it, and the vault lists the archive", async () => {
+    const s = setUp();
+    seed(s.dir);
+    const vault = openVault({
+      root: join(s.hangarRoot, "people"),
+      env: { CREWHAUS_PEOPLE_SPACE_KEY: "ab".repeat(32) },
+    });
+    if (!vault.ok) throw new Error(vault.reason);
+    await vault.setUp({ custody: "environment", owner: mintId("prn") });
+    const out = await s.retire({ includePeople: true });
+    expect(out.exitCode).toBe(0);
+    const archived = join(s.root, "archive", "crewhaus-state");
+    expect(existsSync(join(archived, "run", "control", "people", "touched.jsonl"))).toBe(true);
+    expect(out.lines.join("\n")).toContain(
+      "warning: kept 1 people file(s) in the archived state (--include-people): run/control/people/touched.jsonl",
+    );
+    expect(vault.readRetained()).toEqual([
+      expect.objectContaining({ v: 1, kind: "archive", hrn: s.row.id }),
+    ]);
+  });
+
+  test("a linked people directory is never followed", async () => {
+    const s = setUp();
+    const state = seed(s.dir);
+    const outside = join(s.root, "outside-people");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "keep.jsonl"), "{}\n");
+    rmSync(join(state, "run", "control", "people"), { recursive: true });
+    symlinkSync(outside, join(state, "run", "control", "people"));
+    const out = await s.retire();
+    expect(out.exitCode).toBe(0);
+    expect(readFileSync(join(outside, "keep.jsonl"), "utf8")).toBe("{}\n");
+    expect(existsSync(join(s.root, "archive", "crewhaus-state", "run", "control", "people"))).toBe(
+      false,
+    );
+  });
+});
 
 describe("crewhaus retire", () => {
   test("a live daemon without --stop is refused and nothing changes, here or in Home", async () => {

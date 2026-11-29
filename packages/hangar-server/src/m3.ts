@@ -53,12 +53,15 @@
  *                 returned to a client, or put in a URL.
  *   secrets     → `@crewhaus/secrets-manager` `rotate` (so `onRotation`
  *                 subscribers refresh without a restart).
- *   memory      → the memory/wiki/continuity stores. NO HARD DELETE EXISTS
- *                 ANYWHERE: forget = a supersede tombstone with a recorded
- *                 reason, continuity clear = `trash/<ts>/` with restore,
- *                 wiki = archived status (or Thredz soft-delete + restore),
- *                 sessions = TTL + pins. Hangar ships no affordance that
- *                 unlinks a memory file.
+ *   memory      → the memory/wiki/continuity stores. Forget = a supersede
+ *                 tombstone with a recorded reason, continuity clear =
+ *                 `trash/<ts>/` with restore, wiki = archived status (or
+ *                 Thredz soft-delete + restore), sessions = TTL + pins.
+ *                 Exactly these paths delete: compaction (which archives
+ *                 every line it drops first), the trash purge, the retention
+ *                 sweep, and the one erasure door (data marked personal, or
+ *                 everything about one person). Hangar ships no other
+ *                 affordance that unlinks a memory file.
  *   wiki        → writes carry `expectedVersion`; a `stale_article_version`
  *                 refusal is a FIRST-CLASS state (re-read, show the diff,
  *                 offer retry), identical for the local and Thredz backends.
@@ -81,7 +84,7 @@
  * read: listing a directory yields NAMES, and a name can be a symlink out of
  * the tree. Re-check per file, never once per directory.
  *
- * THE DESTRUCTIVE LADDER — three rungs, and the rung is chosen by how
+ * THE DESTRUCTIVE LADDER — four rungs, and the rung is chosen by how
  * recoverable the action is, not by how scary it sounds:
  *   confirm        — stop/restart, forget a memory (tombstone), archive a
  *                    wiki article, reset the routing scoreboard: a dialog.
@@ -94,6 +97,10 @@
  *                    SECOND, typed-confirm gesture. `retire` additionally
  *                    surfaces its active-pin refusal before offering the
  *                    real thing.
+ *   erasure        — `knowledge erase`, `people erase`: the dry run lists
+ *                    what goes and what stays, and the real run takes the
+ *                    typed name and the dry run's digest; nothing it removes
+ *                    comes back.
  *
  * SUGGESTION FEEDS ARE ADVISORY. `advise`, `watchme synthesize`,
  * `model-scan`/`right-size`, `graders suggest`: rendering a proposal is

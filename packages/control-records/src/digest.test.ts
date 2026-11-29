@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { isStoredActor } from "@crewhaus/control-contract";
 import {
@@ -9,6 +9,7 @@ import {
   ensureDigestKey,
   keyedDigest,
   readDigestKey,
+  rotateDigestKey,
   storedLocalActor,
   subjectRefOf,
 } from "./digest";
@@ -277,5 +278,43 @@ describe("subjectRefOf", () => {
     const root = tempDir();
     plant(join(root, controlPaths(root).subjectKeyFile), "short\n");
     await expect(subjectRefOf(root, SUBJECT)).rejects.toThrow("subject.key");
+  });
+});
+
+describe("rotateDigestKey", () => {
+  test("a fresh key: digests and stored actors made before join none made after, and the old bytes are gone", async () => {
+    const root = harnessWithKey();
+    chmodSync(join(root, controlPaths(root).digestKeyFile), 0o600);
+    const before = await keyOf(root);
+    const digest = await keyedDigest(before, "label", ["one"]);
+    const actor = await storedLocalActor(before, "local:sam@laptop");
+    expect(await rotateDigestKey(root)).toEqual({ rotated: true });
+    const after = await keyOf(root);
+    expect(await keyedDigest(after, "label", ["one"])).not.toBe(digest);
+    expect(await storedLocalActor(after, "local:sam@laptop")).not.toBe(actor);
+    const file = join(root, controlPaths(root).digestKeyFile);
+    expect(readFileSync(file, "utf8")).not.toContain(FIXED_KEY);
+    if (process.platform !== "win32") {
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+    }
+    // Nothing beside it keeps the old key.
+    for (const name of readdirSync(join(root, controlPaths(root).controlDir, "keys"))) {
+      expect(
+        readFileSync(join(root, controlPaths(root).controlDir, "keys", name), "utf8"),
+      ).not.toContain(FIXED_KEY);
+    }
+  });
+
+  test("another key file under its own lock, and a root with no key is left without one", async () => {
+    const root = tempDir();
+    plant(join(root, "approvals.d", "keys", "digest.key"), `${FIXED_KEY}\n`);
+    const file = join("approvals.d", "keys", "digest.key");
+    expect(await rotateDigestKey(root, { file, lock: join("approvals.d", "lock") })).toEqual({
+      rotated: true,
+    });
+    expect(readFileSync(join(root, file), "utf8")).not.toContain(FIXED_KEY);
+    const bare = tempDir();
+    expect(await rotateDigestKey(bare)).toEqual({ rotated: false });
+    expect((await readDigestKey(bare)).state).toBe("absent");
   });
 });

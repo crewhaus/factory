@@ -112,6 +112,7 @@ import {
 } from "@crewhaus/dream-engine";
 import { createEmbedder } from "@crewhaus/embedder";
 import { CrewhausError } from "@crewhaus/errors";
+import { isPeopleTouched } from "@crewhaus/event-log";
 import {
   type MemoryStore,
   captureChildFacts,
@@ -926,6 +927,12 @@ function resolveEmbedder(
   return undefined;
 }
 
+/** A log's events before its first `people_projected` line: all of them when it has none. */
+function untilProjected<T extends { kind?: string }>(events: readonly T[]): T[] {
+  const at = events.findIndex((event) => event.kind === "people_projected");
+  return at === -1 ? [...events] : events.slice(0, at);
+}
+
 /** Parse a session `.jsonl` blob into `{kind, payload}` objects, skipping
  *  blank/malformed lines (the interpreter's `parseJsonlObjects` behavior). */
 function parseSessionEvents(raw: string): Array<{ kind?: string; payload?: unknown }> {
@@ -1014,8 +1021,12 @@ function wireFacts(fragment: MemoryWiringFragment, deps: WireMemoryDeps): WiredF
             // `crewhaus run` interpreter and compiled bundles. Child facts
             // land with provenance {sessionId: <child>} + a subagent:<name>
             // tag; unreadable child logs are skipped.
+            const events = parseSessionEvents(raw);
+            // A conversation that used a person's profile captures nothing; a child that used
+            // one captures nothing from its first use on.
+            if (isPeopleTouched(events)) return;
             const { turns, children } = await turnsFromEventsWithChildren(
-              parseSessionEvents(raw),
+              events,
               (childSessionId, maxEvents) => {
                 let childRaw: string;
                 try {
@@ -1023,7 +1034,7 @@ function wireFacts(fragment: MemoryWiringFragment, deps: WireMemoryDeps): WiredF
                 } catch {
                   return undefined; // missing/unreadable child log — skip it
                 }
-                return parseSessionEvents(childRaw).slice(0, maxEvents);
+                return untilProjected(parseSessionEvents(childRaw)).slice(0, maxEvents);
               },
             );
             const facts = summarizeDurableFactsWithEvidence(turns);

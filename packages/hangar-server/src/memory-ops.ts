@@ -8,11 +8,13 @@
  * allowlisted area views and is not edited here.
  *
  * ---------------------------------------------------------------------------
- * THE ONE INVARIANT: NO HARD DELETE, ANYWHERE
+ * THE ONE INVARIANT: DELETION HAS NAMED PATHS ONLY
  * ---------------------------------------------------------------------------
- * The memory fabric is append-only with tombstones. Hangar ships no
- * affordance that unlinks a memory file, truncates a JSONL, or removes a
- * fact line:
+ * The memory fabric is append-only with tombstones. Exactly these paths
+ * delete: compaction (which archives every line it drops first), the trash
+ * purge, the retention sweep, and the one erasure door, for data marked
+ * personal or everything about one person. This module ships no affordance
+ * that unlinks a memory file, truncates a JSONL, or removes a fact line:
  *
  *   forget a fact      → append a `superseded` tombstone with the operator's
  *                        RECORDED REASON. Confirm-gated (a dialog).

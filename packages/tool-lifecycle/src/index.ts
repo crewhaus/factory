@@ -53,6 +53,7 @@ import {
   AUDIT_CHAIN_EXCLUSION_REASON,
   InvalidRetentionDateError,
   KNOWLEDGE_MARKER_RELPATH,
+  PEOPLE_ARTIFACT_DIRS,
   PULL_NEEDS_SPEC_REASON,
   RETENTION_CONFIG_RELPATH,
   RETIREMENT_LOG_FILENAME,
@@ -77,6 +78,7 @@ import {
   readHarnessMemories,
   readHarnessPrompts,
   readRetractions,
+  removePeopleArtifacts,
   removeRunTokens,
   runRetentionExport,
   runRetentionPurge,
@@ -245,6 +247,17 @@ function probeStateDir(abs: string): Loaded<"directory" | "absent"> {
 // ---------------------------------------------------------------------------
 // HarnessRetire
 // ---------------------------------------------------------------------------
+
+type RetireSeams = {
+  /** After the retirement moved the state, before what the archive keeps is checked. */
+  readonly afterRetirement?: (archiveDir: string) => void | Promise<void>;
+};
+let retireSeams: RetireSeams = {};
+
+/** Test seam: run code after `HarnessRetire` moved the state. Pass `undefined` to restore. */
+export function _setRetireSeamsForTest(next: RetireSeams | undefined): void {
+  retireSeams = next ?? {};
+}
 
 export const harnessRetire: RegisteredTool = buildTool({
   name: "HarnessRetire",
@@ -513,18 +526,35 @@ export const harnessRetire: RegisteredTool = buildTool({
         };
       }
 
-      // The archived state keeps no run bearer secret: a daemon makes each again
-      // at start. Removed after the verification, which checks the whole move.
-      // The retirement has happened by now, so a failure here is a follow-up,
-      // never a failed retirement.
+      // The archived state keeps no run bearer secret (a daemon makes each again at
+      // start) and no people record: this tool takes no option that keeps one.
+      // Removed after the verification, which checks the whole move, and only from
+      // the archived state where this tool finds it. The retirement has happened by
+      // now, so a failure here is a follow-up, never a failed retirement.
+      await retireSeams.afterRetirement?.(archive.value.real);
       let runTokensLeftOut: string[] | undefined;
-      let runTokensFollowUp: string | undefined;
-      if (result.removedState) {
+      let peopleArtifactsLeftOut: number | undefined;
+      const leftOutFollowUps: string[] = [];
+      const codeOf = (err: unknown): string => (err as NodeJS.ErrnoException).code ?? "an error";
+      if (result.removedState && isDirectory(archivedStateDir)) {
         try {
           runTokensLeftOut = removeRunTokens(archivedStateDir);
         } catch (err) {
-          runTokensFollowUp = `the run token files could not be removed from <archiveDir>/${ARCHIVED_STATE_DIRNAME} (${(err as Error).message}); delete ${RUN_TOKEN_FILES.join(", ")} under it by hand`;
+          leftOutFollowUps.push(
+            `the run token files could not be removed from <archiveDir>/${ARCHIVED_STATE_DIRNAME} (${codeOf(err)}); delete ${RUN_TOKEN_FILES.join(", ")} under it by hand`,
+          );
         }
+        try {
+          peopleArtifactsLeftOut = removePeopleArtifacts(archivedStateDir).length;
+        } catch (err) {
+          leftOutFollowUps.push(
+            `the people records could not be removed from <archiveDir>/${ARCHIVED_STATE_DIRNAME} (${codeOf(err)}); delete ${PEOPLE_ARTIFACT_DIRS.join(", ")} under it by hand`,
+          );
+        }
+      } else if (result.removedState) {
+        leftOutFollowUps.push(
+          `the state did not move to <archiveDir>/${ARCHIVED_STATE_DIRNAME}; delete ${[...RUN_TOKEN_FILES, ...PEOPLE_ARTIFACT_DIRS].join(", ")} from wherever it moved`,
+        );
       }
 
       return json({
@@ -542,12 +572,13 @@ export const harnessRetire: RegisteredTool = buildTool({
         state: stateReport,
         verification,
         ...(runTokensLeftOut !== undefined ? { runTokensLeftOut } : {}),
+        ...(peopleArtifactsLeftOut !== undefined ? { peopleArtifactsLeftOut } : {}),
         followUps: [
           pinState.state === "absent"
             ? "no registry entry existed for this spec"
             : "the registry entry was NOT tombstoned by this tool — delete the registered versions with the CLI",
           "knowledge was not pushed — run the KnowledgeSync tool before retiring if the harness's lessons should outlive it",
-          ...(runTokensFollowUp !== undefined ? [runTokensFollowUp] : []),
+          ...leftOutFollowUps,
         ],
       });
     } catch (err) {
@@ -1336,6 +1367,8 @@ export const knowledgeSync: RegisteredTool = buildTool({
         // like a credential, so echoing them here would publish the secret
         // into the caller's transcript.
         droppedForSecrets: plan.droppedSecrets.length,
+        // Facts from conversations that used a person's profile are never shared.
+        ...(facts.peopleLeftOut > 0 ? { peopleLeftOut: facts.peopleLeftOut } : {}),
         redaction: {
           credentialMasking: "applied",
           piiPass: "not performed",

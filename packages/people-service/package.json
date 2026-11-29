@@ -6,20 +6,28 @@
   "main": "src/index.ts",
   "types": "src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./erasure": "./src/erasure.ts"
   },
   "scripts": {
     "test": "bun test src"
   },
   "dependencies": {
     "@crewhaus/control-contract": "workspace:*",
+    "@crewhaus/control-records": "workspace:*",
+    "@crewhaus/data-retention-engine": "workspace:*",
+    "@crewhaus/harness-lifecycle": "workspace:*",
+    "@crewhaus/knowledge-index": "workspace:*",
     "@crewhaus/people": "workspace:*",
+    "@crewhaus/session-store": "workspace:*",
     "@crewhaus/spec-patch": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*"
   },
   "devDependencies": {
-    "@crewhaus/control-records": "workspace:*",
-    "@crewhaus/control-service": "workspace:*"
+    "@crewhaus/continuity-store": "workspace:*",
+    "@crewhaus/control-service": "workspace:*",
+    "@crewhaus/memory-store": "workspace:*",
+    "@crewhaus/wiki-store": "workspace:*"
   },
   "license": "Apache-2.0",
   "author": {

@@ -59,6 +59,7 @@ import {
 } from "@crewhaus/cost-tracker";
 import type { Sample } from "@crewhaus/eval-dataset";
 import type { GradeResult, Grader, RunResult, ToolCall } from "@crewhaus/eval-grader";
+import { isPeopleTouched } from "@crewhaus/event-log";
 import type { AdviceFinding } from "@crewhaus/harness-advice/advise-rules";
 import { buildSuggestionsFile } from "@crewhaus/harness-advice/advise-rules";
 import type { ArmStats, Scoreboard } from "@crewhaus/routing-store";
@@ -1763,7 +1764,10 @@ async function runLocked(
   for (const c of candidates) {
     const text = deps.fs.readFile(c.path);
     if (text === undefined) continue;
-    sessionEvents.set(c.sessionId, parseSessionLog(text));
+    const parsed = parseSessionLog(text);
+    // A conversation that used a person's profile is never observed.
+    if (isPeopleTouched(parsed)) continue;
+    sessionEvents.set(c.sessionId, parsed);
     const siblingText = deps.fs.readFile(join(sessionsDir, `${c.sessionId}.events.jsonl`));
     siblingEvents.set(c.sessionId, siblingText === undefined ? [] : parseSessionLog(siblingText));
   }

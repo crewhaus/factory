@@ -18,6 +18,7 @@ import {
 } from "@crewhaus/control-service";
 import { CREDENTIAL_FORM_WORDS } from "@crewhaus/spec-patch";
 import { foldApprovals } from "../approvals";
+import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
 import { approvalsRootOf } from "../sessions";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -30,6 +31,25 @@ const DAY_MS = 86_400_000;
 function actorOf(ctx: V1Context): DecisionActor {
   return { kind: "principal", principal: ctx.access.caller.principal };
 }
+
+/** A rule write held because the harness's own list of who may decide is not in place. */
+type Held = { readonly held: true };
+const HELD: Held = { held: true };
+const HELD_SETTLEMENT: Settlement = { state: "rejected", outcome: outcomeOf("conflict") };
+
+function heldError(receipt: unknown): V1Error {
+  return new V1Error({
+    status: 409,
+    code: "conflict",
+    reason: APPROVERS_UNSYNCED.reason,
+    message: APPROVERS_UNSYNCED.message,
+    remedy: APPROVERS_UNSYNCED.remedy,
+    details: { receipt },
+  });
+}
+
+const isHeld = (value: unknown): value is Held =>
+  typeof value === "object" && value !== null && "held" in value;
 
 function ownerOnly(ctx: V1Context, dir: string): void {
   if (!ctx.deps.control.decisions.mayManageRules(dir, actorOf(ctx))) {
@@ -137,31 +157,37 @@ const create: V1Handler = async (ctx) => {
     });
   }
   const by = await ctx.deps.control.decisions.storedActorOf(dir, actorOf(ctx));
-  const submitted = await submitCommand<Awaited<ReturnType<typeof createStandingRule>>>(ctx, {
-    target: `home/harness/${entry.id}`,
-    ledger: { harness: dir },
-    effect: async (receipt) => {
-      const made = await createStandingRule({
-        harnessDir: dir,
-        tool,
-        pattern,
-        reason: "approval",
-        derivedFrom: record.id,
-        derivesFrom: () => approvalStillStands(root, record.id),
-        createdBy: by,
-        expiresAt: new Date(expiresAt).toISOString(),
-        cmd: receipt.id,
-        now,
-      });
-      return {
-        settle: made.ok
-          ? { state: "succeeded" }
-          : { state: "failed", outcome: outcomeOf("unavailable") },
-        value: made,
-      };
+  const submitted = await submitCommand<Awaited<ReturnType<typeof createStandingRule>> | Held>(
+    ctx,
+    {
+      target: `home/harness/${entry.id}`,
+      ledger: { harness: dir },
+      effect: async (receipt) => {
+        // On a harness Home governs, a rule is made only while its own list is in place.
+        if (!homeListInPlace(ctx.deps, entry, dir)) return { settle: HELD_SETTLEMENT, value: HELD };
+        const made = await createStandingRule({
+          harnessDir: dir,
+          tool,
+          pattern,
+          reason: "approval",
+          derivedFrom: record.id,
+          derivesFrom: () => approvalStillStands(root, record.id),
+          createdBy: by,
+          expiresAt: new Date(expiresAt).toISOString(),
+          cmd: receipt.id,
+          now,
+        });
+        return {
+          settle: made.ok
+            ? { state: "succeeded" }
+            : { state: "failed", outcome: outcomeOf("unavailable") },
+          value: made,
+        };
+      },
     },
-  });
+  );
   const made = submitted.value;
+  if (isHeld(made)) throw heldError(submitted.receipt);
   if (made !== undefined && !made.ok) {
     throw new V1Error({
       status: 503,
@@ -180,11 +206,13 @@ const revoke: V1Handler = async (ctx) => {
   ownerOnly(ctx, dir);
   const id = String(ctx.params["rule"]);
   const submitted = await submitCommand<
-    Awaited<ReturnType<V1Context["deps"]["control"]["rules"]["revoke"]>>
+    Awaited<ReturnType<V1Context["deps"]["control"]["rules"]["revoke"]>> | Held
   >(ctx, {
     target: `${entry.id}/rule/${id}`,
     ledger: { harness: dir },
     effect: async () => {
+      // On a harness Home governs, a rule is ended only while its own list is in place.
+      if (!homeListInPlace(ctx.deps, entry, dir)) return { settle: HELD_SETTLEMENT, value: HELD };
       const answer = await ctx.deps.control.rules.revoke({
         harnessDir: dir,
         id,
@@ -204,6 +232,7 @@ const revoke: V1Handler = async (ctx) => {
     },
   });
   const answer = submitted.value;
+  if (isHeld(answer)) throw heldError(submitted.receipt);
   if (answer !== undefined && answer.outcome !== "revoked") {
     const status =
       answer.outcome === "not-found"

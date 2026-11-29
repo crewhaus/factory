@@ -5,10 +5,18 @@
     "outDir": "dist"
   },
   "references": [
+    { "path": "../continuity-store" },
     { "path": "../control-contract" },
+    { "path": "../control-records" },
+    { "path": "../data-retention-engine" },
+    { "path": "../harness-lifecycle" },
+    { "path": "../knowledge-index" },
+    { "path": "../memory-store" },
     { "path": "../people" },
+    { "path": "../session-store" },
     { "path": "../spec-patch" },
-    { "path": "../tool-safety" }
+    { "path": "../tool-safety" },
+    { "path": "../wiki-store" }
   ],
   "include": ["src/**/*"]
 }

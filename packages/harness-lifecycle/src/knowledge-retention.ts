@@ -69,22 +69,47 @@ function newestAt(root: string, rel: string): number | undefined {
   return undefined;
 }
 
-type MarkersRead = { readonly text: string; readonly size: number; readonly ino: number };
+type MarkersRead = {
+  readonly bytes: Buffer;
+  readonly text: string;
+  readonly size: number;
+  readonly dev: number;
+  readonly ino: number;
+};
 
-/** The markers file from `position` to its end, or `undefined` when it is not there. */
-function readMarkers(root: string, rel: string, position: number): MarkersRead | undefined | "big" {
+/** The markers file, whole, or `undefined` when it is not there. */
+function readMarkers(root: string, rel: string): MarkersRead | undefined | "big" {
   const opened = openRecordFd(root, rel);
   if (!opened.ok) return undefined;
   try {
-    const { size, ino } = opened.stats;
+    const { size, dev, ino } = opened.stats;
     if (size > MARKERS_MAX_BYTES) return "big";
-    const length = Math.max(0, size - position);
-    const bytes = Buffer.alloc(length);
-    readAt(opened.fd, bytes, length, position);
-    return { text: bytes.toString("utf8"), size, ino };
+    const bytes = Buffer.alloc(size);
+    readAt(opened.fd, bytes, size, 0);
+    return { bytes, text: bytes.toString("utf8"), size, dev, ino };
   } finally {
     closeSync(opened.fd);
   }
+}
+
+/**
+ * Whether `again` is still the file `first` was read from: the same device and inode, and
+ * its first `noted` bytes unchanged. A file rewritten in place keeps its inode, and a file
+ * system can give a new file the inode of one just removed, so the bytes decide.
+ */
+function sameMarkers(
+  first: MarkersRead,
+  again: MarkersRead | undefined | "big",
+  noted: number,
+): again is MarkersRead {
+  return (
+    again !== undefined &&
+    again !== "big" &&
+    again.dev === first.dev &&
+    again.ino === first.ino &&
+    again.bytes.length >= noted &&
+    again.bytes.subarray(0, noted).equals(first.bytes.subarray(0, noted))
+  );
 }
 
 /**
@@ -105,7 +130,7 @@ export async function retainKnowledgeRecords(opts: {
   const usage = harnessLedger(opts.rootDir, { dir: paths.knowledgeUsageDir });
   const retained = retainedSegments(usage);
   const segs = retained.ok ? retained.segs : [];
-  const markers = readMarkers(opts.rootDir, paths.knowledgeBackendsFile, 0);
+  const markers = readMarkers(opts.rootDir, paths.knowledgeBackendsFile);
   if (retained.ok && segs.length === 0 && markers === undefined) return undefined;
 
   const skipped: string[] = [];
@@ -164,8 +189,10 @@ export async function retainKnowledgeRecords(opts: {
     if (backendMarkers > 0 && !opts.dryRun) {
       seams.afterMarkersRead?.();
       const noted = Buffer.byteLength(markers.text.slice(0, end), "utf8");
-      const tail = readMarkers(opts.rootDir, paths.knowledgeBackendsFile, noted);
-      if (tail === undefined || tail === "big" || tail.ino !== markers.ino) {
+      // Only lines appended to the same file are copied: one rewritten or replaced since
+      // it was read is left as it is.
+      const again = readMarkers(opts.rootDir, paths.knowledgeBackendsFile);
+      if (!sameMarkers(markers, again, noted)) {
         backendMarkers = 0;
         skipped.push(`${paths.knowledgeBackendsFile} changed while it was read`);
       } else {
@@ -173,7 +200,7 @@ export async function retainKnowledgeRecords(opts: {
         const written = writeFileSafe(
           opts.rootDir,
           paths.knowledgeBackendsFile,
-          `${body}${tail.text}`,
+          `${body}${again.bytes.subarray(noted).toString("utf8")}`,
           { overwrite: true, mode: 0o600 },
         );
         if (!written.ok) {

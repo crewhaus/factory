@@ -322,6 +322,61 @@ describe("createDistillJanitorStep — unattended redaction + real disk collecto
   });
 });
 
+describe("a conversation that used a person's profile", () => {
+  const TOUCHED = "sess_00000000000000a1";
+  const TWIN = "sess_00000000000000b2";
+  const PLANTED = ["PLANTED", "person", "3311"].join("-");
+
+  function corpus(): string {
+    const root = newRoot();
+    const sessionsDir = join(root, ".crewhaus", "sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    const lines = (id: string, projected: boolean) =>
+      [
+        ...(projected ? [{ kind: "people_projected", payload: { grant: "pgr_x" } }] : []),
+        { kind: "user_message", payload: { content: `${PLANTED} asks ${id}` } },
+        { kind: "assistant_message", payload: { content: [{ type: "text", text: "done" }] } },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join("\n");
+    writeFileSync(join(sessionsDir, `${TOUCHED}.jsonl`), `${lines(TOUCHED, true)}\n`);
+    writeFileSync(join(sessionsDir, `${TWIN}.jsonl`), `${lines(TWIN, false)}\n`);
+    return root;
+  }
+
+  test("gives the janitor's collection nothing; its untouched twin still does", () => {
+    const root = corpus();
+    const collected = collectFeedbackFromDisk(root, { env: {} });
+    expect(collected.peopleLeftOut).toBe(1);
+    expect(collected.sessionCount).toBe(1);
+    expect(collected.turns.map((t) => t.sessionId)).toEqual([TWIN]);
+    expect(JSON.stringify(collected.turns)).not.toContain(`asks ${TOUCHED}`);
+  });
+
+  test("named by the harness's people records alone, it gives nothing either", () => {
+    const root = corpus();
+    const people = join(root, ".crewhaus", "run", "control", "people");
+    mkdirSync(people, { recursive: true });
+    writeFileSync(
+      join(people, "touched.jsonl"),
+      `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: TWIN })}\n`,
+    );
+    const collected = collectFeedbackFromDisk(root, { env: {} });
+    expect(collected.peopleLeftOut).toBe(2);
+    expect(collected.turns).toEqual([]);
+  });
+
+  test("people records that cannot be read whole: nothing is collected, and the corpus waits", () => {
+    const root = corpus();
+    const people = join(root, ".crewhaus", "run", "control", "people");
+    mkdirSync(people, { recursive: true });
+    writeFileSync(join(people, "touched.jsonl"), "not a row\n");
+    const collected = collectFeedbackFromDisk(root, { env: {} });
+    expect(collected.turns).toEqual([]);
+    expect(collected.sessionCount).toBe(0);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Session-root resolution. These are the cases where reading the WRONG root
 // used to look exactly like "these ratings are unmatchable" — and the

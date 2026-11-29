@@ -148,8 +148,8 @@ describe("the sweep ages out fallback markers", () => {
     markers(800, 1);
     _setKnowledgeRetentionSeamsForTest({
       afterMarkersRead: () => {
-        // Moved aside, not removed: a removed file's inode can be handed straight to its
-        // replacement (Linux does), and then the swap is the same file by every measure.
+        // Moved aside, so the replacement has an inode of its own; a file rewritten in place
+        // keeps its inode, and the next test covers that.
         renameSync(markersFile(), `${markersFile()}.old`);
         markers(1, 800);
       },
@@ -158,6 +158,22 @@ describe("the sweep ages out fallback markers", () => {
     expect(report.knowledge?.backendMarkers).toBe(0);
     expect(report.knowledge?.skipped).toHaveLength(1);
     expect(tiers()).toEqual(["t1", "t800"]);
+  });
+
+  test("a file rewritten in place under the sweep is left as it is, and said so", async () => {
+    markers(800, 1);
+    const inode = statSync(markersFile()).ino;
+    _setKnowledgeRetentionSeamsForTest({
+      // The same inode, different first bytes, and longer than what was read.
+      afterMarkersRead: () => markers(2, 3, 900, 4),
+    });
+    const report = await sweep();
+    expect(statSync(markersFile()).ino).toBe(inode);
+    expect(report.knowledge?.backendMarkers).toBe(0);
+    expect(report.knowledge?.skipped).toEqual([
+      `${controlPaths(root).knowledgeBackendsFile} changed while it was read`,
+    ]);
+    expect(tiers()).toEqual(["t2", "t3", "t900", "t4"]);
   });
 
   test("a link planted at the file is never followed", async () => {

@@ -362,7 +362,6 @@ import {
   SHARED_DIR_DEFAULT,
   applyPull,
   applyPush,
-  buildKnowledgeRedactor,
   formatPullReport,
   formatPushReport,
   fragmentContentHash,
@@ -1156,6 +1155,7 @@ import {
 // `Retrieve` tool. Side-effect-free module (embedder/fetch/glob seams injected)
 // so the ingest flow is unit-testable without a provider key or the network.
 import { ingestKnowledge } from "./knowledge-ingest";
+import { buildProductionKnowledgeRedactor } from "./knowledge-redactor";
 // Item #56 — auto-maintained LESSONS.md + per-user preference files.
 import {
   mergeLessons,
@@ -1328,6 +1328,8 @@ import {
   writeBackStagedResult,
 } from "./optimize-stages";
 import { ownerCheck } from "./owner-check";
+import { recordRetainedCopy } from "./people-retained";
+import { leftOutLine, withoutTouched } from "./people-touched";
 import { guardsOverridden, overrideNote } from "./permissions-override";
 // AUTOMATION-OPPORTUNITIES.md item 51 — `crewhaus pii tune` core (hashed
 // redaction-history aggregation → false-positive over-redaction candidates +
@@ -13558,7 +13560,9 @@ async function runDatasetMine(args: ParsedArgs): Promise<void> {
 
   const sessionsDir = join(process.cwd(), SESSIONS_SUBDIR);
   const allIds = sessionIdsByRecency(sessionsDir);
-  const ids = sessionsWanted === "all" ? allIds : allIds.slice(0, sessionsWanted);
+  const wanted = sessionsWanted === "all" ? allIds : allIds.slice(0, sessionsWanted);
+  const { kept: ids, leftOut, undetermined } = withoutTouched(process.cwd(), sessionsDir, wanted);
+  if (leftOut > 0) process.stdout.write(leftOutLine("dataset mine", leftOut, undetermined));
 
   const raw: MineCandidate[] = [];
   // D45 — the in-loop `eval_graded` signal lives on the session's persisted
@@ -16442,8 +16446,14 @@ async function runDistill(args: ParsedArgs): Promise<void> {
   const judgeModel = args.flags["judge-model"];
 
   const sessionsDir = join(process.cwd(), SESSIONS_SUBDIR);
-  const sessionIds = allSessions ? listSessionIds(sessionsDir) : [session as string];
-  if (sessionIds.length === 0) die(`no sessions found under ${sessionsDir}`);
+  const listed = allSessions ? listSessionIds(sessionsDir) : [session as string];
+  if (listed.length === 0) die(`no sessions found under ${sessionsDir}`);
+  const {
+    kept: sessionIds,
+    leftOut,
+    undetermined,
+  } = withoutTouched(process.cwd(), sessionsDir, listed);
+  if (leftOut > 0) process.stdout.write(leftOutLine("distill", leftOut, undetermined));
 
   // Derive turns per session (tagged with the sessionId join key) and gather
   // feedback from both the in-transcript events and the web-UI feedback dir.
@@ -16614,6 +16624,10 @@ function distillRatings(
     sessionIds = [ratingsArg];
   }
   if (sessionIds.length === 0) die(`no sessions found under ${sessionsDir}`);
+  const people = withoutTouched(process.cwd(), sessionsDir, sessionIds);
+  if (people.leftOut > 0)
+    process.stdout.write(leftOutLine("optimize --ratings", people.leftOut, people.undetermined));
+  sessionIds = people.kept;
 
   const turns: SessionTurn[] = [];
   const feedback: FeedbackRecord[] = [];
@@ -16919,8 +16933,14 @@ async function runLessons(args: ParsedArgs): Promise<void> {
   const lowScore = floatFlag(args, "low-score") ?? 0.5;
   if (lowScore < 0 || lowScore > 1) die(`invalid --low-score "${lowScore}" — must be in [0,1]`);
 
-  const sessionIds = resolveScanSessionIds(strFlag(args, "sessions"));
-  if (sessionIds.length === 0) die("no sessions found under .crewhaus/sessions/");
+  const scanned = resolveScanSessionIds(strFlag(args, "sessions"));
+  if (scanned.length === 0) die("no sessions found under .crewhaus/sessions/");
+  const {
+    kept: sessionIds,
+    leftOut,
+    undetermined,
+  } = withoutTouched(process.cwd(), join(process.cwd(), SESSIONS_SUBDIR), scanned);
+  if (leftOut > 0) process.stdout.write(leftOutLine("lessons", leftOut, undetermined));
   // The two feedback sources stay apart: only the session-log entries
   // `crewhaus rate` and `crewhaus feedback` record (`source: "cli"`) count as
   // the operator's own.
@@ -18092,7 +18112,10 @@ async function runFeedbackTeardown(
   const sessionsDir = join(process.cwd(), SESSIONS_SUBDIR);
   const turns: SessionTurn[] = [];
   const records: FeedbackRecord[] = [];
-  for (const id of listSessionIds(sessionsDir)) {
+  const people = withoutTouched(process.cwd(), sessionsDir, listSessionIds(sessionsDir));
+  if (people.leftOut > 0)
+    process.stderr.write(leftOutLine("auto-distill", people.leftOut, people.undetermined));
+  for (const id of people.kept) {
     const events = readSessionEvents(id);
     for (const t of deriveTurns(events)) turns.push({ ...t, sessionId: id });
     records.push(...extractFeedbackRecords(events));
@@ -18158,6 +18181,10 @@ async function runState(args: ParsedArgs, action: "backup" | "restore"): Promise
         "              run/mcp-token; a daemon makes each again at start),\n" +
         "              with a warning. --exclude still wins. The tarball is\n" +
         "              readable only by its owner.\n" +
+        "  --include-people  keeps the files under .crewhaus/run/control/people/\n" +
+        "              and every file of a conversation that used a person's\n" +
+        "              profile, which a backup leaves out by default. Erasing\n" +
+        "              that person then names this backup.\n" +
         "\n" +
         "restore: unpack a backup into <dir>/.crewhaus (default: cwd). By\n" +
         "  default it REFUSES to overwrite an existing non-empty .crewhaus.\n" +
@@ -18182,6 +18209,7 @@ async function runState(args: ParsedArgs, action: "backup" | "restore"): Promise
   if (action === "backup") {
     const excludeGlobs = parseExcludeGlobs(strFlag(args, "exclude"));
     const includeGlobs = parseExcludeGlobs(strFlag(args, "include"));
+    const includePeople = args.flags["include-people"] === true;
     const outFile = resolve(
       strFlag(args, "out") ?? defaultBackupFileName(stateBackupLabel(), new Date()),
     );
@@ -18191,15 +18219,28 @@ async function runState(args: ParsedArgs, action: "backup" | "restore"): Promise
         outFile,
         excludeGlobs,
         includeGlobs,
+        ...(includePeople
+          ? {
+              includePeople: {
+                record: () => recordRetainedCopy(process.env, process.cwd(), "backup"),
+              },
+            }
+          : {}),
         crewhausVersion: cliVersion() ?? "unknown",
       });
       for (const w of result.warnings) process.stderr.write(`[state] warning: ${w}\n`);
       if (result.excluded.length > 0) {
         process.stdout.write(`[state] excluded ${result.excluded.length} file(s) via --exclude\n`);
       }
-      if (result.defaultExcluded.length > 0) {
+      const tokensLeftOut = result.defaultExcluded.length - result.peopleLeftOut.length;
+      if (tokensLeftOut > 0) {
         process.stdout.write(
-          `[state] left out ${result.defaultExcluded.length} run token file(s) a daemon makes again at start (--include <path> keeps one)\n`,
+          `[state] left out ${tokensLeftOut} run token file(s) a daemon makes again at start (--include <path> keeps one)\n`,
+        );
+      }
+      if (result.peopleLeftOut.length > 0) {
+        process.stdout.write(
+          `[state] left out ${result.peopleLeftOut.length} people file(s): profile records and conversations that used a profile (--include-people keeps them)\n`,
         );
       }
       const { totals } = result.manifest;
@@ -18813,6 +18854,11 @@ async function runKnowledge(args: ParsedArgs, action: string): Promise<void> {
         for (const line of formatPushReport(basename(h.dir), plan, dryRun)) {
           process.stdout.write(`${line}\n`);
         }
+        if (facts.peopleLeftOut > 0) {
+          process.stdout.write(
+            `${basename(h.dir)}: left out ${facts.peopleLeftOut} fact(s) from conversations that used a person's profile\n`,
+          );
+        }
       }
     }
     if (doPull) {
@@ -18864,21 +18910,6 @@ function identityRedactor(): Redactor {
 }
 
 /**
- * Build the production knowledge redactor. Wires `@crewhaus/pii-redactor`'s
- * default PII detectors as the PII pass, then delegates to the importable,
- * unit-tested `buildKnowledgeRedactor` in `./knowledge-sync`, which masks every
- * credential-shaped token (AWS id + secret key, Stripe, `sk-`, GitHub, Slack,
- * JWT, PEM blocks, Bearer) and applies a STRICT "looks like a secret" fallback
- * so anything suspicious surviving redaction is DROPPED, not shared.
- */
-async function buildProductionKnowledgeRedactor(): Promise<Redactor> {
-  const { createPiiRedactor } = await import("@crewhaus/pii-redactor");
-  const { DEFAULT_PII_DETECTORS } = await import("@crewhaus/grader-safety-classifiers");
-  const redactor = createPiiRedactor({ regexDetectors: [...DEFAULT_PII_DETECTORS] });
-  return buildKnowledgeRedactor(async (text) => (await redactor.redact(text)).text);
-}
-
-/**
  * Item 64 — `crewhaus retire <spec>`. A clean, evidenced decommission:
  * refuse an active pin (unless --force), export durable state, record a final
  * compliance-evidence bundle + audit verify, optionally push knowledge out,
@@ -18891,6 +18922,7 @@ async function runRetire(args: ParsedArgs): Promise<void> {
     process.stdout.write(
       "usage: crewhaus retire <spec> [--archive <dir>] [--dry-run] [--force] [--stop]\n" +
         "         [--force-unverified] [--push-knowledge] [--shared <dir>] [--root-dir <dir>]\n" +
+        "         [--include-people]\n" +
         "\n" +
         "  Decommission a harness with evidence. Refuses while its daemon runs unless\n" +
         "  --stop, which stops it first, and refuses a spec with an active deployment\n" +
@@ -18903,7 +18935,9 @@ async function runRetire(args: ParsedArgs): Promise<void> {
         "  compliance bundle or a tamper-reporting audit verify ABORTS before the\n" +
         "  destructive move (state left intact) unless --force-unverified. --dry-run\n" +
         "  prints the plan and touches nothing. --archive defaults to\n" +
-        "  ./retired-<spec>-<date>.\n",
+        "  ./retired-<spec>-<date>. The backup and the archived state leave out\n" +
+        "  the people records and every conversation that used a person's profile;\n" +
+        "  --include-people keeps them, and erasing that person then names them.\n",
     );
     return;
   }
@@ -18944,6 +18978,7 @@ async function runRetire(args: ParsedArgs): Promise<void> {
   const dryRun = args.flags["dry-run"] === true;
   const force = args.flags["force"] === true;
   const pushKnowledge = args.flags["push-knowledge"] === true;
+  const includePeople = args.flags["include-people"] === true;
   const archiveFlag = args.flags["archive"];
   const archiveDir = resolve(
     typeof archiveFlag === "string"
@@ -18963,6 +18998,13 @@ async function runRetire(args: ParsedArgs): Promise<void> {
         const result = await createStateBackup({
           stateDir,
           outFile,
+          ...(includePeople
+            ? {
+                includePeople: {
+                  record: () => recordRetainedCopy(process.env, harnessDir, "backup"),
+                },
+              }
+            : {}),
           crewhausVersion: cliVersion() ?? "unknown",
         });
         return {
@@ -19115,6 +19157,7 @@ async function runRetire(args: ParsedArgs): Promise<void> {
     stop: args.flags["stop"] === true,
     dryRun,
     forceUnverified: args.flags["force-unverified"] === true,
+    includePeople,
     heavy: steps,
   });
   for (const line of retired.lines) {

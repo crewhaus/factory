@@ -1,7 +1,11 @@
 /**
  * The vault's sealing, with WebCrypto alone: AES-256-GCM for every sealed record and
- * wrapped key, HKDF-SHA256 to derive a person's keys from their one random key, and
- * HMAC-SHA256 for fingerprints, the key check and the erasure nonce. No scrypt.
+ * wrapped key, HKDF-SHA256 to derive every key from a random one, and HMAC-SHA256 for
+ * fingerprints, the key check and the erasure nonce. No scrypt.
+ *
+ * The space key is only ever an HKDF base: the key that wraps person keys, the key check's
+ * key and the erasure nonce's key are each derived from it under a label of their own, so
+ * no two algorithms ever use the same key bytes.
  */
 
 const encoder = new TextEncoder();
@@ -35,12 +39,9 @@ export function randomKey(): Uint8Array {
 /** A 32-byte key as custody holds it: 64 lowercase hex characters. */
 export const KEY_HEX_RE = /^[0-9a-f]{64}$/;
 
+/** `raw` as an AES-GCM key, as it is: for tests that show a key used directly opens nothing. */
 export function aesKey(raw: Uint8Array): Promise<CryptoKey> {
   return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-}
-
-function hmacKey(raw: Uint8Array): Promise<CryptoKey> {
-  return crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
 }
 
 /** Derive a key from `raw` with HKDF-SHA256, an empty salt and `info`. */
@@ -129,9 +130,23 @@ export async function sha256Hex(data: Uint8Array | string): Promise<string> {
   return hexOf(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
 }
 
-/** The key check: an HMAC of a fixed label under the space key, so a wrong key is told apart. */
+/** The key that wraps and unwraps person keys, derived from the space key. */
+export function wrapKey(kek: Uint8Array): Promise<CryptoKey> {
+  return derive(kek, `${DOMAIN}/wrap`, { name: "AES-GCM", length: 256 }, ["encrypt", "decrypt"]);
+}
+
+/**
+ * The key check: an HMAC of a fixed label under a key derived from the space key, so a
+ * wrong key is told apart.
+ */
 export async function keyCheck(kek: Uint8Array, space: string, version: number): Promise<string> {
-  return hmacHex(await hmacKey(kek), `${DOMAIN}/kek-check|${space}|${version}`);
+  const key = await derive(
+    kek,
+    `${DOMAIN}/kek-check`,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
+    ["sign"],
+  );
+  return hmacHex(key, `${DOMAIN}/kek-check|${space}|${version}`);
 }
 
 /** The key the erasure nonce is made under, derived from the space key. */

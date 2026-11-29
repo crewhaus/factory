@@ -9,6 +9,7 @@ import {
   type KnowledgeItem,
   formatKnowledgeId,
 } from "@crewhaus/control-contract/knowledge";
+import { controlPaths } from "@crewhaus/control-records";
 import { memoryContentHash } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import {
   type MemoryEntry,
@@ -242,10 +243,15 @@ async function foldSpec(read: HarnessRead, at: SpecStore): Promise<FoldedItem[]>
     return [];
   }
   const out: FoldedItem[] = [];
+  const touched = read.touchedSessions();
   const add = (entry: MemoryEntry, state: Omit<FactState, "category">, by?: string): void => {
-    const personal = facts.personal.has(entry.id) ? { category: "person" as const } : {};
+    // Marked personal, or captured in a conversation that used a person's profile.
+    const session = entry.provenance?.sessionId;
+    const marked = facts.personal.has(entry.id);
+    const contained = !marked && session !== undefined && touched.has(session);
+    const personal = marked || contained ? { category: "person" as const } : {};
     const item = factItem(read, at, entry, { ...state, ...personal }, by);
-    if (item !== undefined) out.push(item);
+    if (item !== undefined) out.push(contained ? { ...item, contained: true } : item);
   };
   for (const item of facts.live) {
     add(item.entry, { lifecycle: item.status, archived: false }, item.entry.supersededBy);
@@ -434,6 +440,8 @@ export const factsAdapter: KnowledgeAdapter = {
     const mark = (rel: string): void => {
       out[rel] = read.sourceMark(rel);
     };
+    // A conversation that comes to use a person's profile changes what its facts show.
+    mark(controlPaths(read.dir).peopleTouchedFile);
     for (const root of storeRoots(read)) {
       const rel = relOf(root.base, "memories");
       mark(rel);

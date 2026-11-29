@@ -21,6 +21,9 @@
       "path": "../errors"
     },
     {
+      "path": "../event-log"
+    },
+    {
       "path": "../mcp-host"
     },
     {

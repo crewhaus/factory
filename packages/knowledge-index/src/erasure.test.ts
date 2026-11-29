@@ -1108,3 +1108,169 @@ describe("the rest of the door", () => {
     ).toBeUndefined();
   });
 });
+
+describe("copies a push rewrote, and copies other harnesses keep", () => {
+  /** A PII pass that rewrites an address, as `knowledge sync --push` runs one. */
+  const redact = async (text: string) => ({
+    text: text.replace(/[^\s@]+@[^\s@]+/g, "[email]"),
+    secretRemains: false,
+  });
+  const ADDRESS = ["sam", "example.org"].join("@");
+
+  /** A personal fact pushed through the PII pass, and the copy another harness pulled. */
+  async function rewritten() {
+    const s = await scene();
+    const fact = await memories(s.dir).remember(`${PERSON} writes to ${ADDRESS}`, ["crm"]);
+    await memories(s.dir).annotate(fact.id, { category: "person" });
+    const pushed = (await redact(`${PERSON} writes to ${ADDRESS}`)).text;
+    const line: SharedMemory = {
+      contentHash: memoryContentHash(pushed, ["crm"]),
+      text: pushed,
+      tags: ["crm"],
+      provenance: { harness: "support", pushedAt: "2026-10-01T00:00:00.000Z" },
+      origin: { harness: "support", fact: fact.id },
+    };
+    appendFileSync(join(s.sharedDir, "memories.jsonl"), `${JSON.stringify(line)}\n`);
+    const pulled = await applyPull(
+      s.other,
+      planPull({
+        sharedMemories: [line],
+        sharedFragments: [],
+        harnessMemoryHashes: new Set(),
+        harnessFragmentHashes: new Set(),
+      }),
+      now,
+      { specName: "seller" },
+    );
+    return { ...s, fact: fact.id, line, pulled: pulled.added[0] as string };
+  }
+
+  test("a line a PII pass rewrote, and the copy pulled from it, are erased with the push's redactor", async () => {
+    const s = await rewritten();
+    await run({ ...s.request, items: [`facts~bot~-~${s.fact}`], redact });
+    expect(readFileSync(join(s.sharedDir, "memories.jsonl"), "utf8")).not.toContain(
+      s.line.contentHash,
+    );
+    expect(holding(s.sharedDir, "[email]")).toEqual([]);
+    const seller = await memories(s.other, "seller").list();
+    expect(seller.some((item) => item.entry.id === s.pulled)).toBe(false);
+  });
+
+  test("without the redactor, the rewritten line and its pulled copy are named, never passed over", async () => {
+    const s = await rewritten();
+    const plan = await planErasure({ ...s.request, items: [`facts~bot~-~${s.fact}`] });
+    expect(plan.residue).toEqual(
+      expect.arrayContaining([
+        { code: "shared-unconfirmed" },
+        { code: "pulled-unconfirmed", harness: "sales" },
+      ]),
+    );
+  });
+
+  test("a line another harness shared with the same words survives, and is named", async () => {
+    const s = await scene();
+    const theirs: SharedMemory = {
+      contentHash: s.hash,
+      text: `${PERSON} likes mornings`,
+      tags: ["crm"],
+      provenance: { harness: "billing", pushedAt: "2026-10-02T00:00:00.000Z" },
+      origin: { harness: "billing", fact: "mem_00000000000000c1" },
+    };
+    appendFileSync(join(s.sharedDir, "memories.jsonl"), `${JSON.stringify(theirs)}\n`);
+    const plan = await planErasure(s.request);
+    expect(plan.residue).toContainEqual({ code: "shared-other-harness", harness: "billing" });
+    await run(s.request);
+    const left = readFileSync(join(s.sharedDir, "memories.jsonl"), "utf8")
+      .split("\n")
+      .filter((l) => l !== "")
+      .map((l) => JSON.parse(l) as SharedMemory);
+    expect(left.filter((l) => l.contentHash === s.hash).map((l) => l.origin?.harness)).toEqual([
+      "billing",
+    ]);
+    expect(readRetractions(s.sharedDir).some((r) => r.harness === "billing")).toBe(false);
+  });
+
+  test("a line whose harness name two registered harnesses share is left, and named", async () => {
+    const s = await scene();
+    // Another team's harness, unreached and unmanaged, with the same folder name.
+    const twin = join(s.root, "team-b", "support");
+    mkdirSync(twin, { recursive: true });
+    const request: ErasureRequest = {
+      ...s.request,
+      harnesses: [...(s.request.harnesses ?? []), { dir: twin, hrn: "hrn_00000000000000d4" }],
+    };
+    const before = readFileSync(join(s.sharedDir, "memories.jsonl"), "utf8");
+    const plan = await planErasure(request);
+    expect(plan.residue).toContainEqual({ code: "shared-other-harness", harness: "support" });
+    expect(plan.targets.some((t) => t.store === "shared-store")).toBe(false);
+    await run(request);
+    expect(readFileSync(join(s.sharedDir, "memories.jsonl"), "utf8")).toBe(before);
+    expect(readRetractions(s.sharedDir).some((r) => r.harness === "support")).toBe(false);
+  });
+
+  test("a harness that shares, with no store named, is told of a store kept elsewhere, even when one was found", async () => {
+    const s = await scene();
+    writeJson(s.dir, ".crewhaus/knowledge.json", { share: true });
+    const plan = await planErasure(s.request);
+    expect(plan.targets.some((t) => t.store === "shared-store")).toBe(true);
+    expect(plan.residue.map((r) => r.code)).toContain("shared-elsewhere");
+    const named = await planErasure({ ...s.request, sharedDirs: [s.sharedDir] });
+    expect(named.residue.map((r) => r.code)).not.toContain("shared-elsewhere");
+  });
+
+  test("a pulled copy marked personal shows no part of its content hash in the index or a list", async () => {
+    const s = await scene();
+    // Only the pulled copy: the legacy file's unmarked line of the same words is not personal.
+    rmSync(join(s.other, ".crewhaus", "memories", "shared.jsonl"));
+    await memories(s.other, "seller").annotate(s.pulledId, { category: "person" });
+    await ensureDigestKey(s.other);
+    await buildShard({ harnessDir: s.other, hrn: OTHER_HRN, hangarRoot: s.home, now });
+    const prefix = s.hash.slice(0, 16);
+    expect(holding(join(s.home, "cache"), prefix)).toEqual([]);
+    const list = await readItems({
+      harnessDir: s.other,
+      hrn: OTHER_HRN,
+      hangarRoot: s.home,
+      canReadContent: true,
+      limit: 500,
+      now,
+    });
+    expect(list.items.some((item) => item.category === "person")).toBe(true);
+    expect(JSON.stringify(list)).not.toContain(prefix);
+    // Its handle still names it to the erasure.
+    const row = list.items.find((item) => item.category === "person");
+    const plan = await planErasure({
+      ...s.request,
+      harnessDir: s.other,
+      hrn: OTHER_HRN,
+      harnessName: "seller",
+      items: [row?.id as string],
+      includeSources: false,
+    });
+    expect(plan.refusals).toEqual([]);
+    expect(JSON.stringify(plan.scopes)).toContain(s.pulledId);
+  });
+});
+
+describe("a person's erasure", () => {
+  test("removes what their conversations left, the facts captured in them unmarked included", async () => {
+    const s = await scene();
+    const request: ErasureRequest = {
+      ...s.request,
+      items: [],
+      includeSources: true,
+      basis: { kind: "person", person: "psn_01jc0000000000000000000001", sessions: [TALK] },
+    };
+    const plan = await planErasure(request);
+    expect(plan.refusals).toEqual([]);
+    const memory = plan.scopes.filter((scope) => scope.store === "memory");
+    expect(JSON.stringify(memory)).toContain(s.captured);
+    expect(plan.residue.map((r) => r.code)).not.toContain("session-logs");
+    await run(request);
+    const live = await memories(s.dir).list();
+    expect(live.some((item) => item.entry.id === s.captured)).toBe(false);
+    expect(existsSync(join(s.dir, ".crewhaus", "sessions-index", `${TALK}.json`))).toBe(false);
+    // Another conversation's facts stay.
+    expect(live.some((item) => item.entry.id === s.ids.refunds)).toBe(true);
+  });
+});

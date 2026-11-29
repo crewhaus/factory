@@ -43,7 +43,9 @@ import {
   type VerifyApprovers,
   type VerifyReason,
 } from "@crewhaus/control-contract";
+import { readTouchedSessions } from "@crewhaus/control-records";
 import { RuntimeError } from "@crewhaus/errors";
+import { isPeopleTouched } from "@crewhaus/event-log";
 import {
   type ContainedRead,
   type SafeFsFailure,
@@ -703,6 +705,15 @@ export function summarizeSessionIntoIndex(
   if (text === undefined) return undefined;
   const events = parseSessionLog(text);
   if (events.length === 0) return undefined;
+  // A conversation that used a person's profile is never summarized: nothing derived
+  // outlives it. Neither is one the state directory's people records name (a sub-agent a
+  // touched conversation started among them).
+  if (isPeopleTouched(events)) return undefined;
+  const touched = readTouchedSessions(dirname(resolve(indexDir)), {
+    layout: "state",
+    sessionRoot: dirname(resolve(logPath)),
+  });
+  if (touched.sessions.includes(sessionId)) return undefined;
   const summary = summarizeSession(sessionId, events, { now });
   const dir = resolve(indexDir);
   const root = dirname(dir);
@@ -1229,9 +1240,12 @@ export {
   type SupersedeAnswer,
   type SupersedeRequest,
   allowSingleOwner,
+  evictSessionApprovals,
   expireOpenApprovals,
   generateApprovalId,
+  openApprovalsIn,
   parseDeferUntil,
+  supersedeErasedApprovals,
 } from "./approvals/decide";
 export {
   type ApprovalFold,

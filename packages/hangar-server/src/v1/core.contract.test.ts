@@ -90,6 +90,7 @@ beforeAll(async () => {
   if (!granted.ok) throw new Error(granted.reason);
   member = granted.result.principal;
   service = await home.service("portal", [a.id], { contentRead: true });
+  await home.sync();
 }, 60_000);
 
 afterAll(async () => {

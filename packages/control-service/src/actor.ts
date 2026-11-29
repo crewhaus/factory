@@ -15,6 +15,7 @@ import {
   localActorOf,
   localPrincipalOf,
 } from "@crewhaus/access-control";
+import { STORED_LOCAL_ACTOR_RE } from "@crewhaus/control-contract";
 import { readApproverProjection, readDigestKey, storedLocalActor } from "@crewhaus/control-records";
 
 /** This process's OS user, as access-control names a local actor. */
@@ -81,6 +82,20 @@ export async function storedActorFor(
     // An access tree or projection that cannot be read is the same as none: the digest stands in.
   }
   return storedLocalActor(key, localActorOf(identity));
+}
+
+/**
+ * Who an idempotency claim is scoped to, for an actor {@link storedActorFor} answered for
+ * `identity`: a principal as it is, and an unlinked local user by who they are on this
+ * machine. It goes only into the claim name's hash, beside the caller's key, and is never
+ * written; so a claim is found again under any digest key, and its fingerprint decides
+ * whether the request is the same.
+ *
+ * First consumer: command submission, whose retry after an erasure replaced a harness's
+ * digest key is then refused, never run twice.
+ */
+export function claimScopeActor(stored: string, identity: LocalIdentity): string {
+  return STORED_LOCAL_ACTOR_RE.test(stored) ? localActorOf(identity) : stored;
 }
 
 /**

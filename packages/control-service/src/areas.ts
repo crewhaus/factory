@@ -100,6 +100,15 @@ export function compositionProblems(areas: readonly AreaRuntime[]): readonly str
       }
     }
   }
+  for (const runtime of areas) {
+    for (const kind of runtime.workspace ?? []) {
+      if (!(runtime.unsupervised ?? []).includes(kind)) {
+        problems.push(
+          `"${kind}" acts on Home's own records and must be unsupervised (area "${runtime.area}")`,
+        );
+      }
+    }
+  }
   for (const [kind, area] of executors) {
     if (kinds[kind]?.idempotent === false && !reconcilers.has(kind)) {
       problems.push(
