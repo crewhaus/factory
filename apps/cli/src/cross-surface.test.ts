@@ -393,6 +393,8 @@ describe("the CLI meets 0.8.x writers, bundles and daemons", () => {
         },
       ],
     });
+    // Its list of who may decide, as Home's reconcile sweep writes it.
+    await sync();
     // Granted in Home before the 0.8.x writer touched the file.
     const granted = await home.call("POST", `/api/v1/decisions/${h.id}/decision/${id}/resolve`, {
       body: { choice: "grant" },

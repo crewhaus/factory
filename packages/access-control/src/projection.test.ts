@@ -7,7 +7,12 @@ import { approverProjection } from "@crewhaus/control-contract/schemas";
 import { append, createApproverReader } from "@crewhaus/control-records";
 import { authorize } from "./authorize";
 import { accessLedger, accessPaths } from "./paths";
-import { _setProjectionWriteTapForTest, writeApproverProjections } from "./projection";
+import {
+  _setProjectionWriteTapForTest,
+  approverReadFromRecords,
+  writeApproverProjections,
+} from "./projection";
+import { loadAccessSnapshot } from "./snapshot";
 import {
   HOUR,
   homeFixture,
@@ -648,5 +653,87 @@ describe("the Home root on the projection", () => {
     home.clock.advance(HOUR);
     ok(await home.access.sync(home.actor));
     expect(writes).toEqual([h.id, h.id]);
+  });
+});
+
+describe("Home's records give the list the writer writes", () => {
+  test("a governed harness reads from the records exactly what its file holds", async () => {
+    const home = await homeFixture({ harnesses: [[], []] });
+    const [h, plain] = home.harnesses;
+    if (h === undefined || plain === undefined) throw new Error("no harness");
+    ok(
+      await home.access.grant(home.actor, {
+        member: "Ana",
+        create: true,
+        role: "maintainer",
+        scope: `harness:${h.id}`,
+      }),
+    );
+    const file = createApproverReader({ now: home.clock.now })(h.dir);
+    if (file.state !== "present") throw new Error(file.state);
+    const snapshot = loadAccessSnapshot(home.root);
+    const read = approverReadFromRecords({
+      root: home.root,
+      snapshot,
+      harness: h,
+      now: home.clock.now(),
+    });
+    if (read === undefined || read.state !== "present") throw new Error(String(read?.state));
+    const fields = (p: Record<string, unknown>) => ({
+      owner: p["owner"],
+      governedSince: p["governedSince"],
+      members: p["members"],
+      links: p["links"],
+      homeUrl: p["homeUrl"],
+      accessRoot: p["accessRoot"],
+      harness: p["harness"],
+    });
+    expect(fields(read.projection as never)).toEqual(fields(file.projection as never));
+    expect(approverProjection.safeParse(read.projection).success).toBe(true);
+    // A harness no grant covers is not governed: the records say nothing about it.
+    expect(
+      approverReadFromRecords({ root: home.root, snapshot, harness: plain, now: home.clock.now() }),
+    ).toBeUndefined();
+  });
+
+  test("a harness a grant newly covers is governed before any row; records that cannot be read say so; it never answers absent", async () => {
+    const home = await homeFixture({ harnesses: [] });
+    ok(
+      await home.access.grant(home.actor, {
+        member: "Bo",
+        create: true,
+        role: "operator",
+        scope: "group:ops",
+      }),
+    );
+    const late = home.addHarness("late", ["ops"]);
+    const snapshot = loadAccessSnapshot(home.root);
+    if (snapshot.state !== "present") throw new Error(snapshot.state);
+    expect(snapshot.snapshot.governed.some((row) => row.id === late.id)).toBe(false);
+    const read = approverReadFromRecords({
+      root: home.root,
+      snapshot,
+      harness: late,
+      now: home.clock.now(),
+    });
+    if (read === undefined || read.state !== "present") throw new Error(String(read?.state));
+    expect(read.projection.owner).toBe(home.owner);
+    expect(read.projection.members.map((m) => m.decide)).toEqual(["operator"]);
+    expect(read.projection.governedSince).toBe(new Date(home.clock.now()).toISOString());
+    const unreadable = approverReadFromRecords({
+      root: home.root,
+      snapshot: { state: "unreadable", reason: "torn" },
+      harness: late,
+      now: home.clock.now(),
+    });
+    expect(unreadable).toEqual({ state: "unreadable", reason: "torn" });
+    expect(
+      approverReadFromRecords({
+        root: home.root,
+        snapshot: { state: "absent" },
+        harness: late,
+        now: home.clock.now(),
+      }),
+    ).toBeUndefined();
   });
 });

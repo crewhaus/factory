@@ -3,7 +3,13 @@
  * versioned API as a session, a service token or a personal token.
  */
 import { join } from "node:path";
-import { loadAccessSnapshot, openAccess, openDeviceRequests } from "@crewhaus/access-control";
+import {
+  loadAccessSnapshot,
+  openAccess,
+  openDeviceRequests,
+  refreshApproverProjections,
+} from "@crewhaus/access-control";
+import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { makeFixtureHarness } from "../fixture";
 import { type BootOptions, type TestServer, bootTestServer } from "../testkit";
 import { bearer, signInFromBootLink } from "./browser";
@@ -29,6 +35,11 @@ export type V1Home = {
     harnesses: readonly string[],
     opts?: { permissions?: readonly string[]; contentRead?: boolean },
   ): Promise<{ secret: string; credential: string; principal: string }>;
+  /**
+   * Bring every registered harness's approver list to Home's access records, as Home's
+   * reconcile sweep does on its tick.
+   */
+  sync(): Promise<void>;
   /** A member with this role on the whole Home, signed in with a personal token. */
   member(
     name: string,
@@ -75,6 +86,21 @@ export async function v1Home(opts: BootOptions = {}): Promise<V1Home> {
       return { id, dir };
     },
     call,
+    async sync() {
+      const registry = openHangarRegistry({
+        root: t.registryRoot,
+        env: { CREWHAUS_WATCHME_ROOT: join(t.workspace, "watchme") },
+        now: Date.now,
+        onWarn: () => {},
+      });
+      const harnesses = registry
+        .list()
+        .map((e) => ({ id: e.id, dir: e.dir, groups: [...e.groups] }));
+      const done = await refreshApproverProjections(t.hangarRoot, { harnesses, now: Date.now() });
+      if (done.projections.failed.length > 0) {
+        throw new Error(`sync: ${JSON.stringify(done.projections.failed)}`);
+      }
+    },
     async service(name, harnesses, o = {}) {
       const done = await access().mintServiceToken(
         { principal: owner },

@@ -562,7 +562,8 @@ describe("the versioned API's decision, run and control operations, with effects
 describe("a decision on a harness whose approver list names another Home is refused on every door, and nothing is decided", () => {
   const P1 = "appr_00000000000059a1";
   const P2 = "appr_00000000000059a2";
-  const REFUSAL = "Sign in to Home, or ask its owner.";
+  // This Home governs the harness: nothing is decided there until its list names this Home.
+  const REFUSAL = "crewhaus access sync";
 
   /** Write the harness's approver list, as Home's access sync writes it, naming `accessRoot`. */
   function writeApprovers(dir: string, harness: string, operator: string, accessRoot: string) {
@@ -584,7 +585,7 @@ describe("a decision on a harness whose approver list names another Home is refu
     );
   }
 
-  test("the owner's session and an operator's personal token: 403, one rejected receipt, no decision and no claim", async () => {
+  test("the owner's session and an operator's personal token: 409 until the list names this Home, one rejected receipt, no decision and no claim", async () => {
     const h = await home.harness("foreign-root", { approvals: [approval(P1), approval(P2)] });
     const operator = await home.member("Opal", "operator");
     const another = realpathSync(mkdtempSync(join(tmpdir(), "another-home-")));
@@ -633,7 +634,7 @@ describe("a decision on a harness whose approver list names another Home is refu
           const before = receiptLines(h.dir).length;
           const res = await home.call("POST", ask.path, { body: ask.body, secret: caller.secret });
           const where = `${caller.who} ${ask.door}`;
-          expect(`${where}: ${res.status}`).toBe(`${where}: 403`);
+          expect(`${where}: ${res.status}`).toBe(`${where}: 409`);
           expect(JSON.stringify(res.body)).toContain(REFUSAL);
           const written = [...receiptsSince(h.dir, before).entries()];
           expect(`${where}: ${written.length}`).toBe(`${where}: 1`);
