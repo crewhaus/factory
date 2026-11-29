@@ -50,7 +50,13 @@ import {
   resolveHarness,
   supervisorFor,
 } from "./daemon-cmd";
-import { removeRunTokens } from "./state-backup";
+import { recordRetainedCopy } from "./people-retained";
+import {
+  peopleArtifactsIn,
+  peopleArtifactsOf,
+  removePeopleArtifacts,
+  removeRunTokens,
+} from "./state-backup";
 
 /** The steps `runRetire` wires itself, from the spec registry and the harness's files. */
 export type HeavyRetireSteps = Pick<
@@ -69,10 +75,44 @@ export type RetireCommandOptions = {
   readonly stop: boolean;
   readonly dryRun: boolean;
   readonly forceUnverified: boolean;
+  /**
+   * Keep the people records in the archived state (`--include-people`): recorded in the
+   * people vault before the move, so erasing that person names the archive.
+   */
+  readonly includePeople?: boolean;
   readonly heavy: HeavyRetireSteps;
   /** The seams the daemon verbs take: env, process ops, clock, fetch, identity. */
   readonly opts?: DaemonCommandOptions;
 };
+
+/**
+ * The archived state keeps no people record unless `--include-people` keeps them: then a
+ * warning names them. A linked directory is never followed.
+ */
+function peopleLines(stateDir: string, include: boolean | undefined): string[] {
+  if (include !== true) {
+    const { undetermined } = peopleArtifactsIn(stateDir);
+    const removed = removePeopleArtifacts(stateDir);
+    return [
+      ...(removed.length > 0
+        ? [
+            `  left ${removed.length} people file(s) out of the archived state: profile records and conversations that used a profile (--include-people keeps them)`,
+          ]
+        : []),
+      ...(undetermined
+        ? [
+            "  warning: the people records could not be read whole, so every conversation's files were left out of the archived state",
+          ]
+        : []),
+    ];
+  }
+  const kept = peopleArtifactsOf(stateDir);
+  if (kept.length === 0) return [];
+  const named = kept.slice(0, 10).join(", ");
+  return [
+    `  warning: kept ${kept.length} people file(s) in the archived state (--include-people): ${named}${kept.length > 10 ? `, and ${kept.length - 10} more` : ""}. Erasing that person names this archive; keep it private.`,
+  ];
+}
 
 /** Whether the harness's daemon is running now, by its runfile. Only reads. */
 export function daemonIsLive(harnessDir: string, opts: DaemonCommandOptions = {}): boolean {
@@ -218,6 +258,8 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
           effects.push({ kind: `retire.${outcome.step}`, status: outcome.ok ? "done" : "failed" });
           return outcome;
         };
+      // An archive kept with its people records is recorded before the state moves.
+      if (o.includePeople === true) await recordRetainedCopy(env, o.harnessDir, "archive", now);
       const steps: RetirementSteps = {
         stopAndDisable: coreStep(core.stopAndDisable),
         cancelQueuedRuns: coreStep(core.cancelQueuedRuns),
@@ -254,6 +296,7 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
               `  left ${removed.length} run token file(s) out of the archived state (a daemon makes each again at start)`,
             );
           }
+          lines.push(...peopleLines(join(plan.archiveDir, "crewhaus-state"), o.includePeople));
         }
         // Retire is done only when every step after the archive did its part.
         if (result.postArchiveFailures.length > 0) {

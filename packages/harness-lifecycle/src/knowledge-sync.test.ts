@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMemoryStore } from "@crewhaus/memory-store";
@@ -534,6 +542,61 @@ describe("knowledge sync integrity", () => {
       harness: "bot",
       fact: kept.id,
     });
+  });
+
+  test("a fact captured in a conversation that used a person's profile is never pushed, and is counted", async () => {
+    const bot = harness("bot", "bot");
+    const touched = "sess_00000000000000a1";
+    mkdirSync(join(bot, ".crewhaus", "run", "control", "people"), { recursive: true });
+    writeFileSync(
+      join(bot, ".crewhaus", "run", "control", "people", "touched.jsonl"),
+      `${JSON.stringify({ v: 1, at: "2026-07-01T00:00:00.000Z", session: touched })}\n`,
+    );
+    const store = createMemoryStore({
+      specName: "bot",
+      rootDir: join(bot, ".crewhaus", "memories"),
+    });
+    await store.remember("Sam's invoice is late", [], { provenance: { sessionId: touched } });
+    await store.remember("deploys run at 9am", [], {
+      provenance: { sessionId: "sess_00000000000000b2" },
+    });
+    const states = await readHarnessFactStates(bot);
+    expect(states.live.map((f) => f.text)).toEqual(["deploys run at 9am"]);
+    expect(states.peopleLeftOut).toBe(1);
+    const shared = join(root, ".crewhaus-shared");
+    await push(bot, shared, "bot");
+    expect(readSharedMemories(shared).map((m) => m.text)).toEqual(["deploys run at 9am"]);
+  });
+
+  test("people records that cannot be read whole share no fact captured in any conversation", async () => {
+    const bot = harness("bot", "bot");
+    const touched = "sess_00000000000000a1";
+    const people = join(bot, ".crewhaus", "run", "control", "people");
+    mkdirSync(people, { recursive: true });
+    // A link at the file, to a real one that names the conversation: it is not followed.
+    const real = join(root, "touched-real.jsonl");
+    writeFileSync(
+      real,
+      `${JSON.stringify({ v: 1, at: "2026-07-01T00:00:00.000Z", session: touched })}\n`,
+    );
+    symlinkSync(real, join(people, "touched.jsonl"));
+    const store = createMemoryStore({
+      specName: "bot",
+      rootDir: join(bot, ".crewhaus", "memories"),
+    });
+    await store.remember("Sam's invoice is late", [], { provenance: { sessionId: touched } });
+    await store.remember("deploys run at 9am", [], {
+      provenance: { sessionId: "sess_00000000000000b2" },
+    });
+    await store.remember("the office is closed on Fridays", []);
+    const states = await readHarnessFactStates(bot);
+    expect(states.live.map((f) => f.text)).toEqual(["the office is closed on Fridays"]);
+    expect(states.peopleLeftOut).toBe(2);
+    const shared = join(root, ".crewhaus-shared");
+    await push(bot, shared, "bot");
+    expect(readSharedMemories(shared).map((m) => m.text)).toEqual([
+      "the office is closed on Fridays",
+    ]);
   });
 
   test("a pulled fact gets mem_<16 hex> in <spec>.jsonl, and recall finds it; a second pull adds nothing", async () => {

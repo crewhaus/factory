@@ -8,7 +8,7 @@
  * passes; this package never imports control-service or access-control. The caller
  * passes the acting principal.
  */
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, rmSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import {
   AUDIENCE_BASES,
@@ -57,6 +57,7 @@ import {
 } from "@crewhaus/control-contract";
 import {
   ERASURE_NONCE_TTL_MS,
+  type ErasureMark,
   type IndexRow,
   SPACE_KEY_ENV,
   type Vault,
@@ -66,6 +67,7 @@ import {
 } from "@crewhaus/people/vault";
 import { maskCredentialTokens } from "@crewhaus/spec-patch";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
+import { type PersonErasurePorts, finishFromMark, planPersonErasure, reachOf } from "./erasure";
 import { authorizePerson, authorizeSpace, roleOn } from "./policy";
 
 // ---------------------------------------------------------------------------
@@ -249,6 +251,11 @@ export type PeopleAdminOptions = {
   readonly actor: string;
   readonly via?: ReceiptVia;
   readonly now?: () => number;
+  /**
+   * What an erasure acts through outside the vault: the registered harnesses, and the ports
+   * that cancel a run and withdraw a request. Without it an erasure reaches no harness.
+   */
+  readonly erasure?: Omit<PersonErasurePorts, "vault" | "actor" | "now">;
 };
 
 const SENSITIVE: readonly NoteSensitivity[] = ["sensitive", "special"];
@@ -342,14 +349,14 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
   /** One receipted command: accepted first, then the effect, then the settlement. */
   const command = async <T>(
     request: Omit<ReceiptRequest, "ledger" | "via">,
-    effect: () => Promise<Effected<T> | Refused>,
+    effect: (receipt: CommandReceipt) => Promise<Effected<T> | Refused>,
   ): Promise<Answer<T>> => {
     const answer = await receipts<Effected<T> | Refused>(
       { ...request, ledger: "workspace", via },
-      async () => {
+      async (receipt) => {
         let out: Effected<T> | Refused;
         try {
-          out = await effect();
+          out = await effect(receipt);
         } catch (err) {
           if (!(err instanceof VaultError)) throw err;
           out = fromVault(err);
@@ -1406,14 +1413,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
           secretFields: ["areas"],
         },
         async () => {
-          const contents = [built.text, built.summary];
-          for (const [i, file] of targets.entries()) {
-            const written = writeFileSafe(dirname(file), basename(file), contents[i] as string, {
-              overwrite: out.force === true,
-              mode: 0o600,
-            });
-            if (!written.ok) return refused("invalid", "out", written.reason);
-          }
+          // Recorded before it is written: every copy that exists is one an erasure lists.
           await vault.write(async (w) => {
             w.appendExport(person, {
               pex: mintId("pex"),
@@ -1424,6 +1424,20 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
             });
             w.appendActivity(person, activity("export.created", counts));
           });
+          const contents = [built.text, built.summary];
+          const wrote: string[] = [];
+          for (const [i, file] of targets.entries()) {
+            const written = writeFileSafe(dirname(file), basename(file), contents[i] as string, {
+              overwrite: out.force === true,
+              mode: 0o600,
+            });
+            if (!written.ok) {
+              // A recorded copy that does not exist is safe; a part of one is removed.
+              for (const done of wrote) rmSync(done, { force: true });
+              return refused("invalid", "out", written.reason);
+            }
+            wrote.push(file);
+          }
           return {
             value: { ...built, ...(targets.length > 0 ? { written: targets } : {}) },
             effects: [
@@ -1482,6 +1496,27 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
     return out;
   };
 
+  const ports = (): PersonErasurePorts => ({
+    vault,
+    actor,
+    now,
+    harnesses: options.erasure?.harnesses ?? (() => []),
+    cancelRun: options.erasure?.cancelRun ?? (async () => undefined),
+    supersede: options.erasure?.supersede ?? (async () => undefined),
+    ...(options.erasure?.redact !== undefined ? { redact: options.erasure.redact } : {}),
+    ...(options.erasure?.hangarRoot !== undefined
+      ? { hangarRoot: options.erasure.hangarRoot }
+      : {}),
+    ...(options.erasure?.mayManage !== undefined ? { mayManage: options.erasure.mayManage } : {}),
+    ...(options.erasure?.sessionRootOf !== undefined
+      ? { sessionRootOf: options.erasure.sessionRootOf }
+      : {}),
+    ...(options.erasure?.onStep !== undefined ? { onStep: options.erasure.onStep } : {}),
+  });
+
+  const DRY_RUN_AGAIN = (person: string): string =>
+    `Nothing was erased; run the dry run again: crewhaus people erase ${person} --dry-run`;
+
   const planErasure = (
     person: string,
   ): Promise<Answer<ErasurePlanView & { readonly resuming: boolean }>> =>
@@ -1492,33 +1527,35 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
       if ("ok" in row) return row;
       const expiresAt = now() + ERASURE_NONCE_TTL_MS;
       if (row.state === "erasing" && row.erasure !== undefined) {
+        const bound = row.erasure.planDigest ?? row.erasure.inventoryDigest;
         return {
           ok: true,
           value: {
             person,
             counts: row.erasure.removed,
             residue: row.erasure.residue,
-            nonce: await vault.erasureNonce(person, row.erasure.inventoryDigest, expiresAt),
+            nonce: await vault.erasureNonce(person, bound, expiresAt),
             expiresAt: iso(expiresAt),
+            ...(row.erasure.planDigest !== undefined ? { planDigest: row.erasure.planDigest } : {}),
+            ...(row.erasure.stores !== undefined ? { stores: row.erasure.stores } : {}),
             resuming: true,
           },
         };
       }
-      const inventory = await vault.inventory(person);
-      const counts: ErasureCounts = {
-        notes: inventory.notes,
-        revisions: inventory.revisions,
-        rejected: inventory.rejected,
-        exports: inventory.exports,
-      };
+      const plan = await planPersonErasure(ports(), person, (p) =>
+        residueOf(p, status.custody, status.backupDays),
+      );
+      if (plan.refusal !== undefined) return refused("forbidden", "not-allowed", plan.refusal);
       return {
         ok: true,
         value: {
           person,
-          counts,
-          residue: residueOf(person, status.custody, status.backupDays),
-          nonce: await vault.erasureNonce(person, inventory.digest, expiresAt),
+          counts: plan.counts,
+          residue: plan.residue,
+          nonce: await vault.erasureNonce(person, plan.planDigest, expiresAt),
           expiresAt: iso(expiresAt),
+          planDigest: plan.planDigest,
+          stores: plan.stores,
           resuming: false,
         },
       };
@@ -1526,7 +1563,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
 
   const runErasure = (
     person: string,
-    input: { readonly nonce: string; readonly confirm: string },
+    input: { readonly nonce: string; readonly confirm: string; readonly expect?: string },
   ): Promise<
     Answer<{
       readonly per: string;
@@ -1540,38 +1577,51 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
       if (!("state" in status)) return status;
       const row = rowFor(person, "people.erase");
       if ("ok" in row) return row;
-      const body = { nonce: input.nonce, confirm: input.confirm };
-      const run = (mark: NonNullable<IndexRow["erasure"]>, fresh: boolean) =>
+      const body = {
+        nonce: input.nonce,
+        confirm: input.confirm,
+        ...(input.expect !== undefined ? { expect: input.expect } : {}),
+      };
+      const run = (mark: ErasureMark, fresh: boolean) =>
         command(
           { kind: "people.erasure.run", target: target(person), body, secretFields: ["confirm"] },
-          async () => {
-            const outcome = await vault.write(async (w) => {
-              if (fresh) {
+          async (receipt) => {
+            const marked: ErasureMark = fresh ? { ...mark, cmd: receipt.id } : mark;
+            if (fresh) {
+              const outcome = await vault.write(async (w) => {
                 const again = await vault.inventory(person);
-                if (again.digest !== mark.inventoryDigest) return "changed" as const;
-                w.markErasing(person, mark);
+                if (again.digest !== marked.inventoryDigest) return "changed" as const;
+                w.markErasing(person, marked);
+                return "marked" as const;
+              });
+              if (outcome === "changed") {
+                return refused(
+                  "precondition_failed",
+                  "inventory-changed",
+                  `The profile changed since the dry run. ${DRY_RUN_AGAIN(person)}`,
+                );
               }
-              return w.eraseMarked(person);
-            });
-            if (outcome === "changed") {
-              return refused(
-                "precondition_failed",
-                "inventory-changed",
-                "The profile changed since the dry run. Nothing was erased; run the dry run again.",
-              );
             }
+            // From here the erasure is committed: every step runs from the mark.
+            await finishFromMark(ports(), person, vault.row(person)?.erasure ?? marked);
+            const outcome = await vault.write(async (w) => w.eraseMarked(person));
             const rotated = outcome.rotation !== "skipped" && outcome.rotation.rotated;
             return {
-              value: { per: mark.per, removed: mark.removed, residue: mark.residue, rotated },
+              value: { per: marked.per, removed: marked.removed, residue: marked.residue, rotated },
               effects: [
                 {
                   kind: "vault",
                   ref: target(person),
                   status: "done",
-                  observed: countsText(mark.removed),
+                  observed: countsText(marked.removed),
                 },
+                ...Object.entries(marked.stores ?? {}).map(([store, n]) => ({
+                  kind: store,
+                  status: "done" as const,
+                  observed: String(n),
+                })),
                 { kind: "space-key", status: rotated ? "done" : "skipped" },
-                ...mark.residue.map((r) => ({
+                ...marked.residue.map((r) => ({
                   kind: "residue",
                   status: "skipped" as const,
                   note: r.code,
@@ -1580,21 +1630,31 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
             };
           },
         );
+      // A resume never compares digests: the stores already moved. It finishes from the mark.
       if (row.state === "erasing" && row.erasure !== undefined) return run(row.erasure, false);
-      const inventory = await vault.inventory(person);
-      const check = await vault.checkErasureNonce(person, inventory.digest, input.nonce);
+      const plan = await planPersonErasure(ports(), person, (p) =>
+        residueOf(p, status.custody, status.backupDays),
+      );
+      if (plan.refusal !== undefined) return refused("forbidden", "not-allowed", plan.refusal);
+      // A harness the profile was used in that could not be read stops the run before it
+      // starts: nothing is marked, so the erasure can run again once it is readable.
+      if (plan.blocked !== undefined) return refused("unavailable", "unreadable", plan.blocked);
+      const check = await vault.checkErasureNonce(person, plan.planDigest, input.nonce);
       if (check === "expired") {
         return refused(
           "precondition_failed",
           "expired",
-          "The dry run is more than 10 minutes old. Nothing was erased; run it again.",
+          `The dry run is more than 10 minutes old. ${DRY_RUN_AGAIN(person)}`,
         );
       }
-      if (check === "changed") {
+      if (
+        check === "changed" ||
+        (input.expect !== undefined && !plan.planDigest.startsWith(input.expect))
+      ) {
         return refused(
           "precondition_failed",
           "inventory-changed",
-          "The profile changed since the dry run. Nothing was erased; run the dry run again.",
+          `What this erases changed since the dry run. ${DRY_RUN_AGAIN(person)}`,
         );
       }
       const { data } = await vault.readPerson<PersonData>(person);
@@ -1605,19 +1665,17 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
           "That isn't the profile's name. Nothing was erased.",
         );
       }
-      const mark = {
+      const mark: ErasureMark = {
         per: mintId("per"),
         by: actor,
         at: iso(now()),
         kekTarget: status.custody === "environment" ? status.kekVersion : status.kekVersion + 1,
-        inventoryDigest: inventory.digest,
-        removed: {
-          notes: inventory.notes,
-          revisions: inventory.revisions,
-          rejected: inventory.rejected,
-          exports: inventory.exports,
-        },
-        residue: residueOf(person, status.custody, status.backupDays),
+        inventoryDigest: plan.inventoryDigest,
+        removed: plan.counts,
+        residue: plan.residue,
+        planDigest: plan.planDigest,
+        reach: reachOf(plan),
+        stores: plan.stores,
       };
       return run(mark, true);
     });

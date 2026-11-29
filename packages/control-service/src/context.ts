@@ -23,6 +23,8 @@ export type ControlCore = {
   readonly reconcilers: ReadonlyMap<string, Reconciler>;
   /** Kinds dispatched without a supervisor: their executors act on records alone. */
   readonly unsupervised: ReadonlySet<string>;
+  /** Kinds that act on Home's own records: recovery hands their executor Home's root. */
+  readonly workspaceKinds: ReadonlySet<string>;
   readonly harnessDirOf: (hrn: string) => string | undefined;
   readonly harnessDirs: () => readonly string[];
   readonly supervisorFor: (harnessDir: string) => HarnessSupervisor | undefined;

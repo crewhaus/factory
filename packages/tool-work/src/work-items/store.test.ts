@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WORK_LOG_KEYS, mintId, mintRunId } from "@crewhaus/control-contract";
-import { append, runsLedger } from "@crewhaus/control-records";
+import { append, ensureDigestKey, rotateDigestKey, runsLedger } from "@crewhaus/control-records";
 import { ACCEPT_RULE, WORK_ACTOR_RULES } from "./actors";
 import { foldWork, readWorkLines } from "./fold";
 import { type WorkActor, revisionRelOf, workDirOf, workLedger } from "./records";
@@ -345,6 +345,19 @@ describe("source claims", () => {
     expect(again).toMatchObject({ wrote: false, item: { id: first.item.id } });
     expect(tree(join(dir, ".crewhaus"))).toEqual(before);
     expect(reads).toBe(1);
+  });
+
+  test("a source opens one item across a replaced harness digest key", async () => {
+    const dir = harness();
+    const store = openWorkStore(dir);
+    const read = async () => ({ title: "Triage the March reports", origin: "mcp" as const });
+    const first = ok(await store.adopt({ kind: "thredz-task", ref: "t_1" }, read, PERSON));
+    // The harness key exists and is replaced, as a person's erasure replaces it.
+    expect((await ensureDigestKey(dir)).state).toBe("present");
+    expect(await rotateDigestKey(dir)).toEqual({ rotated: true });
+    const again = ok(await store.adopt({ kind: "thredz-task", ref: "t_1" }, read, PERSON));
+    expect(again).toMatchObject({ wrote: false, item: { id: first.item.id } });
+    expect(readWorkLines(dir).lines.filter((line) => line["event"] === "opened")).toHaveLength(1);
   });
 });
 

@@ -19,6 +19,7 @@ describe("the layout", () => {
       lockFile: join(CONTROL, "lock"),
       claimsDir: join(CONTROL, "claims"),
       digestKeyFile: join(CONTROL, "keys", "digest.key"),
+      dedupeKeyFile: join(CONTROL, "keys", "dedupe.key"),
       mutatingLeaseFile: join(CONTROL, "leases", "mutating.json"),
       operatorFile: join(CONTROL, "operator.json"),
       approversFile: join(CONTROL, "approvers.json"),
@@ -39,6 +40,9 @@ describe("the layout", () => {
       knowledgeBackendsFile: join(".crewhaus", "run", "knowledge", "backends.jsonl"),
       knowledgeErasuresDir: join(".crewhaus", "run", "knowledge", "erasures"),
       attentionDir: join(CONTROL, "attention"),
+      peopleDir: join(CONTROL, "people"),
+      peopleTouchedFile: join(CONTROL, "people", "touched.jsonl"),
+      peopleInboxDir: join(CONTROL, "people", "inbox"),
     });
     expect(readdirSync(root)).toEqual([]);
   });

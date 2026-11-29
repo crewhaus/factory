@@ -11,6 +11,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,6 +31,7 @@ import {
   parseExcludeGlobs,
   planAdditiveMerge,
   planFeedbackMerge,
+  restoreStateArchive,
   sanitizeBackupLabel,
   sqliteSidecarBase,
 } from "./state-backup";
@@ -869,4 +871,167 @@ describe("sqlite handling", () => {
     // raw fallback is still an exact byte copy
     expect(readFileSync(join(extracted, "broken.sqlite")).equals(corrupt)).toBe(true);
   }, 20_000);
+});
+
+describe("a backup leaves people records out unless they are included", () => {
+  const TOUCHED = "sess_00000000000000a1";
+  const MARKER = ["PLANTED", "person", "6611"].join("-");
+
+  /** A state whose conversation used a profile, beside an ordinary one. */
+  function seedPeople(stateDir: string): void {
+    seedRunningState(stateDir);
+    mkdirSync(
+      join(stateDir, "run", "control", "people", "inbox", "pgr_01jd0000000000000000000000"),
+      {
+        recursive: true,
+      },
+    );
+    writeFileSync(
+      join(stateDir, "run", "control", "people", "touched.jsonl"),
+      `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: TOUCHED, grant: "pgr_01jd0000000000000000000000", rev: 1 })}\n`,
+    );
+    writeFileSync(
+      join(
+        stateDir,
+        "run",
+        "control",
+        "people",
+        "inbox",
+        "pgr_01jd0000000000000000000000",
+        "000001.jsonl",
+      ),
+      "{}\n",
+    );
+    writeFileSync(join(stateDir, "sessions", `${TOUCHED}.jsonl`), `${MARKER}\n`);
+    // The touched conversation's approval request, its tool input among it, beside another's.
+    writeFileSync(
+      join(stateDir, "sessions", "approvals.jsonl"),
+      `${[
+        { id: "appr_00000000000000a1", sessionId: TOUCHED, input: { note: MARKER } },
+        { id: "appr_00000000000000b2", sessionId: SESSION_ID, input: { note: "kept" } },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+  }
+
+  test("the default list names the people records' directory", () => {
+    expect(DEFAULT_BACKUP_EXCLUDES).toContain("run/control/people/");
+  });
+
+  test("a default backup holds no people record and no touched conversation, and a restore brings none back", async () => {
+    const stateDir = join(tmp, ".crewhaus");
+    seedPeople(stateDir);
+    const out = join(tmp, "b.tar.gz");
+    const result = await createStateBackup({ stateDir, outFile: out, crewhausVersion: "test" });
+    const entries = await tarEntries(out);
+    expect(entries.filter((e) => e.includes("people"))).toEqual([]);
+    expect(entries).not.toContain(`sessions/${TOUCHED}.jsonl`);
+    expect(entries).toContain(`sessions/${SESSION_ID}.jsonl`);
+    expect(archiveText(out).includes(MARKER)).toBe(false);
+    expect(result.peopleLeftOut).toEqual(
+      [
+        "run/control/people/inbox/pgr_01jd0000000000000000000000/000001.jsonl",
+        "run/control/people/touched.jsonl",
+        `sessions/${TOUCHED}.jsonl`,
+      ].sort(),
+    );
+    expect(JSON.stringify(result.manifest)).not.toContain(TOUCHED);
+    // Restored, it brings back neither the people records, nor the conversation's files, nor
+    // its approval requests. (Knowledge a conversation saved on purpose, a remembered fact or
+    // a wiki page, is the harness's knowledge, and a backup keeps it.)
+    const restored = join(tmp, "restored");
+    mkdirSync(restored);
+    await restoreStateArchive({ archiveFile: out, intoDir: restored });
+    expect(existsSync(join(restored, ".crewhaus", "run", "control", "people"))).toBe(false);
+    expect(existsSync(join(restored, ".crewhaus", "sessions", `${TOUCHED}.jsonl`))).toBe(false);
+    const approvals = readFileSync(
+      join(restored, ".crewhaus", "sessions", "approvals.jsonl"),
+      "utf8",
+    );
+    expect(approvals).not.toContain(TOUCHED);
+    expect(approvals).toContain("appr_00000000000000b2");
+  });
+
+  test("people records that cannot be read whole leave every conversation out, with a warning", async () => {
+    const stateDir = join(tmp, ".crewhaus");
+    seedPeople(stateDir);
+    const file = join(stateDir, "run", "control", "people", "touched.jsonl");
+    const real = join(tmp, "touched-real.jsonl");
+    writeFileSync(real, readFileSync(file));
+    rmSync(file);
+    symlinkSync(real, file);
+    const out = join(tmp, "b.tar.gz");
+    const result = await createStateBackup({ stateDir, outFile: out, crewhausVersion: "test" });
+    const entries = await tarEntries(out);
+    expect(entries.filter((e) => e.startsWith("sessions/"))).toEqual([]);
+    expect(archiveText(out).includes(MARKER)).toBe(false);
+    expect(result.warnings.some((w) => w.includes("could not be read whole"))).toBe(true);
+  });
+
+  test("--include never brings a people record back", async () => {
+    const stateDir = join(tmp, ".crewhaus");
+    seedPeople(stateDir);
+    const out = join(tmp, "b.tar.gz");
+    await createStateBackup({
+      stateDir,
+      outFile: out,
+      crewhausVersion: "test",
+      includeGlobs: ["run/control/people/**", `sessions/${TOUCHED}.jsonl`],
+    });
+    expect(
+      (await tarEntries(out)).filter((e) => e.includes("people") || e.includes(TOUCHED)),
+    ).toEqual([]);
+  });
+
+  test("--include-people keeps them with one warning, recorded before the tarball exists", async () => {
+    const stateDir = join(tmp, ".crewhaus");
+    seedPeople(stateDir);
+    const out = join(tmp, "b.tar.gz");
+    let existedWhenRecorded: boolean | undefined;
+    const result = await createStateBackup({
+      stateDir,
+      outFile: out,
+      crewhausVersion: "test",
+      includePeople: {
+        record: async () => {
+          existedWhenRecorded = existsSync(out);
+          return true;
+        },
+      },
+    });
+    expect(existedWhenRecorded).toBe(false);
+    const entries = await tarEntries(out);
+    expect(entries).toContain("run/control/people/touched.jsonl");
+    expect(entries).toContain(`sessions/${TOUCHED}.jsonl`);
+    expect(result.warnings.filter((w) => w.includes("--include-people"))).toEqual([
+      "kept 3 people file(s) (--include-people): erasing that person names this backup; keep the archive private",
+    ]);
+  });
+
+  test("a copy that cannot be recorded makes no backup; one with no vault says no erasure lists it", async () => {
+    const stateDir = join(tmp, ".crewhaus");
+    seedPeople(stateDir);
+    const out = join(tmp, "b.tar.gz");
+    await expect(
+      createStateBackup({
+        stateDir,
+        outFile: out,
+        crewhausVersion: "test",
+        includePeople: {
+          record: async () => {
+            throw new Error("locked");
+          },
+        },
+      }),
+    ).rejects.toThrow("no backup was made");
+    expect(existsSync(out)).toBe(false);
+    const result = await createStateBackup({
+      stateDir,
+      outFile: out,
+      crewhausVersion: "test",
+      includePeople: { record: async () => false },
+    });
+    expect(result.warnings.some((w) => w.includes("no erasure can list this copy"))).toBe(true);
+  });
 });

@@ -35,6 +35,11 @@ export type ControlPaths = {
   readonly lockFile: string;
   readonly claimsDir: string;
   readonly digestKeyFile: string;
+  /**
+   * The key that names dedupe claims (a work source opened, a delivery applied), which hold
+   * no person's data: no erasure replaces it, so a claim made before one still holds after.
+   */
+  readonly dedupeKeyFile: string;
   readonly mutatingLeaseFile: string;
   readonly operatorFile: string;
   readonly approversFile: string;
@@ -78,6 +83,12 @@ export type ControlPaths = {
   readonly knowledgeErasuresDir: string;
   /** What people did about inbox items, in size segments: content-free. */
   readonly attentionDir: string;
+  /** The harness-local people records: which conversations used a profile, and the inbox. */
+  readonly peopleDir: string;
+  /** One content-free row per conversation's first use of a profile, and per grant revision. */
+  readonly peopleTouchedFile: string;
+  /** Suggestions sealed to a person, one directory per grant. */
+  readonly peopleInboxDir: string;
 };
 
 /**
@@ -96,6 +107,7 @@ export function controlPaths(harnessDir: string): ControlPaths {
     lockFile: join(controlDir, "lock"),
     claimsDir: join(controlDir, "claims"),
     digestKeyFile: join(controlDir, "keys", "digest.key"),
+    dedupeKeyFile: join(controlDir, "keys", "dedupe.key"),
     mutatingLeaseFile: join(controlDir, "leases", "mutating.json"),
     operatorFile: join(controlDir, "operator.json"),
     approversFile: join(controlDir, "approvers.json"),
@@ -116,6 +128,9 @@ export function controlPaths(harnessDir: string): ControlPaths {
     knowledgeBackendsFile: join(knowledgeDir, "backends.jsonl"),
     knowledgeErasuresDir: join(knowledgeDir, "erasures"),
     attentionDir: join(controlDir, "attention"),
+    peopleDir: join(controlDir, "people"),
+    peopleTouchedFile: join(controlDir, "people", "touched.jsonl"),
+    peopleInboxDir: join(controlDir, "people", "inbox"),
   };
 }
 

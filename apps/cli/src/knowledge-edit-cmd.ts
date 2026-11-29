@@ -35,6 +35,7 @@ import {
   listTrash,
   restoreFromTrash,
 } from "@crewhaus/continuity-store";
+import { ensureDigestKey } from "@crewhaus/control-records";
 import { harnessSpecName } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import type { ParsedArgs } from "@crewhaus/infra-utils";
 import {
@@ -190,6 +191,13 @@ export async function runMemoryMark(
   const store = createMemoryStore({ specName: spec, rootDir: memoriesDir(io), now: io.now });
   if (!(await store.list()).some((i) => i.entry.id === id)) {
     throw new KnowledgeEditError(`memory mark: no fact ${id} in ${spec}`);
+  }
+  if (personal) {
+    // A row of personal data is listed under a handle keyed by the harness's digest key.
+    const key = await ensureDigestKey(io.cwd);
+    if (key.state !== "present") {
+      throw new KnowledgeEditError(`memory mark: the harness's digest key: ${key.reason}`);
+    }
   }
   await store.annotate(id, { category: personal ? "person" : null });
   io.stdout(

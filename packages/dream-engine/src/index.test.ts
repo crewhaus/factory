@@ -5,7 +5,15 @@
  * step's env knobs / due-check / outcome mapping.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMemoryStore } from "@crewhaus/memory-store";
@@ -372,6 +380,16 @@ describe("evidence scanning", () => {
     expect(trail.actions.map((a) => a.toolName)).toEqual(["wiki_write"]);
     const missing = await scanDreamSessionEvidence("sess_00000000000000ee", join(tmp, "sessions"));
     expect(missing).toEqual({ actions: [], evidence: [] });
+  });
+
+  test("a conversation that used a person's profile folds in no action and no evidence", async () => {
+    writeDreamSessionLog();
+    appendFileSync(
+      join(tmp, "sessions", `${DREAM_SESS}.jsonl`),
+      `${JSON.stringify({ kind: "people_projected", payload: { grant: "pgr_x", rev: 1 } })}\n`,
+    );
+    const trail = await scanDreamSessionEvidence(DREAM_SESS, join(tmp, "sessions"));
+    expect(trail).toEqual({ actions: [], evidence: [] });
   });
 });
 

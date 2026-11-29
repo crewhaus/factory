@@ -61,6 +61,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { readTouchedSessions, touchedUndetermined } from "@crewhaus/control-records";
 import {
   type MemoryEntry,
   createMemoryStore,
@@ -365,15 +366,25 @@ const LEGACY_SHARED_FILE = "shared.jsonl";
  * either. Each fact carries its `spec` and `id`. The legacy `shared.jsonl` is
  * read raw, as before. `dead` lists the facts that are not live, for
  * the push's retractions, including the ones a compaction moved to the
- * store's archive.
+ * store's archive. A fact captured in a conversation that used a person's
+ * profile is never read for sharing: `peopleLeftOut` counts them. When the
+ * people records cannot be read whole, no fact captured in any conversation is.
  */
-export async function readHarnessFactStates(
-  harnessDir: string,
-): Promise<{ readonly live: HarnessFact[]; readonly dead: DeadFact[] }> {
+export async function readHarnessFactStates(harnessDir: string): Promise<{
+  readonly live: HarnessFact[];
+  readonly dead: DeadFact[];
+  readonly peopleLeftOut: number;
+}> {
   const dir = join(harnessDir, MEMORIES_RELPATH);
-  if (!existsSync(dir)) return { live: [], dead: [] };
+  if (!existsSync(dir)) return { live: [], dead: [], peopleLeftOut: 0 };
   const live: HarnessFact[] = [];
   const dead: DeadFact[] = [];
+  const read = readTouchedSessions(harnessDir);
+  // When the people records cannot be read whole, any conversation may have used a profile:
+  // no fact captured in one is shared.
+  const undetermined = touchedUndetermined(read);
+  const touched = new Set(read.sessions);
+  let peopleLeftOut = 0;
   for (const f of readdirSync(dir).sort()) {
     if (!f.endsWith(".jsonl")) continue;
     if (f === LEGACY_SHARED_FILE) {
@@ -391,11 +402,16 @@ export async function readHarnessFactStates(
         continue;
       }
       if (item.category === "person") continue;
+      const session = item.entry.provenance?.sessionId;
+      if (session !== undefined && (undetermined || touched.has(session))) {
+        peopleLeftOut += 1;
+        continue;
+      }
       live.push({ text: item.entry.text, tags: item.entry.tags, spec, id: item.entry.id });
     }
     dead.push(...archivedDeadFacts(spec, await store.history(), inFile));
   }
-  return { live, dead };
+  return { live, dead, peopleLeftOut };
 }
 
 /**

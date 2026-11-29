@@ -6,9 +6,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
+  linkSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
   truncateSync,
@@ -16,12 +19,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ErasureGrant } from "@crewhaus/control-contract/knowledge";
+import { purge } from "./erasure";
 import { _setCompactSeamsForTest, createMemoryStore } from "./index";
 
 let tmp: string;
 
 beforeEach(() => {
-  tmp = mkdtempSync(join(tmpdir(), "memory-compact-"));
+  tmp = realpathSync(mkdtempSync(join(tmpdir(), "memory-compact-")));
 });
 
 afterEach(() => {
@@ -235,5 +240,58 @@ describe("the archive", () => {
     expect(await store.recall("banana", 5)).toEqual([]);
     expect(await store.list()).toEqual([]);
     expect(await store.size()).toBe(0);
+  });
+});
+
+describe("a compaction never writes an erased fact back", () => {
+  const grantFor = (spec: string, targets: readonly string[]): ErasureGrant => ({
+    nonce: "n",
+    digest: "d",
+    scopes: [{ store: "memory", root: tmp, spec, targets }],
+  });
+
+  /**
+   * After the snapshot: erase `ids`, then put the erased bytes into the snapshot's own inode
+   * under the live name, so the device and inode match the snapshot and only the bytes differ.
+   */
+  const eraseInPlace = (path: string, spec: string, ids: readonly string[]) => async () => {
+    const held = `${path}.held`;
+    linkSync(path, held);
+    await purge({ rootDir: tmp, specName: spec }, ids, grantFor(spec, ids));
+    writeFileSync(held, readFileSync(path));
+    renameSync(held, path);
+  };
+
+  test("a fact the compaction keeps stays erased from the live file", async () => {
+    const store = createMemoryStore({ specName: "kept", rootDir: tmp });
+    const erased = await store.remember("erased while compacting");
+    const other = await store.remember("an ordinary fact");
+    _setCompactSeamsForTest({ afterSnapshot: eraseInPlace(store.path(), "kept", [erased.id]) });
+    await store.compact();
+    const lines = liveLines(store.path());
+    expect(lines.some((l) => l.includes(other.id))).toBe(true);
+    expect(lines.some((l) => l.includes(erased.id))).toBe(false);
+    expect(JSON.stringify(await store.history())).not.toContain(erased.id);
+  });
+
+  test("a fact the compaction drops is never archived after its erasure", async () => {
+    const store = createMemoryStore({ specName: "dropped", rootDir: tmp });
+    const erased = await store.remember("erased while compacting");
+    await store.forget(erased.id);
+    const other = await store.remember("an ordinary fact");
+    let snapshots = 0;
+    const erase = eraseInPlace(store.path(), "dropped", [erased.id]);
+    _setCompactSeamsForTest({
+      afterSnapshot: async () => {
+        snapshots += 1;
+        await erase();
+      },
+    });
+    await store.compact();
+    expect(snapshots).toBe(1);
+    const lines = liveLines(store.path());
+    expect(lines.some((l) => l.includes(other.id))).toBe(true);
+    expect(lines.some((l) => l.includes(erased.id))).toBe(false);
+    expect(JSON.stringify(await store.history())).not.toContain(erased.id);
   });
 });

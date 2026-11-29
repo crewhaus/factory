@@ -414,6 +414,44 @@ describe("wireMemory — seams behavior", () => {
     expect(childFact?.entry.tags).toEqual(["auto-capture", SESSION_ID, "subagent:researcher"]);
   });
 
+  test("a conversation that used a person's profile captures nothing, and a child that used one nothing from then on", async () => {
+    const { deps: d } = deps();
+    const sessionsDir = join(tmp, ".crewhaus", "sessions");
+    const CHILD = "sess_child0123456789";
+    const TWIN = "sess_twin0123456789a";
+    mkdirSync(sessionsDir, { recursive: true });
+    const projected = { kind: "people_projected", payload: { grant: "pgr_x", rev: 1 } };
+    const durable = (text: string) => [
+      { kind: "user_message", payload: { content: `Tell me about ${text}.` } },
+      { kind: "assistant_message", payload: { content: `${text} is confirmed for every region.` } },
+    ];
+    const log = (id: string, events: readonly unknown[]): void =>
+      writeFileSync(
+        join(sessionsDir, `${id}.jsonl`),
+        `${events.map((e) => JSON.stringify(e)).join("\n")}\n`,
+      );
+    // A touched parent.
+    log(SESSION_ID, [projected, ...durable("Parent")]);
+    // An untouched parent whose child uses a profile part way through.
+    log(TWIN, [
+      ...durable("Twin"),
+      { kind: "sub_agent_start", payload: { name: "helper", childSessionId: CHILD } },
+      { kind: "sub_agent_end", payload: { name: "helper" } },
+    ]);
+    log(CHILD, [...durable("Before"), projected, ...durable("After")]);
+    const wired = await wireMemory(
+      { specName: "seam-capture-people", memory: { autoCapture: true } },
+      d,
+    );
+    await wired.options.memory?.onCapture?.(2, SESSION_ID);
+    expect((await wired.stores.memory?.list()) ?? []).toEqual([]);
+    await wired.options.memory?.onCapture?.(2, TWIN);
+    const texts = ((await wired.stores.memory?.list()) ?? []).map((i) => i.entry.text);
+    expect(texts.some((t) => t.startsWith("Twin"))).toBe(true);
+    expect(texts.some((t) => t.startsWith("Before"))).toBe(true);
+    expect(texts.some((t) => t.startsWith("After"))).toBe(false);
+  });
+
   test("continuity seam: loadPlan renders focus + active plan + goals; handoff writes handoff.md", async () => {
     const { deps: d } = deps();
     const wired = await wireMemory({ specName: "seam-cont", continuity: {} }, d);

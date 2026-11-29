@@ -10,7 +10,7 @@
  * | `usage <item>` | the runs that used it (or what one run used, for a `run_` id) |
  * | `search <words> [--harness h]` | find something, in this harness or every registered one |
  * | `reindex` | build this harness's search index again |
- * | `erase <item>… [--include-sources] [--shared <dir>] [--yes --confirm <name>]` | delete data marked personal |
+ * | `erase <item>… [--include-sources] [--shared <dir>] [--yes --confirm <name> --expect <digest>]` | delete data marked personal |
  *
  * Each works on the harness in the working directory and with Home stopped. Every verb but
  * `reindex` and a confirmed `erase` only reads: a search index is used when one was built, and
@@ -34,7 +34,7 @@ import {
   parseKnowledgeId,
 } from "@crewhaus/control-contract/knowledge";
 import { currentLocalIdentity } from "@crewhaus/control-service";
-import { harnessSpecName } from "@crewhaus/harness-lifecycle/knowledge-sync";
+import { type Redactor, harnessSpecName } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import {
   openHangarRegistry,
   readHarnessIdentityFile,
@@ -79,6 +79,7 @@ import {
   KNOWLEDGE_USAGE_SCHEMA,
   KNOWLEDGE_WHY_SCHEMA,
 } from "./arg-schemas";
+import { buildProductionKnowledgeRedactor } from "./knowledge-redactor";
 import { type OwnerCheck, ownerCheck } from "./owner-check";
 
 /** The verbs this module answers; `sync` is the older one beside them. */
@@ -120,6 +121,8 @@ export type KnowledgeCmdIo = {
   readonly now: () => Date;
   /** Whether the local user is a harness's owner. */
   readonly owner: (harnessDir: string) => OwnerCheck;
+  /** The redactor a push writes through; the production one by default. */
+  readonly redactor?: () => Promise<Redactor>;
 };
 
 function defaultIo(): KnowledgeCmdIo {
@@ -165,9 +168,10 @@ const HELP: Readonly<Record<KnowledgeAction, readonly string[]>> = {
   ],
   erase: [
     "crewhaus knowledge erase — delete data marked personal, everywhere this harness kept it. Shows what it will remove first.",
-    "usage: crewhaus knowledge erase <item>… [--include-sources] [--shared <dir>] [--yes --confirm <harness name>] [--json]",
+    "usage: crewhaus knowledge erase <item>… [--include-sources] [--shared <dir>] [--yes --confirm <harness name> --expect <digest>] [--json]",
     "  --include-sources also removes what the conversation it came from left behind.",
     "  --shared names the shared store knowledge sync uses, when it is kept somewhere else.",
+    "  --expect takes the digest the dry run printed: the erasure refuses if anything moved since.",
     "  Mark a fact first: crewhaus memory mark <mem_id> --personal",
   ],
 };
@@ -755,10 +759,22 @@ const RESIDUE_WORDS: Readonly<Record<ErasureResidue["code"], string>> = {
   "unread-stores":
     "A place a copy may be that could not be read: a harness's facts, or a shared store. Fix it, then run this again.",
   "shared-elsewhere":
-    "A shared store kept somewhere else. Name it with --shared <dir> to delete the copies there too.",
+    "A shared store that knowledge sync was pointed at with --shared or CREWHAUS_SHARED_DIR is not known here. Name it with --shared <dir> to delete the copies there too.",
   "shared-unconfirmed":
-    "A line in the shared store that says it came from this but says something else, so it was left as it is.",
+    "A line in the shared store names this as its source and could not be matched to it, so it was left.",
+  "pulled-unconfirmed":
+    "A copy another harness pulled names this as its source and could not be matched to it, so it was left.",
+  "shared-other-harness":
+    "A line in the shared store that another harness shared. Only that harness's owner can erase it.",
 };
+
+/** One residue line, with the harness it names. */
+function residueWords(left: ErasureResidue): string {
+  return `  ${RESIDUE_WORDS[left.code]}${left.harness !== undefined ? ` (${left.harness})` : ""}${left.until !== undefined ? ` Kept until ${day(left.until)}.` : ""}`;
+}
+
+/** How much of a plan's digest the dry run prints, and `--expect` takes. */
+const DIGEST_PREFIX = 12;
 
 function planLines(plan: ErasurePlan): string[] {
   const out: string[] = [];
@@ -773,11 +789,7 @@ function planLines(plan: ErasurePlan): string[] {
     out.push(`  ${counted(target.store, target.copies)}${where}`);
   }
   if (plan.targets.length > 0 && plan.residue.length > 0) out.push("Can't delete:");
-  for (const left of plan.targets.length > 0 ? plan.residue : []) {
-    out.push(
-      `  ${RESIDUE_WORDS[left.code]}${left.until !== undefined ? ` Kept until ${day(left.until)}.` : ""}`,
-    );
-  }
+  for (const left of plan.targets.length > 0 ? plan.residue : []) out.push(residueWords(left));
   for (const refusal of plan.refusals) out.push(`Refused: ${refusal.item} — ${refusal.reason}`);
   return out;
 }
@@ -789,6 +801,8 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
   const items: string[] = [];
   for (const given of args.positional) items.push(await itemIdOf(here, given));
   const shared = str(args, "shared");
+  // Copies a push wrote through the PII pass are found by the hash it gave them.
+  const redact = await (io.redactor ?? buildProductionKnowledgeRedactor)();
   const plan = await planErasure({
     harnessDir: here.dir,
     // Only a folder the registry names by its own id has an index here to remove.
@@ -800,6 +814,7 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
     ...(shared !== undefined ? { sharedDirs: [resolve(io.cwd, shared)] } : {}),
     basis: { kind: "marked" },
     harnesses: registered(io),
+    redact,
     now: io.now,
   });
   const json = flag(args, "json");
@@ -808,13 +823,14 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
     residue: plan.residue,
     refusals: plan.refusals,
   };
+  const prefix = plan.digest.slice(0, DIGEST_PREFIX);
   if (!flag(args, "yes")) {
-    if (json) io.stdout(JSON.stringify({ dryRun: true, ...shown }, null, 2));
+    if (json) io.stdout(JSON.stringify({ dryRun: true, digest: plan.digest, ...shown }, null, 2));
     else {
       for (const line of planLines(plan)) io.stdout(line);
       if (plan.refusals.length === 0 && plan.targets.length > 0) {
         io.stdout(
-          `Nothing was deleted. This can't be undone; to delete it, add: --yes --confirm ${here.name}`,
+          `Nothing was deleted. This can't be undone; to delete it, add: --yes --confirm ${here.name} --expect ${prefix}`,
         );
       }
     }
@@ -839,6 +855,16 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
     for (const line of json ? [] : planLines(plan)) io.stdout(line);
     throw new KnowledgeCmdError(
       refusal !== undefined ? `Nothing was deleted: ${refusal}` : authorized.reason,
+    );
+  }
+  // A confirmed run is bound to its dry run: what it deletes is what that run showed.
+  const expected = str(args, "expect");
+  if (expected === undefined || expected.length < 8 || !plan.digest.startsWith(expected)) {
+    for (const line of json ? [] : planLines(plan)) io.stdout(line);
+    throw new KnowledgeCmdError(
+      expected === undefined
+        ? "Nothing was deleted: run the dry run first (crewhaus knowledge erase without --yes), and add the --expect it prints."
+        : "Nothing was deleted: this changed since the dry run. Run the dry run again (crewhaus knowledge erase without --yes) and use the --expect it prints.",
     );
   }
   const done = await executeErasure(authorized.grant, {
@@ -869,11 +895,7 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
       io.stdout(`  ${counted(store, count)}`);
     }
     if (done.receipt.residue.length > 0) io.stdout("Still there:");
-    for (const left of done.receipt.residue) {
-      io.stdout(
-        `  ${RESIDUE_WORDS[left.code]}${left.until !== undefined ? ` Kept until ${day(left.until)}.` : ""}`,
-      );
-    }
+    for (const left of done.receipt.residue) io.stdout(residueWords(left));
     io.stdout("A record that something was deleted is kept, without the content.");
     for (const store of done.failed) {
       io.stdout(`Could not delete: ${STORE_WORDS[store]?.[1] ?? store}. Run the command again.`);

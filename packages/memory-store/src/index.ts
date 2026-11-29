@@ -503,23 +503,22 @@ export function createMemoryStore(opts: MemoryStoreOptions): MemoryStore {
   /**
    * Append `lines` to the archive under the archive lock (see
    * {@link archiveLedger}). A refusal throws, and the caller then leaves the
-   * live file as it was. `false`, with nothing appended, when another file has
-   * replaced the one `snap` was read from.
+   * live file as it was. `false`, with nothing appended, unless the live file
+   * is still the one `snap` was read from: the same device and inode, and the
+   * same bytes up to `snapEnd`.
    */
   async function archiveLines(
     lines: ReadonlyArray<string>,
     archivedAt: string,
-    snap: Pick<Snapshot, "dev" | "ino">,
+    snap: Snapshot,
+    snapEnd: number,
   ): Promise<boolean> {
     let answer: { readonly done: boolean } | { readonly ok: false; readonly reason: string };
     try {
       answer = await withLedgerLock(archiveLedger, async (lockedAppend) => {
         // An erasure rewrites the live file and the archive under this lock.
         // Lines read before it may be lines it removed, so they are read again.
-        const live = readFrom(Number.MAX_SAFE_INTEGER);
-        if (live === undefined || live.dev !== snap.dev || live.ino !== snap.ino) {
-          return { done: false };
-        }
+        if (!sameFile(readFrom(0), snap, snapEnd)) return { done: false };
         for (let i = 0; i < lines.length; i++) {
           if (i > 0 && i % ARCHIVE_YIELD_EVERY === 0) {
             await new Promise<void>((done) => setImmediate(done));
@@ -778,6 +777,21 @@ export function createMemoryStore(opts: MemoryStoreOptions): MemoryStore {
     } finally {
       closeSync(opened.fd);
     }
+  }
+
+  /**
+   * Whether `current` is still the file `snap` was read from: the same device and inode, and
+   * every byte up to `end` unchanged. A file rewritten in place keeps its inode, and a file
+   * system can give a new file the inode of one just removed, so the bytes decide.
+   */
+  function sameFile(current: Snapshot | undefined, snap: Snapshot, end: number): boolean {
+    return (
+      current !== undefined &&
+      current.dev === snap.dev &&
+      current.ino === snap.ino &&
+      current.bytes.length >= end &&
+      current.bytes.subarray(0, end).equals(snap.bytes.subarray(0, end))
+    );
   }
 
   /** Split bytes into lines: whole lines, then any final unterminated fragment. */
@@ -1060,8 +1074,8 @@ export function createMemoryStore(opts: MemoryStoreOptions): MemoryStore {
       //    crash before the rename archives a line twice, and `history()`
       //    reads it once.
       for (let attempt = 1; planning.planned.dropped.length > 0; attempt++) {
-        const { snap: from, planned: plannedNow } = planning;
-        if (await archiveLines(plannedNow.dropped, now().toISOString(), from)) break;
+        const { snap: from, snapEnd: fromEnd, planned: plannedNow } = planning;
+        if (await archiveLines(plannedNow.dropped, now().toISOString(), from, fromEnd)) break;
         // The file was replaced since the snapshot, by an erasure or another
         // compaction: what it holds now is read again.
         if (attempt >= COMPACT_ATTEMPTS) {
@@ -1076,11 +1090,12 @@ export function createMemoryStore(opts: MemoryStoreOptions): MemoryStore {
       const archived = new Set(planned.dropped);
       // 3. Under the lock, only the re-read, the tail copy and the rename.
       return withStoreLock(async () => {
-        // The same file, grown or not. A file another compaction replaced
-        // since the snapshot is read again, whole.
+        // The same file, grown or not: its device, inode and every byte of
+        // the snapshot unchanged. A file an erasure or another compaction
+        // rewrote since the snapshot is read again, whole.
         const current = readFrom(0);
         if (current === undefined) return { kept: 0, dropped: 0, archived: archived.size };
-        const replaced = current.dev !== snap.dev || current.ino !== snap.ino;
+        const replaced = !sameFile(current, snap, snapEnd);
         const base = replaced ? current : snap;
         const noted = replaced ? base.bytes.lastIndexOf(0x0a) + 1 : snapEnd;
         // A line drops only when it is in the archive already; one that died
@@ -1097,11 +1112,14 @@ export function createMemoryStore(opts: MemoryStoreOptions): MemoryStore {
           else kept.push(line);
         }
         let position = noted;
+        let known: Snapshot = base;
         const tail: string[] = [];
         const copyTail = (): void => {
-          const more = readFrom(position);
-          if (more === undefined || more.dev !== base.dev || more.ino !== base.ino) return;
-          tail.push(...splitLines(more.bytes));
+          // Only what was appended to the same file, every byte read so far unchanged.
+          const more = readFrom(0);
+          if (more === undefined || !sameFile(more, known, position)) return;
+          tail.push(...splitLines(more.bytes.subarray(position)));
+          known = more;
           position = more.size;
         };
         copyTail();

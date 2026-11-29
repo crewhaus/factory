@@ -6,9 +6,21 @@
  */
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import {
+  keyedDigest,
+  readDigestKey,
+  readTouchedSessions,
+  touchedUndetermined,
+} from "@crewhaus/control-records";
 import { harnessSpecName } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { DEFAULT_TTL_DAYS } from "@crewhaus/session-store";
 import { openForReadSync, resolveContained } from "@crewhaus/tool-safety/fs";
+
+/** Which conversations used a person's profile: asked one id at a time. */
+export type TouchedSet = { readonly has: (session: string) => boolean };
+
+/** The label of a personal row's handle. Stored handles join forever: a pin. */
+export const PERSONAL_ITEM_LABEL = "personal-item";
 
 /** What an answer could not cover, and why: a code, and how many times. */
 export type CoverageNote = {
@@ -18,7 +30,8 @@ export type CoverageNote = {
     | "unreadable"
     | "outside-harness"
     | "customers-outside"
-    | "document-source-failed";
+    | "document-source-failed"
+    | "personal-unkeyed";
   readonly store: string;
   readonly count: number;
   readonly message: string;
@@ -107,6 +120,49 @@ export class HarnessRead {
     return new Set(
       Array.isArray(pins) ? pins.filter((pin): pin is string => typeof pin === "string") : [],
     );
+  }
+
+  private touched: TouchedSet | undefined;
+
+  /**
+   * The conversations here that used a person's profile: no summary, working state or
+   * source is listed from them, and what was captured in them is listed only as a
+   * content-free row. When the people records cannot be read whole, every conversation
+   * counts as one, with a note. Read once per read of the harness.
+   */
+  touchedSessions(): TouchedSet {
+    if (this.touched === undefined) {
+      const read = readTouchedSessions(this.dir);
+      if (touchedUndetermined(read)) {
+        this.note(
+          "unreadable",
+          "people",
+          "The record of which conversations used a person's profile could not be read whole, so every conversation here is treated as one that did.",
+        );
+        this.touched = { has: () => true };
+      } else {
+        const named = new Set(read.sessions);
+        this.touched = { has: (id) => named.has(id) };
+      }
+    }
+    return this.touched;
+  }
+
+  private handleKey: Promise<CryptoKey | undefined> | undefined;
+
+  /**
+   * The opaque handle a row of personal data carries in place of its own id: a keyed digest
+   * of the id under the harness's digest key, shaped as the store's ids are (`mem_`, `h` or
+   * `p` and 16 hex), so no part of a content hash is shown. `undefined` when the harness has no
+   * readable key: the read never makes one.
+   */
+  async personalHandle(localId: string, shape: "mem_" | "h" | "p"): Promise<string | undefined> {
+    this.handleKey ??= readDigestKey(this.dir).then((read) =>
+      read.state === "present" ? read.hmac : undefined,
+    );
+    const key = await this.handleKey;
+    if (key === undefined) return undefined;
+    return `${shape}${(await keyedDigest(key, PERSONAL_ITEM_LABEL, [localId])).slice(0, 16)}`;
   }
 
   note(code: CoverageNote["code"], store: string, message: string): void {

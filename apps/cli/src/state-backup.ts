@@ -40,6 +40,12 @@
  * the tarball is readable only by its owner (mode 0600) from the moment it
  * exists.
  *
+ * PEOPLE: a backup leaves out the harness's people records and every file of a
+ * conversation that used a person's profile (`peopleArtifactsOf`) unless
+ * `--include-people` keeps them; `--include` never brings one back. A backup
+ * made with them is recorded in the people vault before the tarball exists, so
+ * erasing that person names it.
+ *
  * Deliberately OUT OF SCOPE: S3/R2 upload (sync the tarball with your own
  * tooling — `aws s3 cp`, rclone, …) and a scheduled-cron template (a
  * `templates/` convention is landing on another branch).
@@ -65,20 +71,44 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { RUN_TOKEN_FILES } from "@crewhaus/harness-lifecycle";
+import {
+  APPROVALS_FILE_REL,
+  PEOPLE_ARTIFACT_DIRS,
+  RUN_TOKEN_FILES,
+  peopleArtifactsIn,
+  withoutSessionApprovals,
+} from "@crewhaus/harness-lifecycle";
 import { type FeedbackRecord, extractFeedbackRecords, mergeFeedback } from "./feedback";
 
-export { RUN_TOKEN_FILES, removeRunTokens } from "@crewhaus/harness-lifecycle";
+export {
+  PEOPLE_ARTIFACT_DIRS,
+  RUN_TOKEN_FILES,
+  peopleArtifactsIn,
+  peopleArtifactsOf,
+  removePeopleArtifacts,
+  removeRunTokens,
+} from "@crewhaus/harness-lifecycle";
 
 /** Manifest file name at the archive root (NOT restored into `.crewhaus`). */
 export const MANIFEST_FILENAME = "backup-manifest.json";
 
 /**
- * Files a backup leaves out unless `--include` names one, so a restore loses
- * nothing without them. Paths are relative to the state directory and match
- * exactly (a file of the same name anywhere else is archived).
+ * What a backup leaves out by default, relative to the state directory: the
+ * run tokens (exactly those files; `--include` keeps one, and a restore loses
+ * nothing without them), and the people records (an entry ending in `/` is
+ * every file under that directory; only `--include-people` keeps them).
  */
-export const DEFAULT_BACKUP_EXCLUDES: readonly string[] = [...RUN_TOKEN_FILES];
+export const DEFAULT_BACKUP_EXCLUDES: readonly string[] = [
+  ...RUN_TOKEN_FILES,
+  ...PEOPLE_ARTIFACT_DIRS.map((dir) => `${dir}/`),
+];
+
+/** Whether a state-dir-relative path is one {@link DEFAULT_BACKUP_EXCLUDES} names. */
+export function isDefaultExcluded(relPath: string): boolean {
+  return DEFAULT_BACKUP_EXCLUDES.some((entry) =>
+    entry.endsWith("/") ? relPath.startsWith(entry) : relPath === entry,
+  );
+}
 
 /** First 16 bytes of every SQLite main database file: "SQLite format 3\\0"
  *  (spelled as code points so the source carries no literal NUL). */
@@ -443,10 +473,19 @@ export type BackupOptions = {
   outFile: string;
   excludeGlobs?: ReadonlyArray<string>;
   /**
-   * Keeps a file `DEFAULT_BACKUP_EXCLUDES` names, with a warning. Glob
-   * semantics are `excludeGlobs`'; `excludeGlobs` still wins.
+   * Keeps a run token `DEFAULT_BACKUP_EXCLUDES` names, with a warning. Glob
+   * semantics are `excludeGlobs`'; `excludeGlobs` still wins. It never keeps a
+   * people record.
    */
   includeGlobs?: ReadonlyArray<string>;
+  /**
+   * Keeps the people records and the files of the conversations that used a
+   * person's profile, with one warning naming the count. `record` is called
+   * before the tarball exists and answers whether the copy was recorded in the
+   * people vault (`false`: profiles are not set up here); a throw makes no
+   * backup at all.
+   */
+  includePeople?: { readonly record: () => Promise<boolean> };
   /** Stamped into the manifest. */
   crewhausVersion: string;
   /** Test seam: clock. */
@@ -458,8 +497,10 @@ export type BackupResult = {
   outFile: string;
   /** Files dropped by --exclude. */
   excluded: string[];
-  /** Files `DEFAULT_BACKUP_EXCLUDES` names that existed and were left out, sorted. */
+  /** Files `DEFAULT_BACKUP_EXCLUDES` names, or a touched conversation's, that were left out, sorted. */
   defaultExcluded: string[];
+  /** The people files among them: what `--include-people` would keep. */
+  peopleLeftOut: string[];
   /** Non-fatal warnings (skipped symlinks, raw-copied sqlite files). */
   warnings: string[];
 };
@@ -487,9 +528,25 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
   const includeGlobs = opts.includeGlobs ?? [];
   const excluded: string[] = [];
   const defaultExcluded: string[] = [];
+  const peopleLeftOut: string[] = [];
+  const peopleKept: string[] = [];
   const kept: string[] = [];
+  const found = peopleArtifactsIn(stateDir);
+  const people = new Set(found.files);
+  if (found.undetermined && opts.includePeople === undefined) {
+    warnings.push(
+      `left out every conversation's files: ${PEOPLE_ARTIFACT_DIRS[0]}/touched.jsonl could not be read whole, so any of them may have used a person's profile`,
+    );
+  }
   for (const f of files) {
-    if (DEFAULT_BACKUP_EXCLUDES.includes(f)) {
+    if (people.has(f) || PEOPLE_ARTIFACT_DIRS.some((dir) => f.startsWith(`${dir}/`))) {
+      if (opts.includePeople === undefined) {
+        peopleLeftOut.push(f);
+        defaultExcluded.push(f);
+        continue;
+      }
+      if (!isExcluded(f, globs)) peopleKept.push(f);
+    } else if (RUN_TOKEN_FILES.includes(f)) {
       if (!isExcluded(f, includeGlobs)) {
         defaultExcluded.push(f);
         continue;
@@ -502,6 +559,29 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
     }
     (isExcluded(f, globs) ? excluded : kept).push(f);
   }
+  defaultExcluded.sort();
+  // A copy kept with its people records is recorded before it exists: no row, no archive.
+  if (opts.includePeople !== undefined && peopleKept.length > 0) {
+    let recorded: boolean;
+    try {
+      recorded = await opts.includePeople.record();
+    } catch (err) {
+      throw new StateBackupError(
+        `no backup was made: a backup kept with people records could not be recorded (${(err as Error).message})`,
+      );
+    }
+    warnings.push(
+      recorded
+        ? `kept ${peopleKept.length} people file(s) (--include-people): erasing that person names this backup; keep the archive private`
+        : `kept ${peopleKept.length} people file(s) (--include-people): profiles aren't set up here, so no erasure can list this copy; keep the archive private`,
+    );
+  }
+  // An empty directory a people record lived in is not made either.
+  const peopleDirOf = (d: string): boolean =>
+    opts.includePeople === undefined &&
+    (PEOPLE_ARTIFACT_DIRS.some((dir) => d === dir || d.startsWith(`${dir}/`)) ||
+      (peopleLeftOut.some((f) => f.startsWith(`${d}/`)) &&
+        !kept.some((f) => f.startsWith(`${d}/`))));
 
   const outFile = resolve(opts.outFile);
   mkdirSync(dirname(outFile), { recursive: true });
@@ -511,7 +591,8 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
     // Preserve the directory shape (including empty dirs) so a restore
     // reproduces the layout, not just the files.
     for (const d of dirs) {
-      if (!isExcluded(d, globs)) mkdirSync(join(staging, d), { recursive: true });
+      if (!isExcluded(d, globs) && !peopleDirOf(d))
+        mkdirSync(join(staging, d), { recursive: true });
     }
 
     // SQLITE SAFETY — snapshot every magic-headed file via a read-only
@@ -577,7 +658,20 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
       const dst = join(staging, rel);
       if (!snapshottedSet.has(rel)) {
         mkdirSync(dirname(dst), { recursive: true });
-        copyFileSync(join(stateDir, rel), dst);
+        if (
+          rel === APPROVALS_FILE_REL &&
+          opts.includePeople === undefined &&
+          found.sessions.size > 0
+        ) {
+          // The requests of a conversation that used a profile stay out, tool input and all.
+          writeFileSync(
+            dst,
+            withoutSessionApprovals(readFileSync(join(stateDir, rel), "utf8"), found.sessions),
+            { mode: 0o600 },
+          );
+        } else {
+          copyFileSync(join(stateDir, rel), dst);
+        }
       }
       archived.push({ relPath: rel, bytes: statSync(dst).size });
     }
@@ -596,7 +690,7 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
     writeFileSync(join(staging, MANIFEST_FILENAME), `${JSON.stringify(manifest, null, 2)}\n`);
 
     await packOwnerOnly(outFile, staging);
-    return { manifest, outFile, excluded, defaultExcluded, warnings };
+    return { manifest, outFile, excluded, defaultExcluded, peopleLeftOut, warnings };
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }

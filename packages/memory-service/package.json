@@ -17,6 +17,7 @@
     "@crewhaus/dream-engine": "workspace:*",
     "@crewhaus/embedder": "workspace:*",
     "@crewhaus/errors": "workspace:*",
+    "@crewhaus/event-log": "workspace:*",
     "@crewhaus/mcp-host": "workspace:*",
     "@crewhaus/memory-store": "workspace:*",
     "@crewhaus/pii-redactor": "workspace:*",

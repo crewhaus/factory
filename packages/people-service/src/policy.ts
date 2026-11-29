@@ -80,3 +80,38 @@ export function roleOn(
   if (entry.viewers.includes(principal)) return "viewer";
   return undefined;
 }
+
+/**
+ * A permission-domain request, as access-control hands one to a domain's checker: declared
+ * here by shape alone, so this package never imports access-control.
+ */
+export type PeopleDomainRequest = {
+  readonly principal: { readonly id: string };
+  readonly permission: string;
+  /** The one object asked about; a request that names none is refused. */
+  readonly ref?: { readonly kind: string; readonly id: string };
+};
+
+export type PeopleDomainVerdict =
+  | { readonly allow: true; readonly grant: string }
+  | { readonly allow: false; readonly needs: string; readonly role: null };
+
+/**
+ * The `people` permission domain's checker: whether the principal holds the permission on
+ * the one profile the request names, decided by {@link authorizePerson} over the profile's
+ * row as the vault holds it now. Synchronous, and it reads the index alone, never a sealed
+ * record. A request with no object, or about anything but a person, is refused.
+ */
+export function peopleDomainChecker(vault: {
+  readonly row: (person: string) => IndexRow | undefined;
+}): (request: PeopleDomainRequest) => PeopleDomainVerdict {
+  return (request) => {
+    const refuse: PeopleDomainVerdict = { allow: false, needs: request.permission, role: null };
+    const ref = request.ref;
+    if (ref === undefined || ref.kind !== "person") return refuse;
+    const row = vault.row(ref.id);
+    if (row === undefined) return refuse;
+    const verdict = authorizePerson(row, request.principal.id, request.permission);
+    return verdict.allow ? { allow: true, grant: `people:${verdict.as}` } : refuse;
+  };
+}

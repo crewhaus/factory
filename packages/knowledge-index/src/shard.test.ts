@@ -9,7 +9,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { _setIoTapForTest, takeNudgeMarkers, writeNudgeMarker } from "@crewhaus/control-records";
+import {
+  _setIoTapForTest,
+  ensureDigestKey,
+  takeNudgeMarkers,
+  writeNudgeMarker,
+} from "@crewhaus/control-records";
 import {
   HRN,
   NOW,
@@ -76,6 +81,16 @@ const find = (dir: string, home: string, q: string, over: object = {}) =>
     now,
     ...over,
   });
+
+/** The handle a row of personal data is listed under. */
+async function handleOf(dir: string, localId: string): Promise<string> {
+  const handle = await new HarnessRead({ harnessDir: dir, hrn: HRN }).personalHandle(
+    localId,
+    "mem_",
+  );
+  if (handle === undefined) throw new Error("no digest key");
+  return handle;
+}
 
 describe("an index is a function of the stores", () => {
   test("two builds are byte-identical apart from when they were made", async () => {
@@ -193,6 +208,7 @@ describe("what an index never holds", () => {
       provenance: { sessionId: session },
     });
     await facts.annotate(id, { category: "person" });
+    await ensureDigestKey(dir);
     const { successor } = await facts.supersede(id, `${text} likes calls at two`, {
       reason: marker("reason"),
     });
@@ -216,7 +232,10 @@ describe("what an index never holds", () => {
       limit: 99,
     });
     const rows = list.items.filter((item) => item.category === "person");
-    expect(rows.map((item) => item.ref.localId).sort()).toEqual([id, successor.id].sort());
+    // Each row under its handle: no part of its own id is shown.
+    const handles = [await handleOf(dir, id), await handleOf(dir, successor.id)];
+    expect(rows.map((item) => item.ref.localId).sort()).toEqual(handles.sort());
+    expect(JSON.stringify(rows)).not.toContain(id);
     for (const item of rows) {
       expect(item.title).toBe("Personal data");
       expect(item.preview).toBeUndefined();
@@ -238,6 +257,7 @@ describe("what an index never holds", () => {
     await built(dir, home);
     expect((await find(dir, home, planted)).total).toBe(1);
     await memories(dir).annotate(id, { category: "person" });
+    await ensureDigestKey(dir);
     const answer = await find(dir, home, planted);
     expect([answer.items, answer.total, answer.facets.kind]).toEqual([[], 0, {}]);
     expect(answer.empty?.reason).toBe("no-data");
@@ -248,7 +268,8 @@ describe("what an index never holds", () => {
       canReadContent: true,
       limit: 500,
     });
-    const listed = page.items.filter((item) => item.ref.localId === id);
+    const handle = await handleOf(dir, id);
+    const listed = page.items.filter((item) => item.ref.localId === handle);
     expect(listed.map((item) => [item.title, item.category, item.freshness.stale])).toEqual([
       ["Personal data", "person", true],
     ]);
@@ -295,6 +316,8 @@ describe("a list for a reader who may not read content", () => {
     const ids = await seedHarness(dir);
     const { id: person } = await memories(dir).remember(`${marker("theirs")} likes calls`);
     await memories(dir).annotate(person, { category: "person" });
+    await ensureDigestKey(dir);
+    const personRow = await handleOf(dir, person);
     await built(dir, home);
     for (const hangarRoot of [home, undefined]) {
       const read = (canReadContent: boolean) =>
@@ -322,7 +345,7 @@ describe("a list for a reader who may not read content", () => {
       // The one fact listed is the row that offers to erase it, and it says nothing.
       expect(named.stores.facts).toBe(1);
       expect(named.items.find((item) => item.ref.store === "facts")).toMatchObject({
-        ref: { localId: person },
+        ref: { localId: personRow },
         title: "Personal data",
         category: "person",
       });

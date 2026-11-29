@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
 import { LOCAL_ACTOR_RE, isId, isStoredActor } from "@crewhaus/control-contract";
 import { commandReceipt } from "@crewhaus/control-contract/schemas";
+import { rotateDigestKey } from "@crewhaus/control-records";
 import { isCredentialKey } from "@crewhaus/spec-patch";
 import { IDEMPOTENCY_TTL_MS } from "./idempotency";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
@@ -207,6 +208,26 @@ describe("idempotency", () => {
     expect(second.receipt.id).toBe(first.receipt.id);
     expect(second.receipt.state).toBe("succeeded");
     expect(rowsOf(commandsLedgerOf(harness))).toHaveLength(2);
+  });
+
+  test("the same key after the harness's digest key is replaced is refused, never run twice", async () => {
+    const { service, harness } = rig();
+    let effects = 0;
+    const effect = async () => {
+      effects += 1;
+      return { settle: { state: "succeeded" as const }, value: undefined };
+    };
+    const first = await service.commands.submit(stop(harness), effect);
+    if (!first.ok) throw new Error("refused");
+    expect(first.receipt.actor).toMatch(/^local:#[0-9a-f]{64}$/);
+    expect(await rotateDigestKey(harness)).toEqual({ rotated: true });
+    const found = await service.commands.replayOf(stop(harness));
+    expect(found?.kind).toBe("reused");
+    const second = await service.commands.submit(stop(harness), effect);
+    expect(second.ok).toBe(false);
+    if (second.ok) throw new Error("ran twice");
+    expect(second.refusal.code).toBe("idempotency_key_reused");
+    expect(effects).toBe(1);
   });
 
   test("a duplicate while the first is in flight answers the same receipt, not a second effect", async () => {

@@ -46,6 +46,7 @@ import {
   withIdempotency,
 } from "@crewhaus/durable-execution";
 import { CrewhausError } from "@crewhaus/errors";
+import { isPeopleTouched } from "@crewhaus/event-log";
 import { withFileLock } from "@crewhaus/infra-utils";
 import type { MemoryStore } from "@crewhaus/memory-store";
 import type { WikiStore } from "@crewhaus/wiki-store";
@@ -375,7 +376,8 @@ async function buildDreamPrompt(phase1: DreamPhase1Report, budgetUsd: number): P
 
 /** Parse a session `.jsonl` and derive the successful tool calls — the
  *  evidence trail for the report/state (§6.2: every synthesis action leaves
- *  tool_use/tool_result proof). */
+ *  tool_use/tool_result proof). A conversation that used a person's profile
+ *  is never folded in: it answers no action and no evidence. */
 export async function scanDreamSessionEvidence(
   sessionId: string,
   sessionRootDir: string,
@@ -386,6 +388,7 @@ export async function scanDreamSessionEvidence(
   if (!existsSync(path)) return { actions, evidence };
   const uses = new Map<string, { name: string; input: unknown }>();
   const okResults = new Set<string>();
+  const kinds: { kind?: string }[] = [];
   for (const line of (await readFile(path, "utf8")).split("\n")) {
     if (line.trim() === "") continue;
     let parsed: { kind?: string; payload?: unknown };
@@ -394,6 +397,7 @@ export async function scanDreamSessionEvidence(
     } catch {
       continue;
     }
+    kinds.push(parsed);
     if (parsed.kind === "tool_use") {
       const p = parsed.payload as { id?: unknown; name?: unknown; input?: unknown };
       if (typeof p?.id === "string") {
@@ -406,6 +410,7 @@ export async function scanDreamSessionEvidence(
       }
     }
   }
+  if (isPeopleTouched(kinds)) return { actions, evidence };
   for (const [id, use] of uses) {
     if (!okResults.has(id)) continue;
     evidence.push(id);

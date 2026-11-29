@@ -51,35 +51,48 @@ function endsTorn(root: string): boolean {
  * One shared line: the hash of what it says, and who shared it. A hash the line states is
  * never taken on its word: only what the line says can name it.
  */
-function readLine(line: string): { readonly hashes: readonly string[]; readonly harness: string } {
+function readLine(line: string): {
+  readonly hashes: readonly string[];
+  readonly harness: string;
+  readonly origin: string | undefined;
+} {
   let rec: Record<string, unknown>;
   try {
     rec = JSON.parse(line) as Record<string, unknown>;
   } catch {
-    return { hashes: [], harness: "unknown" };
+    return { hashes: [], harness: "unknown", origin: undefined };
   }
-  if (typeof rec !== "object" || rec === null) return { hashes: [], harness: "unknown" };
+  if (typeof rec !== "object" || rec === null) {
+    return { hashes: [], harness: "unknown", origin: undefined };
+  }
   const tags = Array.isArray(rec["tags"])
     ? rec["tags"].filter((t): t is string => typeof t === "string")
     : [];
   const provenance = rec["provenance"] as { harness?: unknown } | null | undefined;
+  const origin = rec["origin"] as { harness?: unknown } | null | undefined;
   return {
     hashes: typeof rec["text"] === "string" ? [memoryContentHash(rec["text"], tags)] : [],
     harness: typeof provenance?.harness === "string" ? provenance.harness : "unknown",
+    origin: typeof origin?.harness === "string" ? origin.harness : undefined,
   };
 }
 
 /**
  * Remove the lines of these content hashes from the shared store and retract the copies
- * pulled from it. Throws {@link KnowledgeSyncError}, changing nothing, for a grant of another
- * store or root, a hash the grant does not name, or a store file that is not a plain file.
+ * pulled from it. With `harnesses`, a line is removed only when the harness it names as its
+ * origin is one of them: a line another harness shared, or one that names none, is kept,
+ * and no retraction is written in another harness's name. Throws {@link KnowledgeSyncError},
+ * changing nothing, for a grant of another store or root, a hash the grant does not name, or
+ * a store file that is not a plain file.
  */
 export async function eraseShared(
   sharedDir: string,
   contentHashes: readonly string[],
   grant: ErasureGrant,
   now: () => Date = () => new Date(),
+  options: { readonly harnesses?: readonly string[] } = {},
 ): Promise<SharedErasure> {
+  const reach = options.harnesses !== undefined ? new Set(options.harnesses) : undefined;
   const root = resolve(sharedDir);
   const targets = erasureTargets(grant, {
     store: "shared",
@@ -112,9 +125,10 @@ export async function eraseShared(
   const gone: { readonly hash: string; readonly harness: string }[] = [];
   for (const line of read.text.split("\n")) {
     if (line.trim() === "") continue;
-    const { hashes, harness } = readLine(line);
+    const { hashes, harness, origin } = readLine(line);
     const hit = hashes.filter((hash) => wanted.has(hash));
-    if (hit.length === 0) {
+    const reached = reach === undefined || (origin !== undefined && reach.has(origin));
+    if (hit.length === 0 || !reached) {
       kept.push(line);
       continue;
     }
