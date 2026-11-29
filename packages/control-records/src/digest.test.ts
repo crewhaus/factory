@@ -294,7 +294,9 @@ describe("rotateDigestKey", () => {
     expect(await storedLocalActor(after, "local:sam@laptop")).not.toBe(actor);
     const file = join(root, controlPaths(root).digestKeyFile);
     expect(readFileSync(file, "utf8")).not.toContain(FIXED_KEY);
-    expect(statSync(file).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+    }
     // Nothing beside it keeps the old key.
     for (const name of readdirSync(join(root, controlPaths(root).controlDir, "keys"))) {
       expect(
