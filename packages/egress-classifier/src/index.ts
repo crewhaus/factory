@@ -127,6 +127,10 @@ const ORIGIN_DEFAULT_POLICY: SeverityMatrix = {
   // with its caller's question, so a match warns at both scopes and the egress
   // audit names `api` as its origin.
   api: { "external-configured": "warn", "external-dynamic": "warn" },
+  // Project sources (repository files, commit subjects, issue and document
+  // text a collector or an issue adoption read). The mcp / memory tier: a
+  // configured sink warns, and a sink the agent reached on its own blocks.
+  source: { "external-configured": "warn", "external-dynamic": "block" },
 };
 
 /**

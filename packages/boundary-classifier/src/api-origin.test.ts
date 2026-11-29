@@ -20,9 +20,8 @@ const CLEAN = "Summarise the attached quarterly report in three bullet points.";
 afterEach(() => clearBoundaryCache());
 
 describe("TrustOrigin api", () => {
-  test("is declared, last, at the block tier", () => {
+  test("is declared, at the block tier", () => {
     expect(TRUST_ORIGINS).toContain("api");
-    expect(TRUST_ORIGINS[TRUST_ORIGINS.length - 1]).toBe("api");
     expect(defaultBoundarySeverity("api")).toBe("block");
   });
 
