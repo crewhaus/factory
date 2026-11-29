@@ -169,12 +169,15 @@ describe("the work twins", () => {
     }
   });
 
-  test("{workSource} refuses a Thredz task and an issue: the CLI cannot adopt them", () => {
+  test("{workSource} refuses a Thredz task, which only Home adopts, and takes an issue", () => {
     const adopt = WORK_ROWS.find((op) => op.id === "work.adopt")?.cliTwin;
     if (adopt === null || adopt === undefined) throw new Error("no adopt twin");
-    for (const workSource of ["thredz-task:abc", "github-issue:acme/app#4"]) {
-      expect(renderTwin(adopt, { ...params, workSource })).toEqual({ invalid: ["workSource"] });
-    }
+    expect(renderTwin(adopt, { ...params, workSource: "thredz-task:abc" })).toEqual({
+      invalid: ["workSource"],
+    });
+    expect(renderTwin(adopt, { ...params, workSource: "github-issue:acme/app#4" })).toEqual({
+      argv: ["work", "adopt", "--from", "github-issue:acme/app#4", "--harness", params.hrn],
+    });
   });
 });
 

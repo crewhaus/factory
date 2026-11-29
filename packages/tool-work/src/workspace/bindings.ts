@@ -15,6 +15,7 @@
  */
 import { realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { CONNECTION_BINDING_RE } from "@crewhaus/control-records";
 import { ensureDirContained, openForReadSync, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { workDirOf } from "../work-items/index";
 
@@ -67,7 +68,7 @@ export class WorkspaceConfigError extends Error {
   override readonly name = "WorkspaceConfigError";
 }
 
-const BINDING_RE = /^[a-z][a-z0-9-]{0,39}$/;
+const BINDING_RE = CONNECTION_BINDING_RE;
 const REPO_RE = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
 const PREFIX_RE = /^[a-z0-9][a-z0-9/-]{0,30}\/$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;

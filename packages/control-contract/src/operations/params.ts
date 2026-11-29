@@ -1,4 +1,5 @@
 /** What each `{param}` in an operation's path accepts. Closed. */
+import { CONNECTION_BINDING_RE, ISO_WEEK_RE } from "../areas/creation.js";
 import { CONTEXT_CALL_RE, WHY_ACTION_RE } from "../areas/inspection.js";
 import { PLUGIN_NAME_RE } from "../areas/integrations.js";
 import {
@@ -61,6 +62,14 @@ export const PATH_PARAMS = deepFreeze({
     segments.length === 1 && CONTEXT_CALL_RE.test(segments[0] ?? ""),
   sess: (segments: readonly string[]): boolean =>
     segments.length === 1 && SESSION_ID_RE.test(segments[0] ?? ""),
+  // A repository connection, a project source, a harness's binding name and a weekly
+  // report's ISO week.
+  con: prefixed("con"),
+  src: prefixed("src"),
+  name: (segments: readonly string[]): boolean =>
+    segments.length === 1 && CONNECTION_BINDING_RE.test(segments[0] ?? ""),
+  week: (segments: readonly string[]): boolean =>
+    segments.length === 1 && ISO_WEEK_RE.test(segments[0] ?? ""),
 });
 
 export type PathParam = keyof typeof PATH_PARAMS;

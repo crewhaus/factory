@@ -49,7 +49,17 @@ describe("every row is well formed", () => {
     expect(mismatched.map(([key, entry]) => `${key} !== ${entry.key}`)).toEqual([]);
   });
 
-  const SHAPE_SPECIFIC = new Set(["workspaceOpen", "workspaceCheck", "workspacePublish"]);
+  const SHAPE_SPECIFIC = new Set([
+    "workspaceOpen",
+    "workspaceCheck",
+    "workspacePublish",
+    "sourcesRefresh",
+    "sourceList",
+    "sourceGet",
+    "projectMap",
+    "outcomesRefresh",
+    "projectReport",
+  ]);
 
   test("each row carries the fields a person needs to recognise the tool", () => {
     const thin: string[] = [];

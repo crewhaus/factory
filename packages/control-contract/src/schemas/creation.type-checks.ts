@@ -9,4 +9,20 @@ import type { Expect, Same } from "./type-checks.js";
 
 export type CreationSchemaTypeChecks = [
   Expect<Same<z.infer<typeof S.specSchemaView>, T.SpecSchemaView>>,
+  Expect<Same<z.infer<typeof S.connectionView>, T.ConnectionView>>,
+  Expect<Same<z.infer<typeof S.connectionList>, T.ListEnvelope<T.ConnectionView>>>,
+  Expect<Same<z.infer<typeof S.connectionAnswer>, T.ConnectionAnswer>>,
+  Expect<Same<z.infer<typeof S.connectionAddRequest>, T.ConnectionAddRequest>>,
+  Expect<Same<z.infer<typeof S.connectionBindRequest>, T.ConnectionBindRequest>>,
+  Expect<Same<z.infer<typeof S.repositoryBindingView>, T.RepositoryBindingView>>,
+  Expect<Same<z.infer<typeof S.projectDiscoverRequest>, T.ProjectDiscoverRequest>>,
+  Expect<Same<z.infer<typeof S.projectExcludeRequest>, T.ProjectExcludeRequest>>,
+  Expect<Same<z.infer<typeof S.projectSourceView>, T.ProjectSourceView>>,
+  Expect<Same<z.infer<typeof S.projectChunkView>, T.ProjectChunkView>>,
+  Expect<Same<z.infer<typeof S.projectSourceList>, T.ProjectSourceList>>,
+  Expect<Same<z.infer<typeof S.projectSourceAnswer>, T.ProjectSourceAnswer>>,
+  Expect<Same<z.infer<typeof S.projectOutcomesAnswer>, T.ProjectOutcomesAnswer>>,
+  Expect<Same<z.infer<typeof S.projectReportsAnswer>, T.ProjectReportsAnswer>>,
+  Expect<Same<z.infer<typeof S.projectReportAnswer>, T.ProjectReportAnswer>>,
+  Expect<Same<z.infer<typeof S.projectCommandAnswer>, T.ProjectCommandAnswer>>,
 ];

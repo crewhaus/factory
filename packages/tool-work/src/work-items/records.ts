@@ -16,7 +16,6 @@
  * in the harness directory.
  */
 import { join } from "node:path";
-import type { TrustOrigin } from "@crewhaus/boundary-classifier";
 import {
   WORK_LOG_KEYS,
   type WorkAssessment,
@@ -73,8 +72,27 @@ export type WorkActor = {
   readonly cmd?: string;
 };
 
+/**
+ * The origins the store writes: `api` for a person's or a service's words, `memory` for
+ * the harness's own, `mcp` for an adopted Thredz task and `source` for an adopted issue.
+ */
+export const WORK_ORIGINS = ["api", "memory", "mcp", "source"] as const;
+
+export type WorkOrigin = (typeof WORK_ORIGINS)[number];
+
+const ORIGIN_SET: ReadonlySet<string> = new Set(WORK_ORIGINS);
+
+/**
+ * A recorded origin as a reader takes it: one of {@link WORK_ORIGINS}, and anything else
+ * (another origin's name, a number, nothing) reads at `memory`, so stored text is never
+ * checked more leniently than the store would have written it.
+ */
+export function clampOrigin(value: unknown): WorkOrigin {
+  return typeof value === "string" && ORIGIN_SET.has(value) ? (value as WorkOrigin) : "memory";
+}
+
 /** The origin a role's text arrives through, when a tool reads it back. */
-export function originOfRole(role: WorkActorRole): TrustOrigin {
+export function originOfRole(role: WorkActorRole): WorkOrigin {
   return role === "person" || role === "service" ? "api" : "memory";
 }
 
@@ -119,7 +137,7 @@ export type WorkNote = {
   readonly by: string;
   readonly at: string;
   readonly text: string;
-  readonly origin: TrustOrigin;
+  readonly origin: WorkOrigin;
 };
 
 /** What a run delivered, with the origin its reference came through. */
@@ -127,7 +145,7 @@ export type WorkDelivery = {
   readonly kind: WorkDeliveryKind;
   readonly ref: string;
   readonly at: string;
-  readonly origin: TrustOrigin;
+  readonly origin: WorkOrigin;
 };
 
 /** Where an item came from. `ref` and `url` are text, kept here and never in the log. */
@@ -138,7 +156,16 @@ export type WorkSource = {
 };
 
 /** The text fields a revision records an origin for. */
-export type WorkTextField = "title" | "goal" | "acceptance" | "assessment" | "source" | "excerpt";
+export const WORK_TEXT_FIELDS = [
+  "title",
+  "goal",
+  "acceptance",
+  "assessment",
+  "source",
+  "excerpt",
+] as const;
+
+export type WorkTextField = (typeof WORK_TEXT_FIELDS)[number];
 
 /** One immutable content revision. */
 export type WorkRevision = {
@@ -157,8 +184,8 @@ export type WorkRevision = {
   readonly assessment?: WorkAssessment;
   readonly notes?: readonly WorkNote[];
   readonly delivered?: readonly WorkDelivery[];
-  /** The origin each text field was written through. */
-  readonly fieldOrigins: Readonly<Partial<Record<WorkTextField, TrustOrigin>>>;
+  /** The origin each text field was written through, clamped on read ({@link clampOrigin}). */
+  readonly fieldOrigins: Readonly<Partial<Record<WorkTextField, WorkOrigin>>>;
   /** At most 4 KiB of the source's own words, when it was adopted. */
   readonly sourceExcerpt?: string;
 };

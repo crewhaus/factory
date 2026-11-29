@@ -214,6 +214,30 @@ describe("every served operation answers its row's shape", () => {
       "harnesses.capabilities": { path: `/api/v1/harnesses/${a.id}/capabilities` },
       "harnesses.health": { path: `/api/v1/harnesses/${a.id}/health` },
       "specs.schema": { path: `/api/v1/harnesses/${a.id}/spec/schema` },
+      // The connection and project operations; their own contract test asks each with data.
+      "connections.list": { path: "/api/v1/connections" },
+      "connections.get": { path: `/api/v1/connections/${mintId("con")}` },
+      "connections.repositories.add": {
+        path: "/api/v1/connections/repositories",
+        body: { provider: "github", repo: "acme/contract-shape" },
+      },
+      "connections.remove": { path: `/api/v1/connections/${mintId("con")}`, body: {} },
+      "connections.bind": {
+        path: `/api/v1/harnesses/${a.id}/connections`,
+        body: { name: "app", connection: mintId("con"), scope: "read" },
+      },
+      "connections.unbind": { path: `/api/v1/harnesses/${a.id}/connections/app`, body: {} },
+      "connections.sync": { path: `/api/v1/harnesses/${a.id}/connections/app/sync`, body: {} },
+      "project.discover": { path: `/api/v1/harnesses/${a.id}/project/discover`, body: {} },
+      "project.sources.list": { path: `/api/v1/harnesses/${a.id}/project/sources` },
+      "project.sources.get": { path: `/api/v1/harnesses/${a.id}/project/sources/${mintId("src")}` },
+      "project.sources.exclude": {
+        path: `/api/v1/harnesses/${a.id}/project/sources/${mintId("src")}/exclude`,
+        body: { excluded: true },
+      },
+      "project.outcomes.list": { path: `/api/v1/harnesses/${a.id}/project/outcomes` },
+      "project.reports.list": { path: `/api/v1/harnesses/${a.id}/project/reports` },
+      "project.reports.get": { path: `/api/v1/harnesses/${a.id}/project/reports/2026-W48` },
       "deployments.list": { path: `/api/v1/harnesses/${a.id}/deployments` },
       "deployments.get": { path: `/api/v1/harnesses/${a.id}/deployments/${dep}` },
       "deployments.activate": {

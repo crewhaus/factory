@@ -1,8 +1,9 @@
 /**
  * `crewhaus work`: each sub-verb against a temp harness, through a direct control service
  * as the CLI runs it. A stale `--expect` exits with the precondition code and names the
- * current revision; `decline` needs `--reason`; adopting an issue says it is not served
- * yet and a Thredz task names Home's verb; every change refuses under an agent's tool;
+ * current revision; `decline` needs `--reason`; adopting an issue reads it through the
+ * repository's binding, and names the bind command without one, and a Thredz task names
+ * Home's verb; every change refuses under an agent's tool;
  * `start` starts a run whose queued row names the item.
  */
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
@@ -152,11 +153,12 @@ describe("crewhaus work", () => {
     expect(w.starts).toHaveLength(1);
   });
 
-  test("adopting an issue is not served yet, and a Thredz task needs Home", async () => {
+  test("an issue needs its repository bound; a Thredz task needs Home", async () => {
     const w = world();
     const issue = await w.run(["adopt", "--from", "github-issue:acme/app#12"]);
     expect(issue.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
     expect(issue.lines.join("\n")).toContain("needs a repository connection");
+    expect(issue.lines.join("\n")).toContain("try: crewhaus repo bind");
     const task = await w.run(["adopt", "--from", "thredz-task:t1"]);
     expect(task.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
     expect(task.lines.join("\n")).toContain("crewhaus hangar serve");
@@ -164,6 +166,33 @@ describe("crewhaus work", () => {
       "work adopt: unexpected argument",
     );
   });
+
+  test("an issue of a repository the build binds is adopted, every field at source, with a receipt", async () => {
+    const w = world();
+    const b: Bench = await bench(w.harness);
+    try {
+      writeBindings(w.harness, b.bindings);
+      writeFileSync(join(w.harness, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
+      const res = await fetch(`${b.fake.url}/repos/acme/app/issues`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${b.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ title: "Dates parse wrong", body: "Steps to reproduce." }),
+      });
+      const n = ((await res.json()) as { number: number }).number;
+      const adopted = await w.run(["adopt", "--from", `github-issue:acme/app#${n}`, "--json"]);
+      expect(adopted.exitCode).toBe(0);
+      const answer = JSON.parse(adopted.lines.join("\n")) as {
+        receipt: { kind: string; state: string };
+        item: { id: string };
+      };
+      expect(answer.receipt).toMatchObject({ kind: "work.adopt", state: "succeeded" });
+      const revision = openWorkStore(w.harness).revision(answer.item.id, 1);
+      expect(revision?.title).toBe("Dates parse wrong");
+      expect(revision?.fieldOrigins).toMatchObject({ title: "source", goal: "source" });
+    } finally {
+      await b.stop();
+    }
+  }, 60_000); // a loopback host and real git children
 
   test("every change refuses under an agent's tool, and writes nothing", async () => {
     const w = world();

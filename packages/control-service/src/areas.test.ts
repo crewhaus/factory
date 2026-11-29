@@ -40,7 +40,12 @@ function wireWith(areas: readonly AreaRuntime[]) {
 describe("the composition", () => {
   test("the shipped composition passes, and the core registers daemon control, activation and decisions", () => {
     expect(compositionProblems(AREA_RUNTIMES)).toEqual([]);
-    expect(AREA_RUNTIMES.map((runtime) => runtime.area)).toEqual(["core", "delegation", "runtime"]);
+    expect(AREA_RUNTIMES.map((runtime) => runtime.area)).toEqual([
+      "core",
+      "creation",
+      "delegation",
+      "runtime",
+    ]);
     expect(Object.keys(CORE_RUNTIME.executors ?? {}).sort()).toEqual([
       "controls.disable",
       "controls.drain",
@@ -92,9 +97,11 @@ describe("the composition", () => {
     expect(activationGates(AREA_RUNTIMES).map((gate) => gate.name)).toEqual([
       "protected-environment",
     ]);
-    // The delegation area's revoker ends every rule with the harness, and the runtime area's
-    // closes its worktrees; the next area to register one changes this on purpose.
+    // The creation area's revoker ends the harness's repository bindings, the delegation
+    // area's every rule with the harness, and the runtime area's closes its worktrees; the
+    // next area to register one changes this on purpose.
     expect(retireRevokers(AREA_RUNTIMES).map((revoker) => revoker.name)).toEqual([
+      "repository-bindings",
       "delegations",
       "workspaces",
     ]);
@@ -278,7 +285,6 @@ describe("areas.ts keeps one guarded placeholder per area", () => {
   const AREAS = [
     "ATTENTION",
     "COMPILER",
-    "CREATION",
     "HOME",
     "INSPECTION",
     "INTEGRATIONS",
@@ -290,7 +296,7 @@ describe("areas.ts keeps one guarded placeholder per area", () => {
   // A Windows checkout may carry CRLF line ends.
   const lines = readFileSync(join(import.meta.dir, "areas.ts"), "utf8").split(/\r?\n/);
 
-  test("ten commented imports and ten commented list entries, each between blank lines", () => {
+  test("nine commented imports and nine commented list entries, each between blank lines", () => {
     const imports = lines
       .map((line, at) => ({ line, at }))
       .filter(({ line }) =>
@@ -299,8 +305,8 @@ describe("areas.ts keeps one guarded placeholder per area", () => {
     const entries = lines
       .map((line, at) => ({ line, at }))
       .filter(({ line }) => /^ {2}\/\/ [A-Z]+_RUNTIME,$/.test(line));
-    expect(imports).toHaveLength(10);
-    expect(entries).toHaveLength(10);
+    expect(imports).toHaveLength(9);
+    expect(entries).toHaveLength(9);
     expect(imports.map(({ line }) => line.split(" ")[3])).toEqual(AREAS.map((a) => `${a}_RUNTIME`));
     expect(entries.map(({ line }) => line.trim().slice(3, -1))).toEqual(
       AREAS.map((a) => `${a}_RUNTIME`),

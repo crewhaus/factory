@@ -41,6 +41,7 @@ import { tidyLines } from "./lines";
 import {
   type PdfDict,
   type PdfDocument,
+  PdfEncryptedError,
   PdfError,
   PdfFilterError,
   PdfLexer,
@@ -449,7 +450,9 @@ type State = {
 /** Extract one page's text. */
 export function extractPageText(doc: PdfDocument, page: PdfPage): PageText {
   if (doc.encrypted) {
-    throw new PdfError("this pdf is encrypted; text extraction is refused rather than guessed");
+    throw new PdfEncryptedError(
+      "this pdf is encrypted; text extraction is refused rather than guessed",
+    );
   }
   const notes = new Set<string>();
   const pieces: string[] = [];

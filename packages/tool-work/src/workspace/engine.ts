@@ -36,7 +36,6 @@ import {
   CodehostOriginError,
   type CredentialProvider,
   assertCodehostOrigin,
-  tokenEnvProvider,
 } from "@crewhaus/tool-codehost/credentials";
 import {
   type PullFailure,
@@ -72,6 +71,7 @@ import {
   WorkspaceConfigError,
   assertHarnessCwd,
   bindingDirOf,
+  isBranch,
   isInside,
 } from "./bindings";
 import {
@@ -100,6 +100,7 @@ import {
   strangeConfigKeys,
 } from "./git";
 import { type PublishText, pullBody, pullTitle } from "./pr-body";
+import { connectionCredential } from "./reader";
 import {
   appendAttempt,
   appendWorkspace,
@@ -235,6 +236,13 @@ export type EngineDeps = {
   readonly homeLink?: (wi: string) => string | undefined;
 };
 
+/** A binding a sync can take: the build's, or one a connection declares, its base optional. */
+export type SyncBinding = Omit<RepositoryBinding, "base"> & { readonly base?: string };
+
+export type BindingSyncAnswer =
+  | { readonly ok: true; readonly baseSha: string; readonly base: string }
+  | WorkspaceRefusal;
+
 export type WorkspaceEngine = {
   open(
     wi: string,
@@ -268,12 +276,22 @@ export type WorkspaceEngine = {
     wi: string,
     opts: { readonly actor: EngineActor; readonly signal?: AbortSignal },
   ): Promise<{ readonly closed: boolean; readonly wip: boolean }>;
+  /** Make or update a binding's managed clone at its base, with no worktree. */
+  sync(
+    binding: string | SyncBinding,
+    opts: { readonly actor: EngineActor; readonly signal?: AbortSignal },
+  ): Promise<BindingSyncAnswer>;
 };
 
 /** Which runners found a git new enough, so its version is read once per process. */
 const recentGit = new WeakSet<GitPort>();
 
 const SLUG_MAX = 40;
+
+/** The log events that endorse an item's text: a person or a service opened, accepted or reopened it. */
+const ENDORSING_EVENTS: ReadonlySet<string> = new Set(["opened", "accepted", "reopened"]);
+/** The doors a person or a service writes through; never `tool` or `system`. */
+const ENDORSING_VIAS: ReadonlySet<string> = new Set(["home", "cli", "slack", "sdk"]);
 
 function slugOf(title: string): string {
   const slug = title
@@ -294,6 +312,68 @@ function changeDigest(diff: string): string {
     h.update("\n");
   }
   return h.digest("hex");
+}
+
+/**
+ * The item's own words, which its change may repeat: only text a person or a service
+ * endorsed when it opened, accepted or reopened the item.
+ *
+ * - A field whose origin is `api` counts: a person or a service wrote it.
+ * - The title, the goal or the criteria at origin `memory` count when the item's history
+ *   holds an endorsing line (event `opened`, `accepted` or `reopened`, made through `home`,
+ *   `cli`, `slack` or `sdk` by an actor that is not `sys:`) whose revision held the same
+ *   text at the same origin for that field. The revision a line names is its own `rev` when
+ *   it carries one, else the highest `rev` on an earlier line of the item.
+ * - A field at any other origin (`source`, `mcp`: adopted text) never counts.
+ * - A note and the assessment count only at `api`.
+ * - `linked`, `updated`, `ranked` and `delivered` lines endorse nothing.
+ *
+ * `revisionAt` reads a revision through the store, so an origin it does not write reads
+ * `memory`.
+ */
+export function ownWordsOf(
+  item: FoldedWorkItem,
+  revision: WorkRevision,
+  revisionAt: (rev: number) => WorkRevision | undefined,
+): string[] {
+  const endorsed: WorkRevision[] = [];
+  let highest = 0;
+  for (const l of item.history) {
+    const inPlace = l.rev ?? highest;
+    if (
+      ENDORSING_EVENTS.has(l.event) &&
+      ENDORSING_VIAS.has(l.via) &&
+      !l.by.startsWith("sys:") &&
+      inPlace >= 1
+    ) {
+      const at = inPlace === revision.rev ? revision : revisionAt(inPlace);
+      if (at !== undefined) endorsed.push(at);
+    }
+    if (l.rev !== undefined && l.rev > highest) highest = l.rev;
+  }
+  const origin = (r: WorkRevision, field: WorkTextField) => r.fieldOrigins[field] ?? "memory";
+  const same = (r: WorkRevision, field: "title" | "goal" | "acceptance"): boolean => {
+    if (origin(r, field) !== origin(revision, field)) return false;
+    if (field === "title") return r.title === revision.title;
+    if (field === "goal") return r.goal === revision.goal;
+    const a = r.acceptance ?? [];
+    const b = revision.acceptance ?? [];
+    return a.length === b.length && a.every((c, i) => c === b[i]);
+  };
+  const counts = (field: "title" | "goal" | "acceptance"): boolean => {
+    const at = origin(revision, field);
+    if (at === "api") return true;
+    return at === "memory" && endorsed.some((r) => same(r, field));
+  };
+  return [
+    ...(counts("title") ? [revision.title] : []),
+    ...(revision.goal !== undefined && counts("goal") ? [revision.goal] : []),
+    ...(counts("acceptance") ? (revision.acceptance ?? []) : []),
+    ...(revision.notes ?? []).filter((n) => n.origin === "api").map((n) => n.text),
+    ...(revision.assessment !== undefined && origin(revision, "assessment") === "api"
+      ? [JSON.stringify(revision.assessment)]
+      : []),
+  ];
 }
 
 export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
@@ -324,10 +404,17 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     return b;
   };
 
+  /** The variables a connection's credential was read from in this engine: never in a child's env. */
+  const credentialEnvs = new Set<string>();
+
   const gitContext = (): GitContext => {
     const b = deps.bindings();
     const tokenEnv = b !== undefined && "repositories" in b ? b.tokenEnv : undefined;
-    return { run, ...(tokenEnv !== undefined ? { tokenEnv } : {}) };
+    return {
+      run,
+      ...(tokenEnv !== undefined ? { tokenEnv } : {}),
+      ...(credentialEnvs.size > 0 ? { credentialEnvs: [...credentialEnvs] } : {}),
+    };
   };
 
   const step = (call: GitCall): Promise<GitRun> =>
@@ -493,9 +580,23 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     readonly repoName: string;
   };
 
+  /**
+   * The credential a binding is reached with: the variable the harness's binding file names
+   * for it, else the one the build's bindings name, read from the harness's environment.
+   */
+  function defaultProvider(name: string): CredentialProvider {
+    const b = deps.bindings();
+    const tokenEnv = b !== undefined && "repositories" in b ? b.tokenEnv : undefined;
+    const chosen = connectionCredential(harnessDir, name, { tokenEnv, env });
+    if (chosen.credentialEnv !== undefined && chosen.credentialEnv !== tokenEnv) {
+      credentialEnvs.add(chosen.credentialEnv);
+    }
+    return chosen.provider;
+  }
+
   /** The code host, checked, and a token for it: what every network step needs. */
   async function hostFor(
-    binding: RepositoryBinding,
+    binding: Pick<RepositoryBinding, "name" | "repo" | "server" | "allowPrivateTarget">,
     signal: AbortSignal | undefined,
   ): Promise<Host | WorkspaceRefusal> {
     const allowLoopback = binding.allowPrivateTarget === true;
@@ -515,7 +616,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
         why: "host-not-allowed",
       });
     }
-    const provider = deps.provider ?? tokenEnvProvider({ tokenEnv: bindingsNow().tokenEnv, env });
+    const provider = deps.provider ?? defaultProvider(binding.name);
     const credential = await provider({ origin: apiOrigin.origin, repo: binding.repo });
     if (!credential.ok) return refuse(credential.code, credential.message);
     return {
@@ -557,8 +658,8 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
    * else, so no credential is handed to it.
    */
   async function cloneSteered(
-    paths: Paths,
-    binding: RepositoryBinding,
+    paths: Pick<Paths, "repoDir">,
+    binding: Pick<RepositoryBinding, "name" | "repo">,
   ): Promise<WorkspaceRefusal | undefined> {
     const done = await step({
       repoDir: paths.repoDir,
@@ -573,25 +674,34 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     );
   }
 
-  /** Make the bare clone once, and bring its copy of the base up to date. */
-  async function fetchBase(
-    binding: RepositoryBinding,
-    paths: Paths,
-    host: Host,
+  /** Make the bare clone once, and refuse one whose settings this harness did not make. */
+  async function initClone(
+    binding: Pick<RepositoryBinding, "name" | "repo">,
+    paths: Pick<Paths, "repoDir">,
     signal: AbortSignal | undefined,
-  ): Promise<string | WorkspaceRefusal> {
-    const more = signal !== undefined ? { signal } : {};
+  ): Promise<WorkspaceRefusal | undefined> {
     if (!existsSync(join(paths.repoDir, "HEAD"))) {
       await must(
         {
           cwd: join(paths.repoDir, ".."),
           args: ["init", "--quiet", "--bare", "--template=", paths.repoDir],
-          ...more,
+          ...(signal !== undefined ? { signal } : {}),
         },
         "Making the managed clone",
       );
     }
-    const steered = await cloneSteered(paths, binding);
+    return cloneSteered(paths, binding);
+  }
+
+  /** Make the bare clone once, and bring its copy of the base up to date. */
+  async function fetchBase(
+    binding: RepositoryBinding,
+    paths: Pick<Paths, "repoDir">,
+    host: Host,
+    signal: AbortSignal | undefined,
+  ): Promise<string | WorkspaceRefusal> {
+    const more = signal !== undefined ? { signal } : {};
+    const steered = await initClone(binding, paths, signal);
     if (steered !== undefined) return steered;
     for (let tries = 0; ; tries += 1) {
       const done = await step({
@@ -961,27 +1071,6 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     return undefined;
   }
 
-  /**
-   * The item's own words, which its change may repeat: only what a person wrote, or accepted.
-   * A title, goal or criterion counts when it came through the API, or when a person opened
-   * or accepted the item (the harness edits nothing after that). A note or the assessment
-   * counts only when it came through the API. Nothing the harness, a tool or an adopted
-   * source wrote ever counts, so text a run copies into its own item stays its lineage.
-   */
-  const ownWords = (item: FoldedWorkItem, revision: WorkRevision): string[] => {
-    const byPerson = item.history.some((l) => l.state === "open" && !l.by.startsWith("sys:"));
-    const fromApi = (field: WorkTextField): boolean => revision.fieldOrigins[field] === "api";
-    return [
-      ...(byPerson || fromApi("title") ? [revision.title] : []),
-      ...(revision.goal !== undefined && (byPerson || fromApi("goal")) ? [revision.goal] : []),
-      ...(byPerson || fromApi("acceptance") ? (revision.acceptance ?? []) : []),
-      ...(revision.notes ?? []).filter((n) => n.origin === "api").map((n) => n.text),
-      ...(revision.assessment !== undefined && fromApi("assessment")
-        ? [JSON.stringify(revision.assessment)]
-        : []),
-    ];
-  };
-
   async function publish(input: PublishInput): Promise<PublishAnswer> {
     assertHarnessCwd(harnessDir);
     const { wi, actor, signal } = input;
@@ -1297,6 +1386,17 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
         if (v.checks !== "pass") checks = undefined;
         await record({ verdict, lineage: "pass" });
       } else {
+        // The lineage check reads the run's record of what it took in: a publish with no run
+        // has nothing to check its text against, so it records no lineage and stops here.
+        if (input.rc === undefined) {
+          return await fail(
+            refuse(
+              "gate_failed",
+              `This publish has no run to check its text against. Run the item again: crewhaus work start ${wi}`,
+              { why: "not-judged" },
+            ),
+          );
+        }
         const needed =
           binding.checks.length > 0 &&
           (binding.pullRequests.require.includes("checks") ||
@@ -1359,7 +1459,9 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
       const message = `${pullTitle(text.title)}\n\nWork item: ${wi}\n`;
       const values = [...credentialValues(env), host.token];
       const sinkId = `codehost:${binding.repo}`;
-      const own = ownWords(accepted.item, revision);
+      const own = ownWordsOf(accepted.item, revision, (rev) =>
+        openWorkStore(harnessDir, { now }).revision(wi, rev),
+      );
       if (change.truncated) {
         return await fail(
           refuse(
@@ -1777,5 +1879,60 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     }
   }
 
-  return { open, check, publish, reconcile, settle, close };
+  /**
+   * Bring one binding's managed clone up to date with its base: the bare clone is made once
+   * and fetched; no worktree, no work item and no run is involved. A binding named by a
+   * string is the build's; a binding given whole is one a connection declares. With no
+   * `base`, the remote's default branch is read once (`ls-remote --symref`) and answered,
+   * for the caller to record.
+   */
+  async function sync(
+    given: string | SyncBinding,
+    opts: { readonly actor: EngineActor; readonly signal?: AbortSignal },
+  ): Promise<BindingSyncAnswer> {
+    assertHarnessCwd(harnessDir);
+    const unready = await gitReady();
+    if (unready !== undefined) return unready;
+    let binding: SyncBinding;
+    if (typeof given === "string") {
+      const named = bindingNamed(given);
+      if (named === undefined) {
+        return refuse("unsupported_host", `No repository is called ${given}.`, {
+          why: "repository-unknown",
+        });
+      }
+      binding = named;
+    } else {
+      binding = given;
+    }
+    const made = ensureDirContained(harnessDir, bindingDirOf(binding.name), { mode: 0o700 });
+    if (!made.ok) throw new WorkspaceError(made.reason);
+    const paths = { repoDir: join(made.real, "repo") };
+    const host = await hostFor(binding, opts.signal);
+    if ("ok" in host) return host;
+    let base = binding.base;
+    if (base === undefined) {
+      const steered = await initClone(binding, paths, opts.signal);
+      if (steered !== undefined) return steered;
+      const done = await step({
+        repoDir: paths.repoDir,
+        network: host,
+        args: ["ls-remote", "--symref", host.url, "HEAD"],
+        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      });
+      if (done.code !== 0) return networkRefusal(done, `Reading ${binding.repo}`);
+      const named = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(done.stdout)?.[1];
+      if (named === undefined || !isBranch(named)) {
+        return refuse("unsupported_host", `${binding.repo} names no default branch.`, {
+          why: "base-missing",
+        });
+      }
+      base = named;
+    }
+    const fetched = await fetchBase({ ...binding, base }, paths, host, opts.signal);
+    if (typeof fetched !== "string") return fetched;
+    return { ok: true, baseSha: fetched, base };
+  }
+
+  return { open, check, publish, reconcile, settle, close, sync };
 }

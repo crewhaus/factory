@@ -948,6 +948,8 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/home.ts seesHostPaths",
         "v1/meta.ts me",
         "v1/meta.ts resolvePrincipal",
+        "v1/project.ts callerOf",
+        "v1/project.ts connectionViews",
         "v1/runs.ts create",
         "v1/runs.ts requireContentForFrom",
       ].sort(),

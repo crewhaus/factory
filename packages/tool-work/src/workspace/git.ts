@@ -94,6 +94,8 @@ export type GitContext = {
   readonly run: GitPort;
   /** The variable the token is read from: never handed to a child. */
   readonly tokenEnv?: string;
+  /** Other variables a credential is read from (a connection's): never handed to a child either. */
+  readonly credentialEnvs?: readonly string[];
   /** The environment whose `GIT_*` names are dropped; `process.env` by default. */
   readonly env?: Readonly<Record<string, string | undefined>>;
 };
@@ -120,6 +122,7 @@ export function git(ctx: GitContext, call: GitCall): Promise<GitRun> {
   const dropNames = [
     ...Object.keys(env).filter((name) => name.startsWith("GIT_")),
     ...(ctx.tokenEnv !== undefined ? [ctx.tokenEnv] : []),
+    ...(ctx.credentialEnvs ?? []),
   ];
   const name = identityName(call.identity);
   const { repoDir, worktree } = call;

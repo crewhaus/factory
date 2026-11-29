@@ -11,7 +11,12 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
 import { type CommandReceipt, mintId, mintRunId } from "@crewhaus/control-contract";
-import { controlPaths, foldStates, runsLedger } from "@crewhaus/control-records";
+import {
+  controlPaths,
+  foldStates,
+  runsLedger,
+  writeConnectionBindings,
+} from "@crewhaus/control-records";
 import { HOME_RUN_TENANT } from "@crewhaus/gateway-server";
 import { type ApiRunInput, openApiRoot } from "@crewhaus/harness-supervisor";
 import { createRunContext } from "@crewhaus/run-context";
@@ -263,6 +268,86 @@ describe("each work command writes one receipt and one line naming it", () => {
         "work.update",
       ].sort(),
     );
+  });
+});
+
+describe("adopting an issue", () => {
+  test("served through the head's port for a bound repository, every field at source; refused without a binding", async () => {
+    const r = rig();
+    const head = headOf(r);
+    const asked: string[] = [];
+    const work = workCommands({
+      githubIssue: (_head, ref) => async () => {
+        asked.push(ref);
+        return {
+          title: "Dates parse wrong",
+          goal: "Steps to reproduce.",
+          excerpt: "Steps to reproduce.",
+          url: "https://github.com/acme/widgets/issues/7",
+          kind: "request",
+          origin: "source",
+        };
+      },
+    });
+    const before = receiptsOf(r.harness).length;
+    const unbound = await submit(
+      r,
+      "work.adopt",
+      HARNESS_TARGET,
+      work.adopt(head, PERSON, "github-issue:acme/widgets#7"),
+    );
+    expect(unbound.refusal).toBe("unsupported needs_connection");
+    expect(asked).toEqual([]);
+    const malformed = await submit(
+      r,
+      "work.adopt",
+      HARNESS_TARGET,
+      work.adopt(head, PERSON, "github-issue:acme#7"),
+    );
+    expect(malformed.refusal).toBe("invalid invalid_field");
+    expect(receiptsOf(r.harness)).toHaveLength(before);
+
+    const wrote = await writeConnectionBindings(
+      r.harness,
+      {
+        set: "widgets",
+        binding: {
+          connection: mintId("con"),
+          kind: "repository",
+          provider: "github",
+          scope: "read",
+          repo: "acme/widgets",
+          boundAt: new Date(NOW).toISOString(),
+          boundBy: mintId("prn"),
+        },
+      },
+      { expectedRev: 0 },
+    );
+    expect(wrote.ok).toBe(true);
+    const done = await submit(
+      r,
+      "work.adopt",
+      HARNESS_TARGET,
+      work.adopt(head, PERSON, "github-issue:acme/widgets#7"),
+    );
+    expect(done.receipt?.state).toBe("succeeded");
+    expect(asked).toEqual(["acme/widgets#7"]);
+    const item = done.value?.item?.id as string;
+    const revision = openWorkStore(r.harness).revision(item, 1);
+    expect(revision?.fieldOrigins).toEqual({
+      title: "source",
+      goal: "source",
+      source: "source",
+      excerpt: "source",
+    });
+    // Without the port, the head does not read issues at all.
+    expect(
+      (
+        workCommands().adopt(head, PERSON, "github-issue:acme/widgets#7") as {
+          refusal?: { reason: string };
+        }
+      ).refusal?.reason,
+    ).toBe("not_served");
   });
 });
 

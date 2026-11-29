@@ -57,6 +57,14 @@ const ACT = {
   version: "v1.2.0",
 };
 const WORK = { wi: mintId("wi"), belowWi: mintId("wi"), workSource: "continuity-goal:goal-0001" };
+const PROJECT = {
+  con: mintId("con"),
+  src: mintId("src"),
+  binding: "app",
+  scope: "read",
+  repoSlug: "acme/widgets",
+  week: "2026-W48",
+};
 
 const SAMPLES = [
   {
@@ -81,6 +89,7 @@ const SAMPLES = [
     att: ATT,
     ...ACT,
     ...WORK,
+    ...PROJECT,
     declineReason: "not-now",
     correctionScope: "item",
     usd: "50",
@@ -114,6 +123,8 @@ const SAMPLES = [
     graphDecision: "reject",
     version: DEP,
     ...WORK,
+    ...PROJECT,
+    scope: "propose",
     declineReason: "needs-evidence",
     correctionScope: "all",
     usd: "12.5",
@@ -285,6 +296,12 @@ test("the placeholders, pinned, with empty flags", () => {
     "{action}",
     "{call}",
     "{sess}",
+    "{con}",
+    "{src}",
+    "{binding}",
+    "{scope}",
+    "{repoSlug}",
+    "{week}",
   ]);
   for (const grammar of Object.values(TWIN_PLACEHOLDERS)) expect(grammar.flags).toBe("");
 });
@@ -489,16 +506,43 @@ describe("the work placeholders", () => {
     });
   });
 
-  test("{workSource} is a continuity goal only: a Thredz task or an issue renders no twin", () => {
-    const rendered = renderTwin(adopt, { workSource: "continuity-goal:goal-0042" });
-    expect(rendered).toEqual({ argv: ["work", "adopt", "--from", "continuity-goal:goal-0042"] });
-    expect(parseTwin(adopt, ["work", "adopt", "--from", "continuity-goal:goal-0042"])).toEqual({
-      params: { workSource: "continuity-goal:goal-0042" },
-    });
-    for (const source of ["thredz-task:t1", "github-issue:acme/app#12", "continuity-goal:x"]) {
+  test("{workSource} is a continuity goal or an issue: a Thredz task renders no twin", () => {
+    for (const source of ["continuity-goal:goal-0042", "github-issue:acme/app#12"]) {
+      const rendered = renderTwin(adopt, { workSource: source });
+      expect(rendered).toEqual({ argv: ["work", "adopt", "--from", source] });
+      expect(parseTwin(adopt, ["work", "adopt", "--from", source])).toEqual({
+        params: { workSource: source },
+      });
+    }
+    for (const source of [
+      "thredz-task:t1",
+      "continuity-goal:x",
+      "github-issue:acme/app",
+      "github-issue:acme/app#0",
+      "github-issue:acme#12",
+      "github-issue:-acme/app#12 --harness",
+    ]) {
       expect(renderTwin(adopt, { workSource: source })).toEqual({ invalid: ["workSource"] });
       expect(parseTwin(adopt, ["work", "adopt", "--from", source])).toBeNull();
     }
+  });
+
+  test("the repository and project placeholders take their ids and grammars, never a flag", () => {
+    const fits = (token: keyof typeof TWIN_PLACEHOLDERS, value: string) =>
+      TWIN_PLACEHOLDERS[token].test(value);
+    expect(fits("{con}", mintId("con"))).toBe(true);
+    expect(fits("{src}", mintId("src"))).toBe(true);
+    expect(fits("{con}", mintId("src"))).toBe(false);
+    for (const ok of ["app", "web-2"]) expect(fits("{binding}", ok)).toBe(true);
+    for (const bad of ["App", "-app", "2app", ""]) expect(fits("{binding}", bad)).toBe(false);
+    for (const ok of ["read", "propose"]) expect(fits("{scope}", ok)).toBe(true);
+    expect(fits("{scope}", "write")).toBe(false);
+    expect(fits("{repoSlug}", "acme/widgets")).toBe(true);
+    for (const bad of ["acme", "--acme/x", "acme/widgets/x"]) {
+      expect(fits("{repoSlug}", bad)).toBe(false);
+    }
+    expect(fits("{week}", "2026-W48")).toBe(true);
+    for (const bad of ["2026-W54", "2026-48", "W48"]) expect(fits("{week}", bad)).toBe(false);
   });
 });
 

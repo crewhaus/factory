@@ -1,0 +1,23 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "references": [
+    { "path": "../boundary-classifier" },
+    { "path": "../control-contract" },
+    { "path": "../control-records" },
+    { "path": "../run-context" },
+    { "path": "../service-fakes" },
+    { "path": "../tool-builder" },
+    { "path": "../tool-catalog" },
+    { "path": "../tool-codehost" },
+    { "path": "../tool-docs" },
+    { "path": "../tool-document-ingest" },
+    { "path": "../tool-git" },
+    { "path": "../tool-safety" },
+    { "path": "../tool-work" }
+  ],
+  "include": ["src/**/*"]
+}

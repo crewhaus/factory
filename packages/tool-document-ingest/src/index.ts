@@ -30,8 +30,8 @@
  *      boundary-classifier with the existing `tool` origin (Pillar 3);
  *      file contents may contain anything (e.g. a prompt-injecting PDF).
  */
-import { existsSync, statSync } from "node:fs";
-import { basename, extname, resolve, sep } from "node:path";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { basename, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
@@ -153,6 +153,139 @@ export function registerDocumentParser(ext: string, parser: DocumentParser): voi
     throw new DocumentIngestError(`extension must start with "." (got "${ext}")`);
   }
   customParsers.set(ext.toLowerCase(), parser);
+}
+
+/** Whether a parser is registered for `ext` (case-insensitive, with its leading "."). */
+export function hasDocumentParser(ext: string): boolean {
+  return customParsers.has(ext.toLowerCase());
+}
+
+/** What {@link readDocument} answers. */
+export type DocumentRead =
+  | {
+      readonly ok: true;
+      readonly content: string;
+      readonly truncated: boolean;
+      readonly metadata?: Record<string, unknown>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "unsupported" | "too_large" | "unreadable" | "outside_root";
+      readonly reason: string;
+      /** What a parser threw, for a caller that tells one refusal from another by its class. */
+      readonly error?: unknown;
+    };
+
+/** Whether `path` is `root` or inside it, by its relative path. */
+function inside(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * Read one document under `root`, not the process's directory: contained by realpath and
+ * `relative()`, lexically and through any in-root link; refused `too_large` from its size
+ * before any parser runs; through a registered parser first (handed the contained absolute
+ * path, as `IngestDocument` hands it), else the inline text formats; and cut like
+ * `IngestDocument`'s output. A format with neither is `unsupported`.
+ */
+export async function readDocument(
+  root: string,
+  rel: string,
+  options: { readonly maxBytes: number },
+): Promise<DocumentRead> {
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    return { ok: false, code: "unreadable", reason: "the folder cannot be read" };
+  }
+  const lexical = resolve(realRoot, rel);
+  if (!inside(realRoot, lexical)) {
+    return { ok: false, code: "outside_root", reason: "the path leaves the folder" };
+  }
+  const contained = resolveContained(realRoot, lexical);
+  if (!contained.ok) {
+    return contained.code === "not-found"
+      ? { ok: false, code: "unreadable", reason: "the file is not there" }
+      : { ok: false, code: "outside_root", reason: "the path leaves the folder" };
+  }
+  let real: string;
+  try {
+    real = realpathSync(contained.real);
+  } catch {
+    return { ok: false, code: "unreadable", reason: "the file is not there" };
+  }
+  if (!inside(realRoot, real)) {
+    return { ok: false, code: "outside_root", reason: "the path leaves the folder" };
+  }
+  let size: number;
+  try {
+    const stat = statSync(real);
+    if (!stat.isFile()) return { ok: false, code: "unreadable", reason: "not a regular file" };
+    size = stat.size;
+  } catch {
+    return { ok: false, code: "unreadable", reason: "the file cannot be read" };
+  }
+  if (size > options.maxBytes) {
+    return {
+      ok: false,
+      code: "too_large",
+      reason: `the file is ${size} bytes, over the ${options.maxBytes} byte cap`,
+    };
+  }
+  const ext = extname(real).toLowerCase();
+  const parser = customParsers.get(ext);
+  if (parser !== undefined) {
+    try {
+      const result = await parser(real, { maxBytes: options.maxBytes });
+      const cut = cutToBytes(result.content, options.maxBytes);
+      return {
+        ok: true,
+        content: cut.content,
+        truncated: cut.truncated,
+        ...(result.metadata !== undefined ? { metadata: result.metadata } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        code: "unreadable",
+        reason: err instanceof Error ? err.message.slice(0, 200) : "the parser failed",
+        error: err,
+      };
+    }
+  }
+  if (
+    TEXT_EXTENSIONS.has(ext) ||
+    TABULAR_EXTENSIONS.has(ext) ||
+    STRUCTURED_EXTENSIONS.has(ext) ||
+    ext === ""
+  ) {
+    const read = openForReadSync(realRoot, real, { maxBytes: options.maxBytes });
+    if (!read.ok) {
+      return read.code === "escapes-root"
+        ? { ok: false, code: "outside_root", reason: "the path leaves the folder" }
+        : { ok: false, code: "unreadable", reason: read.reason };
+    }
+    return { ok: true, content: read.text, truncated: read.truncated };
+  }
+  return {
+    ok: false,
+    code: "unsupported",
+    reason: `no reader is registered for "${ext || "(no extension)"}" files`,
+  };
+}
+
+/** A parser's output, cut once to `maxBytes` of UTF-8 on a character boundary. */
+function cutToBytes(content: string, maxBytes: number): { content: string; truncated: boolean } {
+  const encoded = Buffer.from(content.slice(0, maxBytes + 1), "utf-8");
+  if (encoded.length > maxBytes || content.length > maxBytes + 1) {
+    return {
+      content: encoded.subarray(0, utf8Cut(encoded, maxBytes)).toString("utf-8"),
+      truncated: true,
+    };
+  }
+  return { content, truncated: false };
 }
 
 /**

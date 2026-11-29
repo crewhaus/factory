@@ -458,7 +458,9 @@ const SHAPE_SPECIFIC_NETWORK_BUILTINS = [
   "evmGetTransactionReceipt",
   "evmSendTransaction",
   "evmSimulate",
+  "outcomesRefresh",
   "sendMessage",
+  "sourcesRefresh",
   "workspaceOpen",
   "workspacePublish",
 ];
@@ -486,8 +488,8 @@ describe("the network roll-up and the io column agree", () => {
     const outside = categorized.filter((k) => !inRollup.has(k));
     expect(outside.length).toBeGreaterThan(40);
     // The shape-specific network builtins, named: the channel send, and the
-    // EVM tools the graph, workflow and crew shapes carry, and the workspace tools the
-    // shapes that deliver work carry.
+    // EVM tools the graph, workflow and crew shapes carry, and the workspace and project
+    // tools the shapes that deliver work carry.
     expect(networkBuiltins.filter((k) => !categorized.includes(k)).sort()).toEqual([
       ...SHAPE_SPECIFIC_NETWORK_BUILTINS,
     ]);
