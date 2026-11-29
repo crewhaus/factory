@@ -4071,6 +4071,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [],
   },
   outliers: {
@@ -4577,6 +4578,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   projectReport: {
     key: "projectReport",
@@ -4586,6 +4588,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [],
   },
   promptInjectionScan: {
@@ -5358,6 +5361,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "source", kind: "id" }],
   },
   sourceList: {
@@ -5368,6 +5372,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   sourcesRefresh: {
     key: "sourcesRefresh",
@@ -5378,6 +5383,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "binding", kind: "id" }],
   },
   sparklineRender: {
