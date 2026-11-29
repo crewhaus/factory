@@ -10,6 +10,7 @@
     { "path": "../cost-tracker" },
     { "path": "../durable-execution" },
     { "path": "../errors" },
+    { "path": "../event-log" },
     { "path": "../infra-utils" },
     { "path": "../memory-store" },
     { "path": "../session-store" },

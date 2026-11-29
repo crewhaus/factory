@@ -1,6 +1,9 @@
 /**
  * One door. Each store's `./erasure` subpath deletes, and only this package's erasure module may
- * import one; the door itself is imported by the CLI's command alone.
+ * import one; the door itself is imported by the CLI's command and by the person erasure alone.
+ * The person erasure (`@crewhaus/people-service/erasure`) drives the door for what a person's
+ * conversations left, and removes the conversations themselves through session-store's
+ * `purgeSessions`, which the door never runs: it is the one other importer of a store's purge.
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
@@ -10,6 +13,7 @@ const REPO = join(import.meta.dir, "..", "..", "..");
 const SOURCE_RE = /\.(?:ts|tsx|js|mjs|cjs|mts|cts)$/;
 const TEST_RE = /(?:\.test\.|\/__test__\/|\/__tests__\/|\/test-helpers)/;
 const DOOR = "@crewhaus/knowledge-index/erasure";
+const PERSON = "@crewhaus/people-service/erasure";
 const SUBPATH_RE =
   /(?:\bfrom|\bimport|\brequire|\bresolve)\s*\(?\s*["'`](@crewhaus\/[a-z0-9-]+\/erasure)["'`]/g;
 /** A store's own code reaching its purge by path. */
@@ -58,6 +62,7 @@ describe("the one erasure door", () => {
       "@crewhaus/harness-lifecycle/erasure",
       DOOR,
       "@crewhaus/memory-store/erasure",
+      PERSON,
       "@crewhaus/session-store/erasure",
       "@crewhaus/wiki-store/erasure",
     ]);
@@ -71,18 +76,31 @@ describe("the one erasure door", () => {
       })),
     );
     expect(files.length).toBeGreaterThan(1_000);
-    const stores = hits.filter((hit) => hit.to !== DOOR);
-    for (const { file } of stores) expect(file).toMatch(/^packages\/knowledge-index\/src\/erasure/);
-    expect(stores.map((hit) => hit.to).sort()).toEqual(
-      exporting.filter((name) => name !== DOOR).sort(),
+    const stores = hits.filter((hit) => hit.to !== DOOR && hit.to !== PERSON);
+    const fromDoor = stores.filter((hit) =>
+      hit.file.startsWith("packages/knowledge-index/src/erasure"),
     );
-    expect(hits.filter((hit) => hit.to === DOOR).map((hit) => hit.file)).toEqual([
-      "apps/cli/src/knowledge-cmd.ts",
+    expect(fromDoor.map((hit) => hit.to).sort()).toEqual(
+      exporting.filter((name) => name !== DOOR && name !== PERSON).sort(),
+    );
+    // The person erasure removes the conversations themselves, and nothing else directly.
+    expect(stores.filter((hit) => !fromDoor.includes(hit))).toEqual([
+      { file: "packages/people-service/src/erasure.ts", to: "@crewhaus/session-store/erasure" },
+    ]);
+    expect(
+      hits
+        .filter((hit) => hit.to === DOOR)
+        .map((hit) => hit.file)
+        .sort(),
+    ).toEqual(["apps/cli/src/knowledge-cmd.ts", "packages/people-service/src/erasure.ts"]);
+    expect(hits.filter((hit) => hit.to === PERSON).map((hit) => hit.file)).toEqual([
+      "apps/cli/src/people-runtime.ts",
     ]);
   });
 
   test("no store's own code calls its purge", () => {
     const offenders = files.filter((file) => SIBLING_RE.test(readFileSync(file, "utf8")));
-    expect(offenders.map(rel)).toEqual([]);
+    // The person erasure's admin runs it, and is no store.
+    expect(offenders.map(rel)).toEqual(["packages/people-service/src/admin.ts"]);
   });
 });

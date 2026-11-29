@@ -4,6 +4,7 @@
  */
 import { createHash } from "node:crypto";
 import { SESSION_ID_RE } from "@crewhaus/control-contract";
+import { controlPaths } from "@crewhaus/control-records";
 import {
   DatasetRegistryError,
   assertDatasetName,
@@ -46,6 +47,8 @@ export const sessionsAdapter: KnowledgeAdapter = {
       for (const name of read.names(dir, "files", "sessions")) {
         const id = name.slice(0, -".json".length);
         if (!name.endsWith(".json") || !SESSION_ID_RE.test(id)) continue;
+        // A conversation that used a person's profile is never indexed.
+        if (read.touchedSessions().has(id)) continue;
         const summary = read.json(relOf(dir, name), "sessions");
         if (summary === undefined) continue;
         const at = isoOf(summary["summarizedAt"]);
@@ -72,10 +75,14 @@ export const sessionsAdapter: KnowledgeAdapter = {
     }
     return out;
   },
-  marks: (read) =>
-    Object.fromEntries(
+  marks: (read) => ({
+    ...Object.fromEntries(
       storeRoots(read).map((root) => [summariesRel(root), read.sourceMark(summariesRel(root))]),
     ),
+    [controlPaths(read.dir).peopleTouchedFile]: read.sourceMark(
+      controlPaths(read.dir).peopleTouchedFile,
+    ),
+  }),
   current: (read, ids) => pick(sessionsAdapter, read, ids),
 };
 
@@ -134,10 +141,13 @@ export const lessonsAdapter: KnowledgeAdapter = {
     }
     const out: FoldedItem[] = [];
     const seen = new Set<string>();
+    const touched = read.touchedSessions();
     for (const lesson of parseLessons(read.text(LESSONS_FILE, "lessons") ?? "")) {
       if (seen.has(lesson.id)) continue;
       seen.add(lesson.id);
       const from = mined.get(lesson.id);
+      // A lesson mined from a conversation that used a person's profile is never indexed.
+      if (from?.sessions.some((session) => touched.has(session)) === true) continue;
       const session = from?.sessions[0];
       const item = folded(read, {
         store: "lessons",
@@ -185,6 +195,7 @@ export const lessonsAdapter: KnowledgeAdapter = {
         LESSONS_FILE,
         relOf(LESSONS_DIR, "provenance.jsonl"),
         relOf(LESSONS_DIR, "retired.jsonl"),
+        controlPaths(read.dir).peopleTouchedFile,
       ].map((rel) => [rel, read.sourceMark(rel)]),
     ),
   current: (read, ids) => pick(lessonsAdapter, read, ids),

@@ -437,8 +437,9 @@ describe("export and erase", () => {
     expect([count(), files()]).toEqual(before);
     expect(prompts.join("")).toContain("These stay, and CrewHaus can't remove them:");
     const erased = await run(["erase", psn], ["Sam"]);
-    expect(erased.lines).toEqual([
+    expect(erased.lines.slice(0, 2)).toEqual([
       "Erased. A record that an erasure happened is kept; it contains nothing from the profile.",
+      "These stay:",
     ]);
     expect((await run(["show", psn])).lines).toEqual(["No profile or note with that id."]);
     expect((await run(["keys"])).lines[0]).toContain("(version 2)");

@@ -125,14 +125,14 @@ async function eraseFacts(
   /** The live file from `position`, or `undefined` when it is not there. */
   function readFrom(
     position: number,
-  ): { readonly bytes: Buffer; readonly ino: number } | undefined {
+  ): { readonly bytes: Buffer; readonly dev: number; readonly ino: number } | undefined {
     const opened = openForReadFd(root, fileName, { followLeafSymlink: false });
     if (!opened.ok) {
       if (opened.code === "not-found") return undefined;
       throw new MemoryStoreError(`refusing to read ${fileName} in ${root}: ${opened.reason}`);
     }
     try {
-      const { size, ino } = opened.stats;
+      const { size, dev, ino } = opened.stats;
       if (size > MEMORY_FILE_MAX_BYTES) {
         throw new MemoryStoreError(
           `${fileName} in ${root} is larger than ${MEMORY_FILE_MAX_BYTES} bytes, so it was not read`,
@@ -145,7 +145,7 @@ async function eraseFacts(
         if (got === 0) break;
         done += got;
       }
-      return { bytes: bytes.subarray(0, done), ino };
+      return { bytes: bytes.subarray(0, done), dev, ino };
     } finally {
       closeSync(opened.fd);
     }
@@ -234,11 +234,12 @@ async function eraseFacts(
       const end = first.bytes.lastIndexOf(0x0a) + 1;
       await seams.beforeFinalRead?.();
       // What a writer that went round a stolen lock appended meanwhile is kept. The file is
-      // the same one only when its inode and every byte already read are unchanged: a file
-      // system can give a new file the inode of one just removed.
+      // the same one only when its device, its inode and every byte already read are
+      // unchanged: a file system can give a new file the inode of one just removed.
       const again = readFrom(0);
       if (
         again === undefined ||
+        again.dev !== first.dev ||
         again.ino !== first.ino ||
         again.bytes.length < end ||
         !again.bytes.subarray(0, end).equals(first.bytes.subarray(0, end))

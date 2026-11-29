@@ -150,11 +150,13 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
   const executors = new Map<string, Executor>();
   const reconcilers = new Map<string, Reconciler>();
   const unsupervised = new Set<string>();
+  const workspaceKinds = new Set<string>();
   for (const area of areas) {
     for (const [kind, run] of Object.entries(area.executors ?? {})) executors.set(kind, run);
     for (const [kind, check] of Object.entries(area.reconcilers ?? {}))
       reconcilers.set(kind, check);
     for (const kind of area.unsupervised ?? []) unsupervised.add(kind);
+    for (const kind of area.workspace ?? []) workspaceKinds.add(kind);
   }
 
   const now = deps.now ?? (() => Date.now());
@@ -227,6 +229,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     executors,
     reconcilers,
     unsupervised,
+    workspaceKinds,
     harnessDirOf: deps.harnessDirOf ?? (() => undefined),
     harnessDirs: deps.harnessDirs ?? (() => []),
     supervisorFor: deps.supervisorFor,

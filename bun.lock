@@ -829,6 +829,7 @@
       "version": "0.8.3",
       "dependencies": {
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
       },
     },
     "packages/dataset-ops": {
@@ -901,6 +902,7 @@
         "@crewhaus/cost-tracker": "workspace:*",
         "@crewhaus/durable-execution": "workspace:*",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/event-log": "workspace:*",
         "@crewhaus/infra-utils": "workspace:*",
         "@crewhaus/memory-store": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
@@ -1588,6 +1590,7 @@
         "@crewhaus/dream-engine": "workspace:*",
         "@crewhaus/embedder": "workspace:*",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/event-log": "workspace:*",
         "@crewhaus/mcp-host": "workspace:*",
         "@crewhaus/memory-store": "workspace:*",
         "@crewhaus/pii-redactor": "workspace:*",
@@ -1728,13 +1731,20 @@
       "version": "0.8.3",
       "dependencies": {
         "@crewhaus/control-contract": "workspace:*",
+        "@crewhaus/control-records": "workspace:*",
+        "@crewhaus/data-retention-engine": "workspace:*",
+        "@crewhaus/harness-lifecycle": "workspace:*",
+        "@crewhaus/knowledge-index": "workspace:*",
         "@crewhaus/people": "workspace:*",
+        "@crewhaus/session-store": "workspace:*",
         "@crewhaus/spec-patch": "workspace:*",
         "@crewhaus/tool-safety": "workspace:*",
       },
       "devDependencies": {
-        "@crewhaus/control-records": "workspace:*",
+        "@crewhaus/continuity-store": "workspace:*",
         "@crewhaus/control-service": "workspace:*",
+        "@crewhaus/memory-store": "workspace:*",
+        "@crewhaus/wiki-store": "workspace:*",
       },
     },
     "packages/permission-engine": {
@@ -2218,6 +2228,7 @@
         "@crewhaus/control-contract": "workspace:*",
         "@crewhaus/control-records": "workspace:*",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/event-log": "workspace:*",
         "@crewhaus/tenancy": "workspace:*",
         "@crewhaus/tool-safety": "workspace:*",
       },

@@ -1,9 +1,25 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RUN_TOKEN_FILES, removeRunTokens } from "./index";
+import {
+  APPROVALS_FILE_REL,
+  RUN_TOKEN_FILES,
+  peopleArtifactsIn,
+  peopleArtifactsOf,
+  removePeopleArtifacts,
+  removeRunTokens,
+  withoutSessionApprovals,
+} from "./index";
 
 const RUN_TOKENS = ["run/control-token", "run/gateway-jwt-secret", "run/mcp-token"] as const;
 const SESSION_ID = "sess_00000000000000fe";
@@ -66,5 +82,130 @@ describe("an archived state directory holds no run token", () => {
     mkdirSync(join(stateDir, "sessions"), { recursive: true });
     expect(removeRunTokens(stateDir)).toEqual([]);
     expect(removeRunTokens(join(tmp, "absent"))).toEqual([]);
+  });
+});
+
+describe("an archived state directory holds no people record", () => {
+  const TOUCHED = "sess_00000000000000a1";
+  const UNTOUCHED = "sess_00000000000000b2";
+  const RUN = "run_0123456789abcdef";
+  const GRANT = "pgr_01jd0000000000000000000000";
+
+  /** A state directory where one conversation used a profile and another did not. */
+  function seedPeople(stateDir: string): void {
+    const people = join(stateDir, "run", "control", "people");
+    mkdirSync(join(people, "inbox", GRANT), { recursive: true });
+    writeFileSync(
+      join(people, "touched.jsonl"),
+      `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: TOUCHED, run: RUN, grant: GRANT, rev: 1 })}\n`,
+    );
+    writeFileSync(join(people, "inbox", GRANT, "000001.jsonl"), "{}\n");
+    mkdirSync(join(stateDir, "sessions"), { recursive: true });
+    mkdirSync(join(stateDir, "sessions-index"), { recursive: true });
+    for (const id of [TOUCHED, UNTOUCHED]) {
+      for (const ext of [".json", ".jsonl", ".events.jsonl"]) {
+        writeFileSync(join(stateDir, "sessions", `${id}${ext}`), "{}\n");
+      }
+      writeFileSync(join(stateDir, "sessions-index", `${id}.json`), "{}\n");
+      mkdirSync(join(stateDir, "proofs", "demo", id), { recursive: true });
+      writeFileSync(join(stateDir, "proofs", "demo", id, "turn-1.json"), "{}\n");
+    }
+    mkdirSync(join(stateDir, "tool-results", RUN), { recursive: true });
+    writeFileSync(join(stateDir, "tool-results", RUN, "tu_1.txt"), "spilled\n");
+    mkdirSync(join(stateDir, "memories"), { recursive: true });
+    writeFileSync(join(stateDir, "memories", "demo.jsonl"), "{}\n");
+  }
+
+  test("removePeopleArtifacts removes the people records and a touched conversation's files, and nothing else", () => {
+    const stateDir = join(tmp, "crewhaus-state");
+    seedPeople(stateDir);
+    expect(peopleArtifactsOf(stateDir)).toEqual(
+      [
+        "run/control/people/touched.jsonl",
+        `run/control/people/inbox/${GRANT}/000001.jsonl`,
+        `sessions/${TOUCHED}.json`,
+        `sessions/${TOUCHED}.jsonl`,
+        `sessions/${TOUCHED}.events.jsonl`,
+        `sessions-index/${TOUCHED}.json`,
+        `proofs/demo/${TOUCHED}/turn-1.json`,
+        `tool-results/${RUN}/tu_1.txt`,
+      ].sort(),
+    );
+    const removed = removePeopleArtifacts(stateDir);
+    expect(removed).toHaveLength(8);
+    expect(existsSync(join(stateDir, "run", "control", "people"))).toBe(false);
+    for (const rel of removed) expect(existsSync(join(stateDir, rel))).toBe(false);
+    for (const ext of [".json", ".jsonl", ".events.jsonl"]) {
+      expect(existsSync(join(stateDir, "sessions", `${UNTOUCHED}${ext}`))).toBe(true);
+    }
+    expect(existsSync(join(stateDir, "sessions-index", `${UNTOUCHED}.json`))).toBe(true);
+    expect(existsSync(join(stateDir, "proofs", "demo", UNTOUCHED, "turn-1.json"))).toBe(true);
+    expect(existsSync(join(stateDir, "memories", "demo.jsonl"))).toBe(true);
+    expect(removePeopleArtifacts(stateDir)).toEqual([]);
+  });
+
+  test("a linked people directory and a linked sessions directory are never followed", () => {
+    const stateDir = join(tmp, "crewhaus-state");
+    const outside = join(tmp, "outside");
+    seedPeople(outside);
+    mkdirSync(join(stateDir, "run", "control"), { recursive: true });
+    symlinkSync(
+      join(outside, "run", "control", "people"),
+      join(stateDir, "run", "control", "people"),
+    );
+    symlinkSync(join(outside, "sessions"), join(stateDir, "sessions"));
+    // A linked people directory is not read, so any conversation may have used a profile:
+    // the linked sessions directory goes too, as a link, never followed.
+    expect(removePeopleArtifacts(stateDir)).toEqual(["run/control/people", "sessions"]);
+    expect(existsSync(join(stateDir, "run", "control", "people"))).toBe(false);
+    expect(existsSync(join(outside, "run", "control", "people", "touched.jsonl"))).toBe(true);
+    expect(existsSync(join(outside, "sessions", `${TOUCHED}.jsonl`))).toBe(true);
+  });
+
+  test("a sub-agent a touched conversation started is touched too", () => {
+    const stateDir = join(tmp, "crewhaus-state");
+    seedPeople(stateDir);
+    const CHILD = "sess_00000000000000c3";
+    writeFileSync(
+      join(stateDir, "sessions", `${TOUCHED}.jsonl`),
+      `${JSON.stringify({ kind: "sub_agent_start", payload: { name: "helper", childSessionId: CHILD } })}\n`,
+    );
+    writeFileSync(join(stateDir, "sessions", `${CHILD}.jsonl`), "{}\n");
+    expect(peopleArtifactsOf(stateDir)).toContain(`sessions/${CHILD}.jsonl`);
+    expect(peopleArtifactsOf(stateDir)).not.toContain(`sessions/${UNTOUCHED}.jsonl`);
+  });
+
+  test("people records that cannot be read whole leave every conversation's files out", () => {
+    const stateDir = join(tmp, "crewhaus-state");
+    seedPeople(stateDir);
+    const people = join(stateDir, "run", "control", "people");
+    const real = join(tmp, "touched-real.jsonl");
+    writeFileSync(real, `${JSON.stringify({ v: 1, at: "x", session: UNTOUCHED })}\n`);
+    rmSync(join(people, "touched.jsonl"));
+    symlinkSync(real, join(people, "touched.jsonl"));
+    const found = peopleArtifactsIn(stateDir);
+    expect(found.undetermined).toBe(true);
+    for (const id of [TOUCHED, UNTOUCHED]) {
+      expect(found.files).toContain(`sessions/${id}.jsonl`);
+      expect(found.files).toContain(`sessions-index/${id}.json`);
+    }
+    expect(found.files).not.toContain("memories/demo.jsonl");
+  });
+
+  test("a touched conversation's approval requests leave the approvals file it keeps", () => {
+    const stateDir = join(tmp, "crewhaus-state");
+    seedPeople(stateDir);
+    const lines = [
+      { id: "appr_1", sessionId: TOUCHED, input: { note: "planted" } },
+      { id: "appr_2", sessionId: UNTOUCHED, input: { note: "kept" } },
+    ].map((r) => JSON.stringify(r));
+    writeFileSync(join(stateDir, APPROVALS_FILE_REL), `${lines.join("\n")}\n`);
+    removePeopleArtifacts(stateDir);
+    const kept = readFileSync(join(stateDir, APPROVALS_FILE_REL), "utf8");
+    expect(kept).not.toContain("planted");
+    expect(kept).toContain("appr_2");
+    expect(withoutSessionApprovals(`${lines.join("\n")}\n`, new Set([TOUCHED]))).toBe(
+      `${lines[1]}\n`,
+    );
   });
 });

@@ -16,6 +16,7 @@
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/errors": "workspace:*",
+    "@crewhaus/event-log": "workspace:*",
     "@crewhaus/tenancy": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*"
   },

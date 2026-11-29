@@ -38,7 +38,7 @@ import {
   readClaim,
   withLedgerLock,
 } from "@crewhaus/control-records";
-import { storedActorFor } from "./actor";
+import { claimScopeActor, storedActorFor } from "./actor";
 import type { ControlCore } from "./context";
 import type { Settlement } from "./executor";
 import {
@@ -463,7 +463,11 @@ export function createCommands(core: ControlCore): CommandsInternals {
       (request.idempotency === undefined
         ? undefined
         : idempotencyClaim(
-            { actor, harness: harnessScope, kind: request.kind },
+            {
+              actor: request.actor ?? claimScopeActor(actor, core.identity),
+              harness: harnessScope,
+              kind: request.kind,
+            },
             request.idempotency,
           ));
     const accepted: CommandReceipt = {
@@ -581,7 +585,11 @@ export function createCommands(core: ControlCore): CommandsInternals {
       request.actor ??
       (await storedActorFor(core.hangarRoot, harnessOfLedger(request), core.identity, key.hmac));
     const claim = idempotencyClaim(
-      { actor, harness: harnessScopeOf(request.target), kind: request.kind },
+      {
+        actor: request.actor ?? claimScopeActor(actor, core.identity),
+        harness: harnessScopeOf(request.target),
+        kind: request.kind,
+      },
       request.idempotency,
     );
     const ledger = ledgerOf(request.ledger);

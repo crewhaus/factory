@@ -25,6 +25,8 @@
  */
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { readTouchedSessions, touchedUndetermined } from "@crewhaus/control-records";
+import { isPeopleTouched } from "@crewhaus/event-log";
 import {
   type FeedbackRecord,
   type LoggedEvent,
@@ -81,6 +83,14 @@ export type CollectedFeedback = {
   readonly sessionCount: number;
   /** The session roots actually swept (resolved absolute), for diagnostics. */
   readonly sessionsDirs: ReadonlyArray<string>;
+  /**
+   * Conversations left out because they used a person's profile (their log holds a
+   * `people_projected` line, or the harness's people records name them): nothing derived
+   * is made from one. When those records cannot be read whole, every conversation is left
+   * out and `sessionCount` is zero, so a caller waits rather than counting a rating as
+   * unmatchable.
+   */
+  readonly peopleLeftOut: number;
 };
 
 export type CollectFeedbackOptions = {
@@ -152,6 +162,14 @@ export function collectFeedbackFromDisk(
   const records: FeedbackRecord[] = [];
   const seenSessions = new Set<string>();
   let sessionCount = 0;
+  let peopleLeftOut = 0;
+  // The conversations that used a person's profile, by the harness's people records.
+  const people = readTouchedSessions(
+    rootDir,
+    sessionsDirs.length === 1 ? { sessionRoot: sessionsDirs[0] as string } : {},
+  );
+  const undetermined = touchedUndetermined(people);
+  const named = new Set(people.sessions);
   for (const sessionsDir of sessionsDirs) {
     for (const id of listSessionIds(sessionsDir)) {
       // One session id can only have one transcript; a duplicate across roots
@@ -166,13 +184,17 @@ export function collectFeedbackFromDisk(
         continue; // Evicted between listing and read — skip, never abort.
       }
       seenSessions.add(id);
+      if (undetermined || named.has(id) || isPeopleTouched(events)) {
+        peopleLeftOut += 1;
+        continue;
+      }
       sessionCount += 1;
       for (const t of deriveTurns(events)) turns.push({ ...t, sessionId: id });
       records.push(...extractFeedbackRecords(events));
     }
   }
   records.push(...readFeedbackDir(join(rootDir, FEEDBACK_SUBDIR)));
-  return { turns, records, sessionCount, sessionsDirs };
+  return { turns, records, sessionCount, sessionsDirs, peopleLeftOut };
 }
 
 /** Bare `FeedbackRecord`s from `<feedbackDir>/*.jsonl` (the web-UI / gateway

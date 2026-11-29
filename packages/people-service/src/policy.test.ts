@@ -6,7 +6,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { PERMISSIONS, mintId } from "@crewhaus/control-contract";
 import type { IndexRow } from "@crewhaus/people/vault";
 import { NOT_FOUND } from "./admin";
-import { PERSON_PERMISSIONS, authorizePerson, authorizeSpace } from "./policy";
+import { PERSON_PERMISSIONS, authorizePerson, authorizeSpace, peopleDomainChecker } from "./policy";
 import { fixture, ok, removeTempDirs } from "./test-helpers";
 
 afterAll(removeTempDirs);
@@ -138,5 +138,43 @@ describe("through the admin", () => {
     expect(ok(await viewer.getPerson(psn)).label).toBe("Sam");
     expect(await viewer.addClaim(psn, { area: "comm", value: "x" })).toEqual(NOT_FOUND);
     expect(await viewer.previewExport(psn)).toEqual(NOT_FOUND);
+  });
+});
+
+describe("the people permission domain", () => {
+  const owner = "prn_01jc0000000000000000000001";
+  const other = "prn_01jc0000000000000000000002";
+  const psn = "psn_01jc0000000000000000000003";
+  const rows = new Map([[psn, { owner, viewers: [] as string[] } as never]]);
+  const checker = peopleDomainChecker({ row: (person) => rows.get(person) });
+
+  test("decides on the one profile the request names, from its row", () => {
+    const ref = { kind: "person", id: psn };
+    expect(checker({ principal: { id: owner }, permission: "people.erase", ref }).allow).toBe(true);
+    expect(checker({ principal: { id: other }, permission: "people.erase", ref }).allow).toBe(
+      false,
+    );
+  });
+
+  test("refuses a request that names no object, or another kind, or a profile not there", () => {
+    expect(checker({ principal: { id: owner }, permission: "people.erase" })).toEqual({
+      allow: false,
+      needs: "people.erase",
+      role: null,
+    });
+    expect(
+      checker({
+        principal: { id: owner },
+        permission: "people.erase",
+        ref: { kind: "harness", id: psn },
+      }).allow,
+    ).toBe(false);
+    expect(
+      checker({
+        principal: { id: owner },
+        permission: "people.erase",
+        ref: { kind: "person", id: "psn_01jc0000000000000000000009" },
+      }).allow,
+    ).toBe(false);
   });
 });

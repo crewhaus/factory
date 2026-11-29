@@ -35,7 +35,13 @@ import {
   type VaultCustody,
   isId,
 } from "@crewhaus/control-contract";
-import { currentLocalIdentity, wireControl, withOwnStartTime } from "@crewhaus/control-service";
+import {
+  AREA_RUNTIMES,
+  currentLocalIdentity,
+  wireControl,
+  withOwnStartTime,
+} from "@crewhaus/control-service";
+import type { Redactor } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { type HangarRegistry, openHangarRegistry } from "@crewhaus/harness-registry";
 import { createProcessOps } from "@crewhaus/harness-supervisor";
 import {
@@ -55,6 +61,8 @@ import {
 } from "@crewhaus/people/vault";
 import { cliAuthorizeActor } from "./control-authority";
 import { resolveHangarRoot } from "./hangar-cmd";
+import { buildProductionKnowledgeRedactor } from "./knowledge-redactor";
+import { erasurePortsFor, peopleRuntime } from "./people-runtime";
 import type { CliFamily } from "./verbs";
 
 export type PeopleCommandResult = {
@@ -90,6 +98,10 @@ export type PeopleCommandOptions = {
   readonly secrets?: SecretsPort;
   /** Opens the registry for reading; tests inject one. Its writes are always turned off. */
   readonly openRegistry?: (env: Readonly<Record<string, string | undefined>>) => HangarRegistry;
+  /** The redactor a push writes through; the production one by default. */
+  readonly redactor?: Redactor;
+  /** Cancels one run an erasure ends; `crewhaus runs cancel` by default. */
+  readonly cancelRun?: (dir: string, run: string) => Promise<void>;
 };
 
 const PEOPLE_USAGE_LINES: readonly string[] = [
@@ -117,9 +129,9 @@ const PEOPLE_USAGE_LINES: readonly string[] = [
   "  crewhaus people export <psn_…> [--out <file>] [--area <a>]... [--purpose <p>]...",
   "       [--include-sensitive] [--no-rejected] [--summary] [--dry-run] [--force]",
   "  crewhaus people activity <psn_…> [--json] [--limit <n>]",
-  "  crewhaus people erase <psn_…> [--dry-run]",
-  "                                   the dry run lists what goes and what stays; the real run asks",
-  "                                   for the profile's name",
+  "  crewhaus people erase <psn_…> [--dry-run] [--expect <digest>]",
+  "                                   the dry run lists what goes and what stays, everywhere the",
+  "                                   profile was used; the real run asks for the profile's name",
   "",
   "  Profiles are kept encrypted beside Home's own files, never in a harness. No harness can",
   "  use a profile yet. Kinds: personal, audience (a group), synthetic (a made-up persona).",
@@ -184,7 +196,7 @@ export const CLI_FAMILY = {
       },
     },
     activity: { flags: { json: "boolean", limit: "value" } },
-    erase: { flags: { "dry-run": "boolean" } },
+    erase: { flags: { "dry-run": "boolean", expect: "value" } },
   },
 } as const satisfies CliFamily;
 
@@ -299,6 +311,10 @@ type Session = {
   readonly prompt: (text: string) => void;
   readonly line: () => Promise<string | undefined>;
   readonly vault: () => Vault | { readonly ok: false; readonly reason: string };
+  /** What an erasure acts through outside the vault. */
+  readonly erasurePorts: () => ReturnType<typeof erasurePortsFor>;
+  /** Loads the redactor a push writes through, once, before an erasure plans. */
+  readonly loadRedactor: () => Promise<void>;
 };
 
 function stdinReader(): { read: () => Promise<string | undefined>; close: () => void } {
@@ -355,7 +371,20 @@ function sessionFor(opts: PeopleCommandOptions, line: () => Promise<string | und
   const identity = opts.identity ?? currentLocalIdentity();
   const hangarRoot = resolveHangarRoot(env);
   let vault: ReturnType<Session["vault"]> | undefined;
+  let redact: Redactor | undefined;
   return {
+    erasurePorts: () =>
+      erasurePortsFor({
+        env,
+        hangarRoot,
+        now,
+        ...(opts.openRegistry !== undefined ? { openRegistry: opts.openRegistry } : {}),
+        ...(redact !== undefined ? { redact } : {}),
+        ...(opts.cancelRun !== undefined ? { cancelRun: opts.cancelRun } : {}),
+      }),
+    loadRedactor: async () => {
+      redact ??= opts.redactor ?? (await buildProductionKnowledgeRedactor());
+    },
     env,
     hangarRoot,
     now,
@@ -398,27 +427,50 @@ async function ask(session: Session, question: string): Promise<string | undefin
   return answer?.replace(/\r$/, "");
 }
 
-function receiptsFor(session: Session): ReceiptsPort {
-  let control: ReturnType<typeof wireControl> | undefined;
-  return (request, effect) => {
-    control ??= wireControl(
-      {
+const controls = new WeakMap<Session, ReturnType<typeof wireControl>>();
+
+/**
+ * This session's control service, wired once: every core area, and the people area, whose
+ * executor finishes an erasure a process that died left marked.
+ */
+function controlFor(session: Session): ReturnType<typeof wireControl> {
+  const known = controls.get(session);
+  if (known !== undefined) return known;
+  const control = wireControl(
+    {
+      hangarRoot: session.hangarRoot,
+      identity: session.identity,
+      now: session.now,
+      probe: withOwnStartTime(createProcessOps()),
+      supervisorFor: () => undefined,
+      drainRequest: () => async () => undefined,
+      authorizeActor: cliAuthorizeActor({
         hangarRoot: session.hangarRoot,
-        identity: session.identity,
+        env: session.env,
         now: session.now,
-        probe: withOwnStartTime(createProcessOps()),
-        supervisorFor: () => undefined,
-        drainRequest: () => async () => undefined,
-        authorizeActor: cliAuthorizeActor({
-          hangarRoot: session.hangarRoot,
-          env: session.env,
+      }),
+    },
+    {
+      mode: "direct",
+      areas: [
+        ...AREA_RUNTIMES,
+        peopleRuntime({
+          vault: () => {
+            const vault = session.vault();
+            return vault.ok ? vault : undefined;
+          },
+          ports: () => session.erasurePorts(),
           now: session.now,
         }),
-      },
-      { mode: "direct" },
-    );
-    return control.commands.submit(request, effect);
-  };
+      ],
+    },
+  );
+  controls.set(session, control);
+  return control;
+}
+
+function receiptsFor(session: Session): ReceiptsPort {
+  return (request, effect) => controlFor(session).commands.submit(request, effect);
 }
 
 const NOT_SET_UP: PeopleCommandResult = {
@@ -1188,6 +1240,7 @@ async function activityVerb(
 // ---------------------------------------------------------------------------
 
 function residueLine(residue: ErasureResidue): string {
+  const where = residue.harness !== undefined ? ` (${residue.harness})` : "";
   switch (residue.code) {
     case "downloaded-export":
       return `  a file you downloaded (${day(residue.at ?? "")})`;
@@ -1197,27 +1250,105 @@ function residueLine(residue: ErasureResidue): string {
       return "  backups made before today. We don't know how long your backups keep files: crewhaus people init --backup-days <n>";
     case "space-key-not-rotated":
       return `  the profile key in ${SPACE_KEY_ENV}, until you replace it: ${SAVED_KEY_ROTATION}`;
+    case "included-backup":
+      return `  a backup made with --include-people (${day(residue.at ?? "")})`;
+    case "included-archive":
+      return `  a retired harness's archive kept with --include-people (${day(residue.at ?? "")})`;
+    case "unread-harness":
+      return "  a harness this profile was used in that could not be read. Fix it, then run this again.";
+    case "usage-lines":
+      return "  the record of which runs used what a harness knows. It holds no text.";
+    case "thredz":
+      return "  anything kept in Thredz";
+    case "shared-retraction":
+      return "  a note in the shared store that tells other harnesses to drop their copies. It holds no text.";
+    case "origin-harness":
+      return "  the harness that shared a pulled copy keeps its own";
+    case "dream-reports":
+      return "  notes from earlier consolidations that quote it, until newer ones replace them";
+    case "unread-stores":
+      return "  a place a copy may be that could not be read. Fix it, then run this again.";
+    case "shared-elsewhere":
+      return "  a shared store kept somewhere else: erase it there with crewhaus knowledge erase --shared <dir>";
+    case "shared-unconfirmed":
+      return "  a line in the shared store that names this as its source and could not be matched to it";
+    case "pulled-unconfirmed":
+      return `  a copy another harness pulled that names this as its source and could not be matched to it${where}`;
+    case "shared-other-harness":
+      return `  a line in the shared store another harness shared, which only its owner can erase${where}`;
   }
 }
+
+const ERASED =
+  "Erased. A record that an erasure happened is kept; it contains nothing from the profile.";
+
+const STORE_WORDS: Readonly<Record<string, string>> = {
+  conversations: "conversations that used it",
+  "conversation-files": "files those conversations left",
+  requests: "open approval requests in them",
+  "runs-in-flight": "runs still going in them",
+  pins: "retention pins on them",
+  "people-records": "records of its use in harnesses",
+};
 
 async function eraseVerb(session: Session, argv: readonly string[]): Promise<PeopleCommandResult> {
   const args = parseArgs("erase", argv, CLI_FAMILY.sub.erase.flags);
   const psn = exactlyOne("erase", args, "<psn_…>");
   const dryRun = args.booleans.has("dry-run");
+  const expect = one(args, "expect");
+  if (expect !== undefined && !/^[0-9a-f]{8,64}$/.test(expect)) {
+    throw new Error("people erase: --expect takes the hex digest the dry run printed");
+  }
   const opened = dryRun ? await forReading(session) : await forWriting(session);
   if ("done" in opened) return opened.done;
-  const plan = await opened.admin.planErasure(psn);
+  // Loaded before any recovery: an erasure finished from its mark finds every copy a push
+  // rewrote, as an erasure run start to end does.
+  await session.loadRedactor();
+  if (!dryRun) {
+    // An erasure a process that died left marked is finished first, from its mark.
+    const wasErasing = opened.vault.row(psn)?.state === "erasing";
+    await controlFor(session).commands.recover("all");
+    const finished = opened.vault.readErasures().filter((row) => row.person === psn);
+    if (wasErasing && opened.vault.row(psn) === undefined && finished.length > 0) {
+      const residue = finished.at(-1)?.residue ?? [];
+      return {
+        lines: [
+          ERASED,
+          ...(residue.length > 0 ? ["These stay:", ...residue.map(residueLine)] : []),
+        ],
+        exitCode: 0,
+      };
+    }
+  }
+  const admin = createPeopleAdmin({
+    vault: opened.vault,
+    receipts: receiptsFor(session),
+    actor: opened.principal,
+    now: session.now,
+    erasure: session.erasurePorts(),
+  });
+  const plan = await admin.planErasure(psn);
   if (!plan.ok) return answerLines(plan);
-  const { counts, residue } = plan.value;
+  const { counts, residue, stores = {} } = plan.value;
+  const outside = Object.entries(stores)
+    .filter(([store]) => STORE_WORDS[store] !== undefined)
+    .map(([store, n]) => `  ${n} ${STORE_WORDS[store]}`);
   const planLines = [
     `This removes the profile, ${counts.notes === 1 ? "1 note" : `${counts.notes} notes`} and their history, and its record of rejected notes, exports and activity.`,
+    ...(outside.length > 0
+      ? ["It also removes, in every harness the profile was used in:", ...outside]
+      : []),
     ...(residue.length > 0
       ? ["These stay, and CrewHaus can't remove them:", ...residue.map(residueLine)]
       : []),
   ];
+  const prefix = plan.value.planDigest?.slice(0, 12);
   if (dryRun) {
     return {
-      lines: [...planLines, `To erase it: crewhaus people erase ${psn}`],
+      lines: [
+        ...planLines,
+        `To erase it: crewhaus people erase ${psn}${prefix !== undefined ? ` --expect ${prefix}` : ""}`,
+      ],
       exitCode: 0,
     };
   }
@@ -1229,11 +1360,18 @@ async function eraseVerb(session: Session, argv: readonly string[]): Promise<Peo
     confirm = (await ask(session, "Type the profile's name to confirm: "))?.trim() ?? "";
     if (confirm === "") return { lines: ["Nothing was erased."], exitCode: 1 };
   }
-  const answer = await opened.admin.runErasure(psn, { nonce: plan.value.nonce, confirm });
+  const answer = await admin.runErasure(psn, {
+    nonce: plan.value.nonce,
+    confirm,
+    ...(expect !== undefined ? { expect } : {}),
+  });
   if (!answer.ok) return answerLines(answer);
   return {
     lines: [
-      "Erased. A record that an erasure happened is kept; it contains nothing from the profile.",
+      ERASED,
+      ...(answer.value.residue.length > 0
+        ? ["These stay:", ...answer.value.residue.map(residueLine)]
+        : []),
     ],
     exitCode: 0,
   };

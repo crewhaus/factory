@@ -100,4 +100,30 @@ describe("homeAuthorizeActor answers from the access records as they are", () =>
     });
     expect(authorizeActor("prn_01jc0000000000000000000001", "h.control", TARGET)).toBeUndefined();
   });
+
+  test("a domain's checker is handed the object a home target names, and no object otherwise", async () => {
+    const h = await home();
+    const seen: unknown[] = [];
+    const authorizeActor = homeAuthorizeActor({
+      hangarRoot: h.hangarRoot,
+      groupsOf: () => [],
+      now: Date.now,
+      domains: new Map([
+        [
+          "people",
+          (request) => {
+            seen.push(request.ref ?? "none");
+            return request.ref?.id === "psn_01jc0000000000000000000001"
+              ? { allow: true, grant: "people" }
+              : { allow: false, needs: request.permission, role: null };
+          },
+        ],
+      ]),
+    });
+    expect(
+      authorizeActor(h.member, "people.erase", "home/person/psn_01jc0000000000000000000001"),
+    ).toBe(true);
+    expect(authorizeActor(h.member, "people.erase", TARGET)).toBe(false);
+    expect(seen).toEqual([{ kind: "person", id: "psn_01jc0000000000000000000001" }, "none"]);
+  });
 });

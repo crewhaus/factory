@@ -1,5 +1,6 @@
 /** The local wiki: articles, their kept versions, and who wrote each. */
 import type { KnowledgeItem } from "@crewhaus/control-contract/knowledge";
+import { controlPaths } from "@crewhaus/control-records";
 import {
   type WikiArticle,
   type WikiStore,
@@ -89,7 +90,11 @@ async function foldArticle(
       : "Customer memory is changed by the deployment that serves the customer.";
   const archived = article.status === "archived";
   const last = older[older.length - 1];
-  return folded(read, {
+  // Written in a conversation that used a person's profile: listed only as a content-free row.
+  const session = article.createdBy?.sessionId;
+  const touched = session !== undefined && read.touchedSessions().has(session);
+  const item = folded(read, {
+    ...(touched ? { category: "person" as const } : {}),
     store: "wiki",
     spec: at.spec,
     ...(at.root.partition !== undefined ? { partition: at.root.partition } : {}),
@@ -133,6 +138,7 @@ async function foldArticle(
         : cannot("rollback", own ? "There is no earlier version." : customer),
     ],
   });
+  return touched && item !== undefined ? { ...item, contained: true } : item;
 }
 
 export const wikiAdapter: KnowledgeAdapter = {
@@ -152,6 +158,9 @@ export const wikiAdapter: KnowledgeAdapter = {
   },
   marks(read) {
     const out: Record<string, string> = {};
+    out[controlPaths(read.dir).peopleTouchedFile] = read.sourceMark(
+      controlPaths(read.dir).peopleTouchedFile,
+    );
     for (const at of wikis(read)) {
       // Every edit is a rename into the directory, so the directories' times say it all.
       for (const dir of ["articles", "versions"]) {

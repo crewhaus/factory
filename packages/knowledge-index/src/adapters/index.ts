@@ -1,7 +1,12 @@
 /** Every store adapter, in the order a list shows them, and one fold over all of them. */
-import { type KnowledgeIdParts, parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
+import {
+  type KnowledgeIdParts,
+  type KnowledgeStore,
+  formatKnowledgeId,
+  parseKnowledgeId,
+} from "@crewhaus/control-contract/knowledge";
 import type { CoverageNote, HarnessRead } from "../context";
-import type { FoldedItem } from "../model";
+import { type FoldedItem, can, cannot, shellArg } from "../model";
 import { factsAdapter } from "./facts";
 import {
   datasetsAdapter,
@@ -59,12 +64,78 @@ export type HarnessFold = {
   readonly notes: readonly CoverageNote[];
 };
 
+/** The shape of a personal row's handle, by store: the store's own id grammar. */
+const HANDLE_SHAPES: Partial<Record<KnowledgeStore, "mem_" | "h" | "p">> = {
+  facts: "mem_",
+  shared: "h",
+  wiki: "p",
+};
+
+/**
+ * A row of personal data under its handle ({@link HarnessRead.personalHandle}): its id
+ * names no part of what it says, and erasing is the one thing it offers. `undefined`, with a
+ * note, when the harness has no key to make one: the row is left out, never shown by its
+ * own id.
+ */
+async function handled(read: HarnessRead, folded: FoldedItem): Promise<FoldedItem | undefined> {
+  const { item } = folded;
+  const shape = HANDLE_SHAPES[item.ref.store];
+  if (item.category !== "person" || shape === undefined) return folded;
+  const localId = await read.personalHandle(item.ref.localId, shape);
+  const id =
+    localId === undefined
+      ? undefined
+      : formatKnowledgeId({
+          store: item.ref.store,
+          spec: item.ref.spec,
+          ...(item.ref.partition !== undefined ? { partition: item.ref.partition } : {}),
+          localId,
+        });
+  if (localId === undefined || id === undefined) {
+    read.note(
+      "personal-unkeyed",
+      item.ref.store,
+      "Personal data here is left out of the list until the harness has its digest key (crewhaus memory mark makes it).",
+    );
+    return undefined;
+  }
+  const { supersedes: _s, supersededBy: _b, correctionOf: _c, ...rest } = item;
+  return {
+    ...folded,
+    item: {
+      ...rest,
+      id,
+      ref: { ...item.ref, localId },
+      // A row marked personal is erased by the knowledge erasure. One that is personal only
+      // because a conversation that used a person's profile wrote it goes with that person.
+      operations: [
+        folded.contained === true || item.ref.store === "wiki"
+          ? cannot(
+              "erase",
+              "This came from a conversation that used a person's profile. It is erased with that person: crewhaus people erase <psn_…>",
+            )
+          : can("erase", `crewhaus knowledge erase ${shellArg(id)}`),
+      ],
+    },
+  };
+}
+
+/** Each item, personal rows under their handles. */
+async function withHandles(read: HarnessRead, items: readonly FoldedItem[]): Promise<FoldedItem[]> {
+  const out: FoldedItem[] = [];
+  for (const folded of items) {
+    const item = await handled(read, folded);
+    if (item !== undefined) out.push(item);
+  }
+  return out;
+}
+
 /** Everything one harness knows, sorted by id. Reads only. */
 export async function foldItems(read: HarnessRead): Promise<HarnessFold> {
   const items: FoldedItem[] = [];
   // One item at a time: a store can hold more items than a call takes arguments.
   for (const adapter of ADAPTERS) {
-    for (const item of await adapter.list(read)) items.push(item);
+    for (const item of await withHandles(read, await adapter.list(read))) items.push(item);
   }
   items.sort((a, b) => (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0));
   return { items, notes: read.notes() };
@@ -110,7 +181,24 @@ export async function currentItems(
   }
   const out = new Map<string, FoldedItem>();
   for (const [adapter, parts] of byAdapter) {
-    for (const item of await adapter.current(read, parts)) out.set(item.item.id, item);
+    for (const raw of await adapter.current(read, parts)) {
+      const item = await handled(read, raw);
+      if (item === undefined) continue;
+      out.set(item.item.id, item);
+      // Asked for by its own id: answered with the row under its handle.
+      if (raw.item.id !== item.item.id && ids.includes(raw.item.id)) out.set(raw.item.id, item);
+    }
+    // A handle names a row of personal data: it is found among this store's rows.
+    const missing = parts.filter(
+      (p) => HANDLE_SHAPES[p.store] !== undefined && !out.has(formatKnowledgeId(p) ?? ""),
+    );
+    if (missing.length > 0) {
+      const wanted = new Set(missing.map((p) => formatKnowledgeId(p)));
+      for (const item of await withHandles(read, await adapter.list(read))) {
+        if (item.item.category === "person" && wanted.has(item.item.id))
+          out.set(item.item.id, item);
+      }
+    }
   }
   return out;
 }

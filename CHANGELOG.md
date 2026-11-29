@@ -662,6 +662,19 @@ these on: they reach every harness that uses what each one names.
   `.crewhaus/run/mcp-token`, which a daemon makes again at start. Its answer
   lists them as `runTokensLeftOut`.
 
+- **Backups, retired harnesses and shared knowledge leave out profile data.**
+  `crewhaus state backup`, `crewhaus retire` and the `HarnessRetire` tool leave
+  every file under `.crewhaus/run/control/people/`, and every file and approval
+  request of a conversation that used a person's profile, out of the archive and
+  out of the state a retire keeps. `crewhaus state backup` and `crewhaus retire` keep them
+  only with `--include-people`, and erasing that person then names that backup
+  or archive; `HarnessRetire` always leaves them out, so no tool input keeps
+  people data in an archive. `knowledge sync --push` never shares a fact
+  captured in such a conversation. A session log can hold two content-free
+  kinds, `people_projected` and `people_withheld`, which replay and `--resume`
+  skip; a conversation with a `people_projected` line is one that used a
+  profile. A harness that has never used a profile sees no change.
+
 - **A Slack click decides an approval only for a linked member whose role can
   decide it.** An Approve, Always allow or Deny click on a channel daemon's card
   counts once the clicker's Slack account is linked (`crewhaus access link

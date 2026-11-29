@@ -38,6 +38,11 @@ export type FoldedItem = {
   readonly fleet: boolean;
   /** How run records name it; absent for a store no run records the use of. */
   readonly record?: RecordRef;
+  /**
+   * Personal only because a conversation that used a person's profile wrote it, with no
+   * mark of its own: it is erased with that person, never on its own.
+   */
+  readonly contained?: true;
 };
 
 /** What an adapter says of one item; the rest is filled in. */

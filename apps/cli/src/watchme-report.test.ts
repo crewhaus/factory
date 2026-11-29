@@ -951,6 +951,23 @@ describe("runWatchmeReport", () => {
     expect(md).not.toContain(SECRET);
   });
 
+  test("a conversation that used a person's profile is never observed; its untouched twin is", async () => {
+    const harness = makeHarness();
+    const touched = freshSessionId();
+    const plain = freshSessionId();
+    const turn = [userMsg("What is the refund window?"), assistantMsg("Refunds take 14 days.")];
+    writeFileSync(
+      join(harness.sessionsDir, `${touched}.jsonl`),
+      jsonl([ev("people_projected", { grant: "pgr_x", rev: 1 }), ...turn]),
+    );
+    writeFileSync(join(harness.sessionsDir, `${plain}.jsonl`), jsonl(turn));
+    const result = await runWatchmeReport(baseOpts(harness), makeDeps(harness));
+    expect(result.outcome).toBe("written");
+    const seen = harness.store.readObservations().map((o) => o.sessionId);
+    expect(seen).toContain(plain);
+    expect(seen).not.toContain(touched);
+  });
+
   test("a gated session whose every turn stood UNVERIFIED is never read as 100% faithful (review W3-C2)", async () => {
     const harness = makeHarness();
     const id = freshSessionId();

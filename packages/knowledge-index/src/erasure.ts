@@ -3,7 +3,8 @@
  * delete what a harness knows about a person.
  *
  * Everything else a harness knows keeps its history, so the door acts only on facts marked
- * personal; anything else is refused. It works in three steps, and each can stop it:
+ * personal, or, for a person's erasure, on everything the conversations that used their
+ * profile left; anything else is refused. It works in three steps, and each can stop it:
  *
  * 1. {@link planErasure} lists what would go and what would stay, and writes nothing.
  * 2. {@link authorizeErasure} asks that the caller may manage every harness the plan reaches
@@ -17,10 +18,12 @@
  * store and in the other registered harnesses; and, with its sources, what the conversation it
  * came from left behind: its summary, the wiki versions and working state written in it, and
  * the facts captured from it. A copy is a line or a fact that says what the erased fact says,
- * matched by the hash of its text: a hash any record states about itself is never taken on
- * its word. Shared stores are looked for where `knowledge sync` keeps them, or where a person
- * names them, and a link at one of those names is not followed. What cannot be reached is
- * named as residue before anyone confirms.
+ * matched by the hash of its text (as it is, masked, and as a push's redactor wrote it): a
+ * hash any record states about itself is never taken on its word. A shared line is removed
+ * only for a harness the erasure reaches; one another harness shared is left and named.
+ * Shared stores are looked for where `knowledge sync` keeps them, or where a person names
+ * them, and a link at one of those names is not followed. What cannot be reached is named as
+ * residue before anyone confirms.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
@@ -32,7 +35,7 @@ import {
   stateFromSessions,
   trashHolding,
 } from "@crewhaus/continuity-store/erasure";
-import { HARNESS_ID_RE, type ReceiptEffect } from "@crewhaus/control-contract";
+import { HARNESS_ID_RE, type ReceiptEffect, SESSION_ID_RE } from "@crewhaus/control-contract";
 import {
   type ErasureGrant,
   type ErasureScope,
@@ -50,6 +53,7 @@ import {
 import { eraseShared } from "@crewhaus/harness-lifecycle/erasure";
 import {
   KNOWLEDGE_MARKER_RELPATH,
+  type Redactor,
   SHARED_DIR_DEFAULT,
   maskKnowledgeSecrets,
   memoryContentHash,
@@ -76,8 +80,20 @@ export type ErasureHarness = {
   readonly name?: string;
 };
 
-/** Why the door may act on an item at all. */
-export type ErasureBasis = { readonly kind: "marked" };
+/**
+ * Why the door may act on an item at all: it is marked personal, or it is what a person's
+ * erasure removes, everything these conversations left, the facts captured in them
+ * included, marked or not.
+ */
+export type ErasureBasis =
+  | { readonly kind: "marked" }
+  | {
+      readonly kind: "person";
+      /** The profile, `psn_…`. */
+      readonly person: string;
+      /** The conversations that used it, `sess_…`. */
+      readonly sessions: readonly string[];
+    };
 
 export type ErasureRequest = {
   readonly harnessDir: string;
@@ -98,6 +114,11 @@ export type ErasureRequest = {
    * have run from; a link at one of those names is not followed.
    */
   readonly sharedDirs?: readonly string[];
+  /**
+   * The redactor `knowledge sync --push` writes shared facts through, so a copy a push
+   * rewrote is found by the hash the push gave it, computed again from the text.
+   */
+  readonly redact?: Redactor;
   readonly now?: () => Date;
 };
 
@@ -134,8 +155,12 @@ export type ErasureResidue = {
     | "dream-reports"
     | "unread-stores"
     | "shared-elsewhere"
-    | "shared-unconfirmed";
+    | "shared-unconfirmed"
+    | "pulled-unconfirmed"
+    | "shared-other-harness";
   readonly until?: string;
+  /** The other harness it is in, or names, by name: never a path. */
+  readonly harness?: string;
 };
 
 export type ErasureRefusal = { readonly item: string; readonly reason: string };
@@ -210,17 +235,35 @@ function factsIn(part: Part, at: SpecStore, read: HarnessRead): Set<string> {
   return entry.ids;
 }
 
+/** The fact a personal row's handle stands for, among this store's facts; none when no key. */
+async function byHandle(
+  read: HarnessRead,
+  facts: Awaited<ReturnType<typeof loadSpecFacts>>,
+  handle: string,
+): Promise<string | undefined> {
+  if (!/^mem_[0-9a-f]{16}$/.test(handle)) return undefined;
+  for (const id of facts.chainOf.keys()) {
+    if ((await read.personalHandle(id, "mem_")) === handle) return id;
+  }
+  return undefined;
+}
+
 /**
  * The content hashes a fact may be shared under: as it is, masked, and as it was pulled. Each
  * is computed from what the fact says; a hash a record states about itself is never taken on
  * its word, so no record can name what else the door removes.
  */
-function hashesOf(entry: Pick<MemoryEntry, "text" | "tags">): string[] {
+async function hashesOf(
+  entry: Pick<MemoryEntry, "text" | "tags">,
+  redact?: Redactor,
+): Promise<string[]> {
   const own = entry.tags.filter((tag) => !tag.startsWith("shared:"));
   return [
     memoryContentHash(entry.text, own),
     memoryContentHash(entry.text, entry.tags),
     memoryContentHash(maskKnowledgeSecrets(entry.text), own),
+    // What a push through the PII pass wrote: still computed from the text.
+    ...(redact !== undefined ? [memoryContentHash((await redact(entry.text)).text, own)] : []),
   ];
 }
 
@@ -228,6 +271,8 @@ type SharedLine = {
   /** The hash of what the line says, or `undefined` for a line that says nothing. */
   readonly hash: string | undefined;
   readonly origin: string;
+  /** The harness the line says shared it, when it names one. */
+  readonly harness: string | undefined;
 };
 
 /**
@@ -253,6 +298,8 @@ function sharedLines(dir: string): SharedLine[] | "unread" {
       out.push({
         hash: typeof line["text"] === "string" ? memoryContentHash(line["text"], tags) : undefined,
         origin: `${String(origin?.harness)}\n${String(origin?.fact)}`,
+        harness:
+          typeof origin?.harness === "string" && origin.harness !== "" ? origin.harness : undefined,
       });
     } catch {
       // A line that is not one of ours.
@@ -350,12 +397,19 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
             (s) => s.spec === parts.spec && (s.root.partition ?? "-") === (parts.partition ?? "-"),
           );
     const facts = at === undefined ? undefined : loaded.get(at);
-    const chain = parts === undefined ? undefined : facts?.chainOf.get(parts.localId);
+    // A row of personal data is named by its handle: the fact it stands for is found here.
+    const localId =
+      parts === undefined || facts === undefined
+        ? undefined
+        : facts.chainOf.has(parts.localId)
+          ? parts.localId
+          : await byHandle(read, facts, parts.localId);
+    const chain = localId === undefined ? undefined : facts?.chainOf.get(localId);
     if (parts !== undefined && parts.store !== "facts") {
       refusals.push({ item, reason: NOT_PERSONAL });
     } else if (at === undefined || facts === undefined || chain === undefined) {
       refusals.push({ item, reason: ITEM_MISSING });
-    } else if (!facts.personal.has(parts?.localId ?? "")) {
+    } else if (!facts.personal.has(localId ?? "")) {
       refusals.push({ item, reason: NOT_PERSONAL });
     } else {
       for (const id of chain) factsIn(home, at, read).add(id);
@@ -364,13 +418,23 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
     }
   }
 
-  // 2. What the conversations they came from left behind.
+  // 2. What the conversations they came from left behind. A person's erasure names the
+  //    conversations itself, and reaches every store root of the harness.
+  const person = request.basis.kind === "person" ? request.basis : undefined;
   const sources = new Set<string>();
   for (const entry of entries.values()) {
     const session = entry.provenance?.sessionId;
     if (session !== undefined) sources.add(session);
   }
-  const sessions = request.includeSources ? [...sources].sort() : [];
+  if (person !== undefined) {
+    for (const root of storeRoots(read)) bases.add(root.base);
+  }
+  const sessions =
+    person !== undefined
+      ? [...new Set(person.sessions.filter((id) => SESSION_ID_RE.test(id)))].sort()
+      : request.includeSources
+        ? [...sources].sort()
+        : [];
   const lines: ErasureTargetLine[] = [];
   const scopes: ErasureScope[] = [];
   const steps: Step[] = [];
@@ -420,19 +484,41 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
     }
   }
 
-  // 3. Shared copies, and the copies other harnesses pulled: each matched by what it says.
-  const hashes: ReadonlySet<string> = new Set([...entries.values()].flatMap(hashesOf));
-  const origins = new Set(
-    [...home.facts.values()].flatMap(({ ids }) =>
-      [...ids].map((id) => `${basename(resolve(request.harnessDir))}\n${id}`),
-    ),
-  );
-  let shared = 0;
-  /** Lines that say they came from these facts but say something else: left, and named. */
-  let unconfirmed = 0;
+  // 3. The copies other harnesses pulled, and shared copies: each matched by what it says.
+  const hashSet = new Set<string>();
+  for (const entry of entries.values()) {
+    for (const hash of await hashesOf(entry, request.redact)) hashSet.add(hash);
+  }
+  const hashes: ReadonlySet<string> = hashSet;
+  const homeName = basename(resolve(request.harnessDir));
+  const erasedIds = new Set([...home.facts.values()].flatMap(({ ids }) => [...ids]));
+  const origins = new Set([...erasedIds].map((id) => `${homeName}\n${id}`));
   const places = sharedPlacesOf(request);
   // Stores that may hold a copy and could not be read: named, never passed over.
   let unread = places.unread;
+  const parts: Part[] = [home];
+  /** Pulled copies that say they came from these facts and match none of them, by harness. */
+  const pulledUnconfirmed = new Set<string>();
+  const here = realOr(request.harnessDir);
+  for (const harness of request.harnesses ?? []) {
+    if (realOr(harness.dir) === here) continue;
+    const pulled = await pulledInto(harness, hashes, request.now, { homeName, erasedIds });
+    unread += pulled.unread;
+    if (pulled.part !== undefined) parts.push(pulled.part);
+    if (pulled.unconfirmed > 0)
+      pulledUnconfirmed.add(harness.name ?? basename(resolve(harness.dir)));
+  }
+  legacyShared(home, read, hashes);
+  // A shared line is removed only for a harness this erasure reaches, whose owner's check
+  // applies: the one asked about, and each that pulled a copy. A line names its harness by
+  // folder name, so a name counts only when exactly one registered harness has it: a line
+  // under a name two harnesses share is left, and named, as is any other line, so no
+  // retraction is written in another harness's name.
+  const reached = reachedNames(request, parts);
+  let shared = 0;
+  /** Lines that say they came from these facts and match none of them: left, and named. */
+  let unconfirmed = 0;
+  const otherHarnesses = new Set<string>();
   for (const dir of places.dirs) {
     const lines = sharedLines(dir);
     if (lines === "unread") {
@@ -440,31 +526,28 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
       continue;
     }
     const found = lines.filter((l) => l.hash !== undefined && hashes.has(l.hash));
+    const mine = found.filter((l) => l.harness !== undefined && reached.has(l.harness));
+    for (const l of found) {
+      if (l.harness === undefined || !reached.has(l.harness)) otherHarnesses.add(l.harness ?? "");
+    }
     unconfirmed += lines.filter(
       (l) => origins.has(l.origin) && (l.hash === undefined || !hashes.has(l.hash)),
     ).length;
-    if (found.length === 0) continue;
+    if (mine.length === 0) continue;
     const targets = [
-      ...new Set(found.flatMap((l) => (l.hash !== undefined ? [l.hash] : []))),
+      ...new Set(mine.flatMap((l) => (l.hash !== undefined ? [l.hash] : []))),
     ].sort();
-    shared += found.length;
-    line("shared-store", found.length, undefined, dir);
-    covered.push(["shared", dir, targets]);
+    shared += mine.length;
+    line("shared-store", mine.length, undefined, dir);
+    covered.push(["shared", dir, targets, [...reached].sort()]);
     scopes.push({ store: "shared", root: dir, targets });
+    const harnesses = [...reached];
     steps.push({
       store: "shared-store",
-      run: async (grant) => (await eraseShared(dir, targets, grant, request.now)).removed,
+      run: async (grant) =>
+        (await eraseShared(dir, targets, grant, request.now, { harnesses })).removed,
     });
   }
-  const parts: Part[] = [home];
-  const here = realOr(request.harnessDir);
-  for (const harness of request.harnesses ?? []) {
-    if (realOr(harness.dir) === here) continue;
-    const pulled = await pulledInto(harness, hashes, request.now);
-    unread += pulled.unread;
-    if (pulled.part !== undefined) parts.push(pulled.part);
-  }
-  legacyShared(home, read, hashes);
 
   // 4. The fact purges themselves, each store once.
   for (const part of parts) {
@@ -511,11 +594,10 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
     }
   }
 
-  // Taking part in sharing, with no shared store found where it would be: say so, and how to name it.
-  const elsewhere =
-    !places.named &&
-    places.dirs.length === 0 &&
-    read.text(KNOWLEDGE_MARKER_RELPATH, "shared") !== undefined;
+  // Taking part in sharing, and no store named: a store `--shared` or `CREWHAUS_SHARED_DIR`
+  // named at sync time is not known here, whether or not one was found. Say so, and how to
+  // name it.
+  const elsewhere = !places.named && read.text(KNOWLEDGE_MARKER_RELPATH, "shared") !== undefined;
   const residue = residueOf({
     read,
     entries: [...entries.values()],
@@ -525,6 +607,9 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
     unread,
     elsewhere,
     unconfirmed,
+    person: person !== undefined && sessions.length > 0,
+    pulledUnconfirmed: [...pulledUnconfirmed].sort(),
+    otherHarnesses: [...otherHarnesses].sort(),
   });
   return {
     lines,
@@ -638,6 +723,30 @@ async function countsOf(
 }
 
 /**
+ * The folder names whose shared lines this erasure may remove: each that exactly one
+ * registered harness has (the one asked about counted among them), when that harness is
+ * one the erasure reaches. A name two harnesses share names neither.
+ */
+function reachedNames(request: ErasureRequest, parts: readonly Part[]): Set<string> {
+  const byName = new Map<string, Set<string>>();
+  const add = (dir: string): void => {
+    const name = basename(resolve(dir));
+    const dirs = byName.get(name) ?? new Set<string>();
+    dirs.add(realOr(dir));
+    byName.set(name, dirs);
+  };
+  add(request.harnessDir);
+  for (const harness of request.harnesses ?? []) add(harness.dir);
+  const reachedDirs = new Set(parts.map((part) => realOr(part.dir)));
+  const out = new Set<string>();
+  for (const [name, dirs] of byName) {
+    const only = dirs.size === 1 ? [...dirs][0] : undefined;
+    if (only !== undefined && reachedDirs.has(only)) out.add(name);
+  }
+  return out;
+}
+
+/**
  * The copies of these memories another harness pulled (`part` is `undefined` when it has
  * none), and how many of its fact stores could not be read.
  */
@@ -645,8 +754,13 @@ async function pulledInto(
   harness: ErasureHarness,
   hashes: ReadonlySet<string>,
   now: (() => Date) | undefined,
-): Promise<{ readonly part: Part | undefined; readonly unread: number }> {
-  if (!existsSync(harness.dir)) return { part: undefined, unread: 1 };
+  erased: { readonly homeName: string; readonly erasedIds: ReadonlySet<string> },
+): Promise<{
+  readonly part: Part | undefined;
+  readonly unread: number;
+  readonly unconfirmed: number;
+}> {
+  if (!existsSync(harness.dir)) return { part: undefined, unread: 1, unconfirmed: 0 };
   const read = readOf(harness, now);
   const part: Part = {
     dir: harness.dir,
@@ -655,6 +769,7 @@ async function pulledInto(
     facts: new Map(),
   };
   let unread = 0;
+  let unconfirmed = 0;
   for (const at of specStores(read)) {
     let facts: Awaited<ReturnType<typeof loadSpecFacts>>;
     try {
@@ -665,8 +780,19 @@ async function pulledInto(
     }
     for (const entry of [...facts.live.map((item) => item.entry), ...facts.archived]) {
       // A pulled copy, matched by what it says: never by the hash it states it was pulled as.
-      if (entry.provenance?.origin === undefined) continue;
-      if (!hashesOf(entry).some((hash) => hashes.has(hash))) continue;
+      const origin = entry.provenance?.origin;
+      if (origin === undefined) continue;
+      if (!(await hashesOf(entry)).some((hash) => hashes.has(hash))) {
+        // It says it came from an erased fact and matches none of its hashes: left, and named.
+        if (
+          origin.harness === erased.homeName &&
+          typeof origin.fact === "string" &&
+          erased.erasedIds.has(origin.fact)
+        ) {
+          unconfirmed += 1;
+        }
+        continue;
+      }
       for (const id of facts.chainOf.get(entry.id) ?? [entry.id]) factsIn(part, at, read).add(id);
     }
   }
@@ -676,7 +802,7 @@ async function pulledInto(
     .notes()
     .filter((note) => ["facts", "shared", "customers"].includes(note.store))
     .reduce((sum, note) => sum + note.count, 0);
-  return { part: hasIds(part) ? part : undefined, unread };
+  return { part: hasIds(part) ? part : undefined, unread, unconfirmed };
 }
 
 /** The legacy `shared.jsonl` an older sync pulled into: its lines have ids of their own. */
@@ -713,20 +839,26 @@ function residueOf(at: {
   readonly unread: number;
   readonly elsewhere: boolean;
   readonly unconfirmed: number;
+  /** A person's erasure, whose conversations it removes itself: computed from them. */
+  readonly person: boolean;
+  readonly pulledUnconfirmed: readonly string[];
+  readonly otherHarnesses: readonly string[];
 }): ErasureResidue[] {
   const { read } = at;
-  if (at.entries.length === 0) return [];
+  if (at.entries.length === 0 && !at.person) return [];
   const out: ErasureResidue[] = [];
-  // Conversations keep what was said in them until they expire; the last of these to go
-  // says when.
-  let until: string | undefined;
-  for (const base of at.bases) {
-    for (const session of at.sources) {
-      const { evictsAt } = sessionEvidence(read, base, session);
-      if (evictsAt !== undefined && (until === undefined || evictsAt > until)) until = evictsAt;
+  if (!at.person) {
+    // Conversations keep what was said in them until they expire; the last of these to go
+    // says when.
+    let until: string | undefined;
+    for (const base of at.bases) {
+      for (const session of at.sources) {
+        const { evictsAt } = sessionEvidence(read, base, session);
+        if (evictsAt !== undefined && (until === undefined || evictsAt > until)) until = evictsAt;
+      }
     }
+    out.push({ code: "session-logs", ...(until !== undefined ? { until } : {}) });
   }
-  out.push({ code: "session-logs", ...(until !== undefined ? { until } : {}) });
   if (read.directory(controlPaths(read.dir).knowledgeUsageDir, "harness") !== undefined) {
     out.push({ code: "usage-lines" });
   }
@@ -753,6 +885,10 @@ function residueOf(at: {
   if (at.unread > 0) out.push({ code: "unread-stores" });
   if (at.elsewhere) out.push({ code: "shared-elsewhere" });
   if (at.unconfirmed > 0) out.push({ code: "shared-unconfirmed" });
+  for (const harness of at.pulledUnconfirmed) out.push({ code: "pulled-unconfirmed", harness });
+  for (const harness of at.otherHarnesses) {
+    out.push({ code: "shared-other-harness", ...(harness !== "" ? { harness } : {}) });
+  }
   return out;
 }
 
@@ -765,7 +901,7 @@ function digestOf(inv: Inventory): string {
         inv.refusals,
         inv.scopes,
         inv.harnesses,
-        inv.residue.map((r) => r.code),
+        inv.residue.map((r) => (r.harness !== undefined ? [r.code, r.harness] : r.code)),
       ]),
     )
     .digest("hex");
@@ -1013,12 +1149,18 @@ export async function factItemId(
   const found: string[] = [];
   for (const at of specStores(read)) {
     const facts = await loadSpecFacts(at);
-    if (!facts.chainOf.has(factId)) continue;
+    // A fact by its own id, or a row of personal data by its handle.
+    const own = facts.chainOf.has(factId)
+      ? factId
+      : (await byHandle(read, facts, factId)) !== undefined
+        ? factId
+        : undefined;
+    if (own === undefined) continue;
     const id = formatKnowledgeId({
       store: "facts",
       spec: at.spec,
       ...(at.root.partition !== undefined ? { partition: at.root.partition } : {}),
-      localId: factId,
+      localId: own,
     });
     if (id !== undefined) found.push(id);
   }

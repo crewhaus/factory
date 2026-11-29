@@ -12,6 +12,7 @@ import {
 } from "@crewhaus/continuity-store";
 import { SESSION_ID_RE } from "@crewhaus/control-contract";
 import type { KnowledgeItem } from "@crewhaus/control-contract/knowledge";
+import { controlPaths } from "@crewhaus/control-records";
 import type { HarnessRead } from "../context";
 import { relOf } from "../context";
 import { type FoldedItem, can, cannot, folded, shellArg } from "../model";
@@ -139,6 +140,7 @@ async function foldScope(read: HarnessRead, scope: Scope): Promise<FoldedItem[]>
     );
   }
   for (const req of focus?.requirements ?? []) {
+    if (read.touchedSessions().has(req.source.sessionId)) continue;
     add(
       folded(read, {
         ...common,
@@ -287,6 +289,8 @@ export const workingAdapter: KnowledgeAdapter = {
   async list(read) {
     const out: FoldedItem[] = [];
     for (const scope of scopes(read)) {
+      // A conversation that used a person's profile: its working state is never indexed.
+      if (scope.session !== undefined && read.touchedSessions().has(scope.session)) continue;
       for (const item of await foldScope(read, scope)) out.push(item);
     }
     for (const item of await foldTrash(read)) out.push(item);
@@ -312,6 +316,7 @@ export const workingAdapter: KnowledgeAdapter = {
     }
     mark(relOf(".crewhaus", "state"));
     mark(relOf(".crewhaus", "trash"));
+    mark(controlPaths(read.dir).peopleTouchedFile);
     return out;
   },
   async current(read, ids) {
@@ -325,6 +330,7 @@ export const workingAdapter: KnowledgeAdapter = {
           (id.partition ?? "-") === (scope.partition ?? "-"),
       );
       if (mine.length === 0) continue;
+      if (scope.session !== undefined && read.touchedSessions().has(scope.session)) continue;
       const wanted = new Set(mine.map((id) => `${id.store}\0${id.localId}`));
       for (const item of await foldScope(read, scope)) {
         if (wanted.has(`${item.item.ref.store}\0${item.item.ref.localId}`)) out.push(item);

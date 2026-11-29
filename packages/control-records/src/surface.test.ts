@@ -52,7 +52,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan really reads the sources", () => {
-    expect(SOURCES.length).toBe(27);
+    expect(SOURCES.length).toBe(28);
     expect(imports.length).toBeGreaterThan(40);
     expect(imports.some((i) => i.path === "node:fs")).toBe(true);
     expect(imports.some((i) => i.path === "@crewhaus/tool-safety/fs")).toBe(true);
@@ -222,10 +222,12 @@ describe("what the package exports", () => {
         "readProposals",
         "readStandingRules",
         "readTail",
+        "readTouchedSessions",
         "refreshOperatorRecord",
         "registerIntakeRoot",
         "resume",
         "retainedSegments",
+        "rotateDigestKey",
         "ruleIsLive",
         "runsLedger",
         "segmentRel",
@@ -234,6 +236,7 @@ describe("what the package exports", () => {
         "standingRulesLedger",
         "storedLocalActor",
         "subjectRefOf",
+        "touchedUndetermined",
         "unregisterIntakeRoot",
         "withLedgerLock",
         "withMutatingLease",

@@ -46,6 +46,7 @@ export {
   SESSION_ID_REGEX,
   loadRetentionConfig,
 } from "./retention-config";
+export { pinsNaming, removePins } from "./pins";
 
 export class DataRetentionError extends CrewhausError {
   override readonly name = "DataRetentionError";

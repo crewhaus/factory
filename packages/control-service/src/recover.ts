@@ -15,6 +15,9 @@
  * | `running`, not safe to repeat | reconcile: done → `succeeded`, not done → `failed` |
  * | no executor | `unknown`: interrupted, needs a decision |
  *
+ * A receipt in Home's workspace ledger whose target is no harness is run only by a kind
+ * its area declares `workspace`, whose executor is handed Home's root as its directory.
+ *
  * A head that cannot check a receipt's credential (one wired with no `authorizeActor`)
  * leaves a receipt that names one as it is, for a head that can.
  * A command is run again only while the credential that submitted it, or for a receipt
@@ -217,7 +220,10 @@ export function createRecover(
         if (object.state !== "accepted" && object.state !== "running") continue;
         const receipt = receiptOf(object.record);
         if (!executorDead(receipt.executor, core.probe, core.host, hostBootedAt)) continue;
-        const harnessDir = dir ?? harnessDirOfTarget(core, receipt.target);
+        const harnessDir =
+          dir ??
+          harnessDirOfTarget(core, receipt.target) ??
+          (core.workspaceKinds.has(receipt.kind) ? core.hangarRoot : undefined);
 
         if (isJobReceipt(receipt)) {
           // The job queue's restore is authoritative. Home settles only a command whose
