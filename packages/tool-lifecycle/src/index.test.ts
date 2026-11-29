@@ -26,6 +26,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -34,7 +35,13 @@ import {
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
-import { harnessRetire, knowledgeSync, retentionEnforce, storeMigrate } from "./index";
+import {
+  _setRetireSeamsForTest,
+  harnessRetire,
+  knowledgeSync,
+  retentionEnforce,
+  storeMigrate,
+} from "./index";
 import { ARCHIVED_STATE_DIRNAME, STATE_MANIFEST_FILENAME } from "./lib/retire";
 import { MAX_PATH_CHARS } from "./paths";
 
@@ -391,9 +398,13 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(r["removedState"]).toBe(true);
       expect(r["runTokensLeftOut"]).toBeUndefined();
       const followUps = r["followUps"] as string[];
-      expect(followUps.some((f) => f.includes("the run token files could not be removed"))).toBe(
-        true,
+      const followUp = followUps.find((f) =>
+        f.includes("the run token files could not be removed"),
       );
+      // The error's code, never its message: no absolute path reaches the caller.
+      expect(followUp).toContain("(EACCES)");
+      expect(followUp).not.toContain(tmp);
+      expect(JSON.stringify(followUps)).not.toContain(tmpdir());
     } finally {
       const moved = path.join(tmp, "archive", ARCHIVED_STATE_DIRNAME, "run");
       for (const dir of [runDir, moved]) {
@@ -407,6 +418,60 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
   },
   20_000,
 );
+
+test("HarnessRetire keeps no people record in its archive, and reports how many it left out", async () => {
+  harness();
+  write(
+    ".crewhaus/run/control/people/touched.jsonl",
+    `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: "sess_00000000000000aa", grant: "pgr_01jd0000000000000000000000", rev: 1 })}\n`,
+  );
+  const r = await callJson(harnessRetire, {
+    spec: "demo",
+    archiveDir: "archive",
+    dryRun: false,
+    acceptUnverified: true,
+  });
+  expect(r["status"]).toBe("applied");
+  expect(at(r, "verification", "ok")).toBe(true);
+  const archived = path.join(tmp, "archive", ARCHIVED_STATE_DIRNAME);
+  expect(existsSync(path.join(archived, "run", "control", "people"))).toBe(false);
+  // The conversation that used a profile goes with it; the harness's other state stays.
+  expect(existsSync(path.join(archived, "sessions/sess_00000000000000aa.json"))).toBe(false);
+  expect(existsSync(path.join(archived, "memories/demo.jsonl"))).toBe(true);
+  expect(r["peopleArtifactsLeftOut"]).toBe(2);
+}, 20_000);
+
+test("HarnessRetire removes nothing from a state that did not move where it looks, and says what to delete", async () => {
+  harness();
+  write(".crewhaus/run/control-token", randomBytes(24).toString("hex"));
+  _setRetireSeamsForTest({
+    afterRetirement: (archiveDir) => {
+      renameSync(
+        path.join(archiveDir, ARCHIVED_STATE_DIRNAME),
+        path.join(archiveDir, "moved-elsewhere"),
+      );
+    },
+  });
+  try {
+    const r = await callJson(harnessRetire, {
+      spec: "demo",
+      archiveDir: "archive",
+      dryRun: false,
+      acceptUnverified: true,
+    });
+    expect(r["status"]).toBe("applied");
+    expect(r["runTokensLeftOut"]).toBeUndefined();
+    expect(r["peopleArtifactsLeftOut"]).toBeUndefined();
+    const followUp = (r["followUps"] as string[]).find((f) => f.includes("did not move"));
+    expect(followUp).toContain("run/control-token");
+    expect(followUp).toContain("run/control/people");
+    expect(existsSync(path.join(tmp, "archive", "moved-elsewhere", "run", "control-token"))).toBe(
+      true,
+    );
+  } finally {
+    _setRetireSeamsForTest(undefined);
+  }
+}, 20_000);
 
 test("HarnessRetire aborts before moving anything when the registry cannot be tombstoned", async () => {
   harness();

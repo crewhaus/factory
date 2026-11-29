@@ -4125,7 +4125,7 @@ describe("the release notes name what permission suggestions and state backups l
   });
 
   test("state backup leaves the run tokens out and writes 0600", async () => {
-    const { DEFAULT_BACKUP_EXCLUDES, createStateBackup } = await import(
+    const { DEFAULT_BACKUP_EXCLUDES, RUN_TOKEN_FILES, createStateBackup } = await import(
       "../apps/cli/src/state-backup"
     );
     // The writers' own paths, so a token that moves fails here until the list follows it.
@@ -4139,7 +4139,7 @@ describe("the release notes name what permission suggestions and state backups l
       const stateDir = join(dir, ".crewhaus");
       mkdirSync(join(stateDir, "run"), { recursive: true });
       mkdirSync(join(stateDir, "sessions"), { recursive: true });
-      for (const rel of DEFAULT_BACKUP_EXCLUDES) {
+      for (const rel of RUN_TOKEN_FILES) {
         mkdirSync(dirname(join(stateDir, rel)), { recursive: true });
         writeFileSync(join(stateDir, rel), randomBytes(24).toString("hex"), { mode: 0o600 });
       }
@@ -4148,14 +4148,14 @@ describe("the release notes name what permission suggestions and state backups l
       const result = await createStateBackup({ stateDir, outFile: out, crewhausVersion: "test" });
       const archived = result.manifest.totals.files;
       expect(archived).toBe(1);
-      expect([...result.defaultExcluded].sort()).toEqual([...DEFAULT_BACKUP_EXCLUDES].sort());
+      expect([...result.defaultExcluded].sort()).toEqual([...RUN_TOKEN_FILES].sort());
       if (process.platform !== "win32") expect(statSync(out).mode & 0o777).toBe(0o600);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
 
     const bullet = bulletFor("leave a harness's run tokens out").replace(/\s+/g, " ");
-    for (const rel of DEFAULT_BACKUP_EXCLUDES) expect(bullet).toContain(`\`.crewhaus/${rel}\``);
+    for (const rel of RUN_TOKEN_FILES) expect(bullet).toContain(`\`.crewhaus/${rel}\``);
     expect(bullet).toContain("`crewhaus state backup --include <glob>`");
     expect(bullet).toContain("`0600`");
     expect(bullet).toContain("`--archive`");
@@ -4169,6 +4169,8 @@ describe("the release notes name what permission suggestions and state backups l
     expect(bodies.filter((b) => b.includes("includeGlobs"))).toHaveLength(1);
     expect(bodies[0]).toContain("includeGlobs");
     expect(bodies[1]).not.toContain("includeGlobs");
+    // Each keeps people records only when its own --include-people says so.
+    for (const body of bodies) expect(body).toContain("...(includePeople");
   });
 
   test("retire removes the run tokens from the state it keeps in its archive", async () => {
@@ -4188,6 +4190,10 @@ describe("the release notes name what permission suggestions and state backups l
     expect(
       cli.split('removeRunTokens(join(plan.archiveDir, "crewhaus-state"))').slice(1),
     ).toHaveLength(1);
+    expect(
+      cli.split('peopleLines(join(plan.archiveDir, "crewhaus-state"), o.includePeople)').slice(1),
+    ).toHaveLength(1);
+    expect(cli.split("removePeopleArtifacts(stateDir)").slice(1)).toHaveLength(1);
 
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-retire-")));
     try {
@@ -4242,6 +4248,12 @@ describe("the release notes name what permission suggestions and state backups l
     const verifyAt = tool.indexOf("verifyAgainst(");
     expect(verifyAt).toBeGreaterThan(-1);
     expect(tool.indexOf("removeRunTokens(archivedStateDir)")).toBeGreaterThan(verifyAt);
+    // Only from the archived state where the tool finds it.
+    const guardAt = tool.indexOf("result.removedState && isDirectory(archivedStateDir)");
+    expect(guardAt).toBeGreaterThan(verifyAt);
+    expect(tool.indexOf("removeRunTokens(archivedStateDir)")).toBeGreaterThan(guardAt);
+    expect(tool.split("removePeopleArtifacts(archivedStateDir)")).toHaveLength(2);
+    expect(tool.indexOf("removePeopleArtifacts(archivedStateDir)")).toBeGreaterThan(guardAt);
     const imports = tool.slice(0, tool.indexOf('} from "@crewhaus/harness-lifecycle";'));
     expect(imports.slice(imports.lastIndexOf("import {"))).toContain("RUN_TOKEN_FILES,");
 
@@ -4251,6 +4263,67 @@ describe("the release notes name what permission suggestions and state backups l
     );
     expect(bullet).toContain("`HarnessRetire`");
     for (const rel of RUN_TOKEN_FILES) expect(bullet).toContain(`\`.crewhaus/${rel}\``);
+  });
+});
+
+describe("the release notes name where profile data is left out by default", () => {
+  const bulletFor = (needle: string): string =>
+    defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "";
+
+  test("a backup, a retire's archived state and a knowledge push leave one people file out", async () => {
+    const { createStateBackup, removePeopleArtifacts, PEOPLE_ARTIFACT_DIRS } = await import(
+      "../apps/cli/src/state-backup"
+    );
+    const { readHarnessFactStates } = await import(
+      "../packages/harness-lifecycle/src/knowledge-sync"
+    );
+    const { createMemoryStore } = await import("../packages/memory-store/src/index");
+    expect([...PEOPLE_ARTIFACT_DIRS]).toEqual(["run/control/people"]);
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-people-")));
+    try {
+      const stateDir = join(dir, ".crewhaus");
+      const touchedSession = "sess_00000000000000a1";
+      mkdirSync(join(stateDir, "run", "control", "people"), { recursive: true });
+      writeFileSync(
+        join(stateDir, "run", "control", "people", "touched.jsonl"),
+        `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: touchedSession, grant: "pgr_01jd0000000000000000000000", rev: 1 })}\n`,
+      );
+      mkdirSync(join(stateDir, "sessions"), { recursive: true });
+      writeFileSync(join(stateDir, "sessions", "sess_00000000000000fe.jsonl"), '{"ts":1}\n');
+      // The backup.
+      const result = await createStateBackup({
+        stateDir,
+        outFile: join(dir, "b.tar.gz"),
+        crewhausVersion: "test",
+      });
+      expect(result.peopleLeftOut).toEqual(["run/control/people/touched.jsonl"]);
+      expect(result.manifest.totals.files).toBe(1);
+      // The push.
+      const store = createMemoryStore({ specName: "bot", rootDir: join(stateDir, "memories") });
+      await store.remember("said in a conversation that used a profile", [], {
+        provenance: { sessionId: touchedSession },
+      });
+      await store.remember("an ordinary fact");
+      const facts = await readHarnessFactStates(dir);
+      expect(facts.live.map((f) => f.text)).toEqual(["an ordinary fact"]);
+      expect(facts.peopleLeftOut).toBe(1);
+      // The state a retire keeps (both retire paths call this on it).
+      expect(removePeopleArtifacts(stateDir)).toEqual(["run/control/people/touched.jsonl"]);
+      expect(existsSync(join(stateDir, "run", "control", "people"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("leave out profile data").replace(/\s+/g, " ");
+    for (const word of [
+      "`--include-people`",
+      "`.crewhaus/run/control/people/`",
+      "`crewhaus state backup`",
+      "`crewhaus retire`",
+      "`HarnessRetire`",
+      "`knowledge sync --push`",
+    ]) {
+      expect(bullet).toContain(word);
+    }
   });
 });
 

@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
 import { append, controlPaths, ensureDigestKey, harnessLedger } from "@crewhaus/control-records";
 import { memoryContentHash } from "@crewhaus/harness-lifecycle/knowledge-sync";
@@ -78,9 +78,47 @@ const io = (): KnowledgeCmdIo => ({
   owner,
 });
 const text = (): string => out.join("\n");
-async function run(line: string | readonly string[], code = 0): Promise<string> {
+/** Whether a confirmed erase in these tests is given its dry run's `--expect`, as a person would. */
+let autoExpect = true;
+
+/** The line, with the `--expect` its dry run prints added to a confirmed erase. */
+async function expecting(words: readonly string[]): Promise<readonly string[]> {
+  if (
+    !autoExpect ||
+    words[0] !== "erase" ||
+    !words.includes("--yes") ||
+    words.includes("--expect")
+  ) {
+    return words;
+  }
+  const dry: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    if (words[i] === "--yes" || words[i] === "--json") continue;
+    if (words[i] === "--confirm") {
+      i += 1;
+      continue;
+    }
+    dry.push(words[i] as string);
+  }
+  const saved = out;
   out = [];
-  const [action, ...argv] = typeof line === "string" ? line.split(" ") : line;
+  const [action, ...argv] = dry;
+  const args = parseArgs([...argv, "--json"], KNOWLEDGE_SCHEMAS[action as KnowledgeAction]);
+  let digest = "";
+  try {
+    await runKnowledgeCmd(action as KnowledgeAction, args, io());
+    digest = String((JSON.parse(text()) as { digest?: unknown }).digest ?? "");
+  } catch {
+    // A dry run that is refused: the confirmed run is refused the same way.
+  }
+  out = saved;
+  return digest === "" ? words : [...words, "--expect", digest.slice(0, 12)];
+}
+
+async function run(line: string | readonly string[], code = 0): Promise<string> {
+  const words = await expecting(typeof line === "string" ? line.split(" ") : line);
+  out = [];
+  const [action, ...argv] = words;
   const args = parseArgs(argv, KNOWLEDGE_SCHEMAS[action as KnowledgeAction]);
   expect(await runKnowledgeCmd(action as KnowledgeAction, args, io())).toBe(code);
   return text();
@@ -90,8 +128,9 @@ const json = async (line: string | readonly string[], code = 0): Promise<Record<
     await run([...(typeof line === "string" ? line.split(" ") : line), "--json"], code),
   ) as Record<string, unknown>;
 async function refused(line: string | readonly string[]): Promise<string> {
+  const words = await expecting(typeof line === "string" ? line.split(" ") : line);
   out = [];
-  const [action, ...argv] = typeof line === "string" ? line.split(" ") : line;
+  const [action, ...argv] = words;
   const args = parseArgs(argv, KNOWLEDGE_SCHEMAS[action as KnowledgeAction]);
   const err = await runKnowledgeCmd(action as KnowledgeAction, args, io()).catch((e) => e);
   expect(err).toBeInstanceOf(KnowledgeCmdError);
@@ -133,6 +172,8 @@ async function seed(): Promise<{
     author: { kind: "operator", via: "cli" },
   });
   await store.annotate(successor.id, { category: "person" });
+  // `crewhaus memory mark --personal` makes the harness's digest key.
+  await ensureDigestKey(dir);
   const wiki = createWikiStore({
     specName: "bot",
     rootDir: join(dir, ".crewhaus", "wiki"),
@@ -318,9 +359,15 @@ describe("list", () => {
     expect(all).toContain("live, personal  Personal data");
     expect(all).not.toContain(PERSON);
     expect(await run("list --type wiki")).toBe("wiki~bot~-~billing-faq  published  Billing FAQ");
+    // A row of personal data is listed under its handle, never its own id.
+    const handle = await new HarnessRead({ harnessDir: dir, hrn: UNREGISTERED_HRN }).personalHandle(
+      first,
+      "mem_",
+    );
     for (const word of ["corrected", "replaced", "superseded"]) {
       const listed = await run(`list --type fact --status ${word}`);
-      expect(listed).toContain(first);
+      expect(listed).toContain(handle as string);
+      expect(listed).not.toContain(first);
       expect(listed.split("\n").length).toBe(1);
     }
     expect(await run("list --scope tenant")).toBe(
@@ -612,8 +659,8 @@ describe("erase", () => {
     expect(shown).toContain("lines about it in the fact file");
     expect(shown).toContain("1 search index");
     expect(shown).toContain("Can't delete:");
-    expect(shown).toContain(
-      "Nothing was deleted. This can't be undone; to delete it, add: --yes --confirm bot",
+    expect(shown).toMatch(
+      /Nothing was deleted\. This can't be undone; to delete it, add: --yes --confirm bot --expect [0-9a-f]{12}/,
     );
     expect(shown).not.toContain(PERSON);
     const plan = await json(`erase ${person} --include-sources`);
@@ -718,9 +765,11 @@ describe("erase", () => {
     const elsewhere = join(root, "fleet-store");
     mkdirSync(elsewhere);
     const text = `${PERSON} likes evenings`;
+    // Shared by this harness: knowledge sync names its folder as the origin.
+    const origin = { harness: basename(dir), fact: person };
     write(
       "memories.jsonl",
-      `${JSON.stringify({ contentHash: memoryContentHash(text, []), text, tags: [] })}\n`,
+      `${JSON.stringify({ contentHash: memoryContentHash(text, []), text, tags: [], origin })}\n`,
       elsewhere,
     );
     const plan = await json(["erase", person, "--shared", elsewhere]);
@@ -858,6 +907,38 @@ describe("the entry file", () => {
       ) as unknown as string,
     ]);
   }, 20_000);
+});
+
+describe("a confirmed erase is bound to its dry run", () => {
+  test("--yes without the dry run's --expect refuses, naming the dry run, and deletes nothing", async () => {
+    const { person } = await seed();
+    const before = snapshot();
+    autoExpect = false;
+    try {
+      expect(await refused(`erase ${person} --yes --confirm bot`)).toContain(
+        "run the dry run first",
+      );
+      expect(await refused(`erase ${person} --yes --confirm bot --expect 000000000000`)).toContain(
+        "this changed since the dry run",
+      );
+    } finally {
+      autoExpect = true;
+    }
+    expect(snapshot()).toEqual(before);
+  });
+
+  test("a fact captured in the source conversation after the dry run refuses the run, deleting nothing", async () => {
+    const { person } = await seed();
+    const plan = await json(`erase ${person} --include-sources`);
+    expect(String(plan["digest"])).toMatch(/^[0-9a-f]{64}$/);
+    const digest = String(plan["digest"]).slice(0, 12);
+    await facts().remember("Captured after the dry run", [], { provenance: { sessionId: SESS } });
+    const before = snapshot();
+    expect(
+      await refused(`erase ${person} --include-sources --yes --confirm bot --expect ${digest}`),
+    ).toContain("this changed since the dry run");
+    expect(snapshot()).toEqual(before);
+  });
 });
 
 describe("lessons have one id", () => {

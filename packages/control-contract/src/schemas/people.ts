@@ -29,6 +29,7 @@ import {
   PERSON_LABEL_MAX,
   VAULT_CUSTODIES,
 } from "../areas/people.js";
+import { HARNESS_ID_RE } from "../ids.js";
 import { isId } from "../index.js";
 import { listEnvelope, principalId } from "./core.js";
 
@@ -238,11 +239,22 @@ export const erasurePlan = z
       .passthrough(),
     residue: z.array(
       z
-        .object({ code: oneOf(ERASURE_RESIDUE), until: day.optional(), at: timestamp.optional() })
+        .object({
+          code: oneOf(ERASURE_RESIDUE),
+          until: day.optional(),
+          at: timestamp.optional(),
+          hrn: z.string().regex(HARNESS_ID_RE).optional(),
+          harness: z.string().min(1).max(200).optional(),
+        })
         .passthrough(),
     ),
     nonce: z.string(),
     expiresAt: timestamp,
+    planDigest: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
+    stores: z.record(count).optional(),
   })
   .passthrough();
 
@@ -250,6 +262,10 @@ export const erasureRunRequest = z
   .object({
     nonce: z.string().min(1).max(200),
     confirm: z.string().min(1).max(PERSON_LABEL_MAX),
+    expect: z
+      .string()
+      .regex(/^[0-9a-f]{8,64}$/)
+      .optional(),
   })
   .strict();
 

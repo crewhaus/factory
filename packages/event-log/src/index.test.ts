@@ -3,7 +3,14 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TenancyError, buildTenant, withTenant } from "@crewhaus/tenancy";
-import { type Event, RUN_REF_RE, openEventLog } from "./index";
+import {
+  type Event,
+  type PeopleProjectedPayload,
+  type PeopleWithheldPayload,
+  RUN_REF_RE,
+  isPeopleTouched,
+  openEventLog,
+} from "./index";
 
 const TMP_ROOTS: string[] = [];
 function newTempRoot(): string {
@@ -502,5 +509,38 @@ describe("event-log — run-scoped handles", () => {
     for (const good of ["run_01", "a.b:c-d_e", "x".repeat(128)]) {
       await expect(openEventLog(TEST_ID, { rootDir, run: good })).resolves.toBeDefined();
     }
+  });
+});
+
+describe("event-log — people events", () => {
+  test("people_projected and people_withheld round-trip, ids and counts only", async () => {
+    const rootDir = newTempRoot();
+    const log = await openEventLog(TEST_ID, { rootDir, now: () => 1_700_000_000_000 });
+    const projected: PeopleProjectedPayload = {
+      projectionId: "ppj_01",
+      slot: "person",
+      kind: "personal",
+      grant: "pgr_01",
+      rev: 2,
+      purpose: "communication",
+      claimRefs: ["pcl_01"],
+      withheld: { count: 1, reasons: ["off-limits"] },
+      chars: 120,
+    };
+    const withheld: PeopleWithheldPayload = { slot: "audience", reason: "no-grant" };
+    await log.append({ kind: "people_projected", payload: projected });
+    await log.append({ kind: "people_withheld", payload: withheld });
+    await log.close();
+    const all = await collect(log.read());
+    expect(all.map((e) => [e.kind, e.payload])).toEqual([
+      ["people_projected", projected],
+      ["people_withheld", withheld],
+    ]);
+  });
+
+  test("a conversation is people-touched iff it holds a people_projected line", () => {
+    expect(isPeopleTouched([])).toBe(false);
+    expect(isPeopleTouched([{ kind: "user_message" }, { kind: "people_withheld" }])).toBe(false);
+    expect(isPeopleTouched([{ kind: "user_message" }, { kind: "people_projected" }])).toBe(true);
   });
 });

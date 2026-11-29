@@ -388,3 +388,24 @@ describe("runDreamPhase1 — open plans counted as continuity.proof counts them"
     expect(ladder.handoff).not.toContain("Prove: build");
   });
 });
+
+describe("runDreamPhase1 — a conversation that used a person's profile is never folded in", () => {
+  test("its log gives no summary; its untouched twin's does", async () => {
+    const stores = await seedFixture();
+    const touched = "sess_00000000000000c3";
+    writeSessionLog(touched, [
+      { kind: "people_projected", payload: { grant: "pgr_x", rev: 1 } },
+      { kind: "user_message", payload: { content: "draft the reply" } },
+      { kind: "assistant_message", payload: { content: [{ type: "text", text: "drafted" }] } },
+    ]);
+    const report = await runDreamPhase1({
+      specName: "bot",
+      crewhausDir: tmp,
+      ...stores,
+      now: fixedNow,
+    });
+    expect(report.counts.sessionsIndexed).toBe(EXPECTED_FIRST_RUN.sessionsIndexed);
+    expect(existsSync(join(tmp, "sessions-index", `${touched}.json`))).toBe(false);
+    expect(existsSync(join(tmp, "sessions-index", `${SESS_A}.json`))).toBe(true);
+  });
+});

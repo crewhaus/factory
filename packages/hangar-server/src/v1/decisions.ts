@@ -9,9 +9,10 @@
  * person. The tool input is shown only to a caller who may read the harness's content.
  * A decision about a person is not found by a caller who may not see people's records.
  * `?state=pending` keeps only what waits, before the page is cut. On a harness Home
- * governs, a decision is made only while the harness's own list of who may decide is in
- * place. Resolving with `expect` checks the request's state, or a prefix of its binding
- * digest, first.
+ * governs, who may decide comes from Home's own access records, and a decision is made only
+ * while the harness's own list of who may decide is in place. A stored actor id is served
+ * only to a caller who may look people up. Resolving with `expect` checks the request's
+ * state, or a prefix of its binding digest, first.
  */
 import {
   type ErrorCode,
@@ -23,7 +24,6 @@ import {
 import {
   type ActionDecisionRow,
   actionDecisionState,
-  createApproverReader,
   readActionDecisions,
 } from "@crewhaus/control-records";
 import { type DecisionActor, outcomeOf } from "@crewhaus/control-service";
@@ -36,6 +36,7 @@ import {
 } from "@crewhaus/session-store";
 import { PEOPLE_SENSITIVITY, permissionMessage } from "../access";
 import { foldApprovals } from "../approvals";
+import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
 import { maskDeep } from "../mask";
 import type { V1Context, V1Handler } from "./context";
 import { type DecidedByReader, decidedByReader } from "./decided-by";
@@ -54,17 +55,40 @@ function viaOf(value: unknown): Record<string, string> {
   };
 }
 
-/** One tool approval as the API serves it. */
+/**
+ * A stored actor field as a reader may see it: a principal id, to a caller who may look
+ * people up (`ids`); a local, system or any other actor, and every other caller, get none.
+ */
+function actorField(
+  fields: Readonly<Record<string, unknown>>,
+  name: string,
+  ids: boolean,
+): Record<string, string> {
+  const value = fields[name];
+  return ids && typeof value === "string" && isId("prn", value) ? { [name]: value } : {};
+}
+
+/** Whether this caller may see the principal ids a decision names: those who may look people up. */
+export function idsShownTo(ctx: V1Context): boolean {
+  return ctx.access.authorize("home.access.manage").allow;
+}
+
+/**
+ * One tool approval as the API serves it. Who decided is `decidedByText`; a stored actor id
+ * is served only to a caller who may look people up (`ids`), and only when it is a principal.
+ */
 export function decisionView(
   record: PendingApproval,
   harness: string,
   content: boolean,
   now: number,
+  ids: boolean,
   decidedByText?: string,
 ): Record<string, unknown> {
   const effective = effectiveDecisionState(record as never, null, now);
   const fields = record as unknown as Readonly<Record<string, unknown>>;
   const pick = (name: string) => (fields[name] === undefined ? {} : { [name]: fields[name] });
+  const actor = (name: string) => actorField(fields, name, ids);
   return {
     id: record.id,
     createdAt: record.createdAt,
@@ -75,15 +99,14 @@ export function decisionView(
     ...pick("sessionId"),
     ...pick("surface"),
     ...pick("decision"),
-    ...pick("decidedBy"),
     ...pick("decidedAt"),
     ...pick("consumedAt"),
     ...pick("always"),
-    ...pick("decidedByPrincipal"),
+    ...actor("decidedByPrincipal"),
     ...viaOf(fields["decidedVia"]),
     ...pick("resolvedBy"),
     ...pick("delegation"),
-    ...pick("appliedBy"),
+    ...actor("appliedBy"),
     ...pick("supersededBy"),
     ...pick("expiresAt"),
     ...pick("deferredUntil"),
@@ -97,15 +120,20 @@ export function decisionView(
   };
 }
 
-/** One merge or rollout decision as the API serves it: ids, classes, states and times only. */
+/**
+ * One merge or rollout decision as the API serves it: ids, classes, states and times only.
+ * Stored actor ids follow `decisionView`'s rule.
+ */
 export function actionDecisionView(
   row: ActionDecisionRow,
   harness: string,
   now: number,
+  ids: boolean,
   decidedByText?: string,
 ): Record<string, unknown> {
   const fields = row as unknown as Readonly<Record<string, unknown>>;
   const pick = (name: string) => (fields[name] === undefined ? {} : { [name]: fields[name] });
+  const actor = (name: string) => actorField(fields, name, ids);
   return {
     id: row.id,
     kind: row.kind,
@@ -114,13 +142,13 @@ export function actionDecisionView(
     requiredClass: row.requiredClass,
     subject: { ref: row.subject.ref, revision: row.subject.revision },
     expiresAt: row.expiresAt,
-    proposedBy: row.proposedBy,
+    ...actor("proposedBy"),
     ...pick("decision"),
     ...pick("decidedAt"),
-    ...pick("decidedByPrincipal"),
+    ...actor("decidedByPrincipal"),
     ...pick("resolvedBy"),
     ...pick("delegation"),
-    ...pick("appliedBy"),
+    ...actor("appliedBy"),
     ...pick("consumedAt"),
     ...pick("supersededBy"),
     ...pick("supersededReason"),
@@ -238,9 +266,10 @@ function viewOf(
 ): Record<string, unknown> {
   const now = ctx.deps.now();
   const { entry, dir } = located;
+  const ids = idsShownTo(ctx);
   if (located.action !== undefined) {
     const row = (record as ActionDecisionRow | undefined) ?? located.action;
-    return actionDecisionView(row, entry.id, now, who.textOf(entry, dir, row));
+    return actionDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row));
   }
   const row = (record as PendingApproval | undefined) ?? located.record;
   return decisionView(
@@ -248,6 +277,7 @@ function viewOf(
     entry.id,
     ctx.access.canReadContent(entry.id),
     now,
+    ids,
     who.textOf(entry, dir, row as never),
   );
 }
@@ -292,6 +322,7 @@ const list: V1Handler = async (ctx) => {
   }
   const now = ctx.deps.now();
   const who = decidedByReader(ctx);
+  const ids = idsShownTo(ctx);
   // One harness when the query names one the caller may read; a harness the caller may not
   // read answers as one with nothing pending, never a refusal that says it exists.
   const hint = ctx.query["harness"];
@@ -317,13 +348,13 @@ const list: V1Handler = async (ctx) => {
         continue;
       }
       rows.push(
-        decisionView(record, entry.id, content, now, who.textOf(entry, dir, record as never)),
+        decisionView(record, entry.id, content, now, ids, who.textOf(entry, dir, record as never)),
       );
     }
     const actions = readActionDecisions(dir);
     if (actions.state === "present") {
       for (const row of actions.rows) {
-        rows.push(actionDecisionView(row, entry.id, now, who.textOf(entry, dir, row)));
+        rows.push(actionDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row)));
       }
     }
   }
@@ -430,10 +461,9 @@ function refusalOf(
       return new V1Error({
         status: 409,
         code: "conflict",
-        reason: "approvers_unsynced",
-        message:
-          "This harness's list of who may decide is not in place, so nothing is decided here until it is.",
-        remedy: "Run `crewhaus access sync`, then decide again.",
+        reason: APPROVERS_UNSYNCED.reason,
+        message: APPROVERS_UNSYNCED.message,
+        remedy: APPROVERS_UNSYNCED.remedy,
         details,
       });
     case "invalid":
@@ -484,23 +514,6 @@ function refusalOf(
   }
 }
 
-/**
- * Whether the harness's own list of who may decide stands where Home's access records say
- * it must: a harness Home governs is decided only while its list is present, read fresh,
- * so nothing it holds or lacks lets a request be decided as if one person owned it.
- */
-function approversHeld(ctx: V1Context, located: Located): boolean {
-  let governed = false;
-  try {
-    const read = ctx.deps.home.signIn.snapshot();
-    governed =
-      read.state === "present" && read.snapshot.governed.some((row) => row.id === located.entry.id);
-  } catch {
-    return false;
-  }
-  return !governed || createApproverReader()(located.dir).state === "present";
-}
-
 /** A decision on a governed harness whose list of who may decide is not in place. */
 const UNSYNCED: Settled = { outcome: "unsynced", record: null };
 
@@ -536,7 +549,9 @@ function decisionCommand(
       target: `${located.entry.id}/decision/${idOf(located)}`,
       ledger: { harness: located.dir },
       effect: async () => {
-        const answer = approversHeld(ctx, located) ? await run(ctx, located) : UNSYNCED;
+        const answer = homeListInPlace(ctx.deps, located.entry, located.dir)
+          ? await run(ctx, located)
+          : UNSYNCED;
         return { settle: settleOf(answer.outcome), value: answer };
       },
     });
@@ -560,6 +575,7 @@ function decisionCommand(
                 located.entry.id,
                 ctx.access.canReadContent(located.entry.id),
                 ctx.deps.now(),
+                idsShownTo(ctx),
               ),
             }
           : {}),

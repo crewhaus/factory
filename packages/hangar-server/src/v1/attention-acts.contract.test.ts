@@ -78,13 +78,16 @@ async function harness(
   opts: { approvals?: unknown[]; target?: string; bundle?: boolean } = {},
 ): Promise<{ id: string; dir: string }> {
   n += 1;
-  return home.harness(`acts-${n}`, {
+  const made = await home.harness(`acts-${n}`, {
     ...(opts.approvals !== undefined ? { approvals: opts.approvals as never } : {}),
     ...(opts.target !== undefined ? { target: opts.target as never } : {}),
     ...(opts.bundle === true
       ? { bundle: { entry: "agent.ts", specHash: "x", compiledWith: "0.9.0" } }
       : {}),
   });
+  // Its list of who may decide, as Home's reconcile sweep writes it.
+  await home.sync();
+  return made;
 }
 
 /** Write the harness's own list of who may approve, as an access change does. */
@@ -173,6 +176,7 @@ beforeAll(async () => {
   operator = await home.member("Olly", "operator");
   maintainer = await home.member("Mel", "maintainer");
   viewer = await home.member("Vic", "viewer");
+  await home.sync();
 }, 60_000);
 
 afterAll(async () => {

@@ -306,7 +306,17 @@ export type EventKind =
   // Non-conversational: `replayMessageHistory` ignores it, `--resume` is
   // unaffected, and readers that predate it skip it. Payload:
   // `KnowledgeReadPayload` below.
-  | "knowledge_read";
+  | "knowledge_read"
+  // That a person's profile notes were projected into this conversation
+  // (`people_projected`, one per projection), and that a slot was withheld
+  // (`people_withheld`). Ids, counts and closed reasons, never a note's
+  // words. Non-conversational: `replayMessageHistory` ignores them,
+  // `--resume` is unaffected, and readers that predate them skip them. A
+  // conversation holding a `people_projected` line is people-touched
+  // ({@link isPeopleTouched}): nothing shared or derived is made from it.
+  // Payloads: `PeopleProjectedPayload`, `PeopleWithheldPayload` below.
+  | "people_projected"
+  | "people_withheld";
 
 /**
  * Payload for the `wiki_write` event kind (0.3.0 design §9): which article
@@ -922,3 +932,31 @@ export type KnowledgeReadPayload = {
   readonly more?: number;
   readonly status: KnowledgeReadStatus;
 };
+
+/**
+ * Payload of a `people_projected` line: one projection of a person's profile notes into the
+ * conversation, by reference. Ids, counts and closed values, never a note's words.
+ */
+export type PeopleProjectedPayload = {
+  readonly projectionId: string;
+  readonly slot: string;
+  readonly kind: string;
+  /** The grant the projection ran under (`pgr_…`), and its revision. */
+  readonly grant: string;
+  readonly rev: number;
+  readonly purpose: string;
+  readonly claimRefs: readonly string[];
+  readonly withheld: { readonly count: number; readonly reasons: readonly string[] };
+  readonly chars: number;
+};
+
+/** Payload of a `people_withheld` line: a slot that was not filled, and why, by code. */
+export type PeopleWithheldPayload = { readonly slot: string; readonly reason: string };
+
+/**
+ * Whether a conversation used a person's profile: true iff any of its events is a
+ * `people_projected` line. Typed by `kind` alone, so any parsed session log passes it.
+ */
+export function isPeopleTouched(events: ReadonlyArray<{ readonly kind?: unknown }>): boolean {
+  return events.some((event) => event.kind === "people_projected");
+}

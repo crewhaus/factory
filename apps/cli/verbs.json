@@ -6714,6 +6714,10 @@
               "takesValue": true
             },
             {
+              "name": "expect",
+              "takesValue": true
+            },
+            {
               "name": "json",
               "takesValue": false
             },
@@ -8069,6 +8073,10 @@
             {
               "name": "dry-run",
               "takesValue": false
+            },
+            {
+              "name": "expect",
+              "takesValue": true
             }
           ]
         }
@@ -10018,6 +10026,10 @@
         {
           "name": "force-unverified",
           "takesValue": false
+        },
+        {
+          "name": "include-people",
+          "takesValue": false
         }
       ]
     },
@@ -11276,6 +11288,10 @@
               "takesValue": true
             },
             {
+              "name": "include-people",
+              "takesValue": false
+            },
+            {
               "name": "into",
               "takesValue": true
             },
@@ -11332,6 +11348,10 @@
             {
               "name": "include",
               "takesValue": true
+            },
+            {
+              "name": "include-people",
+              "takesValue": false
             },
             {
               "name": "into",
@@ -11392,6 +11412,10 @@
               "takesValue": true
             },
             {
+              "name": "include-people",
+              "takesValue": false
+            },
+            {
               "name": "into",
               "takesValue": true
             },
@@ -11450,6 +11474,10 @@
               "takesValue": true
             },
             {
+              "name": "include-people",
+              "takesValue": false
+            },
+            {
               "name": "into",
               "takesValue": true
             },
@@ -11506,6 +11534,10 @@
         {
           "name": "include",
           "takesValue": true
+        },
+        {
+          "name": "include-people",
+          "takesValue": false
         },
         {
           "name": "into",

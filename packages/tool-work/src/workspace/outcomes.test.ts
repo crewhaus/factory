@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { ensureDigestKey, rotateDigestKey } from "@crewhaus/control-records";
 import { outcomesLedger, readLedgerLines } from "../work-items/delivery";
 import {
   effectiveWorkState,
@@ -339,6 +340,31 @@ describe("one webhook delivery", () => {
       expect(JSON.stringify(line)).not.toContain("delivery-1");
       // A second delivery that says the same thing writes nothing either.
       expect(await t.apply("delivery-2", payload(t))).toEqual({ wrote: false, moved: false });
+    },
+    SLOW,
+  );
+
+  test(
+    "is applied once across a replaced harness digest key",
+    async () => {
+      const t = await delivered();
+      const open = { state: "open", merged: false, merged_at: null };
+      const review = (state: string) => ({
+        ...payload(t, open),
+        action: "submitted",
+        review: { state },
+      });
+      expect((await t.apply("delivery-a", review("approved"))).wrote).toBe(true);
+      expect((await t.apply("delivery-b", review("changes_requested"))).wrote).toBe(true);
+      // A person's erasure replaces the harness's digest key.
+      expect((await ensureDigestKey(t.b.dir)).state).toBe("present");
+      expect(await rotateDigestKey(t.b.dir)).toEqual({ rotated: true });
+      // The first delivery, seen again, is still the one it was: the later review stands.
+      expect(await t.apply("delivery-a", review("approved"))).toEqual({
+        wrote: false,
+        moved: false,
+      });
+      expect(readOutcomes(t.b.dir).get(t.wi)?.review).toBe("changes-requested");
     },
     SLOW,
   );

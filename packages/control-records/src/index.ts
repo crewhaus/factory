@@ -42,6 +42,12 @@ export {
   listClaims,
 } from "./ledger";
 export { type DropAnswer, dropSegmentsBefore } from "./retention";
+export {
+  type TouchedLayout,
+  type TouchedSessions,
+  readTouchedSessions,
+  touchedUndetermined,
+} from "./people";
 export { type IoTap, _setIoTapForTest } from "./io";
 export { appendRecord, openRecordFd, readAt, readRecordFile } from "./io";
 export { CHUNK_BYTES } from "./lines";
@@ -101,6 +107,7 @@ export {
   ensureDigestKey,
   keyedDigest,
   readDigestKey,
+  rotateDigestKey,
   LOCAL_ACTOR_LABEL,
   RUN_SUBJECT_LABEL,
   storedLocalActor,

@@ -331,9 +331,12 @@ export function parseSupersedeClaim(
   };
 }
 
-/** Whether a record's supersede withdrew it (its run was cancelled), rather than replaced it. */
+/**
+ * Whether a record's supersede withdrew it (its run was cancelled, or the person it was
+ * about was erased), rather than replaced it: nothing is asked in its place.
+ */
 export function wasWithdrawn(record: Pick<PendingApproval, "supersededReason">): boolean {
-  return record.supersededReason === "run-cancelled";
+  return record.supersededReason === "run-cancelled" || record.supersededReason === "people-erased";
 }
 
 /** A consume claim's record, or why it is not one. */
@@ -560,7 +563,12 @@ export function foldWithClaims(
 
 export type ApprovalsFileRead =
   | { readonly state: "absent" }
-  | { readonly state: "read"; readonly objects: readonly unknown[] }
+  | {
+      readonly state: "read";
+      readonly objects: readonly unknown[];
+      /** Every non-empty line, as written. */
+      readonly lines: readonly string[];
+    }
   | {
       readonly state: "unreadable";
       readonly path: string;
@@ -596,15 +604,17 @@ export function readApprovalsFile(rootDir: string): ApprovalsFileRead {
     closeSync(opened.fd);
   }
   const objects: unknown[] = [];
+  const lines: string[] = [];
   for (const line of text.split("\n")) {
     if (line.trim() === "") continue;
+    lines.push(line);
     try {
       objects.push(JSON.parse(line));
     } catch {
       // A torn or foreign line: a reader never aborts on one.
     }
   }
-  return { state: "read", objects };
+  return { state: "read", objects, lines };
 }
 
 export type ReadOnlyFold = {

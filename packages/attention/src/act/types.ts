@@ -13,6 +13,7 @@ import type {
   ErrorCode,
   ReceiptVia,
 } from "@crewhaus/control-contract";
+import type { ApproverRead } from "@crewhaus/control-records";
 import type { DecisionActor, Decisions } from "@crewhaus/control-service";
 
 /** Why an act was refused, in the API's words. */
@@ -61,6 +62,11 @@ export type StartAnswer =
 export type ActDeps = {
   readonly decisions: Decisions;
   readonly now: () => number;
+  /**
+   * Who may decide on a harness, as the head decides it: Home passes the reader its decision
+   * service decides with. Absent: the harness's approver projection, read now.
+   */
+  readonly approvers?: (harnessDir: string) => ApproverRead;
   /** Settle a review entry, claimed, with the adjudicating rating when the verdict is one. */
   readonly reviewWriter: (request: {
     readonly dir: string;

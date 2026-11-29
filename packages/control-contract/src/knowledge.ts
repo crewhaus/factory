@@ -322,7 +322,12 @@ export type KnowledgeRunUsage =
 // Erasure
 // ---------------------------------------------------------------------------
 
-/** The stores that can erase a person's data. */
+/**
+ * The stores that can erase a person's data. The first six are the knowledge erasure's; the
+ * person erasure also removes a conversation's own files (`sessions`), its approval
+ * requests (`rendezvous`), its retention pins (`pins`) and the harness's people records
+ * (`people-records`).
+ */
 export const ERASURE_STORES = deepFreeze([
   "memory",
   "wiki",
@@ -330,6 +335,10 @@ export const ERASURE_STORES = deepFreeze([
   "trash",
   "summaries",
   "shared",
+  "sessions",
+  "rendezvous",
+  "pins",
+  "people-records",
 ] as const);
 
 export type ErasureStore = (typeof ERASURE_STORES)[number];

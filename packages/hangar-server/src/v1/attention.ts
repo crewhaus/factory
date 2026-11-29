@@ -213,7 +213,11 @@ function youOf(ctx: V1Context, scope: Scope, items: readonly AttentionItem[]): A
       ),
     ),
   ];
-  const deps = { decisions: ctx.deps.control.decisions, now: ctx.deps.now };
+  const deps = {
+    decisions: ctx.deps.control.decisions,
+    now: ctx.deps.now,
+    approvers: ctx.deps.control.approvers,
+  };
   const actor = actorOf(ctx);
   return scope.harnesses
     .filter(({ entry }) => about.has(entry.id))

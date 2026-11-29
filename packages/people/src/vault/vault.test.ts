@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
+import { DOMAIN, aesKey, bytesOf, hmacHex, keyCheck, open, personKeyAad } from "./crypto";
 import { VaultError } from "./files";
 import {
   OWNER,
@@ -159,6 +160,124 @@ describe("round trips", () => {
     const err = await failure(() => vault.readClaims(psn));
     expect(err.code).toBe("tampered");
     expect(err.message).toContain("A sealed note");
+  });
+});
+
+describe("a sealed file binds its revision", () => {
+  /** The file with its outer revision moved by one, its sealed bytes unchanged. */
+  function bumpRev(file: string): void {
+    const value = JSON.parse(readFileSync(file, "utf8")) as { rev: number };
+    writeFileSync(file, `${JSON.stringify({ ...value, rev: value.rev + 1 })}\n`);
+  }
+
+  test("the profile record at another revision does not open", async () => {
+    const { vault, root } = await readyVault();
+    const psn = await person(vault);
+    expect((await vault.readPerson<{ label: string }>(psn)).data.label).toBe("Sam");
+    bumpRev(join(spaceDir(root), "persons", psn, "person.sealed"));
+    const err = await failure(() => vault.readPerson(psn));
+    expect(err.code).toBe("tampered");
+    expect(err.message).toContain("A sealed person of profile");
+  });
+
+  test("the rejected set at another revision does not open", async () => {
+    const { vault, root } = await readyVault();
+    const psn = await person(vault);
+    await vault.write(async (w) => w.writeRejected(psn, [{ fp: "ab", claim: mintId("pcl") }]));
+    expect(await vault.readRejected(psn)).toHaveLength(1);
+    bumpRev(join(spaceDir(root), "persons", psn, "rejected.sealed"));
+    const err = await failure(() => vault.readRejected(psn));
+    expect(err.code).toBe("tampered");
+    expect(err.message).toContain("A sealed rejected of profile");
+  });
+});
+
+describe("the space key is only an HKDF base", () => {
+  const liveKey = (secrets: Map<string, string>): Uint8Array =>
+    bytesOf([...secrets.values()][0] as string) as Uint8Array;
+
+  test("the key check is not an HMAC under the raw space key", async () => {
+    const { root, secrets } = await readyVault();
+    const meta = JSON.parse(readFileSync(join(root, "vault.json"), "utf8")) as {
+      home: string;
+      kekCheck: string;
+    };
+    const raw = liveKey(secrets.items);
+    expect(meta.kekCheck).toBe(await keyCheck(raw, meta.home, 1));
+    const direct = await crypto.subtle.importKey(
+      "raw",
+      raw,
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    expect(meta.kekCheck).not.toBe(await hmacHex(direct, `${DOMAIN}/kek-check|${meta.home}|1`));
+  });
+
+  test("a person key does not open with AES-GCM under the raw space key", async () => {
+    const { vault, root, secrets } = await readyVault();
+    const psn = await person(vault);
+    const space = readdirSync(join(root, "spaces"))[0] as string;
+    const wrapped = JSON.parse(
+      readFileSync(join(spaceDir(root), "persons", psn, "key.json"), "utf8"),
+    ) as { iv: string; ct: string; kekVersion: number };
+    const opened = await open(
+      await aesKey(liveKey(secrets.items)),
+      wrapped,
+      personKeyAad(space, psn, wrapped.kekVersion),
+    );
+    expect(opened).toBeUndefined();
+    // The vault itself still opens it.
+    expect((await vault.readPerson<{ label: string }>(psn)).data.label).toBe("Sam");
+  });
+});
+
+describe("the grants a person has, and the copies kept with people records", () => {
+  test("grantsOf reads ids only, tolerates an absent directory, and passes over a bad name", async () => {
+    const { vault, root } = await readyVault();
+    const psn = await person(vault);
+    expect(vault.grantsOf(psn)).toEqual({ grants: [], unread: 0 });
+    const pgr = mintId("pgr");
+    mkdirSync(join(root, "grants"), { recursive: true });
+    writeFileSync(
+      join(root, "grants", `${pgr}.json`),
+      JSON.stringify({ pgr, person: psn, harness: "hrn_00000000000000a1", purposes: ["x"] }),
+    );
+    writeFileSync(join(root, "grants", "not-a-grant.json"), "{}");
+    writeFileSync(join(root, "grants", `${mintId("pgr")}.json`), "not json");
+    expect(vault.grantsOf(psn)).toEqual({
+      grants: [{ pgr, person: psn, harness: "hrn_00000000000000a1" }],
+      unread: 1,
+    });
+    expect(vault.grantsOf(mintId("psn")).grants).toEqual([]);
+    await vault.write(async (w) =>
+      w.removeGrant({ pgr, person: psn, harness: "hrn_00000000000000a1" }),
+    );
+    expect(existsSync(join(root, "grants", `${pgr}.json`))).toBe(false);
+    // Removing it again is done.
+    await vault.write(async (w) =>
+      w.removeGrant({ pgr, person: psn, harness: "hrn_00000000000000a1" }),
+    );
+  });
+
+  test("a copy kept with people records is recorded without the key, and never where no vault is", async () => {
+    const { root, secrets } = await readyVault();
+    const locked = mustOpen({ root, secrets: { ...secrets, get: async () => null } });
+    expect(
+      await locked.appendRetained({
+        at: "2026-11-20T00:00:00.000Z",
+        kind: "backup",
+        hrn: "hrn_00000000000000a1",
+      }),
+    ).toBe(true);
+    expect(locked.readRetained()).toEqual([
+      { v: 1, at: "2026-11-20T00:00:00.000Z", kind: "backup", hrn: "hrn_00000000000000a1" },
+    ]);
+    const none = mustOpen({ root: join(tempDir(), "people"), secrets });
+    expect(await none.appendRetained({ at: "2026-11-20T00:00:00.000Z", kind: "archive" })).toBe(
+      false,
+    );
+    expect(existsSync(none.root)).toBe(false);
   });
 });
 

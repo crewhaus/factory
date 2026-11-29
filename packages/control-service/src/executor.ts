@@ -242,6 +242,12 @@ export type AreaRuntime = {
    * dispatched without asking the head for a supervisor.
    */
   readonly unsupervised?: readonly string[];
+  /**
+   * Kinds whose receipts are in Home's workspace ledger and whose target is no harness (a
+   * person, the vault): recovery gives their executor and reconciler Home's root as
+   * `harnessDir`. Each must also be `unsupervised`.
+   */
+  readonly workspace?: readonly string[];
   /** Checks every activation passes; the core's protected-environment gate runs first. */
   readonly activationGates?: readonly ActivationGate[];
   /** What the area ends when a harness is retired, run in composition order. */

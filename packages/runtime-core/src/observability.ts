@@ -1006,6 +1006,9 @@ const WATCHME_MIRRORED_KIND_RECORD: Readonly<Record<EventKind, true>> = {
   verdict: true,
   // Which knowledge items a tool call returned, by reference (`./knowledge-usage`).
   knowledge_read: true,
+  // Ids and counts of a profile's use in the conversation, never a note's words.
+  people_projected: true,
+  people_withheld: true,
 };
 export const WATCHME_MIRRORED_KINDS: ReadonlySet<string> = new Set(
   Object.keys(WATCHME_MIRRORED_KIND_RECORD),

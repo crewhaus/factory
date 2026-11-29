@@ -684,6 +684,8 @@ export const RETIRE_SCHEMA: ParseArgsSchema = {
     { name: "stop", takesValue: false },
     // Proceed past a tampered audit chain, a failed evidence bundle or a failed revoker.
     { name: "force-unverified", takesValue: false },
+    // Keep the people records in the backup and in the archived state.
+    { name: "include-people", takesValue: false },
   ],
 };
 
@@ -733,6 +735,7 @@ export const KNOWLEDGE_ERASE_SCHEMA: ParseArgsSchema = {
     { name: "shared", takesValue: true },
     { name: "yes", takesValue: false },
     { name: "confirm", takesValue: true },
+    { name: "expect", takesValue: true },
     ...KNOWLEDGE_READ_FLAGS,
   ],
 };
@@ -1436,6 +1439,8 @@ export const STATE_SCHEMA: ParseArgsSchema = {
     { name: "out", short: "o", takesValue: true },
     { name: "exclude", takesValue: true },
     { name: "include", takesValue: true },
+    // Keep the people records and the conversations that used a profile.
+    { name: "include-people", takesValue: false },
     // restore
     { name: "into", takesValue: true },
     { name: "merge", takesValue: true },

@@ -4,15 +4,16 @@
  * existing file is never replaced without force.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { OpenVaultOptions } from "@crewhaus/people/vault";
 import { sha256Hex } from "@crewhaus/people/vault";
 import { fixture, ok, removeTempDirs } from "./test-helpers";
 
 afterAll(removeTempDirs);
 
-async function profile() {
-  const f = await fixture();
+async function profile(extra: Partial<OpenVaultOptions> = {}) {
+  const f = await fixture(extra);
   const psn = ok(await f.admin.createPerson({ kind: "personal", label: "Sam" })).person;
   ok(
     await f.admin.addClaim(psn, {
@@ -116,5 +117,35 @@ describe("export", () => {
     ok(await admin.writeExport(psn, { summary: true }, { path: out }));
     expect(existsSync(`${out}.txt`)).toBe(true);
     expect(readFileSync(`${out}.txt`, "utf8")).toContain("- [comm] Prefers short updates.");
+  });
+
+  test("a target that fails removes this call's other file, and the export stays recorded", async () => {
+    let out = "";
+    const { admin, psn, hangarRoot, vault } = await profile({
+      // The moment the export is recorded, something takes the summary's name.
+      observe: (event) => {
+        if (out !== "" && event.op === "write" && event.file.endsWith("exports.jsonl")) {
+          mkdirSync(`${out}.txt`);
+        }
+      },
+    });
+    out = join(hangarRoot, "..", "half.json");
+    const refused = await admin.writeExport(psn, { summary: true }, { path: out });
+    expect(refused).toEqual(expect.objectContaining({ ok: false, reason: "out" }));
+    expect(existsSync(out)).toBe(false);
+    expect(statSync(`${out}.txt`).isDirectory()).toBe(true);
+    expect(vault.readExports(psn)).toHaveLength(1);
+  });
+
+  test("an export the vault cannot record writes no file", async () => {
+    const { admin, psn, hangarRoot, vaultRoot } = await profile();
+    const space = readdirSync(join(vaultRoot, "spaces"))[0] as string;
+    // A directory where the export would be recorded: the vault cannot append to it.
+    mkdirSync(join(vaultRoot, "spaces", space, "persons", psn, "exports.jsonl"));
+    const out = join(hangarRoot, "..", "unrecorded.json");
+    const refused = await admin.writeExport(psn, { summary: true }, { path: out });
+    expect(refused.ok).toBe(false);
+    expect(existsSync(out)).toBe(false);
+    expect(existsSync(`${out}.txt`)).toBe(false);
   });
 });

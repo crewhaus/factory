@@ -231,17 +231,24 @@ describe("how an item was used", () => {
     const home = tempDir();
     const ids = await seedHarness(dir);
     await memories(dir).annotate(ids.refunds, { category: "person" });
+    await ensureDigestKey(dir);
     await use(dir, "run_a", fact(ids.refunds));
     await buildShard({ harnessDir: dir, hrn: HRN, now, hangarRoot: home });
+    const handle = await new HarnessRead({ harnessDir: dir, hrn: HRN }).personalHandle(
+      ids.refunds,
+      "mem_",
+    );
     for (const read of [await list(dir), await list(dir, home)]) {
-      const row = read.items.find((i) => i.ref.localId === ids.refunds);
+      const row = read.items.find((i) => i.ref.localId === handle);
       expect([row?.category, row?.usage]).toEqual(["person", { runs: 0, recorded: false }]);
     }
-    // The index holds no use of it, only the row that offers to erase it.
-    expect(holding(home, ids.refunds).map((path) => basename(path))).toEqual(["items.jsonl"]);
-    // Asked about on its own, it is joined.
+    // The index holds no use of it, and not its own id: only the row, under its handle, that
+    // offers to erase it.
+    expect(holding(home, ids.refunds)).toEqual([]);
+    expect(holding(home, handle as string).map((path) => basename(path))).toEqual(["items.jsonl"]);
+    // Asked about on its own, under its handle, it is joined.
     const fold = await foldUsage(dir);
-    expect((await fold.usageOf(await named(dir, ids.refunds))).runs).toBe(1);
+    expect((await fold.usageOf(await named(dir, handle as string))).runs).toBe(1);
   });
 
   test("a store no run records, what is in the trash, and a customer's item are not recorded", async () => {

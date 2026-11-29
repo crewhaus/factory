@@ -18,12 +18,7 @@ import {
   type RunControlShape,
   SHAPE_RUN_CONTROLS,
 } from "@crewhaus/control-contract";
-import {
-  type Heartbeat,
-  readApproverProjection,
-  readHeartbeat,
-  readOperatorRecord,
-} from "@crewhaus/control-records";
+import { type Heartbeat, readHeartbeat, readOperatorRecord } from "@crewhaus/control-records";
 import {
   OVERVIEW_PROJECTION,
   RUN_ADAPTER_SHAPES,
@@ -128,8 +123,11 @@ export async function overviewOf(
     dir === undefined
       ? undefined
       : readModel(ctx.deps.hangarRoot, entry.id, dir, OVERVIEW_PROJECTION, now);
-  const projection = dir === undefined ? undefined : readApproverProjection(dir);
-  const owner = projection?.state === "present" ? projection.projection.owner : undefined;
+  // The owner as Home decides who may decide here, shown only by a name Home may give.
+  const projection = dir === undefined ? undefined : ctx.deps.control.approvers(dir);
+  const listed = projection?.state === "present" ? projection.projection.owner : undefined;
+  const ownerLabel = names.labelOf(listed, entry);
+  const owner = ownerLabel !== undefined ? listed : undefined;
   const records =
     model === undefined
       ? { operatorState: operatorStateOf(undefined, undefined) }
@@ -160,7 +158,6 @@ export async function overviewOf(
       areas[area] = { ...((areas[area] as object | undefined) ?? {}), [other.name]: shown };
     }
   }
-  const ownerLabel = names.labelOf(owner);
   const purpose = dir === undefined ? undefined : purposeOf(dir);
   return {
     id: entry.id,
