@@ -11,6 +11,7 @@
  */
 import { type IndexRead, projectionRel, readIndexRecord } from "@crewhaus/control-records";
 import type { AdvisorItem } from "@crewhaus/harness-advice/advisor";
+import { readAuthoritySnapshot } from "./authority-snapshot";
 import type { AdvisorFinding, AdvisorSnapshot, HarnessFacts } from "./types";
 
 /** The snapshot's name under each harness's folder in Home's index. */
@@ -127,7 +128,8 @@ export function readAdvisorSnapshot(hangarRoot: string, hrn: string): AdvisorSna
 }
 
 /**
- * A facts port that also answers each harness's Advisor snapshot from Home's index:
+ * A facts port that also answers each harness's Advisor snapshot, and its agreement
+ * snapshot, from Home's index:
  * `idOf` names the registered harness a directory is.
  */
 export function withAdvisorSnapshots(
@@ -141,6 +143,11 @@ export function withAdvisorSnapshots(
     advisorSnapshot: (dir) => {
       const hrn = idOf(dir);
       return hrn === undefined ? undefined : readAdvisorSnapshot(hangarRoot, hrn);
+    },
+    // The agreement's facts, kept beside the Advisor's by Home's sweep the same way.
+    authoritySnapshot: (dir) => {
+      const hrn = idOf(dir);
+      return hrn === undefined ? undefined : readAuthoritySnapshot(hangarRoot, hrn);
     },
   };
 }

@@ -92,6 +92,34 @@ describe("canonicalWorkspacePath", () => {
     expect(values("src/away").map((v) => v.outsideWorkspace === true)).toEqual([false, true]);
   });
 
+  test("an outside value carries the place it lands, its links followed, as a spelling", () => {
+    const away = realpathSync(mkdtempSync(path.join(tmpdir(), "perm-canonical-away-")));
+    try {
+      mkdirSync(path.join(away, "conf"));
+      writeFileSync(path.join(away, "conf", "settings.json"), "{}");
+      // A leaf link, a link to the directory above, and the place written out.
+      symlinkSync(path.join(away, "conf", "settings.json"), path.join(ws, "x.json"));
+      symlinkSync(path.join(away, "conf"), path.join(ws, "cfg"));
+      const place = path.join(away, "conf", "settings.json");
+      const leaf = values("x.json");
+      expect(leaf.map((v) => v.outsideWorkspace === true)).toEqual([false, true]);
+      expect(leaf[1]?.canonical).toEqual([]);
+      expect(leaf[1]?.spellings).toContain(place);
+      const parent = values("cfg/settings.json");
+      expect(parent.map((v) => v.outsideWorkspace === true)).toEqual([true]);
+      expect(parent[0]?.spellings).toContain(place);
+      expect(parent[0]?.spellings).toContain("cfg/settings.json");
+      // Written as a climb out of the workspace through the link: walked the way a tool walks it.
+      const climbed = values(`../${path.basename(away)}/conf/../conf/settings.json`);
+      expect(climbed.map((v) => v.outsideWorkspace === true)).toEqual([true]);
+      if (path.dirname(away) === path.dirname(ws)) expect(climbed[0]?.spellings).toContain(place);
+      // Each value has its own spellings: one outside value never takes another's place.
+      expect(values("../elsewhere")[0]?.spellings).not.toContain(place);
+    } finally {
+      rmSync(away, { recursive: true, force: true });
+    }
+  });
+
   test("an absolute path inside the workspace becomes workspace-relative", () => {
     const [v] = values(path.join(ws, "src", "app.ts"));
     expect(v?.canonical).toEqual(["src/app.ts", "./src/app.ts", path.join(ws, "src", "app.ts")]);

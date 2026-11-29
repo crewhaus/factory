@@ -18,6 +18,7 @@ import {
   ATTENTION_RESOLUTIONS,
   ATTENTION_SOURCE_KINDS,
   ATTENTION_STATES,
+  AUTHORITY_PRESET_IDS,
   CAUSE_KINDS,
   DECISION_CLASSES,
   DEFER_REASONS,
@@ -198,6 +199,7 @@ export const attentionMetrics = z
     resolutionByVia: z.array(viaRow),
     fallbacks: count,
     reasks: count,
+    avoidableAsks: count.nullable(),
     unreachable: z.array(harnessId).optional(),
   })
   .passthrough();
@@ -269,7 +271,73 @@ export const attentionMessages = z
   })
   .passthrough();
 
+// ---------------------------------------------------------------------------
+// The agreement (Setup › Authority)
+// ---------------------------------------------------------------------------
+
+const authorityClassView = z
+  .object({
+    class: z.string(),
+    label: z.string(),
+    policy: z.string().optional(),
+    policyText: z.string(),
+    limits: z.array(z.string()),
+    otherwise: z.string(),
+  })
+  .passthrough();
+
+export const authorityView = z
+  .object({
+    present: z.boolean(),
+    note: z.string(),
+    verb: z.string(),
+    policyRevision: z.string().optional(),
+    preset: z
+      .object({ id: z.string(), label: z.string(), describe: z.string() })
+      .passthrough()
+      .optional(),
+    rows: z.array(authorityClassView),
+    decisions: z.array(z.object({ class: z.string(), text: z.string() }).passthrough()),
+    checksOnThisComputer: z.boolean().nullable(),
+    conflicts: z.array(
+      z.object({ setting: z.string(), agreement: z.string(), class: z.string() }).passthrough(),
+    ),
+    fallbackNote: z.string(),
+    you: z.object({ edit: z.boolean() }).passthrough().optional(),
+  })
+  .passthrough();
+
+export const authorityPreviewRequest = z
+  .object({ preset: z.enum(AUTHORITY_PRESET_IDS).optional() })
+  .strict();
+
+const authorityPreviewRow = z
+  .object({
+    rule: z.object({ type: z.string(), pattern: z.string() }).passthrough(),
+    class: z.string(),
+    source: z.literal("agreement"),
+    allows: z.string(),
+    overrides: z.array(z.string()).optional(),
+    overriddenBy: z.array(z.string()).optional(),
+  })
+  .passthrough();
+
+export const authorityPreview = z
+  .object({
+    present: z.boolean(),
+    note: z.string(),
+    verb: z.string(),
+    preset: z.string().optional(),
+    rows: z.array(authorityPreviewRow),
+    conflicts: z.array(z.object({ setting: z.string(), agreement: z.string() }).passthrough()),
+    notes: z.array(z.string()),
+  })
+  .passthrough();
+
 export const ATTENTION_SCHEMAS = {
+  authorityPreview,
+  authorityPreviewRequest,
+  authorityView,
   attentionActed,
   attentionAssignRequest,
   attentionDeferRequest,

@@ -92,6 +92,22 @@ function delegationCeilingOf(ir: unknown): {
   return { delegation: { ...(ceiling as Record<string, unknown>) } };
 }
 
+/**
+ * The build's decision policy as the deployment record keeps it: `{decisionPolicy}` when
+ * the spec declares `permissions.authority` or `permissions.decisions`, nothing when it
+ * declares neither. Home, the CLI and the attention producers read the ACTIVE agreement
+ * from here, without lowering a saved spec.
+ */
+function decisionPolicyOf(ir: unknown): {
+  readonly decisionPolicy?: Readonly<Record<string, unknown>>;
+} {
+  const permissions = (ir as { permissions?: { decisionPolicy?: unknown } } | undefined)
+    ?.permissions;
+  const policy = permissions?.decisionPolicy;
+  if (typeof policy !== "object" || policy === null) return {};
+  return { decisionPolicy: { ...(policy as Record<string, unknown>) } };
+}
+
 export type CompileRecordAnswer =
   | { readonly recorded: true; readonly id: string; readonly digest: string }
   | { readonly recorded: false; readonly reason: string };
@@ -158,6 +174,8 @@ export async function recordCompiledBundle(
     policyRevision: policyRevision(ir),
     // The agreement's delegation ceiling, read later from the active record only.
     ...delegationCeilingOf(ir),
+    // The agreement's decision policy, read later from the active record the same way.
+    ...decisionPolicyOf(ir),
     ...(intent !== undefined ? { intentDigest: intent } : {}),
     preparedAt: new Date(now()).toISOString(),
   });

@@ -43,6 +43,7 @@ export {
 export {
   type InboundContent,
   type RunScope,
+  currentRedrive,
   currentSubject,
   runWithScope,
   withInboundContent,

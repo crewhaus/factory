@@ -26,6 +26,7 @@ import type { HomePorts } from "../sweeps";
 import type { HomeAreaRuntime } from "./areas";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
+import { DECISION_FALLBACKS_SWEEP } from "./fallbacks";
 import { fleetSnapshot } from "./lists";
 import { harnessOf, liveDirOr409 } from "./resolve";
 import { acceptedAnswer, submitCommand } from "./submit";
@@ -435,6 +436,8 @@ export const DELEGATION_HANDLERS: Readonly<Record<string, V1Handler>> = {
 /** The delegation area's slot in Home. */
 export const HOME_DELEGATION: HomeAreaRuntime = {
   area: "delegation",
-  sweeps: [DELEGATIONS_SWEEP],
+  // The agreement's fallbacks run beside the delegation rules: both settle a decision
+  // no person answered, as the scheduler, under the harness's lease.
+  sweeps: [DELEGATIONS_SWEEP, DECISION_FALLBACKS_SWEEP],
   handlers: DELEGATION_HANDLERS,
 };

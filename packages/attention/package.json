@@ -20,6 +20,7 @@
     "@crewhaus/deployment-controller": "workspace:*",
     "@crewhaus/feedback-distill": "workspace:*",
     "@crewhaus/harness-advice": "workspace:*",
+    "@crewhaus/permission-engine": "workspace:*",
     "@crewhaus/preflight": "workspace:*",
     "@crewhaus/session-store": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*"

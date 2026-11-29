@@ -114,6 +114,7 @@ import {
 } from "@crewhaus/model-router";
 import {
   BUILTIN_DEFAULT_RULES,
+  type DecisionPolicyLiteral,
   type JustificationJudge,
   type PermissionMode,
   type PermissionRule,
@@ -173,6 +174,7 @@ import {
 import {
   type ApprovalPlace,
   type ApprovalToPersist,
+  type FilePendingApprovalStore,
   type PendingApproval,
   type PendingApprovalStore,
   type SessionStore,
@@ -236,9 +238,9 @@ import {
   deniedByPhrase,
   reboundToParkingRun,
   refusedPhrase,
-  requiredClassFor,
   withdrawOnCancel,
 } from "./decision-binding";
+import { dueFallbackApplied, fallbackDenial, stampsAtPark } from "./decision-policy";
 import { createMemoryEventLog, createMemorySessionStore } from "./ephemeral";
 import { type ExitRatingFeedback, FEEDBACK_EVENT_KIND, runExitRating } from "./exit-rating";
 import { type JsonSchemaLike, flattenUnionToObject } from "./flatten-union";
@@ -875,6 +877,13 @@ export {
 } from "@crewhaus/session-store";
 // 0.9.0 (#507, #513) — the class a parked call needs, from the tool's own facts.
 export { requiredClassFor } from "./decision-binding";
+export {
+  classOfTool,
+  dueFallbackApplied,
+  parkStamps,
+  requiredClassOf,
+  stampsAtPark,
+} from "./decision-policy";
 
 /**
  * How long after an operator's DECISION a grant may still satisfy a call the
@@ -3349,9 +3358,17 @@ export type RunChatLoopOptions = {
       // the checks a grant must pass where its call runs; without it a grant is
       // checked here and spent once per process only. `supersedeRun` withdraws
       // what a cancelled run waits on.
-      Partial<Pick<PendingApprovalStore, "consume" | "supersedeRun">>;
+      Partial<Pick<PendingApprovalStore, "consume" | "supersedeRun">> &
+      // 0.9.0 (#517) — OPTIONAL: applies the agreement's fallback to a request nobody
+      // decided in time (`decision-policy.ts`).
+      Partial<Pick<FilePendingApprovalStore, "applyFallback">>;
     readonly notify?: (approval: PendingApproval) => Promise<void>;
     readonly surface?: string;
+    /**
+     * 0.9.0 (#517) — the agreement's decision policy, as the compiled bundle's literal
+     * (`renderDecisionPolicyField`) or `crewhaus run` passes it: what a park stamps.
+     */
+    readonly policy?: DecisionPolicyLiteral;
   };
 };
 
@@ -7472,6 +7489,8 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
             ),
           );
         }
+        // 0.9.0 (#517) — a request nobody decided by its deadline gets its fallback first.
+        existing = await dueFallbackApplied(existing, approvals.store);
         // 0.7.1 — A GRANT COVERS THE PLACE IT WAS MADE FOR. The record is
         // keyed on the input, but a symlink moved since the park (by any
         // allowed call in the resumed turn) sends the same input somewhere
@@ -7702,9 +7721,11 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
           approved = false;
           // 0.9.0 — fixed text naming a role: no text a deciding surface recorded
           // reaches the model.
-          denialMessage = `tool denied: \`${tu.name}\` approval ${existing.id} was denied by ${deniedByPhrase(
-            existing.requiredClass,
-          )}.`;
+          denialMessage =
+            fallbackDenial(existing, tu.name) ??
+            `tool denied: \`${tu.name}\` approval ${existing.id} was denied by ${deniedByPhrase(
+              existing.requiredClass,
+            )}.`;
         }
         // No decision yet. Reuse an existing pending record for this key
         // (idempotent re-park across resumed runs) or persist a fresh one,
@@ -7720,6 +7741,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
         parkCall = async ({ movedFrom, reuse, places, refused }) => {
           // A fresh park records who may decide it and what a grant on it is
           // good for; the store seals the binding's keyed part as it writes it.
+          const parkedAt = new Date().toISOString();
           const park: ApprovalToPersist | null =
             reuse !== null
               ? null
@@ -7735,8 +7757,8 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
                   runId: bus.runId,
                   sessionId,
                   surface: approvalSurface,
-                  createdAt: new Date().toISOString(),
-                  requiredClass: requiredClassFor(tool),
+                  createdAt: parkedAt,
+                  ...stampsAtPark(tool, subject, approvals.policy, parkedAt),
                   binding: await bindingFor({ runContext, sessionId, tool, operativeInput }),
                 };
           if (park !== null) await approvals.store.persist(park);

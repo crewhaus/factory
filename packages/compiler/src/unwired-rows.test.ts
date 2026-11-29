@@ -119,8 +119,27 @@ describe("unwiredRows", () => {
     expect(older.filter((path) => path.startsWith("compaction"))).toEqual([]);
   });
 
-  test("a shape with no rows answers empty", () => {
-    expect(unwiredRows("cli")).toEqual([]);
+  test("a shape whose only row is a question's deadline answers just that row", () => {
+    // No loop parks a question yet, so every shape that parks a call carries this one row.
+    expect(unwiredRows("cli").map((r) => r.path)).toEqual([
+      "permissions.decisions.questions.deadline",
+      "permissions.decisions.questions.if_unanswered",
+    ]);
+  });
+
+  test("a question's deadline warns on a local build and is met by a Worker build, which refuses every ask", () => {
+    const yaml = `${ABSENT_CORPUS.cli}permissions:\n  decisions:\n    questions:\n      deadline: 2h\n      if_unanswered: stop\n`;
+    const spec = parseSpec(yaml);
+    const questionPaths = (warnings: ReadonlyArray<{ code: string; path: string }>) =>
+      warnings
+        .filter((w) => w.code === "accepted-but-unwired")
+        .map((w) => w.path)
+        .filter((path) => path.startsWith("permissions.decisions.questions."));
+    expect(questionPaths(collectCompileWarnings(spec))).toEqual([
+      "permissions.decisions.questions.deadline",
+      "permissions.decisions.questions.if_unanswered",
+    ]);
+    expect(questionPaths(collectCompileWarnings(spec, { emitAs: "cf-worker" }))).toEqual([]);
   });
 
   test("a Cloudflare Worker build adds the cli edge's compaction rows; workflow and graph keep their own", () => {
@@ -395,7 +414,13 @@ describe("permissions.ask_mode on pipeline", () => {
   const yaml = `${ABSENT_CORPUS.pipeline}permissions:\n  ask_mode: deny\n`;
 
   test("has no unused-setting row: the eval entry reads it", () => {
-    expect(unwiredRows("pipeline").filter((r) => r.path.startsWith("permissions"))).toEqual([]);
+    expect(
+      unwiredRows("pipeline").filter(
+        (r) =>
+          r.path.startsWith("permissions") &&
+          !r.path.startsWith("permissions.decisions.questions."),
+      ),
+    ).toEqual([]);
   });
 
   test("an eval-harness build renders it, and the only warning is the informational note", () => {

@@ -89,6 +89,13 @@ export type RunScope = {
    * `parent` of its own; later ones record it as their `parent`.
    */
   readonly runId?: string;
+  /**
+   * The approval (`appr_…`) whose parked call this work re-drives, named by the library
+   * that re-drives it once the approval is granted. Read with {@link currentRedrive}; it
+   * never goes on a context. While its harness is paused, a loop is admitted on a grant
+   * only when this names that grant's approval.
+   */
+  readonly redrives?: string;
 };
 
 /** Shared and mutable, like {@link InboundSlot}: the first context takes it. */
@@ -107,6 +114,7 @@ type RunFields = {
   readonly continues?: ContinuesSlot;
   readonly subject?: string;
   readonly runId?: RunIdSlot;
+  readonly redrives?: string;
 };
 
 type AmbientStore = { readonly inbound?: InboundSlot; readonly run?: RunFields };
@@ -163,6 +171,7 @@ export function runWithScope<T>(scope: RunScope, fn: () => T): T {
     ...(scope.workItem !== undefined ? { workItem: scope.workItem } : {}),
     ...(scope.continues !== undefined ? { continues: { id: scope.continues, taken: false } } : {}),
     ...(scope.subject !== undefined ? { subject: scope.subject } : {}),
+    ...(scope.redrives !== undefined ? { redrives: scope.redrives } : {}),
     ...(scope.runId !== undefined
       ? {
           runId: {
@@ -183,6 +192,14 @@ export function runWithScope<T>(scope: RunScope, fn: () => T): T {
  */
 export function currentSubject(): string | undefined {
   return ambient().getStore()?.run?.subject;
+}
+
+/**
+ * The approval whose parked call the current scope re-drives (`RunScope.redrives`), or
+ * `undefined` with none. Reading takes nothing: every caller in the scope sees the same id.
+ */
+export function currentRedrive(): string | undefined {
+  return ambient().getStore()?.run?.redrives;
 }
 
 /** The lineage a new context takes from the current scope. */

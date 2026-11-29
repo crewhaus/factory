@@ -58,20 +58,22 @@ const PINNED: Readonly<Record<string, readonly [controls: number, json: number]>
   // `cf_worker.public_chat` on cli, workflow and graph is one control.
   // `budget.period` adds its four keys on every shape with a `budget:`.
   // `repositories:` on cli, workflow, channel, managed and batch is a map of bindings: one JSON node.
-  cli: [173, 23],
-  workflow: [40, 12],
-  channel: [184, 24],
-  graph: [41, 11],
-  managed: [160, 19],
-  pipeline: [70, 7],
-  crew: [87, 15],
-  research: [116, 17],
-  batch: [91, 16],
-  voice: [26, 6],
-  browser: [85, 11],
+  // `permissions.authority` and `permissions.decisions` add 37 controls on every target with
+  // `permissions:`; `permissions.authority.tools` places tools by name: one JSON node.
+  cli: [210, 24],
+  workflow: [77, 13],
+  channel: [221, 25],
+  graph: [78, 12],
+  managed: [197, 20],
+  pipeline: [107, 8],
+  crew: [124, 16],
+  research: [153, 18],
+  batch: [128, 17],
+  voice: [63, 7],
+  browser: [122, 12],
   eval: [15, 3],
-  onchain: [26, 9],
-  "onchain-game": [44, 6],
+  onchain: [63, 10],
+  "onchain-game": [81, 7],
 };
 
 describe("the settings form covers every target's schema", () => {

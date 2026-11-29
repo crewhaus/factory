@@ -9,6 +9,7 @@ import {
   CANONICAL_RUN_ID_RE,
   CAPABILITY_NAMES,
   type CommandState,
+  DECISION_ACTION_CLASSES,
   DECISION_CLASSES,
   DECISION_LOG_REASONS,
   DELEGABLE_DECISION_KINDS,
@@ -501,8 +502,9 @@ export const decision = z
       .passthrough()
       .optional(),
     appliedBy: storedActor.optional(),
-    actionClass: z.literal("ship").optional(),
+    actionClass: z.enum(DECISION_ACTION_CLASSES).optional(),
     agreementRevision: z.string().optional(),
+    classAllows: z.literal(true).optional(),
     requiredClass: decisionClass.optional(),
     binding: decisionBinding.optional(),
     bindingDigest: z.string().optional(),

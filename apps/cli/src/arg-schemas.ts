@@ -1061,6 +1061,21 @@ export const PERMISSIONS_SCHEMA: ParseArgsSchema = {
   ],
 };
 
+/** `crewhaus permissions classes`: the active agreement (#517). */
+export const PERMISSIONS_CLASSES_SCHEMA: ParseArgsSchema = {
+  flags: [{ name: "harness", takesValue: true }, { name: "json" }, { name: "help", short: "h" }],
+};
+
+/** `crewhaus permissions preview`: what the saved agreement creates (#517). */
+export const PERMISSIONS_PREVIEW_SCHEMA: ParseArgsSchema = {
+  flags: [
+    { name: "harness", takesValue: true },
+    { name: "preset", takesValue: true },
+    { name: "json" },
+    { name: "help", short: "h" },
+  ],
+};
+
 export const RATE_SCHEMA: ParseArgsSchema = {
   flags: [
     { name: "session", takesValue: true },

@@ -33,6 +33,15 @@
  *
  * `--check` reports what is missing without writing, which is what CI wants.
  *
+ * `--classes` sets `actionClass` on rows the package already owns, and touches nothing
+ * else: a manifest that lists `{ "key", "actionClass" }` for tools already wired places
+ * each in its class (a deploy, merge, release or money-moving tool in `ship`; one that
+ * changes a spec's permissions, purpose or protected gates in `govern`). A row with that
+ * class already is left as it is; a key with no row, or another package's row, is refused.
+ * It reads `--check` too:
+ *
+ *   bun run scripts/wire-tool-package.ts <manifest.json> --classes [--check]
+ *
  * Idempotent: running it twice makes no second set of edits.
  */
 import { readFileSync, writeFileSync } from "node:fs";
@@ -73,6 +82,7 @@ const ROOT = join(import.meta.dir, "..");
 const args = process.argv.slice(2);
 const manifestPath = args[0];
 const checkOnly = args.includes("--check");
+const classesOnly = args.includes("--classes");
 
 if (manifestPath === undefined) {
   console.error("usage: bun run scripts/wire-tool-package.ts <manifest.json> [--check]");
@@ -86,7 +96,7 @@ const keys = manifest.tools.map((t) => t.key);
 /** The keys a category owns: every tool but a shape-specific one. */
 const categorized = manifest.tools.filter((t) => t.shapes === undefined).map((t) => t.key);
 const category = manifest.category;
-if (category === undefined && categorized.length > 0) {
+if (category === undefined && categorized.length > 0 && !classesOnly) {
   throw new Error(`the manifest names no category for ${categorized.join(", ")}`);
 }
 
@@ -156,8 +166,71 @@ function edit(rel: string, transform: (s: string) => string | undefined, why: st
   edits.push({ file: rel, applied: true, why });
 }
 
+/** The action classes a row may name (`ACTION_CLASSES` in tool-categories). */
+const ACTION_CLASS_NAMES: ReadonlySet<string> = new Set([
+  "research",
+  "draft",
+  "publish",
+  "ship",
+  "govern",
+]);
+
+// 0 — classes only: set `actionClass` on rows this package already owns ----------
+if (classesOnly) {
+  for (const t of manifest.tools) {
+    if (t.actionClass === undefined || !ACTION_CLASS_NAMES.has(t.actionClass)) {
+      throw new Error(
+        `--classes: "${t.key}" names no action class (one of ${[...ACTION_CLASS_NAMES].join(", ")})`,
+      );
+    }
+  }
+  edit(
+    BUILTINS_FILE,
+    (s) => {
+      let out = s;
+      let changed = false;
+      for (const t of manifest.tools) {
+        const re = new RegExp(`^  ${t.key}: \\{[\\s\\S]*?\\},?$`, "m");
+        const row = re.exec(out)?.[0];
+        if (row === undefined) {
+          throw new Error(`--classes: "${t.key}" has no row in the builtin table; wire it first`);
+        }
+        if (!row.includes(`package: "${scope}"`)) {
+          throw new Error(`--classes: "${t.key}" belongs to another package, not ${scope}`);
+        }
+        const wanted = `actionClass: "${t.actionClass}"`;
+        if (row.includes(wanted)) continue;
+        let next: string;
+        if (/actionClass: "[a-z]+"/.test(row)) {
+          next = row.replace(/actionClass: "[a-z]+"/, wanted);
+        } else {
+          // After the last of its name and its registrars, where a new row writes it.
+          // A one-line row (`{ package: …, name: "X" }`) ends at its name with no comma.
+          const anchor = /(\n? *)(name|initSymbol|chainSymbol|repositorySymbol): ("[^"]*")(,| \})/g;
+          let last: RegExpExecArray | null = null;
+          for (let m = anchor.exec(row); m !== null; m = anchor.exec(row)) last = m;
+          if (last === null)
+            throw new Error(`--classes: "${t.key}"'s row has no name to anchor on`);
+          if (last[4] === " }") {
+            const end = last.index + last[0].length - 2;
+            next = `${row.slice(0, end)}, ${wanted}${row.slice(end)}`;
+          } else {
+            const end = last.index + last[0].length;
+            const lead = last[1] ?? " ";
+            next = `${row.slice(0, end)}${lead.startsWith("\n") ? lead : " "}${wanted},${row.slice(end)}`;
+          }
+        }
+        out = out.replace(row, next);
+        changed = true;
+      }
+      return changed ? out : undefined;
+    },
+    "action classes on rows the package owns",
+  );
+}
+
 // 1 — the category registry ---------------------------------------------------
-if (category !== undefined && categorized.length > 0) {
+if (category !== undefined && categorized.length > 0 && !classesOnly) {
   edit(
     "packages/tool-categories/src/registry.ts",
     (s) => {
@@ -221,7 +294,7 @@ if (category !== undefined && categorized.length > 0) {
 }
 
 // 2 — the builtin table -----------------------------------------------------
-{
+if (!classesOnly) {
   // The registered name and the io / sandbox / justification facts are read off the tools
   // themselves, so the row cannot claim something the tool does not do.
   // (apps/cli/src/tool-registry.test.ts re-reads them on every run.)
@@ -312,51 +385,54 @@ if (category !== undefined && categorized.length > 0) {
 }
 
 // 3 — the CLI's literal package loader ----------------------------------------
-edit(
-  "apps/cli/src/tool-packages.ts",
-  (s) => {
-    if (s.includes(`"${scope}": () => import("${scope}"),`)) return undefined;
-    const tableRe =
-      /(export const TOOL_PACKAGE_LOADERS: Readonly<Record<string, \(\) => Promise<ToolModule>>> = \{)([\s\S]*?)(\n\};)/;
-    if (!tableRe.test(s)) throw new Error("TOOL_PACKAGE_LOADERS declaration moved");
-    return s.replace(
-      tableRe,
-      (_m, head: string, body: string, close: string) =>
-        `${head}${body}\n  "${scope}": () => import("${scope}"),${close}`,
-    );
-  },
-  "package loader",
-);
+if (!classesOnly)
+  edit(
+    "apps/cli/src/tool-packages.ts",
+    (s) => {
+      if (s.includes(`"${scope}": () => import("${scope}"),`)) return undefined;
+      const tableRe =
+        /(export const TOOL_PACKAGE_LOADERS: Readonly<Record<string, \(\) => Promise<ToolModule>>> = \{)([\s\S]*?)(\n\};)/;
+      if (!tableRe.test(s)) throw new Error("TOOL_PACKAGE_LOADERS declaration moved");
+      return s.replace(
+        tableRe,
+        (_m, head: string, body: string, close: string) =>
+          `${head}${body}\n  "${scope}": () => import("${scope}"),${close}`,
+      );
+    },
+    "package loader",
+  );
 
 // 4 — the suggest keyword table -----------------------------------------------
-edit(
-  "apps/cli/src/tools-cli.ts",
-  (s) => {
-    const absentKeys = keys.filter((k) => !new RegExp(`^  ${k}: \\[`, "m").test(s));
-    if (absentKeys.length === 0) return undefined;
-    const anchor = '  todoWrite: ["todo", "task list", "track tasks", "checklist"],';
-    if (!s.includes(anchor)) throw new Error("TOOL_KEYWORDS anchor moved");
-    const add = manifest.tools
-      .filter((t) => absentKeys.includes(t.key))
-      .map((t) => `  ${t.key}: [${t.keywords.map((w) => JSON.stringify(w)).join(", ")}],`)
-      .join("\n");
-    return s.replace(anchor, `${anchor}\n${add}`);
-  },
-  "TOOL_KEYWORDS entries",
-);
+if (!classesOnly)
+  edit(
+    "apps/cli/src/tools-cli.ts",
+    (s) => {
+      const absentKeys = keys.filter((k) => !new RegExp(`^  ${k}: \\[`, "m").test(s));
+      if (absentKeys.length === 0) return undefined;
+      const anchor = '  todoWrite: ["todo", "task list", "track tasks", "checklist"],';
+      if (!s.includes(anchor)) throw new Error("TOOL_KEYWORDS anchor moved");
+      const add = manifest.tools
+        .filter((t) => absentKeys.includes(t.key))
+        .map((t) => `  ${t.key}: [${t.keywords.map((w) => JSON.stringify(w)).join(", ")}],`)
+        .join("\n");
+      return s.replace(anchor, `${anchor}\n${add}`);
+    },
+    "TOOL_KEYWORDS entries",
+  );
 
 // 5 — build references and dependencies ---------------------------------------
-edit(
-  "tsconfig.json",
-  (s) =>
-    s.includes(`"./packages/${pkgDir}"`)
-      ? undefined
-      : s.replace(
-          '    { "path": "./packages/tool-consult" },',
-          `    { "path": "./packages/tool-consult" },\n    { "path": "./packages/${pkgDir}" },`,
-        ),
-  "root build reference",
-);
+if (!classesOnly)
+  edit(
+    "tsconfig.json",
+    (s) =>
+      s.includes(`"./packages/${pkgDir}"`)
+        ? undefined
+        : s.replace(
+            '    { "path": "./packages/tool-consult" },',
+            `    { "path": "./packages/tool-consult" },\n    { "path": "./packages/${pkgDir}" },`,
+          ),
+    "root build reference",
+  );
 
 /**
  * Only `apps/cli` needs the package as a dependency. The builtin table names
@@ -365,9 +441,9 @@ edit(
  * emitter imports a tool package, so adding a dependency and a project
  * reference there would be cargo cult.
  */
-for (const [pj, tc, rel] of [
-  ["apps/cli/package.json", "apps/cli/tsconfig.json", `../../packages/${pkgDir}`],
-] as const) {
+for (const [pj, tc, rel] of classesOnly
+  ? []
+  : ([["apps/cli/package.json", "apps/cli/tsconfig.json", `../../packages/${pkgDir}`]] as const)) {
   edit(
     pj,
     (s) =>

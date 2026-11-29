@@ -5,6 +5,16 @@
  * never imports `@crewhaus/hangar-server`.
  */
 export { currentLocalIdentity, readStoredActor, storedActorFor } from "./actor";
+export { type ActiveAgreement, activeAgreement, shipDecisionPolicy } from "./agreement";
+export { type AuthorityRead, readAuthority } from "./authority-read";
+export {
+  type AppliedFallback,
+  type FallbackOptions,
+  type FallbackPass,
+  applyDueBeforeAct,
+  applyDueFallbacks,
+  hasDueFallback,
+} from "./fallbacks";
 export {
   DECISION_EXECUTORS,
   DECISION_RECONCILERS,
@@ -212,11 +222,13 @@ export {
 } from "./ledgers";
 export {
   OPERATOR_CONTROL_KINDS,
+  OPERATOR_CONTROL_REASONS,
   OPERATOR_EXECUTORS,
   OPERATOR_RECONCILERS,
   type OperatorControlAnswer,
   type OperatorControlContext,
   type OperatorControlKind,
+  type OperatorControlReason,
   type OperatorControlRequest,
   type OperatorDaemonAnswer,
   type OperatorReload,

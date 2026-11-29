@@ -42,6 +42,14 @@ export type HomePorts = {
   readonly control: Pick<ControlService["commands"], "recover" | "reconcile">;
   /** One pass of a harness's delegation rules, as the scheduler. Never from a read. */
   readonly delegations: Pick<ControlService["delegations"], "apply">;
+  /**
+   * Pause a harness's intake because the agreement's `pause-lane` fallback asked for it: a
+   * `controls.pause` command under the scheduler, with the reason `decision-deadline`.
+   * Answers whether the harness's operator record now says paused. The fallback's pause is
+   * recorded as done only after that; a `false` or a throw leaves it owed for the next pass.
+   * Absent: a due pause-lane fallback is not applied, and waits for a head that can pause.
+   */
+  pauseForDeadline?(harness: { readonly id: string; readonly dir: string }): Promise<boolean>;
   /** Evaluate the notification rules once and deliver what is due. */
   notificationsTick(): void;
   /** The projections the projector keeps; the core's when absent. */

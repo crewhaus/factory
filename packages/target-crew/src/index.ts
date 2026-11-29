@@ -1,21 +1,3 @@
-/**
- * Catalog F2 `target-crew` — Section 22.
- *
- * Codegen for the CRW target shape. Mirrors the multi-file pattern from
- * `target-channel-bot`:
- *   - `daemon.ts`     — entrypoint that loads hooks/skills/commands,
- *                       constructs the runnable crew, and serves stdin or
- *                       a webhook.
- *   - `orchestrator.ts` — wires the `Crew` builder to the spec roles +
- *                         entry + routing.
- *   - `agent_<role>.ts` — per-role config wrapper exporting a
- *                         `RoleDefinition` instance for the orchestrator
- *                         to register.
- *
- * The emitted daemon reads input from stdin (one prompt per line) and
- * pipes events to stdout as JSON-per-line so the smoke harness (and any
- * future shell pipeline consumer) can parse them deterministically.
- */
 import { CrewhausError } from "@crewhaus/errors";
 import {
   renderControlDrain,
@@ -34,6 +16,25 @@ import {
 } from "@crewhaus/ir";
 import { memoryFragmentFromIr } from "@crewhaus/memory-service";
 import { renderModelWiringFields, renderSubAgentDef } from "@crewhaus/model-service";
+/**
+ * Catalog F2 `target-crew` — Section 22.
+ *
+ * Codegen for the CRW target shape. Mirrors the multi-file pattern from
+ * `target-channel-bot`:
+ *   - `daemon.ts`     — entrypoint that loads hooks/skills/commands,
+ *                       constructs the runnable crew, and serves stdin or
+ *                       a webhook.
+ *   - `orchestrator.ts` — wires the `Crew` builder to the spec roles +
+ *                         entry + routing.
+ *   - `agent_<role>.ts` — per-role config wrapper exporting a
+ *                         `RoleDefinition` instance for the orchestrator
+ *                         to register.
+ *
+ * The emitted daemon reads input from stdin (one prompt per line) and
+ * pipes events to stdout as JSON-per-line so the smoke harness (and any
+ * future shell pipeline consumer) can parse them deterministically.
+ */
+import { renderDecisionPolicyField } from "@crewhaus/permission-engine/authority";
 import {
   BuiltinToolError,
   type ResolvedTools,
@@ -204,7 +205,7 @@ function renderPermissionsField(ir: IrCrewV0): string {
 function renderApprovalFields(ir: IrCrewV0, indent: string): string {
   return (
     `\n${indent}askMode: ${escapeJsonString(ir.permissions.askMode ?? "pause")},` +
-    `\n${indent}approvals: { store: __approvals, surface: "crew" },`
+    `\n${indent}approvals: { store: __approvals, surface: "crew"${renderDecisionPolicyField(ir)} },`
   );
 }
 

@@ -64,6 +64,27 @@ export type RegistryOperativeArg = {
   readonly readsWhen?: string;
 };
 
+/**
+ * The kinds of action a tool is, from reading to deciding how a harness is run. Mirrors
+ * `ACTION_CLASSES` in `@crewhaus/tool-categories` (this package imports nothing); a test in
+ * `@crewhaus/permission-engine` holds the two equal.
+ */
+export type RegistryActionClass = "research" | "draft" | "publish" | "ship" | "govern";
+
+/**
+ * A tool's class from its flags, where its builtin row names none: a read-only tool
+ * researches, one that changes something inside the run drafts, and one that changes
+ * something outside it publishes. The same rule as `actionClassOf` in
+ * `@crewhaus/permission-engine/authority`, which a test there holds equal over every row.
+ */
+export function derivedActionClass(tool: {
+  readonly readOnly: boolean;
+  readonly scope: string;
+}): RegistryActionClass {
+  if (tool.readOnly) return "research";
+  return tool.scope === "external" ? "publish" : "draft";
+}
+
 export type RegistryEntry = {
   /** The camelCase key a spec writes in `tools:`. */
   readonly key: string;
@@ -78,6 +99,8 @@ export type RegistryEntry = {
   readonly ioCapability?: string;
   readonly requiresSandbox: boolean;
   readonly requireJustification: boolean;
+  /** Which kind of action it is: its builtin row's class, else the one its flags derive. */
+  readonly actionClass: RegistryActionClass;
   /**
    * The field(s) a permission rule's argument pattern is about. Absent when
    * the tool declares none; `[]` when it says no argument decides where it
@@ -120,12 +143,17 @@ export function projectRegistryEntry(args: {
     readonly requiresSandbox: boolean;
     readonly requireJustification: boolean;
     readonly operativeArgs?: ReadonlyArray<RegistryOperativeArg>;
+    /** A row already projected carries its class; a tool itself does not. */
+    readonly actionClass?: RegistryActionClass;
   };
   readonly categories: ReadonlyArray<string>;
   readonly package: string;
   readonly keywords: ReadonlyArray<string>;
+  /** The class the builtin row declares; derived from the flags when it names none. */
+  readonly actionClass?: RegistryActionClass;
 }): RegistryEntry {
   const { key, tool, categories, keywords } = args;
+  const actionClass = args.actionClass ?? tool.actionClass ?? derivedActionClass(tool);
   // Field order is fixed here so a JSON round-trip of two projections can be
   // compared byte for byte.
   return {
@@ -138,6 +166,7 @@ export function projectRegistryEntry(args: {
     ...(tool.ioCapability !== undefined ? { ioCapability: tool.ioCapability } : {}),
     requiresSandbox: tool.requiresSandbox,
     requireJustification: tool.requireJustification,
+    actionClass,
     ...(tool.operativeArgs !== undefined
       ? { operativeArgs: tool.operativeArgs.map(projectOperativeArg) }
       : {}),
@@ -200,6 +229,8 @@ export type ToolFlags = {
   readonly ioCapability?: string;
   readonly requiresSandbox: boolean;
   readonly requireJustification: boolean;
+  /** Which kind of action it is: its row's class, else the one its flags derive. */
+  readonly actionClass: RegistryActionClass;
   readonly operativeArgs?: ReadonlyArray<RegistryOperativeArg>;
 };
 
@@ -214,6 +245,7 @@ export function projectToolFlags(entry: RegistryEntry): ToolFlags {
     ...(entry.ioCapability !== undefined ? { ioCapability: entry.ioCapability } : {}),
     requiresSandbox: entry.requiresSandbox,
     requireJustification: entry.requireJustification,
+    actionClass: entry.actionClass,
     ...(entry.operativeArgs !== undefined ? { operativeArgs: entry.operativeArgs } : {}),
   };
 }

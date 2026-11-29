@@ -174,3 +174,24 @@ describe("ownerKeyPhilosophyFindings", () => {
     expect(findings.filter((f) => !f.pass)).toEqual([]);
   });
 });
+
+describe("the agreement's owner rows", () => {
+  for (const key of ["authority", "decisions"]) {
+    test(`a whitelist entry that makes permissions.${key} optimizable fails the audit`, () => {
+      const row = DELTA_090_KEYS.find((k) => k.pattern.join(".") === `permissions.${key}`);
+      expect(row).toBeDefined();
+      const [passing] = ownerKeyOptimizerFindings({ cli: [["agent", "instructions"]] }, [
+        row as OwnerKey,
+      ]);
+      expect(passing?.pass).toBe(true);
+      for (const entry of [
+        ["permissions", key],
+        ["permissions", key, "preset"],
+      ]) {
+        const [finding] = ownerKeyOptimizerFindings({ cli: [entry] }, [row as OwnerKey]);
+        expect(finding?.pass).toBe(false);
+        expect(finding?.reason).toContain(`[${entry.join(", ")}]`);
+      }
+    });
+  }
+});

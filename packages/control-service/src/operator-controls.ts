@@ -80,7 +80,16 @@ export type OperatorControlRequest = {
   readonly reload?: OperatorReload;
   /** Run again by recovery, which cannot know the request's arguments. */
   readonly recovered?: boolean;
+  /**
+   * Why, from a closed list, written into the block's `reason`: `decision-deadline` is a
+   * pause the agreement's `pause-lane` fallback asked for, when a decision went unanswered.
+   */
+  readonly reason?: OperatorControlReason;
 };
+
+/** The closed reasons a control may record. */
+export const OPERATOR_CONTROL_REASONS = Object.freeze(["decision-deadline"] as const);
+export type OperatorControlReason = (typeof OPERATOR_CONTROL_REASONS)[number];
 
 /** What the daemon made of the record, as a person reads it. */
 export type OperatorDaemonAnswer = "confirmed" | "within-a-second" | "not-running" | "not-enforced";
@@ -134,7 +143,12 @@ export function operatorControlLine(
 
 function changeFor(
   kind: OperatorControlKind,
-  fields: { readonly since: string; readonly by: string; readonly cmd: string },
+  fields: {
+    readonly since: string;
+    readonly by: string;
+    readonly cmd: string;
+    readonly reason?: OperatorControlReason;
+  },
   quiet: boolean,
 ): { readonly intake: OperatorIntake } | { readonly deployment: OperatorDeployment } {
   switch (kind) {
@@ -234,10 +248,16 @@ export async function applyOperatorControl(
       };
     }
   }
+  const reason =
+    request.reason !== undefined &&
+    (OPERATOR_CONTROL_REASONS as readonly string[]).includes(request.reason)
+      ? request.reason
+      : undefined;
   const fields = {
     since: new Date(ctx.now()).toISOString(),
     by: receipt.actor,
     cmd: receipt.id,
+    ...(reason !== undefined ? { reason } : {}),
   };
   const written = await writeOperatorRecord(
     ctx.harnessDir,

@@ -8,6 +8,7 @@ import {
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
+import { authorityBlock, decisionsBlock } from "./blocks/authority";
 import { budgetPeriodBlock } from "./blocks/budget-period";
 import { delegationBlock } from "./blocks/delegation";
 import { DELTA_090_ISSUES, type SpecAddIssue } from "./blocks/delta-090";
@@ -20,6 +21,15 @@ import { scheduleBlockFrom } from "./blocks/schedule";
 export { DELTA_090_ISSUES, type SpecAddIssue };
 export { PLUGIN_ENTRY_TOOL_NAME_PATTERN } from "./blocks/plugins";
 export { REPOSITORY_DEFAULTS } from "./blocks/repositories";
+export {
+  AUTHORITY_CLASSES,
+  AUTHORITY_PRESETS,
+  AUTHORITY_TOOL_RE,
+  DECISION_FALLBACKS,
+  QUESTION_FALLBACKS,
+  authorityDurationMs,
+  isAuthorityDestination,
+} from "./blocks/authority";
 
 // SECURITY (codegen-injection backstop, #147/#148): spec/role/node/step names
 // flow verbatim into generated source across ~14 emitters — `//` and `/* */`
@@ -133,6 +143,8 @@ const permissionsBlock = z
      */
     ask_mode: z.enum(["pause", "deny"]).optional(),
     delegation: delegationBlock,
+    authority: authorityBlock,
+    decisions: decisionsBlock,
   })
   .strict()
   .optional();

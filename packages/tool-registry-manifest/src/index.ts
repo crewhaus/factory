@@ -41,9 +41,11 @@
  */
 export { REGISTRY_VERSION, TOOL_REGISTRY } from "./generated";
 export {
+  type RegistryActionClass,
   type RegistryEntry,
   type RegistryOperativeArg,
   type ToolFlags,
+  derivedActionClass,
   projectRegistryEntry,
   projectToolFlags,
 } from "./types";

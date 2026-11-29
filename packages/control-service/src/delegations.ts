@@ -81,6 +81,7 @@ import {
   type LedgerRecord,
   PROPOSAL_TTL_MS,
   type ProposalRow,
+  actionDecisionOverdue,
   actionDecisionState,
   appendDelegationLog,
   casAppend,
@@ -109,6 +110,7 @@ import {
   withDelegationLog,
   withLedgerLock,
 } from "@crewhaus/control-records";
+import { shipDecisionPolicy } from "./agreement";
 import type { Commands, SettleAnswer } from "./commands";
 import type { DecisionActor, Decisions } from "./decisions";
 import { isServiceActor } from "./deployments";
@@ -536,6 +538,14 @@ function commandOfTarget(target: string): string | undefined {
   return parts.length === 3 && parts[1] === "cmd" && isId("cmd", parts[2]) ? parts[2] : undefined;
 }
 
+/** `{policy}` for a fresh ship decision under the active agreement, or nothing. */
+function withShipPolicy(harnessDir: string): { readonly policy?: OpenActionDecisionPolicy } {
+  const policy = shipDecisionPolicy(harnessDir);
+  return policy === undefined ? {} : { policy };
+}
+
+type OpenActionDecisionPolicy = NonNullable<Parameters<typeof openActionDecision>[1]["policy"]>;
+
 /**
  * Supersede a grant a person must now decide, and ask again in its place: a fresh pending
  * decision for the same subject, at its current revision when it is known.
@@ -557,6 +567,8 @@ async function reask(
     requiredClass: row.requiredClass,
     proposedBy: row.proposedBy,
     now,
+    // The active agreement's deadline for ship decisions, when it declares one.
+    ...withShipPolicy(harnessDir),
   });
   const next: ActionDecisionRow = {
     ...row,
@@ -1390,7 +1402,11 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
     const pending =
       decisions.state === "present"
         ? decisions.rows
-            .filter((row) => actionDecisionState(row, now) === "pending")
+            // Past its deadline a decision is the agreement's fallback's, never a rule's.
+            .filter(
+              (row) =>
+                actionDecisionState(row, now) === "pending" && !actionDecisionOverdue(row, now),
+            )
             .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0))
         : [];
     for (const decision of pending) {

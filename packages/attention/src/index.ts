@@ -146,3 +146,25 @@ export type {
   ReviewFact,
   RunFact,
 } from "./types";
+export {
+  conflictItems,
+  growthItems,
+  registerAuthorityProducers,
+} from "./authority-producers";
+export {
+  AUTHORITY_ENTRIES_MAX,
+  AUTHORITY_SNAPSHOT_MAX_BYTES,
+  AUTHORITY_SNAPSHOT_NAME,
+  type AuthorityConflictFact,
+  type AuthorityProposalFact,
+  type AuthoritySnapshot,
+  authoritySnapshotRecord,
+  authoritySnapshotRel,
+  gatherAuthority,
+  parseAuthoritySnapshot,
+  readAuthoritySnapshot,
+} from "./authority-snapshot";
+
+// The agreement's producers are part of every inbox this package folds.
+import { registerAuthorityProducers as registerAuthority } from "./authority-producers";
+registerAuthority();

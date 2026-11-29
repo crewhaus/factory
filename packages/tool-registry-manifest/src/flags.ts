@@ -21,6 +21,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   abiEncodeCall: {
     key: "abiEncodeCall",
@@ -30,6 +31,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   acceptanceCheck: {
     key: "acceptanceCheck",
@@ -39,6 +41,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   addressCheck: {
     key: "addressCheck",
@@ -48,6 +51,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   alertAck: {
     key: "alertAck",
@@ -58,6 +62,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "alertId", kind: "id" }],
   },
   alertList: {
@@ -69,6 +74,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   allowlistCheck: {
@@ -79,6 +85,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   amortize: {
     key: "amortize",
@@ -88,6 +95,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   approvalStatus: {
     key: "approvalStatus",
@@ -97,6 +105,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "dir",
@@ -117,6 +126,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "harnesses",
@@ -138,6 +148,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "source", kind: "path", beneath: "all", reads: true },
       { field: "output", kind: "path" },
@@ -152,6 +163,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "archive", kind: "path", reads: true },
       { field: "destination", kind: "path", beneath: "all" },
@@ -165,6 +177,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   assert: {
     key: "assert",
@@ -174,6 +187,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   astQuery: {
     key: "astQuery",
@@ -183,6 +197,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: ".", beneath: "visible" }],
   },
   auditVerify: {
@@ -193,6 +208,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "dir", kind: "path", default: ".crewhaus/audit", beneath: "all" }],
   },
   barcodeEncode: {
@@ -203,6 +219,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   base64Decode: {
@@ -213,6 +230,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   base64Encode: {
     key: "base64Encode",
@@ -222,6 +240,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   bash: {
     key: "bash",
@@ -232,6 +251,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "command", kind: "command", shell: true }],
   },
   bashOutput: {
@@ -242,6 +262,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [],
   },
   benchmarkCompare: {
@@ -252,6 +273,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   blackboardPost: {
     key: "blackboardPost",
@@ -261,6 +283,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "topic", kind: "id" },
@@ -274,6 +297,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "topic", kind: "id", default: "*" },
@@ -287,6 +311,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   budgetCheck: {
     key: "budgetCheck",
@@ -296,6 +321,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   bundleFreshness: {
     key: "bundleFreshness",
@@ -305,6 +331,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "dirs", kind: "path" },
       { field: "root", kind: "path", default: ".", beneath: "all" },
@@ -318,6 +345,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "files", kind: "path" },
       { field: "directory", kind: "path", beneath: "all" },
@@ -332,6 +360,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   chartRender: {
     key: "chartRender",
@@ -341,6 +370,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   chatDelete: {
@@ -352,6 +382,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "messageId", kind: "id", within: "channel", service: "apiBaseUrl" }],
   },
   chatPost: {
@@ -363,6 +394,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [
       { field: "webhookUrlEnv", kind: "id" },
       { field: "channel", kind: "recipient", service: "apiBaseUrl", ignoredWhen: "webhookUrlEnv" },
@@ -377,6 +409,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "messageId", kind: "id", within: "channel", service: "apiBaseUrl" }],
   },
   chatUpdate: {
@@ -388,6 +421,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "channel", kind: "recipient", service: "apiBaseUrl" }],
   },
   checkRequiredFields: {
@@ -398,6 +432,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   checkRuns: {
     key: "checkRuns",
@@ -408,6 +443,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   checkpointList: {
@@ -418,6 +454,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "name", kind: "id", default: "*" },
@@ -431,6 +468,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "name", kind: "id" },
@@ -444,6 +482,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "name", kind: "id" },
@@ -457,6 +496,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   checksumVerify: {
     key: "checksumVerify",
@@ -466,6 +506,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "files", kind: "path", default: ".", within: "directory", beneath: "all" },
       { field: "manifest", kind: "path" },
@@ -479,6 +520,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "path", kind: "path", default: ".github/workflows", beneath: "all" }],
   },
   citationLint: {
@@ -489,6 +531,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   cliVersionPin: {
     key: "cliVersionPin",
@@ -499,6 +542,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "dirs", kind: "path" }],
   },
   clipboardRead: {
@@ -510,6 +554,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "research",
     operativeArgs: [],
   },
   clipboardWrite: {
@@ -521,6 +566,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [],
   },
   codegraphCallees: {
@@ -531,6 +577,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   codegraphCallers: {
     key: "codegraphCallers",
@@ -540,6 +587,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   codegraphImpact: {
     key: "codegraphImpact",
@@ -549,6 +597,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   codegraphSearch: {
     key: "codegraphSearch",
@@ -558,6 +607,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   colorContrast: {
     key: "colorContrast",
@@ -567,6 +617,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   colorConvert: {
     key: "colorConvert",
@@ -576,6 +627,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   columnsToRecords: {
     key: "columnsToRecords",
@@ -585,6 +637,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   commandExists: {
     key: "commandExists",
@@ -594,6 +647,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   compactLog: {
     key: "compactLog",
@@ -603,6 +657,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   compareGolden: {
     key: "compareGolden",
@@ -612,6 +667,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   compareRefs: {
     key: "compareRefs",
@@ -622,6 +678,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   compileBundle: {
@@ -633,6 +690,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "dir", kind: "path", default: ".", beneath: "all" }],
   },
   concatFiles: {
@@ -643,6 +701,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "paths", kind: "path", reads: true },
       { field: "destination", kind: "path" },
@@ -656,6 +715,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   contactNormalize: {
     key: "contactNormalize",
@@ -665,6 +725,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   containerImageInspect: {
     key: "containerImageInspect",
@@ -675,6 +736,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "image", kind: "recipient" }],
   },
   containerImageTags: {
@@ -686,6 +748,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "image", kind: "recipient" }],
   },
   contentPolicyCheck: {
@@ -696,6 +759,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   contractInspect: {
     key: "contractInspect",
@@ -706,6 +770,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "address", kind: "id", within: "chainId" }],
   },
   copyPath: {
@@ -716,6 +781,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "source", kind: "path", beneath: "all", reads: true },
       { field: "destination", kind: "path", beneath: "all" },
@@ -729,6 +795,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   costBasisCompute: {
     key: "costBasisCompute",
@@ -738,6 +805,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   costReport: {
     key: "costReport",
@@ -747,6 +815,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "dir", kind: "path", default: ".crewhaus/sessions", beneath: "all" }],
   },
   costSummarize: {
@@ -757,6 +826,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "dir", kind: "path", default: ".crewhaus/sessions", beneath: "all" }],
   },
   countTokens: {
@@ -767,6 +837,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   counterGet: {
     key: "counterGet",
@@ -776,6 +847,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "name", kind: "id", default: "*" },
@@ -789,6 +861,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "name", kind: "id" },
@@ -802,6 +875,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "file", kind: "path", default: ".", within: "cwd" }],
   },
   cronDelete: {
@@ -813,6 +887,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [
       { field: "id", kind: "id" },
       { field: "match", kind: "text" },
@@ -827,6 +902,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   cronList: {
     key: "cronList",
@@ -837,6 +913,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   cronNext: {
@@ -847,6 +924,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   csvParse: {
     key: "csvParse",
@@ -856,6 +934,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   csvWrite: {
     key: "csvWrite",
@@ -865,6 +944,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   currencyConvert: {
     key: "currencyConvert",
@@ -874,6 +954,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dataConvert: {
     key: "dataConvert",
@@ -883,6 +964,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dataDiff: {
     key: "dataDiff",
@@ -892,6 +974,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dataDriftCheck: {
     key: "dataDriftCheck",
@@ -901,6 +984,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dataShape: {
     key: "dataShape",
@@ -910,6 +994,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   databaseBackup: {
     key: "databaseBackup",
@@ -919,6 +1004,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "database", kind: "path" },
       { field: "out", kind: "path" },
@@ -932,6 +1018,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "registryDir", kind: "path", default: ".crewhaus/datasets", relocates: true },
       { field: "dataset", kind: "id", default: "*" },
@@ -945,6 +1032,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "path", kind: "path" },
       { field: "leakScanPaths", kind: "path" },
@@ -960,6 +1048,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "sessionsDir",
@@ -987,6 +1076,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "govern",
     operativeArgs: [
       { field: "registryDir", kind: "path", default: ".crewhaus/datasets", relocates: true },
       { field: "name", kind: "id" },
@@ -1001,6 +1091,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dateConvertTimezone: {
     key: "dateConvertTimezone",
@@ -1010,6 +1101,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dateDiff: {
     key: "dateDiff",
@@ -1019,6 +1111,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dateFormat: {
     key: "dateFormat",
@@ -1028,6 +1121,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dateParse: {
     key: "dateParse",
@@ -1037,6 +1131,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dateRange: {
     key: "dateRange",
@@ -1046,6 +1141,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dayOfYear: {
     key: "dayOfYear",
@@ -1055,6 +1151,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dbSchemaDiff: {
     key: "dbSchemaDiff",
@@ -1064,6 +1161,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   deadFileScan: {
     key: "deadFileScan",
@@ -1073,6 +1171,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: ".", beneath: "visible" }],
   },
   deadlineCheck: {
@@ -1083,6 +1182,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   decisionTable: {
     key: "decisionTable",
@@ -1092,6 +1192,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   dedupeMark: {
     key: "dedupeMark",
@@ -1101,6 +1202,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "scope", kind: "id" },
@@ -1114,6 +1216,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   deepEqual: {
     key: "deepEqual",
@@ -1123,6 +1226,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   defiMath: {
     key: "defiMath",
@@ -1132,6 +1236,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   defiPositionRead: {
     key: "defiPositionRead",
@@ -1142,6 +1247,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "contract", kind: "id", within: "chainId" }],
   },
   deliverabilityCheck: {
@@ -1153,6 +1259,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "domain", kind: "recipient" }],
   },
   deliveryCheck: {
@@ -1164,6 +1271,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "messageId", kind: "id", within: "provider" }],
   },
   dependencyAudit: {
@@ -1175,6 +1283,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "cwd", kind: "path", default: "." },
       { field: "endpoint", kind: "url", default: "https://api.osv.dev", relocates: true },
@@ -1188,6 +1297,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   dependencyOutdated: {
@@ -1198,6 +1308,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   deployInspect: {
@@ -1208,6 +1319,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "registryDir", kind: "path", default: ".crewhaus/specs", relocates: true },
       { field: "env", kind: "id", default: "*", within: "name", overlay: "tenant" },
@@ -1221,6 +1333,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "ship",
     operativeArgs: [
       { field: "registryDir", kind: "path", default: ".crewhaus/specs", relocates: true },
       { field: "env", kind: "id", within: "name", overlay: "tenant" },
@@ -1234,6 +1347,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   desktopNotify: {
     key: "desktopNotify",
@@ -1244,6 +1358,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [],
   },
   diagnostics: {
@@ -1255,6 +1370,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "cwd", kind: "path", default: ".", beneath: "all" }],
   },
   diagramRender: {
@@ -1265,6 +1381,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   diffLint: {
@@ -1276,6 +1393,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "paths",
@@ -1295,6 +1413,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   diskUsage: {
     key: "diskUsage",
@@ -1304,6 +1423,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "path", kind: "path", default: ".", beneath: "all" }],
   },
   dnsLookup: {
@@ -1315,6 +1435,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "name", kind: "recipient" }],
   },
   docsSymbolCheck: {
@@ -1325,6 +1446,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "docs", kind: "path", beneath: "all" },
       { field: "source", kind: "path", default: ".", beneath: "all" },
@@ -1338,6 +1460,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "govern",
     operativeArgs: [
       { field: "specPath", kind: "path", default: "crewhaus.yaml" },
       { field: "crewhausDir", kind: "path", default: ".crewhaus" },
@@ -1352,6 +1475,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   documentText: {
     key: "documentText",
@@ -1361,6 +1485,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   docxRead: {
     key: "docxRead",
@@ -1370,6 +1495,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   docxWrite: {
     key: "docxWrite",
@@ -1379,6 +1505,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   downloadFile: {
@@ -1390,6 +1517,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [
       { field: "url", kind: "url" },
       { field: "path", kind: "path" },
@@ -1403,6 +1531,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   durationParse: {
     key: "durationParse",
@@ -1412,6 +1541,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   eInvoiceBuild: {
     key: "eInvoiceBuild",
@@ -1421,6 +1551,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "outFile", kind: "path" }],
   },
   eInvoiceParse: {
@@ -1431,6 +1562,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   edit: {
     key: "edit",
@@ -1440,6 +1572,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   emailCompose: {
@@ -1450,6 +1583,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   emailSend: {
     key: "emailSend",
@@ -1460,6 +1594,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [
       { field: "to.address", kind: "recipient" },
       { field: "cc.address", kind: "recipient" },
@@ -1475,6 +1610,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   emitTraceEvent: {
     key: "emitTraceEvent",
@@ -1484,6 +1620,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "dir", kind: "path", default: ".crewhaus/sessions", relocates: true },
       { field: "sessionId", kind: "id" },
@@ -1497,6 +1634,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   entityRegistryLookup: {
     key: "entityRegistryLookup",
@@ -1507,6 +1645,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   entropyScore: {
@@ -1517,6 +1656,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   envFileUpsert: {
     key: "envFileUpsert",
@@ -1527,6 +1667,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "path", kind: "path", default: ".env" },
       { field: "entries.valueFrom", kind: "id", secretRef: true, source: true },
@@ -1540,6 +1681,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   erc20Balance: {
     key: "erc20Balance",
@@ -1550,6 +1692,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "token", kind: "id", within: "chainId" }],
   },
   erc721TokenInfo: {
@@ -1561,6 +1704,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "contract", kind: "id", within: "chainId" },
       { field: "ipfsGateway", kind: "url" },
@@ -1574,6 +1718,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   errorCluster: {
     key: "errorCluster",
@@ -1583,6 +1728,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "dir", kind: "path", default: ".crewhaus/sessions", beneath: "all" }],
   },
   escapeString: {
@@ -1593,6 +1739,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   evalAggregate: {
     key: "evalAggregate",
@@ -1602,6 +1749,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "run", kind: "path" },
       { field: "evalsDir", kind: "path", default: ".crewhaus/evals", relocates: true },
@@ -1615,6 +1763,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   evalBaselinePin: {
     key: "evalBaselinePin",
@@ -1624,6 +1773,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "govern",
     operativeArgs: [
       { field: "evalsDir", kind: "path", default: ".crewhaus/evals", relocates: true },
       { field: "dataset", kind: "id", within: "spec" },
@@ -1637,6 +1787,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "dataset", kind: "path" },
       {
@@ -1657,6 +1808,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "evalsDir",
@@ -1674,6 +1826,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   eventCounts: {
     key: "eventCounts",
@@ -1683,6 +1836,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "dir", kind: "path", default: ".crewhaus/sessions", beneath: "all" }],
   },
   eventQuery: {
@@ -1693,6 +1847,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "dir", kind: "path", default: ".crewhaus/sessions", beneath: "all" }],
   },
   evmBlockAtTimestamp: {
@@ -1704,6 +1859,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "rpcUrl", kind: "url" }],
   },
   evmEventScan: {
@@ -1715,6 +1871,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "rpcUrl", kind: "url" }],
   },
   evmGetBlock: {
@@ -1726,6 +1883,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "rpcUrl", kind: "url" }],
   },
   evmMulticall: {
@@ -1737,6 +1895,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "calls.target", kind: "id", within: "chainId" }],
   },
   evmNonceStatus: {
@@ -1748,6 +1907,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "rpcUrl", kind: "url" }],
   },
   evmRpcHealth: {
@@ -1759,6 +1919,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "rpcUrl", kind: "url" },
       { field: "compareWith", kind: "url" },
@@ -1773,6 +1934,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "calls.to", kind: "id", within: "chainId" }],
   },
   evmTransactionSummary: {
@@ -1784,6 +1946,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "rpcUrl", kind: "url" }],
   },
   evmWaitForReceipt: {
@@ -1795,6 +1958,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "rpcUrl", kind: "url" }],
   },
   exifRead: {
@@ -1805,6 +1969,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   exifStrip: {
     key: "exifStrip",
@@ -1814,6 +1979,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "path", kind: "path", reads: true },
       { field: "output", kind: "path" },
@@ -1827,6 +1993,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "draft",
     operativeArgs: [
       { field: "dir", kind: "path", default: ".", relocates: true },
       { field: "experimentsDir", kind: "path", default: ".crewhaus/experiments", relocates: true },
@@ -1841,6 +2008,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "database", kind: "path" },
       { field: "out", kind: "path" },
@@ -1854,6 +2022,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "database", kind: "path" },
       { field: "out", kind: "path" },
@@ -1867,6 +2036,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   extractKeywords: {
     key: "extractKeywords",
@@ -1876,6 +2046,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   factCrossCheck: {
     key: "factCrossCheck",
@@ -1885,6 +2056,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   federationDiscover: {
     key: "federationDiscover",
@@ -1895,6 +2067,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "peers", kind: "recipient" }],
   },
   feedParse: {
@@ -1906,6 +2079,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   fetch: {
@@ -1917,6 +2091,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   fileHash: {
@@ -1927,6 +2102,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   findFiles: {
     key: "findFiles",
@@ -1936,6 +2112,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "path",
@@ -1954,6 +2131,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: ".", beneath: "visible" }],
   },
   fixedWidthParse: {
@@ -1964,6 +2142,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   flakyTestDetect: {
     key: "flakyTestDetect",
@@ -1973,6 +2152,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   flattenObject: {
     key: "flattenObject",
@@ -1982,6 +2162,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   flywheelStatus: {
     key: "flywheelStatus",
@@ -1991,6 +2172,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "dir", kind: "path", default: ".", relocates: true },
       { field: "specDir", kind: "path" },
@@ -2005,6 +2187,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "paths", kind: "path", default: ".", within: "cwd", beneath: "all" },
       { field: "command", kind: "command", within: "cwd" },
@@ -2019,6 +2202,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "cwd", kind: "path", default: ".", beneath: "all" }],
   },
   frontmatterRead: {
@@ -2029,6 +2213,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   frontmatterWrite: {
     key: "frontmatterWrite",
@@ -2038,6 +2223,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   functionSelector: {
@@ -2048,6 +2234,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   fuzzyMatch: {
     key: "fuzzyMatch",
@@ -2057,6 +2244,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   gasMarketRead: {
     key: "gasMarketRead",
@@ -2067,6 +2255,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "chainId", kind: "id" }],
   },
   geoBoundingBox: {
@@ -2077,6 +2266,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   geoDistance: {
     key: "geoDistance",
@@ -2086,6 +2276,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   geoPointInPolygon: {
     key: "geoPointInPolygon",
@@ -2095,6 +2286,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   gitAdd: {
     key: "gitAdd",
@@ -2105,6 +2297,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "paths", kind: "path", default: ".", within: "cwd", beneath: "all" }],
   },
   gitApplyPatch: {
@@ -2116,6 +2309,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "cwd", kind: "path", default: ".", beneath: "all" }],
   },
   gitBlame: {
@@ -2127,6 +2321,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "path", kind: "path", within: "cwd" }],
   },
   gitBranchCreate: {
@@ -2138,6 +2333,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "cwd", kind: "path", default: ".", relocates: true },
       { field: "name", kind: "id" },
@@ -2152,6 +2348,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "cwd", kind: "path", default: ".", relocates: true },
       { field: "name", kind: "id" },
@@ -2166,6 +2363,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   gitCherryPick: {
@@ -2177,6 +2375,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   gitCommit: {
@@ -2188,6 +2387,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       {
         field: "paths",
@@ -2208,6 +2408,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   gitDiff: {
@@ -2219,6 +2420,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "paths",
@@ -2239,6 +2441,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "path", kind: "path", within: "cwd", beneath: "all" }],
   },
   gitLog: {
@@ -2250,6 +2453,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "paths",
@@ -2270,6 +2474,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   gitRemoteList: {
@@ -2281,6 +2486,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   gitResetPaths: {
@@ -2292,6 +2498,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "paths", kind: "path", within: "cwd", beneath: "all" }],
   },
   gitRevParse: {
@@ -2303,6 +2510,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   gitShow: {
@@ -2314,6 +2522,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "path",
@@ -2334,6 +2543,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   gitStashPop: {
@@ -2345,6 +2555,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   gitStashPush: {
@@ -2356,6 +2567,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       {
         field: "paths",
@@ -2376,6 +2588,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   gitSwitch: {
@@ -2387,6 +2600,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "cwd", kind: "path", default: ".", relocates: true },
       { field: "branch", kind: "id" },
@@ -2401,6 +2615,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "cwd", kind: "path", default: ".", relocates: true },
       { field: "name", kind: "id" },
@@ -2415,6 +2630,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   gitWorktreeAdd: {
@@ -2426,6 +2642,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "path", kind: "path", beneath: "all" }],
   },
   gitWorktreeList: {
@@ -2437,6 +2654,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   gitWorktreeRemove: {
@@ -2448,6 +2666,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "path", kind: "path", beneath: "all" }],
   },
   glCodeSuggest: {
@@ -2458,6 +2677,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   glob: {
     key: "glob",
@@ -2467,6 +2687,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "pattern", kind: "path", glob: true }],
   },
   glossaryReplace: {
@@ -2477,6 +2698,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   goldenCompare: {
     key: "goldenCompare",
@@ -2486,6 +2708,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "actualFile", kind: "path", beneath: "all" },
       { field: "golden", kind: "path", beneath: "all" },
@@ -2499,6 +2722,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "govern",
     operativeArgs: [{ field: "golden", kind: "path" }],
   },
   graderMetaTest: {
@@ -2509,6 +2733,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   graphqlQuery: {
     key: "graphqlQuery",
@@ -2519,6 +2744,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   grep: {
@@ -2529,6 +2755,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "pattern", kind: "text" },
       { field: "path", kind: "path", default: ".", beneath: "visible" },
@@ -2542,6 +2769,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "root", kind: "path", default: ".", beneath: "all" }],
   },
   harnessJobStatus: {
@@ -2552,6 +2780,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "dir", kind: "path" }],
   },
   harnessRegister: {
@@ -2562,6 +2791,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "govern",
     operativeArgs: [
       { field: "dir", kind: "path" },
       { field: "from", kind: "path" },
@@ -2576,6 +2806,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "govern",
     operativeArgs: [
       { field: "dir", kind: "path", default: ".", beneath: "all" },
       { field: "archiveDir", kind: "path", beneath: "all" },
@@ -2590,6 +2821,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   hashChainVerify: {
     key: "hashChainVerify",
@@ -2599,6 +2831,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   headRequest: {
     key: "headRequest",
@@ -2609,6 +2842,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   healthProbe: {
@@ -2620,6 +2854,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "urls", kind: "url" }],
   },
   hexDecode: {
@@ -2630,6 +2865,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   hexEncode: {
     key: "hexEncode",
@@ -2639,6 +2875,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   histogram: {
     key: "histogram",
@@ -2648,6 +2885,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   hmac: {
     key: "hmac",
@@ -2657,6 +2895,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   homoglyphNormalize: {
     key: "homoglyphNormalize",
@@ -2666,6 +2905,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   hooksManage: {
     key: "hooksManage",
@@ -2675,6 +2915,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "govern",
     operativeArgs: [
       { field: "dir", kind: "path", default: ".", opens: [{ path: ".crewhaus/settings.json" }] },
       { field: "command", kind: "command", within: "dir" },
@@ -2688,6 +2929,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   htmlLinks: {
     key: "htmlLinks",
@@ -2697,6 +2939,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   htmlQuery: {
     key: "htmlQuery",
@@ -2706,6 +2949,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   htmlRecords: {
     key: "htmlRecords",
@@ -2715,6 +2959,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   htmlStructuredData: {
     key: "htmlStructuredData",
@@ -2724,6 +2969,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   htmlTable: {
     key: "htmlTable",
@@ -2733,6 +2979,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   htmlText: {
     key: "htmlText",
@@ -2742,6 +2989,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   httpBatch: {
     key: "httpBatch",
@@ -2752,6 +3000,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "requests.url", kind: "url" }],
   },
   httpPaginate: {
@@ -2763,6 +3012,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   httpRequest: {
@@ -2774,6 +3024,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   httpWaitFor: {
@@ -2785,6 +3036,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   icsParse: {
@@ -2795,6 +3047,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   icsWrite: {
     key: "icsWrite",
@@ -2804,6 +3057,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   imageCrop: {
@@ -2814,6 +3068,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "path", kind: "path", reads: true },
       { field: "output", kind: "path" },
@@ -2827,6 +3082,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   imageGenerate: {
     key: "imageGenerate",
@@ -2837,6 +3093,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [],
   },
   imageInfo: {
@@ -2847,6 +3104,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   imageKind: {
     key: "imageKind",
@@ -2856,6 +3114,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   imageResize: {
     key: "imageResize",
@@ -2865,6 +3124,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "path", kind: "path", reads: true },
       { field: "output", kind: "path" },
@@ -2878,6 +3138,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "database", kind: "path" },
       { field: "file", kind: "path", reads: true },
@@ -2891,6 +3152,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: ".", beneath: "visible" }],
   },
   importJson: {
@@ -2901,6 +3163,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "database", kind: "path" },
       { field: "file", kind: "path", reads: true },
@@ -2914,6 +3177,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "out", kind: "path" },
       {
@@ -2933,6 +3197,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "name", kind: "id" },
@@ -2947,6 +3212,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "name", kind: "id" },
@@ -2960,6 +3226,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   integrityCheck: {
     key: "integrityCheck",
@@ -2969,6 +3236,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   invisibleCharScan: {
     key: "invisibleCharScan",
@@ -2978,6 +3246,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   invoiceRender: {
     key: "invoiceRender",
@@ -2987,6 +3256,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "dbPath", kind: "path", default: ".crewhaus/ledger.sqlite" },
       { field: "outDir", kind: "path", beneath: "all" },
@@ -3001,6 +3271,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   isLeapYear: {
     key: "isLeapYear",
@@ -3010,6 +3281,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   issueComment: {
     key: "issueComment",
@@ -3020,6 +3292,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "repo", kind: "recipient", within: "owner", service: "baseUrl" }],
   },
   issueCreate: {
@@ -3031,6 +3304,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "repo", kind: "recipient", within: "owner", service: "baseUrl" }],
   },
   issueGet: {
@@ -3042,6 +3316,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   issueList: {
@@ -3053,6 +3328,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   issueUpdate: {
@@ -3064,6 +3340,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "repo", kind: "recipient", within: "owner", service: "baseUrl" }],
   },
   javascript: {
@@ -3074,6 +3351,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: true,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "code", kind: "command" }],
   },
   journalAppend: {
@@ -3084,6 +3362,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "stream", kind: "id" },
@@ -3097,6 +3376,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "stream", kind: "id", default: "*" },
@@ -3110,6 +3390,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   jsonMergePatch: {
     key: "jsonMergePatch",
@@ -3119,6 +3400,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   jsonPatch: {
     key: "jsonPatch",
@@ -3128,6 +3410,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   jsonQuery: {
     key: "jsonQuery",
@@ -3137,6 +3420,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   jsonSchemaInfer: {
     key: "jsonSchemaInfer",
@@ -3146,6 +3430,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   jsonSchemaValidate: {
     key: "jsonSchemaValidate",
@@ -3155,6 +3440,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   jsonSortKeys: {
     key: "jsonSortKeys",
@@ -3164,6 +3450,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   jsonlParse: {
     key: "jsonlParse",
@@ -3173,6 +3460,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   jsonlWrite: {
     key: "jsonlWrite",
@@ -3182,6 +3470,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   jwtDecode: {
     key: "jwtDecode",
@@ -3191,6 +3480,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   jwtVerify: {
     key: "jwtVerify",
@@ -3200,6 +3490,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   killShell: {
     key: "killShell",
@@ -3209,6 +3500,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [],
   },
   knowledgeSync: {
@@ -3219,6 +3511,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "draft",
     operativeArgs: [
       { field: "dir", kind: "path", default: ".", beneath: "all" },
       { field: "sharedDir", kind: "path", default: ".crewhaus-shared", beneath: "all" },
@@ -3232,6 +3525,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "key", kind: "id", within: "namespace" },
@@ -3245,6 +3539,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "key", kind: "id", within: "namespace" },
@@ -3258,6 +3553,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "prefix", kind: "id", default: "*", within: "namespace", prefix: true },
@@ -3271,6 +3567,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "key", kind: "id", within: "namespace" },
@@ -3284,6 +3581,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   ledgerPost: {
     key: "ledgerPost",
@@ -3293,6 +3591,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "dbPath", kind: "path", default: ".crewhaus/ledger.sqlite" }],
   },
   ledgerQuery: {
@@ -3303,6 +3602,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   ledgerReconcile: {
     key: "ledgerReconcile",
@@ -3312,6 +3612,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   licenseAggregate: {
     key: "licenseAggregate",
@@ -3321,6 +3622,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "directory", kind: "path", default: "." }],
   },
   linearRegression: {
@@ -3331,6 +3633,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   linkCheck: {
     key: "linkCheck",
@@ -3341,6 +3644,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "urls", kind: "url" }],
   },
   lint: {
@@ -3352,6 +3656,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "paths", kind: "path", default: ".", within: "cwd", beneath: "all" }],
   },
   localTime: {
@@ -3362,6 +3667,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   lockfileDiff: {
     key: "lockfileDiff",
@@ -3371,6 +3677,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   logsQuery: {
     key: "logsQuery",
@@ -3381,6 +3688,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   makeDirectory: {
@@ -3391,6 +3699,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   manifestDependencySet: {
@@ -3401,6 +3710,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "draft",
     operativeArgs: [{ field: "manifest", kind: "path" }],
   },
   markdownLinkCheck: {
@@ -3411,6 +3721,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "path", kind: "path", default: ".", beneath: "visible" }],
   },
   markdownOutline: {
@@ -3421,6 +3732,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   markdownTable: {
     key: "markdownTable",
@@ -3430,6 +3742,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   marketplaceSearch: {
     key: "marketplaceSearch",
@@ -3439,6 +3752,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "registryDir", kind: "path", beneath: "all" }],
   },
   matchSubset: {
@@ -3449,6 +3763,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   mboxSplit: {
     key: "mboxSplit",
@@ -3458,6 +3773,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   mediaProbe: {
     key: "mediaProbe",
@@ -3468,6 +3784,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   messageTemplate: {
@@ -3478,6 +3795,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   metricsQuery: {
     key: "metricsQuery",
@@ -3488,6 +3806,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   migrationApply: {
@@ -3498,6 +3817,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "database", kind: "path" },
       { field: "directory", kind: "path", beneath: "all" },
@@ -3511,6 +3831,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "database", kind: "path" },
       { field: "directory", kind: "path", beneath: "all" },
@@ -3524,6 +3845,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   moneyAllocate: {
     key: "moneyAllocate",
@@ -3533,6 +3855,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   moneyMultiply: {
     key: "moneyMultiply",
@@ -3542,6 +3865,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   movePath: {
     key: "movePath",
@@ -3551,6 +3875,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "source", kind: "path", beneath: "all" },
       { field: "destination", kind: "path", beneath: "all" },
@@ -3564,6 +3889,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   networkInfo: {
     key: "networkInfo",
@@ -3574,6 +3900,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   normalizeText: {
@@ -3584,6 +3911,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   noteSearch: {
     key: "noteSearch",
@@ -3593,6 +3921,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", beneath: "all" },
     ],
@@ -3605,6 +3934,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", relocates: true },
       { field: "id", kind: "id" },
@@ -3618,6 +3948,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   notebookRead: {
@@ -3628,6 +3959,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   notifyDigest: {
     key: "notifyDigest",
@@ -3637,6 +3969,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   npv: {
     key: "npv",
@@ -3646,6 +3979,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   numberFormat: {
     key: "numberFormat",
@@ -3655,6 +3989,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   numberParse: {
     key: "numberParse",
@@ -3664,6 +3999,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   objectPresign: {
     key: "objectPresign",
@@ -3673,6 +4009,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   onchainTransactionsSync: {
     key: "onchainTransactionsSync",
@@ -3683,6 +4020,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "rpcUrl", kind: "url" }],
   },
   openExternal: {
@@ -3694,6 +4032,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "target", kind: "url" }],
   },
   oraclePriceRead: {
@@ -3705,6 +4044,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "feed", kind: "id" },
       { field: "address", kind: "id", within: "chainId" },
@@ -3719,6 +4059,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "roots", kind: "path", default: ".", beneath: "all" }],
   },
   outliers: {
@@ -3729,6 +4070,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   packageInstall: {
     key: "packageInstall",
@@ -3739,6 +4081,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "name", kind: "id" }],
   },
   packageManifestGenerate: {
@@ -3749,6 +4092,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   packageManifestVerify: {
     key: "packageManifestVerify",
@@ -3759,6 +4103,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "paths", kind: "path" }],
   },
   packagePublishPreflight: {
@@ -3769,6 +4114,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "directory", kind: "path", default: "." }],
   },
   packageQuery: {
@@ -3780,6 +4126,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "name", kind: "id" }],
   },
   packageScripts: {
@@ -3790,6 +4137,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: "." }],
   },
   packageTarballInspect: {
@@ -3800,6 +4148,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   paymentFileBuild: {
     key: "paymentFileBuild",
@@ -3809,6 +4158,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "ship",
     operativeArgs: [{ field: "outFile", kind: "path" }],
   },
   paymentIdentifierValidate: {
@@ -3819,6 +4169,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   pdfInfo: {
     key: "pdfInfo",
@@ -3828,6 +4179,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   pdfMerge: {
     key: "pdfMerge",
@@ -3837,6 +4189,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "inputs.path", kind: "path", reads: true },
       { field: "output", kind: "path" },
@@ -3850,6 +4203,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "path", kind: "path", reads: true },
       { field: "output", kind: "path" },
@@ -3863,6 +4217,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   percent: {
     key: "percent",
@@ -3872,6 +4227,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   percentile: {
     key: "percentile",
@@ -3881,6 +4237,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   permissionAudit: {
     key: "permissionAudit",
@@ -3890,6 +4247,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   permissionsSuggest: {
     key: "permissionsSuggest",
@@ -3899,6 +4257,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "dir",
@@ -3919,6 +4278,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   piiScan: {
     key: "piiScan",
@@ -3928,6 +4288,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   pngRead: {
     key: "pngRead",
@@ -3937,6 +4298,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   pngWrite: {
     key: "pngWrite",
@@ -3946,6 +4308,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   portInspect: {
@@ -3957,6 +4320,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   portfolioValuation: {
@@ -3968,6 +4332,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "wallet", kind: "id", within: "chainId" }],
   },
   powerAssertion: {
@@ -3979,6 +4344,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [],
   },
   pptxRead: {
@@ -3989,6 +4355,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   prComment: {
     key: "prComment",
@@ -3999,6 +4366,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "repo", kind: "recipient", within: "owner", service: "baseUrl" }],
   },
   prComments: {
@@ -4010,6 +4378,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   prCreate: {
@@ -4021,6 +4390,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "repo", kind: "recipient", within: "owner", service: "baseUrl" }],
   },
   prFiles: {
@@ -4032,6 +4402,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   prGet: {
@@ -4043,6 +4414,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   prList: {
@@ -4054,6 +4426,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   prReviewSubmit: {
@@ -4065,6 +4438,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "repo", kind: "recipient", within: "owner", service: "baseUrl" }],
   },
   prReviews: {
@@ -4076,6 +4450,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   prUpdate: {
@@ -4087,6 +4462,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "repo", kind: "recipient", within: "owner", service: "baseUrl" }],
   },
   preflightRun: {
@@ -4098,6 +4474,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "harnessDir", kind: "path", default: "." }],
   },
   priceQuote: {
@@ -4109,6 +4486,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   printDocument: {
@@ -4120,6 +4498,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   processList: {
@@ -4130,6 +4509,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   processOutput: {
     key: "processOutput",
@@ -4139,6 +4519,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [],
   },
   processStart: {
@@ -4150,6 +4531,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "argv", kind: "command", within: "cwd", env: "envSet", stdin: "stdin" },
     ],
@@ -4162,6 +4544,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   processStop: {
     key: "processStop",
@@ -4172,6 +4555,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [],
   },
   promptInjectionScan: {
@@ -4182,6 +4566,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   proofCheck: {
     key: "proofCheck",
@@ -4191,6 +4576,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "checker", kind: "id" }],
   },
   proofCheckers: {
@@ -4201,6 +4587,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   provabilityPreflight: {
     key: "provabilityPreflight",
@@ -4210,6 +4597,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   pseudonymize: {
     key: "pseudonymize",
@@ -4219,6 +4607,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   purchaseOrderMatch: {
     key: "purchaseOrderMatch",
@@ -4228,6 +4617,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   pushNotify: {
     key: "pushNotify",
@@ -4238,6 +4628,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "to", kind: "recipient" }],
   },
   python: {
@@ -4248,6 +4639,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: true,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "code", kind: "command" }],
   },
   qrEncode: {
@@ -4258,6 +4650,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   quarterOf: {
@@ -4268,6 +4661,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   quietHours: {
     key: "quietHours",
@@ -4277,6 +4671,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   rateLimitGate: {
     key: "rateLimitGate",
@@ -4286,6 +4681,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   rateLimitStatus: {
     key: "rateLimitStatus",
@@ -4296,6 +4692,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "baseUrl", kind: "url", service: "baseUrl" }],
   },
   read: {
@@ -4306,6 +4703,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   readImage: {
@@ -4316,6 +4714,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   readLines: {
     key: "readLines",
@@ -4325,6 +4724,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   recordLinkage: {
     key: "recordLinkage",
@@ -4334,6 +4734,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   recordsToColumns: {
     key: "recordsToColumns",
@@ -4343,6 +4744,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   recurrenceExpand: {
     key: "recurrenceExpand",
@@ -4352,6 +4754,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   redactForExport: {
     key: "redactForExport",
@@ -4361,6 +4764,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   refundAbuseCheck: {
     key: "refundAbuseCheck",
@@ -4370,6 +4774,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   refundAmountCompute: {
     key: "refundAmountCompute",
@@ -4379,6 +4784,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   regexExtract: {
     key: "regexExtract",
@@ -4388,6 +4794,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   registryOutdated: {
     key: "registryOutdated",
@@ -4398,6 +4805,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "manifest", kind: "path", default: "." }],
   },
   registryPackageInfo: {
@@ -4409,6 +4817,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "name", kind: "id" }],
   },
   registrySearch: {
@@ -4420,6 +4829,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   releaseCreate: {
@@ -4431,6 +4841,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "ship",
     operativeArgs: [{ field: "repo", kind: "recipient", within: "owner", service: "baseUrl" }],
   },
   releaseGet: {
@@ -4442,6 +4853,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   releaseList: {
@@ -4453,6 +4865,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   removePath: {
@@ -4463,6 +4876,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path", beneath: "all" }],
   },
   renderTemplate: {
@@ -4473,6 +4887,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   repoGet: {
     key: "repoGet",
@@ -4483,6 +4898,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   retentionEnforce: {
@@ -4493,6 +4909,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "draft",
     operativeArgs: [{ field: "dir", kind: "path", default: ".", beneath: "all" }],
   },
   retry: {
@@ -4504,6 +4921,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "argv", kind: "command", within: "cwd", env: "envSet", stdin: "stdin" },
     ],
@@ -4517,6 +4935,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   round: {
@@ -4527,6 +4946,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   routeControl: {
     key: "routeControl",
@@ -4536,6 +4956,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "draft",
     operativeArgs: [
       {
         field: "dir",
@@ -4559,6 +4980,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   ruleScore: {
     key: "ruleScore",
@@ -4568,6 +4990,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   runBuild: {
     key: "runBuild",
@@ -4578,6 +5001,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "cwd", kind: "path", default: ".", relocates: true },
       { field: "command", kind: "command", within: "cwd" },
@@ -4592,6 +5016,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "argv", kind: "command", within: "cwd", env: "envSet", stdin: "stdin" },
     ],
@@ -4605,6 +5030,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "steps.argv", kind: "command", within: "cwd", env: "envSet", stdin: "stdin" },
     ],
@@ -4618,6 +5044,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [
       { field: "cwd", kind: "path", default: ".", relocates: true },
       { field: "command", kind: "command", within: "cwd" },
@@ -4632,6 +5059,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "dir", kind: "path", default: ".crewhaus/sessions", beneath: "all" }],
   },
   sampleRecords: {
@@ -4642,6 +5070,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   sanctionsScreen: {
     key: "sanctionsScreen",
@@ -4651,6 +5080,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   schemaDescribe: {
     key: "schemaDescribe",
@@ -4660,6 +5090,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   schemaDiff: {
     key: "schemaDiff",
@@ -4669,6 +5100,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   schemaList: {
     key: "schemaList",
@@ -4678,6 +5110,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   schemaSummarize: {
     key: "schemaSummarize",
@@ -4687,6 +5120,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   searchCode: {
     key: "searchCode",
@@ -4697,6 +5131,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "repo", kind: "id", default: "*", within: "owner", service: "baseUrl" },
     ],
@@ -4710,6 +5145,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "repo", kind: "id", default: "*", within: "owner", service: "baseUrl" },
     ],
@@ -4723,6 +5159,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "refs", kind: "id", secretRef: true }],
   },
   secretRotate: {
@@ -4734,6 +5171,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [
       { field: "ref", kind: "id", secretRef: true },
       { field: "newValueFrom", kind: "id", secretRef: true, source: true },
@@ -4747,6 +5185,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "path", kind: "path", beneath: "visible", hiddenWhen: "includeHidden" },
     ],
@@ -4759,6 +5198,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   seoLint: {
     key: "seoLint",
@@ -4768,6 +5208,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "file", kind: "path" },
       { field: "corpus", kind: "path", beneath: "visible" },
@@ -4781,6 +5222,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   sessionSummarize: {
     key: "sessionSummarize",
@@ -4790,6 +5232,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "dir", kind: "path", default: ".crewhaus/sessions", beneath: "all" }],
   },
   shell: {
@@ -4800,6 +5243,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: true,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "code", kind: "command", shell: true }],
   },
   signPayload: {
@@ -4810,6 +5254,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   sitemapParse: {
     key: "sitemapParse",
@@ -4820,6 +5265,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   sloEvaluate: {
@@ -4830,6 +5276,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   slugify: {
     key: "slugify",
@@ -4839,6 +5286,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   smsSend: {
     key: "smsSend",
@@ -4849,6 +5297,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "to", kind: "recipient" }],
   },
   sortLines: {
@@ -4859,6 +5308,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   sortRecords: {
     key: "sortRecords",
@@ -4868,6 +5318,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   sparklineRender: {
     key: "sparklineRender",
@@ -4877,6 +5328,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   specAdvise: {
     key: "specAdvise",
@@ -4886,6 +5338,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "path", kind: "path" },
       {
@@ -4912,6 +5365,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   specDiff: {
     key: "specDiff",
@@ -4921,6 +5375,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   specPatchApply: {
     key: "specPatchApply",
@@ -4930,6 +5385,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "govern",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   specPin: {
@@ -4940,6 +5396,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "ship",
     operativeArgs: [
       { field: "registryDir", kind: "path", default: ".crewhaus/specs", relocates: true },
       { field: "specFile", kind: "path" },
@@ -4954,6 +5411,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   specUpgrade: {
     key: "specUpgrade",
@@ -4963,6 +5421,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   specValidate: {
     key: "specValidate",
@@ -4972,6 +5431,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   spendLimitCheck: {
     key: "spendLimitCheck",
@@ -4981,6 +5441,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   splitFile: {
     key: "splitFile",
@@ -4990,6 +5451,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "path", kind: "path", readsWhen: "outputDir" },
       { field: "outputDir", kind: "path", beneath: "all" },
@@ -5003,6 +5465,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "database", kind: "path" }],
   },
   sqlExplain: {
@@ -5013,6 +5476,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   sqlQuery: {
     key: "sqlQuery",
@@ -5022,6 +5486,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   sqlTransaction: {
     key: "sqlTransaction",
@@ -5031,6 +5496,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "database", kind: "path" }],
   },
   sseRead: {
@@ -5042,6 +5508,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   stackTraceParse: {
@@ -5052,6 +5519,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   stallDetect: {
     key: "stallDetect",
@@ -5061,6 +5529,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   stat: {
     key: "stat",
@@ -5070,6 +5539,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   stateExport: {
     key: "stateExport",
@@ -5079,6 +5549,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", beneath: "all" },
     ],
@@ -5091,6 +5562,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       { field: "stateDir", kind: "path", default: ".crewhaus/state", beneath: "all" },
     ],
@@ -5103,6 +5575,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   statistics: {
     key: "statistics",
@@ -5112,6 +5585,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   statusPagePost: {
     key: "statusPagePost",
@@ -5122,6 +5596,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "incidentId", kind: "id" }],
   },
   storeMigrate: {
@@ -5132,6 +5607,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "draft",
     operativeArgs: [
       { field: "dir", kind: "path", default: ".", beneath: "all" },
       { field: "to", kind: "path", beneath: "all" },
@@ -5145,6 +5621,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   subtitleWrite: {
     key: "subtitleWrite",
@@ -5154,6 +5631,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   symbolOutline: {
@@ -5164,6 +5642,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   systemInfo: {
     key: "systemInfo",
@@ -5174,6 +5653,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   tableAggregate: {
@@ -5184,6 +5664,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   tableDiff: {
     key: "tableDiff",
@@ -5193,6 +5674,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   tableJoin: {
     key: "tableJoin",
@@ -5202,6 +5684,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   tableProfile: {
     key: "tableProfile",
@@ -5211,6 +5694,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   tableQuery: {
     key: "tableQuery",
@@ -5220,6 +5704,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   tableReshape: {
     key: "tableReshape",
@@ -5229,6 +5714,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   tableShard: {
     key: "tableShard",
@@ -5238,6 +5724,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   tableStats: {
     key: "tableStats",
@@ -5247,6 +5734,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   tailFile: {
     key: "tailFile",
@@ -5256,6 +5744,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   taxCalculate: {
     key: "taxCalculate",
@@ -5265,6 +5754,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   tempDir: {
     key: "tempDir",
@@ -5274,6 +5764,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [
       {
         field: "name",
@@ -5293,6 +5784,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   textDiff: {
     key: "textDiff",
@@ -5302,6 +5794,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   textSimilarity: {
     key: "textSimilarity",
@@ -5311,6 +5804,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   timestampConvert: {
     key: "timestampConvert",
@@ -5320,6 +5814,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   tlsInspect: {
     key: "tlsInspect",
@@ -5330,6 +5825,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       { field: "host", kind: "recipient" },
       { field: "servername", kind: "recipient" },
@@ -5343,6 +5839,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: ".", beneath: "visible" }],
   },
   todoWrite: {
@@ -5353,6 +5850,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [],
   },
   tokenResolve: {
@@ -5364,6 +5862,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "query", kind: "text", within: "chainId" }],
   },
   tokenUnits: {
@@ -5374,6 +5873,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   toolCallStats: {
     key: "toolCallStats",
@@ -5383,6 +5883,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "dir", kind: "path", default: ".crewhaus/sessions", beneath: "all" }],
   },
   toolInventory: {
@@ -5393,6 +5894,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   toolRegistry: {
     key: "toolRegistry",
@@ -5402,6 +5904,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   touchFile: {
     key: "touchFile",
@@ -5411,6 +5914,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   traceQuery: {
@@ -5421,6 +5925,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "dir", kind: "path", default: ".crewhaus/sessions", beneath: "all" }],
   },
   trashPath: {
@@ -5431,6 +5936,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "paths", kind: "path", beneath: "all" }],
   },
   tree: {
@@ -5441,6 +5947,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "path",
@@ -5459,6 +5966,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   typecheck: {
     key: "typecheck",
@@ -5469,6 +5977,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "publish",
     operativeArgs: [{ field: "cwd", kind: "path", default: ".", beneath: "all" }],
   },
   typedDataHash: {
@@ -5479,6 +5988,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   ulid: {
     key: "ulid",
@@ -5488,6 +5998,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   unflattenObject: {
     key: "unflattenObject",
@@ -5497,6 +6008,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   unitConvert: {
     key: "unitConvert",
@@ -5506,6 +6018,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   urlBuild: {
     key: "urlBuild",
@@ -5515,6 +6028,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   urlDecode: {
     key: "urlDecode",
@@ -5524,6 +6038,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   urlEncode: {
     key: "urlEncode",
@@ -5533,6 +6048,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   urlNormalize: {
     key: "urlNormalize",
@@ -5542,6 +6058,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   urlParse: {
     key: "urlParse",
@@ -5551,6 +6068,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   urlReachable: {
     key: "urlReachable",
@@ -5561,6 +6079,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   urlSafetyCheck: {
@@ -5571,6 +6090,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   userPresence: {
     key: "userPresence",
@@ -5581,6 +6101,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   uuid: {
@@ -5591,6 +6112,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   validateEnum: {
     key: "validateEnum",
@@ -5600,6 +6122,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   validateFormat: {
     key: "validateFormat",
@@ -5609,6 +6132,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   validateRecords: {
     key: "validateRecords",
@@ -5618,6 +6142,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   validateReferences: {
     key: "validateReferences",
@@ -5627,6 +6152,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   validateUniqueKeys: {
     key: "validateUniqueKeys",
@@ -5636,6 +6162,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   vatIdValidate: {
     key: "vatIdValidate",
@@ -5646,6 +6173,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   vcardParse: {
@@ -5656,6 +6184,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   vectorDelete: {
     key: "vectorDelete",
@@ -5666,6 +6195,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "ids", kind: "id" }],
   },
   verifyPayload: {
@@ -5676,6 +6206,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   waitForFile: {
     key: "waitForFile",
@@ -5685,6 +6216,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   waitForOutput: {
     key: "waitForOutput",
@@ -5694,6 +6226,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   waitForPort: {
     key: "waitForPort",
@@ -5704,6 +6237,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "host", kind: "recipient", default: "127.0.0.1" }],
   },
   watchPath: {
@@ -5714,6 +6248,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "path", kind: "path", beneath: "all" }],
   },
   watchmeReport: {
@@ -5724,6 +6259,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [
       {
         field: "dir",
@@ -5745,6 +6281,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "url", kind: "url" }],
   },
   webSearch: {
@@ -5756,6 +6293,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "query", kind: "text" }],
   },
   webhookPost: {
@@ -5767,6 +6305,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [
       { field: "url", kind: "url" },
       { field: "urlEnv", kind: "id" },
@@ -5780,6 +6319,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   webhookSignatureVerify: {
     key: "webhookSignatureVerify",
@@ -5789,6 +6329,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   webhookVerify: {
     key: "webhookVerify",
@@ -5798,6 +6339,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   weekOfYear: {
     key: "weekOfYear",
@@ -5807,6 +6349,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   windowList: {
     key: "windowList",
@@ -5817,6 +6360,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   workGet: {
@@ -5827,6 +6371,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "work", kind: "id" }],
   },
   workList: {
@@ -5837,6 +6382,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [],
   },
   workPropose: {
@@ -5847,6 +6393,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [],
   },
   workUpdate: {
@@ -5857,6 +6404,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "work", kind: "id" }],
   },
   workflowRunLogs: {
@@ -5868,6 +6416,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   workflowRunRerun: {
@@ -5879,6 +6428,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   workflowRuns: {
@@ -5890,6 +6440,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "repo", kind: "id", within: "owner", service: "baseUrl" }],
   },
   workspaceCheck: {
@@ -5901,6 +6452,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "process",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "work", kind: "id" }],
   },
   workspaceOpen: {
@@ -5912,6 +6464,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "work", kind: "id" }],
   },
   workspacePackages: {
@@ -5922,6 +6475,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "cwd", kind: "path", default: ".", beneath: "visible" }],
   },
   workspacePublish: {
@@ -5933,6 +6487,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "work", kind: "id" }],
   },
   wrapText: {
@@ -5943,6 +6498,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   write: {
     key: "write",
@@ -5952,6 +6508,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   xlsxRead: {
@@ -5962,6 +6519,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
   xlsxWrite: {
     key: "xlsxWrite",
@@ -5971,6 +6529,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "draft",
     operativeArgs: [{ field: "path", kind: "path" }],
   },
   xmlParse: {
@@ -5981,6 +6540,7 @@ export const TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     scope: "internal",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
   },
 };
 
@@ -6006,6 +6566,7 @@ export const NON_CLI_TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "chainId", kind: "id" }],
   },
   evmCall: {
@@ -6017,6 +6578,7 @@ export const NON_CLI_TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "to", kind: "id", within: "chainId" }],
   },
   evmGetBalance: {
@@ -6028,6 +6590,7 @@ export const NON_CLI_TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "address", kind: "id", within: "chainId" }],
   },
   evmGetLogs: {
@@ -6039,6 +6602,7 @@ export const NON_CLI_TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "address", kind: "id", default: "*", within: "chainId" }],
   },
   evmGetTransaction: {
@@ -6050,6 +6614,7 @@ export const NON_CLI_TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "txHash", kind: "id", within: "chainId" }],
   },
   evmGetTransactionReceipt: {
@@ -6061,6 +6626,7 @@ export const NON_CLI_TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "txHash", kind: "id", within: "chainId" }],
   },
   evmSendTransaction: {
@@ -6072,6 +6638,7 @@ export const NON_CLI_TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "ship",
     operativeArgs: [{ field: "to", kind: "recipient" }],
   },
   evmSimulate: {
@@ -6083,6 +6650,7 @@ export const NON_CLI_TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: false,
+    actionClass: "research",
     operativeArgs: [{ field: "to", kind: "id" }],
   },
   sendMessage: {
@@ -6094,6 +6662,7 @@ export const NON_CLI_TOOL_FLAGS: Readonly<Record<string, ToolFlags>> = {
     ioCapability: "network",
     requiresSandbox: false,
     requireJustification: true,
+    actionClass: "publish",
     operativeArgs: [{ field: "channel", kind: "id" }],
   },
 };

@@ -117,6 +117,8 @@ async function projectBuiltin(key: string): Promise<{
     categories: categoriesForTool(key),
     package: entry.package,
     keywords: TOOL_KEYWORDS[key] ?? [],
+    // The row's explicit class wins; without one the flags derive it.
+    ...(entry.actionClass !== undefined ? { actionClass: entry.actionClass } : {}),
   });
   return { tool, projected };
 }

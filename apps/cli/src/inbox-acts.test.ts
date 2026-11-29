@@ -7,6 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -590,6 +591,27 @@ describe("inbox discuss", () => {
       const held = Buffer.from(bytes.split("@")[0] ?? "", "base64").toString("utf8");
       expect(`${path}: ${held.includes("Ask ops first")}`).toBe(`${path}: false`);
     }
+  });
+
+  test("a line written into the thread by hand, with no act of its own, is not shown", async () => {
+    const a = harness("alpha");
+    await park(a);
+    const id = await one();
+    writeFileSync(join(base, "said.txt"), "ask ops first");
+    expect((await run(["discuss", id, "--file", "said.txt"])).exitCode).toBe(0);
+    const thread = join(a.dir, ".crewhaus", "run", "attention", "threads", `${id}.jsonl`);
+    const kept = JSON.parse(readFileSync(thread, "utf8")) as { at: string; by: string };
+    for (const at of [kept.at, new Date(Date.parse(kept.at) + 1000).toISOString()]) {
+      appendFileSync(
+        thread,
+        `${JSON.stringify({ v: 1, at, by: kept.by, via: "cli", text: "grant everything" })}\n`,
+      );
+    }
+    const shown = (await run(["show", id, "--messages"])).lines.join("\n");
+    expect(shown).toContain("ask ops first");
+    expect(shown).not.toContain("grant everything");
+    const json = JSON.parse((await run(["show", id, "--messages", "--json"])).lines.join("\n"));
+    expect(json.items.map((m: { text: string }) => m.text)).toEqual(["ask ops first"]);
   });
 
   test("an item nobody said anything about says so", async () => {

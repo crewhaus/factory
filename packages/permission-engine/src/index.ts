@@ -1545,14 +1545,19 @@ export function narrowPatternFor(
  * U+061C), any other invisible format character (Unicode category Cf: the
  * zero-width space, joiners, the word joiner, the soft hyphen and the byte
  * order mark among them), the line and paragraph separators (U+2028, U+2029)
- * or a tag character (U+E0000-U+E007F). Each can make a pattern read
- * differently from what it matches. A no-break space and a variation selector
- * are not among them. The expression carries the `u` flag: a reader that
- * builds another from its `source` gives it the `u` flag too.
+ * or a tag character (U+E0000-U+E007F), and any other default-ignorable code
+ * point (Unicode's Default_Ignorable_Code_Point: the combining grapheme joiner
+ * U+034F, the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0, the variation
+ * selectors U+180B-U+180F and U+E0100-U+E01EF, and the rest of U+E0000-U+E0FFF
+ * among them). Each can make a pattern read differently from what it matches.
+ * A no-break space and the variation selectors U+FE00-U+FE0F are not among
+ * them: an emoji presentation selector is an ordinary part of a name. The
+ * expression carries the `u` flag: a reader that builds another from its
+ * `source` gives it the `u` flag too.
  */
 export const DISPLAY_CONTROL_RE =
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing control characters is the point
-  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\p{Cf}\p{Zl}\p{Zp}\u{E0000}-\u{E007F}]/u;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex lint/suspicious/noMisleadingCharacterClass: refusing control characters is the point, and the lookahead names the variation selectors U+FE00-U+FE0F only to keep them
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\p{Cf}\p{Zl}\p{Zp}\u{E0000}-\u{E007F}]|(?![\uFE00-\uFE0F])\p{Default_Ignorable_Code_Point}/u;
 
 /** Whether `text` holds a character of {@link DISPLAY_CONTROL_RE}. */
 export function holdsDisplayControl(text: string): boolean {
@@ -1583,4 +1588,34 @@ function grantsItsCall(
     return { refused: "not-representable" };
   }
   return { pattern, value, ...(valueKind !== undefined ? { valueKind } : {}) };
+}
+
+export {
+  ACTION_CLASSES,
+  type ActionClass,
+  CLASS_DEFAULT_DECIDER,
+  type ClassFlags,
+  type DecisionFallback,
+  type DecisionLevel,
+  type DecisionPolicyLiteral,
+  actionClassOf,
+  builtinClassOf,
+  levelFor,
+  resolveActionClass,
+} from "./authority/classes";
+
+/**
+ * Whether one of `patterns`, read as `alwaysAllow` rules and nothing else, covers the
+ * call: the same match the gate makes, an allow needing every operative value to match.
+ * No mode, floor or other source is read, so it answers what those allows alone decide.
+ *
+ * First consumer: the park's stamp of whether the agreement's own allows cover a call.
+ */
+export function allowedByRules(call: ToolCallContext, patterns: readonly string[]): boolean {
+  if (patterns.length === 0) return false;
+  const rules: RuleSet = {
+    ...emptyRuleSet,
+    yaml: patterns.map((pattern) => ({ type: "alwaysAllow" as const, pattern, source: "yaml" })),
+  };
+  return firstMatchingRule(call, rules, (type) => type === "alwaysAllow") !== undefined;
 }

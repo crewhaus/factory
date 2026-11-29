@@ -131,6 +131,10 @@ export const ATTENTION_TEXT = Object.freeze({
   "advisor.pin-not-served": (p) =>
     `A pinned version isn't running in ${word(p.environment, "an environment")}`,
   "advisor.other": () => "The Advisor has a suggestion",
+  "policy-conflict.setting-allows": (p) =>
+    `A setting allows ${word(p.tool, "a tool")} without asking, but the agreement says it asks first`,
+  "authority-proposal.narrow-limit": (p) =>
+    `The agreement could let ${word(p.tool, "a tool")} run on its own within a narrow limit`,
   "why.waiting": (p) =>
     Number(p.runs) > 1 ? `${p.runs} runs are waiting for this.` : "A run is waiting for this.",
   "why.asked-again": () => "This was asked before.",
@@ -143,6 +147,8 @@ export const ATTENTION_TEXT = Object.freeze({
   "why.advisor-critical": () => "The harness can't do its job until this is fixed.",
   "why.advisor-warn": () => "The harness is at risk.",
   "why.advisor-suggestion": () => "It would run better.",
+  "why.setting-outranks-agreement": () => "Settings are read first, so the setting decides.",
+  "why.approved-often": () => "A person approved this many times and never refused it.",
   "recommend.refused-before": () => "Refused before: the same request was refused recently.",
   "budget.raise-spec": () => "Raise the limit in the spec",
   "budget.raise-period": () => "Raise this period's limit",
@@ -410,6 +416,8 @@ export const KIND_WORDS = Object.freeze({
   security: "Security",
   "quality-regression": "Quality drops",
   setup: "Setup",
+  "policy-conflict": "Settings that outrank the agreement",
+  "authority-proposal": "Agreement suggestions",
 });
 
 /** The old `?type=` addresses, as the kind each became. */

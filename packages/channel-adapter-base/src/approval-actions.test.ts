@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { type ApproverProjection, mintId, mintRunId } from "@crewhaus/control-contract";
 import { createApproverReader, readProposals } from "@crewhaus/control-records";
 import { createDecisions } from "@crewhaus/control-service";
-import { type RunContext, createRunContext } from "@crewhaus/run-context";
+import { type RunContext, createRunContext, currentRedrive } from "@crewhaus/run-context";
 import {
   type PendingApproval as StoredApproval,
   createPendingApprovalStore,
@@ -144,17 +144,24 @@ function fakeAdapter(options: { ack?: () => Promise<void> } = {}) {
 }
 
 function fakeRouter() {
-  const resumed: Array<{ id: string; trigger: RunContext["trigger"]; continues?: string }> = [];
+  const resumed: Array<{
+    id: string;
+    trigger: RunContext["trigger"];
+    continues?: string;
+    redrives?: string;
+  }> = [];
   return {
     resumed,
     router: {
       async resumeApproval(approval: PendingApproval): Promise<void> {
         // The router's turn creates the run's first context inside the scope.
         const ctx = createRunContext({ sessionId: approval.sessionId });
+        const redrives = currentRedrive();
         resumed.push({
           id: approval.id,
           trigger: ctx.trigger,
           ...(ctx.continues !== undefined ? { continues: ctx.continues } : {}),
+          ...(redrives !== undefined ? { redrives } : {}),
         });
       },
     },
@@ -592,8 +599,14 @@ describe("decided elsewhere", () => {
     r.watch.fire();
     await drain();
     expect(sent).toEqual(["Granted in Home"]);
+    // The follow-up re-drives the parked call itself, so it names the approval it re-drives.
     expect(r.resumed).toEqual([
-      { id: p.id, trigger: { kind: "approval-resume", via: "home" }, continues: p.runId },
+      {
+        id: p.id,
+        trigger: { kind: "approval-resume", via: "home" },
+        continues: p.runId,
+        redrives: p.id,
+      },
     ]);
     r.watch.fire();
     await drain();
@@ -657,6 +670,8 @@ describe("decided elsewhere", () => {
     await drain();
     expect(sent).toHaveLength(2);
     expect(sent[1]).toBe("Granted in Home");
+    // Nothing re-drives the parked call, so nothing names this approval: while its harness
+    // is paused, the grant waits for intake to open.
     expect(routed.resumed).toEqual([]);
     // The grant waits, unspent, for the next message in that conversation.
     const spent = await h.runtime.consume(p.id, {
@@ -724,8 +739,14 @@ describe("the resume", () => {
     const p = await park(r.runtime, "Write", { path: "a.md" });
     await r.actions.handle(click(p.id), r.adapter);
     await drain();
+    // The click re-drives the parked call itself, so it names the approval it re-drives.
     expect(r.resumed).toEqual([
-      { id: p.id, trigger: { kind: "approval-resume", via: "slack" }, continues: p.runId },
+      {
+        id: p.id,
+        trigger: { kind: "approval-resume", via: "slack" },
+        continues: p.runId,
+        redrives: p.id,
+      },
     ]);
     // A retried click is answered with the current state and continues nothing.
     await r.actions.handle(click(p.id), r.adapter);

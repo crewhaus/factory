@@ -21,6 +21,7 @@ import {
   type AttentionModel,
   type AttentionProjection,
   type HarnessAttention,
+  type HarnessFacts,
   advisorSnapshotRecord,
   advisorSnapshotRel,
   assembleInbox,
@@ -28,9 +29,13 @@ import {
   attentionListBody,
   overviewOf as attentionOverviewOf,
   attentionProjection,
+  authoritySnapshotRecord,
+  authoritySnapshotRel,
+  gatherAuthority,
   harnessAttention,
   metricsOf,
   readAdvisorSnapshot,
+  readAuthoritySnapshot,
   windowMs,
 } from "@crewhaus/attention";
 import { classReached } from "@crewhaus/attention/act";
@@ -46,12 +51,13 @@ import {
 import { attentionActionsLedger, writeIndexRecord } from "@crewhaus/control-records";
 import { type Projection, readModel } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
-import { harnessEnvFacts } from "@crewhaus/harness-supervisor";
+import { harnessEnvFacts, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { PEOPLE_SENSITIVITY } from "../access";
 import type { Sweep } from "../scheduler-host";
 import type { HomePorts } from "../sweeps";
 import type { HomeAreaRuntime } from "./areas";
 import { attentionActHandlers, peopleOf } from "./attention-acts";
+import { AUTHORITY_HANDLERS } from "./authority";
 import type { RefResolver, V1Context, V1Handler } from "./context";
 import { actorOf } from "./decisions";
 import { V1Error } from "./errors";
@@ -66,6 +72,18 @@ const HOME_FACTS = harnessEnvFacts();
 export const ATTENTION_PROJECTION: AttentionProjection = attentionProjection(HOME_FACTS);
 
 const iso = (ms: number): string => new Date(ms).toISOString();
+
+/**
+ * Home's facts for one harness: the env chain, and the agreement's snapshot the
+ * `attention-authority` sweep keeps for it in Home's index. No read gathers it.
+ */
+function factsFor(hangarRoot: string, hrn: string, dir: string): HarnessFacts {
+  return {
+    envVars: (d) => HOME_FACTS.envVars(d),
+    envNameSource: (d, name) => HOME_FACTS.envNameSource(d, name),
+    authoritySnapshot: (d) => (d === dir ? readAuthoritySnapshot(hangarRoot, hrn) : undefined),
+  };
+}
 
 /** One harness's items, read from its model as of now, with Home's Advisor findings for it. */
 export function harnessAttentionOf(
@@ -88,7 +106,7 @@ export function harnessAttentionOf(
       freshness: { asOf: iso(now), mode: read.freshness, ...(read.stale ? { stale: true } : {}) },
       ...(viewer !== undefined ? { viewer } : {}),
     },
-    { facts: HOME_FACTS, ...(advisor !== undefined ? { advisor } : {}) },
+    { facts: factsFor(hangarRoot, entry.id, dir), ...(advisor !== undefined ? { advisor } : {}) },
   );
 }
 
@@ -106,7 +124,7 @@ export function attentionCountsOf(
 ): Record<string, unknown> {
   const advisor = readAdvisorSnapshot(hangarRoot, hrn);
   const counts = attentionOverviewOf(state as AttentionModel, dir, now, {
-    facts: HOME_FACTS,
+    facts: factsFor(hangarRoot, hrn, dir),
     ...(advisor !== undefined ? { advisor } : {}),
   });
   if (counts.unreachable !== true) return counts;
@@ -418,6 +436,8 @@ export const ATTENTION_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "attention.get": get,
   "attention.metrics": metrics,
   ...attentionActHandlers(findItem),
+  // The agreement: Setup › Authority's two reads.
+  ...AUTHORITY_HANDLERS,
 };
 
 // ---------------------------------------------------------------------------
@@ -443,6 +463,64 @@ export function attentionLineEvent(
   };
 }
 
+// ---------------------------------------------------------------------------
+// The agreement snapshot sweep
+// ---------------------------------------------------------------------------
+
+/** At most this many harnesses have their agreement facts gathered on one tick. */
+export const AUTHORITY_SWEEP_PER_TICK = 8;
+
+/**
+ * The sweep that keeps each harness's agreement snapshot (#517): on each tick, at most
+ * {@link AUTHORITY_SWEEP_PER_TICK} harnesses whose snapshot is older than a minute, oldest
+ * first. It reads the harness's active deployment record, settings file and approvals
+ * (`gatherAuthority`) and writes the snapshot to Home's index, so the policy-conflict and
+ * authority-proposal items are read from there and no read opens those files.
+ */
+export function authoritySnapshotSweep(): Sweep<HomePorts> {
+  const tried = new Map<string, number>();
+  return {
+    name: "attention-authority",
+    everyMs: ADVISOR_SWEEP_EVERY_MS,
+    run: async ({ home, now, warn }) => {
+      const due = home
+        .liveHarnesses()
+        .map((harness) => {
+          const snapshot = readAuthoritySnapshot(home.hangarRoot, harness.id);
+          const at = snapshot === undefined ? Number.NEGATIVE_INFINITY : Date.parse(snapshot.at);
+          const last = Math.max(
+            Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY,
+            tried.get(`${home.hangarRoot}\0${harness.id}`) ?? Number.NEGATIVE_INFINITY,
+          );
+          return { harness, last };
+        })
+        .filter(({ last }) => now - last >= ADVISOR_SWEEP_EVERY_MS)
+        .sort((a, b) => a.last - b.last || (a.harness.id < b.harness.id ? -1 : 1))
+        .slice(0, AUTHORITY_SWEEP_PER_TICK);
+      for (const { harness } of due) {
+        tried.set(`${home.hangarRoot}\0${harness.id}`, now);
+        let gathered: ReturnType<typeof gatherAuthority>;
+        try {
+          gathered = gatherAuthority(harness.dir, readHarnessEnvFiles(harness.dir).vars);
+        } catch (err) {
+          warn(
+            `the agreement facts of ${harness.id} were not gathered: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          continue;
+        }
+        const written = writeIndexRecord(
+          home.hangarRoot,
+          authoritySnapshotRel(harness.id),
+          authoritySnapshotRecord(iso(now), gathered),
+        );
+        if (!written.ok) {
+          warn(`the agreement facts of ${harness.id} were not kept: ${written.reason}`);
+        }
+      }
+    },
+  };
+}
+
 /** What people did about a harness's items, as that harness's stream sends it. */
 export const ATTENTION_STREAM_SOURCE: StreamSourceDecl = {
   name: "attention",
@@ -453,7 +531,7 @@ export const ATTENTION_STREAM_SOURCE: StreamSourceDecl = {
 /** The attention area's entry. */
 export const HOME_ATTENTION: HomeAreaRuntime = {
   area: "attention",
-  sweeps: [advisorSnapshotSweep()],
+  sweeps: [advisorSnapshotSweep(), authoritySnapshotSweep()],
   handlers: ATTENTION_HANDLERS,
   refResolvers: { attention: resolveAttention },
   projections: [ATTENTION_PROJECTION as unknown as Projection<unknown>],

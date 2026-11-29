@@ -436,7 +436,11 @@ export const LEGACY_VERBS: readonly LegacyVerb[] = deepFreeze<LegacyVerb[]>([
     verb: "permissions",
     since: V0_8_0,
     schema: "PERMISSIONS_SCHEMA",
-    sub: { suggest: null },
+    sub: {
+      suggest: null,
+      classes: "PERMISSIONS_CLASSES_SCHEMA",
+      preview: "PERMISSIONS_PREVIEW_SCHEMA",
+    },
     subCheckedBy: "dispatch",
   },
   {

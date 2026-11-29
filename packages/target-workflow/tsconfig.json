@@ -10,6 +10,7 @@
     { "path": "../infra-utils" },
     { "path": "../ir" },
     { "path": "../model-service" },
+    { "path": "../permission-engine" },
     { "path": "../tool-categories" }
   ]
 }

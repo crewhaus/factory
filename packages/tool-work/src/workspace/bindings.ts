@@ -7,8 +7,9 @@
  *   run's protected roots already name the git directory a clone made later in that run
  *   will use;
  * - `.crewhaus/run/control/work/bindings.json` (0600), the one place Home reads a binding
- *   from: the resolved settings, and the NAME of the variable that holds the token. Never
- *   a token, and never the declared intent.
+ *   from: the resolved settings, the NAME of the variable that holds the token, and whether
+ *   the owner confirmed that the checks may run on this computer (`localChecks`). Never a
+ *   token, and never the declared intent.
  *
  * The declared intent stays in this module's state for the acceptance check alone. Nothing
  * here exports it but {@link acceptanceIntent}, which the tools hand to the judge.
@@ -55,6 +56,12 @@ export type BindingsFile = {
   readonly v: 1;
   readonly repositories: readonly RepositoryBinding[];
   readonly tokenEnv?: string;
+  /**
+   * The owner confirmed the agreement line "Runs your project's checks on this computer"
+   * (`permissions.authority.classes.draft.checks_on: this-computer`): without a sandbox
+   * backend, the checks run here instead of being refused. Carried only when set.
+   */
+  readonly localChecks?: true;
 };
 
 export type WorkspaceConfig = BindingsFile & {
@@ -210,6 +217,7 @@ export function parseWorkspaceConfig(raw: unknown): WorkspaceConfig {
     v: 1,
     repositories,
     ...(typeof tokenEnv === "string" && ENV_NAME_RE.test(tokenEnv) ? { tokenEnv } : {}),
+    ...(raw["localChecks"] === true ? { localChecks: true as const } : {}),
     ...(intent !== undefined ? { intent } : {}),
     ...(isRecord(judge) && typeof judge["model"] === "string"
       ? {
@@ -267,6 +275,7 @@ export function writeBindings(harnessDir: string, config: WorkspaceConfig): void
     v: 1,
     repositories: config.repositories,
     ...(config.tokenEnv !== undefined ? { tokenEnv: config.tokenEnv } : {}),
+    ...(config.localChecks === true ? { localChecks: true as const } : {}),
   };
   const written = writeFileSafe(
     harnessDir,
@@ -307,8 +316,13 @@ export function activeBindings(): BindingsFile | { readonly problem: string } {
         "This harness declares no repositories. Add a repositories block to its crewhaus.yaml, then compile and start it again.",
     };
   }
-  const { v, repositories, tokenEnv } = active;
-  return { v, repositories, ...(tokenEnv !== undefined ? { tokenEnv } : {}) };
+  const { v, repositories, tokenEnv, localChecks } = active;
+  return {
+    v,
+    repositories,
+    ...(tokenEnv !== undefined ? { tokenEnv } : {}),
+    ...(localChecks === true ? { localChecks } : {}),
+  };
 }
 
 /** The declared intent: the acceptance judge's input, and nothing else's. */
@@ -347,8 +361,13 @@ export function readBindings(harnessDir: string): BindingsFile | undefined {
   } catch {
     throw new WorkspaceConfigError(`${rel} is not readable; start the harness again to rewrite it`);
   }
-  const { repositories, tokenEnv } = parseWorkspaceConfig(body);
-  return { v: 1, repositories, ...(tokenEnv !== undefined ? { tokenEnv } : {}) };
+  const { repositories, tokenEnv, localChecks } = parseWorkspaceConfig(body);
+  return {
+    v: 1,
+    repositories,
+    ...(tokenEnv !== undefined ? { tokenEnv } : {}),
+    ...(localChecks === true ? { localChecks } : {}),
+  };
 }
 
 /** Whether a path is inside another, by its relative path. */

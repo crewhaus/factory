@@ -13,6 +13,7 @@
     { "path": "../deployment-controller" },
     { "path": "../feedback-distill" },
     { "path": "../harness-advice" },
+    { "path": "../permission-engine" },
     { "path": "../preflight" },
     { "path": "../session-store" },
     { "path": "../tool-safety" }

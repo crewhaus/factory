@@ -713,6 +713,9 @@ agent:
       ["judge", "protected"],
       // Who may act without asking (#514).
       ["permissions", "delegation"],
+      // What a harness may do on its own, and when a decision waits no longer (#514, #517).
+      ["permissions", "authority"],
+      ["permissions", "decisions"],
       // What a model costs (#514): budgets are measured with it.
       ["models", "*", "price"],
       // Who approves an on-chain write.

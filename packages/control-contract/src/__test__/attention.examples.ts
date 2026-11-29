@@ -74,6 +74,43 @@ export const EXAMPLES = {
     resolutionByVia: [{ decidedVia: "home", resolved: 1, p50Ms: null, p90Ms: null }],
     fallbacks: 0,
     reasks: 0,
+    avoidableAsks: null,
   },
   attentionMetricsQuery: { since: "30d" },
+  authorityView: {
+    present: true,
+    note: "The active agreement.",
+    verb: `crewhaus permissions classes --harness ${HRN}`,
+    preset: { id: "prepare", label: "Prepare", describe: "Also drafts." },
+    rows: [
+      {
+        class: "ship",
+        label: "Merge, deploy or spend more",
+        policy: "ask",
+        policyText: "Always asks",
+        limits: ["Spend more — Always asks"],
+        otherwise: "Asks a person",
+      },
+    ],
+    decisions: [{ class: "ship", text: "No deadline: it waits for a person." }],
+    checksOnThisComputer: false,
+    conflicts: [],
+    fallbackNote: "Fallbacks apply while Home is running.",
+  },
+  authorityPreviewRequest: { preset: "operate" },
+  authorityPreview: {
+    present: true,
+    note: "Every permission the agreement creates.",
+    verb: `crewhaus permissions preview --harness ${HRN}`,
+    rows: [
+      {
+        rule: { type: "alwaysAsk", pattern: "DeployRollback" },
+        class: "ship",
+        source: "agreement",
+        allows: "Asks a person first",
+      },
+    ],
+    conflicts: [],
+    notes: [],
+  },
 };

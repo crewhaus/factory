@@ -13,6 +13,7 @@ import {
   renderHybridWiringFields,
   renderModelWiringFields,
 } from "@crewhaus/model-service";
+import { renderDecisionPolicyField } from "@crewhaus/permission-engine/authority";
 
 /**
  * Emit a RAG/pipeline bundle.
@@ -93,7 +94,7 @@ function renderSecretExpr(ref: IrSecretRef): string {
 function renderApprovalFields(ir: IrPipelineV0, indent: string): string {
   return (
     `\n${indent}askMode: ${escapeJsonString(ir.permissions.askMode ?? "pause")},` +
-    `\n${indent}approvals: { store: __approvals, surface: "pipeline-eval" },`
+    `\n${indent}approvals: { store: __approvals, surface: "pipeline-eval"${renderDecisionPolicyField(ir)} },`
   );
 }
 

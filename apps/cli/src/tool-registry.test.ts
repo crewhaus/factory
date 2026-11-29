@@ -1121,6 +1121,10 @@ describe("the generated tool manifest matches the tools it describes", () => {
         categories: categoriesForTool(key),
         package: entry.package,
         keywords: TOOL_KEYWORDS[key] ?? [],
+        // The class is the builtin row's (the cli map carries no class), as the generator reads it.
+        ...(BUILTIN_TOOLS[key]?.actionClass !== undefined
+          ? { actionClass: BUILTIN_TOOLS[key]?.actionClass }
+          : {}),
       });
       projected += 1;
       const expected = JSON.stringify(fresh);

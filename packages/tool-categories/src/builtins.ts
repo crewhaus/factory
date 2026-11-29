@@ -1471,6 +1471,7 @@ export const BUILTIN_TOOLS: Readonly<Record<string, BuiltinToolEntry>> = Object.
     export: "releaseCreate",
     name: "ReleaseCreate",
     initSymbol: "registerCodehostConfig",
+    actionClass: "ship",
     io: "network",
     justify: true,
   },
@@ -2040,6 +2041,7 @@ export const BUILTIN_TOOLS: Readonly<Record<string, BuiltinToolEntry>> = Object.
     package: "@crewhaus/tool-verify",
     export: "goldenUpdate",
     name: "GoldenUpdate",
+    actionClass: "govern",
     justify: true,
   },
   markdownLinkCheck: {
@@ -2305,6 +2307,7 @@ export const BUILTIN_TOOLS: Readonly<Record<string, BuiltinToolEntry>> = Object.
     package: "@crewhaus/tool-einvoice",
     export: "paymentFileBuild",
     name: "PaymentFileBuild",
+    actionClass: "ship",
   },
   vatIdValidate: {
     package: "@crewhaus/tool-kyc",
@@ -2461,10 +2464,16 @@ export const BUILTIN_TOOLS: Readonly<Record<string, BuiltinToolEntry>> = Object.
     package: "@crewhaus/tool-specops",
     export: "specPatchApply",
     name: "SpecPatchApply",
+    actionClass: "govern",
   },
   specUpgrade: { package: "@crewhaus/tool-specops", export: "specUpgrade", name: "SpecUpgrade" },
   specAdvise: { package: "@crewhaus/tool-specops", export: "specAdvise", name: "SpecAdvise" },
-  doctorFix: { package: "@crewhaus/tool-specops", export: "doctorFix", name: "DoctorFix" },
+  doctorFix: {
+    package: "@crewhaus/tool-specops",
+    export: "doctorFix",
+    name: "DoctorFix",
+    actionClass: "govern",
+  },
   evalHistory: { package: "@crewhaus/tool-evalops", export: "evalHistory", name: "EvalHistory" },
   evalAggregate: {
     package: "@crewhaus/tool-evalops",
@@ -2475,6 +2484,7 @@ export const BUILTIN_TOOLS: Readonly<Record<string, BuiltinToolEntry>> = Object.
     package: "@crewhaus/tool-evalops",
     export: "evalBaselinePin",
     name: "EvalBaselinePin",
+    actionClass: "govern",
   },
   evalCoverage: { package: "@crewhaus/tool-evalops", export: "evalCoverage", name: "EvalCoverage" },
   graderMetaTest: {
@@ -2482,7 +2492,12 @@ export const BUILTIN_TOOLS: Readonly<Record<string, BuiltinToolEntry>> = Object.
     export: "graderMetaTest",
     name: "GraderMetaTest",
   },
-  datasetPut: { package: "@crewhaus/tool-dataset", export: "datasetPut", name: "DatasetPut" },
+  datasetPut: {
+    package: "@crewhaus/tool-dataset",
+    export: "datasetPut",
+    name: "DatasetPut",
+    actionClass: "govern",
+  },
   datasetInspect: {
     package: "@crewhaus/tool-dataset",
     export: "datasetInspect",
@@ -2509,6 +2524,7 @@ export const BUILTIN_TOOLS: Readonly<Record<string, BuiltinToolEntry>> = Object.
     package: "@crewhaus/tool-lifecycle",
     export: "harnessRetire",
     name: "HarnessRetire",
+    actionClass: "govern",
     justify: true,
   },
   storeMigrate: {
@@ -2533,6 +2549,7 @@ export const BUILTIN_TOOLS: Readonly<Record<string, BuiltinToolEntry>> = Object.
     package: "@crewhaus/tool-fleet",
     export: "harnessRegister",
     name: "HarnessRegister",
+    actionClass: "govern",
   },
   harnessJobStatus: {
     package: "@crewhaus/tool-fleet",
@@ -2551,17 +2568,24 @@ export const BUILTIN_TOOLS: Readonly<Record<string, BuiltinToolEntry>> = Object.
     name: "CliVersionPin",
     io: "process",
   },
-  hooksManage: { package: "@crewhaus/tool-fleet", export: "hooksManage", name: "HooksManage" },
+  hooksManage: {
+    package: "@crewhaus/tool-fleet",
+    export: "hooksManage",
+    name: "HooksManage",
+    actionClass: "govern",
+  },
   specPin: {
     package: "@crewhaus/tool-deploy",
     export: "specPin",
     name: "SpecPin",
+    actionClass: "ship",
     justify: true,
   },
   deployRollback: {
     package: "@crewhaus/tool-deploy",
     export: "deployRollback",
     name: "DeployRollback",
+    actionClass: "ship",
     justify: true,
   },
   deployInspect: {
@@ -2773,6 +2797,7 @@ export const BUILTIN_TOOLS: Readonly<Record<string, BuiltinToolEntry>> = Object.
     export: "evmSendTransaction",
     name: "EvmSendTransaction",
     chainSymbol: "bindEvmTxChains",
+    actionClass: "ship",
     io: "network",
     justify: true,
     shapes: ["graph", "workflow", "crew"],

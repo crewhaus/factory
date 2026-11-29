@@ -368,6 +368,11 @@ describe("aggregateAsks with the tools' own declarations (permission-integration
       ["a zero-width space", "echo a\u200bb"],
       ["a line separator", "echo a\u2028b"],
       ["a tag character", "echo a\u{E0041}b"],
+      ["a Hangul filler", "echo a\u3164b"],
+      ["a combining grapheme joiner", "echo a\u034Fb"],
+      ["a Hangul choseong filler", "echo a\u115Fb"],
+      ["a variation selector above U+FE0F", "echo a\u{E0100}b"],
+      ["an unassigned tag-plane character", "echo a\u{E0080}b"],
     ];
     for (const [label, bashLookup] of readings) {
       for (const [what, command] of values) {

@@ -3,6 +3,7 @@
  * In the slice, IR shape mirrors the spec; later passes (ir-passes module)
  * will perform optimization and target-specific lowering.
  */
+import type { IrDecisionPolicy } from "./authority";
 import type { IrBudgetPeriod } from "./budget-period";
 import type { IrDelegationCeiling } from "./delegation";
 import type { IrDeclaredPricing, IrModelPrice } from "./model-price";
@@ -36,6 +37,11 @@ export type IrPermissions = {
   readonly askMode?: "pause" | "deny";
   /** The delegation ceiling (`permissions.delegation`), only when the spec declares it. */
   readonly delegation?: IrDelegationCeiling;
+  /**
+   * The agreement's decision policy (`permissions.authority`, `permissions.decisions`),
+   * only when the spec declares either. Its classes' rules are in `rules`, after the spec's own.
+   */
+  readonly decisionPolicy?: IrDecisionPolicy;
 };
 
 /**
@@ -2924,6 +2930,13 @@ export type { IrBudgetPeriod } from "./budget-period";
 export type { IrScheduleLane } from "./schedule-lanes";
 // The delegation ceiling (#514). See ./delegation.ts.
 export type { IrDelegationCeiling } from "./delegation";
+export type {
+  IrActionClass,
+  IrClassPolicy,
+  IrDecisionFallback,
+  IrDecisionLevel,
+  IrDecisionPolicy,
+} from "./authority";
 
 // `plugins:` entries (#522). See ./plugins.ts.
 export type { IrPluginEntry, IrPluginGrant } from "./plugins";

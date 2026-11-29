@@ -1055,8 +1055,18 @@ describe("superseding an approval and the standing rules made from it", () => {
 });
 
 describe("a rule's pattern holds no control, bidirectional-text or other invisible character", () => {
-  // A zero-width space, a line separator and a tag character.
-  const invisible = ["\u200b", "\u2028", "\u{E0041}"];
+  // A zero-width space, a line separator, a tag character, the Hangul fillers, the
+  // combining grapheme joiner, a variation selector above U+FE0F and the rest of the tag plane.
+  const invisible = [
+    "\u200b",
+    "\u2028",
+    "\u{E0041}",
+    "\u3164",
+    "\u034F",
+    "\u115F",
+    "\u{E0100}",
+    "\u{E0080}",
+  ];
 
   test("no narrow rule names such a call, and no wider pattern holds one", () => {
     const harness = tempDir();

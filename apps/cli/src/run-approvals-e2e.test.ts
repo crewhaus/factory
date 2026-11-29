@@ -630,3 +630,50 @@ describe("crewhaus serve --mcp — ask_mode threading (G11)", () => {
     }
   }, 120_000);
 });
+
+describe("crewhaus run — the agreement's stamps at park", () => {
+  test("a parked call carries the stamps a compiled bundle's policy literal gives the same spec", async () => {
+    const root = newTempRoot();
+    mkdirSync(root, { recursive: true });
+    seedSpec(root, "ask_mode: pause");
+    const yaml = `${readFileSync(join(root, "crewhaus.yaml"), "utf8")}  decisions:
+    deadline: 1d
+    if_unanswered: deny
+    escalate:
+      after: 2h
+      to: owner
+`;
+    writeFileSync(join(root, "crewhaus.yaml"), yaml);
+
+    const run = await runCli(["run", "crewhaus.yaml", "--prompt", "read the file"], root);
+    expect(run.exitCode).toBe(APPROVAL_PENDING_EXIT);
+    const { foldReadOnly } = await import("@crewhaus/session-store");
+    const records = foldReadOnly(join(root, ".crewhaus", "sessions")).records;
+    expect(records.length).toBe(1);
+    const record = records[0] as unknown as Record<string, unknown> & { createdAt: string };
+
+    // The literal every approvals-wiring emitter prints for this spec's IR.
+    const { lower } = await import("@crewhaus/compiler");
+    const { parseSpec } = await import("@crewhaus/spec");
+    const { decisionPolicyLiteral } = await import("@crewhaus/permission-engine/authority");
+    const { parkStamps } = await import("@crewhaus/runtime-core");
+    const literal = decisionPolicyLiteral(lower(parseSpec(yaml)) as never);
+    expect(literal?.revision).toMatch(/^sha256:/);
+    const expected = parkStamps(
+      { name: "Read", readOnly: true, scope: "internal" },
+      { toolName: "Read", input: { path: "secret.txt" }, readOnly: true, destructive: false },
+      literal,
+      record.createdAt,
+    );
+    expect(expected).toMatchObject({
+      actionClass: "research",
+      ifUnanswered: "deny",
+      escalation: { toClass: "owner" },
+    });
+    const stamped = Object.fromEntries(
+      Object.keys(expected).map((key) => [key, record[key]] as const),
+    );
+    expect(stamped).toEqual(expected as unknown as Record<string, unknown>);
+    expect(record).not.toHaveProperty("classAllows");
+  }, 60_000);
+});

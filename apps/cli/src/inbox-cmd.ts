@@ -689,6 +689,9 @@ async function inboxCommand(argv: readonly string[], deps: InboxDeps): Promise<O
         ),
         `  settled by a fallback: ${body.fallbacks}`,
         `  asked again within 30 days: ${body.reasks}`,
+        `  asks the agreement would have allowed: ${
+          body.avoidableAsks === null ? "not measured" : body.avoidableAsks
+        }`,
         ...unreachableLines(inbox.unreachable, names),
       ],
       exitCode: 0,

@@ -7,7 +7,7 @@
  * run the call once; a decider who lost the right, a moved spec and a moved
  * resource ask again; a cancelled run withdraws what it waited on.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1001,5 +1001,193 @@ describe("a store without consume", () => {
     });
     expect(ran).toEqual([]);
     expect(parkedIdOf(resumed)).not.toBe(id);
+  });
+});
+
+describe("the agreement's stamps at park", () => {
+  const DAY = 86_400_000;
+  const policyOf = (
+    over: Partial<import("@crewhaus/permission-engine").DecisionPolicyLiteral> = {},
+  ): import("@crewhaus/permission-engine").DecisionPolicyLiteral => ({
+    revision: "sha256:agreement",
+    classOf: {},
+    raises: { ship: "maintainer", govern: "owner" },
+    allow: [],
+    ...over,
+  });
+  const withPolicy = (policy: ReturnType<typeof policyOf>) => ({
+    extra: { approvals: { store, policy } },
+  });
+
+  test("with no agreement, a ship tool parks for a maintainer and a govern tool for the owner", async () => {
+    const ran: unknown[] = [];
+    const ship = parkedIdOf(
+      await loop({
+        tools: [askedTool(ran, {}, "DeployRollback")],
+        script: [[use("tu_1", "DeployRollback", { x: 1 })], [text("done")]],
+      }),
+    );
+    expect(recordOf(ship)).toMatchObject({ actionClass: "ship", requiredClass: "maintainer" });
+    expect(recordOf(ship)).not.toHaveProperty("expiresAt");
+    expect(recordOf(ship)).not.toHaveProperty("agreementRevision");
+    const govern = parkedIdOf(
+      await loop({
+        tools: [askedTool(ran, {}, "SpecPatchApply")],
+        script: [[use("tu_1", "SpecPatchApply", { x: 1 })], [text("done")]],
+      }),
+    );
+    expect(recordOf(govern)).toMatchObject({ actionClass: "govern", requiredClass: "owner" });
+    const plain = parkedIdOf(await loop({ tools: [askedTool(ran)] }));
+    expect(recordOf(plain)).toMatchObject({ actionClass: "draft", requiredClass: "operator" });
+    expect(ran).toEqual([]);
+  });
+
+  test("an agreement that raises a class parks it for that class, and an operator's grant is asked again", async () => {
+    const ran: unknown[] = [];
+    const tools = [askedTool(ran, { scope: "external" })];
+    const policy = policyOf({ raises: { publish: "maintainer" } });
+    const parked = await loop({ tools, ...withPolicy(policy) });
+    const id = parkedIdOf(parked);
+    expect(recordOf(id)).toMatchObject({
+      actionClass: "publish",
+      requiredClass: "maintainer",
+      agreementRevision: "sha256:agreement",
+    });
+    const operator = mintId("prn");
+    plantApprovers(harness, [{ principal: operator, decide: "operator" }]);
+    const decided = await store.decide(
+      id,
+      { choice: "grant", actor: { principal: operator } },
+      { authorize: allowSingleOwner },
+    );
+    expect(decided.outcome).toBe("decided");
+    const resumed = await loop({ tools, sessionId: parked.ctx.sessionId, ...withPolicy(policy) });
+    expect(ran).toEqual([]);
+    expect((resumed.caught as RunFailedError).report.detail).toContain(
+      `approval ${id} was granted but could not be used here`,
+    );
+    expect(parkedIdOf(resumed)).not.toBe(id);
+  });
+
+  test("a deadline is stamped only with a fallback; escalation and the allow stamp as declared", async () => {
+    const ran: unknown[] = [];
+    const tools = [askedTool(ran)];
+    const nowSpy = spyOn(Date, "now");
+    try {
+      const waits = parkedIdOf(await loop({ tools, ...withPolicy(policyOf({ deadlineMs: DAY })) }));
+      const waiting = recordOf(waits) as PendingApproval;
+      expect(waiting).not.toHaveProperty("expiresAt");
+      expect(waiting).not.toHaveProperty("ifUnanswered");
+      expect(waiting).not.toHaveProperty("classAllows");
+      // A day past what would have been its deadline, it still waits.
+      nowSpy.mockImplementation(() => Date.parse(waiting.createdAt) + 2 * DAY);
+      const { effectiveDecisionState } = await import("@crewhaus/control-contract");
+      expect(effectiveDecisionState(waiting, null, Date.now()).state).toBe("pending");
+      nowSpy.mockRestore();
+
+      const timed = parkedIdOf(
+        await loop({
+          tools,
+          ...withPolicy(
+            policyOf({
+              deadlineMs: DAY,
+              ifUnanswered: "continue-independent",
+              perClass: { draft: { escalate: { afterMs: 3_600_000, toClass: "owner" } } },
+              allow: ["danger"],
+            }),
+          ),
+        }),
+      );
+      const record = recordOf(timed) as PendingApproval;
+      const created = Date.parse(record.createdAt);
+      expect(Date.parse(record.expiresAt as string) - created).toBe(DAY);
+      expect(record.ifUnanswered).toBe("continue-independent");
+      expect(record.escalation).toEqual({
+        at: new Date(created + 3_600_000).toISOString(),
+        toClass: "owner",
+      });
+      expect(record.classAllows).toBe(true);
+      expect(ran).toEqual([]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+});
+
+describe("a parked call past its deadline gets the agreement's fallback", () => {
+  const DAY = 86_400_000;
+  for (const [fallback, told] of [
+    ["deny", "was not decided in time, and the agreement refuses it."],
+    ["continue-independent", "was not decided in time; carry on with work that does not need it."],
+  ] as const) {
+    test(`${fallback}: the resumed run is refused in fixed words, recorded as the agreement's`, async () => {
+      const ran: unknown[] = [];
+      const tools = [askedTool(ran)];
+      const nowSpy = spyOn(Date, "now");
+      try {
+        const clocked = createPendingApprovalStore({
+          rootDir: approvalsRoot,
+          now: () => new Date(Date.now()),
+        });
+        const policy = {
+          revision: "sha256:agreement",
+          classOf: {},
+          raises: {},
+          allow: [],
+          deadlineMs: DAY,
+          ifUnanswered: fallback,
+        } as const;
+        const parked = await loop({ tools, extra: { approvals: { store: clocked, policy } } });
+        const id = parkedIdOf(parked);
+        const created = Date.parse((recordOf(id) as PendingApproval).createdAt);
+        nowSpy.mockImplementation(() => created + DAY + 1000);
+        const resumed = await loop({
+          tools,
+          sessionId: parked.ctx.sessionId,
+          extra: { approvals: { store: clocked, policy } },
+        });
+        expect(ran).toEqual([]);
+        expect(resultsText(resumed.requests)).toContain(`approval ${id} ${told}`);
+        expect(recordOf(id)).toMatchObject({
+          decision: "deny",
+          resolvedBy: "policy",
+          appliedBy: "sys:runtime",
+        });
+        expect(recordOf(id)).not.toHaveProperty("decidedByPrincipal");
+        // Applied once: a person's decision now finds it decided.
+        const late = await clocked.decide(
+          id,
+          { choice: "grant", actor: {} },
+          { authorize: allowSingleOwner },
+        );
+        expect(late.outcome).toBe("already-decided");
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+  }
+
+  test("before its deadline nothing is applied, and a person's grant still runs", async () => {
+    const ran: unknown[] = [];
+    const tools = [askedTool(ran)];
+    const policy = {
+      revision: "sha256:agreement",
+      classOf: {},
+      raises: {},
+      allow: [],
+      deadlineMs: DAY,
+      ifUnanswered: "deny",
+    } as const;
+    const parked = await loop({ tools, extra: { approvals: { store, policy } } });
+    const id = parkedIdOf(parked);
+    await store.decide(id, { choice: "grant", actor: {} }, { authorize: allowSingleOwner });
+    const resumed = await loop({
+      tools,
+      sessionId: parked.ctx.sessionId,
+      extra: { approvals: { store, policy } },
+    });
+    expect(resumed.caught).toBeUndefined();
+    expect(ran).toEqual([{ x: 1 }]);
+    expect(recordOf(id)).not.toHaveProperty("resolvedBy");
   });
 });

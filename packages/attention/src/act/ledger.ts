@@ -16,7 +16,7 @@ import type {
 } from "@crewhaus/control-contract";
 import { attentionActionsLedger, casAppend, foldStates } from "@crewhaus/control-records";
 import { appendContained, ensureDirContained } from "@crewhaus/tool-safety/fs";
-import { idOfItem } from "../overlays";
+import { decidesItself, idOfItem } from "../overlays";
 import type { ActRefusal } from "./types";
 
 /** One actions line. Ids, closed codes and times: no text, no note, no name. */
@@ -39,6 +39,15 @@ export type ActionLine = {
   readonly reasonCode?: DeferReason | DismissReason;
 };
 
+/**
+ * The round a line about `item` belongs to: an item that waits on a record of its own
+ * starts a new round with each ask that reuses its id, and its `since` (the oldest
+ * evidence time) names the round. A problem item has no rounds.
+ */
+function roundOf(item: Pick<AttentionItem, "band" | "since">): string | undefined {
+  return decidesItself(item) && typeof item.since === "string" ? item.since : undefined;
+}
+
 const unavailable = (message: string): ActRefusal => ({
   ok: false,
   code: "unavailable",
@@ -49,21 +58,27 @@ const unavailable = (message: string): ActRefusal => ({
 /** How often a line that lost its place to another writer is put again. */
 const ATTEMPTS = 4;
 
-/** Append one line for an item; why it could not be. */
+/** Append one line for an item, with the item's round when it has one; why it could not be. */
 export async function appendAction(
   dir: string,
-  item: Pick<AttentionItem, "ref">,
+  item: Pick<AttentionItem, "ref" | "band" | "since">,
   line: ActionLine,
 ): Promise<ActRefusal | undefined> {
   const ledger = attentionActionsLedger(dir);
   const id = idOfItem(item);
+  const round = roundOf(item);
   for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
     const fold = foldStates(ledger);
     if (!fold.ok && fold.code !== "not-found") return unavailable(fold.reason);
     const current = fold.ok ? fold.objects.get(id) : undefined;
     let cas: Awaited<ReturnType<typeof casAppend>>;
     try {
-      cas = await casAppend(ledger, id, current?.state ?? null, { v: 1, id, ...line });
+      cas = await casAppend(ledger, id, current?.state ?? null, {
+        v: 1,
+        id,
+        ...line,
+        ...(round !== undefined ? { round } : {}),
+      });
     } catch (err) {
       return unavailable(err instanceof Error ? err.message : String(err));
     }

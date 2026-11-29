@@ -199,8 +199,13 @@ these on: they reach every harness that uses what each one names.
   `EnvFileUpsert`, `SecretRotate` or `DoctorFix` on those environment files; they
   work on other files and other harnesses as before. `RouteControl` reads and
   steers the routing store as before and leaves the freeze marker to
-  `crewhaus route freeze`. `Bash` and `RunCommand` remain outside what the
-  floor can see. Recompile a daemon to pick this up.
+  `crewhaus route freeze`. An agent tool call through a workspace link that
+  leads to a runtime-state floor root outside the workspace (the user-level hooks
+  file, Hangar's directory, the idempotency store, the tenants root) is refused by
+  the floor, whether the link is the file itself or a directory above it, and a
+  deny or an ask on the place the link leads to fires too. `Bash` and
+  `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
+  this up.
 
 - **`crewhaus eval`, `crewhaus optimize` and `crewhaus serve` keep a spec's
   records out of an agent's reach wherever the spec lives.** When the CLI's eval
@@ -375,9 +380,11 @@ these on: they reach every harness that uses what each one names.
   nothing, for a quiet pause) and keeps answering Slack's URL check and button
   clicks; the managed API answers `runs.create` and `runs.continue` with
   `paused` (HTTP 503 with `Retry-After`); a batch worker takes no jobs; a crew
-  or graph does not start its first step. Work already running finishes, and a
-  one-time grant lets its conversation run once more to pick up the approved
-  call. While it is disabled the same places refuse with `disabled`, and a
+  or graph does not start its first step. Work already running finishes, and
+  while it is paused only the re-drive of a parked call a person granted runs,
+  once: a new message in that conversation is refused as paused, and a grant
+  made from the CLI or before a restart runs once intake resumes. While it is
+  disabled the same places refuse with `disabled`, and a
   daemon started while disabled exits 38. A record that cannot be read counts
   as paused and stops a start. SLO recovery lifts neither. A voice daemon
   honours disable when it starts. The supervisor does not restart a daemon that
@@ -477,6 +484,12 @@ these on: they reach every harness that uses what each one names.
   optimize`, `crewhaus advise --apply` and Home's automatic apply never set or
   change `permissions.delegation`, alone or inside a whole `permissions` value.
   An owner sets it by editing `crewhaus.yaml`.
+
+- **Only an owner sets what a harness may do on its own, and what happens when
+  nobody answers.** `crewhaus optimize`, `crewhaus advise --apply` and Home's
+  automatic apply never set or change `permissions.authority` or
+  `permissions.decisions`, alone or inside a whole `permissions` value. An
+  owner sets them by editing `crewhaus.yaml`.
 
 - **An eval judge with no credentials leaves its cases not measured.** When
   a judge's model provider has no credentials, `crewhaus eval` records its
@@ -689,9 +702,11 @@ these on: they reach every harness that uses what each one names.
   `PermissionsSuggest` tool, `crewhaus approvals grant --always` and a wider
   `--pattern` never make a rule whose pattern holds a control or
   bidirectional-text character, an invisible format character such as a
-  zero-width space, a line or paragraph separator, or a tag character, a
-  multi-line command's newline included (the value "cannot be written as a
-  rule"). A tool whose approved calls hold such
+  zero-width space, a line or paragraph separator, a tag character, or any
+  other character Unicode marks as default-ignorable (a Hangul filler, the
+  combining grapheme joiner, a variation selector past U+FE0F), a multi-line
+  command's newline included (the value "cannot be written as a rule"). The
+  variation selectors U+FE00-U+FE0F, as in an emoji, are kept. A tool whose approved calls hold such
   a value gets no allow proposal from `crewhaus permissions suggest` or
   `PermissionsSuggest`, neither for that value nor for the whole tool, and
   the report names the tool. `crewhaus approvals` prints any such pattern it
@@ -831,8 +846,10 @@ these on: they reach every harness that uses what each one names.
   and onchain-game harnesses and in a Cloudflare Worker build of a cli
   harness; for `permissions` on voice, onchain and onchain-game (which run no
   tools for those rules to govern); for `failure_taxonomy` on voice, onchain
-  and onchain-game (which run no recovery engine); and for `observability` on
-  crew. A `model-plan-ignored-on-shape` warning is printed for a model pool's
+  and onchain-game (which run no recovery engine); for
+  `permissions.decisions.questions` on cli, workflow, channel, graph, managed,
+  pipeline, crew, research, batch and browser (no loop parks a question yet);
+  and for `observability` on crew. A `model-plan-ignored-on-shape` warning is printed for a model pool's
   `strategy.cascade` on pipeline, crew, research, batch and browser, where no
   gate escalates to it. A Cloudflare Worker build also warns for `chains`,
   `contracts`, `wallets`, `transaction_policy` and `failure_taxonomy` on cli,
@@ -985,6 +1002,20 @@ these on: they reach every harness that uses what each one names.
   whose resumed step fails is run again from its checkpoint with
   `--branch-from`. It reaches a `graph` harness with `hitl:` nodes once it is
   compiled again.
+
+- **Every tool has an action class, and merging, deploying, paying and
+  governing tools park for the right person.** Each tool is research, draft,
+  publish, ship or govern: its builtin row's class, else the one its flags give
+  (a read-only tool researches, one that changes the run's own work drafts, one
+  that reaches outside publishes). Once a harness has members, a parked call of a
+  tool in the merge, deploy and money class (`DeployRollback`,
+  `EvmSendTransaction`, `PaymentFileBuild`, `ReleaseCreate`, `SpecPin`) needs a
+  maintainer or the owner, and one in the owner-only class (`DatasetPut`,
+  `DoctorFix`, `EvalBaselinePin`, `GoldenUpdate`, `HarnessRegister`,
+  `HarnessRetire`, `HooksManage`, `SpecPatchApply`) needs the owner. No
+  agreement lets a tool in either class run on its own. The class is recorded on
+  every new parked request, which a 0.8.x reader reads as before. Recompile a
+  daemon to pick this up.
 
 ## [0.8.3] - 2026-11-15
 

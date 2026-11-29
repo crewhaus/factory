@@ -21,6 +21,9 @@
       "path": "../model-service"
     },
     {
+      "path": "../permission-engine"
+    },
+    {
       "path": "../tool-categories"
     }
   ],

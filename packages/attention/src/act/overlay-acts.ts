@@ -138,8 +138,10 @@ export function planDefer(
 ): ActPlan {
   const problem = openProblem(request);
   if (problem !== undefined) return problem;
-  if (!(DEFER_REASONS as readonly string[]).includes(request.reason)) {
-    return refuse("invalid", "reason", `A reason is one of: ${DEFER_REASONS.join(", ")}.`);
+  // `policy-fallback` is the agreement's own reason, recorded only when its fallback applies.
+  const reasons = DEFER_REASONS.filter((reason) => reason !== "policy-fallback");
+  if (!(reasons as readonly string[]).includes(request.reason)) {
+    return refuse("invalid", "reason", `A reason is one of: ${reasons.join(", ")}.`);
   }
   const when = untilProblem(request.until, deps.now());
   if (!("at" in when)) return when;

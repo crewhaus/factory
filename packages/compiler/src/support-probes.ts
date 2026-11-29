@@ -174,6 +174,134 @@ const setting = (
   extra: Partial<Omit<FeatureProbe, "feature" | "snippet">> = {},
 ): FeatureProbe => ({ feature, kind: "runtime", snippet, ...extra });
 
+/** On a Worker build the agreement writes rules only for a tool the spec carries: this one. */
+const AGREEMENT_EDGE_BASE: Readonly<Record<string, SpecFragment>> = {
+  "cli@cf-worker": { tools: ["webFetch"] },
+  "workflow@cf-worker": { steps: [{ tools: ["webFetch"] }] },
+  "graph@cf-worker": { nodes: { classify: { tools: ["webFetch"] } } },
+};
+
+/** The agreement's keys are read by the code that lowers them, and recorded by compile. */
+const AUTHORITY_READER = "packages/permission-engine/src/authority/index.ts";
+const DECISIONS_READER = "packages/compiler/src/lower/authority.ts";
+
+/** One leaf of `permissions.authority` or `permissions.decisions`. */
+const agreementProbe = (feature: string, snippet: SpecFragment): FeatureProbe => ({
+  feature,
+  kind: "toolchain",
+  snippet,
+  readBy: feature.startsWith("permissions.authority") ? AUTHORITY_READER : DECISIONS_READER,
+  place: (_shape, variant) => {
+    const base = AGREEMENT_EDGE_BASE[variant];
+    return base === undefined ? undefined : { path: feature, snippet, base };
+  },
+});
+
+const SOURCES = ["https://docs.example.com/**"];
+const authority = (block: Readonly<Record<string, unknown>>): SpecFragment => ({
+  permissions: { authority: block },
+});
+const decisions = (block: Readonly<Record<string, unknown>>): SpecFragment => ({
+  permissions: { decisions: block },
+});
+const AGREEMENT_CLASSES = ["research", "draft", "publish", "ship", "govern"] as const;
+
+const AGREEMENT_PROBES: ReadonlyArray<FeatureProbe> = [
+  agreementProbe(
+    "permissions.authority.preset",
+    authority({ preset: "observe", classes: { research: { sources: SOURCES } } }),
+  ),
+  agreementProbe(
+    "permissions.authority.classes.research.policy",
+    authority({ classes: { research: { policy: "ask" } } }),
+  ),
+  agreementProbe(
+    "permissions.authority.classes.research.sources",
+    authority({ classes: { research: { policy: "auto", sources: SOURCES } } }),
+  ),
+  agreementProbe(
+    "permissions.authority.classes.draft.policy",
+    authority({ tools: { WebFetch: "draft" }, classes: { draft: { policy: "ask" } } }),
+  ),
+  agreementProbe(
+    "permissions.authority.classes.draft.commands",
+    authority({ classes: { draft: { commands: ["bun test"] } } }),
+  ),
+  agreementProbe(
+    "permissions.authority.classes.draft.checks_on",
+    authority({ classes: { draft: { checks_on: "this-computer" } } }),
+  ),
+  agreementProbe(
+    "permissions.authority.classes.publish.policy",
+    authority({ tools: { WebFetch: "publish" }, classes: { publish: { policy: "ask" } } }),
+  ),
+  agreementProbe(
+    "permissions.authority.classes.publish.destinations",
+    authority({
+      tools: { WebFetch: "publish" },
+      classes: { publish: { policy: "auto", destinations: ["https://hooks.example.com/**"] } },
+    }),
+  ),
+  agreementProbe(
+    "permissions.authority.classes.ship.policy",
+    authority({ tools: { WebFetch: "ship" }, classes: { ship: { policy: "ask" } } }),
+  ),
+  agreementProbe(
+    "permissions.authority.classes.ship.decided_by",
+    authority({ classes: { ship: { decided_by: "owner" } } }),
+  ),
+  agreementProbe(
+    "permissions.authority.classes.govern.policy",
+    authority({ tools: { WebFetch: "govern" }, classes: { govern: { policy: "owner" } } }),
+  ),
+  agreementProbe("permissions.authority.tools", authority({ tools: { WebFetch: "ship" } })),
+  agreementProbe("permissions.decisions.deadline", decisions({ deadline: "24h" })),
+  agreementProbe(
+    "permissions.decisions.if_unanswered",
+    decisions({ deadline: "24h", if_unanswered: "deny" }),
+  ),
+  agreementProbe(
+    "permissions.decisions.escalate.after",
+    decisions({ deadline: "24h", escalate: { after: "8h", to: "owner" } }),
+  ),
+  agreementProbe(
+    "permissions.decisions.escalate.to",
+    decisions({ deadline: "24h", escalate: { after: "8h", to: "maintainer" } }),
+  ),
+  ...AGREEMENT_CLASSES.flatMap((cls) => [
+    agreementProbe(
+      `permissions.decisions.per_class.${cls}.deadline`,
+      decisions({ per_class: { [cls]: { deadline: "4h" } } }),
+    ),
+    agreementProbe(
+      `permissions.decisions.per_class.${cls}.if_unanswered`,
+      decisions({
+        per_class: { [cls]: { deadline: "4h", if_unanswered: "continue-independent" } },
+      }),
+    ),
+    agreementProbe(
+      `permissions.decisions.per_class.${cls}.escalate.after`,
+      decisions({
+        per_class: { [cls]: { deadline: "4h", escalate: { after: "1h", to: "owner" } } },
+      }),
+    ),
+    agreementProbe(
+      `permissions.decisions.per_class.${cls}.escalate.to`,
+      decisions({
+        per_class: { [cls]: { deadline: "4h", escalate: { after: "1h", to: "maintainer" } } },
+      }),
+    ),
+  ]),
+  agreementProbe(
+    "permissions.decisions.questions.deadline",
+    decisions({ questions: { deadline: "2h" } }),
+  ),
+  agreementProbe(
+    "permissions.decisions.questions.if_unanswered",
+    decisions({ questions: { deadline: "2h", if_unanswered: "stop" } }),
+  ),
+];
+
 /** A judge gate inside a workflow step or a graph node, or (elsewhere) at the top level. */
 const judgeGate = (shape: string): ProbePlacement | undefined => {
   const gate = { kind: "judge", judge: { criteria: "mentions the deadline" } };
@@ -523,6 +651,11 @@ export const FEATURE_PROBES: ReadonlyArray<FeatureProbe> = [
     snippet: { permissions: { delegation: { max_days: 14 } } },
     readBy: "packages/control-service/src/delegations.ts",
   },
+  // The agreement (#517), one probe per leaf. Its classes lower into rules after the spec's
+  // own and its decision policy joins every approvals literal; `crewhaus compile` records
+  // both in the build's deployment record. A Worker build writes rules only for a tool the
+  // spec carries, so there the probe spec carries `webFetch` (`agreementProbe`).
+  ...AGREEMENT_PROBES,
   // `crewhaus run` and `serve` read it on a cli spec (a compiled REPL asks at its prompt).
   {
     feature: "permissions.ask_mode",

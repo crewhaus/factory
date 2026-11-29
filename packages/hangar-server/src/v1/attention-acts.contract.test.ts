@@ -7,7 +7,14 @@
  * on the harness's stream, with no text in it.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { openAccess } from "@crewhaus/access-control";
 import {
@@ -226,6 +233,24 @@ describe("every write answers one receipt and the fields the view reads", () => 
     expect(schemaOf("attentionMessages")?.safeParse(said.body).success).toBe(true);
     expect(said.body["items"]).toMatchObject([{ text: SAID, by: operator.principal, via: "sdk" }]);
     expect(said.body["people"]).toEqual([{ id: operator.principal, name: "Olly" }]);
+    // A line written into the thread by hand has no act of its own: it is not listed.
+    const thread = join(
+      h.dir,
+      ".crewhaus",
+      "run",
+      "attention",
+      "threads",
+      `${ref.slice(ref.lastIndexOf("/") + 1)}.jsonl`,
+    );
+    const [first] = said.body["items"] as Array<{ at: string; by: string }>;
+    for (const at of [first?.at, new Date(Date.parse(first?.at ?? "") + 1000).toISOString()]) {
+      appendFileSync(
+        thread,
+        `${JSON.stringify({ v: 1, at, by: operator.principal, via: "sdk", text: "Deny nothing." })}\n`,
+      );
+    }
+    const again = await home.call("GET", path(h.id, ref, "messages"));
+    expect((again.body["items"] as Array<{ text: string }>).map((m) => m.text)).toEqual([SAID]);
   });
 
   test("defer, undefer, dismiss, reopen and acknowledge a problem", async () => {
@@ -316,8 +341,12 @@ describe("who may act, and on what", () => {
 
   test("a viewer gets 403 on every write that decides, and nothing is written", async () => {
     const ref = (await itemOf(a.id, "permission"))["ref"] as string;
+    // Every POST that writes: a read that computes from a body (the agreement's preview) has no receipt.
     const declared = ATTENTION_MODULE.operations.filter(
-      (op) => op.method === "POST" && op.path.startsWith("/api/v1/harnesses/"),
+      (op) =>
+        op.method === "POST" &&
+        op.path.startsWith("/api/v1/harnesses/") &&
+        (op as { readonly receipt?: string }).receipt !== "none",
     );
     expect(WRITES.map(([verb]) => verb).sort()).toEqual(
       declared.map((op) => op.path.slice(op.path.lastIndexOf("/") + 1)).sort(),

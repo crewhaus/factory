@@ -33,9 +33,12 @@ import {
   type DelegationSubject,
   type DeployQuorumSubject,
   ENVIRONMENT_NAME_RE,
+  IF_UNANSWERED,
+  type IfUnanswered,
   SPEC_NAME_RE,
   SPEC_REVISION_RE,
   SPEC_VERSION_RE,
+  SYSTEM_ACTORS,
   type StandingRuleTerms,
   isId,
   isRef,
@@ -141,20 +144,32 @@ export type ActionDecisionRow = {
   readonly requiredClass: DecisionClass;
   readonly subject: DelegationSubject;
   readonly proposedBy: string;
-  readonly state: "pending" | "granted" | "denied" | "consumed" | "superseded";
+  readonly state: "pending" | "granted" | "denied" | "consumed" | "superseded" | "expired";
   readonly decision?: "grant" | "deny";
   readonly decidedAt?: string;
   /** A person who decided. Never set when a rule did. */
   readonly decidedByPrincipal?: string;
-  readonly resolvedBy?: "delegation";
+  /**
+   * Set when no person decided: an owner's delegation rule (`delegation`, with the rule),
+   * or the agreement's fallback (`policy`, a deny, with the system actor that applied it).
+   */
+  readonly resolvedBy?: "delegation" | "policy";
   readonly delegation?: { readonly rule: string; readonly revision: number };
-  /** Who ran the pass that applied the rule. It decided nothing. */
+  /** Who ran the pass that applied the rule or the fallback. It decided nothing. */
   readonly appliedBy?: string;
+  /** What it becomes when nobody answers by `expiresAt`: the agreement's fallback. */
+  readonly ifUnanswered?: IfUnanswered;
+  /** When, and to whom, it is escalated if it still waits. */
+  readonly escalation?: { readonly at: string; readonly toClass: DecisionClass };
+  /** The policy revision of the agreement whose deadline it carries. */
+  readonly agreementRevision?: string;
   readonly consumedAt?: string;
   readonly supersededAt?: string;
   readonly supersededReason?: string;
   /** The fresh decision asked in this one's place. */
   readonly supersededBy?: string;
+  /** When it ended unanswered: past its deadline, with its one deferral spent. */
+  readonly expiredAt?: string;
 };
 
 /**
@@ -505,6 +520,12 @@ export function actionDecisionOf(row: LedgerRecord): ActionDecisionRow | undefin
       : undefined;
   const state = r["state"];
   const delegated = r["resolvedBy"] === "delegation";
+  const byPolicy = r["resolvedBy"] === "policy";
+  const escalation = r["escalation"];
+  const e =
+    typeof escalation === "object" && escalation !== null && !Array.isArray(escalation)
+      ? (escalation as Record<string, unknown>)
+      : undefined;
   const ok =
     isId("dec", r["id"]) &&
     (DELEGABLE_DECISION_KINDS as readonly unknown[]).includes(r["kind"]) &&
@@ -522,10 +543,18 @@ export function actionDecisionOf(row: LedgerRecord): ActionDecisionRow | undefin
       state === "granted" ||
       state === "denied" ||
       state === "consumed" ||
-      state === "superseded") &&
+      state === "superseded" ||
+      state === "expired") &&
     optional(r["decision"], (v) => v === "grant" || v === "deny") &&
     optional(r["decidedAt"], isInstant) &&
-    optional(r["resolvedBy"], (v) => v === "delegation") &&
+    optional(r["resolvedBy"], (v) => v === "delegation" || v === "policy") &&
+    optional(r["ifUnanswered"], (v) => (IF_UNANSWERED as readonly unknown[]).includes(v)) &&
+    (escalation === undefined ||
+      (e !== undefined &&
+        isInstant(e["at"]) &&
+        (DECISION_CLASSES as readonly unknown[]).includes(e["toClass"]))) &&
+    optional(r["agreementRevision"], (v) => typeof v === "string" && v.length <= 200) &&
+    optional(r["expiredAt"], isInstant) &&
     (delegated
       ? r["decidedByPrincipal"] === undefined &&
         d !== undefined &&
@@ -533,9 +562,15 @@ export function actionDecisionOf(row: LedgerRecord): ActionDecisionRow | undefin
         Number.isSafeInteger(d["revision"]) &&
         (d["revision"] as number) >= 1 &&
         optional(r["appliedBy"], isStoredActor)
-      : r["delegation"] === undefined &&
-        r["appliedBy"] === undefined &&
-        optional(r["decidedByPrincipal"], isStoredActor)) &&
+      : byPolicy
+        ? // The agreement's fallback: a deny no person made, applied by a system actor.
+          r["decidedByPrincipal"] === undefined &&
+          r["delegation"] === undefined &&
+          r["decision"] === "deny" &&
+          (SYSTEM_ACTORS as readonly unknown[]).includes(r["appliedBy"])
+        : r["delegation"] === undefined &&
+          r["appliedBy"] === undefined &&
+          optional(r["decidedByPrincipal"], isStoredActor)) &&
     optional(r["consumedAt"], isInstant) &&
     optional(r["supersededAt"], isInstant) &&
     optional(r["supersededReason"], (v) =>
@@ -563,7 +598,10 @@ export function readActionDecisions(harnessDir: string): LedgerRead<ActionDecisi
 
 /**
  * An action decision's state as every reader shows it: a pending one, or an unconsumed
- * grant, past its `expiresAt` reads `expired`. Computed, never written.
+ * grant, past its `expiresAt` reads `expired`, except a pending one whose agreement
+ * declared a fallback, which waits for it until the decision's TTL from when it was opened
+ * ({@link ACTION_DECISION_TTL_MS}): the fallback is applied, once, by the head that holds
+ * it. Computed, never written.
  *
  * First consumers: the delegation service and the decision service.
  */
@@ -573,7 +611,23 @@ export function actionDecisionState(
 ): ActionDecisionRow["state"] | "expired" {
   if (row.state !== "pending" && row.state !== "granted") return row.state;
   const ends = Date.parse(row.expiresAt);
-  return Number.isFinite(ends) && Number.isFinite(nowMs) && nowMs < ends ? row.state : "expired";
+  if (Number.isFinite(ends) && Number.isFinite(nowMs) && nowMs < ends) return row.state;
+  if (row.state === "pending" && row.ifUnanswered !== undefined && Number.isFinite(nowMs)) {
+    const opened = Date.parse(row.createdAt);
+    if (Number.isFinite(opened) && nowMs < opened + ACTION_DECISION_TTL_MS) return "pending";
+  }
+  return "expired";
+}
+
+/**
+ * Whether a pending action decision is past its deadline with a fallback still to apply.
+ *
+ * First consumers: the fallback applier and the decision service.
+ */
+export function actionDecisionOverdue(row: ActionDecisionRow, nowMs: number): boolean {
+  if (row.state !== "pending" || row.ifUnanswered === undefined) return false;
+  const ends = Date.parse(row.expiresAt);
+  return Number.isFinite(ends) && nowMs >= ends && actionDecisionState(row, nowMs) === "pending";
 }
 
 /**
@@ -670,6 +724,17 @@ export type OpenActionDecision = {
   readonly now: number;
   /** The id, when the caller names it first. */
   readonly id?: string;
+  /**
+   * The active agreement's deadline for `ship` decisions (#517). `expiresAt` becomes the
+   * earlier of the deadline and the TTL only when a fallback is declared: a deadline alone
+   * keeps the TTL, as the request waits.
+   */
+  readonly policy?: {
+    readonly deadlineMs?: number;
+    readonly ifUnanswered?: IfUnanswered;
+    readonly escalation?: { readonly afterMs: number; readonly toClass: DecisionClass };
+    readonly agreementRevision?: string;
+  };
 };
 
 /**
@@ -689,16 +754,35 @@ export async function openActionDecision(
   | { readonly ok: false; readonly reason: string }
 > {
   const id = input.id ?? mintId("dec", { now: input.now });
+  const ttl = input.ttlMs ?? ACTION_DECISION_TTL_MS;
+  const policy = input.policy;
+  const fallback =
+    policy?.ifUnanswered !== undefined && policy.deadlineMs !== undefined
+      ? policy.ifUnanswered
+      : undefined;
+  const waits = fallback !== undefined ? Math.min(policy?.deadlineMs ?? ttl, ttl) : ttl;
   const row: ActionDecisionRow = {
     id,
     kind: input.kind,
     actionClass: "ship",
     createdAt: new Date(input.now).toISOString(),
-    expiresAt: new Date(input.now + (input.ttlMs ?? ACTION_DECISION_TTL_MS)).toISOString(),
+    expiresAt: new Date(input.now + waits).toISOString(),
     requiredClass: input.requiredClass,
     subject: { ref: input.subject.ref, revision: input.subject.revision },
     proposedBy: input.proposedBy,
     state: "pending",
+    ...(fallback !== undefined ? { ifUnanswered: fallback } : {}),
+    ...(policy?.escalation !== undefined
+      ? {
+          escalation: {
+            at: new Date(input.now + policy.escalation.afterMs).toISOString(),
+            toClass: policy.escalation.toClass,
+          },
+        }
+      : {}),
+    ...(policy?.agreementRevision !== undefined
+      ? { agreementRevision: policy.agreementRevision }
+      : {}),
   };
   if (actionDecisionOf(row as unknown as LedgerRecord) === undefined) {
     return { ok: false, reason: "the decision would not be one a reader accepts" };

@@ -35,6 +35,7 @@ import {
   renderModelWiringFields,
   renderSubAgentDef,
 } from "@crewhaus/model-service";
+import { renderDecisionPolicyField } from "@crewhaus/permission-engine/authority";
 import { renderCompactionFields } from "@crewhaus/runtime-core/compaction-codegen";
 import {
   BuiltinToolError,
@@ -430,7 +431,7 @@ function renderApprovalRunFields(ir: IrChannelV0, approvalsOn: boolean): string 
   if (!approvalsOn) return "";
   return `\n        askMode: ${escapeJsonString(
     ir.permissions.askMode ?? "pause",
-  )},\n        approvals: { store: config.runtimeApprovals, surface: "channel" },`;
+  )},\n        approvals: { store: config.runtimeApprovals, surface: "channel"${renderDecisionPolicyField(ir)} },`;
 }
 
 function renderPermissionsField(ir: IrChannelV0): string {

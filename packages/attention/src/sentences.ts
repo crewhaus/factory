@@ -69,6 +69,10 @@ export const ATTENTION_SENTENCES: Readonly<Record<string, (p: Params) => string>
   "advisor.pin-not-served": (p) =>
     `A pinned version isn't running in ${word(p["environment"], "an environment")}`,
   "advisor.other": () => "The Advisor has a suggestion",
+  "policy-conflict.setting-allows": (p) =>
+    `A setting allows ${word(p["tool"], "a tool")} without asking, but the agreement says it asks first`,
+  "authority-proposal.narrow-limit": (p) =>
+    `The agreement could let ${word(p["tool"], "a tool")} run on its own within a narrow limit`,
   "why.waiting": (p) =>
     Number(p["runs"]) > 1
       ? `${p["runs"]} runs are waiting for this.`
@@ -83,6 +87,8 @@ export const ATTENTION_SENTENCES: Readonly<Record<string, (p: Params) => string>
   "why.advisor-critical": () => "The harness can't do its job until this is fixed.",
   "why.advisor-warn": () => "The harness is at risk.",
   "why.advisor-suggestion": () => "It would run better.",
+  "why.setting-outranks-agreement": () => "Settings are read first, so the setting decides.",
+  "why.approved-often": () => "A person approved this many times and never refused it.",
   "recommend.refused-before": () => "Refused before: the same request was refused recently.",
   "budget.raise-spec": () => "Raise the limit in the spec",
   "budget.raise-period": () => "Raise this period's limit",
@@ -143,6 +149,10 @@ export const CHOICE_EFFECTS: Readonly<Record<string, string>> = {
   "quality-regression.open": "Opens the results.",
   "setup.act": "Starts the suggested job.",
   "setup.open": "Opens the place that fixes it.",
+  "policy-conflict.keep-agreement": "Opens Setup › Authority, which names the setting to remove.",
+  "policy-conflict.keep-setting": "Keeps the setting until the agreement or the setting changes.",
+  "authority-proposal.apply": "Opens the spec editor, where the owner adds this limit.",
+  "authority-proposal.decline": "Sets the proposal aside.",
 };
 
 /**

@@ -13,6 +13,7 @@
     "./doctor-checks": "./src/doctor-checks.ts",
     "./permissions-suggest": "./src/permissions-suggest.ts",
     "./advisor": "./src/advisor.ts",
+    "./authority-growth": "./src/authority-growth.ts",
     "./failure-clusters": "./src/failure-clusters.ts"
   },
   "scripts": {
@@ -29,7 +30,8 @@
     "@crewhaus/spec-patch": "workspace:*",
     "@crewhaus/tool-catalog": "workspace:*",
     "@crewhaus/tool-executor": "workspace:*",
-    "@crewhaus/tool-permission-matcher": "workspace:*"
+    "@crewhaus/tool-permission-matcher": "workspace:*",
+    "@crewhaus/tool-registry-manifest": "workspace:*"
   },
   "devDependencies": {
     "zod": "^3.23.8"

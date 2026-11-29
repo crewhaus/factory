@@ -29,12 +29,17 @@ export const OPERATOR_SUPERSEDE_REASONS = deepFreeze([
   "other",
 ] as const);
 
-/** The reasons a person may give for deferring a decision: the `defer` list, whole. */
+/**
+ * The reasons a deferral records: the `defer` list, whole. `policy-fallback` is the
+ * agreement's own: a decision nobody answered in time, put off once by its declared
+ * fallback, under a system actor.
+ */
 export const DEFER_REASONS = deepFreeze([
   "awaiting-information",
   "awaiting-someone",
   "scheduled",
   "other",
+  "policy-fallback",
 ] as const);
 
 /**
@@ -598,7 +603,7 @@ export const CORE_MODULE = {
     ],
     refuse: [...VERIFY_REASONS],
     evict: ["erased", "ttl"],
-    expire: ["ttl", "retired"],
+    expire: ["ttl", "retired", "deadline"],
     defer: [...DEFER_REASONS],
   },
   capabilityKeys: [

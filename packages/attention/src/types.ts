@@ -14,6 +14,7 @@ import type {
   DeployQuorumSubject,
 } from "@crewhaus/control-contract";
 import type { AdvisorItem } from "@crewhaus/harness-advice/advisor";
+import type { AuthoritySnapshot } from "./authority-snapshot";
 
 /**
  * What a caller knows about a harness that its records do not say. Home and the CLI build
@@ -30,6 +31,8 @@ export type HarnessFacts = {
   envNameSource(dir: string, name: string): { readonly file: string } | "process" | undefined;
   /** The Advisor's findings as Home last gathered them; absent before its first check. */
   advisorSnapshot?(dir: string): AdvisorSnapshot | undefined;
+  /** The agreement's conflicts and proposals as Home last gathered them; absent before. */
+  authoritySnapshot?(dir: string): AuthoritySnapshot | undefined;
 };
 
 /**
@@ -79,6 +82,12 @@ export type ApprovalFact = {
   readonly expiredAt?: string;
   /** `people` when the request is about a person's records. */
   readonly sensitivity?: string;
+  /** The call's class of action, stamped at park. */
+  readonly actionClass?: string;
+  /** The agreement's own allows covered the call, stamped at park. */
+  readonly classAllows?: true;
+  /** The agreement's policy revision, stamped at park only under an agreement. */
+  readonly agreementRevision?: string;
 };
 
 /** One `dec_` decision, its newest row. */
@@ -136,6 +145,12 @@ export type ItemOverlay = {
   /** The evidence the newest state-changing line was about. */
   readonly evidenceRev: string;
   readonly at: string;
+  /**
+   * The round the overlay was made in, for an item that waits on a record of its own: the
+   * item's `since` when its lines were written. Every field it carries was made in this
+   * round. Absent for lines written without one, which are judged by `at`.
+   */
+  readonly round?: string;
   readonly via?: string;
   readonly how?: AttentionResolution;
   readonly assignee?: string;
@@ -231,6 +246,12 @@ export type MetricDecision = {
   readonly decidedVia?: string;
   readonly resolvedBy?: string;
   readonly askDigest?: string;
+  /** The park's class of action. */
+  readonly actionClass?: string;
+  /** The agreement's own allows covered this ask. */
+  readonly classAllows?: true;
+  /** Set only on a park made under an agreement: its policy revision. */
+  readonly agreementRevision?: string;
 };
 
 /** What one harness's records say needs a person. */

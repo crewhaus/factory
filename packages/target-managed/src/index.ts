@@ -28,6 +28,7 @@ import {
   renderHybridWiringFields,
   renderModelWiringFields,
 } from "@crewhaus/model-service";
+import { renderDecisionPolicyField } from "@crewhaus/permission-engine/authority";
 import { renderCompactionFields } from "@crewhaus/runtime-core/compaction-codegen";
 import {
   BuiltinToolError,
@@ -545,7 +546,7 @@ function renderManagedPermissions(ir: IrManagedV0, fabricWired: boolean): string
 function renderApprovalFields(ir: IrManagedV0, indent: string): string {
   return (
     `\n${indent}askMode: ${escapeJsonString(ir.permissions.askMode ?? "pause")},` +
-    `\n${indent}approvals: { store: __approvals, surface: "managed" },`
+    `\n${indent}approvals: { store: __approvals, surface: "managed"${renderDecisionPolicyField(ir)} },`
   );
 }
 
@@ -631,6 +632,7 @@ import type { RegisteredTool } from "@crewhaus/tool-catalog";`
         ...(ir.repositories !== undefined ? { repositories: ir.repositories } : {}),
         ...(ir.intent !== undefined ? { intent: ir.intent } : {}),
         ...(ir.evaluation !== undefined ? { evaluation: ir.evaluation } : {}),
+        permissions: ir.permissions,
       })
     : { imports: [], inits: [], registrations: [], sandbox: false };
   const thredzImports = thredzOn

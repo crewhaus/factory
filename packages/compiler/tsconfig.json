@@ -9,6 +9,7 @@
     { "path": "../cost-tracker" },
     { "path": "../errors" },
     { "path": "../infra-utils" },
+    { "path": "../permission-engine" },
     { "path": "../spec" },
     { "path": "../ir" },
     { "path": "../ir-passes" },

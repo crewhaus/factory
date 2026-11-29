@@ -18,6 +18,7 @@
     "@crewhaus/ir": "workspace:*",
     "@crewhaus/ir-passes": "workspace:*",
     "@crewhaus/migration-engine": "workspace:*",
+    "@crewhaus/permission-engine": "workspace:*",
     "@crewhaus/preflight": "workspace:*",
     "@crewhaus/smoke-harness": "workspace:*",
     "@crewhaus/spec": "workspace:*",
