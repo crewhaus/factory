@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
+import { createRunContext } from "@crewhaus/run-context";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import {
   type BindingsFile,
@@ -105,6 +106,8 @@ export async function steward(dir: string): Promise<Steward> {
         mode: "harness",
         text: { title: STEWARD_TITLE, summary: "Exports round currency half to even." },
         judge: async () => ({ label: "meets", abstain: false, rationale }),
+        // A harness publish runs inside a run: the run's context is what its text is checked against.
+        rc: createRunContext(),
       });
     },
     track: () => syncOutcomes(dir, { env }),

@@ -136,6 +136,34 @@ export {
   refreshOperatorRecord,
 } from "./operator";
 export { type OperatorChange, type OperatorWrite, writeOperatorRecord } from "./operator-write";
+export {
+  CONNECTION_BINDING_RE,
+  CONNECTION_SUBJECT_LABEL,
+  type ConnectionBinding,
+  type ConnectionBindingsChange,
+  type ConnectionBindingsFile,
+  type ConnectionBindingsRead,
+  type ConnectionBindingsWrite,
+  type ConnectionLine,
+  type ConnectionRecord,
+  type ConnectionSubject,
+  type ConnectionWrite,
+  type ConnectionsFold,
+  type SubjectsRead,
+  type SubjectsWrite,
+  appendConnection,
+  connectionBindingsFileOf,
+  connectionLineProblem,
+  connectionSubjectDigest,
+  connectionsLedger,
+  foldConnections,
+  projectDirOf,
+  projectSourcesLedger,
+  readConnectionBindings,
+  readSubjects,
+  writeConnectionBindings,
+  writeSubjects,
+} from "./connections";
 export { type ApproverRead, createApproverReader, readApproverProjection } from "./approvers";
 export { type IntakeReason, type IntakeVerdict, intakeVerdict } from "./intake";
 export { intakeRoot, registerIntakeRoot, unregisterIntakeRoot } from "./intake-root";

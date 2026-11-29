@@ -90,7 +90,8 @@ export type TrustOrigin =
   | "chain"
   | "memory"
   | "consult"
-  | "api";
+  | "api"
+  | "source";
 
 export type BoundarySeverity = "block" | "warn" | "pass";
 
@@ -142,6 +143,12 @@ const ORIGIN_DEFAULT_POLICY: Record<TrustOrigin, BoundarySeverity> = {
   // keyboard, and the text is often written by someone else. Block by
   // default, the channel tier.
   api: "block",
+  // Project sources: repository files, commit subjects, issue text and
+  // document text that a collector or an issue adoption read from a host or
+  // a folder the person connected. A person chose the repository, not what
+  // its contributors wrote in it: a README or an issue body is anyone's
+  // words. Block by default, the channel tier.
+  source: "block",
 };
 
 /**

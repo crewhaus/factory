@@ -157,7 +157,12 @@ export async function acceptanceCheck(input: AcceptanceInput): Promise<Acceptanc
   }
   if (!required.includes("acceptance")) return { verdict: verdict("not-required") };
 
-  const judged: string[] = [];
+  const judged: { readonly text: string; readonly origin: TrustOrigin }[] = [];
+  const unreadable: AcceptanceAnswer = {
+    verdict: verdict("fail"),
+    refused: "gate_failed",
+    message: "A criterion could not be read safely. A person can reword it.",
+  };
   for (const criterion of criteriaOf(input.revision)) {
     const named = CHECK_CRITERION_RE.exec(criterion.text.trim());
     if (named !== null) {
@@ -176,15 +181,19 @@ export async function acceptanceCheck(input: AcceptanceInput): Promise<Acceptanc
       continue;
     }
     const read = await input.classify(criterion.text, { origin: criterion.origin });
-    if (read.action === "redact") {
-      return {
-        verdict: verdict("fail"),
-        refused: "gate_failed",
-        message: "A criterion could not be read safely. A person can reword it.",
-      };
-    }
-    if (input.rc !== undefined) tagContent(input.rc, criterion.text, criterion.origin);
-    judged.push(criterion.text);
+    if (read.action === "redact") return unreadable;
+    judged.push(criterion);
+  }
+  // Then the criteria of each origin side by side, as the judge reads them together: text
+  // split across a title and a goal, each clean alone, is read whole.
+  for (const origin of new Set(judged.map((c) => c.origin))) {
+    const together = judged.filter((c) => c.origin === origin);
+    if (together.length < 2) continue;
+    const read = await input.classify(together.map((c) => c.text).join("\n"), { origin });
+    if (read.action === "redact") return unreadable;
+  }
+  if (input.rc !== undefined) {
+    for (const criterion of judged) tagContent(input.rc, criterion.text, criterion.origin);
   }
   // Every criterion was a check that passed: nothing is left to judge, unless the owner
   // declared an intent the change must fit.
@@ -207,7 +216,7 @@ export async function acceptanceCheck(input: AcceptanceInput): Promise<Acceptanc
     };
   }
   const asked = [
-    ...(judged.length > 0 ? ["The change must do this:", ...judged.map((c) => `- ${c}`)] : []),
+    ...(judged.length > 0 ? ["The change must do this:", ...judged.map((c) => `- ${c.text}`)] : []),
     ...(input.intent !== undefined ? ["", intentText(input.intent)] : []),
   ]
     .join("\n")

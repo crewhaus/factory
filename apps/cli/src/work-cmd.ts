@@ -12,7 +12,7 @@
  * | `accept` · `reopen` · `cancel` · `start <wi>` | the lifecycle; `cancel` also cancels its runs |
  * | `decline <wi> --reason <code> [--note <text>]` | declines a proposal |
  * | `rank <wi> --above <wi> --scope item\|similar\|all` | puts an item ahead of another |
- * | `adopt --from continuity-goal:<id>` | one item per goal; a repeat names the item it opened |
+ * | `adopt --from continuity-goal:<id> \| github-issue:<owner>/<repo>#<n>` | one item per source; a repeat names the item it opened |
  * | `publish <wi>` | publishes the change a run of the harness made and judged, as a pull request |
  *
  * Every change refuses when the command was started by an agent's tool: the harness
@@ -33,7 +33,6 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type ControlService,
-  ISSUE_ADOPTION_NOT_SERVED,
   type RunHome,
   THREDZ_ADOPTION_NEEDS_HOME,
   type WorkCaller,
@@ -46,7 +45,9 @@ import {
   workRefOf,
   workspaceCommands,
 } from "@crewhaus/control-service";
+import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { terminalSafe } from "@crewhaus/run-inspect";
+import { issueSource } from "@crewhaus/tool-project/repo-discovery";
 import {
   type WorkSpecFacts,
   historyOf,
@@ -122,7 +123,7 @@ const USAGE = [
   "       crewhaus work accept|reopen|cancel|start <wi> [--harness <h>]",
   `       crewhaus work decline <wi> --reason ${DECLINE_REASONS.join("|")} [--note <text>]`,
   "       crewhaus work rank <wi> --above <wi> --scope item|similar|all",
-  "       crewhaus work adopt --from continuity-goal:<id>",
+  "       crewhaus work adopt --from continuity-goal:<id> | github-issue:<owner>/<repo>#<n>",
   "       crewhaus work publish <wi> [--harness <h>] [--json]",
   "  A harness's work items. <h> is a harness id or its directory; without it, the current",
   `  directory. <kind> is one of ${WORK_KINDS.join(", ")}.`,
@@ -471,7 +472,12 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
     now,
   };
   if (verb === "publish") return publishVerb(itemIdOf(verb, args), head, json, deps, opts);
-  const work = workCommands();
+  // An issue is read through the repository's binding, with the credential the harness's
+  // own environment files name.
+  const work = workCommands({
+    githubIssue: (h, ref) =>
+      issueSource(h.harnessDir, ref, { env: loadEnvChain(h.harnessDir).vars }),
+  });
   const home = (deps.home ?? cliRunHome(opts, deps.now))(dir);
   const control = (): ControlService => deps.control?.() ?? directControl(opts);
   let plan: WorkPlan;
@@ -547,9 +553,6 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
     case "adopt": {
       if (args.positional.length > 0) throw new WorkCmdError("work adopt: unexpected argument");
       const from = requireValue(verb, args, "from");
-      if (from.startsWith("github-issue:")) {
-        throw new WorkCmdError(`work adopt: ${ISSUE_ADOPTION_NOT_SERVED}`, "unsupported");
-      }
       if (from.startsWith("thredz-task:")) {
         throw new WorkCmdError(
           `work adopt: ${THREDZ_ADOPTION_NEEDS_HOME}\n  try: crewhaus hangar serve`,

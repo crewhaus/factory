@@ -147,12 +147,15 @@ describe("the owner's work", () => {
     expect(typeof listed.body["snapshotAt"]).toBe("string");
   });
 
-  test("an issue is not adopted yet, and a continuity goal is adopted once", async () => {
+  test("an issue of a repository the harness does not bind needs a connection, and a continuity goal is adopted once", async () => {
     const issue = await home.call("POST", `/api/v1/harnesses/${h.id}/work/adopt`, {
       body: { source: "github-issue:acme/app#12" },
     });
     expect(issue.status).toBe(501);
-    expect(errorOf(issue.body)["reason"]).toBe("not_served");
+    expect(errorOf(issue.body)).toMatchObject({
+      reason: "needs_connection",
+      verb: "crewhaus repo bind",
+    });
     const unknown = await home.call("POST", `/api/v1/harnesses/${h.id}/work/adopt`, {
       body: { source: "continuity-goal:goal-0042" },
     });

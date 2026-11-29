@@ -56,6 +56,7 @@ import {
   baseUrlProblem,
   normalizeBaseUrl,
 } from "./api";
+import { fetchIssue } from "./issues";
 import { excerptLog } from "./lib/logs";
 import { rateHeadersFrom } from "./lib/page";
 import {
@@ -993,10 +994,7 @@ export const issueGet: RegisteredTool = readTool({
       if (idRefusal !== null) return idRefusal;
       const maxBodyChars = input.maxBodyChars ?? 4000;
 
-      const res = await apiRequest(c, {
-        method: "GET",
-        path: `${target.path}/issues/${input.number}`,
-      });
+      const res = await fetchIssue(c, target.path, input.number);
       const problem = bodyProblem(res, c.maxBytes);
       if (problem !== null) return problem;
       const raw = asRec(res.json);

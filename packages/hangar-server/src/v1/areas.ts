@@ -41,6 +41,7 @@ import { HOME_HOME } from "./home";
 import { HOME_INSPECTION } from "./inspect";
 import { HOME_INTEGRATIONS } from "./integrations";
 import { CORE_REF_RESOLVERS, META_HANDLERS } from "./meta";
+import { PROJECT_HANDLERS, PROJECT_REF_RESOLVERS } from "./project";
 import { RULE_HANDLERS } from "./rules";
 import { RUN_HANDLERS } from "./runs";
 import { HOME_RUNTIME } from "./work";
@@ -85,8 +86,12 @@ export const HOME_CORE: HomeAreaRuntime = {
   streamSources: CORE_STREAM_SOURCES,
 };
 
-/** The creation area's entry: the spec's schema for the structured editor. */
-export const HOME_CREATION: HomeAreaRuntime = { area: "creation", handlers: CREATION_HANDLERS };
+/** The creation area's entry: the spec's schema, repository connections and the project record. */
+export const HOME_CREATION: HomeAreaRuntime = {
+  area: "creation",
+  handlers: { ...CREATION_HANDLERS, ...PROJECT_HANDLERS },
+  refResolvers: PROJECT_REF_RESOLVERS,
+};
 
 export const HOME_AREAS: readonly HomeAreaRuntime[] = [
   HOME_CORE,

@@ -77,11 +77,13 @@ const NO_SCOPING_ARGUMENT: Readonly<Record<string, string>> = {
   LogsQuery: "queries the configured log backend",
   MetricsQuery: "queries the configured metrics backend",
   NetworkInfo: "reads this machine's network configuration",
+  OutcomesRefresh: "asks the code host about this harness's own delivered pull requests",
   PortInspect: "reads this machine's listening sockets",
   PowerAssertion: "holds or releases this machine's sleep assertion",
   PriceQuote: "asks fixed public price providers",
   ProcessOutput: "reads a process this session started, by a handle only this session has",
   ProcessStop: "stops a process this session started, by a handle only this session has",
+  ProjectReport: "writes this week's report into this harness's own project record",
   RegistrySearch: "searches a fixed public package registry",
   Retrieve: "sends the query to the configured embedder and vector store",
   SystemInfo: "reads this machine's hardware and OS facts",
@@ -240,6 +242,7 @@ const OMITTED_MEANS: Readonly<Record<string, string>> = {
   "SeoLint.file": "the page is passed inline as html; nothing is read",
   "SecretRotate.newValueFrom": "the new value is generated here; nothing is read",
   "SitemapParse.url": "the sitemap is passed inline; nothing is fetched",
+  "SourcesRefresh.binding": "every repository bound to the harness is refreshed",
   "SpecAdvise.path":
     "the spec is passed inline, or not at all; the log directories declare defaults",
   "SpecPatchApply.path":

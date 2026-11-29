@@ -46,8 +46,14 @@ describe("category registry vs. the real builtin set", () => {
   const shapeSpecific = CLI_RUNTIME_TOOL_KEYS.filter((k) => BUILTIN_TOOLS[k]?.shapes !== undefined);
   const categorizable = CLI_RUNTIME_TOOL_KEYS.filter((k) => !shapeSpecific.includes(k));
 
-  test("the shape-specific tools the cli shape carries are the workspace tools", () => {
+  test("the shape-specific tools the cli shape carries are the workspace and project tools", () => {
     expect([...shapeSpecific].sort()).toEqual([
+      "outcomesRefresh",
+      "projectMap",
+      "projectReport",
+      "sourceGet",
+      "sourceList",
+      "sourcesRefresh",
       "workspaceCheck",
       "workspaceOpen",
       "workspacePublish",

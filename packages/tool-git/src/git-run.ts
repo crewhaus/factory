@@ -50,6 +50,9 @@ import {
   realOrUndefined,
 } from "./repo-bounds";
 
+/** The checks a reader outside this package makes that a git dir is its folder's own. */
+export { alternateLeadingOut, linkLeadingOut } from "./repo-bounds";
+
 export {
   HARDENED_CONFIG_ARGS,
   NO_HOOKS_PATH,

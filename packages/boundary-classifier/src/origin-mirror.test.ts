@@ -48,11 +48,12 @@ describe("TrustOrigin mirror bridge (boundary-classifier ↔ run-context)", () =
       memory: true,
       consult: true,
       api: true,
+      source: true,
     };
     expect([...TRUST_ORIGINS].sort()).toEqual(Object.keys(exhaustive).sort());
     // Declaration order is the table's order — "user" first, the newest last.
     expect(TRUST_ORIGINS[0]).toBe("user");
-    expect(TRUST_ORIGINS[TRUST_ORIGINS.length - 1]).toBe("api");
+    expect(TRUST_ORIGINS[TRUST_ORIGINS.length - 1]).toBe("source");
   });
 
   test("consult sits at the block tier, like skill and memory (design §10.1)", () => {

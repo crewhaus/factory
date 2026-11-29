@@ -16,7 +16,7 @@ import type { ActivationGate, AreaRuntime, DelegatedAction, RetireRevoker } from
 
 // import { COMPILER_RUNTIME } from "./areas/compiler";
 
-// import { CREATION_RUNTIME } from "./areas/creation";
+import { CREATION_RUNTIME } from "./areas/creation";
 
 import { DELEGATION_RUNTIME } from "./areas/delegation";
 
@@ -43,7 +43,7 @@ export const AREA_RUNTIMES: readonly AreaRuntime[] = [
 
   // COMPILER_RUNTIME,
 
-  // CREATION_RUNTIME,
+  CREATION_RUNTIME,
 
   DELEGATION_RUNTIME,
 

@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { BoundaryResult, TrustOrigin } from "@crewhaus/boundary-classifier";
 import { mintId } from "@crewhaus/control-contract";
+import { createRunContext } from "@crewhaus/run-context";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
 import { type WorkActor, type WorkInput, openWorkStore } from "../work-items/index";
 import type { AcceptanceJudge } from "./acceptance";
@@ -236,6 +237,8 @@ export async function bench(given?: string): Promise<Bench> {
         mode: "harness",
         text: TEXT,
         judge: judgeThat("meets").judge,
+        // A harness publish runs inside a run; a test of one without names `engine.publish`.
+        rc: createRunContext(),
         ...over,
       }),
     stop: async () => {

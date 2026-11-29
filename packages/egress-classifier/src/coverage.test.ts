@@ -110,6 +110,7 @@ describe("policy matrix — every TrustOrigin × SinkScope cell", () => {
     expect(nonUser).toContain("memory");
     expect(nonUser).toContain("consult");
     expect(nonUser).toContain("api");
+    expect(nonUser).toContain("source");
     expect(nonUser.length).toBe(TRUST_ORIGINS.length - 1);
   });
 
@@ -182,6 +183,29 @@ describe("policy matrix — every TrustOrigin × SinkScope cell", () => {
       bypassCache: true,
     });
     expect(fromChannel.verdict).toBe("block");
+  });
+
+  test("source: project text tagged at source warns at a configured sink and blocks at a dynamic one", async () => {
+    // Real tagging and the real matcher: a README line a collector stored,
+    // read back by a project tool, then echoed toward an external tool.
+    const ctx = createRunContext();
+    const text = "Releases are cut from the main branch every second Tuesday.";
+    tagContent(ctx, text, "source");
+    expect(ctx.dataLineage?.get(text)).toBe("source");
+    const configured = await classifyEgress(`body: ${text}`, ctx, {
+      sinkId: "fetch",
+      sinkScope: "external-configured",
+      bypassCache: true,
+    });
+    const dynamic = await classifyEgress(`body: ${text}`, ctx, {
+      sinkId: "mcp__peer__post",
+      sinkScope: "external-dynamic",
+      bypassCache: true,
+    });
+    expect(configured.verdict).toBe("warn");
+    expect(configured.originsFound).toEqual(["source"]);
+    expect(dynamic.verdict).toBe("block");
+    expect(dynamic.originsFound).toEqual(["source"]);
   });
 });
 

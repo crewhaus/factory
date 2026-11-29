@@ -243,6 +243,34 @@ describe("checkBuiltinTool", () => {
       if (entry.actionClass !== undefined) expect(ACTION_CLASSES).toContain(entry.actionClass);
     }
   });
+  test("the project tools ride the same shapes, and only OutcomesRefresh reads the repositories block", () => {
+    const project = [
+      "sourcesRefresh",
+      "sourceList",
+      "sourceGet",
+      "projectMap",
+      "outcomesRefresh",
+      "projectReport",
+    ];
+    for (const key of project) {
+      expect(BUILTIN_TOOLS[key]?.package).toBe("@crewhaus/tool-project");
+      expect(BUILTIN_TOOLS[key]?.shapes).toEqual([
+        "cli",
+        "workflow",
+        "channel",
+        "managed",
+        "batch",
+      ]);
+    }
+    expect(project.filter((k) => BUILTIN_TOOLS[k]?.repositorySymbol !== undefined)).toEqual([
+      "outcomesRefresh",
+    ]);
+    expect(BUILTIN_TOOLS["outcomesRefresh"]?.repositorySymbol).toBe("bindWorkspaceRepositories");
+    expect(project.filter((k) => BUILTIN_TOOLS[k]?.io === "network")).toEqual([
+      "sourcesRefresh",
+      "outcomesRefresh",
+    ]);
+  });
 });
 
 describe("planToolConfigInits — the one tool_config rule", () => {
@@ -490,6 +518,20 @@ describe("planRepositoryInits — the repositories block reaches the workspace t
         literal: true,
       },
     ]);
+  });
+
+  test("a spec listing OutcomesRefresh alone plans tool-work's registrar; one listing SourcesRefresh alone plans none", () => {
+    const outcomes = planRepositoryInits([{ tools: ["outcomesRefresh"] }], {
+      repositories: [binding],
+    });
+    expect(outcomes.map((p) => [p.package, p.initSymbol])).toEqual([
+      ["@crewhaus/tool-work", "bindWorkspaceRepositories"],
+    ]);
+    expect(
+      planRepositoryInits([{ tools: ["sourcesRefresh", "sourceList"] }], {
+        repositories: [binding],
+      }),
+    ).toEqual([]);
   });
 
   test("nothing without the block, and nothing without a workspace tool", () => {

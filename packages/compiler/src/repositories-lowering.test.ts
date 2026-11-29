@@ -110,6 +110,18 @@ describe("repositories", () => {
     ).not.toContain("bindWorkspaceRepositories");
   });
 
+  test("the project tools: OutcomesRefresh with no block draws the warning, SourcesRefresh does not", () => {
+    const base = ABSENT_CORPUS.cli;
+    const warned = (yaml: string) =>
+      compile(yaml, { today: CORPUS_TODAY }).warnings.filter((w) => w.code === "tool-unwired");
+    expect(
+      warned(`${base}tools: [sourcesRefresh, sourceList, sourceGet, projectMap, projectReport]\n`),
+    ).toEqual([]);
+    const outcomes = warned(`${base}tools: [outcomesRefresh]\n`);
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]?.message).toContain('tool "outcomesRefresh"');
+  });
+
   test("a text that is a variable's name is emitted as that text, and no boot reads it", () => {
     for (const yaml of Object.values(REPOSITORIES_CORPUS)) {
       const named = yaml.replace(`${INTENT_MARKER}.`, "$HOME");

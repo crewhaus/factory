@@ -366,6 +366,14 @@ describe("the server's twins, by import", () => {
       belowWi: mintId("wi"),
       workSource: "continuity-goal:goal-0001",
     };
+    const PROJECT = {
+      con: mintId("con"),
+      src: mintId("src"),
+      binding: "app",
+      scope: "read",
+      repoSlug: "acme/widgets",
+      week: "2026-W48",
+    };
     const SAMPLES = [
       {
         hrn: "hrn_0123456789abcdef",
@@ -390,6 +398,7 @@ describe("the server's twins, by import", () => {
         dismissReason: "known",
         graphDecision: "approve",
         ...WORK,
+        ...PROJECT,
         declineReason: "not-now",
         correctionScope: "item",
         usd: "50",
@@ -421,6 +430,8 @@ describe("the server's twins, by import", () => {
         dismissReason: "not-a-problem",
         graphDecision: "reject",
         ...WORK,
+        ...PROJECT,
+        scope: "propose",
         declineReason: "needs-evidence",
         correctionScope: "all",
         usd: "12.5",

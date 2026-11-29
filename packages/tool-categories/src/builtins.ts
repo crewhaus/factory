@@ -2816,5 +2816,44 @@ export const BUILTIN_TOOLS: Readonly<Record<string, BuiltinToolEntry>> = Object.
     justify: true,
     shapes: ["cli", "workflow", "channel", "managed", "batch"],
   },
+  sourcesRefresh: {
+    package: "@crewhaus/tool-project",
+    export: "sourcesRefresh",
+    name: "SourcesRefresh",
+    io: "network",
+    shapes: ["cli", "workflow", "channel", "managed", "batch"],
+  },
+  sourceList: {
+    package: "@crewhaus/tool-project",
+    export: "sourceList",
+    name: "SourceList",
+    shapes: ["cli", "workflow", "channel", "managed", "batch"],
+  },
+  sourceGet: {
+    package: "@crewhaus/tool-project",
+    export: "sourceGet",
+    name: "SourceGet",
+    shapes: ["cli", "workflow", "channel", "managed", "batch"],
+  },
+  projectMap: {
+    package: "@crewhaus/tool-project",
+    export: "projectMap",
+    name: "ProjectMap",
+    shapes: ["cli", "workflow", "channel", "managed", "batch"],
+  },
+  outcomesRefresh: {
+    package: "@crewhaus/tool-project",
+    export: "outcomesRefresh",
+    name: "OutcomesRefresh",
+    repositorySymbol: "bindWorkspaceRepositories",
+    io: "network",
+    shapes: ["cli", "workflow", "channel", "managed", "batch"],
+  },
+  projectReport: {
+    package: "@crewhaus/tool-project",
+    export: "projectReport",
+    name: "ProjectReport",
+    shapes: ["cli", "workflow", "channel", "managed", "batch"],
+  },
   // ---- scripts/wire-tool-package.ts inserts new shape-specific builtins above this line ----
 });
