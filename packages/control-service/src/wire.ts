@@ -25,7 +25,11 @@ import {
   isId,
   parseActor,
 } from "@crewhaus/control-contract";
-import type { LeaseProbe } from "@crewhaus/control-records";
+import {
+  type ApproverRead,
+  type LeaseProbe,
+  readApproverProjection,
+} from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
 import { AREA_RUNTIMES, compositionProblems, delegatedActions } from "./areas";
 import {
@@ -86,6 +90,12 @@ export type ControlDeps = {
   ) => boolean | undefined;
   /** The permission a receipt kind outside the composed command kinds needs (a legacy route's). */
   readonly permissionOf?: (kind: string) => string | undefined;
+  /**
+   * Who may decide on a harness, for every decision this service makes: Home passes one that
+   * answers from its own access records on every harness they govern. Without one, the
+   * harness's approver projection is read.
+   */
+  readonly approvers?: (harnessDir: string) => ApproverRead;
 };
 
 export type ControlService = {
@@ -96,6 +106,8 @@ export type ControlService = {
   readonly rules: Rules;
   /** An owner's delegation rules: turned on, applied, and ended. */
   readonly delegations: Delegations;
+  /** The reader this service decides who may decide with, for every head surface that asks too. */
+  readonly approvers: (harnessDir: string) => ApproverRead;
   readonly commands: Commands & {
     recover(scope: RecoverScope): Promise<RecoverCounts>;
     /** Settle what recovery left `unknown` by what its reconciler observes. Never on a read. */
@@ -290,12 +302,19 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     if (moved === next) return { ok: true, receipt: next };
     return { ok: false, reason: moved === undefined ? "not-written" : "not-accepted" };
   };
-  const decisions = createDecisions({ hangarRoot: deps.hangarRoot, identity: deps.identity, now });
+  const approvers = deps.approvers ?? readApproverProjection;
+  const decisions = createDecisions({
+    hangarRoot: deps.hangarRoot,
+    identity: deps.identity,
+    now,
+    approvers,
+  });
   const delegations = createDelegations({
     hangarRoot: deps.hangarRoot,
     identity: deps.identity,
     now,
     decisions,
+    ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
     commands: { submit: commands.submit, settle },
     actions: delegatedActions(areas),
   });
@@ -316,6 +335,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     decisions,
     rules: createRules(decisions, now),
     delegations,
+    approvers,
     commands: {
       submit,
       get: commands.get,

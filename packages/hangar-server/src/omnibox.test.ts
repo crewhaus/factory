@@ -492,11 +492,15 @@ describe("the controls the menu proposes", () => {
   test("a harness row in the results names its owner when Home knows one", async () => {
     const { v1Home } = await import("./__test__/v1-home");
     const { mkdirSync, realpathSync } = await import("node:fs");
+    const { loadAccessSnapshot } = await import("@crewhaus/access-control");
     const home = await v1Home();
     try {
       const owned = await home.harness("owned-row");
       const unowned = await home.harness("owned-not");
-      const olga = await home.member("Olga", "owner");
+      const read = loadAccessSnapshot(home.t.hangarRoot);
+      if (read.state !== "present") throw new Error(read.state);
+      const ownerName = read.snapshot.subjects.principals[home.owner]?.displayName;
+      expect(typeof ownerName).toBe("string");
       const control = join(owned.dir, ".crewhaus", "run", "control");
       mkdirSync(control, { recursive: true });
       writeFileSync(
@@ -506,7 +510,7 @@ describe("the controls the menu proposes", () => {
           epoch: 1,
           generatedAt: new Date().toISOString(),
           harness: owned.id,
-          owner: olga.principal,
+          owner: home.owner,
           governedSince: new Date(Date.now() - DAY).toISOString(),
           members: [],
           links: [],
@@ -516,11 +520,11 @@ describe("the controls the menu proposes", () => {
       const res = await home.call("GET", "/api/search?q=owned");
       const harnessRows = (res.body["entries"] as OmniEntry[]).filter((e) => e.kind === "harness");
       const byId = new Map(harnessRows.map((e) => [e.harnessId, e]));
-      expect(byId.get(owned.id)?.owner).toBe("Olga");
+      expect(byId.get(owned.id)?.owner).toBe(ownerName as string);
       expect(byId.has(unowned.id)).toBe(true);
       expect(byId.get(unowned.id)?.owner).toBeUndefined();
     } finally {
       await home.t.stop();
     }
-  }, 30_000); // a member's device sign-in
+  }, 30_000); // a booted Home and its owner's sign-in
 });

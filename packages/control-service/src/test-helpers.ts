@@ -14,7 +14,7 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
-import { type LeaseProbe, type Ledger, append } from "@crewhaus/control-records";
+import { type ApproverRead, type LeaseProbe, type Ledger, append } from "@crewhaus/control-records";
 import type { HarnessSupervisor, StartResult, StopResult } from "@crewhaus/harness-supervisor";
 import {
   type PendingApproval,
@@ -129,6 +129,7 @@ export function rig(
       credentialRef?: string,
     ) => boolean | undefined;
     readonly permissionOf?: (kind: string) => string | undefined;
+    readonly approvers?: (harnessDir: string) => ApproverRead;
   } = {},
 ): Rig {
   const hangarRoot = options.hangarRoot ?? tempDir("control-service-home-");
@@ -154,6 +155,7 @@ export function rig(
       onWarn: (m) => warnings.push(m),
       ...(options.authorizeActor !== undefined ? { authorizeActor: options.authorizeActor } : {}),
       ...(options.permissionOf !== undefined ? { permissionOf: options.permissionOf } : {}),
+      ...(options.approvers !== undefined ? { approvers: options.approvers } : {}),
     },
     {
       mode: options.mode ?? "direct",

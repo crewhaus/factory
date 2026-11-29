@@ -33,7 +33,7 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { APPROVAL_TTL_MS, emptyModel, harnessAttention, refreshModel } from "@crewhaus/attention";
-import { readApproverProjection } from "@crewhaus/control-records";
+import type { ApproverRead } from "@crewhaus/control-records";
 import { harnessEnvFacts } from "@crewhaus/harness-supervisor";
 import { APPROVALS_FILENAME } from "./approvals";
 import { MAX_JSONL_LINES, SAFE_SEGMENT_RE, SESSION_JSON_RE } from "./constants";
@@ -525,25 +525,34 @@ export function buildHarnessEntries(
 }
 
 /**
- * Each harness's owner by display name, read when a search answers: the owner the
- * harness's approver list names, and the name Home's access records give that principal.
- * A harness with no list, or an owner with no name, has none.
+ * Each harness's owner by display name, read when a search answers: the owner Home decides
+ * who may decide by (`approvers`), and the name `nameOn` gives that principal on that
+ * harness, which is none unless a live grant there covers them. A harness with no owner,
+ * or an owner Home may not name there, has none.
  */
 export function harnessOwnerLookup(
-  harnesses: readonly { readonly id: string; readonly dir: string }[],
-  names: ReadonlyMap<string, string>,
+  harnesses: readonly {
+    readonly id: string;
+    readonly dir: string;
+    readonly groups: readonly string[];
+  }[],
+  approvers: (harnessDir: string) => ApproverRead,
+  nameOn: (
+    principal: unknown,
+    harness: { readonly id: string; readonly groups: readonly string[] },
+  ) => string | undefined,
 ): (harnessId: string) => string | undefined {
-  const dirs = new Map(harnesses.map((h) => [h.id, h.dir] as const));
+  const byId = new Map(harnesses.map((h) => [h.id, h] as const));
   const seen = new Map<string, string | undefined>();
   return (harnessId) => {
     if (seen.has(harnessId)) return seen.get(harnessId);
-    const dir = dirs.get(harnessId);
+    const harness = byId.get(harnessId);
     let label: string | undefined;
-    if (dir !== undefined) {
+    if (harness !== undefined) {
       try {
-        const read = readApproverProjection(dir);
+        const read = approvers(harness.dir);
         const owner = read.state === "present" ? read.projection.owner : undefined;
-        label = typeof owner === "string" ? names.get(owner) : undefined;
+        label = nameOn(owner, harness);
       } catch {
         label = undefined;
       }

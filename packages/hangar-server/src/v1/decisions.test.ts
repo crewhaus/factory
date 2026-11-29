@@ -4,8 +4,8 @@
  * succeeded and a refused one is one rejected receipt, the tool input is withheld from a
  * caller who may not read content, and an item about people is withheld from the list.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 
@@ -217,7 +217,8 @@ describe("a decision is settled only where the caller may settle it", () => {
     expect(after.status).toBe(200);
     expect(after.body["state"]).toBe("pending");
     expect(after.body["decision"]).toBeUndefined();
-    // Their own harness's decision they may settle.
+    // Their own harness's decision they may settle, once its list of who may decide is in place.
+    await home.sync();
     const mine = await home.call(
       "POST",
       `/api/v1/decisions/${own.id}/decision/appr_00000000000000c1/resolve`,
@@ -294,6 +295,7 @@ describe("merge and rollout decisions, and who decided", () => {
     olive = await kinds.member("Olive", "owner");
     sam = await kinds.member("Sam", "operator", { scope: `harness:${h.id}` });
     vic = await kinds.member("Vic", "viewer", { scope: `harness:${other.id}` });
+    await kinds.sync();
     // The rule: turned on by Olive, then revised once.
     const rules = delegationsLedger(h.dir);
     const first = await casAppend(rules, RULE, null, ruleRow(RULE, olive.principal, h.id));
@@ -536,6 +538,16 @@ describe("merge and rollout decisions, and who decided", () => {
     );
     expect(local.body["decidedByText"]).toBe("Decided by a person");
     expect(local.body["decidedVia"]).toBe("cli");
+    // The whole answer: no stored local or system actor, and no free-text decider.
+    const whole = JSON.stringify(local.body);
+    expect(whole).not.toContain("local:#");
+    expect(whole).not.toContain("sys:");
+    expect(whole).not.toContain('"decidedBy"');
+    const listed = await kinds.call("GET", `/api/v1/decisions?harness=${odd.id}`);
+    expect(listed.status).toBe(200);
+    expect(items(listed.body).length).toBe(2);
+    expect(JSON.stringify(listed.body)).not.toContain("local:#");
+    expect(JSON.stringify(listed.body)).not.toContain('"decidedBy"');
     const res = await kinds.call(
       "GET",
       `/api/v1/decisions/${odd.id}/decision/appr_00000000000000ea`,
@@ -546,6 +558,64 @@ describe("merge and rollout decisions, and who decided", () => {
     // Nobody Home can name decided it: the text says a person, never a stored id.
     expect(res.body["decidedByText"]).toBe("Decided by a person");
   });
+});
+
+describe("who decided, by id, only for a caller who may look people up", () => {
+  test("a stored system actor is never served, and a person's id only to the owner of Home", async () => {
+    const { openActionDecision } = await import("@crewhaus/control-records");
+    const items = (body: Record<string, unknown>) => body["items"] as Record<string, unknown>[];
+    const own = await v1Home();
+    try {
+      const h = await own.harness("ids", { approvals: [approval("appr_00000000000000d1")] });
+      const sam = await own.member("Sam", "operator", { scope: `harness:${h.id}` });
+      await own.sync();
+      const dec = "dec_01jc0000000000000000000d02";
+      const opened = await openActionDecision(h.dir, {
+        id: dec,
+        kind: "merge",
+        subject: { ref: `${h.id}/work/wi_01jc0000000000000000000d03`, revision: "rev-1" },
+        requiredClass: "operator",
+        proposedBy: "sys:scheduler",
+        now: Date.now() - 60_000,
+      });
+      if (!opened.ok) throw new Error(opened.reason);
+      // Sam decides both through Home.
+      for (const id of ["appr_00000000000000d1", dec]) {
+        const res = await own.call("POST", `/api/v1/decisions/${h.id}/decision/${id}/resolve`, {
+          body: { choice: "grant" },
+          secret: sam.secret,
+        });
+        expect(res.status).toBe(200);
+        const answer = JSON.stringify({ decision: res.body["decision"], fresh: res.body["fresh"] });
+        expect(answer).not.toContain("sys:");
+        expect(answer).not.toContain(sam.principal);
+        expect(answer).not.toContain('"decidedBy"');
+      }
+      for (const id of ["appr_00000000000000d1", dec]) {
+        const at = `/api/v1/decisions/${h.id}/decision/${id}`;
+        const asOwner = await own.call("GET", at);
+        const asSam = await own.call("GET", at, { secret: sam.secret });
+        expect(asOwner.body["decidedByText"]).toBe("Decided by Sam");
+        expect(asSam.body["decidedByText"]).toBe("Decided by Sam");
+        expect(asOwner.body["decidedByPrincipal"]).toBe(sam.principal);
+        expect(asSam.body["decidedByPrincipal"]).toBeUndefined();
+        expect(JSON.stringify(asSam.body)).not.toContain(sam.principal);
+        for (const body of [asOwner.body, asSam.body]) {
+          expect(JSON.stringify(body)).not.toContain("sys:");
+          expect(body["proposedBy"]).toBeUndefined();
+          expect(body["decidedBy"]).toBeUndefined();
+        }
+      }
+      const listed = await own.call("GET", `/api/v1/decisions?harness=${h.id}`, {
+        secret: sam.secret,
+      });
+      expect(items(listed.body).length).toBe(2);
+      expect(JSON.stringify(listed.body)).not.toContain(sam.principal);
+      expect(JSON.stringify(listed.body)).not.toContain("sys:");
+    } finally {
+      await own.t.stop();
+    }
+  }, 30_000); // a booted Home and a member's sign-in
 });
 
 describe("a list of decisions still waiting", () => {
@@ -580,6 +650,79 @@ describe("a list of decisions still waiting", () => {
 });
 
 describe("deciding on a harness Home governs", () => {
+  /** A Home governing one harness where Sam is an operator, with two merges that need a maintainer. */
+  async function governedHome() {
+    const { openActionDecision } = await import("@crewhaus/control-records");
+    const gov = await v1Home();
+    const g = await gov.harness("governed", { approvals: [] });
+    const sam = await gov.member("Sam", "operator", { scope: `harness:${g.id}` });
+    const subject = { ref: `${g.id}/work/wi_01jc0000000000000000000c01`, revision: "rev-1" };
+    const ids = ["dec_01jc0000000000000000000c02", "dec_01jc0000000000000000000c03"] as const;
+    for (const id of ids) {
+      const opened = await openActionDecision(g.dir, {
+        id,
+        kind: "merge",
+        subject,
+        requiredClass: "maintainer",
+        proposedBy: "sys:scheduler",
+        now: Date.now() - 60_000,
+      });
+      if (!opened.ok) throw new Error(opened.reason);
+    }
+    await gov.sync();
+    const listFile = join(g.dir, ".crewhaus", "run", "control", "approvers.json");
+    expect(existsSync(listFile)).toBe(true);
+    const decide = (id: string) =>
+      gov.call("POST", `/api/v1/decisions/${g.id}/decision/${id}/resolve`, {
+        body: { choice: "grant" },
+        secret: sam.secret,
+      });
+    const stateOf = async (id: string) =>
+      (await gov.call("GET", `/api/v1/decisions/${g.id}/decision/${id}`)).body["state"];
+    return { gov, g, sam, ids, listFile, decide, stateOf };
+  }
+
+  test("a list rewritten in the harness never raises who may decide", async () => {
+    const { gov, sam, ids, listFile, decide, stateOf } = await governedHome();
+    try {
+      // The harness's own list now says Sam is an owner.
+      const body = JSON.parse(readFileSync(listFile, "utf8")) as Record<string, unknown>;
+      const members = (body["members"] as Record<string, unknown>[]).map((m) =>
+        m["principal"] === sam.principal ? { ...m, decide: "owner" } : m,
+      );
+      expect(members.some((m) => m["principal"] === sam.principal)).toBe(true);
+      writeFileSync(listFile, JSON.stringify({ ...body, members }));
+      const refused = await decide(ids[0]);
+      expect(refused.status).toBe(403);
+      expect((refused.body["error"] as Record<string, unknown>)["reason"]).toBe("decider");
+      expect(await stateOf(ids[0])).toBe("pending");
+    } finally {
+      await gov.t.stop();
+    }
+  }, 30_000); // a booted Home and a member's sign-in
+
+  test("a list deleted and restored never admits a decision", async () => {
+    const { gov, g, sam, ids, listFile, decide, stateOf } = await governedHome();
+    const saved = readFileSync(listFile);
+    // The clock held still from here to the decision.
+    const frozen = Date.now();
+    const clock = spyOn(Date, "now").mockImplementation(() => frozen);
+    try {
+      rmSync(listFile);
+      // A read of the harness while its list is gone.
+      const read = await gov.call("GET", `/api/v1/harnesses/${g.id}`, { secret: sam.secret });
+      expect(read.status).toBe(200);
+      writeFileSync(listFile, saved);
+      const refused = await decide(ids[1]);
+      expect(refused.status).toBe(403);
+      expect((refused.body["error"] as Record<string, unknown>)["reason"]).toBe("decider");
+      expect(await stateOf(ids[1])).toBe("pending");
+    } finally {
+      clock.mockRestore();
+      await gov.t.stop();
+    }
+  }, 30_000); // a booted Home and a member's sign-in
+
   test("decided only while the harness's list of who may decide is in place", async () => {
     const { openActionDecision } = await import("@crewhaus/control-records");
     const { refreshApproverProjections } = await import("@crewhaus/access-control");
