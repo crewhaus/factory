@@ -278,6 +278,10 @@ describe("GET routes change nothing", () => {
         action: "tool:0000000000000104",
         call: "all",
         sess: "sess_00000000000000a1",
+        con: mintId("con"),
+        src: mintId("src"),
+        name: "app",
+        week: "2026-W48",
       };
       const refFor: Readonly<Record<string, string>> = {
         "refs.resolve": `${live.id}/exec/${runId}`,

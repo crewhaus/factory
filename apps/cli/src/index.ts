@@ -24770,6 +24770,25 @@ switch (subcommand) {
     }
     break;
   }
+  case "repo":
+  case "project": {
+    // Repository connections (./repo-cmd) and the project record (./project-cmd), through the
+    // same control service Home uses; the verbs work with Home stopped.
+    try {
+      const run =
+        subcommand === "repo"
+          ? (await import("./repo-cmd")).runRepoCommand
+          : (await import("./project-cmd")).runProjectCommand;
+      const out = await run(rest);
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      if (out.exitCode !== 0) process.exit(out.exitCode);
+    } catch (err) {
+      if (err instanceof Error) die(err.message);
+      throw err;
+    }
+    break;
+  }
   case "workspace": {
     // A harness's isolated checkouts (./workspace-cmd): reads only, with Home running or not.
     try {

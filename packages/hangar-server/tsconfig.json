@@ -40,6 +40,7 @@
     { "path": "../spec" },
     { "path": "../spec-changelog" },
     { "path": "../spec-patch" },
+    { "path": "../tool-project" },
     { "path": "../tool-safety" },
     { "path": "../tool-work" }
   ],

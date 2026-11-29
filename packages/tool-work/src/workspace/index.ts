@@ -29,7 +29,9 @@ export {
   assertHarnessCwd,
   bindWorkspaceRepositories,
   bindingDirOf,
+  ensureBindingDir,
   bindingsFileOf,
+  isBranch,
   parseWorkspaceConfig,
   readBindings,
   writeBindings,
@@ -58,6 +60,7 @@ export {
   secretIn,
 } from "./egress";
 export {
+  type BindingSyncAnswer,
   type CheckAnswer,
   type CheckAnswerView,
   type EngineActor,
@@ -67,10 +70,12 @@ export {
   type OverLimits,
   type PublishAnswer,
   type PublishInput,
+  type SyncBinding,
   type WorkspaceEngine,
   WorkspaceError,
   type WorkspaceRefusal,
   createWorkspaceEngine,
+  ownWordsOf,
 } from "./engine";
 export {
   type AddedLine,
@@ -99,5 +104,19 @@ export {
   raiseOverLimits,
 } from "./limits";
 export { type PublishText, pullBody, pullTitle } from "./pr-body";
+export {
+  type BlobRead,
+  type CloneReader,
+  type CommitList,
+  type CommitSubject,
+  type CredentialPurpose,
+  TREE_CAP,
+  type TreeEntry,
+  type TreeListing,
+  cloneReader,
+  connectionCredential,
+  managedCloneProblem,
+  parseTree,
+} from "./reader";
 export { checksDirOf, worktreeNameOf } from "./records";
 export { attemptView, workspaceSummaries, workspaceView } from "./view";

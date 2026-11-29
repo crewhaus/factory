@@ -210,11 +210,11 @@ describe("a delivery through the tools", () => {
         worktree: string;
       };
       b.write(opened.worktree, "src/dates.ts", "export const parse = 2;\n");
-      const refused = await call(tools.workspacePublish, {
-        work: wi,
-        title: "Fix",
-        summary: "Done.",
-      }).then(
+      const refused = await call(
+        tools.workspacePublish,
+        { work: wi, title: "Fix", summary: "Done." },
+        bridge(createRunContext()),
+      ).then(
         () => "published",
         (err: Error) => err.message,
       );

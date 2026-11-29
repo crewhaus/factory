@@ -15,7 +15,7 @@
  *      so the slide order in a .pptx and the sheet order in a .xlsx are only
  *      correct if the relationships are followed. They are, here.
  */
-import { archiveEntryEscapes } from "../paths";
+import { archiveEntryEscapes } from "./archive-names";
 import { childrenNamed, isElement, parseXml, rootElement, textOf } from "./xml";
 import { type ZipArchive, ZipError } from "./zip";
 

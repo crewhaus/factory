@@ -50,6 +50,7 @@
     "@crewhaus/spec-changelog": "workspace:*",
     "@crewhaus/spec-patch": "workspace:*",
     "@crewhaus/spec-registry": "workspace:*",
+    "@crewhaus/tool-project": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*",
     "@crewhaus/tool-work": "workspace:*",
     "@crewhaus/watchme-store": "workspace:*",

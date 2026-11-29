@@ -22,11 +22,7 @@ import {
   keyedDigest,
   publishClaim,
 } from "@crewhaus/control-records";
-import {
-  type CredentialProvider,
-  assertCodehostOrigin,
-  tokenEnvProvider,
-} from "@crewhaus/tool-codehost/credentials";
+import { type CredentialProvider, assertCodehostOrigin } from "@crewhaus/tool-codehost/credentials";
 import {
   type PullInfo,
   getPull,
@@ -54,6 +50,7 @@ import {
 import { type BindingsFile, type RepositoryBinding, readBindings } from "./bindings";
 import { API_TIMEOUT_MS } from "./engine";
 import { SHA_RE } from "./git";
+import { connectionCredential } from "./reader";
 import { appendOutcome } from "./records";
 
 const TRACKER: WorkActor = { by: OUTCOME_ACTOR, via: "system", role: "system" };
@@ -302,7 +299,7 @@ export async function syncOutcomes(harnessDir: string, deps: SyncDeps = {}): Pro
     ) {
       continue;
     }
-    const host = await hostOf(binding, bindings, deps);
+    const host = await hostOf(harnessDir, binding, bindings, deps);
     if ("problem" in host) {
       problem = host.problem;
       continue;
@@ -390,6 +387,7 @@ export async function syncOutcomes(harnessDir: string, deps: SyncDeps = {}): Pro
 }
 
 async function hostOf(
+  harnessDir: string,
   binding: RepositoryBinding,
   bindings: BindingsFile,
   deps: SyncDeps,
@@ -411,7 +409,12 @@ async function hostOf(
     });
     const provider =
       deps.provider ??
-      tokenEnvProvider({ tokenEnv: bindings.tokenEnv, env: deps.env ?? process.env });
+      connectionCredential(harnessDir, binding.name, {
+        tokenEnv: bindings.tokenEnv,
+        env: deps.env ?? process.env,
+        repo: binding.repo,
+        purpose: "read",
+      }).provider;
     const credential = await provider({ origin: origin.origin, repo: binding.repo });
     if (!credential.ok) return { problem: credential.message };
     return { api: origin.origin, loopback: origin.loopback, token: credential.token, repo };

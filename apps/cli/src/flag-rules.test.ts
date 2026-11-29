@@ -218,7 +218,13 @@ describe("what auto mode runs without asking (permission-integration#13)", () =>
     ImageGenerate: "sends a prompt to the configured image provider",
     Lint: "runs the project's linter without --fix; changes nothing",
     MediaProbe: "runs ffprobe on a workspace file",
+    OutcomesRefresh:
+      "asks the code host the owner declared how this harness's own pull requests ended and records it; writes nothing to the code host",
     ProcessOutput: "reads output from a process this session started",
+    ProjectReport:
+      "writes this week's report into the harness's own project record, from records only; sends nothing",
+    SourcesRefresh:
+      "fetches the repositories a person bound into this harness's own directory and records what discovery read; runs nothing in them and writes nothing to the code host",
     TodoWrite: "writes this session's own task list",
     Typecheck: "runs the project's type checker with --noEmit; changes nothing",
     WorkPropose:

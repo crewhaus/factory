@@ -9143,6 +9143,104 @@
       ]
     },
     {
+      "verb": "project",
+      "kind": "family",
+      "since": "0.9.0",
+      "status": "stable",
+      "sub": {
+        "discover": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "issue",
+              "takesValue": true,
+              "repeatable": true
+            }
+          ]
+        },
+        "sources": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "exclude": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "undo",
+              "takesValue": false
+            }
+          ]
+        },
+        "outcomes": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "reports": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "report": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "week",
+              "takesValue": true
+            },
+            {
+              "name": "preview",
+              "takesValue": false
+            }
+          ]
+        }
+      },
+      "flags": null
+    },
+    {
       "verb": "propose",
       "kind": "legacy",
       "since": "0.8.0",
@@ -9876,6 +9974,95 @@
           "takesValue": false
         }
       ]
+    },
+    {
+      "verb": "repo",
+      "kind": "family",
+      "since": "0.9.0",
+      "status": "stable",
+      "sub": {
+        "list": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "show": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "add": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "credential-env",
+              "takesValue": true
+            }
+          ]
+        },
+        "remove": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "bind": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "scope",
+              "takesValue": true
+            },
+            {
+              "name": "base",
+              "takesValue": true
+            }
+          ]
+        },
+        "unbind": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "harness",
+              "takesValue": true
+            }
+          ]
+        },
+        "sync": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "harness",
+              "takesValue": true
+            }
+          ]
+        }
+      },
+      "flags": null
     },
     {
       "verb": "retention",

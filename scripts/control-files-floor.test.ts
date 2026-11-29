@@ -2346,9 +2346,13 @@ describe("a tool whose text reads like one of these names", () => {
       "DesktopNotify",
       "ImageGenerate",
       "KillShell",
+      // Asks the code host about delivered pull requests; takes no input.
+      "OutcomesRefresh",
       "PowerAssertion",
       "ProcessOutput",
       "ProcessStop",
+      // Writes the project record's weekly report at a fixed name; takes a week, never a path.
+      "ProjectReport",
       "TodoWrite",
       "WorkPropose",
     ]);

@@ -90,6 +90,7 @@ export const TOOL_PACKAGE_LOADERS: Readonly<Record<string, () => Promise<ToolMod
   "@crewhaus/tool-web": () => import("@crewhaus/tool-web"),
   "@crewhaus/tool-proof": () => import("@crewhaus/tool-proof"),
   "@crewhaus/tool-work": () => import("@crewhaus/tool-work"),
+  "@crewhaus/tool-project": () => import("@crewhaus/tool-project"),
 };
 
 /** Import one tool package through its literal loader. */

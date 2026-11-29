@@ -711,6 +711,13 @@ export const IMAGE_FILTERS: ReadonlySet<string> = new Set([
 export class PdfFilterError extends PdfError {}
 
 /**
+ * The document is encrypted, so its text is not read. A `PdfFilterError`, so the sites that
+ * turn a stream's filter refusal into a note keep doing so; a caller that must tell an
+ * encrypted document apart branches on this class, never on the message.
+ */
+export class PdfEncryptedError extends PdfFilterError {}
+
+/**
  * Decode a stream through its filter chain. `maxBytes` caps the output and
  * is passed into the inflater, so a compression bomb aborts mid-stream.
  */
@@ -771,7 +778,7 @@ export function decodeStream(
         data = runLengthDecode(data, maxBytes);
         break;
       case "Crypt":
-        throw new PdfFilterError("stream uses the Crypt filter; the document is encrypted");
+        throw new PdfEncryptedError("stream uses the Crypt filter; the document is encrypted");
       default:
         throw new PdfFilterError(`unsupported stream filter ${filter}`);
     }

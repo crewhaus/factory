@@ -379,9 +379,17 @@ export const BOUNDARY_SITES: ReadonlyArray<BoundarySite> = [
   // "channel". A voice session has no run context to tag.
   { name: "voice-runtime", path: "packages/voice-runtime/src/index.ts" },
   // Work item text read back by WorkList and WorkGet, field by field at the origin each
-  // field was written through ("api", "memory", "mcp"), and tagged inside the tools (they
-  // opt out of the runtime's own pass).
+  // field was written through ("api", "memory", "mcp", and "source" for an adopted issue's
+  // text), and tagged inside the tools (they opt out of the runtime's own pass).
   { name: "tool-work", path: "packages/tool-work/src/index.ts", requireTag: true },
+  // Project sources read back by SourceList, SourceGet, ProjectMap and ProjectReport,
+  // re-classified at "source" row by row and side by side, and tagged inside the tools
+  // (they opt out of the runtime's own pass).
+  { name: "tool-project", path: "packages/tool-project/src/index.ts", requireTag: true },
+  // The collector: every chunk of a repository file, commit subject, picked issue or
+  // document is classified at "source" before it is stored. No run exists at
+  // collection, so there is no lineage to tag here; the read tools tag.
+  { name: "tool-project-collector", path: "packages/tool-project/src/repo-discovery/collect.ts" },
 ];
 
 /**
@@ -538,6 +546,21 @@ const DRIFT_SIGNALS: ReadonlyArray<DriftSignal> = [
     origin: "channel",
     description: "streams a caller's audio to a realtime model",
     contentNeedle: "input_audio_buffer.append",
+  },
+  // Project sources: a package that runs the collector takes in repository
+  // files, commit subjects, issue and document text, and a package that
+  // stamps text at "source" hands it on as project text.
+  {
+    symbol: "project-collector-ingress",
+    origin: "source",
+    description: "imports the project collector (repository, issue and document text enter here)",
+    contentNeedle: "@crewhaus/tool-project/repo-discovery",
+  },
+  {
+    symbol: "source-origin-ingress",
+    origin: "source",
+    description: "stamps text it took in at the source origin",
+    contentNeedle: 'origin: "source"',
   },
 ];
 

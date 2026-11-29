@@ -1341,6 +1341,9 @@ describe("the versioned API: every served operation, for every role and credenti
       if (name === "action") return "tool:0000000000000104";
       if (name === "call") return "1";
       if (name === "sess") return "sess_00000000000000a1";
+      // A repository binding's name, and a weekly report's ISO week.
+      if (name === "name") return "app";
+      if (name === "week") return "2026-W48";
       return `${name}_${ULID_SAMPLE}`;
     });
   }

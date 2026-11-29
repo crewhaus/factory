@@ -1,0 +1,588 @@
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
+/**
+ * Repository connections and the project record through the API (#515, module briefs 324
+ * and 336): the creation area's `connections.*` and `project.*` operations. Reads fold the
+ * records and write nothing; every change is a receipted command whose effect is
+ * control-service's, the same one the CLI runs, with this head's ports over
+ * `@crewhaus/tool-project`.
+ *
+ * - A connection's folder path reaches only a caller who manages Home's registry.
+ * - A source's title, reference and excerpts, and a report's text, need `h.read.content`.
+ * - A hosted repository is synced and read with the credential its connection names,
+ *   resolved from the harness's own environment files, never Home's own environment.
+ * - Every answer is masked at the router's exit.
+ */
+import {
+  type ConnectionAddRequest,
+  type ConnectionBindRequest,
+  ISO_WEEK_RE,
+  type ProjectOutcome,
+  isId,
+} from "@crewhaus/control-contract";
+import {
+  foldConnections,
+  projectDirOf,
+  readConnectionBindings,
+  readSubjects,
+} from "@crewhaus/control-records";
+import {
+  type ConnectionCaller,
+  type ConnectionHome,
+  type ProjectCommandRefusal,
+  type ProjectHead,
+  type ProjectPlan,
+  type ProjectPorts,
+  projectCommands,
+} from "@crewhaus/control-service";
+import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
+import { loadEnvChain } from "@crewhaus/harness-supervisor";
+import {
+  discoverProject,
+  isoWeekOf,
+  projectStore,
+  syncBinding,
+  weekBounds,
+} from "@crewhaus/tool-project/repo-discovery";
+import { readOutcomes } from "@crewhaus/tool-work/work-items";
+import type { RefResolver, V1Context, V1Handler } from "./context";
+import { V1Error } from "./errors";
+import { fleetSnapshot, snapshotCursor } from "./lists";
+import { entryOf, harnessOf, liveDirOf, liveDirOr409 } from "./resolve";
+import { acceptedAnswer, replayedCommand, submitCommand } from "./submit";
+import { refusalError } from "./work-shared";
+
+const LIST_CAP = 200;
+
+/** The head's ports: discovery, syncing and exclusion over this harness's own records. */
+function portsFor(dir: string): ProjectPorts {
+  const env = () => loadEnvChain(dir).vars;
+  return {
+    sync: async (head, name, cmd) => {
+      const answer = await syncBinding(head.harnessDir, name, {
+        env: env(),
+        actor: { by: "sys:home", via: "home", role: "system" },
+        cmd,
+      });
+      return answer.ok ? { ok: true } : { ok: false, code: answer.code, message: answer.message };
+    },
+    discover: async (head, opts) => {
+      const answer = await discoverProject(head.harnessDir, {
+        env: env(),
+        actor: { by: opts.by, cmd: opts.cmd },
+        issues: opts.issues,
+      });
+      return answer.ok
+        ? {
+            ok: true,
+            counts: { included: answer.included, omitted: answer.omitted, sources: answer.sources },
+          }
+        : { ok: false, code: answer.code, message: answer.message };
+    },
+    exclude: async (head, src, excluded, actor) => {
+      const answer = await projectStore(head.harnessDir).exclude(src, excluded, actor);
+      return answer.ok ? { ok: true } : { ok: false, code: answer.code, message: answer.reason };
+    },
+  };
+}
+
+function homeOf(ctx: V1Context): ConnectionHome {
+  return {
+    hangarRoot: ctx.deps.hangarRoot,
+    harnessDirs: () =>
+      ctx.deps.registry
+        .list()
+        .filter((e) => e.archived === undefined)
+        .map((e) => liveDirOf(e))
+        .filter((d): d is string => d !== undefined),
+    now: ctx.deps.now,
+  };
+}
+
+function callerOf(ctx: V1Context): ConnectionCaller {
+  return {
+    by: ctx.actor ?? "",
+    managesRegistry: ctx.access.authorize("home.registry.manage").allow,
+  };
+}
+
+function headFor(ctx: V1Context, entry: HangarHarnessEntry, dir: string): ProjectHead {
+  return { harnessDir: dir, harness: entry.id, now: ctx.deps.now };
+}
+
+function asError(refusal: ProjectCommandRefusal): V1Error {
+  return refusalError(refusal as never);
+}
+
+/** Plan, submit and answer one command, replays first. */
+async function receipted(
+  ctx: V1Context,
+  command: {
+    readonly target?: string;
+    readonly ledger: "workspace" | { readonly harness: string };
+    readonly scrubDir?: string;
+  },
+  plan: () => ProjectPlan | Promise<ProjectPlan>,
+) {
+  const replay = await replayedCommand(ctx, command);
+  if (replay !== undefined) return acceptedAnswer(replay, {}, command.scrubDir);
+  const planned = await plan();
+  if (!planned.ok) throw asError(planned.refusal);
+  const effect = planned.effect;
+  const submitted = await submitCommand<{ connection?: string; problem?: string }>(ctx, {
+    ...(command.target !== undefined ? { target: command.target } : {}),
+    ledger: command.ledger,
+    effect: async (receipt) => effect(receipt),
+  });
+  const value = submitted.value;
+  return acceptedAnswer(
+    submitted,
+    {
+      ...(value?.connection !== undefined ? { connection: value.connection } : {}),
+      ...(value?.problem !== undefined ? { problem: value.problem } : {}),
+    },
+    command.scrubDir,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Connections
+// ---------------------------------------------------------------------------
+
+function connectionViews(ctx: V1Context) {
+  const fold = foldConnections(ctx.deps.hangarRoot, { cap: LIST_CAP });
+  if (!fold.ok) {
+    throw new V1Error({
+      status: 503,
+      code: "unavailable",
+      reason: "log_unreadable",
+      message: fold.reason,
+    });
+  }
+  const subjects = readSubjects(ctx.deps.hangarRoot);
+  const named = subjects.state === "present" ? subjects.subjects : {};
+  const seesPath = ctx.access.authorize("home.registry.manage").allow;
+  const views = fold.connections.map((c) => {
+    const subject = named[c.id];
+    return {
+      id: c.id,
+      kind: "repository" as const,
+      provider: c.provider,
+      state: c.state,
+      label: subject?.label ?? "(unnamed)",
+      ...(subject?.repo !== undefined ? { repo: subject.repo } : {}),
+      ...(subject?.path !== undefined && seesPath ? { path: subject.path } : {}),
+      ...(c.credentialRef !== undefined ? { credentialRef: c.credentialRef } : {}),
+      owner: c.owner,
+      at: c.at,
+      ...(subject?.path !== undefined && !seesPath ? { hidden: ["path" as const] } : {}),
+    };
+  });
+  return { views, truncated: fold.truncated };
+}
+
+const connectionsList: V1Handler = async (ctx) => {
+  const { views, truncated } = connectionViews(ctx);
+  return {
+    status: 200,
+    body: {
+      items: views,
+      snapshotAt: fleetSnapshot(0),
+      ...(truncated
+        ? { truncated: { reason: `the first ${LIST_CAP} connections`, verb: "crewhaus repo list" } }
+        : {}),
+      ...(views.length === 0
+        ? {
+            empty: {
+              reason: "no-data",
+              remedy: "No repository is connected yet: crewhaus repo add <owner/name>",
+            },
+          }
+        : {}),
+    },
+  };
+};
+
+const connectionsGet: V1Handler = async (ctx) => {
+  const con = ctx.params["con"] ?? "";
+  const found = connectionViews(ctx).views.find((v) => v.id === con);
+  if (found === undefined) {
+    throw new V1Error({
+      status: 404,
+      code: "not_found",
+      reason: "connection_unknown",
+      message: "No connection has that id.",
+    });
+  }
+  return { status: 200, body: { connection: found } };
+};
+
+const connectionsAdd: V1Handler = async (ctx) =>
+  receipted(ctx, { ledger: "workspace" }, () =>
+    projectCommands().add(homeOf(ctx), callerOf(ctx), ctx.body as unknown as ConnectionAddRequest),
+  );
+
+const connectionsRemove: V1Handler = async (ctx) =>
+  receipted(
+    ctx,
+    { target: `home/connection/${ctx.params["con"] ?? ""}`, ledger: "workspace" },
+    () => projectCommands().remove(homeOf(ctx), callerOf(ctx), ctx.params["con"] ?? ""),
+  );
+
+function onHarness(ctx: V1Context) {
+  const entry = harnessOf(ctx);
+  const dir = liveDirOr409(entry);
+  return {
+    entry,
+    dir,
+    target: `home/harness/${entry.id}`,
+    ledger: { harness: dir } as const,
+    scrubDir: dir,
+  };
+}
+
+const connectionsBind: V1Handler = async (ctx) => {
+  const h = onHarness(ctx);
+  return receipted(ctx, h, () =>
+    projectCommands().bind(
+      homeOf(ctx),
+      headFor(ctx, h.entry, h.dir),
+      callerOf(ctx),
+      ctx.body as unknown as ConnectionBindRequest,
+    ),
+  );
+};
+
+const connectionsUnbind: V1Handler = async (ctx) => {
+  const h = onHarness(ctx);
+  return receipted(ctx, h, () =>
+    projectCommands().unbind(headFor(ctx, h.entry, h.dir), ctx.params["name"] ?? ""),
+  );
+};
+
+const connectionsSync: V1Handler = async (ctx) => {
+  const h = onHarness(ctx);
+  return receipted(ctx, h, () =>
+    projectCommands(portsFor(h.dir)).sync(
+      homeOf(ctx),
+      headFor(ctx, h.entry, h.dir),
+      ctx.params["name"] ?? "",
+    ),
+  );
+};
+
+// ---------------------------------------------------------------------------
+// The project record
+// ---------------------------------------------------------------------------
+
+const projectDiscover: V1Handler = async (ctx) => {
+  const h = onHarness(ctx);
+  const issues = (ctx.body as { issues?: readonly string[] }).issues;
+  return receipted(ctx, h, () =>
+    projectCommands(portsFor(h.dir)).discover(headFor(ctx, h.entry, h.dir), issues),
+  );
+};
+
+const projectExclude: V1Handler = async (ctx) => {
+  const h = onHarness(ctx);
+  const excluded = (ctx.body as { excluded?: boolean }).excluded === true;
+  return receipted(ctx, h, () =>
+    projectCommands(portsFor(h.dir)).exclude(
+      headFor(ctx, h.entry, h.dir),
+      ctx.params["src"] ?? "",
+      excluded,
+    ),
+  );
+};
+
+function bindingViews(dir: string) {
+  const read = readConnectionBindings(dir);
+  if (read.state !== "present") return [];
+  return Object.entries(read.file.bindings)
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([name, b]) => ({
+      name,
+      connection: b.connection,
+      provider: b.provider,
+      scope: b.scope,
+      ...(b.repo !== undefined ? { repo: b.repo } : {}),
+      ...(b.base !== undefined ? { base: b.base } : {}),
+      boundAt: b.boundAt,
+      ...(b.syncedAt !== undefined ? { syncedAt: b.syncedAt } : {}),
+      ...(b.headSha !== undefined ? { headSha: b.headSha } : {}),
+      ...(b.sync !== undefined ? { sync: b.sync } : {}),
+      ...(b.why !== undefined ? { why: b.why } : {}),
+    }));
+}
+
+function sourceView(
+  dir: string,
+  line: ReturnType<ReturnType<typeof projectStore>["sources"]>["rows"][number],
+  content: boolean,
+) {
+  const body = content ? projectStore(dir).body(line.id) : undefined;
+  return {
+    id: line.id,
+    kind: line.kind,
+    ...(line.binding !== undefined ? { binding: line.binding } : {}),
+    state: line.state,
+    ...(line.reason !== undefined ? { reason: line.reason } : {}),
+    ...(line.happenedAt !== undefined ? { happenedAt: line.happenedAt } : {}),
+    seenAt: line.seenAt,
+    chunks: line.chunks,
+    suspicious: line.suspicious,
+    ...(body !== undefined ? { title: body.title, ref: body.ref } : {}),
+    ...(!content ? { hidden: ["content" as const] } : {}),
+  };
+}
+
+const sourcesList: V1Handler = async (ctx) => {
+  const entry = harnessOf(ctx);
+  const dir = liveDirOf(entry);
+  if (dir === undefined) {
+    return {
+      status: 200,
+      body: {
+        items: [],
+        snapshotAt: snapshotCursor("rows", []),
+        bindings: [],
+        present: false,
+        note: "The harness folder is missing.",
+        verb: null,
+        empty: { reason: "unreachable", remedy: "The harness folder is missing." },
+      },
+    };
+  }
+  const bindings = bindingViews(dir);
+  const read = projectStore(dir).sources({ cap: LIST_CAP });
+  const content = ctx.access.canReadContent(entry.id);
+  const note =
+    bindings.length === 0
+      ? {
+          present: false,
+          note: "No repository is connected to this harness",
+          verb: "crewhaus repo bind",
+        }
+      : read.total === 0
+        ? {
+            present: false,
+            note: "Not discovered yet",
+            verb: `crewhaus project discover --harness ${entry.id}`,
+          }
+        : { present: true, note: null, verb: null };
+  return {
+    status: 200,
+    body: {
+      items: read.rows.map((line) => sourceView(dir, line, content)),
+      snapshotAt: snapshotCursor("rows", []),
+      bindings,
+      ...note,
+      ...(read.truncated
+        ? {
+            truncated: {
+              reason: `the newest ${LIST_CAP} sources`,
+              verb: "crewhaus project sources",
+            },
+          }
+        : {}),
+      ...(read.rows.length === 0
+        ? { empty: { reason: "no-data", remedy: note.note ?? "Nothing yet." } }
+        : {}),
+    },
+    scrubDir: dir,
+  };
+};
+
+const sourcesGet: V1Handler = async (ctx) => {
+  const entry = harnessOf(ctx);
+  const dir = liveDirOr409(entry);
+  const src = ctx.params["src"] ?? "";
+  const line = isId("src", src) ? projectStore(dir).source(src) : undefined;
+  if (line === undefined) {
+    throw new V1Error({
+      status: 404,
+      code: "not_found",
+      reason: "source_unknown",
+      message: "No source has that id.",
+    });
+  }
+  const content = ctx.access.canReadContent(entry.id);
+  const body = content ? projectStore(dir).body(src) : undefined;
+  return {
+    status: 200,
+    body: {
+      source: {
+        ...sourceView(dir, line, content),
+        ...(body !== undefined
+          ? {
+              body: body.chunks.map((c) => ({
+                span: [...c.span],
+                text: c.text,
+                verdict: c.verdict,
+              })),
+            }
+          : {}),
+      },
+    },
+    scrubDir: dir,
+  };
+};
+
+const outcomesList: V1Handler = async (ctx) => {
+  const entry = harnessOf(ctx);
+  const dir = liveDirOr409(entry);
+  const counts: Record<ProjectOutcome, number> = {
+    open: 0,
+    merged: 0,
+    "merged-with-changes": 0,
+    declined: 0,
+    reverted: 0,
+  };
+  const items: { work: string; pr: number; outcome: ProjectOutcome; at: string }[] = [];
+  for (const [wi, o] of [...readOutcomes(dir)].sort(([a], [b]) => (a < b ? 1 : -1))) {
+    const outcome: ProjectOutcome =
+      o.state === "reverted"
+        ? "reverted"
+        : o.state === "merged"
+          ? o.changed === true
+            ? "merged-with-changes"
+            : "merged"
+          : o.state === "closed"
+            ? "declined"
+            : "open";
+    counts[outcome] += 1;
+    items.push({ work: wi, pr: o.pr, outcome, at: o.at });
+  }
+  return {
+    status: 200,
+    body: {
+      harness: entry.id,
+      present: items.length > 0,
+      note: items.length > 0 ? null : "No pull request delivered yet",
+      verb: items.length > 0 ? null : "crewhaus work publish",
+      counts,
+      items: items.slice(0, LIST_CAP),
+      truncated: items.length > LIST_CAP,
+    },
+    scrubDir: dir,
+  };
+};
+
+const reportsList: V1Handler = async (ctx) => {
+  const entry = harnessOf(ctx);
+  const dir = liveDirOr409(entry);
+  let names: string[] = [];
+  try {
+    names = readdirSync(join(dir, projectDirOf(dir), "reports"))
+      .filter((n) => n.endsWith(".md") && ISO_WEEK_RE.test(n.slice(0, -3)))
+      .sort()
+      .reverse();
+  } catch {
+    names = [];
+  }
+  const items = names.map((n) => ({ week: n.slice(0, -3), at: weekStart(n.slice(0, -3)) }));
+  return {
+    status: 200,
+    body: {
+      harness: entry.id,
+      present: items.length > 0,
+      note: items.length > 0 ? null : "No report written yet",
+      verb:
+        items.length > 0
+          ? null
+          : `crewhaus project report --week ${isoWeekOf(ctx.deps.now())} --harness ${entry.id}`,
+      items,
+    },
+    scrubDir: dir,
+  };
+};
+
+function weekStart(week: string): string {
+  return new Date(weekBounds(week).from).toISOString();
+}
+
+const reportsGet: V1Handler = async (ctx) => {
+  const entry = harnessOf(ctx);
+  const dir = liveDirOr409(entry);
+  const week = ctx.params["week"] ?? "";
+  const content = ctx.access.canReadContent(entry.id);
+  const text = projectStore(dir).report(week);
+  const usage = { present: false, note: "Usage unknown: no usage data is connected" };
+  if (text === undefined) {
+    return {
+      status: 200,
+      body: {
+        harness: entry.id,
+        week,
+        present: false,
+        note: "No report for that week",
+        verb: `crewhaus project report --week ${week} --harness ${entry.id}`,
+        usage,
+      },
+      scrubDir: dir,
+    };
+  }
+  return {
+    status: 200,
+    body: {
+      harness: entry.id,
+      week,
+      present: true,
+      note: null,
+      verb: null,
+      ...(content ? { text } : { hidden: ["content" as const] }),
+      usage,
+    },
+    scrubDir: dir,
+  };
+};
+
+/** `<harness>/source/<src>`: its kind, state and times; its title only with content access. */
+const resolveSource: RefResolver = async (ctx, ref) => {
+  const entry = entryOf(ctx.deps, ref.scope);
+  const dir = entry === undefined ? undefined : liveDirOf(entry);
+  const line =
+    dir === undefined || !isId("src", ref.id) ? undefined : projectStore(dir).source(ref.id);
+  if (entry === undefined || dir === undefined || line === undefined) {
+    throw new V1Error({
+      status: 404,
+      code: "not_found",
+      reason: "ref_unknown",
+      message: "This Home has no source by that ref.",
+    });
+  }
+  const title = ctx.access.canReadContent(entry.id)
+    ? projectStore(dir).body(ref.id)?.title
+    : undefined;
+  return {
+    status: 200,
+    body: {
+      kind: "source",
+      href: `/#/h/${entry.id}/work/sources/${ref.id}`,
+      rev: line.contentDigest.slice(0, 16),
+      summary: `A ${line.kind} source, ${line.state}${title !== undefined ? `: ${title}` : ""}`,
+    },
+    scrubDir: dir,
+  };
+};
+
+export const PROJECT_HANDLERS: Readonly<Record<string, V1Handler>> = {
+  "connections.list": connectionsList,
+  "connections.get": connectionsGet,
+  "connections.repositories.add": connectionsAdd,
+  "connections.remove": connectionsRemove,
+  "connections.bind": connectionsBind,
+  "connections.unbind": connectionsUnbind,
+  "connections.sync": connectionsSync,
+  "project.discover": projectDiscover,
+  "project.sources.list": sourcesList,
+  "project.sources.get": sourcesGet,
+  "project.sources.exclude": projectExclude,
+  "project.outcomes.list": outcomesList,
+  "project.reports.list": reportsList,
+  "project.reports.get": reportsGet,
+};
+
+export const PROJECT_REF_RESOLVERS: Readonly<Record<string, RefResolver>> = {
+  source: resolveSource,
+};

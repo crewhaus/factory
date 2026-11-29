@@ -45,6 +45,8 @@ import {
   workRefOf,
 } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
+import { loadEnvChain } from "@crewhaus/harness-supervisor";
+import { issueSource } from "@crewhaus/tool-project/repo-discovery";
 import { openForReadSync } from "@crewhaus/tool-safety/fs";
 import {
   type AdoptRead,
@@ -321,11 +323,19 @@ function thredzTaskSource(
   };
 }
 
-/** The work commands for one request: an adoption reads Thredz through this harness's port. */
+/**
+ * The work commands for one request: an adoption reads Thredz through this harness's port,
+ * and an issue through the repository's binding, with the credential the harness's own
+ * environment files name.
+ */
 function commandsFor(ctx: V1Context, entry: HangarHarnessEntry): WorkCommands {
   const deps = ctx.deps.thredzTasks;
   const read = deps === undefined ? undefined : () => deps(entry);
-  return workCommands({ thredzTask: (_head, id) => thredzTaskSource(read, id) });
+  return workCommands({
+    thredzTask: (_head, id) => thredzTaskSource(read, id),
+    githubIssue: (head, ref) =>
+      issueSource(head.harnessDir, ref, { env: loadEnvChain(head.harnessDir).vars }),
+  });
 }
 
 type CommandSpec = {

@@ -175,6 +175,9 @@ describe("which builtins are dynamic sinks", () => {
     LogsQuery: "the operator's configured log backend",
     MetricsQuery: "the operator's configured metrics backend",
     OraclePriceRead: CHAIN_RPC,
+    // The tracker asks the code host the spec's repositories block declares about this
+    // harness's own pull requests; it sends no text.
+    OutcomesRefresh: "the code host and repositories the spec's repositories block declares",
     // Its destinations are written inside the manifests, not in any field,
     // so the runtime's scan of the input cannot tell them apart from the
     // local paths it names. The tool screens each URL it would dial against
@@ -203,6 +206,9 @@ describe("which builtins are dynamic sinks", () => {
     SearchCode: CODE_HOST,
     SearchIssues: CODE_HOST,
     SendMessage: "the operator's configured channel adapter",
+    // The repositories a person bound to the harness; the model names a binding, never a host,
+    // and the tool sends nothing but the fetch.
+    SourcesRefresh: "the code host of each repository a person bound to the harness",
     StatusPagePost: "the operator's configured status page",
     TokenResolve: CHAIN_RPC,
     VatIdValidate: "the fixed VIES service",

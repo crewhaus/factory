@@ -94,6 +94,22 @@ export {
   delegatedActions,
   retireRevokers,
 } from "./areas";
+export {
+  BIND_VERB,
+  CREATION_RUNTIME,
+  type ConnectionCaller,
+  type ConnectionHome,
+  PROJECT_NOT_SERVED,
+  type PortAnswer,
+  type ProjectCommandRefusal,
+  type ProjectCommandValue,
+  type ProjectCommands,
+  type ProjectHead,
+  type ProjectPlan,
+  type ProjectPorts,
+  REPOSITORY_BINDINGS_REVOKER,
+  projectCommands,
+} from "./areas/creation";
 export { DELEGATION_RUNTIME } from "./areas/delegation";
 export {
   RUNTIME_RUNTIME,
@@ -102,6 +118,7 @@ export {
   WORK_UNSUPERVISED,
 } from "./areas/runtime";
 export {
+  ISSUE_ADOPTION_NEEDS_CONNECTION,
   ISSUE_ADOPTION_NOT_SERVED,
   THREDZ_ADOPTION_NEEDS_HOME,
   type WorkCaller,

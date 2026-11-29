@@ -18,7 +18,9 @@
  * - `work.start` starts a run for an open item through `runs.create`'s adapter, with a
  *   seed that copies only what a person or an API caller wrote (`workSeed`).
  * - `work.adopt` reads its source through a port each head lends: a continuity goal on
- *   every head, a Thredz task in Home only. An issue is not adopted this way yet.
+ *   every head, a Thredz task in Home only, and an issue of a repository bound to the
+ *   harness (its connection's binding, or the build's own `repositories:` binding) on every
+ *   head that lends the issue port. An issue's words are adopted at origin `source`.
  */
 import {
   type CommandReceipt,
@@ -33,7 +35,7 @@ import {
   type WorkRankRequest,
   type WorkUpdateRequest,
 } from "@crewhaus/control-contract";
-import { foldStates, runsLedger } from "@crewhaus/control-records";
+import { foldStates, readConnectionBindings, runsLedger } from "@crewhaus/control-records";
 import {
   type AdoptRead,
   type FoldedWorkItem,
@@ -51,6 +53,7 @@ import {
   workFieldsProblem,
   workSeed,
 } from "@crewhaus/tool-work/work-items";
+import { readBindings } from "@crewhaus/tool-work/workspace";
 import type { Settlement } from "./executor";
 import { outcomeOf } from "./refusal";
 import { type RunHome, runAdapterFor, runRefOf } from "./runs";
@@ -104,10 +107,12 @@ export type WorkPlan =
       ) => Promise<{ readonly settle: Settlement; readonly value: WorkCommandValue }>;
     };
 
-/** The ports a head lends adoption: where a Thredz task's words come from. */
+/** The ports a head lends adoption: where a Thredz task's and an issue's words come from. */
 export type WorkSourcePorts = {
   /** Read one Thredz task of the harness's workspace. Home lends it; the CLI does not. */
   readonly thredzTask?: (head: WorkHead, id: string) => AdoptRead;
+  /** Read one issue, `owner/repo#n`, of a repository bound to the harness. */
+  readonly githubIssue?: (head: WorkHead, ref: string) => AdoptRead;
 };
 
 /** A work item's ref, as a receipt's target and effects name it. */
@@ -117,8 +122,30 @@ export function workRefOf(harness: string, wi: string): string {
 
 const ADOPT_SOURCE_RE = /^(thredz-task|continuity-goal|github-issue):(.+)$/;
 
-/** Why adopting an issue answers 501 for now. */
-export const ISSUE_ADOPTION_NOT_SERVED = "Adopting an issue needs a repository connection.";
+/** Why adopting an issue answers 501 on a head that lends no issue port. */
+export const ISSUE_ADOPTION_NOT_SERVED = "This head does not read issues.";
+
+/** Why adopting an issue of a repository the harness does not bind is refused. */
+export const ISSUE_ADOPTION_NEEDS_CONNECTION =
+  "Adopting an issue needs a repository connection: bind the repository to this harness first.";
+
+const ISSUE_RE = /^([A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100})#([1-9][0-9]{0,9})$/;
+
+/** Whether the harness binds `repo`: a connection's binding, or the build's own. */
+function bindsRepo(harnessDir: string, repo: string): boolean {
+  const read = readConnectionBindings(harnessDir);
+  if (
+    read.state === "present" &&
+    Object.values(read.file.bindings).some((b) => b.provider === "github" && b.repo === repo)
+  ) {
+    return true;
+  }
+  try {
+    return readBindings(harnessDir)?.repositories.some((r) => r.repo === repo) === true;
+  } catch {
+    return false;
+  }
+}
 
 /** Why the CLI cannot adopt a Thredz task: Home holds the Thredz session. */
 export const THREDZ_ADOPTION_NEEDS_HOME =
@@ -550,11 +577,29 @@ export function workCommands(ports: WorkSourcePorts = {}) {
       }
       const kind = match[1] as "thredz-task" | "continuity-goal" | "github-issue";
       const id = match[2] as string;
-      if (kind === "github-issue") {
-        return refused("unsupported", "not_served", ISSUE_ADOPTION_NOT_SERVED, { verb: null });
-      }
       let read: AdoptRead;
-      if (kind === "thredz-task") {
+      if (kind === "github-issue") {
+        const issue = ISSUE_RE.exec(id);
+        if (issue === null) {
+          return refused(
+            "invalid",
+            "invalid_field",
+            "An issue is named github-issue:<owner>/<repo>#<n>.",
+            {
+              field: "source",
+            },
+          );
+        }
+        if (ports.githubIssue === undefined) {
+          return refused("unsupported", "not_served", ISSUE_ADOPTION_NOT_SERVED, { verb: null });
+        }
+        if (!bindsRepo(head.harnessDir, issue[1] as string)) {
+          return refused("unsupported", "needs_connection", ISSUE_ADOPTION_NEEDS_CONNECTION, {
+            verb: "crewhaus repo bind",
+          });
+        }
+        read = ports.githubIssue(head, id);
+      } else if (kind === "thredz-task") {
         if (ports.thredzTask === undefined) {
           return refused("unsupported", "needs_home", THREDZ_ADOPTION_NEEDS_HOME, {
             verb: "crewhaus hangar serve",

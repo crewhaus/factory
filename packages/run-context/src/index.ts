@@ -70,7 +70,8 @@ export type TrustOrigin =
   | "chain"
   | "memory"
   | "consult"
-  | "api";
+  | "api"
+  | "source";
 
 export type RunContext = {
   readonly runId: string;

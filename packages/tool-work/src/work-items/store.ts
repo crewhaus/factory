@@ -19,7 +19,6 @@
  */
 import { closeSync, rmSync, writeSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
-import type { TrustOrigin } from "@crewhaus/boundary-classifier";
 import {
   CANONICAL_RUN_ID_RE,
   type CorrectionScope,
@@ -72,13 +71,16 @@ import {
   REVISION_MAX_BYTES,
   SOURCE_EXCERPT_MAX,
   WORK_SOURCE_CLAIM_KIND,
+  WORK_TEXT_FIELDS,
   type WorkActor,
   type WorkDelivery,
   type WorkLogLine,
   type WorkNote,
+  type WorkOrigin,
   type WorkRevision,
   type WorkSource,
   type WorkTextField,
+  clampOrigin,
   itemDirOf,
   originOfRole,
   revisionRelOf,
@@ -171,7 +173,8 @@ export type AdoptedText = {
   readonly url?: string;
   readonly excerpt?: string;
   readonly kind?: WorkKind;
-  readonly origin: TrustOrigin;
+  /** One of the store's origins: `mcp` for a Thredz task, `memory` for a goal, `source` for an issue. */
+  readonly origin: WorkOrigin;
 };
 
 export type AdoptRead = () => Promise<AdoptedText | WorkRefusal>;
@@ -575,6 +578,41 @@ export function workFieldsProblem(
   return fieldsProblem(fields);
 }
 
+/**
+ * A revision as every reader takes it: `fieldOrigins` keeps the known text fields only,
+ * each at {@link clampOrigin}'s reading (a missing, array or non-object `fieldOrigins` is
+ * empty, so every field reads at `memory`), and each note's and delivery's origin is
+ * clamped the same way. A stored origin outside the set the store writes reads at `memory`.
+ */
+function withClampedOrigins(body: WorkRevision): WorkRevision {
+  const raw: unknown = (body as { fieldOrigins?: unknown }).fieldOrigins;
+  const fieldOrigins: Partial<Record<WorkTextField, WorkOrigin>> = {};
+  if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+    const given = raw as Record<string, unknown>;
+    for (const field of WORK_TEXT_FIELDS) {
+      if (Object.hasOwn(given, field)) fieldOrigins[field] = clampOrigin(given[field]);
+    }
+  }
+  const notes = Array.isArray(body.notes)
+    ? body.notes.map((note) => ({ ...note, origin: clampOrigin(note?.origin) }))
+    : undefined;
+  const delivered = Array.isArray(body.delivered)
+    ? body.delivered.map((d) => ({ ...d, origin: clampOrigin(d?.origin) }))
+    : undefined;
+  const {
+    notes: _notes,
+    delivered: _delivered,
+    fieldOrigins: _origins,
+    ...rest
+  } = body as WorkRevision & { notes?: unknown; delivered?: unknown };
+  return {
+    ...rest,
+    fieldOrigins,
+    ...(notes !== undefined ? { notes } : {}),
+    ...(delivered !== undefined ? { delivered } : {}),
+  };
+}
+
 /** The work store of the harness at `harnessDir`. Opening it reads and writes nothing. */
 export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}): WorkStore {
   const ledger = workLedger(harnessDir);
@@ -598,7 +636,7 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
       if (body?.v !== 1 || body.wi !== wi || body.rev !== rev || typeof body.title !== "string") {
         return undefined;
       }
-      return body;
+      return withClampedOrigins(body);
     } catch {
       return undefined;
     }
@@ -752,11 +790,11 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
     input: WorkInput,
     source: WorkSource,
     actor: WorkActor,
-    origin: TrustOrigin,
+    origin: WorkOrigin,
     assessment: WorkRevision["assessment"],
     excerpt?: string,
   ): WorkRevision {
-    const origins: Partial<Record<WorkTextField, TrustOrigin>> = { title: origin };
+    const origins: Partial<Record<WorkTextField, WorkOrigin>> = { title: origin };
     if (input.goal !== undefined) origins.goal = origin;
     if (input.acceptance !== undefined) origins.acceptance = origin;
     if (assessment !== undefined) origins.assessment = origin;
@@ -1118,7 +1156,7 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
           );
         }
         const origin = originOfRole(actor.role);
-        const origins: Partial<Record<WorkTextField, TrustOrigin>> = { ...current.fieldOrigins };
+        const origins: Partial<Record<WorkTextField, WorkOrigin>> = { ...current.fieldOrigins };
         const next: Record<string, unknown> = {
           ...current,
           rev: item.rev + 1,
@@ -1339,7 +1377,7 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
             );
           }
           const origin = originOfRole(actor.role);
-          const origins: Partial<Record<WorkTextField, TrustOrigin>> = { ...current.fieldOrigins };
+          const origins: Partial<Record<WorkTextField, WorkOrigin>> = { ...current.fieldOrigins };
           const next: Record<string, unknown> = {
             ...current,
             rev: item.rev + 1,

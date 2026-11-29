@@ -593,3 +593,90 @@ describe("compaction boundary site", () => {
     expect(lineage?.reason).toContain("no reference to tagContent");
   });
 });
+
+describe("project source boundary sites", () => {
+  const repoRoot = join(import.meta.dir, "..", "..", "..");
+  const site = (name: string) => {
+    const found = BOUNDARY_SITES.find((s) => s.name === name);
+    if (found === undefined) throw new Error(`site ${name} missing`);
+    return found;
+  };
+
+  test("the read tools' and the collector's rows hold against this tree", () => {
+    const tools = site("tool-project");
+    expect(tools.requireTag).toBe(true);
+    const toolFindings = auditBoundarySite(tools, readFileSync(join(repoRoot, tools.path), "utf8"));
+    expect(toolFindings.map((f) => `${f.symbol}:${f.pass}:${f.warn ?? false}`)).toEqual([
+      "tool-project:true:false",
+      "tool-project-lineage:true:false",
+    ]);
+    const collector = site("tool-project-collector");
+    expect(collector.requireTag).toBeUndefined();
+    const collected = auditBoundarySite(
+      collector,
+      readFileSync(join(repoRoot, collector.path), "utf8"),
+    );
+    expect(collected.map((f) => `${f.symbol}:${f.pass}:${f.warn ?? false}`)).toEqual([
+      "tool-project-collector:true:false",
+    ]);
+  });
+
+  test("the collector's row fails without the classification", () => {
+    const collector = site("tool-project-collector");
+    const source = readFileSync(join(repoRoot, collector.path), "utf8")
+      .replaceAll("classifyBoundary", "screenNothing")
+      .replaceAll("@crewhaus/boundary-classifier", "./nothing");
+    expect(auditBoundarySite(collector, source).map((f) => f.pass)).toEqual([false]);
+  });
+
+  test("the read tools' row fails without the classification, and its lineage row without the tag", () => {
+    const tools = site("tool-project");
+    const source = readFileSync(join(repoRoot, tools.path), "utf8");
+    const unclassified = source
+      .replaceAll("classifyBoundary", "screenNothing")
+      .replaceAll("@crewhaus/boundary-classifier", "./nothing");
+    expect(auditBoundarySite(tools, unclassified).map((f) => f.pass)).toEqual([false, true]);
+    const untagged = source.replaceAll("tagContent", "tagNothing");
+    expect(auditBoundarySite(tools, untagged).map((f) => f.pass)).toEqual([true, false]);
+  });
+
+  test("a package running the collector or stamping text at source is reported until it classifies", () => {
+    const planted: Record<string, { file: string; symbol: string }> = {
+      "my-project-host": {
+        file: 'import { collectRepository } from "@crewhaus/tool-project/repo-discovery";\n',
+        symbol: "project-collector-ingress",
+      },
+      "my-issue-reader": {
+        file: 'export const read = (t: string) => ({ title: t, origin: "source" });\n',
+        symbol: "source-origin-ingress",
+      },
+    };
+    for (const [name, { file }] of Object.entries(planted)) {
+      mkdirSync(join(root, "packages", name, "src"), { recursive: true });
+      writeFileSync(join(root, "packages", name, "src", "index.ts"), file);
+    }
+    const findings = detectBoundaryDrift(root);
+    expect(findings).toHaveLength(2);
+    for (const [name, { symbol }] of Object.entries(planted)) {
+      const hits = findings.filter((x) => x.file === `packages/${name}/src`);
+      expect(hits).toHaveLength(1);
+      expect(hits[0]?.symbol).toBe(symbol);
+      expect(hits[0]?.reason).toContain("(origin: source)");
+      expect(hits[0]?.pass).toBe(true);
+      expect(hits[0]?.warn).toBe(true);
+    }
+    for (const name of Object.keys(planted)) {
+      writeFileSync(
+        join(root, "packages", name, "src", "screen.ts"),
+        'import { classifyBoundary } from "@crewhaus/boundary-classifier";\n',
+      );
+    }
+    expect(detectBoundaryDrift(root)).toEqual([]);
+  });
+
+  test("this tree raises neither project-source signal", () => {
+    const symbols = detectBoundaryDrift(repoRoot).map((f) => f.symbol);
+    expect(symbols).not.toContain("project-collector-ingress");
+    expect(symbols).not.toContain("source-origin-ingress");
+  });
+});

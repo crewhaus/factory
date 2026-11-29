@@ -13,6 +13,12 @@ import {
   SPEC_VERSION_RE,
 } from "./areas/attention.js";
 import { DEFER_REASONS, OPERATOR_SUPERSEDE_REASONS } from "./areas/core.js";
+import {
+  CONNECTION_BINDING_RE,
+  CONNECTION_SCOPES,
+  ISO_WEEK_RE,
+  REPO_SLUG_RE,
+} from "./areas/creation.js";
 import { DELEGATION_ACTIONS } from "./areas/delegation.js";
 import { CONTEXT_CALL_RE, WHY_ACTION_RE } from "./areas/inspection.js";
 import { PLUGIN_NAME_RE } from "./areas/integrations.js";
@@ -92,6 +98,8 @@ export const CLI_VERBS = deepFreeze({
   workspace: ["list", "show"],
   budget: ["show", "history", "extend"],
   hangar: ["status"],
+  repo: ["list", "show", "add", "remove", "bind", "unbind", "sync"],
+  project: ["discover", "sources", "exclude", "outcomes", "reports", "report"],
 } as const);
 
 /**
@@ -129,8 +137,13 @@ export const CLI_VERBS = deepFreeze({
  * version of it, each a name that can never read as a flag.
  * `{wi}` and `{belowWi}` are work items' ids. `{declineReason}` is one of the reasons a
  * person may give to decline a proposal, and `{correctionScope}` how far a ranking
- * correction reaches. `{workSource}` is a source the CLI can adopt, a continuity goal
- * (`continuity-goal:goal-NNNN`) only: a Thredz task or an issue is adopted from Home, so neither renders a twin.
+ * correction reaches. `{workSource}` is a source the CLI can adopt: a continuity goal
+ * (`continuity-goal:goal-NNNN`) or an issue (`github-issue:<owner>/<repo>#<n>`). A Thredz
+ * task is adopted from Home, which holds the Thredz session, so it renders no twin.
+ *
+ * `{con}` is a repository connection's id and `{src}` a project source's. `{binding}` is a
+ * harness's name for a bound repository, `{scope}` what the harness may do with it,
+ * `{repoSlug}` a hosted repository as `owner/name` and `{week}` a weekly report's ISO week.
  *
  * `{action}` is a step of a run to explain (`tool:`, `answer:`, `model:` or `turn:` and its
  * 16-hex span id), `{call}` a model call's number or `all`, and `{sess}` a session's id.
@@ -179,13 +192,20 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{belowWi}": /^wi_[0-9a-hjkmnp-tv-z]{26}$/,
   "{declineReason}": new RegExp(`^(?:${DECLINE_REASONS.join("|")})$`),
   "{correctionScope}": new RegExp(`^(?:${CORRECTION_SCOPES.join("|")})$`),
-  "{workSource}": /^continuity-goal:goal-\d{4}$/,
+  "{workSource}":
+    /^(?:continuity-goal:goal-\d{4}|github-issue:[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}#[1-9][0-9]{0,9})$/,
   // A raise in dollars: a positive amount with at most two decimals, never a flag.
   "{usd}": /^(?:0|[1-9][0-9]{0,6})(?:\.[0-9]{1,2})?$/,
   "{budgetReason}": new RegExp(`^(?:${BUDGET_EXTEND_REASONS.join("|")})$`),
   "{action}": WHY_ACTION_RE,
   "{call}": CONTEXT_CALL_RE,
   "{sess}": SESSION_ID_RE,
+  "{con}": /^con_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{src}": /^src_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{binding}": CONNECTION_BINDING_RE,
+  "{scope}": new RegExp(`^(?:${CONNECTION_SCOPES.join("|")})$`),
+  "{repoSlug}": REPO_SLUG_RE,
+  "{week}": ISO_WEEK_RE,
 });
 
 export type TwinParams = Readonly<Record<string, string>>;

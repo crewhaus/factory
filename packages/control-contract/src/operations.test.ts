@@ -1070,6 +1070,10 @@ describe("path params", () => {
         "action",
         "call",
         "sess",
+        "con",
+        "src",
+        "name",
+        "week",
       ].sort(),
     );
     expect(isPathParam("nope", ["x"])).toBe(false);
@@ -1220,7 +1224,23 @@ describe("the creation area's rows", () => {
     expect(op.noTwinReason).toBe("The CLI has no command for this.");
     expect(op.qualifiers).toEqual([]);
     expect(CREATION_MODULE.area).toBe("creation");
-    expect(CREATION_MODULE.operations.map((o) => o.id)).toEqual(["specs.schema"]);
+    expect(CREATION_MODULE.operations.map((o) => o.id)).toEqual([
+      "specs.schema",
+      "connections.list",
+      "connections.get",
+      "connections.repositories.add",
+      "connections.remove",
+      "connections.bind",
+      "connections.unbind",
+      "connections.sync",
+      "project.discover",
+      "project.sources.list",
+      "project.sources.get",
+      "project.sources.exclude",
+      "project.outcomes.list",
+      "project.reports.list",
+      "project.reports.get",
+    ]);
     // Not one of the core's own rows: the core's pins do not move.
     expect(CORE.some((o) => o.id === "specs.schema")).toBe(false);
   });

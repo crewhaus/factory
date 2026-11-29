@@ -1,0 +1,319 @@
+/**
+ * Reading a managed clone without checking it out, and the credential a connection names.
+ *
+ * - {@link cloneReader} lists a commit's tree and reads blobs and commit subjects from the
+ *   bare clone, through the one git runner ({@link git}): the repository named by
+ *   `--git-dir`, hooks off, no transport, nothing inherited. Nothing is checked out, so no
+ *   filter, textconv driver, fsmonitor or hook the repository names ever runs; `cat-file
+ *   blob` prints the object as stored.
+ * - {@link managedCloneProblem} says why a managed clone is not the harness's own: a link,
+ *   a directory outside the harness, or a git directory that takes its history from
+ *   elsewhere. The reader and the engine both refuse such a clone.
+ * - {@link connectionCredential} is the default credential provider for a binding: the
+ *   variable a connection's `credentialRef` names when the harness's binding file binds that
+ *   name to the same repository, with a scope that allows the step, else the variable the
+ *   build's bindings name, read from the harness's own environment. Only the variable's NAME
+ *   is ever stored.
+ */
+import { lstatSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative } from "node:path";
+import { readConnectionBindings } from "@crewhaus/control-records";
+import { type CredentialProvider, tokenEnvProvider } from "@crewhaus/tool-codehost/credentials";
+import { alternateLeadingOut, linkLeadingOut, runGit } from "@crewhaus/tool-git/run";
+import { bindingDirOf } from "./bindings";
+import { type GitPort, SHA_RE, git } from "./git";
+
+/** One entry of a commit's tree. `size` is a blob's, as git lists it. */
+export type TreeEntry = {
+  readonly path: string;
+  /** git's mode: `100644`, `100755`, `120000` (a link), `160000` (a submodule), `040000`. */
+  readonly mode: string;
+  readonly type: "blob" | "tree" | "commit";
+  readonly sha: string;
+  readonly size?: number;
+};
+
+export type TreeListing =
+  | { readonly ok: true; readonly entries: readonly TreeEntry[]; readonly truncated: boolean }
+  | { readonly ok: false; readonly reason: string };
+
+export type BlobRead =
+  | { readonly ok: true; readonly text: string }
+  | {
+      readonly ok: false;
+      readonly code: "too_large" | "missing" | "unreadable";
+      readonly reason: string;
+      /** The blob's listed size, when the refusal is about it. */
+      readonly size?: number;
+    };
+
+export type CommitSubject = { readonly sha: string; readonly at: string; readonly subject: string };
+
+export type CommitList =
+  | { readonly ok: true; readonly commits: readonly CommitSubject[] }
+  | { readonly ok: false; readonly reason: string };
+
+export type CloneReader = {
+  /** Every entry of the commit's tree, recursively, at most `cap`; the cut is reported. */
+  listTree(sha: string, opts?: { readonly cap?: number }): Promise<TreeListing>;
+  /** One blob's text, refused from its listed size, before it is read, when past `maxBytes`. */
+  readBlob(sha: string, path: string, maxBytes: number): Promise<BlobRead>;
+  /** The newest `n` commit subjects reachable from `sha`, with their commit times. */
+  commitSubjects(sha: string, n: number): Promise<CommitList>;
+};
+
+/** The most entries a tree listing reads by default. */
+export const TREE_CAP = 20_000;
+/** The longest a tree listing may print, in characters. */
+const TREE_MAX_CHARS = 16_000_000;
+const PATH_MAX = 4096;
+
+function bad(reason: string): { readonly ok: false; readonly reason: string } {
+  return { ok: false, reason };
+}
+
+/** A path as a tree lists it: relative, no `..`, no NUL. */
+function plainPath(path: string): boolean {
+  return (
+    path !== "" &&
+    path.length <= PATH_MAX &&
+    !path.includes("\0") &&
+    !path.startsWith("/") &&
+    path.split("/").every((part) => part !== "" && part !== "." && part !== "..")
+  );
+}
+
+/** Parse `ls-tree -r -l -z --full-tree`: `<mode> SP <type> SP <sha> SP+ <size|-> TAB <path> NUL`. */
+export function parseTree(stdout: string): TreeEntry[] {
+  const out: TreeEntry[] = [];
+  for (const record of stdout.split("\0")) {
+    if (record === "") continue;
+    const tab = record.indexOf("\t");
+    if (tab < 0) continue;
+    const [mode, type, sha, size] = record.slice(0, tab).split(/ +/);
+    const path = record.slice(tab + 1);
+    if (
+      mode === undefined ||
+      sha === undefined ||
+      !SHA_RE.test(sha) ||
+      (type !== "blob" && type !== "tree" && type !== "commit") ||
+      !plainPath(path)
+    ) {
+      continue;
+    }
+    const n = size !== undefined && /^\d+$/.test(size) ? Number(size) : undefined;
+    out.push({ path, mode, type, sha, ...(n !== undefined ? { size: n } : {}) });
+  }
+  return out;
+}
+
+function within(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * Why the managed clone at `repoDir` is not this harness's own, or `undefined` when it is
+ * (or is not made yet). It must be a real directory, not a link, whose real path is inside
+ * the harness directory, with no `commondir`, no link in its git directory leading out of
+ * the harness and no object store borrowed from outside it.
+ */
+export function managedCloneProblem(harnessDir: string, repoDir: string): string | undefined {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(repoDir);
+  } catch {
+    return undefined;
+  }
+  const problem = "The managed clone is not a directory of this harness's own";
+  if (!st.isDirectory()) return `${problem}: it is a link or a file.`;
+  let root: string;
+  let real: string;
+  try {
+    root = realpathSync(harnessDir);
+    real = realpathSync(repoDir);
+  } catch {
+    return `${problem}: its path cannot be resolved.`;
+  }
+  if (!within(root, real)) return `${problem}: it lies outside the harness directory.`;
+  try {
+    lstatSync(join(real, "commondir"));
+    return `${problem}: it takes its history from another repository.`;
+  } catch {
+    // No commondir: the history is the clone's own.
+  }
+  if (alternateLeadingOut(real, root) !== undefined) {
+    return `${problem}: its object store borrows from outside the harness.`;
+  }
+  if (linkLeadingOut(real, root) !== undefined) {
+    return `${problem}: it holds a link leading outside the harness.`;
+  }
+  return undefined;
+}
+
+/**
+ * A reader over the managed clone of `binding`, at `.crewhaus/workspaces/<binding>/repo`. It
+ * makes no network call, writes nothing and runs nothing the repository supplies, and it
+ * reads nothing from a clone {@link managedCloneProblem} refuses.
+ */
+export function cloneReader(
+  harnessDir: string,
+  binding: string,
+  opts: {
+    readonly git?: GitPort;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  } = {},
+): CloneReader {
+  const repoDir = join(harnessDir, bindingDirOf(binding), "repo");
+  const ctx = { run: opts.git ?? runGit, ...(opts.env !== undefined ? { env: opts.env } : {}) };
+  const commitOk = (sha: string): boolean => SHA_RE.test(sha);
+  let checked: { readonly problem: string | undefined } | undefined;
+  const problem = (): string | undefined => {
+    checked ??= { problem: managedCloneProblem(harnessDir, repoDir) };
+    return checked.problem;
+  };
+  return {
+    async listTree(sha, { cap = TREE_CAP } = {}) {
+      const refused = problem();
+      if (refused !== undefined) return bad(refused);
+      if (!commitOk(sha)) return bad("a tree is read at a full commit SHA");
+      const done = await git(ctx, {
+        repoDir,
+        args: ["ls-tree", "-r", "-l", "-z", "--full-tree", sha],
+        maxOutputChars: TREE_MAX_CHARS,
+      });
+      if (done.code !== 0) return bad(`the tree of ${sha.slice(0, 12)} could not be listed`);
+      const entries = parseTree(done.stdout);
+      const truncated = done.truncated || entries.length > cap;
+      return { ok: true, entries: entries.slice(0, cap), truncated };
+    },
+
+    async readBlob(sha, path, maxBytes) {
+      const refused = problem();
+      if (refused !== undefined) return { ok: false, code: "unreadable", reason: refused };
+      if (!commitOk(sha) || !plainPath(path)) {
+        return { ok: false, code: "unreadable", reason: "a blob is read by commit and path" };
+      }
+      const listed = await git(ctx, {
+        repoDir,
+        args: ["ls-tree", "-l", "-z", "--full-tree", sha, "--", path],
+      });
+      const entry =
+        listed.code === 0 ? parseTree(listed.stdout).find((e) => e.path === path) : undefined;
+      if (entry === undefined || entry.type !== "blob") {
+        return { ok: false, code: "missing", reason: `${path} is not a file at that commit` };
+      }
+      if (entry.size === undefined || entry.size > maxBytes) {
+        return {
+          ok: false,
+          code: "too_large",
+          reason: `${path} is larger than ${maxBytes} bytes`,
+          ...(entry.size !== undefined ? { size: entry.size } : {}),
+        };
+      }
+      const done = await git(ctx, {
+        repoDir,
+        args: ["cat-file", "blob", entry.sha],
+        maxOutputChars: maxBytes + 1,
+      });
+      if (done.code !== 0 || done.truncated) {
+        return { ok: false, code: "unreadable", reason: `${path} could not be read` };
+      }
+      return { ok: true, text: done.stdout };
+    },
+
+    async commitSubjects(sha, n) {
+      const refused = problem();
+      if (refused !== undefined) return bad(refused);
+      if (!commitOk(sha)) return bad("commits are read from a full commit SHA");
+      const count = Math.max(1, Math.min(Math.trunc(n), 1000));
+      const done = await git(ctx, {
+        repoDir,
+        args: [
+          "log",
+          "--no-notes",
+          "--no-show-signature",
+          "--no-decorate",
+          "--format=%H%x00%ct%x00%s%x00",
+          "-n",
+          String(count),
+          sha,
+        ],
+      });
+      if (done.code !== 0) return bad(`the history of ${sha.slice(0, 12)} could not be read`);
+      const parts = done.stdout.split("\0");
+      const commits: CommitSubject[] = [];
+      for (let i = 0; i + 2 < parts.length; i += 3) {
+        const id = (parts[i] ?? "").trim();
+        const time = Number(parts[i + 1]);
+        if (!SHA_RE.test(id) || !Number.isSafeInteger(time)) continue;
+        commits.push({
+          sha: id,
+          at: new Date(time * 1000).toISOString(),
+          subject: parts[i + 2] ?? "",
+        });
+      }
+      return { ok: true, commits };
+    },
+  };
+}
+
+/** What a network step does with the credential: reads the repository, or proposes to it. */
+export type CredentialPurpose = "read" | "propose";
+
+/**
+ * The credential a binding is reached with, when nobody passes a provider. The variable the
+ * harness's binding file names for it (`credentialRef`, kind `env`) is used only when that
+ * binding names the same repository, `repo`, and its scope allows the step: any scope for a
+ * `read` (a sync, discovery, an issue, an outcome), `propose` for a `propose` (the fetch
+ * before a change, the push and the pull request). Otherwise it is `tokenEnv`, the variable
+ * the build's bindings name; when that gives none, a propose step on a read-scoped connection
+ * is refused naming the command that binds it for proposals. Each is read from `env`, the harness's own
+ * environment. `credentialEnv` is the variable used, so the git context drops it from every
+ * child's environment too.
+ */
+export function connectionCredential(
+  harnessDir: string,
+  binding: string,
+  opts: {
+    readonly tokenEnv: string | undefined;
+    readonly env: Readonly<Record<string, string | undefined>>;
+    /** The repository the step reaches, `owner/name`. */
+    readonly repo: string;
+    readonly purpose: CredentialPurpose;
+  },
+): { readonly provider: CredentialProvider; readonly credentialEnv: string | undefined } {
+  const read = readConnectionBindings(harnessDir);
+  const bound = read.state === "present" ? read.file.bindings[binding] : undefined;
+  const named =
+    bound !== undefined && bound.repo === opts.repo && bound.credentialRef?.kind === "env"
+      ? bound.credentialRef
+      : undefined;
+  const allowed = named !== undefined && (opts.purpose === "read" || bound?.scope === "propose");
+  if (named !== undefined && allowed) {
+    return {
+      provider: tokenEnvProvider({ tokenEnv: named.name, env: opts.env }),
+      credentialEnv: named.name,
+    };
+  }
+  if (named !== undefined && bound !== undefined) {
+    // Bound for reading only: a proposal goes out only with the build's own credential.
+    const fallback = tokenEnvProvider({ tokenEnv: opts.tokenEnv, env: opts.env });
+    return {
+      provider: async (target) => {
+        const got = await fallback(target);
+        if (got.ok) return got;
+        return {
+          ok: false,
+          code: "credential_unavailable",
+          message: `The repository bound as ${binding} is bound for reading only, so nothing is proposed to it with its connection. A person binds it for proposals: crewhaus repo bind ${binding} ${bound.connection} --scope propose`,
+        };
+      },
+      credentialEnv: opts.tokenEnv,
+    };
+  }
+  return {
+    provider: tokenEnvProvider({ tokenEnv: opts.tokenEnv, env: opts.env }),
+    credentialEnv: opts.tokenEnv,
+  };
+}
