@@ -3,9 +3,11 @@
  * control-contract), read once per request: a delegated decision names its rule, its
  * revision and the owner who turned it on, and never a person; a fallback is the
  * agreement's outcome; anything else names the person who decided, by the display name
- * Home's access records give them. A stored local actor (`local:#…`) or a system actor is
- * never shown as it is stored.
+ * Home's access records give them, when a live grant on that harness (home, group or
+ * harness scope) covers them; anyone else reads as "a person". A stored local actor
+ * (`local:#…`), a system actor and free text are never shown as a name.
  */
+import { type AccessSnapshotRead, effectiveRole } from "@crewhaus/access-control";
 import { isId } from "@crewhaus/control-contract";
 import { decidedByText, ruleLabelOf } from "@crewhaus/control-contract/delegation";
 import { readDelegations } from "@crewhaus/control-records";
@@ -30,35 +32,60 @@ type RuleFacts = {
 export type DecidedByReader = {
   /** The text for one row, or `undefined` while it waits for a decision. */
   textOf(entry: HangarHarnessEntry, dir: string, row: DecidedFields): string | undefined;
-  /** The display name of a stored actor, or `undefined` when Home has none to show. */
-  labelOf(actor: unknown): string | undefined;
+  /**
+   * The display name of a stored actor on this harness, or `undefined` when Home has none
+   * to show there: only a principal a live grant covering the harness names.
+   */
+  labelOf(actor: unknown, entry: NamedOn): string | undefined;
 };
+
+/** A harness as a name is scoped to it. */
+export type NamedOn = { readonly id: string; readonly groups: readonly string[] };
+
+/**
+ * The display name Home's access records give `principal`, only while a live grant covering
+ * `harness` (home, group or harness scope) is theirs; `undefined` otherwise, and for anything
+ * that is not a principal id. Records that cannot be read name nobody.
+ *
+ * First consumers: who decided a request, a harness's owner, and search's owner chip.
+ */
+export function scopedNamer(
+  read: AccessSnapshotRead,
+  now: number,
+): (principal: unknown, harness: NamedOn) => string | undefined {
+  return (principal, harness) => {
+    if (read.state !== "present" || typeof principal !== "string" || !isId("prn", principal)) {
+      return undefined;
+    }
+    const { snapshot } = read;
+    if (!Object.hasOwn(snapshot.subjects.principals, principal)) return undefined;
+    const name = (snapshot.subjects.principals[principal] as { readonly displayName?: unknown })
+      .displayName;
+    if (typeof name !== "string" || name.trim() === "") return undefined;
+    const target = { scope: "harness", harness: harness.id, groups: harness.groups } as const;
+    return effectiveRole(snapshot, principal, target, now) !== null ? name : undefined;
+  };
+}
 
 /**
  * One request's reader. The access snapshot is read once, each harness's delegation
  * rules once, and each rule's first revision once, however many rows name them.
  */
 export function decidedByReader(ctx: V1Context): DecidedByReader {
-  let names: ReadonlyMap<string, string> | undefined;
-  const namesOf = (): ReadonlyMap<string, string> => {
-    if (names !== undefined) return names;
-    const out = new Map<string, string>();
+  let namer: ((principal: unknown, harness: NamedOn) => string | undefined) | undefined;
+  const namerOf = () => {
+    if (namer !== undefined) return namer;
+    let read: AccessSnapshotRead;
     try {
-      const read = ctx.deps.home.signIn.snapshot();
-      if (read.state === "present") {
-        for (const [id, subject] of Object.entries(read.snapshot.subjects.principals)) {
-          const name = (subject as { readonly displayName?: unknown }).displayName;
-          if (typeof name === "string" && name.trim() !== "") out.set(id, name);
-        }
-      }
+      read = ctx.deps.home.signIn.snapshot();
     } catch {
       // Unreadable access records name nobody: the text says "a person".
+      read = { state: "unreadable", reason: "the access records cannot be read" };
     }
-    names = out;
-    return out;
+    namer = scopedNamer(read, ctx.deps.now());
+    return namer;
   };
-  const labelOf = (actor: unknown): string | undefined =>
-    typeof actor === "string" && isId("prn", actor) ? namesOf().get(actor) : undefined;
+  const labelOf = (actor: unknown, entry: NamedOn): string | undefined => namerOf()(actor, entry);
 
   const rules = new Map<string, Map<string, RuleFacts | null>>();
   const ruleFacts = (entry: HangarHarnessEntry, dir: string, rule: string): RuleFacts | null => {
@@ -79,7 +106,7 @@ export function decidedByReader(ctx: V1Context): DecidedByReader {
           rule,
         );
         const enabledAt = detail.ok ? detail.detail.revisions[0]?.at : undefined;
-        const ownerLabel = labelOf(row.owner);
+        const ownerLabel = labelOf(row.owner, entry);
         facts = {
           label: ruleLabelOf(row.action),
           ...(ownerLabel !== undefined ? { ownerLabel } : {}),
@@ -111,26 +138,23 @@ export function decidedByReader(ctx: V1Context): DecidedByReader {
         });
       }
       if (row.resolvedBy === "policy") return decidedByText({ resolvedBy: "policy" });
-      const named = labelOf(row.decidedByPrincipal) ?? legacyLabel(row.decidedBy, labelOf);
+      const named =
+        labelOf(row.decidedByPrincipal, entry) ?? legacyLabel(row.decidedBy, entry, labelOf);
       return decidedByText(named !== undefined ? { deciderLabel: named } : {});
     },
   };
 }
 
 /**
- * The free-text `decidedBy` an older record carries, when it reads as a name: a principal
- * id becomes its display name, and a stored or system actor is never shown.
+ * The `decidedBy` an older record carries, as a name: only a principal id that the scoped
+ * `labelOf` names. Free text is never shown as a name.
  */
 function legacyLabel(
   value: unknown,
-  labelOf: (actor: unknown) => string | undefined,
+  entry: NamedOn,
+  labelOf: (actor: unknown, entry: NamedOn) => string | undefined,
 ): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
-  if (trimmed === "") return undefined;
-  if (isId("prn", trimmed)) return labelOf(trimmed);
-  if (/^(local|sys|svc|crd|prn|appr|dec)[:_#]/i.test(trimmed) || trimmed.includes("#")) {
-    return undefined;
-  }
-  return trimmed;
+  return isId("prn", trimmed) ? labelOf(trimmed, entry) : undefined;
 }

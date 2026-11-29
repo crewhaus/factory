@@ -46,6 +46,7 @@ import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { RUNS_RESUME_JOB_KIND, runsResumeArgv } from "@crewhaus/harness-supervisor/job-kinds";
 import { permissionMessage } from "../access";
 import { ADVISOR_JOB_ARGV, ADVISOR_JOB_PERMISSIONS } from "../advisor";
+import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
 import { adjudicateReview } from "../review";
 import type { V1Context, V1Handler } from "./context";
 import { actorOf } from "./decisions";
@@ -204,6 +205,7 @@ function depsOf(ctx: V1Context, entry: HangarHarnessEntry): ActDeps {
   return {
     decisions: ctx.deps.control.decisions,
     now: ctx.deps.now,
+    approvers: ctx.deps.control.approvers,
     displayOf: () => displayOf(ctx),
     members: {
       hangarRoot: ctx.deps.hangarRoot,
@@ -269,6 +271,22 @@ function settlementOf(answer: ActAnswer) {
     : { settle: { state: "succeeded" as const }, value: answer };
 }
 
+/** Whether this act settles a decision: a verdict on a request or a decision, or putting a request off. */
+function decides(event: AttentionActionEvent, item: AttentionItem): boolean {
+  const kind = item.source.kind;
+  if (event === "resolved") return kind === "approval" || kind === "decision";
+  return event === "deferred" && kind === "approval";
+}
+
+/** The act's refusal while a governed harness's own list of who may decide is not in place. */
+const UNSYNCED_ACT: ActRefusal = {
+  ok: false,
+  code: "conflict",
+  reason: APPROVERS_UNSYNCED.reason,
+  message: APPROVERS_UNSYNCED.message,
+  verb: APPROVERS_UNSYNCED.verb,
+};
+
 /** Plan, submit and answer one act, replays first. */
 async function carriedOut(
   ctx: V1Context,
@@ -316,9 +334,15 @@ async function carriedOut(
     depsOf(ctx, entry),
   );
   if (!planned.ok) throw errorOf(planned);
+  const held = decides(event, item);
   const submitted = await submitCommand<ActAnswer>(ctx, {
     ...command,
-    effect: async (receipt) => settlementOf(await planned.run(receipt.id)),
+    effect: async (receipt) =>
+      settlementOf(
+        held && !homeListInPlace(ctx.deps, entry, dir)
+          ? UNSYNCED_ACT
+          : await planned.run(receipt.id),
+      ),
   });
   const answer = submitted.value;
   if (answer !== undefined && !answer.ok) throw errorOf(answer, submitted.receipt);

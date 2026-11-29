@@ -153,6 +153,8 @@ describe("what the package exports", () => {
         "unlinkOwn",
         // Giving someone an inbox item: only one whose class reaches it.
         "decideClassOf",
+        // Who may decide on a harness these records govern, as Home's decision service reads it.
+        "approverReadFromRecords",
       ].sort(),
     );
   });

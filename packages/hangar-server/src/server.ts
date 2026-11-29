@@ -212,6 +212,7 @@ import {
   computeHealth,
   dreamOverdue,
 } from "./health";
+import { APPROVERS_UNSYNCED, homeApproverReader, homeListInPlace } from "./home-approvers";
 import { allowedHosts, hostAllowed, misdirected } from "./host-allowlist";
 import { HttpError, errResponse, json } from "./http";
 import { createIngress } from "./ingress";
@@ -337,6 +338,7 @@ import {
   receiversOf,
   sweepsOf,
 } from "./v1/areas";
+import { scopedNamer } from "./v1/decided-by";
 import { createV1Router, daemonStateOf } from "./v1/router";
 import type { StreamTimings } from "./v1/stream";
 
@@ -678,11 +680,19 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const version = opts.version ?? HANGAR_SERVER_VERSION;
   const operator = opts.operator ?? "hangar";
 
+  // Who may decide on a harness Home governs comes from Home's own access records.
+  const approvers = homeApproverReader({
+    hangarRoot,
+    snapshot: () => signIn.snapshot(),
+    harnesses: () => registry.list().map((e) => ({ id: e.id, dir: e.dir, groups: e.groups })),
+    now,
+  });
   // Every command is persisted before it is acknowledged. The supervisor and the drain
   // call are lent lazily, so the job store below can be wrapped without a cycle.
   const controlService = wireControl(
     {
       hangarRoot,
+      approvers,
       harnessDirOf: (hrn) => {
         const entry = registry.get(hrn);
         return entry !== undefined && entry.missingSince === null && existsSync(entry.dir)
@@ -2387,9 +2397,17 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           ...(caller.via === "service" ? { service: true as const } : {}),
           display: caller.actor === null ? operator : caller.principal,
         };
+        const harnessDir = liveDirOr404(entry);
+        // On a harness Home governs, nothing is decided while its own list is not in place.
+        if (!homeListInPlace({ hangarRoot, home: homeAccess, now }, entry, harnessDir)) {
+          throw new HttpError(409, APPROVERS_UNSYNCED.message, {
+            reason: APPROVERS_UNSYNCED.reason,
+            remedy: APPROVERS_UNSYNCED.remedy,
+          });
+        }
         const result = await resolveApproval({
           decisions: controlService.decisions,
-          harnessDir: liveDirOr404(entry),
+          harnessDir,
           approvalId: apprId,
           decision: verb === "grant" ? "grant" : "deny",
           actor,
@@ -3058,17 +3076,15 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 100) : OMNI_LIMIT;
       const harnesses = indexHarnesses();
       const access = currentRequestAccess();
-      const read = signIn.snapshot();
-      const names = new Map<string, string>();
-      if (read.state === "present") {
-        for (const [id, subject] of Object.entries(read.snapshot.subjects.principals)) {
-          const name = (subject as { readonly displayName?: unknown }).displayName;
-          if (typeof name === "string" && name.trim() !== "") names.set(id, name);
-        }
-      }
+      // An owner chip names only a person a live grant on that harness covers.
+      const ownerOf = harnessOwnerLookup(
+        harnesses,
+        controlService.approvers,
+        scopedNamer(signIn.snapshot(), now()),
+      );
       // An action is offered only where the caller holds what it needs.
       const answer = omni.search(q, harnesses, limit, {
-        ownerOf: harnessOwnerLookup(harnesses, names),
+        ownerOf,
         allowed: (permission, harness) => access?.authorize(permission, { harness }).allow === true,
       });
       return json(maskDeep(answer, fleetScrub()));

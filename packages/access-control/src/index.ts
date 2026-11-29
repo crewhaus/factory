@@ -108,6 +108,7 @@ export {
   type AccessHarness,
   type ProjectionFailure,
   type ProjectionReport,
+  approverReadFromRecords,
   decideClassOf,
 } from "./projection";
 export type {

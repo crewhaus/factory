@@ -70,14 +70,17 @@ const CLASS_WORD: Readonly<Record<DecisionClass, string>> = {
   owner: "the owner",
 };
 
-/** Why the actor does not reach a class here, or `undefined`. */
+/**
+ * Why the actor does not reach a class here, or `undefined`. Who may decide is read through
+ * the head's own reader (`deps.approvers`), else from the harness's file, read now.
+ */
 export function classProblem(
   request: Pick<ActRequest, "dir" | "actor">,
   needs: DecisionClass,
-  deps: Pick<ActDeps, "decisions" | "now">,
+  deps: Pick<ActDeps, "decisions" | "now" | "approvers">,
 ): ActRefusal | undefined {
   const who = deps.decisions.principalOf(request.actor, request.dir);
-  const read = createApproverReader()(request.dir);
+  const read = (deps.approvers ?? createApproverReader())(request.dir);
   if (read.state === "absent") {
     // A single owner's harness: every person decides everything, and no service does.
     return who.service === true && needs !== "operator"
@@ -112,7 +115,7 @@ export function classProblem(
  */
 export function classReached(
   request: Pick<ActRequest, "dir" | "actor">,
-  deps: Pick<ActDeps, "decisions" | "now">,
+  deps: Pick<ActDeps, "decisions" | "now" | "approvers">,
 ): DecisionClass | null {
   for (const needs of ["owner", "maintainer", "operator"] as const) {
     if (classProblem(request, needs, deps) === undefined) return needs;
