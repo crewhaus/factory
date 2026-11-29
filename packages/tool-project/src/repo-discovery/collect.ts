@@ -7,10 +7,10 @@
  * - **Nothing runs.** A managed clone is read through tool-work's clone reader (`ls-tree`,
  *   `cat-file blob`, `log`: no checkout, so no filter, textconv driver, fsmonitor or hook the
  *   repository names runs). A local folder is read in place, every file realpath-contained
- *   to it, its commit subjects through `@crewhaus/tool-git/run`'s read hardening. Nothing is
- *   installed, built or tested.
+ *   to it, its commit subjects through `@crewhaus/tool-git/run`'s read hardening and only
+ *   from a git directory of its own. Nothing is installed, built or tested.
  * - **Every chunk is classified at `source` before it is stored**, then the chunks of one
- *   source side by side: a malicious one makes the whole source the redaction notice, left
+ *   source side by side, as the one contiguous text they cut: a malicious one makes the whole source the redaction notice, left
  *   out as `instructions`; a suspicious one is kept and marked. No run exists here, so there
  *   is no lineage to tag; the read tools tag what they hand a model.
  * - **Secrets stay out.** A file named like a credential or a key is never read; a chunk
@@ -27,7 +27,7 @@ import {
 import type { ProjectOmissionReason, ProjectSourceKind } from "@crewhaus/control-contract";
 import { PdfEncryptedError } from "@crewhaus/tool-docs/readers";
 import { readDocument } from "@crewhaus/tool-document-ingest";
-import { runGit } from "@crewhaus/tool-git/run";
+import { alternateLeadingOut, linkLeadingOut, runGit } from "@crewhaus/tool-git/run";
 import { isCredentialFileName, openForReadSync } from "@crewhaus/tool-safety/fs";
 import type { CloneReader, CommitSubject } from "@crewhaus/tool-work/workspace";
 import { secretIn } from "@crewhaus/tool-work/workspace";
@@ -167,7 +167,9 @@ async function screen(
   let redacted = titleVerdict.action === "redact" || verdicts.some((v) => v.action === "redact");
   let joinedNotice: string | undefined;
   if (!redacted && pieces.length > 1) {
-    const joined = await classify(pieces.map((p) => p.text).join("\n"), { origin: "source" });
+    // The chunks are contiguous spans of `text`: side by side they are `text` itself, so a
+    // chunk cut inside a word is read whole again.
+    const joined = await classify(text, { origin: "source" });
     if (joined.action === "redact") {
       redacted = true;
       joinedNotice = notice(joined);
@@ -303,6 +305,11 @@ function walkFolder(root: string, cap: number): { entries: Entry[]; truncated: b
   return { entries, truncated };
 }
 
+/** An extension the map counts as a language: a dot and up to 16 plain characters. */
+const LANGUAGE_EXT = /^\.[a-z0-9_+-]{1,16}$/;
+/** Where every other extension is counted. */
+export const OTHER_EXT = "(other)";
+
 function mapOf(entries: readonly Entry[], truncated: boolean): ProjectMapData {
   const dirs = new Map<string, number>();
   const exts = new Map<string, number>();
@@ -321,7 +328,10 @@ function mapOf(entries: readonly Entry[], truncated: boolean): ProjectMapData {
     const dot = name.lastIndexOf(".");
     if (dot > 0) {
       const ext = name.slice(dot).toLowerCase();
-      exts.set(ext, (exts.get(ext) ?? 0) + 1);
+      // Only a short extension names a language; anything longer or stranger is counted
+      // under one fixed label, so no file name reaches the map as a language.
+      const key = LANGUAGE_EXT.test(ext) ? ext : OTHER_EXT;
+      exts.set(key, (exts.get(key) ?? 0) + 1);
     }
     const rule = inclusionOf(e.path)?.rule;
     if (rule === "package manifest") manifests.push(e.path);
@@ -355,15 +365,52 @@ function inside(root: string, path: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-/** A folder's commit subjects, through tool-git's read hardening; none when it is no repository. */
-async function folderCommits(root: string, n: number): Promise<CommitSubject[]> {
-  let isRepo = false;
+/**
+ * A folder's own git directory, or why its commit subjects are not read. Only a `.git` that
+ * is a real directory of the folder counts, with no `commondir`, no link leading out of the
+ * folder and no object store borrowed from outside it: a `.git` file or link, which can name
+ * any repository on the machine, is left out.
+ */
+function folderGitDir(root: string): { readonly gitDir?: string; readonly outside: boolean } {
+  const gitDir = join(root, ".git");
+  let st: ReturnType<typeof lstatSync>;
   try {
-    isRepo = lstatSync(join(root, ".git")) !== undefined;
+    st = lstatSync(gitDir);
   } catch {
-    isRepo = false;
+    return { outside: false };
   }
-  if (!isRepo || n <= 0) return [];
+  if (!st.isDirectory()) return { outside: true };
+  try {
+    lstatSync(join(gitDir, "commondir"));
+    return { outside: true };
+  } catch {
+    // No commondir: the history is this directory's own.
+  }
+  let real: string;
+  try {
+    real = realpathSync(gitDir);
+  } catch {
+    return { outside: true };
+  }
+  if (!inside(root, real)) return { outside: true };
+  if (linkLeadingOut(real, root) !== undefined || alternateLeadingOut(real, root) !== undefined) {
+    return { outside: true };
+  }
+  return { gitDir: real, outside: false };
+}
+
+/**
+ * A folder's commit subjects, through tool-git's read hardening, from the folder's own git
+ * directory named explicitly; none when it is no repository, `outside` when its `.git` is
+ * not the folder's own.
+ */
+async function folderCommits(
+  root: string,
+  n: number,
+): Promise<{ readonly commits: CommitSubject[]; readonly outside: boolean }> {
+  const own = folderGitDir(root);
+  if (own.outside) return { commits: [], outside: true };
+  if (own.gitDir === undefined || n <= 0) return { commits: [], outside: false };
   const done = await runGit(
     [
       "log",
@@ -378,10 +425,14 @@ async function folderCommits(root: string, n: number): Promise<CommitSubject[]> 
       cwd: root,
       timeoutMs: 30_000,
       readOnly: true,
-      env: { GIT_CEILING_DIRECTORIES: join(root, "..") },
+      env: {
+        GIT_DIR: own.gitDir,
+        GIT_WORK_TREE: root,
+        GIT_CEILING_DIRECTORIES: join(root, ".."),
+      },
     },
   );
-  if (done.code !== 0) return [];
+  if (done.code !== 0) return { commits: [], outside: false };
   const parts = done.stdout.split("\0");
   const out: CommitSubject[] = [];
   for (let i = 0; i + 2 < parts.length; i += 3) {
@@ -390,7 +441,7 @@ async function folderCommits(root: string, n: number): Promise<CommitSubject[]> 
     if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(sha) || !Number.isSafeInteger(time)) continue;
     out.push({ sha, at: new Date(time * 1000).toISOString(), subject: parts[i + 2] ?? "" });
   }
-  return out;
+  return { commits: out, outside: false };
 }
 
 /**
@@ -523,10 +574,13 @@ export async function collectRepository(
     if (made.excerpt !== undefined) excerpts.push(made.excerpt);
   }
 
-  const commits =
-    tree.kind === "clone"
-      ? await tree.reader.commitSubjects(tree.sha, caps.commits)
-      : { ok: true as const, commits: await folderCommits(root as string, caps.commits) };
+  let commits: Awaited<ReturnType<CloneReader["commitSubjects"]>>;
+  if (tree.kind === "clone") commits = await tree.reader.commitSubjects(tree.sha, caps.commits);
+  else {
+    const local = await folderCommits(root as string, caps.commits);
+    if (local.outside) omitted.push(omission(where("(the history)", "commit"), "outside-root"));
+    commits = { ok: true as const, commits: local.commits };
+  }
   if (commits.ok) {
     for (const commit of commits.commits.slice(0, caps.commits)) {
       const at = where(commit.sha, "commit");
@@ -558,8 +612,9 @@ export type IssueRead = {
 };
 
 /**
- * Read the issues a person picked or adopted, at most `caps.issues`, each cut to
- * `caps.issueBytes`. `read` reaches the code host; an issue it cannot read is left out.
+ * Read the issues a person picked or adopted, in the order given, at most `caps.issues` of
+ * them (an excluded issue takes no place), each cut to `caps.issueBytes`. `read` reaches the
+ * code host; an issue it cannot read is left out.
  */
 export async function collectIssues(
   binding: string,
@@ -573,16 +628,20 @@ export async function collectIssues(
   const omitted: ManifestEntry[] = [];
   const excerpts: Excerpt[] = [];
   const unique = [...new Set(numbers)].filter((n) => Number.isSafeInteger(n) && n > 0);
-  for (const [i, number] of unique.entries()) {
+  // Only an issue this collection asks the code host for takes a place under the cap: one a
+  // person excluded takes none.
+  let reads = 0;
+  for (const number of unique) {
     const at = { kind: "issue" as const, binding, ref: `#${number}` };
     if ((await deps.excluded?.("issue", at.ref)) === true) {
       omitted.push(omission(at, "excluded"));
       continue;
     }
-    if (i >= caps.issues) {
+    if (reads >= caps.issues) {
       omitted.push(omission(at, "cap-reached"));
       continue;
     }
+    reads += 1;
     const read = await deps.read(number);
     if ("problem" in read) {
       omitted.push(omission(at, "unreadable"));

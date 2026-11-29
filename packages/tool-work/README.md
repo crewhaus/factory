@@ -98,10 +98,11 @@ tool_config:
   or text from a source whose words do not leave in a commit refuses it, naming the file and
   the line; the item's own words may be repeated: what a person or a service wrote, and the
   title, goal and criteria a person or a service saw when it opened, accepted or reopened the
-  item; adopted text, and text a run or a tool wrote into the item, never counts as those),
-  and the acceptance check:
+  item; adopted text (an issue, a Thredz task or a continuity goal, whoever adopted it), and
+  text a run or a tool wrote into the item, never counts as those), and the acceptance check:
   deterministic criteria first (`check: <name>`), then a judge over the item's criteria and,
-  when the spec declares one, its `intent:`. The judge's reasons stay in a private file beside
+  when the spec declares one, its `intent:`. The criteria the judge reads are classified at
+  the origin they were stored with, each alone and then side by side. The judge's reasons stay in a private file beside
   the check logs; the pull request and the agent get the verdict as a word.
 - **What leaves is what was checked.** The branch's own commits stay in the managed clone: the
   push carries one commit, the checked tree on its base with the pull request's title as its
@@ -131,9 +132,14 @@ Home and the CLI read, and `networkGitEnv`, the one way a token is handed to git
 `engine.sync` (a binding's managed clone fetched at its base, with no worktree; a binding the
 build does not declare reads the remote's default branch once), `cloneReader` (a commit's
 tree, blobs and commit subjects read from the bare clone, with nothing checked out), and
-`connectionCredential`: a binding whose repository connection names a credential variable is
-reached with that variable, read from the harness's own environment and kept out of every git
-child's environment, and any other with the build's `token_env`.
+`connectionCredential`: a binding whose repository connection names a credential variable, for
+the same repository, is reached with that variable, read from the harness's own environment
+and kept out of every git child's environment, and any other with the build's `token_env`.
+A connection bound with `--scope read` lends its credential to a sync, discovery, an issue and
+an outcome only: a proposal (the fetch before a change, the push and the pull request) goes
+out with the build's `token_env`, or is refused naming `crewhaus repo bind --scope propose`.
+The engine and the reader use a managed clone only when it is a real directory inside the
+harness whose history is its own (`managedCloneProblem`); a link there is refused.
 
 ## `./work-items`
 

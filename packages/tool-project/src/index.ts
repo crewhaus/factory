@@ -67,7 +67,15 @@ function runContextOf(ctx: ToolExecuteContext | undefined): RunContext | undefin
   return (ctx?.bridge as { runContext?: RunContext } | undefined)?.runContext;
 }
 
-type Row = { readonly key: string; readonly text: string };
+type Row = {
+  readonly key: string;
+  readonly text: string;
+  /**
+   * What goes before this row in the side-by-side text: a new line by default, nothing for
+   * an excerpt that continues the one before it, so a cut inside a word is read whole.
+   */
+  readonly glue?: string;
+};
 
 /**
  * Classify each row at `source`, then the kept rows side by side. A row that comes back
@@ -92,7 +100,8 @@ async function classifyRows(
     }
   }
   if (kept.length > 1) {
-    const joined = await classify(kept.map((r) => r.text).join("\n"), { origin: ORIGIN });
+    const together = kept.map((r, i) => (i === 0 ? "" : (r.glue ?? "\n")) + r.text).join("");
+    const joined = await classify(together, { origin: ORIGIN });
     if (joined.action === "redact") {
       const notice = joined.redacted ?? buildRedactionNotice(joined.verdict.hits);
       for (const r of kept) out.set(r.key, notice);
@@ -252,13 +261,20 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
         return `${line.id} · ${line.kind} · ${line.state}${line.reason !== undefined ? ` · ${line.reason}` : ""}\nNo stored text: it was left out, or a person excluded it.`;
       }
       const from = input.chunk ?? 0;
-      const picked: { key: string; text: string; i: number }[] = [];
+      const picked: { key: string; text: string; glue?: string; i: number }[] = [];
       let used = 0;
       for (let i = from; i < body.chunks.length; i += 1) {
         const chunk = body.chunks[i];
         if (chunk === undefined) break;
         if (used + chunk.text.length > SOURCE_GET_MAX_CHARS && picked.length > 0) break;
-        picked.push({ key: `chunk.${i}`, text: chunk.text.slice(0, SOURCE_GET_MAX_CHARS), i });
+        // The excerpts of one source are contiguous: each one after the first continues the
+        // text where the last one stopped, and is read side by side with it as one text.
+        picked.push({
+          key: `chunk.${i}`,
+          text: chunk.text.slice(0, SOURCE_GET_MAX_CHARS),
+          ...(picked.length > 0 ? { glue: "" } : {}),
+          i,
+        });
         used += chunk.text.length;
       }
       const { text, warned } = await classifyRows(
@@ -304,6 +320,10 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
           key: `${name}.dirs`,
           text: map.directories.map((d) => `${d.path} (${d.files})`).join("\n"),
         });
+        rows.push({
+          key: `${name}.languages`,
+          text: map.languages.map((l) => `${l.ext} ${l.files}`).join(", "),
+        });
         rows.push({ key: `${name}.manifests`, text: map.manifests.join("\n") });
         rows.push({ key: `${name}.tests`, text: map.tests.directories.join("\n") });
         rows.push({ key: `${name}.docs`, text: map.docs.join("\n") });
@@ -320,7 +340,7 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
           `## ${name}: ${map.files} files${map.truncated ? " (the tree was longer than discovery reads)" : ""}`,
           "Directories:",
           text.get(`${name}.dirs`) ?? "(none)",
-          `Languages: ${map.languages.map((l) => `${l.ext} ${l.files}`).join(", ") || "(none)"}`,
+          `Languages: ${text.get(`${name}.languages`) ?? "(none)"}`,
           "Manifests:",
           text.get(`${name}.manifests`) ?? "(none)",
           `Tests: ${map.tests.files} files in`,

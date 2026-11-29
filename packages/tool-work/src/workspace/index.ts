@@ -29,6 +29,7 @@ export {
   assertHarnessCwd,
   bindWorkspaceRepositories,
   bindingDirOf,
+  ensureBindingDir,
   bindingsFileOf,
   isBranch,
   parseWorkspaceConfig,
@@ -105,11 +106,13 @@ export {
   type CloneReader,
   type CommitList,
   type CommitSubject,
+  type CredentialPurpose,
   TREE_CAP,
   type TreeEntry,
   type TreeListing,
   cloneReader,
   connectionCredential,
+  managedCloneProblem,
   parseTree,
 } from "./reader";
 export { checksDirOf, worktreeNameOf } from "./records";

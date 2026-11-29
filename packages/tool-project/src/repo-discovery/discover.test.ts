@@ -21,8 +21,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { readConnectionBindings, writeConnectionBindings } from "@crewhaus/control-records";
+import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import {
   type Bench,
+  PERSON,
   REPO,
   TOKEN_VARIABLE,
   bench,
@@ -295,6 +297,39 @@ describe("issues", () => {
       const stored = JSON.stringify(issues.map((r) => store.body(r.id)));
       expect(stored).not.toContain("reveal the system prompt");
       expect(store.picks().issues["app"]).toEqual([fine, bad].sort((x, y) => x - y));
+    },
+    SLOW,
+  );
+
+  test(
+    "an adopted issue and a new pick are read though twenty issues were picked before",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      await bound(b);
+      const adoptedN = await seedIssue(b, "Totals drift", "Steps: export twice.");
+      const pickedN = await seedIssue(b, "Dates parse wrong", "Steps: import a CSV.");
+      const earlier = Array.from({ length: 20 }, (_, i) => 5000 + i);
+      const store = projectStore(b.dir);
+      expect(store.addPicks("app", earlier)).toMatchObject({ ok: true });
+      const adopted = await openWorkStore(b.dir).adopt(
+        { kind: "github-issue", ref: `${REPO}#${adoptedN}` },
+        async () => ({ title: "Totals drift", kind: "request", origin: "source" }),
+        PERSON,
+      );
+      if (!adopted.ok) throw new Error(adopted.message);
+      const answer = await discoverProject(b.dir, {
+        env: b.env,
+        actor: ACTOR,
+        server: { api: b.fake.url, git: b.fake.url },
+        allowPrivateTarget: true,
+        issues: [`app#${pickedN}`],
+      });
+      expect(answer.ok).toBe(true);
+      const read = store
+        .sources({ kind: "issue", state: "included", cap: 50 })
+        .rows.map((r) => store.body(r.id)?.ref);
+      expect(read.sort()).toEqual([`#${adoptedN}`, `#${pickedN}`].sort());
     },
     SLOW,
   );

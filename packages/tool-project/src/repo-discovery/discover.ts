@@ -260,7 +260,12 @@ function issueReader(
     if (parsed === undefined) return { problem: "a repository is owner/name" };
     const provider =
       deps.provider ??
-      connectionCredential(harnessDir, name ?? "", { tokenEnv, env: deps.env }).provider;
+      connectionCredential(harnessDir, name ?? "", {
+        tokenEnv,
+        env: deps.env,
+        repo,
+        purpose: "read",
+      }).provider;
     const server = declared?.server ?? deps.server ?? GITHUB_SERVER;
     const credential = await provider({ origin: server.api, repo });
     if (!credential.ok) return { problem: credential.message };
@@ -495,10 +500,12 @@ export async function discoverProject(
     parts.push(collected);
     maps[name] = collected.map;
     const repo = binding.repo as string;
+    // Adopted issues first, then this discovery's picks, then earlier picks newest first:
+    // the cap leaves out the oldest picks, never an adoption or what a person just picked.
     const numbers = [
-      ...(store.picks().issues[name] ?? []),
-      ...(picks.get(name) ?? []),
       ...adoptedIssues(harnessDir, repo),
+      ...(picks.get(name) ?? []),
+      ...[...(store.picks().issues[name] ?? [])].sort((a, b) => b - a),
     ];
     if (numbers.length > 0) {
       const built = declared?.repositories.find((r) => r.name === name);

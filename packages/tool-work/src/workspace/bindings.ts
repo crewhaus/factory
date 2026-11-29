@@ -15,7 +15,7 @@
  */
 import { realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { CONNECTION_BINDING_RE } from "@crewhaus/control-records";
+import { CONNECTION_BINDING_RE, readConnectionBindings } from "@crewhaus/control-records";
 import { ensureDirContained, openForReadSync, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { workDirOf } from "../work-items/index";
 
@@ -81,6 +81,26 @@ export const WORKSPACES_DIR = join(".crewhaus", "workspaces");
 export function bindingDirOf(binding: string): string {
   if (!BINDING_RE.test(binding)) throw new WorkspaceConfigError("a binding is a-z, 0-9 and -");
   return join(WORKSPACES_DIR, binding);
+}
+
+/**
+ * Make `.crewhaus/workspaces/<binding>` for a binding, so a run that starts after it counts
+ * the managed clone beside it as the engine's (the runtime reads that directory's entries
+ * when a run starts). Answers why it could not, or `undefined`.
+ */
+export function ensureBindingDir(harnessDir: string, binding: string): string | undefined {
+  if (!BINDING_RE.test(binding)) return "a binding is a-z, 0-9 and -";
+  const made = ensureDirContained(harnessDir, bindingDirOf(binding), { mode: 0o700 });
+  return made.ok ? undefined : made.reason;
+}
+
+/** Make the directory of each hosted repository the harness's connection file binds. */
+function ensureConnectionDirs(harnessDir: string): void {
+  const read = readConnectionBindings(harnessDir);
+  if (read.state !== "present") return;
+  for (const [name, b] of Object.entries(read.file.bindings)) {
+    if (b.provider !== "local") ensureBindingDir(harnessDir, name);
+  }
 }
 
 /** `.crewhaus/run/control/work/bindings.json`, relative to the harness. */
@@ -296,6 +316,12 @@ export function bindWorkspaceRepositories(config: unknown): void {
     writeBindings(harnessDir, parsed);
   } catch (err) {
     bootProblem = (err as Error).message;
+  }
+  try {
+    // The connections Home bound get their clone's directory at boot too.
+    ensureConnectionDirs(harnessDir);
+  } catch {
+    // A connection file that cannot be read leaves its bindings to the engine's own checks.
   }
 }
 

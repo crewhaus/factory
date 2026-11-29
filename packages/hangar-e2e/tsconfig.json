@@ -12,6 +12,7 @@
     { "path": "../hangar-ui" },
     { "path": "../harness-registry" },
     { "path": "../memory-store" },
+    { "path": "../run-context" },
     { "path": "../service-fakes" },
     { "path": "../session-store" },
     { "path": "../tool-work" },

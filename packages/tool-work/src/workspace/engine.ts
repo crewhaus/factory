@@ -100,7 +100,7 @@ import {
   strangeConfigKeys,
 } from "./git";
 import { type PublishText, pullBody, pullTitle } from "./pr-body";
-import { connectionCredential } from "./reader";
+import { type CredentialPurpose, connectionCredential, managedCloneProblem } from "./reader";
 import {
   appendAttempt,
   appendWorkspace,
@@ -292,6 +292,15 @@ const SLUG_MAX = 40;
 const ENDORSING_EVENTS: ReadonlySet<string> = new Set(["opened", "accepted", "reopened"]);
 /** The doors a person or a service writes through; never `tool` or `system`. */
 const ENDORSING_VIAS: ReadonlySet<string> = new Set(["home", "cli", "slack", "sdk"]);
+/**
+ * The sources an item is adopted from: its text is the source's (an issue, a task, a goal),
+ * so a person adopting it endorses that it is worth doing, never its words.
+ */
+const ADOPTED_SOURCE_KINDS: ReadonlySet<string> = new Set([
+  "github-issue",
+  "thredz-task",
+  "continuity-goal",
+]);
 
 function slugOf(title: string): string {
   const slug = title
@@ -324,7 +333,11 @@ function changeDigest(diff: string): string {
  *   `cli`, `slack` or `sdk` by an actor that is not `sys:`) whose revision held the same
  *   text at the same origin for that field. The revision a line names is its own `rev` when
  *   it carries one, else the highest `rev` on an earlier line of the item.
- * - A field at any other origin (`source`, `mcp`: adopted text) never counts.
+ * - An adopted item (from an issue, a Thredz task or a continuity goal) has no endorsed
+ *   text: only its fields at `api`, which a person wrote after adopting it, count. Adopted
+ *   text never counts, whatever origin it was stored at (`source`, `mcp`, or `memory` for a
+ *   goal) and whoever adopted it.
+ * - A field at any other origin (`source`, `mcp`) never counts.
  * - A note and the assessment count only at `api`.
  * - `linked`, `updated`, `ranked` and `delivered` lines endorse nothing.
  *
@@ -337,8 +350,9 @@ export function ownWordsOf(
   revisionAt: (rev: number) => WorkRevision | undefined,
 ): string[] {
   const endorsed: WorkRevision[] = [];
+  const adopted = item.sourceKind !== undefined && ADOPTED_SOURCE_KINDS.has(item.sourceKind);
   let highest = 0;
-  for (const l of item.history) {
+  for (const l of adopted ? [] : item.history) {
     const inPlace = l.rev ?? highest;
     if (
       ENDORSING_EVENTS.has(l.event) &&
@@ -549,8 +563,11 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     });
     if (!made.ok) throw new WorkspaceError(made.reason);
     const bindingDir = join(made.real, "..");
+    const repoDir = join(bindingDir, "repo");
+    const problem = managedCloneProblem(harnessDir, repoDir);
+    if (problem !== undefined) throw new WorkspaceError(problem);
     return {
-      repoDir: join(bindingDir, "repo"),
+      repoDir,
       worktree: join(made.real, name),
       worktreeRel: join(bindingDirOf(binding.name), "wt", name),
     };
@@ -582,12 +599,17 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
 
   /**
    * The credential a binding is reached with: the variable the harness's binding file names
-   * for it, else the one the build's bindings name, read from the harness's environment.
+   * for it when that binding is the same repository's and its scope allows the step, else
+   * the one the build's bindings name, read from the harness's environment.
    */
-  function defaultProvider(name: string): CredentialProvider {
+  function defaultProvider(
+    name: string,
+    repo: string,
+    purpose: CredentialPurpose,
+  ): CredentialProvider {
     const b = deps.bindings();
     const tokenEnv = b !== undefined && "repositories" in b ? b.tokenEnv : undefined;
-    const chosen = connectionCredential(harnessDir, name, { tokenEnv, env });
+    const chosen = connectionCredential(harnessDir, name, { tokenEnv, env, repo, purpose });
     if (chosen.credentialEnv !== undefined && chosen.credentialEnv !== tokenEnv) {
       credentialEnvs.add(chosen.credentialEnv);
     }
@@ -598,6 +620,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   async function hostFor(
     binding: Pick<RepositoryBinding, "name" | "repo" | "server" | "allowPrivateTarget">,
     signal: AbortSignal | undefined,
+    purpose: CredentialPurpose,
   ): Promise<Host | WorkspaceRefusal> {
     const allowLoopback = binding.allowPrivateTarget === true;
     const opts = { allowLoopback, ...(signal !== undefined ? { signal } : {}) };
@@ -616,7 +639,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
         why: "host-not-allowed",
       });
     }
-    const provider = deps.provider ?? defaultProvider(binding.name);
+    const provider = deps.provider ?? defaultProvider(binding.name, binding.repo, purpose);
     const credential = await provider({ origin: apiOrigin.origin, repo: binding.repo });
     if (!credential.ok) return refuse(credential.code, credential.message);
     return {
@@ -674,12 +697,31 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     );
   }
 
+  /**
+   * A refusal for a managed clone that is not this harness's own (a link, a directory
+   * outside it, history taken from elsewhere): no git step writes or reads it.
+   */
+  function foreignClone(
+    paths: Pick<Paths, "repoDir">,
+    binding: Pick<RepositoryBinding, "name" | "repo">,
+  ): WorkspaceRefusal | undefined {
+    const problem = managedCloneProblem(harnessDir, paths.repoDir);
+    if (problem === undefined) return undefined;
+    return refuse(
+      "unsupported_host",
+      `${problem} So nothing of ${binding.repo} is fetched into it. A person removes ${join(bindingDirOf(binding.name), "repo")}, and the next sync makes it again.`,
+      { why: "clone-settings" },
+    );
+  }
+
   /** Make the bare clone once, and refuse one whose settings this harness did not make. */
   async function initClone(
     binding: Pick<RepositoryBinding, "name" | "repo">,
     paths: Pick<Paths, "repoDir">,
     signal: AbortSignal | undefined,
   ): Promise<WorkspaceRefusal | undefined> {
+    const foreign = foreignClone(paths, binding);
+    if (foreign !== undefined) return foreign;
     if (!existsSync(join(paths.repoDir, "HEAD"))) {
       await must(
         {
@@ -822,7 +864,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
         reused: true,
       };
     }
-    const host = await hostFor(binding, opts.signal);
+    const host = await hostFor(binding, opts.signal, "propose");
     if ("ok" in host) return host;
     const fetched = await fetchBase(binding, paths, host, opts.signal);
     if (typeof fetched !== "string") return fetched;
@@ -1264,7 +1306,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
       const past = await limitsNow();
       if (past !== undefined) return await fail(past);
 
-      const host = await hostFor(binding, signal);
+      const host = await hostFor(binding, signal, "propose");
       if ("ok" in host) return await fail(host);
       const fetched = await fetchBase(binding, paths, host, signal);
       if (typeof fetched !== "string") return await fail(fetched);
@@ -1778,7 +1820,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
       return attempt;
     }
     if (attempt.state !== "unknown") return attempt;
-    const host = await hostFor(binding, opts.signal);
+    const host = await hostFor(binding, opts.signal, "read");
     if ("ok" in host) return attempt;
     const branch = attempt.branch;
     const found = await withPullsCall(
@@ -1908,7 +1950,9 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     const made = ensureDirContained(harnessDir, bindingDirOf(binding.name), { mode: 0o700 });
     if (!made.ok) throw new WorkspaceError(made.reason);
     const paths = { repoDir: join(made.real, "repo") };
-    const host = await hostFor(binding, opts.signal);
+    const foreign = foreignClone(paths, binding);
+    if (foreign !== undefined) return foreign;
+    const host = await hostFor(binding, opts.signal, "read");
     if ("ok" in host) return host;
     let base = binding.base;
     if (base === undefined) {

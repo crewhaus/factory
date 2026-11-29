@@ -29,9 +29,14 @@ A spec gets them by listing them (`tools: [sourcesRefresh, sourceList, sourceGet
 Every excerpt is classified at TrustOrigin `source` before it is stored: each chunk alone,
 then the chunks of one source side by side. A malicious one stores the whole source as the
 redaction notice and lists it as left out (`instructions`); a suspicious one is kept and
-marked. The read tools classify stored text again at `source`, row by row and side by side,
-and tag what they keep into the run's lineage; they set `classifyOutput: false`, so the
-runtime does not check the same text twice.
+marked. The read tools classify every line of stored text they return again at `source`, row
+by row and side by side (a source's excerpts as one contiguous text), and tag what they keep
+into the run's lineage; they set `classifyOutput: false`, so the runtime does not check the
+same text twice. The map counts a language only by a short extension; any other file name is
+counted under `(other)`.
+
+At most 20 issues are read per repository: adopted issues first, then the ones picked now,
+then earlier picks, newest first. An excluded issue takes no place.
 
 ## What is left out, and why
 
@@ -42,7 +47,7 @@ runtime does not check the same text twice.
 | `too-large` | past the file cap, refused from its size before it is read |
 | `encrypted` | an encrypted PDF |
 | `unsupported` | a document format no reader is registered for |
-| `outside-root` · `link` · `submodule` | anything that leads out of the repository |
+| `outside-root` · `link` · `submodule` | anything that leads out of the repository, and a folder's commit history when its `.git` is not a directory of its own |
 | `cap-reached` | read after the collection's file or byte cap |
 | `excluded` | a person excluded it |
 | `instructions` | a chunk that looked like instructions to an AI |

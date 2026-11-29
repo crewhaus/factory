@@ -3,7 +3,7 @@
  * the build check on a binding, and what a retire ends.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
@@ -132,6 +132,12 @@ describe("connections", () => {
       repo: "acme/widgets",
       cmd: bound.receipt?.id,
     });
+    // The managed clone's directory is made with the binding, so a run that starts later
+    // counts the clone beside it as the engine's.
+    expect(statSync(join(r.harness, ".crewhaus", "workspaces", "widgets")).isDirectory()).toBe(
+      true,
+    );
+    expect(existsSync(join(r.harness, ".crewhaus", "workspaces", "widgets", "repo"))).toBe(false);
 
     const busy = await submit(
       r,

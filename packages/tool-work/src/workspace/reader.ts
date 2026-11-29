@@ -6,15 +6,20 @@
  *   `--git-dir`, hooks off, no transport, nothing inherited. Nothing is checked out, so no
  *   filter, textconv driver, fsmonitor or hook the repository names ever runs; `cat-file
  *   blob` prints the object as stored.
+ * - {@link managedCloneProblem} says why a managed clone is not the harness's own: a link,
+ *   a directory outside the harness, or a git directory that takes its history from
+ *   elsewhere. The reader and the engine both refuse such a clone.
  * - {@link connectionCredential} is the default credential provider for a binding: the
- *   variable a connection's `credentialRef` names when the harness's binding file names one
- *   for that binding, else the variable the build's bindings name, read from the harness's
- *   own environment. Only the variable's NAME is ever stored.
+ *   variable a connection's `credentialRef` names when the harness's binding file binds that
+ *   name to the same repository, with a scope that allows the step, else the variable the
+ *   build's bindings name, read from the harness's own environment. Only the variable's NAME
+ *   is ever stored.
  */
-import { join } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative } from "node:path";
 import { readConnectionBindings } from "@crewhaus/control-records";
 import { type CredentialProvider, tokenEnvProvider } from "@crewhaus/tool-codehost/credentials";
-import { runGit } from "@crewhaus/tool-git/run";
+import { alternateLeadingOut, linkLeadingOut, runGit } from "@crewhaus/tool-git/run";
 import { bindingDirOf } from "./bindings";
 import { type GitPort, SHA_RE, git } from "./git";
 
@@ -102,9 +107,54 @@ export function parseTree(stdout: string): TreeEntry[] {
   return out;
 }
 
+function within(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * Why the managed clone at `repoDir` is not this harness's own, or `undefined` when it is
+ * (or is not made yet). It must be a real directory, not a link, whose real path is inside
+ * the harness directory, with no `commondir`, no link in its git directory leading out of
+ * the harness and no object store borrowed from outside it.
+ */
+export function managedCloneProblem(harnessDir: string, repoDir: string): string | undefined {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(repoDir);
+  } catch {
+    return undefined;
+  }
+  const problem = "The managed clone is not a directory of this harness's own";
+  if (!st.isDirectory()) return `${problem}: it is a link or a file.`;
+  let root: string;
+  let real: string;
+  try {
+    root = realpathSync(harnessDir);
+    real = realpathSync(repoDir);
+  } catch {
+    return `${problem}: its path cannot be resolved.`;
+  }
+  if (!within(root, real)) return `${problem}: it lies outside the harness directory.`;
+  try {
+    lstatSync(join(real, "commondir"));
+    return `${problem}: it takes its history from another repository.`;
+  } catch {
+    // No commondir: the history is the clone's own.
+  }
+  if (alternateLeadingOut(real, root) !== undefined) {
+    return `${problem}: its object store borrows from outside the harness.`;
+  }
+  if (linkLeadingOut(real, root) !== undefined) {
+    return `${problem}: it holds a link leading outside the harness.`;
+  }
+  return undefined;
+}
+
 /**
  * A reader over the managed clone of `binding`, at `.crewhaus/workspaces/<binding>/repo`. It
- * makes no network call, writes nothing and runs nothing the repository supplies.
+ * makes no network call, writes nothing and runs nothing the repository supplies, and it
+ * reads nothing from a clone {@link managedCloneProblem} refuses.
  */
 export function cloneReader(
   harnessDir: string,
@@ -117,8 +167,15 @@ export function cloneReader(
   const repoDir = join(harnessDir, bindingDirOf(binding), "repo");
   const ctx = { run: opts.git ?? runGit, ...(opts.env !== undefined ? { env: opts.env } : {}) };
   const commitOk = (sha: string): boolean => SHA_RE.test(sha);
+  let checked: { readonly problem: string | undefined } | undefined;
+  const problem = (): string | undefined => {
+    checked ??= { problem: managedCloneProblem(harnessDir, repoDir) };
+    return checked.problem;
+  };
   return {
     async listTree(sha, { cap = TREE_CAP } = {}) {
+      const refused = problem();
+      if (refused !== undefined) return bad(refused);
       if (!commitOk(sha)) return bad("a tree is read at a full commit SHA");
       const done = await git(ctx, {
         repoDir,
@@ -132,6 +189,8 @@ export function cloneReader(
     },
 
     async readBlob(sha, path, maxBytes) {
+      const refused = problem();
+      if (refused !== undefined) return { ok: false, code: "unreadable", reason: refused };
       if (!commitOk(sha) || !plainPath(path)) {
         return { ok: false, code: "unreadable", reason: "a blob is read by commit and path" };
       }
@@ -164,6 +223,8 @@ export function cloneReader(
     },
 
     async commitSubjects(sha, n) {
+      const refused = problem();
+      if (refused !== undefined) return bad(refused);
       if (!commitOk(sha)) return bad("commits are read from a full commit SHA");
       const count = Math.max(1, Math.min(Math.trunc(n), 1000));
       const done = await git(ctx, {
@@ -197,10 +258,17 @@ export function cloneReader(
   };
 }
 
+/** What a network step does with the credential: reads the repository, or proposes to it. */
+export type CredentialPurpose = "read" | "propose";
+
 /**
- * The credential a binding is reached with, when nobody passes a provider: the variable the
- * harness's binding file names for it (`credentialRef`, kind `env`), else `tokenEnv`, the
- * variable the build's bindings name. Each is read from `env`, the harness's own
+ * The credential a binding is reached with, when nobody passes a provider. The variable the
+ * harness's binding file names for it (`credentialRef`, kind `env`) is used only when that
+ * binding names the same repository, `repo`, and its scope allows the step: any scope for a
+ * `read` (a sync, discovery, an issue, an outcome), `propose` for a `propose` (the fetch
+ * before a change, the push and the pull request). Otherwise it is `tokenEnv`, the variable
+ * the build's bindings name; when that gives none, a propose step on a read-scoped connection
+ * is refused naming the command that binds it for proposals. Each is read from `env`, the harness's own
  * environment. `credentialEnv` is the variable used, so the git context drops it from every
  * child's environment too.
  */
@@ -210,10 +278,42 @@ export function connectionCredential(
   opts: {
     readonly tokenEnv: string | undefined;
     readonly env: Readonly<Record<string, string | undefined>>;
+    /** The repository the step reaches, `owner/name`. */
+    readonly repo: string;
+    readonly purpose: CredentialPurpose;
   },
 ): { readonly provider: CredentialProvider; readonly credentialEnv: string | undefined } {
   const read = readConnectionBindings(harnessDir);
-  const named = read.state === "present" ? read.file.bindings[binding]?.credentialRef : undefined;
-  const tokenEnv = named?.kind === "env" ? named.name : opts.tokenEnv;
-  return { provider: tokenEnvProvider({ tokenEnv, env: opts.env }), credentialEnv: tokenEnv };
+  const bound = read.state === "present" ? read.file.bindings[binding] : undefined;
+  const named =
+    bound !== undefined && bound.repo === opts.repo && bound.credentialRef?.kind === "env"
+      ? bound.credentialRef
+      : undefined;
+  const allowed = named !== undefined && (opts.purpose === "read" || bound?.scope === "propose");
+  if (named !== undefined && allowed) {
+    return {
+      provider: tokenEnvProvider({ tokenEnv: named.name, env: opts.env }),
+      credentialEnv: named.name,
+    };
+  }
+  if (named !== undefined && bound !== undefined) {
+    // Bound for reading only: a proposal goes out only with the build's own credential.
+    const fallback = tokenEnvProvider({ tokenEnv: opts.tokenEnv, env: opts.env });
+    return {
+      provider: async (target) => {
+        const got = await fallback(target);
+        if (got.ok) return got;
+        return {
+          ok: false,
+          code: "credential_unavailable",
+          message: `The repository bound as ${binding} is bound for reading only, so nothing is proposed to it with its connection. A person binds it for proposals: crewhaus repo bind ${binding} ${bound.connection} --scope propose`,
+        };
+      },
+      credentialEnv: opts.tokenEnv,
+    };
+  }
+  return {
+    provider: tokenEnvProvider({ tokenEnv: opts.tokenEnv, env: opts.env }),
+    credentialEnv: opts.tokenEnv,
+  };
 }

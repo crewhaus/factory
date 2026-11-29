@@ -42,7 +42,12 @@ import {
   writeConnectionBindings,
   writeSubjects,
 } from "@crewhaus/control-records";
-import { WorkspaceConfigError, isBranch, readBindings } from "@crewhaus/tool-work/workspace";
+import {
+  WorkspaceConfigError,
+  ensureBindingDir,
+  isBranch,
+  readBindings,
+} from "@crewhaus/tool-work/workspace";
 import type { AreaRuntime, Executor, Reconciler, RetireRevoker, Settlement } from "../executor";
 import { NEEDS_DECISION, outcomeOf } from "../refusal";
 import { ledgerNames } from "./delegation";
@@ -480,6 +485,9 @@ export function projectCommands(ports: ProjectPorts = {}) {
                 }
               : failedSettle(wrote.code === "invalid" ? "invalid" : "unavailable", wrote.reason);
           }
+          // The managed clone's directory, made now, so a run that starts later counts the
+          // clone as the engine's. A folder read in place has none.
+          if (found.provider !== "local") ensureBindingDir(head.harnessDir, body.name);
           return {
             settle: {
               state: "succeeded",

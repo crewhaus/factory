@@ -407,6 +407,8 @@ async function hostOf(
       connectionCredential(harnessDir, binding.name, {
         tokenEnv: bindings.tokenEnv,
         env: deps.env ?? process.env,
+        repo: binding.repo,
+        purpose: "read",
       }).provider;
     const credential = await provider({ origin: origin.origin, repo: binding.repo });
     if (!credential.ok) return { problem: credential.message };
