@@ -386,11 +386,12 @@ describe("the module", () => {
     }
   });
 
-  test("Setup lists it under Limits, after Security, and it ships through its own embed file", () => {
+  test("Setup lists it under Limits, after Security and Authority, and it ships through its own embed file", () => {
     const views = SETUP.views as readonly { id: string; group: string; rest?: boolean }[];
     const at = views.findIndex((v) => v.id === "delegations");
     expect(at).toBeGreaterThan(-1);
-    expect(views[at - 1]?.id).toBe("security");
+    expect(views[at - 1]?.id).toBe("authority");
+    expect(views[at - 2]?.id).toBe("security");
     expect(views[at]).toMatchObject({ group: "Limits", rest: true });
     expect(EMBED).toContain(
       'import delegationsViewJs from "../../assets/js/views/delegations.js" with { type: "text" }',

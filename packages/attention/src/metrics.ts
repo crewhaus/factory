@@ -2,7 +2,9 @@
  * How the inbox is doing, measured from the records it already reads: open items by kind
  * with how long they have waited; how long decisions took, by kind and by the door they
  * came through; how many an agreement's fallback settled; how many asks were repeated
- * within 30 days. Local only, and pure: `now` is given. Every breakdown is an array of
+ * within 30 days; how many asks the harness's own agreement would have allowed (its action
+ * classes and preset, as each park made under an agreement stamped them), or `null` when no
+ * ask in the window was parked under one, since unobtainable is not zero. Local only, and pure: `now` is given. Every breakdown is an array of
  * rows, never an object keyed by a kind, so no row reaches a reader masked.
  */
 import type {
@@ -25,6 +27,8 @@ export type AttentionMetricsBody = {
   readonly resolutionByVia: readonly AttentionViaRow[];
   readonly fallbacks: number;
   readonly reasks: number;
+  /** Asks parked in the window that the agreement's own allows cover; `null`: none under one. */
+  readonly avoidableAsks: number | null;
 };
 
 /** The nearest-rank percentile of sorted values, or `null` for none. */
@@ -90,6 +94,16 @@ export function metricsOf(
       reasks++;
     lastAsk.set(d.askDigest as string, at);
   }
+  // Asks parked in the window under an agreement, read from their stamps: a park with no
+  // agreement revision was made with no agreement, and says nothing either way.
+  let stamped = 0;
+  let avoidable = 0;
+  for (const d of records.decisions) {
+    const at = msOf(d.createdAt);
+    if (at === undefined || at < since || at > now || d.agreementRevision === undefined) continue;
+    stamped++;
+    if (d.classAllows === true) avoidable++;
+  }
   return {
     since: new Date(since).toISOString(),
     asOf: new Date(now).toISOString(),
@@ -108,6 +122,7 @@ export function metricsOf(
     })),
     fallbacks,
     reasks,
+    avoidableAsks: stamped === 0 ? null : avoidable,
   };
 }
 

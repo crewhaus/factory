@@ -50,6 +50,7 @@ import {
   principalAuthorizer,
 } from "@crewhaus/session-store";
 import { CREDENTIAL_FORM_WORDS } from "@crewhaus/spec-patch";
+import { applyDueBeforeAct } from "./fallbacks";
 import {
   DEFAULT_RULE_DAYS,
   type RuleWriteAnswer,
@@ -299,6 +300,8 @@ export async function resolveToolApproval(
     }
   }
 
+  // A request past its deadline gets the agreement's fallback first (#517).
+  await applyDueBeforeAct(request.ref, { harnessDir, rootDir: root }, deps.now());
   const store = createPendingApprovalStore({
     rootDir: root,
     ...(request.ttlDays !== undefined ? { ttlDays: request.ttlDays } : {}),

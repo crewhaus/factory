@@ -46,6 +46,9 @@ export {
   checkImageFor,
   checkName,
   runDeclaredChecks,
+  checkPlaceFor,
+  checkRunnerFor,
+  localCheckRunner,
   sandboxCheckRunner,
 } from "./checks";
 export {

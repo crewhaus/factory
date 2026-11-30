@@ -320,9 +320,13 @@ type WorkspacePathReading = {
  * {@link canonicalWorkspacePath}, with the place each value stands for: the
  * absolute location, with every symlink followed, that a value inside the
  * workspace names in `canonical` — and that a value flagged outside does
- * not, since a rule needs only the flag. An approval is bound to these
+ * not, since an allow never matches it. An approval is bound to these
  * places, and an outside place is a place an operator approved as much as an
- * inside one.
+ * inside one. A value flagged outside whose place can be walked carries that
+ * place, every link on the way followed, as one more spelling: a workspace
+ * link (to a file, or to a directory above it) that leads into a protected
+ * root outside the workspace names that root, so the runtime-state floor and
+ * every deny or ask read it there.
  *
  * Where `realpath` cannot say where a path lands, the rule still reads only
  * the outside flag, but the place is walked the way the file tools walk it
@@ -350,11 +354,22 @@ function readWorkspacePath(
   const lexicalAbs = path.resolve(rootAbs, raw);
   const lexicalRel = path.relative(rootAbs, lexicalAbs);
   const spellings = [raw, toPosix(lexicalRel === "" ? "." : lexicalRel), toPosix(lexicalAbs)];
-  const outside: OperativeValue = {
-    kind: "path",
-    canonical: [],
-    spellings,
-    outsideWorkspace: true,
+  /**
+   * A value flagged outside, spelled as written and, for each place given
+   * that could be walked, as that absolute place. A fresh value per call:
+   * one outside value never takes another's places.
+   */
+  const outsideAt = (...places: ReadonlyArray<string | undefined>): OperativeValue => {
+    const more = places.filter(
+      (place): place is string =>
+        place !== undefined && !place.startsWith(UNRESOLVED_PLACE) && !spellings.includes(place),
+    );
+    return {
+      kind: "path",
+      canonical: [],
+      spellings: more.length === 0 ? spellings : [...spellings, ...new Set(more)],
+      outsideWorkspace: true,
+    };
   };
   const asWritten = toPosix(path.resolve(rootReal, lexicalRel));
   const unresolved = `${UNRESOLVED_PLACE}${toPosix(lexicalAbs)}`;
@@ -401,7 +416,8 @@ function readWorkspacePath(
   let caseInsensitive = true;
   const located = (real: string): OperativeValue => {
     const rel = path.relative(rootReal, real);
-    if (climbsOut(rel)) return outside;
+    // Outside the workspace: `real` is where it lands, its links followed.
+    if (climbsOut(rel)) return outsideAt(toPosix(real));
     const relPosix = rel === "" ? "." : toPosix(rel);
     const underAliases = aliases.map((a) => toPosix(rel === "" ? a : path.join(a, rel)));
     return {
@@ -416,15 +432,15 @@ function readWorkspacePath(
     };
   };
   if (climbsOut(lexicalRel)) {
-    // A rule needs only the flag. The place is walked for only when an
-    // approval asks, so a grant made for one place outside is not spent on
-    // another — and walked in one pass over the path: `resolveLocation`
-    // hands the rest of the path to dirname and basename once per missing
-    // name, the square of a length the model chooses.
-    return read([outside], () => [walked(lexicalAbs) ?? unresolved]);
+    // Walked in one pass over the path, the way the tools walk it:
+    // `resolveLocation` hands the rest of the path to dirname and basename
+    // once per missing name, the square of a length the model chooses. The
+    // place is a spelling a deny or ask reads, and the place an approval binds.
+    const place = walked(lexicalAbs);
+    return read([outsideAt(place)], [place ?? unresolved]);
   }
   // Longer than any path can be: no tool acts on it, and it is not walked.
-  if (lexicalAbs.length > MAX_PATH_CHARS) return read([outside], [unresolved]);
+  if (lexicalAbs.length > MAX_PATH_CHARS) return read([outsideAt()], [unresolved]);
   if (lexicalAbs === rootAbs) {
     caseInsensitive = ignoresCase(rootReal) !== false;
     return read([located(rootReal)], [toPosix(rootReal)]);
@@ -434,7 +450,8 @@ function readWorkspacePath(
     parent = resolveLocation(path.dirname(lexicalAbs));
   } catch {
     // Where it lands cannot be worked out: an allow must not guess.
-    return read([outside], placesByWalk());
+    const byWalk = placesByWalk();
+    return read([outsideAt(...byWalk)], byWalk);
   }
   // Unknown counts as "ignores case": that only widens what a deny or an ask
   // catches, never what an allow grants.
@@ -446,7 +463,10 @@ function readWorkspacePath(
     // name to — which, on a filesystem that folds case or Unicode form, may
     // be stored under another spelling. A rule sees that spelling.
     const stored = storedNames(parent, leaf);
-    if (stored === undefined) return read([outside], placesByWalk());
+    if (stored === undefined) {
+      const byWalk = placesByWalk();
+      return read([outsideAt(...byWalk)], byWalk);
+    }
     names = stored;
   }
   const values: OperativeValue[] = [];
@@ -460,8 +480,9 @@ function readWorkspacePath(
       try {
         target = resolveLocation(at);
       } catch {
-        values.push(outside);
-        places.push(walked(at) ?? unresolved);
+        const place = walked(at);
+        values.push(outsideAt(place));
+        places.push(place ?? unresolved);
         continue;
       }
       if (target !== at) {

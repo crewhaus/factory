@@ -9,6 +9,7 @@
     { "path": "../attention" },
     { "path": "../boundary-classifier" },
     { "path": "../compile-service" },
+    { "path": "../permission-engine" },
     { "path": "../spec-registry" },
     { "path": "../memory-store" },
     { "path": "../wiki-store" },

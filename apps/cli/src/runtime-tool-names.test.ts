@@ -101,7 +101,14 @@ describe("NON_CLI_TOOL_FLAGS", () => {
       const tool = mod[entry.export];
       if (tool === undefined) throw new Error(`${entry.package} lacks ${entry.export}`);
       const fresh = projectToolFlags(
-        projectRegistryEntry({ key, tool, categories: [], package: entry.package, keywords: [] }),
+        projectRegistryEntry({
+          key,
+          tool,
+          categories: [],
+          package: entry.package,
+          keywords: [],
+          ...(entry.actionClass !== undefined ? { actionClass: entry.actionClass } : {}),
+        }),
       );
       expect({ key, flags: NON_CLI_TOOL_FLAGS[key] }).toEqual({ key, flags: fresh });
     }

@@ -1,3 +1,30 @@
+import { CrewhausError } from "@crewhaus/errors";
+import {
+  SCHEDULE_LANES_ARMED_VAR,
+  renderControlDrain,
+  renderControlImports,
+  renderControlLane,
+  renderControlPlaneBoot,
+  renderControlStart,
+  renderControlTimer,
+  renderScheduleLanes,
+  scheduleNextDueAtExpr,
+} from "@crewhaus/gateway-protocol/control-codegen";
+import { escapeJsonString } from "@crewhaus/infra-utils";
+import {
+  type Bundle,
+  type EmitReadmeOptions,
+  type IrBatchV0,
+  type IrMcpServerConfig,
+  type IrSchedule,
+  renderBundleReadme,
+} from "@crewhaus/ir";
+import {
+  HYBRID_FAMILIES_BY_SHAPE,
+  HYBRID_WIRING_IMPORT,
+  renderHybridWiringFields,
+  renderModelWiringFields,
+} from "@crewhaus/model-service";
 /**
  * Catalog F2 `target-batch-worker` — Section 23 BATCH.
  *
@@ -30,33 +57,7 @@
  *      `ask` PARKS for an out-of-band grant instead of collapsing to a deny
  *      on this surface, which has nobody to prompt.
  */
-import { CrewhausError } from "@crewhaus/errors";
-import {
-  SCHEDULE_LANES_ARMED_VAR,
-  renderControlDrain,
-  renderControlImports,
-  renderControlLane,
-  renderControlPlaneBoot,
-  renderControlStart,
-  renderControlTimer,
-  renderScheduleLanes,
-  scheduleNextDueAtExpr,
-} from "@crewhaus/gateway-protocol/control-codegen";
-import { escapeJsonString } from "@crewhaus/infra-utils";
-import {
-  type Bundle,
-  type EmitReadmeOptions,
-  type IrBatchV0,
-  type IrMcpServerConfig,
-  type IrSchedule,
-  renderBundleReadme,
-} from "@crewhaus/ir";
-import {
-  HYBRID_FAMILIES_BY_SHAPE,
-  HYBRID_WIRING_IMPORT,
-  renderHybridWiringFields,
-  renderModelWiringFields,
-} from "@crewhaus/model-service";
+import { renderDecisionPolicyField } from "@crewhaus/permission-engine/authority";
 import {
   BuiltinToolError,
   type ResolvedTools,
@@ -173,7 +174,7 @@ function renderPermissionsField(ir: IrBatchV0): string {
 function renderApprovalFields(ir: IrBatchV0, indent: string): string {
   return (
     `\n${indent}askMode: ${escapeJsonString(ir.permissions.askMode ?? "pause")},` +
-    `\n${indent}approvals: { store: __approvals, surface: "batch" },`
+    `\n${indent}approvals: { store: __approvals, surface: "batch"${renderDecisionPolicyField(ir)} },`
   );
 }
 

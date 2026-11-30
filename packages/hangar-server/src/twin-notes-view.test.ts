@@ -168,7 +168,7 @@ describe("every console write shows its equivalent", () => {
     const { shown, missing, unsent } = scan(ROUTE_TWIN_NOTES, modules, aliases);
     expect(missing).toEqual([]);
     expect(unsent.sort()).toEqual(Object.keys(UNSENT).sort());
-    expect(shown.filter((f) => f.shows === "note")).toHaveLength(90);
+    expect(shown.filter((f) => f.shows === "note")).toHaveLength(91);
     expect(shown.filter((f) => f.shows === "exact")).toHaveLength(12);
     // Every exception names a module that sends the write.
     for (const [key, byModule] of Object.entries(EXACT)) {

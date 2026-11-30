@@ -19,6 +19,7 @@
     "@crewhaus/ir": "workspace:*",
     "@crewhaus/ir-passes": "workspace:*",
     "@crewhaus/model-service": "workspace:*",
+    "@crewhaus/permission-engine": "workspace:*",
     "@crewhaus/spec": "workspace:*",
     "@crewhaus/tool-builder": "workspace:*",
     "@crewhaus/tool-categories": "workspace:*",

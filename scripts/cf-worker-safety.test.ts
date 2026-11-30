@@ -193,6 +193,106 @@ const HOOK_EVENTS = [
   "alert",
 ];
 
+/**
+ * The agreement's probes (#517). A class that runs on its own or asks writes a rule for the
+ * base's `WebFetch`, so a config row changes worker.js; who decides, where checks run, the
+ * commands a command-line tool may run and every deadline change nothing on a worker.
+ */
+const SOURCES = ["https://docs.example.com/**"];
+const authority = (block: Block): Block => ({ permissions: { authority: block } });
+const decisions = (block: Block): Block => ({ permissions: { decisions: block } });
+const CLASSES = ["research", "draft", "publish", "ship", "govern"] as const;
+const FALLBACKS = ["continue-independent", "defer", "pause-lane", "deny"] as const;
+const everyClass = (level: Block): Block =>
+  decisions({ per_class: Object.fromEntries(CLASSES.map((cls) => [cls, level])) });
+const AGREEMENT_PROBES: Readonly<Record<string, ReadonlyArray<Block>>> = {
+  "permissions.authority.preset": ["observe", "prepare", "operate"].map((preset) =>
+    authority({ preset, classes: { research: { sources: SOURCES } } }),
+  ),
+  "permissions.authority.classes.research.policy": ["auto", "ask"].map((policy) =>
+    authority({ classes: { research: { policy, sources: SOURCES } } }),
+  ),
+  "permissions.authority.classes.research.sources": [
+    authority({ classes: { research: { policy: "auto", sources: SOURCES } } }),
+  ],
+  "permissions.authority.classes.draft.policy": ["auto", "ask"].map((policy) =>
+    authority({ tools: { WebFetch: "draft" }, classes: { draft: { policy } } }),
+  ),
+  "permissions.authority.classes.draft.commands": [
+    authority({ classes: { draft: { commands: ["bun test"] } } }),
+  ],
+  "permissions.authority.classes.draft.checks_on": ["sandbox", "this-computer"].map((checks_on) =>
+    authority({ classes: { draft: { checks_on } } }),
+  ),
+  "permissions.authority.classes.publish.policy": ["auto", "ask"].map((policy) =>
+    authority({
+      tools: { WebFetch: "publish" },
+      classes: { publish: { policy, destinations: ["slack:#ops"] } },
+    }),
+  ),
+  "permissions.authority.classes.publish.destinations": [
+    authority({
+      tools: { WebFetch: "publish" },
+      classes: { publish: { policy: "auto", destinations: ["https://hooks.example.com/**"] } },
+    }),
+  ],
+  "permissions.authority.classes.ship.policy": [
+    authority({ tools: { WebFetch: "ship" }, classes: { ship: { policy: "ask" } } }),
+  ],
+  "permissions.authority.classes.ship.decided_by": ["maintainer", "owner"].map((decided_by) =>
+    authority({ classes: { ship: { decided_by } } }),
+  ),
+  "permissions.authority.classes.govern.policy": [
+    authority({ tools: { WebFetch: "govern" }, classes: { govern: { policy: "owner" } } }),
+  ],
+  "permissions.authority.tools": CLASSES.map((cls) =>
+    authority({
+      tools: { WebFetch: cls },
+      classes: {
+        research: { policy: "ask" },
+        draft: { policy: "ask" },
+        publish: { policy: "ask" },
+      },
+    }),
+  ),
+  "permissions.decisions.deadline": [decisions({ deadline: "24h" })],
+  "permissions.decisions.if_unanswered": FALLBACKS.map((if_unanswered) =>
+    decisions({ deadline: "24h", if_unanswered }),
+  ),
+  "permissions.decisions.escalate.after": [
+    decisions({ deadline: "24h", escalate: { after: "8h", to: "owner" } }),
+  ],
+  "permissions.decisions.escalate.to": ["maintainer", "owner"].map((to) =>
+    decisions({ deadline: "24h", escalate: { after: "8h", to } }),
+  ),
+  // Every class at once, so each class's options are all probed without a probe per class each.
+  ...Object.fromEntries(
+    CLASSES.flatMap((cls, i) => [
+      [`permissions.decisions.per_class.${cls}.deadline`, [everyClass({ deadline: "4h" })]],
+      [
+        `permissions.decisions.per_class.${cls}.if_unanswered`,
+        (i === 0 ? FALLBACKS : FALLBACKS.slice(0, 1)).map((if_unanswered) =>
+          everyClass({ deadline: "4h", if_unanswered }),
+        ),
+      ],
+      [
+        `permissions.decisions.per_class.${cls}.escalate.after`,
+        [everyClass({ deadline: "4h", escalate: { after: "1h", to: "owner" } })],
+      ],
+      [
+        `permissions.decisions.per_class.${cls}.escalate.to`,
+        (i === 0 ? ["maintainer", "owner"] : ["owner"]).map((to) =>
+          everyClass({ deadline: "4h", escalate: { after: "1h", to } }),
+        ),
+      ],
+    ]),
+  ),
+  "permissions.decisions.questions.deadline": [decisions({ questions: { deadline: "2h" } })],
+  "permissions.decisions.questions.if_unanswered": ["continue-with-suggestion", "stop"].map(
+    (if_unanswered) => decisions({ questions: { deadline: "2h", if_unanswered } }),
+  ),
+};
+
 /** The probes every shape shares: the safety blocks a cli, workflow and graph all carry. */
 const SHARED: Readonly<Record<string, ReadonlyArray<Block>>> = {
   "permissions.mode": ["default", "plan", "auto"].map((mode) => ({ permissions: { mode } })),
@@ -203,6 +303,7 @@ const SHARED: Readonly<Record<string, ReadonlyArray<Block>>> = {
   "permissions.delegation.max_days": [1, 7, 90].map((max_days) => ({
     permissions: { delegation: { max_days } },
   })),
+  ...AGREEMENT_PROBES,
   hooks: [
     { hooks: HOOK_EVENTS.map((event) => ({ event, command: "exit 2" })) },
     { hooks: [{ event: "pre-tool", matcher: "Web*", command: "exit 2", timeout_ms: 500 }] },
@@ -356,8 +457,15 @@ type Expectation =
   | { readonly kind: "changed" | "construction" };
 
 /** What the gate's tables say a probe does. */
+/** The allow-list row a probe key stands for: its own path, or a record's `<key>.*`. */
+function rowFor(key: string) {
+  return CF_WORKER_ENFORCED_KEYS.find(
+    (r) => r.path === key || r.path === `${key}.${WILDCARD_SEGMENT}`,
+  );
+}
+
 function expected(key: string, probe: Block): Expectation {
-  const row = CF_WORKER_ENFORCED_KEYS.find((r) => r.path === key);
+  const row = rowFor(key);
   if (row !== undefined) {
     const value = probeLeaves(probe).find(([path]) => path === key)?.[1];
     const refusal = row.refuse;
@@ -412,9 +520,21 @@ describe("cf-worker edge: every gated setting changes the worker, is enforced by
         }
       }
       const unprobed: string[] = [];
+      /** The values probed at `leaf`, a record's `*` standing for each key a probe names. */
+      const probedAt = (leaf: string): Set<string> => {
+        const want = leaf.split(".");
+        const out = new Set<string>();
+        for (const [path, values] of seen) {
+          const got = path.split(".");
+          if (got.length !== want.length) continue;
+          if (!want.every((seg, i) => seg === WILDCARD_SEGMENT || seg === got[i])) continue;
+          for (const v of values) out.add(v);
+        }
+        return out;
+      };
       for (const [leaf, options] of enums) {
         if (probeKeyOf(leaf.split("."))?.endsWith("model_pool") === true) continue;
-        const probedLeaf = seen.get(leaf);
+        const probedLeaf = probedAt(leaf);
         for (const option of options) {
           if (!probedLeaf?.has(option)) unprobed.push(`${leaf}=${option}`);
         }
@@ -454,7 +574,8 @@ describe("cf-worker edge: every gated setting changes the worker, is enforced by
           if (JSON.stringify(hosted) !== JSON.stringify(cli))
             wrong.push(`${label}: the paths disagree`);
           const want = expected(key, probe);
-          if (CF_WORKER_ENFORCED_KEYS.some((r) => r.path === key)) enforcedHit.add(key);
+          const hit = rowFor(key);
+          if (hit !== undefined) enforcedHit.add(hit.path);
           if (want.kind === "refused") {
             if (!("refused" in cli)) wrong.push(`${label}: built, should be refused`);
             else if (!cli.refused.split("\n").includes(want.line)) {
@@ -496,17 +617,38 @@ describe("cf-worker edge: every gated setting changes the worker, is enforced by
         "steps.*.model_pool",
       ].sort(),
     );
-    expect([...constructionKeys].sort()).toEqual([
-      "limits.max_concurrent_tools",
-      "permissions.ask_mode",
-      "permissions.delegation.max_days",
-    ]);
+    // The agreement: who decides, where checks run, a command-line tool's commands and every
+    // deadline are met by a worker refusing every ask and carrying no command-line tool.
+    const agreementConstruction = [
+      "permissions.authority.classes.draft.checks_on",
+      "permissions.authority.classes.draft.commands",
+      "permissions.authority.classes.ship.decided_by",
+      "permissions.decisions.deadline",
+      "permissions.decisions.escalate.after",
+      "permissions.decisions.escalate.to",
+      "permissions.decisions.if_unanswered",
+      ...CLASSES.flatMap((cls) =>
+        ["deadline", "escalate.after", "escalate.to", "if_unanswered"].map(
+          (leaf) => `permissions.decisions.per_class.${cls}.${leaf}`,
+        ),
+      ),
+      "permissions.decisions.questions.deadline",
+      "permissions.decisions.questions.if_unanswered",
+    ];
+    expect([...constructionKeys].sort()).toEqual(
+      [
+        "limits.max_concurrent_tools",
+        "permissions.ask_mode",
+        "permissions.delegation.max_days",
+        ...agreementConstruction,
+      ].sort(),
+    );
     // No dead rows: each allow-list row and each reason row was reached on some shape.
     expect(CF_WORKER_ENFORCED_KEYS.map((r) => r.path).filter((p) => !enforcedHit.has(p))).toEqual(
       [],
     );
     expect(Object.keys(CF_WORKER_REFUSAL_REASONS).filter((p) => !reasonHit.has(p))).toEqual([]);
-  }, 30_000); // about ninety probes, each compiled twice; slow on a loaded CI runner
+  }, 90_000); // about two hundred probes, each compiled twice; slow on a loaded CI runner
 
   test("one refusal names every refused path on its own line, in walk order, and the remedy", async () => {
     const yaml = JSON.stringify(

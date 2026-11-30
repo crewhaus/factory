@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { publishClaim } from "@crewhaus/control-records";
@@ -12,6 +21,8 @@ import {
   readDeliveryFacts,
   readWorkspaces,
 } from "../work-items/index";
+import { parseWorkspaceConfig, readBindings, writeBindings } from "./bindings";
+import { checkPlaceFor, checkRunnerFor, localCheckRunner } from "./checks";
 import { type GitPort, networkGitEnv } from "./git";
 import {
   type Bench,
@@ -1202,4 +1213,191 @@ describe("publishing from Home", () => {
     },
     SLOW,
   );
+});
+
+describe("the owner's agreement line: the project's checks run on this computer", () => {
+  test("where checks run: the sandbox when there is one, else this computer only when confirmed", () => {
+    const docker = { CREWHAUS_SANDBOX: "docker" };
+    const none = { CREWHAUS_SANDBOX: "noop" };
+    expect(checkPlaceFor(docker, false)).toBe("sandbox");
+    expect(checkPlaceFor(docker, true)).toBe("sandbox");
+    expect(checkPlaceFor(none, true)).toBe("this-computer");
+    expect(checkPlaceFor(none, false)).toBeUndefined();
+    expect(checkRunnerFor(none, false)).toBeUndefined();
+    expect(typeof checkRunnerFor(none, true)).toBe("function");
+  });
+
+  test(
+    "without a sandbox, a confirmed line runs WorkspaceCheck and the publish's checks here",
+    async () => {
+      const b = await fresh();
+      b.bindings = {
+        ...b.bindings,
+        localChecks: true,
+        repositories: [
+          b.binding({
+            checks: [["touch", "ran"]],
+            pullRequests: { require: ["checks"] } as never,
+          }),
+        ],
+      };
+      const engine = b.engine({
+        checkRunner: undefined,
+        env: { ...b.env, CREWHAUS_SANDBOX: "noop" },
+      } as never);
+      const { wi, worktree } = await opened(b, engine);
+      b.write(worktree, "src/dates.ts", "export const parse = 2;\n");
+      const checked = await engine.check(wi, { actor: HARNESS });
+      expect(checked).toMatchObject({ ok: true });
+      expect(existsSync(join(b.dir, worktree, "ran"))).toBe(true);
+      rmSync(join(b.dir, worktree, "ran"));
+      const answer = await b.publish(engine, wi);
+      expect(answer).toMatchObject({ ok: true });
+    },
+    SLOW,
+  );
+
+  test("the line reaches Home through bindings.json, and only when it is set", async () => {
+    const b = await fresh();
+    writeBindings(b.dir, { ...b.bindings, localChecks: true });
+    expect(readBindings(b.dir)?.localChecks).toBe(true);
+    const { localChecks: _set, ...without } = { ...b.bindings, localChecks: true };
+    writeBindings(b.dir, without);
+    expect(readBindings(b.dir)).not.toHaveProperty("localChecks");
+    expect(parseWorkspaceConfig({ v: 1, repositories: [], localChecks: "yes" })).not.toHaveProperty(
+      "localChecks",
+    );
+  });
+
+  test("a check run on this computer sees none of the harness's variables", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
+    try {
+      const secretName = "HARNESS_API_TO" + "KEN";
+      const run = localCheckRunner({ PATH: process.env["PATH"], [secretName]: "s3cret" });
+      const answer = await run({
+        argv: ["env"],
+        image: "unused",
+        worktree: dir,
+        timeoutMs: 10_000,
+      });
+      expect(answer).toMatchObject({ ran: true, exit: 0, timedOut: false });
+      if (answer.ran) {
+        expect(answer.output).toContain("CI=1");
+        expect(answer.output).not.toContain(secretName);
+        expect(answer.output).not.toContain("s3cret");
+      }
+      const slow = await run({
+        argv: ["sleep", "5"],
+        image: "unused",
+        worktree: dir,
+        timeoutMs: 50,
+      });
+      expect(slow).toMatchObject({ ran: true, timedOut: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  /** Whether process `pid` is gone, asked a bounded number of times while init reaps it. */
+  const goneSoon = async (pid: number): Promise<boolean> => {
+    for (let i = 0; i < 100; i++) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        return true;
+      }
+      await Bun.sleep(20);
+    }
+    return false;
+  };
+  const pidIn = (answer: Awaited<ReturnType<ReturnType<typeof localCheckRunner>>>): number => {
+    const pid = answer.ran ? Number(answer.output.trim().split("\n")[0]) : Number.NaN;
+    expect(Number.isSafeInteger(pid) && pid > 1).toBe(true);
+    return pid;
+  };
+  const POSIX = process.platform !== "win32";
+
+  test.skipIf(!POSIX)(
+    "a check whose background child holds its output answers at the timeout, and the child is gone",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
+      try {
+        const run = localCheckRunner({ PATH: process.env["PATH"] }, { graceMs: 50 });
+        // Without the group kill, this answer waits for the 60 s sleep (past bun's deadline).
+        const answer = await run({
+          argv: ["sh", "-c", "sleep 60 & echo $!; wait"],
+          image: "unused",
+          worktree: dir,
+          timeoutMs: 200,
+        });
+        expect(answer).toMatchObject({ ran: true, exit: 124, timedOut: true });
+        expect(await goneSoon(pidIn(answer))).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(!POSIX)("a check that ignores SIGTERM is killed after the grace", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
+    try {
+      const run = localCheckRunner({ PATH: process.env["PATH"] }, { graceMs: 50 });
+      const answer = await run({
+        argv: ["sh", "-c", "trap '' TERM; echo $$; while :; do sleep 1; done"],
+        image: "unused",
+        worktree: dir,
+        timeoutMs: 200,
+      });
+      expect(answer).toMatchObject({ ran: true, exit: 124, timedOut: true });
+      expect(await goneSoon(pidIn(answer))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!POSIX)(
+    "a check that exits leaves nothing running, and its HOME is its own and removed",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
+      try {
+        const run = localCheckRunner({ PATH: process.env["PATH"] }, { graceMs: 50 });
+        const answer = await run({
+          argv: ["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!; echo $HOME"],
+          image: "unused",
+          worktree: dir,
+          timeoutMs: 10_000,
+        });
+        expect(answer).toMatchObject({ ran: true, exit: 0, timedOut: false });
+        expect(await goneSoon(pidIn(answer))).toBe(true);
+        const home = answer.ran ? (answer.output.trim().split("\n")[1] ?? "") : "";
+        expect(home).toContain("crewhaus-check-home-");
+        expect(existsSync(home)).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(!POSIX)("a stopped check is stopped whole, and says so", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
+    try {
+      const run = localCheckRunner({ PATH: process.env["PATH"] }, { graceMs: 50 });
+      const controller = new AbortController();
+      const marker = join(dir, "pid");
+      const running = run({
+        argv: ["sh", "-c", `sleep 60 & echo $! > ${marker}; wait`],
+        image: "unused",
+        worktree: dir,
+        timeoutMs: 60_000,
+        signal: controller.signal,
+      });
+      for (let i = 0; i < 200 && !existsSync(marker); i++) await Bun.sleep(10);
+      const pid = Number(readFileSync(marker, "utf8").trim());
+      controller.abort();
+      expect(await running).toEqual({ ran: false, reason: "it was stopped" });
+      expect(await goneSoon(pid)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

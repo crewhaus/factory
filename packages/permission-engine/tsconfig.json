@@ -7,7 +7,10 @@
   "references": [
     { "path": "../control-records" },
     { "path": "../errors" },
+    { "path": "../ir" },
+    { "path": "../tool-categories" },
     { "path": "../tool-permission-matcher" },
+    { "path": "../tool-registry-manifest" },
     { "path": "../tool-safety" }
   ],
   "include": ["src/**/*"]

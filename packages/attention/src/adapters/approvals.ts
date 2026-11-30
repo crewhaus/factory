@@ -17,6 +17,7 @@ import {
   type AttentionChoice,
   type AttentionKind,
   CANONICAL_RUN_ID_RE,
+  DECISION_ACTION_CLASSES,
   type DecisionClass,
   type DecisionRecordView,
   EXECUTION_RUN_ID_RE,
@@ -69,6 +70,8 @@ const str = (value: unknown): string | undefined =>
 
 /** What a digest a request carries may hold: the characters of an item key, nothing else. */
 const DIGEST_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+/** A policy revision, as a park under an agreement stamps it. */
+const REVISION_RE = /^sha256:[0-9a-f]{64}$/;
 
 /** What a tool's name may be: no space, quote or control character. */
 const TOOL_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/;
@@ -127,6 +130,13 @@ export function approvalFactOf(record: PendingApproval): ApprovalFact {
     ...(str(r["supersededBy"]) !== undefined ? { supersededBy: "superseded" } : {}),
     ...time("expiredAt"),
     ...(r["sensitivity"] === "people" ? { sensitivity: "people" } : {}),
+    ...((DECISION_ACTION_CLASSES as readonly unknown[]).includes(r["actionClass"])
+      ? { actionClass: r["actionClass"] }
+      : {}),
+    ...(r["classAllows"] === true ? { classAllows: true } : {}),
+    ...(typeof r["agreementRevision"] === "string" && REVISION_RE.test(r["agreementRevision"])
+      ? { agreementRevision: r["agreementRevision"] }
+      : {}),
   } as ApprovalFact;
 }
 
@@ -261,6 +271,11 @@ export function approvalItems(
       ...(fact.decidedVia !== undefined ? { decidedVia: fact.decidedVia } : {}),
       ...(fact.resolvedBy !== undefined ? { resolvedBy: fact.resolvedBy } : {}),
       ...(fact.askDigest !== undefined ? { askDigest: fact.askDigest } : {}),
+      ...(fact.actionClass !== undefined ? { actionClass: fact.actionClass } : {}),
+      ...(fact.classAllows === true ? { classAllows: true as const } : {}),
+      ...(fact.agreementRevision !== undefined
+        ? { agreementRevision: fact.agreementRevision }
+        : {}),
     });
     if (fact.askDigest !== undefined && fact.decision === "deny") {
       const at = msOf(fact.decidedAt) ?? msOf(fact.createdAt);

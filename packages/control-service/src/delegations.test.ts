@@ -43,6 +43,7 @@ import {
   readProposals,
   writeOperatorRecord,
 } from "@crewhaus/control-records";
+import { foldReadOnly } from "@crewhaus/session-store";
 import { AREA_RUNTIMES } from "./areas";
 import type { DecisionActor } from "./decisions";
 import {
@@ -60,6 +61,7 @@ import {
   IDENTITY,
   NOW,
   deferred,
+  park,
   plantProjection,
   removeTempDirs,
   rig,
@@ -686,6 +688,27 @@ describe("the delegated path", () => {
     );
   });
 
+  test("a tool approval in the ship class is never resolved by a rule, even with a live merge rule", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    const parked = await park(
+      t.r.harness,
+      "Bash",
+      { command: "gh pr merge 12" },
+      { actionClass: "ship", requiredClass: "maintainer" },
+    );
+    const d = await decision(t.r.harness);
+    const summary = await apply(t);
+    expect(summary).toMatchObject({ ran: true, decided: 1 });
+    expect(decisionRow(t.r.harness, d.id)).toMatchObject({ resolvedBy: "delegation" });
+    const approvals = foldReadOnly(join(t.r.harness, ".crewhaus", "sessions")).records;
+    const still = approvals.find((r) => r.id === parked.id);
+    expect(still).toBeDefined();
+    expect(still?.decision).toBeUndefined();
+    expect(still).not.toHaveProperty("resolvedBy");
+    expect(still?.actionClass).toBe("ship");
+  });
+
   test("a failing held-out gate refuses: every verdict but a fresh pass for this revision", async () => {
     const cases: readonly [string, Partial<GateVerdict> | "throw"][] = [
       ["fail", { outcome: "fail", reason: "checks_failed" }],
@@ -801,6 +824,63 @@ describe("expiry", () => {
     await apply(t);
     expect(t.s.effects).toBe(1);
     expect(ruleState(t.r.harness, ruleId)?.state).toBe("exhausted");
+  });
+});
+
+describe("a decision past its deadline is the agreement's fallback's", () => {
+  for (const ifUnanswered of ["deny", "continue-independent"] as const) {
+    test(`a ${ifUnanswered} fallback past its deadline: no rule grants it, and the fallback decides`, async () => {
+      const t = await setup();
+      ruleOf(await enable(t));
+      seq += 1;
+      const opened = await openActionDecision(t.r.harness, {
+        kind: "merge",
+        subject: { ref: `${HRN}/work/${mintId("wi")}`, revision: REV },
+        requiredClass: "maintainer",
+        proposedBy: "sys:scheduler",
+        now: NOW + seq,
+        policy: { deadlineMs: 60_000, ifUnanswered, agreementRevision: "sha256:x" },
+      });
+      if (!opened.ok) throw new Error(opened.reason);
+      // An hour later, the delegation pass is the first to see the decision.
+      t.r.clock.now = NOW + 3_600_000;
+      await apply(t);
+      const row = decisionRow(t.r.harness, opened.row.id);
+      expect({
+        resolvedBy: row?.resolvedBy,
+        granted: row?.state === "granted",
+        effects: t.s.effects,
+      }).toEqual({ resolvedBy: undefined, granted: false, effects: 0 });
+      // Asked directly, the rule's resolve applies the fallback and grants nothing.
+      const direct = await t.r.service.decisions.resolveDelegated({
+        harnessDir: t.r.harness,
+        ref: opened.row.id,
+        delegation: { rule: "rule_x", revision: "sha256:y" },
+        appliedBy: "sys:delegation",
+      });
+      expect(direct.outcome).not.toBe("decided");
+      const after = decisionRow(t.r.harness, opened.row.id);
+      expect(after?.state === "granted").toBe(false);
+      expect(after?.state).not.toBe("pending");
+    });
+  }
+
+  test("before its deadline, the same rule still decides it", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    seq += 1;
+    const opened = await openActionDecision(t.r.harness, {
+      kind: "merge",
+      subject: { ref: `${HRN}/work/${mintId("wi")}`, revision: REV },
+      requiredClass: "maintainer",
+      proposedBy: "sys:scheduler",
+      now: NOW + seq,
+      policy: { deadlineMs: 3_600_000, ifUnanswered: "deny", agreementRevision: "sha256:x" },
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+    t.r.clock.now = NOW + 60_000;
+    await apply(t);
+    expect(decisionRow(t.r.harness, opened.row.id)?.resolvedBy).toBe("delegation");
   });
 });
 

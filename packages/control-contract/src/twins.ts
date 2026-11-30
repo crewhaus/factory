@@ -66,6 +66,7 @@ export const CLI_VERBS = deepFreeze({
   "eval-report": ["baseline"],
   plugins: ["grants", "revoke"],
   delegations: ["list", "show", "preview", "propose", "pause", "revoke", "apply"],
+  permissions: ["classes", "preview"],
   inbox: [
     "list",
     "show",

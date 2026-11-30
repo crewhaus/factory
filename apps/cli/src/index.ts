@@ -411,7 +411,13 @@ import {
   assertNever,
   parseArgs,
 } from "@crewhaus/infra-utils";
-import { GENERATED_README_MARKER, type IrBudget, type IrV0, projectLoop } from "@crewhaus/ir";
+import {
+  GENERATED_README_MARKER,
+  type IrBudget,
+  type IrPermissions,
+  type IrV0,
+  projectLoop,
+} from "@crewhaus/ir";
 import { specRevision } from "@crewhaus/ir/policy";
 import { createLogger } from "@crewhaus/logging";
 import { McpHost, resolveMcpServerConfig } from "@crewhaus/mcp-host";
@@ -446,6 +452,7 @@ import {
   tagRules,
   writeSettingsFile,
 } from "@crewhaus/permission-engine";
+import { decisionPolicyLiteral } from "@crewhaus/permission-engine/authority";
 // Item 3 (G32) — plugin activation. `crewhaus run` activates the spec's
 // `plugins:` (and the `--plugins` override) in-process exactly like a compiled
 // bundle's boot (`renderPlugins` in @crewhaus/target-cli).
@@ -2259,7 +2266,11 @@ async function runCompile(args: ParsedArgs): Promise<void> {
       // --strict before any file is written.
       bundle = {
         ...emitted,
-        warnings: [...collectCompileWarnings(cfSpec), ...cfLowered.warnings, ...emitted.warnings],
+        warnings: [
+          ...collectCompileWarnings(cfSpec, { emitAs: "cf-worker" }),
+          ...cfLowered.warnings,
+          ...emitted.warnings,
+        ],
       };
     } catch (err) {
       if (err instanceof CrewhausError) die(err.message);
@@ -4019,12 +4030,18 @@ function buildRuleSet(
  */
 function approvalRunOptions(
   args: ParsedArgs,
-  permissions: { readonly askMode?: AskMode },
+  ir: { readonly permissions: IrPermissions & { readonly askMode?: AskMode } },
 ): Pick<RunChatLoopOptions, "askMode" | "approvals"> {
   const rootDir = resolveSessionRootDir(undefined);
+  // The agreement's decision policy, built from the IR exactly as a compiled bundle's
+  // literal is (`decisionPolicyLiteral`), so a park stamps the same fields either way.
+  const policy = decisionPolicyLiteral(ir);
   return {
-    askMode: resolveAskMode(args.flags["ask-mode"], permissions.askMode),
-    approvals: { store: createPendingApprovalStore(rootDir !== undefined ? { rootDir } : {}) },
+    askMode: resolveAskMode(args.flags["ask-mode"], ir.permissions.askMode),
+    approvals: {
+      store: createPendingApprovalStore(rootDir !== undefined ? { rootDir } : {}),
+      ...(policy !== undefined ? { policy } : {}),
+    },
   };
 }
 
@@ -5088,7 +5105,7 @@ async function runRunCli(
       // G11 — honours `permissions.ask_mode` / `--ask-mode`. Inert on the
       // REPL shape (runtime-core prefers its stdin prompter); load-bearing
       // under `--prompt`, where an `ask` used to deny in place.
-      ...approvalRunOptions(args, ir.permissions),
+      ...approvalRunOptions(args, ir),
       sessionName: ir.name,
       sessionTarget: ir.target,
       hooks,
@@ -5394,7 +5411,7 @@ async function runRunBrowser(
       permissionRules,
       // G11 — always load-bearing here: this shape is non-interactive by
       // construction (it rejects a TTY with no --prompt).
-      ...approvalRunOptions(args, ir.permissions),
+      ...approvalRunOptions(args, ir),
       sessionName: ir.name,
       sessionTarget: "browser",
       singleTurn: true,
@@ -6282,7 +6299,7 @@ async function buildServeRuntime(
     // transport stdout is even redirected to stderr), so an `ask` here has
     // never had anywhere to go. Threaded once here, covering the primary turn
     // and the per-sub-agent turn below.
-    ...approvalRunOptions(args, ir.permissions),
+    ...approvalRunOptions(args, ir),
     sessionName: ir.name,
     sessionTarget: ir.target,
     // The served spec's record is on the floor of every turn, primary or sub-agent.
@@ -24970,8 +24987,24 @@ switch (subcommand) {
   }
   case "permissions": {
     const action = rest[0] ?? "";
+    // The agreement's twins (#517): its active classes, and a preview of what it creates.
+    if (action === "classes" || action === "preview") {
+      const { permissionsClasses, permissionsPreview } = await import(
+        "./permissions-authority-cmd"
+      );
+      try {
+        const answer = (action === "classes" ? permissionsClasses : permissionsPreview)(
+          rest.slice(1),
+        );
+        for (const line of answer.lines) process.stdout.write(`${line}\n`);
+        process.exitCode = answer.exitCode;
+      } catch (err) {
+        die(err instanceof Error ? err.message : String(err));
+      }
+      break;
+    }
     if (action !== "suggest") {
-      die(`permissions action must be "suggest" (got "${action}")`);
+      die(`permissions action must be "suggest", "classes" or "preview" (got "${action}")`);
     }
     await runPermissions(action, parseFor(rest.slice(1), PERMISSIONS_SCHEMA));
     break;

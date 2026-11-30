@@ -22,4 +22,7 @@ export type AttentionSchemaTypeChecks = [
   Expect<Same<z.input<typeof S.attentionListQuery>, T.AttentionListQuery>>,
   Expect<Same<z.infer<typeof S.attentionMetrics>, T.AttentionMetrics>>,
   Expect<Same<z.infer<typeof S.attentionMetricsQuery>, T.AttentionMetricsQuery>>,
+  Expect<Same<z.infer<typeof S.authorityView>, T.AuthorityView>>,
+  Expect<Same<z.infer<typeof S.authorityPreviewRequest>, T.AuthorityPreviewRequest>>,
+  Expect<Same<z.infer<typeof S.authorityPreview>, T.AuthorityPreview>>,
 ];

@@ -10,6 +10,7 @@ import {
   type InboundContent,
   adoptInbound,
   createRunContext,
+  currentRedrive,
   currentSubject,
   lineageOf,
   runWithScope,
@@ -320,6 +321,29 @@ describe("the subject a scope names", () => {
     ).not.toContain("user-7");
     expect(JSON.stringify(lineageOf(ctx))).not.toContain("user-7");
     expect(JSON.stringify(ctx.eventBus.envelope())).not.toContain("user-7");
+  });
+});
+
+describe("the approval a scope re-drives", () => {
+  const APPROVAL = "appr_0123456789abcdef0123";
+
+  test("no scope: nothing re-driven", () => {
+    expect(currentRedrive()).toBeUndefined();
+  });
+
+  test("every caller in the scope reads it, a nested scope keeps it, and no context carries it", async () => {
+    const seen = await runWithScope({ redrives: APPROVAL, trigger: { kind: "api" } }, async () => {
+      const first = currentRedrive();
+      await hop();
+      const nested = runWithScope({ resumeScope: "session:sess_0123456789abcdef" }, () =>
+        currentRedrive(),
+      );
+      const ctx = createRunContext();
+      return [first, currentRedrive(), nested, JSON.stringify(lineageOf(ctx))];
+    });
+    expect(seen.slice(0, 3)).toEqual([APPROVAL, APPROVAL, APPROVAL]);
+    expect(seen[3]).not.toContain(APPROVAL);
+    expect(currentRedrive()).toBeUndefined();
   });
 });
 

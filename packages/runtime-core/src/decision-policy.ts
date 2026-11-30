@@ -1,0 +1,178 @@
+/**
+ * What the agreement stamps on a parked call (#517), and its fallback when nobody decided
+ * the call in time.
+ *
+ * A fresh park records the call's class of action, the lowest class of person who may
+ * decide it (the highest of what the tool's flags ask, what its class asks, and what the
+ * agreement raises its class to), and, from the compiled decision policy, its deadline and
+ * fallback, its escalation, the agreement's policy revision and whether the agreement's
+ * own allows cover the call. A deadline is stamped only with a fallback that applies at
+ * that class's level or above: a deadline with no fallback means it waits. With no policy
+ * the park records only the class and the class's default decider: a `ship` tool parks at
+ * a maintainer, a `govern` tool at the owner. Every field is optional, so a 0.8.x reader
+ * reads the record as before.
+ *
+ * At the deadline, the first head to touch its own parked call applies the fallback through
+ * the store's `applyFallback` as `sys:runtime`: `deny` and `continue-independent` settle it
+ * as a deny the agreement made, `defer` puts it off once, and past the moved deadline it
+ * ends as expired and the call is asked afresh. A due `pause-lane` stays parked:
+ * pausing the harness is an operator act that Home's fallback sweep carries out, and it
+ * records the fallback only once the harness is paused.
+ */
+import { type DecisionClass, classAllows as holds } from "@crewhaus/control-contract";
+import {
+  type ActionClass,
+  CLASS_DEFAULT_DECIDER,
+  type DecisionPolicyLiteral,
+  type ToolCallContext,
+  allowedByRules,
+  levelFor,
+  resolveActionClass,
+} from "@crewhaus/permission-engine";
+import type { FallbackAnswer, PendingApproval } from "@crewhaus/session-store";
+import type { RegisteredTool } from "@crewhaus/tool-catalog";
+import { requiredClassFor } from "./decision-binding";
+
+/** The stamps a fresh park records. */
+export type ParkStamps = {
+  readonly actionClass: ActionClass;
+  readonly requiredClass: DecisionClass;
+  readonly expiresAt?: string;
+  readonly ifUnanswered?: NonNullable<DecisionPolicyLiteral["ifUnanswered"]>;
+  readonly escalation?: { readonly at: string; readonly toClass: DecisionClass };
+  readonly agreementRevision?: string;
+  readonly classAllows?: true;
+};
+
+/** The higher of two classes. */
+function higher(a: DecisionClass, b: DecisionClass | undefined): DecisionClass {
+  if (b === undefined) return a;
+  return holds(a, b) ? a : b;
+}
+
+/** The class of a call of `tool`, as the agreement places it. */
+export function classOfTool(
+  tool: Pick<RegisteredTool, "name" | "readOnly" | "scope">,
+  policy: DecisionPolicyLiteral | undefined,
+): ActionClass {
+  return resolveActionClass(
+    tool.name,
+    {
+      readOnly: tool.readOnly === true,
+      ...(tool.scope !== undefined ? { scope: tool.scope } : {}),
+    },
+    policy,
+  );
+}
+
+/**
+ * The lowest class that may decide a call of `tool`: the highest of what its flags ask
+ * (`requiredClassFor`), what its class asks (`ship` a maintainer, `govern` the owner) and
+ * what the agreement raises its class to.
+ */
+export function requiredClassOf(
+  tool: Pick<
+    RegisteredTool,
+    "name" | "readOnly" | "scope" | "destructive" | "requireJustification"
+  >,
+  policy: DecisionPolicyLiteral | undefined,
+): DecisionClass {
+  const cls = classOfTool(tool, policy);
+  return higher(higher(requiredClassFor(tool), CLASS_DEFAULT_DECIDER[cls]), policy?.raises[cls]);
+}
+
+/** The stamps for a fresh park of `call` on `tool`, made at `createdAt`. */
+export function parkStamps(
+  tool: Pick<
+    RegisteredTool,
+    "name" | "readOnly" | "scope" | "destructive" | "requireJustification"
+  >,
+  call: ToolCallContext,
+  policy: DecisionPolicyLiteral | undefined,
+  createdAt: string,
+): ParkStamps {
+  const actionClass = classOfTool(tool, policy);
+  const requiredClass = requiredClassOf(tool, policy);
+  if (policy === undefined) return { actionClass, requiredClass };
+  const level = levelFor(policy, actionClass);
+  const at = Date.parse(createdAt);
+  const iso = (ms: number): string => new Date(at + ms).toISOString();
+  const timed = Number.isFinite(at);
+  return {
+    actionClass,
+    requiredClass,
+    ...(timed && level.deadlineMs !== undefined && level.ifUnanswered !== undefined
+      ? { expiresAt: iso(level.deadlineMs), ifUnanswered: level.ifUnanswered }
+      : {}),
+    ...(timed && level.escalate !== undefined
+      ? { escalation: { at: iso(level.escalate.afterMs), toClass: level.escalate.toClass } }
+      : {}),
+    agreementRevision: policy.revision,
+    ...(allowedByRules(call, policy.allow) ? { classAllows: true as const } : {}),
+  };
+}
+
+/** The stamps for a fresh park, from the call as the gate read it. */
+export function stampsAtPark(
+  tool: Pick<
+    RegisteredTool,
+    "name" | "readOnly" | "scope" | "destructive" | "requireJustification" | "requiresSandbox"
+  >,
+  subject: {
+    readonly input: unknown;
+    readonly operativeValues?: ToolCallContext["operativeValues"];
+  },
+  policy: DecisionPolicyLiteral | undefined,
+  createdAt: string,
+): ParkStamps {
+  const call: ToolCallContext = {
+    toolName: tool.name,
+    input: subject.input,
+    ...(subject.operativeValues !== undefined ? { operativeValues: subject.operativeValues } : {}),
+    readOnly: tool.readOnly === true,
+    destructive: tool.destructive === true,
+  };
+  return parkStamps(tool, call, policy, createdAt);
+}
+
+/** What the parked run is told when the agreement's fallback settled its request. */
+export function fallbackDenial(record: PendingApproval, toolName: string): string | undefined {
+  if (record.decision !== "deny" || record.resolvedBy !== "policy") return undefined;
+  return record.ifUnanswered === "continue-independent"
+    ? `tool denied: \`${toolName}\` approval ${record.id} was not decided in time; carry on with work that does not need it.`
+    : `tool denied: \`${toolName}\` approval ${record.id} was not decided in time, and the agreement refuses it.`;
+}
+
+/** The fallbacks the runtime applies itself; `pause-lane` waits for Home's sweep. */
+const RUNTIME_FALLBACKS: ReadonlySet<string> = new Set(["deny", "continue-independent", "defer"]);
+
+/**
+ * `existing` after its due fallback: a pending request past its deadline with a fallback
+ * the runtime applies is settled (or put off) through the store as `sys:runtime`, and the
+ * record as it then stands is returned. Anything else, and a store without
+ * `applyFallback`, is returned as it is.
+ */
+export async function dueFallbackApplied(
+  existing: PendingApproval | null,
+  store: {
+    readonly applyFallback?: (
+      id: string,
+      request: { readonly appliedBy: string },
+    ) => Promise<FallbackAnswer>;
+  },
+  now: number = Date.now(),
+): Promise<PendingApproval | null> {
+  if (existing === null || existing.decision !== undefined || store.applyFallback === undefined) {
+    return existing;
+  }
+  if (!RUNTIME_FALLBACKS.has(String(existing.ifUnanswered))) return existing;
+  const due = Date.parse(existing.expiresAt ?? "");
+  const moved = Date.parse(existing.deferredUntil ?? "");
+  if (!Number.isFinite(due) || now <= Math.max(due, Number.isFinite(moved) ? moved : due)) {
+    return existing;
+  }
+  const answer = await store.applyFallback(existing.id, { appliedBy: "sys:runtime" });
+  // Its one policy deferral ran out: it ended, and the call is asked afresh.
+  if (answer.outcome === "expired") return null;
+  return answer.record ?? existing;
+}

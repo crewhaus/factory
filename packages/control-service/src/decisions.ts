@@ -66,6 +66,7 @@ import {
   type ApproverRead,
   type ChangeAdoptionRow,
   type ProposalRow,
+  actionDecisionOverdue,
   actionDecisionState,
   casAppend,
   changeAdoptionState,
@@ -101,6 +102,7 @@ import {
   resolveToolApproval,
 } from "./approval-resolve";
 import { isServiceActor } from "./deployments";
+import { applyDueBeforeAct } from "./fallbacks";
 import {
   type RuleDerivation,
   type RuleWriteAnswer,
@@ -659,6 +661,16 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
       };
     }
     const nowMs = deps.now();
+    // A decision past its deadline gets the agreement's fallback first (#517).
+    if (actionDecisionOverdue(row, nowMs) && row.ifUnanswered !== "pause-lane") {
+      await applyDueBeforeAct(row.id, { harnessDir }, nowMs);
+      const after = readActionDecisions(harnessDir);
+      const settled =
+        after.state === "present" ? after.rows.find((r) => r.id === row.id) : undefined;
+      if (settled !== undefined && settled.state !== "pending") {
+        return { outcome: "already-decided", record: null, actionDecision: settled };
+      }
+    }
     const state = actionDecisionState(row, nowMs);
     if (state === "expired") return { outcome: "expired", record: null, actionDecision: row };
     if (state !== "pending") {
@@ -700,6 +712,19 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     const row = read.state === "present" ? read.rows.find((r) => r.id === request.ref) : undefined;
     if (row === undefined) return { outcome: "not-found" };
     const nowMs = deps.now();
+    // Past its deadline, a decision belongs to the agreement's fallback, never to a rule:
+    // the fallback is applied first, and a rule grants nothing after the deadline.
+    if (actionDecisionOverdue(row, nowMs)) {
+      if (row.ifUnanswered !== "pause-lane") {
+        await applyDueBeforeAct(row.id, { harnessDir: request.harnessDir }, nowMs);
+      }
+      const after = readActionDecisions(request.harnessDir);
+      const settled =
+        after.state === "present" ? after.rows.find((r) => r.id === row.id) : undefined;
+      return settled !== undefined && settled.state !== "pending"
+        ? { outcome: "already-decided", decision: settled }
+        : { outcome: "expired", decision: row };
+    }
     const state = actionDecisionState(row, nowMs);
     if (state === "expired") return { outcome: "expired", decision: row };
     if (state !== "pending") return { outcome: "already-decided", decision: row };
@@ -974,6 +999,11 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
       const { who } = on;
       const root = rootOf(request.harnessDir, request.rootDir);
       if (root === undefined) return { outcome: "not-found", record: null, reason: UNREACHABLE };
+      await applyDueBeforeAct(
+        request.ref,
+        { harnessDir: request.harnessDir, rootDir: root },
+        deps.now(),
+      );
       const store = storeFor(root);
       const answer = await store.supersede(
         request.ref,
@@ -990,6 +1020,11 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
       const { who } = on;
       const root = rootOf(request.harnessDir, request.rootDir);
       if (root === undefined) return { outcome: "not-found", record: null, reason: UNREACHABLE };
+      await applyDueBeforeAct(
+        request.ref,
+        { harnessDir: request.harnessDir, rootDir: root },
+        deps.now(),
+      );
       const store = storeFor(root);
       return store.defer(
         request.ref,

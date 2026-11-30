@@ -1183,7 +1183,9 @@ describe("the release notes name every change a harness without provability: see
     }
     expect([...reasons.keys()]).toContain("relocate");
     const later = defaultOnBullets(changelog, LATER_HEADINGS);
-    const bullet = later.find((b) => b.includes("`HarnessRegister`")) ?? "";
+    // The bullet whose headline names the tool: another bullet may list it among others.
+    const bullet =
+      later.find((b) => (b.match(/\*\*(.+?)\*\*/)?.[1] ?? "").includes("`HarnessRegister`")) ?? "";
     const headline = bullet.match(/\*\*(.+?)\*\*/)?.[1] ?? "";
     const rest = bullet.slice(bullet.indexOf(headline) + headline.length);
     expect(headline).toContain("relocates or removes");
@@ -7379,4 +7381,151 @@ describe("the permission rule checks do a bounded amount of work", () => {
     );
     expect(bullets.length).toBe(1);
   }, 20_000); // the whole bound's matching: slow on CI runners
+});
+
+describe("the release notes name the agreement's default-on changes", () => {
+  const read = (rel: string): string => readFileSync(join(ROOT, rel), "utf8");
+  const bulletFor = (needle: string): string =>
+    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+
+  test("every tool has an action class: each merge, deploy, money and owner-only tool is named", async () => {
+    const { TOOL_FLAGS } = await import("../packages/tool-registry-manifest/src/flags");
+    const { requiredClassOf } = await import("../packages/runtime-core/src/decision-policy");
+    const { expandAuthority } = await import("../packages/permission-engine/src/authority/index");
+    const raised = Object.values(TOOL_FLAGS).filter(
+      (row) => row.actionClass === "ship" || row.actionClass === "govern",
+    );
+    expect(raised.length).toBeGreaterThan(0);
+    const bullet = bulletFor("Every tool has an action class");
+    expect(bullet).not.toBe("");
+    for (const row of raised) {
+      expect({ name: row.name, named: bullet.includes(`\`${row.name}\``) }).toEqual({
+        name: row.name,
+        named: true,
+      });
+      // With no agreement at all, the park asks the class's own decider.
+      const tool = { name: row.name, readOnly: row.readOnly, scope: row.scope, destructive: false };
+      expect({ name: row.name, decider: requiredClassOf(tool, undefined) }).toEqual({
+        name: row.name,
+        decider: row.actionClass === "ship" ? "maintainer" : "owner",
+      });
+      // A literal that places it lower still parks it for the same person, and an agreement
+      // that places it lower still writes no allow for it.
+      const lowered = {
+        revision: "sha256:0",
+        classOf: { [row.name]: "research" as const },
+        raises: {},
+        allow: [],
+      };
+      expect({ name: row.name, decider: requiredClassOf(tool, lowered) }).toEqual({
+        name: row.name,
+        decider: row.actionClass === "ship" ? "maintainer" : "owner",
+      });
+      const expanded = expandAuthority(
+        { preset: "operate", tools: { [row.name]: "research" } },
+        { tools: [row.key] },
+      );
+      expect({
+        name: row.name,
+        allows: expanded.rules.filter((r) => r.type === "alwaysAllow").map((r) => r.pattern),
+      }).toEqual({ name: row.name, allows: [] });
+    }
+    expect(bullet).toContain("maintainer or the owner");
+    expect(bullet).toContain("needs the owner");
+    expect(bullet).toContain("No agreement lets a tool in either class run on its own");
+  });
+
+  test("the floor follows a workspace link to a root outside, and the floor bullet says so", async () => {
+    const { canonicalWorkspacePath } = await import("../packages/runtime-core/src/path-canonical");
+    const { userSettingsFile } = await import("../packages/hooks-engine/src/index");
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-links-")));
+    try {
+      // A home directory and a Hangar root of the probe's own: nothing under the real home.
+      const home = join(base, "home");
+      mkdirSync(join(home, ".crewhaus"), { recursive: true });
+      writeFileSync(userSettingsFile(home), "{}\n");
+      const hangar = join(base, "hangar");
+      mkdirSync(hangar);
+      writeFileSync(join(hangar, "harnesses.json"), "[]\n");
+      const ws = join(base, "ws");
+      mkdirSync(ws);
+      symlinkSync(userSettingsFile(home), join(ws, "x.json"));
+      symlinkSync(join(home, ".crewhaus"), join(ws, "cfg"));
+      symlinkSync(join(hangar, "harnesses.json"), join(ws, "fleet.json"));
+      const roots = [
+        ...storeFileRoots([userSettingsFile(home)], ws),
+        ...runtimeStateRoots(undefined, undefined, ws, { CREWHAUS_HANGAR_ROOT: hangar }),
+      ];
+      const allowWrites: RuleSet = {
+        ...emptyRuleSet,
+        yaml: [{ type: "alwaysAllow", pattern: "Write", source: "yaml" }],
+      };
+      for (const raw of ["x.json", join("cfg", "settings.json"), "fleet.json"]) {
+        const verdict = evaluateWithReason(
+          {
+            toolName: "Write",
+            input: { path: raw },
+            operativeValues: canonicalWorkspacePath(raw, ws),
+            readOnly: false,
+            destructive: true,
+          },
+          "auto",
+          allowWrites,
+          { protectedRoots: roots },
+        );
+        expect({
+          raw,
+          decision: verdict.decision,
+          floor: verdict.reason?.includes("no rule can allow that"),
+        }).toEqual({
+          raw,
+          decision: "deny",
+          floor: true,
+        });
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+    const floor = bulletFor("The runtime-state floor also covers the staged proposals");
+    expect(floor).toContain(
+      "An agent tool call through a workspace link that leads to a runtime-state floor root outside the workspace (the user-level hooks file, Hangar's directory, the idempotency store, the tenants root) is refused by the floor",
+    );
+  });
+
+  test("a paused daemon re-drives only the parked call a person granted, and the bullet says so", () => {
+    const admission = read("packages/runtime-core/src/admission.ts");
+    // The waiting grant is taken only for the approval the current scope re-drives.
+    expect(admission).toContain(
+      "if (redrives === undefined || !SESSION_ID_RE.test(sessionId)) return false;",
+    );
+    expect(admission).toContain(
+      "if (record.id !== redrives || grantsSpent.has(record.id)) continue;",
+    );
+    expect(admission.split("currentRedrive(),").length - 1).toBe(1);
+    // The channel library names the approval on every re-drive it makes.
+    const actions = read("packages/channel-adapter-base/src/approval-actions.ts");
+    expect(actions).toContain("redrives: approval.id,");
+    const bullet = bulletFor("Daemons honour pause and disable");
+    expect(bullet).toContain("only the re-drive of a parked call a person granted runs, once");
+    expect(bullet).toContain("a new message in that conversation is refused as paused");
+    expect(bullet).not.toContain("lets its conversation run once more");
+  });
+
+  test("a rule's pattern refuses every default-ignorable character but the emoji selectors", async () => {
+    const { holdsDisplayControl } = await import("../packages/permission-engine/src/index");
+    for (const ch of ["ㅤ", "͏", "ᅟ", "\u{E0100}", "\u{E0080}"]) {
+      expect({ ch: ch.codePointAt(0), held: holdsDisplayControl(`a${ch}b`) }).toEqual({
+        ch: ch.codePointAt(0),
+        held: true,
+      });
+    }
+    expect(holdsDisplayControl("a️b")).toBe(false);
+    const bullet = bulletFor("A standing rule's pattern is printable");
+    expect(bullet).toContain("default-ignorable");
+    expect(bullet).toContain("Hangul filler");
+    expect(bullet).toContain("U+FE00-U+FE0F");
+  });
 });

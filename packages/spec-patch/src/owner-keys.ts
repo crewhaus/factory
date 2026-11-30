@@ -87,6 +87,23 @@ export const DELTA_090_KEYS: ReadonlyArray<OwnerKey> = Object.freeze([
     reason: "who may act without asking is the owner's decision",
     since: "0.9.0",
   } as const),
+  // The agreement (#514, #517): what a harness may do on its own, and what happens when
+  // nobody answers in time. Both sit inside `permissions:` on every shape that has one.
+  Object.freeze({
+    pattern: Object.freeze(["permissions", "authority"]),
+    refused: true,
+    security: true,
+    reason: "what this harness may do without asking is the owner's decision",
+    since: "0.9.0",
+  } as const),
+  Object.freeze({
+    pattern: Object.freeze(["permissions", "decisions"]),
+    refused: true,
+    security: true,
+    reason:
+      "how long a decision waits, and what happens when nobody answers, is the owner's decision",
+    since: "0.9.0",
+  } as const),
   // A model's declared price (#514): no root, so it is a refused leaf under
   // any profile name; the `models` prefix already makes it a security surface.
   Object.freeze({

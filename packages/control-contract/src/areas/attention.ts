@@ -57,6 +57,10 @@ export const ATTENTION_KIND_ROWS = deepFreeze([
   { kind: "security", band: "fix" },
   { kind: "quality-regression", band: "consider" },
   { kind: "setup", band: "consider" },
+  // The agreement (#517): a settings-layer allow outranks one of its asks, and an
+  // often-approved call the agreement could name as a class limit.
+  { kind: "policy-conflict", band: "decide" },
+  { kind: "authority-proposal", band: "consider" },
 ] as const);
 
 export const ATTENTION_KINDS = deepFreeze(ATTENTION_KIND_ROWS.map((row) => row.kind));
@@ -185,6 +189,8 @@ export const TITLE_TEMPLATES = deepFreeze([
   "advisor.model-retiring",
   "advisor.pin-not-served",
   "advisor.other",
+  "policy-conflict.setting-allows",
+  "authority-proposal.narrow-limit",
   // Why now
   "why.waiting",
   "why.asked-again",
@@ -197,6 +203,8 @@ export const TITLE_TEMPLATES = deepFreeze([
   "why.advisor-critical",
   "why.advisor-warn",
   "why.advisor-suggestion",
+  "why.setting-outranks-agreement",
+  "why.approved-often",
   // Recommendations
   "recommend.refused-before",
   // What a budget can do
@@ -268,6 +276,10 @@ export const ATTENTION_CHOICE_ROWS = deepFreeze([
   { kind: "quality-regression", choice: "open", does: "open" },
   { kind: "setup", choice: "act", does: "act" },
   { kind: "setup", choice: "open", does: "open" },
+  { kind: "policy-conflict", choice: "keep-agreement", does: "open" },
+  { kind: "policy-conflict", choice: "keep-setting", does: "act" },
+  { kind: "authority-proposal", choice: "apply", does: "open" },
+  { kind: "authority-proposal", choice: "decline", does: "act" },
 ] as const);
 
 /** Every choice id, once, in the order the rows list them. */
@@ -649,6 +661,69 @@ export type AttentionViaRow = {
   readonly p90Ms: number | null;
 };
 
+// ---------------------------------------------------------------------------
+// The agreement (Setup › Authority, #517)
+// ---------------------------------------------------------------------------
+
+/** The presets an agreement may start from. */
+export const AUTHORITY_PRESET_IDS = deepFreeze(["observe", "prepare", "operate"] as const);
+
+/** One class as a person reads it. */
+export type AuthorityClassView = {
+  readonly class: string;
+  readonly label: string;
+  readonly policy?: string;
+  readonly policyText: string;
+  readonly limits: readonly string[];
+  readonly otherwise: string;
+};
+
+/** The active agreement: what a harness does on its own, and what it asks first. */
+export type AuthorityView = {
+  readonly present: boolean;
+  readonly note: string;
+  readonly verb: string;
+  readonly policyRevision?: string;
+  readonly preset?: { readonly id: string; readonly label: string; readonly describe: string };
+  readonly rows: readonly AuthorityClassView[];
+  readonly decisions: ReadonlyArray<{ readonly class: string; readonly text: string }>;
+  /** `null` when the agreement cannot be read: unknown, never "off". */
+  readonly checksOnThisComputer: boolean | null;
+  readonly conflicts: ReadonlyArray<{
+    readonly setting: string;
+    readonly agreement: string;
+    readonly class: string;
+  }>;
+  readonly fallbackNote: string;
+  /** Whether the reader may change the agreement (Home only: the spec's security surface). */
+  readonly you?: { readonly edit: boolean };
+};
+
+export type AuthorityPreviewRequest = {
+  readonly preset?: (typeof AUTHORITY_PRESET_IDS)[number];
+};
+
+/** One rule an agreement would write, and what outranks what. */
+export type AuthorityPreviewRow = {
+  readonly rule: { readonly type: string; readonly pattern: string };
+  readonly class: string;
+  readonly source: "agreement";
+  readonly allows: string;
+  readonly overrides?: readonly string[];
+  readonly overriddenBy?: readonly string[];
+};
+
+/** Every permission an agreement creates, computed from the saved spec: nothing is written. */
+export type AuthorityPreview = {
+  readonly present: boolean;
+  readonly note: string;
+  readonly verb: string;
+  readonly preset?: string;
+  readonly rows: readonly AuthorityPreviewRow[];
+  readonly conflicts: ReadonlyArray<{ readonly setting: string; readonly agreement: string }>;
+  readonly notes: readonly string[];
+};
+
 export type AttentionMetrics = {
   readonly since: string;
   readonly asOf: string;
@@ -660,6 +735,11 @@ export type AttentionMetrics = {
   readonly fallbacks: number;
   /** Asks repeated within 30 days of the same ask. */
   readonly reasks: number;
+  /**
+   * Asks the harness's own agreement would have allowed, as each park stamped it; `null`
+   * when no ask in the window carries a stamp (not measured).
+   */
+  readonly avoidableAsks: number | null;
   readonly unreachable?: readonly string[];
 };
 
@@ -719,6 +799,8 @@ const TWINS = {
   reopen: { argv: ["inbox", "reopen", "{att}"] },
   acknowledge: { argv: ["inbox", "acknowledge", "{att}"] },
   messages: { argv: ["inbox", "show", "{att}", "--messages"] },
+  classes: { argv: ["permissions", "classes", "--harness", "{hrn}"] },
+  preview: { argv: ["permissions", "preview", "--harness", "{hrn}"] },
   graphResume: {
     argv: [
       "runs",
@@ -771,6 +853,29 @@ const DECIDES = "h.decision.resolve";
 export const ATTENTION_MODULE = {
   area: "attention",
   operations: [
+    {
+      ...READ,
+      id: "authority.get",
+      method: "GET",
+      path: "/api/v1/harnesses/{h}/authority",
+      permission: "h.read",
+      request: "noBody",
+      response: "authorityView",
+      cliTwin: TWINS.classes,
+      qualifiers: [],
+    },
+    {
+      ...READ,
+      id: "authority.preview",
+      method: "POST",
+      path: "/api/v1/harnesses/{h}/authority/preview",
+      permission: "h.read",
+      request: "authorityPreviewRequest",
+      response: "authorityPreview",
+      noReceiptReason: "a read-only table: it computes the rules and writes nothing",
+      cliTwin: TWINS.preview,
+      qualifiers: [],
+    },
     {
       ...READ,
       id: "attention.list",

@@ -95,6 +95,16 @@ export const CHOICES = Object.freeze({
   "quality-regression.open": ["open", "Opens the results."],
   "setup.act": ["act", "Starts the suggested job."],
   "setup.open": ["open", "Opens the place that fixes it."],
+  "policy-conflict.keep-agreement": [
+    "open",
+    "Opens Setup › Authority, which names the setting to remove.",
+  ],
+  "policy-conflict.keep-setting": [
+    "act",
+    "Keeps the setting until the agreement or the setting changes.",
+  ],
+  "authority-proposal.apply": ["open", "Opens the spec editor, where the owner adds this limit."],
+  "authority-proposal.decline": ["act", "Sets the proposal aside."],
 });
 
 /**
@@ -183,6 +193,10 @@ const CHOICE_LABELS = Object.freeze({
   "security.open": "Open the incident",
   "quality-regression.open": "Open the results",
   "setup.open": "Open where it is fixed",
+  "keep-agreement": "Keep the agreement",
+  "keep-setting": "Keep the setting",
+  apply: "Review the change",
+  decline: "Decline",
   open: "Open in Advice",
   adopt: "Review and adopt",
   review: "See what it would allow",
@@ -204,6 +218,8 @@ const DONE_WORDS = Object.freeze({
   act: "Queued.",
   acknowledge: "Acknowledged.",
   "wait-for-renewal": "Put off until the budget renews.",
+  "keep-setting": "The setting is kept.",
+  decline: "Declined.",
 });
 
 /** What a missing permission means, in words. */
@@ -287,6 +303,10 @@ export function openHref(item, id) {
         ? hrefHarness(harness, "setup", "delegations", "new", action, item?.source?.id)
         : hrefHarness(harness, "setup", "delegations");
     }
+    case "keep-agreement":
+      return harness === null ? null : hrefHarness(harness, "setup", "authority");
+    case "apply":
+      return harness === null ? null : hrefHarness(harness, "setup", "spec");
     case "open": {
       // The screen the finding names, on its harness; with none, the suggestion in Advice.
       const place = placeOfChoice(item);
@@ -373,7 +393,13 @@ export function verdictOf(key, models, singleKeys) {
 
 /** Whether a choice asks before it goes out: what sets a problem aside can be taken up again. */
 export function asksFirst(model) {
-  return model.does === "decide" || model.id === "promote" || model.id === "act";
+  return (
+    model.does === "decide" ||
+    model.id === "promote" ||
+    model.id === "act" ||
+    model.id === "keep-setting" ||
+    model.id === "decline"
+  );
 }
 
 /** What is announced after an act, with what is left in the list. Pure. */

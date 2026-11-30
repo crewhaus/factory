@@ -1,0 +1,48 @@
+{
+  "batch-authority": {
+    "agent.ts": "a29e304b8bc1e600b89445103c1e4a3280ca1bffd37781229323ca9f06f1d85c",
+    "README.md": "2137bf49f0fdb845998cf61a7a66224bc99b64109562b730934d4a16e035614d"
+  },
+  "browser-authority": {
+    "agent.ts": "a2606923a8f44c61749f265690d4235671bb59673b1a58f05e9e726d88b8174c",
+    "README.md": "49055e61deddcb5732017df72c120217bb9e3937e1766d417e1fb6bf672d03bb"
+  },
+  "channel-authority": {
+    "agent.ts": "25b2402ded34fb76c5c34323e8b8cfa96a53132554ea019f942a228d4a319a4c",
+    "session-router.ts": "d712670e1b9f733c5194a0bde65d6f5ca1d97e9779949a9221dd957a39a793d9",
+    "gateway.ts": "9c1ddd78ed9d5538bab1a64430931da42138c2b2bbcd07d54b7e15f3bb89e379",
+    "daemon.ts": "c5d38293807f09c9a8778f374f641c19312ca4cdc13064337ae59307cb09bbe7",
+    "README.md": "5e4ef406ed614d645422bf50c0cb484b5b3a6b48439be80be60df3d662b7e04f"
+  },
+  "cli-authority": {
+    "agent.ts": "1e5b5e400d20e84ab3ba7f305bb489326619ffbe7fecd6dd7e7d72183ee8477a",
+    "README.md": "b2af9168b2124fdc78514043fec9b341df80387b2c9e7bec521420cdb4036f9d"
+  },
+  "crew-authority": {
+    "orchestrator.ts": "48a0bf633fb1fde95fbb8bb4affbefffa9c99bc875ecfdb8b1c6b25d73dfd8fd",
+    "daemon.ts": "b25e667cdae2fb573c4c9dca106935aead89f8dc422cff80060332b7905abed0",
+    "agent_editor.ts": "69839d6fe43efeac8f4eb297de7ea878f84335f0c10015da3658e452b7426e01",
+    "README.md": "9f2ca7722f568d40be29827ff6fc0663f03b74f7a83f3e26e16c2cd7756b6b4b"
+  },
+  "graph-authority": {
+    "agent.ts": "8abb45d33ba6bd03a4ae960cc4756c04cdf4c126d1803b8e95423770f4ab900e",
+    "README.md": "14dfb9727493f4009608cad7c9def61368b2a842e2531021675a1ca85e4c5cda"
+  },
+  "managed-authority": {
+    "agent.ts": "54428e15eadf4971825240aca7a2fdaacdd6c76fec0aecc6f53029188ccffd4e",
+    "daemon.ts": "ee4bcbf513025fd7e0b7a4007e002f26a4906d18629c6fad19adc1c3b444cb8e",
+    "README.md": "79ed7c2dd168a6922763833103f033dff5d08c6f20b0d35b560cb85bd037ce90"
+  },
+  "pipeline-authority": {
+    "agent.ts": "79418653cef81157b41da5fa3c899bbd01e8895a7adab23047d3221f2b498700",
+    "README.md": "8ea7d838b63375c3f7f6b509ddc48fecae9fdc1948f0d8caadb8f5ff4d325775"
+  },
+  "research-authority": {
+    "agent.ts": "698507d9c9aa88175982991e5a2cd985dd5a72311162b33eea53bf66876b0190",
+    "README.md": "c8b7b7cc98195e75705194da6b7da45e1e12967c902d597107c1e62acc4c2c94"
+  },
+  "workflow-authority": {
+    "agent.ts": "73be3c3d8e656a4635dffe15b8454c9255a5d36b8b8f5d9e07c9c1c711313dca",
+    "README.md": "b1c80e63f4c6480c0598179bcb194f2f068dfb751286a771df00f532f9d5c419"
+  }
+}

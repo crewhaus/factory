@@ -150,6 +150,7 @@ describe("what the package exports", () => {
         "DELEGATION_TERMS_LABEL",
         "acquireMutatingLease",
         "actionDecisionOf",
+        "actionDecisionOverdue",
         "actionDecisionState",
         "append",
         "appendClaim",

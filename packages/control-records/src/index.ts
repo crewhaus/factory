@@ -226,6 +226,7 @@ export {
   type ActionDecisionRow,
   type OpenActionDecision,
   actionDecisionOf,
+  actionDecisionOverdue,
   actionDecisionState,
   openActionDecision,
   readActionDecisions,

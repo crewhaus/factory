@@ -37,6 +37,9 @@
     },
     {
       "path": "../tool-permission-matcher"
+    },
+    {
+      "path": "../tool-registry-manifest"
     }
   ],
   "include": ["src/**/*"]

@@ -121,3 +121,10 @@ to the same bytes, so no other digest moves.
 **Repositories — new pins only.** `repositories:` lowers on cli, workflow, channel, managed and batch, and a
 declared `intent:` beside it. `repositories.present.digests.json` is new. `intent:` alone compiles to the same
 bytes as before on every shape, so no other digest moves.
+
+**The agreement — new pins only.** `permissions.authority` lowers into rules appended after the spec's own
+`permissions.rules`, and with `permissions.decisions` into `permissions.decisionPolicy`; each approvals-wiring
+emitter appends `, policy: <JSON literal>` inside its `approvals: { store, surface }` literal only when the IR
+carries it. `authority.present.digests.json` pins nine shapes and a cli spec with tools, and
+`authority.present.ir.json` that cli spec's lowered permissions, key order included. A spec that declares neither
+key compiles to the same bytes, so no other digest moves.

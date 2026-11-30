@@ -39,6 +39,7 @@
     "@crewhaus/harness-supervisor": "workspace:*",
     "@crewhaus/ir": "workspace:*",
     "@crewhaus/memory-store": "workspace:*",
+    "@crewhaus/permission-engine": "workspace:*",
     "@crewhaus/plugin-loader": "workspace:*",
     "@crewhaus/plugin-sdk": "workspace:*",
     "@crewhaus/preflight": "workspace:*",

@@ -79,8 +79,8 @@ import {
   type CheckRunner,
   NO_SANDBOX_REMEDY,
   checkName,
+  checkRunnerFor,
   runDeclaredChecks,
-  sandboxCheckRunner,
 } from "./checks";
 import { credentialValues, lineageAllows, scanLineage, scanSecrets, secretIn } from "./egress";
 import {
@@ -941,8 +941,15 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     return done.stdout.trim() === `refs/heads/${branch}`;
   }
 
+  /** Whether the bindings say the owner confirmed that the checks may run on this computer. */
+  const localChecks = (): boolean => {
+    const b = deps.bindings();
+    return b !== undefined && !("problem" in b) && b.localChecks === true;
+  };
   const runner = (): CheckRunner | undefined =>
-    deps.checkRunner === null ? undefined : (deps.checkRunner ?? sandboxCheckRunner(env));
+    deps.checkRunner === null
+      ? undefined
+      : (deps.checkRunner ?? checkRunnerFor(env, localChecks()));
 
   function writeLogs(
     wi: string,

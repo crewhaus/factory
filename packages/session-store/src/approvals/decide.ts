@@ -39,11 +39,13 @@ import {
   DECISION_LOG_REASONS,
   type DecisionClass,
   type DecisionState,
+  type IfUnanswered,
   LOCAL_ACTOR_RE,
   OPERATOR_SUPERSEDE_REASONS,
   RECEIPT_VIA,
   type ReceiptVia,
   type RunStarter,
+  SYSTEM_ACTORS,
   type SupersedeReason,
   type VerifyReason,
   effectiveDecisionState,
@@ -206,6 +208,24 @@ export type DeferAnswer = {
   readonly reason?: string;
 };
 
+/** Who applies a fallback: a system actor, never a person. */
+export type FallbackRequest = {
+  /** One of control-contract's `SYSTEM_ACTORS` (`sys:scheduler`, `sys:runtime`). */
+  readonly appliedBy: string;
+};
+
+export type FallbackAnswer = {
+  /**
+   * `applied`: this call applied the fallback (`applied` says which). `not-due`: the
+   * request waits (no fallback, or its deadline has not passed). `already-decided`: a
+   * person, or an earlier pass, settled it first; nothing changed. `expired`: its one
+   * policy deferral had run out, and it ended now as expired.
+   */
+  readonly outcome: "applied" | "not-due" | "already-decided" | "expired" | "not-found";
+  readonly applied?: IfUnanswered;
+  readonly record: PendingApproval | null;
+};
+
 /** The lifecycle steps a file-backed approvals store adds to `PendingApprovalStore`. */
 export interface ApprovalDecisions {
   /**
@@ -237,6 +257,16 @@ export interface ApprovalDecisions {
    * then an exclusive consume claim. See the module docblock.
    */
   consume(id: string, request: ConsumeRequest): Promise<ConsumeAnswer>;
+  /**
+   * Apply the agreement's fallback to a request nobody decided by its deadline (the later
+   * of `expiresAt` and `deferredUntil`), once: `deny` and `continue-independent` take the
+   * decision claim a person's `decide` takes, as a deny recorded `resolvedBy: "policy"`
+   * with `appliedBy` and no decider; `defer` puts it off once by the deadline's own length,
+   * and at the moved deadline it expires; `pause-lane` takes an exclusive fallback claim and
+   * leaves the request waiting, for the caller to pause the harness. A claim that exists
+   * first wins: after a person's decision this changes nothing.
+   */
+  applyFallback(id: string, request: FallbackRequest): Promise<FallbackAnswer>;
   /**
    * Withdraw the requests the named runs wait on, because they were cancelled:
    * superseded `run-cancelled`, with nothing asked in their place.
@@ -904,7 +934,10 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
       validateId(id);
       const until = parseDeferUntil(request.until, now().getTime());
       if (typeof until === "string") throw new RuntimeError(`session-store: ${until}`);
-      const reasons: readonly string[] = DECISION_LOG_REASONS.defer;
+      // `policy-fallback` is the agreement's own reason: only `applyFallback` records it.
+      const reasons: readonly string[] = DECISION_LOG_REASONS.defer.filter(
+        (reason) => reason !== "policy-fallback",
+      );
       if (!reasons.includes(request.reason)) {
         throw new RuntimeError(
           `session-store: "${String(request.reason)}" is not a reason to defer (one of: ${reasons.join(", ")})`,
@@ -945,6 +978,124 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
         touch.rendezvous(deferred);
         touch.records.set(id, deferred);
         return { outcome: "deferred", record: deferred };
+      });
+    },
+
+    async applyFallback(id, request) {
+      validateId(id);
+      if (!(SYSTEM_ACTORS as readonly string[]).includes(request.appliedBy)) {
+        throw new RuntimeError(
+          `session-store: a fallback is applied by a system actor, not "${String(request.appliedBy)}"`,
+        );
+      }
+      const seam = seams;
+      return locked(rootDir, async (touch): Promise<FallbackAnswer> => {
+        await repairAll(touch);
+        await seam.afterFold?.();
+        const record = touch.records.get(id);
+        if (record === undefined) return { outcome: "not-found", record: null };
+        if (touch.claims.decisions.has(id) || isSettled(record) || record.expiredAt !== undefined) {
+          return { outcome: "already-decided", record };
+        }
+        const nowMs = now().getTime();
+        const at = now().toISOString();
+        const state = effectiveDecisionState(record, null, nowMs);
+        if (state.state !== "pending" || state.overdue !== true || state.fallback === undefined) {
+          return { outcome: "not-due", record };
+        }
+        const fallback = state.fallback;
+        const prior = readClaim(touch.ledger, `fallback/${id}`);
+        if (fallback === "deny" || fallback === "continue-independent") {
+          const claim: DecisionClaim = {
+            choice: "deny",
+            decidedAt: at,
+            resolvedBy: "policy",
+            appliedBy: request.appliedBy,
+          };
+          const published = publishClaim(touch.ledger, `decision/${id}`, claim);
+          if (!published.ok) {
+            if (published.code !== "exists") throw refusal("claim", `decision ${id}`, published);
+            const winner = winnerClaim(touch, `decision/${id}`, parseDecisionClaim);
+            await repairDecision(touch, id, winner);
+            return {
+              outcome: "already-decided",
+              record: touch.records.get(id) ?? applyDecisionClaim(record, winner.claim),
+            };
+          }
+          await seam.afterClaim?.();
+          const decided = applyDecisionClaim(record, claim);
+          await touch.log(decided, {
+            event: "decide",
+            at,
+            surface: record.surface,
+            by: request.appliedBy,
+            choice: "deny",
+            resolvedBy: "policy",
+            appliedBy: request.appliedBy,
+          });
+          touch.rendezvous(decided);
+          touch.records.set(id, decided);
+          return { outcome: "applied", applied: fallback, record: decided };
+        }
+        if (fallback === "defer") {
+          // One policy deferral: past the moved deadline it expires, never a second fallback.
+          if (prior.ok) {
+            const ended: PendingApproval = { ...record, expiredAt: at };
+            await touch.log(record, {
+              event: "expire",
+              at,
+              surface: record.surface,
+              reason: "deadline",
+              resolvedBy: "policy",
+              appliedBy: request.appliedBy,
+            });
+            touch.rendezvous(ended);
+            touch.records.set(id, ended);
+            return { outcome: "expired", record: ended };
+          }
+          const created = Date.parse(record.createdAt);
+          const due = Date.parse(record.expiresAt ?? "");
+          const length = Number.isFinite(created) && Number.isFinite(due) ? due - created : 0;
+          const deadline = Math.max(due, Date.parse(record.deferredUntil ?? "") || due);
+          const untilIso = new Date(
+            Math.max(deadline, nowMs) + Math.max(length, 60_000),
+          ).toISOString();
+          const published = publishClaim(touch.ledger, `fallback/${id}`, {
+            outcome: "defer",
+            at,
+            until: untilIso,
+            appliedBy: request.appliedBy,
+          });
+          if (!published.ok) {
+            if (published.code !== "exists") throw refusal("claim", `fallback ${id}`, published);
+            return { outcome: "already-decided", record };
+          }
+          const deferred: PendingApproval = { ...record, deferredUntil: untilIso };
+          await touch.log(deferred, {
+            event: "defer",
+            at,
+            surface: record.surface,
+            by: request.appliedBy,
+            reason: "policy-fallback",
+            until: untilIso,
+            resolvedBy: "policy",
+            appliedBy: request.appliedBy,
+          });
+          touch.rendezvous(deferred);
+          touch.records.set(id, deferred);
+          return { outcome: "applied", applied: "defer", record: deferred };
+        }
+        // pause-lane: the request waits; the caller pauses the harness, once.
+        const published = publishClaim(touch.ledger, `fallback/${id}`, {
+          outcome: "pause-lane",
+          at,
+          appliedBy: request.appliedBy,
+        });
+        if (!published.ok) {
+          if (published.code !== "exists") throw refusal("claim", `fallback ${id}`, published);
+          return { outcome: "already-decided", record };
+        }
+        return { outcome: "applied", applied: "pause-lane", record };
       });
     },
 

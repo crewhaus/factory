@@ -1,3 +1,17 @@
+import { CrewhausError } from "@crewhaus/errors";
+import { escapeJsonString } from "@crewhaus/infra-utils";
+import {
+  type Bundle,
+  type EmitReadmeOptions,
+  type IrBrowserV0,
+  renderBundleReadme,
+} from "@crewhaus/ir";
+import {
+  HYBRID_FAMILIES_BY_SHAPE,
+  HYBRID_WIRING_IMPORT,
+  renderHybridWiringFields,
+  renderModelWiringFields,
+} from "@crewhaus/model-service";
 /**
  * Catalog F2 `target-browser-driver` — Section 25 BROW.
  *
@@ -47,20 +61,7 @@
  * only features have no surface to attach to. If the run path ever
  * extends these, mirror the change here too.
  */
-import { CrewhausError } from "@crewhaus/errors";
-import { escapeJsonString } from "@crewhaus/infra-utils";
-import {
-  type Bundle,
-  type EmitReadmeOptions,
-  type IrBrowserV0,
-  renderBundleReadme,
-} from "@crewhaus/ir";
-import {
-  HYBRID_FAMILIES_BY_SHAPE,
-  HYBRID_WIRING_IMPORT,
-  renderHybridWiringFields,
-  renderModelWiringFields,
-} from "@crewhaus/model-service";
+import { renderDecisionPolicyField } from "@crewhaus/permission-engine/authority";
 import {
   BuiltinToolError,
   type ResolvedTools,
@@ -472,7 +473,7 @@ main().catch((err) => {
 function renderApprovalFields(ir: IrBrowserV0, indent: string): string {
   return (
     `\n${indent}askMode: ${escapeJsonString(ir.permissions.askMode ?? "pause")},` +
-    `\n${indent}approvals: { store: __approvals, surface: "browser" },`
+    `\n${indent}approvals: { store: __approvals, surface: "browser"${renderDecisionPolicyField(ir)} },`
   );
 }
 

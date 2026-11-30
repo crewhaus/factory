@@ -80,6 +80,48 @@ function runfile(harness: string, controlPort?: number): void {
   );
 }
 
+describe("a pause the agreement's fallback asked for", () => {
+  test("records its closed reason and the system actor; any other reason is dropped", async () => {
+    const r = rig();
+    const answer = await r.service.commands.submit(
+      {
+        kind: "controls.pause",
+        ledger: { harness: r.harness },
+        via: "system",
+        actor: "sys:scheduler",
+        body: { reason: "decision-deadline" },
+      },
+      async (receipt) => {
+        const done = await applyOperatorControl(
+          { receipt, harnessDir: r.harness, now: () => r.clock.now },
+          { kind: "controls.pause", reason: "decision-deadline" },
+        );
+        return { settle: done.settle, value: done };
+      },
+    );
+    if (!answer.ok || answer.replayed) throw new Error("not run");
+    expect(onDisk(r.harness)["intake"]).toMatchObject({
+      paused: true,
+      by: "sys:scheduler",
+      cmd: answer.receipt.id,
+      reason: "decision-deadline",
+    });
+    await control(r, "controls.resume");
+    const done = await r.service.commands.submit(
+      { kind: "controls.pause", ledger: { harness: r.harness }, via: "cli" },
+      async (receipt) => {
+        const out = await applyOperatorControl(
+          { receipt, harnessDir: r.harness, now: () => r.clock.now },
+          { kind: "controls.pause", reason: "anything" as never },
+        );
+        return { settle: out.settle, value: out };
+      },
+    );
+    expect(done.ok).toBe(true);
+    expect(onDisk(r.harness)["intake"]).not.toHaveProperty("reason");
+  });
+});
+
 describe("the four controls write the operator record", () => {
   test("pause, quiet pause, resume, disable and enable: exact blocks, the receipt's actor and id", async () => {
     const r = rig();

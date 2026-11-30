@@ -270,8 +270,13 @@ export function createApprovalActions<
 
   const resume = (approval: PendingApproval, adapter: A, via: ReceiptVia | undefined): void => {
     const trigger: Trigger = { kind: "approval-resume", ...(via !== undefined ? { via } : {}) };
+    // The re-drive names its approval, so a paused harness admits this call and no other.
     runWithScope(
-      { trigger, ...(approval.runId !== undefined ? { continues: approval.runId } : {}) },
+      {
+        trigger,
+        redrives: approval.id,
+        ...(approval.runId !== undefined ? { continues: approval.runId } : {}),
+      },
       () => config.sessionRouter.resumeApproval(approval, adapter),
     ).catch((err) => report("resume", err));
   };

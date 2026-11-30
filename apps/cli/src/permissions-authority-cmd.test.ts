@@ -1,0 +1,161 @@
+/**
+ * `crewhaus permissions classes` and `crewhaus permissions preview` (#517): the CLI twins of
+ * Setup › Authority. A temp Home and a temp harness only; both verbs write nothing.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
+import { casAppend, deploymentsLedger } from "@crewhaus/control-records";
+import { SHIP_ROW } from "@crewhaus/permission-engine/authority";
+import { permissionsClasses, permissionsPreview } from "./permissions-authority-cmd";
+
+const made: string[] = [];
+afterEach(() => {
+  for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+const temp = (prefix: string): string => {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  made.push(dir);
+  return dir;
+};
+
+function tree(dir: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const walk = (at: string) => {
+    for (const name of readdirSync(at)) {
+      const path = join(at, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else out.set(path, readFileSync(path, "latin1"));
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+const SPEC = `name: steward
+target: cli
+agent:
+  model: claude-opus-4-7
+  instructions: Help.
+tools: [read, bash, deployRollback]
+permissions:
+  authority:
+    preset: prepare
+    classes:
+      draft: {commands: [bun test], checks_on: this-computer}
+  decisions:
+    deadline: 1d
+    if_unanswered: continue-independent
+`;
+
+async function harness(active: boolean): Promise<{ dir: string; env: Record<string, string> }> {
+  const dir = temp("permissions-authority-");
+  writeFileSync(join(dir, "crewhaus.yaml"), SPEC);
+  if (active) {
+    const id = mintId("dep");
+    const row = {
+      id,
+      harness: "hrn_0123456789abcdef",
+      artifact: { digest: "d".repeat(64), shape: "cli", entry: "dist/agent.ts", bootInputs: [] },
+      policyRevision: `sha256:${"3".repeat(64)}`,
+      decisionPolicy: {
+        preset: "prepare",
+        classOf: {},
+        raises: { ship: "maintainer", govern: "owner" },
+        classPolicy: {
+          research: "auto",
+          draft: "auto",
+          publish: "ask",
+          ship: "ask",
+          govern: "owner",
+        },
+        allow: ["Bash(bun test)", "Bash(bun test *)"],
+        ask: ["Bash"],
+        limits: { commands: ["bun test"] },
+        deadlineMs: 86_400_000,
+        ifUnanswered: "continue-independent",
+        localChecks: true,
+      },
+    };
+    await casAppend(deploymentsLedger(dir), id, null, { ...row, state: "prepared" });
+    await casAppend(deploymentsLedger(dir), id, "prepared", {
+      ...row,
+      state: "active",
+      activatedAt: new Date().toISOString(),
+    });
+  }
+  return { dir, env: { CREWHAUS_HANGAR_ROOT: temp("permissions-authority-home-") } };
+}
+
+describe("crewhaus permissions classes", () => {
+  test("reads the active agreement: each class, the ship row, deadlines and the checks line", async () => {
+    const { dir, env } = await harness(true);
+    const before = tree(dir);
+    const out = permissionsClasses(["--harness", dir], { env });
+    expect(out.exitCode).toBe(0);
+    const text = out.lines.join("\n");
+    expect(text).toContain("Preset: Prepare");
+    expect(text).toContain(SHIP_ROW.merge);
+    expect(text).toContain(SHIP_ROW.spend);
+    expect(text).toContain("Decide within 1 day. If no one does: skip it and keep working.");
+    expect(text).toContain("Runs your project's checks on this computer: yes");
+    expect(text).toContain("Fallbacks apply while Home is running");
+    const json = JSON.parse(
+      permissionsClasses(["--harness", dir, "--json"], { env }).lines[0] ?? "",
+    );
+    expect(json).toMatchObject({ present: true, checksOnThisComputer: true });
+    expect(json.rows.map((r: { class: string }) => r.class)).toEqual([
+      "research",
+      "draft",
+      "publish",
+      "ship",
+      "govern",
+    ]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  test("with no active agreement it says so and what fills it", async () => {
+    const { dir, env } = await harness(false);
+    const out = permissionsClasses(["--harness", dir], { env });
+    expect(out.exitCode).toBe(0);
+    expect(out.lines.join("\n")).toContain("No agreement is active");
+  });
+
+  test("an unknown flag is refused", async () => {
+    const { dir, env } = await harness(false);
+    expect(() => permissionsClasses(["--harness", dir, "--write"], { env })).toThrow(
+      "unknown flag --write",
+    );
+  });
+});
+
+describe("crewhaus permissions preview", () => {
+  test("lists every rule the saved agreement creates, and writes nothing", async () => {
+    const { dir, env } = await harness(false);
+    const before = tree(dir);
+    const out = permissionsPreview(["--harness", dir], { env });
+    expect(out.exitCode).toBe(0);
+    const text = out.lines.join("\n");
+    expect(text).toContain("alwaysAllow Bash(bun test *)");
+    expect(text).toContain("alwaysAsk DeployRollback");
+    expect(text).toContain("alwaysAsk Bash(gh pr merge *)");
+    const observe = permissionsPreview(["--harness", dir, "--preset", "observe", "--json"], {
+      env,
+    });
+    const body = JSON.parse(observe.lines[0] ?? "");
+    expect(body.preset).toBe("observe");
+    expect(
+      body.rows.some((r: { rule: { pattern: string } }) => r.rule.pattern === "Read(**)"),
+    ).toBe(true);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  test("a preset outside the three is refused with exit 2", async () => {
+    const { dir, env } = await harness(false);
+    const out = permissionsPreview(["--harness", dir, "--preset", "everything"], { env });
+    expect(out.exitCode).toBe(2);
+    expect(out.lines.join("\n")).toContain('"observe", "prepare" or "operate"');
+  });
+});

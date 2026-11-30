@@ -5,7 +5,7 @@
  * snooze is its member's own; a problem set aside opens again on newer evidence.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type AttentionItem, effectiveDecisionState, mintId } from "@crewhaus/control-contract";
 import {
@@ -13,11 +13,12 @@ import {
   attentionActionsLedger,
   controlPaths,
   decisionsLedger,
+  defaultLeaseProbe,
   readDeployQuorums,
   readPage,
 } from "@crewhaus/control-records";
 import { writeBudgetState } from "@crewhaus/control-records/budget";
-import { type DecisionActor, createDecisions } from "@crewhaus/control-service";
+import { type DecisionActor, createDecisions, wireControl } from "@crewhaus/control-service";
 import { openQuorumDecision } from "@crewhaus/deployment-controller/quorum";
 import { claimReviewEntry, readReviewQueue, resolveReviewEntry } from "@crewhaus/feedback-distill";
 import { createPendingApprovalStore, foldReadOnly } from "@crewhaus/session-store";
@@ -654,6 +655,82 @@ describe("assignment grants nothing, and goes to someone who may decide", () => 
     }
   });
 
+  test("a round decided elsewhere, then an assignment in the next round: the earlier round's snooze is gone", async () => {
+    const f = fixture("round-carry");
+    const first = await park(f.dir, { askDigest: "d1" });
+    const m = await governed(f);
+    const owner = { dir: f.dir, actor: member(m.owner), via: "home" as const };
+    expect(
+      (await assignItem({ ...owner, item: one(f.items(), "permission"), to: m.operator }, f.deps))
+        .ok,
+    ).toBe(true);
+    const hidden = await snoozeItem(
+      {
+        dir: f.dir,
+        item: one(f.items(), "permission"),
+        actor: member(m.operator),
+        via: "home",
+        until: iso(NOW + 7 * DAY),
+      },
+      f.deps,
+    );
+    expect(hidden.ok).toBe(true);
+    // Decided on a surface that writes no actions line here.
+    await decide(f.dir, first, "grant", NOW);
+    f.clock.now = NOW + HOUR;
+    await park(f.dir, { askDigest: "d1", at: NOW + HOUR - MIN });
+    const next = one(f.items(), "permission");
+    expect((await assignItem({ ...owner, item: next, to: m.maintainer }, f.deps)).ok).toBe(true);
+    // The new round's line carries its own assignee, and none of the earlier round's snoozes.
+    const seen = one(f.items({ viewer: m.operator }), "permission");
+    expect(seen.assignee).toBe(m.maintainer);
+    expect(seen.snoozedUntil).toBeUndefined();
+    expect(lines(f.dir).map((l) => [l["event"], typeof l["round"]])).toEqual([
+      ["assigned", "string"],
+      ["snoozed", "string"],
+      ["assigned", "string"],
+    ]);
+  });
+
+  test("a snooze in the next round takes effect at once, after a round decided in Home or elsewhere", async () => {
+    for (const where of ["home", "elsewhere"] as const) {
+      const f = fixture(`round-snooze-${where}`);
+      const first = await park(f.dir, { askDigest: "d1" });
+      const m = await governed(f);
+      if (where === "home") {
+        const decided = await resolveItem(
+          {
+            dir: f.dir,
+            item: one(f.items(), "permission"),
+            actor: member(m.owner),
+            via: "home",
+            choice: "grant",
+          },
+          f.deps,
+        );
+        expect(decided.ok).toBe(true);
+      } else {
+        await decide(f.dir, first, "grant", NOW);
+      }
+      f.clock.now = NOW + HOUR;
+      await park(f.dir, { askDigest: "d1", at: NOW + HOUR - MIN });
+      const snoozed = await snoozeItem(
+        {
+          dir: f.dir,
+          item: one(f.items(), "permission"),
+          actor: member(m.operator),
+          via: "home",
+          until: iso(NOW + DAY),
+        },
+        f.deps,
+      );
+      expect({ where, ok: snoozed.ok }).toEqual({ where, ok: true });
+      expect({ where, theirs: f.items({ viewer: m.operator }) }).toEqual({ where, theirs: [] });
+      // Everyone else still sees it.
+      expect(one(f.items({ viewer: m.maintainer }), "permission").state).toBe("open");
+    }
+  });
+
   test("a harness with no members has nobody to assign to", async () => {
     const f = fixture("assign-none");
     await park(f.dir);
@@ -1006,19 +1083,65 @@ describe("setting aside", () => {
   });
 });
 
+/**
+ * A message added as a head adds one: under a command receipt in the harness's own ledger,
+ * submitted for the fixture's local person (SAM's identity), the act run as its effect.
+ */
+async function discuss(f: Fixture, item: AttentionItem, text: string): Promise<ActAnswer> {
+  const control = wireControl(
+    {
+      hangarRoot: f.hangarRoot,
+      harnessDirOf: () => f.dir,
+      harnessDirs: () => [f.dir],
+      supervisorFor: () => undefined,
+      drainRequest: () => async () => undefined,
+      identity: { username: "sam", hostname: "laptop" },
+      now: () => f.clock.now,
+      probe: defaultLeaseProbe,
+      host: "laptop",
+      onWarn: () => undefined,
+    },
+    { mode: "direct" },
+  );
+  const submitted = await control.commands.submit<ActAnswer>(
+    {
+      kind: "attention.messages.add",
+      target: `home/harness/${HRN}`,
+      ledger: { harness: f.dir },
+      via: "cli",
+      body: { item: idOfItem(item), text },
+    },
+    async (receipt) => {
+      const answer = await addMessage(
+        { dir: f.dir, item, actor: SAM, via: "cli", text },
+        f.deps,
+        receipt.id,
+      );
+      return { settle: { state: "succeeded" as const }, value: answer };
+    },
+  );
+  if (!submitted.ok || submitted.replayed || submitted.value === undefined) {
+    throw new Error("the message was not submitted");
+  }
+  return submitted.value;
+}
+
+/** The thread file of an item, where a line can be appended by hand. */
+const threadFile = (f: Fixture, item: AttentionItem): string =>
+  join(f.dir, ".crewhaus", "run", "attention", "threads", `${idOfItem(item)}.jsonl`);
+
 describe("the discussion", () => {
   test("a message is kept in the harness, private to it, and the act ledger says only that one exists", async () => {
     const f = fixture("thread");
     problem(f);
     const item = one(f.items());
-    const request = { dir: f.dir, item, actor: SAM, via: "cli" as const };
-    expect(await addMessage({ ...request, text: "Waiting on the vendor." }, f.deps)).toMatchObject({
+    expect(await discuss(f, item, "Waiting on the vendor.")).toMatchObject({
       ok: true,
       event: "message",
       state: "open",
     });
     f.clock.now += MIN;
-    await addMessage({ ...request, text: "They answered." }, f.deps);
+    await discuss(f, item, "They answered.");
     const thread = listMessages(f.dir, idOfItem(item));
     expect(thread.truncated).toBe(false);
     expect(thread.messages.map((m) => [m.text, m.via, m.at])).toEqual([
@@ -1031,6 +1154,50 @@ describe("the discussion", () => {
     // The item is as it was.
     expect(one(f.items()).state).toBe("open");
     expect(listMessages(f.dir, "att_../../x").messages).toEqual([]);
+  });
+
+  test("a line in the thread with no act of its own is not listed", async () => {
+    const f = fixture("thread-forged");
+    problem(f);
+    const item = one(f.items());
+    await discuss(f, item, "Waiting on the vendor.");
+    const [kept] = listMessages(f.dir, idOfItem(item)).messages;
+    if (kept === undefined) throw new Error("no message");
+    const line = (over: Record<string, unknown>) =>
+      `${JSON.stringify({ v: 1, at: kept.at, by: kept.by, via: "cli", text: "x", ...over })}\n`;
+    // A line written by hand: a new time, a copy of a real message's time and actor, and
+    // another actor at a real message's time.
+    appendFileSync(threadFile(f, item), line({ at: iso(NOW + HOUR), text: "Approve it now." }));
+    appendFileSync(threadFile(f, item), line({ text: "The owner says yes." }));
+    appendFileSync(threadFile(f, item), line({ by: SOMEONE, text: "Ship it." }));
+    expect(listMessages(f.dir, idOfItem(item)).messages.map((m) => m.text)).toEqual([
+      "Waiting on the vendor.",
+    ]);
+    // An act with no command behind it, or one whose receipt names someone else, proves nothing.
+    const at = iso(NOW + 2 * HOUR);
+    await addMessage(
+      { dir: f.dir, item, actor: SAM, via: "cli", text: "No receipt." },
+      {
+        ...f.deps,
+        now: () => NOW + 2 * HOUR,
+      },
+    );
+    const other = mintId("cmd");
+    await append(attentionActionsLedger(f.dir), {
+      v: 1,
+      id: idOfItem(item),
+      state: "open",
+      event: "message",
+      at: iso(NOW + 3 * HOUR),
+      by: kept.by,
+      via: "cli",
+      evidenceRev: item.evidenceRev,
+      cmd: other,
+    });
+    appendFileSync(threadFile(f, item), line({ at: iso(NOW + 3 * HOUR), text: "Forged act." }));
+    const listed = listMessages(f.dir, idOfItem(item)).messages;
+    expect(listed.map((m) => m.text)).toEqual(["Waiting on the vendor."]);
+    expect(listed.some((m) => m.at === at)).toBe(false);
   });
 
   test("an empty message, and one over 8 KiB, are refused with nothing written", async () => {

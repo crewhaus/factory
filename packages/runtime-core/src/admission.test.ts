@@ -19,12 +19,13 @@ import type { ProviderAdapter } from "@crewhaus/adapter-anthropic";
 import { effectiveDecisionState } from "@crewhaus/control-contract";
 import {
   type IntakeVerdict,
+  refreshOperatorRecord,
   registerIntakeRoot,
   unregisterIntakeRoot,
 } from "@crewhaus/control-records";
 import { EXIT_CODES, RunFailedError, isRunFailedError } from "@crewhaus/errors";
 import type { LogFields, Logger } from "@crewhaus/logging";
-import { createRunContext, retainRun } from "@crewhaus/run-context";
+import { createRunContext, retainRun, runWithScope } from "@crewhaus/run-context";
 import { foldReadOnly, generateApprovalId } from "@crewhaus/session-store";
 import { admitLoop, loopAdmission } from "./admission";
 import { type RunChatLoopOptions, runChatLoop } from "./index";
@@ -313,11 +314,27 @@ describe("a granted request re-drives its parked call once while paused", () => 
     return SESSION;
   }
 
-  const resumeLoop = (dir: string, model: ProviderAdapter, sessionId: string) =>
-    loop(dir, model, { sessionTarget: "channel", resume: { sessionId } });
+  /**
+   * A loop that resumes the session, re-driving the approval `redrives` the way the
+   * channel library's resume path names it; with no id, a new message in the conversation.
+   */
+  const resumeLoop = (
+    dir: string,
+    model: ProviderAdapter,
+    sessionId: string,
+    redrives?: string,
+    over: Partial<RunChatLoopOptions> = {},
+  ) => {
+    const run = () =>
+      loop(dir, model, { sessionTarget: "channel", resume: { sessionId }, ...over });
+    return redrives === undefined ? run() : runWithScope({ redrives }, run);
+  };
 
-  const admitDirect = (dir: string, sessionId: string) =>
-    admitLoop({ sessionTarget: "channel", resume: { sessionId } }, () => join(dir, "sessions"));
+  const admitDirect = (dir: string, sessionId: string, redrives?: string) => {
+    const admit = () =>
+      admitLoop({ sessionTarget: "channel", resume: { sessionId } }, () => join(dir, "sessions"));
+    return redrives === undefined ? admit() : runWithScope({ redrives }, admit);
+  };
 
   /** The approval record's decision state as the store folds it now. */
   function stateOf(dir: string, id: string): string | undefined {
@@ -335,8 +352,72 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
     const model = countingAdapter();
-    const { result } = await resumeLoop(dir, model.adapter, sessionId);
+    const { result } = await resumeLoop(dir, model.adapter, sessionId, park.id);
     expect(result).toBe("done");
+    expect(model.calls()).toBe(1);
+  });
+
+  test("a new message after the grant and before its re-drive is refused as paused, and the grant waits for the re-drive", async () => {
+    const dir = harnessDir();
+    const sessionId = await conversation(dir);
+    const { park, grant } = granted(sessionId, { parkedAt: parkAfter(dir, sessionId) });
+    const file = writeApprovals(dir, [park, grant]);
+    const before = readFileSync(file, "utf8");
+    writeOperator(dir, { intake: { paused: true } });
+    serve(dir);
+    const model = countingAdapter();
+    // The new message arrives first: no user message is logged yet, and still it is refused.
+    const fresh = await resumeLoop(dir, model.adapter, sessionId, undefined, {
+      seedMessages: [{ role: "user", content: "a new request" }],
+    });
+    expect(fresh.result).toBe(PAUSED_TEXT);
+    expect(model.calls()).toBe(0);
+    expect(readFileSync(file, "utf8")).toBe(before);
+    expect(stateOf(dir, park.id)).toBe("granted");
+    // A re-drive that names another approval is not this grant's.
+    expect(admitDirect(dir, sessionId, generateApprovalId())).toEqual({
+      admit: false,
+      reply: PAUSED_TEXT,
+    });
+    // The re-drive of the parked call runs, once.
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe("done");
+    expect(model.calls()).toBe(1);
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe(PAUSED_TEXT);
+    expect(model.calls()).toBe(1);
+  });
+
+  test("once intake opens, a new message and a re-drive both run, marker or none", async () => {
+    const dir = harnessDir();
+    const sessionId = await conversation(dir);
+    const { park, grant } = granted(sessionId, { parkedAt: parkAfter(dir, sessionId) });
+    writeApprovals(dir, [park, grant]);
+    writeOperator(dir, { intake: { paused: false } });
+    serve(dir);
+    const model = countingAdapter();
+    expect((await resumeLoop(dir, model.adapter, sessionId)).result).toBe("done");
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe("done");
+    expect(model.calls()).toBe(2);
+  });
+
+  test("a re-parked request that keeps its first park time re-drives only once intake opens", async () => {
+    const dir = harnessDir();
+    const sessionId = await conversation(dir);
+    const parkedAt = parkAfter(dir, sessionId);
+    const { park, grant } = granted(sessionId, { parkedAt });
+    writeApprovals(dir, [park, grant]);
+    // The conversation went on between the first park and the re-park of the same request.
+    appendEvent(dir, sessionId, Date.parse(parkedAt) + 1000, "user_message", {
+      content: "carry on",
+    });
+    writeOperator(dir, { intake: { paused: true } });
+    serve(dir);
+    const model = countingAdapter();
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe(PAUSED_TEXT);
+    expect(model.calls()).toBe(0);
+    expect(stateOf(dir, park.id)).toBe("granted");
+    writeOperator(dir, { intake: { paused: false } });
+    refreshOperatorRecord(dir);
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe("done");
     expect(model.calls()).toBe(1);
   });
 
@@ -349,7 +430,7 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
     // Admission reads the grants without writing them.
-    expect(admitDirect(dir, sessionId)).toEqual({ admit: true });
+    expect(admitDirect(dir, sessionId, park.id)).toEqual({ admit: true });
     expect(readFileSync(file, "utf8")).toBe(before);
     const model = countingAdapter();
     for (const content of ["a second message", "a third message"]) {
@@ -379,13 +460,13 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
     const model = countingAdapter();
-    expect((await resumeLoop(dir, model.adapter, sessionId)).result).toBe(PAUSED_TEXT);
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe(PAUSED_TEXT);
     expect(model.calls()).toBe(0);
     expect(readFileSync(file, "utf8")).toBe(approvals);
     expect(stateOf(dir, park.id)).toBe("granted");
     // The grant was not spent here: with the park the newest event again, one resume runs.
     writeFileSync(logPath(dir, sessionId), log);
-    expect((await resumeLoop(dir, model.adapter, sessionId)).result).toBe("done");
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe("done");
     expect(model.calls()).toBe(1);
   });
 
@@ -403,7 +484,7 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
     const model = countingAdapter();
-    expect((await resumeLoop(dir, model.adapter, sessionId)).result).toBe("done");
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe("done");
     expect(model.calls()).toBe(1);
   });
 
@@ -417,10 +498,11 @@ describe("a granted request re-drives its parked call once while paused", () => 
     serve(dir);
     const model = countingAdapter();
     const results: string[] = [];
+    results.push((await resumeLoop(dir, model.adapter, sessionId, first.park.id)).result ?? "");
     for (let i = 0; i < 3; i += 1) {
-      results.push((await resumeLoop(dir, model.adapter, sessionId)).result ?? "");
+      results.push((await resumeLoop(dir, model.adapter, sessionId, second.park.id)).result ?? "");
     }
-    expect(results).toEqual(["done", PAUSED_TEXT, PAUSED_TEXT]);
+    expect(results).toEqual([PAUSED_TEXT, "done", PAUSED_TEXT, PAUSED_TEXT]);
     expect(model.calls()).toBe(1);
   });
 
@@ -433,7 +515,9 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
     const model = countingAdapter();
-    expect((await resumeLoop(dir, model.adapter, sessionId)).result).toBe(PAUSED_TEXT);
+    expect((await resumeLoop(dir, model.adapter, sessionId, older.park.id)).result).toBe(
+      PAUSED_TEXT,
+    );
     expect(model.calls()).toBe(0);
   });
 
@@ -446,10 +530,12 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeApprovals(dir, [a.park, a.grant, b.park, b.grant]);
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
-    expect(admitDirect(dir, sessionId)).toEqual({ admit: false, reply: PAUSED_TEXT });
+    for (const id of [a.park.id, b.park.id]) {
+      expect(admitDirect(dir, sessionId, id)).toEqual({ admit: false, reply: PAUSED_TEXT });
+    }
     const c = granted(sessionId, { parkedAt: parkAfter(dir, sessionId, 3000) });
     writeApprovals(dir, [c.park, c.grant, parked(sessionId, "not a time")]);
-    expect(admitDirect(dir, sessionId)).toEqual({ admit: false, reply: PAUSED_TEXT });
+    expect(admitDirect(dir, sessionId, c.park.id)).toEqual({ admit: false, reply: PAUSED_TEXT });
   });
 
   test("a standing (always) grant admits nothing while paused", async () => {
@@ -463,7 +549,7 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
     const model = countingAdapter();
-    expect((await resumeLoop(dir, model.adapter, sessionId)).result).toBe(PAUSED_TEXT);
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe(PAUSED_TEXT);
     expect(model.calls()).toBe(0);
   });
 
@@ -476,15 +562,15 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
     rmSync(logPath(dir, sessionId));
-    expect(admitDirect(dir, sessionId)).toEqual({ admit: false, reply: PAUSED_TEXT });
+    expect(admitDirect(dir, sessionId, park.id)).toEqual({ admit: false, reply: PAUSED_TEXT });
     mkdirSync(logPath(dir, sessionId));
-    expect(admitDirect(dir, sessionId)).toEqual({ admit: false, reply: PAUSED_TEXT });
+    expect(admitDirect(dir, sessionId, park.id)).toEqual({ admit: false, reply: PAUSED_TEXT });
     rmSync(logPath(dir, sessionId), { recursive: true });
     writeFileSync(logPath(dir, sessionId), `${log}{ torn\n`);
-    expect(admitDirect(dir, sessionId)).toEqual({ admit: false, reply: PAUSED_TEXT });
+    expect(admitDirect(dir, sessionId, park.id)).toEqual({ admit: false, reply: PAUSED_TEXT });
     // None of those spent the grant: the whole log admits it once.
     writeFileSync(logPath(dir, sessionId), log);
-    expect(admitDirect(dir, sessionId)).toEqual({ admit: true });
+    expect(admitDirect(dir, sessionId, park.id)).toEqual({ admit: true });
   });
 
   test("a resumed session id outside the session grammar admits nothing and reads no log", () => {
@@ -500,7 +586,7 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeApprovals(dir, [park, grant]);
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
-    expect(admitDirect(dir, sessionId)).toEqual({ admit: false, reply: PAUSED_TEXT });
+    expect(admitDirect(dir, sessionId, park.id)).toEqual({ admit: false, reply: PAUSED_TEXT });
   });
 
   test("a grant parked before the approval store's retention window admits nothing", async () => {
@@ -512,7 +598,7 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
     const model = countingAdapter();
-    expect((await resumeLoop(dir, model.adapter, sessionId)).result).toBe(PAUSED_TEXT);
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe(PAUSED_TEXT);
     expect(model.calls()).toBe(0);
   });
 
@@ -524,9 +610,7 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
     const model = countingAdapter();
-    const { result } = await loop(dir, model.adapter, {
-      sessionTarget: "channel",
-      resume: { sessionId },
+    const { result } = await resumeLoop(dir, model.adapter, sessionId, park.id, {
       runContext: createRunContext({ resumeScope: "session:sess_00000000000000cd" }),
     });
     expect(result).toBe(PAUSED_TEXT);
@@ -547,7 +631,7 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
     const model = countingAdapter();
-    expect((await resumeLoop(dir, model.adapter, sessionId)).result).toBe(PAUSED_TEXT);
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe(PAUSED_TEXT);
     expect(model.calls()).toBe(0);
     expect(readFileSync(file, "utf8")).toBe(before);
   });
@@ -561,7 +645,7 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeApprovals(dir, [park, grant]);
     writeOperator(dir, { intake: { paused: true } });
     serve(dir);
-    const { result } = await resumeLoop(dir, countingAdapter().adapter, sessionId);
+    const { result } = await resumeLoop(dir, countingAdapter().adapter, sessionId, park.id);
     expect(result).toBe(PAUSED_TEXT);
   });
 
@@ -574,7 +658,7 @@ describe("a granted request re-drives its parked call once while paused", () => 
     writeOperator(dir, { deployment: { disabled: true } });
     serve(dir);
     const model = countingAdapter();
-    expect((await resumeLoop(dir, model.adapter, sessionId)).result).toBe(DISABLED_TEXT);
+    expect((await resumeLoop(dir, model.adapter, sessionId, park.id)).result).toBe(DISABLED_TEXT);
     expect(model.calls()).toBe(0);
     expect(readFileSync(file, "utf8")).toBe(before);
   });

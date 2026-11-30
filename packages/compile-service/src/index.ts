@@ -43,6 +43,7 @@ export {
   checkSpec,
   unknownKeysOf,
 } from "./check-spec";
+export { type AuthorityPreview, previewAgreement } from "./authority-preview";
 export { type CompileDraftOptions, type CompileDraftResult, compileDraft } from "./compile-draft";
 export { INFORMATIONAL_COMPILE_WARNING_CODES, wrapCodes } from "./compile-warnings";
 export { type ModelPlanFinding, auditModelPlan } from "./model-plan-lint";

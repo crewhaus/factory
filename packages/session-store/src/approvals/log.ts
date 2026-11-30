@@ -162,6 +162,9 @@ export type DecisionLogLine = {
   readonly reason?: string;
   readonly until?: string;
   readonly choice?: ApprovalDecision;
+  readonly resolvedBy?: "policy";
+  readonly agreementRevision?: string;
+  readonly appliedBy?: string;
 };
 
 export type LogLineFields = {
@@ -173,6 +176,9 @@ export type LogLineFields = {
   readonly reason?: string;
   readonly until?: string;
   readonly outcome?: "repaired";
+  /** The agreement's fallback did it, applied by the system actor `appliedBy`. */
+  readonly resolvedBy?: "policy";
+  readonly appliedBy?: string;
 };
 
 /**
@@ -213,6 +219,11 @@ export async function decisionLogLine(
     ...(fields.reason !== undefined ? { reason: fields.reason } : {}),
     ...(fields.until !== undefined ? { until: fields.until } : {}),
     ...(fields.choice !== undefined ? { choice: fields.choice } : {}),
+    ...(fields.resolvedBy !== undefined ? { resolvedBy: fields.resolvedBy } : {}),
+    ...(fields.resolvedBy !== undefined && typeof record.agreementRevision === "string"
+      ? { agreementRevision: record.agreementRevision }
+      : {}),
+    ...(fields.appliedBy !== undefined ? { appliedBy: fields.appliedBy } : {}),
   };
 }
 

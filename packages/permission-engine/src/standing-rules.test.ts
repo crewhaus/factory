@@ -467,8 +467,28 @@ describe("narrowPatternFor", () => {
         narrow: { refused: "not-representable" },
       });
     }
-    // A variation selector is not one: it stays allowed, as a no-break space does.
+    // Every other default-ignorable code point: the Hangul fillers, the combining
+    // grapheme joiner, the variation selectors above U+FE0F and the rest of the tag plane.
+    for (const value of [
+      "a\u3164b",
+      "a\u034Fb",
+      "a\u115Fb",
+      "a\u1160b",
+      "a\uFFA0b",
+      "a\u180Bb",
+      "a\u{E0100}b",
+      "a\u{E01EF}b",
+      "a\u{E0080}b",
+    ]) {
+      expect({ value, held: holdsDisplayControl(value) }).toEqual({ value, held: true });
+      expect({ value, narrow: narrowPatternFor("Write", {}, [path(value)]) }).toEqual({
+        value,
+        narrow: { refused: "not-representable" },
+      });
+    }
+    // The variation selectors U+FE00-U+FE0F are not: they stay allowed, as a no-break space does.
     expect(holdsDisplayControl("a\ufe0fb")).toBe(false);
+    expect(holdsDisplayControl("a\ufe00b")).toBe(false);
     expect(narrowPatternFor("Glob", {}, [path("src/*", { globPattern: true })])).toEqual({
       refused: "every-value",
     });

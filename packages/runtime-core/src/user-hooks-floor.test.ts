@@ -156,6 +156,87 @@ describe("the user-level hooks file on the runtime-state floor", () => {
     expect(readFileSync(file, "utf8")).toBe(original);
   });
 
+  test("a write through a workspace link to the file, or to the directory that holds it, is refused by the floor", () => {
+    // A home directory of the test's own: its hooks file, spelled as the floor spells it.
+    const home = tempDir("user-hooks-home-");
+    mkdirSync(join(home, ".crewhaus"));
+    const file = userSettingsFile(home);
+    writeFileSync(file, "{}\n");
+    const ws = tempDir("user-hooks-ws-");
+    symlinkSync(file, join(ws, "x.json"));
+    symlinkSync(join(home, ".crewhaus"), join(ws, "cfg"));
+    const roots = storeFileRoots([file], ws);
+    for (const raw of ["x.json", join(ws, "x.json"), join("cfg", "settings.json")]) {
+      const verdict = evaluateWithReason(writeAt(ws, raw), "auto", allowWrites, {
+        protectedRoots: roots,
+      });
+      expect({ raw, decision: verdict.decision }).toEqual({ raw, decision: "deny" });
+      expect({ raw, reason: verdict.reason?.includes("no rule can allow that") }).toEqual({
+        raw,
+        reason: true,
+      });
+    }
+  });
+
+  test("a write through a workspace link to a file under a Hangar root is refused by the floor", () => {
+    const hangar = tempDir("user-hooks-hangar-");
+    mkdirSync(join(hangar, "harnesses"));
+    writeFileSync(join(hangar, "harnesses.json"), "[]\n");
+    const ws = tempDir("user-hooks-ws-");
+    symlinkSync(join(hangar, "harnesses.json"), join(ws, "registry.json"));
+    symlinkSync(join(hangar, "harnesses"), join(ws, "fleet"));
+    const roots = runtimeStateRoots(undefined, undefined, ws, { CREWHAUS_HANGAR_ROOT: hangar });
+    for (const raw of ["registry.json", join("fleet", "a.json")]) {
+      const verdict = evaluateWithReason(writeAt(ws, raw), "auto", allowWrites, {
+        protectedRoots: roots,
+      });
+      expect({ raw, decision: verdict.decision }).toEqual({ raw, decision: "deny" });
+      expect({ raw, reason: verdict.reason?.includes("no rule can allow that") }).toEqual({
+        raw,
+        reason: true,
+      });
+    }
+  });
+
+  test("a workspace link to an ordinary file outside is no floor refusal, and is still outside", () => {
+    const home = tempDir("user-hooks-home-");
+    mkdirSync(join(home, ".crewhaus"));
+    writeFileSync(userSettingsFile(home), "{}\n");
+    const away = tempDir("user-hooks-away-");
+    writeFileSync(join(away, "notes.json"), "{}\n");
+    const ws = tempDir("user-hooks-ws-");
+    symlinkSync(join(away, "notes.json"), join(ws, "notes.json"));
+    const roots = storeFileRoots([userSettingsFile(home)], ws);
+    const call = writeAt(ws, "notes.json");
+    const values = call.operativeValues ?? [];
+    expect(values.map((v) => v.outsideWorkspace === true)).toEqual([false, true]);
+    expect(values[1]?.canonical).toEqual([]);
+    expect(values[1]?.spellings).toContain(join(away, "notes.json"));
+    const verdict = evaluateWithReason(call, "auto", allowWrites, { protectedRoots: roots });
+    expect(verdict.reason ?? "").not.toContain("no rule can allow that");
+    // The allow reads the outside flag alone: with or without the place it lands spelled, it answers the same.
+    const without = values.map((v) =>
+      v.outsideWorkspace === true
+        ? { ...v, spellings: (v.spellings ?? []).filter((s) => s !== join(away, "notes.json")) }
+        : v,
+    );
+    const before = evaluateWithReason({ ...call, operativeValues: without }, "auto", allowWrites, {
+      protectedRoots: roots,
+    });
+    expect(verdict.decision).toBe(before.decision);
+    // A scoped allow never matches an outside value: it asks, with the place spelled or not.
+    const scoped: RuleSet = {
+      ...emptyRuleSet,
+      yaml: [{ type: "alwaysAllow", pattern: "Write(**)", source: "yaml" }],
+    };
+    for (const operativeValues of [values, without]) {
+      const asked = evaluateWithReason({ ...call, operativeValues }, "auto", scoped, {
+        protectedRoots: roots,
+      });
+      expect(asked.decision).toBe("ask");
+    }
+  });
+
   test("a neighbour of the file is not the file", () => {
     const cwd = tempDir();
     for (const raw of [

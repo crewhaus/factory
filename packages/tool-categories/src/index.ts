@@ -55,6 +55,7 @@ export {
   OPTIONAL_BOOT_SEAMS,
   TOOL_BOOT_REGISTRARS,
 } from "./builtins";
+export { SHIP_COMMAND_FAMILIES, shipCommandFamilyOf } from "./ship-commands";
 export {
   type RepositoryBindingConfig,
   type RepositoryBootConfig,

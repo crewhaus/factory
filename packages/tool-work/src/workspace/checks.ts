@@ -3,11 +3,18 @@
  * model wrote, so it runs inside the configured sandbox (`CREWHAUS_SANDBOX`, docker when
  * unset) with the worktree mounted and nothing else: no network, none of the harness's
  * environment, the files it writes owned by the user who runs the harness. Without a sandbox
- * backend nothing runs and the answer is `not-run`, which never passes a gate.
+ * backend it runs on this computer only when the owner confirmed the agreement line "Runs
+ * your project's checks on this computer" ({@link localCheckRunner}: in the worktree, with
+ * none of the harness's secrets); otherwise nothing runs and the answer is `not-run`, which
+ * never passes a gate.
  *
- * A check is an argv, handed to the container as separate arguments. No shell reads it.
+ * A check is an argv, handed to the container (or to the process) as separate arguments.
+ * No shell reads it.
  */
-import { realpathSync } from "node:fs";
+import { type ChildProcess, spawn } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { constants as osConstants, tmpdir } from "node:os";
+import { join } from "node:path";
 import { createSandbox, resolveSandboxBackend, sandboxAvailableFromEnv } from "@crewhaus/sandbox";
 import type { RepositoryBinding } from "./bindings";
 
@@ -112,6 +119,188 @@ export function sandboxCheckRunner(
       await sandbox.close();
     }
   };
+}
+
+/** The variables a check run on this computer keeps: enough to find its programs, no secret. */
+const LOCAL_ENV_KEYS = ["PATH", "LANG", "LC_ALL", "TZ", "TMPDIR"] as const;
+/** How long a check stopped at its timeout gets after SIGTERM before SIGKILL. */
+const LOCAL_KILL_GRACE_MS = 2000;
+
+/**
+ * Stop every process of a check: on POSIX its whole process group (the check is its group's
+ * leader), on Windows its process tree. Quiet when nothing is left.
+ */
+function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (pid === undefined) return;
+  if (process.platform === "win32") {
+    try {
+      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      }).on("error", () => {});
+    } catch {
+      // Nothing to stop.
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // The group is gone.
+  }
+}
+
+/**
+ * This computer as a check runner, for a harness whose owner confirmed that the checks may
+ * run here: the argv is spawned with no shell in the worktree, in a process group of its
+ * own, with a minimal environment (`PATH`, the locale and the temporary directory, `CI=1`,
+ * and a fresh `HOME` removed afterwards) and none of the harness's variables, under the
+ * same timeout and output cap as the sandbox. At the timeout, or on abort, the whole group
+ * gets SIGTERM and, `graceMs` later, SIGKILL, and the answer returns then whatever still
+ * holds its output open. When the check exits, whatever it left running in its group is
+ * killed, as the sandbox's container is torn down.
+ */
+export function localCheckRunner(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  options: { readonly graceMs?: number } = {},
+): CheckRunner {
+  const graceMs = options.graceMs ?? LOCAL_KILL_GRACE_MS;
+  return async (input) => {
+    const worktree = realpathSync(input.worktree);
+    const home = mkdtempSync(join(env["TMPDIR"] ?? tmpdir(), "crewhaus-check-home-"));
+    const kept: Record<string, string> = { CI: "1" };
+    for (const key of LOCAL_ENV_KEYS) {
+      const value = env[key];
+      if (value !== undefined) kept[key] = value;
+    }
+    kept["HOME"] = home;
+    try {
+      return await runHere(input, worktree, kept, graceMs);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  };
+}
+
+function runHere(
+  input: CheckInput,
+  worktree: string,
+  env: Readonly<Record<string, string>>,
+  graceMs: number,
+): Promise<CheckAnswer> {
+  const [program, ...args] = input.argv;
+  if (program === undefined) return Promise.resolve({ ran: false, reason: "the check is empty" });
+  if (input.signal?.aborted === true) {
+    return Promise.resolve({ ran: false, reason: "it was stopped" });
+  }
+  return new Promise<CheckAnswer>((answer) => {
+    let child: ChildProcess;
+    try {
+      child = spawn(program, args, {
+        cwd: worktree,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        shell: false,
+        windowsHide: true,
+        // Its own process group, so the whole check can be stopped at once.
+        detached: process.platform !== "win32",
+      });
+    } catch (err) {
+      answer({ ran: false, reason: firstLine((err as Error).message) });
+      return;
+    }
+    const pid = child.pid;
+    const chunks: { out: Buffer[]; err: Buffer[] } = { out: [], err: [] };
+    const bytes = { out: 0, err: 0 };
+    const keep = (which: "out" | "err") => (data: Buffer) => {
+      if (bytes[which] >= OUTPUT_MAX_BYTES) return;
+      const take = data.subarray(0, OUTPUT_MAX_BYTES - bytes[which]);
+      chunks[which].push(take);
+      bytes[which] += take.byteLength;
+    };
+    child.stdout?.on("data", keep("out"));
+    child.stderr?.on("data", keep("err"));
+    let timedOut = false;
+    let stopped = false;
+    let exit: number | undefined;
+    let done = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const output = (): string =>
+      [Buffer.concat(chunks.out).toString("utf8"), Buffer.concat(chunks.err).toString("utf8")]
+        .filter((t) => t !== "")
+        .join("\n");
+    const finish = (value: CheckAnswer): void => {
+      if (done) return;
+      done = true;
+      for (const t of timers) clearTimeout(t);
+      input.signal?.removeEventListener("abort", onAbort);
+      killGroup(pid, "SIGKILL");
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      answer(value);
+    };
+    let spawnError: string | undefined;
+    const settle = (): void => {
+      if (pid === undefined)
+        finish({ ran: false, reason: spawnError ?? "it could not be started" });
+      else if (stopped) finish({ ran: false, reason: "it was stopped" });
+      else if (timedOut) finish({ ran: true, exit: 124, timedOut: true, output: output() });
+      else finish({ ran: true, exit: exit ?? 1, timedOut: false, output: output() });
+    };
+    // Stopped: SIGTERM to the group, SIGKILL after the grace, and the answer then.
+    const stop = (): void => {
+      killGroup(pid, "SIGTERM");
+      timers.push(setTimeout(settle, graceMs));
+    };
+    const onAbort = (): void => {
+      if (done || stopped) return;
+      stopped = true;
+      stop();
+    };
+    child.on("error", (err) => {
+      spawnError = firstLine(err.message);
+      if (pid === undefined) settle();
+    });
+    child.on("exit", (code, signal) => {
+      exit = code ?? (signal !== null ? 128 + (osConstants.signals[signal] ?? 0) : 1);
+      // What the check left running in its group goes with it.
+      killGroup(pid, "SIGKILL");
+      timers.push(setTimeout(settle, graceMs));
+    });
+    child.on("close", settle);
+    if (pid === undefined) return;
+    timers.push(
+      setTimeout(() => {
+        if (done || stopped) return;
+        timedOut = true;
+        stop();
+      }, input.timeoutMs),
+    );
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Where a harness's checks run: in the configured sandbox when there is one; else on this
+ * computer, only when the owner confirmed it (`localChecks`); else nowhere, and the checks
+ * are refused with {@link NO_SANDBOX_REMEDY}.
+ */
+export function checkPlaceFor(
+  env: Readonly<Record<string, string | undefined>>,
+  localChecks: boolean,
+): "sandbox" | "this-computer" | undefined {
+  if (sandboxCheckRunner(env) !== undefined) return "sandbox";
+  return localChecks ? "this-computer" : undefined;
+}
+
+/** The runner for {@link checkPlaceFor}'s answer, or `undefined` for nowhere. */
+export function checkRunnerFor(
+  env: Readonly<Record<string, string | undefined>>,
+  localChecks: boolean,
+): CheckRunner | undefined {
+  const place = checkPlaceFor(env, localChecks);
+  if (place === "sandbox") return sandboxCheckRunner(env);
+  return place === "this-computer" ? localCheckRunner(env) : undefined;
 }
 
 function firstLine(text: string): string {

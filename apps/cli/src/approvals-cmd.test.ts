@@ -758,6 +758,10 @@ describe("a rule's pattern prints as it is held", () => {
     expect(displayPattern("a\u2028b")).toBe('"a\\u2028b"');
     expect(displayPattern("a\u{E0041}b")).toBe('"a\\u{e0041}b"');
     expect(displayPattern("a\u200bb")).toBe('"a\\u200bb"');
+    expect(displayPattern("a\u{E0100}b")).toBe('"a\\u{e0100}b"');
+    expect(displayPattern("a\u3164b")).toBe('"a\\u3164b"');
+    expect(displayPattern("a\u034Fb")).toBe('"a\\u034fb"');
+    expect(displayPattern("a\ufe0fb")).toBe("a\ufe0fb");
   });
 
   test("a hand-written allow holding a zero-width space lists escaped", async () => {

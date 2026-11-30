@@ -76,6 +76,9 @@ describe("the lists derive from the table", () => {
       ["judge", "protected"],
       // Who may act without asking: the delegation ceiling, wherever `permissions:` is.
       ["permissions", "delegation"],
+      // What a harness may do on its own, and what happens when nobody answers in time.
+      ["permissions", "authority"],
+      ["permissions", "decisions"],
       // A model's declared price, under any profile name.
       ["models", "*", "price"],
       ["transaction_policy", "defaultWriteApproval"],

@@ -1,3 +1,19 @@
+import { CrewhausError } from "@crewhaus/errors";
+import { escapeJsonString } from "@crewhaus/infra-utils";
+import {
+  type Bundle,
+  type EmitReadmeOptions,
+  type IrMcpServerConfig,
+  type IrResearchV0,
+  renderBundleReadme,
+} from "@crewhaus/ir";
+import { memoryFragmentFromIr } from "@crewhaus/memory-service";
+import {
+  HYBRID_FAMILIES_BY_SHAPE,
+  HYBRID_WIRING_IMPORT,
+  renderHybridWiringFields,
+  renderModelWiringFields,
+} from "@crewhaus/model-service";
 /**
  * Catalog F2 `target-research-bundle` — Section 23 RES.
  *
@@ -26,22 +42,7 @@
  *      + JSON report via `report-writer.writeReport` and writes them to
  *      `report.md` / `report.json` under the run dir. Emits `run_done`.
  */
-import { CrewhausError } from "@crewhaus/errors";
-import { escapeJsonString } from "@crewhaus/infra-utils";
-import {
-  type Bundle,
-  type EmitReadmeOptions,
-  type IrMcpServerConfig,
-  type IrResearchV0,
-  renderBundleReadme,
-} from "@crewhaus/ir";
-import { memoryFragmentFromIr } from "@crewhaus/memory-service";
-import {
-  HYBRID_FAMILIES_BY_SHAPE,
-  HYBRID_WIRING_IMPORT,
-  renderHybridWiringFields,
-  renderModelWiringFields,
-} from "@crewhaus/model-service";
+import { renderDecisionPolicyField } from "@crewhaus/permission-engine/authority";
 import {
   BuiltinToolError,
   type ResolvedTools,
@@ -154,7 +155,7 @@ function renderPermissionsField(ir: IrResearchV0): string {
 function renderApprovalFields(ir: IrResearchV0, indent: string): string {
   return (
     `\n${indent}askMode: ${escapeJsonString(ir.permissions.askMode ?? "pause")},` +
-    `\n${indent}approvals: { store: __approvals, surface: "research" },`
+    `\n${indent}approvals: { store: __approvals, surface: "research"${renderDecisionPolicyField(ir)} },`
   );
 }
 

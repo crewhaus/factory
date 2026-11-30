@@ -1,0 +1,182 @@
+{
+  "rules": [
+    {
+      "type": "alwaysDeny",
+      "pattern": "Write(.env)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(gh pr merge)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(gh pr merge *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push --force)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push --force *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push * --force)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push * --force *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push --force-with-lease*)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push * --force-with-lease*)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push -f)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push -f *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push * -f)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push * -f *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(gh release create)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(gh release create *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(npm publish)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(npm publish *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(crewhaus deploy promote)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(crewhaus deploy promote *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "DeployRollback"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "SpecPatchApply"
+    },
+    {
+      "type": "alwaysAllow",
+      "pattern": "Read(**)"
+    },
+    {
+      "type": "alwaysAllow",
+      "pattern": "Write(**)"
+    },
+    {
+      "type": "alwaysAllow",
+      "pattern": "Bash(bun test)"
+    },
+    {
+      "type": "alwaysAllow",
+      "pattern": "Bash(bun test *)"
+    },
+    {
+      "type": "alwaysAllow",
+      "pattern": "PrCreate(https://api.github.com/acme/app)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "PrCreate"
+    }
+  ],
+  "decisionPolicy": {
+    "preset": "prepare",
+    "classOf": {
+      "DeployRollback": "ship",
+      "SpecPatchApply": "govern"
+    },
+    "raises": {
+      "ship": "owner",
+      "govern": "owner"
+    },
+    "classPolicy": {
+      "research": "auto",
+      "draft": "auto",
+      "publish": "auto",
+      "ship": "ask",
+      "govern": "owner"
+    },
+    "allow": [
+      "Read(**)",
+      "Write(**)",
+      "Bash(bun test)",
+      "Bash(bun test *)",
+      "PrCreate(https://api.github.com/acme/app)"
+    ],
+    "ask": [
+      "Bash(gh pr merge)",
+      "Bash(gh pr merge *)",
+      "Bash(git push --force)",
+      "Bash(git push --force *)",
+      "Bash(git push * --force)",
+      "Bash(git push * --force *)",
+      "Bash(git push --force-with-lease*)",
+      "Bash(git push * --force-with-lease*)",
+      "Bash(git push -f)",
+      "Bash(git push -f *)",
+      "Bash(git push * -f)",
+      "Bash(git push * -f *)",
+      "Bash(gh release create)",
+      "Bash(gh release create *)",
+      "Bash(npm publish)",
+      "Bash(npm publish *)",
+      "Bash(crewhaus deploy promote)",
+      "Bash(crewhaus deploy promote *)",
+      "DeployRollback",
+      "SpecPatchApply",
+      "Bash",
+      "PrCreate"
+    ],
+    "limits": {
+      "commands": ["bun test"],
+      "destinations": ["github:acme/app"]
+    },
+    "deadlineMs": 86400000,
+    "ifUnanswered": "continue-independent",
+    "perClass": {
+      "ship": {
+        "deadlineMs": 14400000,
+        "ifUnanswered": "deny",
+        "escalate": {
+          "afterMs": 3600000,
+          "toClass": "owner"
+        }
+      }
+    },
+    "localChecks": true
+  }
+}

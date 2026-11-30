@@ -2,7 +2,8 @@
  * Rewrites `absent-corpus.digests.json`, `schedule-object.digests.json`,
  * `schedule-lanes.present.digests.json`, `plugins-strings.digests.json`,
  * `plugins-grants.present.digests.json`, `budget-period.present.digests.json`,
- * `models-price.present.digests.json` and `repositories.present.digests.json`.
+ * `models-price.present.digests.json`, `repositories.present.digests.json`,
+ * `authority.present.digests.json` and `authority.present.ir.json`.
  * Run it only for a deliberate emitter change, and append a delta note to this
  * directory's README:
  *
@@ -10,8 +11,10 @@
  */
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
+import { parseSpec } from "@crewhaus/spec";
 import { ABSENT_CORPUS } from "../../absent-corpus";
-import { compile } from "../../index";
+import { AUTHORITY_CLI, AUTHORITY_CORPUS } from "../../authority-corpus";
+import { compile, lower } from "../../index";
 import { PLUGINS_GRANTS_CORPUS, PLUGINS_STRINGS_CORPUS } from "../../plugins-corpus";
 import { REPOSITORIES_CORPUS } from "../../repositories-corpus";
 import { SCHEDULE_LANES_CORPUS, SCHEDULE_OBJECT_CORPUS } from "../../schedule-corpus";
@@ -40,6 +43,12 @@ export function corpusDigests(
   return all;
 }
 
+/** The cli agreement spec's lowered permissions: its own rules, the generated ones, the policy. */
+export function authorityPermissions(): unknown {
+  return (lower(parseSpec(AUTHORITY_CLI), { today: CORPUS_TODAY }) as { permissions?: unknown })
+    .permissions;
+}
+
 function write(name: string, corpus: Readonly<Record<string, string>>): void {
   const file = new URL(`./${name}`, import.meta.url);
   writeFileSync(file, `${JSON.stringify(corpusDigests(corpus), null, 2)}\n`);
@@ -54,4 +63,9 @@ if (import.meta.main) {
   write("budget-period.present.digests.json", BUDGET_PERIOD_CORPUS);
   write("models-price.present.digests.json", MODELS_PRICE_CORPUS);
   write("repositories.present.digests.json", REPOSITORIES_CORPUS);
+  write("authority.present.digests.json", AUTHORITY_CORPUS);
+  writeFileSync(
+    new URL("./authority.present.ir.json", import.meta.url),
+    `${JSON.stringify(authorityPermissions(), null, 2)}\n`,
+  );
 }

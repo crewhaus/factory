@@ -77,11 +77,13 @@ import {
   readOwnerSettings,
 } from "@crewhaus/access-control";
 import { DEPLOYMENT_ID_RE, PROTOCOL_ID } from "@crewhaus/control-contract";
+import { refreshOperatorRecord } from "@crewhaus/control-records";
 import {
   AREA_RUNTIMES,
   type RecoverCounts,
   activateDeployment,
   activationGates,
+  applyOperatorControl,
   currentLocalIdentity,
   homeAuthorizeActor,
   isServiceActor,
@@ -3791,6 +3793,28 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     },
     notificationsTick,
     delegations: controlService.delegations,
+    pauseForDeadline: async (harness) => {
+      const answer = await controlService.commands.submit(
+        {
+          kind: "controls.pause",
+          target: `home/harness/${harness.id}`,
+          ledger: { harness: harness.dir },
+          via: "home",
+          actor: "sys:scheduler",
+          body: { reason: "decision-deadline" },
+        },
+        async (receipt) => {
+          const answer = await applyOperatorControl(
+            { receipt, harnessDir: harness.dir, now },
+            { kind: "controls.pause", reason: "decision-deadline" },
+          );
+          return { settle: answer.settle, value: answer.line };
+        },
+      );
+      // Done only when the operator record says so, whoever paused it.
+      const read = refreshOperatorRecord(harness.dir);
+      return answer.ok && read.state === "present" && read.record.intake?.paused === true;
+    },
     projections: projectionsOf(areas).map((row) => row.projection),
     advisorItems:
       opts.advisorItems ??

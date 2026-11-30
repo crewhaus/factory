@@ -338,7 +338,11 @@ export function compileOutcome(spec: SpecFragment, variant: string): Outcome {
       return {
         kind: "compiled",
         files: new Map(emitted.files.map((f) => [f.path, f.content])),
-        warnings: [...collectCompileWarnings(parsed), ...lowered.warnings, ...emitted.warnings],
+        warnings: [
+          ...collectCompileWarnings(parsed, { emitAs: "cf-worker" }),
+          ...lowered.warnings,
+          ...emitted.warnings,
+        ],
       };
     }
     const result = compile(yamlText, { readme: false, today: CORPUS_TODAY });

@@ -972,6 +972,11 @@ export type SpecRepositoryBlocks = {
       readonly params?: unknown;
     };
   };
+  /**
+   * The agreement, as the IR carries it: `localChecks` is the owner's confirmed line "Runs
+   * your project's checks on this computer" (#517).
+   */
+  readonly permissions?: { readonly decisionPolicy?: { readonly localChecks?: true } };
 };
 
 /** What every `repositories`-sourced registrar receives. */
@@ -983,6 +988,11 @@ export type RepositoryBootConfig = {
   readonly intent?: NonNullable<SpecRepositoryBlocks["intent"]>;
   /** The model the acceptance check judges with; its own default when absent. */
   readonly judge?: { readonly model: string; readonly params?: unknown };
+  /**
+   * The owner confirmed that the checks may run on this computer when no sandbox backend
+   * is there. Carried only when the agreement says so.
+   */
+  readonly localChecks?: true;
 };
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -1043,6 +1053,9 @@ export function planRepositoryInits(
       ...(named[0] !== undefined ? { tokenEnv: named[0] } : {}),
       ...(blocks?.intent !== undefined ? { intent: blocks.intent } : {}),
       ...(judge !== undefined ? { judge } : {}),
+      ...(blocks?.permissions?.decisionPolicy?.localChecks === true
+        ? { localChecks: true as const }
+        : {}),
     };
     out.push({
       key: "repositories",

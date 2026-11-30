@@ -35,6 +35,7 @@ import {
   RECEIPT_VIA,
   type ReceiptVia,
   STORED_LOCAL_ACTOR_RE,
+  SYSTEM_ACTORS,
   type SupersedeReason,
   isId,
 } from "@crewhaus/control-contract";
@@ -214,6 +215,12 @@ export type DecisionClaim = {
   readonly decidedByPrincipal?: string;
   readonly decidedVia?: ReceiptVia;
   readonly always?: true;
+  /**
+   * The agreement's fallback decided it, and no person did: a deny, never a grant, with
+   * the system actor that applied it (`appliedBy`) and no `decidedByPrincipal`.
+   */
+  readonly resolvedBy?: "policy";
+  readonly appliedBy?: string;
 };
 
 /**
@@ -262,8 +269,19 @@ function isStoredPrincipal(value: unknown): boolean {
 export function parseDecisionClaim(
   record: Readonly<Record<string, unknown>>,
 ): DecisionClaim | string {
-  const { choice, decidedAt, decidedByPrincipal, decidedVia, always } = record;
+  const { choice, decidedAt, decidedByPrincipal, decidedVia, always, resolvedBy, appliedBy } =
+    record;
   if (choice !== "grant" && choice !== "deny") return "its choice is not grant or deny";
+  if (resolvedBy !== undefined) {
+    if (resolvedBy !== "policy") return "its resolvedBy is not policy";
+    if (choice !== "deny") return "a fallback only ever denies";
+    if (decidedByPrincipal !== undefined) return "a fallback names no decider";
+    if (!(SYSTEM_ACTORS as readonly unknown[]).includes(appliedBy)) {
+      return "its appliedBy is not a system actor";
+    }
+  } else if (appliedBy !== undefined) {
+    return "an appliedBy needs resolvedBy policy";
+  }
   if (typeof decidedAt !== "string") return "its decidedAt is not a string";
   if (decidedByPrincipal !== undefined && !isStoredPrincipal(decidedByPrincipal)) {
     return "its decidedByPrincipal is not a stored actor";
@@ -278,6 +296,9 @@ export function parseDecisionClaim(
     ...(typeof decidedByPrincipal === "string" ? { decidedByPrincipal } : {}),
     ...(decidedVia !== undefined ? { decidedVia: decidedVia as ReceiptVia } : {}),
     ...(always === true && choice === "grant" ? { always: true as const } : {}),
+    ...(resolvedBy === "policy"
+      ? { resolvedBy: "policy" as const, appliedBy: appliedBy as string }
+      : {}),
   };
 }
 
@@ -350,6 +371,8 @@ export function applyDecisionClaim(record: PendingApproval, claim: DecisionClaim
     decidedByPrincipal: _principal,
     decidedVia: _via,
     always: _always,
+    resolvedBy: _resolvedBy,
+    appliedBy: _appliedBy,
     ...rest
   } = record;
   return {
@@ -362,6 +385,9 @@ export function applyDecisionClaim(record: PendingApproval, claim: DecisionClaim
       : {}),
     ...(claim.decidedVia !== undefined ? { decidedVia: claim.decidedVia } : {}),
     ...(claim.always === true ? { always: true } : {}),
+    ...(claim.resolvedBy === "policy" && claim.appliedBy !== undefined
+      ? { resolvedBy: "policy" as const, appliedBy: claim.appliedBy }
+      : {}),
   };
 }
 

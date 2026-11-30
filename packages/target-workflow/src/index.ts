@@ -17,6 +17,7 @@ import {
   renderModelWiringFields,
   scopedModelWiringFragment,
 } from "@crewhaus/model-service";
+import { renderDecisionPolicyField } from "@crewhaus/permission-engine/authority";
 import {
   BuiltinToolError,
   type ResolvedTools,
@@ -854,7 +855,7 @@ function renderPermissionsFields(ir: IrWorkflowV0): string {
 function renderApprovalFields(ir: IrWorkflowV0, indent: string): string {
   return (
     `\n${indent}askMode: ${escapeJsonString(ir.permissions.askMode ?? "pause")},` +
-    `\n${indent}approvals: { store: __approvals, surface: "workflow-step" },`
+    `\n${indent}approvals: { store: __approvals, surface: "workflow-step"${renderDecisionPolicyField(ir)} },`
   );
 }
 

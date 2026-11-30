@@ -13,10 +13,14 @@
  *      graph's or a workflow's later loop). A run held before any of its loops was
  *      admitted is new work: the first loop of a crew or a graph is asked like any other.
  *   2. An open intake verdict admits.
- *   3. While paused, never while disabled, a loop that resumes a session is admitted
- *      once on a one-time grant waiting there only while that grant's park is the
- *      session's newest approval record and no user message is logged after it. The
- *      grant is unconsumed, inside the approval store's retention window, asked in this loop's
+ *   3. While paused, never while disabled, a loop that re-drives a granted call is
+ *      admitted once on that grant: the library that re-drives it names the approval
+ *      (`RunScope.redrives`, read with `currentRedrive`), the loop resumes that
+ *      approval's session, the grant's park is the session's newest approval record and
+ *      no user message is logged after it. Any other loop, a new message in that
+ *      conversation among them, is refused as paused, and a grant made where no re-drive
+ *      follows (from the CLI, or before a restart) runs once intake opens. The grant is
+ *      unconsumed, inside the approval store's retention window, asked in this loop's
  *      resume scope and not a standing ("always") allow; its record is the session's
  *      newest approval record (a tie, or another record whose time does not parse,
  *      admits neither); the session's log holds no user message later than the park (a
@@ -35,7 +39,7 @@ import { effectiveDecisionState } from "@crewhaus/control-contract";
 import { type IntakeVerdict, intakeRoot, intakeVerdict } from "@crewhaus/control-records";
 import { EXIT_CODES, type FailureReport, RunFailedError } from "@crewhaus/errors";
 import { type Logger, createLogger } from "@crewhaus/logging";
-import { isRunHeld } from "@crewhaus/run-context";
+import { currentRedrive, isRunHeld } from "@crewhaus/run-context";
 import {
   DEFAULT_ROOT_DIR,
   DEFAULT_TTL_DAYS,
@@ -167,8 +171,8 @@ function noUserMessageSince(sessionRoot: string, sessionId: string, parked: numb
 
 /**
  * Take the grant waiting in `sessionRoot` for a loop that resumes `sessionId` in
- * `resumeScope`, and answer whether there was one. A grant is taken when it is the
- * session's, asked in that scope (`recordInScope`), a one-time grant (never a standing
+ * `resumeScope` and re-drives the approval `redrives`, and answer whether there was one.
+ * A grant is taken when it is that approval, the session's, asked in that scope (`recordInScope`), a one-time grant (never a standing
  * "always" allow), inside the store's retention window (`DEFAULT_TTL_DAYS` from its
  * park, the store's own `get` rule), `granted` now, and not yet taken in this process,
  * and only while its park is the session's newest approval record (every other one of
@@ -180,14 +184,15 @@ function takeWaitingGrant(
   sessionRoot: string,
   sessionId: string,
   resumeScope: string,
+  redrives: string | undefined,
   take = true,
 ): boolean {
-  if (!SESSION_ID_RE.test(sessionId)) return false;
+  if (redrives === undefined || !SESSION_ID_RE.test(sessionId)) return false;
   const now = Date.now();
   const cutoff = now - DEFAULT_TTL_DAYS * MS_PER_DAY;
   const records = foldReadOnly(sessionRoot).records.filter((r) => r.sessionId === sessionId);
   for (const record of records) {
-    if (grantsSpent.has(record.id)) continue;
+    if (record.id !== redrives || grantsSpent.has(record.id)) continue;
     if (record.always === true || !recordInScope(record, resumeScope)) continue;
     const parked = Date.parse(record.createdAt);
     if (!Number.isFinite(parked) || parked < cutoff) continue;
@@ -274,6 +279,7 @@ export function admitLoop(
         sessionRoot() ?? DEFAULT_ROOT_DIR,
         resume.sessionId,
         ctx?.resumeScope ?? `session:${resume.sessionId}`,
+        currentRedrive(),
         take,
       ),
     sessionTarget: opts.sessionTarget,

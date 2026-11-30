@@ -324,6 +324,46 @@ describe("the choices", () => {
     expect(models({ choices: [choice("explode")] })).toEqual([]);
   });
 
+  test("the agreement's owner items offer an owner both choices, each going somewhere real", () => {
+    const owner = YOU({ class: "owner" });
+    const conflict = models(
+      {
+        kind: "policy-conflict",
+        band: "fix",
+        source: { kind: "producer", id: "conflict:0123456789abcdef" },
+        requiredClass: "owner",
+        choices: [
+          choice("keep-agreement", { needs: "owner", cliTwin: null, nullReason: "x" }),
+          choice("keep-setting", { needs: "owner", cliTwin: null }),
+        ],
+      },
+      owner,
+    );
+    const proposal = models(
+      {
+        kind: "authority-proposal",
+        band: "consider",
+        source: { kind: "producer", id: "growth:draft-0123456789abcdef" },
+        requiredClass: "owner",
+        choices: [
+          choice("apply", { needs: "owner", cliTwin: null, nullReason: "x" }),
+          choice("decline", { needs: "owner", cliTwin: null }),
+        ],
+      },
+      owner,
+    );
+    expect([...conflict, ...proposal].map((m) => [m.id, m.label, m.why])).toEqual([
+      ["keep-agreement", "Keep the agreement", null],
+      ["keep-setting", "Keep the setting", null],
+      ["apply", "Review the change", null],
+      ["decline", "Decline", null],
+    ]);
+    const href = (list: Model[], id: string) =>
+      (list.find((m) => m.id === id) as unknown as { href: string | null }).href;
+    expect(href(conflict, "keep-agreement")).toBe(screenHref(A, "setup/authority"));
+    expect(href(proposal, "apply")).toBe(screenHref(A, "setup/spec"));
+  });
+
   /** A closed list the contract declares, read from its source. */
   const contractList = (name: string): string[] => {
     const body = new RegExp(`export const ${name} = deepFreeze\\(\\[([^\\]]*)\\]`).exec(
@@ -728,8 +768,12 @@ describe("the acts beside the choices", () => {
       "utf8",
     );
     const defer = /DEFER_REASONS = [^[]*\[([^\]]*)\]/.exec(core)?.[1] ?? "";
+    // `policy-fallback` is the agreement's own reason, which no person gives.
     expect(acts.DEFER_REASONS.map((r: { value: string }) => r.value).sort()).toEqual(
-      [...defer.matchAll(/"([a-z-]+)"/g)].map((m) => m[1] as string).sort(),
+      [...defer.matchAll(/"([a-z-]+)"/g)]
+        .map((m) => m[1] as string)
+        .filter((reason) => reason !== "policy-fallback")
+        .sort(),
     );
   });
 

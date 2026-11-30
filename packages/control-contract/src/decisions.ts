@@ -42,6 +42,21 @@ export const IF_UNANSWERED = deepFreeze([
 
 export type IfUnanswered = (typeof IF_UNANSWERED)[number];
 
+/**
+ * The kinds of action a parked call can be, from reading to deciding how a harness is run.
+ * This package imports nothing, so it keeps its own frozen copy of tool-categories'
+ * `ACTION_CLASSES`; a test in `@crewhaus/permission-engine` holds the two equal.
+ */
+export const DECISION_ACTION_CLASSES = deepFreeze([
+  "research",
+  "draft",
+  "publish",
+  "ship",
+  "govern",
+] as const);
+
+export type DecisionActionClass = (typeof DECISION_ACTION_CLASSES)[number];
+
 type ReasonTable = ModuleField<"reasonCodes">;
 
 type EventsOf<T> = T extends unknown ? keyof T & string : never;
@@ -259,9 +274,15 @@ export type DecisionRecordView = {
   readonly delegation?: DecisionDelegation;
   /** Who ran the pass that applied a delegation rule. It decided nothing. */
   readonly appliedBy?: string;
-  /** A delegable decision's class of action. */
-  readonly actionClass?: "ship";
+  /**
+   * The call's class of action, stamped at park. A delegable decision (`dec_`) is always
+   * `ship`; a tool approval carries its tool's class, and is never delegable whatever it is.
+   */
+  readonly actionClass?: DecisionActionClass;
+  /** The policy revision of the agreement that stamped this record at park. */
   readonly agreementRevision?: string;
+  /** Set at park when the agreement's own allows, read alone, cover the call. */
+  readonly classAllows?: true;
   readonly requiredClass?: DecisionClass;
   readonly binding?: DecisionBinding;
   readonly bindingDigest?: string;

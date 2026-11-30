@@ -177,6 +177,7 @@ import {
 // tools on the edge). Imported via the `/tool-policy` SUBPATH so this offline
 // gate never drags the loop into the compiler-worker's CF bundle.
 import { partitionEdgeTools } from "@crewhaus/worker-runtime/tool-policy";
+import { withAuthority } from "./lower/authority";
 import { lowerBudgetPeriod } from "./lower/budget-period";
 import { lowerDelegation } from "./lower/delegation";
 import {
@@ -559,142 +560,182 @@ const compactsWithDefaults = (shape: string): UnwiredKey[] =>
 const PRICE_UNWIRED =
   "its loop does not take the model-wiring fragment, so its calls are priced with the installed table";
 
-const ACCEPTED_BUT_UNWIRED: Readonly<Partial<Record<Spec["target"], ReadonlyArray<UnwiredKey>>>> = {
-  workflow: [
-    unwired("continuity", "workflow", "the generated bundle prints the ignored-note comment"),
-    ...compactsWithDefaults("workflow"),
-  ],
-  graph: compactsWithDefaults("graph"),
-  pipeline: compactsWithDefaults("pipeline"),
-  // Loop contract 0.4 (Batch E, G23) — thredz is now emit-WIRED on
-  // channel + managed (connectThredz ported from the cli emitter), so their
-  // rows are gone; research + crew stay carried-with-note this batch.
-  research: [
-    unwired("thredz", "research", "the generated daemon prints the ignored-note comment"),
-    ...compactsWithDefaults("research"),
-  ],
-  // 0.5.0 — crew's row is DELETED, not silenced: thredz is emit-wired on crew
-  // now, with the per-role fan-out. The table's contract is that a row exists
-  // only while the shape really does ignore the block.
-  // 0.8.0 (design §3 / §8) — crew rejoins the table for `provability:`: the
-  // block parses and lowers onto IrCrewV0 so a crew spec can declare it today,
-  // but the orchestrator's final synthesis is not a completed turn the gate
-  // can wrap. Delete this row when crew-orchestrator exposes that seam
-  // (§12 item 2). `provability: off` is not a declaration (see specDeclares).
-  crew: [
-    unwired(
-      "provability",
-      "crew",
-      "the crew orchestrator's synthesis turn is not exposed to the gate yet, so no answer is verified and no proof bundle is written (design/0.8.0-provability-release.md §12 item 2)",
-    ),
-    ...compactsWithDefaults("crew"),
-    unwired("observability", "crew", "the crew bundle renders none of its settings", "0.9.0"),
-  ],
-  // Loop contract 0.4 (Batch F) — the `schedule:` block is now emit-WIRED on
-  // channel/managed/batch: each daemon arms its wake loop (channel + batch via
-  // durable-execution's `armSchedule`, managed via its per-tenant
-  // setInterval/cron wake in `renderScheduleWake`), so — per this table's
-  // delete-when-wired contract — schedule carries NO accepted-but-unwired row
-  // on any shape, in either form (the object, or the list of named lanes each
-  // daemon arms with `armScheduleLanes`, #514). channel + managed have no other
-  // unwired top-level keys, so they drop out of the table entirely; batch
-  // keeps only its continuity row.
-  // Managed `agent.tools`/`tool_config` are NESTED keys the then top-level-only
-  // ACCEPTED_BUT_UNWIRED mechanism did not track, matching how the other
-  // shapes' nested `agent.tools` were handled.
-  batch: [
-    unwired("continuity", "batch", "the generated bundle prints the ignored-note comment"),
-    ...compactsWithDefaults("batch"),
-  ],
-  // "Watch me" (design/watch-me.md §6.3) — the `watchme:` block is WIRED on
-  // cli (interpreter env stamp + target-cli bundle preamble) and channel
-  // (target-channel-bot's existing G26 env-stamp emitter), so neither shape
-  // lists it. managed carries the block parse+lower ONLY: its daemon has no
-  // watchme env stamp yet, so managed rejoins the table with the honest row
-  // below (delete it when target-managed's one-line `??=` stamp lands).
-  managed: [
-    unwired(
-      "watchme",
-      "managed",
-      "the managed daemon does not stamp CREWHAUS_WATCHME, so capture stays off until its loop wiring lands (design/watch-me.md §6.3)",
-    ),
-  ],
-  eval: [unwired("models.*.price", "eval", PRICE_UNWIRED, "0.9.0")],
-  voice: [
-    unwired("mcp_servers", "voice", "no MCP host is booted in the voice daemon"),
-    unwired("models.*.price", "voice", PRICE_UNWIRED, "0.9.0"),
-    unwired("tools", "voice", "the realtime voice loop does not register a tool catalog"),
-    unwired("tool_config", "voice", "the realtime voice loop does not register a tool catalog"),
-    unwired("continuity", "voice", "the generated daemon prints the ignored-note comment"),
-    ...compactionRows("voice", "the realtime voice loop does not compact"),
-    unwired(
-      "failure_taxonomy",
-      "voice",
-      "the realtime voice loop runs no recovery engine, so no failure is classified",
-      "0.9.0",
-    ),
-    unwired(
-      "permissions",
-      "voice",
-      "the realtime voice loop does not register a tool catalog, so no tool call reaches the rules",
-      "0.9.0",
-    ),
-  ],
-  browser: [
-    unwired("mcp_servers", "browser", "no MCP host is booted in the browser daemon"),
-    unwired("continuity", "browser", "the generated daemon prints the ignored-note comment"),
-    ...compactsWithDefaults("browser"),
-  ],
-  // shape-reach#7 — onchain / onchain-game run no agent loop yet (the
-  // emitters wire the chain adapter and trigger metadata only), so a tools:
-  // list registers nothing. Say so, the way voice does.
-  onchain: [
-    unwired("mcp_servers", "onchain", "no MCP host is booted in the onchain daemon"),
-    unwired("models.*.price", "onchain", "the onchain daemon runs no agent loop yet", "0.9.0"),
-    unwired(
-      "tools",
-      "onchain",
-      "the onchain daemon runs no agent loop yet, so nothing registers them",
-    ),
-    unwired("tool_config", "onchain", "the onchain daemon runs no agent loop yet"),
-    ...compactionRows("onchain", "the onchain daemon runs no agent loop yet"),
-    unwired("failure_taxonomy", "onchain", "the onchain daemon runs no agent loop yet", "0.9.0"),
-    unwired(
-      "permissions",
-      "onchain",
-      "the onchain daemon runs no agent loop yet, so no tool call reaches the rules",
-      "0.9.0",
-    ),
-  ],
-  "onchain-game": [
-    unwired("mcp_servers", "onchain-game", "no MCP host is booted in the onchain-game daemon"),
-    unwired(
-      "models.*.price",
-      "onchain-game",
-      "the onchain-game daemon runs no agent loop yet",
-      "0.9.0",
-    ),
-    unwired(
-      "tools",
-      "onchain-game",
-      "the onchain-game daemon runs no agent loop yet, so nothing registers them",
-    ),
-    unwired("tool_config", "onchain-game", "the onchain-game daemon runs no agent loop yet"),
-    ...compactionRows("onchain-game", "the onchain-game daemon runs no agent loop yet"),
-    unwired(
-      "failure_taxonomy",
-      "onchain-game",
-      "the onchain-game daemon runs no agent loop yet",
-      "0.9.0",
-    ),
-    unwired(
-      "permissions",
-      "onchain-game",
-      "the onchain-game daemon runs no agent loop yet, so no tool call reaches the rules",
-      "0.9.0",
-    ),
-  ],
-};
+/**
+ * The shapes whose loops park a tool call, so `permissions.decisions` reaches them, and
+ * which are told that a question's deadline does nothing yet: no loop parks a question
+ * (#517). voice, onchain and onchain-game carry a `permissions` row of their own.
+ */
+const DECISION_QUESTION_SHAPES: ReadonlyArray<Spec["target"]> = [
+  "cli",
+  "channel",
+  "managed",
+  "workflow",
+  "graph",
+  "crew",
+  "pipeline",
+  "research",
+  "batch",
+  "browser",
+];
+
+/** The table with each such shape's `permissions.decisions.questions` row appended. */
+function withDecisionQuestionRows(
+  table: Readonly<Partial<Record<Spec["target"], ReadonlyArray<UnwiredKey>>>>,
+): Readonly<Partial<Record<Spec["target"], ReadonlyArray<UnwiredKey>>>> {
+  const out: Partial<Record<Spec["target"], ReadonlyArray<UnwiredKey>>> = { ...table };
+  for (const shape of DECISION_QUESTION_SHAPES) {
+    out[shape] = [
+      ...(table[shape] ?? []),
+      ...["deadline", "if_unanswered"].map((leaf) =>
+        unwired(
+          `permissions.decisions.questions.${leaf}`,
+          shape,
+          "no loop parks a question yet, so a question's deadline and fallback apply to nothing",
+          "0.9.0",
+        ),
+      ),
+    ];
+  }
+  return out;
+}
+
+const ACCEPTED_BUT_UNWIRED: Readonly<Partial<Record<Spec["target"], ReadonlyArray<UnwiredKey>>>> =
+  withDecisionQuestionRows({
+    workflow: [
+      unwired("continuity", "workflow", "the generated bundle prints the ignored-note comment"),
+      ...compactsWithDefaults("workflow"),
+    ],
+    graph: compactsWithDefaults("graph"),
+    pipeline: compactsWithDefaults("pipeline"),
+    // Loop contract 0.4 (Batch E, G23) — thredz is now emit-WIRED on
+    // channel + managed (connectThredz ported from the cli emitter), so their
+    // rows are gone; research + crew stay carried-with-note this batch.
+    research: [
+      unwired("thredz", "research", "the generated daemon prints the ignored-note comment"),
+      ...compactsWithDefaults("research"),
+    ],
+    // 0.5.0 — crew's row is DELETED, not silenced: thredz is emit-wired on crew
+    // now, with the per-role fan-out. The table's contract is that a row exists
+    // only while the shape really does ignore the block.
+    // 0.8.0 (design §3 / §8) — crew rejoins the table for `provability:`: the
+    // block parses and lowers onto IrCrewV0 so a crew spec can declare it today,
+    // but the orchestrator's final synthesis is not a completed turn the gate
+    // can wrap. Delete this row when crew-orchestrator exposes that seam
+    // (§12 item 2). `provability: off` is not a declaration (see specDeclares).
+    crew: [
+      unwired(
+        "provability",
+        "crew",
+        "the crew orchestrator's synthesis turn is not exposed to the gate yet, so no answer is verified and no proof bundle is written (design/0.8.0-provability-release.md §12 item 2)",
+      ),
+      ...compactsWithDefaults("crew"),
+      unwired("observability", "crew", "the crew bundle renders none of its settings", "0.9.0"),
+    ],
+    // Loop contract 0.4 (Batch F) — the `schedule:` block is now emit-WIRED on
+    // channel/managed/batch: each daemon arms its wake loop (channel + batch via
+    // durable-execution's `armSchedule`, managed via its per-tenant
+    // setInterval/cron wake in `renderScheduleWake`), so — per this table's
+    // delete-when-wired contract — schedule carries NO accepted-but-unwired row
+    // on any shape, in either form (the object, or the list of named lanes each
+    // daemon arms with `armScheduleLanes`, #514). channel + managed have no other
+    // unwired top-level keys, so they drop out of the table entirely; batch
+    // keeps only its continuity row.
+    // Managed `agent.tools`/`tool_config` are NESTED keys the then top-level-only
+    // ACCEPTED_BUT_UNWIRED mechanism did not track, matching how the other
+    // shapes' nested `agent.tools` were handled.
+    batch: [
+      unwired("continuity", "batch", "the generated bundle prints the ignored-note comment"),
+      ...compactsWithDefaults("batch"),
+    ],
+    // "Watch me" (design/watch-me.md §6.3) — the `watchme:` block is WIRED on
+    // cli (interpreter env stamp + target-cli bundle preamble) and channel
+    // (target-channel-bot's existing G26 env-stamp emitter), so neither shape
+    // lists it. managed carries the block parse+lower ONLY: its daemon has no
+    // watchme env stamp yet, so managed rejoins the table with the honest row
+    // below (delete it when target-managed's one-line `??=` stamp lands).
+    managed: [
+      unwired(
+        "watchme",
+        "managed",
+        "the managed daemon does not stamp CREWHAUS_WATCHME, so capture stays off until its loop wiring lands (design/watch-me.md §6.3)",
+      ),
+    ],
+    eval: [unwired("models.*.price", "eval", PRICE_UNWIRED, "0.9.0")],
+    voice: [
+      unwired("mcp_servers", "voice", "no MCP host is booted in the voice daemon"),
+      unwired("models.*.price", "voice", PRICE_UNWIRED, "0.9.0"),
+      unwired("tools", "voice", "the realtime voice loop does not register a tool catalog"),
+      unwired("tool_config", "voice", "the realtime voice loop does not register a tool catalog"),
+      unwired("continuity", "voice", "the generated daemon prints the ignored-note comment"),
+      ...compactionRows("voice", "the realtime voice loop does not compact"),
+      unwired(
+        "failure_taxonomy",
+        "voice",
+        "the realtime voice loop runs no recovery engine, so no failure is classified",
+        "0.9.0",
+      ),
+      unwired(
+        "permissions",
+        "voice",
+        "the realtime voice loop does not register a tool catalog, so no tool call reaches the rules",
+        "0.9.0",
+      ),
+    ],
+    browser: [
+      unwired("mcp_servers", "browser", "no MCP host is booted in the browser daemon"),
+      unwired("continuity", "browser", "the generated daemon prints the ignored-note comment"),
+      ...compactsWithDefaults("browser"),
+    ],
+    // shape-reach#7 — onchain / onchain-game run no agent loop yet (the
+    // emitters wire the chain adapter and trigger metadata only), so a tools:
+    // list registers nothing. Say so, the way voice does.
+    onchain: [
+      unwired("mcp_servers", "onchain", "no MCP host is booted in the onchain daemon"),
+      unwired("models.*.price", "onchain", "the onchain daemon runs no agent loop yet", "0.9.0"),
+      unwired(
+        "tools",
+        "onchain",
+        "the onchain daemon runs no agent loop yet, so nothing registers them",
+      ),
+      unwired("tool_config", "onchain", "the onchain daemon runs no agent loop yet"),
+      ...compactionRows("onchain", "the onchain daemon runs no agent loop yet"),
+      unwired("failure_taxonomy", "onchain", "the onchain daemon runs no agent loop yet", "0.9.0"),
+      unwired(
+        "permissions",
+        "onchain",
+        "the onchain daemon runs no agent loop yet, so no tool call reaches the rules",
+        "0.9.0",
+      ),
+    ],
+    "onchain-game": [
+      unwired("mcp_servers", "onchain-game", "no MCP host is booted in the onchain-game daemon"),
+      unwired(
+        "models.*.price",
+        "onchain-game",
+        "the onchain-game daemon runs no agent loop yet",
+        "0.9.0",
+      ),
+      unwired(
+        "tools",
+        "onchain-game",
+        "the onchain-game daemon runs no agent loop yet, so nothing registers them",
+      ),
+      unwired("tool_config", "onchain-game", "the onchain-game daemon runs no agent loop yet"),
+      ...compactionRows("onchain-game", "the onchain-game daemon runs no agent loop yet"),
+      unwired(
+        "failure_taxonomy",
+        "onchain-game",
+        "the onchain-game daemon runs no agent loop yet",
+        "0.9.0",
+      ),
+      unwired(
+        "permissions",
+        "onchain-game",
+        "the onchain-game daemon runs no agent loop yet, so no tool call reaches the rules",
+        "0.9.0",
+      ),
+    ],
+  });
 
 /**
  * Whether the spec MEANINGFULLY declares `path` — i.e. the key is present
@@ -786,8 +827,18 @@ export function unwiredRows(
  * notices that depend on the spec alone. Exported so `crewhaus lint` reports
  * them too, rather than saying "clean" for a spec `compile --strict` refuses.
  */
-export function collectCompileWarnings(spec: Spec): ReadonlyArray<CompileWarning> {
-  const out = unwiredWarnings(spec, ACCEPTED_BUT_UNWIRED[spec.target] ?? []);
+export function collectCompileWarnings(
+  spec: Spec,
+  opts: { readonly emitAs?: "cf-worker" } = {},
+): ReadonlyArray<CompileWarning> {
+  const out = unwiredWarnings(
+    spec,
+    (ACCEPTED_BUT_UNWIRED[spec.target] ?? []).filter(
+      // A Cloudflare Worker meets a construction row by how it runs (every ask refused),
+      // so a setting the shape's own loop leaves unused is met there, not ignored.
+      (row) => opts.emitAs !== "cf-worker" || !edgeConstructed(row.path),
+    ),
+  );
   // #514 — on pipeline, the eval entry `--with-eval-harness` builds reads
   // `permissions.ask_mode`; the pipeline REPL asks a person at its prompt, the
   // runtime's default. Informational: an ask always reaches a person.
@@ -1844,6 +1895,13 @@ function cfWorkerRows(shape: Spec["target"]): UnwiredKey[] {
   ).map((entry) => cfWorkerRow(shape as CfWorkerShape, entry));
 }
 
+/** Whether the edge allow-list says a Worker meets `path` by how it runs. */
+function edgeConstructed(path: string): boolean {
+  return CF_WORKER_ENFORCED_KEYS.some(
+    (row) => row.path === path && row.enforcedBy === "construction",
+  );
+}
+
 /** One warning per concrete path a lowered IR declares a setting the edge does not read at. */
 function cfWorkerUnreadWarnings(ir: IrNode): CompileWarning[] {
   return CF_WORKER_UNREAD.filter((entry) =>
@@ -1918,6 +1976,196 @@ export const CF_WORKER_ENFORCED_KEYS: ReadonlyArray<CfWorkerEnforcedKey> = Objec
     path: "permissions.ask_mode",
     enforcedBy: "construction",
     how: "every ask is refused on a worker, whatever ask_mode says: deny's behaviour, and the safe reading of pause, since a worker has no store to park a call in",
+  },
+  {
+    path: "permissions.authority.preset",
+    enforcedBy: "config",
+    how: "CONFIG.permissions.rules: the agreement's classes lower into ordinary rules after the spec's own, decided before every tool call",
+  },
+  {
+    path: "permissions.authority.classes.research.policy",
+    enforcedBy: "config",
+    how: "CONFIG.permissions.rules: the agreement's classes lower into ordinary rules after the spec's own, decided before every tool call",
+  },
+  {
+    path: "permissions.authority.classes.research.sources",
+    enforcedBy: "config",
+    how: "CONFIG.permissions.rules: the agreement's classes lower into ordinary rules after the spec's own, decided before every tool call",
+  },
+  {
+    path: "permissions.authority.classes.draft.policy",
+    enforcedBy: "config",
+    how: "CONFIG.permissions.rules: the agreement's classes lower into ordinary rules after the spec's own, decided before every tool call",
+  },
+  {
+    path: "permissions.authority.classes.draft.commands",
+    enforcedBy: "construction",
+    how: "a worker carries no command-line tool, so a listed command writes no rule there",
+  },
+  {
+    path: "permissions.authority.classes.publish.policy",
+    enforcedBy: "config",
+    how: "CONFIG.permissions.rules: the agreement's classes lower into ordinary rules after the spec's own, decided before every tool call",
+  },
+  {
+    path: "permissions.authority.classes.publish.destinations",
+    enforcedBy: "config",
+    how: "CONFIG.permissions.rules: the agreement's classes lower into ordinary rules after the spec's own, decided before every tool call",
+  },
+  {
+    path: "permissions.authority.classes.ship.policy",
+    enforcedBy: "config",
+    how: "CONFIG.permissions.rules: the agreement's classes lower into ordinary rules after the spec's own, decided before every tool call",
+  },
+  {
+    path: "permissions.authority.classes.govern.policy",
+    enforcedBy: "config",
+    how: "CONFIG.permissions.rules: the agreement's classes lower into ordinary rules after the spec's own, decided before every tool call",
+  },
+  {
+    path: "permissions.authority.tools.*",
+    enforcedBy: "config",
+    how: "CONFIG.permissions.rules: the agreement's classes lower into ordinary rules after the spec's own, decided before every tool call",
+  },
+  {
+    path: "permissions.authority.classes.draft.checks_on",
+    enforcedBy: "construction",
+    how: "a worker runs no project checks, in a sandbox or on any computer, so where they may run changes nothing there",
+  },
+  {
+    path: "permissions.authority.classes.ship.decided_by",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no call parks for anyone to decide, and who would decide it changes nothing",
+  },
+  {
+    path: "permissions.decisions.deadline",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.if_unanswered",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.escalate.after",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.escalate.to",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.research.deadline",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.draft.deadline",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.publish.deadline",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.ship.deadline",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.govern.deadline",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.research.if_unanswered",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.draft.if_unanswered",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.publish.if_unanswered",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.ship.if_unanswered",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.govern.if_unanswered",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.research.escalate.after",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.draft.escalate.after",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.publish.escalate.after",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.ship.escalate.after",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.govern.escalate.after",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.research.escalate.to",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.draft.escalate.to",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.publish.escalate.to",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.ship.escalate.to",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.per_class.govern.escalate.to",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.questions.deadline",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
+  },
+  {
+    path: "permissions.decisions.questions.if_unanswered",
+    enforcedBy: "construction",
+    how: "a worker refuses every ask, so no decision waits for a deadline, a fallback or an escalation",
   },
   {
     path: "permissions.delegation.max_days",
@@ -6517,7 +6765,9 @@ export function lowerWithWarnings(
     throw err;
   }
   const ctx = createLowerContext(expanded, opts);
-  const ir = lowerWithContext(expanded, ctx);
+  const lowered = lowerWithContext(expanded, ctx);
+  // The agreement's classes become rules after the spec's own; absent, the IR is untouched.
+  const ir = withAuthority(lowered, expanded, toolSitesOf(lowered));
   noteSelfJudge(expanded, ir, ctx);
   assertDeclaredPricesNameOneModel(ir);
   return { ir, warnings: ctx.warnings };

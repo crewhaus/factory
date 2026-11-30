@@ -34,9 +34,12 @@ import { closeSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdir, readdir, stat, unlink } from "node:fs/promises";
 import { basename, dirname, relative, resolve } from "node:path";
 import {
+  type DecisionActionClass,
   type DecisionBinding,
   type DecisionClass,
+  type DecisionEscalation,
   SESSION_ID_RE as ID_REGEX,
+  type IfUnanswered,
   type ReceiptVia,
   type RunStarter,
   type SupersedeReason,
@@ -921,6 +924,26 @@ export type PendingApproval = {
   readonly consumedByRun?: string;
   /** When it was ended before it was decided or spent, for a reason a log line records. */
   readonly expiredAt?: string;
+  // ---- 0.9.0 (#517) — the agreement's stamps at park, all OPTIONAL. ----
+  /** The call's class of action: its tool's, as the agreement or the tool's row places it. */
+  readonly actionClass?: DecisionActionClass;
+  /**
+   * The decision's deadline, stamped only with a fallback the agreement declares for it:
+   * a deadline with no fallback means it waits.
+   */
+  readonly expiresAt?: string;
+  /** What it becomes when nobody answers by its deadline (`expiresAt`, or a later `deferredUntil`). */
+  readonly ifUnanswered?: IfUnanswered;
+  /** When, and to whom, it is escalated if it still waits. */
+  readonly escalation?: DecisionEscalation;
+  /** The policy revision of the agreement that stamped it. */
+  readonly agreementRevision?: string;
+  /** The agreement's own allows, read alone, cover the call. */
+  readonly classAllows?: true;
+  /** Set when the agreement's fallback decided it: no person did. */
+  readonly resolvedBy?: "policy";
+  /** The system actor that applied the fallback. It decided nothing. */
+  readonly appliedBy?: string;
 };
 
 /**
@@ -1152,6 +1175,7 @@ export function createPendingApprovalStore(
     supersede: writer.supersede,
     defer: writer.defer,
     consume: writer.consume,
+    applyFallback: writer.applyFallback,
     supersedeRun: writer.supersedeRun,
 
     async get(
@@ -1236,6 +1260,8 @@ export {
   type DeferAnswer,
   type DeferRequest,
   DEFER_REASONS,
+  type FallbackAnswer,
+  type FallbackRequest,
   SUPERSEDE_REASONS,
   type SupersedeAnswer,
   type SupersedeRequest,
