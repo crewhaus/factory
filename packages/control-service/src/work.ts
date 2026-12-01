@@ -29,6 +29,7 @@ import {
   MACHINES,
   type ReceiptEffect,
   type ReceiptVia,
+  type WorkAcceptRequest,
   type WorkAssessment,
   type WorkCreateRequest,
   type WorkDeclineRequest,
@@ -313,20 +314,40 @@ export function workCommands(ports: WorkSourcePorts = {}) {
       };
     },
 
-    /** `work.accept`: a person accepts a proposal; it is up next. */
-    accept(head: WorkHead, caller: WorkCaller, wi: string): WorkPlan {
+    /**
+     * `work.accept`: a person accepts a proposal at the revision they were shown; it is up
+     * next. The accept endorses that revision only, so any other is refused `stale_revision`.
+     */
+    accept(head: WorkHead, caller: WorkCaller, wi: string, body: WorkAcceptRequest): WorkPlan {
       if (!mayMove(caller.role, "accept")) return forbidden(caller, "accept");
       const item = itemOf(head, wi);
       if (isRefusal(item)) return { ok: false, refusal: item };
       if (item.state !== "proposed") {
         return stateRefusal(item, "not_proposed", "Only a proposed item is accepted.");
       }
+      const expect = (body as { readonly expect?: unknown } | undefined)?.expect;
+      if (typeof expect !== "number" || !Number.isSafeInteger(expect) || expect < 1) {
+        return refused(
+          "invalid",
+          "invalid_field",
+          "Name the revision you read (expect): an accept endorses that revision only.",
+          { field: "expect" },
+        );
+      }
+      if (expect !== item.rev) {
+        return refused(
+          "precondition_failed",
+          "stale_revision",
+          `This item is at revision ${item.rev}; read it again before you change it.`,
+          { current: item.rev },
+        );
+      }
       return {
         ok: true,
         effect: async (receipt) =>
           settled(
             head,
-            await storeOf(head).transition(wi, "open", {}, workActorFor(receipt, caller)),
+            await storeOf(head).transition(wi, "open", { expect }, workActorFor(receipt, caller)),
           ),
       };
     },

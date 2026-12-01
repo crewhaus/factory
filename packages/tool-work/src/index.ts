@@ -18,8 +18,9 @@
  * decline or cancel, never rewrite an accepted item, and never claim an operator's or an
  * API caller's source: the store refuses each (`WORK_ACTOR_RULES`). Only the owner's
  * policy (`tool_config.work.accept`, through {@link registerWorkConfig}) lets the runtime
- * accept a proposal of a listed kind, and never a feature or a speculative proposal with
- * nothing observed.
+ * accept a proposal of a listed kind, and a feature or a speculative proposal only when its
+ * observed evidence quotes a person's own message exactly, from a conversation a person
+ * started outside the proposing run's family (`verifiedObservedEvidence`).
  *
  * ## One work list per harness, never per tenant
  *
@@ -139,8 +140,10 @@ function actorOf(rc: RunContext | undefined): WorkActor {
 
 /**
  * Who proposes, for the accept policy's evidence check: the top run (a sub-agent proposes
- * as the run it belongs to), its session and the run it continues. A run with no canonical
- * id proposes as nobody, so none of its own records can count as evidence.
+ * as the run it belongs to), the session the call ran in and the run it continues. Their
+ * whole family is never evidence; what counts is a person's message, quoted exactly, from
+ * a run a person started outside it. A run with no canonical id proposes as nobody, so
+ * nothing counts for it.
  */
 function proposerOf(rc: RunContext | undefined): Proposer | undefined {
   const top = rc?.parent ?? rc?.runId;
@@ -227,7 +230,7 @@ function assessmentText(a: WorkAssessment): string {
     lines.push(`${heading}:`);
     for (const e of list) {
       lines.push(
-        `- (${evidenceWords(e)}, ${e.kind}${e.ref !== undefined ? `, ${e.ref}` : ""}) ${e.note}`,
+        `- (${evidenceWords(e)}, ${e.kind}${e.ref !== undefined ? `, ${e.ref}` : ""}${e.quote !== undefined ? `, quoting "${e.quote}"` : ""}) ${e.note}`,
       );
     }
   }
@@ -281,7 +284,22 @@ const evidenceInput = z
       "inferred",
       "simulated",
     ]),
-    ref: z.string().min(1).max(500).optional(),
+    ref: z
+      .string()
+      .min(1)
+      .max(500)
+      .optional()
+      .describe(
+        "Where it can be checked. To quote a person, name their message as session:<session id>#<line>, the line as EventQuery numbers it.",
+      ),
+    quote: z
+      .string()
+      .min(1)
+      .max(500)
+      .optional()
+      .describe(
+        "A person's words, copied exactly from the message ref names (at least 12 characters to count for the owner's policy).",
+      ),
     note: z.string().min(1).max(2048),
     observedAt: z.string().optional(),
   })
@@ -545,7 +563,7 @@ export function createWorkTools(deps: WorkToolsDeps = {}): {
   const workPropose = buildTool({
     name: "WorkPropose",
     description:
-      "Propose work for this harness. A person (or the owner's policy) decides whether it is accepted. Say why it matters (basis) and, for a feature, what happens if nothing is done. Label evidence honestly: observed, reported, or hypothesis — a guess or a simulated reaction is a hypothesis, never a request. Proposing the same source again returns the existing item.",
+      "Propose work for this harness. A person (or the owner's policy) decides whether it is accepted. Say why it matters (basis) and, for a feature, what happens if nothing is done. Label evidence honestly: observed, reported, or hypothesis — a guess or a simulated reaction is a hypothesis, never a request. The owner's policy accepts a feature or a speculative proposal on its own only when observed evidence quotes a person's own message exactly, by session and line, from a conversation a person started that is not this run's. Proposing the same source again returns the existing item.",
     inputSchema: proposeInput,
     readOnly: false,
     destructive: false,

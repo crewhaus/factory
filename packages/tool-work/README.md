@@ -46,17 +46,23 @@ tool_config:
       weights: { evidence: 3, cost: 2, fit: 1 }   # each 0 to 10
 ```
 
-`accept` never accepts a feature, or a proposal of any kind whose basis is speculative, with
-nothing observed: it waits for a person. Evidence counts as observed only when this harness's
-own records hold what it names: another run of this harness (`run_…`), a session of this
-harness (`session:<id>`), or a work item a person or the system adopted from a Thredz task or
-a GitHub issue (`wi_…`). A label alone never counts. Neither does a reference to the
-proposer's own runs: a sub-agent proposes as its top run, and that run, the runs it continues
-or shares a root with, the runs that belong to it, its session and every run of that session
-are all its own. A run or session reference counts only when the proposing run has a row in
-the runs ledger. Without
-`ranking.weights`, items rank by priority, then age. Every leaf under `tool_config` is out of
-the optimizer's reach.
+`accept` accepts a feature, or a proposal of any kind whose basis is speculative, on its own
+only when observed evidence quotes a person's own message exactly. The evidence names the
+message as `ref: session:<session id>#<line>` (the line as `EventQuery` numbers it) and
+carries the person's words in `quote`, at least 12 characters, copied character for character.
+The message must be one a person typed, at the top level of a run a person started through
+Home, the CLI (`crewhaus runs create`) or Slack (a linked member), and that run must be outside
+the proposer's family: its top run, the runs it continues or shares a root or a session with,
+the runs that belong to it, and every sub-agent session any of them started. A run's own
+conversation, a sub-agent's, a tool result, a harness turn, a service- or system-started run
+and a work item's own run (its first message is composed by the runtime) never count, and
+neither does a label, a run reference or an adopted item on its own: those are evidence for
+people to read. Anything else waits for a person.
+
+This proves a person said those words, not that they justify the proposal.
+
+Without `ranking.weights`, items rank by priority, then age. Every leaf under `tool_config` is
+out of the optimizer's reach.
 
 ## Delivering work as pull requests
 
@@ -96,9 +102,10 @@ tool_config:
   person's decision, with the counts), the base (rebased onto, and checked again), the checks
   for that exact commit, what leaves (a credential of the harness, a credential-shaped token,
   or text from a source whose words do not leave in a commit refuses it, naming the file and
-  the line; the item's own words may be repeated: what a person or a service wrote, and the
-  title, goal and criteria a person or a service saw when it opened, accepted or reopened the
-  item; adopted text (an issue, a Thredz task or a continuity goal, whoever adopted it), and
+  the line; the item's own words may be repeated: what a person or a service wrote, the title,
+  goal and criteria of the revision a person's accept names (an accept names the revision it
+  was shown, and endorses that one only), and those of the revision a person or a service
+  opened the item with or a person reopened it at; adopted text (an issue, a Thredz task or a continuity goal, whoever adopted it), and
   text a run or a tool wrote into the item, never counts as those), and the acceptance check:
   deterministic criteria first (`check: <name>`), then a judge over the item's criteria and,
   when the spec declares one, its `intent:`. The criteria the judge reads are classified at

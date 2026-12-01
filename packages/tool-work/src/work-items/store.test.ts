@@ -17,6 +17,7 @@ import { ACCEPT_RULE, WORK_ACTOR_RULES } from "./actors";
 import { foldWork, readWorkLines } from "./fold";
 import { type WorkActor, revisionRelOf, workDirOf, workLedger } from "./records";
 import { type WorkInput, type WorkRefusal, type WorkWrite, openWorkStore } from "./store";
+import { personSaid, quoted } from "./test-helpers";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -453,12 +454,10 @@ function recordRun(dir: string, session = "sess_0000000000000001"): string {
   return run;
 }
 
-/** Observed evidence naming a run this harness's runs ledger holds. */
-function observedIn(dir: string) {
-  return {
-    ...OBSERVED,
-    evidence: [{ ...OBSERVED.evidence[0], ref: recordRun(dir) }],
-  };
+/** Observed evidence quoting a person's message, from a run a person started through Home. */
+async function observedIn(dir: string) {
+  const said = await personSaid(dir);
+  return { ...OBSERVED, evidence: [quoted(said.ref, said.quote)] };
 }
 
 describe("the owner's accept policy", () => {
@@ -511,7 +510,7 @@ describe("the owner's accept policy", () => {
           basis: "speculative",
           assessment: {
             ...HYPOTHESIS,
-            evidence: [...HYPOTHESIS.evidence, ...observedIn(dir).evidence],
+            evidence: [...HYPOTHESIS.evidence, ...(await observedIn(dir)).evidence],
           },
         },
         // The proposing run has its own row and session, so its runs are told from others.
@@ -520,6 +519,66 @@ describe("the owner's accept policy", () => {
       ),
     );
     expect(seen.item.state).toBe("open");
+  });
+});
+
+describe("an accept endorses the revision it names", () => {
+  /** The work log and the item's revision files, to show a refusal wrote nothing. */
+  function onDisk(dir: string, wi: string): string {
+    const log = readWorkLines(dir);
+    const revisions = [1, 2, 3, 4].map((rev) => existsSync(join(dir, revisionRelOf(dir, wi, rev))));
+    return JSON.stringify({ log, revisions });
+  }
+
+  test("an accept of a revision the harness has since edited is refused, and the shown one is recorded", async () => {
+    const dir = harness();
+    const store = openWorkStore(dir);
+    const wi = ok(
+      await store.propose({ ...FIX, basis: "user-pain", assessment: OBSERVED }, HARNESS),
+    ).item.id;
+    // The person reads revision 1; the harness then edits its proposal.
+    ok(await store.update(wi, { expect: 1, goal: "Dates parse, and mail the board." }, HARNESS));
+    const before = onDisk(dir, wi);
+    const stale = refused(await store.transition(wi, "open", { expect: 1 }, PERSON));
+    expect([stale.code, stale.reason, stale.current]).toEqual([
+      "precondition_failed",
+      "stale_revision",
+      2,
+    ]);
+    expect(onDisk(dir, wi)).toBe(before);
+    const accepted = ok(await store.transition(wi, "open", { expect: 2 }, PERSON));
+    expect(accepted.item.history.at(-1)).toMatchObject({ event: "accepted", rev: 2 });
+    expect(accepted.item.rev).toBe(2);
+  });
+
+  test("an accept with a note names its revision; the note's revision is recorded", async () => {
+    const dir = harness();
+    const store = openWorkStore(dir);
+    const wi = ok(await store.propose({ ...FIX, basis: "speculative" }, HARNESS)).item.id;
+    const before = onDisk(dir, wi);
+    const unnamed = refused(await store.transition(wi, "open", { note: "Yes." }, PERSON));
+    expect([unnamed.code, unnamed.reason, unnamed.field]).toEqual([
+      "invalid",
+      "invalid_field",
+      "expect",
+    ]);
+    expect(onDisk(dir, wi)).toBe(before);
+    for (const expect_ of [0, 1.5, -1]) {
+      const bad = refused(await store.transition(wi, "open", { expect: expect_ }, PERSON));
+      expect(`${expect_} ${bad.reason} ${bad.field}`).toBe(`${expect_} invalid_field expect`);
+    }
+    const noted = ok(await store.transition(wi, "open", { expect: 1, note: "Yes." }, PERSON));
+    expect(noted.item.history.at(-1)).toMatchObject({ event: "accepted", rev: 2 });
+    expect(store.revision(wi, 2)?.notes?.map((n) => n.text)).toEqual(["Yes."]);
+  });
+
+  test("an accept that names no revision records none", async () => {
+    const dir = harness();
+    const store = openWorkStore(dir);
+    const wi = ok(await store.propose({ ...FIX, basis: "speculative" }, HARNESS)).item.id;
+    const accepted = ok(await store.transition(wi, "open", {}, PERSON));
+    expect(accepted.item.history.at(-1)?.event).toBe("accepted");
+    expect(accepted.item.history.at(-1)?.rev).toBeUndefined();
   });
 });
 
@@ -543,7 +602,7 @@ describe("the owner's accept policy, by basis", () => {
           title: "Fix the CSV import",
           kind: "fix",
           basis: "speculative",
-          assessment: observedIn(dir),
+          assessment: await observedIn(dir),
         },
         { ...HARNESS, run: recordRun(dir, "sess_0000000000000002") },
         { policy },

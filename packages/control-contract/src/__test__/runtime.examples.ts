@@ -75,4 +75,5 @@ export const EXAMPLES = {
   workList: { items: [ITEM], snapshotAt: CURSOR },
   workRankRequest: { below: mintId("wi"), scope: "similar" },
   workUpdateRequest: { expect: 1, note: "Moved up after the outage." },
+  workAcceptRequest: { expect: 2 },
 };

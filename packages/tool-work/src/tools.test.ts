@@ -1,10 +1,10 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createIsolatedContext } from "@crewhaus/agent-context-isolation";
 import type { BoundaryResult, TrustOrigin } from "@crewhaus/boundary-classifier";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
-import { append, runsLedger } from "@crewhaus/control-records";
 import { createRunContext } from "@crewhaus/run-context";
 import { buildTenant, withTenant } from "@crewhaus/tenancy";
 import * as main from "./index";
@@ -21,6 +21,16 @@ import {
 } from "./index";
 import * as workItems from "./work-items/index";
 import { type WorkActor, openWorkStore } from "./work-items/index";
+import {
+  HOME,
+  PERSON_LINE,
+  personSaid,
+  quoted,
+  recordRow,
+  sessionId,
+  sessionsDir,
+  writeLog,
+} from "./work-items/test-helpers";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -403,43 +413,84 @@ describe("writes through the tools", () => {
 });
 
 describe("WorkPropose's accept policy and the proposer's own records", () => {
-  test("a sub-agent proposes as its top run: citing that run or its session is not evidence", async () => {
+  /** Propose a feature with this evidence, from this context; answers its state. */
+  async function proposeFrom(
+    tools: ReturnType<typeof createWorkTools>,
+    evidence: readonly Record<string, unknown>[],
+    runContext: ReturnType<typeof createRunContext>,
+  ): Promise<string> {
+    return JSON.parse(
+      String(
+        await tools.workPropose.execute(
+          {
+            title: "Export the ledger",
+            kind: "feature",
+            basis: "user-pain",
+            assessment: { ...OBSERVED, evidence, doNothing: "People copy rows by hand." },
+          },
+          { runContext },
+        ),
+      ),
+    ).state;
+  }
+
+  test("a sub-agent's session belongs to its top run: citing it, or a sibling's, is not evidence", async () => {
     const dir = harness();
     registerWorkConfig({ accept: ["feature"] });
     const tools = createWorkTools({ harnessDir: dir, classify: countingClassifier().classify });
     const top = mintRunId();
-    const session = "sess_00000000000000aa";
-    append(runsLedger(dir), {
-      id: top,
-      state: "running",
-      at: new Date().toISOString(),
-      trigger: { kind: "cli" },
-      session,
-    });
-    mkdirSync(join(dir, ".crewhaus", "sessions"), { recursive: true });
-    writeFileSync(join(dir, ".crewhaus", "sessions", `${session}.jsonl`), "{}\n");
-    // A sub-agent's context: its own run id, the top run as parent, the same session.
-    const child = createRunContext({ runId: mintRunId(), sessionId: session, parent: top });
-    const propose = async (ref: string) =>
-      JSON.parse(
-        String(
-          await tools.workPropose.execute(
-            {
-              title: `Export ${ref}`,
-              kind: "feature",
-              basis: "user-pain",
-              assessment: {
-                ...OBSERVED,
-                evidence: [{ label: "observed", kind: "observed-usage", ref, note: "Seen." }],
-                doNothing: "People copy rows by hand.",
-              },
-            },
-            { runContext: child },
-          ),
+    const session = sessionId();
+    recordRow(dir, top, { trigger: HOME, session });
+    await writeLog(dir, session, [PERSON_LINE], top);
+    const topRc = createRunContext({ runId: top, sessionId: session });
+    // Sub-agents as the runtime spawns them: a fresh run and session each, logging in the
+    // parent's session directory, with no row of their own.
+    const parent = { runContext: topRc, sessionRootDir: sessionsDir(dir) } as unknown as Parameters<
+      typeof createIsolatedContext
+    >[0];
+    const a = await createIsolatedContext(parent, { name: "a", instructions: "Look.", tools: [] });
+    const b = await createIsolatedContext(parent, { name: "b", instructions: "Look.", tools: [] });
+    try {
+      expect(a.runContext.parent).toBe(top);
+      for (const child of [a, b]) await child.eventLog.append(PERSON_LINE);
+      const cite = (sid: string) => [quoted(`session:${sid}#1`), quoted(`session:${sid}`)];
+      // The top run cites its sub-agent's session; a sub-agent cites a sibling's.
+      expect(await proposeFrom(tools, cite(a.sessionId), topRc)).toBe("proposed");
+      expect(await proposeFrom(tools, cite(b.sessionId), a.runContext)).toBe("proposed");
+      // A sub-agent cites its top run, or the top run's session.
+      expect(await proposeFrom(tools, [quoted(`run:${top}`)], a.runContext)).toBe("proposed");
+      expect(await proposeFrom(tools, cite(session), a.runContext)).toBe("proposed");
+      // A person's message from a run outside the family counts, from either.
+      const said = await personSaid(dir);
+      expect(await proposeFrom(tools, [quoted(said.ref)], a.runContext)).toBe("open");
+      expect(await proposeFrom(tools, [quoted(said.ref)], topRc)).toBe("open");
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+});
+
+describe("WorkGet shows a quote with the message it names", () => {
+  test("the quote follows the ref in the assessment", async () => {
+    const dir = harness();
+    const tools = createWorkTools({ harnessDir: dir, classify: countingClassifier().classify });
+    const ref = `session:${sessionId()}#4`;
+    const { work } = JSON.parse(
+      String(
+        await tools.workPropose.execute(
+          {
+            title: "Export the ledger",
+            kind: "fix",
+            basis: "user-pain",
+            assessment: { ...OBSERVED, evidence: [quoted(ref)] },
+          },
+          { runContext: rcFor() },
         ),
-      ).state;
-    expect(await propose(`run:${top}`)).toBe("proposed");
-    expect(await propose(`session:${session}`)).toBe("proposed");
+      ),
+    );
+    const shown = String(await tools.workGet.execute({ work }, { runContext: rcFor() }));
+    expect(shown).toContain(`${ref}, quoting "export the quarterly ledger as CSV")`);
   });
 });
 

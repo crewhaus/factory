@@ -151,7 +151,7 @@ describe("each work command writes one receipt and one line naming it", () => {
         wi,
         () => work.update(head, PERSON, wi, { expect: 1, note: "Seen twice today." }),
       ],
-      ["work.accept", p1, () => work.accept(head, PERSON, p1)],
+      ["work.accept", p1, () => work.accept(head, PERSON, p1, { expect: 1 })],
       ["work.decline", p2, () => work.decline(head, PERSON, p2, { reason: "not-now" })],
       ["work.reopen", p2, () => work.reopen(head, PERSON, p2)],
       ["work.rank", wi, () => work.rank(head, PERSON, wi, { below: p1, scope: "item" })],
@@ -206,8 +206,14 @@ describe("each work command writes one receipt and one line naming it", () => {
         1,
       ],
       [work.update(head, PERSON, wi, { expect: 1 }), "invalid nothing_to_change"],
-      [work.accept(head, PERSON, wi), "conflict not_proposed", "open"],
-      [work.accept(head, SERVICE, p), "forbidden human_only"],
+      [work.accept(head, PERSON, wi, { expect: 1 }), "conflict not_proposed", "open"],
+      [work.accept(head, SERVICE, p, { expect: 1 }), "forbidden human_only"],
+      [work.accept(head, SERVICE, p, {} as never), "forbidden human_only"],
+      [work.accept(head, PERSON, p, {} as never), "invalid invalid_field"],
+      [work.accept(head, PERSON, p, { expect: 0 }), "invalid invalid_field"],
+      [work.accept(head, PERSON, p, { expect: 1.5 }), "invalid invalid_field"],
+      [work.accept(head, PERSON, p, { expect: "1" } as never), "invalid invalid_field"],
+      [work.accept(head, PERSON, p, { expect: 2 }), "precondition_failed stale_revision", 1],
       [work.decline(head, SERVICE, p, { reason: "duplicate" }), "forbidden human_only"],
       [work.rank(head, SERVICE, wi, { below: p, scope: "all" }), "forbidden human_only"],
       [work.decline(head, PERSON, wi, { reason: "not-now" }), "conflict not_proposed", "open"],
@@ -222,7 +228,7 @@ describe("each work command writes one receipt and one line naming it", () => {
         work.rank(head, PERSON, wi, { below: mintId("wi"), scope: "item" }),
         "not_found work_unknown",
       ],
-      [work.accept(head, PERSON, mintId("wi")), "not_found work_unknown"],
+      [work.accept(head, PERSON, mintId("wi"), { expect: 1 }), "not_found work_unknown"],
       [work.create(head, PERSON, { title: "x".repeat(201), kind: "fix" }), "invalid invalid_field"],
       [work.adopt(head, PERSON, "github-issue:acme/app#12"), "unsupported not_served"],
       [work.adopt(head, PERSON, "thredz-task:t1"), "unsupported needs_home"],
@@ -235,6 +241,11 @@ describe("each work command writes one receipt and one line naming it", () => {
     }
     expect(receiptsOf(r.harness)).toHaveLength(receipts);
     expect(workLines(r.harness)).toHaveLength(lines);
+    // An accept without the revision it was shown names the field it needs.
+    expect(work.accept(head, PERSON, p, {} as never)).toMatchObject({
+      ok: false,
+      refusal: { reason: "invalid_field", field: "expect" },
+    });
   });
 
   test("a reconciler answers unknown for a receipt no line names", () => {
@@ -519,7 +530,7 @@ describe("a run for a work item", () => {
       r,
       "work.accept",
       workRefOf(HRN, p),
-      work.accept(headOf(r), PERSON, p),
+      work.accept(headOf(r), PERSON, p, { expect: 1 }),
     );
     expect(accepted.receipt?.state).toBe("succeeded");
     const withoutTools = await work.start(

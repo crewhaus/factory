@@ -9425,7 +9425,7 @@ export const TOOL_REGISTRY: Readonly<Record<string, RegistryEntry>> = {
     key: "workPropose",
     name: "WorkPropose",
     description:
-      "Propose work for this harness. A person (or the owner's policy) decides whether it is accepted. Say why it matters (basis) and, for a feature, what happens if nothing is done. Label evidence honestly: observed, reported, or hypothesis — a guess or a simulated reaction is a hypothesis, never a request. Proposing the same source again returns the existing item.",
+      "Propose work for this harness. A person (or the owner's policy) decides whether it is accepted. Say why it matters (basis) and, for a feature, what happens if nothing is done. Label evidence honestly: observed, reported, or hypothesis — a guess or a simulated reaction is a hypothesis, never a request. The owner's policy accepts a feature or a speculative proposal on its own only when observed evidence quotes a person's own message exactly, by session and line, from a conversation a person started that is not this run's. Proposing the same source again returns the existing item.",
     readOnly: false,
     destructive: false,
     scope: "internal",

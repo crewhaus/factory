@@ -121,6 +121,17 @@ describe("crewhaus work", () => {
     );
     if (!proposed.ok) throw new Error(proposed.message);
     const p = proposed.item.id;
+    // An accept names the revision the person read.
+    const unnamed = await w.run(["accept", p]);
+    expect(unnamed.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    expect(unnamed.lines.join("\n")).toContain("--expect is required");
+    const notANumber = await w.run(["accept", p, "--expect", "x"]);
+    expect(notANumber.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    expect(notANumber.lines.join("\n")).toContain("--expect is a revision number");
+    const staleAccept = await w.run(["accept", p, "--expect", "2"]);
+    expect(staleAccept.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
+    expect(staleAccept.lines.join("\n")).toContain("revision 1");
+    expect(store.get(p)).toMatchObject({ item: { state: "proposed" } });
     const noReason = await w.run(["decline", p]);
     expect(noReason.exitCode).toBe(EXIT_FOR_ERROR.invalid);
     expect(noReason.lines.join("\n")).toContain("--reason is required");
@@ -200,6 +211,7 @@ describe("crewhaus work", () => {
     for (const argv of [
       ["add", "--title", "x"],
       ["accept", wi],
+      ["accept", wi, "--expect", "1"],
       ["decline", wi, "--reason", "other"],
       ["rank", wi, "--above", mintId("wi"), "--scope", "all"],
       ["start", wi],
@@ -222,7 +234,7 @@ describe("crewhaus work", () => {
       { by: "sys:runtime", via: "tool", role: "harness" },
     );
     if (!proposed.ok) throw new Error(proposed.message);
-    expect((await w.run(["accept", proposed.item.id])).exitCode).toBe(0);
+    expect((await w.run(["accept", proposed.item.id, "--expect", "1"])).exitCode).toBe(0);
     const start = await w.run(["start", proposed.item.id]);
     expect(start.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
     expect(start.lines[0]).toContain("Turn on the Work tools");

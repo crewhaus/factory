@@ -165,6 +165,7 @@ export {
   WORK_SOURCE_LABEL,
   WORK_STATES,
   WORK_STATUSES,
+  type WorkAcceptRequest,
   type WorkAdoptRequest,
   type WorkAnswer,
   type WorkAssessment,
