@@ -2288,8 +2288,10 @@ export type RunChatLoopOptions = {
   sessionRootDir?: string;
   /**
    * The directory of the spec this run was started from. When its real path is
-   * not the working directory's, `<specDir>/.crewhaus/run/spec` is on the
-   * runtime-state floor for this run and every loop it starts (`./state-roots`).
+   * not the working directory's, `<specDir>/.crewhaus/run`, all of it (the
+   * spec's record, and the period ledger and intake state a declared
+   * `budget.period` keeps there), is on the runtime-state floor for this run
+   * and every loop it starts (`./state-roots`).
    * Absent: the directory {@link runSpecDirScope} holds for the run, if any.
    */
   specDir?: string;
@@ -11324,31 +11326,47 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     }
     const maxRetries = Math.max(0, Math.floor(evaluation.maxRetries));
     const gradedStages = (): StageRecord[] => stages.filter((st) => st.score !== undefined);
+    /**
+     * A stop (the turn's or the run's abort, or an abort out of the judge's own
+     * wait) kept the answer from being graded. The deferred lines fold without a
+     * quality (exactly what an un-deferred call would have recorded — under
+     * `in_loop` the §6.3 gate counts them `ungraded`), and the stop is
+     * classified: a fired wall-clock limit that is terminal ends the run as
+     * `timeout` under every `on_fail` (`stoppedByAbort`). Otherwise a gate that
+     * blocks (`retry`, `halt`, `escalate`) never serves the ungraded answer: the
+     * turn ends as stopped, with an `AbortError`. Only a `note` gate, which
+     * never blocks, hands the answer back as it stands. `firedInGate` — the
+     * abort landed in the judge's own work or wait, so a REPL timer's named
+     * `error` line is this gate's to write.
+     */
+    const stoppedUngraded = async (firedInGate: boolean, err?: unknown): Promise<GatedTurn> => {
+      if (cascade !== undefined) {
+        flushCascade(stages, { success: false }, performance.now() - turnStartMs);
+      } else {
+        foldGraded(attempt);
+      }
+      await stoppedByAbort(firedInGate);
+      if (evaluation.onFail === "note") return served(attempt);
+      if (err !== undefined && isAbortError(err)) throw err;
+      const stop = new Error("the evaluation was stopped before it graded the answer");
+      stop.name = "AbortError";
+      throw stop;
+    };
     for (let retryIndex = 0; ; retryIndex += 1) {
       // A turn the abort tree stopped (SIGINT, turn/model-call/run timer)
       // did not COMPLETE — grading its partial output would be noise, and
-      // a retry would fight the very signal that stopped it.
+      // a retry would fight the very signal that stopped it. An abort is not
+      // a judge outage: the gate decides the outcome (`stoppedUngraded`).
+      // `runOneTurn` already classified the stop and wrote any REPL line.
       if (turnAbort.signal.aborted || runAbort.signal.aborted) {
-        // An abort is not a judge outage: the deferred lines fold without a
-        // quality (exactly what an un-deferred call would have recorded —
-        // under `in_loop` the §6.3 gate counts them `ungraded`).
-        if (cascade !== undefined) {
-          flushCascade(stages, { success: false }, performance.now() - turnStartMs);
-        } else {
-          foldGraded(attempt);
-        }
-        return served(attempt);
+        return stoppedUngraded(false);
       }
       // 0.8.0 §5.1 — the free gate before the judge: a failing verdict is
       // retried, escalated or halted here, without a judge call. A stop that
-      // lands while it works hands the attempt back ungraded, as above.
+      // lands while it works is handled as above (`provabilityPass` already
+      // classified it and wrote any REPL line).
       if ((await provabilityFirst()) === "stopped") {
-        if (cascade !== undefined) {
-          flushCascade(stages, { success: false }, performance.now() - turnStartMs);
-        } else {
-          foldGraded(attempt);
-        }
-        return served(attempt);
+        return stoppedUngraded(false);
       }
       let graded: EvaluationResult;
       // The grade is a span of its turn; its verdict names it.
@@ -11374,6 +11392,14 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
           ...(current !== undefined ? { stage: current.stage } : {}),
         });
       } catch (err) {
+        // A stop is not a grader outage: an abort that lands while the judge
+        // works or waits for budget room (the turn's timer, the run deadline,
+        // a host stop) never lets the ungraded answer through a gate that
+        // blocks, and a terminal timer ends the run as `timeout`.
+        if (turnAbort.signal.aborted || runAbort.signal.aborted || isAbortError(err)) {
+          await judgeSpan.close({ err });
+          return stoppedUngraded(true, err);
+        }
         // A judge call the budget refused is not a grader outage: a gate that
         // blocks (`retry`, `halt`, `escalate`) never serves an answer it could
         // not grade. The run ends as any refused call ends it (exit 33).
@@ -11392,9 +11418,10 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
           await publishRunFailed(report);
           throw new RunFailedError(report);
         }
-        // Grading INFRASTRUCTURE failure (judge model down, evaluator bug)
-        // is not a verdict. Fail open: record it and let the turn stand —
-        // a flaky judge must not kill an otherwise healthy run. §7.13 — a
+        // A grader outage (judge model down, evaluator bug) is not a
+        // verdict. Fail open: record it and let the turn stand — a flaky
+        // judge must not kill an otherwise healthy run. A stop never reaches
+        // this branch (it is handled above). §7.13 — a
         // cascade records NO arm line for the ungraded attempt (an omitted
         // quality would read as a perfect 1.0 through the reward) and counts
         // it as `ungraded`; stages already graded still fold.
@@ -12064,7 +12091,8 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
    * can turn a timed-out run into a served, un-verified answer, and
    * `on_fail: halt` cannot be skipped by running out the clock. A REPL
    * turn/model-call timeout, a SIGINT or a host abort is not terminal: the
-   * caller hands the turn back. `firedInGate` — the abort landed during
+   * caller hands the turn back. A stop during the evaluation judge's wait for
+   * budget room is a stop, not a grader outage. `firedInGate` — the abort landed during
    * the gate's own work, where no `runOneTurn` was running to write the
    * REPL's named timeout `error` line, so the gate writes it.
    */

@@ -127,8 +127,9 @@ export type QualityRunnersOptions = {
   readonly harnessDir: string;
   /**
    * The spec file the change targets, relative to the harness (default
-   * `crewhaus.yaml`). Its real directory's `.crewhaus/run/spec` is on the floor
-   * of every agent the check starts.
+   * `crewhaus.yaml`). Its real directory's whole `.crewhaus/run` (the spec's
+   * record, and the period ledger and intake state a declared `budget.period`
+   * keeps there) is on the floor of every agent the check starts.
    */
   readonly spec?: string;
   /** The graders file the check measures with, for what counts as measured. */

@@ -3108,7 +3108,7 @@ describe("the release notes name what guarded spec writes change for every harne
     const disclose = run.indexOf("discloseSurfaceChange(absSpec, yamlText);");
     expect(disclose).toBeGreaterThan(-1);
     expect(run.indexOf("runRunCli(args, ir, specPath)")).toBeGreaterThan(disclose);
-    expect(run.indexOf("runRunBrowser(args, ir)")).toBeGreaterThan(disclose);
+    expect(run.indexOf("runRunBrowser(args, ir, ")).toBeGreaterThan(disclose);
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-disclose-")));
     try {
       const spec = join(dir, "crewhaus.yaml");

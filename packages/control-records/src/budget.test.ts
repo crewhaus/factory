@@ -11,6 +11,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -939,5 +940,83 @@ describe("a swapped period directory is left whole", () => {
     expect(r.removed).toEqual([]);
     expect(r.stops).toEqual(["chain-changed"]);
     expect(existsSync(join(outside, name))).toBe(true);
+  });
+
+  /** The budget directory and the closed period's name in it. */
+  function closedPeriodName(dir: string): { budget: string; name: string } {
+    const budget = join(dir, ".crewhaus", "run", "control", "budget");
+    const name = readdirSync(budget).find((n) => n.startsWith("day-"));
+    if (name === undefined) throw new Error("no day period");
+    return { budget, name };
+  }
+
+  test("a link swapped in at the period's name for an unlink, then restored, leaves the outside file whole", async () => {
+    const { dir, def } = await closedTwoSegments();
+    const { budget, name } = closedPeriodName(dir);
+    const period = join(budget, name);
+    const outside = tempDir();
+    writeFileSync(join(outside, "000001.jsonl"), "precious\n");
+    const unlinked: string[] = [];
+    const stops: BudgetSweepStop[] = [];
+    _setBudgetSweepSeamsForTest({
+      aroundUnlink: (path, unlink) => {
+        unlinked.push(basename(path));
+        // The period's name points outside for the unlink, then is restored.
+        const parked = existsSync(period) ? `${period}.parked` : undefined;
+        if (parked !== undefined) renameSync(period, parked);
+        symlinkSync(outside, period);
+        try {
+          unlink();
+        } finally {
+          rmSync(period);
+          if (parked !== undefined) renameSync(parked, period);
+        }
+      },
+      onStop: (r) => stops.push(r),
+    });
+    let removed: readonly string[];
+    try {
+      removed = sweepBudgetPeriods(dir, def, at("2026-11-04T12:00:00Z")).removed;
+    } finally {
+      _setBudgetSweepSeamsForTest(undefined);
+    }
+    expect(unlinked.sort()).toEqual(["000001.jsonl", "000002.jsonl"]);
+    expect(readFileSync(join(outside, "000001.jsonl"), "utf8")).toBe("precious\n");
+    // The period's own segments are gone, and so is its directory.
+    expect(removed).toEqual([name]);
+    expect(stops).toEqual([]);
+    expect(existsSync(period)).toBe(false);
+    expect(readdirSync(budget).filter((n) => n.startsWith(".sweep-"))).toEqual([]);
+  });
+
+  test("a file that is not a segment survives in its period directory, and the segments go", async () => {
+    const { dir, def } = await closedTwoSegments();
+    const { budget, name } = closedPeriodName(dir);
+    writeFileSync(join(budget, name, "notes.txt"), "mine\n");
+    const stops: BudgetSweepStop[] = [];
+    _setBudgetSweepSeamsForTest({ onStop: (r) => stops.push(r) });
+    try {
+      expect(sweepBudgetPeriods(dir, def, at("2026-11-04T12:00:00Z")).removed).toEqual([]);
+      // A later sweep removes nothing more.
+      expect(sweepBudgetPeriods(dir, def, at("2026-11-05T12:00:00Z")).removed).toEqual([]);
+    } finally {
+      _setBudgetSweepSeamsForTest(undefined);
+    }
+    expect(stops).toEqual(["not-empty", "not-empty"]);
+    expect(readdirSync(join(budget, name))).toEqual(["notes.txt"]);
+    expect(readFileSync(join(budget, name, "notes.txt"), "utf8")).toBe("mine\n");
+    expect(readdirSync(budget).filter((n) => n.startsWith(".sweep-"))).toEqual([]);
+  });
+
+  test("a link planted at the period's name before the sweep is never followed", async () => {
+    const { dir, def } = await closedTwoSegments();
+    const { budget, name } = closedPeriodName(dir);
+    const period = join(budget, name);
+    const outside = tempDir();
+    writeFileSync(join(outside, "000001.jsonl"), "precious\n");
+    renameSync(period, join(dirname(budget), "elsewhere"));
+    symlinkSync(outside, period);
+    expect(sweepBudgetPeriods(dir, def, at("2026-11-04T12:00:00Z")).removed).toEqual([]);
+    expect(readFileSync(join(outside, "000001.jsonl"), "utf8")).toBe("precious\n");
   });
 });

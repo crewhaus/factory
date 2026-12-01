@@ -15,7 +15,14 @@ import {
   readBudgetState,
 } from "@crewhaus/control-records/budget";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
-import { optimizeSpendLedger, readSpecPeriod, runBudgetCommand, specPeriodOf } from "./budget-cmd";
+import {
+  optimizeSpendLedger,
+  readSpecPeriod,
+  readSpecPeriodText,
+  runBudgetCommand,
+  runBudgetOptions,
+  specPeriodOf,
+} from "./budget-cmd";
 
 const roots: string[] = [];
 afterAll(() => {
@@ -196,26 +203,49 @@ describe("the optimizer's period ledger", () => {
     (Date.now as unknown as { mockRestore?: () => void }).mockRestore?.();
   });
 
-  test("comes from the spec it is given, whatever its name, never a sibling crewhaus.yaml", () => {
-    spyOn(Date, "now").mockReturnValue(FIXED);
+  test("the period comes from the spec text given, never a sibling crewhaus.yaml", () => {
     const dir = temp("opt");
-    writeFileSync(join(dir, "agent.yaml"), SPEC("{every: month, usd: 1}"));
     writeFileSync(join(dir, "crewhaus.yaml"), SPEC("{every: week, usd: 1}"));
-    const { spendLedger } = optimizeSpendLedger(join(dir, "agent.yaml"));
-    expect(spendLedger?.periodId).toBe(
-      periodOf({ every: "month", usdMicros: 1_000_000 }, FIXED).periodId,
-    );
+    const read = readSpecPeriodText(SPEC("{every: month, usd: 1}"));
+    expect(read).toEqual({ kind: "period", def: { every: "month", usdMicros: 1_000_000 } });
     // `budget show|history|extend` still read the directory's crewhaus.yaml.
-    const read = readSpecPeriod(dir);
-    expect(read.kind === "period" && read.def.every).toBe("week");
+    const shown = readSpecPeriod(dir);
+    expect(shown.kind === "period" && shown.def.every).toBe("week");
   });
 
-  test("a missing or unparseable spec opens nothing", () => {
+  test("opens the period it is given at the directory it is given, whatever the spec there says now", () => {
+    spyOn(Date, "now").mockReturnValue(FIXED);
+    const dir = temp("opt-start");
+    // The spec in the directory declares no period any more.
+    writeFileSync(
+      join(dir, "crewhaus.yaml"),
+      "name: spend\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\n",
+    );
+    const def = { every: "month" as const, usdMicros: 1_000_000 };
+    const { spendLedger } = optimizeSpendLedger(def, dir);
+    expect(spendLedger?.periodId).toBe(periodOf(def, FIXED).periodId);
+  });
+
+  test("no period, or one the runtime cannot use, opens nothing; unparseable text is unreadable", () => {
     const dir = temp("opt-bad");
-    expect(optimizeSpendLedger(join(dir, "agent.yaml"))).toEqual({});
-    writeFileSync(join(dir, "broken.yaml"), "name: [unclosed\n");
-    expect(optimizeSpendLedger(join(dir, "broken.yaml"))).toEqual({});
-    writeFileSync(join(dir, "crewhaus.yaml"), SPEC("{every: month, usd: 1}"));
-    expect(optimizeSpendLedger(join(dir, "agent.yaml"))).toEqual({});
+    expect(optimizeSpendLedger(undefined, dir)).toEqual({});
+    expect(optimizeSpendLedger({ every: "month", usdMicros: -1 }, dir)).toEqual({});
+    expect(readSpecPeriodText("name: [unclosed\n").kind).toBe("unreadable");
+    expect(
+      readSpecPeriodText(SPEC("{every: month, usd: 1}").replace(/budget:[\s\S]*/, "")),
+    ).toEqual({ kind: "none" });
+  });
+});
+
+describe("a run's budget options", () => {
+  test("carry the cap, and the spec directory as the ledger root only when a period is declared", () => {
+    const capOnly = { usdMicros: 5_000_000, onExceed: { kind: "stop" as const } };
+    expect(runBudgetOptions(undefined, "/spec")).toEqual({});
+    expect(runBudgetOptions(capOnly, "/spec")).toEqual({ budget: capOnly });
+    const withPeriod = { ...capOnly, period: { every: "day" as const, usdMicros: 1 } };
+    expect(runBudgetOptions(withPeriod, "/spec")).toEqual({
+      budget: withPeriod,
+      spendLedgerRoot: "/spec",
+    });
   });
 });

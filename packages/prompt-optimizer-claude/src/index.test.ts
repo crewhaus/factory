@@ -243,6 +243,31 @@ describe("ClaudeMutationProvider", () => {
     const result = await provider.next(baseState);
     expect(result.prompt).toBe(baseState.best.prompt);
     expect(result.usage).toBeUndefined();
+    // The call was made, so it is flagged as a failed call, not a free one.
+    expect(result.failed).toBe(true);
+  });
+
+  test("a call that could not be made is not flagged failed", async () => {
+    const adapter = {
+      id: "mock",
+      features: { caching: "none", thinking: false, multimodal: { input: false, output: false } },
+      stream(): AsyncIterable<unknown> {
+        throw new Error("no client");
+      },
+    } as unknown as ProviderAdapter;
+    const provider = new ClaudeMutationProvider({ adapter, model: "claude-sonnet-4-5" });
+    const result = await provider.next(baseState);
+    expect(result.rationale).toContain("no client");
+    expect(result.usage).toBeUndefined();
+    expect(result.failed).toBeUndefined();
+  });
+
+  test("a response that answered with usage is never flagged failed", async () => {
+    const adapter = mockAdapter("not actually json", { input: 100, output: 20 });
+    const provider = new ClaudeMutationProvider({ adapter, model: "claude-sonnet-4-5" });
+    const result = await provider.next(baseState);
+    expect(result.usage).toEqual({ input: 100, output: 20 });
+    expect(result.failed).toBeUndefined();
   });
 
   test("exposes modelId + maxOutputTokens getters for the cost-gate", () => {
