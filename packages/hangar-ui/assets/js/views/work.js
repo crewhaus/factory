@@ -415,26 +415,31 @@ export function actionsFor(item, can, hrn) {
   const submit = can?.["h.run.submit"] === true;
   const control = can?.["h.control"] === true;
   const wi = String(item?.id ?? "");
-  const rev = Number.isSafeInteger(item?.rev) ? item.rev : 1;
+  const shown = Number.isSafeInteger(item?.rev) && item.rev >= 1 ? item.rev : null;
+  const rev = shown ?? 1;
   // Each twin spelled whole, so it reads as the command it is.
   const twins = {
-    accept: `crewhaus work accept ${wi} --harness ${hrn}`,
+    accept: `crewhaus work accept ${wi} --expect ${rev} --harness ${hrn}`,
     decline: declineTwin(wi, DECLINE_CHOICES[0].value, hrn),
     start: `crewhaus work start ${wi} --harness ${hrn}`,
     cancel: `crewhaus work cancel ${wi} --harness ${hrn}`,
-    reopen: `crewhaus work reopen ${wi} --harness ${hrn}`,
+    reopen: `crewhaus work reopen ${wi} --expect ${rev} --harness ${hrn}`,
     edit: editTwin(wi, rev, hrn),
   };
   const twin = (verb) => twins[verb];
   const out = [];
   if (item?.state === "proposed" && submit) {
-    out.push({
-      id: "accept",
-      label: "Accept",
-      op: "work.accept",
-      twin: twin("accept"),
-      primary: true,
-    });
+    // An accept endorses the revision this read showed, so it sends that one; without a
+    // revision there is nothing it could name, and no accept is offered.
+    if (shown !== null)
+      out.push({
+        id: "accept",
+        label: "Accept",
+        op: "work.accept",
+        twin: twin("accept"),
+        body: { expect: shown },
+        primary: true,
+      });
     out.push({
       id: "decline",
       label: "Decline",
@@ -454,12 +459,14 @@ export function actionsFor(item, can, hrn) {
     if (control)
       out.push({ id: "cancel", label: "Cancel", op: "work.cancel", twin: twin("cancel") });
   }
-  if (item?.state === "closed" && submit) {
+  // A reopen endorses the revision this read showed too, and is offered only with one.
+  if (item?.state === "closed" && submit && shown !== null) {
     out.push({
       id: "reopen",
       label: "Reopen",
       op: "work.reopen",
       twin: twin("reopen"),
+      body: { expect: shown },
       primary: true,
     });
   }
@@ -931,7 +938,7 @@ export async function renderWorkItem(root, ctx, wi) {
       button.addEventListener("click", async () => {
         button.disabled = true;
         const done = await createAction(a.op, { params: { ref: `${ctx.id}/work/${wi}` } }).run({
-          body: {},
+          body: a.body ?? {},
         });
         button.disabled = false;
         await after(done, words);

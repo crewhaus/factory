@@ -350,7 +350,7 @@ describe("the item page", () => {
         a.twin,
       ]),
     );
-    expect(twins["accept"]).toBe(`crewhaus work accept ${WI} --harness ${HRN}`);
+    expect(twins["accept"]).toBe(`crewhaus work accept ${WI} --expect 1 --harness ${HRN}`);
     expect(twins["decline"]).toBe(
       `crewhaus work decline ${WI} --reason out-of-scope --harness ${HRN}`,
     );
@@ -374,6 +374,37 @@ describe("the item page", () => {
       "needs-evidence",
       "other",
     ]);
+  });
+
+  test("an accept and a reopen name the revision the page showed, and are not offered without one", () => {
+    const all = { "h.run.submit": true, "h.control": true };
+    const accept = actionsFor(item({ state: "proposed", rev: 4 }), all, HRN).find(
+      (a: { id: string }) => a.id === "accept",
+    );
+    expect(accept.twin).toBe(`crewhaus work accept ${WI} --expect 4 --harness ${HRN}`);
+    expect(accept.body).toEqual({ expect: 4 });
+    for (const rev of [undefined, 0, 1.5, "4", null]) {
+      const ids = actionsFor(item({ state: "proposed", rev }), all, HRN).map(
+        (a: { id: string }) => a.id,
+      );
+      expect(`${String(rev)} ${ids.join(",")}`).toBe(`${String(rev)} decline,edit`);
+    }
+    // A reopen names the revision the page showed too, and is not offered without one.
+    const reopen = actionsFor(item({ state: "closed", rev: 4 }), all, HRN).find(
+      (a: { id: string }) => a.id === "reopen",
+    );
+    expect(reopen.twin).toBe(`crewhaus work reopen ${WI} --expect 4 --harness ${HRN}`);
+    expect(reopen.body).toEqual({ expect: 4 });
+    for (const rev of [undefined, 0, 1.5, "4", null]) {
+      const ids = actionsFor(item({ state: "closed", rev }), all, HRN).map(
+        (a: { id: string }) => a.id,
+      );
+      expect(`${String(rev)} ${ids.join(",")}`).toBe(`${String(rev)} `);
+    }
+    // The other moves send no body of their own.
+    for (const a of actionsFor(item({ state: "open", rev: 4 }), all, HRN)) {
+      if (a.id !== "edit") expect(a.body).toBeUndefined();
+    }
   });
 
   test("Move above… is a form with three scopes over the items of the same state", () => {

@@ -109,14 +109,30 @@ describe("the owner's work", () => {
 
     const idea = await propose(h.dir, "Add CSV export");
     const pain = await propose(h.dir, "Dates import as text", "user-pain");
-    const accepted = await home.call("POST", `/api/v1/work/${h.id}/work/${idea}/accept`, {
+    const unnamed = await home.call("POST", `/api/v1/work/${h.id}/work/${idea}/accept`, {
       body: {},
+    });
+    expect(unnamed.status).toBe(400);
+    expect(errorOf(unnamed.body)["reason"]).toBe("body_invalid");
+    const staleAccept = await home.call("POST", `/api/v1/work/${h.id}/work/${idea}/accept`, {
+      body: { expect: 5 },
+    });
+    expect(staleAccept.status).toBe(412);
+    expect(errorOf(staleAccept.body)).toMatchObject({ reason: "stale_revision", current: 1 });
+    const accepted = await home.call("POST", `/api/v1/work/${h.id}/work/${idea}/accept`, {
+      body: { expect: 1 },
     });
     expect(accepted.status).toBe(200);
     expect(accepted.body["receipt"]).toMatchObject({ kind: "work.accept", state: "succeeded" });
     expect(itemOf(accepted.body)).toMatchObject({ id: idea, state: "open" });
+    // The accept records the revision it named.
+    const acceptedRead = openWorkStore(h.dir).get(idea);
+    expect("ok" in acceptedRead ? undefined : acceptedRead.item.history.at(-1)).toMatchObject({
+      event: "accepted",
+      rev: 1,
+    });
     const again = await home.call("POST", `/api/v1/work/${h.id}/work/${idea}/accept`, {
-      body: {},
+      body: { expect: 1 },
     });
     expect(again.status).toBe(409);
     expect(errorOf(again.body)).toMatchObject({ reason: "not_proposed", current: "open" });
@@ -128,6 +144,31 @@ describe("the owner's work", () => {
       body: { reason: "needs-evidence", note: "Show me the ticket." },
     });
     expect(itemOf(declined.body)).toMatchObject({ state: "closed", outcome: "declined" });
+    // A reopen names the revision the person was shown, as an accept does.
+    const declinedRev = Number(itemOf(declined.body)["rev"]);
+    const unnamedReopen = await home.call("POST", `/api/v1/work/${h.id}/work/${pain}/reopen`, {
+      body: {},
+    });
+    expect(unnamedReopen.status).toBe(400);
+    expect(errorOf(unnamedReopen.body)["reason"]).toBe("body_invalid");
+    const staleReopen = await home.call("POST", `/api/v1/work/${h.id}/work/${pain}/reopen`, {
+      body: { expect: declinedRev + 5 },
+    });
+    expect(staleReopen.status).toBe(412);
+    expect(errorOf(staleReopen.body)).toMatchObject({
+      reason: "stale_revision",
+      current: declinedRev,
+    });
+    const reopened = await home.call("POST", `/api/v1/work/${h.id}/work/${pain}/reopen`, {
+      body: { expect: declinedRev },
+    });
+    expect(reopened.status).toBe(200);
+    expect(itemOf(reopened.body)).toMatchObject({ id: pain, state: "open" });
+    const reopenedRead = openWorkStore(h.dir).get(pain);
+    expect("ok" in reopenedRead ? undefined : reopenedRead.item.history.at(-1)).toMatchObject({
+      event: "reopened",
+      rev: declinedRev,
+    });
     const ranked = await home.call("POST", `/api/v1/work/${h.id}/work/${idea}/rank`, {
       body: { below: wi, scope: "item" },
     });
@@ -219,7 +260,7 @@ describe("who may do what", () => {
     const p = await propose(h.dir, "Service proposal");
     const svc = await home.service("submitter", [h.id], { permissions: ["h.run.submit"] });
     for (const [act, body] of [
-      ["accept", {}],
+      ["accept", { expect: 1 }],
       ["decline", { reason: "not-now" }],
       ["rank", { below: wi, scope: "all" }],
     ] as const) {

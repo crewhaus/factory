@@ -29,10 +29,12 @@ import {
   MACHINES,
   type ReceiptEffect,
   type ReceiptVia,
+  type WorkAcceptRequest,
   type WorkAssessment,
   type WorkCreateRequest,
   type WorkDeclineRequest,
   type WorkRankRequest,
+  type WorkReopenRequest,
   type WorkUpdateRequest,
 } from "@crewhaus/control-contract";
 import { foldStates, readConnectionBindings, runsLedger } from "@crewhaus/control-records";
@@ -194,6 +196,14 @@ function itemOf(head: WorkHead, wi: string): FoldedWorkItem | WorkCommandRefusal
   return read.item;
 }
 
+/** The revision a request body names: a positive safe integer, else `undefined`. */
+function revisionOf(body: unknown): number | undefined {
+  const expect = (body as { readonly expect?: unknown } | undefined)?.expect;
+  return typeof expect === "number" && Number.isSafeInteger(expect) && expect >= 1
+    ? expect
+    : undefined;
+}
+
 function isRefusal(value: unknown): value is WorkCommandRefusal {
   return typeof value === "object" && value !== null && "code" in value && "message" in value;
 }
@@ -313,20 +323,40 @@ export function workCommands(ports: WorkSourcePorts = {}) {
       };
     },
 
-    /** `work.accept`: a person accepts a proposal; it is up next. */
-    accept(head: WorkHead, caller: WorkCaller, wi: string): WorkPlan {
+    /**
+     * `work.accept`: a person accepts a proposal at the revision they were shown; it is up
+     * next. The accept endorses that revision only, so any other is refused `stale_revision`.
+     */
+    accept(head: WorkHead, caller: WorkCaller, wi: string, body: WorkAcceptRequest): WorkPlan {
       if (!mayMove(caller.role, "accept")) return forbidden(caller, "accept");
       const item = itemOf(head, wi);
       if (isRefusal(item)) return { ok: false, refusal: item };
       if (item.state !== "proposed") {
         return stateRefusal(item, "not_proposed", "Only a proposed item is accepted.");
       }
+      const expect = revisionOf(body);
+      if (expect === undefined) {
+        return refused(
+          "invalid",
+          "invalid_field",
+          "Name the revision you read (expect): an accept endorses that revision only.",
+          { field: "expect" },
+        );
+      }
+      if (expect !== item.rev) {
+        return refused(
+          "precondition_failed",
+          "stale_revision",
+          `This item is at revision ${item.rev}; read it again before you change it.`,
+          { current: item.rev },
+        );
+      }
       return {
         ok: true,
         effect: async (receipt) =>
           settled(
             head,
-            await storeOf(head).transition(wi, "open", {}, workActorFor(receipt, caller)),
+            await storeOf(head).transition(wi, "open", { expect }, workActorFor(receipt, caller)),
           ),
       };
     },
@@ -379,20 +409,40 @@ export function workCommands(ports: WorkSourcePorts = {}) {
       };
     },
 
-    /** `work.reopen`: a person reopens a closed item. */
-    reopen(head: WorkHead, caller: WorkCaller, wi: string): WorkPlan {
+    /**
+     * `work.reopen`: a person reopens a closed item at the revision they were shown. The
+     * reopen endorses that revision only, so any other is refused `stale_revision`.
+     */
+    reopen(head: WorkHead, caller: WorkCaller, wi: string, body: WorkReopenRequest): WorkPlan {
       if (!mayMove(caller.role, "reopen")) return forbidden(caller, "reopen");
       const item = itemOf(head, wi);
       if (isRefusal(item)) return { ok: false, refusal: item };
       if (item.state !== "closed") {
         return stateRefusal(item, "not_closed", "Only a closed item is reopened.");
       }
+      const expect = revisionOf(body);
+      if (expect === undefined) {
+        return refused(
+          "invalid",
+          "invalid_field",
+          "Name the revision you read (expect): a reopen endorses that revision only.",
+          { field: "expect" },
+        );
+      }
+      if (expect !== item.rev) {
+        return refused(
+          "precondition_failed",
+          "stale_revision",
+          `This item is at revision ${item.rev}; read it again before you change it.`,
+          { current: item.rev },
+        );
+      }
       return {
         ok: true,
         effect: async (receipt) =>
           settled(
             head,
-            await storeOf(head).transition(wi, "open", {}, workActorFor(receipt, caller)),
+            await storeOf(head).transition(wi, "open", { expect }, workActorFor(receipt, caller)),
           ),
       };
     },

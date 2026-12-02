@@ -5,6 +5,7 @@
     "outDir": "dist"
   },
   "references": [
+    { "path": "../agent-context-isolation" },
     { "path": "../boundary-classifier" },
     { "path": "../continuity-store" },
     { "path": "../control-contract" },
@@ -12,6 +13,7 @@
     { "path": "../egress-classifier" },
     { "path": "../errors" },
     { "path": "../eval-judge" },
+    { "path": "../event-log" },
     { "path": "../ir" },
     { "path": "../permission-engine" },
     { "path": "../run-context" },
