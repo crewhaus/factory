@@ -642,15 +642,18 @@ function recalledItemLine(item) {
 /**
  * `inspect.context`'s calls as rows: one per model call, its title, then what was
  * Included and what was Available at the time. A hidden item shows its rules, never
- * text.
+ * text. `read` is the `call` the read asked for: `"all"`, or one call's number.
  */
-export function contextRows(answer) {
+export function contextRows(answer, { read = "all" } = {}) {
   const calls = Array.isArray(obj(answer)?.calls) ? answer.calls.map(obj).filter(Boolean) : [];
-  const total = calls.length;
+  // "of <total>" only when every call was read: one call read alone says only its number,
+  // and a call numbered past the count means the answer is not the whole set.
+  const total =
+    read === "all" && calls.every((c) => (num(c.call) ?? 0) <= calls.length) ? calls.length : null;
   return calls.map((c) => {
     const turn = obj(c.turn);
     const attempt = obj(c.attempt);
-    const title = `Context for model call ${num(c.call) ?? "?"} of ${total}${num(turn?.session) !== null ? `, turn ${turn.session}` : ""}`;
+    const title = `Context for model call ${num(c.call) ?? "?"}${total !== null ? ` of ${total}` : ""}${num(turn?.session) !== null ? `, turn ${turn.session}` : ""}`;
     const included = [];
     const model = obj(c.model);
     if (model !== null) {

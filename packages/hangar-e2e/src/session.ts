@@ -40,11 +40,12 @@ export type OpenSessionOptions = {
   /** Sees every response from before sign-in, which a listener added later would miss. */
   readonly onResponse?: (response: Response) => void;
   /**
-   * Sees the frames of every live event stream the page reads, from before sign-in on:
-   * the page's `fetch` is wrapped so each `text/event-stream` body is passed on as it is
-   * read, chunk by chunk, with its path. The console opens every stream through `fetch`.
+   * Sees the frames of every live event stream a page of this session reads, from before
+   * sign-in on: each page's `fetch` is wrapped so each `text/event-stream` body is passed
+   * on as it is read, chunk by chunk, with its path and `stream`, a name for that one
+   * response unique in the session. The console opens every stream through `fetch`.
    */
-  readonly onStreamFrames?: (path: string, text: string) => void;
+  readonly onStreamFrames?: (path: string, text: string, stream: string) => void;
   /**
    * Statuses this journey answers itself with `page.route` (a refusal, a
    * conflict), each for one exact path. The browser logs "Failed to load
@@ -205,19 +206,27 @@ export async function openSession(
   });
   if (opts.onStreamFrames !== undefined) {
     const onFrames = opts.onStreamFrames;
-    await context.exposeBinding("__e2eStreamFrames", (_source, path: string, text: string) => {
-      onFrames(path, text);
-    });
+    await context.exposeBinding(
+      "__e2eStreamFrames",
+      (_source, path: string, stream: string, text: string) => {
+        onFrames(path, text, stream);
+      },
+    );
     await context.addInitScript(() => {
       const report = globalThis as unknown as {
-        __e2eStreamFrames(path: string, text: string): Promise<void>;
+        __e2eStreamFrames(path: string, stream: string, text: string): Promise<void>;
       };
+      // One name per wrapped response: this document's own, then a count.
+      const documentTag = `${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}`;
+      let streams = 0;
       const original = globalThis.fetch.bind(globalThis);
       const wrapper = async (...args: Parameters<typeof fetch>): Promise<globalThis.Response> => {
         const res = await original(...args);
         const type = res.headers.get("content-type") ?? "";
         if (!type.includes("text/event-stream") || res.body === null) return res;
         const path = new URL(res.url, globalThis.location.href).pathname;
+        streams += 1;
+        const stream = `${documentTag}#${streams}`;
         const source = res.body.getReader();
         const decoder = new TextDecoder();
         // What the page reads passes through as it is, and each chunk is reported once.
@@ -226,12 +235,12 @@ export async function openSession(
             const chunk = await source.read();
             if (chunk.done) {
               const tail = decoder.decode();
-              if (tail !== "") void report.__e2eStreamFrames(path, tail);
+              if (tail !== "") void report.__e2eStreamFrames(path, stream, tail);
               controller.close();
               return;
             }
             const text = decoder.decode(chunk.value, { stream: true });
-            if (text !== "") void report.__e2eStreamFrames(path, text);
+            if (text !== "") void report.__e2eStreamFrames(path, stream, text);
             controller.enqueue(chunk.value);
           },
           cancel(reason) {

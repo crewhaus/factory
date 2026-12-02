@@ -115,10 +115,12 @@ export function closeInspector() {
   if (open !== null) open.close();
 }
 
-/** What the heading says: the kind and the id, then Home's own words for it. */
-export function headingText(noun, id, summary) {
-  const named = `${noun} ${id}`;
-  return typeof summary === "string" && summary.trim() !== "" ? `${summary.trim()} (${id})` : named;
+/**
+ * What the heading says: the kind of object and its id, e.g. "Run run_…". A run's
+ * status is in words on its Summary, never as a machine state in the heading.
+ */
+export function headingText(noun, id) {
+  return `${noun} ${id}`;
 }
 
 /** The address, with this inspector's tab and target written in place (no history entry). */
@@ -154,6 +156,11 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
   // The heading the reader sees: the side panel's, or the dialog's own title.
   let shown = heading;
   const tabs = tabStrip(kind?.tabs ?? [], (chosen, opts = {}) => {
+    // A control inside the tab chose another tab: its content goes now, so the chosen
+    // tab's button takes focus first (a view that moves focus itself does so after).
+    if (typeof document !== "undefined" && content.contains(document.activeElement)) {
+      tabs.node.querySelector('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+    }
     tabAbort?.abort();
     tabAbort = new AbortController();
     current = { id: chosen.id, at: typeof opts.at === "string" ? opts.at : null };
@@ -248,12 +255,6 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
     if (tabs.ids[next] === current.id && want === current.at) return;
     tabs.select(next, { ...(want !== null ? { at: want } : {}), write: false });
   };
-  // Home's own words for the object, once they arrive, name it in the heading.
-  void resolveRef(canonical).then((answer) => {
-    const summary = answer.ok ? answer.body?.summary : undefined;
-    if (!closed && typeof summary === "string")
-      shown.textContent = headingText(noun, ref.id, summary);
-  });
   const first = tabs.indexOf(tab);
   tabs.select(first === -1 ? 0 : first, {
     ...(first !== -1 && typeof at === "string" && at !== "" ? { at } : {}),

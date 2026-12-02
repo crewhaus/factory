@@ -134,8 +134,9 @@ export const inspectWhy: Journey = {
         `the narrow inspector is ${JSON.stringify(box.rect)}, not the screen ${JSON.stringify(box.view)}`,
       );
     }
-    if (!box.heading.includes(run))
-      out.push(`the narrow inspector's heading "${box.heading}" does not name the run`);
+    // The kind and the id, in words: never a state word from the record.
+    if (box.heading !== `Run ${run}`)
+      out.push(`the narrow inspector's heading "${box.heading}" is not "Run ${run}"`);
     if (box.side) out.push("the narrow inspector still carries the side panel's class");
     narrow.assertClean();
 

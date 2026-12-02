@@ -7,8 +7,8 @@
  *
  *   mountRunTab(content, ctx)   ctx: {harness, run, at?, signal, homeUrl}
  *
- * `at` is a call's number, or a model call's span (from the timeline): the call it
- * names is opened.
+ * Every call is read, so "of <total>" counts the run's calls; `at` is a call's number,
+ * or a model call's span (from the timeline): the call it names is opened.
  */
 
 import { el } from "../../dom.js";
@@ -16,10 +16,10 @@ import { call } from "../../v1.js";
 import { equivalentsButton, fill, gapList, refusalBlock } from "./common.js";
 import { CONTEXT_CALL_RE, SPAN_RE, contextRows, gapLines, refusalWords } from "./models.js";
 
-/** Which call to read, and which one to open: a number reads that call, a span reads all. */
+/** Which calls to read (always all of them) and which one to open: a number's or a span's. */
 export function contextTarget(at) {
   if (typeof at === "string" && at !== "all" && CONTEXT_CALL_RE.test(at)) {
-    return { call: at, open: { call: Number(at) } };
+    return { call: "all", open: { call: Number(at) } };
   }
   if (typeof at === "string" && SPAN_RE.test(at)) return { call: "all", open: { span: at } };
   return { call: "all", open: null };
@@ -65,7 +65,7 @@ export async function mountRunTab(content, ctx) {
     fill(content, refusalBlock(refusalWords(answer, { what: "this model call" })));
     return;
   }
-  const rows = contextRows(answer.body);
+  const rows = contextRows(answer.body, { read: target.call });
   const opens = (row, i) =>
     target.open === null
       ? rows.length === 1 || i === rows.length - 1

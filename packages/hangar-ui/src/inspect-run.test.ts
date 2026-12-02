@@ -11,6 +11,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { onUnauthorized } from "../assets/js/api.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import * as panel from "../assets/js/inspect/panel.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import * as contextView from "../assets/js/inspect/run/context.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import * as models from "../assets/js/inspect/run/models.js";
@@ -60,7 +62,10 @@ const M = models as {
   ): { text: string; offer: string | null; gaps: unknown[] } | null;
   filterEntries(entries: unknown[], groups: Set<string>): Entry[];
   whySections(record: unknown): Array<Record<string, unknown> & { id: string; lines: string[] }>;
-  contextRows(answer: unknown): Array<{
+  contextRows(
+    answer: unknown,
+    opts?: { read?: string },
+  ): Array<{
     title: string;
     included: { kind: string; text: string; hidden?: boolean; label?: string }[];
     available: string[];
@@ -474,6 +479,177 @@ describe("the timeline", () => {
   });
 });
 
+describe("the timeline, live", () => {
+  type Frame = { id: string | null; event: string; data: unknown };
+  type Opened = {
+    lastEventId: string | null;
+    onFrame(frame: Frame): void;
+    onEnd(reason: string): void;
+    closed: boolean;
+  };
+  const T = timeline as {
+    followRun(o: Record<string, unknown>): { stop(): void; cursor(): string | null } | null;
+    liveStreamNext(o: Record<string, unknown>): string;
+    disclosureWords(count: number, title: unknown): { visible: string; hidden: string };
+    createTimeline(o: Record<string, unknown>): {
+      load(): Promise<unknown>;
+      nudge(onNew: (fresh: Entry[]) => void): void;
+    };
+  };
+  const running = { status: { state: "recorded", value: { state: "running", word: "Running" } } };
+  const finished = {
+    status: { state: "recorded", value: { state: "succeeded", word: "Finished" } },
+  };
+
+  /** A fake `openRunStream`: each open is recorded, and closing it ends it as "closed". */
+  function streams() {
+    const opened: Opened[] = [];
+    const open = (o: Omit<Opened, "closed">) => {
+      const s: Opened = { ...o, closed: false };
+      opened.push(s);
+      return {
+        close() {
+          if (s.closed) return;
+          s.closed = true;
+          s.onEnd("closed");
+        },
+      };
+    };
+    const timers: Array<{ fn: () => void; ms: number }> = [];
+    const setTimer = (fn: () => void, ms: number) => timers.push({ fn, ms });
+    return { opened, open, timers, setTimer };
+  }
+
+  test("a run whose summary is final opens no stream", () => {
+    const s = streams();
+    const live = T.followRun({ summary: finished, open: s.open, onFrame: () => {} });
+    expect(live).toBeNull();
+    expect(s.opened.length).toBe(0);
+  });
+
+  test("a pause reconnects from its resumeFrom, and the next frame still reads what came after", async () => {
+    let clock = 0;
+    const { call, queries } = (() => {
+      const queries: Record<string, string>[] = [];
+      const call: Call = async (_id, opts = {}) => {
+        const query = (opts["query"] ?? {}) as Record<string, string>;
+        queries.push(query);
+        const entries =
+          query["after"] === undefined
+            ? [{ id: "s:10", title: "s:10" }]
+            : [{ id: `s:${11 + queries.length}`, title: "new" }];
+        return { ok: true, status: 200, body: { entries, gaps: [] } };
+      };
+      return { call, queries };
+    })();
+    const t = T.createTimeline({
+      call,
+      harness: HRN,
+      run: RUN,
+      now: () => clock,
+      setTimer: () => 0,
+      clearTimer: () => {},
+    });
+    await t.load();
+    const s = streams();
+    const live = T.followRun({
+      summary: running,
+      open: s.open,
+      onFrame: () => t.nudge(() => {}),
+      setTimer: s.setTimer,
+      clearTimer: () => {},
+    });
+    expect(s.opened.length).toBe(1);
+    expect(s.opened[0]?.lastEventId).toBeNull();
+    s.opened[0]?.onFrame({ id: "c1", event: "run.trace", data: {} });
+    await Bun.sleep(0);
+    const reads = () => queries.filter((q) => q["after"] !== undefined).length;
+    expect(reads()).toBe(1);
+    // The server pauses at a cap, or when the run moves to a new execution.
+    s.opened[0]?.onFrame({
+      id: "c2",
+      event: "stream.pause",
+      data: { payload: { reason: "execution", resumeFrom: "c2-resume" } },
+    });
+    s.opened[0]?.onEnd("ended");
+    expect(s.timers.length).toBe(1);
+    s.timers[0]?.fn();
+    expect(s.opened.length).toBe(2);
+    expect(s.opened[1]?.lastEventId).toBe("c2-resume");
+    clock = 5_000;
+    s.opened[1]?.onFrame({ id: "c3", event: "run.trace", data: {} });
+    await Bun.sleep(0);
+    expect(reads()).toBe(2);
+    // After the newest entry the first live read added.
+    expect(queries.at(-1)?.["after"]).toBe("s:13");
+    live?.stop();
+  });
+
+  test("a drop reconnects from the last frame after a doubling wait; a terminal frame ends it", () => {
+    const s = streams();
+    const frames: string[] = [];
+    T.followRun({
+      summary: running,
+      open: s.open,
+      onFrame: (f: Frame) => frames.push(f.event),
+      setTimer: s.setTimer,
+      clearTimer: () => {},
+    });
+    s.opened[0]?.onFrame({ id: "c1", event: "run.trace", data: {} });
+    s.opened[0]?.onEnd("dropped");
+    s.timers[0]?.fn();
+    expect(s.opened[1]?.lastEventId).toBe("c1");
+    s.opened[1]?.onEnd("dropped");
+    expect(s.timers.map((t) => t.ms)).toEqual([1000, 2000]);
+    s.timers[1]?.fn();
+    // The run ends: its frame is read, the stream is closed, and nothing opens again.
+    s.opened[2]?.onFrame({ id: "c9", event: "run.interrupted", data: {} });
+    expect(frames).toEqual(["run.trace", "run.interrupted"]);
+    expect(s.opened[2]?.closed).toBe(true);
+    expect(s.opened.length).toBe(3);
+    expect(s.timers.length).toBe(2);
+  });
+
+  test("a refusal stops live updates once and says so; this side closing it opens nothing", () => {
+    const s = streams();
+    const said: string[] = [];
+    T.followRun({
+      summary: running,
+      open: s.open,
+      onFrame: () => {},
+      onStopped: (reason: string) => said.push(reason),
+      setTimer: s.setTimer,
+      clearTimer: () => {},
+    });
+    s.opened[0]?.onEnd("refused:404");
+    expect(said).toEqual(["refused:404"]);
+    expect(s.timers.length).toBe(0);
+    const t = streams();
+    const live = T.followRun({
+      summary: running,
+      open: t.open,
+      onFrame: () => {},
+      setTimer: t.setTimer,
+      clearTimer: () => {},
+    });
+    live?.stop();
+    expect(t.opened[0]?.closed).toBe(true);
+    expect(t.timers.length).toBe(0);
+    expect(T.liveStreamNext({ reason: "ended" })).toBe("retry");
+    expect(T.liveStreamNext({ reason: "ended", ended: true })).toBe("stop");
+    expect(T.liveStreamNext({ reason: "ended", signedOut: true })).toBe("refused");
+  });
+
+  test("a disclosure's accessible name starts with what it shows, and its words never flip", () => {
+    const words = T.disclosureWords(3, "Turn 1 ended");
+    expect(words.visible).toBe("3 events inside");
+    expect(`${words.visible}${words.hidden}`.startsWith(words.visible)).toBe(true);
+    expect(`${words.visible}${words.hidden}`).toBe("3 events inside Turn 1 ended");
+    expect(T.disclosureWords(1, "").visible).toBe("1 event inside");
+    expect(JSON.stringify(words)).not.toMatch(/Show|Hide/);
+  });
+});
+
 describe("Play back", () => {
   beforeEach(() => v1.resetDiscovery());
   afterEach(() => onUnauthorized(null));
@@ -694,10 +870,42 @@ describe("Context used", () => {
   test("a call's number reads that call; a span reads all and opens the one it names", () => {
     const target = (contextView as { contextTarget(at: unknown): Record<string, unknown> })
       .contextTarget;
-    expect(target("3")).toEqual({ call: "3", open: { call: 3 } });
+    // Every call is read, so the count is the run's; the numbered one is opened.
+    expect(target("3")).toEqual({ call: "all", open: { call: 3 } });
     expect(target(SPAN)).toEqual({ call: "all", open: { span: SPAN } });
     expect(target(undefined)).toEqual({ call: "all", open: null });
     expect(target("../x")).toEqual({ call: "all", open: null });
+  });
+});
+
+describe("Context used, one call", () => {
+  test("one call read alone never claims a total; every call read counts them", () => {
+    const single = M.contextRows(
+      { calls: [{ call: 2, turn: { session: 1 } }], gaps: [] },
+      {
+        read: "2",
+      },
+    );
+    expect(single[0]?.title).toBe("Context for model call 2, turn 1");
+    // An answer that is not the whole set, even read as all, never says "of 1" for call 2.
+    const partial = M.contextRows({ calls: [{ call: 2, turn: { session: 1 } }], gaps: [] });
+    expect(partial[0]?.title).not.toContain("of 1");
+    const all = M.contextRows({ calls: [{ call: 1 }, { call: 2 }, { call: 3 }] }, { read: "all" });
+    expect(all.map((row) => row.title)).toEqual([
+      "Context for model call 1 of 3",
+      "Context for model call 2 of 3",
+      "Context for model call 3 of 3",
+    ]);
+  });
+});
+
+describe("the inspector's heading", () => {
+  test("names the kind of object and its id, never a machine state", () => {
+    const heading = (panel as { headingText(noun: string, id: string, extra?: string): string })
+      .headingText;
+    expect(heading("Run", RUN)).toBe(`Run ${RUN}`);
+    // Home's own summary of the object ("A waiting-for-approval run") is not the heading.
+    expect(heading("Run", RUN, "A waiting-for-approval run")).toBe(`Run ${RUN}`);
   });
 });
 

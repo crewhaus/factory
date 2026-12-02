@@ -14,7 +14,9 @@
  * - **Live.** While the run has not ended, its event stream only nudges: a frame asks
  *   for the entries after the newest one drawn, at most once per `nudgeEveryMs`.
  *   New entries follow the reader only while they are at the bottom; scrolled up,
- *   nothing moves and "N new events — Jump to latest" says what arrived.
+ *   nothing moves and "N new events — Jump to latest" says what arrived. A stream
+ *   that pauses or drops is opened again from the last frame it sent (`followRun`);
+ *   one that is refused says that live updates stopped.
  * - **Links.** Every entry has "Copy link", which opens the timeline at it; "Why did
  *   this happen?" where it is a step; "Context used" on a model call.
  * - **Play back** steps through the whole record, oldest first, reading timeline pages
@@ -58,6 +60,121 @@ export const TIMELINE_DEFAULTS = Object.freeze({
 
 /** What a link to an entry that is gone says. */
 export const ENTRY_GONE = "This event is no longer in the record.";
+
+/** The waits before reconnecting a live stream: doubling from `firstMs`, at most `maxMs`. */
+export const LIVE_RETRY = Object.freeze({ firstMs: 1000, maxMs: 30_000 });
+
+/** What the status line says when the live stream will not be opened again. */
+export const LIVE_STOPPED = Object.freeze({
+  signedOut: "Live updates stopped: you are signed out. Sign in and reopen the timeline.",
+  refused:
+    "Live updates stopped: this run's events could not be read. Reopen the timeline to try again.",
+});
+
+/**
+ * What the end of the Timeline's live stream means: `"stop"` (this side closed it, or
+ * the run ended), `"refused"` (said once, never tried again: a refusal, or the stream
+ * said the session ended) or `"retry"` (a pause at a cap, a new execution of the run,
+ * or a drop: opened again from the last frame). `reason` is the stream's own:
+ * `"ended"`, `"dropped"`, `"closed"` or `"refused:<status>"`.
+ */
+export function liveStreamNext({ reason, ended = false, aborted = false, signedOut = false }) {
+  if (aborted || ended || reason === "closed") return "stop";
+  if (signedOut) return "refused";
+  if (typeof reason === "string" && reason.startsWith("refused:")) return "refused";
+  return "retry";
+}
+
+/**
+ * Follow a run's stream while it goes on. A summary whose status is final opens
+ * nothing (answers null). Each frame but a pause reaches `onFrame`; a terminal run
+ * event closes the stream after it. When the stream ends for any other reason it is
+ * opened again after a doubling wait, with `lastEventId` set to the last frame's id
+ * (a pause's `resumeFrom` when it names one), so nothing is read twice. A refusal
+ * reaches `onStopped(reason)` once. `open` is `openRunStream`'s shape; the timers are
+ * injected. Answers `{stop, cursor}`.
+ */
+export function followRun({
+  summary,
+  open,
+  onFrame,
+  onStopped,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (handle) => clearTimeout(handle),
+  retry = LIVE_RETRY,
+}) {
+  if (isFinalStatus(summary)) return null;
+  let cursor = null;
+  let ended = false;
+  let signedOut = false;
+  let stopped = false;
+  let attempt = 0;
+  let stream = null;
+  let timer = null;
+  const connect = () => {
+    if (stopped) return;
+    const handle = open({
+      lastEventId: cursor,
+      onFrame: (frame) => {
+        if (stopped || ended) return;
+        attempt = 0;
+        const id = typeof frame?.id === "string" && frame.id !== "" ? frame.id : null;
+        if (frame?.event === "stream.pause") {
+          const from = frame.data?.payload?.resumeFrom;
+          cursor = typeof from === "string" && from !== "" ? from : (id ?? cursor);
+          return;
+        }
+        if (id !== null) cursor = id;
+        if (frame?.event === "auth.expired" || frame?.event === "auth.revoked") {
+          signedOut = true;
+          return;
+        }
+        const terminal = TERMINAL_RUN_EVENTS.includes(frame?.event);
+        if (terminal) ended = true;
+        onFrame(frame);
+        if (terminal) stream?.close();
+      },
+      onEnd: (reason) => {
+        stream = null;
+        const next = liveStreamNext({ reason, ended, aborted: stopped, signedOut });
+        if (next === "stop") return;
+        if (next === "refused") {
+          onStopped?.(signedOut ? "signed-out" : reason);
+          return;
+        }
+        attempt += 1;
+        const wait = Math.min(retry.maxMs, retry.firstMs * 2 ** (attempt - 1));
+        timer = setTimer(() => {
+          timer = null;
+          connect();
+        }, wait);
+      },
+    });
+    stream = handle;
+  };
+  connect();
+  return {
+    stop() {
+      stopped = true;
+      if (timer !== null) clearTimer(timer);
+      timer = null;
+      stream?.close();
+      stream = null;
+    },
+    cursor: () => cursor,
+  };
+}
+
+/**
+ * A disclosure button's words: `visible` is what it shows, `hidden` what only a screen
+ * reader hears after it, so its accessible name starts with what is on screen. The
+ * words never change with its state: `aria-expanded` says open or closed.
+ */
+export function disclosureWords(count, title) {
+  const visible = `${count} event${count === 1 ? "" : "s"} inside`;
+  const named = String(title ?? "").trim();
+  return { visible, hidden: named === "" ? "" : ` ${named}` };
+}
 
 /**
  * A run's timeline as state over `inspect.timeline` reads, newest first. Pure: the
@@ -255,7 +372,6 @@ export async function mountRunTab(content, ctx) {
   const nodes = new Map();
   let unread = 0;
   let following = true;
-  let stream = null;
 
   const status = el("p", { class: "muted it-status", role: "status" });
   const fullToggle = toggle("Everything recorded", false, () => {
@@ -331,6 +447,18 @@ export async function mountRunTab(content, ctx) {
     playbackHost,
   );
 
+  /** Hide `node`; when it holds focus, `to()` (else the list) takes focus first. */
+  const hideKeepingFocus = (node, hide, to = () => null) => {
+    if (
+      hide &&
+      !node.hidden &&
+      typeof document !== "undefined" &&
+      node.contains(document.activeElement)
+    ) {
+      (to() ?? scroller).focus({ preventScroll: true });
+    }
+    node.hidden = hide;
+  };
   const atBottom = () => scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8;
   const toEnd = (smooth) => {
     scroller.scrollTo?.({
@@ -431,10 +559,11 @@ export async function mountRunTab(content, ctx) {
       const count = row.children.length;
       node.disclosure.hidden = count === 0;
       node.disclosure.setAttribute("aria-expanded", String(open && count > 0));
-      node.disclosure.textContent = open ? "Hide" : `Show ${count} inside`;
-      node.disclosure.setAttribute(
-        "aria-label",
-        `${open ? "Hide" : "Show"} the ${count} event${count === 1 ? "" : "s"} inside ${String(row.entry.title ?? "")}`,
+      const words = disclosureWords(count, row.entry.title);
+      fill(
+        node.disclosure,
+        words.visible,
+        words.hidden !== "" ? el("span", { class: "sr-only", text: words.hidden }) : null,
       );
       node.children.hidden = !(open && count > 0);
       drawLevel(node.children, open ? row.children : []);
@@ -469,16 +598,28 @@ export async function mountRunTab(content, ctx) {
     const s = timeline.state();
     fullToggle.setAttribute("aria-pressed", String(s.view === "full"));
     drawNotices();
-    earlierBtn.hidden = s.next === undefined;
+    // The last earlier page read: the button goes, and the oldest entry takes its focus.
+    const hideEarlier = () =>
+      hideKeepingFocus(earlierBtn, s.next === undefined, () => tree.querySelector(".it-entry"));
+    // What replaces the empty state's button while it has focus hands focus on, never to the page.
+    const emptyHadFocus = typeof document !== "undefined" && empty.contains(document.activeElement);
+    const refocusEmpty = () => {
+      if (emptyHadFocus && !empty.contains(document.activeElement)) {
+        (empty.querySelector("button") ?? scroller).focus({ preventScroll: true });
+      }
+    };
     if (s.error !== null) {
       tree.replaceChildren();
       nodes.clear();
+      hideEarlier();
       empty.hidden = false;
       fill(empty, refusalBlock(refusalWords(s.error, { what: "this run" })));
+      refocusEmpty();
       return;
     }
     const shown = filterEntries(s.entries, groups);
     drawLevel(tree, timelineRows(shown));
+    hideEarlier();
     const nothing = timelineEmpty(s, shown.length);
     if (nothing !== null) {
       empty.hidden = false;
@@ -495,6 +636,7 @@ export async function mountRunTab(content, ctx) {
           : null,
         gapList(nothing.gaps),
       );
+      refocusEmpty();
     } else {
       if (empty.contains(document.activeElement)) scroller.focus({ preventScroll: true });
       empty.hidden = true;
@@ -528,9 +670,11 @@ export async function mountRunTab(content, ctx) {
   }
 
   function startPlayback() {
-    listView.hidden = true;
+    const hadFocus =
+      typeof document !== "undefined" &&
+      (playBtn.contains(document.activeElement) || listView.contains(document.activeElement));
     playbackHost.hidden = false;
-    playBtn.hidden = true;
+    // Its first line is drawn before the record is read: it takes focus from what goes.
     void mountPlayback(playbackHost, ctx, () => {
       playbackHost.hidden = true;
       playbackHost.replaceChildren();
@@ -538,6 +682,9 @@ export async function mountRunTab(content, ctx) {
       playBtn.hidden = false;
       playBtn.focus();
     });
+    if (hadFocus) playbackHost.querySelector("[tabindex]")?.focus({ preventScroll: true });
+    listView.hidden = true;
+    playBtn.hidden = true;
   }
 
   /** Open at one entry: read back until it is there, open what holds it, and focus it. */
@@ -583,18 +730,19 @@ export async function mountRunTab(content, ctx) {
     params: { run: ctx.run },
     query: { harness: ctx.harness },
   });
-  if (ctx.signal.aborted || !summary.ok || isFinalStatus(summary.body)) return;
-  stream = openRunStream({
-    run: ctx.run,
-    harness: ctx.harness,
-    onFrame: (frame) => {
-      timeline.nudge(merged);
-      // The run has ended: one last read, and the nudge is done.
-      if (TERMINAL_RUN_EVENTS.includes(frame.event)) stream?.close();
-    },
-    onEnd: () => {
-      stream = null;
+  if (ctx.signal.aborted || !summary.ok) return;
+  const live = followRun({
+    summary: summary.body,
+    open: (opts) => openRunStream({ run: ctx.run, harness: ctx.harness, ...opts }),
+    // A frame only nudges; the run's end makes one last read.
+    onFrame: () => timeline.nudge(merged),
+    onStopped: (reason) => {
+      if (ctx.signal.aborted) return;
+      status.textContent =
+        reason === "signed-out" || reason === "refused:401"
+          ? LIVE_STOPPED.signedOut
+          : LIVE_STOPPED.refused;
     },
   });
-  ctx.signal.addEventListener("abort", () => stream?.close(), { once: true });
+  if (live !== null) ctx.signal.addEventListener("abort", () => live.stop(), { once: true });
 }

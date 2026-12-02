@@ -2,7 +2,8 @@
  * A long run in the inspector: twenty thousand recorded events page backwards from the
  * newest, the line above the list says only the latest are shown, and its Download is
  * the masked record: a value the harness keeps in its environment, planted in a tool's
- * result, is not in the file.
+ * result, is not in the file. Focus is never dropped to the page: not when Summary's
+ * View raw switches tabs, and not when the last Show earlier events goes.
  */
 import { readFileSync } from "node:fs";
 import { plantLargeRun } from "../seed/inspect";
@@ -17,7 +18,7 @@ export const inspectLarge: Journey = {
   id: "inspect-large",
   shard: "smoke",
   proves:
-    "A run with twenty thousand events pages backwards with Show earlier events under a line that says only the latest are shown, and its Download holds the record with an environment value from a tool's result masked.",
+    "A run with twenty thousand events pages backwards with Show earlier events under a line that says only the latest are shown, and its Download holds the record with an environment value from a tool's result masked. View raw and the last Show earlier events, used from the keyboard, leave focus in the inspector.",
   run: async (scope) => {
     // Built from parts: a value only this harness's environment holds.
     const secret = ["LRG", "env", "Qx7m", "Wv3p", "Zt9k"].join("-");
@@ -83,6 +84,66 @@ export const inspectLarge: Journey = {
       out.push("the download does not hold the tool call, so its masking was not checked");
     }
     if (text.includes(secret)) out.push("the environment value is in the download");
+
+    // A button that switches tabs hands focus on before its tab's content goes.
+    const focused = () =>
+      page.evaluate(() => {
+        const at = document.activeElement;
+        return at === null || at === document.body
+          ? "BODY"
+          : `${at.tagName.toLowerCase()}${at.className ? `.${String(at.className).split(" ").join(".")}` : ""} ${at.textContent?.slice(0, 40) ?? ""}`;
+      });
+    await page.getByRole("button", { name: "View raw", exact: true }).focus();
+    await page.keyboard.press("Enter");
+    const onSwitch = await focused();
+    if (onSwitch === "BODY") out.push("View raw dropped focus to the page as its tab switched");
+    await waitFor(
+      page,
+      '[role="tab"][aria-selected="true"]:has-text("Raw records")',
+      "the Raw tab",
+    );
+    await settle(page, "raw records");
+    const onRaw = await focused();
+    if (onRaw === "BODY") out.push("View raw left focus on the page once the Raw tab drew");
+
+    // A shorter run, read to its start: the last Show earlier events hands focus to the list.
+    const short = plantLargeRun(harness.dir, {
+      seed: "inspect-large-short",
+      now: Date.now(),
+      events: 160,
+      resultText: "settings: none",
+    });
+    await openInspector(page, `${harness.id}/run/${short}`, "timeline");
+    await waitFor(page, '[role="tabpanel"] .it-toggle', "the short run's timeline");
+    await page.getByRole("button", { name: "Everything recorded" }).click();
+    await waitFor(page, '[role="tabpanel"] .it-toggle[aria-pressed="true"]', "everything recorded");
+    await waitFor(page, '[role="tabpanel"] .it-entry', "the short run's newest events");
+    await settle(page, "the short run");
+    const earlier = page.locator('[role="tabpanel"] .it-earlier');
+    let pages = 0;
+    for (; pages < 20 && (await earlier.isVisible()); pages += 1) {
+      const had = await count();
+      await earlier.focus();
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(
+        (want) =>
+          document.querySelector('[role="tabpanel"] .it-earlier')?.hasAttribute("hidden") ===
+            true || document.querySelectorAll('[role="tabpanel"] .it-entry').length > want,
+        had,
+        { timeout: 30_000 },
+      );
+      await settle(page, "an earlier page");
+    }
+    if (pages === 0) out.push("the short run had no earlier page, so the last one was not checked");
+    else if (await earlier.isVisible()) out.push("the short run never reached its start");
+    else {
+      const inList = await page.evaluate(
+        () => document.activeElement?.matches(".it-scroll, .it-entry") === true,
+      );
+      if (!inList) {
+        out.push(`after the last Show earlier events, focus is on ${await focused()}`);
+      }
+    }
     session.assertClean();
     if (out.length > 0) throw new Error(`inspect, large:\n  ${out.join("\n  ")}`);
   },

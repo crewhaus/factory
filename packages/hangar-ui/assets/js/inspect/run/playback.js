@@ -127,14 +127,27 @@ function printedTimeline(row, run) {
 
 /** Play back over the whole record: the banner, its controls, and the entries, one lit. */
 export async function mountPlayback(host, ctx, onStop) {
-  fill(host, el("p", { class: "muted", text: "Reading the whole record…" }));
+  // Focusable, so the button that started Play back can hand it focus as it goes.
+  fill(
+    host,
+    el("p", {
+      class: "muted it-playback-reading",
+      tabindex: "-1",
+      text: "Reading the whole record…",
+    }),
+  );
   const [all, row] = await Promise.all([
     loadAllEntries({ harness: ctx.harness, run: ctx.run }),
     operationRow("inspect.timeline"),
   ]);
   if (ctx.signal.aborted) return;
+  // The reading line goes now: when it has focus, what replaces it takes focus.
+  const hadFocus = typeof document !== "undefined" && host.contains(document.activeElement);
   if (!all.ok) {
-    fill(host, refusalBlock(refusalWords(all.answer, { what: "this run" })));
+    const refusal = refusalBlock(refusalWords(all.answer, { what: "this run" }));
+    refusal.tabIndex = -1;
+    fill(host, refusal);
+    if (hadFocus) refusal.focus({ preventScroll: true });
     return;
   }
   const controls = playbackControls(reducedMotion());

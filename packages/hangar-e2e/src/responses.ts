@@ -13,11 +13,15 @@ export type ReceivedResponse = {
   /** Undefined if no body could be read; `unread` says whether that is a problem. */
   readonly body: string | undefined;
   /**
-   * A live event stream's frames, as the page read them: every stream on this path, in
-   * order. Undefined when none were captured.
+   * A live event stream's frames, as the page read them: this response's stream, whole
+   * and in order (a stream captured on this path with no response of its own to match is
+   * added to the path's last one, kept whole). Undefined when none were captured.
    */
   readonly frames?: string;
 };
+
+/** The streams captured on each path: one text per stream, in the order each began. */
+export type CapturedStreams = ReadonlyMap<string, readonly string[]>;
 
 /** How long one body gets. The browser may never finish one the page never read. */
 const BODY_BOUND_MS = 5_000;
@@ -28,22 +32,36 @@ const isStream = (headers: Readonly<Record<string, string>>): boolean =>
 /**
  * Keep what each response brings. A live event stream has no end to wait for, so its
  * body stays unread; its frames come from the page instead (`observeFrames`, the
- * session's `onStreamFrames`), and `received()` folds them in by path.
+ * session's `onStreamFrames`), kept per stream (`stream` names one wrapped response), so
+ * two streams on one path never interleave, and `received()` folds them in.
  */
 export function responseRecorder(): {
   readonly observe: (response: Response) => void;
-  readonly observeFrames: (path: string, text: string) => void;
-  /** The frames captured so far on one path, or undefined. */
+  readonly observeFrames: (path: string, text: string, stream?: string) => void;
+  /** The frames captured so far on one path, every stream whole, or undefined. */
   readonly framesOf: (path: string) => string | undefined;
+  /** The streams captured on each path so far. */
+  readonly streams: () => CapturedStreams;
   readonly received: () => Promise<readonly ReceivedResponse[]>;
 } {
   const pending: Array<Promise<ReceivedResponse>> = [];
-  const frames = new Map<string, string>();
+  // Per stream, in the order each began.
+  const captured = new Map<string, { path: string; text: string }>();
+  const streams = (): CapturedStreams => {
+    const out = new Map<string, string[]>();
+    for (const { path, text } of captured.values()) out.set(path, [...(out.get(path) ?? []), text]);
+    return out;
+  };
   return {
-    observeFrames: (path, text) => {
-      frames.set(path, `${frames.get(path) ?? ""}${text}`);
+    observeFrames: (path, text, stream = path) => {
+      const at = captured.get(stream);
+      captured.set(stream, { path, text: `${at?.text ?? ""}${text}` });
     },
-    framesOf: (path) => frames.get(path),
+    framesOf: (path) => {
+      const texts = streams().get(path);
+      return texts === undefined ? undefined : texts.join(STREAM_JOIN);
+    },
+    streams,
     observe: (response) => {
       pending.push(
         (async () => {
@@ -63,20 +81,35 @@ export function responseRecorder(): {
         })(),
       );
     },
-    received: async () => withFrames(await Promise.all(pending), frames),
+    received: async () => withFrames(await Promise.all(pending), streams()),
   };
 }
 
-/** Each event stream's captured frames, folded into its responses by path. */
+/** Between two whole streams' texts: a frame boundary, so neither runs into the other. */
+const STREAM_JOIN = "\n\n";
+
+/**
+ * Each captured stream folded into one event-stream response on its path, in order: a
+ * path with more stream responses than captured streams leaves the rest without frames
+ * (`unreadResponses` names them), and a captured stream with no response left joins the
+ * path's last one.
+ */
 export function withFrames(
   responses: readonly ReceivedResponse[],
-  frames: ReadonlyMap<string, string>,
+  streams: CapturedStreams,
 ): readonly ReceivedResponse[] {
-  return responses.map((response) => {
-    const text = frames.get(response.path);
-    return isStream(response.headers) && text !== undefined
-      ? { ...response, frames: text }
-      : response;
+  const lastOf = new Map<string, number>();
+  responses.forEach((response, i) => {
+    if (isStream(response.headers)) lastOf.set(response.path, i);
+  });
+  const used = new Map<string, number>();
+  return responses.map((response, i) => {
+    const texts = streams.get(response.path);
+    if (!isStream(response.headers) || texts === undefined) return response;
+    const n = used.get(response.path) ?? 0;
+    const mine = lastOf.get(response.path) === i ? texts.slice(n) : texts.slice(n, n + 1);
+    used.set(response.path, n + mine.length);
+    return mine.length === 0 ? response : { ...response, frames: mine.join(STREAM_JOIN) };
   });
 }
 
