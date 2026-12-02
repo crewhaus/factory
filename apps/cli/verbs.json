@@ -76,6 +76,14 @@
             {
               "name": "member",
               "takesValue": true
+            },
+            {
+              "name": "stop-running",
+              "takesValue": false
+            },
+            {
+              "name": "dry-run",
+              "takesValue": false
             }
           ]
         },

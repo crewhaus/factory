@@ -4,10 +4,10 @@
  * receipted command that works with Home stopped.
  */
 import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import {
   foldBudget,
   openBudgetLedger,
@@ -15,11 +15,13 @@ import {
   readBudgetState,
 } from "@crewhaus/control-records/budget";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
+import { governedHome, linkMember, project, removeGovernedDirs } from "./__test__/governed";
 import { optimizeSpendLedger, readSpecPeriod, runBudgetCommand, specPeriodOf } from "./budget-cmd";
 
 const roots: string[] = [];
 afterAll(() => {
   for (const r of roots) rmSync(r, { recursive: true, force: true });
+  removeGovernedDirs();
 });
 const temp = (label: string): string => {
   const dir = mkdtempSync(join(tmpdir(), `budget-cmd-${label}-`));
@@ -217,5 +219,70 @@ describe("the optimizer's period ledger", () => {
     expect(optimizeSpendLedger(join(dir, "broken.yaml"))).toEqual({});
     writeFileSync(join(dir, "crewhaus.yaml"), SPEC("{every: month, usd: 1}"));
     expect(optimizeSpendLedger(join(dir, "agent.yaml"))).toEqual({});
+  });
+});
+
+describe("a raise on a governed harness", () => {
+  const OWNER_USER = { username: "owner", hostname: "laptop" } as const;
+  const OPERATOR_USER = { username: "rae", hostname: "laptop" } as const;
+
+  async function governedSetup(role: "operator" | "maintainer") {
+    const dir = harness(PERIOD);
+    const home = await governedHome(OWNER_USER);
+    const member = linkMember(home.hangarRoot, OPERATOR_USER, home.owner);
+    project(dir, home.owner, [{ principal: member, decide: role }], home.hangarRoot);
+    // The member's role on the harness the list names, as the access records hold it.
+    appendFileSync(
+      join(home.hangarRoot, "access", "grants.jsonl"),
+      `${JSON.stringify({
+        id: mintId("grt"),
+        principal: member,
+        role,
+        scope: "harness:hrn_00000000000000d1",
+        grantedBy: home.owner,
+        state: "active",
+        at: new Date(NOW - 1000).toISOString(),
+        by: home.owner,
+      })}\n`,
+    );
+    const env = {
+      CREWHAUS_REGISTRY_ROOT: join(home.hangarRoot, "registry"),
+      CREWHAUS_HANGAR_ROOT: home.hangarRoot,
+      HOME: home.hangarRoot,
+    };
+    const service: ControlService = wireControl(
+      {
+        hangarRoot: home.hangarRoot,
+        supervisorFor: () => undefined,
+        drainRequest: () => async () => undefined,
+        identity: OPERATOR_USER,
+        probe: { isAlive: () => true, startTimeMs: () => Date.now() - 1000 },
+      },
+      { mode: "direct", areas: AREA_RUNTIMES },
+    );
+    const run = (argv: readonly string[]) =>
+      runBudgetCommand(argv, {
+        env,
+        cwd: dir,
+        now: () => NOW,
+        control: () => service,
+        identity: OPERATOR_USER,
+      });
+    return { dir, run, member };
+  }
+
+  test("an operator is refused, naming h.budget.extend, and the budget ledger is unchanged", async () => {
+    const { dir, run } = await governedSetup("operator");
+    const before = readBudgetState(dir);
+    const out = await run(["extend", "--usd", "5", "--reason", "incident"]);
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    expect(out.lines.join("\n")).toContain("h.budget.extend");
+    expect(readBudgetState(dir)).toEqual(before);
+  });
+
+  test("a maintainer raises it, as themselves", async () => {
+    const { run } = await governedSetup("maintainer");
+    const out = await run(["extend", "--usd", "5", "--reason", "incident", "--json"]);
+    expect(out.exitCode).toBe(0);
   });
 });

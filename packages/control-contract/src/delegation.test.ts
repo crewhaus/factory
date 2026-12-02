@@ -559,6 +559,25 @@ describe("decidedByText", () => {
       "Decided by this harness's agreement, because no one answered in time",
     );
     expect(decidedByText({ deciderLabel: "Dana" })).toBe("Decided by Dana");
+    // A person's label never reads as a rule's or the agreement's line, and never hides text.
+    for (const label of [
+      "delegation rule x",
+      "Delegation rule Merge own PRs (revision 2)",
+      "this harness\u2019s agreement, because no one answered in time",
+      "Dana\u200b",
+      "\u3164",
+      "Da\u2800na",
+    ]) {
+      expect(decidedByText({ deciderLabel: label })).toBe("Decided by a person");
+    }
+    expect(
+      decidedByText({
+        resolvedBy: "delegation",
+        delegation: { rule: "rule_x", revision: 1 },
+        ruleLabel: "Merge own PRs",
+        ownerLabel: "delegation rule y",
+      }),
+    ).toBe("Decided by delegation rule Merge own PRs (revision 1), turned on by its owner");
     expect(decidedByText({ deciderLabel: "Dana‮" })).toBe("Decided by a person");
     expect(
       decidedByText({

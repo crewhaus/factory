@@ -315,6 +315,11 @@ describe("every served operation answers its row's shape", () => {
       "access.tokens.revoke": { path: `/api/v1/access/tokens/${mintId("crd")}/revoke`, body: {} },
       "access.links.revoke": { path: `/api/v1/access/links/${mintId("lnk")}/revoke`, body: {} },
       "access.devices.revoke": { path: `/api/v1/access/devices/${mintId("dev")}/revoke`, body: {} },
+      "access.members.remove": { path: `/api/v1/access/members/${mintId("prn")}/remove`, body: {} },
+      "access.revocations.preview": {
+        path: "/api/v1/access/revocations/preview",
+        body: { target: memberGrant },
+      },
       "access.scopedTokens.mint": async () => ({
         path: "/api/v1/access/scoped-tokens",
         body: { refs: [`${a.id}/exec/${exec}`], acts: ["run.result.read"], seal: await seal() },

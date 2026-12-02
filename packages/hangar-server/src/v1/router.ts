@@ -360,6 +360,7 @@ export function createV1Router(
           ? {
               actor: caller.principal,
               ...("credential" in caller.actor ? { credentialRef: caller.actor.credential } : {}),
+              ...(caller.sessionRef !== undefined ? { sessionRef: caller.sessionRef } : {}),
             }
           : {}),
       };

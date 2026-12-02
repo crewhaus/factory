@@ -252,6 +252,12 @@ export type Caller = {
   readonly scoped?: ScopedGrant;
   /** A session a page on plain HTTP made for itself. */
   readonly tabOnly?: true;
+  /**
+   * The sign-in session (`crd_…`) a caller who signed in through a browser came through:
+   * a command it submits runs only while that session was not ended with its device or its
+   * member. A reference, never a secret.
+   */
+  readonly sessionRef?: string;
 };
 
 /** The access records and the registry, as one request's authorization sees them. */
@@ -291,6 +297,9 @@ export function callerOf(
     via: answer.via,
     ...(answer.scoped !== undefined ? { scoped: answer.scoped } : {}),
     ...(answer.tabOnly === true ? { tabOnly: true as const } : {}),
+    ...(answer.via === "session" && answer.sessionRef !== undefined
+      ? { sessionRef: answer.sessionRef }
+      : {}),
   };
 }
 

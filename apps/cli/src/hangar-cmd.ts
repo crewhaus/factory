@@ -1301,15 +1301,28 @@ async function hangarServe(
 // the installed service
 // ---------------------------------------------------------------------------
 
-/** One y/N question at the terminal. */
-async function confirmAtTerminal(question: string): Promise<boolean> {
+/**
+ * One y/N question at the terminal. Only a typed yes is a yes: input that ends (Ctrl-D, a
+ * closed pipe) and Ctrl-C both answer no.
+ */
+export async function confirmAtTerminal(
+  question: string,
+  streams: {
+    readonly input?: NodeJS.ReadableStream;
+    readonly output?: NodeJS.WritableStream;
+  } = {},
+): Promise<boolean> {
   const { createInterface } = await import("node:readline");
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const rl = createInterface({
+    input: streams.input ?? process.stdin,
+    output: streams.output ?? process.stdout,
+  });
   try {
-    const answer = await new Promise<string>((resolve) =>
-      rl.question(`${question} [y/N] `, resolve),
-    );
-    return /^y(es)?$/i.test(answer.trim());
+    return await new Promise<boolean>((resolve) => {
+      rl.once("close", () => resolve(false));
+      rl.once("SIGINT", () => resolve(false));
+      rl.question(`${question} [y/N] `, (answer) => resolve(/^y(es)?$/i.test(answer.trim())));
+    });
   } finally {
     rl.close();
   }

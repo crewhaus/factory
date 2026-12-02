@@ -5,7 +5,7 @@
  *
  * | Sweep | Every | What it keeps true |
  * |---|---|---|
- * | `reconcile` | 10 s | a daemon started from a terminal is attached (a stale runfile is cleared); commands whose process died are recovered; `unknown` receipts settle by what their reconciler observes; approver lists follow group moves and grant ends |
+ * | `reconcile` | 10 s | a daemon started from a terminal is attached (a stale runfile is cleared); commands whose process died are recovered; `unknown` receipts settle by what their reconciler observes; approver lists follow group moves and grant ends; access taken away elsewhere (the CLI with Home stopped among them) settles what it left |
  * | `notifications` | 10 s | the rules people turned on are delivered, on the sinks they chose |
  * | `standing-rules` | 10 s | a standing rule past its end is ended |
  * | `claims` | 1 h | an idempotency key older than seven days can be used again |
@@ -40,6 +40,11 @@ export type HomePorts = {
   /** Attach a daemon this Home does not hold (a no-op without a runfile, or with a pid held). */
   adoptIfRunfile(harnessDir: string): Promise<void>;
   readonly control: Pick<ControlService["commands"], "recover" | "reconcile">;
+  /**
+   * Revoking access settles what it left: whenever the access revision is past the last
+   * sweep, the work and approvals of whoever lost access are settled. Absent: nothing is.
+   */
+  readonly revocations?: Pick<ControlService["revocations"], "catchUp">;
   /** One pass of a harness's delegation rules, as the scheduler. Never from a read. */
   readonly delegations: Pick<ControlService["delegations"], "apply">;
   /**
@@ -97,6 +102,10 @@ const reconcile: Sweep<HomePorts> = {
         warn(`the approver list of ${failure.harness} was not updated: ${failure.reason}`);
       }
     });
+    const revocations = home.revocations;
+    if (revocations !== undefined) {
+      await step("revocations", warn, () => revocations.catchUp());
+    }
   },
 };
 

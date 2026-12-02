@@ -40,6 +40,9 @@ function requestOf(ctx: V1Context, input: CommandInput<unknown>): SubmitRequest 
     ...(ctx.actor !== undefined && ctx.credentialRef !== undefined
       ? { credentialRef: ctx.credentialRef }
       : {}),
+    ...(ctx.actor !== undefined && ctx.sessionRef !== undefined
+      ? { sessionRef: ctx.sessionRef }
+      : {}),
     ...(input.target !== undefined ? { target: input.target } : {}),
     ledger: input.ledger,
     ...(input.onHarness !== undefined ? { onHarness: input.onHarness } : {}),

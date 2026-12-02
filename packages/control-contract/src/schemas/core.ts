@@ -283,6 +283,7 @@ export const commandReceipt = z
     target: refString,
     actor: storedActor,
     credentialRef: credentialId.optional(),
+    sessionRef: credentialId.optional(),
     via: oneOf(RECEIPT_VIA),
     dedupeRef: z.string().optional(),
     fingerprint: z.string(),
@@ -927,6 +928,61 @@ export const inviteAccepted = z.union([
 
 export const signedOut = z.object({ signedOut: z.literal(true) }).passthrough();
 
+/** Revoking a grant, a token or a device, and removing a member: also stop runs it started. */
+export const revokeRequest = z.object({ stopRunning: z.boolean().optional() }).strict();
+
+export const memberRemoveRequest = z.object({ stopRunning: z.boolean().optional() }).strict();
+
+/** What a revocation would settle: a grant, invite or token id, or a member or service. */
+export const revocationPreviewRequest = z
+  .object({ target: z.string().regex(/^(?:grt|inv|crd|prn)_[0-9a-z]{1,64}$/) })
+  .strict();
+
+const harnessRun = z.object({ harness: harnessId, run: z.string().min(1) }).passthrough();
+const harnessRule = z.object({ harness: harnessId, rule: z.string().min(1) }).passthrough();
+
+export const revocationPreview = z
+  .object({
+    queuedRuns: count,
+    acceptedCommands: count,
+    unusedGrants: count,
+    deviceRequests: count,
+    runningRuns: z.array(harnessRun),
+    standingRules: z.array(harnessRule),
+    unknown: z.array(harnessId),
+  })
+  .passthrough();
+
+export const revocationSettled = z
+  .object({
+    queuedRuns: count,
+    acceptedCommands: count,
+    unusedGrants: count,
+    runningRuns: count,
+    stoppedRuns: count,
+    standingRules: count,
+    unknown: count,
+  })
+  .passthrough();
+
+export const memberRemoved = z
+  .object({
+    principal: principalId,
+    revoked: z
+      .object({
+        grants: count,
+        tokens: count,
+        links: count,
+        invites: count,
+        devices: count,
+        sessions: count,
+      })
+      .passthrough(),
+    settled: revocationSettled,
+    receipt: commandReceipt,
+  })
+  .passthrough();
+
 export const authChallenge = z.object({ nonce: z.string(), expiresAt: timestamp }).passthrough();
 
 export const authSessionRequest = z
@@ -959,14 +1015,23 @@ export const authRefreshRequest = z.object({ seal }).strict();
 
 /**
  * What a device names itself on the page that allows it: a short label, never authority.
- * It holds no control or format character (bidi and invisible ones among them) and no
- * line or paragraph separator, so it reads as what it is.
+ * It holds no control or format character (bidi and invisible ones among them), no line or
+ * paragraph separator, no space but U+0020 and never two of those in a row, no surrogate,
+ * private-use or unassigned code point, and at least one letter or digit once the blank
+ * letters that render as nothing (U+3164, U+115F, U+1160, U+FFA0, U+2800) are set aside,
+ * so it reads as what it is.
  */
 const clientName = z
   .string()
   .min(1)
   .max(64)
-  .regex(/^[^\p{Cc}\p{Cf}\u2028\u2029]+$/u);
+  .regex(/^[^\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\u2028\u2029]+$/u)
+  // Every white space but U+0020 (each \p{Zs} among them), and two spaces in a row.
+  .refine((name) => !/[^\S\u0020]|\u0020\u0020/u.test(name), "one plain space at a time")
+  .refine(
+    (name) => /[\p{L}\p{N}]/u.test(name.replace(/[\u3164\u115f\u1160\uffa0\u2800]/g, "")),
+    "a letter or a digit",
+  );
 
 export const deviceStartRequest = z
   .object({ seal, clientName: clientName.optional(), readOnly: z.boolean().optional() })
@@ -1219,11 +1284,17 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   me,
   member,
   memberList,
+  memberRemoveRequest,
+  memberRemoved,
   noBody,
   pauseRequest,
   refResolved,
   retireRequest,
   retireResponse,
+  revocationPreview,
+  revocationPreviewRequest,
+  revocationSettled,
+  revokeRequest,
   ruleCreateRequest,
   ruleList,
   run,

@@ -7,8 +7,10 @@
  * harness is refused before that harness's records are opened.
  */
 import {
+  type AccessChange,
   type AccessHandle,
   type AccessSnapshot,
+  type Settled,
   foldSignIn,
   listDevices,
   listGrants,
@@ -23,15 +25,20 @@ import {
   sealSecret,
   unlinkOwn,
 } from "@crewhaus/access-control";
-import { type ErrorCode, parseRef } from "@crewhaus/control-contract";
+import {
+  type CommandReceipt,
+  type ErrorCode,
+  type ReceiptEffect,
+  parseRef,
+} from "@crewhaus/control-contract";
 import { foldStates, runsLedger } from "@crewhaus/control-records";
-import { outcomeOf } from "@crewhaus/control-service";
+import { type RevocationHarness, outcomeOf, settledCounts } from "@crewhaus/control-service";
 import { PERSONAL_SELF_MESSAGE } from "../access";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { fleetSnapshot } from "./lists";
 import { entryOf, liveDirOf } from "./resolve";
-import { executionRowsIn } from "./runs";
+import { executionRowsIn, homeFor } from "./runs";
 import { acceptedAnswer, submitCommand } from "./submit";
 
 type Seal = { readonly kty: "EC"; readonly crv: "P-256"; readonly x: string; readonly y: string };
@@ -373,6 +380,109 @@ const linksCreate: V1Handler = async (ctx) => {
   return acceptedAnswer(submitted, result !== undefined ? { link: result.link } : {});
 };
 
+/**
+ * The access changes one revocation made, as receipt effects: ids only. An invite it
+ * withdrew and a session it ended carry no id of their own here, only that they happened.
+ */
+function accessEffects(
+  changes: readonly AccessChange[],
+  extra: {
+    readonly invites?: number;
+    readonly sessions?: number;
+    readonly signIn?: "unavailable";
+  } = {},
+): ReceiptEffect[] {
+  const idOf = (change: AccessChange): string | undefined =>
+    change.kind === "grant.revoked" || change.kind === "grant.lowered"
+      ? change.grant
+      : change.kind === "credential.revoked"
+        ? change.credential
+        : change.kind === "device.revoked"
+          ? change.device
+          : change.kind === "link.revoked"
+            ? change.link
+            : change.principal;
+  return [
+    ...changes.map((change) => {
+      const ref = idOf(change);
+      return {
+        kind: "access",
+        ...(ref !== undefined ? { ref } : {}),
+        status: "done" as const,
+        observed: change.kind,
+      };
+    }),
+    ...Array.from({ length: extra.invites ?? 0 }, () => ({
+      kind: "access",
+      status: "done" as const,
+      observed: "invite.withdrawn",
+    })),
+    ...Array.from({ length: extra.sessions ?? 0 }, () => ({
+      kind: "access",
+      status: "done" as const,
+      observed: "session.ended",
+    })),
+    ...(extra.signIn === "unavailable"
+      ? [{ kind: "access", status: "failed" as const, observed: "sign-in" }]
+      : []),
+  ];
+}
+
+/** How the revocation sweep reaches a harness's runs from Home. */
+function runHomeOf(ctx: V1Context) {
+  return async (harness: RevocationHarness) => {
+    const entry = entryOf(ctx.deps, harness.id);
+    return entry === undefined ? {} : homeFor(ctx, entry);
+  };
+}
+
+/** Whether the request asks to stop the runs the revoked access started. */
+const stopRunningOf = (ctx: V1Context): boolean => ctx.body["stopRunning"] === true;
+
+/**
+ * Settle what one access change left, under the receipt that made it: the change's own
+ * effects, then the sweep's.
+ */
+async function sweepAfter(
+  ctx: V1Context,
+  receipt: CommandReceipt,
+  changes: readonly AccessChange[],
+): Promise<readonly ReceiptEffect[]> {
+  if (changes.length === 0) return [];
+  const answer = await ctx.deps.control.revocations.sweep(
+    { changes },
+    {
+      actor: actorOf(ctx).principal,
+      receipt,
+      stopRunning: stopRunningOf(ctx),
+      runHomeOf: runHomeOf(ctx),
+    },
+  );
+  return answer.effects;
+}
+
+/** A revocation as one workspace command: the change, then the sweep, under one receipt. */
+async function settledCommand<T>(
+  ctx: V1Context,
+  change: () => Promise<Settled<T> | Refusal>,
+  effectsOf: (done: Settled<T>) => ReceiptEffect[],
+  target?: string,
+) {
+  const submitted = await submitCommand<Settled<T> | Refusal>(ctx, {
+    ...(target !== undefined ? { target } : {}),
+    ledger: "workspace",
+    effect: async (receipt) => {
+      const done = await change();
+      if (!done.ok) return { settle: settleOf(done), value: done };
+      const effects = [...effectsOf(done), ...(await sweepAfter(ctx, receipt, done.changes))];
+      return { settle: { state: "succeeded" as const, effects }, value: done };
+    },
+  });
+  const done = submitted.value;
+  if (done !== undefined && !done.ok) throw refusalError(done, submitted.receipt);
+  return submitted;
+}
+
 function revoker(param: "inv" | "grt" | "crd"): V1Handler {
   return async (ctx) => {
     const id = String(ctx.params[param]);
@@ -410,10 +520,72 @@ function revoker(param: "inv" | "grt" | "crd"): V1Handler {
         message: "Nothing of yours has that id.",
       });
     }
-    const { submitted } = await accessCommand(ctx, () => access.revoke(actorOf(ctx), id));
+    if (param === "inv") {
+      const { submitted } = await accessCommand(ctx, () => access.revoke(actorOf(ctx), id));
+      return acceptedAnswer(submitted);
+    }
+    const submitted = await settledCommand(
+      ctx,
+      () => access.revoke(actorOf(ctx), id),
+      (done) => accessEffects(done.changes),
+    );
     return acceptedAnswer(submitted);
   };
 }
+
+/** Remove a member or service, end every way they are signed in, and settle what they left. */
+const membersRemove: V1Handler = async (ctx) => {
+  const principal = String(ctx.params["prn"]);
+  const access = handleOf(ctx);
+  const submitted = await settledCommand(
+    ctx,
+    () => access.removeMember(actorOf(ctx), principal),
+    (done) =>
+      accessEffects(done.changes, {
+        invites: done.result.revoked.invites,
+        sessions: done.result.revoked.sessions,
+        ...(done.result.signIn !== undefined ? { signIn: done.result.signIn } : {}),
+      }),
+    `home/principal/${principal}`,
+  );
+  const effects = submitted.receipt.effects;
+  const count = (observed: string): number =>
+    effects.filter((e) => e.kind === "access" && e.status === "done" && e.observed === observed)
+      .length;
+  return {
+    status: 200,
+    body: {
+      principal,
+      revoked: {
+        grants: count("grant.revoked"),
+        tokens: count("credential.revoked"),
+        links: count("link.revoked"),
+        invites: count("invite.withdrawn"),
+        devices: count("device.revoked"),
+        sessions: count("session.ended"),
+      },
+      settled: settledCounts(effects),
+      receipt: submitted.receipt,
+    },
+  };
+};
+
+/** What revoking would settle, read without a write. */
+const revocationsPreview: V1Handler = async (ctx) => {
+  const answer = await ctx.deps.control.revocations.preview(
+    String(ctx.body["target"]),
+    actorOf(ctx).principal,
+  );
+  if ("refused" in answer) {
+    throw new V1Error({
+      status: 422,
+      code: "invalid",
+      reason: "target",
+      message: answer.refused,
+    });
+  }
+  return { status: 200, body: answer };
+};
 
 /** A personal token revokes itself only: never its member's links or devices. */
 function refusePersonal(ctx: V1Context): void {
@@ -452,17 +624,23 @@ const devicesRevoke: V1Handler = async (ctx) => {
     Awaited<ReturnType<V1Context["deps"]["home"]["signIn"]["revokeDevice"]>>
   >(ctx, {
     ledger: "workspace",
-    effect: async () => {
+    effect: async (receipt) => {
       const answer = await ctx.deps.home.signIn.revokeDevice(id, {
         by: actorOf(ctx).principal,
         ...(manager ? {} : { owner: caller }),
       });
-      return {
-        settle: answer.ok
-          ? { state: "succeeded" }
-          : { state: "rejected", outcome: outcomeOf(answer.code as ErrorCode) },
-        value: answer,
-      };
+      if (!answer.ok) {
+        return {
+          settle: { state: "rejected", outcome: outcomeOf(answer.code as ErrorCode) },
+          value: answer,
+        };
+      }
+      // What the device's sessions queued ends with it.
+      const changes: AccessChange[] = [
+        { kind: "device.revoked", device: answer.device.id, principal: answer.device.principal },
+      ];
+      const effects = [...accessEffects(changes), ...(await sweepAfter(ctx, receipt, changes))];
+      return { settle: { state: "succeeded", effects }, value: answer };
     },
   });
   const answer = submitted.value;
@@ -588,5 +766,7 @@ export const ACCESS_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "access.tokens.revoke": revoker("crd"),
   "access.links.revoke": linksRevoke,
   "access.devices.revoke": devicesRevoke,
+  "access.members.remove": membersRemove,
+  "access.revocations.preview": revocationsPreview,
   "access.scopedTokens.mint": scopedMint,
 };

@@ -135,7 +135,12 @@ export {
   readOperatorRecord,
   refreshOperatorRecord,
 } from "./operator";
-export { type OperatorChange, type OperatorWrite, writeOperatorRecord } from "./operator-write";
+export {
+  type OperatorChange,
+  type OperatorWrite,
+  type OperatorWriteOptions,
+  writeOperatorRecord,
+} from "./operator-write";
 export {
   CONNECTION_BINDING_RE,
   CONNECTION_SUBJECT_LABEL,

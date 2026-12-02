@@ -16,7 +16,9 @@
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type { LocalIdentity } from "@crewhaus/access-control";
 import { BUDGET_EXTEND_REASONS, EXIT_FOR_ERROR, type ErrorCode } from "@crewhaus/control-contract";
+import { readApproverProjection } from "@crewhaus/control-records";
 import {
   type BudgetFold,
   type BudgetPeriodDef,
@@ -29,10 +31,16 @@ import {
   renewalDay,
 } from "@crewhaus/control-records/budget";
 import type { BudgetExtendAnswer, ControlService } from "@crewhaus/control-service";
-import { applyBudgetExtend } from "@crewhaus/control-service";
-import { HARNESS_ID_RE, openHangarRegistry, slugOf } from "@crewhaus/harness-registry";
+import { applyBudgetExtend, currentLocalIdentity } from "@crewhaus/control-service";
+import {
+  HARNESS_ID_RE,
+  openHangarRegistry,
+  resolveHangarRoot,
+  slugOf,
+} from "@crewhaus/harness-registry";
 import { parseSpec } from "@crewhaus/spec";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { cliAuthorizeActor } from "./control-authority";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
 import { runSpecDirOf } from "./surface-disclosure";
@@ -65,6 +73,8 @@ export type BudgetDeps = {
   readonly cwd?: string;
   readonly now?: () => number;
   readonly control?: () => ControlService;
+  /** The OS user acting; this process's by default. */
+  readonly identity?: LocalIdentity;
 };
 
 const USAGE = [
@@ -83,6 +93,48 @@ class Refused extends Error {
 }
 
 const exitFor = (code: ErrorCode): number => EXIT_FOR_ERROR[code];
+
+/**
+ * Who raises a governed harness's limit: on a harness an approver list governs, the member
+ * the local user is linked to there, and only while they hold `h.budget.extend` on it
+ * (maintainer or above), as Home's own access records say. A harness no list governs is
+ * this user's own.
+ */
+function governingActor(
+  dir: string,
+  control: Pick<ControlService, "decisions">,
+  deps: BudgetDeps,
+  now: () => number,
+):
+  | { readonly ok: true; readonly principal?: string }
+  | { readonly ok: false; readonly reason: string } {
+  const read = readApproverProjection(dir);
+  if (read.state === "absent") return { ok: true };
+  if (read.state === "unreadable") {
+    return {
+      ok: false,
+      reason: `this harness's list of who may approve cannot be read (${read.reason}); rewrite it with \`crewhaus access sync\``,
+    };
+  }
+  const identity = deps.identity ?? currentLocalIdentity();
+  const { principal } = control.decisions.principalOf({ kind: "local", identity }, dir);
+  const env = (deps.env ?? process.env) as Record<string, string | undefined>;
+  const holds =
+    principal !== undefined &&
+    cliAuthorizeActor({ hangarRoot: resolveHangarRoot(env), env, now })(
+      principal,
+      "h.budget.extend",
+      `home/harness/${read.projection.harness}`,
+    ) === true;
+  if (!holds) {
+    return {
+      ok: false,
+      reason:
+        "raising this harness's limit needs h.budget.extend (maintainer or above), which you don't hold here; ask its owner",
+    };
+  }
+  return { ok: true, principal };
+}
 
 /** The harness `--harness` names: a registered id or name, else a directory; the cwd by default. */
 function harnessDirOf(raw: string | undefined, deps: BudgetDeps): string {
@@ -325,9 +377,13 @@ export async function runBudgetCommand(
     const expect = args.values.get("expect")?.[0] ?? current.periodId;
     const control =
       deps.control?.() ?? directControl({ ...(deps.env !== undefined ? { env: deps.env } : {}) });
+    const governed = governingActor(dir, control, deps, now);
+    if (!governed.ok)
+      return { lines: [`budget extend: ${governed.reason}`], exitCode: exitFor("forbidden") };
     const answer = await control.commands.submit<BudgetExtendAnswer>(
       {
         kind: "budget.extend",
+        ...(governed.principal !== undefined ? { actor: governed.principal } : {}),
         ledger: { harness: dir },
         via: "cli",
         body: { usd, reasonCode, expect },

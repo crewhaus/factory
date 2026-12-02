@@ -16,13 +16,15 @@
  * and one from the CLI are made by the same code against the same records.
  */
 import { hostname, uptime } from "node:os";
-import { type LocalIdentity, loadAccessSnapshot } from "@crewhaus/access-control";
 import {
-  COMMAND_KINDS,
+  type DomainChecker,
+  type LocalIdentity,
+  loadAccessSnapshot,
+} from "@crewhaus/access-control";
+import {
   type CommandReceipt,
   type CursorPosition,
   MACHINES,
-  isId,
   parseActor,
 } from "@crewhaus/control-contract";
 import {
@@ -49,7 +51,11 @@ import { type ObjectPage, pageObjects } from "./pages";
 import { nudgeFromReceipt } from "./projector";
 import { type ReconcileCounts, createReconcile } from "./reconcile";
 import { type RecoverCounts, type RecoverScope, createRecover } from "./recover";
+import { type RevocationHarness, type Revocations, createRevocations } from "./revocation";
 import { type Rules, createRules } from "./rules";
+import { type ActorVerdict, isCredentialed, receiptVerdict } from "./verdict";
+
+export { type ActorVerdict, type VerdictDeps, isCredentialed, receiptVerdict } from "./verdict";
 
 export type ControlDeps = {
   /** Home's root: its own command ledger and the access records. */
@@ -77,17 +83,27 @@ export type ControlDeps = {
   readonly onWarn?: (message: string) => void;
   /**
    * Whether `actor` (a `prn_…`) still holds `permission` on what `target` (a ref) names,
-   * through exactly `credentialRef` (a `crd_…`) when the receipt names one: `true`, `false`,
-   * or `undefined` when it could not be determined. Home passes one over a fresh access
-   * snapshot; without one, a command whose receipt names a credential does not run, and
-   * recovery leaves such a receipt for a head that has one.
+   * through exactly `credentialRef` (a `crd_…`) when the receipt names one, and only while
+   * the sign-in session `sessionRef` was not ended with its device or its member: `true`,
+   * `false`, or `undefined` when it could not be determined. Home passes one over a fresh
+   * access snapshot. A receipt that names a credential or a session runs only on a `true`:
+   * without this function, or on an answer that could not be determined, it does not run,
+   * and recovery leaves it for a head that can decide.
    */
   readonly authorizeActor?: (
     actor: string,
     permission: string,
     target: string,
     credentialRef?: string,
+    sessionRef?: string,
   ) => boolean | undefined;
+  /**
+   * Every registered harness with its groups and shape, for the revocation sweep. Without
+   * it, a sweep reads Home's own ledger only.
+   */
+  readonly registeredHarnesses?: () => readonly RevocationHarness[];
+  /** The checkers of the permission domains this head registers, for the revocation preview. */
+  readonly domains?: ReadonlyMap<string, DomainChecker>;
   /** The permission a receipt kind outside the composed command kinds needs (a legacy route's). */
   readonly permissionOf?: (kind: string) => string | undefined;
   /**
@@ -127,6 +143,8 @@ export type ControlService = {
     ): ObjectPage<CommandReceipt>;
   };
   readonly jobs: JobAdapter;
+  /** Revoking access settles what it left: the sweep, its preview, and the catch-up. */
+  readonly revocations: Revocations;
   readonly ledgers: {
     harness(harnessDir: string): ReturnType<typeof commandsLedgerOf>;
     workspace(): ReturnType<typeof workspaceCommandsLedger>;
@@ -175,53 +193,26 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
   const warn = deps.onWarn ?? ((message: string) => console.warn(message));
   let warnedUndetermined = false;
   /**
-   * A command dispatched from its receipt, when it is submitted or recovered, runs only
-   * while the credential that submitted it, or for a receipt without one its actor, may
-   * still do it. A system actor and an unlinked local user pass on a receipt that names no
-   * credential; one that names a credential under any actor but a principal does not run.
-   * The Home's owner passes on a receipt that names no credential; a receipt that names one
-   * is checked against it whoever submitted it. An answer that could not be
-   * determined runs the command, with one warning. A head with no `authorizeActor` runs no
-   * command whose receipt names a credential. A permission given as `needed` is asked in
-   * place of the kind's: one more permission the command's submit needed.
+   * Whether a command dispatched from its receipt may still run: see {@link receiptVerdict}.
+   * An answer that could not be determined for a receipt that names no credential and no
+   * session runs the command, with one warning.
    */
-  const actorRefused = (receipt: CommandReceipt, needed?: string): boolean => {
-    if (!isId("prn", receipt.actor)) return receipt.credentialRef !== undefined;
-    const permission =
-      needed ??
-      (COMMAND_KINDS as Readonly<Record<string, { permission: string }>>)[receipt.kind]
-        ?.permission ??
-      deps.permissionOf?.(receipt.kind);
-    if (permission === undefined || permission === "public" || permission === "authenticated") {
-      return false;
+  const actorVerdict = (receipt: CommandReceipt, needed?: string): ActorVerdict => {
+    const verdict = receiptVerdict(receipt, needed, {
+      ...(deps.authorizeActor !== undefined ? { authorizeActor: deps.authorizeActor } : {}),
+      ...(deps.permissionOf !== undefined ? { permissionOf: deps.permissionOf } : {}),
+      ownerOf: () => {
+        const read = loadAccessSnapshot(deps.hangarRoot);
+        return read.state === "present" ? read.snapshot.owner : undefined;
+      },
+    });
+    if (verdict === "undecided" && !isCredentialed(receipt) && !warnedUndetermined) {
+      warnedUndetermined = true;
+      warn(
+        "control-service: whether a queued command's actor may still run it could not be determined; it runs as accepted",
+      );
     }
-    const credentialRef = receipt.credentialRef;
-    const authorizeActor = deps.authorizeActor;
-    // A head that cannot check a credential does not run a command that names one.
-    if (authorizeActor === undefined) return credentialRef !== undefined;
-    if (credentialRef === undefined) {
-      const read = loadAccessSnapshot(deps.hangarRoot);
-      if (read.state === "present" && read.snapshot.owner === receipt.actor) return false;
-    }
-    let answer: boolean | undefined;
-    try {
-      answer =
-        credentialRef === undefined
-          ? authorizeActor(receipt.actor, permission, receipt.target)
-          : authorizeActor(receipt.actor, permission, receipt.target, credentialRef);
-    } catch {
-      answer = undefined;
-    }
-    if (answer === undefined) {
-      if (!warnedUndetermined) {
-        warnedUndetermined = true;
-        warn(
-          "control-service: whether a queued command's actor may still run it could not be determined; it runs as accepted",
-        );
-      }
-      return false;
-    }
-    return answer === false;
+    return verdict;
   };
   const pid = deps.pid ?? process.pid;
   const host = deps.host ?? hostname();
@@ -249,7 +240,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     drainRequest: deps.drainRequest,
     warn,
     checksActors: deps.authorizeActor !== undefined,
-    actorRefused,
+    actorVerdict,
     selfExecutor: () => {
       if (self !== undefined) return self;
       // Asked once: a start time does not change, and on some systems the probe is slow.
@@ -330,10 +321,23 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
           return answer;
         }
       : commands.submit;
+  const rules = createRules(decisions, now);
+  const revocations = createRevocations({
+    hangarRoot: deps.hangarRoot,
+    now,
+    warn,
+    harnesses: deps.registeredHarnesses ?? (() => []),
+    ...(deps.authorizeActor !== undefined ? { authorizeActor: deps.authorizeActor } : {}),
+    ...(deps.permissionOf !== undefined ? { permissionOf: deps.permissionOf } : {}),
+    approvers,
+    commands,
+    rules,
+    ...(deps.domains !== undefined ? { domains: deps.domains } : {}),
+  });
   return {
     mode: options.mode,
     decisions,
-    rules: createRules(decisions, now),
+    rules,
     delegations,
     approvers,
     commands: {
@@ -352,6 +356,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
         }),
     },
     jobs,
+    revocations,
     ledgers: {
       harness: commandsLedgerOf,
       workspace: () => workspaceCommandsLedger(deps.hangarRoot),

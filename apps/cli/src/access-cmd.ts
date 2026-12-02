@@ -2,7 +2,9 @@
  * `crewhaus access`: who may use this Home, in direct mode. Every verb reads and writes
  * the access records under the Hangar root itself, through `@crewhaus/access-control`, so
  * it works with Home stopped and needs no credential: the OS user who owns the Home acts
- * as its owner. This module only parses and prints.
+ * as its owner. A revocation also settles what the revoked access left (queued work,
+ * waiting commands, unused approvals), in this process, through the same control service
+ * Home uses, under one receipt. This module parses, prints, and hands each change on.
  *
  * Factored out of the entry file `index.ts` (which runs a top-level argv switch and so
  * cannot be imported by a test without executing the CLI). Side-effect-free on import,
@@ -27,10 +29,14 @@ import {
   PROXY_SECRET_HEADER,
   type ProjectionReport,
   type Refusal,
+  type RevocationResult,
+  type RevocationTarget,
   SERVICE_TOKEN_TTL_MS,
   SETTINGS_FILENAME,
+  type Settled,
   type TokenView,
   ensureAccessSetUp,
+  isLoopbackAddress,
   listInvites,
   listMembers,
   listTokens,
@@ -42,9 +48,20 @@ import {
   readOwnerSettings,
   writeOwnerBlock,
 } from "@crewhaus/access-control";
+import { type ReceiptEffect, isId } from "@crewhaus/control-contract";
+import {
+  type ControlService,
+  type RevocationPreview,
+  type RevocationSettledCounts,
+  type RunHome,
+  settledCounts,
+} from "@crewhaus/control-service";
 import { type HangarRegistry, openHangarRegistry } from "@crewhaus/harness-registry";
+import { systemClock } from "@crewhaus/harness-supervisor";
 import { formatApprovalAge } from "./approvals-cli";
+import { directControl } from "./daemon-cmd";
 import { defaultIsPidAlive, readHangarLock, resolveHangarRoot } from "./hangar-cmd";
+import { cliRunHome } from "./runs-cmd";
 import type { CliFamily } from "./verbs";
 
 export type AccessCommandResult = {
@@ -68,6 +85,10 @@ export type AccessCommandOptions = {
    * person said yes. Absent, a verb that needs a yes treats the run as having no terminal.
    */
   readonly confirm?: (shown: readonly string[], question: string) => Promise<boolean>;
+  /** The control service a revocation settles its leftovers through; tests inject one. */
+  readonly control?: () => ControlService;
+  /** How a revocation reaches a harness's runs, to stop one; the CLI's own by default. */
+  readonly runHome?: (harnessDir: string) => RunHome;
 };
 
 const ROLE_WORDS = ["viewer", "operator", "maintainer", "owner"] as const;
@@ -81,7 +102,12 @@ const ACCESS_USAGE_LINES: readonly string[] = [
   "       [--expires <dur>] [--create]            give someone a role; --create adds them by name;",
   "                                               only the viewer role takes --expires",
   "  crewhaus access revoke <grt_…|inv_…|crd_…>   take back a grant, an invite or a token",
-  "  crewhaus access revoke --member <name|id>    remove someone, with their grants, tokens and links",
+  "  crewhaus access revoke --member <name|id>    remove someone, with their grants, tokens and links,",
+  "                                               and sign them out everywhere",
+  "       [--stop-running] [--dry-run]            queued work they started is cancelled and their",
+  "                                               unused approvals are asked again; --stop-running",
+  "                                               also stops their running runs; --dry-run only",
+  "                                               shows what would change",
   "  crewhaus access link <slack:T:U|github:N|proxy:H:V> --member <name|id|me> [--create]",
   "                                               connect an outside account to someone",
   "  crewhaus access unlink <lnk_…|account>       disconnect it",
@@ -139,7 +165,7 @@ export const CLI_FAMILY = {
         create: "boolean",
       },
     },
-    revoke: { flags: { member: "value" } },
+    revoke: { flags: { member: "value", "stop-running": "boolean", "dry-run": "boolean" } },
     link: { flags: { member: "value", create: "boolean" } },
     unlink: { flags: {} },
     tokens: { flags: { json: "boolean" } },
@@ -608,45 +634,235 @@ async function grantVerb(session: Session, argv: readonly string[]): Promise<Acc
   ]);
 }
 
-async function revokeVerb(session: Session, argv: readonly string[]): Promise<AccessCommandResult> {
+const plural = (n: number, one: string, many: string): string => (n === 1 ? one : many);
+
+/**
+ * What a revocation settled, or would settle, in words: one line per kind of thing, none
+ * for nothing. Pure.
+ *
+ * First consumer: `access revoke`, after the change and with `--dry-run`.
+ */
+export function revocationLines(
+  counts: Omit<RevocationSettledCounts, "unknown"> & {
+    readonly unknown: number;
+    readonly deviceRequests?: number;
+  },
+  mode: "done" | "preview",
+): string[] {
+  const done = mode === "done";
+  const lines: string[] = [];
+  const { queuedRuns: q, acceptedCommands: c, unusedGrants: g } = counts;
+  if (q > 0) {
+    const runs = `${q} queued ${plural(q, "run", "runs")}`;
+    lines.push(done ? `Cancelled ${runs}.` : `Would cancel ${runs}.`);
+  }
+  if (c > 0) {
+    const commands = `${c} waiting ${plural(c, "command", "commands")}`;
+    lines.push(done ? `Refused ${commands}.` : `Would refuse ${commands}.`);
+  }
+  if (g > 0) {
+    lines.push(
+      `${g} ${plural(g, "approval", "approvals")} ${done ? "will" : "would"} be asked again.`,
+    );
+  }
+  if ((counts.deviceRequests ?? 0) > 0) {
+    const d = counts.deviceRequests ?? 0;
+    lines.push(`${d} ${plural(d, "sign-in", "sign-ins")} they allowed would not be completed.`);
+  }
+  if (counts.stoppedRuns > 0) {
+    const s = counts.stoppedRuns;
+    lines.push(`Asked ${s} running ${plural(s, "run", "runs")} to stop.`);
+  }
+  if (counts.runningRuns > 0) {
+    const r = counts.runningRuns;
+    lines.push(
+      `Still running: ${r} ${plural(r, "run", "runs")}. Add --stop-running to stop ${plural(r, "it", "them")}.`,
+    );
+  }
+  if (counts.standingRules > 0) {
+    const n = counts.standingRules;
+    lines.push(
+      `${n} standing ${plural(n, "rule", "rules")} they made ${plural(n, "stays", "stay")}: review with \`crewhaus approvals rules --dir <harness>\`.`,
+    );
+  }
+  if (counts.unknown > 0) {
+    const u = counts.unknown;
+    lines.push(
+      `Couldn't read ${u} ${plural(u, "harness", "harnesses")}; Home checks ${plural(u, "it", "them")} again when it runs.`,
+    );
+  }
+  return lines;
+}
+
+/** `prn_…` or a member's display name, as a principal id; `undefined` when none matches one. */
+function principalNamed(session: Session, ref: string): string | undefined {
+  if (isId("prn", ref)) return ref;
+  const read = loadAccessSnapshot(session.root);
+  if (read.state !== "present") return undefined;
+  const key = ref.normalize("NFC").trim().toLowerCase();
+  const matches = listMembers(read.snapshot, session.now()).filter(
+    (m) => (m.displayName ?? "").normalize("NFC").trim().toLowerCase() === key,
+  );
+  return matches.length === 1 ? matches[0]?.id : undefined;
+}
+
+function previewLines(preview: RevocationPreview): string[] {
+  const lines = revocationLines(
+    {
+      queuedRuns: preview.queuedRuns,
+      acceptedCommands: preview.acceptedCommands,
+      unusedGrants: preview.unusedGrants,
+      deviceRequests: preview.deviceRequests,
+      runningRuns: preview.runningRuns.length,
+      stoppedRuns: 0,
+      standingRules: preview.standingRules.length,
+      unknown: preview.unknown.length,
+    },
+    "preview",
+  );
+  return [
+    "Nothing was changed. Revoking this would:",
+    ...(lines.length > 0 ? lines.map((line) => `  ${line}`) : ["  take back the access only."]),
+  ];
+}
+
+/** The workspace command kind a revocation is recorded as. */
+function revokeKindOf(target: string): string {
+  const prefix = target.slice(0, 4);
+  return prefix === "grt_"
+    ? "access.grants.revoke"
+    : prefix === "inv_"
+      ? "access.invites.revoke"
+      : prefix === "crd_"
+        ? "access.tokens.revoke"
+        : "access.members.remove";
+}
+
+async function revokeVerb(
+  session: Session,
+  argv: readonly string[],
+  opts: AccessCommandOptions,
+): Promise<AccessCommandResult> {
   const args = parseArgs("revoke", argv, CLI_FAMILY.sub.revoke.flags);
-  const member = one(args, "member");
-  if (member !== undefined) {
+  const positional = args.positional[0];
+  // A member or service may be named by its `prn_…` id in place of --member.
+  const member =
+    one(args, "member") ??
+    (positional !== undefined && isId("prn", positional) ? positional : undefined);
+  if (one(args, "member") !== undefined) {
     noPositional("revoke", args);
   } else {
     noPositional("revoke", args, 1);
-    if (args.positional[0] === undefined) {
+    if (positional === undefined) {
       throw new Error("access revoke: name a grant, invite or token id, or --member <name|id>");
     }
   }
+  const stopRunning = args.booleans.has("stop-running");
+  const dryRun = args.booleans.has("dry-run");
   const acting = await actingPrincipal(session);
   if ("ok" in acting) return refused(acting);
   const actor = { principal: acting.principal };
-  if (member !== undefined) {
-    const done = await session.access.removeMember(actor, memberRef(member, acting.principal));
-    if (!done.ok) return refused(done, acting.lines);
-    const { grants, tokens, links, invites } = done.result.revoked;
+  const control =
+    opts.control ??
+    (() =>
+      directControl({
+        ...(opts.env !== undefined ? { env: opts.env } : {}),
+        clock: { ...systemClock, now: session.now },
+        ...(opts.identity !== undefined ? { identity: opts.identity } : {}),
+      }));
+  if (dryRun) {
+    const target =
+      member !== undefined
+        ? principalNamed(session, memberRef(member, acting.principal))
+        : (positional as string);
+    if (target === undefined) {
+      return { lines: [...acting.lines, `No one here is named "${member ?? ""}".`], exitCode: 1 };
+    }
+    const preview = await control().revocations.preview(target, acting.principal);
+    if ("refused" in preview) return { lines: [...acting.lines, preview.refused], exitCode: 1 };
+    return { lines: [...acting.lines, ...previewLines(preview)], exitCode: 0 };
+  }
+  const target: RevocationTarget =
+    member !== undefined
+      ? { member: memberRef(member, acting.principal) }
+      : { id: positional as string };
+  const service = control();
+  const runHome =
+    opts.runHome ??
+    cliRunHome({ ...(opts.env !== undefined ? { env: opts.env } : {}) }, session.now);
+  // One receipt: the change, then what it left settled, with Home running or not.
+  type Outcome = {
+    readonly done: Settled<RevocationResult> | Refusal;
+    readonly effects: readonly ReceiptEffect[];
+  };
+  const submitted = await service.commands.submit<Outcome>(
+    {
+      kind: revokeKindOf("id" in target ? target.id : "prn_"),
+      actor: acting.principal,
+      ledger: "workspace",
+      via: "cli",
+      ...("member" in target && isId("prn", target.member)
+        ? { target: `home/principal/${target.member}` }
+        : {}),
+      ...(stopRunning ? { body: { stopRunning: true } } : {}),
+    },
+    async (receipt) => {
+      const done = await session.access.settleRevocation(actor, target);
+      if (!done.ok) {
+        return { settle: { state: "rejected" as const }, value: { done, effects: [] } };
+      }
+      const swept = await service.revocations.sweep(
+        { changes: done.changes },
+        {
+          actor: acting.principal,
+          receipt,
+          stopRunning,
+          runHomeOf: (harness) => runHome(harness.dir),
+        },
+      );
+      return {
+        settle: { state: "succeeded" as const, effects: [...swept.effects] },
+        value: { done, effects: swept.effects },
+      };
+    },
+  );
+  if (!submitted.ok) return { lines: [...acting.lines, submitted.refusal.message], exitCode: 1 };
+  if (submitted.replayed || submitted.value === undefined) {
+    return { lines: [...acting.lines, "This was already done."], exitCode: 0 };
+  }
+  const { done, effects } = submitted.value;
+  if (!done.ok) return refused(done, acting.lines);
+  const settled = revocationLines(settledCounts(effects), "done");
+  if (done.result.kind === "remove") {
+    const removed = done.result.removed;
+    const { grants, tokens, links, invites, devices, sessions } = removed.revoked;
     const parts = [
-      grants === 1 ? "1 grant" : `${grants} grants`,
-      tokens === 1 ? "1 token" : `${tokens} tokens`,
-      links === 1 ? "1 link" : `${links} links`,
-      ...(invites > 0 ? [invites === 1 ? "1 open invite" : `${invites} open invites`] : []),
+      plural(grants, "1 grant", `${grants} grants`),
+      plural(tokens, "1 token", `${tokens} tokens`),
+      plural(links, "1 link", `${links} links`),
+      ...(invites > 0 ? [plural(invites, "1 open invite", `${invites} open invites`)] : []),
     ];
+    const signedOut =
+      removed.signIn === "unavailable"
+        ? ["Couldn't record their sign-ins as ended; their sessions are refused all the same."]
+        : devices + sessions > 0
+          ? ["They're signed out everywhere."]
+          : [];
     return finish(session, done, [
       ...acting.lines,
       `Removed ${member}: ${parts.join(", ")} revoked, and their name and linked accounts erased.`,
+      ...signedOut,
+      ...settled,
     ]);
   }
-  const done = await session.access.revoke(actor, args.positional[0] as string);
-  if (!done.ok) return refused(done, acting.lines);
-  const result = done.result;
+  const result = done.result.revoked;
   const line =
     result.kind === "grant"
       ? `Revoked the ${result.grant.role} role on ${scopeText(session, result.grant.scope)}.`
       : result.kind === "invite"
         ? "Withdrew the invite. Its link no longer works."
         : `Revoked the token ${result.token.prefixHint ?? "chs_"}….`;
-  return finish(session, done, [...acting.lines, line]);
+  return finish(session, done, [...acting.lines, line, ...settled]);
 }
 
 async function linkVerb(session: Session, argv: readonly string[]): Promise<AccessCommandResult> {
@@ -897,7 +1113,8 @@ export const DEVICE_WARNING =
   "Allow only a sign-in you just started yourself, on a computer in front of you. Never allow a code someone sent you.";
 
 /**
- * One y/N question at the terminal, after the lines it is about.
+ * One y/N question at the terminal, after the lines it is about. Only a typed yes is a yes:
+ * input that ends (Ctrl-D, a closed pipe) and Ctrl-C both answer no.
  *
  * First consumer: the entry file, which hands it to `runAccessCommand` only when both
  * stdin and stdout are a terminal.
@@ -905,32 +1122,53 @@ export const DEVICE_WARNING =
 export async function terminalConfirm(
   shown: readonly string[],
   question: string,
+  streams: {
+    readonly input?: NodeJS.ReadableStream;
+    readonly output?: NodeJS.WritableStream;
+  } = {},
 ): Promise<boolean> {
   const { createInterface } = await import("node:readline");
-  for (const line of shown) process.stdout.write(`${line}\n`);
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const input = streams.input ?? process.stdin;
+  const output = streams.output ?? process.stdout;
+  for (const line of shown) output.write(`${line}\n`);
+  const rl = createInterface({ input, output });
   try {
-    const answer = await new Promise<string>((resolve) =>
-      rl.question(`${question} [y/N] `, resolve),
-    );
-    return /^y(es)?$/i.test(answer.trim());
+    return await new Promise<boolean>((resolve) => {
+      rl.once("close", () => resolve(false));
+      rl.once("SIGINT", () => resolve(false));
+      rl.question(`${question} [y/N] `, (answer) => resolve(/^y(es)?$/i.test(answer.trim())));
+    });
   } finally {
     rl.close();
   }
 }
 
-/** What Home observed about a waiting sign-in: where it came from, and how long ago. */
-function observedLine(
+/** Said beside a request that came from this computer: anything here could have asked. */
+export const SAME_COMPUTER_CAVEAT =
+  "Any program on this computer can ask from here, agents included.";
+
+/**
+ * What Home observed about a waiting sign-in: where it came from, and how long ago. A
+ * request from this computer (Home's own socket, or a loopback address) says on the same
+ * line that any program here could have made it.
+ *
+ * First consumer: `access approve`.
+ */
+export function observedLine(
   from: { readonly via: "direct" | "proxy" | "home"; readonly address?: string },
   createdAt: string,
   now: number,
 ): string {
   const ago = `${formatApprovalAge(createdAt, now)} ago`;
-  if (from.via === "home") return `Asked on this Home's own computer, ${ago}.`;
+  if (from.via === "home")
+    return `Asked on this Home's own computer, ${ago}. ${SAME_COMPUTER_CAVEAT}`;
   if (from.via === "proxy") {
     return from.address !== undefined
       ? `Asked through your proxy, which reports ${from.address}, ${ago}.`
       : `Asked through your proxy, ${ago}.`;
+  }
+  if (from.address !== undefined && isLoopbackAddress(from.address)) {
+    return `Asked from ${from.address}, ${ago}. ${SAME_COMPUTER_CAVEAT}`;
   }
   return from.address !== undefined
     ? `Asked from ${from.address}, ${ago}.`
@@ -1035,7 +1273,7 @@ export async function runAccessCommand(
     case "grant":
       return grantVerb(session, rest);
     case "revoke":
-      return revokeVerb(session, rest);
+      return revokeVerb(session, rest, opts);
     case "link":
       return linkVerb(session, rest);
     case "unlink":

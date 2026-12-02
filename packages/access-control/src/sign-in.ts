@@ -32,8 +32,8 @@ import {
 import { appendContained } from "@crewhaus/tool-safety/fs";
 import { checkDisplayName, ensureAccessSetUp, redeemInvite } from "./access";
 import { type BootTickets, createBootTickets } from "./bootstrap";
-import { readRevision, sealTornLine, writeRevision } from "./files";
-import { type AccessContext, nextEpoch, refusal, runMutation } from "./mutate";
+import { readRevision, sealTornLine } from "./files";
+import { type AccessContext, refusal, runMutation } from "./mutate";
 import { accessLedger, accessPaths } from "./paths";
 import type { AccessHarness } from "./projection";
 import type { GrantRow, PrincipalRow } from "./records";
@@ -49,6 +49,7 @@ import {
   foldSignIn,
   isDeviceJwk,
 } from "./sign-in-records";
+import { appendSignInRows } from "./sign-in-write";
 import { type AccessSnapshotRead, isActivePrincipal, loadAccessSnapshot } from "./snapshot";
 
 const MINUTE_MS = 60_000;
@@ -428,44 +429,11 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
   };
 
   /** Append sign-in rows under the access lock; move the revision only when asked. */
-  const write = async (
+  const write = (
     rows: ReadonlyArray<{ readonly kind: "devices" | "sessions"; readonly row: object }>,
     moveRevision: boolean,
-  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> => {
-    try {
-      const locked = await withLedgerLock(accessLedger(hangarRoot, "principals"), () => {
-        for (const { kind, row } of rows) {
-          const sealed = sealTornLine(hangarRoot, paths.signIn[kind]);
-          if (!sealed.ok) return { ok: false as const, reason: sealed.reason };
-          const appended = appendContained(
-            hangarRoot,
-            paths.signIn[kind],
-            `${JSON.stringify(row)}\n`,
-            { mode: 0o600, hardLinks: "refuse" },
-          );
-          if (!appended.ok) return { ok: false as const, reason: appended.reason };
-        }
-        if (moveRevision) {
-          const revision = readRevision(hangarRoot);
-          if (revision.state === "unreadable")
-            return { ok: false as const, reason: revision.reason };
-          const at = now();
-          const epoch = nextEpoch(
-            { root: hangarRoot, now, harnesses: () => [], domains: new Map() },
-            revision.state === "present" ? revision.value.epoch : 0,
-            at,
-          );
-          const moved = writeRevision(hangarRoot, epoch, new Date(at).toISOString());
-          if (!moved.ok) return moved;
-        }
-        return { ok: true as const };
-      });
-      if ("path" in locked && locked.ok === false) return { ok: false, reason: locked.reason };
-      return locked as { readonly ok: true } | { readonly ok: false; readonly reason: string };
-    } catch (err) {
-      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
-    }
-  };
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> =>
+    appendSignInRows(hangarRoot, rows, { moveRevision, now });
 
   /** Issue a session to `device`, sealed for `op`. */
   const issue = async (
@@ -842,6 +810,11 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
       const end = sessionEnd(row, current.devices, at);
       if (end !== undefined) {
         return { ok: false, reason: end === "expired" ? "session_expired" : "session_unknown" };
+      }
+      // A removed member's sessions end with them, whatever their rows say.
+      const read = snapshot();
+      if (read.state === "present" && !isActivePrincipal(read.snapshot, row.principal)) {
+        return { ok: false, reason: "session_unknown" };
       }
       lastUse.set(row.id, at);
       return {

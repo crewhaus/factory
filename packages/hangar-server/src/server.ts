@@ -718,9 +718,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       probe: withOwnStartTime(createProcessOps()),
       hostBootedAt,
       onWarn,
-      // A command dispatched from its receipt, when it is submitted or recovered, runs only
-      // while the credential that submitted it, or for a receipt without one its actor, may
-      // still do it.
+      // A command dispatched from its receipt, when it is submitted, recovered or started as
+      // a job, runs only while the credential or session that submitted it, or for a receipt
+      // with neither its actor, may still do it. A receipt that names a credential or a
+      // session runs only on a yes: one this check cannot decide is refused at submit, and
+      // recovery leaves it for a later pass.
       authorizeActor: homeAuthorizeActor({
         hangarRoot,
         groupsOf: (hrn) => registry.get(hrn)?.groups ?? [],
@@ -729,6 +731,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       }),
       // A job's command is checked against its route's permission before the job starts.
       permissionOf: legacyKindPermission,
+      // What a revocation sweeps: every live registered harness, with its groups and shape.
+      registeredHarnesses: () =>
+        registry
+          .list()
+          .filter((e) => e.missingSince === null && existsSync(e.dir))
+          .map((e) => ({ id: e.id, dir: e.dir, groups: e.groups, target: e.target })),
+      domains: homeAccess.domains,
     },
     { mode: homeMode === "resident" ? "resident" : "server" },
   );
@@ -3536,13 +3545,16 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return caller !== undefined && caller.actor !== null ? caller.principal : undefined;
     },
     // The credential the signed-in principal used, when it used one: a command dispatched
-    // from its receipt is checked against exactly that credential.
+    // from its receipt runs only while exactly that credential holds the permission.
     credentialOf: () => {
       const actor = currentRequestAccess()?.caller?.actor;
       return actor !== undefined && actor !== null && "credential" in actor
         ? actor.credential
         : undefined;
     },
+    // The sign-in session a browser came through: what it queued runs only while that
+    // session was not ended with its device or its member.
+    sessionOf: () => currentRequestAccess()?.caller?.sessionRef,
     onWarn,
   });
 
@@ -3791,6 +3803,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       recover: (scope) => controlService.commands.recover(scope),
       reconcile: (scope) => controlService.commands.reconcile(scope),
     },
+    revocations: { catchUp: () => controlService.revocations.catchUp() },
     notificationsTick,
     delegations: controlService.delegations,
     pauseForDeadline: async (harness) => {
