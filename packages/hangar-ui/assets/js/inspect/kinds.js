@@ -11,13 +11,29 @@
 
 import { hrefFleet, hrefHarness } from "../router.js";
 
-/** The three tabs every object has; an area adds its own later. */
+/** The tabs an object can have. Summary and Technical are every object's. */
 const SUMMARY = Object.freeze({ id: "summary", label: "Summary" });
 const TECHNICAL = Object.freeze({ id: "technical", label: "Technical" });
 const TIMELINE = Object.freeze({ id: "timeline", label: "Timeline" });
+const WHY = Object.freeze({ id: "why", label: "Why did this happen?" });
+const CONTEXT = Object.freeze({ id: "context", label: "Context used" });
+const RAW = Object.freeze({ id: "raw", label: "Raw records" });
+const LIVE = Object.freeze({ id: "live", label: "Live events" });
+const RUNS = Object.freeze({ id: "runs", label: "Runs" });
 
 const BASE_TABS = Object.freeze([SUMMARY, TECHNICAL]);
+/** A supervisor execution: its timeline is the run view over Home's own run stream. */
 const RUN_TABS = Object.freeze([SUMMARY, TECHNICAL, TIMELINE]);
+/** A run with records: the inspection views, and its live events beside them. */
+export const CANONICAL_RUN_TABS = Object.freeze([
+  SUMMARY,
+  TIMELINE,
+  WHY,
+  CONTEXT,
+  RAW,
+  LIVE,
+  TECHNICAL,
+]);
 
 /** The harness a ref is about: its id for a harness ref, else its scope. */
 export function harnessOfRef(ref) {
@@ -28,8 +44,10 @@ export function harnessOfRef(ref) {
 
 /**
  * Each kind: its plain name, where it opens (`homeRoute(ref)`, a hash), and its
- * tabs. `run` and `exec` open on Work › Runs and carry the Timeline (the run
- * view); a decision opens on Overview › Needs you.
+ * tabs. `run` and `exec` open on Work › Runs: a run with its inspection views
+ * (Summary, Timeline, Why did this happen?, Context used, Raw records, Live
+ * events), an execution with the run view as its Timeline. A decision opens on
+ * Overview › Needs you; a conversation and a work item list their runs.
  */
 export const INSPECT_KINDS = Object.freeze({
   harness: {
@@ -45,7 +63,7 @@ export const INSPECT_KINDS = Object.freeze({
   run: {
     noun: "Run",
     homeRoute: (ref) => hrefHarness(ref.scope, "work", "runs", ref.id),
-    tabs: RUN_TABS,
+    tabs: CANONICAL_RUN_TABS,
   },
   exec: {
     noun: "Run",
@@ -81,9 +99,21 @@ export const INSPECT_KINDS = Object.freeze({
   session: {
     noun: "Conversation",
     homeRoute: (ref) => hrefHarness(ref.scope, "work", "sessions", ref.id),
-    tabs: BASE_TABS,
+    tabs: Object.freeze([SUMMARY, TECHNICAL, RUNS]),
+  },
+  work: {
+    noun: "Work item",
+    homeRoute: (ref) => hrefHarness(ref.scope, "work", "items", ref.id),
+    tabs: Object.freeze([SUMMARY, TECHNICAL, RUNS]),
   },
 });
+
+/** A tab of a kind by its id, or null: an unknown one opens nothing. */
+export function tabOf(kind, id) {
+  const row = inspectKind(kind);
+  if (row === null || typeof id !== "string") return null;
+  return row.tabs.find((tab) => tab.id === id) ?? null;
+}
 
 /** The row for a kind, or null for one the console does not open yet. */
 export function inspectKind(kind) {

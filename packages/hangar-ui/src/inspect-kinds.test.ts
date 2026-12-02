@@ -44,21 +44,63 @@ const SAMPLE_IDS: Readonly<Record<string, string>> = {
   principal: "prn_01m76e6f05hp514w9j4v3qymka",
   evalrun: "run_0123456789abcdef",
   session: "sess_0123456789abcdef",
+  work: "wi_01m76e6f05hp514w9j4v3qymka",
 };
 const SCOPE: Readonly<Record<string, string>> = { harness: "home", principal: "home" };
 
 describe("INSPECT_KINDS", () => {
-  test("the eight kinds Home resolves, and eval runs and conversations, each open on a real page", () => {
+  test("the eight kinds Home resolves, and eval runs, conversations and work items, each open on a real page", () => {
     const served = ["harness", "deployment", "run", "exec", "decision", "rule", "cmd", "principal"];
-    for (const kind of [...served, "evalrun", "session"]) {
+    const kinds = [...served, "evalrun", "session", "work"];
+    for (const kind of kinds) {
       const row = INSPECT_KINDS[kind];
       expect([kind, row !== undefined]).toEqual([kind, true]);
       const ref = { scope: SCOPE[kind] ?? HRN, kind, id: SAMPLE_IDS[kind] as string };
       const route = parseRoute(row?.homeRoute(ref) ?? "");
       expect([kind, route.view === "notfound"]).toEqual([kind, false]);
-      expect(row?.tabs.map((t) => t.id).slice(0, 2)).toEqual(["summary", "technical"]);
+      // Every object starts on its Summary and has its Technical details.
+      const ids = row?.tabs.map((t) => t.id) ?? [];
+      expect([kind, ids[0], ids.includes("technical")]).toEqual([kind, "summary", true]);
     }
-    expect(Object.keys(INSPECT_KINDS).sort()).toEqual([...served, "evalrun", "session"].sort());
+    expect(Object.keys(INSPECT_KINDS).sort()).toEqual(kinds.sort());
+  });
+
+  test("a run with records has its inspection views; an execution keeps the run view; a conversation and a work item list their runs", () => {
+    const tabs = (kind: string) => INSPECT_KINDS[kind]?.tabs.map((t) => [t.id, t.label]);
+    expect(tabs("run")).toEqual([
+      ["summary", "Summary"],
+      ["timeline", "Timeline"],
+      ["why", "Why did this happen?"],
+      ["context", "Context used"],
+      ["raw", "Raw records"],
+      ["live", "Live events"],
+      ["technical", "Technical"],
+    ]);
+    expect(tabs("exec")).toEqual([
+      ["summary", "Summary"],
+      ["technical", "Technical"],
+      ["timeline", "Timeline"],
+    ]);
+    expect(tabs("session")?.at(-1)).toEqual(["runs", "Runs"]);
+    expect(tabs("work")?.at(-1)).toEqual(["runs", "Runs"]);
+    const work = parseRoute(
+      INSPECT_KINDS["work"]?.homeRoute({
+        scope: HRN,
+        kind: "work",
+        id: SAMPLE_IDS["work"] as string,
+      }) ?? "",
+    );
+    expect(work).toMatchObject({
+      view: "harness",
+      section: "work",
+      sub: "items",
+      workItem: SAMPLE_IDS["work"],
+    });
+    expect(INSPECT_KINDS["work"]?.noun).toBe("Work item");
+    const { tabOf } = kinds as { tabOf(kind: string, id: unknown): { id: string } | null };
+    expect(tabOf("run", "why")?.id).toBe("why");
+    expect(tabOf("run", "nope")).toBeNull();
+    expect(tabOf("exec", "why")).toBeNull();
   });
 
   test("a run opens on Work › Runs with its timeline; a decision on Overview › Needs you", () => {

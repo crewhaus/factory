@@ -11,6 +11,7 @@
     "host-smoke": "bun src/host-smoke.ts"
   },
   "devDependencies": {
+    "@crewhaus/access-control": "workspace:*",
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/hangar-server": "workspace:*",

@@ -268,8 +268,9 @@ describe("pageTitle", () => {
 describe("object links", () => {
   const links = router as {
     refShape(text: unknown): { scope: string; kind: string; id: string } | null;
-    withInspect(hash: string, ref: string): string;
+    withInspect(hash: string, ref: string, opts?: { tab?: string; at?: string }): string;
     withoutInspect(hash: string): string;
+    INSPECT_KEYS: readonly string[];
     hrefInspect(ref: string, harness?: string | null): string;
   };
   const REF = `${ID}/run/run_01m76e6f05hp514w9j4v3qymka`;
@@ -326,6 +327,42 @@ describe("object links", () => {
     expect(links.withoutInspect(on)).toBe(`#/h/${ID}/work/runs?x=1`);
     expect(links.withoutInspect(`#/h/${ID}?inspect=a`)).toBe(`#/h/${ID}`);
     expect(links.hrefInspect(REF)).toBe(`#/i/${REF}`);
+  });
+
+  test("the inspector's tab and target are set, replaced and dropped with it, and nothing else is touched", () => {
+    const page = `#/h/${ID}/work/runs?x=1`;
+    const on = links.withInspect(page, REF, { tab: "timeline", at: "s:120" });
+    expect(on).toBe(
+      `#/h/${ID}/work/runs?x=1&inspect=${encodeURIComponent(REF)}&inspect-tab=timeline&inspect-at=s%3A120`,
+    );
+    expect(parseRoute(on).query).toEqual({
+      x: "1",
+      inspect: REF,
+      "inspect-tab": "timeline",
+      "inspect-at": "s:120",
+    });
+    // Replaced: one of each, the new ones.
+    const why = links.withInspect(on, REF, { tab: "why", at: "tool:0000000000000104" });
+    expect(parseRoute(why).query).toEqual({
+      x: "1",
+      inspect: REF,
+      "inspect-tab": "why",
+      "inspect-at": "tool:0000000000000104",
+    });
+    expect(why.split("inspect-tab=").length).toBe(2);
+    // A tab without a target drops the old target; another object drops both.
+    expect(parseRoute(links.withInspect(why, REF, { tab: "summary" })).query).toEqual({
+      x: "1",
+      inspect: REF,
+      "inspect-tab": "summary",
+    });
+    expect(parseRoute(links.withInspect(why, "home/harness/x")).query).toEqual({
+      x: "1",
+      inspect: "home/harness/x",
+    });
+    expect(links.withoutInspect(why)).toBe(page);
+    expect(links.withoutInspect(`#/h/${ID}?inspect-tab=why&inspect-at=a`)).toBe(`#/h/${ID}`);
+    expect(links.INSPECT_KEYS).toEqual(["inspect", "inspect-tab", "inspect-at"]);
     expect(parseRoute(links.hrefInspect("run_0123456789abcdef", ID))).toMatchObject({
       view: "inspect-ref",
       bare: true,

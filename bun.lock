@@ -1347,6 +1347,7 @@
       "name": "hangar-e2e",
       "version": "0.0.0",
       "devDependencies": {
+        "@crewhaus/access-control": "workspace:*",
         "@crewhaus/control-contract": "workspace:*",
         "@crewhaus/control-records": "workspace:*",
         "@crewhaus/hangar-server": "workspace:*",
