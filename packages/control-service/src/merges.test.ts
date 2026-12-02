@@ -861,11 +861,12 @@ describe("each rule is checked on its own terms", () => {
       let app = ruleOf(await enable(t, { scope: { repositories: ["app"] } }));
       // Ids are not ordered by time: turn the app rule on again until it sorts after web.
       for (let i = 0; i < 20 && app < web; i += 1) {
-        await t.r.service.delegations.revoke(t.harness, {
+        const revoked = await t.r.service.delegations.revoke(t.harness, {
           rule: app,
           actor: OWNER_LOCAL,
           cmd: mintId("cmd"),
         });
+        if (!revoked.ok) throw new Error(`revoke: ${revoked.code}: ${revoked.reason}`);
         app = ruleOf(await enable(t, { scope: { repositories: ["app"] } }));
       }
       expect(web < app).toBe(true);
