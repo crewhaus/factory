@@ -125,6 +125,12 @@ describe("the owner's work", () => {
     expect(accepted.status).toBe(200);
     expect(accepted.body["receipt"]).toMatchObject({ kind: "work.accept", state: "succeeded" });
     expect(itemOf(accepted.body)).toMatchObject({ id: idea, state: "open" });
+    // The accept records the revision it named.
+    const acceptedRead = openWorkStore(h.dir).get(idea);
+    expect("ok" in acceptedRead ? undefined : acceptedRead.item.history.at(-1)).toMatchObject({
+      event: "accepted",
+      rev: 1,
+    });
     const again = await home.call("POST", `/api/v1/work/${h.id}/work/${idea}/accept`, {
       body: { expect: 1 },
     });
@@ -138,6 +144,31 @@ describe("the owner's work", () => {
       body: { reason: "needs-evidence", note: "Show me the ticket." },
     });
     expect(itemOf(declined.body)).toMatchObject({ state: "closed", outcome: "declined" });
+    // A reopen names the revision the person was shown, as an accept does.
+    const declinedRev = Number(itemOf(declined.body)["rev"]);
+    const unnamedReopen = await home.call("POST", `/api/v1/work/${h.id}/work/${pain}/reopen`, {
+      body: {},
+    });
+    expect(unnamedReopen.status).toBe(400);
+    expect(errorOf(unnamedReopen.body)["reason"]).toBe("body_invalid");
+    const staleReopen = await home.call("POST", `/api/v1/work/${h.id}/work/${pain}/reopen`, {
+      body: { expect: declinedRev + 5 },
+    });
+    expect(staleReopen.status).toBe(412);
+    expect(errorOf(staleReopen.body)).toMatchObject({
+      reason: "stale_revision",
+      current: declinedRev,
+    });
+    const reopened = await home.call("POST", `/api/v1/work/${h.id}/work/${pain}/reopen`, {
+      body: { expect: declinedRev },
+    });
+    expect(reopened.status).toBe(200);
+    expect(itemOf(reopened.body)).toMatchObject({ id: pain, state: "open" });
+    const reopenedRead = openWorkStore(h.dir).get(pain);
+    expect("ok" in reopenedRead ? undefined : reopenedRead.item.history.at(-1)).toMatchObject({
+      event: "reopened",
+      rev: declinedRev,
+    });
     const ranked = await home.call("POST", `/api/v1/work/${h.id}/work/${idea}/rank`, {
       body: { below: wi, scope: "item" },
     });

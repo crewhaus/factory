@@ -10,35 +10,43 @@
  * - its `quote` is 12 to 500 characters with one that is not a space;
  * - the proposer is known: its top run has a row in the runs ledger, and the ledger reads
  *   whole. A ledger that cannot be read whole counts nothing;
- * - that line, read from `.crewhaus/sessions/<id>.jsonl` (contained, a regular file, never
+ * - the proposer's session root is known: the directory the runtime writes the proposing
+ *   run's session logs to and keeps every agent tool from writing (`Proposer.sessionRoot`).
+ *   Without one, nothing counts;
+ * - that line, read from `<session root>/<id>.jsonl` (contained, a regular file, never
  *   through a link, within {@link EVIDENCE_LOG_MAX_BYTES}), is a person's message: a
  *   `user_message` the runtime wrote, at the top level of the conversation (outside every
- *   sub-agent and crew turn), with text content only, no synthetic or toolset mark, and a
- *   `source` that is a person's door (none, `api` or `channel`). Every line before it is a
- *   log line, so nothing is skipped to reach it;
+ *   sub-agent and crew turn), with text content only, no synthetic or toolset mark, and the
+ *   `source` a door that takes a person's input writes (`api` or `channel`). A line with no
+ *   `source`, or any other, never counts. Every line before it is a log line, so nothing is
+ *   skipped to reach it;
  * - the line names its run, and that run is in the ledger with a row naming this session;
- * - a person started that run: one of its rows came through Home, the CLI or Slack (a
- *   linked member, `prn_…`), none came through a service or the system, and none names a
- *   work item (a work item's first message is composed by the runtime);
+ * - a person started that run through a door that knows who they are: one of its rows came
+ *   through Home or Slack (a linked member, `prn_…`), none came through any other door, and
+ *   none names a work item (a work item's first message is composed by the runtime);
+ * - when that run starts an earlier run again (`attemptOf`), the earlier run passes the same
+ *   test, all the way back, and is in the ledger: a run started again carries the earlier
+ *   run's input, so it counts only when a person wrote that input;
  * - the run and the session are outside the proposer's family (below);
  * - the quote is found, character for character, in the message's text.
  *
- * So a harness turn, a tool result, a sub-agent's conversation (it has no ledger row), a
- * service- or system-started run, and a quote that differs by a single character never
- * count. This proves a person said those words; it does not prove they justify the proposal.
+ * So a harness turn, a loop's own seed, a tool result, a sub-agent's conversation (it has no
+ * ledger row), a service- or system-started run, and a quote that differs by a single
+ * character never count. This proves a person said those words; it does not prove they justify the proposal.
  *
  * The proposer's family is never evidence, a run citing itself being the label again:
  *
  * - the top run, the run it continues, and the runs those continue or belong to;
  * - every run that belongs to the top run, or to the same root as the top run;
  * - the proposer's own session, and every run whose rows name one of the family's sessions,
- *   with that run's sessions in turn.
+ *   with that run's sessions in turn;
+ * - every run started again from a run of the family, and every run a run of the family
+ *   starts again.
  *
  * Ids are compared as exact strings against the ledger's values, whatever the filesystem.
  * Reads only, and nothing read leaves this module: it answers a boolean.
  */
 import { closeSync, readSync } from "node:fs";
-import { join } from "node:path";
 import {
   CANONICAL_RUN_ID_RE,
   type CursorPosition,
@@ -70,8 +78,12 @@ const CHUNK = 64 * 1024;
 
 /** The payload keys a person's message carries; any other key means the runtime wrote it. */
 const PERSON_PAYLOAD_KEYS: ReadonlySet<string> = new Set(["content", "source", "directive"]);
-/** The doors a person's message is logged with: none (a direct chat), `api` or `channel`. */
-const PERSON_SOURCES: ReadonlySet<unknown> = new Set([undefined, "api", "channel"]);
+/**
+ * The `source` a door that takes a person's input writes on their message: `api` (a run Home
+ * started) or `channel` (a channel's inbound message). A message with no `source` is a loop's
+ * own seed or a direct chat, and never counts.
+ */
+const PERSON_SOURCES: ReadonlySet<unknown> = new Set(["api", "channel"]);
 /** Kinds that open and close a nested transcript (a sub-agent's or a crew turn's). */
 const NEST_OPEN: ReadonlySet<string> = new Set(["sub_agent_start", "a2a_turn_start"]);
 const NEST_CLOSE: ReadonlySet<string> = new Set(["sub_agent_end", "a2a_turn_end"]);
@@ -80,7 +92,9 @@ const NEST_CLOSE: ReadonlySet<string> = new Set(["sub_agent_end", "a2a_turn_end"
 type RunFacts = {
   readonly sessions: Set<string>;
   readonly related: Set<string>;
-  /** A row came through a person's door (Home, the CLI, Slack). */
+  /** The runs this one starts again (`attemptOf`). */
+  readonly attempts: Set<string>;
+  /** A row came through a door that knows the person (Home, Slack). */
   person: boolean;
   /** A row came through any other door, or carried a trigger that cannot be read. */
   otherDoor: boolean;
@@ -124,6 +138,7 @@ function readRuns(
           facts = {
             sessions: new Set(),
             related: new Set(),
+            attempts: new Set(),
             person: false,
             otherDoor: false,
             unlinkedChannel: false,
@@ -145,9 +160,14 @@ function readRuns(
 function foldRow(facts: RunFacts, record: Readonly<Record<string, unknown>>): void {
   const session = record["session"];
   if (typeof session === "string") facts.sessions.add(session);
-  for (const key of ["continues", "parent"] as const) {
+  for (const key of ["continues", "parent", "attemptOf"] as const) {
     const other = record[key];
     if (typeof other === "string") facts.related.add(other);
+  }
+  const attemptOf = record["attemptOf"];
+  if (attemptOf !== undefined) {
+    if (typeof attemptOf === "string") facts.attempts.add(attemptOf);
+    else facts.otherDoor = true;
   }
   if (record["workItem"] !== undefined) facts.workItem = true;
   const trigger = record["trigger"];
@@ -158,7 +178,9 @@ function foldRow(facts: RunFacts, record: Readonly<Record<string, unknown>>): vo
   }
   if (trigger["workItem"] !== undefined) facts.workItem = true;
   const via = trigger["via"];
-  if (starterOf(via) === "person") facts.person = true;
+  // A person's door that names who they are: Home or Slack. Any process running as the
+  // harness's user can reach the CLI's, so it proves no person here.
+  if (starterOf(via) === "person" && via !== "cli") facts.person = true;
   else if (via !== undefined) facts.otherDoor = true;
   if (trigger["kind"] === "channel") {
     const source = trigger["source"];
@@ -166,14 +188,31 @@ function foldRow(facts: RunFacts, record: Readonly<Record<string, unknown>>): vo
   }
 }
 
-/** A person started the run, and it is not a work item's. */
-function personStarted(facts: RunFacts): boolean {
-  return facts.person && !facts.otherDoor && !facts.unlinkedChannel && !facts.workItem;
+/**
+ * A person started `run` through Home or Slack, it is not a work item's, and every run it
+ * starts again passes the same test, is in the ledger and is outside `self`.
+ */
+function personStarted(
+  run: string,
+  all: ReadonlyMap<string, RunFacts>,
+  self: ReadonlySet<string>,
+  seen: Set<string> = new Set(),
+): boolean {
+  if (seen.has(run) || self.has(run)) return false;
+  seen.add(run);
+  const facts = all.get(run);
+  if (facts === undefined) return false;
+  if (!facts.person || facts.otherDoor || facts.unlinkedChannel || facts.workItem) return false;
+  for (const earlier of facts.attempts) {
+    if (!personStarted(earlier, all, self, seen)) return false;
+  }
+  return true;
 }
 
 /**
  * The runs and sessions a proposal may not cite: the proposer's whole run family, grown to a
- * fixed point over the ledger's `continues`, `parent` and `session` facts, both ways.
+ * fixed point over the ledger's `continues`, `parent`, `attemptOf` and `session` facts, both
+ * ways.
  */
 function selfOf(
   proposer: Proposer,
@@ -231,14 +270,12 @@ type Budget = { left: number };
  * contained descriptor: no link at the leaf, a regular file, at most `budget.left` bytes.
  */
 function readLogLine(
-  harnessDir: string,
+  sessionRoot: string,
   sid: string,
   n: number,
   budget: Budget,
 ): Readonly<Record<string, unknown>> | undefined {
-  const opened = openForReadFd(harnessDir, join(".crewhaus", "sessions", `${sid}.jsonl`), {
-    followLeafSymlink: false,
-  });
+  const opened = openForReadFd(sessionRoot, `${sid}.jsonl`, { followLeafSymlink: false });
   if (!opened.ok) return undefined;
   try {
     const buf = Buffer.allocUnsafe(CHUNK);
@@ -314,6 +351,12 @@ export type Proposer = {
   readonly session?: string;
   /** The parked run the top run continues. */
   readonly continues?: string;
+  /**
+   * The directory the runtime writes the proposing run's session logs to, and keeps every
+   * agent tool of that run from writing: the only place a cited message is read. Absent,
+   * nothing counts.
+   */
+  readonly sessionRoot?: string;
 };
 
 export type EvidenceContext = {
@@ -357,20 +400,19 @@ export function verifiedObservedEvidence(
   // Who the proposer is decides which runs and sessions are its own: unknown, none count.
   const { proposer } = ctx;
   if (proposer === undefined || !CANONICAL_RUN_ID_RE.test(proposer.run)) return false;
+  const sessionRoot = proposer.sessionRoot;
+  if (sessionRoot === undefined || sessionRoot === "") return false;
   const all = readRuns(ctx.harnessDir, ctx.ledgerReader ?? readPage, ctx.ledgerPageSize ?? PAGE);
   if (all === undefined || !all.has(proposer.run)) return false;
   const self = selfOf(proposer, all);
   const budget: Budget = { left: ctx.logMaxBytes ?? EVIDENCE_LOG_MAX_BYTES };
   for (const { sid, line: n, quote } of quoted) {
     if (self.sessions.has(sid)) continue;
-    const startedBy = (run: string): boolean => {
-      const facts = all.get(run);
-      if (facts === undefined) return false;
-      return facts.sessions.has(sid) && !self.runs.has(run) && personStarted(facts);
-    };
+    const startedBy = (run: string): boolean =>
+      all.get(run)?.sessions.has(sid) === true && personStarted(run, all, self.runs);
     // Read the log only when some run a person started outside the family names the session.
     if (![...all.keys()].some(startedBy)) continue;
-    const line = readLogLine(ctx.harnessDir, sid, n, budget);
+    const line = readLogLine(sessionRoot, sid, n, budget);
     if (line === undefined) continue;
     const run = line["run"];
     if (typeof run !== "string" || !startedBy(run)) continue;

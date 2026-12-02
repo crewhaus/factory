@@ -423,7 +423,7 @@ export function actionsFor(item, can, hrn) {
     decline: declineTwin(wi, DECLINE_CHOICES[0].value, hrn),
     start: `crewhaus work start ${wi} --harness ${hrn}`,
     cancel: `crewhaus work cancel ${wi} --harness ${hrn}`,
-    reopen: `crewhaus work reopen ${wi} --harness ${hrn}`,
+    reopen: `crewhaus work reopen ${wi} --expect ${rev} --harness ${hrn}`,
     edit: editTwin(wi, rev, hrn),
   };
   const twin = (verb) => twins[verb];
@@ -459,12 +459,14 @@ export function actionsFor(item, can, hrn) {
     if (control)
       out.push({ id: "cancel", label: "Cancel", op: "work.cancel", twin: twin("cancel") });
   }
-  if (item?.state === "closed" && submit) {
+  // A reopen endorses the revision this read showed too, and is offered only with one.
+  if (item?.state === "closed" && submit && shown !== null) {
     out.push({
       id: "reopen",
       label: "Reopen",
       op: "work.reopen",
       twin: twin("reopen"),
+      body: { expect: shown },
       primary: true,
     });
   }

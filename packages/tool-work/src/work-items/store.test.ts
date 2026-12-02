@@ -14,10 +14,17 @@ import { join } from "node:path";
 import { WORK_LOG_KEYS, mintId, mintRunId } from "@crewhaus/control-contract";
 import { append, ensureDigestKey, rotateDigestKey, runsLedger } from "@crewhaus/control-records";
 import { ACCEPT_RULE, WORK_ACTOR_RULES } from "./actors";
+import type { Proposer } from "./evidence";
 import { foldWork, readWorkLines } from "./fold";
 import { type WorkActor, revisionRelOf, workDirOf, workLedger } from "./records";
-import { type WorkInput, type WorkRefusal, type WorkWrite, openWorkStore } from "./store";
-import { personSaid, quoted } from "./test-helpers";
+import {
+  type WorkAcceptPolicy,
+  type WorkInput,
+  type WorkRefusal,
+  type WorkWrite,
+  openWorkStore,
+} from "./store";
+import { personSaid, quoted, sessionsDir } from "./test-helpers";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -454,6 +461,21 @@ function recordRun(dir: string, session = "sess_0000000000000001"): string {
   return run;
 }
 
+/**
+ * A proposing run with its own row and session, so its runs are told from others, whose
+ * session logs live in the harness's own session directory: the actor and the options.
+ */
+function proposing(
+  dir: string,
+  policy: WorkAcceptPolicy,
+): [WorkActor, { readonly policy: WorkAcceptPolicy; readonly proposer: Proposer }] {
+  const run = recordRun(dir, "sess_0000000000000002");
+  return [
+    { ...HARNESS, run },
+    { policy, proposer: { run, sessionRoot: sessionsDir(dir) } },
+  ];
+}
+
 /** Observed evidence quoting a person's message, from a run a person started through Home. */
 async function observedIn(dir: string) {
   const said = await personSaid(dir);
@@ -514,8 +536,7 @@ describe("the owner's accept policy", () => {
           },
         },
         // The proposing run has its own row and session, so its runs are told from others.
-        { ...HARNESS, run: recordRun(dir, "sess_0000000000000002") },
-        { policy },
+        ...proposing(dir, policy),
       ),
     );
     expect(seen.item.state).toBe("open");
@@ -604,8 +625,7 @@ describe("the owner's accept policy, by basis", () => {
           basis: "speculative",
           assessment: await observedIn(dir),
         },
-        { ...HARNESS, run: recordRun(dir, "sess_0000000000000002") },
-        { policy },
+        ...proposing(dir, policy),
       ),
     );
     expect(seen.item.state).toBe("open");

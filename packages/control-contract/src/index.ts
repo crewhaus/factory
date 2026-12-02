@@ -193,6 +193,7 @@ export {
   type WorkNoteView,
   type WorkRankDimension,
   type WorkRankRequest,
+  type WorkReopenRequest,
   type WorkSourceKind,
   type WorkState,
   type WorkStatus,

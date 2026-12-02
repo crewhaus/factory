@@ -51,15 +51,19 @@ export function recordRow(dir: string, run: string, fields: Record<string, unkno
   if (!written.ok) throw new Error("the run row could not be written");
 }
 
-/** Append events to a session log through the runtime's writer, as run `run` when given. */
+/**
+ * Append events to a session log through the runtime's writer, as run `run` when given, in
+ * `root` (default: the harness's own session directory).
+ */
 export async function writeLog(
   dir: string,
   session: string,
   events: readonly AppendEvent[],
   run?: string,
+  root: string = sessionsDir(dir),
 ): Promise<void> {
   const log = await openEventLog(session, {
-    rootDir: sessionsDir(dir),
+    rootDir: root,
     ...(run !== undefined ? { run } : {}),
   });
   for (const event of events) await log.append(event);
@@ -94,6 +98,8 @@ export async function personSaid(
     readonly line?: number;
     readonly run?: string;
     readonly session?: string;
+    /** The session directory the log is written to; default the harness's own. */
+    readonly root?: string;
   } = {},
 ): Promise<Said> {
   const run = opts.run ?? mintRunId();
@@ -104,6 +110,7 @@ export async function personSaid(
     session,
     opts.events ?? [PERSON_LINE, { kind: "assistant_message", payload: { content: "Sure." } }],
     run,
+    opts.root,
   );
   return { run, session, ref: `session:${session}#${opts.line ?? 1}`, quote: QUOTE };
 }

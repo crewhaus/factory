@@ -269,12 +269,15 @@ describe("apply: one write, every check first", () => {
   });
 });
 
-/** A run of this harness that proposes: its row names its own session. */
+/**
+ * A run of this harness that proposes: its row names its own session, and its session logs
+ * live in the harness's own session directory.
+ */
 function proposerIn(dir: string, fields: Record<string, unknown> = {}): Proposer {
   const run = mintRunId();
   const session = sessionId();
   recordRow(dir, run, { session, ...fields });
-  return { run, session };
+  return { run, session, sessionRoot: sessionsDir(dir) };
 }
 
 const POLICY = { policy: { accept: ["feature" as const] } };
@@ -313,11 +316,10 @@ function logFile(dir: string, session: string): string {
 }
 
 describe("auto-accept counts only a person's own words", () => {
-  test("a person's message quoted exactly, from a run a person started through Home, the CLI or Slack", async () => {
+  test("a person's message quoted exactly, from a run a person started through Home or Slack", async () => {
     const dir = harness();
     const rows: [string, Said][] = [
       ["home", await personSaid(dir, { trigger: HOME })],
-      ["cli", await personSaid(dir, { trigger: CLI })],
       [
         "slack",
         await personSaid(dir, {
@@ -350,6 +352,8 @@ describe("auto-accept counts only a person's own words", () => {
         },
       ],
       ["synthetic", { kind: "user_message", payload: { content: SAID, synthetic: true } }],
+      // A loop's own seed, or a direct chat: no door a person's input came through.
+      ["no source", { kind: "user_message", payload: { content: SAID } }],
       ["crew", { kind: "user_message", payload: { content: SAID, source: "crew" } }],
       ["workflow", { kind: "user_message", payload: { content: SAID, source: "workflow" } }],
       ["custom", { kind: "custom.note" as AppendEvent["kind"], payload: { text: SAID } }],
@@ -377,6 +381,8 @@ describe("auto-accept counts only a person's own words", () => {
     expect(await by({ kind: "resident", via: "resident" })).toBe("proposed");
     expect(await by({ kind: "api", via: "system" })).toBe("proposed");
     expect(await by({ kind: "cli" })).toBe("proposed");
+    // The CLI's door names no person: any process running as the harness's user reaches it.
+    expect(await by(CLI)).toBe("proposed");
     // A channel run answers a linked member only: a sender known by digest alone does not count.
     expect(
       await stateOf(
@@ -503,19 +509,20 @@ describe("auto-accept counts only a person's own words", () => {
     const said = await personSaid(dir);
     const evidence = quoted(said.ref);
     // The person's run proposing itself.
-    expect(await stateOf(dir, evidence, { run: said.run, session: said.session })).toBe("proposed");
+    const root = sessionsDir(dir);
+    expect(
+      await stateOf(dir, evidence, { run: said.run, session: said.session, sessionRoot: root }),
+    ).toBe("proposed");
     // A run that continues it, and a run that shares its session.
     expect(await stateOf(dir, evidence, proposerIn(dir, { continues: said.run }))).toBe("proposed");
     const sharing = mintRunId();
     recordRow(dir, sharing, { session: said.session });
-    expect(await stateOf(dir, evidence, { run: sharing })).toBe("proposed");
+    expect(await stateOf(dir, evidence, { run: sharing, sessionRoot: root })).toBe("proposed");
     // Two top-level loops of one job: each names the job's root.
-    const root = mintRunId();
-    recordRow(dir, root);
-    const loop = await personSaid(dir, { fields: { parent: root } });
-    expect(await stateOf(dir, quoted(loop.ref), proposerIn(dir, { parent: root }))).toBe(
-      "proposed",
-    );
+    const job = mintRunId();
+    recordRow(dir, job);
+    const loop = await personSaid(dir, { fields: { parent: job } });
+    expect(await stateOf(dir, quoted(loop.ref), proposerIn(dir, { parent: job }))).toBe("proposed");
     // A run the person's run belongs to.
     const child = await personSaid(dir);
     const top = proposerIn(dir);
@@ -529,9 +536,70 @@ describe("auto-accept counts only a person's own words", () => {
   test("a proposer the runs ledger does not hold, or no proposer, counts nothing", async () => {
     const dir = harness();
     const said = await personSaid(dir);
-    expect(await stateOf(dir, quoted(said.ref), { run: mintRunId() })).toBe("proposed");
+    const sessionRoot = sessionsDir(dir);
+    expect(await stateOf(dir, quoted(said.ref), { run: mintRunId(), sessionRoot })).toBe(
+      "proposed",
+    );
     expect(await stateOf(dir, quoted(said.ref), null)).toBe("proposed");
-    expect(await stateOf(dir, quoted(said.ref), { run: "not-a-run" })).toBe("proposed");
+    expect(await stateOf(dir, quoted(said.ref), { run: "not-a-run", sessionRoot })).toBe(
+      "proposed",
+    );
+  });
+
+  test("a run started again counts only when the run it repeats is a person's, outside the family", async () => {
+    const dir = harness();
+    // A person clicks "Run again" on a run: the new run carries that run's input, word for
+    // word, under the person's door, and names it as `attemptOf`.
+    const again = async (earlier: string, fields: Record<string, unknown> = {}) =>
+      stateOf(
+        dir,
+        quoted((await personSaid(dir, { fields: { attemptOf: earlier, ...fields } })).ref),
+      );
+    const earlierBy = async (trigger: Record<string, unknown>, fields = {}) =>
+      (await personSaid(dir, { trigger, fields })).run;
+    expect(await again(await earlierBy({ kind: "api", via: "sdk" }))).toBe("proposed");
+    expect(await again(await earlierBy({ kind: "webhook", via: "webhook" }))).toBe("proposed");
+    const wi = mintId("wi");
+    expect(await again(await earlierBy({ ...HOME, workItem: wi }, { workItem: wi }))).toBe(
+      "proposed",
+    );
+    // A run the ledger does not hold, and a chain that reaches a service's run.
+    expect(await again(mintRunId())).toBe("proposed");
+    const serviceRun = await earlierBy({ kind: "api", via: "sdk" });
+    const personAgain = await earlierBy(HOME, { attemptOf: serviceRun });
+    expect(await again(personAgain)).toBe("proposed");
+    // The proposer's own run, started again by a person: still the proposer's family.
+    const proposer = proposerIn(dir, { trigger: HOME });
+    const rerun = await personSaid(dir, { fields: { attemptOf: proposer.run } });
+    expect(await stateOf(dir, quoted(rerun.ref), proposer)).toBe("proposed");
+    // And the run the proposer starts again is its family too.
+    const original = await personSaid(dir);
+    const repeating = proposerIn(dir, { trigger: HOME, attemptOf: original.run });
+    expect(await stateOf(dir, quoted(original.ref), repeating)).toBe("proposed");
+    // The control: a person's own run, started again by a person, outside the family.
+    expect(await again(await earlierBy(HOME))).toBe("open");
+    expect(await again(await earlierBy(slack()))).toBe("open");
+  });
+
+  test("the message is read only from the proposing run's own session directory", async () => {
+    const dir = harness();
+    const said = await personSaid(dir);
+    const proposer = proposerIn(dir);
+    // No session directory: nothing counts.
+    const { sessionRoot: _, ...rootless } = proposer;
+    expect(await stateOf(dir, quoted(said.ref), rootless)).toBe("proposed");
+    // The run's logs live elsewhere (a session-root override): a person-shaped line under
+    // the harness's own `.crewhaus/sessions` is not read.
+    const elsewhere = join(dir, "relocated-sessions");
+    expect(await stateOf(dir, quoted(said.ref), { ...proposer, sessionRoot: elsewhere })).toBe(
+      "proposed",
+    );
+    // The same person's message in that directory counts.
+    const there = await personSaid(dir, { root: elsewhere });
+    expect(await stateOf(dir, quoted(there.ref), { ...proposer, sessionRoot: elsewhere })).toBe(
+      "open",
+    );
+    expect(await stateOf(dir, quoted(said.ref), proposer)).toBe("open");
   });
 
   test("a run, a session without a line and an adopted item are evidence for people to read, never accepts on their own", async () => {
@@ -615,7 +683,8 @@ describe("the evidence check reads within its bounds and fails closed", () => {
       if (pages > 1) throw new Error("the ledger could not be read");
       return readPage(source, opts);
     };
-    const ctx = { harnessDir: dir, proposer: { run: proposer }, ledgerPageSize: 2 };
+    const sessionRoot = sessionsDir(dir);
+    const ctx = { harnessDir: dir, proposer: { run: proposer, sessionRoot }, ledgerPageSize: 2 };
     expect(verifiedObservedEvidence(assessment(said.ref), { ...ctx, ledgerReader: failing })).toBe(
       false,
     );
@@ -627,7 +696,10 @@ describe("the evidence check reads within its bounds and fails closed", () => {
     recordRow(dir, other, { session: sessionId() });
     const unrelated = await personSaid(dir);
     expect(
-      verifiedObservedEvidence(assessment(unrelated.ref), { ...ctx, proposer: { run: other } }),
+      verifiedObservedEvidence(assessment(unrelated.ref), {
+        ...ctx,
+        proposer: { run: other, sessionRoot },
+      }),
     ).toBe(true);
     // A page with a line it could not read is a ledger not read whole.
     const gapped: LedgerPageReader = (source, opts) => ({
@@ -637,7 +709,7 @@ describe("the evidence check reads within its bounds and fails closed", () => {
     expect(
       verifiedObservedEvidence(assessment(unrelated.ref), {
         ...ctx,
-        proposer: { run: other },
+        proposer: { run: other, sessionRoot },
         ledgerReader: gapped,
       }),
     ).toBe(false);

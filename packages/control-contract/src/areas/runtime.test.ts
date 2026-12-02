@@ -229,6 +229,12 @@ describe("the work schemas", () => {
     expect(parse("workAcceptRequest", { expect: 1.5 })).toBe(false);
     expect(parse("workAcceptRequest", { expect: 2, note: "Yes." })).toBe(false);
     expect(parse("workAcceptRequest", { expect: 2 })).toBe(true);
+    // A reopen names the revision the person was shown, as an accept does.
+    expect(OPERATIONS.find((o) => o.id === "work.reopen")?.request).toBe("workReopenRequest");
+    expect(parse("workReopenRequest", {})).toBe(false);
+    expect(parse("workReopenRequest", { expect: 0 })).toBe(false);
+    expect(parse("workReopenRequest", { expect: 3, note: "Again." })).toBe(false);
+    expect(parse("workReopenRequest", { expect: 3 })).toBe(true);
     expect(
       parse("workEvidence", {
         label: "observed",

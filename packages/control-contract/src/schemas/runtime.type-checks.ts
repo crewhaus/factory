@@ -21,5 +21,6 @@ export type RuntimeSchemaTypeChecks = [
   Expect<Same<z.infer<typeof S.workItemDetail>, T.WorkItemDetail>>,
   Expect<Same<z.infer<typeof S.workList>, T.ListEnvelope<T.WorkItemView>>>,
   Expect<Same<z.infer<typeof S.workRankRequest>, T.WorkRankRequest>>,
+  Expect<Same<z.infer<typeof S.workReopenRequest>, T.WorkReopenRequest>>,
   Expect<Same<z.infer<typeof S.workUpdateRequest>, T.WorkUpdateRequest>>,
 ];

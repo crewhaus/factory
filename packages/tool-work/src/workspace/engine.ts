@@ -325,17 +325,17 @@ function changeDigest(diff: string): string {
 
 /**
  * The item's own words, which its change may repeat: only text a person or a service
- * endorsed when it opened the item, a person accepted, or a person reopened.
+ * endorsed when it opened the item, or a person accepted or reopened at the revision shown.
  *
  * - A field whose origin is `api` counts: a person or a service wrote it.
  * - The title, the goal or the criteria at origin `memory` count when the item's history
  *   holds an endorsing line (event `opened`, `accepted` or `reopened`, made through `home`,
  *   `cli`, `slack` or `sdk` by an actor that is not `sys:`) whose revision held the same
  *   text at the same origin for that field.
- * - An `accepted` line endorses the revision its own `rev` names, and only that one: the
- *   revision the person's accept was shown. An accept that names no revision endorses
- *   nothing. An `opened` or `reopened` line names its own `rev` when it carries one, else
- *   the highest `rev` on an earlier line of the item.
+ * - An `accepted` or `reopened` line endorses the revision its own `rev` names, and only
+ *   that one: the revision the person's accept or reopen was shown. One that names no
+ *   revision endorses nothing. An `opened` line names its own `rev` when it carries one,
+ *   else the highest `rev` on an earlier line of the item.
  * - An adopted item (from an issue, a Thredz task or a continuity goal) has no endorsed
  *   text: only its fields at `api`, which a person wrote after adopting it, count. Adopted
  *   text never counts, whatever origin it was stored at (`source`, `mcp`, or `memory` for a
@@ -356,7 +356,7 @@ export function ownWordsOf(
   const adopted = item.sourceKind !== undefined && ADOPTED_SOURCE_KINDS.has(item.sourceKind);
   let highest = 0;
   for (const l of adopted ? [] : item.history) {
-    const inPlace = l.event === "accepted" ? (l.rev ?? 0) : (l.rev ?? highest);
+    const inPlace = l.event === "opened" ? (l.rev ?? highest) : (l.rev ?? 0);
     if (
       ENDORSING_EVENTS.has(l.event) &&
       ENDORSING_VIAS.has(l.via) &&

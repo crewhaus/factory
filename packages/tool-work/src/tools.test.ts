@@ -413,11 +413,24 @@ describe("writes through the tools", () => {
 });
 
 describe("WorkPropose's accept policy and the proposer's own records", () => {
-  /** Propose a feature with this evidence, from this context; answers its state. */
+  /**
+   * What the runtime hands a tool call: the run's context, and a bridge naming the run's
+   * session directory among the roots its tools may not write (`sessionRootDir` is left
+   * out when the run uses the default one).
+   */
+  function callIn(
+    runContext: ReturnType<typeof createRunContext>,
+    sessionRootDir: string,
+    protectedRoots: readonly string[] = [sessionRootDir],
+  ) {
+    return { runContext, bridge: { runContext, sessionRootDir, protectedRoots } };
+  }
+
+  /** Propose a feature with this evidence, from this call; answers its state. */
   async function proposeFrom(
     tools: ReturnType<typeof createWorkTools>,
     evidence: readonly Record<string, unknown>[],
-    runContext: ReturnType<typeof createRunContext>,
+    call: Parameters<ReturnType<typeof createWorkTools>["workPropose"]["execute"]>[1],
   ): Promise<string> {
     return JSON.parse(
       String(
@@ -428,7 +441,7 @@ describe("WorkPropose's accept policy and the proposer's own records", () => {
             basis: "user-pain",
             assessment: { ...OBSERVED, evidence, doNothing: "People copy rows by hand." },
           },
-          { runContext },
+          call,
         ),
       ),
     ).state;
@@ -450,24 +463,55 @@ describe("WorkPropose's accept policy and the proposer's own records", () => {
     >[0];
     const a = await createIsolatedContext(parent, { name: "a", instructions: "Look.", tools: [] });
     const b = await createIsolatedContext(parent, { name: "b", instructions: "Look.", tools: [] });
+    const root = sessionsDir(dir);
+    const fromTop = callIn(topRc, root);
+    const fromA = callIn(a.runContext, root);
     try {
       expect(a.runContext.parent).toBe(top);
       for (const child of [a, b]) await child.eventLog.append(PERSON_LINE);
       const cite = (sid: string) => [quoted(`session:${sid}#1`), quoted(`session:${sid}`)];
       // The top run cites its sub-agent's session; a sub-agent cites a sibling's.
-      expect(await proposeFrom(tools, cite(a.sessionId), topRc)).toBe("proposed");
-      expect(await proposeFrom(tools, cite(b.sessionId), a.runContext)).toBe("proposed");
+      expect(await proposeFrom(tools, cite(a.sessionId), fromTop)).toBe("proposed");
+      expect(await proposeFrom(tools, cite(b.sessionId), fromA)).toBe("proposed");
       // A sub-agent cites its top run, or the top run's session.
-      expect(await proposeFrom(tools, [quoted(`run:${top}`)], a.runContext)).toBe("proposed");
-      expect(await proposeFrom(tools, cite(session), a.runContext)).toBe("proposed");
+      expect(await proposeFrom(tools, [quoted(`run:${top}`)], fromA)).toBe("proposed");
+      expect(await proposeFrom(tools, cite(session), fromA)).toBe("proposed");
       // A person's message from a run outside the family counts, from either.
       const said = await personSaid(dir);
-      expect(await proposeFrom(tools, [quoted(said.ref)], a.runContext)).toBe("open");
-      expect(await proposeFrom(tools, [quoted(said.ref)], topRc)).toBe("open");
+      expect(await proposeFrom(tools, [quoted(said.ref)], fromA)).toBe("open");
+      expect(await proposeFrom(tools, [quoted(said.ref)], fromTop)).toBe("open");
     } finally {
       await a.close();
       await b.close();
     }
+  });
+
+  test("a message is read only from the session directory the runtime keeps the run's tools from writing", async () => {
+    const dir = harness();
+    registerWorkConfig({ accept: ["feature"] });
+    const tools = createWorkTools({ harnessDir: dir, classify: countingClassifier().classify });
+    const own = sessionsDir(dir);
+    const relocated = join(dir, "relocated", "sessions");
+    const proposing = () => {
+      const run = mintRunId();
+      const session = sessionId();
+      recordRow(dir, run, { trigger: HOME, session });
+      return createRunContext({ runId: run, sessionId: session });
+    };
+    // A person-shaped line under the harness's own `.crewhaus/sessions`, while the runtime
+    // writes this run's logs elsewhere: it is not read.
+    const planted = await personSaid(dir);
+    const rc = proposing();
+    expect(await proposeFrom(tools, [quoted(planted.ref)], callIn(rc, relocated))).toBe("proposed");
+    // A bridge whose protected roots do not hold the session directory, and no bridge.
+    expect(await proposeFrom(tools, [quoted(planted.ref)], callIn(rc, own, [relocated]))).toBe(
+      "proposed",
+    );
+    expect(await proposeFrom(tools, [quoted(planted.ref)], { runContext: rc })).toBe("proposed");
+    // The control: a person's message where the runtime writes this run's logs counts.
+    const there = await personSaid(dir, { root: relocated });
+    expect(await proposeFrom(tools, [quoted(there.ref)], callIn(rc, relocated))).toBe("open");
+    expect(await proposeFrom(tools, [quoted(planted.ref)], callIn(proposing(), own))).toBe("open");
   });
 });
 

@@ -148,8 +148,9 @@ export type WorkPatch = {
 export type WorkTransition = {
   /**
    * The revision the caller showed. Given, a move from any other revision is refused
-   * `stale_revision`, and an accept's line records it: an accept endorses the revision its
-   * line names, and only that one. An accept that adds a note must give it.
+   * `stale_revision`, and an accept's or a reopen's line records it: each endorses the
+   * revision its line names, and only that one. An accept or a reopen that adds a note must
+   * give it.
    */
   readonly expect?: number;
   readonly outcome?: WorkCloseOutcome;
@@ -1252,13 +1253,15 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
             { current: item.rev },
           );
         }
-        // An accept names the revision it endorses; one that writes a note must say which
-        // revision the note is added to, or the note's revision would name text no one saw.
-        if (moved.move === "accept" && opts.note !== undefined && opts.expect === undefined) {
+        // An accept or a reopen names the revision it endorses; one that writes a note must
+        // say which revision the note is added to, or the note's revision would name text no
+        // one saw.
+        const endorses = moved.move === "accept" || moved.move === "reopen";
+        if (endorses && opts.note !== undefined && opts.expect === undefined) {
           return refusal(
             "invalid",
             "invalid_field",
-            "An accept with a note names the revision you read (expect).",
+            `${moved.move === "accept" ? "An accept" : "A reopen"} with a note names the revision you read (expect).`,
             { field: "expect" },
           );
         }
@@ -1295,7 +1298,7 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
             opts,
             actor,
             rule,
-            revision?.rev ?? (moved.move === "accept" ? opts.expect : undefined),
+            revision?.rev ?? (endorses ? opts.expect : undefined),
           ),
         };
       });

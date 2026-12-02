@@ -118,6 +118,8 @@ export const workUpdateRequest = z
 
 export const workAcceptRequest = z.object({ expect: revision }).strict();
 
+export const workReopenRequest = z.object({ expect: revision }).strict();
+
 export const workDeclineRequest = z
   .object({
     reason: oneOf(DECLINE_REASONS),
@@ -306,5 +308,6 @@ export const WORK_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   workItemDetail,
   workList,
   workRankRequest,
+  workReopenRequest,
   workUpdateRequest,
 };

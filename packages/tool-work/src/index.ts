@@ -39,6 +39,7 @@
  * origin) with the redaction notice. Kept text is tagged into the run's data lineage at its
  * origin, so the sink side can attribute it.
  */
+import { join, resolve } from "node:path";
 import {
   type BoundaryResult,
   type TrustOrigin,
@@ -138,20 +139,50 @@ function actorOf(rc: RunContext | undefined): WorkActor {
   };
 }
 
+/** The session-log directory the runtime uses when none is named, from the working directory. */
+const DEFAULT_SESSION_ROOT = join(".crewhaus", "sessions");
+
+/**
+ * The directory the runtime writes this run's session logs to, when the runtime's bridge
+ * names it among the roots it keeps this run's tools from writing (`protectedRoots`): the
+ * named session root, else the default one, resolved from the working directory as the
+ * runtime resolves both. Anything else (no bridge, no protected roots, a root they do not
+ * hold) answers `undefined`, and a cited message then counts nothing.
+ */
+function sessionRootOf(ctx: ToolExecuteContext | undefined): string | undefined {
+  const bridge = ctx?.bridge;
+  if (typeof bridge !== "object" || bridge === null) return undefined;
+  const { sessionRootDir, protectedRoots } = bridge as {
+    readonly sessionRootDir?: unknown;
+    readonly protectedRoots?: unknown;
+  };
+  if (!Array.isArray(protectedRoots)) return undefined;
+  if (sessionRootDir !== undefined && (typeof sessionRootDir !== "string" || sessionRootDir === ""))
+    return undefined;
+  const root = resolve(sessionRootDir ?? DEFAULT_SESSION_ROOT);
+  return protectedRoots.some((r) => typeof r === "string" && resolve(r) === root)
+    ? root
+    : undefined;
+}
+
 /**
  * Who proposes, for the accept policy's evidence check: the top run (a sub-agent proposes
- * as the run it belongs to), the session the call ran in and the run it continues. Their
- * whole family is never evidence; what counts is a person's message, quoted exactly, from
- * a run a person started outside it. A run with no canonical id proposes as nobody, so
+ * as the run it belongs to), the session the call ran in, the run it continues, and the
+ * session directory the runtime keeps its tools from writing. Their whole family is never
+ * evidence; what counts is a person's message, quoted exactly, from a run a person started
+ * outside it, read from that directory. A run with no canonical id proposes as nobody, so
  * nothing counts for it.
  */
-function proposerOf(rc: RunContext | undefined): Proposer | undefined {
+function proposerOf(ctx: ToolExecuteContext | undefined): Proposer | undefined {
+  const rc = runContextOf(ctx);
   const top = rc?.parent ?? rc?.runId;
   if (rc === undefined || top === undefined || !CANONICAL_RUN_ID_RE.test(top)) return undefined;
+  const sessionRoot = sessionRootOf(ctx);
   return {
     run: top,
     ...(rc.sessionId !== undefined && rc.sessionId !== "" ? { session: rc.sessionId } : {}),
     ...(rc.continues !== undefined ? { continues: rc.continues } : {}),
+    ...(sessionRoot !== undefined ? { sessionRoot } : {}),
   };
 }
 
@@ -594,7 +625,7 @@ export function createWorkTools(deps: WorkToolsDeps = {}): {
         actorOf(rc),
         {
           ...(accept !== undefined ? { policy: { accept } } : {}),
-          proposer: proposerOf(rc) ?? null,
+          proposer: proposerOf(ctx) ?? null,
         },
       );
       if (!written.ok) fail(written);

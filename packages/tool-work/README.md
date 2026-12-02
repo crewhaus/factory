@@ -50,11 +50,14 @@ tool_config:
 only when observed evidence quotes a person's own message exactly. The evidence names the
 message as `ref: session:<session id>#<line>` (the line as `EventQuery` numbers it) and
 carries the person's words in `quote`, at least 12 characters, copied character for character.
-The message must be one a person typed, at the top level of a run a person started through
-Home, the CLI (`crewhaus runs create`) or Slack (a linked member), and that run must be outside
-the proposer's family: its top run, the runs it continues or shares a root or a session with,
-the runs that belong to it, and every sub-agent session any of them started. A run's own
-conversation, a sub-agent's, a tool result, a harness turn, a service- or system-started run
+The message must be one a person sent, at the top level of a run a person started through
+Home or Slack (a linked member), and that run must be outside the proposer's family: its top
+run, the runs it continues, starts again or shares a root or a session with, the runs that
+belong to it, and every sub-agent session any of them started. A run started again counts only
+when the run it repeats passes the same test. The message is read from the session directory
+the runtime writes the proposing run's logs to and keeps that run's tools from writing; when
+the runtime has not said which directory that is, nothing counts. A run's own conversation, a
+sub-agent's, a tool result, a harness turn, a loop's own seed, a service- or system-started run
 and a work item's own run (its first message is composed by the runtime) never count, and
 neither does a label, a run reference or an adopted item on its own: those are evidence for
 people to read. Anything else waits for a person.
@@ -103,9 +106,9 @@ tool_config:
   for that exact commit, what leaves (a credential of the harness, a credential-shaped token,
   or text from a source whose words do not leave in a commit refuses it, naming the file and
   the line; the item's own words may be repeated: what a person or a service wrote, the title,
-  goal and criteria of the revision a person's accept names (an accept names the revision it
-  was shown, and endorses that one only), and those of the revision a person or a service
-  opened the item with or a person reopened it at; adopted text (an issue, a Thredz task or a continuity goal, whoever adopted it), and
+  goal and criteria of the revision a person's accept or reopen names (each names the revision
+  it was shown, and endorses that one only), and those of the revision a person or a service
+  opened the item with; adopted text (an issue, a Thredz task or a continuity goal, whoever adopted it), and
   text a run or a tool wrote into the item, never counts as those), and the acceptance check:
   deterministic criteria first (`check: <name>`), then a judge over the item's criteria and,
   when the spec declares one, its `intent:`. The criteria the judge reads are classified at
