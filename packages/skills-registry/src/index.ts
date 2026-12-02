@@ -132,7 +132,8 @@ export type DiscoverSkillsOptions = {
   /**
    * Where a skill that is left out is reported: a link out of its plugin, a
    * SKILL.md that is a FIFO or other special file, one larger than
-   * {@link MAX_SKILL_FILE_BYTES}, or one that cannot be read. Defaults to
+   * {@link MAX_SKILL_FILE_BYTES}, one that cannot be read, or one whose
+   * frontmatter does not parse. Every other skill still loads. Defaults to
    * stderr, prefixed `[skills] `.
    */
   readonly warn?: (line: string) => void;
@@ -375,7 +376,10 @@ function readSkillsUnder(
     try {
       parsed = parseSkillFile(read.text);
     } catch (err) {
-      throw new SkillParseError(`failed to parse ${read.file}: ${(err as Error).message}`, err);
+      // One malformed SKILL.md never stops discovery: the file is named, and
+      // every other skill still loads.
+      warn(`failed to parse ${read.file}: ${(err as Error).message}; that skill was not loaded.`);
+      continue;
     }
     out.push({
       ...parsed.frontmatter,

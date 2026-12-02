@@ -271,7 +271,7 @@ const CARDS = {
     sub: joined(str(e.requested), str(e.reason)),
   }),
   janitor_action: (e) => ({
-    severity: e.status === "failed" ? "warn" : "quiet",
+    severity: e.status === "error" ? "warn" : "quiet",
     title: `Housekeeping: ${str(e.step) ?? "a step"}`,
     sub: str(e.detail) ?? undefined,
   }),

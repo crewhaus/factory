@@ -242,8 +242,17 @@ const ADDRESS_TEXT_RE = /^[0-9A-Fa-f:.]{2,45}$/;
 /** An address as stored: only the characters of an address, and one `parseIp` reads. */
 function addressText(raw: string | null | undefined): string | undefined {
   if (typeof raw !== "string") return undefined;
-  const zone = raw.indexOf("%");
-  const text = (zone === -1 ? raw : raw.slice(0, zone)).trim();
+  let text = raw.trim();
+  // `[v6]` or `[v6]:port`: one bracket pair, and the port after it.
+  const bracketed = /^\[([^\]]*)\](?::\d{1,5})?$/.exec(text);
+  if (bracketed !== null) {
+    text = bracketed[1] as string;
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}$/.test(text)) {
+    // A dotted IPv4 address with a port. A bare IPv6 address is never cut at a colon.
+    text = text.slice(0, text.lastIndexOf(":"));
+  }
+  const zone = text.indexOf("%");
+  text = (zone === -1 ? text : text.slice(0, zone)).trim();
   return ADDRESS_TEXT_RE.test(text) && parseIp(text) !== undefined ? text : undefined;
 }
 
@@ -345,6 +354,18 @@ export async function authenticate(
             check.reason === "session_expired"
               ? `This session has ended. ${SIGN_IN_AGAIN}`
               : `This session is not one Home knows. ${SIGN_IN_AGAIN}`,
+          ),
+        );
+      }
+      // A session speaks for its principal only while that principal is an active member:
+      // removing someone ends every way they are signed in, tab-only sessions included.
+      if (snapshot === undefined || !isActivePrincipal(snapshot, check.principal)) {
+        return tag(
+          refused(
+            "unauthenticated",
+            401,
+            "session_unknown",
+            `This session is not one Home knows. ${SIGN_IN_AGAIN}`,
           ),
         );
       }

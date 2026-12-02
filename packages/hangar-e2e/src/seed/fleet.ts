@@ -25,6 +25,7 @@ import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { loadConsoleGrammar } from "../console-routes";
 import { sandboxEnv } from "../system";
+import { type InspectSeed, seedInspect } from "./inspect";
 
 /**
  * Script that must stay text wherever the console shows outside content, and a
@@ -66,6 +67,12 @@ export type SeedFleetOptions = {
    * default: without it nothing budget-related is written.
    */
   readonly budget?: "exhausted";
+  /**
+   * Plant runs with records the run inspector reads (`./inspect.ts`): a finished run
+   * with its checks, a channel run, gaps of each kind, and an eval sample with a proof
+   * check. Off by default, so every other journey's fleet is unchanged.
+   */
+  readonly inspect?: boolean;
 };
 
 /** The spending period the `budget: "exhausted"` seed declares, as spec YAML. */
@@ -123,6 +130,10 @@ export type SeededHarness = {
   readonly reviewId: string | null;
   /** A work item's id, deterministic; every seed writes it as a proposal through the work store. */
   readonly workItem: string;
+  /** The inspect seed's main run, a canonical run with records; absent without it. */
+  readonly inspectRunId?: string;
+  /** Every run the inspect seed planted; absent without it. */
+  readonly inspect?: InspectSeed;
 };
 
 const DAY_MS = 86_400_000;
@@ -389,6 +400,10 @@ export async function seedFleet(dir: string, opts: SeedFleetOptions): Promise<Fl
     if (memories.length !== 1 || memories[0]?.entry.id !== memoryId) {
       throw new Error(`the memory store did not read back the seeded entry for ${specName}`);
     }
+    const inspect =
+      opts.inspect === true
+        ? await seedInspect(harnessDir, { seed: opts.seed, target, specName, now: opts.now })
+        : undefined;
 
     // Two proposals with their case, in every harness, so the Work view always has a row
     // that links to an item page, and the item page has another item to move it above.
@@ -454,6 +469,7 @@ export async function seedFleet(dir: string, opts: SeedFleetOptions): Promise<Fl
       approvalIds: rich?.approvalIds ?? [],
       reviewId: rich?.reviewId ?? null,
       workItem,
+      ...(inspect !== undefined ? { inspectRunId: inspect.main, inspect } : {}),
     });
   }
 

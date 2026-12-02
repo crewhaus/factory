@@ -16,6 +16,7 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import type { HarnessRegistry, WatchmeState, WatchmeStore } from "@crewhaus/watchme-store";
+import { printable } from "./printable";
 
 export { resolveWatchmeEnv } from "./run-observability";
 
@@ -243,5 +244,5 @@ export function formatWatchmeStatus(summary: WatchmeStatusSummary): string {
   lines.push(
     `  ${"registry".padEnd(11)} ${summary.registeredHarnesses} registered harness${summary.registeredHarnesses === 1 ? "" : "es"}`,
   );
-  return lines.join("\n");
+  return lines.map(printable).join("\n");
 }

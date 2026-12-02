@@ -10,7 +10,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { INSPECTION_MODULE, mintRunId } from "@crewhaus/control-contract";
+import { INSPECTION_MODULE, mintId, mintRunId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import {
   _setIoTapForTest,
@@ -19,7 +19,7 @@ import {
   readPage,
   runsLedger,
 } from "@crewhaus/control-records";
-import { projectOnce } from "@crewhaus/control-service";
+import { projectOnce, recordRunSensitivity } from "@crewhaus/control-service";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { HOME_AREAS, handlersOf, projectionsOf } from "./areas";
 
@@ -476,6 +476,115 @@ describe("the inspection area", () => {
       expect.objectContaining({ run: older, state: "succeeded", workItem: wi }),
     ]);
     expect(listed.body["empty"]).toBeUndefined();
+  });
+});
+
+describe("a run whose records name a person's", () => {
+  test("is explained to no caller it is not released to, and names its session nowhere", async () => {
+    const own = await home.harness("inspect-people");
+    const session = "sess_00000000000000d3";
+    const run = mintRunId();
+    const b = new Log();
+    const on = { run, span: ROOT };
+    b.add("run_stamp", { v: 1, run, trigger: { kind: "api" } }, on);
+    b.add("user_message", { content: "go" }, on);
+    b.add("span_closed", { v: 1, run, span: ROOT, kind: "run", status: "ok" }, on);
+    writeFileSync(join(own.dir, ".crewhaus", "sessions", `${session}.jsonl`), b.text());
+    const at = new Date(AT).toISOString();
+    const write = (row: Record<string, unknown>) => {
+      const written = append(runsLedger(own.dir), row);
+      if (!written.ok) throw new Error("row not written");
+    };
+    write({ id: run, state: "running", at, trigger: { kind: "api" }, session, sessionAt: 0 });
+    const work = "wi_01jd0000000000000000000002";
+    write({ id: run, state: "succeeded", at, workItem: work });
+    // Before the mark, the summary names the session.
+    const before = await home.call("GET", `/api/v1/runs/${run}/inspect`);
+    expect([before.status, JSON.stringify(before.body).includes(session)]).toEqual([200, true]);
+    expect(
+      await recordRunSensitivity(own.dir, run, {
+        peopleProjection: [`home/person/${mintId("psn")}`],
+      }),
+    ).toEqual({ ok: true });
+    for (const path of [
+      `/api/v1/runs/${run}/inspect`,
+      `/api/v1/runs/${run}/timeline?view=full`,
+      `/api/v1/runs/${run}/why/tool:${TOOL}`,
+      `/api/v1/runs/${run}/context/all`,
+      `/api/v1/runs/${run}/request`,
+      `/api/v1/runs/${run}/export`,
+      `/api/v1/runs/${run}/raw`,
+      `/api/v1/harnesses/${own.id}/sessions/${session}/inspect`,
+    ]) {
+      const res = await home.call("GET", path);
+      expect([path, res.status, errorOf(res.body)?.["reason"]]).toEqual([
+        path,
+        403,
+        "people_withheld",
+      ]);
+      expect([path, JSON.stringify(res.body).includes(session)]).toEqual([path, false]);
+    }
+    const got = await home.call("GET", `/api/v1/runs/${run}`);
+    expect([got.status, "session" in got.body]).toEqual([200, false]);
+  }, 20_000); // nine reads of one run
+});
+
+describe("what every inspect answer is made ready with, at the router's one exit", () => {
+  test("a quoted credential value in any text, a cut-off one, a deep one, and a __proto__ key", async () => {
+    const own = await home.harness("inspect-before-mask");
+    const session = "sess_00000000000000d2";
+    const run = mintRunId();
+    const pw = ["pw", "7q1"].join("-");
+    const kab = ["k", "ab9"].join("");
+    let deep = `{"password":"${pw}"}`;
+    for (let i = 0; i < 70; i += 1) deep = `{"a":${deep}}`;
+    const b = new Log();
+    const on = { run, span: ROOT };
+    b.add("run_stamp", { v: 1, run, trigger: { kind: "api" } }, on);
+    b.add("user_message", { content: "go" }, on);
+    const results = [
+      `HTTP/1.1 200 OK\n\n{"password":"${pw}"}`,
+      `{"api_key":"${kab}","body":"cut`,
+      JSON.stringify({ result: deep }),
+    ];
+    for (const [i, content] of results.entries()) {
+      b.add(
+        "tool_use",
+        {
+          id: `tu_${i}`,
+          name: "Fetch",
+          input: JSON.parse('{"__proto__":{"cmd":"x"},"note":"hi"}'),
+        },
+        on,
+      );
+      b.add("tool_result", { toolUseId: `tu_${i}`, content, isError: false }, on);
+    }
+    b.add("span_closed", { v: 1, run, span: ROOT, kind: "run", status: "ok" }, on);
+    writeFileSync(join(own.dir, ".crewhaus", "sessions", `${session}.jsonl`), b.text());
+    const at = new Date(AT).toISOString();
+    for (const row of [
+      { id: run, state: "queued", at, trigger: { kind: "api" }, cmd: "x; rm -rf ~" },
+      { id: run, state: "running", at, trigger: { kind: "api" }, session, sessionAt: 0 },
+      { id: run, state: "succeeded", at },
+    ]) {
+      const written = append(runsLedger(own.dir), row);
+      if (!written.ok) throw new Error("row not written");
+    }
+    const raw = await home.call("GET", `/api/v1/runs/${run}/raw`);
+    expect(raw.status).toBe(200);
+    const text = JSON.stringify(raw.body);
+    // The raw lines are there: the test reads what it planted.
+    expect(text).toContain("HTTP/1.1 200 OK");
+    expect(text).toContain("cut");
+    expect(text).not.toContain(pw);
+    expect(text).not.toContain(kab);
+    expect(text).toContain("__proto__");
+    expect(text).toContain('"note":"hi"');
+    // A queued row's command that is not a command id is never looked up or shown.
+    const request = await home.call("GET", `/api/v1/runs/${run}/request`);
+    expect(request.status).toBe(200);
+    expect(request.body).toMatchObject({ present: false, verb: null });
+    expect(JSON.stringify(request.body)).not.toContain("rm -rf");
   });
 });
 

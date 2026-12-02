@@ -5,6 +5,7 @@
  */
 import type { z } from "zod";
 import { BUDGET_SCHEMAS } from "./runtime-budget.js";
+import { RECOVERY_SCHEMAS } from "./runtime-recovery.js";
 import { WORK_SCHEMAS } from "./runtime-work.js";
 import { WORKSPACE_SCHEMAS } from "./runtime-workspace.js";
 
@@ -14,4 +15,6 @@ export const RUNTIME_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   ...WORKSPACE_SCHEMAS,
 
   ...BUDGET_SCHEMAS,
+
+  ...RECOVERY_SCHEMAS,
 };

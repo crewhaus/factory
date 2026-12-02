@@ -15,6 +15,7 @@ import { argvFingerprint } from "./process-ops";
 import {
   appendRunLedger,
   ensureRunDir,
+  patchRunLedger,
   readRunLedger,
   readRunfile,
   runEventsPath,
@@ -64,6 +65,61 @@ function seedRunning(dir: string, over: Partial<DaemonRunfile> = {}): DaemonRunf
   });
   return runfile;
 }
+
+describe("a run ledger larger than one read", () => {
+  /** The daemon's row, then enough later rows that it falls before a 4 KiB read. */
+  function seedBehindTheWindow(dir: string): void {
+    seedRunning(dir);
+    for (let i = 0; i < 80; i++) {
+      appendRunLedger(dir, {
+        runId: `run_${String(i).padStart(16, "1")}`,
+        kind: "job",
+        argv: ["bun", "job"],
+        startedAt: "2026-08-04T00:00:00.000Z",
+        logFile: "logs/x.log",
+      });
+    }
+  }
+
+  test("a daemon whose row is older than the read is live but unverified, by adoption and by a reader", () => {
+    const dir = tempHarness();
+    seedBehindTheWindow(dir);
+    const ops = createFakeProcessOps();
+    // A process whose command line is not the daemon's: nothing here can tell.
+    ops.register(4242, START, "some-other-program");
+    const observed = observeRunfile(dir, ops, { ledgerReadMaxBytes: 4096 });
+    expect(observed.state).toBe("live");
+    expect(observed.state === "live" && observed.verdict.verified).toBe(false);
+    const adopted = adoptRunning(dir, { ops, ledgerReadMaxBytes: 4096 });
+    expect(adopted.status).toBe("adopted");
+    expect(adopted.status === "adopted" && adopted.verdict.verified).toBe(false);
+    // Read whole, the same ledger holds the row, and the command line decides.
+    expect(observeRunfile(dir, ops)).toMatchObject({ state: "stale", reason: "argv-mismatch" });
+  });
+
+  test("a later partial row inside the read does not stand for the row that names the command line", () => {
+    const dir = tempHarness();
+    seedBehindTheWindow(dir);
+    // The supervisor's later notes carry the run id and no command line.
+    patchRunLedger(dir, { runId: RUN_ID, sessionId: "ses_1" });
+    const ops = createFakeProcessOps();
+    ops.register(4242, START, "some-other-program");
+    const observed = observeRunfile(dir, ops, { ledgerReadMaxBytes: 4096 });
+    expect(observed.state).toBe("live");
+    expect(observed.state === "live" && observed.verdict.verified).toBe(false);
+    const adopted = adoptRunning(dir, { ops, ledgerReadMaxBytes: 4096 });
+    expect(adopted.status === "adopted" && adopted.verdict.verified).toBe(false);
+  });
+
+  test("a daemon whose row is inside the read is checked as usual", () => {
+    const dir = tempHarness();
+    seedRunning(dir);
+    const ops = createFakeProcessOps();
+    ops.register(4242, START, ARGV.join(" "));
+    const observed = observeRunfile(dir, ops, { ledgerReadMaxBytes: 4096 });
+    expect(observed.state === "live" && observed.verdict.verified).toBe(true);
+  });
+});
 
 describe("verifyRunfile", () => {
   test("live when the pid, the start time, and the command line all agree", () => {

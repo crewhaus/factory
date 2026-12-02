@@ -43,6 +43,7 @@ import {
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
 const COMMON = { json: "boolean" } as const;
@@ -111,6 +112,13 @@ export async function runRepoCommand(
   argv: readonly string[],
   deps: RepoDeps = {},
 ): Promise<RepoOutput> {
+  const out = await repoCommandLines(argv, deps);
+  // Every line, a record's own text included, reaches the terminal through
+  // terminalSafe: no control, bidirectional-text or invisible character.
+  return { ...out, lines: out.lines.map(terminalSafe) };
+}
+
+async function repoCommandLines(argv: readonly string[], deps: RepoDeps): Promise<RepoOutput> {
   const sub = argv[0];
   if (sub === undefined || argv.includes("--help") || argv.includes("-h")) {
     return { lines: USAGE, exitCode: 0 };
@@ -178,7 +186,7 @@ function connectionLines(home: ConnectionHome, json: boolean, only?: string): Re
   }
   if (json)
     return {
-      lines: [JSON.stringify({ connections: rows, truncated: fold.truncated }, null, 2)],
+      lines: [jsonOut({ connections: rows, truncated: fold.truncated })],
       exitCode: 0,
     };
   if (rows.length === 0) {
@@ -326,7 +334,7 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
   const value = answer.replayed ? undefined : answer.value;
   if (json) {
     return {
-      lines: [JSON.stringify({ receipt, ...(value !== undefined ? value : {}) }, null, 2)],
+      lines: [jsonOut({ receipt, ...(value !== undefined ? value : {}) })],
       exitCode: receipt.state === "succeeded" ? 0 : EXIT_FOR_ERROR.conflict,
     };
   }

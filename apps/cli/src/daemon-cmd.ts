@@ -38,9 +38,11 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
+import { homedir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import type { LocalIdentity } from "@crewhaus/access-control";
 import {
+  type AvailabilityStatement,
   type CommandReceipt,
   EXIT_FOR_ERROR,
   EXIT_FOR_REJECTED_RECEIPT,
@@ -48,8 +50,10 @@ import {
 import {
   assertRunnable,
   ensureDigestKey,
+  readDeployments,
   readDigestKey,
   readHarnessIdentity,
+  readOperatorRecord,
 } from "@crewhaus/control-records";
 import {
   type ControlService,
@@ -58,6 +62,7 @@ import {
   type StartHead,
   admitExplicitStart,
   applyOperatorControl,
+  availabilityOf,
   currentLocalIdentity,
   recordDesired,
   settleStart,
@@ -75,6 +80,7 @@ import {
 } from "@crewhaus/gateway-protocol/control-client";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import {
+  type HangarHarnessEntry,
   type HangarRegistry,
   isAdopted,
   openHangarRegistry,
@@ -84,6 +90,7 @@ import {
   type ApiRunInput,
   type Clock,
   type HarnessSupervisor,
+  type HostFacts,
   MANAGER_HOOK_NAMES,
   type ProcessOps,
   buildSpawnPlan,
@@ -99,6 +106,7 @@ import {
   loadEnvChain,
   mergedSpawnEnv,
   readHookRunLog,
+  readHostFacts,
   readLogTail,
   readManagerSettings,
   readRunfile,
@@ -115,7 +123,9 @@ import { createFileBackedRegistry } from "@crewhaus/spec-registry";
 import { hashSpecSource, readBundleSpecStamp } from "./bundle-manifest";
 import { cliAuthorizeActor } from "./control-authority";
 import { envChainLines } from "./env-chain-view";
+import { residentState } from "./hangar-service";
 import { IGNORE_PAUSE_NOTICE, entryRefusalLine } from "./operator-gate";
+import { exitLines, jsonOut, printable } from "./printable";
 import type { CliFamily } from "./verbs";
 import { cliVersion } from "./version";
 
@@ -126,6 +136,8 @@ export type DaemonCommandResult = {
 };
 
 export type DaemonCommandOptions = {
+  /** This computer's facts for `status` (`readHostFacts` by default); injected by tests. */
+  readonly hostFacts?: () => HostFacts;
   /** Environment the registry, the spawn env, and preflight consult.
    *  Injected by tests; defaults to `process.env`. */
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -624,6 +636,24 @@ export function directControl(opts: DaemonCommandOptions): ControlService {
         env,
         now: (opts.clock ?? systemClock).now,
       }),
+      // A revocation settles what it left on every registered harness whose directory is
+      // there. `get` and `list` of a read-only registry persist nothing.
+      registeredHarnesses: () => {
+        let entries: readonly HangarHarnessEntry[] = [];
+        try {
+          entries = openHangarRegistry({ env: { ...env, CREWHAUS_NO_REGISTRY: "1" } }).list();
+        } catch {
+          entries = [];
+        }
+        return entries
+          .filter((entry) => entry.missingSince === null && existsSync(entry.dir))
+          .map((entry) => ({
+            id: entry.id,
+            dir: entry.dir,
+            groups: entry.groups,
+            target: entry.target,
+          }));
+      },
     },
     { mode: "direct" },
   );
@@ -1544,6 +1574,60 @@ async function daemonWake(
 // status
 // ---------------------------------------------------------------------------
 
+/**
+ * Where this harness runs, in sentences: its run class, Home's installed service, the
+ * operator's last word, whether its deployment starts on its own, and this computer's
+ * facts, probed now (the status verb is asked for them).
+ */
+function availabilityFor(
+  harness: ResolvedHarness,
+  runClass: string,
+  opts: DaemonCommandOptions,
+): AvailabilityStatement[] {
+  const env = opts.env ?? process.env;
+  let user: string | undefined;
+  try {
+    user = userInfo().username;
+  } catch {
+    user = env["USER"];
+  }
+  const facts = (opts.hostFacts ?? (() => readHostFacts(user !== undefined ? { user } : {})))();
+  const operator = readOperatorRecord(harness.dir);
+  const deployments = readDeployments(harness.dir);
+  const desired =
+    operator.state === "present" &&
+    (operator.record.desired === "running" || operator.record.desired === "stopped")
+      ? operator.record.desired
+      : undefined;
+  const autostart =
+    deployments.state === "present" && deployments.active !== undefined
+      ? deployments.active["autostart"] === true
+      : undefined;
+  const unit = residentState({
+    platform: facts.platform,
+    homedir: env["HOME"] ?? homedir(),
+  }).state;
+  return availabilityOf({
+    runClass,
+    harness: /^[\w./~:-]+$/.test(harness.dir)
+      ? harness.dir
+      : `'${harness.dir.replaceAll("'", "'\\''")}'`,
+    resident: unit,
+    ...(desired !== undefined ? { desired } : {}),
+    ...(autostart !== undefined ? { autostart } : {}),
+    platform: facts.platform,
+    host: {
+      platform: facts.platform,
+      ...(facts.sleeps !== undefined ? { sleeps: facts.sleeps } : {}),
+      ...(facts.suspendEnabled !== undefined ? { suspendEnabled: facts.suspendEnabled } : {}),
+      ...(facts.lingering !== undefined ? { lingering: facts.lingering } : {}),
+      resumeGaps: 0,
+      checkedAt: new Date((opts.clock?.now ?? Date.now)()).toISOString(),
+    },
+    ...(user !== undefined ? { user } : {}),
+  });
+}
+
 async function daemonStatus(
   argv: readonly string[],
   opts: DaemonCommandOptions,
@@ -1600,42 +1684,38 @@ async function daemonStatus(
   const hookRuns = readHookRunLog(harness.dir);
   const freshness = bundleStaleness(harness.dir, harness.target);
   const pins = await registryPinFreshness(harness);
+  const availability = availabilityFor(harness, runClass, opts);
 
   if (args.flags.get("json") === true) {
     return {
-      lines: JSON.stringify(
-        {
-          specName: harness.specName,
-          dir: harness.dir,
-          target: harness.target,
-          runClass,
-          running: alive,
-          runfile: runfile ?? null,
-          controlPort: controlPort ?? null,
-          recentRuns: runs,
-          envFiles: envChain.refs,
-          bundle: freshness,
-          pins: pins ?? null,
-          prep: {
-            autoCompile: settings.autoCompile,
-            hooks: Object.fromEntries(
-              MANAGER_HOOK_NAMES.filter((name) => settings.hooks[name] !== undefined).map(
-                (name) => [
-                  name,
-                  {
-                    declaredAs: settings.hooks[name]?.declaredAs ?? "",
-                    lastRun: hookRuns[name] ?? null,
-                  },
-                ],
-              ),
-            ),
-          },
-          plan: plan ?? null,
-          planError: planError ?? null,
+      lines: jsonOut({
+        specName: harness.specName,
+        dir: harness.dir,
+        target: harness.target,
+        runClass,
+        running: alive,
+        runfile: runfile ?? null,
+        controlPort: controlPort ?? null,
+        recentRuns: runs,
+        envFiles: envChain.refs,
+        bundle: freshness,
+        pins: pins ?? null,
+        prep: {
+          autoCompile: settings.autoCompile,
+          hooks: Object.fromEntries(
+            MANAGER_HOOK_NAMES.filter((name) => settings.hooks[name] !== undefined).map((name) => [
+              name,
+              {
+                declaredAs: settings.hooks[name]?.declaredAs ?? "",
+                lastRun: hookRuns[name] ?? null,
+              },
+            ]),
+          ),
         },
-        null,
-        2,
-      ).split("\n"),
+        plan: plan ?? null,
+        planError: planError ?? null,
+        availability,
+      }).split("\n"),
       exitCode: 0,
     };
   }
@@ -1679,6 +1759,10 @@ async function daemonStatus(
   lines.push(...prepLines(settings, hookRuns, freshness));
   lines.push(...pinLines(pins, alive));
   lines.push(planError !== undefined ? `  plan: ${planError}` : `  would run: ${plan}`);
+  lines.push("  where it runs:");
+  for (const statement of availability) {
+    lines.push(`    ${statement.text}${statement.verb !== null ? ` (${statement.verb})` : ""}`);
+  }
   return { lines, exitCode: 0 };
 }
 
@@ -1961,11 +2045,11 @@ async function daemonLogs(
       ? runFlag
       : (readRunfile(harness.dir)?.runId ?? latestRun(harness.dir));
   if (runId === undefined) {
-    return { lines: [`${harness.specName}: no runs recorded yet`], exitCode: 0 };
+    return { lines: [printable(`${harness.specName}: no runs recorded yet`)], exitCode: 0 };
   }
   const detail = runDetail(harness.dir, runId, { maxEvents: tail });
   if (detail === undefined) {
-    return { lines: [`${harness.specName}: no such run "${runId}"`], exitCode: 1 };
+    return { lines: [printable(`${harness.specName}: no such run "${runId}"`)], exitCode: 1 };
   }
   const logFile = runLogFile(harness.dir, runId);
   // NEVER the raw file: `logs/<runId>.log` is unscrubbed by construction,
@@ -1978,13 +2062,15 @@ async function daemonLogs(
     // bounds how far back we may reach to find those lines.
     const lines =
       logFile === undefined ? [] : readLogTail(logFile, scrub, LOG_TAIL_BUDGET_BYTES, tail);
-    return { lines: [`— ${runId} —`, ...lines.slice(-tail)], exitCode: 0 };
+    // Each scrubbed line prints with its display controls escaped.
+    return { lines: [`— ${runId} —`, ...lines.slice(-tail)].map(printable), exitCode: 0 };
   }
 
   // Follow: open at the tail, then emit every line written after it, until
   // the run closes or the operator interrupts. The cursor is a BYTE offset,
   // not an index into a sliding window — see `createLogFollower`.
-  const write = opts.write ?? ((line: string) => process.stdout.write(`${line}\n`));
+  const writeRaw = opts.write ?? ((line: string) => process.stdout.write(`${line}\n`));
+  const write = (line: string): void => writeRaw(printable(line));
   const ops = opts.ops ?? createProcessOps();
   const pollMs = opts.followPollMs ?? FOLLOW_POLL_MS;
   write(`— ${runId} (following; Ctrl-C to stop) —`);
@@ -2045,6 +2131,16 @@ export const DAEMON_VERBS: readonly string[] = Object.keys(CLI_FAMILY.sub);
 export async function runDaemonCommand(
   argv: readonly string[],
   opts: DaemonCommandOptions = {},
+): Promise<DaemonCommandResult> {
+  const out = await dispatchDaemonCommand(argv, opts);
+  // Every line a daemon verb returns prints with its display controls escaped:
+  // a run id, a hook's record or a captured log line shows what it holds.
+  return { ...out, lines: exitLines(out.lines, argv.slice(1).includes("--json")) };
+}
+
+async function dispatchDaemonCommand(
+  argv: readonly string[],
+  opts: DaemonCommandOptions,
 ): Promise<DaemonCommandResult> {
   const verb = argv[0] ?? "";
   const rest = argv.slice(1);

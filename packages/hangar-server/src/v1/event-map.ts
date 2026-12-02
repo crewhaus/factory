@@ -5,20 +5,25 @@
  * nothing.
  *
  * - An envelope names ids, a state and reason codes, never a row's free text, an argv or
- *   a log path. Its sensitivity is the taxonomy's, raised to `people` when the row names a
- *   person's records (`peopleProjection`).
- * - `at` is the line's own time; `ingestedAt` is when the pump wrote it, else the line's
- *   own time (a line written before pumps stamped one), else now.
+ *   a log path. A trace kind, a failure class and a command kind are kept only when they
+ *   are tokens (`EVENT_TOKEN_RE`); a trace line with no such kind sends nothing.
+ * - Its sensitivity is control-contract's `sensitivityOf` (per type, and per trace kind
+ *   for `run.trace`), raised by the run's own marks (`runSensitivityOf`).
+ * - `at` is the line's own time and `ingestedAt` when the pump wrote it (else the line's
+ *   own time, else now), each re-written as `toISOString()`: a value that is not a time
+ *   is not one.
  *
  * The harness stream's sources are registered here as the core's `streamSources`: an
  * area that brings its own lines adds a source with its own mapping.
  */
 import {
   type CursorSource,
-  EVENT_TAXONOMY,
+  EVENT_TOKEN_RE,
   type EventEnvelope,
-  type EventSensitivity,
   type EventType,
+  moreSensitive,
+  runSensitivityOf,
+  sensitivityOf,
 } from "@crewhaus/control-contract";
 import {
   type RecordSource,
@@ -60,23 +65,33 @@ export const TERMINAL_RUN_STATES: ReadonlySet<string> = new Set([
   "cancelled",
 ]);
 
-function timeOf(value: unknown): string | undefined {
-  return typeof value === "string" && !Number.isNaN(Date.parse(value)) ? value : undefined;
+/** A time, as `toISOString()` writes it; `undefined` for a value that is not a time. */
+export function timeOf(value: unknown): string | undefined {
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const when = new Date(value);
+  const ms = when.getTime();
+  if (Number.isNaN(ms)) return undefined;
+  try {
+    return when.toISOString();
+  } catch {
+    return undefined;
+  }
 }
 
 /** The line's own time, from the field names the ledgers use. */
 function lineTime(record: Readonly<Record<string, unknown>>): string | undefined {
   for (const key of ["at", "ts", "timestamp", "endedAt", "startedAt", "acceptedAt"]) {
-    const at = timeOf(record[key]);
+    const value = record[key];
+    // A bare number is no ledger's time: only a time string is read.
+    const at = typeof value === "string" ? timeOf(value) : undefined;
     if (at !== undefined) return at;
   }
   return undefined;
 }
 
-function sensitivityOf(type: EventType, record: Readonly<Record<string, unknown>>) {
-  return record["peopleProjection"] !== undefined
-    ? ("people" as EventSensitivity)
-    : EVENT_TAXONOMY[type].sensitivity;
+/** A token an envelope may carry (a kind, a class), or `undefined`. */
+export function tokenOf(value: unknown): string | undefined {
+  return typeof value === "string" && EVENT_TOKEN_RE.test(value) ? value : undefined;
 }
 
 /** The envelope fields every event carries, from its line. */
@@ -84,14 +99,17 @@ function base(
   type: EventType,
   record: Readonly<Record<string, unknown>>,
   harness: string,
+  traceKind?: string,
 ): EnvelopeFields {
   const at = lineTime(record) ?? new Date().toISOString();
+  const ingested =
+    typeof record["ingestedAt"] === "string" ? timeOf(record["ingestedAt"]) : undefined;
   return {
     type,
     at,
-    ingestedAt: timeOf(record["ingestedAt"]) ?? at,
+    ingestedAt: ingested ?? at,
     harness,
-    sensitivity: sensitivityOf(type, record),
+    sensitivity: moreSensitive(sensitivityOf(type, traceKind), runSensitivityOf([record])),
   };
 }
 
@@ -107,13 +125,13 @@ export function runRowEvent(
   const state = record["state"];
   const type = stateEventOf("run", state);
   if (!text(id) || type === undefined) return undefined;
-  const failureClass = record["failureClass"];
+  const failureClass = tokenOf(record["failureClass"]);
   return {
     ...base(type, record, harness),
     run: id,
     payload: {
       state,
-      ...(text(failureClass) ? { failureClass } : {}),
+      ...(failureClass !== undefined ? { failureClass } : {}),
       ...(options.trace === false ? { trace: false } : {}),
     },
   };
@@ -131,22 +149,23 @@ export function executionLineEvent(
 ): EnvelopeFields | undefined {
   const runId = record["runId"];
   if (!text(runId)) return undefined;
-  const ended = timeOf(record["endedAt"]);
-  const started = timeOf(record["startedAt"]);
+  const ended = typeof record["endedAt"] === "string" ? timeOf(record["endedAt"]) : undefined;
+  const started = typeof record["startedAt"] === "string" ? timeOf(record["startedAt"]) : undefined;
   let type: EventType;
   if (ended !== undefined) type = record["exitCode"] === 0 ? "run.succeeded" : "run.failed";
   else if (started !== undefined) type = "run.started";
   else return undefined;
   const payload: Record<string, unknown> = {};
   if (typeof record["exitCode"] === "number") payload["exitCode"] = record["exitCode"];
-  if (text(record["failureClass"])) payload["failureClass"] = record["failureClass"];
+  const failureClass = tokenOf(record["failureClass"]);
+  if (failureClass !== undefined) payload["failureClass"] = failureClass;
   if (record["forced"] === true) payload["forced"] = true;
   return { ...base(type, record, harness), run: runId, payload };
 }
 
 /** Whether a supervisor ledger line ends its execution. */
 export function executionLineEnds(record: Readonly<Record<string, unknown>>): boolean {
-  return timeOf(record["endedAt"]) !== undefined;
+  return typeof record["endedAt"] === "string" && timeOf(record["endedAt"]) !== undefined;
 }
 
 /** A trace line as `run.trace`, naming only its kind. */
@@ -155,9 +174,9 @@ export function traceLineEvent(
   harness: string,
   run: string,
 ): EnvelopeFields | undefined {
-  const kind = record["kind"];
-  if (!text(kind)) return undefined;
-  return { ...base("run.trace", record, harness), run, payload: { traceKind: kind } };
+  const kind = tokenOf(record["kind"]);
+  if (kind === undefined) return undefined;
+  return { ...base("run.trace", record, harness, kind), run, payload: { traceKind: kind } };
 }
 
 /** A receipt row as its state's event. */
@@ -171,7 +190,10 @@ export function commandRowEvent(
   return {
     ...base(type, record, harness),
     command: id,
-    payload: { state: record["state"], ...(text(record["kind"]) ? { kind: record["kind"] } : {}) },
+    payload: {
+      state: record["state"],
+      ...(tokenOf(record["kind"]) !== undefined ? { kind: record["kind"] } : {}),
+    },
   };
 }
 

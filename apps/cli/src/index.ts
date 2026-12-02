@@ -562,9 +562,6 @@ import {
   parseSuggestionsFile,
   stampAdviceWriteBack,
 } from "./advice-apply";
-// Item 31 — alert-watchdog delivery sink builder (audit append + settings.json
-// alert hook + webhook), in a side-effect-free module so it is unit-testable
-// (this entry file runs an argv switch on import).
 import { alertWebhookFromSettings, buildAlertSink, settingsAlertHookRunner } from "./alert-sink";
 // Item 59 — approval-gated promotion. The protected-env policy + quorum
 // decision for `deploy promote --require-approval`, in a side-effect-free
@@ -760,6 +757,10 @@ import { INFORMATIONAL_COMPILE_WARNING_CODES, wrapCodes } from "./compile-warnin
 // Item 34 — scheduling ergonomics for `compliance evidence` (--period current
 // resolution + the empty-evidence gate), side-effect-free for the same reason.
 import { findEmptyControls, resolvePeriodFlag } from "./compliance-schedule";
+// Item 31 — alert-watchdog delivery sink builder (audit append + settings.json
+// alert hook + webhook), in a side-effect-free module so it is unit-testable
+// (this entry file runs an argv switch on import).
+import { writeContainerNotice } from "./container-notice";
 // Item 17 (completion) — `doctor --context-pressure` (fold persisted
 // recovery/compaction events into the pressure report + command hints), in a
 // side-effect-free module so it is unit-testable (this entry file runs an
@@ -1373,6 +1374,14 @@ import {
 // projection + $/score ranking); side-effect-free so it is unit-testable.
 import { runPluginGrants } from "./plugins-grant-cmd";
 import { readPrCheckViaGh } from "./pr-witness";
+import {
+  displayPattern,
+  escapeControls,
+  jsonOut,
+  jsonSafe,
+  printable,
+  printableLines,
+} from "./printable";
 // Item 59 — PR-based optimize/advise proposals. `crewhaus propose` packages a
 // spec change into a review artifact + opens a PR (never auto-merges), in a
 // side-effect-free module so it is unit-testable (this entry file runs an argv
@@ -1819,7 +1828,8 @@ function help(): never {
  */
 function die(message: string | CrewhausError): never {
   const rendered = renderCliFailure(message);
-  process.stderr.write(`${rendered.text}\n`);
+  // A failure can quote what a record holds: it prints with its display controls escaped.
+  process.stderr.write(`${printableLines(rendered.text)}\n`);
   process.exit(rendered.exitCode);
 }
 
@@ -4391,7 +4401,7 @@ async function runRunsResume(args: ParsedArgs): Promise<void> {
   }
   if (session.name !== ir.name) {
     die(
-      `session "${sessionId}" belongs to spec "${session.name}", but ${specPath} is "${ir.name}". Pass --spec for the session's own spec.`,
+      `session "${sessionId}" belongs to spec "${escapeControls(session.name)}", but ${specPath} is "${ir.name}". Pass --spec for the session's own spec.`,
     );
   }
 
@@ -6603,15 +6613,15 @@ async function runDoctor(args: ParsedArgs): Promise<void> {
   // audit record) so an operator can correlate traces/audits to this agent.
   // Read-only: doctor never mints one (a run does, on first boot) — an absent
   // file is reported informationally, not created.
-  process.stdout.write(`${describeAgentIdentityLine(process.cwd())}\n`);
+  process.stdout.write(`${printable(describeAgentIdentityLine(process.cwd()))}\n`);
 
   for (const c of checks) {
     if (c.warn && c.pass) {
-      process.stdout.write(`~ ${c.label}: ${c.reason ?? "informational"}\n`);
+      process.stdout.write(`${printable(`~ ${c.label}: ${c.reason ?? "informational"}`)}\n`);
     } else if (c.pass) {
-      process.stdout.write(`✓ ${c.label}\n`);
+      process.stdout.write(`${printable(`✓ ${c.label}`)}\n`);
     } else {
-      process.stdout.write(`✗ ${c.label}: ${c.reason ?? "failed"}\n`);
+      process.stdout.write(`${printable(`✗ ${c.label}: ${c.reason ?? "failed"}`)}\n`);
     }
   }
 
@@ -6690,12 +6700,12 @@ function runDoctorModels(): void {
   let anyFail = false;
   for (const c of checks) {
     if (c.warn && c.pass) {
-      process.stdout.write(`~ ${c.label}: ${c.reason ?? "informational"}\n`);
+      process.stdout.write(`${printable(`~ ${c.label}: ${c.reason ?? "informational"}`)}\n`);
     } else if (c.pass) {
-      process.stdout.write(`✓ ${c.label}\n`);
+      process.stdout.write(`${printable(`✓ ${c.label}`)}\n`);
     } else {
       anyFail = true;
-      process.stdout.write(`✗ ${c.label}: ${c.reason ?? "failed"}\n`);
+      process.stdout.write(`${printable(`✗ ${c.label}: ${c.reason ?? "failed"}`)}\n`);
     }
   }
   for (const s of sentinelResolutions) {
@@ -6816,7 +6826,7 @@ async function runDoctorSlo(): Promise<void> {
     sessionsJsonl,
     pricing: loadUserPricing(),
   });
-  for (const line of result.lines) process.stdout.write(`${line}\n`);
+  for (const line of result.lines) process.stdout.write(`${printable(line)}\n`);
   process.exit(result.exitCode);
 }
 
@@ -6853,7 +6863,7 @@ async function runDoctorDetect(args: ParsedArgs): Promise<void> {
     configPaths,
     skipProbe: args.flags["no-probe"] === true,
   });
-  process.stdout.write(formatInventory(inventory));
+  process.stdout.write(printableLines(formatInventory(inventory)));
   process.exit(0);
 }
 
@@ -7290,7 +7300,7 @@ function runDoctorContextPressure(args: ParsedArgs): void {
 
   const report = buildContextPressureReport(sessions, spec !== undefined ? { spec } : {});
   for (const line of formatContextPressureLines(report)) {
-    process.stdout.write(`${line}\n`);
+    process.stdout.write(`${printable(line)}\n`);
   }
 }
 
@@ -12534,7 +12544,7 @@ async function runEvalReportDiff(args: ParsedArgs): Promise<void> {
     writeFileSync(join(absOut, "diff.json"), result.json);
     process.stdout.write(`[eval-report] diff: ${join(absOut, "index.html")}\n`);
   } else {
-    process.stdout.write(result.html);
+    process.stdout.write(printableLines(result.html));
   }
   process.stdout.write(
     `[eval-report] regressions=${result.diff.regressions.length} ` +
@@ -12545,16 +12555,18 @@ async function runEvalReportDiff(args: ParsedArgs): Promise<void> {
   // C29 — the plain-language significance line (decision support; the
   // strict gate above never consults it).
   if (result.diff.significance !== undefined) {
-    process.stdout.write(`[eval-report] ${formatSignificanceLine(result.diff.significance)}\n`);
+    process.stdout.write(
+      `${printable(`[eval-report] ${formatSignificanceLine(result.diff.significance)}`)}\n`,
+    );
   }
   // B13 — per-slice deltas for the slice keys both runs share.
   for (const line of formatSliceDeltaLines(result.diff.sliceDeltas ?? [])) {
-    process.stdout.write(`[eval-report] ${line}\n`);
+    process.stdout.write(`${printable(`[eval-report] ${line}`)}\n`);
   }
   // A1 — the pairwise summary block (only under --pairwise).
   if (result.diff.pairwise !== undefined) {
     for (const line of formatPairwiseLines(result.diff.pairwise)) {
-      process.stdout.write(`[eval-report] ${line}\n`);
+      process.stdout.write(`${printable(`[eval-report] ${line}`)}\n`);
     }
   }
 }
@@ -12583,8 +12595,12 @@ function matchesEvalFilters(args: ParsedArgs, specName: string, datasetName: str
   return true;
 }
 
-/** Render rows as space-padded columns (last column unpadded). */
-function writeTable(header: ReadonlyArray<string>, rows: ReadonlyArray<ReadonlyArray<string>>) {
+/**
+ * Render rows as space-padded columns (last column unpadded). Each cell prints with its
+ * display controls escaped, and is escaped before the widths are counted.
+ */
+function writeTable(header: ReadonlyArray<string>, cells: ReadonlyArray<ReadonlyArray<string>>) {
+  const rows = cells.map((r) => r.map((c) => escapeControls(c)));
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)));
   const line = (cells: ReadonlyArray<string>): string =>
     cells
@@ -12656,7 +12672,7 @@ function runEvalReportHistory(args: ParsedArgs): void {
     const worst = flakyRuns.reduce((a, b) => ((a.flakyCount ?? 0) >= (b.flakyCount ?? 0) ? a : b));
     const inspect = `crewhaus eval-report export --runs ${worst.outDir} --format csv`;
     process.stdout.write(
-      `[eval-report] ${flakyRuns.length} run(s) contain flaky samples (worst: ${worst.runId}, ${worst.flakyCount} sample(s) whose trials disagreed) — inspect with \`${inspect}\` and consider tagging them in the dataset before they keep tripping the strict flip gate.\n`,
+      `${printable(`[eval-report] ${flakyRuns.length} run(s) contain flaky samples (worst: ${worst.runId}, ${worst.flakyCount} sample(s) whose trials disagreed) — inspect with \`${inspect}\` and consider tagging them in the dataset before they keep tripping the strict flip gate.`)}\n`,
     );
   }
 }
@@ -12684,10 +12700,10 @@ function runEvalReportTrends(args: ParsedArgs): void {
   const { header, rows } = trendTable(series);
   writeTable(header, rows);
   for (const line of formatTrendSummaryLines(series, segmented)) {
-    process.stdout.write(`[eval-report] ${line}\n`);
+    process.stdout.write(`${printable(`[eval-report] ${line}`)}\n`);
   }
   for (const line of formatTrendBoundaryLines(series, segmented)) {
-    process.stdout.write(`[eval-report] ${line}\n`);
+    process.stdout.write(`${printable(`[eval-report] ${line}`)}\n`);
   }
   const outArg = args.flags["out"];
   if (typeof outArg === "string") {
@@ -12780,7 +12796,7 @@ async function runEvalReportExport(args: ParsedArgs): Promise<void> {
       `[eval-report] export: ${rows.length} row(s) from ${runs.length} run(s) → ${absOut}\n`,
     );
   } else {
-    process.stdout.write(text);
+    process.stdout.write(formatFlag === "csv" ? printableLines(text) : jsonSafe(text));
   }
 }
 
@@ -12852,15 +12868,13 @@ async function runEvalReportBaseline(args: ParsedArgs): Promise<void> {
       if (!pinned.ok) die(`eval-report baseline set: ${pinned.refusal.reason}`);
       if (pinned.pin.rebaselined !== undefined) {
         process.stdout.write(
-          `[eval-report] the pin it replaces (${pinned.pin.rebaselined.from ?? "none"}) was measured with a different instrument — this pin records a manual re-anchor\n`,
+          `${printable(`[eval-report] the pin it replaces (${pinned.pin.rebaselined.from ?? "none"}) was measured with a different instrument — this pin records a manual re-anchor`)}\n`,
         );
       }
       const armLabel =
         entry.armId ?? (entry.routing !== undefined && entry.routing !== "static" ? "routed" : "");
       process.stdout.write(
-        `[eval-report] baseline set: ${entry.specName}/${entry.datasetName}${
-          armLabel === "" ? "" : `#${armLabel}`
-        } → ${entry.runId}\n`,
+        `${printable(`[eval-report] baseline set: ${entry.specName}/${entry.datasetName}${armLabel === "" ? "" : `#${armLabel}`} → ${entry.runId}`)}\n`,
       );
       return;
     }
@@ -15857,21 +15871,17 @@ async function runPermissions(action: string, args: ParsedArgs): Promise<void> {
 
   if (args.flags["json"] === true) {
     process.stdout.write(
-      `${JSON.stringify(
-        {
-          sessionIds: sessions.map((s) => s.sessionId),
-          suggestions,
-          rejected,
-          skipped,
-          diff: diffForDisplay(diff),
-          overrideCheck: {
-            spec: overrideCheck.spec ?? null,
-            ...(overrideCheck.unread !== undefined ? { unread: overrideCheck.unread } : {}),
-          },
+      `${jsonOut({
+        sessionIds: sessions.map((s) => s.sessionId),
+        suggestions,
+        rejected,
+        skipped,
+        diff: diffForDisplay(diff),
+        overrideCheck: {
+          spec: overrideCheck.spec ?? null,
+          ...(overrideCheck.unread !== undefined ? { unread: overrideCheck.unread } : {}),
         },
-        null,
-        2,
-      )}\n`,
+      })}\n`,
     );
     if (args.flags["apply"] !== true) return;
   } else {
@@ -15880,21 +15890,26 @@ async function runPermissions(action: string, args: ParsedArgs): Promise<void> {
     );
     if (overrideCheck.unread !== undefined) {
       process.stdout.write(
-        `note: ${overrideCheck.unread} — the proposals were not checked against its deny and ask rules\n`,
+        `${printable(`note: ${overrideCheck.unread} — the proposals were not checked against its deny and ask rules`)}\n`,
       );
     }
     if (suggestions.length === 0) {
       process.stdout.write("no recurring ask/deny patterns to turn into rules\n");
     }
-    for (const line of formatSuggestionLines(suggestions)) process.stdout.write(`${line}\n`);
+    // Every rule, pattern and recorded value prints with its display controls escaped.
+    for (const line of formatSuggestionLines(suggestions)) {
+      process.stdout.write(`${printable(line)}\n`);
+    }
     for (const r of rejected) {
-      process.stdout.write(`[refused] ${r.pattern}\n  · ${r.reason}\n`);
+      process.stdout.write(`[refused] ${displayPattern(r.pattern)}\n  · ${printable(r.reason)}\n`);
     }
     for (const skip of skipped) {
-      process.stdout.write(`[skipped] ${skip.toolName}\n  · ${skip.note}\n`);
+      process.stdout.write(
+        `[skipped] ${escapeControls(skip.toolName)}\n  · ${printable(skip.note)}\n`,
+      );
     }
     process.stdout.write("\n");
-    for (const line of formatSettingsDiff(diff)) process.stdout.write(`${line}\n`);
+    for (const line of formatSettingsDiff(diff)) process.stdout.write(`${printable(line)}\n`);
   }
 
   if (args.flags["apply"] !== true) {
@@ -16292,7 +16307,7 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     let entries = readReviewQueue(root);
     if (kind !== undefined) entries = entries.filter((e) => e.kind === kind);
     if (args.flags["all"] !== true) entries = entries.filter((e) => e.status === "open");
-    process.stdout.write(formatReviewList(entries));
+    process.stdout.write(printableLines(formatReviewList(entries)));
     return;
   }
 
@@ -16313,11 +16328,13 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     if (result.outcome === "unavailable") die(`review item ${id}: ${result.reason}`);
     if (result.outcome === "already-resolved") {
       process.stdout.write(
-        result.winner !== undefined
-          ? alreadyTakenLine(id, result.winner)
-          : `review item ${id} was already resolved${
-              result.entry.resolution !== undefined ? ` (${result.entry.resolution})` : ""
-            }\n`,
+        printableLines(
+          result.winner !== undefined
+            ? alreadyTakenLine(id, result.winner)
+            : `review item ${id} was already resolved${
+                result.entry.resolution !== undefined ? ` (${result.entry.resolution})` : ""
+              }\n`,
+        ),
       );
       return;
     }
@@ -16331,7 +16348,7 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     process.stdout.write("review queue is clear — no open items.\n");
     return;
   }
-  process.stdout.write(formatReviewItem(item));
+  process.stdout.write(printableLines(formatReviewItem(item)));
   const ref = item.sourceRef;
   const canAdjudicate = typeof ref.sessionId === "string" && typeof ref.turn === "number";
 
@@ -16339,11 +16356,13 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     // Non-TTY: print the item and exit — never hang a script/CI pipe on a
     // prompt (mirrors `dataset mine --review`'s non-TTY policy).
     process.stdout.write(
-      `\n(non-interactive) resolve with \`crewhaus review resolve ${item.id} [--note <t>]\`${
-        canAdjudicate
-          ? ` or adjudicate with \`crewhaus rate --session ${ref.sessionId} --turn ${ref.turn} --thumbs up|down --adjudicate\``
-          : ""
-      }\n`,
+      printableLines(
+        `\n(non-interactive) resolve with \`crewhaus review resolve ${item.id} [--note <t>]\`${
+          canAdjudicate
+            ? ` or adjudicate with \`crewhaus rate --session ${ref.sessionId} --turn ${ref.turn} --thumbs up|down --adjudicate\``
+            : ""
+        }\n`,
+      ),
     );
     return;
   }
@@ -16377,7 +16396,7 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     });
     if (claim.outcome === "unavailable") die(`review item ${item.id}: ${claim.reason}`);
     if (claim.outcome === "taken") {
-      process.stdout.write(alreadyTakenLine(item.id, claim.winner));
+      process.stdout.write(printableLines(alreadyTakenLine(item.id, claim.winner)));
       return;
     }
     // Route through the SAME capture machinery `crewhaus rate` uses, marked
@@ -17036,11 +17055,11 @@ async function runLessons(args: ParsedArgs): Promise<void> {
   // Everything new, exactly as it will be written, before anything is.
   if (newLessons.length > 0) {
     process.stdout.write(`[lessons] new in ${lessonsFile}:\n`);
-    for (const l of newLessons) process.stdout.write(`- ${l.text}\n`);
+    for (const l of newLessons) process.stdout.write(`- ${printable(l.text)}\n`);
   }
   for (const file of [...new Set(newNotes.map((n) => n.file))]) {
-    process.stdout.write(`[lessons] new in ${file}:\n`);
-    for (const n of newNotes) if (n.file === file) process.stdout.write(`- ${n.note}\n`);
+    process.stdout.write(`[lessons] new in ${printable(file)}:\n`);
+    for (const n of newNotes) if (n.file === file) process.stdout.write(`- ${printable(n.note)}\n`);
   }
   if (withheld > 0) {
     process.stdout.write(
@@ -17369,7 +17388,7 @@ async function runEditVerb(
   try {
     const code = await run(args, {
       cwd: process.cwd(),
-      stdout: (line) => process.stdout.write(`${line}\n`),
+      stdout: (line) => process.stdout.write(`${printable(line)}\n`),
       now: () => new Date(),
       confirm: async (prompt) => {
         if (process.stdin.isTTY !== true) {
@@ -17380,7 +17399,8 @@ async function runEditVerb(
     });
     if (code !== 0) process.exit(code);
   } catch (err) {
-    if (err instanceof mod.KnowledgeEditError || err instanceof CrewhausError) die(err.message);
+    if (err instanceof mod.KnowledgeEditError || err instanceof CrewhausError)
+      die(printableLines(err.message));
     throw err;
   }
 }
@@ -17442,7 +17462,7 @@ async function runMemory(args: ParsedArgs): Promise<void> {
       for (const spec of specs) {
         const item = (await storeFor(spec).list()).find((i) => i.entry.id === id);
         if (item !== undefined) {
-          process.stdout.write(`spec:          ${spec}\n`);
+          process.stdout.write(`spec:          ${printable(spec)}\n`);
           for (const line of renderMemoryShow(item)) process.stdout.write(`${line}\n`);
           return;
         }
@@ -17503,7 +17523,7 @@ async function runMemory(args: ParsedArgs): Promise<void> {
       for (const spec of specs) {
         const result = await storeFor(spec).sweep();
         process.stdout.write(
-          `[memory] ${spec}: swept ${result.swept} expired memory(ies), ${result.live} live\n`,
+          `[memory] ${escapeControls(spec)}: swept ${result.swept} expired memory(ies), ${result.live} live\n`,
         );
       }
       if (args.flags["compact"] === true) {
@@ -17517,7 +17537,7 @@ async function runMemory(args: ParsedArgs): Promise<void> {
         for (const spec of specs) {
           const result = await storeFor(spec).compact();
           process.stdout.write(
-            `[memory] ${spec}: compacted — kept ${result.kept} line(s), dropped ${result.dropped}\n`,
+            `[memory] ${escapeControls(spec)}: compacted — kept ${result.kept} line(s), dropped ${result.dropped}\n`,
           );
         }
       }
@@ -21175,6 +21195,7 @@ async function runBuildImage(args: ParsedArgs): Promise<void> {
     );
     return;
   }
+  writeContainerNotice();
   const target = args.positional[0];
   if (typeof target !== "string") die("missing <target> (one of cli, workflow, channel, ...)");
   const tag = args.flags["tag"];
@@ -21249,6 +21270,7 @@ async function runCloud(args: ParsedArgs, action: string): Promise<void> {
   };
 
   if (action === "deploy") {
+    writeContainerNotice();
     const result = await cloudMod.deployCloud({
       config,
       workingDir: typeof workingDirFlag === "string" ? workingDirFlag : undefined,
@@ -21947,32 +21969,28 @@ async function runMcpDoctor(args: ParsedArgs): Promise<void> {
   const anyChronic = health.some((h) => h.chronic);
   if (format === "json") {
     process.stdout.write(
-      `${JSON.stringify(
-        {
-          health,
-          quarantine: decision,
-          quarantined: [...nextQuarantined].sort(),
-          ...(wantProbe ? { driftDetected, drift: driftEntries } : {}),
-        },
-        null,
-        2,
-      )}\n`,
+      `${jsonOut({
+        health,
+        quarantine: decision,
+        quarantined: [...nextQuarantined].sort(),
+        ...(wantProbe ? { driftDetected, drift: driftEntries } : {}),
+      })}\n`,
     );
   } else {
-    for (const line of formatHealthReport(health)) process.stdout.write(`${line}\n`);
+    for (const line of formatHealthReport(health)) process.stdout.write(`${printable(line)}\n`);
     if (wantProbe) {
       const withDrift = driftEntries.filter((d) => d.lines.length > 0);
       if (withDrift.length === 0) process.stdout.write("no tool drift detected\n");
-      for (const d of withDrift) for (const l of d.lines) process.stdout.write(`${l}\n`);
+      for (const d of withDrift) for (const l of d.lines) process.stdout.write(`${printable(l)}\n`);
     }
     for (const s of decision.quarantine) {
       const h = health.find((x) => x.server === s);
       process.stdout.write(
-        `${quarantineNotice(s, `${((h?.errorRate ?? 0) * 100).toFixed(0)}% errors over ${h?.calls ?? 0} calls`)}\n`,
+        `${printable(quarantineNotice(s, `${((h?.errorRate ?? 0) * 100).toFixed(0)}% errors over ${h?.calls ?? 0} calls`))}\n`,
       );
     }
     for (const s of decision.restore) {
-      process.stdout.write(`[mcp] server "${s}" recovered — tools restored\n`);
+      process.stdout.write(`${printable(`[mcp] server "${s}" recovered — tools restored`)}\n`);
     }
   }
   // Exit 1 on a chronic server or (probe mode) detected drift; else 0.
@@ -22212,7 +22230,7 @@ async function runSecurityDigest(args: ParsedArgs): Promise<void> {
 
   const rendered =
     format === "json"
-      ? `${JSON.stringify(digest, null, 2)}\n`
+      ? `${jsonOut(digest)}\n`
       : format === "html"
         ? renderSecurityDigestHtml(digest)
         : `security digest: ${rootDir}\n${renderSecurityDigestText(digest)
@@ -23573,9 +23591,7 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
       }
       const summary = watchmeStatus({ store, registry, sessionFiles });
       process.stdout.write(
-        args.flags["json"] === true
-          ? `${JSON.stringify(summary, null, 2)}\n`
-          : `${formatWatchmeStatus(summary)}\n`,
+        args.flags["json"] === true ? `${jsonOut(summary)}\n` : `${formatWatchmeStatus(summary)}\n`,
       );
       return;
     }
@@ -23643,7 +23659,7 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
           },
         );
         if (args.flags["json"] === true) {
-          process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+          process.stdout.write(`${jsonOut(report)}\n`);
         } else {
           for (const f of files) process.stdout.write(`[watchme] wrote ${f}\n`);
         }
@@ -23673,7 +23689,7 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
         await publishWatchmeArticles({ specName: ir.name, crewhausDir, dryRun: false });
       }
       if (args.flags["json"] === true) {
-        process.stdout.write(`${JSON.stringify(result.report, null, 2)}\n`);
+        process.stdout.write(`${jsonOut(result.report)}\n`);
       } else {
         for (const f of result.files) process.stdout.write(`[watchme] wrote ${f}\n`);
       }
@@ -23739,15 +23755,15 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
           };
         });
         if (args.flags["json"] === true) {
-          process.stdout.write(`${JSON.stringify({ ...digest, harnesses }, null, 2)}\n`);
+          process.stdout.write(`${jsonOut({ ...digest, harnesses })}\n`);
         } else {
           const lines = [renderIntentsText(digest).trimEnd(), "", "PER-HARNESS"];
           if (harnesses.length === 0) lines.push("  (none registered)");
           for (const h of harnesses) {
             lines.push(
-              `  - ${h.specName} — ${h.turns} turn(s) across ${h.sessions} session(s) (${h.dir})`,
+              `  - ${escapeControls(h.specName)} — ${h.turns} turn(s) across ${h.sessions} session(s) (${escapeControls(h.dir)})`,
             );
-            for (const rep of h.topIntents) lines.push(`      · ${rep}`);
+            for (const rep of h.topIntents) lines.push(`      · ${escapeControls(rep)}`);
           }
           process.stdout.write(`${lines.join("\n")}\n`);
         }

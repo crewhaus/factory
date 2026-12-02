@@ -33,6 +33,17 @@ export const MARKER_WORDS = Object.freeze({
   signedOut: "You were signed out. Sign in again to keep watching.",
 });
 
+/**
+ * The run events after which a run sends nothing more: one per terminal state of the
+ * run machine. The state card a stream builds from one says it is final.
+ */
+export const TERMINAL_RUN_EVENTS = Object.freeze([
+  "run.succeeded",
+  "run.failed",
+  "run.cancelled",
+  "run.interrupted",
+]);
+
 /** A run state, in words. */
 const STATE_WORDS = Object.freeze({
   "run.queued": ["Waiting to start", "info"],
@@ -215,7 +226,8 @@ export function fromEnvelope(type, envelope) {
     const [title, severity] = STATE_WORDS[type];
     const failure =
       typeof payload.failureClass === "string" ? { sub: `Why: ${payload.failureClass}` } : {};
-    return [{ id, at, card: { kind: "state", title, severity, ...failure } }];
+    const final = TERMINAL_RUN_EVENTS.includes(type) ? { final: true } : {};
+    return [{ id, at, card: { kind: "state", title, severity, ...failure, ...final } }];
   }
   return [
     {

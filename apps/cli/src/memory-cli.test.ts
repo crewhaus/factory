@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MemoryListItem } from "@crewhaus/memory-store";
+import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
   MEMORIES_SUBDIR,
   MEMORY_ENTRY_1_TO_2,
@@ -112,6 +113,25 @@ describe("rendering", () => {
     expect(superseded).toContain("superseded");
     const expired = renderMemoryListRow(item({}, "expired"), nowMs);
     expect(expired).toContain("expired");
+  });
+
+  test("what a memory holds prints with its controls escaped, in list and show", () => {
+    const planted = item(
+      {
+        text: `${PLANTED_TEXT}\nsecond line`,
+        tags: [`ops${PLANTED[0]}`],
+        provenance: { sessionId: `sess_${PLANTED[3]}`, evidence: [PLANTED[6] ?? ""] },
+      },
+      "live",
+    );
+    const listed = renderMemoryList(`bot${PLANTED[1]}`, [planted], nowMs).join("\n");
+    expect(rawMarks(listed)).toEqual([...noneRaw]);
+    expect(listed).toContain("[memory] bot\\u001b]0;pwned\\u0007");
+    const shown = renderMemoryShow(planted);
+    expect(rawMarks(shown.join("\n"))).toEqual([...noneRaw]);
+    // A line break in the text is shown, never followed.
+    expect(shown.at(-1)).toContain("end\\u000asecond line");
+    expect(shown.join("\n")).toContain("tags:          ops\\u001b]52;c;Y2xpcA==\\u0007");
   });
 
   test("list header counts statuses", () => {

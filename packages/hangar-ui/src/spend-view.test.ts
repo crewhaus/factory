@@ -15,11 +15,11 @@ import {
   inviteTwin,
   memberTwin,
   membersModel,
-  removalActions,
+  previewLines,
   removalBlocked,
-  removalStepLine,
   removalSummary,
   scopeOf,
+  yourListWords,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/access.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
@@ -270,7 +270,7 @@ describe("Access", () => {
     expect(accessWords([])).toBe("No access");
   });
 
-  test("Remove revokes every grant, device, token and link, one request each", () => {
+  test("a member's row counts only what is live of theirs", () => {
     const [row] = membersModel({
       members: { items: [{ id: "prn_a", kind: "member", displayName: "Ana" }] },
       grants: { items: [{ id: "grt_1", principal: "prn_a", role: "operator", scope: "home" }] },
@@ -284,11 +284,11 @@ describe("Access", () => {
       links: { items: [{ id: "lnk_1", principal: "prn_a" }] },
     });
     expect(row.name).toBe("Ana");
-    expect(removalActions(row)).toEqual([
-      { id: "access.grants.revoke", params: { grt: "grt_1" } },
-      { id: "access.devices.revoke", params: { dev: "dev_1" } },
-      { id: "access.tokens.revoke", params: { crd: "crd_1" } },
-      { id: "access.links.revoke", params: { lnk: "lnk_1" } },
+    expect([row.grants, row.devices, row.tokens, row.linkIds]).toEqual([
+      ["grt_1"],
+      ["dev_1"],
+      ["crd_1"],
+      ["lnk_1"],
     ]);
   });
 
@@ -305,66 +305,94 @@ describe("Access", () => {
     tokens: ok([]),
   });
 
-  test("Remove is withheld, and never says signed out everywhere, when a list failed or was cut", () => {
+  test("Remove is withheld when a list failed or was cut", () => {
     expect(removalBlocked(whole())).toBeNull();
     const failed = { ...whole(), devices: { ok: false, status: 503, error: { message: "x" } } };
     expect(removalBlocked(failed)).toContain("couldn't be read");
     const cut = { ...whole(), tokens: ok([], { truncated: { reason: "page_limit" } }) };
     expect(removalBlocked(cut)).toContain("more access records");
+  });
+
+  const removed = (receipt: Record<string, unknown>, settled: Record<string, number> = {}) => ({
+    ok: true,
+    status: 200,
+    body: {
+      principal: "prn_a",
+      revoked: { grants: 1, tokens: 0, links: 0, invites: 0, devices: 1, sessions: 1 },
+      settled: { queuedRuns: 0, runningRuns: 0, ...settled },
+      receipt,
+    },
+  });
+
+  test("after Remove, signed out everywhere only when the one receipt shows it", () => {
     const row = { id: "prn_a", name: "Ana" };
-    for (const answers of [failed, cut, undefined]) {
-      const said = removalSummary(row, answers);
+    const done = removed(
+      {
+        state: "succeeded",
+        effects: [
+          { kind: "access", ref: "dev_1", status: "done", observed: "device.revoked" },
+          { kind: "access", status: "done", observed: "session.ended" },
+        ],
+      },
+      { queuedRuns: 2, runningRuns: 1 },
+    );
+    expect(removalSummary(row, done)).toBe(
+      "Ana is signed out everywhere and has no access now. 2 queued runs cancelled. 1 run is still running.",
+    );
+    for (const answer of [
+      removed({
+        state: "succeeded",
+        effects: [{ kind: "access", status: "failed", observed: "sign-in" }],
+      }),
+      removed({
+        state: "succeeded",
+        effects: [{ kind: "harness", ref: "hrn_x", status: "unknown" }],
+      }),
+      removed({ state: "rejected", effects: [] }),
+      { ok: false, status: 409, error: { message: "That is the Home's owner." } },
+      undefined,
+    ]) {
+      const said = removalSummary(row, answer);
       expect(said).not.toContain("signed out everywhere");
       expect(said).toContain("crewhaus access revoke --member prn_a");
     }
   });
 
-  test("after the revokes, signed out everywhere only when nothing live of theirs is left", () => {
-    const row = { id: "prn_a", name: "Ana" };
-    expect(removalSummary(row, whole())).toContain(
-      "still holds 2 grants, devices, tokens or links",
-    );
-    const gone = {
-      ...whole(),
-      grants: ok([
-        { id: "grt_1", principal: "prn_a", role: "operator", scope: "home", live: false },
-      ]),
-      devices: ok([{ id: "dev_1", principal: "prn_a", state: "revoked", revokedAt: "x" }]),
-    };
-    expect(removalSummary(row, gone)).toBe("Ana is signed out everywhere and has no access now.");
-  });
-
-  test("a failed grants read is not No access, and only live rows are revoked", () => {
-    const [row] = membersModel({
-      members: { items: [{ id: "prn_a", kind: "member", displayName: "Ana" }] },
-      devices: {
-        items: [
-          { id: "dev_1", principal: "prn_a", state: "active" },
-          { id: "dev_2", principal: "prn_a", state: "revoked", revokedAt: "x" },
-        ],
-      },
-      tokens: { items: [{ id: "crd_1", principal: "prn_a", live: false }] },
-    });
-    expect(row.access).toBe("Access couldn't be read");
-    expect(removalActions(row)).toEqual([
-      { id: "access.devices.revoke", params: { dev: "dev_1" } },
-    ]);
-  });
-
-  test("each revoke reads in words, with its receipt's state", () => {
-    const step = { id: "access.devices.revoke", params: { dev: "dev_1" } };
-    expect(removalStepLine(step, { ok: true, body: { receipt: { state: "accepted" } } })).toBe(
-      "Signed out of a device: Accepted.",
-    );
+  test("what removing someone would settle, in words", () => {
     expect(
-      removalStepLine(
-        { id: "access.grants.revoke", params: { grt: "grt_1" } },
-        { ok: true, body: { receipt: { state: "succeeded" } } },
-      ),
-    ).toBe("Grant removed: Done.");
-    expect(removalStepLine(step, { ok: false, error: { message: "Gone." } })).toBe(
-      "Signed out of a device: Refused. Gone.",
+      previewLines({
+        queuedRuns: 2,
+        acceptedCommands: 1,
+        unusedGrants: 1,
+        deviceRequests: 0,
+        runningRuns: [{ harness: "hrn_a", run: "run_1" }],
+        standingRules: [],
+        unknown: [],
+      }),
+    ).toEqual([
+      "2 queued runs are cancelled.",
+      "1 waiting command is refused.",
+      "1 approval is asked again.",
+      "1 run is still running.",
+    ]);
+    expect(previewLines({})).toEqual([]);
+  });
+
+  test("Your account says a list that was not read couldn't be read, never None", () => {
+    expect(
+      yourListWords("Devices", {
+        ok: false,
+        status: 503,
+        error: { message: "Home's sign-in records cannot be read." },
+      }),
+    ).toBe("Your devices couldn't be read. Home's sign-in records cannot be read.");
+    expect(yourListWords("Command-line tokens", { ok: false, status: 0 })).toBe(
+      "Your command-line tokens couldn't be read.",
     );
+    expect(yourListWords("Linked accounts", { ok: true, status: 200, body: {} })).toBe(
+      "Your linked accounts couldn't be read.",
+    );
+    expect(yourListWords("Devices", { ok: true, status: 200, body: { items: [] } })).toBeNull();
   });
 
   test("a command the page shows names the member by id, and quotes what it must", () => {

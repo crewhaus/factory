@@ -43,7 +43,7 @@ import {
 import { openRunStream } from "./stream.js";
 
 export { cardFor, CARD_KINDS, isImportant } from "./cards.js";
-export { fromEnvelope, fromLegacy, MARKER_WORDS } from "./adapter.js";
+export { fromEnvelope, fromLegacy, MARKER_WORDS, TERMINAL_RUN_EVENTS } from "./adapter.js";
 export * as feed from "./feed.js";
 export { parseFrames, streamPath } from "./stream.js";
 
@@ -97,16 +97,29 @@ export function harnessLabel(name, id) {
   return typeof name === "string" && name !== "" && name !== id ? `${name} (${id})` : String(id);
 }
 
-/** The states after which a run sends nothing more. */
-const FINAL_STATES = new Set(["Finished", "Failed", "Cancelled"]);
-
-/** Whether the items say the run has ended. */
+/**
+ * Whether the items say the run has ended: its latest state card came from a
+ * terminal run event (`TERMINAL_RUN_EVENTS`), whatever its words.
+ */
 export function finished(items) {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const card = items[i]?.card;
-    if (card?.kind === "state") return FINAL_STATES.has(String(card.title));
+    if (card?.kind === "state") return card.final === true;
   }
   return false;
+}
+
+/**
+ * What a run stream's end means for the view: `"stop"` (this side closed it, a pause
+ * waits for Continue, or the run has ended), `"refused"` (said once, never tried
+ * again) or `"retry"` (a drop, tried again after a wait). `reason` is the stream's
+ * own: `"ended"`, `"dropped"`, `"closed"` or `"refused:<status>"`.
+ */
+export function afterStreamEnd({ reason, paused = false, items = [] }) {
+  if (paused || reason === "closed") return "stop";
+  if (typeof reason === "string" && reason.startsWith("refused:")) return "refused";
+  if (reason === "ended" && finished(items)) return "stop";
+  return "retry";
 }
 
 /** The header: state, harness, spec revision, cost so far. */
@@ -209,9 +222,11 @@ export function mountRunView(root, opts) {
         },
         onEnd: (reason) => {
           stream = null;
+          if (closed) return;
           // A pause waits for Continue; a refusal is said once; a drop is tried again.
-          if (closed || paused || reason === "closed") return;
-          if (reason.startsWith("refused:")) {
+          const next = afterStreamEnd({ reason, paused, items: state.items });
+          if (next === "stop") return;
+          if (next === "refused") {
             received([
               {
                 id: null,
@@ -229,8 +244,6 @@ export function mountRunView(root, opts) {
             ]);
             return;
           }
-          // A run that has ended has nothing more to send; any other end is a drop.
-          if (reason === "ended" && finished(state.items)) return;
           scheduleRetry();
         },
       });

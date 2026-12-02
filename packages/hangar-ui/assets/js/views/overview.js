@@ -22,6 +22,7 @@ import {
   notMeasuredCopy,
   passRateWord,
 } from "../util.js";
+import { availabilityCard } from "./availability.js";
 import { budgetCard } from "./budget.js";
 import { COSTS_UNREACHABLE, dayRow, totalText } from "./costs.js";
 import { qualityCard, v1OverviewCards } from "./overview-cards.js";
@@ -29,14 +30,18 @@ import { procCard } from "./proc.js";
 
 export async function renderOverview(root, ctx) {
   clear(root).appendChild(skeleton(5));
-  const [preflightRes, evalsRes, costsRes, budgetRes, v1Res] = await Promise.allSettled([
+  const [preflightRes, evalsRes, costsRes, budgetRes, v1Res, whereRes] = await Promise.allSettled([
     api.preflight(ctx.id),
     api.evals(ctx.id),
     api.costs(ctx.id),
     budgetCard(ctx),
     v1OverviewCards(ctx),
+    availabilityCard(ctx),
   ]);
   clear(root);
+  // Where it runs, under the title: what keeps it running and what can stop it.
+  const where = settled(whereRes);
+  if (where !== null && where !== undefined) root.appendChild(where);
   // The process picture came with the page load — render it without a
   // second fetch, at the top, because it is the only card with verbs.
   if (ctx.proc) root.appendChild(procCard(ctx.proc, ctx, ctx.reload ?? (() => {})));

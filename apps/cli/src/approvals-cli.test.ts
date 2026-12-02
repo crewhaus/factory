@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PendingApproval } from "@crewhaus/session-store";
+import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
   alreadyDecidedMessage,
   approvalStatus,
@@ -583,4 +584,47 @@ describe("crewhaus approvals (CLI)", () => {
     expect((JSON.parse(shown.stdout) as PendingApproval).decision).toBeUndefined();
     expect(readFileSync(join(cwd, ".crewhaus", "settings.json"), "utf8")).toBe("{broken");
   }, 20_000);
+});
+
+describe("what an approval holds prints with its controls escaped", () => {
+  const planted = approval({
+    toolName: `Write${PLANTED[0]}${PLANTED[3]}`,
+    sessionId: `sess_${PLANTED[1]}${PLANTED[4]}`,
+    input: { path: PLANTED_TEXT, note: "two\nlines" },
+    places: [{ path: `notes/${PLANTED[2]}${PLANTED[5]}`, at: [`/tmp/${PLANTED[6]}`] }],
+  } as Partial<PendingApproval>);
+
+  test("formatApprovalsTable: no raw control, and the columns still line up", () => {
+    const table = formatApprovalsTable(
+      [planted, approval({ id: "appr_00000000feedface" })],
+      Date.parse("2026-07-17T00:05:00.000Z"),
+    );
+    expect(rawMarks(table)).toEqual([...noneRaw]);
+    const [header, first, second] = table.split("\n");
+    expect(first).toContain("Write\\u001b]52;c;Y2xpcA==\\u0007\\u202e");
+    // Every column starts where the header's does.
+    for (const column of ["STATUS", "TOOL", "SURFACE", "AGE", "SESSION"]) {
+      const at = header?.indexOf(column) ?? -1;
+      expect(at).toBeGreaterThan(-1);
+      expect(first?.[at - 1]).toBe(" ");
+      expect(first?.[at]).not.toBe(" ");
+      expect(second?.[at]).not.toBe(" ");
+    }
+  });
+
+  test("formatApprovalDetail: no raw control, and one field per line", () => {
+    const detail = formatApprovalDetail(planted, Date.parse("2026-07-17T00:05:00.000Z"));
+    expect(rawMarks(detail)).toEqual([...noneRaw]);
+    const lines = detail.trimEnd().split("\n");
+    expect(lines.filter((l) => l.startsWith("tool:"))).toEqual([
+      "tool:       Write\\u001b]52;c;Y2xpcA==\\u0007\\u202e",
+    ]);
+    expect(lines.filter((l) => l.startsWith("session:"))).toEqual([
+      "session:    sess_\\u001b]0;pwned\\u0007\\u200b",
+    ]);
+    expect(lines).toContain("  notes/\\u009b31m\\u034f -> /tmp/\\u{e0041}");
+    // The input is still printed as indented JSON, one key per line.
+    expect(lines.some((l) => l.startsWith('    "path": "start\\u001b]52'))).toBe(true);
+    expect(lines).toContain('    "note": "two\\nlines"');
+  });
 });

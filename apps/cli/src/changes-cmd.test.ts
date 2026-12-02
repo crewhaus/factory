@@ -12,7 +12,8 @@ import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
 import { foldStates } from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import type { EvalRunSummary } from "@crewhaus/eval-runner";
-import { readChanges } from "@crewhaus/quality-service";
+import { contentRefOf, readChanges } from "@crewhaus/quality-service";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { producedLines, proposeChange, recordWriteBack } from "./change-producers";
 import { runChangesCommand } from "./changes-cmd";
 import { runFlywheelLoop } from "./flywheel";
@@ -389,4 +390,29 @@ describe("what a person decides is refused under an agent's tool", () => {
       expect(receipts(dir)).toEqual([]);
     });
   }
+});
+
+describe("what a change's files hold prints with its controls escaped", () => {
+  test("changes show, as text and as --json", async () => {
+    const { dir, env } = harness();
+    await runChangesCommand(["propose", "--from", "proposed.yaml"], { cwd: dir, env });
+    const read = readChanges(dir);
+    if (read.state !== "present") throw new Error(read.state);
+    const chg = read.rows[0]?.id as string;
+    // The change's patch file rewritten to hold controls in a path show prints.
+    put(
+      dir,
+      join(contentRefOf(chg), "patch.json"),
+      JSON.stringify({ diff: [{ kind: "set", path: `agent.${PLANTED_TEXT}` }] }),
+    );
+    const text = (await runChangesCommand(["show", chg], { cwd: dir, env })).lines.join("\n");
+    expect(text).toContain("set agent.start\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(text)).toEqual([...noneRaw]);
+    const json = (await runChangesCommand(["show", chg, "--json"], { cwd: dir, env })).lines.join(
+      "\n",
+    );
+    expect(json).toContain("agent.start");
+    expect(rawMarks(json)).toEqual([...noneRaw]);
+    expect(JSON.parse(json).patch.diff[0].path).toBe(`agent.${PLANTED_TEXT}`);
+  });
 });

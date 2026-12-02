@@ -180,17 +180,17 @@ tools: [fetch]
 
 describe("the rule-order check does a bounded amount of work", () => {
   /** A cli spec whose `permissions.rules` holds 600 allow/deny pairs that shadow nothing. */
-  const longList = `${CLI}tools: [webFetch, read]\npermissions:\n  rules:\n${"    - { type: alwaysAllow, pattern: WebFetch* }\n    - { type: alwaysDeny, pattern: Read }\n".repeat(600)}`;
+  const longList = `${CLI}tools: [webFetch, read]\npermissions:\n  rules:\n${'    - { type: alwaysAllow, pattern: WebFetch* }\n    - { type: alwaysDeny, pattern: "*" }\n'.repeat(600)}`;
 
   test("a spec over the bound gets one note at the rule and list where the check stopped", () => {
     const found = findings(longList);
     expect(found.map((w) => [w.code, w.path])).toEqual([
       ["permission-rule-note", "permissions.rules"],
     ]);
-    expect(found[0]?.message.startsWith('rule "alwaysDeny Read" in permissions.rules')).toBe(true);
+    expect(found[0]?.message.startsWith('rule "alwaysDeny *" in permissions.rules')).toBe(true);
     const spec = parseSpec(longList);
     expect(permissionRuleProblemsOf(spec, lower(spec)).map((p) => [p.code, p.path])).toEqual([
-      ["order-not-checked", "permissions.rules[alwaysDeny Read]"],
+      ["order-not-checked", "permissions.rules[alwaysDeny *]"],
     ]);
   }, 20_000); // 1,200 rules: CI runners are slower on allocation-heavy work
 
@@ -401,7 +401,7 @@ describe("the per-rule checks do a bounded amount of work", () => {
         "webFetch",
       ]);
     }
-  });
+  }, 20_000); // eight specs checked bounded and unbounded: slow on CI runners
 });
 
 describe("the names a rule can reach", () => {

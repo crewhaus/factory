@@ -72,6 +72,12 @@ export type LoadCommandsOptions = {
    * silently vanish from compiled binaries.
    */
   readonly builtinCommands?: ReadonlyArray<SlashCommand>;
+  /**
+   * Where a command file that is left out is reported: one that cannot be
+   * read, or one whose frontmatter does not parse. Every other command still
+   * loads. Defaults to stderr, prefixed `[commands] `.
+   */
+  readonly warn?: (line: string) => void;
 };
 
 export type ExpandResult = {
@@ -111,14 +117,23 @@ export async function loadCommands(
   for (const command of opts.builtinCommands ?? []) {
     out.set(command.name, command);
   }
+  const warn = opts.warn ?? ((line: string) => process.stderr.write(`[commands] ${line}\n`));
   for (const root of roots) {
-    readCommandsUnder(root, out);
+    readCommandsUnder(root, out, warn);
   }
   return out;
 }
 
-/** Read one commands root into `out` (later writers override by name). */
-function readCommandsUnder(root: string, out: Map<string, SlashCommand>): void {
+/**
+ * Read one commands root into `out` (later writers override by name). A file
+ * that cannot be read or parsed is reported through `warn` and left out; the
+ * rest of the root still loads.
+ */
+function readCommandsUnder(
+  root: string,
+  out: Map<string, SlashCommand>,
+  warn: (line: string) => void,
+): void {
   if (!existsSync(root)) return;
   let entries: string[];
   try {
@@ -142,13 +157,15 @@ function readCommandsUnder(root: string, out: Map<string, SlashCommand>): void {
     try {
       raw = readFileSync(file, "utf8");
     } catch (err) {
-      throw new SlashCommandError(`failed to read ${file}: ${(err as Error).message}`, err);
+      warn(`failed to read ${file}: ${(err as Error).message}; that command was not loaded.`);
+      continue;
     }
     let parsed: ParsedCommand;
     try {
       parsed = parseCommandFile(raw);
     } catch (err) {
-      throw new SlashCommandError(`failed to parse ${file}: ${(err as Error).message}`, err);
+      warn(`failed to parse ${file}: ${(err as Error).message}; that command was not loaded.`);
+      continue;
     }
     out.set(name, {
       name,

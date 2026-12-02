@@ -85,6 +85,12 @@ export type CommandReceipt = {
    * exactly it.
    */
   readonly credentialRef?: string;
+  /**
+   * The sign-in session (`crd_…`) the caller came through, when it came through one: a
+   * command dispatched from this receipt runs only while that session was not ended by
+   * removing its device or its member. A reference, never a secret.
+   */
+  readonly sessionRef?: string;
   readonly via: ReceiptVia;
   readonly dedupeRef?: string;
   readonly fingerprint: string;

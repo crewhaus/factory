@@ -1,8 +1,8 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { renameSync, truncateSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, truncateSync, writeFileSync } from "node:fs";
 import { type CursorSources, decodeCursor, encodeCursor } from "@crewhaus/control-contract";
-import { advanceVector, positionsAtEnd, resume, snapshotAt } from "./cursor";
+import { advanceVector, positionsAtEnd, positionsAtEndChecked, resume, snapshotAt } from "./cursor";
 import { _setIoTapForTest } from "./io";
 import { append } from "./ledger";
 import { _setRollBytesForTest, segmentRel } from "./segments";
@@ -184,6 +184,7 @@ describe("resume", () => {
         seg: 0,
         off: 0,
         record: { n: 2 },
+        digest: lineDigest(line),
         after: { seg: 0, off: line.length, tail: tailPast(line) },
       },
     ]);
@@ -272,6 +273,7 @@ describe("resume", () => {
         seg: 1,
         off: 0,
         record: { n: 1 },
+        digest: lineDigest(jsonLine({ n: 1 })),
         after: { seg: 1, off: jsonLine({ n: 1 }).length, tail: tailPast(jsonLine({ n: 1 })) },
       },
       { kind: "reset", source: "decisions", reason: "diverged" },
@@ -548,7 +550,15 @@ describe("each item's position, and the vector past it", () => {
   test("advanceVector keeps two ascending positions, moves the previous one in place, and is pure", () => {
     const at = (seg: number, off: number) => ({ seg, off, tail: off === 0 ? "" : "0123abcd" });
     const line = (seg: number, off: number) =>
-      ({ kind: "line", source: "runs", seg, off: 0, record: {}, after: at(seg, off) }) as const;
+      ({
+        kind: "line",
+        source: "runs",
+        seg,
+        off: 0,
+        record: {},
+        digest: "0123456789abcdef",
+        after: at(seg, off),
+      }) as const;
     const given: CursorSources = { runs: [at(3, 10), at(4, 20)] };
     const late = advanceVector(given, line(3, 50));
     expect(late.runs).toEqual([at(3, 50), at(4, 20)]);
@@ -604,5 +614,35 @@ describe("positionsAtEnd", () => {
     append(runs, { n: 3 }); // a new segment
     expect(positionsAtEnd({ runs, deployments }, again)).toBe(false);
     expect(positionsAtEnd({ runs }, {})).toBe(false);
+  });
+});
+
+/** The digest a line item carries: sha256 over the line without its newline, 16 hex. */
+function lineDigest(line: string): string {
+  return createHash("sha256").update(line.replace(/\n$/, "")).digest("hex").slice(0, 16);
+}
+
+describe("line digests and the tail-checked end", () => {
+  test("a line item's digest is the sha256 prefix of its bytes", () => {
+    const root = tempDir();
+    const runs = runsLedger(root);
+    append(runs, { id: "a", n: 1 });
+    const [item] = resume({ runs }, undefined, CAPS).items;
+    expect(item?.kind).toBe("line");
+    expect((item as { digest: string }).digest).toBe(lineDigest(jsonLine({ id: "a", n: 1 })));
+  });
+
+  test("a same-length rewrite inside the tail window is not at its end; size alone says it is", () => {
+    const root = tempDir();
+    const runs = runsLedger(root);
+    append(runs, { id: "run_A" });
+    const { next } = resume({ runs }, undefined, CAPS);
+    expect(positionsAtEndChecked({ runs }, next)).toBe(true);
+    const file = `${root}/${segmentRel(runs.records, 1)}`;
+    const before = readFileSync(file, "utf8");
+    writeFileSync(file, before.replace("run_A", "run_B"));
+    expect(readFileSync(file, "utf8").length).toBe(before.length);
+    expect(positionsAtEnd({ runs }, next)).toBe(true);
+    expect(positionsAtEndChecked({ runs }, next)).toBe(false);
   });
 });

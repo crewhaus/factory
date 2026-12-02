@@ -9,6 +9,7 @@ import type { ControlService } from "@crewhaus/control-service";
 import { HARNESS_ID_RE, openHangarRegistry, slugOf } from "@crewhaus/harness-registry";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { exitLines, jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
 export const CLI_FAMILY = {
@@ -62,10 +63,21 @@ function line(receipt: CommandReceipt): string {
   return `${receipt.id}  ${receipt.state.padEnd(9)}  ${receipt.kind}  ${receipt.acceptedAt}`;
 }
 
+type CommandsOut = { readonly lines: readonly string[]; readonly exitCode: number };
+
+/**
+ * `crewhaus commands <verb>`. Every line leaves through one pass ({@link exitLines}):
+ * what a receipt holds prints with its display controls escaped.
+ */
 export async function runCommandsCommand(
   argv: readonly string[],
   deps: CommandsDeps = {},
-): Promise<{ readonly lines: readonly string[]; readonly exitCode: number }> {
+): Promise<CommandsOut> {
+  const out = await commandsCommand(argv, deps);
+  return { lines: exitLines(out.lines, argv.includes("--json")), exitCode: out.exitCode };
+}
+
+async function commandsCommand(argv: readonly string[], deps: CommandsDeps): Promise<CommandsOut> {
   const sub = argv[0];
   if (
     sub === undefined ||
@@ -107,7 +119,7 @@ export async function runCommandsCommand(
       };
     }
     const page = control.commands.list({ harness: dir }, { limit });
-    if (args.json) return { lines: [JSON.stringify(page.items, null, 2)], exitCode: 0 };
+    if (args.json) return { lines: [jsonOut(page.items)], exitCode: 0 };
     if (page.items.length === 0)
       return { lines: ["Nothing has been asked of this harness yet."], exitCode: 0 };
     return {
@@ -135,7 +147,7 @@ export async function runCommandsCommand(
   }
   return {
     lines: args.json
-      ? [JSON.stringify(receipt, null, 2)]
+      ? [jsonOut(receipt)]
       : [line(receipt), `  target ${receipt.target}`, `  via ${receipt.via}`],
     exitCode: 0,
   };

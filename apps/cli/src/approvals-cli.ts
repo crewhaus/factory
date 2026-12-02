@@ -21,6 +21,7 @@
 import { hostname, userInfo } from "node:os";
 import { localActorOf } from "@crewhaus/access-control";
 import { DEFER_REASONS, type PendingApproval, SUPERSEDE_REASONS } from "@crewhaus/session-store";
+import { escapeControls, printable } from "./printable";
 
 /**
  * The operator-facing lifecycle state of a parked approval, derived from the
@@ -85,14 +86,18 @@ export function formatApprovalsTable(
     return "no approvals recorded.\n";
   }
   const header = ["ID", "STATUS", "TOOL", "SURFACE", "AGE", "SESSION"] as const;
-  const rows = approvals.map((a) => [
-    a.id,
-    approvalStatus(a),
-    a.toolName,
-    a.surface,
-    formatApprovalAge(a.createdAt, now),
-    a.sessionId,
-  ]);
+  // Each cell is escaped before the widths are counted, so the columns line up on
+  // what the terminal shows.
+  const rows = approvals.map((a) =>
+    [
+      a.id,
+      approvalStatus(a),
+      a.toolName,
+      a.surface,
+      formatApprovalAge(a.createdAt, now),
+      a.sessionId,
+    ].map((cell) => escapeControls(String(cell ?? ""))),
+  );
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)));
   const line = (cells: ReadonlyArray<string>): string =>
     cells
@@ -120,7 +125,7 @@ export function formatApprovalDetail(
 ): string {
   const lines: string[] = [];
   const row = (label: string, value: string): void => {
-    lines.push(`${pad(`${label}:`, 12)}${value}`);
+    lines.push(`${pad(`${label}:`, 12)}${escapeControls(String(value ?? ""))}`);
   };
   row("id", a.id);
   row("status", approvalStatus(a));
@@ -152,7 +157,7 @@ export function formatApprovalDetail(
   lines.push("input:");
   const inputText =
     a.input === undefined ? "  (not recorded)" : indentJson(JSON.stringify(a.input, null, 2));
-  lines.push(inputText);
+  lines.push(...inputText.split("\n"));
   // 0.7.1 — where the call acts, symlinks followed: what a grant covers. A
   // call that lands anywhere else by the time it resumes is asked again.
   if (Array.isArray(a.places) && a.places.length > 0) {
@@ -164,14 +169,16 @@ export function formatApprovalDetail(
   const before = a.supersedes;
   if (typeof before === "object" && before !== null && typeof before.id === "string") {
     const was = before.decision === "grant" ? "granted" : "requested";
+    const beforeId = escapeControls(before.id);
     if (Array.isArray(before.places) && before.places.length > 0) {
-      lines.push(`asked again: approval ${before.id} was ${was} where the call landed at:`);
+      lines.push(`asked again: approval ${beforeId} was ${was} where the call landed at:`);
       lines.push(...placeLines(before.places));
     } else {
-      lines.push(`asked again: approval ${before.id} was ${was} for the input as written`);
+      lines.push(`asked again: approval ${beforeId} was ${was} for the input as written`);
     }
   }
-  return `${lines.join("\n")}\n`;
+  // Each line shows its controls as escapes before the lines are joined.
+  return `${lines.map(printable).join("\n")}\n`;
 }
 
 /** One `  <path> -> <place>, <place>` line per path a call names. */
@@ -181,7 +188,7 @@ function placeLines(places: ReadonlyArray<unknown>): string[] {
       path?: unknown;
       at?: unknown;
     };
-    return `  ${String(path)} -> ${Array.isArray(at) ? at.join(", ") : "?"}`;
+    return `  ${escapeControls(String(path))} -> ${Array.isArray(at) ? at.map((place) => escapeControls(String(place))).join(", ") : "?"}`;
   });
 }
 

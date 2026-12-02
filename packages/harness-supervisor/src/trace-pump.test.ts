@@ -6,10 +6,12 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import { machineId } from "./machine-id";
 import { createProcessOps } from "./process-ops";
 import { runEventsAt } from "./run-detail";
 import { START_LOCK_MAX_AGE_MS } from "./runfiles";
@@ -17,7 +19,9 @@ import { createEnvScrubber } from "./scrub";
 import {
   LOG_TAIL_LINES,
   type LeaseProbe,
+  PUMP_LEASE_TTL_MS,
   commandArgvOf,
+  commandLineRuns,
   completeUtf8Length,
   createLogPump,
   drain,
@@ -31,6 +35,7 @@ import {
   scanBalanced,
   tailLines,
 } from "./trace-pump";
+import { START_TIME_TOLERANCE_MS } from "./types";
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -412,12 +417,19 @@ describe("the pump lease", () => {
     expect(readPumpLease(`${files.dir}/logs/run.pump.lock`)?.pid).toBe(100);
   });
 
-  /** A lease file as another pump would have written it. */
+  /** A lease file as another pump on this machine would have written it. */
   const plant = (files: PumpFiles, lease: Record<string, unknown>): string => {
     const lock = join(files.dir, "logs", "run.pump.lock");
+    const here = machineId();
     writeFileSync(
       lock,
-      JSON.stringify({ v: 1, at: new Date().toISOString(), pump: "x", ...lease }),
+      JSON.stringify({
+        v: 1,
+        at: new Date().toISOString(),
+        pump: "x",
+        ...(here !== undefined ? { machine: here } : {}),
+        ...lease,
+      }),
     );
     return lock;
   };
@@ -543,7 +555,7 @@ describe("the pump lease", () => {
     ).toBe(false);
   });
 
-  test("a lease is broken for another program under its pid, a moved start time, another host or a gone holder", () => {
+  test("a lease is broken for another program under its pid, a moved start time, another machine's lease past its time to live, or a gone holder", () => {
     const old = new Date(Date.now() - 10 * START_LOCK_MAX_AGE_MS).toISOString();
     const held = { pid: 100, pidStartTimeMs: 1_000, argv: ["crewhaus", "hangar"], at: old };
     const cases: ReadonlyArray<readonly [string, Record<string, unknown>, LeaseProbe]> = [
@@ -554,8 +566,8 @@ describe("the pump lease", () => {
       ],
       ["a moved start time", { ...held, host: "here" }, fakeOps({ 100: { start: 50_000 } })],
       [
-        "another host",
-        { ...held, host: "there" },
+        "another machine's lease, not refreshed for longer than its time to live",
+        { ...held, host: "there", machine: "elsewhere00000000" },
         fakeOps({ 100: { start: 1_000, line: "crewhaus hangar" } }),
       ],
       ["a gone holder", { ...held, host: "here" }, fakeOps({})],
@@ -584,11 +596,211 @@ describe("the pump lease", () => {
     for (const [name, lease, probe] of cases) {
       const files = pumpFiles();
       writeFileSync(files.logFile, `${EVENT({ turn: 1 })}\n`);
-      plant(files, lease);
+      const lock = plant(files, lease);
+      const stale = new Date(Date.now() - 2 * PUMP_LEASE_TTL_MS);
+      utimesSync(lock, stale, stale);
       const pump = createLogPump({ ...files, pid: 200, host: "here", probe });
       if (pump.pumpOnce().held && replayRunEvents(files.eventsFile).length === 1) taken.push(name);
     }
     expect(taken).toEqual(cases.map(([name]) => name));
+  });
+
+  test("two managers on one machine under different host names: one holds, and every event lands once", () => {
+    const files = pumpFiles();
+    // Both alive, each with its recorded start time and a manager's command line. The
+    // network name differs, as a laptop's does between networks; the machine is the same.
+    const probe = fakeOps({
+      100: { start: 1_000, line: "crewhaus hangar" },
+      200: { start: 2_000, line: "crewhaus daemon start" },
+    });
+    const a = createLogPump({
+      ...files,
+      pid: 100,
+      host: "mac.lan",
+      machine: "m0000000000000001",
+      argv: ["crewhaus", "hangar"],
+      probe,
+    });
+    const b = createLogPump({
+      ...files,
+      pid: 200,
+      host: "mac-2.local",
+      machine: "m0000000000000001",
+      argv: ["crewhaus", "daemon", "start"],
+      probe,
+    });
+    const held: string[] = [];
+    for (let turn = 1; turn <= 4; turn++) {
+      appendFileSync(files.logFile, `${EVENT({ turn })}\n`);
+      held.push(`${a.pumpOnce().held}/${b.pumpOnce().held}`);
+    }
+    expect(held).toEqual(["true/false", "true/false", "true/false", "true/false"]);
+    expect(replayRunEvents(files.eventsFile).map((e) => e["turn"])).toEqual([1, 2, 3, 4]);
+    expect(readPumpLease(join(files.dir, "logs", "run.pump.lock"))).toMatchObject({
+      pid: 100,
+      machine: "m0000000000000001",
+    });
+  });
+
+  test("another machine's lease is kept while its holder pumps, and taken once it stops past its time to live", () => {
+    const files = pumpFiles();
+    let now = Date.parse("2026-11-26T00:00:00.000Z");
+    const clock = () => now;
+    // Neither pid is known here: the holder is on another machine.
+    const probe = fakeOps({});
+    const a = createLogPump({
+      ...files,
+      pid: 100,
+      machine: "m00000000000000aa",
+      argv: MANAGER,
+      probe,
+      now: clock,
+    });
+    const b = createLogPump({
+      ...files,
+      pid: 200,
+      machine: "m00000000000000bb",
+      argv: MANAGER,
+      probe,
+      now: clock,
+    });
+    for (let turn = 1; turn <= 3; turn++) {
+      appendFileSync(files.logFile, `${EVENT({ turn })}\n`);
+      expect(a.pumpOnce().held).toBe(true);
+      now += PUMP_LEASE_TTL_MS - 1_000;
+      // Past the time to live since the lease was created, but refreshed on every pump.
+      expect(b.pumpOnce()).toMatchObject({ held: false, events: [] });
+    }
+    expect(replayRunEvents(files.eventsFile).map((e) => e["turn"])).toEqual([1, 2, 3]);
+    // The holder stops pumping.
+    appendFileSync(files.logFile, `${EVENT({ turn: 4 })}\n`);
+    now += 2_000;
+    expect(b.pumpOnce()).toMatchObject({ held: true });
+    expect(replayRunEvents(files.eventsFile).map((e) => e["turn"])).toEqual([1, 2, 3, 4]);
+    expect(readPumpLease(join(files.dir, "logs", "run.pump.lock"))?.pid).toBe(200);
+  });
+
+  test("a planted lease naming this process with a pump id it never minted is replaced", () => {
+    const files = pumpFiles();
+    writeFileSync(files.logFile, `${EVENT({ turn: 1 })}\n`);
+    const ownStart = Date.now() - process.uptime() * 1000;
+    const lock = plant(files, {
+      pid: process.pid,
+      pidStartTimeMs: ownStart,
+      argv: ["crewhaus", "hangar"],
+      host: hostname(),
+      pump: "f".repeat(16),
+    });
+    // The probe answers for this process: alive, started at ownStart, command line unknown.
+    const probe: LeaseProbe = {
+      isAlive: (pid) => pid === process.pid,
+      startTimeMs: (pid) => (pid === process.pid ? ownStart : undefined),
+    };
+    const pump = createLogPump({ ...files, argv: MANAGER, probe });
+    expect(pump.pumpOnce()).toMatchObject({ held: true });
+    expect(replayRunEvents(files.eventsFile).map((e) => e["turn"])).toEqual([1]);
+    const lease = readPumpLease(lock);
+    expect(lease?.pid).toBe(process.pid);
+    expect(lease?.pump).not.toBe("f".repeat(16));
+    // A second pump of this process keeps the first one's lease: that id was minted here.
+    const second = createLogPump({ ...files, argv: MANAGER, probe });
+    expect(second.pumpOnce().held).toBe(false);
+  });
+
+  test("a lease stamped ahead of now naming this process, another machine or none is replaced", () => {
+    const ownStart = Date.now() - process.uptime() * 1000;
+    const future = new Date(Date.now() + 10 * 365 * 24 * 3_600_000);
+    const probe: LeaseProbe = {
+      isAlive: (pid) => pid === process.pid,
+      startTimeMs: (pid) => (pid === process.pid ? ownStart : undefined),
+    };
+    const leases: ReadonlyArray<Record<string, unknown>> = [
+      { pid: process.pid, host: hostname(), machine: "deadbeefdeadbeef", pump: "planted" },
+      { pid: 2_147_483_000, host: "x", machine: "ffffffffffffffff", pump: "p" },
+      { pid: 2_147_483_000, host: "x", pump: "p", machine: undefined },
+      { pid: 2_147_483_000, host: "x", pump: "p", at: future.toISOString() },
+    ];
+    for (const fields of leases) {
+      const files = pumpFiles();
+      writeFileSync(files.logFile, `${EVENT({ turn: 1 })}\n`);
+      const lock = join(files.dir, "logs", "run.pump.lock");
+      writeFileSync(
+        lock,
+        JSON.stringify({ v: 1, at: new Date().toISOString(), ...fields, argv: MANAGER }),
+      );
+      utimesSync(lock, future, future);
+      const pump = createLogPump({ ...files, argv: MANAGER, probe });
+      expect(pump.pumpOnce()).toMatchObject({ held: true });
+      expect(replayRunEvents(files.eventsFile).map((e) => e["turn"])).toEqual([1]);
+      expect(readPumpLease(lock)?.pump).not.toBe(fields["pump"]);
+    }
+  });
+
+  test("a lease from another machine that stays unchanged for its time to live is replaced", () => {
+    const files = pumpFiles();
+    writeFileSync(files.logFile, `${EVENT({ turn: 1 })}\n`);
+    let now = Date.parse("2026-11-26T00:00:00.000Z");
+    const lock = join(files.dir, "logs", "run.pump.lock");
+    writeFileSync(
+      lock,
+      JSON.stringify({
+        v: 1,
+        pid: 100,
+        host: "x",
+        machine: "ffffffffffffffff",
+        at: new Date(now).toISOString(),
+        pump: "p",
+        argv: MANAGER,
+      }),
+    );
+    // Stamped a little ahead, inside the clock tolerance, and never written again.
+    const stamp = new Date(now + START_TIME_TOLERANCE_MS - 1);
+    utimesSync(lock, stamp, stamp);
+    const pump = createLogPump({
+      ...files,
+      pid: 200,
+      argv: MANAGER,
+      probe: probeOf({}),
+      now: () => now,
+    });
+    expect(pump.pumpOnce().held).toBe(false);
+    now += PUMP_LEASE_TTL_MS;
+    // By its recorded time it is still inside its time to live; it has not changed for that long.
+    expect(Date.parse(stamp.toISOString()) + PUMP_LEASE_TTL_MS).toBeGreaterThan(now + 1);
+    expect(pump.pumpOnce().held).toBe(false);
+    now += 1;
+    expect(pump.pumpOnce()).toMatchObject({ held: true });
+    expect(replayRunEvents(files.eventsFile).map((e) => e["turn"])).toEqual([1]);
+  });
+
+  test("on Windows a manager's executable is matched without case or .exe, and quoted words are whole", () => {
+    expect(commandLineRuns("crewhaus  hangar", ["crewhaus.exe", "hangar"], "win32")).toBe(true);
+    expect(
+      commandLineRuns('"C:\\x\\Crewhaus.exe" hangar', ["crewhaus.exe", "hangar"], "win32"),
+    ).toBe(true);
+    expect(
+      commandLineRuns(
+        'crewhaus.exe hangar --allow-host="a b"',
+        ["crewhaus.exe", "hangar", "--allow-host=a b"],
+        "win32",
+      ),
+    ).toBe(true);
+    expect(commandLineRuns("notcrewhaus.exe hangar", ["crewhaus.exe", "hangar"], "win32")).toBe(
+      false,
+    );
+    // Elsewhere the executable's name is compared as it is.
+    expect(commandLineRuns("Crewhaus hangar", ["crewhaus", "hangar"], "linux")).toBe(false);
+    // A lease recorded as "Crewhaus.exe" names a manager on Windows.
+    const files = pumpFiles();
+    writeFileSync(files.logFile, `${EVENT({ turn: 1 })}\n`);
+    plant(files, { pid: 100, pidStartTimeMs: 1_000, argv: ["Crewhaus.exe", "hangar"] });
+    const probe = fakeOps({
+      100: { start: 1_000, line: '"C:\\x\\crewhaus.exe" hangar' },
+      200: { start: 2_000 },
+    });
+    expect(createLogPump({ ...files, pid: 200, probe, platform: "win32" }).pumpOnce().held).toBe(
+      false,
+    );
   });
 
   test("a pump that takes the lease after another moved the cursor reads it again", () => {

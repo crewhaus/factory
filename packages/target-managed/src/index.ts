@@ -13,6 +13,10 @@ import {
   renderControlStart,
   renderControlTimer,
   renderScheduleLanes,
+  renderScheduleWakeHandlers,
+  scheduleLaneCadence,
+  scheduleNextDueAtExpr,
+  wakeScheduleLiteral,
 } from "@crewhaus/gateway-protocol/control-codegen";
 import { escapeJsonString } from "@crewhaus/infra-utils";
 import {
@@ -920,9 +924,8 @@ for (const __tenantId of Object.keys(TENANT_OVERRIDES)) {
  * Named schedule lanes (#514): the same per-tenant fan-out as the single
  * `schedule` lane, once per lane, each registered as its own control lane
  * `schedule:<name>` (`ownsSession: false`, as above) and woken on its own clock
- * by durable-execution's `armScheduleLanes`. Unlike the single lane's local
- * matcher, the shared scheduler evaluates a lane's cron in its `timezone`
- * (UTC when absent). `CREWHAUS_SCHEDULE=0` disarms every lane; they stay
+ * by durable-execution's `armScheduleLanes`, which evaluates a lane's cron in
+ * its `timezone` (UTC when absent). `CREWHAUS_SCHEDULE=0` disarms every lane; they stay
  * listed in `/status` and pokeable. Empty when the IR carries no lanes.
  */
 function renderScheduleLanesWake(ir: IrManagedV0): { block: string; shutdown: string } {
@@ -947,32 +950,38 @@ ${renderScheduleLanes({
   return { block, shutdown: `\n  ${SCHEDULE_LANES_ARMED_VAR}?.cancel();` };
 }
 
+/** The spec's cron grammar, character for character: 5 or 6 fields of digits and `* / , - ? L W #`. */
+const SCHEDULE_CRON_SHAPE = /^[0-9*\/,\-?LW#]+(?:\s+[0-9*\/,\-?LW#]+){4,5}$/;
+
 /**
  * Loop contract 0.4 (Batch F, temporal contract / ITEM 7) — lower `ir.schedule`
  * into the managed daemon's wake loop. Each tick runs a synthetic agent turn
  * per DECLARED tenant (deterministic, mirroring the janitor's per-tenant sweep)
  * in a FRESH session — the "wake, decide, act, sleep" pattern; cross-tick memory
  * is a `continuity:` concern, not the scheduler's. A failed tick is classified
- * and logged; the daemon keeps serving. `CREWHAUS_SCHEDULE=0` disarms it.
+ * and logged; the daemon keeps serving. `CREWHAUS_SCHEDULE=0` disarms it; the
+ * lane stays listed in `/status` and pokeable.
  *
- * Interval arms a `setInterval(everyMs)`; cron arms a 30s minute-ticker that
- * fires on the first second a minute matches (deduped per minute). The cron
- * matcher supports `*`, `*​/n`, `a-b`, `a,b` and plain fields over 5- or 6-field
- * expressions, evaluated in the daemon's LOCAL clock; a declared `timezone`
- * and the advanced tokens `L`/`W`/`#` are best-effort (unmatched tokens simply
- * do not fire). Returns empty pieces when the spec omits `schedule:`, keeping
- * pre-existing bundles byte-identical.
+ * It arms with durable-execution's `armSchedule`, as channel and batch do: a cron
+ * is evaluated in its declared `timezone` (UTC when none is declared), a wait of
+ * any length is set in timer-sized parts and wakes once at its recorded time, and
+ * the lane's `nextDueAt` is that recorded time (`__schedule.nextAt()`). The wake
+ * schedule is one JSON literal and the armed line one JSON string. A cron outside
+ * the spec's cron characters throws a `TypeError` before anything renders. Returns
+ * empty pieces when the spec omits `schedule:`, keeping other bundles byte-identical.
  */
 function renderScheduleWake(ir: IrManagedV0): { helpers: string; block: string; shutdown: string } {
   const schedule = ir.schedule;
   if (schedule === undefined) return { helpers: "", block: "", shutdown: "" };
+  if (schedule.kind === "cron" && !SCHEDULE_CRON_SHAPE.test(schedule.cron)) {
+    throw new TypeError(
+      `renderScheduleWake: ${JSON.stringify(schedule.cron)} is not a 5- or 6-field cron expression`,
+    );
+  }
   const instructions = escapeJsonString(
     schedule.instructions ?? "Scheduled wake tick — check for due work and act on it.",
   );
-  const jitterExpr =
-    schedule.jitterMs !== undefined && schedule.jitterMs > 0
-      ? `Math.floor(Math.random() * ${schedule.jitterMs})`
-      : "0";
+  const cadence = scheduleLaneCadence({ ...schedule, name: "schedule", instructions: "" });
   // crewhaus.control.v1 — the wake body is registered as a control LANE, so
   // `POST /control/v1/wake {lane:"schedule"}` drives this exact fan-out and a
   // poke arriving mid-tick is refused with 409 rather than overlapping it.
@@ -982,108 +991,32 @@ function renderScheduleWake(ir: IrManagedV0): { helpers: string; block: string; 
   // naming a transcript that does not exist, and no orphan marker `.jsonl` is
   // left behind for retention to skip forever. The poke is evidenced through
   // the control plane's `gateway_request` audit record instead.
-  const fireFn = `
+  const block = `
 // Loop contract 0.4 (Batch F, temporal contract) — schedule: wake loop.
 const __SCHEDULE_INSTRUCTIONS = ${instructions};
+const __scheduleSpec = ${wakeScheduleLiteral(schedule)} as const;
 let __scheduleTick = 0;
-let __scheduleTimer: ReturnType<typeof setInterval> | undefined;
+let __schedule: { cancel(): void; nextAt(): number | undefined } | undefined;
 ${renderControlLane({
   lane: "schedule",
   varName: "__scheduleLane",
-  cadence:
-    schedule.kind === "cron"
-      ? `cron "${schedule.cron}"${schedule.timezone !== undefined ? ` ${schedule.timezone}` : " local"}`
-      : `every ${schedule.everyMs}ms`,
-  ...(schedule.kind === "interval" ? { everyMs: schedule.everyMs } : {}),
+  cadence,
+  // The armed timer's recorded fire time, jitter included; absent while no
+  // timer is pending.
+  nextDueAtExpr: scheduleNextDueAtExpr("__schedule?.nextAt()"),
   ownsSession: false,
   body: scheduleTickBody(ir, { fixed: "schedule" }, "__SCHEDULE_INSTRUCTIONS", "__scheduleTick"),
-})}async function __fireScheduledWake(): Promise<void> {
-  await __scheduleLane.tick();
-}`;
-
-  if (schedule.kind === "interval") {
-    const block = `${fireFn}
-if (process.env.CREWHAUS_SCHEDULE !== "0") {
-  __scheduleTimer = setInterval(async () => {
-    const __jitterMs = ${jitterExpr};
-    if (__jitterMs > 0) await new Promise((__r) => setTimeout(__r, __jitterMs));
-    await __fireScheduledWake();
-  }, ${schedule.everyMs});
-  console.error(\`[schedule] interval wake armed every ${schedule.everyMs}ms\`);
+})}if (process.env.CREWHAUS_SCHEDULE !== "0") {
+  __schedule = armSchedule(__scheduleSpec, {
+${renderScheduleWakeHandlers({ schedule, laneVar: "__scheduleLane", indent: "    " })}
+    onError: (__err) => {
+      console.error(\`[schedule] error: \${(__err as Error).message}\`);
+    },
+  });
+  console.error(${JSON.stringify(`[schedule] wake armed (${cadence})`)});
 }
 `;
-    return {
-      helpers: "",
-      block,
-      shutdown: "\n  if (__scheduleTimer !== undefined) clearInterval(__scheduleTimer);",
-    };
-  }
-
-  // cron arm
-  const helpers = `
-// Loop contract 0.4 (Batch F) — minute-granularity cron matcher for the
-// schedule: wake loop (supports *, *​/n, a-b, a,b over 5/6-field expressions).
-function __cronFieldMatches(field: string, value: number): boolean {
-  if (field === "*" || field === "?") return true;
-  for (const part of field.split(",")) {
-    if (part.startsWith("*/")) {
-      const step = Number(part.slice(2));
-      if (Number.isFinite(step) && step > 0 && value % step === 0) return true;
-      continue;
-    }
-    const dash = part.indexOf("-");
-    if (dash > 0) {
-      const lo = Number(part.slice(0, dash));
-      const hi = Number(part.slice(dash + 1));
-      if (Number.isFinite(lo) && Number.isFinite(hi) && value >= lo && value <= hi) return true;
-      continue;
-    }
-    if (Number(part) === value) return true;
-  }
-  return false;
-}
-function __cronMatches(expr: string, date: Date): boolean {
-  const fields = expr.trim().split(/\\s+/);
-  // 6-field expressions lead with seconds (ignored at minute granularity).
-  const off = fields.length === 6 ? 1 : 0;
-  const min = fields[off];
-  const hr = fields[off + 1];
-  const dom = fields[off + 2];
-  const mon = fields[off + 3];
-  const dow = fields[off + 4];
-  if (min === undefined || hr === undefined || dom === undefined || mon === undefined || dow === undefined) {
-    return false;
-  }
-  return (
-    __cronFieldMatches(min, date.getMinutes()) &&
-    __cronFieldMatches(hr, date.getHours()) &&
-    __cronFieldMatches(dom, date.getDate()) &&
-    __cronFieldMatches(mon, date.getMonth() + 1) &&
-    __cronFieldMatches(dow, date.getDay())
-  );
-}`;
-  const block = `${fireFn}
-if (process.env.CREWHAUS_SCHEDULE !== "0") {
-  const __cronExpr = ${escapeJsonString(schedule.cron)};
-  let __lastCronMinute = "";
-  __scheduleTimer = setInterval(async () => {
-    const __now = new Date();
-    const __minuteKey = \`\${__now.getFullYear()}-\${__now.getMonth()}-\${__now.getDate()}-\${__now.getHours()}-\${__now.getMinutes()}\`;
-    if (__minuteKey === __lastCronMinute) return; // one fire per matching minute
-    if (!__cronMatches(__cronExpr, __now)) return;
-    __lastCronMinute = __minuteKey;
-    const __jitterMs = ${jitterExpr};
-    if (__jitterMs > 0) await new Promise((__r) => setTimeout(__r, __jitterMs));
-    await __fireScheduledWake();
-  }, 30_000);
-  console.error(\`[schedule] cron ${escapeJsonString(schedule.cron)} wake armed\`);
-}
-`;
-  return {
-    helpers,
-    block,
-    shutdown: "\n  if (__scheduleTimer !== undefined) clearInterval(__scheduleTimer);",
-  };
+  return { helpers: "", block, shutdown: "\n  __schedule?.cancel();" };
 }
 
 /**
@@ -1456,7 +1389,7 @@ const DISTILL_STEP = createDistillJanitorStep({
   const controlDrain = renderControlDrain({
     body: `console.error("[managed] draining — intake stopped");
 janitor.stop();
-managedRuns.stop();${ir.schedule ? "\nif (__scheduleTimer !== undefined) clearInterval(__scheduleTimer);" : ""}${
+managedRuns.stop();${ir.schedule ? "\n__schedule?.cancel();" : ""}${
       ir.scheduleLanes ? `\n${SCHEDULE_LANES_ARMED_VAR}?.cancel();` : ""
     }
 await handle.close();
@@ -1506,9 +1439,11 @@ if (__rootRefusal !== undefined) {
       ? 'import { formatRunFailure, isRunFailedError } from "@crewhaus/errors";\n'
       : "";
   const scheduleLanesImport =
-    ir.scheduleLanes !== undefined
-      ? 'import { armScheduleLanes } from "@crewhaus/durable-execution";\n'
-      : "";
+    ir.schedule !== undefined
+      ? 'import { armSchedule } from "@crewhaus/durable-execution";\n'
+      : ir.scheduleLanes !== undefined
+        ? 'import { armScheduleLanes } from "@crewhaus/durable-execution";\n'
+        : "";
 
   const tenantList = ir.tenants
     .map(

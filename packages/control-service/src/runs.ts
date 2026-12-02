@@ -215,6 +215,12 @@ export type CreateRunRequest = {
   readonly work?: string | WorkCreateSpec;
   /** The run this one starts again (`runs.create` with `from`): on its `queued` row. */
   readonly attemptOf?: string;
+  /** A retry Home started on its own: the run's trigger kind is `retry`. Absent, `api`. */
+  readonly triggerKind?: "retry";
+  /** What to do when the run is interrupted (`retry-once`), on its `queued` row. */
+  readonly onInterrupt?: "ask" | "retry-once";
+  /** When a run still queued then is cancelled instead of started (ISO), on its `queued` row. */
+  readonly queuedUntil?: string;
   readonly home: RunHome;
 };
 
@@ -505,6 +511,48 @@ export function withdrawQueued(harnessDir: string, runId: string, receipt: Comma
   removeApiRunInput(harnessDir, runId);
 }
 
+/** What cancelling a queued run came to. */
+export type QueuedCancel =
+  | { readonly kind: "cancelled" }
+  | { readonly kind: "already-started" }
+  | { readonly kind: "failed"; readonly reason: string };
+
+/**
+ * Cancel a queued run nobody started: publish its `run/<id>` claim first (the follower's
+ * claim and a job start's: whoever publishes it first owns the run), then append its
+ * `cancelled` row naming who cancelled it, the command that did (when there is one) and
+ * why (when given). A claim already taken answers `already-started`, and nothing is
+ * written. The caller removes the run's input file and stops a start it holds.
+ *
+ * First consumers: a run's cancel, and the revocation sweep.
+ */
+export function cancelQueuedRun(
+  harnessDir: string,
+  row: RunRow,
+  fields: { readonly by: string; readonly cmd?: string; readonly reason?: string },
+  at: string,
+): QueuedCancel {
+  const ledger = runsLedger(harnessDir);
+  const claimed = publishClaim(ledger, `run/${row.id}`, { pid: process.pid, host: hostname() });
+  if (!claimed.ok) {
+    return claimed.code === "exists"
+      ? { kind: "already-started" }
+      : { kind: "failed", reason: claimed.reason };
+  }
+  const tenant = typeof row["tenant"] === "string" ? row["tenant"] : undefined;
+  const written = append(ledger, {
+    id: row.id,
+    state: "cancelled",
+    at,
+    trigger: row["trigger"] ?? API_TRIGGER,
+    by: fields.by,
+    ...(fields.cmd !== undefined ? { cmd: fields.cmd } : {}),
+    ...(fields.reason !== undefined ? { reason: fields.reason } : {}),
+    ...(tenant !== undefined ? { tenant } : {}),
+  });
+  return written.ok ? { kind: "cancelled" } : { kind: "failed", reason: written.reason };
+}
+
 /**
  * The outcome a cancel answers when the run had already started: `running`, naming the
  * run. Not an error code, so it is written as the receipt's open outcome shape.
@@ -626,7 +674,7 @@ const jobRunAdapter: RunAdapter = {
           // The door it came through: a work item's grant is spent by a run a person
           // started, never by one a service queued.
           trigger: {
-            kind: "api" as const,
+            kind: req.triggerKind ?? ("api" as const),
             ...(item.wi !== undefined ? { workItem: item.wi } : {}),
             via: receipt.via,
           },
@@ -635,6 +683,8 @@ const jobRunAdapter: RunAdapter = {
           ...(receipt.credentialRef !== undefined ? { byCredential: receipt.credentialRef } : {}),
           cmd: receipt.id,
           ...(req.attemptOf !== undefined ? { attemptOf: req.attemptOf } : {}),
+          ...(req.onInterrupt !== undefined ? { onInterrupt: req.onInterrupt } : {}),
+          ...(req.queuedUntil !== undefined ? { queuedUntil: req.queuedUntil } : {}),
         };
         const queued = append(runsLedger(req.harnessDir), row);
         if (!queued.ok) {
@@ -900,36 +950,22 @@ async function cancelPlan(
     return {
       ok: true,
       async effect(receipt) {
-        // The follower's claim, and a job start's: whoever publishes it first owns the run.
-        const claimed = publishClaim(ledger, `run/${req.runId}`, {
-          pid: process.pid,
-          host: hostname(),
-        });
-        if (!claimed.ok) {
-          if (claimed.code === "exists") {
-            return {
-              settle: { state: "rejected", outcome: runningOutcome(req.runId) },
-              value: { run: req.runId, problem: "the run had already started" },
-            };
-          }
+        const cancelled = cancelQueuedRun(
+          req.harnessDir,
+          row,
+          { by: receipt.actor, cmd: receipt.id },
+          at(),
+        );
+        if (cancelled.kind === "already-started") {
           return {
-            settle: { state: "failed", outcome: outcomeOf("unavailable") },
-            value: { run: req.runId, problem: claimed.reason },
+            settle: { state: "rejected", outcome: runningOutcome(req.runId) },
+            value: { run: req.runId, problem: "the run had already started" },
           };
         }
-        const written = append(ledger, {
-          id: req.runId,
-          state: "cancelled",
-          at: at(),
-          trigger: row["trigger"] ?? API_TRIGGER,
-          by: receipt.actor,
-          cmd: receipt.id,
-          ...(tenant !== undefined ? { tenant } : {}),
-        });
-        if (!written.ok) {
+        if (cancelled.kind === "failed") {
           return {
             settle: { state: "failed", outcome: outcomeOf("unavailable") },
-            value: { run: req.runId, problem: written.reason },
+            value: { run: req.runId, problem: cancelled.reason },
           };
         }
         // A start the head holds for this run, still waiting for its turn, gives up its
@@ -1185,6 +1221,9 @@ const managedRunAdapter: RunAdapter = {
           ...(req.subject !== undefined ? { subject: req.subject } : {}),
           ...(item.wi !== undefined ? { workItem: item.wi } : {}),
           ...(req.attemptOf !== undefined ? { attemptOf: req.attemptOf } : {}),
+          ...(req.triggerKind !== undefined ? { triggerKind: req.triggerKind } : {}),
+          ...(req.onInterrupt !== undefined ? { onInterrupt: req.onInterrupt } : {}),
+          ...(req.queuedUntil !== undefined ? { queuedUntil: req.queuedUntil } : {}),
           ...(req.home.now !== undefined ? { now: req.home.now } : {}),
         });
         if (!queued.ok) {
@@ -1324,4 +1363,9 @@ export const RUN_RECONCILERS: Readonly<Record<string, Reconciler>> = {
   "runs.create": reconcileRunCreate,
   "runs.cancel": reconcileRunCancel,
   "runs.resume": reconcileRunResume,
+};
+
+/** The recovery commands' reconcilers: a retry records its run as a create does. */
+export const RECOVERY_RECONCILERS: Readonly<Record<string, Reconciler>> = {
+  "runs.retry": reconcileRunCreate,
 };
