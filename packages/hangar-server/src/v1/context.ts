@@ -26,6 +26,10 @@ export type DaemonStatus =
 
 export type V1Deps = {
   readonly hangarRoot: string;
+  /** Home's installed service: absent, installed, or this Home running as it. */
+  readonly residentState?: () => "absent" | "installed" | "running";
+  /** The OS user Home runs as, for a command line it shows (never a host name). */
+  readonly hostUser?: string;
   /** Where installed plugins live (`~/.crewhaus/plugins`). */
   readonly pluginsDir: string;
   readonly registry: HangarRegistry;

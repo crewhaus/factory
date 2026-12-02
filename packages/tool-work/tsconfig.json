@@ -10,6 +10,7 @@
     { "path": "../continuity-store" },
     { "path": "../control-contract" },
     { "path": "../control-records" },
+    { "path": "../durable-execution" },
     { "path": "../egress-classifier" },
     { "path": "../errors" },
     { "path": "../eval-judge" },

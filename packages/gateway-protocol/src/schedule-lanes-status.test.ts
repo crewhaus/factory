@@ -174,4 +174,43 @@ describe("rendered schedule lanes in /control/v1/status", () => {
     expect(rows).toHaveLength(8);
     for (const row of rows) expect(row.nextDueAt).toBeUndefined();
   });
+
+  test("a lane whose cron has no wake within a year is listed with no next wake, and the others arm", async () => {
+    const control = plane();
+    const now = Date.parse("2029-04-01T00:00:00.000Z");
+    const errors: string[] = [];
+    const arm: typeof armScheduleLanes = (lanes, handlers) =>
+      armScheduleLanes(lanes, {
+        ...handlers,
+        onError: (err, name) => errors.push(`${name}: ${(err as Error).message}`),
+        now: () => now,
+        setTimer: (fn, ms) => ({ fn, ms, cleared: false }),
+        clearTimer: () => {},
+      });
+    const lanes: ReadonlyArray<ScheduleLaneEmit> = [
+      { name: "hourly", kind: "interval", everyMs: 3_600_000, instructions: "tick" },
+      // The next 31 March is 2030's, whose 02:30 Berlin skips.
+      {
+        name: "skipped",
+        kind: "cron",
+        cron: "30 2 31 3 *",
+        timezone: "Europe/Berlin",
+        instructions: "never",
+      },
+    ];
+    const { armed } = runRendered(lanes, control, arm);
+    try {
+      expect(armed).toBeDefined();
+      const rows = await scheduleRows(control);
+      const byLane = new Map(rows.map((row) => [row.lane, row]));
+      expect([...byLane.keys()].sort()).toEqual(["schedule:hourly", "schedule:skipped"]);
+      expect(byLane.get("schedule:hourly")?.nextDueAt).toBe("2029-04-01T01:00:00.000Z");
+      expect(byLane.get("schedule:skipped")?.nextDueAt).toBeUndefined();
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toStartWith("skipped: no next wake:");
+    } finally {
+      armed?.cancel();
+    }
+    // One year-long minute search at arm.
+  }, 60_000);
 });

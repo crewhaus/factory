@@ -219,6 +219,7 @@ export const EXAMPLES: Readonly<Record<string, unknown>> = {
   runCreated: { run: RUN, receipt: RECEIPT },
   runList: list(RUN),
   runResult: { run: mintRunId(), state: "succeeded", sensitivity: "internal" },
+  runRetryRequest: { expect: "interrupted" },
   scopedTokenMintRequest: {
     refs: [`${HRN}/run/${mintRunId()}`],
     acts: ["run.events.read"],

@@ -130,6 +130,7 @@ export {
   type SuspendReason,
 } from "./areas/delegation.js";
 export { AREA_MODULES } from "./areas/index.js";
+export { QUEUE_FOR_DEFAULT, QUEUE_FOR_MAX_MS, QUEUE_FOR_RE, queueForMs } from "./queue-for.js";
 export { RUNTIME_MODULE } from "./areas/runtime.js";
 export {
   BUDGET_CAPABILITY_KEYS,
@@ -144,6 +145,15 @@ export {
   type BudgetRead,
   type BudgetRights,
 } from "./areas/runtime-budget.js";
+export {
+  type AvailabilityStatement,
+  type HarnessAvailability,
+  type HostFactsView,
+  type HostRead,
+  RECOVERY_CAPABILITY_KEYS,
+  RECOVERY_REASON_CODES,
+  type RunRetryRequest,
+} from "./areas/runtime-recovery.js";
 export {
   CORRECTION_SCOPES,
   type CorrectionScope,

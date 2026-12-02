@@ -378,6 +378,10 @@ export type WorkFeedEntry = {
     readonly unit?: string;
   };
   readonly steps?: readonly { readonly title: string; readonly status: string }[];
+  /** A schedule row: the CLI command that does what its button does. */
+  readonly verb?: string;
+  /** A schedule row: the ticks it is about, ISO, newest first. */
+  readonly ticks?: readonly string[];
 };
 
 /** A feed section: its rows, or why it has none. Proposed also groups its rows by basis. */
@@ -385,6 +389,8 @@ export type WorkFeedSection = {
   readonly items?: readonly WorkFeedEntry[];
   /** More rows exist than the section shows. */
   readonly truncated?: boolean;
+  /** What the section could not check, and the command that shows more, when one does. */
+  readonly note?: { readonly reason: string; readonly verb: string | null };
   readonly empty?: WorkFeedEmpty;
   readonly groups?: readonly { readonly basis: WorkBasis; readonly items: readonly string[] }[];
 };

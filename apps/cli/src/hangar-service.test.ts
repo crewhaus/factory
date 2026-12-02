@@ -8,10 +8,12 @@ import {
   type Dirent,
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -22,6 +24,7 @@ import {
   LAUNCHD_LABEL,
   PLIST_MARKER,
   type ServiceDeps,
+  TAKEOVER_LINE,
   UNIT_MARKER,
   WINDOWS_REFUSAL,
   install,
@@ -48,7 +51,8 @@ function treeBytes(dir: string): Map<string, string> {
     }
     for (const entry of entries) {
       const path = join(at, entry.name);
-      if (entry.isDirectory()) walk(path);
+      if (entry.isSymbolicLink()) out.set(path, `link:${readlinkSync(path)}`);
+      else if (entry.isDirectory()) walk(path);
       else out.set(path, readFileSync(path, "latin1"));
     }
   };
@@ -223,6 +227,109 @@ describe("install on macOS", () => {
     expect(r.written).toEqual([]);
   });
 
+  test("a program path that is not absolute is refused on macOS before anything is written or run", async () => {
+    const r = rig({ which: () => "-evil/crewhaus" });
+    const out = await install(r.deps, { yes: true });
+    expect(out.exitCode).toBe(55);
+    expect(out.lines.join("\n")).toContain("The program path");
+    expect(existsSync(plistPath(r.home))).toBe(false);
+    expect(r.ran).toEqual([]);
+    expect(r.receipts).toEqual([]);
+    expect(r.written).toEqual([]);
+  });
+
+  test("a linked resident.log is refused with exit 55; nothing is written or run", async () => {
+    const r = rig();
+    const elsewhere = join(r.home, "elsewhere.log");
+    writeFileSync(elsewhere, "");
+    mkdirSync(join(r.hangarRoot, "service"), { recursive: true });
+    symlinkSync(elsewhere, join(r.hangarRoot, "service", "resident.log"));
+    const before = treeBytes(r.home);
+    const out = await install(r.deps, { yes: true });
+    expect(out.exitCode).toBe(55);
+    expect(out.lines.join("\n")).toContain("resident.log is a link");
+    expect(treeBytes(r.home)).toEqual(before);
+    expect(r.ran).toEqual([]);
+    expect(r.receipts).toEqual([]);
+    expect(r.written).toEqual([]);
+  });
+
+  test("a resident.log with a second name is refused with exit 55; nothing is written or run", async () => {
+    const r = rig();
+    const elsewhere = join(r.home, "profile");
+    writeFileSync(elsewhere, "# shell profile\n");
+    mkdirSync(join(r.hangarRoot, "service"), { recursive: true });
+    linkSync(elsewhere, join(r.hangarRoot, "service", "resident.log"));
+    const before = treeBytes(r.home);
+    const out = await install(r.deps, { yes: true });
+    expect(out.exitCode).toBe(55);
+    expect(out.lines.join("\n")).toContain("resident.log is linked to another file");
+    expect(treeBytes(r.home)).toEqual(before);
+    expect(r.ran).toEqual([]);
+    expect(r.receipts).toEqual([]);
+    expect(r.written).toEqual([]);
+  });
+
+  test("a linked service directory is refused with exit 55; nothing is written or run", async () => {
+    const r = rig();
+    const elsewhere = join(r.home, "elsewhere");
+    mkdirSync(elsewhere, { recursive: true });
+    mkdirSync(r.hangarRoot, { recursive: true });
+    symlinkSync(elsewhere, join(r.hangarRoot, "service"));
+    const before = treeBytes(r.home);
+    const out = await install(r.deps, { yes: true });
+    expect(out.exitCode).toBe(55);
+    expect(out.lines.join("\n")).toContain(`${join(r.hangarRoot, "service")} is a link`);
+    expect(treeBytes(r.home)).toEqual(before);
+    expect(existsSync(plistPath(r.home))).toBe(false);
+    expect(r.ran).toEqual([]);
+    expect(r.receipts).toEqual([]);
+  });
+
+  test("a service directory linked in after the question is refused inside the receipt", async () => {
+    const r = rig({
+      isTty: true,
+      confirm: async () => {
+        const elsewhere = join(r.home, "late");
+        mkdirSync(elsewhere, { recursive: true });
+        mkdirSync(r.hangarRoot, { recursive: true });
+        symlinkSync(elsewhere, join(r.hangarRoot, "service"));
+        return true;
+      },
+    });
+    const out = await install(r.deps, { yes: false });
+    expect(out.exitCode).toBe(1);
+    expect(existsSync(plistPath(r.home))).toBe(false);
+    expect(r.ran).toEqual([]);
+  });
+
+  test("the service directory is created owner-only", async () => {
+    const r = rig();
+    expect((await install(r.deps, { yes: true })).exitCode).toBe(0);
+    const { statSync } = await import("node:fs");
+    expect(statSync(join(r.hangarRoot, "service")).mode & 0o777).toBe(0o700);
+  });
+
+  test("with Home open in a window, install says the service takes over, and exits 0", async () => {
+    const r = rig({
+      readLock: () => ({ pid: 777, mode: "foreground" }),
+      isPidAlive: (pid) => pid === 777,
+    });
+    const out = await install(r.deps, { yes: true });
+    expect(out.exitCode).toBe(0);
+    expect(out.lines).toContain(TAKEOVER_LINE);
+    // A lock with no mode is a window's too; a dead or resident one says nothing.
+    const bare = rig({ readLock: () => ({ pid: 777 }), isPidAlive: () => true });
+    expect((await install(bare.deps, { yes: true })).lines).toContain(TAKEOVER_LINE);
+    const dead = rig({ readLock: () => ({ pid: 777 }), isPidAlive: () => false });
+    expect((await install(dead.deps, { yes: true })).lines).not.toContain(TAKEOVER_LINE);
+    const resident = rig({
+      readLock: () => ({ pid: 777, mode: "resident" }),
+      isPidAlive: () => true,
+    });
+    expect((await install(resident.deps, { yes: true })).lines).not.toContain(TAKEOVER_LINE);
+  });
+
   test("a $ in the program path is written as it is: launchd expands nothing", () => {
     const r = rig({ which: () => "/opt/$HOME/crewhaus" });
     const planned = planInstall(r.deps);
@@ -241,6 +348,7 @@ describe("install on Linux", () => {
     expect(lines[0]).toBe(UNIT_MARKER);
     expect(lines).toContain('ExecStart="/usr/local/bin/crewhaus" hangar serve --resident');
     expect(lines).toContain("Restart=on-failure");
+    expect(lines[lines.indexOf("Restart=on-failure") + 1]).toBe("RestartSec=10");
     expect(lines).toContain("WantedBy=default.target");
     expect(lines).toContain('Environment="PATH=/p 1"');
     expect(lines).toContain('Environment="CHVM_DIR=/c"');
@@ -308,6 +416,13 @@ describe("install on Linux", () => {
   test("a $ in the program path is refused on Linux", async () => {
     await refusedBeforeAnything(
       rig({ platform: "linux", which: () => "/opt/$HOME/crewhaus" }),
+      "The program path",
+    );
+  });
+
+  test("a program path that is not absolute is refused, naming it, before anything is written or run", async () => {
+    await refusedBeforeAnything(
+      rig({ platform: "linux", which: () => "-evil/crewhaus" }),
       "The program path",
     );
   });

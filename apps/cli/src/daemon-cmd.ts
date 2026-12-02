@@ -38,9 +38,11 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
+import { homedir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import type { LocalIdentity } from "@crewhaus/access-control";
 import {
+  type AvailabilityStatement,
   type CommandReceipt,
   EXIT_FOR_ERROR,
   EXIT_FOR_REJECTED_RECEIPT,
@@ -48,8 +50,10 @@ import {
 import {
   assertRunnable,
   ensureDigestKey,
+  readDeployments,
   readDigestKey,
   readHarnessIdentity,
+  readOperatorRecord,
 } from "@crewhaus/control-records";
 import {
   type ControlService,
@@ -58,6 +62,7 @@ import {
   type StartHead,
   admitExplicitStart,
   applyOperatorControl,
+  availabilityOf,
   currentLocalIdentity,
   recordDesired,
   settleStart,
@@ -84,6 +89,7 @@ import {
   type ApiRunInput,
   type Clock,
   type HarnessSupervisor,
+  type HostFacts,
   MANAGER_HOOK_NAMES,
   type ProcessOps,
   buildSpawnPlan,
@@ -99,6 +105,7 @@ import {
   loadEnvChain,
   mergedSpawnEnv,
   readHookRunLog,
+  readHostFacts,
   readLogTail,
   readManagerSettings,
   readRunfile,
@@ -115,6 +122,7 @@ import { createFileBackedRegistry } from "@crewhaus/spec-registry";
 import { hashSpecSource, readBundleSpecStamp } from "./bundle-manifest";
 import { cliAuthorizeActor } from "./control-authority";
 import { envChainLines } from "./env-chain-view";
+import { residentState } from "./hangar-service";
 import { IGNORE_PAUSE_NOTICE, entryRefusalLine } from "./operator-gate";
 import type { CliFamily } from "./verbs";
 import { cliVersion } from "./version";
@@ -126,6 +134,8 @@ export type DaemonCommandResult = {
 };
 
 export type DaemonCommandOptions = {
+  /** This computer's facts for `status` (`readHostFacts` by default); injected by tests. */
+  readonly hostFacts?: () => HostFacts;
   /** Environment the registry, the spawn env, and preflight consult.
    *  Injected by tests; defaults to `process.env`. */
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -1544,6 +1554,60 @@ async function daemonWake(
 // status
 // ---------------------------------------------------------------------------
 
+/**
+ * Where this harness runs, in sentences: its run class, Home's installed service, the
+ * operator's last word, whether its deployment starts on its own, and this computer's
+ * facts, probed now (the status verb is asked for them).
+ */
+function availabilityFor(
+  harness: ResolvedHarness,
+  runClass: string,
+  opts: DaemonCommandOptions,
+): AvailabilityStatement[] {
+  const env = opts.env ?? process.env;
+  let user: string | undefined;
+  try {
+    user = userInfo().username;
+  } catch {
+    user = env["USER"];
+  }
+  const facts = (opts.hostFacts ?? (() => readHostFacts(user !== undefined ? { user } : {})))();
+  const operator = readOperatorRecord(harness.dir);
+  const deployments = readDeployments(harness.dir);
+  const desired =
+    operator.state === "present" &&
+    (operator.record.desired === "running" || operator.record.desired === "stopped")
+      ? operator.record.desired
+      : undefined;
+  const autostart =
+    deployments.state === "present" && deployments.active !== undefined
+      ? deployments.active["autostart"] === true
+      : undefined;
+  const unit = residentState({
+    platform: facts.platform,
+    homedir: env["HOME"] ?? homedir(),
+  }).state;
+  return availabilityOf({
+    runClass,
+    harness: /^[\w./~:-]+$/.test(harness.dir)
+      ? harness.dir
+      : `'${harness.dir.replaceAll("'", "'\\''")}'`,
+    resident: unit,
+    ...(desired !== undefined ? { desired } : {}),
+    ...(autostart !== undefined ? { autostart } : {}),
+    platform: facts.platform,
+    host: {
+      platform: facts.platform,
+      ...(facts.sleeps !== undefined ? { sleeps: facts.sleeps } : {}),
+      ...(facts.suspendEnabled !== undefined ? { suspendEnabled: facts.suspendEnabled } : {}),
+      ...(facts.lingering !== undefined ? { lingering: facts.lingering } : {}),
+      resumeGaps: 0,
+      checkedAt: new Date((opts.clock?.now ?? Date.now)()).toISOString(),
+    },
+    ...(user !== undefined ? { user } : {}),
+  });
+}
+
 async function daemonStatus(
   argv: readonly string[],
   opts: DaemonCommandOptions,
@@ -1600,6 +1664,7 @@ async function daemonStatus(
   const hookRuns = readHookRunLog(harness.dir);
   const freshness = bundleStaleness(harness.dir, harness.target);
   const pins = await registryPinFreshness(harness);
+  const availability = availabilityFor(harness, runClass, opts);
 
   if (args.flags.get("json") === true) {
     return {
@@ -1632,6 +1697,7 @@ async function daemonStatus(
           },
           plan: plan ?? null,
           planError: planError ?? null,
+          availability,
         },
         null,
         2,
@@ -1679,6 +1745,10 @@ async function daemonStatus(
   lines.push(...prepLines(settings, hookRuns, freshness));
   lines.push(...pinLines(pins, alive));
   lines.push(planError !== undefined ? `  plan: ${planError}` : `  would run: ${plan}`);
+  lines.push("  where it runs:");
+  for (const statement of availability) {
+    lines.push(`    ${statement.text}${statement.verb !== null ? ` (${statement.verb})` : ""}`);
+  }
   return { lines, exitCode: 0 };
 }
 

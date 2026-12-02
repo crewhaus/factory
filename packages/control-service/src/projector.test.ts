@@ -273,6 +273,23 @@ describe("the core folds", () => {
     expect(harnessesOfRun(root, a)).toEqual([h.id]);
   });
 
+  test("a retry's attemptOf stays on its run's row after the run moves on", () => {
+    const root = tempDir();
+    const h = harness();
+    const original = mintRunId();
+    const attempt = mintRunId();
+    run(h.dir, original, "interrupted");
+    run(h.dir, attempt, "queued", { attemptOf: original });
+    run(h.dir, attempt, "running");
+    run(h.dir, attempt, "succeeded");
+    const model = readModel(root, h.id, h.dir, RUNS_PROJECTION, NOW);
+    expect(model.state.runs[attempt]?.row).toMatchObject({
+      state: "succeeded",
+      attemptOf: original,
+    });
+    expect(model.state.runs[original]?.row["attemptOf"]).toBeUndefined();
+  });
+
   test("a read folds what lies past the saved cursor, in memory, and writes nothing", async () => {
     const root = tempDir();
     const h = harness();

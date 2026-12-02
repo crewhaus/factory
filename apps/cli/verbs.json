@@ -10497,6 +10497,14 @@
               "takesValue": true
             },
             {
+              "name": "on-interrupt",
+              "takesValue": true
+            },
+            {
+              "name": "queue-for",
+              "takesValue": true
+            },
+            {
               "name": "json",
               "takesValue": false
             }
@@ -10622,6 +10630,18 @@
             },
             {
               "name": "before",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "retry": {
+          "flags": [
+            {
+              "name": "harness",
               "takesValue": true
             },
             {

@@ -3098,3 +3098,42 @@ figure.chart svg {
   overflow-wrap: anywhere;
   word-break: break-all;
 }
+
+/* Stopped short, Where it runs and What you can control: plain lists whose rows stack
+   their words, button and command at any width; a long run id wraps inside its row. */
+.recovery-list,
+.availability-list,
+.controls-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.recovery-item,
+.availability-list > li,
+.controls-list > li {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 8px 0;
+  min-width: 0;
+  border-top: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+.recovery-item:first-child,
+.availability-list > li:first-child,
+.controls-list > li:first-child {
+  border-top: 0;
+}
+.recovery-item > .twin,
+.availability-list > li > .twin,
+.controls-list > li > .twin {
+  align-self: stretch;
+}
+.recovery-run {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.recovery-status:empty {
+  display: none;
+}

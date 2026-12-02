@@ -21,6 +21,9 @@
     "@crewhaus/ir": "workspace:*",
     "@crewhaus/preflight": "workspace:*"
   },
+  "devDependencies": {
+    "@crewhaus/durable-state": "workspace:*"
+  },
   "license": "Apache-2.0",
   "author": {
     "name": "Max Meier",

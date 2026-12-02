@@ -13,12 +13,30 @@ import { capabilityDescriptor } from "./schemas/core.js";
  * Empty until one exists: a `true` cell with no row here fails.
  */
 const SEED_CHECK = "control-service runs.test.ts: each shape that starts a run reads its input";
+const RETRY_CHECK =
+  "control-service runs.test.ts: each shape that starts a run retries one through its adapter";
+const CATCH_UP_CHECK =
+  "compiler schedule-lanes.test.ts: catch_up takes once or skip, on the object and on a lane";
+const DEDUPE_CHANNEL_CHECK =
+  "harness-supervisor spawn-contracts.test.ts: a redelivered webhook id is answered once across a restart";
+const DEDUPE_MANAGED_CHECK =
+  "gateway-server managed-runs.test.ts: two followers claiming at once run it once";
 const TRUTH_TESTS: Readonly<Record<string, string>> = {
   "cli runs.create": SEED_CHECK,
   "workflow runs.create": SEED_CHECK,
   "graph runs.create": SEED_CHECK,
   "managed runs.create": SEED_CHECK,
   "crew runs.create": SEED_CHECK,
+  "cli runs.retry": RETRY_CHECK,
+  "workflow runs.retry": RETRY_CHECK,
+  "graph runs.retry": RETRY_CHECK,
+  "managed runs.retry": RETRY_CHECK,
+  "crew runs.retry": RETRY_CHECK,
+  "channel schedule.catchUp": CATCH_UP_CHECK,
+  "managed schedule.catchUp": CATCH_UP_CHECK,
+  "batch schedule.catchUp": CATCH_UP_CHECK,
+  "channel runs.dedupeAcrossRestart": DEDUPE_CHANNEL_CHECK,
+  "managed runs.dedupeAcrossRestart": DEDUPE_MANAGED_CHECK,
 };
 
 /** The compiler's targets, written apart from the table, minus the three with no run controls. */
@@ -66,8 +84,8 @@ describe("SHAPE_RUN_CONTROLS", () => {
     expect([...RUN_CONTROL_SHAPES].sort()).toEqual(without.sort());
   });
 
-  test("the keys are five of the core's capability keys", () => {
-    expect(RUN_CONTROL_KEYS).toHaveLength(5);
+  test("the keys are eight capability keys", () => {
+    expect(RUN_CONTROL_KEYS).toHaveLength(8);
     for (const key of RUN_CONTROL_KEYS) expect(CAPABILITY_NAMES).toContain(key);
     for (const perBundle of ["runs.ledger", "decisions.consumeChecks", "events.trace"]) {
       expect(RUN_CONTROL_KEYS as readonly string[]).not.toContain(perBundle);

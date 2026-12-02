@@ -139,6 +139,8 @@ export const RUN_SERVED_FIELDS: readonly string[] = deepFreeze([
   "continues",
   "continuedIn",
   "attemptOf",
+  "onInterrupt",
+  "queuedUntil",
   "resumeScope",
   "mode",
   "subjectRef",
@@ -154,8 +156,9 @@ export const RUN_SERVED_FIELDS: readonly string[] = deepFreeze([
 
 /** The declared fields of the run's open objects, each served with only these. */
 export const RUN_SERVED_SUBFIELDS = deepFreeze({
-  trigger: ["kind", "lane", "via", "workItem", "synthetic", "source"],
+  trigger: ["kind", "lane", "via", "workItem", "synthetic", "source", "catchUp"],
   "trigger.source": ["platform", "conversationRef", "messageRef", "senderRef"],
+  "trigger.catchUp": ["missed"],
   cost: ["usdMicros", "unpriced"],
   cause: ["kind", "ref"],
 } as const);

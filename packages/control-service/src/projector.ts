@@ -244,7 +244,9 @@ function stickyMark(
 
 /**
  * `runs`: per run, its newest stateful row (as `runs.get` serves it), the fields its start
- * set, and the sensitivity its rows mark it with. A stateless mark row moves no run.
+ * set, and the sensitivity its rows mark it with. A stateless mark row moves no run. A
+ * retry's link (`attemptOf`), written on its queued row only, is carried onto every later
+ * row of that run.
  */
 export const RUNS_PROJECTION: Projection<RunsState> = {
   name: "runs",
@@ -279,8 +281,11 @@ export const RUNS_PROJECTION: Projection<RunsState> = {
     for (const field of RUN_START_FIELDS) {
       if (item.record[field] !== undefined) start[field] = item.record[field];
     }
+    const row = servedRunRow(item.record);
+    const link = kept?.row["attemptOf"];
+    if (typeof link === "string" && row["attemptOf"] === undefined) row["attemptOf"] = link;
     const entry: RunEntry = {
-      row: servedRunRow(item.record),
+      row,
       ...(Object.keys(start).length > 0 ? { start } : {}),
       ...(marked !== undefined ? { marked } : {}),
     };

@@ -55,3 +55,30 @@ const TWO_LANES = `schedule:
 export const SCHEDULE_LANES_CORPUS: Readonly<Record<string, string>> = Object.freeze(
   withEach(TWO_LANES, "lanes"),
 );
+
+/** A cron object that catches up once, and two lanes, one catching up once and one skipping. */
+const CATCH_UP_OBJECT = `schedule:
+  kind: cron
+  cron: "0 14 * * *"
+  timezone: Europe/Berlin
+  jitter: 30s
+  catch_up: once
+  instructions: Send the daily digest.
+`;
+
+const CATCH_UP_LANES = `schedule:
+  - name: digest
+    kind: cron
+    cron: "0 14 * * *"
+    catch_up: once
+  - name: sweep
+    kind: interval
+    every: 6h
+    catch_up: skip
+`;
+
+/** Channel, managed and batch, each with the catch-up object and the catch-up lanes. */
+export const SCHEDULE_CATCHUP_CORPUS: Readonly<Record<string, string>> = Object.freeze({
+  ...withEach(CATCH_UP_OBJECT, "catchup-object"),
+  ...withEach(CATCH_UP_LANES, "catchup-lanes"),
+});

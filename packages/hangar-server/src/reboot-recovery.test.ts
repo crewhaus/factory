@@ -193,6 +193,93 @@ describe("reboot recovery", () => {
   });
 });
 
+describe("one restart per machine boot", () => {
+  const plantOne = (root: string) => ({
+    restarts: startedHarness(join(root, "restarts"), "restarts"),
+  });
+  /** Boot with the previous report planted where the boot chain reads it. */
+  const bootWith = async (
+    mode: "foreground" | "resident",
+    previous: Record<string, unknown> | undefined,
+    bootedAt: number,
+  ) => {
+    const ids: Record<string, string> = {};
+    const t = bootTestServer({
+      now: () => NOW,
+      hostBootedAt: () => bootedAt,
+      ...(mode === "resident" ? { mode: "resident" as const } : {}),
+      prepare: ({ workspace, hangarRoot }) => {
+        if (previous !== undefined) {
+          put(hangarRoot, RECOVERY_FILE, `${JSON.stringify(previous)}\n`);
+        }
+        const dirs = plantOne(join(workspace, "harnesses"));
+        const registry = openHangarRegistry({
+          root: join(workspace, "registry"),
+          env: { CREWHAUS_WATCHME_ROOT: join(workspace, "watchme") },
+          now: () => NOW,
+          onWarn: () => undefined,
+        });
+        for (const [name, dir] of Object.entries(dirs)) ids[name] = registry.upsert({ dir }).id;
+      },
+    });
+    servers.push(t);
+    await t.server.ready;
+    return { t, ids, report: reportOf(t) };
+  };
+
+  const restartedOf = (report: Record<string, unknown>) =>
+    (report["restarted"] as Array<{ harness: string }>).map((r) => r.harness);
+  const skippedOf = (report: Record<string, unknown>) =>
+    (report["skipped"] as Array<{ harness: string; reason: string }>).map((r) => [
+      r.harness,
+      r.reason,
+    ]);
+
+  test("a second resident boot on the same machine boot starts nothing and says same-boot", async () => {
+    const first = await bootWith("resident", undefined, BOOTED);
+    expect(restartedOf(first.report)).toEqual([first.ids["restarts"]]);
+    expect(first.report["residentBootedAt"]).toBe(iso(BOOTED));
+    // Read from uptime, the same boot can read a few seconds apart.
+    const second = await bootWith("resident", first.report, BOOTED + 2_000);
+    expect(second.report["restarted"]).toEqual([]);
+    expect(skippedOf(second.report)).toEqual([[second.ids["restarts"], "same-boot"]]);
+    expect(second.t.ops?.children ?? []).toHaveLength(0);
+    // A later machine boot restarts it again.
+    const third = await bootWith("resident", second.report, BOOTED + 3_600_000);
+    expect(restartedOf(third.report)).toEqual([third.ids["restarts"]]);
+    expect(third.t.ops?.children).toHaveLength(1);
+  });
+
+  test("a resident boot after only a window's boot on the same machine boot restarts", async () => {
+    const window = await bootWith("foreground", undefined, BOOTED);
+    expect(window.report["residentBootedAt"]).toBeUndefined();
+    const resident = await bootWith("resident", window.report, BOOTED);
+    expect(restartedOf(resident.report)).toEqual([resident.ids["restarts"]]);
+  });
+
+  test("a window's boot in between carries the last resident boot forward", async () => {
+    const first = await bootWith("resident", undefined, BOOTED);
+    // The same machine boot: the window keeps the resident boot, and the service after it
+    // still knows it already ran.
+    const window = await bootWith("foreground", first.report, BOOTED);
+    expect(window.report["residentBootedAt"]).toBe(iso(BOOTED));
+    const again = await bootWith("resident", window.report, BOOTED);
+    expect(skippedOf(again.report)).toEqual([[again.ids["restarts"], "same-boot"]]);
+    // After a reboot, a window that opens first never hides it from the service.
+    const laterWindow = await bootWith("foreground", again.report, BOOTED + 3_600_000);
+    expect(laterWindow.report["residentBootedAt"]).toBe(iso(BOOTED));
+    const afterReboot = await bootWith("resident", laterWindow.report, BOOTED + 3_600_000);
+    expect(restartedOf(afterReboot.report)).toEqual([afterReboot.ids["restarts"]]);
+  });
+
+  test("a report from before the field existed counts its own resident boot", async () => {
+    const first = await bootWith("resident", undefined, BOOTED);
+    const { residentBootedAt: _dropped, ...older } = first.report;
+    const second = await bootWith("resident", older, BOOTED);
+    expect(skippedOf(second.report)).toEqual([[second.ids["restarts"], "same-boot"]]);
+  });
+});
+
 describe("commands accepted before the machine started", () => {
   const plantStart = (dir: string, id: string) => {
     const answer = append(commandsLedgerOf(dir), {

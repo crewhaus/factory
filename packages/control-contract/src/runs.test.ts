@@ -148,6 +148,12 @@ describe("a run's sensitivity marks and served fields", () => {
     expect([...RUN_SERVED_SUBFIELDS["trigger.source"]].sort()).toEqual(
       Object.keys(shapeOf("triggerSource")).sort(),
     );
+    expect([...RUN_SERVED_SUBFIELDS["trigger.catchUp"]]).toEqual(
+      Object.keys(
+        (shapeOf("trigger")["catchUp"] as unknown as { unwrap(): { shape: object } }).unwrap()
+          .shape,
+      ),
+    );
     expect([...RUN_SERVED_SUBFIELDS.cost].sort()).toEqual(Object.keys(shapeOf("runCost")).sort());
     expect([...RUN_SERVED_SUBFIELDS.cause].sort()).toEqual(Object.keys(shapeOf("runCause")).sort());
   });

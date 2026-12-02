@@ -32,6 +32,8 @@ import {
   existsSync,
   fstatSync,
   ftruncateSync,
+  lstatSync,
+  lutimesSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -47,6 +49,7 @@ import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, relative } from "node:path";
 import { CANONICAL_RUN_ID_RE } from "@crewhaus/control-contract";
 import { appendRecord, openRecordFd, readAt } from "@crewhaus/control-records";
+import { machineId } from "./machine-id";
 import { startTimesMatch } from "./process-ops";
 import { type Scrubber, noopScrubber, scrubDeep } from "./scrub";
 import { START_TIME_TOLERANCE_MS } from "./types";
@@ -280,8 +283,15 @@ export type LogPumpOptions = {
   readonly probe?: LeaseProbe;
   /** The pid this pump records as its holder. Default: this process. */
   readonly pid?: number;
-  /** The host this pump records as its holder's. Default: this machine. */
+  /** The host name this pump records as its holder's; informational. Default: `hostname()`. */
   readonly host?: string;
+  /**
+   * This machine's id ({@link machineId}), recorded on the lease and compared with a
+   * lease's own; `null` records none. Default: read once per process.
+   */
+  readonly machine?: string | null;
+  /** The platform whose command-line rules judge a lease. Default: this process's. */
+  readonly platform?: NodeJS.Platform;
   /**
    * The holder's command line as the OS shows it, recorded on the lease so another pump
    * can tell this process from another program that later took its pid. Default:
@@ -319,7 +329,10 @@ export type PumpLease = {
   readonly v: 1;
   readonly pid: number;
   readonly pidStartTimeMs?: number;
+  /** The holder's host name, as it read it then: informational, never compared. */
   readonly host: string;
+  /** The holder's machine ({@link machineId}), when it could be told. */
+  readonly machine?: string;
   readonly at: string;
   /** This pump's own id, so two pumps in one process are told apart. */
   readonly pump: string;
@@ -355,6 +368,15 @@ export const PUMP_LEASE_TORN_GRACE_MS = 60_000;
  * execution's ledger row, which the run's event stream reports.
  */
 export const PUMP_HELD_REPORT_MS = 30_000;
+
+/**
+ * How long a lease recorded on another machine is kept after its holder last refreshed it.
+ * The holder refreshes it (the lease file's modification time) every time it pumps.
+ */
+export const PUMP_LEASE_TTL_MS = 60_000;
+
+/** The pump ids this process minted: a lease naming this process with any other is not one of ours. */
+const MINTED_PUMP_IDS = new Set<string>();
 
 /** The default probe: `kill(pid, 0)` decides life; no start time is known. */
 export const PUMP_LEASE_PROBE: LeaseProbe = {
@@ -432,6 +454,7 @@ export function readPumpLease(lockFile: string): PumpLease | undefined {
   if (typeof pid !== "number" || !Number.isInteger(pid)) return undefined;
   if (typeof r["host"] !== "string" || typeof r["pump"] !== "string") return undefined;
   if (typeof r["at"] !== "string") return undefined;
+  const machine = r["machine"];
   const start = r["pidStartTimeMs"];
   const argv = r["argv"];
   const words =
@@ -445,42 +468,113 @@ export function readPumpLease(lockFile: string): PumpLease | undefined {
     pid,
     ...(typeof start === "number" && Number.isFinite(start) ? { pidStartTimeMs: start } : {}),
     host: r["host"],
+    ...(typeof machine === "string" && machine !== "" ? { machine } : {}),
     at: r["at"],
     pump: r["pump"],
     ...(words !== undefined ? { argv: words } : {}),
   };
 }
 
+/** Who judges a lease, and when. */
+export type LeaseJudge = {
+  /** This machine's id; `undefined` when it cannot be told. Default: {@link machineId}. */
+  readonly machine?: string | undefined;
+  /** This machine's host name, as this process reads it. Default: `hostname()`. */
+  readonly host?: string;
+  /** Now, in epoch ms. Default: `Date.now()`. */
+  readonly now?: number;
+  /** When the lease was last refreshed (its file's modification time). Default: its `at`. */
+  readonly refreshedAt?: number;
+  /**
+   * Since when, by this judge's own clock, the lease file has stayed exactly as it is now
+   * (see {@link LeaseWatch}). Absent when the judge has not watched it.
+   */
+  readonly unchangedSince?: number;
+  readonly toleranceMs?: number;
+  /** The platform whose command-line rules apply. Default: this process's. */
+  readonly platform?: NodeJS.Platform;
+};
+
+/** One sighting of a lease file: which file, how large, and its modification time. */
+export type LeaseSighting = {
+  readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+  /** When this judge first saw the file exactly so, by its own clock. */
+  readonly firstSeenAt: number;
+};
+
 /**
- * Whether a lease may be broken: a lease is kept only while a crewhaus manager provably
- * holds it. That is, the lease names this host; its pid is alive (or the platform would
- * not say); it records the holder's start time and a manager's command line (`crewhaus`
- * or `bun`, then a manager verb, {@link MANAGER_VERBS}); and the process now running
- * under that pid started at that time and runs that command, word for word
- * ({@link commandLineRuns}), as far as the platform can tell. A lease that records no
- * start time or no manager's command line, another host's lease (it cannot be probed from
- * here), a pid that now has another start time, and a pid that now runs another program
- * may all be broken. When the platform would not say the start time or the command line,
- * that check is passed: two live managers must never both write. Its age never frees it:
- * a pump runs as long as its run does.
+ * What one pump has seen of a lease file across its pumps. A holder refreshes its lease
+ * every time it pumps, so a file that stays exactly as it is for {@link PUMP_LEASE_TTL_MS}
+ * of this pump's own clock is not being refreshed, whatever time it records.
+ */
+export type LeaseWatch = { last?: LeaseSighting };
+
+/**
+ * Whether a lease's holder has stopped refreshing it: it records no readable time, a time
+ * ahead of `now` by more than the tolerance (no holder refreshes from the future), a time
+ * older than {@link PUMP_LEASE_TTL_MS}, or the file has stayed unchanged that long by the
+ * judge's own clock.
+ */
+function leaseStale(lease: PumpLease, judge: LeaseJudge, now: number): boolean {
+  const refreshed = judge.refreshedAt ?? Date.parse(lease.at);
+  if (!Number.isFinite(refreshed)) return true;
+  if (refreshed - now > (judge.toleranceMs ?? START_TIME_TOLERANCE_MS)) return true;
+  if (now - refreshed > PUMP_LEASE_TTL_MS) return true;
+  return judge.unchangedSince !== undefined && now - judge.unchangedSince > PUMP_LEASE_TTL_MS;
+}
+
+/**
+ * Whether a lease may be broken.
+ *
+ * A lease recorded on this machine (the same {@link machineId}, or none on either side when
+ * the id cannot be told) is kept only while a crewhaus manager provably holds it: its pid
+ * is alive (or the platform would not say); it records the holder's start time and a
+ * manager's command line (`crewhaus` or `bun`, then a manager verb, {@link MANAGER_VERBS});
+ * the process now running under that pid started at that time and runs that command,
+ * word for word ({@link commandLineRuns}), as far as the platform can tell; and when that
+ * pid is this process, the lease's pump id is one this process minted. When the platform
+ * would not say the start time or the command line, that check is passed: two live
+ * managers must never both write.
+ *
+ * A lease naming this process's pid and this host name is judged here too, whatever
+ * machine it names. A lease naming any other pid is also kept only while its holder
+ * refreshes it: a live pump refreshes it every time it pumps.
+ *
+ * A lease recorded on another machine, or with no machine while this one's id is known,
+ * cannot be probed from here: it is kept until its holder has not refreshed it for
+ * {@link PUMP_LEASE_TTL_MS}, then it may be broken. A pump refreshes its lease every time
+ * it pumps, so a live holder anywhere keeps it. A refresh time ahead of now, or one that
+ * cannot be read, is no refresh.
  */
 export function pumpLeaseUnproven(
   lease: PumpLease,
   probe: LeaseProbe,
-  host: string = hostname(),
-  toleranceMs: number = START_TIME_TOLERANCE_MS,
+  judge: LeaseJudge = {},
 ): boolean {
-  if (lease.host !== host) return true;
+  const machine = "machine" in judge ? judge.machine : machineId();
+  const now = judge.now ?? Date.now();
+  const ours = lease.pid === process.pid && lease.host === (judge.host ?? hostname());
+  const local =
+    ours || (machine !== undefined ? lease.machine === machine : lease.machine === undefined);
+  if (!local) return leaseStale(lease, judge, now);
+  const platform = judge.platform ?? process.platform;
   if (probe.isAlive(lease.pid) === false) return true;
+  if (lease.pid === process.pid && !MINTED_PUMP_IDS.has(lease.pump)) return true;
+  if (lease.pid !== process.pid && leaseStale(lease, judge, now)) return true;
   if (lease.pidStartTimeMs === undefined) return true;
-  const argv = wordsOf(lease.argv ?? []);
-  if (!namesManager(argv)) return true;
+  const argv = wordsOf(lease.argv ?? [], platform);
+  if (!namesManager(argv, platform)) return true;
   const observed = probe.startTimeMs(lease.pid);
-  if (observed !== undefined && !startTimesMatch(observed, lease.pidStartTimeMs, toleranceMs)) {
+  if (
+    observed !== undefined &&
+    !startTimesMatch(observed, lease.pidStartTimeMs, judge.toleranceMs ?? START_TIME_TOLERANCE_MS)
+  ) {
     return true;
   }
   const line = probe.commandLine?.(lease.pid);
-  if (line !== undefined && !commandLineRuns(line, argv)) return true;
+  if (line !== undefined && !commandLineRuns(line, argv, platform)) return true;
   return false;
 }
 
@@ -495,13 +589,46 @@ export const MANAGER_EXECUTABLES: ReadonlySet<string> = new Set([
 /** The CLI verbs whose process supervises runs and pumps their traces. */
 export const MANAGER_VERBS: ReadonlySet<string> = new Set(["hangar", "daemon"]);
 
-/** A command line's words: split on whitespace, each without the quotes a shell or Windows adds. */
-function wordsOf(parts: readonly string[]): string[] {
+/**
+ * Windows command-line tokens: whitespace separates words except inside double quotes, and
+ * the quotes themselves are removed, so `--flag="a b"` and `"C:\x\crewhaus.exe"` are
+ * one word each.
+ */
+function windowsTokens(line: string): string[] {
+  const out: string[] = [];
+  let word = "";
+  let quoted = false;
+  let started = false;
+  for (const ch of line) {
+    if (ch === '"') {
+      quoted = !quoted;
+      started = true;
+    } else if (!quoted && /\s/.test(ch)) {
+      if (started) out.push(word);
+      word = "";
+      started = false;
+    } else {
+      word += ch;
+      started = true;
+    }
+  }
+  if (started) out.push(word);
+  return out;
+}
+
+/**
+ * A command line's words: split on whitespace, each without the quotes a shell adds; on
+ * Windows, quoted spans are read whole first ({@link windowsTokens}).
+ */
+function wordsOf(parts: readonly string[], platform: NodeJS.Platform = process.platform): string[] {
   const out: string[] = [];
   for (const part of parts) {
-    for (const word of part.split(/\s+/)) {
-      const bare = word.replace(/^"+|"+$/g, "");
-      if (bare !== "") out.push(bare);
+    const tokens = platform === "win32" ? windowsTokens(part) : [part];
+    for (const token of tokens) {
+      for (const word of token.split(/\s+/)) {
+        const bare = word.replace(/^"+|"+$/g, "");
+        if (bare !== "") out.push(bare);
+      }
     }
   }
   return out;
@@ -513,10 +640,22 @@ function baseName(word: string): string {
   return parts[parts.length - 1] ?? word;
 }
 
+/**
+ * An executable's name as compared: as it is, and on Windows without case and without a
+ * trailing `.exe`, so `Crewhaus.exe`, `crewhaus.exe` and `crewhaus` are one program there.
+ */
+function exeKey(word: string, platform: NodeJS.Platform): string {
+  return platform === "win32" ? word.toLowerCase().replace(/\.exe$/, "") : word;
+}
+
 /** Whether recorded words name a crewhaus manager: its executable, then a manager verb. */
-function namesManager(argv: readonly string[]): boolean {
+function namesManager(argv: readonly string[], platform: NodeJS.Platform): boolean {
   const [exe, ...rest] = argv;
-  if (exe === undefined || !MANAGER_EXECUTABLES.has(exe)) return false;
+  if (exe === undefined) return false;
+  const known = [...MANAGER_EXECUTABLES].some(
+    (name) => exeKey(name, platform) === exeKey(exe, platform),
+  );
+  if (!known) return false;
   return rest.some((word) => MANAGER_VERBS.has(word));
 }
 
@@ -524,15 +663,20 @@ function namesManager(argv: readonly string[]): boolean {
  * Whether the command line the OS shows runs the recorded words, by whole words: the
  * first recorded word is the name of an observed word (the executable, shown by its
  * path), and the rest follow it as consecutive whole words, the script a Bun-run manager
- * names allowed between the two.
+ * names allowed between the two. On Windows the executable is compared without case and
+ * without a trailing `.exe`, and quoted spans are words.
  */
-export function commandLineRuns(commandLine: string, argv: readonly string[]): boolean {
-  const seen = wordsOf([commandLine]);
-  const words = wordsOf(argv);
+export function commandLineRuns(
+  commandLine: string,
+  argv: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const seen = wordsOf([commandLine], platform);
+  const words = wordsOf(argv, platform);
   const [exe, ...rest] = words;
   if (exe === undefined) return false;
   for (let i = 0; i < seen.length; i++) {
-    if (baseName(seen[i] as string) !== exe) continue;
+    if (exeKey(baseName(seen[i] as string), platform) !== exeKey(exe, platform)) continue;
     if (rest.length === 0) return true;
     for (let j = i + 1; j + rest.length <= seen.length; j++) {
       if (rest.every((word, k) => seen[j + k] === word)) return true;
@@ -543,21 +687,64 @@ export function commandLineRuns(commandLine: string, argv: readonly string[]): b
 
 /**
  * Whether the lease file may be removed: there is none, no live crewhaus manager provably
- * holds it ({@link pumpLeaseUnproven}), or it cannot be read and is older than {@link PUMP_LEASE_TORN_GRACE_MS} (no writer is
- * still writing it).
+ * holds it ({@link pumpLeaseUnproven}), or it cannot be read and no writer is still writing
+ * it (older than {@link PUMP_LEASE_TORN_GRACE_MS}, stamped ahead of now, or unchanged that
+ * long by the caller's clock). `watch`, when given, carries what this caller saw of the
+ * file on its earlier calls ({@link LeaseWatch}).
  */
 export function pumpLeaseBreakable(
   lockFile: string,
   probe: LeaseProbe,
   now: number,
-  host: string = hostname(),
+  judge: Omit<LeaseJudge, "now" | "refreshedAt" | "unchangedSince"> & {
+    readonly watch?: LeaseWatch;
+  } = {},
 ): boolean {
+  const { watch, ...rest } = judge;
   const lease = readPumpLease(lockFile);
-  if (lease !== undefined) return pumpLeaseUnproven(lease, probe, host);
+  let refreshedAt: number | undefined;
+  let unchangedSince: number | undefined;
   try {
-    return now - statSync(lockFile).mtimeMs > PUMP_LEASE_TORN_GRACE_MS;
+    const st = lstatSync(lockFile);
+    refreshedAt = st.mtimeMs;
+    if (watch !== undefined) {
+      const last = watch.last;
+      if (
+        last !== undefined &&
+        last.ino === st.ino &&
+        last.size === st.size &&
+        last.mtimeMs === st.mtimeMs
+      ) {
+        unchangedSince = last.firstSeenAt;
+      } else {
+        watch.last = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, firstSeenAt: now };
+        unchangedSince = now;
+      }
+    }
   } catch {
-    return true;
+    refreshedAt = undefined;
+  }
+  if (lease !== undefined) {
+    return pumpLeaseUnproven(lease, probe, {
+      ...rest,
+      now,
+      ...(refreshedAt !== undefined ? { refreshedAt } : {}),
+      ...(unchangedSince !== undefined ? { unchangedSince } : {}),
+    });
+  }
+  if (refreshedAt === undefined) return true;
+  if (refreshedAt - now > (rest.toleranceMs ?? START_TIME_TOLERANCE_MS)) return true;
+  if (now - refreshedAt > PUMP_LEASE_TORN_GRACE_MS) return true;
+  return unchangedSince !== undefined && now - unchangedSince > PUMP_LEASE_TORN_GRACE_MS;
+}
+
+/** Mark the lease fresh as of `now` (its file's modification time); a failure keeps the last mark. */
+function refreshPumpLease(lockFile: string, now: number): void {
+  try {
+    const at = new Date(now);
+    lutimesSync(lockFile, at, at);
+  } catch {
+    // Refreshed on the next pump.
   }
 }
 
@@ -680,11 +867,13 @@ export type LogPump = {
  * a timer, a watcher, or a test loop.
  *
  * Only the pump that holds the run's lease (`<run>.pump.lock`, an exclusive
- * create naming its pid, start time, command line, host and its own id) appends
- * events and writes the cursor, so two managers over one run never write an event
- * twice. A lease is kept only while a crewhaus manager provably holds it (see
- * {@link pumpLeaseUnproven}). A pump that takes the lease reads the cursor file
- * again first: another pump may have moved it since.
+ * create naming its pid, start time, command line, machine, host and its own id)
+ * appends events and writes the cursor, so two managers over one run never write an
+ * event twice. The holder refreshes the lease every time it pumps. A lease is kept
+ * while a crewhaus manager on this machine provably holds it, and a lease from another
+ * machine until its holder stops refreshing it (see {@link pumpLeaseUnproven}). A pump
+ * that takes the lease reads the cursor file again first: another pump may have moved
+ * it since.
  *
  * Per-token stream events (`model_stream_token`, `tool_stream_chunk`) reach the
  * caller's live feed but are not persisted. The first persisted event of each
@@ -701,11 +890,16 @@ export function createLogPump(options: LogPumpOptions): LogPump {
   const probe = options.probe ?? PUMP_LEASE_PROBE;
   const ownPid = options.pid ?? process.pid;
   const ownHost = options.host ?? hostname();
+  const ownMachine = options.machine === null ? undefined : (options.machine ?? machineId());
+  const platform = options.platform ?? process.platform;
   const ownArgv = (options.argv ?? ownCommandArgv()).slice(0, LEASE_ARGV_MAX);
   const runIndexFile = options.runIndexFile ?? runIndexPathFor(options.eventsFile);
   const indexAt = indexPlace(runIndexFile, options.root);
   const ownId = randomBytes(8).toString("hex");
+  MINTED_PUMP_IDS.add(ownId);
   let held = false;
+  /** What this pump has seen of another holder's lease file across its pumps. */
+  const watch: LeaseWatch = {};
   /** The canonical runs the index already names, read back when the lease is taken. */
   let indexed = new Set<string>();
   let cursor: PumpCursor = readCursor(options.cursorFile) ?? {
@@ -718,7 +912,10 @@ export function createLogPump(options: LogPumpOptions): LogPump {
   const holdLease = (): boolean => {
     if (held) {
       // Still ours? A holder whose lease was broken stops writing at once.
-      if (readPumpLease(lockFile)?.pump === ownId) return true;
+      if (readPumpLease(lockFile)?.pump === ownId) {
+        refreshPumpLease(lockFile, now());
+        return true;
+      }
       held = false;
     }
     // This process's own start comes from its clock; the probe answers for other pids.
@@ -728,12 +925,21 @@ export function createLogPump(options: LogPumpOptions): LogPump {
       pid: ownPid,
       ...(started !== undefined ? { pidStartTimeMs: started } : {}),
       host: ownHost,
+      ...(ownMachine !== undefined ? { machine: ownMachine } : {}),
       at: new Date(now()).toISOString(),
       pump: ownId,
       argv: ownArgv,
     };
     let taken = createPumpLease(lockFile, lease);
-    if (!taken && pumpLeaseBreakable(lockFile, probe, now(), ownHost)) {
+    if (
+      !taken &&
+      pumpLeaseBreakable(lockFile, probe, now(), {
+        machine: ownMachine,
+        host: ownHost,
+        platform,
+        watch,
+      })
+    ) {
       try {
         rmSync(lockFile, { force: true });
       } catch {
@@ -743,6 +949,7 @@ export function createLogPump(options: LogPumpOptions): LogPump {
     }
     if (!taken) return false;
     held = true;
+    refreshPumpLease(lockFile, now());
     // Another pump may have advanced the cursor since this one read it.
     cursor = readCursor(options.cursorFile) ?? cursor;
     indexed = indexedRuns(indexAt, currentEventsBytes());

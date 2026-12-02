@@ -110,9 +110,16 @@ function advisorJobOf(ctx: V1Context, entry: HangarHarnessEntry, itemId: string)
   return { kind, argv, permission: ADVISOR_JOB_PERMISSIONS[kind] ?? "h.job.run" };
 }
 
-/** The permission a choice needs beyond deciding, when it does something more. */
+/**
+ * The permission a choice needs beyond deciding, when it does something more: promoting
+ * deploys, acting on a finding runs its job, and approving or rejecting a paused run
+ * resumes it (as `graphs.resume` does).
+ */
 function extraPermission(ctx: V1Context, found: Found, choice: string): string | undefined {
   if (choice === "promote") return "h.deploy";
+  if (found.item.source.kind === "checkpoint" && (choice === "approve" || choice === "reject")) {
+    return "h.run.submit";
+  }
   if (choice === "act" && found.item.source.kind === "advisor") {
     return advisorJobOf(ctx, found.entry, found.item.source.id)?.permission;
   }
@@ -249,11 +256,18 @@ function depsOf(ctx: V1Context, entry: HangarHarnessEntry): ActDeps {
         };
       }
       const argv = runsResumeArgv(grun, ckpt, decision);
-      return queue(ctx, entry, { kind: RUNS_RESUME_JOB_KIND, argv, needs: [] }, cmd);
+      // The job is checked again when it starts: deciding and resuming are both still
+      // the caller's.
+      return queue(
+        ctx,
+        entry,
+        { kind: RUNS_RESUME_JOB_KIND, argv, needs: ["h.decision.resolve", "h.run.submit"] },
+        cmd,
+      );
     },
     promote: async ({ subject, cmd }) => {
       const move = moveArgv(subject);
-      return queue(ctx, entry, { ...move, needs: ["h.deploy"] }, cmd);
+      return queue(ctx, entry, { ...move, needs: ["h.deploy", "h.decision.resolve"] }, cmd);
     },
   };
 }
@@ -382,6 +396,19 @@ export function attentionActHandlers(find: ItemFinder): Readonly<Record<string, 
       const planned = planResolve({ ...request, choice, ...noteOf(ctx) }, deps);
       const permission = planned.ok ? extraPermission(ctx, found, choice) : undefined;
       if (permission !== undefined) requireOn(ctx, permission, found.entry.id);
+      // A person resumes a paused run, as a person approves a deployment.
+      if (
+        planned.ok &&
+        found.item.source.kind === "checkpoint" &&
+        deps.decisions.principalOf(request.actor, request.dir).service === true
+      ) {
+        throw new V1Error({
+          status: 403,
+          code: "forbidden",
+          reason: "service",
+          message: "A person approves or rejects a paused run.",
+        });
+      }
       return planned;
     }),
     "attention.assign": on("assigned", (ctx, _found, request, deps) =>

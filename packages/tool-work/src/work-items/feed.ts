@@ -22,6 +22,7 @@ import type {
 } from "@crewhaus/control-contract";
 import { foldStates, runsLedger } from "@crewhaus/control-records";
 import type { FoldedWorkItem } from "./fold";
+import { type MissedTickFold, type MissedTickRow, missedTickRows, tickWords } from "./missed-ticks";
 import { openWorkStore } from "./store";
 import { itemViews, viewContext } from "./view";
 
@@ -59,6 +60,10 @@ export type WorkFeedOptions = {
   readonly thredz?: ThredzTasksPort;
   /** Jobs the head is running for the harness. */
   readonly jobs?: () => readonly WorkJob[];
+  /** Scheduled ticks over the last week that did not run, and why; listed under `scheduled`. */
+  readonly missed?: () => MissedTickFold;
+  /** The harness's id, so a command a row shows names it. */
+  readonly harness?: string;
 };
 
 /** At most this many rows per section. */
@@ -236,6 +241,55 @@ const NEEDS_YOU: ReadonlySet<string> = new Set(["proposed", "waiting-approval", 
 const WORKING: ReadonlySet<string> = new Set(["working"]);
 
 /** The Work feed of the harness at `harnessDir`. Writes nothing. */
+/**
+ * The scheduled section: the schedule itself, then each lane's ticks over the last week
+ * that did not run (grouped by why, with the verb that runs the lane now) and each wake
+ * that caught up after the computer slept.
+ */
+function scheduledSection(
+  missed: MissedTickFold | undefined,
+  harness: string | undefined,
+): WorkFeedSection {
+  const rows = missed !== undefined ? missedTickRows(missed, harness) : [];
+  return {
+    items: [
+      {
+        kind: "schedule",
+        id: "schedule",
+        label: "Scheduled work",
+        statusWord: "See the schedule",
+      },
+      ...rows.map((row) => ({
+        kind: "schedule" as const,
+        id: `${row.label}:${row.lane}:${row.ticks[0] ?? ""}`,
+        label: row.text,
+        statusWord: STATUS_WORDS[row.label],
+        trigger: row.lane,
+        verb: row.verb,
+        ticks: [...row.ticks],
+      })),
+    ],
+    ...(missed?.truncated === true ? { truncated: true } : {}),
+    ...(missed?.readCapped !== undefined
+      ? {
+          note: {
+            reason: `Only runs since ${tickWords(missed.readCapped.from)} were read, so earlier ticks aren't checked.`,
+            verb: null,
+          },
+        }
+      : {}),
+  };
+}
+
+/** What happened at a missed tick, in a word for its badge. */
+const STATUS_WORDS: Readonly<Record<MissedTickRow["label"], string>> = {
+  "not-running": "Didn't run",
+  asleep: "Didn't run",
+  paused: "Didn't run",
+  late: "Ran late",
+  "caught-up": "Caught up",
+};
+
 export async function workFeed(harnessDir: string, opts: WorkFeedOptions): Promise<WorkFeed> {
   const store = openWorkStore(harnessDir, { now: opts.now });
   const fold = store.fold();
@@ -313,16 +367,7 @@ export async function workFeed(harnessDir: string, opts: WorkFeedOptions): Promi
       ),
       scheduled:
         opts.schedules === true
-          ? {
-              items: [
-                {
-                  kind: "schedule",
-                  id: "schedule",
-                  label: "Scheduled work",
-                  statusWord: "See the schedule",
-                },
-              ],
-            }
+          ? scheduledSection(opts.missed?.(), opts.harness)
           : empty("no-data", "No scheduled work."),
       delivered: section(deliveredItems, empty("no-data", "Nothing delivered yet.")),
       goals,

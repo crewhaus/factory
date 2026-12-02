@@ -81,9 +81,11 @@ import {
   type OperatorRead,
   assertRunnable,
   intakeVerdict,
+  newestRunRows,
   readOperatorRecord,
   refreshOperatorRecord,
   registerIntakeRoot,
+  runsLedger,
   unregisterIntakeRoot,
   writeHeartbeat,
 } from "@crewhaus/control-records";
@@ -260,9 +262,10 @@ export interface ControlLaneHandle {
   /**
    * ORGANIC fire (the timer's own call). Awaits the tick to completion so
    * `armSchedule`'s re-arm-after-resolve rule keeps holding. A fire while the
-   * previous tick is still running is dropped, not queued.
+   * previous tick is still running is dropped, not queued. A wake that catches up
+   * on missed ticks passes `catchUp`, and its runs' trigger carries it.
    */
-  tick(): Promise<void>;
+  tick(wake?: { readonly catchUp?: { readonly missed: number } }): Promise<void>;
   /**
    * SYNTHETIC fire (an operator poke). Records the marker, starts the tick and
    * returns immediately — the caller answers 202 without waiting for a model
@@ -335,6 +338,11 @@ export interface ControlPlane {
    * `TypeError` for an id outside the lane grammar or one already registered.
    */
   lane(opts: ControlLaneOptions): ControlLaneHandle;
+  /**
+   * When lane `lane` last ran, in epoch ms: the newest run row with that lane's trigger
+   * among the run ledger's newest lines, or `undefined` when none is there. A read.
+   */
+  lastTickAt(lane: string): number | undefined;
   /** Register a read-only timer row (janitor, dream) for `/status`. */
   timer(report: () => ControlTimerReport): void;
   /** Register a drain step. Steps run in registration order. */
@@ -603,13 +611,21 @@ function jsonResponse(body: unknown, status: number, headers?: Record<string, st
  * `schedule:<name>`), marked `synthetic` when an operator woke it. A lane id no
  * scope can name gets none, and the tick still runs.
  */
-function laneScope(lane: string, synthetic: boolean): RunScope {
+function laneScope(
+  lane: string,
+  synthetic: boolean,
+  catchUp?: { readonly missed: number },
+): RunScope {
   const kind = lane.split(":")[0] === "heartbeat" ? "heartbeat" : "schedule";
-  const trigger = { kind, lane, ...(synthetic ? { synthetic: true as const } : {}) } as const;
+  const extra = {
+    ...(synthetic ? { synthetic: true as const } : {}),
+    ...(catchUp !== undefined ? { catchUp: { missed: catchUp.missed } } : {}),
+  };
+  const trigger = { kind, lane, ...extra } as const;
   try {
     return { resumeScope: formatResumeScope({ kind: "lane", id: lane }), trigger };
   } catch {
-    return { trigger: { kind, ...(synthetic ? { synthetic: true as const } : {}) } };
+    return { trigger: { kind, ...extra } };
   }
 }
 
@@ -681,7 +697,10 @@ export function createControlPlane(opts: ControlPlaneOptions): ControlPlane {
      * of the claim — writing the marker, say — is a yield point where exactly
      * that would happen.
      */
-    function start(synthetic?: { reason: string; by: string }): {
+    function start(
+      synthetic?: { reason: string; by: string },
+      catchUp?: { readonly missed: number },
+    ): {
       accepted: boolean;
       sessionId: string;
       done: Promise<void>;
@@ -725,7 +744,7 @@ export function createControlPlane(opts: ControlPlaneOptions): ControlPlane {
           // The tick's runs are started by the lane and resume as the lane.
           // An operator's wake marks the trigger synthetic; its reason and
           // author stay in the marker and the audit record, never in a run row.
-          await runWithScope(laneScope(laneOpts.lane, synthetic !== undefined), () =>
+          await runWithScope(laneScope(laneOpts.lane, synthetic !== undefined, catchUp), () =>
             laneOpts.run({
               sessionId,
               ...(synthetic !== undefined ? { synthetic } : {}),
@@ -746,8 +765,8 @@ export function createControlPlane(opts: ControlPlaneOptions): ControlPlane {
     const handle: ControlLaneHandle = {
       lane: laneOpts.lane,
       busy: () => busy,
-      async tick(): Promise<void> {
-        await start().done;
+      async tick(wake): Promise<void> {
+        await start(undefined, wake?.catchUp).done;
       },
       async wake(args): Promise<{ accepted: boolean; sessionId?: string }> {
         // Sanitized HERE as well as at the router, because this handle is
@@ -1271,6 +1290,19 @@ export function createControlPlane(opts: ControlPlaneOptions): ControlPlane {
 
   return {
     counters,
+    lastTickAt(lane: string): number | undefined {
+      try {
+        for (const row of newestRunRows(runsLedger(cwd)).values()) {
+          const trigger = row["trigger"] as { lane?: unknown } | undefined;
+          if (trigger?.lane !== lane) continue;
+          const at = Date.parse(String(row["at"]));
+          return Number.isFinite(at) ? at : undefined;
+        }
+      } catch {
+        // An unreadable ledger knows no last tick.
+      }
+      return undefined;
+    },
     lane(laneOpts): ControlLaneHandle {
       // One handle per lane id: a second registration would silently take the
       // first one's wakes, so it is a bug in the emitting code.

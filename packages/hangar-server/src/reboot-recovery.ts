@@ -8,6 +8,13 @@
  * active build. Home in a window (`foreground`) restarts nothing: it never starts a
  * daemon it did not start.
  *
+ * The service restarts only once per machine boot. Each report carries the last resident
+ * boot's `hostBootedAt` forward as `residentBootedAt`, whichever mode wrote it, so a window
+ * opened in between never hides a real reboot. A resident boot within
+ * {@link SAME_BOOT_TOLERANCE_MS} of that one (the boot time is read from uptime) is the
+ * same machine boot: every harness that would restart is a `skipped` row, `same-boot`, and
+ * nothing starts.
+ *
  * Both modes write `<hangarRoot>/service/recovery.json` at every boot (0600, written
  * whole): harness ids, counts and reason codes, never a path or an argument.
  */
@@ -25,11 +32,16 @@ export const RECOVERY_FILE = join("service", "recovery.json");
 
 export type HomeMode = "foreground" | "resident";
 
+/** How far apart two readings of one machine boot may be: the boot time comes from uptime. */
+export const SAME_BOOT_TOLERANCE_MS = 60_000;
+
 export type RecoveryReport = {
   readonly v: 1;
   readonly at: string;
   readonly mode: HomeMode;
   readonly hostBootedAt: string;
+  /** The `hostBootedAt` of the last boot in `resident` mode, this one included. */
+  readonly residentBootedAt?: string;
   readonly adopted: number;
   readonly lost: number;
   readonly jobs: number;
@@ -57,15 +69,41 @@ function refusalWords(reason: string): string {
   }
 }
 
+/** The last resident boot a report records, in epoch ms, or `undefined` when there is none. */
+export function lastResidentBoot(report: RecoveryReport | undefined): number | undefined {
+  if (report === undefined) return undefined;
+  const recorded =
+    typeof report.residentBootedAt === "string"
+      ? report.residentBootedAt
+      : report.mode === "resident"
+        ? report.hostBootedAt
+        : undefined;
+  if (recorded === undefined) return undefined;
+  const at = Date.parse(recorded);
+  return Number.isFinite(at) ? at : undefined;
+}
+
+/**
+ * Whether a resident boot at `hostBootedAt` is on the same machine boot as the last
+ * resident boot `previous` records: within {@link SAME_BOOT_TOLERANCE_MS} of it.
+ */
+export function isSameBoot(previous: RecoveryReport | undefined, hostBootedAt: number): boolean {
+  const last = lastResidentBoot(previous);
+  return last !== undefined && Math.abs(hostBootedAt - last) <= SAME_BOOT_TOLERANCE_MS;
+}
+
 /**
  * Start again what a person last started, for the installed service. Each live
  * registered harness is judged once; a start that throws or refuses is a `failed` row.
+ * On the same machine boot (`sameBoot`) nothing starts: each harness that would restart is
+ * a `skipped` row, `same-boot`.
  */
 export async function restartAfterReboot(deps: {
   readonly entries: readonly HangarHarnessEntry[];
   readonly processes: ProcessLayer;
   readonly ops: ProcessOps;
   readonly now: () => number;
+  readonly sameBoot?: boolean;
 }): Promise<RestartOutcome> {
   const restarted: Array<{ harness: string; runId: string }> = [];
   const skipped: Array<{ harness: string; reason: RebootReason }> = [];
@@ -74,6 +112,10 @@ export async function restartAfterReboot(deps: {
     const verdict = rebootVerdict(entry.dir, { ops: deps.ops, now: deps.now() });
     if (!verdict.restart) {
       skipped.push({ harness: entry.id, reason: verdict.reason });
+      continue;
+    }
+    if (deps.sameBoot === true) {
+      skipped.push({ harness: entry.id, reason: "same-boot" });
       continue;
     }
     try {
