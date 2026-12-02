@@ -858,17 +858,12 @@ describe("each rule is checked on its own terms", () => {
       const t = await steward({ repositories: ["app", "web"] });
       // The web rule has the lower id: the pass still charges the rule that covers app.
       const web = ruleOf(await enable(t, { scope: { repositories: ["web"] } }));
-      let app = ruleOf(await enable(t, { scope: { repositories: ["app"] } }));
-      // Ids are not ordered by time: turn the app rule on again until it sorts after web.
-      for (let i = 0; i < 20 && app < web; i += 1) {
-        const revoked = await t.r.service.delegations.revoke(t.harness, {
-          rule: app,
-          actor: OWNER_LOCAL,
-          cmd: mintId("cmd"),
-        });
-        if (!revoked.ok) throw new Error(`revoke: ${revoked.code}: ${revoked.reason}`);
-        app = ruleOf(await enable(t, { scope: { repositories: ["app"] } }));
-      }
+      // An id starts with its time: the app rule is turned on a millisecond later, so it
+      // sorts after web whatever the random part of either id holds.
+      t.r.clock.now += 1;
+      const app = ruleOf(await enable(t, { scope: { repositories: ["app"] } }));
+      expect(typeof web).toBe("string");
+      expect(typeof app).toBe("string");
       expect(web < app).toBe(true);
       await t.raise();
       expect(await apply(t)).toMatchObject({ decided: 1 });
