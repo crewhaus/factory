@@ -102,6 +102,10 @@ export type RunCreateRequest = {
   readonly admission?: "reject" | "queue";
   /** A work item of this harness (`<hrn>/work/<wi>` or `wi_…`) the run serves, or one to create. */
   readonly work?: string | WorkCreateSpec;
+  /** When the run is interrupted: ask a person (default), or retry it once. */
+  readonly onInterrupt?: "ask" | "retry-once";
+  /** How long a queued run may wait (`30m`, `6h`, `2d`; at most `7d`, `24h` by default). */
+  readonly queueFor?: string;
 };
 
 export type DecisionResolveRequest = {
@@ -221,6 +225,10 @@ export type Run = {
   readonly continues?: string;
   readonly continuedIn?: string;
   readonly attemptOf?: string;
+  /** On a queued row: what happens when the run is interrupted. */
+  readonly onInterrupt?: "ask" | "retry-once";
+  /** On a queued row: when a run still queued then is cancelled instead of started. */
+  readonly queuedUntil?: string;
   readonly resumeScope?: string;
   readonly mode?: string;
   /** A keyed digest of the subject: a run row is append-only and never holds the person. */
@@ -236,6 +244,10 @@ export type Run = {
   readonly by?: string;
   /** The managed tenant the run serves: rows of one tenant are read apart from another's. */
   readonly tenant?: string;
+  /** Person refs whose records the run was given: a sensitivity mark, never served. */
+  readonly peopleProjection?: readonly string[];
+  /** Refs of restricted evidence the run read: a sensitivity mark, never served. */
+  readonly restrictedEvidence?: readonly string[];
 };
 
 export type RunCreated = {

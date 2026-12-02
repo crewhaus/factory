@@ -1,8 +1,3 @@
-/**
- * The core's zod schemas, one per shape. Requests are strict: an unknown field is
- * refused. Responses pass unknown fields through, because they only ever gain
- * fields. `type-checks.ts` holds each schema to its type in the main entry.
- */
 import { z } from "zod";
 import {
   APPROVAL_ID_RE,
@@ -20,6 +15,7 @@ import {
   EMPTY_REASONS,
   ENVIRONMENT_NAME_RE,
   ERROR_CODES,
+  EVENT_ID_RE,
   type EventType,
   HARNESS_DISPLAY_STATES,
   HARNESS_ID_RE,
@@ -35,6 +31,7 @@ import {
   REF_MAX_LENGTH,
   ROLES,
   RUN_CAUSE_KINDS,
+  RUN_STREAM_VIEWS,
   type RunState,
   SCOPED_ACTS,
   SESSION_ID_RE,
@@ -54,9 +51,16 @@ import {
   isPermission,
   isRef,
   isStoredActor,
+  isStreamCursor,
   parseLinkSubject,
   parseResumeScope,
 } from "../index.js";
+/**
+ * The core's zod schemas, one per shape. Requests are strict: an unknown field is
+ * refused. Responses pass unknown fields through, because they only ever gain
+ * fields. `type-checks.ts` holds each schema to its type in the main entry.
+ */
+import { QUEUE_FOR_MAX_MS, QUEUE_FOR_RE, queueForMs } from "../queue-for.js";
 
 /** `z.enum` over one of the contract's frozen lists. */
 function oneOf<const T extends readonly [string, ...string[]]>(list: T) {
@@ -103,6 +107,12 @@ export const refString = z.string().refine(isRef, "expected a ref");
 export const storedActor = z.string().refine(isStoredActor, "expected a stored actor");
 
 export const cursorString = z.string().refine(isCursor, "expected a cursor");
+
+/**
+ * A stream frame's id and a stream's resume point: a sealed cursor (a run's, an
+ * execution's or a harness's stream) or a plain one (Home's stream).
+ */
+export const streamCursorString = z.string().refine(isStreamCursor, "expected a stream cursor");
 
 const timestamp = z
   .string()
@@ -217,7 +227,21 @@ export const listQuery = z
   })
   .strict();
 
-export const streamQuery = z.object({ after: cursorString.optional() }).strict();
+export const streamQuery = z.object({ after: streamCursorString.optional() }).strict();
+
+/** A run stream's query: where to resume, and which of `RUN_STREAM_VIEWS` to read. */
+export const runStreamQuery = z
+  .object({
+    after: streamCursorString.optional(),
+    view: z
+      .string()
+      .refine(
+        (name) => RUN_STREAM_VIEWS.some((view) => view.name === name),
+        "expected a run stream view",
+      )
+      .optional(),
+  })
+  .strict();
 
 // ---------------------------------------------------------------------------
 // Runs and receipts
@@ -240,6 +264,7 @@ export const trigger = z
     workItem: workItemId.optional(),
     synthetic: z.literal(true).optional(),
     source: triggerSource.optional(),
+    catchUp: z.object({ missed: count }).passthrough().optional(),
   })
   .passthrough();
 
@@ -261,6 +286,8 @@ export const run = z
     continues: z.string().optional(),
     continuedIn: z.string().optional(),
     attemptOf: z.string().optional(),
+    onInterrupt: z.enum(["ask", "retry-once"]).optional(),
+    queuedUntil: timestamp.optional(),
     resumeScope: resumeScope.optional(),
     mode: z.string().optional(),
     subjectRef: subjectDigest.optional(),
@@ -272,6 +299,9 @@ export const run = z
     cause: runCause.optional(),
     by: storedActor.optional(),
     tenant: z.string().min(1).optional(),
+    // What the run read, as sensitivity marks: never served (`RUN_SENSITIVITY_FIELDS`).
+    peopleProjection: z.array(refString).optional(),
+    restrictedEvidence: z.array(refString).optional(),
   })
   .passthrough();
 
@@ -359,6 +389,14 @@ export const runCreateRequest = z
     admission: z.enum(["reject", "queue"]).default("reject"),
     // A work item of this harness (`<hrn>/work/<wi>` or a bare `wi_` id), or one to create.
     work: z.union([refString, workItemId, workCreateSpec]).optional(),
+    // What happens when the run is interrupted: ask a person (default), or retry it once.
+    onInterrupt: z.enum(["ask", "retry-once"]).optional(),
+    // How long a queued run may wait before it is cancelled: at most 7d, 24h by default.
+    queueFor: z
+      .string()
+      .regex(QUEUE_FOR_RE, "queueFor is a duration like 30m, 6h or 2d")
+      .refine((value) => queueForMs(value) <= QUEUE_FOR_MAX_MS, "queueFor is at most 7d")
+      .optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -369,7 +407,17 @@ export const runCreateRequest = z
         message: "name the run's input or the run to start again (from), not both",
       });
     }
+    if (value.queueFor !== undefined && value.admission !== "queue") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["queueFor"],
+        message: 'queueFor applies only with admission: "queue"',
+      });
+    }
   });
+
+/** A run's own retry: optionally the state the caller saw it in. */
+export const runRetryRequest = z.object({ expect: runState.optional() }).strict();
 
 export const runCreated = z.object({ run, receipt: commandReceipt }).passthrough();
 
@@ -1026,7 +1074,8 @@ export const deviceDecideRequest = z
 export const eventEnvelope = z
   .object({
     v: z.literal(1),
-    id: cursorString,
+    id: streamCursorString,
+    eid: z.string().regex(EVENT_ID_RE).optional(),
     type: z.custom<EventType>(isEventType, "unknown event type"),
     at: timestamp,
     ingestedAt: timestamp,
@@ -1051,7 +1100,7 @@ export const eventEnvelope = z
 
 export const eventFrame = z
   .object({
-    id: cursorString,
+    id: streamCursorString,
     event: z.custom<EventType>(isEventType, "unknown event type"),
     data: eventEnvelope,
   })
@@ -1144,6 +1193,7 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   commandId,
   credentialId,
   cursorString,
+  streamCursorString,
   decisionId,
   deploymentId,
   deviceId,
@@ -1231,6 +1281,7 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   runCost,
   runCreateRequest,
   runCreated,
+  runRetryRequest,
   runList,
   runResult,
   scopedTokenMintRequest,
@@ -1239,6 +1290,7 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   signedOut,
   standingRule,
   streamQuery,
+  runStreamQuery,
   tokenIssued,
   tokenList,
   tokenMintRequest,

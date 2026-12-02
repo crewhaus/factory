@@ -32,12 +32,24 @@ export type WakeSchedule =
       readonly timezone?: string;
       /** Random +/- delay per wake, in ms. Absent → fire exactly on time. */
       readonly jitterMs?: number;
+      /** Ticks missed while nothing was armed: see {@link armSchedule}. Absent → none. */
+      readonly catchUp?: "once" | "skip";
     }
   | {
       readonly kind: "interval";
       readonly everyMs: number;
       readonly jitterMs?: number;
+      readonly catchUp?: "once" | "skip";
     };
+
+/** What one wake is told: set only for the wake that catches up on missed ticks. */
+export type WakeTick = { readonly catchUp?: { readonly missed: number } };
+
+/** A `skip` schedule's timer that fires later than this after its recorded time does not wake. */
+export const CATCH_UP_LATE_MS = 60_000;
+
+/** The most missed ticks one catch-up counts. */
+export const CATCH_UP_MAX_COUNT = 1000;
 
 const MONTH_NAMES: Readonly<Record<string, number>> = {
   jan: 1,
@@ -198,9 +210,22 @@ function wallClock(date: Date, timezone?: string): WallClock {
 const MINUTE_MS = 60_000;
 const CRON_SEARCH_MINUTES = 366 * 24 * 60; // give up after a year without a match
 
+/** How far ahead one {@link nextCronMatch} search looks, in ms. */
+export const CRON_SEARCH_HORIZON_MS = CRON_SEARCH_MINUTES * MINUTE_MS;
+
+/**
+ * A cron has no match within {@link CRON_SEARCH_HORIZON_MS} of where the search began:
+ * every time it names falls in an hour its time zone skips, say. {@link armSchedule}
+ * leaves such a schedule with no next wake and searches again later; it never throws it.
+ */
+export class NoWakeError extends Error {
+  override readonly name = "NoWakeError";
+}
+
 /**
  * The next `Date` strictly after `from` at which `cron` fires, evaluated in
- * `timezone` (UTC when absent). Minute-granularity search; a 6-field cron's
+ * `timezone` (UTC when absent); a {@link NoWakeError} when none falls within a year.
+ * Minute-granularity search; a 6-field cron's
  * leading seconds field picks the smallest matching second inside the
  * matched minute. Standard day-of-month / day-of-week rule: when BOTH are
  * restricted the match is their UNION; when one is `*` the other decides.
@@ -246,7 +271,7 @@ export function nextCronMatch(cron: string, from: Date, timezone?: string): Date
     }
     t = new Date(t.getTime() + MINUTE_MS);
   }
-  throw new Error(`cron "${cron}" produced no wake within a year`);
+  throw new NoWakeError(`no next wake: cron "${cron}" matches no time within a year`);
 }
 
 /**
@@ -270,9 +295,47 @@ export function nextWakeDelayMs(
   return Math.max(0, Math.round(base + jitter));
 }
 
+/**
+ * How many times `schedule` was due after `lastMs` and up to `nowMs`, at most
+ * {@link CATCH_UP_MAX_COUNT}: interval ticks by `everyMs`, cron ticks by
+ * {@link nextCronMatch} in the schedule's time zone (jitter aside). A cron with no
+ * further match counts what it found.
+ */
+export function missedTicks(schedule: WakeSchedule, lastMs: number, nowMs: number): number {
+  if (!(nowMs > lastMs)) return 0;
+  if (schedule.kind === "interval") {
+    return schedule.everyMs > 0
+      ? Math.min(CATCH_UP_MAX_COUNT, Math.floor((nowMs - lastMs) / schedule.everyMs))
+      : 0;
+  }
+  let count = 0;
+  let cursor = lastMs;
+  while (count < CATCH_UP_MAX_COUNT) {
+    let next: number;
+    try {
+      next = nextCronMatch(schedule.cron, new Date(cursor), schedule.timezone).getTime();
+    } catch (err) {
+      if (err instanceof NoWakeError) break;
+      throw err;
+    }
+    if (next > nowMs) break;
+    count += 1;
+    cursor = next;
+  }
+  return count;
+}
+
 export interface ArmScheduleHandlers {
-  /** Runs on every wake; awaited so overlapping ticks can't stack. */
-  readonly onWake: () => void | Promise<void>;
+  /**
+   * Runs on every wake; awaited so overlapping ticks can't stack. The wake that
+   * catches up on missed ticks is told how many (`tick.catchUp.missed`).
+   */
+  readonly onWake: (tick?: WakeTick) => void | Promise<void>;
+  /**
+   * When this schedule last woke, in epoch ms, or `undefined` when that is not known:
+   * read once, at arm, by a `catchUp: "once"` schedule.
+   */
+  readonly lastWakeAt?: () => number | undefined;
   /** A thrown `onWake` lands here instead of crashing the scheduler. */
   readonly onError?: (err: unknown) => void;
   readonly now?: () => number;
@@ -308,6 +371,20 @@ const MAX_TIMER_MS = 2_147_483_647;
  * daemon's shutdown path calls, and `nextAt()` is the next wake's recorded
  * fire time, so reading it does no schedule arithmetic. No single timer is
  * set for longer than {@link MAX_TIMER_MS}.
+ *
+ * A cron with no wake within a year ({@link NoWakeError}), at arm or at any
+ * re-arm, leaves the loop armed with no next wake: `nextAt()` is `undefined`,
+ * `onError` hears the reason once, and the loop waits out
+ * {@link CRON_SEARCH_HORIZON_MS} (in timer-sized parts) and searches again. No
+ * re-arm ever rejects. A time zone the runtime does not know still throws at arm.
+ *
+ * `catchUp` decides what ticks missed while nothing was armed come to:
+ *
+ * | `catchUp` | At arm | A timer that fires late |
+ * |---|---|---|
+ * | absent | the next due time, nothing for ticks missed | it wakes once |
+ * | `once` | when `lastWakeAt()` is known and at least one tick fell after it, one wake at once, told `catchUp.missed` ({@link missedTicks}); then the next due time | it wakes once |
+ * | `skip` | the next due time | more than {@link CATCH_UP_LATE_MS} after its recorded time, it re-arms without waking |
  */
 export function armSchedule(schedule: WakeSchedule, handlers: ArmScheduleHandlers): ArmedSchedule {
   const now = handlers.now ?? Date.now;
@@ -319,6 +396,45 @@ export function armSchedule(schedule: WakeSchedule, handlers: ArmScheduleHandler
   let cancelled = false;
   let handle: unknown;
   let nextAtMs: number | undefined;
+  /** Whether `onError` has heard that no wake can be computed, since the last wake was. */
+  let noWakeSaid = false;
+
+  // Wait until `at`, in timer-sized parts, then search for the next wake again.
+  const searchAgainAt = (at: number): void => {
+    const remaining = at - now();
+    const part = Math.min(Math.max(remaining, 0), MAX_TIMER_MS);
+    handle = setTimer(() => {
+      if (cancelled) return;
+      if (at - now() > 0) {
+        searchAgainAt(at);
+        return;
+      }
+      rearm();
+    }, part);
+  };
+
+  // Re-arm from inside a timer or a finished wake: a failure here reaches `onError`,
+  // never an unhandled rejection.
+  const rearm = (): void => {
+    try {
+      scheduleNext();
+    } catch (err) {
+      handlers.onError?.(err);
+    }
+  };
+
+  // One wake, then the next due time.
+  const fire = (tick?: WakeTick): void => {
+    nextAtMs = undefined;
+    void (async () => {
+      try {
+        await (tick !== undefined ? handlers.onWake(tick) : handlers.onWake());
+      } catch (err) {
+        handlers.onError?.(err);
+      }
+      rearm();
+    })();
+  };
 
   // Wait `ms` toward the recorded `nextAtMs`. A wait longer than one timer
   // holds is set in parts: when a part ends before `nextAtMs`, the next part
@@ -334,27 +450,52 @@ export function armSchedule(schedule: WakeSchedule, handlers: ArmScheduleHandler
           return;
         }
       }
-      nextAtMs = undefined;
-      void (async () => {
-        try {
-          await handlers.onWake();
-        } catch (err) {
-          handlers.onError?.(err);
-        }
-        scheduleNext();
-      })();
+      if (
+        schedule.catchUp === "skip" &&
+        nextAtMs !== undefined &&
+        now() - nextAtMs > CATCH_UP_LATE_MS
+      ) {
+        nextAtMs = undefined;
+        rearm();
+        return;
+      }
+      fire();
     }, part);
   };
 
   const scheduleNext = (): void => {
     if (cancelled) return;
     const from = now();
-    const delay = nextWakeDelayMs(schedule, from, rand);
+    let delay: number;
+    try {
+      delay = nextWakeDelayMs(schedule, from, rand);
+    } catch (err) {
+      if (!(err instanceof NoWakeError)) throw err;
+      nextAtMs = undefined;
+      if (!noWakeSaid) {
+        noWakeSaid = true;
+        handlers.onError?.(err);
+      }
+      searchAgainAt(from + CRON_SEARCH_HORIZON_MS);
+      return;
+    }
+    noWakeSaid = false;
     nextAtMs = from + delay;
     waitFor(delay);
   };
 
-  scheduleNext();
+  const last = schedule.catchUp === "once" ? handlers.lastWakeAt?.() : undefined;
+  const missed =
+    last !== undefined && Number.isFinite(last) ? missedTicks(schedule, last, now()) : 0;
+  if (missed > 0) {
+    nextAtMs = now();
+    handle = setTimer(() => {
+      if (cancelled) return;
+      fire({ catchUp: { missed } });
+    }, 0);
+  } else {
+    scheduleNext();
+  }
   return {
     cancel(): void {
       cancelled = true;
@@ -372,7 +513,9 @@ export type WakeScheduleLane = WakeSchedule & { readonly name: string };
 
 export interface ArmScheduleLanesHandlers {
   /** Runs on every wake of lane `name`; awaited so that lane's ticks can't stack. */
-  readonly onWake: (name: string) => void | Promise<void>;
+  readonly onWake: (name: string, tick?: WakeTick) => void | Promise<void>;
+  /** When lane `name` last woke ({@link ArmScheduleHandlers.lastWakeAt}). */
+  readonly lastWakeAt?: (name: string) => number | undefined;
   /** A thrown `onWake` lands here, with the lane's name, instead of crashing the scheduler. */
   readonly onError?: (err: unknown, name: string) => void;
   readonly now?: () => number;
@@ -406,9 +549,11 @@ const MAX_SCHEDULE_LANES = 8;
  * eight, an empty name or a repeated one: the name is how a wake is
  * dispatched, so two lanes may not share one. The lane-name grammar itself is
  * the spec's and the control contract's. Lanes arm in order; when arming one
- * throws (a time zone or cron it cannot schedule), every lane already armed is
+ * throws (a time zone it does not know), every lane already armed is
  * cancelled and the same error is rethrown, so nothing stays armed and no
- * later lane is armed. `cancel()` cancels every lane and is idempotent;
+ * later lane is armed. A lane whose cron has no wake within a year is not a
+ * throw: it stays armed with no next wake ({@link armSchedule}), its
+ * `onError` hears why once, and every other lane arms as usual. `cancel()` cancels every lane and is idempotent;
  * `nextAt(name)` is that lane's recorded next fire time.
  */
 export function armScheduleLanes(
@@ -439,7 +584,11 @@ export function armScheduleLanes(
       armed.set(
         name,
         armSchedule(lane, {
-          onWake: () => handlers.onWake(name),
+          onWake: (tick) =>
+            tick !== undefined ? handlers.onWake(name, tick) : handlers.onWake(name),
+          ...(handlers.lastWakeAt !== undefined
+            ? { lastWakeAt: () => handlers.lastWakeAt?.(name) }
+            : {}),
           onError: (err) => handlers.onError?.(err, name),
           ...(handlers.now !== undefined ? { now: handlers.now } : {}),
           ...(handlers.rand !== undefined ? { rand: handlers.rand } : {}),

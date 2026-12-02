@@ -42,6 +42,8 @@ import {
   createPendingApprovalStore,
   foldReadOnly,
 } from "@crewhaus/session-store";
+import { planRerun } from "./rerun";
+import { type RetryRequest, planRetry } from "./retry";
 import {
   HOME_RUN_TENANT,
   RUN_ADAPTER_SHAPES,
@@ -92,7 +94,7 @@ function starter(answer: StartResult = { ok: true, runId: "run_0000000000000001"
 /** Submit a planned run command as a head does: refused before acceptance, or its receipt. */
 async function submit<T>(
   r: Rig,
-  kind: "runs.create" | "runs.cancel" | "runs.resume",
+  kind: "runs.create" | "runs.cancel" | "runs.resume" | "runs.retry",
   runId: string,
   plan: RunPlan<T>,
   who: { readonly actor?: string; readonly credentialRef?: string } = {},
@@ -530,6 +532,190 @@ describe("starting a run", () => {
       state: "queued",
       by: actor,
       byCredential: credentialRef,
+    });
+  });
+
+  describe("starting a recorded run again", () => {
+    const offline = {
+      status: async () => ({ ok: false, code: "unreachable", status: 0, reason: "down" }),
+    } as unknown as ControlClient;
+    const home: RunHome = {
+      controlClient: offline,
+      controlTarget: (harnessDir) => ({ harnessDir }),
+      now: () => NOW,
+    };
+    /** A managed run that ended `state`, with its request kept or not. */
+    function endedRun(r: Rig, state: string, kept = true): string {
+      const id = mintRunId();
+      plant(r.harness, { id, state: "queued", tenant: HOME_RUN_TENANT, by: "sys:test" });
+      plant(r.harness, { id, state: "running", tenant: HOME_RUN_TENANT });
+      plant(r.harness, { id, state, tenant: HOME_RUN_TENANT });
+      if (kept) {
+        const dir = join(r.harness, controlPaths(r.harness).inputsDir);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(
+          join(dir, `${id}.json`),
+          `${JSON.stringify({ v: 1, run: id, input: "Summarise." })}\n`,
+        );
+      }
+      return id;
+    }
+    const retryOf = (r: Rig, runId: string, more: Partial<RetryRequest> = {}) =>
+      planRetry({
+        harnessDir: r.harness,
+        harness: HRN,
+        target: "managed",
+        runId,
+        newRunId: mintRunId(),
+        envVars: {},
+        now: NOW,
+        home,
+        ...more,
+      });
+
+    test("runs.create with from queues the new run through queueManagedRun with attemptOf, and so does runs.retry", async () => {
+      const r = rig();
+      stamp(r.harness, "0.9.0", "daemon.ts");
+      const old = endedRun(r, "interrupted");
+      const again = mintRunId();
+      const rerun = planRerun(r.harness, old, { mode: "create-from", envVars: {}, now: NOW });
+      expect(rerun.ok).toBe(true);
+      const created = await submit(
+        r,
+        "runs.create",
+        again,
+        await runAdapterFor("managed").createRun({
+          harnessDir: r.harness,
+          harness: HRN,
+          target: "managed",
+          runId: again,
+          input: rerun.ok ? rerun.input : "",
+          admission: "queue",
+          attemptOf: old,
+          home,
+        }),
+      );
+      expect(created.receipt?.state).toBe("succeeded");
+      expect(runRows(r.harness, again)).toEqual([
+        expect.objectContaining({
+          state: "queued",
+          attemptOf: old,
+          trigger: { kind: "api", via: "cli" },
+        }),
+      ]);
+      // A retry: one new queued row carrying attemptOf, its input copied, a receipt of its own.
+      const second = endedRun(r, "failed");
+      const plan = await retryOf(r, second);
+      const retried = await submit(r, "runs.retry", second, plan);
+      expect(retried.receipt?.state).toBe("succeeded");
+      expect(retried.receipt?.kind).toBe("runs.retry");
+      const newRun = (retried.value as { run?: { id?: string } } | undefined)?.run?.id as string;
+      expect(runRows(r.harness, newRun)).toEqual([
+        expect.objectContaining({ state: "queued", attemptOf: second }),
+      ]);
+      expect(inputsOf(r.harness)).toContain(`${newRun}.json`);
+    });
+
+    test("each shape that starts a run retries one through its adapter", async () => {
+      let retried = 0;
+      for (const shape of RUN_CONTROL_SHAPES) {
+        const cell = (SHAPE_RUN_CONTROLS[shape] as Record<string, CapabilityDescriptor>)[
+          "runs.retry"
+        ];
+        if (cell?.supported !== true) continue;
+        const r = rig();
+        const s = starter();
+        stamp(
+          r.harness,
+          "0.9.0",
+          shape === "managed" || shape === "crew" ? "daemon.ts" : "agent.ts",
+        );
+        const old = endedRun(r, "interrupted");
+        const plan = await planRetry({
+          harnessDir: r.harness,
+          harness: HRN,
+          target: shape,
+          runId: old,
+          newRunId: mintRunId(),
+          envVars: {},
+          now: NOW,
+          home: shape === "managed" ? home : { ...s.home, now: () => NOW },
+        });
+        const done = await submit(r, "runs.retry", old, plan);
+        expect([shape, done.refusal ?? done.receipt?.state]).toEqual([shape, "succeeded"]);
+        const attempts = rowsOf(runsLedger(r.harness)).filter((row) => row["attemptOf"] === old);
+        expect([shape, attempts.length]).toEqual([shape, 1]);
+        retried += 1;
+      }
+      expect(retried).toBe(5);
+    });
+
+    test("a retry Home starts on its own is triggered as a retry, and carries no onInterrupt", async () => {
+      const r = rig();
+      stamp(r.harness, "0.9.0", "daemon.ts");
+      const old = endedRun(r, "interrupted");
+      const retried = await submit(
+        r,
+        "runs.retry",
+        old,
+        await retryOf(r, old, { automatic: true }),
+      );
+      const newRun = (retried.value as { run?: { id?: string } } | undefined)?.run?.id as string;
+      const [queued] = runRows(r.harness, newRun);
+      expect(queued?.["trigger"]).toEqual({ kind: "retry", via: "cli" });
+      expect(queued?.["attemptOf"]).toBe(old);
+      expect("onInterrupt" in (queued ?? {})).toBe(false);
+    });
+
+    test("two retries of one run at once start one run; the other names the attempt", async () => {
+      const r = rig();
+      stamp(r.harness, "0.9.0", "daemon.ts");
+      const old = endedRun(r, "interrupted");
+      const [a, b] = await Promise.all([retryOf(r, old), retryOf(r, old)]);
+      const answers = await Promise.all([
+        submit(r, "runs.retry", old, a),
+        submit(r, "runs.retry", old, b),
+      ]);
+      const started = answers.filter((answer) => answer.receipt?.state === "succeeded");
+      const refused = answers.filter((answer) => answer.receipt?.state === "rejected");
+      expect(started).toHaveLength(1);
+      expect(refused).toHaveLength(1);
+      const winner = (started[0]?.value as { run?: { id?: string } }).run?.id;
+      expect((refused[0]?.value as { attempt?: string }).attempt).toBe(winner);
+      expect(refused[0]?.receipt?.outcome?.code).toBe("conflict");
+      const attempts = rowsOf(runsLedger(r.harness)).filter((row) => row["attemptOf"] === old);
+      expect(attempts).toHaveLength(1);
+    });
+
+    test("only an interrupted or failed run is retried, a kept request is needed, and the state seen must hold", async () => {
+      const r = rig();
+      stamp(r.harness, "0.9.0", "daemon.ts");
+      const done = endedRun(r, "succeeded");
+      const ok = await retryOf(r, done);
+      expect(ok.ok ? undefined : ok.refusal).toMatchObject({
+        code: "conflict",
+        current: "succeeded",
+        verb: `crewhaus runs create ${HRN} --from ${done}`,
+      });
+      const lost = endedRun(r, "interrupted", false);
+      const gone = await retryOf(r, lost);
+      expect(gone.ok ? undefined : gone.refusal).toMatchObject({
+        code: "conflict",
+        message: "This run's request was not kept: start new work.",
+        verb: `crewhaus runs create ${HRN} --input-file <path>`,
+      });
+      const seen = endedRun(r, "failed");
+      const moved = await retryOf(r, seen, { expect: "interrupted" });
+      expect(moved.ok ? undefined : moved.refusal).toMatchObject({
+        code: "precondition_failed",
+        current: "failed",
+      });
+      const unknown = await retryOf(r, mintRunId());
+      expect(unknown.ok ? undefined : unknown.refusal.code).toBe("not_found");
+      // Nothing was claimed or queued by a refusal.
+      expect(rowsOf(runsLedger(r.harness)).some((row) => row["attemptOf"] !== undefined)).toBe(
+        false,
+      );
     });
   });
 

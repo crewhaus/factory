@@ -6,7 +6,7 @@
  * | System | File | Loaded with |
  * |---|---|---|
  * | macOS | `~/Library/LaunchAgents/ai.crewhaus.hangar.plist` (`RunAtLoad`, `KeepAlive {SuccessfulExit: false}`) | `launchctl bootstrap gui/<uid>` |
- * | Linux | `~/.config/systemd/user/crewhaus-hangar.service` (`Restart=on-failure`) | `systemctl --user enable --now` |
+ * | Linux | `~/.config/systemd/user/crewhaus-hangar.service` (`Restart=on-failure`, `RestartSec=10`) | `systemctl --user enable --now` |
  * | Windows | — | refused: not available yet |
  *
  * The unit runs `<program> hangar serve --resident`, where the program is the chvm shim
@@ -16,8 +16,11 @@
  * and the commands it runs, then asks (`--yes` for scripts; with no terminal and no
  * `--yes` it writes nothing). It refuses, before building any file, a PATH,
  * `CREWHAUS_HANGAR_ROOT`, `CHVM_DIR`, program path or Home directory holding a control
- * character (a line break, a tab, …), and on Linux a program path holding `$`; the log
- * paths after systemd's `append:` are written as they are. A unit file it did not write
+ * character (a line break, a tab, …), a program path that is not absolute, and on Linux
+ * a program path holding `$`; the log paths after systemd's `append:` are written as they
+ * are. It also refuses, before showing anything, a `service/` directory or
+ * `service/resident.log` that is a link or not what it should be, and creates
+ * `service/` owner-only inside Home's directory. A unit file it did not write
  * (no marker line) is never overwritten or removed. Uninstall stops the unit, removes only
  * the file it wrote and leaves every other file. Both are recorded as a receipt in Home's
  * ledger.
@@ -26,11 +29,20 @@
  * lookup, command runner, output and confirmation are all injected, and every command
  * line comes from a closed vocabulary, never from what a person typed.
  */
-import { constants, accessSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  constants,
+  accessSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
 import { resolveInside } from "@crewhaus/harness-supervisor";
+import { ensureDirContained } from "@crewhaus/tool-safety/fs";
 
 /** The first line of every unit file this verb writes, after any XML header. */
 export const PLIST_MARKER = "<!-- written by crewhaus hangar install -->";
@@ -73,7 +85,16 @@ export type ServiceDeps = {
     kind: "legacy.hangarInstall" | "legacy.hangarUninstall",
     effect: () => Promise<boolean>,
   ) => Promise<ReceiptAnswer>;
+  /** Home's lock as it is now (its pid and mode), or `undefined` when there is none. */
+  readonly readLock?: () =>
+    | { readonly pid: number; readonly mode?: "resident" | "foreground" }
+    | undefined;
+  /** Whether a pid is a live process; consulted only with {@link readLock}. */
+  readonly isPidAlive?: (pid: number) => boolean;
 };
+
+/** Said after an install while Home is open in a window. */
+export const TAKEOVER_LINE = "The service takes over once the open Home window closes.";
 
 export type ServiceResult = { readonly lines: readonly string[]; readonly exitCode: number };
 
@@ -201,6 +222,7 @@ export function systemdContent(
     "[Service]",
     `ExecStart=${quoted(program)} hangar serve --resident`,
     "Restart=on-failure",
+    "RestartSec=10",
     ...env.map(([name, value]) => `Environment=${quoted(`${name}=${value}`)}`),
     // systemd.exec `append:path` takes the path as written: it is not unquoted, so it is
     // never quoted here.
@@ -233,7 +255,8 @@ const holdsControlCharacter = (value: string): boolean => {
 /**
  * Why a value cannot go in the service file as written, or `undefined` when every one
  * can: an environment value the unit carries (named by its variable), Home's directory or
- * the program path holding a control character, or on Linux a program path holding `$`.
+ * the program path holding a control character, a program path that is not absolute, or
+ * on Linux a program path holding `$`.
  */
 export function serviceValueRefusal(
   platform: NodeJS.Platform,
@@ -257,6 +280,13 @@ export function serviceValueRefusal(
         `${named} holds a line break or another control character, so it cannot go in the service file. Set it without one, then run this again.`,
       );
     }
+  }
+  // The service starts with no working directory of its own and reads its first word as
+  // the program, so only an absolute path names one program and never an option.
+  if (!isAbsolute(program)) {
+    return refuse(
+      `The program path ${JSON.stringify(program)} is not absolute, so the service could not tell which program to run. Install crewhaus with chvm (\`npm i -g @crewhaus/chvm\`, then \`chvm install\`), then run this again.`,
+    );
   }
   // systemd.service "Command lines": the program to run is never a variable, and `$`
   // is expanded in its arguments, so a program path holding one cannot be written as is.
@@ -366,6 +396,50 @@ async function askFirst(
 
 const commandLine = (argv: readonly string[]): string => argv.join(" ");
 
+/**
+ * Why the service's log directory cannot be used as it is, or `undefined`: `service/`
+ * under Home's directory must be a real directory (or absent), and `resident.log` in it a
+ * regular file with no other name (or absent), both owned by this user, so the unit's
+ * output never lands anywhere else.
+ */
+export function serviceLogRefusal(hangarRoot: string): ServiceResult | undefined {
+  const dir = join(hangarRoot, "service");
+  const log = join(dir, "resident.log");
+  const refuse = (line: string): ServiceResult => ({
+    lines: [line],
+    exitCode: EXIT_FOR_ERROR.invalid,
+  });
+  for (const [path, want] of [
+    [dir, "a directory"],
+    [log, "a regular file"],
+  ] as const) {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(path);
+    } catch {
+      return undefined;
+    }
+    const fits = want === "a directory" ? st.isDirectory() : st.isFile();
+    if (!fits) {
+      return refuse(
+        `${path} is ${st.isSymbolicLink() ? "a link" : `not ${want}`}, so the service's output cannot go there. Move it aside, then run this again.`,
+      );
+    }
+    const uid = process.getuid?.();
+    if (want === "a regular file" && st.nlink > 1) {
+      return refuse(
+        `${path} is linked to another file, so the service's output cannot go there. Move it aside, then run this again.`,
+      );
+    }
+    if (uid !== undefined && st.uid !== uid) {
+      return refuse(
+        `${path} belongs to another user, so the service's output cannot go there. Move it aside, then run this again.`,
+      );
+    }
+  }
+  return undefined;
+}
+
 /** `crewhaus hangar install [--yes]`. */
 export async function install(
   deps: ServiceDeps,
@@ -374,6 +448,8 @@ export async function install(
   const planned = planInstall(deps);
   if (!planned.ok) return planned.result;
   const { plan } = planned;
+  const logRefused = serviceLogRefusal(deps.hangarRoot);
+  if (logRefused !== undefined) return logRefused;
   const lines: string[] = [];
   let existing: string | undefined;
   try {
@@ -415,7 +491,14 @@ export async function install(
   const answer = await deps.receipt("legacy.hangarInstall", async () => {
     try {
       mkdirSync(dirname(plan.unitPath), { recursive: true });
-      mkdirSync(join(deps.hangarRoot, "service"), { recursive: true, mode: 0o700 });
+      mkdirSync(deps.hangarRoot, { recursive: true, mode: 0o700 });
+      const logDir = ensureDirContained(deps.hangarRoot, "service", {
+        mode: 0o700,
+        symlinks: "refuse",
+      });
+      if (!logDir.ok) throw new Error(logDir.reason);
+      const logRefusedNow = serviceLogRefusal(deps.hangarRoot);
+      if (logRefusedNow !== undefined) throw new Error(logRefusedNow.lines.join(" "));
       writeFileSync(plan.unitPath, plan.content, { mode: 0o644 });
     } catch (err) {
       ran.push(
@@ -444,8 +527,12 @@ export async function install(
     lines.push(`The service is not running. Recorded as ${answer.id}.`);
     return { lines, exitCode: 1 };
   }
+  const lock = deps.readLock?.();
+  const windowOpen =
+    lock !== undefined && lock.mode !== "resident" && (deps.isPidAlive?.(lock.pid) ?? false);
   lines.push(
     "Installed: Home now starts when you sign in and keeps running with no window open.",
+    ...(windowOpen ? [TAKEOVER_LINE] : []),
     ...plan.after,
     `Recorded as ${answer.id}. Remove it with \`crewhaus hangar uninstall\`.`,
   );

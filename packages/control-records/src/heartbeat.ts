@@ -70,25 +70,34 @@ export function writeHeartbeat(harnessDir: string, beat: Heartbeat): HeartbeatWr
   }
 }
 
+/** What a read of the beat found. */
+export type HeartbeatRead =
+  | { readonly state: "absent" }
+  | { readonly state: "present"; readonly beat: Partial<Heartbeat> }
+  | { readonly state: "unreadable" };
+
 /**
  * The last beat, read tolerantly: contained in the harness, at most 16 KiB, a link at the
  * leaf refused. Each field is kept only when it has its type, so a beat from an older
- * daemon (one with no `operatorUnreadable`, say) reads as far as it goes. `undefined` when
- * there is no beat, or it is not a JSON object. Creates nothing.
+ * daemon (one with no `operatorUnreadable`, say) reads as far as it goes. No file is
+ * `absent`; a link, an oversize, cut-short or non-UTF-8 file, or one that is not a JSON
+ * object, is `unreadable`: something is there that cannot be read as a beat. Creates
+ * nothing.
  *
  * First consumers: Home's overview and its projector.
  */
-export function readHeartbeat(harnessDir: string): Partial<Heartbeat> | undefined {
+export function readHeartbeat(harnessDir: string): HeartbeatRead {
   let read: ReturnType<typeof readRecordFile>;
   try {
     read = readRecordFile(harnessDir, controlPaths(harnessDir).heartbeatFile, HEARTBEAT_MAX_BYTES);
   } catch {
-    return undefined;
+    return { state: "unreadable" };
   }
-  if (!read.ok || read.truncated) return undefined;
+  if (!read.ok) return read.code === "not-found" ? { state: "absent" } : { state: "unreadable" };
+  if (read.truncated) return { state: "unreadable" };
   const text = decodeStrict(read.bytes);
   const body = text === undefined ? undefined : parseObject(text);
-  if (body === undefined) return undefined;
+  if (body === undefined) return { state: "unreadable" };
   const out: Record<string, unknown> = {};
   if (body["v"] === 1) out["v"] = 1;
   for (const key of ["pid", "activeRuns"] as const) {
@@ -102,5 +111,5 @@ export function readHeartbeat(harnessDir: string): Partial<Heartbeat> | undefine
   for (const key of ["paused", "disabled", "operatorUnreadable", "runLedger"] as const) {
     if (typeof body[key] === "boolean") out[key] = body[key];
   }
-  return out as Partial<Heartbeat>;
+  return { state: "present", beat: out as Partial<Heartbeat> };
 }

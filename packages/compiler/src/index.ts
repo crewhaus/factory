@@ -632,9 +632,9 @@ const ACCEPTED_BUT_UNWIRED: Readonly<Partial<Record<Spec["target"], ReadonlyArra
       unwired("observability", "crew", "the crew bundle renders none of its settings", "0.9.0"),
     ],
     // Loop contract 0.4 (Batch F) — the `schedule:` block is now emit-WIRED on
-    // channel/managed/batch: each daemon arms its wake loop (channel + batch via
-    // durable-execution's `armSchedule`, managed via its per-tenant
-    // setInterval/cron wake in `renderScheduleWake`), so — per this table's
+    // channel/managed/batch: each daemon arms its wake loop with durable-execution's
+    // `armSchedule` (managed's per-tenant fan-out is the tick body its
+    // `renderScheduleWake` registers), so — per this table's
     // delete-when-wired contract — schedule carries NO accepted-but-unwired row
     // on any shape, in either form (the object, or the list of named lanes each
     // daemon arms with `armScheduleLanes`, #514). channel + managed have no other

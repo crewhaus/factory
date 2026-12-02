@@ -128,3 +128,17 @@ emitter appends `, policy: <JSON literal>` inside its `approvals: { store, surfa
 carries it. `authority.present.digests.json` pins nine shapes and a cli spec with tools, and
 `authority.present.ir.json` that cli spec's lowered permissions, key order included. A spec that declares neither
 key compiles to the same bytes, so no other digest moves.
+
+**Managed schedule object form on the shared scheduler — `managed`'s `daemon.ts` only.** The managed daemon's
+`schedule:` object arms with durable-execution's `armSchedule`, as channel and batch do: `__scheduleSpec` is one
+JSON wake literal, the `schedule` lane's `nextDueAt` reads `__schedule?.nextAt()`, the armed line is one JSON
+string, and shutdown and drain call `__schedule?.cancel()`. A cron is read in its declared `timezone` (UTC when none
+is declared) and a wait of any length wakes once at its recorded time. Moved: `schedule-object.digests.json`
+(managed-cron and managed-interval `daemon.ts`). No other digest moves.
+
+**Schedule catch-up — new pins only.** `catch_up: once | skip` on the `schedule:` object and on each lane lowers to
+`catchUp` after `jitterMs`, and every daemon's wake literal (one control-codegen `wakeScheduleLiteral`) carries it.
+With it declared, the single lane's `armSchedule` handlers pass the wake to `tick(__wake)` and read
+`lastWakeAt: () => __control.lastTickAt("schedule")`, and the lanes' `armScheduleLanes` handlers do the same per
+lane. `schedule-catchup.present.digests.json` pins channel, managed and batch in both forms. A spec without
+`catch_up` compiles to the same bytes, so no other digest moves.

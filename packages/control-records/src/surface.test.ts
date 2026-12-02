@@ -52,7 +52,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan really reads the sources", () => {
-    expect(SOURCES.length).toBe(29);
+    expect(SOURCES.length).toBe(30);
     expect(imports.length).toBeGreaterThan(40);
     expect(imports.some((i) => i.path === "node:fs")).toBe(true);
     expect(imports.some((i) => i.path === "@crewhaus/tool-safety/fs")).toBe(true);
@@ -100,12 +100,13 @@ describe("what the sources import", () => {
 });
 
 describe("what the package exports", () => {
-  test("only the two counting seams leave through the entry point", () => {
+  test("only the three counting seams leave through the entry point", () => {
     const names = Object.keys(api);
     expect(names.length).toBeGreaterThan(20);
-    // Home's read-model and stream tests count the opens a read makes and roll a segment;
-    // every other seam stays internal.
+    // Home's read-model and stream tests count the opens a read makes, the digests and
+    // event ids a batch makes, and roll a segment; every other seam stays internal.
     expect(names.filter((name) => name.startsWith("_")).sort()).toEqual([
+      "_setEventIdTapForTest",
       "_setIoTapForTest",
       "_setRollBytesForTest",
     ]);
@@ -139,6 +140,7 @@ describe("what the package exports", () => {
         "keepFleetSegments",
         "positionsAtEnd",
         "projectionRel",
+        "homeProjectionRel",
         "readFleetState",
         "readHeartbeat",
         "readIndexRecord",
@@ -176,6 +178,13 @@ describe("what the package exports", () => {
         "CHANNEL_SENDER_LABEL",
         "newestRunRows",
         "RUN_ROW_PAGE_LINES",
+        "RUN_MARK_REFS_MAX",
+        "recordRunSensitivity",
+        "_setEventIdTapForTest",
+        "eventIdOf",
+        "lineDigestOf",
+        "sourcePathOf",
+        "positionsAtEndChecked",
         "settleUnstartedRun",
         "assertRunnable",
         "casAppend",

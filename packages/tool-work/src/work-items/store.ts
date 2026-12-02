@@ -146,6 +146,13 @@ export type WorkPatch = {
 };
 
 export type WorkTransition = {
+  /**
+   * The revision the caller showed. Given, a move from any other revision is refused
+   * `stale_revision`, and an accept's or a reopen's line records it: each endorses the
+   * revision its line names, and only that one. An accept or a reopen that adds a note must
+   * give it.
+   */
+  readonly expect?: number;
   readonly outcome?: WorkCloseOutcome;
   readonly reasonCode?: string;
   readonly supersededBy?: string;
@@ -160,7 +167,7 @@ export type WorkApply = {
   /** An edit of the item's fields, at the revision the caller read. */
   readonly edit?: Omit<WorkPatch, "note">;
   readonly deliver?: { readonly kind: WorkDeliveryKind; readonly ref: string };
-  readonly close?: WorkTransition & { readonly outcome: WorkCloseOutcome };
+  readonly close?: Omit<WorkTransition, "expect"> & { readonly outcome: WorkCloseOutcome };
 };
 
 /** The owner's accept policy, from `tool_config.work.accept`. */
@@ -446,6 +453,11 @@ function deliveryProblem(delivery: {
 
 /** The problem with a move's options themselves, before any state is read. */
 function transitionInputProblem(opts: WorkTransition): WorkRefusal | undefined {
+  if (opts.expect !== undefined && !(Number.isSafeInteger(opts.expect) && opts.expect >= 1)) {
+    return refusal("invalid", "invalid_field", "expect is the revision you read: 1 or more.", {
+      field: "expect",
+    });
+  }
   if (opts.note !== undefined) {
     const p = textProblem("note", opts.note, NOTE_MAX);
     if (p !== undefined) return p;
@@ -1075,12 +1087,12 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
             })();
       if (!written.ok || !written.wrote) return written;
       // The owner's accept policy: a listed kind is accepted by the runtime, except a
-      // feature or a speculative proposal of any kind with no observed evidence this
-      // harness's records hold (never the proposing run itself), which waits for a person.
+      // feature or a speculative proposal of any kind, which it accepts only when observed
+      // evidence quotes a person's own message exactly, from a run a person started outside
+      // the proposer's family (`verifiedObservedEvidence`); else it waits for a person.
       const accept = opts.policy?.accept ?? [];
       const needsObserved = input.kind === "feature" || input.basis === "speculative";
       const verified = (): boolean => {
-        const folded = foldWork(harnessDir);
         const proposer =
           opts.proposer === undefined
             ? actor.run !== undefined
@@ -1090,7 +1102,6 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
         return verifiedObservedEvidence(assessment, {
           harnessDir,
           ...(proposer !== undefined ? { proposer } : {}),
-          ...(folded.ok ? { fold: folded } : {}),
         });
       };
       if (accept.includes(input.kind) && (!needsObserved || verified())) {
@@ -1234,6 +1245,26 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
       return locked(wi, (item, fold) => {
         const moved = moveDecision(item, to, opts, actor, rule, fold);
         if ("ok" in moved) return moved;
+        if (opts.expect !== undefined && opts.expect !== item.rev) {
+          return refusal(
+            "precondition_failed",
+            "stale_revision",
+            `This item is at revision ${item.rev}; read it again before you change it.`,
+            { current: item.rev },
+          );
+        }
+        // An accept or a reopen names the revision it endorses; one that writes a note must
+        // say which revision the note is added to, or the note's revision would name text no
+        // one saw.
+        const endorses = moved.move === "accept" || moved.move === "reopen";
+        if (endorses && opts.note !== undefined && opts.expect === undefined) {
+          return refusal(
+            "invalid",
+            "invalid_field",
+            `${moved.move === "accept" ? "An accept" : "A reopen"} with a note names the revision you read (expect).`,
+            { field: "expect" },
+          );
+        }
         let revision: WorkRevision | undefined;
         if (opts.note !== undefined) {
           const current = readRevision(wi, item.rev);
@@ -1260,7 +1291,15 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
         }
         return {
           ...(revision !== undefined ? { revision } : {}),
-          line: moveLine(wi, to, moved, opts, actor, rule, revision?.rev),
+          line: moveLine(
+            wi,
+            to,
+            moved,
+            opts,
+            actor,
+            rule,
+            revision?.rev ?? (endorses ? opts.expect : undefined),
+          ),
         };
       });
     },

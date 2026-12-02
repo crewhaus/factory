@@ -127,6 +127,8 @@ export class SqliteDedupStore implements DedupStore {
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly rememberTx: (key: string) => boolean;
+  /** Finalized on close, so the database file is released at once (Windows holds it until then). */
+  private readonly statements: ReadonlyArray<{ finalize(): void }>;
   private closed = false;
 
   constructor(opts: SqliteDedupStoreOptions) {
@@ -147,6 +149,7 @@ export class SqliteDedupStore implements DedupStore {
       return r.changes === 0; // 0 changes = row existed = already seen
     });
     this.rememberTx = (key) => tx.immediate(key) as boolean;
+    this.statements = [prune, insert];
   }
 
   async remember(key: string): Promise<boolean> {
@@ -160,6 +163,7 @@ export class SqliteDedupStore implements DedupStore {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    for (const statement of this.statements) statement.finalize();
     this.db.close();
   }
 }

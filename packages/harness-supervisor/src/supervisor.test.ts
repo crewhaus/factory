@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_CODES } from "@crewhaus/errors";
 import { buildReport } from "@crewhaus/preflight";
 import type { GateDecision, GateOptions } from "./gate";
+import { machineId } from "./machine-id";
 import { createPortLedger } from "./ports";
 import type { PrepareOutcome, PrepareRunner } from "./prepare";
 import type { ProcessOps } from "./process-ops";
@@ -1474,9 +1475,22 @@ describe("liveChild", () => {
 });
 
 describe("a pump lease another process holds", () => {
-  /** A live manager elsewhere holds the run's lease, provably. */
-  function heldElsewhere(h: Harness, runId: string): void {
+  /**
+   * Another live manager on this machine holds the run's lease, provably. It recorded
+   * another host name, as a laptop's name changes between networks: the machine decides.
+   * The answer refreshes the lease as that manager does each time it pumps.
+   */
+  function heldElsewhere(h: Harness, runId: string): () => void {
     h.ops.register(4242, 1_000, "crewhaus hangar");
+    const lock = runPumpLockPath(h.dir, runId);
+    const refresh = (): void => {
+      const at = new Date(h.clock.now());
+      try {
+        utimesSync(lock, at, at);
+      } catch {
+        // Gone: the other manager let it go.
+      }
+    };
     writeFileSync(
       runPumpLockPath(h.dir, runId),
       JSON.stringify({
@@ -1484,11 +1498,14 @@ describe("a pump lease another process holds", () => {
         pid: 4242,
         pidStartTimeMs: 1_000,
         argv: ["crewhaus", "hangar"],
-        host: hostname(),
+        host: `${hostname()}-2.local`,
+        ...(machineId() !== undefined ? { machine: machineId() } : {}),
         at: new Date(h.clock.now()).toISOString(),
         pump: "elsewhere",
       }),
     );
+    refresh();
+    return refresh;
   }
   const captureOf = (h: Harness, runId: string) =>
     readRunLedger(h.dir).find((row) => row.runId === runId);
@@ -1498,13 +1515,16 @@ describe("a pump lease another process holds", () => {
     const h = setup("channel", { warn: (line) => warnings.push(line) });
     await h.supervisor.start();
     const runId = readRunfile(h.dir)?.runId as string;
-    heldElsewhere(h, runId);
+    const refresh = heldElsewhere(h, runId);
     h.ops.last()?.writeLog(`${JSON.stringify({ kind: "turn_end", runId: "run_x" })}\n`);
     h.clock.advance(PUMP_HELD_REPORT_MS - 500);
+    refresh();
     expect(captureOf(h, runId)?.traceCapture).toBeUndefined();
     expect(warnings.filter((w) => w.includes("pump lease"))).toEqual([]);
     h.clock.advance(1_000);
+    refresh();
     h.clock.advance(PUMP_HELD_REPORT_MS);
+    refresh();
     expect(warnings.filter((w) => w.includes("pump lease"))).toHaveLength(1);
     expect(captureOf(h, runId)).toMatchObject({ traceCapture: "held-elsewhere" });
     expect(typeof captureOf(h, runId)?.traceCaptureSince).toBe("string");
@@ -1514,6 +1534,38 @@ describe("a pump lease another process holds", () => {
     expect(captureOf(h, runId)).toMatchObject({ traceCapture: "captured" });
     expect(replayRunEvents(runEventsPath(h.dir, runId)).map((e) => e["kind"])).toEqual([
       "turn_end",
+    ]);
+  });
+
+  test("a run ledger that cannot be written when the lease comes back stops nothing: capture goes on", async () => {
+    const warnings: string[] = [];
+    const h = setup("channel", { warn: (line) => warnings.push(line) });
+    await h.supervisor.start();
+    const runId = readRunfile(h.dir)?.runId as string;
+    const refresh = heldElsewhere(h, runId);
+    h.clock.advance(PUMP_HELD_REPORT_MS + 1_000);
+    refresh();
+    h.clock.advance(PUMP_HELD_REPORT_MS);
+    refresh();
+    expect(captureOf(h, runId)).toMatchObject({ traceCapture: "held-elsewhere" });
+    // The ledger's name is now a folder: every append to it fails with EISDIR.
+    const ledger = join(runDir(h.dir), "runs.jsonl");
+    rmSync(ledger);
+    mkdirSync(ledger);
+    rmSync(runPumpLockPath(h.dir, runId));
+    h.ops
+      .last()
+      ?.writeLog(
+        `${JSON.stringify({ kind: "turn_end", runId: "run_x", sessionId: "sess_0123456789abcdef" })}\n`,
+      );
+    expect(() => h.clock.advance(250)).not.toThrow();
+    expect(warnings.some((w) => w.includes("not recorded") && w.includes("EISDIR"))).toBe(true);
+    h.ops.last()?.writeLog(`${JSON.stringify({ kind: "turn_end", runId: "run_y" })}\n`);
+    expect(() => h.clock.advance(250)).not.toThrow();
+    expect(() => h.clock.advance(250)).not.toThrow();
+    expect(replayRunEvents(runEventsPath(h.dir, runId)).map((e) => e["runId"])).toEqual([
+      "run_x",
+      "run_y",
     ]);
   });
 

@@ -55,6 +55,7 @@ export const workEvidence = z
     label: oneOf(EVIDENCE_LABELS),
     kind: oneOf(EVIDENCE_KINDS),
     ref: z.string().min(1).max(500).optional(),
+    quote: z.string().min(1).max(500).optional(),
     note: shortText,
     observedAt: timestamp.optional(),
     ingestedAt: timestamp.optional(),
@@ -114,6 +115,10 @@ export const workUpdateRequest = z
     note: note.optional(),
   })
   .strict();
+
+export const workAcceptRequest = z.object({ expect: revision }).strict();
+
+export const workReopenRequest = z.object({ expect: revision }).strict();
 
 export const workDeclineRequest = z
   .object({
@@ -254,6 +259,8 @@ const feedEntry = z
       .passthrough()
       .optional(),
     steps: z.array(z.object({ title: z.string(), status: z.string() }).passthrough()).optional(),
+    verb: z.string().optional(),
+    ticks: z.array(z.string()).optional(),
   })
   .passthrough();
 
@@ -261,6 +268,7 @@ const feedSection = z
   .object({
     items: z.array(feedEntry).optional(),
     truncated: z.boolean().optional(),
+    note: z.object({ reason: z.string(), verb: z.string().nullable() }).passthrough().optional(),
     empty: feedEmpty.optional(),
     groups: z
       .array(z.object({ basis: oneOf(WORK_BASES), items: z.array(z.string()) }).passthrough())
@@ -290,6 +298,7 @@ export const workAnswer = z
 export { workCreateSpec };
 
 export const WORK_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
+  workAcceptRequest,
   workAdoptRequest,
   workAnswer,
   workAssessment,
@@ -302,5 +311,6 @@ export const WORK_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   workItemDetail,
   workList,
   workRankRequest,
+  workReopenRequest,
   workUpdateRequest,
 };

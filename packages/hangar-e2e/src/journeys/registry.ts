@@ -17,6 +17,7 @@ import { inspectLarge } from "./inspect-large.journey";
 import { inspectReplay } from "./inspect-replay.journey";
 import { inspectRoles } from "./inspect-roles.journey";
 import { inspectWhy } from "./inspect-why.journey";
+import { interruptedRetry } from "./interrupted-retry.journey";
 import { invite } from "./invite.journey";
 import type { Journey } from "./journey";
 import { keyboardTour } from "./keyboard-tour.journey";
@@ -36,6 +37,7 @@ import { specReadOnly } from "./spec-read-only.journey";
 import { stewardDeliversPr } from "./steward-delivers-pr.journey";
 import { thredzProxy } from "./thredz-proxy.journey";
 import { untrustedMarkup } from "./untrusted-markup.journey";
+import { whereItRuns } from "./where-it-runs.journey";
 
 export const JOURNEYS: readonly Journey[] = [
   sessionSelfTest,
@@ -74,4 +76,6 @@ export const JOURNEYS: readonly Journey[] = [
   inspectChannelRun,
   inspectLarge,
   inspectEvalProof,
+  interruptedRetry,
+  whereItRuns,
 ];

@@ -65,6 +65,29 @@ describe("the assessment's shape", () => {
     expect(refused).toMatchObject({ ok: false, field: "assessment.evidence.0.ref" });
   });
 
+  test("a quote is kept exactly as written, names the message it is from, and is capped", () => {
+    const words = "  I copy every row by hand, Tuesdays.  ";
+    const ref = "session:sess_0123456789abcdef#3";
+    const kept = parse({
+      problem: "x",
+      evidence: [{ ...REPORTED, label: "observed", kind: "observed-usage", ref, quote: words }],
+      counterEvidence: [],
+    });
+    expect(kept.evidence[0]?.quote).toBe(words);
+    const at = (evidence: Record<string, unknown>) => {
+      const refused = parseAssessment(
+        { problem: "x", evidence: [evidence], counterEvidence: [] },
+        NOW,
+      );
+      return refused.ok ? "ok" : refused.field;
+    };
+    expect(at({ ...GUESS, quote: words })).toBe("assessment.evidence.0.quote");
+    expect(at({ ...REPORTED, quote: "y".repeat(501) })).toBe("assessment.evidence.0.quote");
+    expect(at({ ...REPORTED, quote: "   " })).toBe("assessment.evidence.0.quote");
+    expect(at({ ...REPORTED, quote: 7 })).toBe("assessment.evidence.0.quote");
+    expect(at({ ...REPORTED, quote: "y".repeat(500) })).toBe("ok");
+  });
+
   test("unknown keys, levels out of range and empty problems are refused, naming the field", () => {
     const bad: readonly [unknown, string][] = [
       [{ problem: "x", evidence: [], counterEvidence: [], score: 9 }, "assessment.score"],

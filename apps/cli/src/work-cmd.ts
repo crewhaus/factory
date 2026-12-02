@@ -9,7 +9,9 @@
  * | `show <wi>` | one item: what's asked, done when, why, notes, runs, history |
  * | `add --title <t> [--goal-file <p>] [--kind <k>] [--parent <wi>] [--priority 1-4] [--start]` | an item, up next |
  * | `edit <wi> --expect <rev> [--title …] [--goal-file …] [--kind …] [--priority …] [--note <text>]` | an edit, guarded by the revision read |
- * | `accept` · `reopen` · `cancel` · `start <wi>` | the lifecycle; `cancel` also cancels its runs |
+ * | `accept <wi> --expect <rev>` | accepts a proposal at the revision read, and endorses that one |
+ * | `reopen <wi> --expect <rev>` | reopens a closed item at the revision read, and endorses that one |
+ * | `cancel` · `start <wi>` | the lifecycle; `cancel` also cancels its runs |
  * | `decline <wi> --reason <code> [--note <text>]` | declines a proposal |
  * | `rank <wi> --above <wi> --scope item\|similar\|all` | puts an item ahead of another |
  * | `adopt --from continuity-goal:<id> \| github-issue:<owner>/<repo>#<n>` | one item per source; a repeat names the item it opened |
@@ -87,10 +89,10 @@ export const CLI_FAMILY = {
     show: { flags: COMMON },
     add: { flags: { ...COMMON, ...FIELDS, start: "boolean" } },
     edit: { flags: { ...COMMON, ...FIELDS, expect: "value", note: "value" } },
-    accept: { flags: COMMON },
+    accept: { flags: { ...COMMON, expect: "value" } },
     decline: { flags: { ...COMMON, reason: "value", note: "value" } },
     cancel: { flags: COMMON },
-    reopen: { flags: COMMON },
+    reopen: { flags: { ...COMMON, expect: "value" } },
     start: { flags: COMMON },
     adopt: { flags: { ...COMMON, from: "value" } },
     rank: { flags: { ...COMMON, above: "value", scope: "value" } },
@@ -120,7 +122,8 @@ const USAGE = [
   "       crewhaus work show <wi> [--harness <h>] [--json]",
   "       crewhaus work add --title <title> [--goal-file <path>] [--kind <kind>] [--parent <wi>] [--priority 1-4] [--start]",
   "       crewhaus work edit <wi> --expect <rev> [--title <t>] [--goal-file <path>] [--kind <kind>] [--priority 1-4] [--note <text>]",
-  "       crewhaus work accept|reopen|cancel|start <wi> [--harness <h>]",
+  "       crewhaus work accept|reopen <wi> --expect <rev> [--harness <h>]",
+  "       crewhaus work cancel|start <wi> [--harness <h>]",
   `       crewhaus work decline <wi> --reason ${DECLINE_REASONS.join("|")} [--note <text>]`,
   "       crewhaus work rank <wi> --above <wi> --scope item|similar|all",
   "       crewhaus work adopt --from continuity-goal:<id> | github-issue:<owner>/<repo>#<n>",
@@ -506,11 +509,24 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
       plan = work.update(head, PERSON, wi, body as never);
       break;
     }
-    case "accept":
+    case "accept": {
+      const wi = itemIdOf(verb, args);
+      target = workRefOf(id, wi);
+      const expect = requireValue(verb, args, "expect");
+      if (!/^[1-9][0-9]{0,8}$/.test(expect))
+        throw new WorkCmdError("work accept: --expect is a revision number");
+      body = { expect: Number(expect) };
+      plan = work.accept(head, PERSON, wi, body as never);
+      break;
+    }
     case "reopen": {
       const wi = itemIdOf(verb, args);
       target = workRefOf(id, wi);
-      plan = verb === "accept" ? work.accept(head, PERSON, wi) : work.reopen(head, PERSON, wi);
+      const expect = requireValue(verb, args, "expect");
+      if (!/^[1-9][0-9]{0,8}$/.test(expect))
+        throw new WorkCmdError("work reopen: --expect is a revision number");
+      body = { expect: Number(expect) };
+      plan = work.reopen(head, PERSON, wi, body as never);
       break;
     }
     case "decline": {

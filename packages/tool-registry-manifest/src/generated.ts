@@ -6202,7 +6202,7 @@ export const TOOL_REGISTRY: Readonly<Record<string, RegistryEntry>> = {
     key: "permissionAudit",
     name: "PermissionAudit",
     description:
-      "Report what a spec's permission rules actually cover: the effective mode, the rule that speaks to each granted tool, the rules that match nothing, and the tools that reach outside the process with no rule naming them. Use it as the \"what can this harness really do\" review before deploying. It sees the spec's own rules only: CLI flags, `.crewhaus/settings.json` rules and the builtin floor also apply at run time. An argument-scoped rule like `Bash(git *)` is reported as conditional cover, not evaluated. A rule that cannot compile is listed under `malformedRules` and treated as the engine treats it (a broken deny or ask gates everything; a broken allow is dropped); a rule that can never fire as written is listed under `ruleProblems` with its fix and covers nothing. Builtins are judged by their own flags, so an unruled call gets the engine's decision. Under `mode: plan`, allow rules are ignored, a deny or ask rule denies, and anything else is allowed only if the tool is read-only.",
+      "Report what a spec's permission rules cover: the effective mode, the rule that speaks to each granted tool, the rules that match nothing, and the tools that reach outside the process with no rule naming them. Use it to review what a harness can really do before deploying. It sees the spec's own rules only: CLI flags, `.crewhaus/settings.json` rules and the builtin floor also apply at run time. An argument-scoped rule like `Bash(git *)` is conditional cover, not evaluated. A rule that cannot compile is listed under `malformedRules` and treated as the engine treats it (a broken deny or ask gates everything; a broken allow is dropped); a rule that can never fire as written is listed under `ruleProblems` with its fix and covers nothing. A decision the rule checks could not verify is `unverified`. Builtins are judged by their own flags, so an unruled call gets the engine's decision. Under `mode: plan`, allow rules are ignored, a deny or ask rule denies, and anything else is allowed only if the tool is read-only.",
     readOnly: true,
     destructive: false,
     scope: "internal",
@@ -9425,7 +9425,7 @@ export const TOOL_REGISTRY: Readonly<Record<string, RegistryEntry>> = {
     key: "workPropose",
     name: "WorkPropose",
     description:
-      "Propose work for this harness. A person (or the owner's policy) decides whether it is accepted. Say why it matters (basis) and, for a feature, what happens if nothing is done. Label evidence honestly: observed, reported, or hypothesis — a guess or a simulated reaction is a hypothesis, never a request. Proposing the same source again returns the existing item.",
+      "Propose work for this harness. A person (or the owner's policy) decides whether it is accepted. Say why it matters (basis) and, for a feature, what happens if nothing is done. Label evidence honestly: observed, reported, or hypothesis — a guess or a simulated reaction is a hypothesis, never a request. The owner's policy accepts a feature or a speculative proposal on its own only when observed evidence quotes a person's own message exactly, by session and line, from a conversation a person started that is not this run's. Proposing the same source again returns the existing item.",
     readOnly: false,
     destructive: false,
     scope: "internal",

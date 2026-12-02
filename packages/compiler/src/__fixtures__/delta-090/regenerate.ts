@@ -1,6 +1,7 @@
 /**
  * Rewrites `absent-corpus.digests.json`, `schedule-object.digests.json`,
- * `schedule-lanes.present.digests.json`, `plugins-strings.digests.json`,
+ * `schedule-lanes.present.digests.json`, `schedule-catchup.present.digests.json`,
+ * `plugins-strings.digests.json`,
  * `plugins-grants.present.digests.json`, `budget-period.present.digests.json`,
  * `models-price.present.digests.json`, `repositories.present.digests.json`,
  * `authority.present.digests.json` and `authority.present.ir.json`.
@@ -17,7 +18,11 @@ import { AUTHORITY_CLI, AUTHORITY_CORPUS } from "../../authority-corpus";
 import { compile, lower } from "../../index";
 import { PLUGINS_GRANTS_CORPUS, PLUGINS_STRINGS_CORPUS } from "../../plugins-corpus";
 import { REPOSITORIES_CORPUS } from "../../repositories-corpus";
-import { SCHEDULE_LANES_CORPUS, SCHEDULE_OBJECT_CORPUS } from "../../schedule-corpus";
+import {
+  SCHEDULE_CATCHUP_CORPUS,
+  SCHEDULE_LANES_CORPUS,
+  SCHEDULE_OBJECT_CORPUS,
+} from "../../schedule-corpus";
 import { BUDGET_PERIOD_CORPUS, MODELS_PRICE_CORPUS } from "../../spend-corpus";
 
 /** The date the corpus compiles at, so the model-sunset check cannot move a digest. */
@@ -58,6 +63,7 @@ if (import.meta.main) {
   write("absent-corpus.digests.json", ABSENT_CORPUS);
   write("schedule-object.digests.json", SCHEDULE_OBJECT_CORPUS);
   write("schedule-lanes.present.digests.json", SCHEDULE_LANES_CORPUS);
+  write("schedule-catchup.present.digests.json", SCHEDULE_CATCHUP_CORPUS);
   write("plugins-strings.digests.json", PLUGINS_STRINGS_CORPUS);
   write("plugins-grants.present.digests.json", PLUGINS_GRANTS_CORPUS);
   write("budget-period.present.digests.json", BUDGET_PERIOD_CORPUS);

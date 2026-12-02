@@ -68,6 +68,7 @@ export {
   fleetChangesLedger,
   isProjectionName,
   keepFleetSegments,
+  homeProjectionRel,
   projectionRel,
   readFleetState,
   readIndexRecord,
@@ -92,6 +93,7 @@ export {
   type ResumeItem,
   type ResumeSources,
   advanceVector,
+  positionsAtEndChecked,
   positionsAtEnd,
   resume,
   snapshotAt,
@@ -119,10 +121,22 @@ export {
   type RunHolder,
   type SettleAnswer,
   type UnstartedClose,
+  RUN_MARK_REFS_MAX,
+  type RunMarkAnswer,
+  type RunSensitivityMarks,
   appendPreparingRun,
   newestRunRows,
+  recordRunSensitivity,
   settleUnstartedRun,
 } from "./runs";
+export {
+  type EventIdOf,
+  type EventIdTap,
+  _setEventIdTapForTest,
+  eventIdOf,
+  lineDigestOf,
+  sourcePathOf,
+} from "./event-id";
 export {
   type OperatorDeployment,
   type OperatorIntake,
@@ -167,7 +181,13 @@ export {
 export { type ApproverRead, createApproverReader, readApproverProjection } from "./approvers";
 export { type IntakeReason, type IntakeVerdict, intakeVerdict } from "./intake";
 export { intakeRoot, registerIntakeRoot, unregisterIntakeRoot } from "./intake-root";
-export { type Heartbeat, type HeartbeatWrite, readHeartbeat, writeHeartbeat } from "./heartbeat";
+export {
+  type Heartbeat,
+  type HeartbeatRead,
+  type HeartbeatWrite,
+  readHeartbeat,
+  writeHeartbeat,
+} from "./heartbeat";
 export {
   type HeldLease,
   type LeaseHead,

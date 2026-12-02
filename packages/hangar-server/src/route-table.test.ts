@@ -278,15 +278,18 @@ describe("the route table", () => {
     expect(badScopedRows([{ ...noRef, key: "r" }])).toEqual(["r"]);
   });
 
-  test("a scoped v1 row is the run event stream, as run.events.read on its {run}", () => {
+  test("the scoped v1 rows are a run's result and its event stream, each on its {run}", () => {
     const rows = [...V1_ROWS.values()];
     expect(badScopedRows(rows)).toEqual([]);
     const scoped = rows.filter((row) => row.scopedAct !== undefined);
     expect(scoped.map((row) => `${row.key}=${row.scopedAct}`)).toEqual([
+      "runs.result=run.result.read",
       "runs.events=run.events.read",
     ]);
-    expect(scoped[0]?.ref).toEqual({ kind: "run", param: "run" });
-    expect(scoped[0]?.v1).toBe(true);
+    for (const row of scoped) {
+      expect(row.ref).toEqual({ kind: "run", param: "run" });
+      expect(row.v1).toBe(true);
+    }
     // The copy is the contract's own: a row without one carries neither field.
     expect("scopedAct" in (V1_ROWS.get("runs.get") as RouteRow)).toBe(false);
     expect("ref" in (V1_ROWS.get("runs.get") as RouteRow)).toBe(false);

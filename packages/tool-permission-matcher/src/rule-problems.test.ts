@@ -129,6 +129,34 @@ describe("rules that name no tool", () => {
     );
   });
 
+  test("a near miss two edits away at either edge of the band gets the fix, and three edits away a note", () => {
+    // `RemovePath` is the only known name, so the nearest name is it or none.
+    const only: RuleToolDescriptor[] = [{ name: "RemovePath", key: "removePath" }];
+    const table: ReadonlyArray<readonly [string, string, string | undefined]> = [
+      // Two letters shorter: the last cells of each row's band.
+      ["RemoPath", "unknown-tool", "RemovePath"],
+      // Two letters longer: the first cells of each row's band.
+      ["RemovexxPath", "unknown-tool", "RemovePath"],
+      // Two letters missing at the start: the first row reaches two cells out.
+      ["movePath", "unknown-tool", "RemovePath"],
+      // Two letters added at the end.
+      ["RemovePathxx", "unknown-tool", "RemovePath"],
+      // One letter changed and one added.
+      ["RenovePaths", "unknown-tool", "RemovePath"],
+      // Three letters added: out of reach.
+      ["xxxRemovePath", "tool-not-known", undefined],
+    ];
+    for (const [name, code, suggestion] of table) {
+      const found = permissionRuleProblems({
+        rules: [{ type: "alwaysDeny", pattern: name }],
+        granted: [],
+        known: only,
+        mcpServers: [],
+      }).map((p) => [p.code, p.suggestion]);
+      expect({ name, found }).toEqual({ name, found: [[code, suggestion]] });
+    }
+  });
+
   test("a near miss of a tool name, and only a note for a name it has never heard of", () => {
     expect(problems(["Tre"])[0]).toMatchObject({ code: "unknown-tool", suggestion: "Tree" });
     // C146 — `alwaysAllow NoSuchTool(**)` passed as clean. A name known to

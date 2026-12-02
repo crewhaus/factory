@@ -215,6 +215,12 @@ export type CreateRunRequest = {
   readonly work?: string | WorkCreateSpec;
   /** The run this one starts again (`runs.create` with `from`): on its `queued` row. */
   readonly attemptOf?: string;
+  /** A retry Home started on its own: the run's trigger kind is `retry`. Absent, `api`. */
+  readonly triggerKind?: "retry";
+  /** What to do when the run is interrupted (`retry-once`), on its `queued` row. */
+  readonly onInterrupt?: "ask" | "retry-once";
+  /** When a run still queued then is cancelled instead of started (ISO), on its `queued` row. */
+  readonly queuedUntil?: string;
   readonly home: RunHome;
 };
 
@@ -626,7 +632,7 @@ const jobRunAdapter: RunAdapter = {
           // The door it came through: a work item's grant is spent by a run a person
           // started, never by one a service queued.
           trigger: {
-            kind: "api" as const,
+            kind: req.triggerKind ?? ("api" as const),
             ...(item.wi !== undefined ? { workItem: item.wi } : {}),
             via: receipt.via,
           },
@@ -635,6 +641,8 @@ const jobRunAdapter: RunAdapter = {
           ...(receipt.credentialRef !== undefined ? { byCredential: receipt.credentialRef } : {}),
           cmd: receipt.id,
           ...(req.attemptOf !== undefined ? { attemptOf: req.attemptOf } : {}),
+          ...(req.onInterrupt !== undefined ? { onInterrupt: req.onInterrupt } : {}),
+          ...(req.queuedUntil !== undefined ? { queuedUntil: req.queuedUntil } : {}),
         };
         const queued = append(runsLedger(req.harnessDir), row);
         if (!queued.ok) {
@@ -1185,6 +1193,9 @@ const managedRunAdapter: RunAdapter = {
           ...(req.subject !== undefined ? { subject: req.subject } : {}),
           ...(item.wi !== undefined ? { workItem: item.wi } : {}),
           ...(req.attemptOf !== undefined ? { attemptOf: req.attemptOf } : {}),
+          ...(req.triggerKind !== undefined ? { triggerKind: req.triggerKind } : {}),
+          ...(req.onInterrupt !== undefined ? { onInterrupt: req.onInterrupt } : {}),
+          ...(req.queuedUntil !== undefined ? { queuedUntil: req.queuedUntil } : {}),
           ...(req.home.now !== undefined ? { now: req.home.now } : {}),
         });
         if (!queued.ok) {
@@ -1324,4 +1335,9 @@ export const RUN_RECONCILERS: Readonly<Record<string, Reconciler>> = {
   "runs.create": reconcileRunCreate,
   "runs.cancel": reconcileRunCancel,
   "runs.resume": reconcileRunResume,
+};
+
+/** The recovery commands' reconcilers: a retry records its run as a create does. */
+export const RECOVERY_RECONCILERS: Readonly<Record<string, Reconciler>> = {
+  "runs.retry": reconcileRunCreate,
 };

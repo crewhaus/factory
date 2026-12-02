@@ -521,6 +521,7 @@ describe("what a choice starts", () => {
     ]);
     expect(job?.commandId).toBe(receipt.id);
     expect(job?.harnessDir).toBe(h.dir);
+    expect(job?.needs).toEqual(["h.decision.resolve", "h.run.submit"]);
     expect(res.body["job"]).toBe(job?.jobId as string);
     // The job ends the receipt; the pause is settled by the run itself.
     expect(receipt.state).not.toBe("succeeded");
@@ -605,7 +606,7 @@ describe("what a choice starts", () => {
     expect(moved.status).toBe(202);
     const job = jobs.slice(before)[0];
     expect(job?.argv).toEqual(["spec", "pin", "support-bot", "prod", "v2"]);
-    expect(job?.needs).toEqual(["h.deploy"]);
+    expect(job?.needs).toEqual(["h.deploy", "h.decision.resolve"]);
   });
 
   test("an Advisor finding's job is its own closed command, at that job's permission", async () => {

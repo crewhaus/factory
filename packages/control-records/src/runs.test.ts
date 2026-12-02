@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
 import {
   CHANNEL_CONVERSATION_LABEL,
   CHANNEL_MESSAGE_LABEL,
@@ -9,7 +10,13 @@ import {
 } from "./digest";
 import { append, foldStates } from "./ledger";
 import { controlPaths, runsLedger } from "./paths";
-import { RUN_ROW_PAGE_LINES, appendPreparingRun, newestRunRows, settleUnstartedRun } from "./runs";
+import {
+  RUN_ROW_PAGE_LINES,
+  appendPreparingRun,
+  newestRunRows,
+  recordRunSensitivity,
+  settleUnstartedRun,
+} from "./runs";
 import { removeTempDirs, tempDir } from "./test-helpers";
 
 afterAll(removeTempDirs);
@@ -159,5 +166,71 @@ describe("settleUnstartedRun", () => {
       ok: true,
       settled: false,
     });
+  });
+});
+
+describe("recordRunSensitivity", () => {
+  const person = () => `home/person/${mintId("psn")}`;
+
+  test("appends one stateless mark row that moves no run and is no anomaly", async () => {
+    const root = tempDir();
+    const id = mintRunId();
+    append(runsLedger(root), { id, state: "running", at: AT, trigger: { kind: "cli" } });
+    const ref = person();
+    expect(await recordRunSensitivity(root, id, { peopleProjection: [ref] })).toEqual({ ok: true });
+    const rows = lines(root);
+    expect(rows).toHaveLength(2);
+    const mark = rows[1] as Record<string, unknown>;
+    expect(mark["state"]).toBeUndefined();
+    expect(mark).toMatchObject({ id, mark: "sensitivity", peopleProjection: [ref] });
+    const fold = foldStates(runsLedger(root));
+    if (!fold.ok) throw new Error(fold.reason);
+    expect(fold.objects.get(id)?.state).toBe("running");
+    expect(fold.anomalies).toEqual([]);
+    // A stateless row with no mark is still a row the machine refuses.
+    append(runsLedger(root), { id, at: AT });
+    const again = foldStates(runsLedger(root));
+    if (!again.ok) throw new Error(again.reason);
+    expect(again.anomalies).toHaveLength(1);
+    expect(again.objects.get(id)?.state).toBe("running");
+  });
+
+  test("refuses an unknown run, a non-canonical id, an empty call and a bad ref, each saying why", async () => {
+    const root = tempDir();
+    const id = mintRunId();
+    append(runsLedger(root), { id, state: "running", at: AT, trigger: { kind: "cli" } });
+    const refusedOf = async (runId: string, marks: Record<string, unknown>) => {
+      const answer = await recordRunSensitivity(root, runId, marks);
+      return answer.ok ? "ok" : "refused" in answer ? answer.refused : answer.code;
+    };
+    expect(await refusedOf(mintRunId(), { peopleProjection: [person()] })).toBe("unknown-run");
+    expect(await refusedOf("run_x", { peopleProjection: [person()] })).toBe("run-id");
+    expect(await refusedOf(id, {})).toBe("empty");
+    expect(await refusedOf(id, { peopleProjection: [] })).toBe("empty");
+    expect(await refusedOf(id, { peopleProjection: ["not a ref"] })).toBe("ref");
+    expect(await refusedOf(id, { restrictedEvidence: "home/person/x" })).toBe("ref");
+    expect(lines(root)).toHaveLength(1);
+    const fresh = tempDir();
+    expect(
+      (await recordRunSensitivity(fresh, id, { peopleProjection: [person()] })) as unknown,
+    ).toMatchObject({ ok: false, refused: "unknown-run" });
+  });
+
+  test("a mark after preparing leaves the run settled by settleUnstartedRun", async () => {
+    const root = tempDir();
+    const ledger = runsLedger(root);
+    const id = mintRunId();
+    const ran = appendPreparingRun(ledger, { id, at: AT, trigger: TRIGGER, holder: HOLDER });
+    expect(ran.ok).toBe(true);
+    expect(await recordRunSensitivity(root, id, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    expect(newestRunRows(ledger).get(id)?.["state"]).toBe("preparing");
+    const settled = await settleUnstartedRun(ledger, id, {
+      state: "interrupted",
+      at: AT,
+      fields: {},
+    });
+    expect(settled).toEqual({ ok: true, settled: true });
   });
 });
