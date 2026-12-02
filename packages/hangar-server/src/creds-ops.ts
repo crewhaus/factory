@@ -84,6 +84,7 @@ import type { M3Context, M3Handler, M3Harness } from "./m3";
 import { requirePermission, requireString } from "./m3";
 import { maskText } from "./mask";
 import { resolveInside } from "./safety";
+import { readSpecFile } from "./spec-read";
 import { type YamlNode, asRecord, asString, at, readYamlLoose } from "./yaml-scan";
 
 // ---------------------------------------------------------------------------
@@ -123,11 +124,9 @@ export function readHarnessSpec(harnessDir: string): HarnessSpec {
   const path = resolveInside(harnessDir, ["crewhaus.yaml"]);
   let yaml = "";
   if (path !== undefined) {
-    try {
-      yaml = readFileSync(path, "utf8");
-    } catch {
-      // absent or unreadable — every caller renders the empty picture
-    }
+    // Absent, unreadable, not a regular file or too large: every caller renders the
+    // empty picture. The read never waits on a named pipe.
+    yaml = readSpecFile(path) ?? "";
   }
   const doc = readYamlLoose(yaml);
   return {

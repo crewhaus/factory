@@ -916,7 +916,8 @@ describe("every job route carries what it checked into the job's start-time chec
     // bare, through `.call`/`.bind`, or defined): the reviewed places only. Each is the access
     // library's own import and call, a type's member, or a context that defines `authorize`
     // for the code it calls (the server's request context, the advisor sweep's deny-all
-    // context, Home's access views). The walk fails any job route that reaches one.
+    // context, Home's access views, and the Quality section's baseline pin, a v1 operation,
+    // handing the pin its owner check). The walk fails any job route that reaches one.
     expect(places(authorizeOutsideMemberCalls)).toEqual([
       "access.ts (top level)",
       "access.ts (top level)",
@@ -928,6 +929,7 @@ describe("every job route carries what it checked into the job's start-time chec
       "m3.ts (top level)",
       "server.ts startHangarServer",
       "server.ts startHangarServer",
+      "v1/quality.ts pin",
     ]);
     // The server's own access plumbing (the choke point, the request context and the
     // per-harness visibility probe) and the v1 operations, which are not job rows, authorize
@@ -952,6 +954,11 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/meta.ts resolvePrincipal",
         "v1/project.ts callerOf",
         "v1/project.ts connectionViews",
+        "v1/quality.ts create",
+        "v1/quality.ts criteriaSave",
+        "v1/quality.ts mayMoveBars",
+        "v1/quality.ts pin",
+        "v1/quality.ts proofGet",
         "v1/runs.ts create",
         "v1/runs.ts requireContentForFrom",
       ].sort(),

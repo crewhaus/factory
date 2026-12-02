@@ -410,6 +410,14 @@ export async function renderRuns(root, ctx) {
             ...(typeof ctx.dir === "string" && ctx.dir !== "" ? { dir: ctx.dir } : {}),
             operation: { id: "runs.get", params: { run: row.runId }, query: { harness: ctx.id } },
           }),
+          // A canonical run's proof evidence, claim by claim, in the Quality section.
+          /^run_[0-9a-hjkmnp-tv-z]{26}$/.test(row.runId)
+            ? el("a", {
+                class: "chip",
+                href: hrefHarness(ctx.id, "quality", "proof", row.runId),
+                text: "Proof evidence",
+              })
+            : null,
         ]),
         el("td", { class: "mono", text: row.kind }),
         el("td", { text: row.startedLabel }),

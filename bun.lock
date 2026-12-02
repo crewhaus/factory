@@ -1393,6 +1393,7 @@
         "@crewhaus/plugin-loader": "workspace:*",
         "@crewhaus/plugin-sdk": "workspace:*",
         "@crewhaus/preflight": "workspace:*",
+        "@crewhaus/quality-service": "workspace:*",
         "@crewhaus/routing-store": "workspace:*",
         "@crewhaus/run-inspect": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
@@ -1412,7 +1413,6 @@
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/eval-runner": "workspace:*",
         "@crewhaus/gateway-server": "workspace:*",
-        "@crewhaus/quality-service": "workspace:*",
         "@crewhaus/runtime-core": "workspace:*",
         "service-fakes": "workspace:*",
       },
@@ -1934,6 +1934,7 @@
       "name": "@crewhaus/quality-service",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/audit-log": "workspace:*",
         "@crewhaus/control-contract": "workspace:*",
         "@crewhaus/control-records": "workspace:*",
         "@crewhaus/dataset-ops": "workspace:*",

@@ -184,8 +184,11 @@ describe("ROUTE_TEMPLATES", () => {
     // The device sign-in page is a fleet address of its own; Spend, Hosts and Access follow.
     expect(fleetTemplates.length).toBe(22);
     // Setup › Delegations is the twenty-eighth; Work › Work items and an item's page
-    // follow, then Setup › Access, then Setup › Authority.
-    expect(harnessTemplates.length).toBe(32);
+    // follow, then Setup › Access, then Setup › Authority, then Quality's Criteria,
+    // Graders, Proof evidence and one run's proof evidence.
+    expect(harnessTemplates.length).toBe(36);
+    expect(ROUTE_TEMPLATES).toContain("#/h/:id/quality/criteria");
+    expect(ROUTE_TEMPLATES).toContain("#/h/:id/quality/proof/:run");
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/setup/authority");
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/setup/delegations");
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/work/items");

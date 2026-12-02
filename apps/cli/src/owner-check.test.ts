@@ -131,6 +131,31 @@ describe("ownerCheck", () => {
       expect(calls).toBe(0);
     }
   });
+
+  test("a command Home runs as a job makes an owner's move only when Home decided the owner", () => {
+    const counted = countingControl();
+    const refused = ownerCheck(
+      "/h",
+      reader({ state: "absent" }),
+      { CREWHAUS_HOME_JOB: "1" },
+      { control: counted.control, identity: STRANGER },
+    );
+    expect(refused).toEqual({
+      ok: false,
+      reason:
+        "this command was run by Home for someone it did not decide is the owner; the owner makes this change",
+    });
+    // The positive control: the same job, decided by Home, is single-owner mode again.
+    expect(
+      ownerCheck(
+        "/h",
+        reader({ state: "absent" }),
+        { CREWHAUS_HOME_JOB: "1", CREWHAUS_HOME_JOB_OWNER: "1" },
+        { control: counted.control, identity: STRANGER },
+      ),
+    ).toEqual({ ok: true });
+    expect(counted.uses).toBe(0);
+  });
 });
 
 describe("ownerCheck on a governed harness: only its owner, as the Home that wrote the list knows them", () => {
@@ -170,6 +195,13 @@ describe("ownerCheck on a governed harness: only its owner, as the Home that wro
     expect(ownerCheck(g.harness, undefined, env, { identity: STRANGER })).toEqual({
       ok: false,
       reason: NOT_THE_OWNER,
+    });
+    // The same link planted under the projection's own root resolves to the owner: the
+    // refusal above is about the root, never a link the fixture failed to plant.
+    linkTo(g.hangarRoot, STRANGER, g.owner, g.owner);
+    expect(ownerCheck(g.harness, undefined, g.env, { identity: STRANGER })).toEqual({
+      ok: true,
+      principal: g.owner,
     });
   });
 

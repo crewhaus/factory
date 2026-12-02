@@ -22,7 +22,7 @@
  *   - Bundle staleness and durability findings are warn.
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseSpec, parseSpecIssues } from "@crewhaus/spec";
 import {
@@ -158,7 +158,7 @@ function collectPortRequests(
  * Run every preflight area and assemble the typed report. Pure with
  * respect to the environment (only the injected `env` is consulted); the
  * filesystem is touched only to read `crewhaus.yaml` (when `specYaml` is
- * not supplied), to resolve the harness directory and to stat the bundle
+ * not supplied, and only when it is a regular file), to resolve the harness directory and to stat the bundle
  * (both when `harnessDir` is supplied),
  * and the network is never touched — every check is the offline
  * counterpart of its live cousin.
@@ -169,6 +169,8 @@ export async function runPreflight(opts: RunPreflightOptions): Promise<Preflight
   if (specYaml === undefined && opts.harnessDir !== undefined) {
     const specPath = join(opts.harnessDir, "crewhaus.yaml");
     try {
+      // Only a regular file is read: a named pipe or a device there is never opened.
+      if (!statSync(specPath).isFile()) throw new Error("not a regular file");
       specYaml = readFileSync(specPath, "utf8");
     } catch {
       readError = `crewhaus.yaml not found or unreadable at ${specPath}`;

@@ -95,12 +95,12 @@
  * (messages, article bodies) additionally passes `maskText`, because
  * key-based redaction cannot see into prose.
  */
-import { readFileSync } from "node:fs";
 import { parseEnvText } from "./env-file";
 import type { M3Context, M3Handler } from "./m3";
 import { maskText } from "./mask";
 import { resolveInside } from "./safety";
 import { hasIndentedKey, keyedScalar } from "./spec-lines";
+import { readSpecFile } from "./spec-read";
 
 // ---------------------------------------------------------------------------
 // transport constants
@@ -300,11 +300,8 @@ function readContained(ctx: SessionContext, segments: readonly string[]): string
   } catch {
     return undefined;
   }
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return undefined;
-  }
+  // A regular file only, never waiting and never torn.
+  return readSpecFile(path);
 }
 
 /** The harness's own `.env` chain, values included — read to answer "does
@@ -2265,8 +2262,10 @@ export const thredzGlobal: M3Handler = async (ctx) => {
     const specPath = resolveInside(harness.dir, ["crewhaus.yaml"]);
     let config = ABSENT_CONFIG;
     if (specPath !== undefined) {
+      const text = readSpecFile(specPath);
       try {
-        config = scanThredzBlock(readFileSync(specPath, "utf8"));
+        config =
+          text === undefined ? { ...ABSENT_CONFIG, form: "unreadable" } : scanThredzBlock(text);
       } catch {
         config = { ...ABSENT_CONFIG, form: "unreadable" };
       }

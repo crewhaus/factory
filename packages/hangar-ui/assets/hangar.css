@@ -3098,3 +3098,35 @@ figure.chart svg {
   overflow-wrap: anywhere;
   word-break: break-all;
 }
+
+/* Quality: a next command, a run id or a proof claim wraps inside its card at any width. */
+.cli-twins code,
+.quality-change code,
+.quality-moves code,
+.proof-claims {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+/* A break in a trend: a ruled row, so runs measured differently never read as one line. */
+.trend-break td {
+  border-top: 2px dashed var(--boundary);
+  font-weight: 600;
+  padding-top: 0.5rem;
+}
+/* A run that stopped early or measured nothing: drawn hollow, and its words say so. */
+.trend-hollow td {
+  font-style: italic;
+  color: var(--ink-2);
+}
+.trend-hollow td:first-child {
+  border-left: 2px dashed var(--boundary);
+}
+.quality-editor fieldset {
+  border: 1px solid var(--rule-2);
+  border-radius: var(--radius-sm);
+  margin: 0.5rem 0;
+  padding: 0.5rem 0.75rem;
+}
+.quality-editor fieldset[hidden] {
+  display: none;
+}

@@ -1058,6 +1058,11 @@ import {
 // documentation artifact). Side-effect-free module; this entry file parses
 // flags, computes the run-history gradersHash, and does the file IO.
 import { renderGradersCard } from "./graders-card";
+import {
+  persistGraderTestReport,
+  persistJudgeCalibrationReport,
+  reportLine,
+} from "./graders-report";
 // Item 32 — incident bundle assembly (trigger classification, audit-window
 // join, cost summary, eval-report-styled render), in a side-effect-free module
 // so it is unit-testable (this entry file runs an argv switch on import).
@@ -1372,7 +1377,7 @@ import {
 // Item 25 — model right-sizing downshift search core (pure enumeration + cost
 // projection + $/score ranking); side-effect-free so it is unit-testable.
 import { runPluginGrants } from "./plugins-grant-cmd";
-import { readPrCheckViaGh } from "./pr-witness";
+import { readPrCheckViaGh, repoSpecPath } from "./pr-witness";
 // Item 59 — PR-based optimize/advise proposals. `crewhaus propose` packages a
 // spec change into a review artifact + opens a PR (never auto-merges), in a
 // side-effect-free module so it is unit-testable (this entry file runs an argv
@@ -12846,6 +12851,7 @@ async function runEvalReportBaseline(args: ParsedArgs): Promise<void> {
           pinRun(found, new Date().toISOString(), undefined, {
             cmd: "crewhaus eval-report baseline set",
             ownerCheck: () => ownerCheck(process.cwd(), undefined, process.env),
+            protectedChanges: "from-results",
             ...(receipt !== undefined ? { receipt } : {}),
           }),
       });
@@ -14994,6 +15000,9 @@ async function runJudgeCalibrate(args: ParsedArgs): Promise<void> {
     );
   }
 
+  process.stdout.write(
+    reportLine("judge calibrate", persistJudgeCalibrationReport(process.cwd(), card)),
+  );
   if (args.flags["apply"] === true) {
     const path = join(process.cwd(), JUDGE_CALIBRATION_RELPATH);
     let existing: JudgeCalibrationFile | undefined;
@@ -17973,6 +17982,16 @@ async function runGradersTest(args: ParsedArgs): Promise<void> {
     reports.push(summarizeGraderTest(g.name, g.kind, outcomes));
   }
   process.stdout.write(renderGradersTestReport(reports, resolved.skipped, goldens.length));
+  process.stdout.write(
+    reportLine(
+      "graders test",
+      persistGraderTestReport(process.cwd(), {
+        reports,
+        skipped: resolved.skipped,
+        goldens: goldens.length,
+      }),
+    ),
+  );
 
   if (minAgreement !== undefined) {
     const failing = belowFloor(reports, minAgreement);
@@ -20355,6 +20374,7 @@ async function enforceProtectedEnvGate(opts: {
               env: opts.toEnv,
               version: opts.toVersion,
               specHash,
+              specPath: repoSpecPath(opts.harnessRoot),
             }),
         }
       : {}),

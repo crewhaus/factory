@@ -6,7 +6,7 @@
  * NOT followed (it goes stale on relocation and points outside the allowed
  * root); the run dir is re-rooted under the harness instead.
  */
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   BASELINES_FILENAME,
@@ -19,18 +19,17 @@ import {
   type SampleRow,
   type SampleVerdict,
   lineageOfEntry,
+  lookupBaseline,
   measurementProblem,
   pinRefusal,
-  readBaselines,
-  readRunIndexLatest,
-  resolveBaseline,
   runStatsOf,
   sampleRowsOf,
 } from "@crewhaus/eval-report";
 import { MAX_JSONL_LINES, OPT_RUN_ID_RE, RUN_ID_RE, SAFE_SEGMENT_RE } from "./constants";
 import { MAX_TEXT_BYTES } from "./constants";
+import { readEvalIndexLatest, readPinnedBaselines } from "./eval-files";
 import { type LaunchOffer, launchOffers } from "./eval-inputs";
-import { readJsonlCapped, readTextCapped } from "./jsonl";
+import { readJsonCapped, readJsonlCapped, readTextCapped } from "./jsonl";
 import { resolveInside } from "./safety";
 
 export function isRunId(id: string): boolean {
@@ -83,12 +82,12 @@ export function evalsView(harnessDir: string): EvalsView {
   let baselines: BaselinesFile = {};
   let unreadable: string | null = null;
   try {
-    runs = readRunIndexLatest(evalsDir);
+    runs = readEvalIndexLatest(evalsDir);
   } catch {
     unreadable = unreadableNote(INDEX_FILENAME);
   }
   try {
-    baselines = readBaselines(evalsDir);
+    baselines = readPinnedBaselines(evalsDir);
   } catch {
     unreadable ??= unreadableNote(BASELINES_FILENAME);
   }
@@ -117,13 +116,12 @@ export type EvalRunView = {
   readonly rows: readonly SampleRow[];
 };
 
-/** A run's parsed `results.json`, or `null` when it is absent or torn. */
+/**
+ * A run's parsed `results.json`, or `null` when it is absent, torn, past the cap or
+ * not a regular file: the read never waits on a named pipe or a device.
+ */
 function readRunSummary(runDir: string): unknown {
-  try {
-    return JSON.parse(readFileSync(join(runDir, "results.json"), "utf8")) as unknown;
-  } catch {
-    return null;
-  }
+  return readJsonCapped(join(runDir, "results.json")) ?? null;
 }
 
 /** One run's summary + sample ids. RunId is shape-validated and re-rooted. */
@@ -150,7 +148,7 @@ export function evalRunView(harnessDir: string, runId: string): EvalRunView | un
   // does not carry. Its recorded `outDir` is never followed.
   let row: RunIndexEntry | undefined;
   try {
-    row = readRunIndexLatest(evalsDirOf(harnessDir)).find((e) => e.runId === runId);
+    row = readEvalIndexLatest(evalsDirOf(harnessDir)).find((e) => e.runId === runId);
   } catch {
     row = undefined;
   }
@@ -280,7 +278,7 @@ export function evalHealth(evalsDir: string, specName: string): EvalHealth {
   const notMeasured = (note: string): EvalHealth => ({ state: "not_measured", note });
   let rows: RunIndexEntry[];
   try {
-    rows = readRunIndexLatest(evalsDir);
+    rows = readEvalIndexLatest(evalsDir);
   } catch {
     return notMeasured(unreadableNote(INDEX_FILENAME));
   }
@@ -293,9 +291,12 @@ export function evalHealth(evalsDir: string, specName: string): EvalHealth {
   // arm-pinned run keys `spec::dataset::<arm|routed>`, and hand-rolling the
   // legacy two-segment key here would report "no baseline pinned" for every
   // routed harness.
-  let base: ReturnType<typeof resolveBaseline>["entry"];
+  let base: ReturnType<typeof lookupBaseline>["entry"];
   try {
-    base = resolveBaseline({ ...lineageOfEntry(latest), specName }, evalsDir).entry;
+    base = lookupBaseline(readPinnedBaselines(evalsDir), {
+      ...lineageOfEntry(latest),
+      specName,
+    }).entry;
   } catch {
     return notMeasured(unreadableNote(BASELINES_FILENAME));
   }

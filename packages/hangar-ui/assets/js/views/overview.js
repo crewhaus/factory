@@ -43,6 +43,9 @@ export async function renderOverview(root, ctx) {
   for (const node of settled(v1Res) ?? []) grid.appendChild(node);
   grid.appendChild(healthCard(ctx.detail));
   grid.appendChild(qualityCard(settled(evalsRes), ctx.id));
+
+  grid.appendChild(await (await import("./quality-index.js")).qualityLine(ctx));
+
   grid.appendChild(memoryCard(ctx.detail));
   grid.appendChild(costCard(settled(costsRes)));
   const budget = settled(budgetRes);

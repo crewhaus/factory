@@ -39,7 +39,7 @@
  *     `server.ts`); it is a no-op unless a runfile exists and this
  *     supervisor holds no pid.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { type LeaseHolder, type LeaseOptions, withMutatingLease } from "@crewhaus/control-records";
 import {
@@ -99,12 +99,18 @@ import {
   systemClock,
   writeRunfile,
 } from "@crewhaus/harness-supervisor";
+import {
+  HOME_JOB_ENV,
+  HOME_JOB_OWNER_ENV,
+  OWNER_DECIDED_PERMISSION,
+} from "@crewhaus/harness-supervisor/job-kinds";
 import { type PreflightItem, workspaceItems } from "@crewhaus/preflight";
 import { knownControlPort, parseControlPort } from "./control-client";
 import { mergedSpawnEnv } from "./env-file";
 import { HttpError } from "./http";
 import { currentCommand } from "./receipts";
 import { DEV_JOB_KIND, MCP_JOB_KIND } from "./runtime-ops";
+import { readSpecFile } from "./spec-read";
 
 /**
  * The job vocabulary — which jobs the M2 action faces submit, and the closed
@@ -352,7 +358,9 @@ export type ProcessLayer = {
  *  spec is absent/unreadable (the registry's cached row is then the answer). */
 function liveTarget(harnessDir: string): string | undefined {
   try {
-    const header = readSpecHeader(readFileSync(join(harnessDir, "crewhaus.yaml"), "utf8"));
+    const text = readSpecFile(join(harnessDir, "crewhaus.yaml"));
+    if (text === undefined) return undefined;
+    const header = readSpecHeader(text);
     return header.target !== undefined && header.target !== "" ? header.target : undefined;
   } catch {
     return undefined;
@@ -462,6 +470,12 @@ async function runJobChild(
     env: {
       ...absolutePathEnv(mergedSpawnEnv(process.env, job.harnessDir).env as Record<string, string>),
       ...(leaseRef !== undefined ? { [LEASE_REF_ENV]: leaseRef } : {}),
+      // Every job's command knows it runs for Home, and makes an owner's move only when
+      // the job's handler decided the owner's part.
+      [HOME_JOB_ENV]: "1",
+      ...(job.needs?.includes(OWNER_DECIDED_PERMISSION) === true
+        ? { [HOME_JOB_OWNER_ENV]: "1" }
+        : {}),
     },
     stdio: { mode: "file", path: logFile },
     detached: true,

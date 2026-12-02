@@ -39,7 +39,8 @@ export type HomePorts = {
   accessHarnesses(): readonly AccessHarness[];
   /** Attach a daemon this Home does not hold (a no-op without a runfile, or with a pid held). */
   adoptIfRunfile(harnessDir: string): Promise<void>;
-  readonly control: Pick<ControlService["commands"], "recover" | "reconcile">;
+  /** `submit` takes a system actor: the quality sweep receipts an agent's baseline moves. */
+  readonly control: Pick<ControlService["commands"], "recover" | "reconcile" | "submit">;
   /** One pass of a harness's delegation rules, as the scheduler. Never from a read. */
   readonly delegations: Pick<ControlService["delegations"], "apply">;
   /**
@@ -65,7 +66,7 @@ export type HomePorts = {
 };
 
 /** Run one step, warning on a throw so the next step still runs. */
-async function step(
+export async function step(
   name: string,
   warn: (message: string) => void,
   run: () => Promise<unknown> | unknown,

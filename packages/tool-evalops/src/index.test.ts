@@ -17,7 +17,7 @@
  *     because "it returned an error" is not "it wrote nothing".
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   CONTAINS_YAML,
@@ -489,30 +489,53 @@ test("a pin records the run's own timestamp, not the clock", async () => {
   expect((onDisk["shop::smoke"] as Json)["ts"]).toBe("2026-01-01T00:00:00Z");
 });
 
-test("EvalBaselinePin never removes a pinned baseline, and names the commands a person uses", async () => {
+test("EvalBaselinePin clears a pin that lists no protected criterion, and records the move first", async () => {
   writeIndex(root, [row({ runId: "r1", ts: "2026-01-01T00:00:00Z" })]);
   writeBaselines(root, {
     "shop::smoke": pin(row({ runId: "r1", ts: "2026-01-01T00:00:00Z" })),
     "shop::other": pin(row({ runId: "r2", ts: "2026-01-01T00:00:00Z", datasetName: "other" })),
   });
+  const movesPath = join(root, EVALS_DIR, "baseline-moves.jsonl");
   const before = readFileSync(baselinesPath(), "utf8");
-  for (const dryRun of [true, false]) {
-    const out = await call(evalBaselinePin, {
-      action: "clear",
-      spec: "shop",
-      dataset: "smoke",
-      dryRun,
-    });
-    expect(out["ok"]).toBe(false);
-    expect(out["code"]).toBe("refused");
-    expect(String(out["error"])).toContain("never removes a pinned baseline");
-    expect(String(out["error"])).toContain("`crewhaus eval --rebaseline --reason <code>`");
-    expect(String(out["error"])).toContain("`crewhaus eval-report baseline set`");
-    expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
-  }
+  const dry = await call(evalBaselinePin, {
+    action: "clear",
+    spec: "shop",
+    dataset: "smoke",
+    dryRun: true,
+  });
+  expect(dry["ok"]).toBe(true);
+  expect(dry["committed"]).toBe(false);
+  expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
+  expect(existsSync(movesPath)).toBe(false);
+  const runContext = { runId: "run_00000000000000a7", sessionId: "sess_00000000000000a7" };
+  const out = JSON.parse(
+    String(
+      await evalBaselinePin.execute(
+        { action: "clear", spec: "shop", dataset: "smoke", reason: "reset" },
+        { runContext } as never,
+      ),
+    ),
+  ) as Json;
+  expect(out["committed"]).toBe(true);
+  expect(out["pinnedAfter"]).toBeNull();
+  const pins = JSON.parse(readFileSync(baselinesPath(), "utf8")) as Record<string, Json>;
+  expect(pins["shop::smoke"]).toBeUndefined();
+  expect(pins["shop::other"]?.["runId"]).toBe("r2");
+  const lines = readFileSync(movesPath, "utf8").trim().split("\n");
+  expect(lines).toHaveLength(1);
+  expect(JSON.parse(lines[0] as string)).toMatchObject({
+    v: 1,
+    lineage: "shop::smoke",
+    from: "r1",
+    to: null,
+    reason: "reset",
+    cmd: "EvalBaselinePin",
+    run: runContext.runId,
+    session: runContext.sessionId,
+  });
 });
 
-test("a pinned baseline stays on its run when asked to clear it or to move it onto a run measured differently", async () => {
+test("a pinned baseline stays on its run when asked to move it onto a run measured differently", async () => {
   writeRun(root, "r2", { samples: [sample({ sampleId: "a" })] });
   writeIndex(root, [
     row({ runId: "r1", ts: "2026-01-01T00:00:00Z" }),
@@ -520,9 +543,6 @@ test("a pinned baseline stays on its run when asked to clear it or to move it on
   ]);
   writeBaselines(root, { "shop::smoke": pin(row({ runId: "r1", ts: "2026-01-01T00:00:00Z" })) });
   const before = readFileSync(baselinesPath(), "utf8");
-  const cleared = await call(evalBaselinePin, { action: "clear", spec: "shop", dataset: "smoke" });
-  expect(cleared["code"]).toBe("refused");
-  expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
   const set = await call(evalBaselinePin, {
     action: "set",
     spec: "shop",
@@ -531,8 +551,125 @@ test("a pinned baseline stays on its run when asked to clear it or to move it on
   });
   expect(set["code"]).toBe("refused");
   expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
+  expect(existsSync(join(root, EVALS_DIR, "baseline-moves.jsonl"))).toBe(false);
   const pins = JSON.parse(before) as Record<string, Json>;
   expect(pins["shop::smoke"]?.["runId"]).toBe("r1");
+});
+
+test("a lineage this tool cleared takes only a run measured like the pin it cleared", async () => {
+  writeRun(root, "r1", { samples: [sample({ sampleId: "a" })] });
+  writeRun(root, "r2", { samples: [sample({ sampleId: "a" })] });
+  writeRun(root, "r3", { samples: [sample({ sampleId: "a" })] });
+  writeIndex(root, [
+    row({ runId: "r1", ts: "2026-01-01T00:00:00Z" }),
+    row({ runId: "r2", ts: "2026-01-02T00:00:00Z", gradersHash: "graders-2" }),
+    row({ runId: "r3", ts: "2026-01-03T00:00:00Z" }),
+  ]);
+  writeBaselines(root, { "shop::smoke": pin(row({ runId: "r1", ts: "2026-01-01T00:00:00Z" })) });
+  const cleared = await call(evalBaselinePin, { action: "clear", spec: "shop", dataset: "smoke" });
+  expect(cleared["ok"]).toBe(true);
+  const before = readFileSync(baselinesPath(), "utf8");
+  const other = await call(evalBaselinePin, {
+    action: "set",
+    spec: "shop",
+    dataset: "smoke",
+    runId: "r2",
+  });
+  expect(other["code"]).toBe("refused");
+  expect(String(other["error"])).toContain("cleared by this tool");
+  expect(String(other["error"])).toContain("gradersHash");
+  expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
+  // The positive control: a run measured like the cleared pin is pinned.
+  const same = await call(evalBaselinePin, {
+    action: "set",
+    spec: "shop",
+    dataset: "smoke",
+    runId: "r3",
+  });
+  expect(same["ok"]).toBe(true);
+  const pins = JSON.parse(readFileSync(baselinesPath(), "utf8")) as Record<string, Json>;
+  expect(pins["shop::smoke"]?.["runId"]).toBe("r3");
+});
+
+test("a lineage this tool cleared, whose cleared run is gone from the index, is left to a person", async () => {
+  writeRun(root, "r3", { samples: [sample({ sampleId: "a" })] });
+  writeIndex(root, [row({ runId: "r1", ts: "2026-01-01T00:00:00Z" })]);
+  writeBaselines(root, { "shop::smoke": pin(row({ runId: "r1", ts: "2026-01-01T00:00:00Z" })) });
+  expect(
+    (await call(evalBaselinePin, { action: "clear", spec: "shop", dataset: "smoke" }))["ok"],
+  ).toBe(true);
+  writeIndex(root, [row({ runId: "r3", ts: "2026-01-03T00:00:00Z" })]);
+  const set = await call(evalBaselinePin, {
+    action: "set",
+    spec: "shop",
+    dataset: "smoke",
+    runId: "r3",
+  });
+  expect(set["code"]).toBe("refused");
+  expect(String(set["error"])).toContain("cannot be read to compare instruments");
+});
+
+test("a run that drops a case inside a protected criterion's scope is never pinned over it", async () => {
+  const criteria = [{ id: "dates", digest: "c1", protected: true, graders: [] }];
+  writeRun(root, "r1", {
+    samples: [sample({ sampleId: "a" }), sample({ sampleId: "b" })],
+    config: { criteria },
+  });
+  writeRun(root, "r2", { samples: [sample({ sampleId: "a" })], config: { criteria } });
+  const protectedCriteria = [{ id: "dates", digest: "d1" }];
+  writeIndex(root, [
+    row({ runId: "r1", ts: "2026-01-01T00:00:00Z", protectedCriteria }),
+    row({ runId: "r2", ts: "2026-01-02T00:00:00Z", protectedCriteria }),
+  ]);
+  writeBaselines(root, {
+    "shop::smoke": {
+      ...pin(row({ runId: "r1", ts: "2026-01-01T00:00:00Z" })),
+      protectedCriteria,
+    },
+  });
+  const before = readFileSync(baselinesPath(), "utf8");
+  for (const dryRun of [true, false]) {
+    const out = await call(evalBaselinePin, {
+      action: "set",
+      spec: "shop",
+      dataset: "smoke",
+      runId: "r2",
+      dryRun,
+    });
+    expect(out["ok"]).toBe(false);
+    expect(out["code"]).toBe("refused");
+    expect(String(out["error"])).toContain(
+      "cases inside protected criterion dates's scope are gone: b",
+    );
+    expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
+  }
+  expect(existsSync(join(root, EVALS_DIR, "baseline-moves.jsonl"))).toBe(false);
+});
+
+test("a graders hash that is empty or null is not recorded: the pin is refused", async () => {
+  for (const blank of ["", null]) {
+    writeRun(root, "r2", { samples: [sample({ sampleId: "a" })] });
+    writeIndex(root, [
+      row({ runId: "r1", ts: "2026-01-01T00:00:00Z", gradersHash: blank as unknown as string }),
+      row({ runId: "r2", ts: "2026-01-02T00:00:00Z", gradersHash: blank as unknown as string }),
+    ]);
+    writeBaselines(root, {
+      "shop::smoke": {
+        ...pin(row({ runId: "r1", ts: "2026-01-01T00:00:00Z" })),
+        gradersHash: blank,
+      },
+    });
+    const before = readFileSync(baselinesPath(), "utf8");
+    const out = await call(evalBaselinePin, {
+      action: "set",
+      spec: "shop",
+      dataset: "smoke",
+      runId: "r2",
+    });
+    expect([blank, out["code"]]).toEqual([blank, "refused"]);
+    expect(String(out["error"])).toContain("gradersHash, not recorded");
+    expect(readFileSync(baselinesPath(), "utf8")).toBe(before);
+  }
 });
 
 test("clearing a lineage that has no pin changes nothing and says the file is unchanged", async () => {

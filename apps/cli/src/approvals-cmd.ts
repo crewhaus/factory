@@ -53,6 +53,7 @@ import {
   evaluate,
   holdsDisplayControl,
 } from "@crewhaus/permission-engine";
+import { adoptCommandOf, readChange } from "@crewhaus/quality-service";
 import {
   DEFAULT_TTL_DAYS,
   type PendingApproval,
@@ -538,6 +539,21 @@ function termsLabel(terms: NonNullable<ResolveAnswer["proposal"]>["terms"]): str
   return terms.ruleKind === "allow" ? terms.pattern : `delegation of ${terms.action}`;
 }
 
+/**
+ * The adopt command a grant prints, as `crewhaus changes show` prints it: from the
+ * change's own row when this harness holds it, so a change with no held-out check
+ * names `--without-holdout`; otherwise from the decision's subject.
+ */
+function adoptLineOf(
+  harnessDir: string | undefined,
+  subject: { readonly chg: string; readonly baseRevision: string },
+): string {
+  const row = harnessDir === undefined ? undefined : readChange(harnessDir, subject.chg);
+  return row !== undefined && row.base.revision === subject.baseRevision
+    ? adoptCommandOf(row)
+    : `crewhaus changes adopt ${subject.chg} --expect ${subject.baseRevision}`;
+}
+
 function ruleNote(answer: ResolveAnswer, harnessDir: string | undefined): string {
   if (answer.rule !== undefined) {
     return ` (standing rule ${answer.rule.id}: allows ${displayPattern(answer.rule.pattern)} until ${displayPattern(answer.rule.expiresAt)}; end it with \`crewhaus approvals revoke ${answer.rule.id}${harnessDir !== undefined ? ` --dir ${harnessDir}` : ""}\`)`;
@@ -858,7 +874,7 @@ export async function runApprovalsCommand(
     // A change-adoption decision: a grant applies nothing; adopting is its own command.
     out(
       choice === "grant"
-        ? `granted ${id} — ${answer.adoption.subject.chg} may be adopted: crewhaus changes adopt ${answer.adoption.subject.chg} --expect ${answer.adoption.subject.baseRevision}\n`
+        ? `granted ${id} — ${answer.adoption.subject.chg} may be adopted: ${adoptLineOf(harnessDir, answer.adoption.subject)}\n`
         : `denied ${id} — ${answer.adoption.subject.chg} will not be adopted\n`,
     );
   } else if (isRequest) {
