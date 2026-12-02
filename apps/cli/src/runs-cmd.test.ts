@@ -365,6 +365,44 @@ describe("crewhaus runs list, show and create", () => {
   });
 });
 
+describe("crewhaus runs show: what a run's rows say", () => {
+  test("the parent from the running row when the newest leaves it out; a mark row moves no run", async () => {
+    const parent = mintRunId();
+    const runId = mintRunId();
+    plant({ id: runId, state: "running", parent, session: "sess_00000000000000aa" });
+    plant({ id: runId, state: "waiting-for-approval", decision: "appr_00000000000000ab" });
+    const shown = await runRunsCommand(["show", runId, "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    expect(shown.exitCode).toBe(0);
+    expect(JSON.parse(shown.lines.join("\n"))).toMatchObject({
+      id: runId,
+      state: "waiting-for-approval",
+      parent,
+    });
+    const text = await runRunsCommand(["show", runId, "--harness", dir], { env, cwd: dir });
+    expect(text.lines).toContain(`  parent ${parent}`);
+    plant({ id: runId, state: "succeeded" });
+    plant({ id: runId, mark: "sensitivity", peopleProjection: [`home/person/${mintId("psn")}`] });
+    const after = await runRunsCommand(["show", runId, "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    expect(JSON.parse(after.lines.join("\n"))["state"]).toBe("succeeded");
+    expect(JSON.stringify(after.lines)).not.toContain("peopleProjection");
+    const listed = await runRunsCommand(["list", "--harness", dir, "--json"], { env, cwd: dir });
+    expect(listed.lines.join("\n")).toContain("succeeded");
+    const odd = mintRunId();
+    plant({ id: odd, state: "running", parent: "x\u001b]0;y" });
+    const oddShown = await runRunsCommand(["show", odd, "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    expect("parent" in JSON.parse(oddShown.lines.join("\n"))).toBe(false);
+  });
+});
+
 describe("crewhaus runs inspect: the family row", () => {
   test("--help prints the family's usage, which names inspect and its flags", async () => {
     const out = await runRunsCommand(["inspect", "--help"], { env, cwd: dir });

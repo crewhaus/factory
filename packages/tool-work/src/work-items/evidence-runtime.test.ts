@@ -109,7 +109,12 @@ test("a loop's own seed in a job a person started never counts as a person's wor
   } as never);
   const rows = readPage(runsLedger(dir), { limit: 100 }).items.map((i) => i.record);
   const loops = [
-    ...new Set(rows.filter((r) => r["parent"] === root).map((r) => String(r["session"]))),
+    ...new Set(
+      rows
+        // A loop's session rides its running row; its terminal row carries the parent too.
+        .filter((r) => r["parent"] === root && typeof r["session"] === "string")
+        .map((r) => String(r["session"])),
+    ),
   ];
   expect(loops.length).toBe(2);
   // The proposer: an unrelated run a person started through Home.

@@ -1,5 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { type DecisionRecordView, effectiveRunState } from "./index.js";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import type { z } from "zod";
+import {
+  type DecisionRecordView,
+  RUN_SENSITIVITY_FIELDS,
+  RUN_SERVED_FIELDS,
+  RUN_SERVED_SUBFIELDS,
+  RUN_START_FIELDS,
+  effectiveRunState,
+  runSensitivityOf,
+} from "./index.js";
+import { SCHEMAS } from "./schemas/index.js";
 
 const NOW = Date.parse("2026-11-07T12:00:00.000Z");
 const RECORD: DecisionRecordView = {
@@ -111,4 +123,84 @@ describe("effectiveRunState", () => {
       false,
     );
   });
+});
+
+describe("a run's sensitivity marks and served fields", () => {
+  const shapeOf = (id: string): Record<string, unknown> =>
+    (SCHEMAS[id] as unknown as z.AnyZodObject).shape;
+
+  test("the served fields are the run schema's keys but the marks", () => {
+    const marks = Object.keys(RUN_SENSITIVITY_FIELDS);
+    expect(marks).toEqual(["peopleProjection", "restrictedEvidence"]);
+    const keys = Object.keys(shapeOf("run"));
+    for (const mark of marks) expect(keys).toContain(mark);
+    expect([...RUN_SERVED_FIELDS].sort()).toEqual(keys.filter((k) => !marks.includes(k)).sort());
+    for (const bookkeeping of ["byCredential", "claim", "gen", "repaired"]) {
+      expect(RUN_SERVED_FIELDS).not.toContain(bookkeeping);
+    }
+    for (const field of RUN_START_FIELDS) expect(RUN_SERVED_FIELDS).toContain(field);
+  });
+
+  test("the open objects' served fields are their schema's keys", () => {
+    expect([...RUN_SERVED_SUBFIELDS.trigger].sort()).toEqual(
+      Object.keys(shapeOf("trigger")).sort(),
+    );
+    expect([...RUN_SERVED_SUBFIELDS["trigger.source"]].sort()).toEqual(
+      Object.keys(shapeOf("triggerSource")).sort(),
+    );
+    expect([...RUN_SERVED_SUBFIELDS.cost].sort()).toEqual(Object.keys(shapeOf("runCost")).sort());
+    expect([...RUN_SERVED_SUBFIELDS.cause].sort()).toEqual(Object.keys(shapeOf("runCause")).sort());
+  });
+
+  test("the most sensitive mark wins; no mark is internal", () => {
+    expect(runSensitivityOf([{ id: "r" }])).toBe("internal");
+    expect(runSensitivityOf([{ restrictedEvidence: ["home/harness/x"] }])).toBe("restricted");
+    expect(
+      runSensitivityOf([{ restrictedEvidence: ["a"] }, { peopleProjection: ["home/person/p"] }]),
+    ).toBe("people");
+  });
+
+  test("runSensitivityOf reads a row only through RUN_SENSITIVITY_FIELDS", () => {
+    const read: string[] = [];
+    const watched = (row: Record<string, unknown>) =>
+      new Proxy(row, {
+        get(target, key, receiver) {
+          if (typeof key === "string") read.push(key);
+          return Reflect.get(target, key, receiver);
+        },
+      });
+    runSensitivityOf([watched({ id: "r", note: "x" }), watched({ peopleProjection: ["p"] })]);
+    expect(read.length).toBeGreaterThan(0);
+    for (const key of read) expect(Object.keys(RUN_SENSITIVITY_FIELDS)).toContain(key);
+  });
+
+  // Home's packages sit beside this one in the repo; a copy of this package alone has none.
+  const HOME_SOURCES = join(import.meta.dir, "..", "..", "hangar-server", "src");
+  test.skipIf(!existsSync(HOME_SOURCES))(
+    "no Home code outside the contract reads a mark field by its name",
+    () => {
+      const root = join(import.meta.dir, "..", "..");
+      const files: string[] = [];
+      const walk = (dir: string): void => {
+        for (const name of readdirSync(dir)) {
+          const path = join(dir, name);
+          if (statSync(path).isDirectory()) {
+            if (name !== "__test__" && name !== "node_modules") walk(path);
+          } else if (name.endsWith(".ts") && !name.endsWith(".test.ts")) files.push(path);
+        }
+      };
+      for (const pkg of ["hangar-server", "control-service"]) walk(join(root, pkg, "src"));
+      const hits: string[] = [];
+      for (const file of files) {
+        const text = readFileSync(file, "utf8");
+        for (const mark of Object.keys(RUN_SENSITIVITY_FIELDS)) {
+          if (text.includes(`["${mark}"]`) || text.includes(`.${mark}`))
+            hits.push(`${file}:${mark}`);
+        }
+      }
+      // The scan read both packages' sources: a scan of nothing would pass.
+      expect(files.length).toBeGreaterThan(100);
+      expect(hits).toEqual([]);
+    },
+  );
 });

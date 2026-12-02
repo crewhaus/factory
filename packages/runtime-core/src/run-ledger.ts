@@ -465,8 +465,9 @@ function countRollups(
 }
 
 /**
- * Record a park: `waiting-for-approval` with the approval's id, once. The run
- * then gets no terminal row from this process; a resume continues it.
+ * Record a park: `waiting-for-approval` with the approval's id, once, and the
+ * run's parent when it has one, as its terminal row does. The run then gets no
+ * terminal row from this process; a resume continues it.
  */
 export function recordRunPark(ctx: RunContext, decision: string): void {
   const run = openRunOf(ctx.runId);
@@ -478,6 +479,7 @@ export function recordRunPark(ctx: RunContext, decision: string): void {
     at: new Date().toISOString(),
     trigger: run.trigger,
     decision,
+    ...(run.parent !== undefined ? { parent: run.parent } : {}),
   });
   if (!written.ok) warnAppend(ctx.logger, written.code);
 }
@@ -504,6 +506,7 @@ function endRun(run: OpenRun, ending: () => Ending | undefined): void {
       id: run.runId,
       at: new Date().toISOString(),
       trigger: run.trigger,
+      ...(run.parent !== undefined ? { parent: run.parent } : {}),
       ...row,
       ...(row.state === "waiting-for-approval" ? {} : { cost: runCost(run) }),
     });
@@ -712,7 +715,10 @@ function acceptRoot(ledger: Ledger, id: string, execution: string): VerifiedRoot
   } catch {
     return undefined;
   }
-  const newest = items.find((item) => item.record["id"] === id)?.record;
+  // The newest row with a state: a stateless mark row moves no run.
+  const newest = items.find(
+    (item) => item.record["id"] === id && typeof item.record["state"] === "string",
+  )?.record;
   if (newest === undefined) return undefined;
   const state = newest["state"];
   if (state !== "queued" && state !== "preparing") return undefined;
@@ -743,7 +749,9 @@ function parkedChildOf(
   for (const { record } of items) {
     const runId = record["id"];
     if (typeof runId !== "string") continue;
-    if (!newestState.has(runId)) newestState.set(runId, record["state"]);
+    if (!newestState.has(runId) && typeof record["state"] === "string") {
+      newestState.set(runId, record["state"]);
+    }
     if (record["state"] === "running" && record["parent"] === root && !children.includes(runId)) {
       children.push(runId);
     }

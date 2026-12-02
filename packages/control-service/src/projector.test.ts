@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { mintRunId } from "@crewhaus/control-contract";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
 import {
   type Heartbeat,
   type OperatorRead,
@@ -23,8 +23,11 @@ import {
   controlPaths,
   decisionsLedger,
   deploymentsLedger,
+  eventIdOf,
   fleetChangesLedger,
+  lineDigestOf,
   readFleetState,
+  recordRunSensitivity,
   resume,
   runsLedger,
   writeHeartbeat,
@@ -53,6 +56,7 @@ import {
   projectOnce,
   readModel,
   readProjection,
+  runMarksOf,
   servedOverview,
 } from "./projector";
 import { IDENTITY, fakeProbe, removeTempDirs, tempDir } from "./test-helpers";
@@ -202,6 +206,11 @@ function fleetLines(root: string): Record<string, unknown>[] {
   }).items.flatMap((item) => (item.kind === "line" ? [item.record] : []));
 }
 
+/** A state with every `eid` left out, as JSON. */
+function withoutEids(state: unknown): unknown {
+  return JSON.parse(JSON.stringify(state, (key, value) => (key === "eid" ? undefined : value)));
+}
+
 /** Every file under a directory, with its bytes. */
 function treeBytes(dir: string): Map<string, string> {
   const out = new Map<string, string>();
@@ -241,9 +250,10 @@ describe("the core folds", () => {
     for (const projection of CORE_PROJECTIONS) {
       const saved = readProjection(root, h.id, projection.name);
       if (saved.state !== "present") throw new Error(`${projection.name}: ${saved.state}`);
-      expect([projection.name, saved.file.state]).toEqual([
+      // A read folds without event ids; the pass keeps each line's.
+      expect([projection.name, withoutEids(saved.file.state)]).toEqual([
         projection.name,
-        directFold(projection, h.dir, NOW).state,
+        withoutEids(directFold(projection, h.dir, NOW).state),
       ]);
     }
     const overview = readProjection<OverviewState>(root, h.id, "overview");
@@ -258,8 +268,8 @@ describe("the core folds", () => {
     });
     const runs = readProjection<RunsState>(root, h.id, "runs");
     if (runs.state !== "present") throw new Error("no runs");
-    expect(runs.file.state.rows[a]).toMatchObject({ id: a, state: "succeeded" });
-    expect("gen" in (runs.file.state.rows[a] ?? {})).toBe(false);
+    expect(runs.file.state.runs[a]?.row).toMatchObject({ id: a, state: "succeeded" });
+    expect("gen" in (runs.file.state.runs[a]?.row ?? {})).toBe(false);
     expect(harnessesOfRun(root, a)).toEqual([h.id]);
   });
 
@@ -273,7 +283,7 @@ describe("the core folds", () => {
     const before = treeBytes(root);
     const model = readModel(root, h.id, h.dir, RUNS_PROJECTION, NOW);
     expect(model).toMatchObject({ freshness: "projection", stale: false });
-    expect(model.state.rows[id]?.["state"]).toBe("cancelled");
+    expect(model.state.runs[id]?.row["state"]).toBe("cancelled");
     expect(treeBytes(root)).toEqual(before);
     rmSync(join(root, "cache"), { recursive: true });
     const direct = readModel(root, h.id, h.dir, RUNS_PROJECTION, NOW);
@@ -370,7 +380,7 @@ describe("a pass", () => {
     const report = await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
     expect(report.rebuilt.sort()).toEqual([`${h.id}/overview`, `${h.id}/runs`]);
     const runs = readProjection<RunsState>(root, h.id, "runs");
-    expect(runs.state === "present" && Object.keys(runs.file.state.rows)).toEqual([other]);
+    expect(runs.state === "present" && Object.keys(runs.file.state.runs)).toEqual([other]);
   });
 
   test("nudged harnesses go first, in this process and from a marker, each taken once", async () => {
@@ -465,5 +475,212 @@ describe("the CLI's command path tells Home", () => {
     expect(warned).toHaveLength(1);
     nudgeFromReceipt(root, "home/cmd/cmd_x", (m) => warned.push(m));
     expect(warned).toHaveLength(1);
+  });
+});
+
+describe("ids a pass keeps", () => {
+  test("ledger rows with ids constructor and __proto__ are skipped, and both projections are written", async () => {
+    const root = tempDir();
+    const h = harness();
+    const id = mintRunId();
+    run(h.dir, id, "running");
+    for (const bad of ["constructor", "__proto__", "toString"]) {
+      run(h.dir, bad, "running");
+      deploy(h.dir, bad, "prepared");
+      append(decisionsLedger(h.dir), { id: bad, state: "pending" });
+      park(h.dir, bad);
+    }
+    const report = await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
+    expect(report.failed).toEqual([]);
+    expect(report.written.sort()).toEqual([`${h.id}/overview`, `${h.id}/runs`]);
+    const runs = readProjection<RunsState>(root, h.id, "runs");
+    const overview = readProjection<OverviewState>(root, h.id, "overview");
+    if (runs.state !== "present" || overview.state !== "present") throw new Error("not written");
+    expect(Object.keys(runs.file.state.runs)).toEqual([id]);
+    expect(Object.keys(overview.file.state.runStates)).toEqual([id]);
+    expect(Object.keys(overview.file.state.deployments)).toEqual([]);
+    expect(Object.keys(overview.file.state.open)).toEqual([]);
+    expect(servedOverview(overview.file.state)).toMatchObject({
+      runCounts: { running: 1 },
+      openDecisions: 0,
+    });
+    expect(harnessesOfRun(root, "constructor")).toBeUndefined();
+    // A second pass over the saved files reads them the same way.
+    const again = await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
+    expect(again.failed).toEqual([]);
+  });
+
+  test("a run row rewritten in place at the same length rebuilds the runs projection, holding the new id", async () => {
+    const root = tempDir();
+    const h = harness();
+    const a = mintRunId();
+    const b = mintRunId();
+    // The id is the row's last key, so it lies inside the 64 bytes a saved tail covers.
+    const line = (id: string) => `${JSON.stringify({ state: "running", at: AT, id })}\n`;
+    mkdirSync(join(h.dir, controlPaths(h.dir).runsDir), { recursive: true });
+    const seg = join(h.dir, controlPaths(h.dir).runsDir, "000001.jsonl");
+    writeFileSync(seg, line(a));
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
+    writeFileSync(seg, line(b));
+    expect(line(b).length).toBe(line(a).length);
+    const report = await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
+    expect(report.rebuilt).toContain(`${h.id}/runs`);
+    const runs = readProjection<RunsState>(root, h.id, "runs");
+    expect(runs.state === "present" && Object.keys(runs.file.state.runs)).toEqual([b]);
+  });
+
+  test("a saved projection of the older shape is rebuilt, not read as this one", async () => {
+    const root = tempDir();
+    const h = harness();
+    const id = mintRunId();
+    run(h.dir, id, "running");
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
+    const file = join(root, "cache", "index", h.id, "overview.json");
+    const saved = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...saved,
+        v: 1,
+        state: { ...(saved["state"] as object), runStates: { [id]: "running" } },
+      }),
+    );
+    expect(readProjection(root, h.id, "overview").state).toBe("unreadable");
+    const report = await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
+    expect(report.rebuilt).toEqual([`${h.id}/overview`]);
+    const overview = readProjection<OverviewState>(root, h.id, "overview");
+    if (overview.state !== "present") throw new Error("not rebuilt");
+    expect(overview.file.state.runStates[id]).toMatchObject({ state: "running" });
+    expect(typeof overview.file.state.runStates[id]?.eid).toBe("string");
+  });
+});
+
+describe("the beat and the people mark", () => {
+  test("a link at the beat plus a paused operator record folds to unreadable, contact stale", async () => {
+    const root = tempDir();
+    const h = harness();
+    pause(h.dir, true);
+    const outside = tempDir();
+    writeFileSync(
+      join(outside, "beat.json"),
+      JSON.stringify({ ...UNREADABLE_BEAT, operatorUnreadable: false, at: AT }),
+    );
+    const { symlinkSync } = await import("node:fs");
+    symlinkSync(join(outside, "beat.json"), join(h.dir, controlPaths(h.dir).heartbeatFile));
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
+    const overview = readProjection<OverviewState>(root, h.id, "overview");
+    if (overview.state !== "present") throw new Error("no overview");
+    expect(overview.file.state.operatorState).toBe("unreadable");
+    expect(overview.file.state.contact).toBe("stale");
+  });
+
+  test("a people-marked run's state change is a people fleet line with its row's event id", async () => {
+    const root = tempDir();
+    const h = harness();
+    const id = mintRunId();
+    run(h.dir, id, "running");
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
+    const marked = await recordRunSensitivity(h.dir, id, {
+      peopleProjection: [`home/person/${mintId("psn")}`],
+    });
+    expect(marked).toEqual({ ok: true });
+    run(h.dir, id, "succeeded");
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
+    const lines = fleetLines(root).filter((l) => l["run"] === id);
+    expect(lines.map((l) => [l["type"], l["sensitivity"]])).toEqual([["run.succeeded", "people"]]);
+    // The id of the ledger line the change stands for, made the way every stream makes it.
+    const items = resume({ runs: runsLedger(h.dir) }, undefined, {
+      maxLines: 100,
+      maxBytes: 1 << 20,
+    }).items.flatMap((item) => (item.kind === "line" ? [item] : []));
+    const last = items.at(-1);
+    if (last === undefined) throw new Error("no rows");
+    expect(last.digest).toBe(
+      lineDigestOf(
+        Buffer.from(
+          readFileSync(join(h.dir, controlPaths(h.dir).runsDir, "000001.jsonl"), "utf8")
+            .trimEnd()
+            .split("\n")
+            .at(-1) as string,
+        ),
+      ),
+    );
+    expect(lines[0]?.["eid"]).toBe(
+      eventIdOf({
+        scope: h.id,
+        source: ".crewhaus/run/control/runs",
+        seg: last.seg,
+        off: last.off,
+        digest: last.digest,
+      }),
+    );
+  });
+});
+
+describe("what a runs read model vouches for", () => {
+  const people = () => [`home/person/${mintId("psn")}`];
+
+  test("a caught-up model says each run's sticky mark, an execution's run's, and none for a run it has not seen", async () => {
+    const root = tempDir();
+    const h = harness();
+    const [marked, plain] = [mintRunId(), mintRunId()];
+    const execution = "run_00000000000000c4";
+    run(h.dir, marked, "running", { execution });
+    expect(await recordRunSensitivity(h.dir, marked, { peopleProjection: people() })).toEqual({
+      ok: true,
+    });
+    run(h.dir, marked, "succeeded");
+    run(h.dir, plain, "running");
+    for (const pass of [false, true]) {
+      if (pass) await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
+      const marks = runMarksOf(readModel<RunsState>(root, h.id, h.dir, RUNS_PROJECTION, NOW));
+      expect([pass, marks(marked), marks(execution), marks(plain), marks(mintRunId())]).toEqual([
+        pass,
+        "people",
+        "people",
+        "internal",
+        "internal",
+      ]);
+      expect(marks("run_00000000000000c5")).toBe("internal");
+    }
+  });
+
+  test("a model behind its records, or past its cap, vouches only for a people mark it holds", () => {
+    const [marked, plain] = [mintRunId(), mintRunId()];
+    const state: RunsState = {
+      runs: {
+        [marked]: { row: { id: marked }, marked: "people" },
+        [plain]: { row: { id: plain } },
+      },
+      executions: {},
+    };
+    for (const read of [
+      { state, freshness: "direct-fold" as const, stale: true },
+      {
+        state: { ...state, truncated: true as const },
+        freshness: "projection" as const,
+        stale: false,
+      },
+    ]) {
+      const marks = runMarksOf(read);
+      expect([marks(marked), marks(plain), marks(mintRunId())]).toEqual([
+        "people",
+        undefined,
+        undefined,
+      ]);
+    }
+    // A model with no execution index cannot say whose an execution is.
+    const old = runMarksOf({ state: { runs: {} }, freshness: "projection", stale: false });
+    expect(old("run_00000000000000c6")).toBeUndefined();
+    expect(runMarksOf(undefined)(plain)).toBeUndefined();
+  });
+
+  test("a read that stops at its byte cap is behind its records", () => {
+    const h = harness();
+    for (let i = 0; i < 8; i += 1) run(h.dir, mintRunId(), "running", { pad: "x".repeat(2048) });
+    const capped = directFold(RUNS_PROJECTION, h.dir, NOW, { maxLines: 1000, maxBytes: 8192 });
+    expect(capped.stale).toBe(true);
+    const whole = directFold(RUNS_PROJECTION, h.dir, NOW, { maxLines: 1000, maxBytes: 1 << 20 });
+    expect(whole.stale).toBe(false);
   });
 });
