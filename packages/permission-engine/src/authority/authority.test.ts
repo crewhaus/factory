@@ -4,22 +4,46 @@
  */
 import { describe, expect, test } from "bun:test";
 import { DECISION_ACTION_CLASSES } from "@crewhaus/control-contract";
-import { BUILTIN_TOOLS, ACTION_CLASSES as CATEGORY_CLASSES } from "@crewhaus/tool-categories";
+import {
+  BUILTIN_TOOLS,
+  ACTION_CLASSES as CATEGORY_CLASSES,
+  DISPLAY_CONTROL_SOURCE,
+} from "@crewhaus/tool-categories";
+import { SHELL_PROGRAMS, WRAPPER_PROGRAMS } from "@crewhaus/tool-permission-matcher";
 import { derivedActionClass } from "@crewhaus/tool-registry-manifest";
-import { TOOL_FLAGS } from "@crewhaus/tool-registry-manifest/flags";
-import type { PermissionRule } from "../index";
+import { NON_CLI_TOOL_FLAGS, TOOL_FLAGS } from "@crewhaus/tool-registry-manifest/flags";
+import {
+  BUILTIN_DEFAULT_RULES,
+  DISPLAY_CONTROL_RE,
+  type PermissionMode,
+  type PermissionRule,
+  type RuleSet,
+  type ToolCallContext,
+  emptyRuleSet,
+  evaluateWithReason,
+} from "../index";
 import {
   ACTION_CLASSES,
+  type AuthorityBlock,
+  COMMAND_SETUP_PATTERNS,
+  type CarriedTools,
+  HARNESS_SETUP_PATHS,
+  HARNESS_SETUP_ROOT_PATHS,
   NO_AGREEMENT_ROW,
   PRESETS,
+  WORK_ITEM_CHECKOUTS,
   actionClassOf,
   agreementOfRecord,
   authorityView,
+  commandWrapperOf,
   conflictsWith,
   decisionPolicyLiteral,
   decisionText,
   expandAuthority,
+  flagsOf,
+  generatedRuleClass,
   levelFor,
+  mcpServerFiles,
   previewAuthority,
   renderDecisionPolicyField,
   resolveActionClass,
@@ -162,7 +186,10 @@ describe("the preview", () => {
 
   test("names which rule outranks which", () => {
     const preview = previewAuthority(
-      { preset: "prepare", classes: { draft: { commands: ["bun test"] } } },
+      {
+        preset: "prepare",
+        classes: { draft: { commands: ["bun test"], checks_on: "this-computer" } },
+      },
       { tools: ["bash", "read"] },
       [yaml("Bash(bun test *)", "alwaysDeny"), yaml("Read(**)", "alwaysAsk", "builtin")],
     );
@@ -259,7 +286,11 @@ describe("ship and govern are a floor", () => {
 
   test("a hand-built prefix that covers a ship family gets no allow", () => {
     const expanded = expandAuthority(
-      { classes: { draft: { policy: "auto", commands: ["git", "bun test"] } } },
+      {
+        classes: {
+          draft: { policy: "auto", commands: ["git", "bun test"], checks_on: "this-computer" },
+        },
+      },
       { tools: ["bash"] },
     );
     const allows = expanded.rules.filter((r) => r.type === "alwaysAllow").map((r) => r.pattern);
@@ -306,7 +337,8 @@ describe("what a person reads", () => {
     expect(row("draft")).toMatchObject({
       limits: [
         "Writes in the workspace on its own",
-        "Only these commands run on their own: bun test",
+        "These commands run on their own in a sandbox: bun test",
+        "Asks the owner before changing its own setup (crewhaus.yaml, .crewhaus/, skills/, memory files)",
       ],
       otherwise: "Any other command asks",
     });
@@ -337,5 +369,420 @@ describe("what a person reads", () => {
     // Without sources, nothing is limited and no ask is written.
     const open = expandAuthority({ preset: "prepare" }, { tools: ["read"] });
     expect(open.rules.map((r) => `${r.type} ${r.pattern}`)).not.toContain("alwaysAsk Read");
+  });
+});
+
+/** The generated rules in the spec's layer, ahead of the builtin rules, as the gate reads them. */
+function ruleSetOf(block: AuthorityBlock, carried: CarriedTools): RuleSet {
+  return {
+    ...emptyRuleSet,
+    yaml: expandAuthority(block, carried).rules.map((r) => ({
+      type: r.type,
+      pattern: r.pattern,
+      source: "yaml" as const,
+    })),
+    builtin: [...BUILTIN_DEFAULT_RULES],
+  };
+}
+
+/** A call of builtin `name`, with its flags; a `path` field read as a workspace path. */
+function callOf(name: string, input: Record<string, unknown>): ToolCallContext {
+  const flags = flagsOf(name);
+  if (flags === undefined) throw new Error(`no flags for ${name}`);
+  const path = input["path"];
+  return {
+    toolName: flags.name,
+    input,
+    ...(typeof path === "string"
+      ? { operativeValues: [{ kind: "path" as const, canonical: [path, `./${path}`] }] }
+      : {}),
+    readOnly: flags.readOnly,
+    destructive: flags.destructive,
+    ...(flags.requiresSandbox ? { requiresSandbox: true } : {}),
+  };
+}
+
+const decide = (
+  rules: RuleSet,
+  call: ToolCallContext,
+  mode: PermissionMode = "default",
+  sandboxAvailable = false,
+) => evaluateWithReason(call, mode, rules, { sandboxAvailable }).decision;
+
+describe("the harness's own setup asks the owner", () => {
+  const SETUP_CALLS: Array<[string, Record<string, unknown>]> = [
+    ["Write", { path: "crewhaus.yaml", content: "x" }],
+    ["Write", { path: "harness/crewhaus.yml", content: "x" }],
+    ["Edit", { path: ".crewhaus/knowledge.json", old_string: "a", new_string: "b" }],
+    ["Write", { path: "skills/new.md", content: "x" }],
+    ["Write", { path: "AGENTS.md", content: "x" }],
+  ];
+
+  test("under Prepare and Operate a write to the spec, .crewhaus, skills or memory asks; elsewhere it runs on its own", () => {
+    for (const preset of ["prepare", "operate"] as const) {
+      const rules = ruleSetOf({ preset }, { tools: ["write", "edit", "bash"] });
+      for (const [name, input] of SETUP_CALLS) {
+        expect({ preset, name, input, decision: decide(rules, callOf(name, input)) }).toEqual({
+          preset,
+          name,
+          input,
+          decision: "ask",
+        });
+      }
+      expect(decide(rules, callOf("Write", { path: "src/x.ts", content: "x" }))).toBe("allow");
+    }
+  });
+
+  test("a writer placed in another class that runs on its own asks too", () => {
+    const expanded = expandAuthority(
+      { preset: "prepare", tools: { Edit: "research" } },
+      { tools: ["edit"] },
+    );
+    const crewhaus = expanded.rules.find((r) => r.pattern === "Edit(**/.crewhaus/**)");
+    expect(crewhaus).toMatchObject({ type: "alwaysAsk", class: "govern" });
+  });
+
+  test("each protected ask comes before every allow, is govern, and reads back as govern", () => {
+    const expanded = expandAuthority({ preset: "prepare" }, { tools: ["write", "read"] });
+    const patterns = expanded.rules.map((r) => `${r.type} ${r.pattern}`);
+    // A work item's checkout is the one allow ahead of them: none of it is the setup.
+    const checkout = patterns.indexOf(`alwaysAllow Write(${WORK_ITEM_CHECKOUTS})`);
+    expect(checkout).toBeGreaterThan(-1);
+    const firstAllow = patterns.findIndex((p, i) => i !== checkout && p.startsWith("alwaysAllow "));
+    expect(firstAllow).toBeGreaterThan(-1);
+    for (const glob of HARNESS_SETUP_PATHS) {
+      const at = patterns.indexOf(`alwaysAsk Write(${glob})`);
+      expect({ glob, at: at > -1 && at < firstAllow }).toEqual({ glob, at: true });
+      expect(expanded.rules[at]).toMatchObject({
+        class: "govern",
+        allows: "The owner decides changes to the harness's own setup",
+      });
+      expect(generatedRuleClass(`Write(${glob})`)).toBe("govern");
+    }
+    expect(patterns).toContain("alwaysAllow Write(**)");
+    // A read-only tool's pattern on the same path stays research.
+    expect(generatedRuleClass("Read(skills/**)")).toBe("research");
+  });
+
+  test("a spec outside the workspace is covered at its own path", () => {
+    const rules = ruleSetOf({ preset: "prepare" }, { tools: ["write"] });
+    const outside: ToolCallContext = {
+      ...callOf("Write", { path: "/elsewhere/harness/crewhaus.yaml", content: "x" }),
+      operativeValues: [
+        {
+          kind: "path",
+          canonical: [],
+          spellings: ["/elsewhere/harness/crewhaus.yaml"],
+          outsideWorkspace: true,
+        },
+      ],
+    };
+    expect(decide(rules, outside)).toBe("ask");
+  });
+
+  test("a leading **/ also names the root, so the setup globs need no bare copies", () => {
+    const rules = ruleSetOf({ preset: "prepare" }, { tools: ["write"] });
+    for (const path of ["crewhaus.yaml", "crewhaus.yml", ".crewhaus", ".crewhaus/settings.json"]) {
+      expect({ path, decision: decide(rules, callOf("Write", { path, content: "x" })) }).toEqual({
+        path,
+        decision: "ask",
+      });
+    }
+  });
+
+  test("the draft row names the protected setup and where listed commands run", () => {
+    const base = {
+      classOf: {},
+      raises: { ship: "maintainer", govern: "owner" },
+      allow: [],
+      ask: [],
+      classPolicy: { research: "auto", draft: "auto", ship: "ask", govern: "owner" },
+    } as const;
+    const sandboxed = authorityView(base as never, { commands: ["bun test"] });
+    expect(sandboxed.rows.find((r) => r.class === "draft")?.limits).toEqual([
+      "Writes in the workspace on its own",
+      "These commands run on their own in a sandbox: bun test",
+      "Asks the owner before changing its own setup (crewhaus.yaml, .crewhaus/, skills/, memory files)",
+    ]);
+    const here = authorityView({ ...base, localChecks: true } as never, { commands: ["bun test"] });
+    expect(here.rows.find((r) => r.class === "draft")?.limits).toContain(
+      "These commands run on their own: bun test",
+    );
+    // Checks run on this computer say what they can reach.
+    expect(here.rows.find((r) => r.class === "draft")?.limits).toContain(
+      "Your project's checks may run on this computer when there is no sandbox, where they can change any file, its own setup included",
+    );
+  });
+
+  test("a tool that acts beneath a directory asks for the setup at the root alone", () => {
+    const expanded = expandAuthority({ preset: "prepare" }, { tools: ["removePath", "write"] });
+    const patterns = expanded.rules.map((r) => `${r.type} ${r.pattern}`);
+    for (const glob of HARNESS_SETUP_ROOT_PATHS) {
+      expect(patterns).toContain(`alwaysAsk RemovePath(${glob})`);
+      expect(generatedRuleClass(`RemovePath(${glob})`)).toBe("govern");
+    }
+    expect(patterns.filter((p) => p.startsWith("alwaysAsk RemovePath(**/"))).toEqual([]);
+    expect(patterns).toContain("alwaysAsk Write(**/crewhaus.yaml)");
+  });
+
+  test("a tool that writes only its own store, or only reads its path fields, gets no setup ask", () => {
+    const expanded = expandAuthority(
+      { preset: "prepare" },
+      { tools: ["kvSet", "noteWrite", "emitTraceEvent", "checkpointSave", "indexBuild"] },
+    );
+    expect(expanded.rules.filter((r) => r.class === "govern")).toEqual([]);
+  });
+
+  test("a file a stdio MCP server starts from asks before a writer changes it", () => {
+    expect(mcpServerFiles("node", ["mcp/server.js"])).toEqual(["mcp/**", "mcp/server.js"]);
+    expect(mcpServerFiles("./run.sh", [])).toEqual(["run.sh"]);
+    expect(mcpServerFiles("python", ["-m", "tools.server"])).toEqual(["tools.py", "tools/**"]);
+    expect(mcpServerFiles("npx", ["-y", "@scope/server", "--config=cfg/x.json"])).toEqual([
+      "cfg/**",
+      "cfg/x.json",
+    ]);
+    expect(mcpServerFiles("node", ["../away/server.js"])).toEqual([]);
+    const rules = ruleSetOf(
+      { preset: "prepare" },
+      {
+        tools: ["write"],
+        mcpServers: ["x"],
+        mcpServerFiles: mcpServerFiles("node", ["server.js"]),
+      },
+    );
+    expect(decide(rules, callOf("Write", { path: "server.js", content: "x" }))).toBe("ask");
+    expect(decide(rules, callOf("Write", { path: "src/x.ts", content: "x" }))).toBe("allow");
+  });
+});
+
+describe("listed commands run on their own in a sandbox, or here once the owner confirmed it", () => {
+  const block = (checksOn?: "this-computer"): AuthorityBlock => ({
+    preset: "prepare",
+    classes: {
+      draft: { commands: ["bun test"], ...(checksOn !== undefined ? { checks_on: checksOn } : {}) },
+    },
+  });
+  const bun = (name: "Bash" | "Shell") =>
+    callOf(name, name === "Bash" ? { command: "bun test src" } : { code: "bun test src" });
+
+  test("with no sandbox and no confirmed line, Bash asks; Shell runs only in a sandbox", () => {
+    const rules = ruleSetOf(block(), { tools: ["bash", "shell"] });
+    expect(decide(rules, bun("Bash"))).toBe("ask");
+    expect(decide(rules, bun("Bash"), "default", true)).toBe("ask");
+    expect(decide(rules, bun("Shell"), "default", true)).toBe("allow");
+    expect(decide(rules, bun("Shell"), "default", false)).toBe("deny");
+  });
+
+  test("with the confirmed line, Bash runs it on this computer on its own", () => {
+    const rules = ruleSetOf(block("this-computer"), { tools: ["bash"] });
+    expect(decide(rules, bun("Bash"))).toBe("allow");
+    expect(expandAuthority(block("this-computer"), { tools: ["bash"] }).policy.localChecks).toBe(
+      true,
+    );
+  });
+
+  test("a prefix whose program runs another command gets no allow, even with the line", () => {
+    const rules = ruleSetOf(
+      {
+        preset: "prepare",
+        classes: {
+          draft: { commands: ["env", "npx", "sudo", "npx tsc"], checks_on: "this-computer" },
+        },
+      },
+      { tools: ["bash"] },
+    );
+    for (const command of ["env git push --force", "npx npm publish", "sudo npm publish"]) {
+      expect({ command, decision: decide(rules, callOf("Bash", { command })) }).toEqual({
+        command,
+        decision: "ask",
+      });
+    }
+    expect(decide(rules, callOf("Bash", { command: "npx tsc" }))).toBe("allow");
+    expect(commandWrapperOf("npx")).toBe("npx");
+  });
+
+  test("a versioned ship program, a package runner and every wrapper the matcher reads get no allow", () => {
+    const prefixes = [
+      "npx npm@latest",
+      "bunx npm@10",
+      "pnpm dlx yarn@1",
+      "npx gh@2",
+      "bun run",
+      "uv run",
+      "setsid",
+      "fish",
+      "busybox",
+      "stdbuf",
+      "caffeinate",
+      "ksh",
+      "watch",
+    ];
+    const expanded = expandAuthority(
+      { preset: "prepare", classes: { draft: { commands: prefixes, checks_on: "this-computer" } } },
+      { tools: ["bash"] },
+    );
+    expect(expanded.rules.filter((r) => r.type === "alwaysAllow")).toEqual([]);
+    const rules = ruleSetOf(
+      {
+        preset: "prepare",
+        classes: { draft: { commands: [...prefixes, "bun test"], checks_on: "this-computer" } },
+      },
+      { tools: ["bash"] },
+    );
+    for (const command of [
+      "npx npm@latest publish",
+      "bunx npm@10 publish",
+      "bun run git push origin main",
+      "bun run npm publish",
+      "bun run bun publish",
+      "setsid git push origin main",
+      "fish -c 'pnpm publish'",
+      "busybox sh -c 'pnpm publish'",
+      "stdbuf -o0 git push origin main",
+      "caffeinate git push origin main",
+      "ksh -c 'git push origin main'",
+      "uv run git push origin main",
+      "watch -n1 git push --force",
+      "git push origin main",
+      "pnpm publish",
+      "gh api repos/o/r/merges",
+    ]) {
+      expect({ command, decision: decide(rules, callOf("Bash", { command })) }).toEqual({
+        command,
+        decision: "ask",
+      });
+    }
+    expect(decide(rules, callOf("Bash", { command: "bun test src" }))).toBe("allow");
+  });
+
+  test("every program the matcher reads a command through is a program that runs another command", () => {
+    for (const name of [...WRAPPER_PROGRAMS, ...SHELL_PROGRAMS]) {
+      expect({ name, wrapper: commandWrapperOf(name) }).toEqual({ name, wrapper: name });
+    }
+    expect(WRAPPER_PROGRAMS.length).toBeGreaterThan(10);
+    expect(SHELL_PROGRAMS.length).toBeGreaterThan(10);
+  });
+
+  test("with the line, a command line that names the harness's own setup asks the owner", () => {
+    const expanded = expandAuthority(block("this-computer"), { tools: ["bash"] });
+    for (const pattern of COMMAND_SETUP_PATTERNS) {
+      expect(expanded.rules).toContainEqual(
+        expect.objectContaining({
+          type: "alwaysAsk",
+          pattern: `Bash(${pattern})`,
+          class: "govern",
+        }),
+      );
+      expect(generatedRuleClass(`Bash(${pattern})`)).toBe("govern");
+    }
+    const rules = ruleSetOf(block("this-computer"), { tools: ["bash"] });
+    for (const command of [
+      "bun test > AGENTS.md",
+      "bun test > crewhaus.yaml",
+      "bun test --reporter=junit --reporter-outfile=crewhaus.yaml",
+      "bun test 2>&1 | tee .crewhaus/knowledge.json",
+      "bun test > skills/x.md",
+    ]) {
+      expect({ command, decision: decide(rules, callOf("Bash", { command })) }).toEqual({
+        command,
+        decision: "ask",
+      });
+    }
+    expect(decide(rules, callOf("Bash", { command: "bun test > out.txt" }))).toBe("allow");
+  });
+});
+
+describe("every builtin is classed by its own flags on every shape", () => {
+  test("SendMessage publishes and asks under Prepare; the evm reads are research", () => {
+    const expanded = expandAuthority({ preset: "prepare" }, { tools: ["sendMessage", "evmCall"] });
+    expect(expanded.rules.map((r) => `${r.type} ${r.pattern} ${r.class}`)).toEqual([
+      "alwaysAsk SendMessage publish",
+    ]);
+    expect(generatedRuleClass("SendMessage")).toBe("publish");
+    expect(generatedRuleClass("EvmCall")).toBe("research");
+    expect(flagsOf("EvmCall")?.key).toBe("evmCall");
+    expect(flagsOf("sendMessage")?.name).toBe("SendMessage");
+    expect(flagsOf("constructor")).toBeUndefined();
+  });
+});
+
+describe("research sources limit every research tool", () => {
+  const SOURCES: AuthorityBlock = {
+    classes: { research: { policy: "auto", sources: ["docs/**"] } },
+  };
+  test("a research tool the sources cannot scope asks; a scoped read inside them runs", () => {
+    const rules = ruleSetOf(SOURCES, {
+      tools: ["webSearch", "sourceGet", "codegraphSearch", "read"],
+    });
+    for (const [name, input] of [
+      ["WebSearch", { query: "x" }],
+      ["SourceGet", { source: "s1" }],
+      ["CodeGraphSearch", { query: "x" }],
+    ] as const) {
+      expect({ name, decision: decide(rules, callOf(name, input), "auto") }).toEqual({
+        name,
+        decision: "ask",
+      });
+    }
+    expect(decide(rules, callOf("Read", { path: "docs/a.md" }), "auto")).toBe("allow");
+    // Without sources nothing more is limited: SourceGet runs on its own.
+    const open = ruleSetOf({ classes: { research: { policy: "auto" } } }, { tools: ["sourceGet"] });
+    expect(decide(open, callOf("SourceGet", { source: "s1" }), "default")).toBe("allow");
+  });
+
+  test("sources that name no path leave a path reader asking; a URL inside them runs", () => {
+    const rules = ruleSetOf(
+      { classes: { research: { policy: "auto", sources: ["https://docs.example.com/**"] } } },
+      { tools: ["read", "webFetch"] },
+    );
+    expect(decide(rules, callOf("Read", { path: "src/x.ts" }), "auto")).toBe("ask");
+    const fetch: ToolCallContext = {
+      ...callOf("WebFetch", { url: "https://docs.example.com/a" }),
+      operativeValues: [{ kind: "url", canonical: ["https://docs.example.com/a"] }],
+    };
+    expect(decide(rules, fetch, "auto")).toBe("allow");
+    expect(
+      expandAuthority(
+        { classes: { research: { policy: "auto", sources: ["https://docs.example.com/**"] } } },
+        { tools: ["read"] },
+      ).rules.filter((r) => r.type === "alwaysAllow"),
+    ).toEqual([]);
+  });
+
+  test("a tool that changes something is never allowed as research", () => {
+    const expanded = expandAuthority(
+      { preset: "prepare", tools: { Write: "research" } },
+      { tools: ["write"] },
+    );
+    expect(expanded.rules.filter((r) => r.type === "alwaysAllow")).toEqual([]);
+    expect(expanded.rules.map((r) => `${r.type} ${r.pattern}`)).toContain("alwaysAsk Write");
+  });
+
+  test("every builtin whose class is research is read-only", () => {
+    const rows = [...Object.values(TOOL_FLAGS), ...Object.values(NON_CLI_TOOL_FLAGS)];
+    const research = rows.filter((row) => row.actionClass === "research");
+    expect(research.length).toBeGreaterThan(50);
+    expect(research.filter((row) => !row.readOnly).map((row) => row.name)).toEqual([]);
+  });
+});
+
+describe("owner-only tools stay the owner's under every preset", () => {
+  test("under Operate, the owner-only tools get only asks", () => {
+    const names = ["EvalBaselinePin", "DatasetPut", "GoldenUpdate", "DoctorFix", "HooksManage"];
+    const expanded = expandAuthority({ preset: "operate" }, { tools: names });
+    for (const name of names) {
+      const named = expanded.rules.filter((r) => r.pattern.split("(")[0] === name);
+      expect({ name, rules: named.map((r) => `${r.type} ${r.class}`) }).toEqual({
+        name,
+        rules: ["alwaysAsk govern"],
+      });
+    }
+  });
+});
+
+describe("one invisible-character set", () => {
+  test("the display rule is built from the shared source, with the u flag", () => {
+    expect(DISPLAY_CONTROL_RE.source).toBe(new RegExp(DISPLAY_CONTROL_SOURCE, "u").source);
+    expect(DISPLAY_CONTROL_RE.flags).toBe("u");
   });
 });

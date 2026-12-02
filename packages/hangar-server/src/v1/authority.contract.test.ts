@@ -85,7 +85,7 @@ permissions:
   authority:
     preset: prepare
     classes:
-      draft: {commands: [bun test]}
+      draft: {commands: [bun test], checks_on: this-computer}
 `;
 
 beforeAll(async () => {

@@ -128,3 +128,14 @@ emitter appends `, policy: <JSON literal>` inside its `approvals: { store, surfa
 carries it. `authority.present.digests.json` pins nine shapes and a cli spec with tools, and
 `authority.present.ir.json` that cli spec's lowered permissions, key order included. A spec that declares neither
 key compiles to the same bytes, so no other digest moves.
+
+**The agreement spares the harness's own setup.** A writer whose class runs on its own gets
+`alwaysAsk <Tool>(<path>)` for the spec (`**/crewhaus.yaml`, `**/crewhaus.yml`), `**/.crewhaus/**`,
+`skills/**`, the memory files at the root and the files a stdio MCP server starts from, ahead of the
+agreement's allows (a tool that acts beneath a directory gets the same paths at the root alone), with
+one allow ahead of them for a work item's checkout (`.crewhaus/workspaces/*/wt/**`). `Bash` and
+`RunCommand` ask for every merge, push, release, publish and `gh api` line, and, where the owner let
+listed commands run on this computer, for a line that names the setup. Moved: the cli spec's `agent.ts`
+in `authority.present.digests.json` and its lowered rules and `ask` list in `authority.present.ir.json`
+(it carries `write` and `bash` and lists `bun test` with `checks_on: this-computer`). The nine shapes'
+agreement pins and every other digest stay as they were.

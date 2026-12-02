@@ -54,6 +54,7 @@ import {
   ruleIsLive,
 } from "@crewhaus/control-records";
 import { CrewhausError } from "@crewhaus/errors";
+import { DISPLAY_CONTROL_SOURCE } from "@crewhaus/tool-categories";
 import {
   type CompiledPattern,
   OPERATIVE_ARG_FIELDS,
@@ -234,6 +235,15 @@ export type EvaluateOptions = {
    * Absent ⇒ no check.
    */
   readonly credentialRoots?: ReadonlyArray<string>;
+  /**
+   * The workspace root's absolute spellings (as the run names it, and with its links
+   * followed). With them, a directory outside the workspace that a call acts beneath (a
+   * workspace link that leads out included) is compared, where it lands, against the
+   * {@link protectedRoots} and {@link credentialRoots} that lie outside the workspace, and
+   * one that holds the workspace root is left to the rules, as the workspace root is.
+   * Absent ⇒ such a directory is not compared.
+   */
+  readonly workspaceRoots?: ReadonlyArray<string>;
 };
 
 /**
@@ -521,8 +531,12 @@ const NAMES_IN_TEXT: ReadonlySet<string> = new Set([
  * directory defaults to `.`, and every such call would be refused; a writer
  * that acts beneath the workspace root checks its own targets against the
  * roots on the bridge, and a shell command stays a residual. The `above`
- * reading compares workspace-relative spellings only, so a root outside the
- * workspace (where no in-workspace writer reaches) is read `inside` alone. A
+ * reading compares a directory inside the workspace by its workspace-relative
+ * spellings against the roots inside it, and, given the workspace root
+ * (`EvaluateOptions.workspaceRoots`), a directory outside it that does not hold
+ * the workspace root (a workspace link that leads out included) where it lands,
+ * absolute, against the absolute roots outside the workspace: a link to the
+ * directory that holds a Hangar root is caught. A
  * path with a name git treats as its own directory is reported as
  * {@link GIT_DIRECTORY}, before any root is compared.
  */
@@ -533,7 +547,14 @@ function protectedRootHit(
   if (call.readOnly || opts.protectedRoots === undefined || opts.protectedRoots.length === 0) {
     return undefined;
   }
-  return rootHit(call.floorValues ?? call.operativeValues, call.input, opts.protectedRoots);
+  return rootHit(
+    call.floorValues ?? call.operativeValues,
+    call.input,
+    opts.protectedRoots,
+    undefined,
+    false,
+    opts.workspaceRoots,
+  );
 }
 
 /**
@@ -557,6 +578,7 @@ function protectedFileHit(
     opts.protectedFiles,
     undefined,
     call.checksOwnTargets === true,
+    opts.workspaceRoots,
   );
   // The git-directory name check is the roots' to answer.
   return hit === undefined || hit.root === GIT_DIRECTORY ? undefined : hit;
@@ -582,6 +604,8 @@ function credentialHit(
     call.input,
     opts.credentialRoots,
     isCredentialFileName,
+    false,
+    opts.workspaceRoots,
   );
 }
 
@@ -622,7 +646,15 @@ function rootHit(
   roots: ReadonlyArray<string>,
   names?: (name: string) => boolean,
   insideOnly = false,
+  workspaceRoots?: ReadonlyArray<string>,
 ): { readonly root: string; readonly above?: string } | undefined {
+  // The workspace root's absolute keys, both ways a name may compare.
+  const workspaceKeys = (workspaceRoots ?? [])
+    .flatMap((root) => (root.trim() === "" ? [] : [floorKey(root, false), floorKey(root, true)]))
+    .filter((key) => key.startsWith("/"));
+  const holdsWorkspace = (key: string): boolean =>
+    workspaceKeys.some((root) => liesUnder(root, key));
+  const inWorkspace = (key: string): boolean => workspaceKeys.some((root) => liesUnder(key, root));
   const candidates: Array<{
     readonly path: string;
     readonly fold: boolean;
@@ -648,7 +680,16 @@ function rootHit(
       }
       for (const prefix of value.beneath ?? []) {
         const key = floorKey(prefix, fold);
-        if (insideWorkspace(key)) {
+        // A directory outside the workspace (a workspace link that leads out included) is
+        // compared where it lands, absolute, against the roots outside the workspace; one
+        // that holds the workspace root is left to the rules, as the root is.
+        if (
+          insideWorkspace(key) ||
+          (value.outsideWorkspace === true &&
+            key.startsWith("/") &&
+            workspaceKeys.length > 0 &&
+            !holdsWorkspace(key))
+        ) {
           walked.push({ key, fold, opensHidden: value.beneathSkipsHidden !== true });
         }
       }
@@ -699,12 +740,17 @@ function rootHit(
     for (const { key, fold } of keys) {
       if (liesUnder(key, fold ? folded : plain)) return { root };
     }
-    if (insideOnly || !insideWorkspace(plain)) continue;
+    // A root outside the workspace, spelled absolute: an absolute walk meets it.
+    const outsideRoot = plain.startsWith("/") && workspaceKeys.length > 0 && !inWorkspace(plain);
+    if (insideOnly || (!insideWorkspace(plain) && !outsideRoot)) continue;
     for (const { key, fold, opensHidden } of walked) {
+      // A workspace-relative walk meets the roots inside the workspace; an absolute one,
+      // where a directory outside it lands, meets the roots outside it.
+      if (key.startsWith("/") !== outsideRoot) continue;
       const rootKey = fold ? folded : plain;
-      if (!rootKey.startsWith(`${key}/`)) continue;
+      if (rootKey === key || !liesUnder(rootKey, key)) continue;
       // A walk that skips hidden names never opens a root behind one.
-      const below = rootKey.slice(key.length + 1).split("/");
+      const below = rootKey.slice(key === "/" ? 1 : key.length + 1).split("/");
       if (opensHidden || !below.some((name) => name.startsWith("."))) return { root, above: key };
     }
   }
@@ -1553,11 +1599,11 @@ export function narrowPatternFor(
  * A no-break space and the variation selectors U+FE00-U+FE0F are not among
  * them: an emoji presentation selector is an ordinary part of a name. The
  * expression carries the `u` flag: a reader that builds another from its
- * `source` gives it the `u` flag too.
+ * `source` gives it the `u` flag too. Built from `DISPLAY_CONTROL_SOURCE` in
+ * `@crewhaus/tool-categories`, as the spec's check on an agreement's values is,
+ * so both refuse the same characters.
  */
-export const DISPLAY_CONTROL_RE =
-  // biome-ignore lint/suspicious/noControlCharactersInRegex lint/suspicious/noMisleadingCharacterClass: refusing control characters is the point, and the lookahead names the variation selectors U+FE00-U+FE0F only to keep them
-  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\p{Cf}\p{Zl}\p{Zp}\u{E0000}-\u{E007F}]|(?![\uFE00-\uFE0F])\p{Default_Ignorable_Code_Point}/u;
+export const DISPLAY_CONTROL_RE = new RegExp(DISPLAY_CONTROL_SOURCE, "u");
 
 /** Whether `text` holds a character of {@link DISPLAY_CONTROL_RE}. */
 export function holdsDisplayControl(text: string): boolean {
@@ -1603,6 +1649,13 @@ export {
   levelFor,
   resolveActionClass,
 } from "./authority/classes";
+export {
+  HARNESS_MEMORY_FILES,
+  HARNESS_SETUP_ASK,
+  HARNESS_SETUP_PATHS,
+  HARNESS_SETUP_TEXT,
+  touchesHarnessSetup,
+} from "./authority/setup-paths";
 
 /**
  * Whether one of `patterns`, read as `alwaysAllow` rules and nothing else, covers the

@@ -38,6 +38,41 @@ describe("mineAuthorityGrowth", () => {
     expect(mineAuthorityGrowth(records)).toEqual([]);
   });
 
+  test("a prefix whose program runs another command it does not fix is never proposed", () => {
+    const wrapped = [
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", { command: "npx npm publish" }),
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS + 2, "Bash", {
+        command: "sudo npm publish",
+      }),
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", { command: "env FOO=1 make" }),
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", {
+        command: "npx npm@latest publish",
+      }),
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", {
+        command: "npx npm@10 publish",
+      }),
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", {
+        command: "bunx npm@10 publish",
+      }),
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", { command: "pnpm dlx yarn@1" }),
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", { command: "npx gh@2 pr merge" }),
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", { command: "bun run lint" }),
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", { command: "setsid git status" }),
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", { command: "fish -c make" }),
+      ...approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", {
+        command: "busybox sh -c make",
+      }),
+    ];
+    expect(mineAuthorityGrowth(wrapped)).toEqual([]);
+    // The same records running a plain program clear the thresholds and are proposed.
+    const plain = approvals(GROWTH_MIN_APPROVALS, GROWTH_MIN_DAYS, "Bash", {
+      command: "npx tsc --noEmit",
+    });
+    expect(mineAuthorityGrowth(plain).map((p) => p.limit)).toEqual([
+      { kind: "command", value: "npx tsc" },
+    ]);
+  });
+
   test("12 approvals of one command over 15 days, none refused: one proposal for its prefix", () => {
     const found = mineAuthorityGrowth(approvals(12, 15, "Bash", { command: "bun test src" }));
     expect(found).toHaveLength(1);

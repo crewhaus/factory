@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { DISPLAY_CONTROL_SOURCE } from "@crewhaus/tool-categories";
 import { stringify } from "yaml";
-import { authorityIssues, decisionsIssues } from "./blocks/authority";
+import { NOT_IN_A_PATTERN_RE, authorityIssues, decisionsIssues } from "./blocks/authority";
 import { DELTA_090_ISSUES, isAuthorityDestination, parseSpec } from "./index";
 
 const CLI = {
@@ -87,6 +88,101 @@ describe("permissions.authority", () => {
     expect(refusal({ authority: { classes: { draft: { commands: ["bun​test"] } } } })).toContain(
       "holds no parenthesis, control or invisible character",
     );
+  });
+
+  test("a command, a source and a destination refuse every invisible character a rule's pattern refuses", () => {
+    const INVISIBLE = ["\u3164", "\u034f", "\u115f", "\u{E0100}"];
+    for (const ch of INVISIBLE) {
+      const cases: Array<Record<string, unknown>> = [
+        { draft: { commands: [`bun${ch} test`] } },
+        { research: { sources: [`docs${ch}/**`] } },
+        { publish: { destinations: [`https://example.com/${ch}`] } },
+      ];
+      for (const classes of cases) {
+        expect({
+          ch: ch.codePointAt(0),
+          classes,
+          refused: refusal({ authority: { classes } }).includes(
+            "holds no parenthesis, control or invisible character",
+          ),
+        }).toEqual({ ch: ch.codePointAt(0), classes, refused: true });
+      }
+    }
+    // An emoji's presentation selector is an ordinary part of a value.
+    expect(NOT_IN_A_PATTERN_RE.test("docs\ufe0f/**")).toBe(false);
+  });
+
+  test("the spec's check refuses exactly the characters a rule's pattern refuses, and parentheses", () => {
+    const display = new RegExp(DISPLAY_CONTROL_SOURCE, "u");
+    expect(NOT_IN_A_PATTERN_RE.flags).toBe("u");
+    expect(NOT_IN_A_PATTERN_RE.test("(")).toBe(true);
+    expect(NOT_IN_A_PATTERN_RE.test(")")).toBe(true);
+    const differ: number[] = [];
+    for (let cp = 0; cp <= 0x10ffff; cp++) {
+      if (cp === 0x28 || cp === 0x29) continue;
+      const ch = String.fromCodePoint(cp);
+      if (NOT_IN_A_PATTERN_RE.test(ch) !== display.test(ch)) differ.push(cp);
+    }
+    expect(differ).toEqual([]);
+  }, 20_000); // two regex tests for each of the 1.1 million code points: slow on CI runners
+
+  test("a command that starts with a program that runs another command is refused", () => {
+    for (const command of [
+      "env",
+      "npx",
+      "sudo",
+      "npx npm",
+      "sudo git",
+      "bash -c",
+      "bun x",
+      "npx npm@latest",
+      "bunx npm@10",
+      "pnpm dlx yarn@1",
+      "npx gh@2",
+      "bun run",
+      "uv run",
+      "setsid",
+      "fish",
+      "busybox",
+      "watch",
+    ]) {
+      expect({
+        command,
+        refusal: refusal({ authority: { classes: { draft: { commands: [command] } } } }),
+      }).toMatchObject({
+        command,
+        refusal: expect.stringContaining("which runs another command: list the command it runs"),
+      });
+    }
+    for (const command of ["npx tsc", "time make", "bun test", "bun run lint"]) {
+      expect({
+        command,
+        refusal: refusal({ authority: { classes: { draft: { commands: [command] } } } }),
+      }).toEqual({ command, refusal: "" });
+    }
+  });
+
+  test("a command is plain words: no quote and no shell operator", () => {
+    for (const command of [
+      '"git" push',
+      "git 'push'",
+      "bun test > out",
+      "make; rm",
+      "a | b",
+      "a && b",
+      "echo $X",
+      "a `b`",
+    ]) {
+      expect({
+        command,
+        refusal: refusal({ authority: { classes: { draft: { commands: [command] } } } }),
+      }).toMatchObject({
+        command,
+        refusal: expect.stringContaining(
+          "is a command's first words, with no *, ?, \\, parenthesis, quote or shell operator",
+        ),
+      });
+    }
   });
 
   test("a placement names a tool or an MCP server's tools", () => {

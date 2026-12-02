@@ -18,6 +18,7 @@ import { previewAgreement } from "@crewhaus/compile-service";
 import { AUTHORITY_PRESET_IDS } from "@crewhaus/control-contract";
 import { readAuthority } from "@crewhaus/control-service";
 import { type PermissionRule, loadSettingsRules } from "@crewhaus/permission-engine";
+import { displayPattern } from "./approvals-cmd";
 import { resolveHarnessDir } from "./deploy-activate-cmd";
 import { printable } from "./printable";
 
@@ -102,7 +103,7 @@ export function permissionsClasses(
     );
     for (const c of read.conflicts) {
       lines.push(
-        `Conflict: the setting ${c.setting} decides before the agreement's ${c.agreement} (${c.class}).`,
+        `Conflict: the setting ${displayPattern(c.setting)} decides before the agreement's ${displayPattern(c.agreement)} (${c.class}).`,
       );
     }
   }
@@ -151,12 +152,16 @@ export function permissionsPreview(
     lines.push("The agreement creates no permission for the tools this spec carries.");
   }
   for (const row of answer.rows) {
-    lines.push(`${row.rule.type} ${row.rule.pattern}  (${row.class}: ${row.allows})`);
-    for (const o of row.overrides ?? []) lines.push(`  overrides ${o}`);
-    for (const o of row.overriddenBy ?? []) lines.push(`  overridden by ${o}`);
+    lines.push(
+      `${row.rule.type} ${displayPattern(row.rule.pattern)}  (${row.class}: ${row.allows})`,
+    );
+    for (const o of row.overrides ?? []) lines.push(`  overrides ${displayPattern(o)}`);
+    for (const o of row.overriddenBy ?? []) lines.push(`  overridden by ${displayPattern(o)}`);
   }
   for (const c of answer.conflicts) {
-    lines.push(`Conflict: the setting ${c.setting} decides before the agreement's ${c.agreement}.`);
+    lines.push(
+      `Conflict: the setting ${displayPattern(c.setting)} decides before the agreement's ${displayPattern(c.agreement)}.`,
+    );
   }
   for (const note of answer.notes) lines.push(note);
   return { lines: lines.map(printable), exitCode: 0 };

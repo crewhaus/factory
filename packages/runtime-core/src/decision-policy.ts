@@ -28,6 +28,7 @@ import {
   allowedByRules,
   levelFor,
   resolveActionClass,
+  touchesHarnessSetup,
 } from "@crewhaus/permission-engine";
 import type { FallbackAnswer, PendingApproval } from "@crewhaus/session-store";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
@@ -81,19 +82,29 @@ export function requiredClassOf(
   return higher(higher(requiredClassFor(tool), CLASS_DEFAULT_DECIDER[cls]), policy?.raises[cls]);
 }
 
-/** The stamps for a fresh park of `call` on `tool`, made at `createdAt`. */
+/**
+ * The stamps for a fresh park of `call` on `tool`, made at `createdAt`. Under an
+ * agreement, a call that changes the harness's own setup (its spec, `.crewhaus/`, skills
+ * or memory files, or a path outside the workspace, which may be any of them) is
+ * `govern`, and the owner decides it.
+ */
 export function parkStamps(
   tool: Pick<
     RegisteredTool,
     "name" | "readOnly" | "scope" | "destructive" | "requireJustification"
   >,
-  call: ToolCallContext,
+  call: ToolCallContext & { readonly writtenValues?: ToolCallContext["operativeValues"] },
   policy: DecisionPolicyLiteral | undefined,
   createdAt: string,
 ): ParkStamps {
-  const actionClass = classOfTool(tool, policy);
-  const requiredClass = requiredClassOf(tool, policy);
-  if (policy === undefined) return { actionClass, requiredClass };
+  if (policy === undefined) {
+    return { actionClass: classOfTool(tool, policy), requiredClass: requiredClassOf(tool, policy) };
+  }
+  const setup = tool.readOnly !== true && touchesHarnessSetup(call);
+  const actionClass: ActionClass = setup ? "govern" : classOfTool(tool, policy);
+  const requiredClass: DecisionClass = setup
+    ? higher("owner", requiredClassOf(tool, policy))
+    : requiredClassOf(tool, policy);
   const level = levelFor(policy, actionClass);
   const at = Date.parse(createdAt);
   const iso = (ms: number): string => new Date(at + ms).toISOString();
@@ -108,8 +119,40 @@ export function parkStamps(
       ? { escalation: { at: iso(level.escalate.afterMs), toClass: level.escalate.toClass } }
       : {}),
     agreementRevision: policy.revision,
-    ...(allowedByRules(call, policy.allow) ? { classAllows: true as const } : {}),
+    // A change to the harness's own setup is the owner's, whatever the class allows.
+    ...(!setup && allowedByRules(call, policy.allow) ? { classAllows: true as const } : {}),
   };
+}
+
+/**
+ * The operative fields a call writes, for a park's reading of whether it changes the
+ * harness's own setup: every field but a store the tool keeps through its own layout
+ * (`relocates`) and one it only reads from (`source`, `reads`, `readsWhen` when the call
+ * names that field). `undefined` when every field counts (none is left out, or the tool
+ * declares none); `[]` when the call writes through none.
+ */
+export function writtenArgsOf<
+  A extends {
+    readonly relocates?: boolean;
+    readonly source?: boolean;
+    readonly reads?: boolean;
+    readonly readsWhen?: string;
+  },
+>(args: ReadonlyArray<A> | undefined, input: unknown): ReadonlyArray<A> | undefined {
+  if (args === undefined) return undefined;
+  const named = (name: string): boolean => {
+    if (typeof input !== "object" || input === null) return false;
+    const value = (input as Record<string, unknown>)[name];
+    return value !== undefined && value !== null && value !== "";
+  };
+  const written = args.filter(
+    (arg) =>
+      arg.relocates !== true &&
+      arg.source !== true &&
+      arg.reads !== true &&
+      !(arg.readsWhen !== undefined && named(arg.readsWhen)),
+  );
+  return written.length === args.length ? undefined : written;
 }
 
 /** The stamps for a fresh park, from the call as the gate read it. */
@@ -121,14 +164,17 @@ export function stampsAtPark(
   subject: {
     readonly input: unknown;
     readonly operativeValues?: ToolCallContext["operativeValues"];
+    /** The values of the fields the call writes, when the runtime read them apart. */
+    readonly writtenValues?: ToolCallContext["operativeValues"];
   },
   policy: DecisionPolicyLiteral | undefined,
   createdAt: string,
 ): ParkStamps {
-  const call: ToolCallContext = {
+  const call = {
     toolName: tool.name,
     input: subject.input,
     ...(subject.operativeValues !== undefined ? { operativeValues: subject.operativeValues } : {}),
+    ...(subject.writtenValues !== undefined ? { writtenValues: subject.writtenValues } : {}),
     readOnly: tool.readOnly === true,
     destructive: tool.destructive === true,
   };

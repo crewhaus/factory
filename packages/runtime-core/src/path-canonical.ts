@@ -745,6 +745,22 @@ export function placeRecordingCanonicalizer(root: string = process.cwd()): {
  * paths resolved against `root` — by default the current working directory,
  * which is the root every workspace tool resolves against at call time.
  */
+/**
+ * The workspace root's absolute spellings, as named and with its links followed: what the
+ * permission engine compares a directory outside the workspace against
+ * (`EvaluateOptions.workspaceRoots`).
+ */
+export function workspaceRootSpellings(root: string = process.cwd()): string[] {
+  const abs = path.resolve(root);
+  let real = abs;
+  try {
+    real = realpathSync(abs);
+  } catch {
+    // Where the root cannot be walked, it is named as given.
+  }
+  return real === abs ? [toPosix(abs)] : [toPosix(abs), toPosix(real)];
+}
+
 export function workspacePathCanonicalizer(root: string = process.cwd()): PathCanonicalizer {
   return (raw) => canonicalWorkspacePath(raw, root);
 }

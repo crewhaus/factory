@@ -2176,6 +2176,8 @@ export {
   type ShellWork,
   type WrapperChdir,
   type WrapperPath,
+  SHELL_PROGRAMS,
+  WRAPPER_PROGRAMS,
   climbsAfterName,
   holdsUnexpanded,
   linesRunBy,

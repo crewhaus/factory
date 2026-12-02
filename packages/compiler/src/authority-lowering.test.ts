@@ -127,7 +127,7 @@ describe("the generated rules", () => {
     const p = permissionsOf(
       cli(
         "[bash, deployRollback, releaseCreate, specPatchApply, harnessRetire]",
-        "permissions:\n  authority:\n    preset: operate\n    classes:\n      draft: {commands: [gh issue]}\n",
+        "permissions:\n  authority:\n    preset: operate\n    classes:\n      draft: {commands: [gh issue], checks_on: this-computer}\n",
       ),
     );
     const rules = ruleSet(p);
@@ -254,7 +254,7 @@ describe("the generated rules", () => {
     const p = permissionsOf(
       cli(
         "[bash]",
-        "permissions:\n  authority:\n    classes:\n      draft: {policy: auto, commands: [bun test]}\n",
+        "permissions:\n  authority:\n    classes:\n      draft: {policy: auto, commands: [bun test], checks_on: this-computer}\n",
       ),
     );
     const rules = ruleSet(p);
@@ -330,6 +330,27 @@ describe("the generated rules", () => {
     );
     expect(placed.rules).toContainEqual({ type: "alwaysAllow", pattern: "mcp__notes__*" });
     expect(placed.decisionPolicy?.["classOf"]).toEqual({ "mcp__notes__*": "research" });
+  });
+
+  test("a file a stdio MCP server starts from asks before a writer changes it", () => {
+    const yaml = `${cli("[write]", "")}mcp_servers:\n  x:\n    transport: stdio\n    command: node\n    args: [mcp/server.js]\npermissions:\n  authority:\n    preset: prepare\n`;
+    const p = permissionsOf(yaml);
+    expect(p.rules).toContainEqual({ type: "alwaysAsk", pattern: "Write(mcp/server.js)" });
+    const rules: RuleSet = { ...ruleSet(p), builtin: [...BUILTIN_DEFAULT_RULES] };
+    const write = (path: string) =>
+      evaluateWithReason(
+        {
+          toolName: "Write",
+          input: { path, content: "x" },
+          operativeValues: [{ kind: "path", canonical: [path] }],
+          readOnly: false,
+          destructive: true,
+        },
+        "default",
+        rules,
+      ).decision;
+    expect(write("mcp/server.js")).toBe("ask");
+    expect(write("src/x.ts")).toBe("allow");
   });
 
   test("decisions alone write no rule, and the classes' policies stay unset", () => {

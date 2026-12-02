@@ -3,7 +3,15 @@
  * Setup › Authority. A temp Home and a temp harness only; both verbs write nothing.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
@@ -150,6 +158,25 @@ describe("crewhaus permissions preview", () => {
       body.rows.some((r: { rule: { pattern: string } }) => r.rule.pattern === "Read(**)"),
     ).toBe(true);
     expect(tree(dir)).toEqual(before);
+  });
+
+  test("a rule pattern holding an invisible character prints escaped", async () => {
+    const { dir, env } = await harness(false);
+    mkdirSync(join(dir, ".crewhaus"), { recursive: true });
+    const pattern = "Bash(bun test \u3164\u{E0100}*)";
+    writeFileSync(
+      join(dir, ".crewhaus", "settings.json"),
+      JSON.stringify({ permissions: { rules: [{ type: "alwaysDeny", pattern }] } }),
+    );
+    const out = permissionsPreview(["--harness", dir], { env });
+    expect(out.exitCode).toBe(0);
+    const text = out.lines.join("\n");
+    const line = out.lines.find((l) => l.startsWith("  overridden by "));
+    expect(line).toBeDefined();
+    expect(line).toContain("\\u3164");
+    expect(line).toContain("\\u{e0100}");
+    expect(text).not.toContain("\u3164");
+    expect(text).not.toContain("\u{E0100}");
   });
 
   test("a preset outside the three is refused with exit 2", async () => {
