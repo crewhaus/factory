@@ -4089,6 +4089,7 @@
       "dependencies": {
         "@crewhaus/adapter-anthropic": "workspace:*",
         "@crewhaus/computer-use-driver": "workspace:*",
+        "@crewhaus/cost-tracker": "workspace:*",
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/model-plan": "workspace:*",
         "@crewhaus/model-router": "workspace:*",

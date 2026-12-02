@@ -30,8 +30,10 @@ import {
 } from "@crewhaus/control-records/budget";
 import type { BudgetExtendAnswer, ControlService } from "@crewhaus/control-service";
 import { applyBudgetExtend } from "@crewhaus/control-service";
+import type { DeclaredPricing } from "@crewhaus/cost-tracker";
 import { HARNESS_ID_RE, openHangarRegistry, slugOf } from "@crewhaus/harness-registry";
 import type { IrBudget } from "@crewhaus/ir";
+import { openPeriodSpendMeter } from "@crewhaus/runtime-core";
 import { parseSpec } from "@crewhaus/spec";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { directControl } from "./daemon-cmd";
@@ -389,12 +391,12 @@ export async function runBudgetCommand(
 }
 
 /**
- * The harness's period ledger for the optimizer's own model calls, opened once per
- * optimize or flywheel run with trigger `optimize`, for `period`: the period the run read
- * from its spec at its start. It is rooted at `runSpecDir`, the spec's real directory
- * (`runSpecDirOf`). `{}` when the spec declared no period, or one the runtime cannot use.
- * The run keeps this one ledger for every stage and mutation, whatever later happens to
- * the spec file.
+ * The harness's period ledger for the optimizer's own model calls (its mutations),
+ * opened once per optimize or flywheel run with trigger `optimize`, for `period`: the
+ * period the run read from its spec at its start. It is rooted at `runSpecDir`, the
+ * spec's real directory (`runSpecDirOf`). `{}` when the spec declared no period, or one
+ * the runtime cannot use. Every mutation of the run reserves on this one ledger, whatever
+ * later happens to the spec file; its evals reserve on {@link optimizeEvalPeriodMeter}.
  *
  * First consumers: `crewhaus optimize` and `crewhaus flywheel run`.
  */
@@ -406,6 +408,32 @@ export function optimizeSpendLedger(
 } {
   if (period === undefined || budgetPeriodProblem(period) !== undefined) return {};
   return { spendLedger: openBudgetLedger(runSpecDir, period, { trigger: "optimize" }) };
+}
+
+/**
+ * The period meter every eval of one optimize or flywheel run reserves on (its agent and
+ * judge calls, trigger `eval`), opened once from `period`, the period the run read from
+ * its spec at its start, priced with the prices that spec declared, and rooted at
+ * `runSpecDir`. Handed to each eval as `periodMeter`, it wins over the period of the spec
+ * text that eval lowers, so every eval of the run reserves on this period whatever later
+ * happens to the spec file. `{}` when the spec declared no usable period.
+ *
+ * First consumers: `crewhaus optimize` and `crewhaus flywheel run`.
+ */
+export function optimizeEvalPeriodMeter(
+  period: BudgetPeriodDef | undefined,
+  declaredPricing: DeclaredPricing | undefined,
+  runSpecDir: string,
+): { readonly periodMeter?: ReturnType<typeof openPeriodSpendMeter> } {
+  if (period === undefined || budgetPeriodProblem(period) !== undefined) return {};
+  return {
+    periodMeter: openPeriodSpendMeter({
+      period,
+      trigger: "eval",
+      ...(declaredPricing !== undefined ? { declaredPricing } : {}),
+      root: runSpecDir,
+    }),
+  };
 }
 
 /**

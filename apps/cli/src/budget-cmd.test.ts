@@ -4,7 +4,7 @@
  * receipted command that works with Home stopped.
  */
 import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
@@ -16,6 +16,7 @@ import {
 } from "@crewhaus/control-records/budget";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
 import {
+  optimizeEvalPeriodMeter,
   optimizeSpendLedger,
   readSpecPeriod,
   readSpecPeriodText,
@@ -234,6 +235,32 @@ describe("the optimizer's period ledger", () => {
     expect(
       readSpecPeriodText(SPEC("{every: month, usd: 1}").replace(/budget:[\s\S]*/, "")),
     ).toEqual({ kind: "none" });
+  });
+});
+
+describe("the eval period meter of an optimize run", () => {
+  test("reserves on the period given, under the spec's directory, and opens nothing without one", async () => {
+    const dir = temp("opt-eval");
+    expect(optimizeEvalPeriodMeter(undefined, undefined, dir)).toEqual({});
+    expect(optimizeEvalPeriodMeter({ every: "month", usdMicros: -1 }, undefined, dir)).toEqual({});
+    const { periodMeter } = optimizeEvalPeriodMeter(
+      { every: "month", usdMicros: 1_000_000 },
+      undefined,
+      dir,
+    );
+    expect(await periodMeter?.reserve("call", 10)).toEqual({ admit: true });
+    const budget = join(dir, ".crewhaus", "run", "control", "budget");
+    const lines = readdirSync(budget)
+      .filter((p) => p.startsWith("month-"))
+      .flatMap((p) =>
+        readdirSync(join(budget, p)).flatMap((seg) =>
+          readFileSync(join(budget, p, seg), "utf8")
+            .split("\n")
+            .filter((l) => l !== "")
+            .map((l) => JSON.parse(l) as Record<string, unknown>),
+        ),
+      );
+    expect(lines).toMatchObject([{ op: "reserve", id: "call", usdMicros: 10, trigger: "eval" }]);
   });
 });
 

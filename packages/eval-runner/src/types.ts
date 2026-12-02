@@ -5,7 +5,7 @@ import type { JudgeUsageSink } from "@crewhaus/eval-judge";
 import type { Event as TranscriptEvent } from "@crewhaus/event-log";
 import type { ProofBundle, ProvabilityLevel } from "@crewhaus/provability";
 import type { RunContext } from "@crewhaus/run-context";
-import type { runChatLoop } from "@crewhaus/runtime-core";
+import type { openPeriodSpendMeter, runChatLoop } from "@crewhaus/runtime-core";
 import type { ModelRole, TraceEvent } from "@crewhaus/trace-event-bus";
 import type { CalibrationAggregates } from "./calibration-abstention";
 import type { ParaphraseConsistencySummary } from "./paraphrase-consistency";
@@ -887,6 +887,14 @@ export type RunEvalOptions = {
    * waiting for room on the budget period ends its wait and is never sent.
    */
   readonly signal?: AbortSignal;
+  /**
+   * The budget period's meter this eval's agent and judge calls reserve on, in
+   * place of one opened from `ir.budget.period`. A caller that runs several
+   * evals over one spec (optimize, flywheel) opens it once from the period its
+   * spec declared at its start, so every eval of that run reserves on that
+   * period whatever the spec file later says.
+   */
+  readonly periodMeter?: ReturnType<typeof openPeriodSpendMeter>;
   /**
    * How the default invoker imports a tool package when it wires the spec's
    * `tools:`. The CLI passes its literal loader table (a single-binary build

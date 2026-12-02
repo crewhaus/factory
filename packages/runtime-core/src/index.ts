@@ -11445,6 +11445,12 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       } finally {
         out.spinner.stop();
       }
+      // A verdict that settled after the turn or the run stopped is discarded: the
+      // stop decides the outcome, as one that lands in the judge's wait does.
+      if (turnAbort.signal.aborted || runAbort.signal.aborted) {
+        await judgeSpan.close();
+        return stoppedUngraded(true);
+      }
       await judgeSpan.close();
       // A rogue evaluator returning NaN/±Infinity must not poison the
       // trace surface; treat non-finite as 0 (an unambiguous fail).

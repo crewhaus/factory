@@ -11,8 +11,9 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
-  rmSync,
+  rmdirSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { hostname } from "node:os";
@@ -964,11 +965,14 @@ describe("a swapped period directory is left whole", () => {
         // The period's name points outside for the unlink, then is restored.
         const parked = existsSync(period) ? `${period}.parked` : undefined;
         if (parked !== undefined) renameSync(period, parked);
-        symlinkSync(outside, period);
+        // A junction on Windows (no privilege needed), removed as a directory entry
+        // there; a symbolic link elsewhere. Neither removal follows the link.
+        symlinkSync(outside, period, process.platform === "win32" ? "junction" : undefined);
         try {
           unlink();
         } finally {
-          rmSync(period);
+          if (process.platform === "win32") rmdirSync(period);
+          else unlinkSync(period);
           if (parked !== undefined) renameSync(parked, period);
         }
       },
@@ -1006,6 +1010,41 @@ describe("a swapped period directory is left whole", () => {
     expect(readdirSync(join(budget, name))).toEqual(["notes.txt"]);
     expect(readFileSync(join(budget, name, "notes.txt"), "utf8")).toBe("mine\n");
     expect(readdirSync(budget).filter((n) => n.startsWith(".sweep-"))).toEqual([]);
+  });
+
+  test("another real directory moved in at the sweep name is never emptied", async () => {
+    const { dir, def } = await closedTwoSegments();
+    const { budget } = closedPeriodName(dir);
+    // A real directory (not a link) holding a segment-named file, outside the ledger.
+    const outsideRoot = tempDir();
+    const outside = join(outsideRoot, "other");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "000001.jsonl"), "precious\n");
+    let swept = "";
+    const stops: BudgetSweepStop[] = [];
+    _setBudgetSweepSeamsForTest({
+      beforeRemove: (sweepDir) => {
+        swept = sweepDir;
+        renameSync(sweepDir, join(budget, "moved-away"));
+        renameSync(outside, sweepDir);
+      },
+      onStop: (r) => stops.push(r),
+    });
+    let removed: readonly string[];
+    try {
+      removed = sweepBudgetPeriods(dir, def, at("2026-11-04T12:00:00Z")).removed;
+    } finally {
+      _setBudgetSweepSeamsForTest(undefined);
+    }
+    expect(swept).not.toBe("");
+    expect(removed).toEqual([]);
+    expect(stops).toEqual(["chain-changed"]);
+    expect(readFileSync(join(swept, "000001.jsonl"), "utf8")).toBe("precious\n");
+    // The period's own directory, moved aside, still holds both its segments.
+    expect(readdirSync(join(budget, "moved-away")).sort()).toEqual([
+      "000001.jsonl",
+      "000002.jsonl",
+    ]);
   });
 
   test("a link planted at the period's name before the sweep is never followed", async () => {

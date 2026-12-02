@@ -3,7 +3,8 @@
  * `crewhaus serve --mcp` serves and the turn `crewhaus run <browser spec>` runs
  * each reserve on `budget.usd` and on `budget.period`, in the period ledger under
  * the spec's own directory, and a used-up period refuses the call before any model
- * request. A spec without `budget` writes nothing under `budget/`.
+ * request. A browser run's FindElement grounding calls reserve there too. A spec
+ * without `budget` writes nothing under `budget/`.
  *
  * NO live model calls: the spec's model is `local/<m>@<url>` (the OpenAI-compatible
  * adapter) pointed at an in-test stub that counts its requests. The model carries a
@@ -51,9 +52,49 @@ function textSse(text: string): string {
   ].join("");
 }
 
+/** One streamed assistant turn that calls FindElement. */
+function findElementSse(): string {
+  const base = { id: "chatcmpl-stub", object: "chat.completion.chunk", created: 1, model: "stub" };
+  return [
+    sseChunk({
+      ...base,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            role: "assistant",
+            tool_calls: [
+              {
+                index: 0,
+                id: "call_find",
+                type: "function",
+                function: { name: "FindElement", arguments: '{"description":"the Submit button"}' },
+              },
+            ],
+          },
+          finish_reason: null,
+        },
+      ],
+    }),
+    sseChunk({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }),
+    sseChunk({
+      ...base,
+      choices: [],
+      usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+    }),
+    "data: [DONE]\n\n",
+  ].join("");
+}
+
 let requests = 0;
+/** Requests that were grounding calls (FindElement's vision request). */
+let groundingRequests = 0;
+/** When set, the agent's first request answers with a FindElement call. */
+let callFindElement = false;
 beforeEach(() => {
   requests = 0;
+  groundingRequests = 0;
+  callFindElement = false;
 });
 
 const stub = Bun.serve({
@@ -62,10 +103,20 @@ const stub = Bun.serve({
   async fetch(req) {
     if (req.method === "POST" && new URL(req.url).pathname.endsWith("/chat/completions")) {
       requests += 1;
-      await req.text();
-      return new Response(textSse("all done"), {
-        headers: { "content-type": "text/event-stream" },
-      });
+      const body = await req.text();
+      const sse = { headers: { "content-type": "text/event-stream" } };
+      if (body.includes("vision-grounding assistant")) {
+        groundingRequests += 1;
+        return new Response(
+          textSse('```json\n{"bbox":{"x":1,"y":2,"width":3,"height":4},"confidence":"high"}\n```'),
+          sse,
+        );
+      }
+      if (callFindElement) {
+        callFindElement = false;
+        return new Response(findElementSse(), sse);
+      }
+      return new Response(textSse("all done"), sse);
     }
     return new Response("not found", { status: 404 });
   },
@@ -276,6 +327,27 @@ describe("crewhaus run <browser spec> under the spec's budget", () => {
     const lines = ledgerLines(root);
     expect(lines.filter((l) => l["op"] === "reserve")).toHaveLength(1);
     expect(lines.filter((l) => l["op"] === "settle")).toHaveLength(1);
+  }, 60_000); // a CLI subprocess with a faked browser
+
+  test("a FindElement grounding call reserves and settles on the period too", async () => {
+    const root = newTempRoot();
+    seedSpec(root, "browser", [
+      ...WITH_PERIOD,
+      "permissions:",
+      "  rules:",
+      "    - type: alwaysAllow",
+      "      pattern: FindElement",
+    ]);
+    callFindElement = true;
+    expect(await runBrowser(root)).toBe(0);
+    // The agent's call to FindElement, the grounding call, and the agent's answer.
+    expect(groundingRequests).toBe(1);
+    expect(requests).toBe(3);
+    const lines = ledgerLines(root);
+    const reserves = lines.filter((l) => l["op"] === "reserve");
+    expect(reserves).toHaveLength(3);
+    expect(lines.filter((l) => l["op"] === "settle")).toHaveLength(3);
+    expect(reserves.filter((l) => String(l["id"]).startsWith("rsv_grounding_"))).toHaveLength(1);
   }, 60_000); // a CLI subprocess with a faked browser
 
   test("a spec without budget writes nothing under budget/", async () => {

@@ -680,7 +680,12 @@ import {
 // argv switch on import). The block's exit-rating half lives in the RUNTIME
 // (@crewhaus/runtime-core's exit-rating module) so compiled bundles get it too.
 import { DISTILL_STATE_RELPATH, maybeAutoDistill } from "./autodistill";
-import { optimizeSpendLedger, readSpecPeriodText, runBudgetOptions } from "./budget-cmd";
+import {
+  optimizeEvalPeriodMeter,
+  optimizeSpendLedger,
+  readSpecPeriodText,
+  runBudgetOptions,
+} from "./budget-cmd";
 // 0.7.1 — the oldest supported Bun and doctor's check of it, in a module the
 // floor guard (scripts/bun-floor.test.ts) can import.
 import { checkBunVersion } from "./bun-floor";
@@ -7320,6 +7325,15 @@ function runDoctorContextPressure(args: ParsedArgs): void {
  * standard observability bus on this real path (CREWHAUS_TRACE_COST=1
  * echoes them to stderr); the run-total $ also prints to stdout.
  */
+/** The prices the spec text `text` declares; `undefined` when none, or when it does not lower. */
+function declaredPricingOfSpecText(text: string): DeclaredPricing | undefined {
+  try {
+    return declaredPricingOfIr(lower(parseSpec(text)) as unknown as IrNode);
+  } catch {
+    return undefined;
+  }
+}
+
 async function runOptimize(args: ParsedArgs): Promise<void> {
   if (args.flags["help"]) {
     process.stdout.write(
@@ -7544,11 +7558,15 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
   await holdCliMutatingLease(dirname(absSpec), "optimize");
   // The spec as it was before this run: the base of the change it records.
   const changeBaseYaml = readFileSync(absSpec, "utf-8");
-  // The harness's spending period, read once from that same text: every stage and
-  // mutation of this run reserves on this one ledger, whatever later happens to the file.
+  // The harness's spending period, read once from that same text: every mutation of
+  // this run reserves on one ledger, and every eval on one meter, both for this period,
+  // whatever later happens to the file.
   const startPeriod = readSpecPeriodText(changeBaseYaml);
-  const periodLedger = optimizeSpendLedger(
-    startPeriod.kind === "period" ? startPeriod.def : undefined,
+  const startPeriodDef = startPeriod.kind === "period" ? startPeriod.def : undefined;
+  const periodLedger = optimizeSpendLedger(startPeriodDef, runSpecDir);
+  const evalPeriod = optimizeEvalPeriodMeter(
+    startPeriodDef,
+    startPeriodDef !== undefined ? declaredPricingOfSpecText(changeBaseYaml) : undefined,
     runSpecDir,
   );
   const runId = `opt_${Date.now().toString(16)}`;
@@ -7821,6 +7839,7 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
     await runOptimizeFromAdvice({
       fromAdvicePath: fromAdviceFlag,
       absSpec,
+      ...evalPeriod,
       specPath,
       runId,
       outDir,
@@ -8032,6 +8051,8 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
           // C33 — which CLI produced this run (reproducibility manifest).
           ...cliVersionOpt(),
           specDir: runSpecDir,
+          // The period this run read at its start.
+          ...evalPeriod,
           outDir: evalOutDir,
           concurrency,
           seed,
@@ -8492,6 +8513,8 @@ async function runOptimizeFromAdvice(opts: {
   readonly routing?: EvalRoutingMode;
   /** Seed the frozen arm snapshot from the harness's live `arms.jsonl`. */
   readonly warmArms?: boolean;
+  /** The budget period's meter every eval reserves on: the one the run opened at its start. */
+  readonly periodMeter?: ReturnType<typeof optimizeEvalPeriodMeter>["periodMeter"];
 }): Promise<void> {
   const pct = (rate: number): string => `${(rate * 100).toFixed(1)}%`;
 
@@ -8543,6 +8566,7 @@ async function runOptimizeFromAdvice(opts: {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDirOf(opts.absSpec),
+        ...(opts.periodMeter !== undefined ? { periodMeter: opts.periodMeter } : {}),
         outDir: join(adviceDir, label),
         concurrency: opts.concurrency,
         seed: opts.seed,
@@ -8923,9 +8947,13 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
     if (err instanceof CrewhausError) die(err.message);
     throw err;
   }
-  // The harness's spending period as lowered at the start: the run's one ledger.
-  const periodLedger = optimizeSpendLedger(
-    "budget" in ir ? ir.budget?.period : undefined,
+  // The harness's spending period as lowered at the start: the run's one ledger for its
+  // mutations and one meter for its evals.
+  const startPeriodDef = "budget" in ir ? ir.budget?.period : undefined;
+  const periodLedger = optimizeSpendLedger(startPeriodDef, runSpecDir);
+  const evalPeriod = optimizeEvalPeriodMeter(
+    startPeriodDef,
+    declaredPricingOfIr(ir as unknown as IrNode),
     runSpecDir,
   );
   if (ir.target !== "cli") {
@@ -9171,6 +9199,8 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDir,
+        // The period this run read at its start.
+        ...evalPeriod,
         outDir: join(outRoot, label),
         concurrency: knobs.concurrency,
         seed: knobs.seed,
@@ -9224,6 +9254,8 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDir,
+        // The period this run read at its start.
+        ...evalPeriod,
         outDir: join(
           outRoot,
           "optimize",

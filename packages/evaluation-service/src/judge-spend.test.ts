@@ -6,7 +6,9 @@
  * budget refused: the run ends with exit 33. A judge waiting for room stops
  * waiting on the turn's stop, and a blocking gate stopped there never serves
  * the ungraded answer: a terminal timer ends the run as `timeout`, and a host
- * stop ends it as stopped.
+ * stop ends it as stopped. The same holds for a stop that lands while the
+ * judge's call is in flight: the stop rides on the call, and a verdict that
+ * lands after it is discarded.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -359,5 +361,127 @@ describe("a blocking gate whose judge is stopped while it waits for room", () =>
     expect(r.err).toBeUndefined();
     expect(r.out).toBe("hi");
     expectStoppedInTheJudgesWait(r);
+  });
+});
+
+/**
+ * A run whose judge call is in flight when a stop lands: the judge's stream
+ * waits for the stop it is handed on its request, then either answers anyway
+ * (`late`: a provider that does not cancel, whose verdict passes) or ends as a
+ * cancelled call does (`cancelled`). With no signal on the request it waits a
+ * fixed trigger instead. No budget is involved.
+ */
+async function inFlightJudgeRun(opts: {
+  readonly onFail: "halt" | "note";
+  readonly judge: "late" | "cancelled";
+  readonly turnTimeoutMs?: number;
+  readonly deadlineMs?: number;
+  /** Abort the run context once the judge's call is in flight. */
+  readonly hostStop?: true;
+}): Promise<{
+  readonly out?: string;
+  readonly err?: unknown;
+  readonly judgeRequests: number;
+  readonly judgeSignals: number;
+}> {
+  const { adapter: inner, requests } = scriptedJudge(() => ({
+    score: 5,
+    rationale: "good",
+    criterion_scores: { criteria: 5 },
+  }));
+  const stop = new AbortController();
+  let judgeSignals = 0;
+  const judge = {
+    ...inner,
+    stream(req: Parameters<typeof inner.stream>[0]) {
+      const signal = (req as { signal?: AbortSignal }).signal;
+      if (signal !== undefined) judgeSignals += 1;
+      const answer = inner.stream(req);
+      return (async function* () {
+        if (opts.hostStop === true) stop.abort();
+        await (signal !== undefined
+          ? new Promise<void>((resolve) => {
+              if (signal.aborted) resolve();
+              else signal.addEventListener("abort", () => resolve(), { once: true });
+            })
+          : new Promise<void>((resolve) => setTimeout(resolve, 1_000)));
+        if (opts.judge === "cancelled") {
+          const cancelled = new Error("the request was cancelled");
+          cancelled.name = "AbortError";
+          throw cancelled;
+        }
+        yield* answer;
+      })();
+    },
+  };
+  const evaluation = buildRunEvaluation(
+    {
+      grader: { type: "llm_judge", criteria: "x" },
+      threshold: 0.7,
+      onFail: opts.onFail,
+      maxRetries: 0,
+    },
+    "claude-haiku-4-5",
+    { judgeAdapter: judge as never },
+  );
+  let out: string | undefined;
+  let err: unknown;
+  try {
+    out = await runChatLoop({
+      model: "claude-sonnet-4-6",
+      instructions: "a",
+      maxTokens: 100,
+      _adapter: scriptedModel([[{ type: "text", text: "hi" }]]) as never,
+      tools: [],
+      evaluation,
+      singleTurn: true,
+      seedMessages: [{ role: "user", content: "q" }],
+      installSigintHandler: false,
+      spinner: false,
+      stdout: () => {},
+      persistSession: false,
+      runContext: createRunContext({ abortSignal: stop.signal }),
+      ...(opts.turnTimeoutMs !== undefined ? { turnTimeoutMs: opts.turnTimeoutMs } : {}),
+      ...(opts.deadlineMs !== undefined ? { deadlineMs: opts.deadlineMs } : {}),
+    });
+  } catch (caught) {
+    err = caught;
+  }
+  return { out, err, judgeRequests: requests.length, judgeSignals };
+}
+
+describe("a stop that lands while the judge's call is in flight", () => {
+  // The timers are triggers, never asserted durations: each fires while the
+  // judge's stream waits.
+  for (const onFail of ["halt", "note"] as const) {
+    for (const [label, timer] of [
+      ["the turn timeout", { turnTimeoutMs: 200 }],
+      ["the run deadline", { deadlineMs: 200 }],
+    ] as const) {
+      test(`on_fail ${onFail}, ${label}: a verdict that lands late is discarded, and the run ends as a timeout`, async () => {
+        const r = await inFlightJudgeRun({ onFail, judge: "late", ...timer });
+        expect(r.judgeRequests).toBe(1);
+        expect(r.out).toBeUndefined();
+        expect(r.err).toMatchObject({
+          name: "RunFailedError",
+          report: { class: "timeout", exitCode: EXIT_CODES.timeout },
+        });
+      });
+    }
+  }
+
+  test("the stop rides on the judge's request, and a cancelled call ends the run as a timeout", async () => {
+    const r = await inFlightJudgeRun({ onFail: "halt", judge: "cancelled", turnTimeoutMs: 200 });
+    expect(r.judgeRequests).toBe(1);
+    expect(r.judgeSignals).toBe(1);
+    expect(r.out).toBeUndefined();
+    expect(r.err).toMatchObject({ name: "RunFailedError", report: { class: "timeout" } });
+  });
+
+  test("on_fail halt, a host stop: a cancelled judge call ends the run as stopped", async () => {
+    const r = await inFlightJudgeRun({ onFail: "halt", judge: "cancelled", hostStop: true });
+    expect(r.judgeSignals).toBe(1);
+    expect(r.out).toBeUndefined();
+    expect(r.err).toMatchObject({ name: "AbortError" });
   });
 });

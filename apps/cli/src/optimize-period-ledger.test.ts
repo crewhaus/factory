@@ -1,8 +1,8 @@
 /**
  * `crewhaus flywheel run` and `crewhaus optimize` keep the period they read at
  * their start: every mutation call of the run reserves and settles on that
- * period's ledger, with trigger `optimize`, whatever happens to the spec file
- * while the run lasts.
+ * period's ledger, with trigger `optimize`, and every eval call (the agent's)
+ * with trigger `eval`, whatever happens to the spec file while the run lasts.
  *
  * NO live model calls: the spec's model is a table-priced OpenAI id and
  * `OPENAI_BASE_URL` points the adapter at an in-test stub, so the evals' agent
@@ -59,8 +59,11 @@ function textSse(text: string): string {
 
 /** What the stub does to the spec on its first request of a test, once. */
 let onFirstRequest: (() => void) | undefined;
+/** Model requests the stub served in this test. */
+let stubRequests = 0;
 beforeEach(() => {
   onFirstRequest = undefined;
+  stubRequests = 0;
 });
 
 const stub = Bun.serve({
@@ -69,6 +72,7 @@ const stub = Bun.serve({
   async fetch(req) {
     if (req.method === "POST" && new URL(req.url).pathname.endsWith("/chat/completions")) {
       await req.text();
+      stubRequests += 1;
       const first = onFirstRequest;
       onFirstRequest = undefined;
       first?.();
@@ -139,6 +143,11 @@ async function runCli(args: ReadonlyArray<string>, cwd: string): Promise<number>
 
 /** The optimizer's own lines in the spec's period ledgers, by period. */
 function optimizeLines(root: string): Array<Record<string, unknown>> {
+  return ledgerLines(root).filter((l) => l["trigger"] === "optimize");
+}
+
+/** Every line in the spec's period ledgers. */
+function ledgerLines(root: string): Array<Record<string, unknown>> {
   const budget = join(root, ".crewhaus", "run", "control", "budget");
   const out: Array<Record<string, unknown>> = [];
   if (!existsSync(budget)) return out;
@@ -146,8 +155,7 @@ function optimizeLines(root: string): Array<Record<string, unknown>> {
     for (const seg of readdirSync(join(budget, period))) {
       for (const line of readFileSync(join(budget, period, seg), "utf8").split("\n")) {
         if (line === "") continue;
-        const parsed = JSON.parse(line) as Record<string, unknown>;
-        if (parsed["trigger"] === "optimize") out.push(parsed);
+        out.push(JSON.parse(line) as Record<string, unknown>);
       }
     }
   }
@@ -164,10 +172,20 @@ function expectMutationOnThePeriod(root: string): void {
   for (const settle of settles) expect(typeof settle["usdMicros"]).toBe("number");
 }
 
+/** Every request the stub served, an eval's or a mutation's, reserved and settled on the period. */
+function expectEveryCallOnThePeriod(root: string): void {
+  const lines = ledgerLines(root);
+  const reserves = lines.filter((l) => l["op"] === "reserve");
+  expect(stubRequests).toBeGreaterThan(1);
+  expect(reserves).toHaveLength(stubRequests);
+  expect(reserves.filter((l) => l["trigger"] === "eval").length).toBeGreaterThan(0);
+  expect(lines.filter((l) => l["op"] === "settle")).toHaveLength(stubRequests);
+}
+
 describe("flywheel run keeps the period it read at its start", () => {
   // A spec made unparseable mid-run ends the run before its mutation (the search
   // itself reads the spec it patches), so only the dropped period is a case here.
-  test("a spec that drops budget.period mid-run: the mutation still reserves on the original period", async () => {
+  test("a spec that drops budget.period mid-run: every call, the evals' and the mutation's, still reserves on the original period", async () => {
     const root = newTempRoot();
     const spec = seedHarness(root);
     const rewrite = WITHOUT_PERIOD.join("\n");
@@ -180,15 +198,18 @@ describe("flywheel run keeps the period it read at its start", () => {
     expect(onFirstRequest).toBeUndefined();
     expect(readFileSync(spec, "utf8")).toBe(rewrite);
     expectMutationOnThePeriod(root);
+    // The evals after the rewrite reserve on it too: the candidate's and the gate's.
+    expectEveryCallOnThePeriod(root);
   }, 60_000); // a CLI subprocess running evals and an optimize step
 });
 
 describe("optimize keeps the period it read at its start", () => {
   /**
-   * A guard only: a single-stage `optimize` opens its ledger before any eval, so this
-   * case holds whether the ledger is opened once at the start or when the search starts.
+   * The mutation's line is a guard only: a single-stage `optimize` opens its mutation
+   * ledger before any eval, so that line holds whether the ledger is opened once at the
+   * start or when the search starts. The candidate evals' lines are the test here.
    */
-  test("a spec that drops budget.period mid-run: the mutation still reserves on the original period", async () => {
+  test("a spec that drops budget.period mid-run: every call, the evals' and the mutation's, still reserves on the original period", async () => {
     const root = newTempRoot();
     const spec = seedHarness(root);
     onFirstRequest = () => writeFileSync(spec, WITHOUT_PERIOD.join("\n"));
@@ -209,5 +230,6 @@ describe("optimize keeps the period it read at its start", () => {
     );
     expect(onFirstRequest).toBeUndefined();
     expectMutationOnThePeriod(root);
+    expectEveryCallOnThePeriod(root);
   }, 60_000); // a CLI subprocess running evals and an optimize step
 });
