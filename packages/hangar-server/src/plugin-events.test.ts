@@ -131,7 +131,8 @@ async function fleetBatch(access: RequestAccess): Promise<readonly StreamFrame[]
   const ctx = {
     req: new Request("http://home.test/api/v1/events"),
     query: { after },
-    deps: { hangarRoot },
+    // No harness is registered: a run frame reads as marked, which these tests do not read.
+    deps: { hangarRoot, registry: { get: () => undefined } },
   } as unknown as V1Context;
   const answer = (await (EVENT_HANDLERS["events.fleet"] as (c: V1Context) => Promise<unknown>)(
     ctx,

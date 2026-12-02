@@ -56,6 +56,7 @@ import {
   projectOnce,
   readModel,
   readProjection,
+  runMarksOf,
   servedOverview,
 } from "./projector";
 import { IDENTITY, fakeProbe, removeTempDirs, tempDir } from "./test-helpers";
@@ -613,5 +614,73 @@ describe("the beat and the people mark", () => {
         digest: last.digest,
       }),
     );
+  });
+});
+
+describe("what a runs read model vouches for", () => {
+  const people = () => [`home/person/${mintId("psn")}`];
+
+  test("a caught-up model says each run's sticky mark, an execution's run's, and none for a run it has not seen", async () => {
+    const root = tempDir();
+    const h = harness();
+    const [marked, plain] = [mintRunId(), mintRunId()];
+    const execution = "run_00000000000000c4";
+    run(h.dir, marked, "running", { execution });
+    expect(await recordRunSensitivity(h.dir, marked, { peopleProjection: people() })).toEqual({
+      ok: true,
+    });
+    run(h.dir, marked, "succeeded");
+    run(h.dir, plain, "running");
+    for (const pass of [false, true]) {
+      if (pass) await projectOnce({ hangarRoot: root, harnesses: [h], now: NOW });
+      const marks = runMarksOf(readModel<RunsState>(root, h.id, h.dir, RUNS_PROJECTION, NOW));
+      expect([pass, marks(marked), marks(execution), marks(plain), marks(mintRunId())]).toEqual([
+        pass,
+        "people",
+        "people",
+        "internal",
+        "internal",
+      ]);
+      expect(marks("run_00000000000000c5")).toBe("internal");
+    }
+  });
+
+  test("a model behind its records, or past its cap, vouches only for a people mark it holds", () => {
+    const [marked, plain] = [mintRunId(), mintRunId()];
+    const state: RunsState = {
+      runs: {
+        [marked]: { row: { id: marked }, marked: "people" },
+        [plain]: { row: { id: plain } },
+      },
+      executions: {},
+    };
+    for (const read of [
+      { state, freshness: "direct-fold" as const, stale: true },
+      {
+        state: { ...state, truncated: true as const },
+        freshness: "projection" as const,
+        stale: false,
+      },
+    ]) {
+      const marks = runMarksOf(read);
+      expect([marks(marked), marks(plain), marks(mintRunId())]).toEqual([
+        "people",
+        undefined,
+        undefined,
+      ]);
+    }
+    // A model with no execution index cannot say whose an execution is.
+    const old = runMarksOf({ state: { runs: {} }, freshness: "projection", stale: false });
+    expect(old("run_00000000000000c6")).toBeUndefined();
+    expect(runMarksOf(undefined)(plain)).toBeUndefined();
+  });
+
+  test("a read that stops at its byte cap is behind its records", () => {
+    const h = harness();
+    for (let i = 0; i < 8; i += 1) run(h.dir, mintRunId(), "running", { pad: "x".repeat(2048) });
+    const capped = directFold(RUNS_PROJECTION, h.dir, NOW, { maxLines: 1000, maxBytes: 8192 });
+    expect(capped.stale).toBe(true);
+    const whole = directFold(RUNS_PROJECTION, h.dir, NOW, { maxLines: 1000, maxBytes: 1 << 20 });
+    expect(whole.stale).toBe(false);
   });
 });

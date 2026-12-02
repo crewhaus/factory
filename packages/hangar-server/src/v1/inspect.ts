@@ -13,10 +13,15 @@
  *   left out, and the answer says so (`hidden: ["content"]` and a `no-access` gap), never
  *   an empty string in their place.
  * - **One masker.** Nothing here masks on its own: the router's one exit makes every
- *   answer ready for the masker (`beforeMask` takes control and format characters out of
- *   every string and replaces credential-named values in JSON text and after a quoted
+ *   answer ready for the masker (`beforeMask` reads every string without its control and
+ *   format characters and replaces credential-named values in JSON text and after a quoted
  *   credential name), then scrubs the harness's env values and masks by key name and
  *   token shape.
+ * - **People.** A run marked `people` (its records name a person's) is explained only to a
+ *   caller the people domain releases it to: any other caller is refused every read of it
+ *   (`forbidden`, `people_withheld`, `hidden: ["people"]`), and a session or work item
+ *   view names no session of such a run. The mark is read from all of the run's rows; when
+ *   that cannot be done, the run is read as marked.
  * - **The read model.** `inspect` keeps, per harness, the content-free skeleton of each
  *   run (its session, execution, parent, work item and state); a summary takes a run's
  *   children from it and, when it is caught up, the rows it would read the ledger for. A
@@ -39,7 +44,7 @@ import {
   readRecordFile,
   runsLedger,
 } from "@crewhaus/control-records";
-import { type Projection, caughtUpModel } from "@crewhaus/control-service";
+import { type Projection, caughtUpModel, runRefOf } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { readRunLedgerView } from "@crewhaus/harness-supervisor";
 import {
@@ -71,7 +76,7 @@ import { readCompiledWith } from "./compiler";
 import type { CapabilityProvider, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { harnessOf, liveDirOr409 } from "./resolve";
-import { type RunFound, runOf } from "./runs";
+import { type RunFound, modelMarksOf, peopleWithheld, runOf } from "./runs";
 import { locate as locateWorkItem } from "./work-shared";
 
 /** The most entries an export holds. */
@@ -170,7 +175,34 @@ function located(ctx: V1Context): {
 } {
   const found = runOf(ctx);
   const dir = liveDirOr409(found.entry);
+  if (peopleWithheld(ctx, found, found.runId)) throw peopleRefused();
   return { found, dir, content: ctx.access.canReadContent(found.entry.id) };
+}
+
+/** The refusal for a run whose records name a person's, to a caller they are not released to. */
+function peopleRefused(): V1Error {
+  return new V1Error({
+    status: 403,
+    code: "forbidden",
+    reason: "people_withheld",
+    message: "This run read a person's records, and they are not released to you.",
+    details: { hidden: ["people"] },
+  });
+}
+
+/**
+ * Which of a harness's runs this caller may see the sessions of: a run marked `people` (or
+ * one whose marks cannot be read) only when the people domain releases it.
+ */
+function sessionShownOf(
+  ctx: V1Context,
+  entry: HangarHarnessEntry,
+  dir: string,
+): (run: string) => boolean {
+  const marks = modelMarksOf(ctx.deps, entry.id, dir);
+  return (run) =>
+    (marks(run) ?? "people") !== "people" ||
+    ctx.access.peopleAllowed({ ref: runRefOf(entry.id, run), sensitivity: "people" });
 }
 
 const NO_ACCESS: InspectGap = { reason: "no-access" };
@@ -240,7 +272,14 @@ const summary: V1Handler = async (ctx) => {
             const session = model.runs[run]?.session;
             return { run, ...(session !== undefined ? { session } : {}), via: "row" as const };
           });
-  const withChildren: InspectSummary = { ...view, children: [...view.children, ...extra] };
+  // A child marked `people` is named without its session unless it is released.
+  const shown = sessionShownOf(ctx, found.entry, dir);
+  const children = [...view.children, ...extra].map((child) => {
+    if (child.session === undefined || shown(child.run)) return child;
+    const { session: _session, ...rest } = child;
+    return rest;
+  });
+  const withChildren: InspectSummary = { ...view, children };
   return answer(dir, summaryShown(withChildren, content));
 };
 
@@ -459,6 +498,9 @@ const session: V1Handler = async (ctx) => {
   const dir = liveDirOr409(entry);
   const content = ctx.access.canReadContent(entry.id);
   const loaded = load(dir, String(ctx.params["sess"]), ctx);
+  // A session one of whose runs is marked `people` is explained only to whom it is released.
+  const shown = sessionShownOf(ctx, entry, dir);
+  if (!loaded.sessionRuns.every(shown)) throw peopleRefused();
   return answer(dir, {
     summary: summaryShown(foldSummary(loaded), content),
     sessionRuns: loaded.sessionRuns,
@@ -510,8 +552,15 @@ const work: V1Handler = async (ctx) => {
     model !== undefined
       ? { runs: workRunsOf(model, found.wi), truncated: false }
       : workRunsScanned(found.dir, found.wi);
+  // A run marked `people` is listed without its session unless it is released.
+  const shown = sessionShownOf(ctx, found.entry, found.dir);
+  const runs = read.runs.map((run) => {
+    if (run["session"] === undefined || shown(run.run)) return run;
+    const { session: _session, ...rest } = run;
+    return rest as WorkRun;
+  });
   return answer(found.dir, {
-    runs: read.runs,
+    runs,
     ...(read.truncated ? { truncated: true } : {}),
     ...(read.runs.length === 0
       ? {

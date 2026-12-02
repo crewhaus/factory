@@ -31,7 +31,12 @@ import {
   readFleetState,
   runsLedger,
 } from "@crewhaus/control-records";
-import { commandsLedgerOf, projectOnce, recordRunSensitivity } from "@crewhaus/control-service";
+import {
+  READ_CAPS,
+  commandsLedgerOf,
+  projectOnce,
+  recordRunSensitivity,
+} from "@crewhaus/control-service";
 import {
   appendRunLedger,
   patchRunLedger,
@@ -45,6 +50,7 @@ import { type V1Home, v1Home } from "../__test__/v1-home";
 import { maskRawText } from "../inspect";
 import { maskDeep } from "../mask";
 import { _takeFleetSkipsForTest, fleetEnvelopeOf } from "./events";
+import { RUN_LOOKUP_LINES } from "./runs";
 import {
   type CursorSealer,
   cursorSealer,
@@ -1452,6 +1458,155 @@ describe("Home's stream sends envelopes only", () => {
       type: "stream.gap",
       payload: { reason: "withheld", hidden: ["people"] },
     });
+  });
+});
+
+describe("a people mark holds a run's frames back on every stream", () => {
+  const person = () => `home/person/${mintId("psn")}`;
+  const withheld = (frames: Frame[]) =>
+    frames.filter(
+      (f) =>
+        f.event === "stream.gap" &&
+        (f.data["payload"] as Record<string, unknown>)?.["reason"] === "withheld",
+    );
+
+  /** A sealed harness-stream cursor at the ledger's end now, taken from a frame of another run. */
+  async function harnessCursorNow(h: { id: string; dir: string }): Promise<string> {
+    const feed = await open(`/api/v1/harnesses/${h.id}/events`);
+    await feed.until(() => false, 100);
+    const other = mintRunId();
+    row(h.dir, other, "running");
+    await feed.until((f) => f.some((x) => x.data["run"] === other));
+    await feed.close();
+    const frame = feed.frames().find((x) => x.data["run"] === other);
+    if (frame === undefined) throw new Error("the harness stream sent no frame");
+    return frame.id;
+  }
+
+  test("on the harness stream, a marked run's rows read after the mark arrive as the withheld gap", async () => {
+    const h = await home.harness("people-harness-stream");
+    const cursor = await harnessCursorNow(h);
+    const run = mintRunId();
+    row(h.dir, run, "running");
+    expect(await recordRunSensitivity(h.dir, run, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    row(h.dir, run, "succeeded");
+    const feed = await open(`/api/v1/harnesses/${h.id}/events`, {
+      headers: { "last-event-id": cursor },
+    });
+    await feed.until((f) => withheld(f).length >= 2);
+    await feed.close();
+    expect(feed.frames().some((f) => f.data["run"] === run)).toBe(false);
+    expect(withheld(feed.frames())).toHaveLength(2);
+  });
+
+  test("on the harness stream, a run no read model can vouch for is held back as marked", async () => {
+    const h = await home.harness("people-harness-unvouched");
+    row(h.dir, mintRunId(), "succeeded");
+    // More lines than a read folds without a saved projection, and no projection.
+    const lines = Array.from({ length: READ_CAPS.maxLines + 1 }, () =>
+      JSON.stringify({ id: mintRunId(), state: "succeeded", at: AT }),
+    ).join("\n");
+    appendFileSync(join(h.dir, controlPaths(h.dir).runsDir, "000001.jsonl"), `${lines}\n`);
+    // Another run's frame is held back too: the cursor is taken from its gap.
+    const feed0 = await open(`/api/v1/harnesses/${h.id}/events`);
+    await feed0.until(() => false, 100);
+    row(h.dir, mintRunId(), "running");
+    await feed0.until((f) => withheld(f).length >= 1);
+    await feed0.close();
+    expect(feed0.frames().some((f) => f.event.startsWith("run."))).toBe(false);
+    const start = withheld(feed0.frames())[0]?.id;
+    if (start === undefined) throw new Error("the harness stream sent no gap");
+    const run = mintRunId();
+    row(h.dir, run, "running");
+    expect(await recordRunSensitivity(h.dir, run, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    row(h.dir, run, "succeeded");
+    const feed = await open(`/api/v1/harnesses/${h.id}/events`, {
+      headers: { "last-event-id": start },
+    });
+    await feed.until((f) => withheld(f).length >= 2);
+    await feed.close();
+    expect(feed.frames().some((f) => f.data["run"] === run)).toBe(false);
+    expect(withheld(feed.frames())).toHaveLength(2);
+  }, 20_000); // five thousand ledger lines folded per batch; slow on a loaded runner
+
+  test("on the run stream, a mark older than the lines a run is looked up in holds back its first row", async () => {
+    const h = await home.harness("people-run-stream-window");
+    const run = mintRunId();
+    row(h.dir, run, "running");
+    expect(await recordRunSensitivity(h.dir, run, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    row(h.dir, run, "waiting-for-approval");
+    const lines = Array.from({ length: RUN_LOOKUP_LINES + 1 }, () =>
+      JSON.stringify({ id: mintRunId(), state: "succeeded", at: AT }),
+    ).join("\n");
+    appendFileSync(join(h.dir, controlPaths(h.dir).runsDir, "000001.jsonl"), `${lines}\n`);
+    row(h.dir, run, "succeeded");
+    const feed = await open(`/api/v1/runs/${run}/events`);
+    await feed.until(() => false, 1500);
+    await feed.close();
+    expect(feed.frames().some((f) => f.event.startsWith("run."))).toBe(false);
+    expect(withheld(feed.frames()).length).toBeGreaterThanOrEqual(3);
+  }, 20_000); // a thousand ledger lines read by the stream; slow on a loaded runner
+
+  test("a marked run's execution stream holds back the frames its run stream holds back", async () => {
+    const h = await home.harness("people-execution");
+    const execution = "run_00000000000000e7";
+    const run = mintRunId();
+    row(h.dir, run, "running", { execution });
+    expect(await recordRunSensitivity(h.dir, run, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    appendRunLedger(h.dir, { runId: execution, kind: "daemon", argv: ["crewhaus"], startedAt: AT });
+    patchRunLedger(h.dir, { runId: execution, endedAt: AT, exitCode: 0 });
+    traceLine(h.dir, execution, {
+      kind: "turn_end",
+      runId: execution,
+      timestamp: AT,
+      ingestedAt: AT,
+    });
+    row(h.dir, run, "succeeded");
+    const byExecution = await open(`/api/v1/runs/${execution}/events`);
+    await byExecution.until((f) => withheld(f).length >= 3);
+    await byExecution.close();
+    expect(events(byExecution.frames())).toEqual(["stream.gap", "stream.gap", "stream.gap"]);
+    expect(withheld(byExecution.frames())).toHaveLength(3);
+    const byRun = await open(`/api/v1/runs/${run}/events`);
+    await byRun.until((f) => withheld(f).length >= 3);
+    await byRun.close();
+    expect(byRun.frames().some((f) => f.event !== "stream.gap")).toBe(false);
+  });
+
+  test("on Home's stream, a mark written after the run ended still holds back its logged frames", async () => {
+    const h = await home.harness("people-fleet-late");
+    const root = home.t.hangarRoot;
+    const run = mintRunId();
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    const state = readFleetState(root);
+    const from = encodeCursor({
+      v: 1,
+      kind: "fleet",
+      epoch: state.state === "present" ? state.fleet.epoch : 1,
+      seq: state.state === "present" ? state.fleet.seq : 0,
+    });
+    row(h.dir, run, "running");
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    row(h.dir, run, "succeeded");
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    // Logged before the mark, as internal.
+    expect(await recordRunSensitivity(h.dir, run, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    const feed = await open(`/api/v1/events?after=${from}`);
+    await feed.until((f) => withheld(f).length >= 2);
+    await feed.close();
+    expect(feed.frames().some((f) => f.data["run"] === run)).toBe(false);
+    expect(withheld(feed.frames()).length).toBeGreaterThanOrEqual(2);
   });
 });
 

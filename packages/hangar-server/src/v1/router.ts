@@ -169,15 +169,14 @@ export function createV1Router(
   const projections = projectionsOf(areas);
   const streamSources = streamSourcesOf(areas);
 
-  const exit = (status: number, body: unknown, scrubDir?: string, headers = {}): Response =>
-    json(
-      maskDeep(
-        readyForMask(body),
-        scrubDir === undefined ? deps.fleetScrub() : deps.harnessScrub(scrubDir),
-      ),
-      status,
-      { ...protocolHeaders(), "cache-control": "no-store", ...headers },
-    );
+  const exit = (status: number, body: unknown, scrubDir?: string, headers = {}): Response => {
+    const scrub = scrubDir === undefined ? deps.fleetScrub() : deps.harnessScrub(scrubDir);
+    return json(maskDeep(readyForMask(body, scrub), scrub), status, {
+      ...protocolHeaders(),
+      "cache-control": "no-store",
+      ...headers,
+    });
+  };
 
   /**
    * A stream's answer: the one writer, with the scrubber `exit` would choose, the protocol

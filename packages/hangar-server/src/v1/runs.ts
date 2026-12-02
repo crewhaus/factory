@@ -16,6 +16,11 @@
  * only. Its state is its newest row's that has one; the fields its start set come from the
  * newest row that carries each. A run marked `people` is served without its `session` and
  * `resumeScope` unless the people domain releases it.
+ *
+ * A run's mark is sticky and is read from all of its rows: from the rows a lookup read
+ * when they reach the start of its ledger, else from the runs read model, which keeps
+ * every mark a run's rows carried. When neither can vouch for every row (a model behind
+ * its records, or one past its cap), the run is read as marked `people`.
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -26,12 +31,14 @@ import {
   ERROR_CODES,
   EXECUTION_RUN_ID_RE,
   type ErrorCode,
+  type EventSensitivity,
   RUN_SERVED_FIELDS,
   RUN_SERVED_SUBFIELDS,
   RUN_START_FIELDS,
   type WorkCreateSpec,
   isId,
   mintRunId,
+  moreSensitive,
   parseRef,
   runSensitivityOf,
 } from "@crewhaus/control-contract";
@@ -42,17 +49,21 @@ import {
   runsLedger,
 } from "@crewhaus/control-records";
 import {
+  type ModelRead,
   RUNS_PROJECTION,
   type RunEntry,
   type RunHome,
   type RunPlan,
   type RunRefusal,
+  type RunsState,
   caughtUpModel,
   harnessesOfRun,
   isRunLedgerId,
   ownOf,
+  readModel,
   rerunInputOf,
   runAdapterFor,
+  runMarksOf,
   runRefOf,
 } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
@@ -176,24 +187,81 @@ function servedFor(ctx: V1Context, from: ServedFrom, harness: string): Record<st
   return servedRun(from, harness, released);
 }
 
+/** What a run is served from, its mark raised to `mark`. */
+function markedAs(from: ServedFrom, mark: EventSensitivity): ServedFrom {
+  const marked = moreSensitive(from.marked ?? "internal", mark);
+  return marked === "internal" ? from : { ...from, marked };
+}
+
 /** One run's rows among a harness's newest lines, newest first, and who started it. */
 export type RunFound = {
   readonly entry: HangarHarnessEntry;
   readonly dir: string;
   readonly rows: readonly LedgerRecord[];
+  /** The lines read reach the start of the ledger: `rows` are every row the run has. */
+  readonly whole: boolean;
   readonly by?: string;
   readonly byCredential?: string;
 };
 
+/** A run's rows in one harness's newest lines, newest first, and whether they are all. */
+export function rowsWindow(
+  dir: string,
+  runId: string,
+): { readonly rows: LedgerRecord[]; readonly whole: boolean } {
+  try {
+    const page = readPage(runsLedger(dir), { limit: RUN_LOOKUP_LINES });
+    return {
+      rows: page.items.map((item) => item.record).filter((record) => record["id"] === runId),
+      whole: page.next === undefined,
+    };
+  } catch {
+    return { rows: [], whole: false };
+  }
+}
+
 /** A run's rows in one harness's newest lines, newest first; empty when none is there. */
 export function rowsIn(dir: string, runId: string): LedgerRecord[] {
+  return rowsWindow(dir, runId).rows;
+}
+
+/**
+ * The marks a harness's runs read model vouches for, read once: a run's class, or
+ * `undefined` when the model cannot say (read as `people` by every caller).
+ */
+export function modelMarksOf(
+  deps: V1Context["deps"],
+  hrn: string,
+  dir: string,
+  read?: ModelRead<RunsState>,
+): (id: string) => EventSensitivity | undefined {
+  if (read !== undefined) return runMarksOf(read);
   try {
-    return readPage(runsLedger(dir), { limit: RUN_LOOKUP_LINES })
-      .items.map((item) => item.record)
-      .filter((record) => record["id"] === runId);
+    return runMarksOf(readModel<RunsState>(deps.hangarRoot, hrn, dir, RUNS_PROJECTION, deps.now()));
   } catch {
-    return [];
+    return () => undefined;
   }
+}
+
+/**
+ * A found run's sensitivity from all of its rows: its rows' own marks when the lookup read
+ * the whole ledger, else those raised by the runs read model's sticky mark; `people` when
+ * the model cannot vouch for every row.
+ */
+export function runMarkOf(
+  deps: V1Context["deps"],
+  found: RunFound,
+  runId: string,
+): EventSensitivity {
+  const rows = runSensitivityOf(found.rows);
+  if (rows === "people" || found.whole) return rows;
+  return moreSensitive(rows, modelMarksOf(deps, found.entry.id, found.dir)(runId) ?? "people");
+}
+
+/** Whether a found run is marked `people` and the people domain keeps it from this caller. */
+export function peopleWithheld(ctx: V1Context, found: RunFound, runId: string): boolean {
+  if (runMarkOf(ctx.deps, found, runId) !== "people") return false;
+  return !peopleReleasedFor(ctx, found.entry.id, runId);
 }
 
 /** Who asked for a run, and with which credential: both from the row it entered with. */
@@ -224,9 +292,9 @@ export function findRun(
   const at = (entry: HangarHarnessEntry): RunFound | undefined => {
     const dir = liveDirOf(entry);
     if (dir === undefined) return undefined;
-    const rows = rowsIn(dir, runId);
+    const { rows, whole } = rowsWindow(dir, runId);
     if (rows.length === 0) return undefined;
-    return { entry, dir, rows, ...byOf(rows) };
+    return { entry, dir, rows, whole, ...byOf(rows) };
   };
   if (hint !== undefined) {
     const hinted = entryOf(deps, hint);
@@ -472,7 +540,8 @@ const list: V1Handler = async (ctx) => {
   const items = entries.map((e) =>
     servedFor(
       ctx,
-      newest.rows.get(e.id) ?? servedFromRows([e.record]) ?? { row: e.record },
+      newest.rows.get(e.id) ??
+        markedAs(servedFromRows([e.record]) ?? { row: e.record }, newest.markOf(e.id)),
       entry.id,
     ),
   );
@@ -527,14 +596,20 @@ function newestRowsOf(
   readonly freshness: "projection" | "direct-fold";
   /** The read model's own catch-up stopped at its caps. */
   readonly stale: boolean;
+  /** A run's mark as a model that has seen all of its rows says it; else `people`. */
+  readonly markOf: (id: string) => EventSensitivity;
 } {
   const rows = new Map<string, ServedFrom>();
   const model = caughtUpModel(ctx.deps.hangarRoot, hrn, dir, RUNS_PROJECTION, ctx.deps.now());
+  // Each run's mark from a model that has seen all of its rows; `people` when none can say.
+  const marks = modelMarksOf(ctx.deps, hrn, dir, model);
+  const marked = (id: string, from: ServedFrom): ServedFrom =>
+    markedAs(from, marks(id) ?? "people");
   const wanted = new Set<string>();
   for (const { id } of entries) {
     const kept: RunEntry | undefined =
       model === undefined ? undefined : ownOf(model.state.runs ?? {}, id);
-    if (kept !== undefined) rows.set(id, kept as ServedFrom);
+    if (kept !== undefined) rows.set(id, marked(id, kept as ServedFrom));
     else wanted.add(id);
   }
   const freshness = model === undefined ? ("direct-fold" as const) : ("projection" as const);
@@ -545,9 +620,9 @@ function newestRowsOf(
   const settle = (capped: boolean) => {
     for (const [id, list] of seen) {
       const from = servedFromRows(list);
-      if (from !== undefined) rows.set(id, from);
+      if (from !== undefined) rows.set(id, marked(id, from));
     }
-    return { rows, capped, freshness, stale };
+    return { rows, capped, freshness, stale, markOf: (id: string) => marks(id) ?? "people" };
   };
   if (wanted.size === 0 || oldest === undefined) return settle(false);
   const ledger = runsLedger(dir);
@@ -581,7 +656,8 @@ const get: V1Handler = async (ctx) => {
   const found = runOf(ctx);
   const from = servedFromRows(found.rows);
   if (from === undefined) throw notFound();
-  return { status: 200, body: servedFor(ctx, from, found.entry.id), scrubDir: found.dir };
+  const served = markedAs(from, runMarkOf(ctx.deps, found, found.runId));
+  return { status: 200, body: servedFor(ctx, served, found.entry.id), scrubDir: found.dir };
 };
 
 /** Where a run opens in Home, absolute: the owner's address, else the request's own origin. */
@@ -596,7 +672,7 @@ const result: V1Handler = async (ctx) => {
   if (newest === undefined) throw notFound();
   const state = String(newest["state"]);
   const ref = runRefOf(found.entry.id, found.runId);
-  const sensitivity = runSensitivityOf(found.rows);
+  const sensitivity = runMarkOf(ctx.deps, found, found.runId);
   const base = { run: found.runId, state, sensitivity, inspectionUrl: inspectionUrlOf(ctx, ref) };
   if (!TERMINAL.has(state)) return { status: 200, body: base, scrubDir: found.dir };
   if (sensitivity === "people" && !ctx.access.peopleAllowed({ ref, sensitivity })) {

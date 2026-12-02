@@ -26,6 +26,7 @@ import {
   DEPLOYMENT_ID_RE,
   EVENT_TAXONOMY,
   EXECUTION_RUN_ID_RE,
+  type EventSensitivity,
   type EventType,
   HARNESS_ID_RE,
   MACHINES,
@@ -210,6 +211,8 @@ export type RunEntry = {
 export type RunsState = {
   /** Each run, by id, oldest-seen first. */
   runs: Record<string, RunEntry>;
+  /** Each supervisor execution a canonical run's rows name, to that run's id. */
+  executions?: Record<string, string>;
   /** Some run ids were dropped past {@link RUN_MODEL_MAX}. */
   truncated?: true;
 };
@@ -245,13 +248,24 @@ function stickyMark(
  */
 export const RUNS_PROJECTION: Projection<RunsState> = {
   name: "runs",
-  empty: () => ({ runs: idMap() }),
+  empty: () => ({ runs: idMap(), executions: idMap() }),
   sources: (dir) => ({ runs: runsLedger(dir) }),
   fold(state, item) {
     if (item.kind !== "line") return state;
     const id = item.record["id"];
     if (!isRunLedgerId(id)) return state;
     if (!(Object.getPrototypeOf(state.runs) === null)) state.runs = idMap(state.runs);
+    const execution = item.record["execution"];
+    if (
+      CANONICAL_RUN_ID_RE.test(id) &&
+      typeof execution === "string" &&
+      EXECUTION_RUN_ID_RE.test(execution)
+    ) {
+      if (!(state.executions !== undefined && Object.getPrototypeOf(state.executions) === null)) {
+        state.executions = idMap(state.executions ?? {});
+      }
+      if (capped(state.executions, execution, id)) state.truncated = true;
+    }
     const kept = ownOf(state.runs, id);
     const marked = stickyMark(kept?.marked, item.record);
     if (typeof item.record["state"] !== "string") {
@@ -274,6 +288,39 @@ export const RUNS_PROJECTION: Projection<RunsState> = {
     return state;
   },
 };
+
+/**
+ * What a runs read model can say of a run's sensitivity marks: the class its rows mark it
+ * with, or `undefined` when the model cannot vouch for every one of its rows. A model that
+ * stopped at its caps vouches only for a `people` mark it holds; one that dropped runs past
+ * {@link RUN_MODEL_MAX} cannot vouch for a run it holds without one (its earlier rows may
+ * have been dropped with it) or for one it does not hold. Otherwise a run it does not hold
+ * has no row, and so no mark. A supervisor execution reads as the canonical run whose rows
+ * name it. Callers treat `undefined` as `people`: what cannot be read is never released.
+ *
+ * First consumers: hangar-server's run reads and its run, harness and Home streams.
+ */
+export function runMarksOf(
+  read: ModelRead<RunsState> | undefined,
+): (id: string) => EventSensitivity | undefined {
+  if (read === undefined) return () => undefined;
+  const { runs, executions, truncated } = read.state;
+  const vouches = !read.stale && truncated !== true;
+  const markOf = (id: string): EventSensitivity | undefined => {
+    const kept = runs === undefined ? undefined : ownOf(runs, id);
+    if (kept?.marked === "people") return "people";
+    if (!vouches || runs === undefined) return undefined;
+    return kept?.marked ?? "internal";
+  };
+  return (id) => {
+    if (EXECUTION_RUN_ID_RE.test(id)) {
+      if (executions === undefined) return undefined;
+      const run = ownOf(executions, id);
+      if (run !== undefined) return markOf(run);
+    }
+    return markOf(id);
+  };
+}
 
 /** One run as the overview keeps it: its state, the line that set it, and its people mark. */
 export type OverviewRun = { state: string; eid?: string; people?: true };
@@ -567,11 +614,15 @@ function needsRebuild(answer: ResumeAnswer): boolean {
   );
 }
 
-/** Whether a resume stopped at its caps (some source read as many lines as it may). */
-function hitCaps(answer: ResumeAnswer, caps: ResumeCaps): boolean {
+/**
+ * Whether a resume stopped at its caps: some source read as many lines as it may, or, with
+ * no line still landing, the answer does not reach the end of its sources (a byte cap).
+ */
+function hitCaps(answer: ResumeAnswer, caps: ResumeCaps, sources?: ResumeSources): boolean {
   const per = new Map<string, number>();
   for (const item of answer.items) per.set(item.source, (per.get(item.source) ?? 0) + 1);
-  return [...per.values()].some((count) => count >= caps.maxLines);
+  if ([...per.values()].some((count) => count >= caps.maxLines)) return true;
+  return sources !== undefined && !answer.waiting && !positionsAtEnd(sources, answer.next);
 }
 
 function foldAll<S>(
@@ -594,10 +645,11 @@ export function directFold<S>(
   now: number,
   caps: ResumeCaps = READ_CAPS,
 ): ModelRead<S> {
-  const answer = resume(projection.sources(harnessDir), undefined, caps);
+  const sources = projection.sources(harnessDir);
+  const answer = resume(sources, undefined, caps);
   let state = foldAll(projection, projection.empty(), answer.items);
   if (projection.refresh !== undefined) state = projection.refresh(state, harnessDir, now);
-  return { state, freshness: "direct-fold", stale: hitCaps(answer, caps) };
+  return { state, freshness: "direct-fold", stale: hitCaps(answer, caps, sources) };
 }
 
 /**
@@ -642,7 +694,7 @@ export function caughtUpModel<S>(
     const answer = resume(sources, saved.file.cursor, caps);
     if (needsRebuild(answer)) return undefined;
     state = foldAll(projection, state, answer.items);
-    stale = hitCaps(answer, caps);
+    stale = hitCaps(answer, caps, sources);
   }
   if (projection.refresh !== undefined) state = projection.refresh(state, harnessDir, now);
   return { state, freshness: "projection", stale };

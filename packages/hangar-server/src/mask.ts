@@ -94,16 +94,23 @@ function maskTree(value: unknown, underCredentialKey: boolean, scrub?: TextScrub
 
 /**
  * A payload made ready for {@link maskDeep}: run-inspect's `beforeMask`, with this
- * masker's own credential names and marker. Controls and format characters are taken out
- * of every string and key (so a value split by one is whole when the masker sees it), and
- * a value under a credential's name inside a string that holds JSON, or after a quoted
- * credential name in any text, is replaced. A payload with neither comes back equal.
+ * masker's own credential names and marker. Every string and key is read with its controls
+ * and format characters taken out, so a value split by one is matched whole: a value under
+ * a credential's name inside a string that holds JSON, or after a quoted credential name in
+ * any text, is replaced, and a string that `maskDeep` (with `scrub`, the scrubber it is
+ * given) would change without them is served without them. Any other string is served as it
+ * came, line endings, joined emoji and direction marks included, and no two keys become one.
+ * A payload with nothing to replace or mask comes back equal.
  *
  * First consumers: the dispatch sites, the v1 router's exits and the legacy transcript
- * exits, each once, before `maskDeep`.
+ * exits, each once, before `maskDeep` with the same scrubber.
  */
-export function readyForMask(value: unknown): unknown {
-  return beforeMask(value, { isSecretName: isCredentialKey, redacted: REDACTED_VALUE });
+export function readyForMask(value: unknown, scrub?: TextScrubber): unknown {
+  return beforeMask(value, {
+    isSecretName: isCredentialKey,
+    redacted: REDACTED_VALUE,
+    wouldMask: (text) => maskText(scrub === undefined ? text : scrub(text)) !== text,
+  });
 }
 
 /** Mask one free-text document (a transcript chunk, a memory fact, a wiki

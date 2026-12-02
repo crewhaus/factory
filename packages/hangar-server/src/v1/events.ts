@@ -64,7 +64,6 @@ import {
   snapshotAt,
   sourcePathOf,
 } from "@crewhaus/control-records";
-import { RUNS_PROJECTION, type RunsState, ownOf, readModel } from "@crewhaus/control-service";
 import type { RequestAccess } from "../access";
 import { reachableSessionRoot } from "../sessions";
 import type { V1Context, V1Handler } from "./context";
@@ -85,6 +84,8 @@ import {
   executionRowsIn,
   findExecution,
   findRun,
+  modelMarksOf,
+  runMarkOf,
   supervisorLedgerOf,
 } from "./runs";
 import { type StreamBatch, type StreamFrame, type StreamPlan, streamEnvelope } from "./stream";
@@ -551,8 +552,9 @@ async function canonicalRunStream(
       : newest;
   const session = execution === undefined ? newestSession(found.rows) : undefined;
   const noTrace = execution === undefined && session === undefined;
-  // The run's marks, sticky: what its rows say now, raised by each mark row read later.
-  let marked: EventSensitivity = runSensitivityOf(found.rows);
+  // The run's marks, sticky: what all of its rows say now (`people` when that cannot be
+  // read), raised by each mark row read later.
+  let marked: EventSensitivity = runMarkOf(ctx.deps, found, runId);
   const sent = (fields: EnvelopeFields | undefined, access: RequestAccess) => {
     const out = raised(fields, marked);
     if (out === undefined || hiddenBy(view, out.sensitivity, access, harness)) return undefined;
@@ -703,10 +705,17 @@ async function executionStream(
   const sealer = await sealerOf(ctx, runStreamAad(harness, execution));
   const cursor = resumeSealed(ctx, sealer);
   const encodeVector = sealedOf(sealer);
-  const sent = (fields: EnvelopeFields | undefined, access: RequestAccess) =>
-    fields === undefined || hiddenBy(view, fields.sensitivity, access, harness)
-      ? undefined
-      : fields;
+  // The marks of the canonical run whose rows name this execution, read once per batch:
+  // its lines are that run's, and carry its sensitivity (`people` when it cannot be read).
+  let marked: EventSensitivity | undefined;
+  const markNow = (): EventSensitivity => {
+    marked ??= modelMarksOf(ctx.deps, harness, found.dir)(execution) ?? "people";
+    return marked;
+  };
+  const sent = (fields: EnvelopeFields | undefined, access: RequestAccess) => {
+    const out = raised(fields, markNow());
+    return out === undefined || hiddenBy(view, out.sensitivity, access, harness) ? undefined : out;
+  };
   const sources: LineSource[] = [
     {
       name: "rows",
@@ -735,6 +744,7 @@ async function executionStream(
   // retention removed) ends its stream once its trace is read, wherever it resumed.
   let ended = found.rows.some(executionLineEnds) || (found.pruned && found.rows.length === 0);
   const plan = planOf(ctx, start, (access) => {
+    marked = undefined;
     const batch = reader.read(access, (item) => {
       if (item.source === "rows" && item.record["runId"] === execution) {
         if (executionLineEnds(item.record)) ended = true;
@@ -791,23 +801,12 @@ const harnessEvents: V1Handler = async (ctx) => {
   const sealer = await sealerOf(ctx, harnessStreamAad(entry.id));
   const cursor = resumeSealed(ctx, sealer);
   const encodeVector = sealedOf(sealer);
-  // The runs' marks, read once per batch, the first time a frame about a run needs them.
-  let marks: Readonly<Record<string, { readonly marked?: EventSensitivity }>> | undefined;
+  // The runs' marks, read once per batch, the first time a frame about a run needs them;
+  // a run the read model cannot vouch for reads as `people`.
+  let marks: ((id: string) => EventSensitivity | undefined) | undefined;
   const markOf = (run: string): EventSensitivity => {
-    if (marks === undefined) {
-      try {
-        marks = readModel<RunsState>(
-          ctx.deps.hangarRoot,
-          entry.id,
-          dir,
-          RUNS_PROJECTION,
-          ctx.deps.now(),
-        ).state.runs;
-      } catch {
-        marks = {};
-      }
-    }
-    return ownOf(marks, run)?.marked ?? "internal";
+    marks ??= modelMarksOf(ctx.deps, entry.id, dir);
+    return marks(run) ?? "people";
   };
   const sources: LineSource[] = ctx.streamSources.map((decl: StreamSourceDecl) => {
     const source = decl.source(dir);
@@ -1068,6 +1067,19 @@ const fleetEvents: V1Handler = async (ctx) => {
     pending = [];
     const answer = resume({ rows: ledger }, vector, STREAM_CAPS);
     let lines = 0;
+    // Each harness's run marks, read once per batch, the first time a frame about one of
+    // its runs needs them: a mark written after a line was logged still holds it back.
+    const harnessMarks = new Map<string, (id: string) => EventSensitivity | undefined>();
+    const runMarkNow = (harness: string, run: string): EventSensitivity => {
+      let marks = harnessMarks.get(harness);
+      if (marks === undefined) {
+        const entry = ctx.deps.registry.get(harness);
+        const dir = entry === undefined ? undefined : liveDirOf(entry);
+        marks = dir === undefined ? () => undefined : modelMarksOf(ctx.deps, harness, dir);
+        harnessMarks.set(harness, marks);
+      }
+      return marks(run) ?? "people";
+    };
     // The audiences this caller holds now, each asked once per batch.
     const audiences = new Map<string, boolean>();
     const holds = (permission: string): boolean => {
@@ -1096,12 +1108,17 @@ const fleetEvents: V1Handler = async (ctx) => {
       const { seq: lineSeq, epoch: lineEpoch } = item.record;
       if (lineEpoch !== epoch || typeof lineSeq !== "number" || lineSeq <= seq) continue;
       seq = lineSeq;
-      const fields = fleetEnvelopeOf(item.record);
-      if (fields === undefined) {
+      const read = fleetEnvelopeOf(item.record);
+      if (read === undefined) {
         skipped += 1;
         continue;
       }
-      const harness = fields.harness;
+      const harness = read.harness;
+      // A frame about a run carries the run's marks as they stand now.
+      const fields =
+        harness !== undefined && read.run !== undefined && access.canRead(harness)
+          ? { ...read, sensitivity: moreSensitive(read.sensitivity, runMarkNow(harness, read.run)) }
+          : read;
       // A frame about a harness reaches only a caller who may read it now.
       if (harness !== undefined && !access.canRead(harness)) continue;
       // A family with an audience reaches only a caller who holds it now.

@@ -2670,10 +2670,10 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         if (!requestAllows("h.files.raw", entry.id)) throw forbiddenOn("h.files.raw", entry.id);
         const raw = readTranscriptRaw(rootInfo.root, sess);
         if (raw === undefined) throw new HttpError(404, "no transcript recorded yet");
-        return jsonMasked(readyForMask(raw));
+        return jsonMasked(readyForMask(raw, scrubOf()));
       }
       const view = readTranscript(rootInfo.root, sess);
-      if (view !== undefined) return jsonMasked(readyForMask(view));
+      if (view !== undefined) return jsonMasked(readyForMask(view, scrubOf()));
       // Fall through to the durable index for evicted sessions. Resolved
       // from the HARNESS dir (an overridden session root's parent is not
       // ours), containment-checked, and masked like every other payload.

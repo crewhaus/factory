@@ -568,6 +568,40 @@ describe("beforeMask", () => {
     expect(beforeMask('say {"note":"kept"}', options)).toBe('say {"note":"kept"}');
   });
 
+  test("past the JSON text cap, a credential's name no quoted-value rule can read still replaces the value", () => {
+    const n = "123456789";
+    const escapedKey = `{"\\u0070assword":"${pw}"}`;
+    for (const inner of [`{"password":${n}}`, escapedKey]) {
+      // As a subtree of a JSON text, 70 objects deep.
+      let subtree = inner;
+      for (let i = 0; i < 70; i += 1) subtree = `{"a":${subtree}}`;
+      // As a JSON text held in a string leaf 70 objects deep.
+      let leaf: unknown = inner;
+      for (let i = 0; i < 70; i += 1) leaf = { a: leaf };
+      for (const text of [JSON.stringify({ wrapped: subtree }), JSON.stringify(leaf)]) {
+        const out = JSON.stringify(beforeMask({ result: text }, options));
+        expect([inner, out.includes(n) || out.includes(pw)]).toEqual([inner, false]);
+        expect(out).toContain(REDACTED_VALUE);
+      }
+    }
+    // The same values shallow are replaced under their own key, and nothing else is.
+    const shallow = beforeMask({ result: `{"password":${n},"note":"kept"}` }, options);
+    expect(JSON.parse((shallow as { result: string }).result)).toEqual({
+      password: REDACTED_VALUE,
+      note: "kept",
+    });
+  });
+
+  test("two keys that differ by an unseen character stay two keys", () => {
+    const out = beforeMask({ "a\u200B": 1, a: 2, "pass\u200Bword": "x1" }, options) as Record<
+      string,
+      unknown
+    >;
+    expect(Object.keys(out).sort()).toEqual(["a", "a\u200B", "password"].sort());
+    expect(out["a"]).toBe(2);
+    expect(out["a\u200B"]).toBe(1);
+  });
+
   test("past the depth caps a value is replaced, never returned as it is", () => {
     let deep = `{"password":"${pw}"}`;
     for (let i = 0; i < 70; i += 1) deep = `{"a":${deep}}`;

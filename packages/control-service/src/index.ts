@@ -390,6 +390,7 @@ export {
   readHomeProjection,
   readModel,
   readProjection,
+  runMarksOf,
   servedOverview,
   servedRunRow,
 } from "./projector";

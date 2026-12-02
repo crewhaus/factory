@@ -23,7 +23,12 @@ import { openAccess } from "@crewhaus/access-control";
 import { IDEMPOTENT_REPLAYED_HEADER, mintId, mintRunId } from "@crewhaus/control-contract";
 import { makeSeal } from "@crewhaus/control-contract/http";
 import { append, controlPaths, foldStates, readPage, runsLedger } from "@crewhaus/control-records";
-import { projectOnce, reconcileRunCreate, recordRunSensitivity } from "@crewhaus/control-service";
+import {
+  READ_CAPS,
+  projectOnce,
+  reconcileRunCreate,
+  recordRunSensitivity,
+} from "@crewhaus/control-service";
 import {
   createPendingApprovalStore,
   foldReadOnly,
@@ -31,7 +36,7 @@ import {
   hashApprovalInput,
 } from "@crewhaus/session-store";
 import { type V1Home, v1Home } from "../__test__/v1-home";
-import { NEWEST_FOLD_LINES, servedRun } from "./runs";
+import { NEWEST_FOLD_LINES, RUN_LOOKUP_LINES, servedRun } from "./runs";
 
 let home: V1Home;
 
@@ -1033,6 +1038,71 @@ describe("a run as it is served", () => {
       ]);
     }
   });
+
+  /** `n` rows of other runs, written at once to the ledger's segment. */
+  function others(dir: string, n: number): void {
+    const lines = Array.from({ length: n }, () =>
+      JSON.stringify({ id: mintRunId(), state: "succeeded", at: "2026-11-14T00:00:00.000Z" }),
+    ).join("\n");
+    appendFileSync(join(dir, controlPaths(dir).runsDir, "000001.jsonl"), `${lines}\n`);
+  }
+
+  test("a mark older than the newest lookup lines still hides the run's result and session", async () => {
+    const h = await home.harness("mark-out-of-window");
+    const runId = mintRunId();
+    plant(h.dir, { id: runId, state: "running", session: "sess_00000000000000e1" });
+    expect(await recordRunSensitivity(h.dir, runId, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    plant(h.dir, { id: runId, state: "waiting-for-approval" });
+    // A busy harness: more of other runs' rows than a run is looked up in.
+    others(h.dir, RUN_LOOKUP_LINES + 1);
+    plant(h.dir, { id: runId, state: "running", session: "sess_00000000000000e1" });
+    plant(h.dir, { id: runId, state: "succeeded" });
+    for (const pass of [false, true]) {
+      if (pass)
+        await projectOnce({ hangarRoot: home.t.hangarRoot, harnesses: [h], now: Date.now() });
+      const result = (await home.call("GET", `/api/v1/runs/${runId}/result`)).body;
+      expect([pass, result["state"], result["sensitivity"], result["hidden"]]).toEqual([
+        pass,
+        "succeeded",
+        "people",
+        ["people"],
+      ]);
+      expect([pass, "outputRef" in result]).toEqual([pass, false]);
+      const got = (await home.call("GET", `/api/v1/runs/${runId}`)).body;
+      expect([pass, got["state"], "session" in got]).toEqual([pass, "succeeded", false]);
+      const item = (await listOf(h.id)).find((row) => row["id"] === runId) ?? {};
+      expect([pass, item["state"], "session" in item]).toEqual([pass, "succeeded", false]);
+    }
+  }, 20_000); // a thousand ledger lines read by each answer; slow on a loaded runner
+
+  test("a run whose rows no read model can vouch for is served as marked until one can", async () => {
+    const h = await home.harness("mark-unvouched");
+    const runId = mintRunId();
+    plant(h.dir, { id: runId, state: "running", session: "sess_00000000000000e2" });
+    // More lines than a read folds without a saved projection.
+    others(h.dir, READ_CAPS.maxLines + 1);
+    plant(h.dir, { id: runId, state: "succeeded", session: "sess_00000000000000e2" });
+    const hidden = (await home.call("GET", `/api/v1/runs/${runId}/result`)).body;
+    expect([hidden["sensitivity"], hidden["hidden"], "outputRef" in hidden]).toEqual([
+      "people",
+      ["people"],
+      false,
+    ]);
+    expect("session" in (await home.call("GET", `/api/v1/runs/${runId}`)).body).toBe(false);
+    // Projected, the read model has seen every row: the run has no mark.
+    await projectOnce({ hangarRoot: home.t.hangarRoot, harnesses: [h], now: Date.now() });
+    const shown = (await home.call("GET", `/api/v1/runs/${runId}/result`)).body;
+    expect([shown["sensitivity"], "hidden" in shown, shown["outputRef"]]).toEqual([
+      "internal",
+      false,
+      `${h.id}/session/sess_00000000000000e2`,
+    ]);
+    expect((await home.call("GET", `/api/v1/runs/${runId}`)).body["session"]).toBe(
+      "sess_00000000000000e2",
+    );
+  }, 20_000); // five thousand ledger lines folded by each answer; slow on a loaded runner
 
   test("marks, bookkeeping and undeclared keys are never served, and a people run drops its session", async () => {
     const h = await home.harness("served-fields");
