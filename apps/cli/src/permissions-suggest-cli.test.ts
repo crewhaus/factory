@@ -14,6 +14,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compilePattern, matchesPattern } from "@crewhaus/tool-permission-matcher";
+import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 
 const CLI_PATH = join(import.meta.dir, "index.ts");
 
@@ -90,6 +91,36 @@ describe("crewhaus permissions suggest", () => {
     });
     expect(matchesPattern(removePath, "RemovePath", {}, operative("build/cache"))).toBe(true);
     expect(matchesPattern(removePath, "RemovePath", {}, operative("src"))).toBe(false);
+  }, 30_000);
+
+  test("a planted settings rule and a planted recorded call print with their controls escaped, in text and --json", async () => {
+    mkdirSync(join(cwd, ".crewhaus"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".crewhaus", "settings.json"),
+      JSON.stringify({
+        permissions: { rules: [{ type: "alwaysAllow", pattern: `Bash(git ${PLANTED_TEXT})` }] },
+      }),
+    );
+    seed([
+      { name: "RunCommand", input: { argv: ["git", `log${PLANTED[0]}`] } },
+      { name: "Write", input: { path: `out/${PLANTED_TEXT}.md`, content: "x" } },
+      { name: `Tool${PLANTED_TEXT}`, input: {} },
+    ]);
+    const text = await suggest(false);
+    expect(text.exitCode).toBe(0);
+    expect(text.stdout).toContain("git start\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(text.stdout).toContain("alwaysAllow Toolstart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(text.stdout).toContain("  · 3/3 Toolstart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(text.stdout).toContain("[skipped] RunCommand");
+    expect(rawMarks(text.stdout)).toEqual([...noneRaw]);
+
+    const json = await suggest(true);
+    expect(json.exitCode).toBe(0);
+    expect(rawMarks(json.stdout)).toEqual([...noneRaw]);
+    const out = JSON.parse(json.stdout) as Json & {
+      diff: { merged: Array<{ pattern: string }> };
+    };
+    expect(out.diff.merged.map((r) => r.pattern)).toContain(`Bash(git ${PLANTED_TEXT})`);
   }, 30_000);
 
   test("a proposal that can only be bare says BLANKET GRANT, in the text output too", async () => {

@@ -15,6 +15,7 @@ import { type AuditKind, FileAnchorStore, openAuditLog } from "@crewhaus/audit-l
 import { DEFAULT_JUDGE_MODEL } from "@crewhaus/eval-judge";
 import { specRevision } from "@crewhaus/ir/policy";
 import { parseSpec } from "@crewhaus/spec";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { cliVersion } from "./version";
 
 // `tsc -b` also compiles this file into `dist/`; resolve the CLI entrypoint
@@ -1465,6 +1466,64 @@ describe("crewhaus doctor", () => {
     // Read-only inventory always exits 0.
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("inventory (what's reachable right now):");
+  }, 20_000);
+
+  test("--detect shows a configured server's name with its controls escaped", async () => {
+    const name = `files${PLANTED_TEXT}`;
+    writeFileSync(
+      join(tmp, ".mcp.json"),
+      JSON.stringify({ mcpServers: { [name]: { command: "node", args: ["server.js"] } } }),
+    );
+    const result = await runCli(["doctor", "--detect", "--no-probe"], { cwd: tmp, env: {} });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("filesstart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(result.stdout)).toEqual([...noneRaw]);
+  }, 20_000);
+
+  test("mcp doctor prints planted server names with their controls as escapes, in text and --format json", async () => {
+    const chronic = `srv${PLANTED_TEXT}`;
+    const healed = `ok${PLANTED_TEXT}`;
+    const sessions = join(tmp, ".crewhaus", "sessions");
+    mkdirSync(sessions, { recursive: true });
+    const stat = (server: string, isError: boolean): string =>
+      JSON.stringify({
+        ts: 1,
+        version: 1,
+        kind: "mcp_stats",
+        payload: { server, toolName: `read${PLANTED_TEXT}`, durationMs: 10, isError },
+      });
+    writeFileSync(
+      join(sessions, "sess_0123456789abcdef.jsonl"),
+      `${[...Array.from({ length: 10 }, () => stat(chronic, true)), stat(healed, false)].join("\n")}\n`,
+    );
+    const quarantine = (): void => {
+      mkdirSync(join(tmp, ".crewhaus", "mcp"), { recursive: true });
+      writeFileSync(
+        join(tmp, ".crewhaus", "mcp", "quarantine.json"),
+        JSON.stringify({ version: 1, servers: [healed], ts: 1 }),
+      );
+    };
+    quarantine();
+    const text = await runCli(["mcp", "doctor"], { cwd: tmp, env: {} });
+    expect(text.stdout).toContain("srvstart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(text.stdout).toContain("temporarily unavailable");
+    expect(text.stdout).toContain("recovered");
+    expect(rawMarks(text.stdout)).toEqual([...noneRaw]);
+
+    quarantine();
+    const json = await runCli(["mcp", "doctor", "--format", "json"], { cwd: tmp, env: {} });
+    expect(rawMarks(json.stdout)).toEqual([...noneRaw]);
+    const parsed = JSON.parse(json.stdout) as { health: Array<{ server: string }> };
+    expect(parsed.health.map((h) => h.server)).toContain(chronic);
+  }, 20_000);
+
+  test("memory sweep's refusal names a planted memory file with its controls as escapes", async () => {
+    const memories = join(tmp, ".crewhaus", "memories");
+    mkdirSync(memories, { recursive: true });
+    writeFileSync(join(memories, `notes${PLANTED_TEXT}.jsonl`), "");
+    const result = await runCli(["memory", "sweep"], { cwd: tmp, env: {} });
+    expect(result.stderr).toContain("notesstart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(`${result.stdout}${result.stderr}`)).toEqual([...noneRaw]);
   }, 20_000);
 
   test("--fix parses and prints the mechanical fix-plan report (item 40)", async () => {

@@ -47,6 +47,7 @@ import {
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
 const COMMON = { harness: "value", json: "boolean" } as const;
@@ -104,6 +105,16 @@ const exitFor = (code: ErrorCode): number => EXIT_FOR_ERROR[code] ?? 1;
 export async function runProjectCommand(
   argv: readonly string[],
   deps: ProjectDeps = {},
+): Promise<ProjectOutput> {
+  const out = await projectCommandLines(argv, deps);
+  // Every line, a record's own text included, reaches the terminal through
+  // terminalSafe: no control, bidirectional-text or invisible character.
+  return { ...out, lines: out.lines.map(terminalSafe) };
+}
+
+async function projectCommandLines(
+  argv: readonly string[],
+  deps: ProjectDeps,
 ): Promise<ProjectOutput> {
   const sub = argv[0];
   if (sub === undefined || argv.includes("--help") || argv.includes("-h")) {
@@ -182,7 +193,7 @@ async function runVerb(
     const src = args.positional[0];
     if (src === undefined) {
       const read = store.sources({ cap: 200 });
-      if (json) return { lines: [JSON.stringify(read, null, 2)], exitCode: 0 };
+      if (json) return { lines: [jsonOut(read)], exitCode: 0 };
       if (read.total === 0) {
         const bound = readConnectionBindings(dir);
         return {
@@ -215,7 +226,7 @@ async function runVerb(
     if (line === undefined)
       throw new ProjectCmdError(`project sources: no source ${terminalSafe(src)}`, "not_found");
     const body = store.body(src);
-    if (json) return { lines: [JSON.stringify({ source: line, body }, null, 2)], exitCode: 0 };
+    if (json) return { lines: [jsonOut({ source: line, body })], exitCode: 0 };
     return {
       lines: [
         `${line.id}  ${line.kind}  ${line.state}${line.reason !== undefined ? `  ${line.reason}` : ""}  ${terminalSafe(body?.title ?? "")}`,
@@ -240,7 +251,7 @@ async function runVerb(
       outcome: outcomeOf(o.state, o.changed === true),
       at: o.at,
     }));
-    if (json) return { lines: [JSON.stringify({ items }, null, 2)], exitCode: 0 };
+    if (json) return { lines: [jsonOut({ items })], exitCode: 0 };
     if (items.length === 0) return { lines: ["No pull request delivered yet."], exitCode: 0 };
     return { lines: items.map((i) => `${i.work}  #${i.pr}  ${i.outcome}  ${i.at}`), exitCode: 0 };
   }
@@ -256,7 +267,7 @@ async function runVerb(
     } catch {
       weeks = [];
     }
-    if (json) return { lines: [JSON.stringify({ weeks }, null, 2)], exitCode: 0 };
+    if (json) return { lines: [jsonOut({ weeks })], exitCode: 0 };
     return {
       lines:
         weeks.length > 0
@@ -342,7 +353,7 @@ async function runVerb(
   const value = answer.replayed ? undefined : answer.value;
   if (json) {
     return {
-      lines: [JSON.stringify({ receipt, ...(value ?? {}) }, null, 2)],
+      lines: [jsonOut({ receipt, ...(value ?? {}) })],
       exitCode: receipt.state === "succeeded" ? 0 : EXIT_FOR_ERROR.conflict,
     };
   }

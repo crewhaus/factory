@@ -46,6 +46,7 @@ import {
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
 import { runGraphResume } from "./graph-resume";
+import { escapeControls, exitLines, jsonOut } from "./printable";
 import { RunsError } from "./runs";
 import { runRunsInspect } from "./runs-inspect";
 import type { CliFamily } from "./verbs";
@@ -250,12 +251,18 @@ function viewOf(rows: ReadonlyArray<Readonly<Record<string, unknown>>>): Record<
   };
 }
 
+/** One field of a view as a line shows it, its display controls escaped. */
+function shown(value: unknown): string {
+  return escapeControls(String(value));
+}
+
+/** A run's one line. Each field is escaped before it is padded, so columns count what shows. */
 function lineOf(view: Record<string, unknown>): string {
   return [
-    String(view["id"]),
-    String(view["state"]).padEnd(20),
-    String(view["trigger"] ?? "-").padEnd(8),
-    String(view["lastAt"] ?? ""),
+    shown(view["id"]),
+    shown(view["state"]).padEnd(20),
+    shown(view["trigger"] ?? "-").padEnd(8),
+    shown(view["lastAt"] ?? ""),
   ].join("  ");
 }
 
@@ -406,6 +413,19 @@ export async function runRunsCommand(
   }
   const args = flagsOf(verb, argv.slice(1));
   if (verb === "inspect") return runRunsInspect(args, deps);
+  const output = await ledgerCommand(verb, args, deps);
+  return { lines: exitLines(output.lines, args.json), exitCode: output.exitCode };
+}
+
+/**
+ * `runs list|show|create|cancel`. Its lines pass {@link exitLines} in
+ * {@link runRunsCommand}, so what a ledger row holds prints with its controls escaped.
+ */
+async function ledgerCommand(
+  verb: Exclude<Sub, "inspect">,
+  args: ReturnType<typeof flagsOf>,
+  deps: RunsDeps,
+): Promise<RunsOutput> {
   const opts = optionsOf(deps);
   const control = (): ControlService => deps.control?.() ?? directControl(opts);
   const home = deps.home ?? cliRunHome(opts, deps.now);
@@ -423,7 +443,7 @@ export async function runRunsCommand(
     const views = newest
       .slice(0, limit)
       .map((row) => viewOf(rowsOfRun(harness.dir, String(row["id"]))));
-    if (args.json) return { lines: [JSON.stringify(views, null, 2)], exitCode: 0 };
+    if (args.json) return { lines: [jsonOut(views)], exitCode: 0 };
     if (views.length === 0)
       return { lines: ["No runs are recorded for this harness yet."], exitCode: 0 };
     return {
@@ -452,16 +472,14 @@ export async function runRunsCommand(
       };
     }
     const view = viewOf(rows);
-    if (args.json) return { lines: [JSON.stringify(view, null, 2)], exitCode: 0 };
+    if (args.json) return { lines: [jsonOut(view)], exitCode: 0 };
     return {
       lines: [
         lineOf(view),
-        ...(view["firstAt"] !== undefined ? [`  first recorded ${String(view["firstAt"])}`] : []),
-        ...(view["session"] !== undefined ? [`  session ${String(view["session"])}`] : []),
-        ...(view["parent"] !== undefined ? [`  parent ${String(view["parent"])}`] : []),
-        ...(view["failureClass"] !== undefined
-          ? [`  failed: ${String(view["failureClass"])}`]
-          : []),
+        ...(view["firstAt"] !== undefined ? [`  first recorded ${shown(view["firstAt"])}`] : []),
+        ...(view["session"] !== undefined ? [`  session ${shown(view["session"])}`] : []),
+        ...(view["parent"] !== undefined ? [`  parent ${shown(view["parent"])}`] : []),
+        ...(view["failureClass"] !== undefined ? [`  failed: ${shown(view["failureClass"])}`] : []),
       ],
       exitCode: 0,
     };
@@ -587,9 +605,7 @@ export async function runRunsCommand(
     const value = done.value;
     if (args.json) {
       return {
-        lines: [
-          JSON.stringify({ run: value?.run ?? { id: runId }, receipt: done.receipt }, null, 2),
-        ],
+        lines: [jsonOut({ run: value?.run ?? { id: runId }, receipt: done.receipt })],
         exitCode: 0,
       };
     }
@@ -641,8 +657,7 @@ export async function runRunsCommand(
       exitCode: refusalExit(done.code),
     };
   }
-  if (args.json)
-    return { lines: [JSON.stringify({ receipt: done.receipt }, null, 2)], exitCode: 0 };
+  if (args.json) return { lines: [jsonOut({ receipt: done.receipt })], exitCode: 0 };
   if (done.receipt.state !== "succeeded") {
     return {
       lines: [

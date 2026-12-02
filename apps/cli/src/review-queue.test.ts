@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
   type ReviewQueueEntry,
   enqueueReviewEntries,
@@ -299,6 +300,19 @@ describe("crewhaus review (CLI)", () => {
     const missing = await runCli(["review", "resolve", "rev_nope"]);
     expect(missing.exitCode).not.toBe(0);
     expect(missing.stderr).toContain('no review item "rev_nope"');
+  }, 60_000);
+
+  test("list and next print a planted item's context with its controls as escapes", async () => {
+    enqueueReviewEntries(cwd, [
+      entry("rev_abstained_run_1_s9", { context: `asked ${PLANTED_TEXT}` }),
+    ]);
+    for (const verb of ["list", "next"]) {
+      const out = await runCli(["review", verb]);
+      expect(out.exitCode).toBe(0);
+      expect(out.stdout).toContain("rev_abstained_run_1_s9");
+      expect(out.stdout).toContain("asked start\\u001b]52;c;Y2xpcA==\\u0007mid");
+      expect(rawMarks(out.stdout)).toEqual([...noneRaw]);
+    }
   }, 60_000);
 
   test("non-TTY `next` prints the oldest open item and exits without hanging", async () => {

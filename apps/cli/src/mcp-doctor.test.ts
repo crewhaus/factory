@@ -6,12 +6,14 @@
  */
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
   type McpStatsPayload,
   buildSnapshot,
   decideQuarantine,
   diffSnapshots,
   driftIsEmpty,
+  formatDriftReport,
   formatHealthReport,
   isChronic,
   quarantineNotice,
@@ -169,6 +171,22 @@ describe("rendering", () => {
     const health = scoreMcpHealth(Array.from({ length: 6 }, () => stat("bad", true)));
     const lines = formatHealthReport(health).join("\n");
     expect(lines).toContain("CHRONIC");
+  });
+
+  test("a planted server name and tool name print with their controls escaped", () => {
+    const server = `srv${PLANTED_TEXT}`;
+    const health = formatHealthReport(scoreMcpHealth([stat(server, false)])).join("\n");
+    expect(health).toContain("srvstart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(health)).toEqual([...noneRaw]);
+
+    const tool = `read${PLANTED_TEXT}`;
+    const drift = formatDriftReport(server, {
+      added: [tool],
+      removed: [tool],
+      schemaChanged: [tool],
+    }).join("\n");
+    expect(drift).toContain("+ added: readstart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(drift)).toEqual([...noneRaw]);
   });
 
   test("quarantine notice names the server + reason", () => {
