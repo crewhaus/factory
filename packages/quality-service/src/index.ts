@@ -8,6 +8,15 @@
  * (the eval runner's wiring, the regrade, spec registration) arrives as a function.
  */
 export {
+  type BaselineMoveRequest,
+  type BaselineMoveSubmit,
+  type ReconcileMovesOptions,
+  type ReconciledMoves,
+  hasUnreceiptedMoves,
+  reconcileBaselineMoves,
+  toolCallOf,
+} from "./baseline-moves";
+export {
   CHANGES_ADOPT_CMD,
   type AdoptAnswer,
   type AdoptOptions,
@@ -25,9 +34,11 @@ export {
   adoptChange,
   createChange,
   datasetRevision,
+  DECLINE_FROM,
   declineChange,
   observeChanges,
   rollbackChange,
+  WITHDRAW_FROM,
   withdrawChange,
 } from "./adopt";
 export {
@@ -89,8 +100,19 @@ export {
   type WatchSignal,
   deploymentViewOf,
   effectiveChangeState,
+  regressedDisplay,
   watchOf,
 } from "./lifecycle";
+export {
+  type ObserveInputs,
+  type ObserveInputsOptions,
+  WITHOUT_HOLDOUT_FLAG,
+  adoptCommandOf,
+  nextCommandsOf,
+  observeInputs,
+  sloAuditSince,
+  watchSignals,
+} from "./observe";
 export {
   CONTENT_FILES,
   type ChangeAdoption,
@@ -99,6 +121,7 @@ export {
   type ChangeTouches,
   type ChangeVerdict,
   type ChangesRead,
+  type HoldoutVerdict,
   type ContentFile,
   type MoveAnswer,
   PROPOSALS_RELDIR,

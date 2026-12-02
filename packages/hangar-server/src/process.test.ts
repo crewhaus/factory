@@ -1123,6 +1123,32 @@ describe("a mutating job holds the harness's mutating lease", () => {
     expect(existsSync(leaseFile(dir))).toBe(false);
   });
 
+  test("a job's command is told it runs for Home, and that Home decided the owner only when it did", async () => {
+    for (const [needs, owner] of [
+      [undefined, undefined],
+      [["h.eval.run"], undefined],
+      [["h.spec.edit.security"], "1"],
+    ] as const) {
+      const clock = createTestClock(NOW);
+      const ops = createTestProcessOps(() => clock.now());
+      const dir = makeFixtureHarness(join(mkdtempSync(join(tmpdir(), "hangar-lease-")), "h"), {
+        specName: "marked",
+      });
+      const runner = defaultJobRunner(ops, () => "/bin/crewhaus");
+      const job = {
+        ...jobFor(dir, "job_00000000000000c4"),
+        ...(needs !== undefined ? { needs } : {}),
+      };
+      const finished = runner(job, ctx);
+      for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
+      const child = ops.last();
+      expect(child?.request.env["CREWHAUS_HOME_JOB"]).toBe("1");
+      expect(child?.request.env["CREWHAUS_HOME_JOB_OWNER"]).toBe(owner);
+      child?.exit(0);
+      expect(await finished).toEqual({ exitCode: 0 });
+    }
+  });
+
   test("a harness the CLI holds: the job fails naming the holder, and nothing is spawned", async () => {
     const clock = createTestClock(NOW);
     const ops = createTestProcessOps(() => clock.now());

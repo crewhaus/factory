@@ -123,15 +123,23 @@ describe("EvalBaselinePin writes only a regular baselines.json", () => {
     const text = readFileSync(baselinesPath(), "utf8");
     expect(text).toBe(`${JSON.stringify(JSON.parse(text), null, 2)}\n`);
     expect(Object.keys(JSON.parse(text))).toEqual(["shop::smoke"]);
+    // The move is recorded beside the pin, and nothing else is left behind.
     expect(readdirSync(join(root, EVALS_DIR)).sort()).toEqual([
+      "baseline-moves.jsonl",
       "baselines.json",
       "index.jsonl",
       "r1",
     ]);
-    const pinned = readFileSync(baselinesPath(), "utf8");
     const cleared = await call(evalBaselinePin, { ...SET, action: "clear" });
-    expect(cleared.out["code"]).toBe("refused");
-    expect(readFileSync(baselinesPath(), "utf8")).toBe(pinned);
+    expect(cleared.out["committed"]).toBe(true);
+    expect(lstatSync(baselinesPath()).isFile()).toBe(true);
+    expect(JSON.parse(readFileSync(baselinesPath(), "utf8"))).toEqual({});
+    expect(readdirSync(join(root, EVALS_DIR)).sort()).toEqual([
+      "baseline-moves.jsonl",
+      "baselines.json",
+      "index.jsonl",
+      "r1",
+    ]);
   });
 
   test("a run whose results.json links out of the workspace is not pinned", async () => {

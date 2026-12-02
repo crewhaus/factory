@@ -2869,27 +2869,44 @@ describe("the release notes name what saved-is-not-deployed changes for every ha
   test("--check-pr counts only a proposal PR that names the candidate's spec revision", async () => {
     const { readPrCheckViaGh } = await import("../apps/cli/src/pr-witness");
     const { specRevision } = await import("../packages/ir/src/policy");
-    const revision = specRevision("name: s\ntarget: cli\n");
-    const listed = (body: string) => () => ({
-      status: 0,
-      stdout: JSON.stringify([
-        {
-          number: 1,
-          url: "https://example.invalid/pr/1",
-          headRefName: "propose/chg_1",
-          title: "propose: s v1 (manual)",
-          body,
-          isCrossRepository: false,
-          reviewDecision: "APPROVED",
-          statusCheckRollup: [{ conclusion: "SUCCESS" }],
-        },
-      ]),
-    });
-    const query = { specName: "s", env: "prod", version: "v1", specHash: revision };
-    expect(readPrCheckViaGh(query, listed("Proposed change.\n")).conclusion).toBe("none");
+    const spec = "name: s\ntarget: cli\n";
+    const revision = specRevision(spec);
+    // The PR list, then the spec file at the PR's head commit, as gh answers them.
+    const listed =
+      (body: string, head: string = spec) =>
+      (_cmd: string, args: readonly string[]) =>
+        args[0] === "api"
+          ? { status: 0, stdout: `${Buffer.from(head).toString("base64")}\n` }
+          : {
+              status: 0,
+              stdout: JSON.stringify([
+                {
+                  number: 1,
+                  url: "https://example.invalid/pr/1",
+                  headRefName: "propose/chg_1",
+                  headRefOid: "a".repeat(40),
+                  title: "propose: s v1 (manual)",
+                  body,
+                  isCrossRepository: false,
+                  reviewDecision: "APPROVED",
+                  statusCheckRollup: [{ conclusion: "SUCCESS" }],
+                },
+              ]),
+            };
+    const query = {
+      specName: "s",
+      env: "prod",
+      version: "v1",
+      specHash: revision,
+      specPath: "crewhaus.yaml",
+    };
+    const named = `Proposed change.\nSpec revision: ${revision}\n`;
+    expect(readPrCheckViaGh(query, listed("Proposed change.\n") as never).conclusion).toBe("none");
+    expect(readPrCheckViaGh(query, listed(named) as never).conclusion).toBe("success");
+    // A PR whose head holds another spec counts for nothing, whatever its body names.
     expect(
-      readPrCheckViaGh(query, listed(`Proposed change.\nSpec revision: ${revision}\n`)).conclusion,
-    ).toBe("success");
+      readPrCheckViaGh(query, listed(named, "name: s\ntarget: channel\n") as never).conclusion,
+    ).toBe("none");
     const bullet = bulletFor("`--check-pr`");
     expect(bullet).toContain("spec revision");
     expect(bullet).toContain("`crewhaus propose`");
@@ -4422,7 +4439,7 @@ describe("the release notes name what held-out reads, canary steps, agent datase
     expect(bullet).toContain("`--traffic-split`");
   });
 
-  test("DatasetInspect returns no holdout id, and EvalBaselinePin refuses a pin over another instrument", async () => {
+  test("DatasetInspect returns no holdout id, and EvalBaselinePin moves a pin only as the bullet says, recording each move", async () => {
     const { datasetInspect } = await import("../packages/tool-dataset/src/index");
     const { createFileBackedRegistry } = await import("../packages/dataset-registry/src/index");
     const cwd = process.cwd();
@@ -4478,21 +4495,76 @@ describe("the release notes name what held-out reads, canary steps, agent datase
     });
     expect(plan).toMatchObject({ ok: false });
     expect(JSON.stringify(plan)).toContain("crewhaus eval --rebaseline --reason <code>");
-    // Nor is a pinned baseline removed.
-    const cleared = planPin({
+    // A pin that lists a protected criterion is never cleared here.
+    const guarded = { ...pinned, protectedCriteria: [{ id: "dates", digest: "d1" }] };
+    const refused = planPin({
       action: "clear",
       lineage,
-      lookup: lookupBaseline({ "shop::smoke": pinned }, lineage),
-      baselines: { "shop::smoke": pinned },
+      lookup: lookupBaseline({ "shop::smoke": guarded }, lineage),
+      baselines: { "shop::smoke": guarded },
       evalsDir: { abs: "", real: "", given: "", rel: ".crewhaus/evals" },
     });
-    expect(cleared).toMatchObject({ ok: false });
-    expect(JSON.stringify(cleared)).toContain("never removes a pinned baseline");
+    expect(refused).toMatchObject({ ok: false });
+    expect(JSON.stringify(refused)).toContain("measured with a protected criterion");
+    // One that lists none is cleared, and the move is recorded with its reason first.
+    const { evalBaselinePin } = await import("../packages/tool-evalops/src/index");
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-baseline-move-")));
+    try {
+      process.chdir(ws);
+      const evals = join(ws, ".crewhaus", "evals");
+      mkdirSync(evals, { recursive: true });
+      writeFileSync(join(evals, "index.jsonl"), `${JSON.stringify(row("run_a", "g1"))}\n`);
+      writeFileSync(join(evals, "baselines.json"), JSON.stringify({ "shop::smoke": pinned }));
+      const out = JSON.parse(
+        String(
+          await evalBaselinePin.execute(
+            { action: "clear", spec: "shop", dataset: "smoke", reason: "reset" } as never,
+            {} as never,
+          ),
+        ),
+      ) as Record<string, unknown>;
+      expect(out["committed"]).toBe(true);
+      const lines = readFileSync(join(evals, "baseline-moves.jsonl"), "utf8").trim().split("\n");
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0] as string)).toMatchObject({
+        from: "run_a",
+        to: null,
+        reason: "reset",
+      });
+      // A lineage this tool cleared is held to the pin it cleared: a set onto a run
+      // measured another way is refused, and the file keeps its bytes.
+      writeFileSync(
+        join(evals, "index.jsonl"),
+        `${JSON.stringify(row("run_a", "g1"))}\n${JSON.stringify(row("run_b", "g2"))}\n`,
+      );
+      const before = readFileSync(join(evals, "baselines.json"), "utf8");
+      const set = JSON.parse(
+        String(
+          await evalBaselinePin.execute(
+            { action: "set", spec: "shop", dataset: "smoke", runId: "run_b" } as never,
+            {} as never,
+          ),
+        ),
+      ) as Record<string, unknown>;
+      expect(set["ok"]).toBe(false);
+      expect(String(set["error"])).toContain("cleared by this tool");
+      expect(readFileSync(join(evals, "baselines.json"), "utf8")).toBe(before);
+      // Home's Quality section lists the move.
+      const { baselineMovesOf } = await import("../packages/hangar-server/src/v1/quality");
+      expect(baselineMovesOf(evals)).toMatchObject([
+        { lineage: "shop::smoke", from: "run_a", to: null, reason: "reset" },
+      ]);
+    } finally {
+      process.chdir(cwd);
+      rmSync(ws, { recursive: true, force: true });
+    }
     const bullet = bulletFor("stay out of the holdout and off").replace(/\s+/g, " ");
     for (const name of ["`DatasetInspect`", "`DatasetLint`", "`DatasetPut`", "`EvalBaselinePin`"]) {
       expect(bullet).toContain(name);
     }
-    expect(bullet).toContain("never removes a pinned baseline");
+    expect(bullet).toContain("measured like it");
+    expect(bullet).toContain("recorded");
+    expect(bullet).toContain("shown in Home's Quality section");
   });
 
   test("a re-anchor writes its receipt first, and one whose receipt cannot be written keeps the baseline", async () => {

@@ -53,7 +53,7 @@
  * prose, plan steps, goals and handoffs are paragraphs, and `maskDeep`'s
  * key-based redaction cannot see into a paragraph.
  */
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   type FrozenProof,
@@ -75,7 +75,7 @@ import {
   SAFE_SEGMENT_RE,
 } from "./constants";
 import { HttpError } from "./http";
-import { readJsonlCapped, readJsonlWhole, readTextCapped } from "./jsonl";
+import { readJsonCapped, readJsonlCapped, readJsonlWhole, readTextCapped } from "./jsonl";
 import { checkboxParts } from "./line-parts";
 import type { M3Context, M3Handler } from "./m3";
 import { isDryRun, requireBoolean, requireString, requireTypedConfirm } from "./m3";
@@ -168,13 +168,10 @@ export function listSubdirs(dir: string | undefined): string[] {
   return out;
 }
 
+/** One JSON document, read only from a regular file and capped; anything else is absent. */
 export function readJsonSafe(path: string | undefined): unknown {
   if (path === undefined) return undefined;
-  try {
-    return JSON.parse(readFileSync(path, "utf8")) as unknown;
-  } catch {
-    return undefined;
-  }
+  return readJsonCapped(path);
 }
 
 /** Capped, masked text for one already-contained file. */

@@ -1344,6 +1344,10 @@ describe("the versioned API: every served operation, for every role and credenti
       // A repository binding's name, and a weekly report's ISO week.
       if (name === "name") return "app";
       if (name === "week") return "2026-W48";
+      // A criterion, a dataset and a grader are names from closed grammars.
+      if (name === "criterion") return "dates-local";
+      if (name === "dataset") return "cases";
+      if (name === "grader") return "exact";
       return `${name}_${ULID_SAMPLE}`;
     });
   }
@@ -1423,7 +1427,10 @@ describe("the versioned API: every served operation, for every role and credenti
         if (isPublic) return ALLOW;
         if (device) return "403 session_required";
         if (op.permission === "authenticated") return ALLOW;
-        if (cmdRow || runRow) return "403 permission";
+        // A `{run}` under `{h}` that only reads (an evaluation run's counts) is the harness's.
+        if (cmdRow || (runRow && !(harnessAbout && op.permission === "h.read"))) {
+          return "403 permission";
+        }
         return op.permission === "h.read" && harnessAbout ? ALLOW : "403 permission";
       }
       case "scoped":

@@ -27,6 +27,7 @@ import {
   removeGovernedDirs,
 } from "./__test__/governed";
 import { CRITERIA_HISTORY_REL, gradersRevision, runCriteriaCommand } from "./criteria-cmd";
+import { directControl } from "./daemon-cmd";
 
 const TMP: string[] = [];
 afterAll(() => {
@@ -225,6 +226,29 @@ describe("criteria apply", () => {
     const line = JSON.parse(readFileSync(join(dir, CRITERIA_HISTORY_REL), "utf8").trim());
     expect(Object.keys(line)).toEqual(["criterion", "digest", "at", "cmd", "by"]);
     expect(line.by).toBe("prn_owner");
+  });
+
+  test("a loosening needs the owner of the --spec harness and of the harness holding the file", async () => {
+    const dir = harness();
+    const edits = editsFile(dir, [{ op: "setMode", id: "answers-match", value: "observe" }]);
+    const asked: string[] = [];
+    const out = await run(
+      dir,
+      ["apply", edits, "--expect", gradersRevision(GRADERS), "--confirm", "shop"],
+      {
+        ownerCheck: (at) => {
+          asked.push(at);
+          return at === join(dir, "eval")
+            ? { ok: false, reason: "not the owner of the file's harness" }
+            : { ok: true };
+        },
+      },
+    );
+    expect(asked).toContain(dir);
+    expect(asked).toContain(join(dir, "eval"));
+    expect(out.exitCode).toBe(1);
+    expect(out.lines.join("\n")).toContain("not the owner of the file's harness");
+    expect(readFileSync(join(dir, "eval", "graders.yaml"), "utf8")).toBe(GRADERS);
   });
 
   test("the history is never appended through a link at its file", async () => {
@@ -520,6 +544,13 @@ describe("criteria apply on a governed harness, through the default owner check"
     linkTo(b.hangarRoot, currentLocalIdentity(), a.owner, b.owner);
     const dir = harness();
     project(dir, a.owner, [], a.hangarRoot);
+    // The planted link resolves: under that root the local user is the owner's principal,
+    // so the refusal below is about the root, never a fixture that resolves nothing.
+    const planted = directControl({
+      env: envFor(b.hangarRoot),
+      identity: currentLocalIdentity(),
+    }).decisions.principalOf({ kind: "local", identity: currentLocalIdentity() });
+    expect(planted.principal).toBe(a.owner);
     const out = await apply(dir, envFor(b.hangarRoot));
     expect(out.exitCode).toBe(1);
     expect(out.lines.join("\n")).toContain("not this harness's owner in the Home that manages it");
@@ -551,6 +582,36 @@ describe("criteria apply on a governed harness, through the default owner check"
     expect(gradersOf(dir)).toBe(GRADERS);
     expect(existsSync(join(dir, "eval", CRITERIA_HISTORY_REL))).toBe(false);
     expect(existsSync(join(dir, CRITERIA_HISTORY_REL))).toBe(false);
+  });
+
+  test("a governed harness nested in an ungoverned one keeps its graders from the outer --spec", async () => {
+    const a = await governedHome({ username: "owner", hostname: "elsewhere.invalid" });
+    const outer = harness();
+    const nested = join(outer, "nested");
+    mkdirSync(join(nested, "eval"), { recursive: true });
+    writeFileSync(join(nested, "agent.yaml"), SPEC.replace("name: shop", "name: inner"));
+    writeFileSync(join(nested, "eval", "graders.yaml"), GRADERS);
+    project(nested, a.owner, [], a.hangarRoot);
+    const out = await run(
+      outer,
+      [
+        "apply",
+        editsFile(outer, loosen),
+        "--expect",
+        gradersRevision(GRADERS),
+        "--spec",
+        "crewhaus.yaml",
+        "--graders",
+        "nested/eval/graders.yaml",
+        "--confirm",
+        "shop",
+      ],
+      { env: envFor(a.hangarRoot) },
+    );
+    expect(out.exitCode).toBe(1);
+    expect(readFileSync(join(nested, "eval", "graders.yaml"), "utf8")).toBe(GRADERS);
+    expect(existsSync(join(outer, CRITERIA_HISTORY_REL))).toBe(false);
+    expect(existsSync(join(nested, CRITERIA_HISTORY_REL))).toBe(false);
   });
 
   test("the owner's edit is written, and its history line names them", async () => {

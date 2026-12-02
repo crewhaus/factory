@@ -6,17 +6,38 @@
 import { describe, expect, test } from "bun:test";
 import { specRevision } from "@crewhaus/ir/policy";
 import { assembleProposal } from "@crewhaus/spec-changelog/proposal";
-import { type GhSpawn, PR_WITNESS_LIMIT, readPrCheckViaGh } from "./pr-witness";
+import {
+  type GhSpawn,
+  PR_LIST_MAX_BUFFER,
+  PR_WITNESS_LIMIT,
+  readPrCheckViaGh,
+  repoSpecPath,
+} from "./pr-witness";
 
 type Pr = Record<string, unknown>;
 
-function gh(prs: Pr[] | string, status = 0): { spawn: GhSpawn; argv: string[][] } {
+/** The spec each head commit holds, by oid; a head not named holds {@link HEAD_SPEC}. */
+const HEAD_SPEC = "name: support\nversion: 1.2.0\n";
+const HEAD_OID = "a".repeat(40);
+
+function gh(
+  prs: Pr[] | string,
+  status = 0,
+  heads: Readonly<Record<string, string>> = {},
+): { spawn: GhSpawn; argv: string[][]; options: Array<Record<string, unknown>> } {
   const argv: string[][] = [];
-  const spawn: GhSpawn = (command, args) => {
+  const options: Array<Record<string, unknown>> = [];
+  const spawn: GhSpawn = (command, args, opts) => {
     argv.push([command, ...args]);
+    options.push({ ...opts });
+    if (args[0] === "api") {
+      const oid = /[?&]ref=([0-9a-f]+)/.exec(String(args[1]))?.[1] ?? "";
+      const text = heads[oid] ?? HEAD_SPEC;
+      return { status: 0, stdout: `${Buffer.from(text).toString("base64")}\n` };
+    }
     return { status, stdout: typeof prs === "string" ? prs : JSON.stringify(prs) };
   };
-  return { spawn, argv };
+  return { spawn, argv, options };
 }
 
 const GREEN = [{ conclusion: "SUCCESS" }];
@@ -33,9 +54,16 @@ const proposal = (over: Pr = {}): Pr => ({
   isCrossRepository: false,
   reviewDecision: "APPROVED",
   statusCheckRollup: GREEN,
+  headRefOid: HEAD_OID,
   ...over,
 });
-const QUERY = { specName: "support", env: "prod", version: "1.2.0", specHash: REVISION };
+const QUERY = {
+  specName: "support",
+  env: "prod",
+  version: "1.2.0",
+  specHash: REVISION,
+  specPath: "crewhaus.yaml",
+};
 
 describe("the proposal PR witness", () => {
   test("a green proposal PR for the spec and version witnesses it", () => {
@@ -222,10 +250,60 @@ describe("the proposal PR witness", () => {
       now: () => new Date("2026-11-01T00:00:00.000Z"),
     });
     const pr = proposal({ title: assembled.prTitle, body: assembled.prBody });
+    const heads = { [HEAD_OID]: proposedYaml };
     const query = { ...QUERY, specHash: specRevision(proposedYaml) };
-    expect(readPrCheckViaGh(query, gh([pr]).spawn).conclusion).toBe("success");
+    expect(readPrCheckViaGh(query, gh([pr], 0, heads).spawn).conclusion).toBe("success");
     const other = { ...QUERY, specHash: specRevision(currentYaml) };
-    expect(readPrCheckViaGh(other, gh([pr]).spawn).conclusion).toBe("none");
+    expect(readPrCheckViaGh(other, gh([pr], 0, heads).spawn).conclusion).toBe("none");
+  });
+
+  test("a PR whose body names the candidate's revision but whose head spec differs is no witness", () => {
+    const { spawn, argv } = gh([proposal()], 0, { [HEAD_OID]: "name: support\nversion: 9.9.9\n" });
+    expect(readPrCheckViaGh(QUERY, spawn).conclusion).toBe("none");
+    // The head was read at the PR's own head commit, at the spec's path.
+    const api = argv.find((a) => a[1] === "api");
+    expect(api?.[2]).toBe(`repos/{owner}/{repo}/contents/crewhaus.yaml?ref=${HEAD_OID}`);
+    // A head whose commit id is not one, or a spec path that is not a plain path, is no witness.
+    expect(readPrCheckViaGh(QUERY, gh([proposal({ headRefOid: "main" })]).spawn).conclusion).toBe(
+      "none",
+    );
+    for (const specPath of ["../crewhaus.yaml", "/etc/x", "a/../b.yaml", "a?ref=x", undefined]) {
+      expect([
+        specPath,
+        readPrCheckViaGh({ ...QUERY, specPath }, gh([proposal()]).spawn).conclusion,
+      ]).toEqual([specPath, "none"]);
+    }
+    // The fixture's own head reads as the candidate: the refusal above is about the head.
+    expect(readPrCheckViaGh(QUERY, gh([proposal()]).spawn).conclusion).toBe("success");
+  });
+
+  test("a full page of PRs with large bodies still reaches a conclusion, and every gh call is bounded", () => {
+    const big = "x".repeat(60 * 1024);
+    const prs = Array.from({ length: PR_WITNESS_LIMIT }, (_, i) =>
+      proposal({ number: i + 1, body: `${bodyNaming(REVISION)}${big}` }),
+    );
+    const listed = JSON.stringify(prs);
+    let largest = 0;
+    const bounded: GhSpawn = (command, args, opts) => {
+      if (args[0] === "api") {
+        return { status: 0, stdout: Buffer.from(HEAD_SPEC).toString("base64") };
+      }
+      // A real child is killed past maxBuffer: answer as it would.
+      largest = Math.max(largest, listed.length);
+      if (opts.maxBuffer === undefined || listed.length > opts.maxBuffer) {
+        return { status: null, stdout: listed.slice(0, 1024 * 1024) };
+      }
+      return { status: 0, stdout: listed };
+    };
+    expect(readPrCheckViaGh(QUERY, bounded).conclusion).toBe("success");
+    expect(largest).toBeGreaterThan(1024 * 1024);
+    // Production's options carry the bound on every call.
+    const { spawn, options } = gh([proposal()]);
+    readPrCheckViaGh(QUERY, spawn);
+    expect(options.length).toBeGreaterThanOrEqual(2);
+    for (const o of options) expect(typeof o["maxBuffer"]).toBe("number");
+    expect(options[0]?.["maxBuffer"]).toBe(PR_LIST_MAX_BUFFER);
+    expect(PR_LIST_MAX_BUFFER).toBeGreaterThanOrEqual(PR_WITNESS_LIMIT * 64 * 1024 * 6);
   });
 
   test("a gh that exits non-zero or prints something other than a JSON list is no witness", () => {
@@ -236,5 +314,18 @@ describe("the proposal PR witness", () => {
       throw new Error("spawn gh ENOENT");
     };
     expect(readPrCheckViaGh(QUERY, throwing).conclusion).toBe("none");
+  });
+});
+
+describe("the spec's path in its repository", () => {
+  test("is the harness folder's prefix and the spec's name, or nothing when git cannot say", () => {
+    const answer =
+      (status: number, stdout: string): GhSpawn =>
+      () => ({ status, stdout });
+    expect(repoSpecPath("/r/h", "crewhaus.yaml", answer(0, "harnesses/shop/\n"))).toBe(
+      "harnesses/shop/crewhaus.yaml",
+    );
+    expect(repoSpecPath("/r", "crewhaus.yaml", answer(0, "\n"))).toBe("crewhaus.yaml");
+    expect(repoSpecPath("/r", "crewhaus.yaml", answer(128, ""))).toBeUndefined();
   });
 });

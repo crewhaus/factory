@@ -23,7 +23,6 @@ import { type Sample, loadDataset } from "@crewhaus/eval-dataset";
 import {
   type CompiledGrader,
   type CriterionScope,
-  type GraderKind,
   type GraderSpec,
   type GradersConfig,
   GradersEditsSchema,
@@ -33,11 +32,9 @@ import {
   graderSpecDigest,
   gradersConfigHash,
   inCriterionScope,
-  kindOfGraderSpec,
   loosening,
   parseGradersConfig,
   runCriteriaRecord,
-  stableDigest,
 } from "@crewhaus/eval-grader";
 import {
   type RunIndexEntry,
@@ -48,7 +45,6 @@ import {
 import {
   type EvalRunSummary,
   type SampleResult,
-  builtinGraderMeta,
   createRegrade,
   readRecordedRun,
 } from "@crewhaus/eval-runner";
@@ -60,6 +56,11 @@ import {
   gradersRevision,
   readCriteriaHistory,
 } from "@crewhaus/quality-service/criteria-history";
+import {
+  criteriaRowsOf,
+  graderKindOf as kindOf,
+  revisionOf,
+} from "@crewhaus/quality-service/criteria-rows";
 import { parse as parseYaml } from "yaml";
 import { type OwnerCheck, ownerCheck as defaultOwnerCheck } from "./owner-check";
 import type { CliFamily } from "./verbs";
@@ -264,142 +265,6 @@ type HistoryLine = CriteriaHistoryLine;
 
 const readHistory = readCriteriaHistory;
 
-/** `r<n>`: the digest's place among the criterion's recorded revisions, or "edited outside Home". */
-function revisionOf(history: ReadonlyArray<HistoryLine>, id: string, digest: string): string {
-  const digests: string[] = [];
-  for (const line of history) {
-    if (line.criterion === id && !digests.includes(line.digest)) digests.push(line.digest);
-  }
-  const at = digests.indexOf(digest);
-  return at >= 0 ? `r${at + 1}` : "edited outside Home";
-}
-
-// ---------------------------------------------------------------------------
-// rows
-// ---------------------------------------------------------------------------
-
-const BUILTIN_NAMESPACES = [
-  "provability.",
-  "continuity.",
-  "twelve.",
-  "nlg.",
-  "semantic.",
-  "multimodal.",
-  "safety.",
-  "calibration.",
-  "consistency.",
-];
-
-/** A grader spec's kind; a registry entry's from its built-in pack, else `custom`. */
-function kindOf(spec: GraderSpec): GraderKind {
-  const kind = kindOfGraderSpec(spec);
-  if (kind !== undefined) return kind;
-  if (spec.type === "registry" && BUILTIN_NAMESPACES.some((ns) => spec.grader.startsWith(ns))) {
-    return builtinGraderMeta(spec.grader).kind ?? "custom";
-  }
-  return "custom";
-}
-
-export type CriterionRow = {
-  readonly id: string;
-  readonly title?: string;
-  readonly source: "graders" | "implicit" | "spec";
-  readonly mode: "enforce" | "observe" | "observing";
-  readonly protected: boolean;
-  readonly kinds: readonly GraderKind[];
-  readonly digest: string;
-  readonly revision: string;
-};
-
-function rowsOf(
-  file: GradersFile,
-  spec: SpecFile,
-  history: ReadonlyArray<HistoryLine>,
-): CriterionRow[] {
-  const rows: CriterionRow[] = [];
-  const bound = new Set<string>();
-  for (const c of file.config.criteria ?? []) {
-    const specs = boundSpecsOf(file.config, c);
-    for (const s of specs) bound.add(s.name);
-    const digest = criterionDigest(c, specs);
-    rows.push({
-      id: c.id,
-      ...(c.title !== undefined ? { title: c.title } : {}),
-      source: "graders",
-      mode: c.mode ?? "enforce",
-      protected: c.protected === true,
-      kinds: [...new Set(specs.map(kindOf))],
-      digest,
-      revision: revisionOf(history, c.id, digest),
-    });
-  }
-  for (const g of file.config.graders) {
-    if (bound.has(g.name)) continue;
-    rows.push({
-      id: `grader:${g.name}`,
-      source: "implicit",
-      mode: "enforce",
-      protected: false,
-      kinds: [kindOf(g)],
-      digest: graderSpecDigest(g),
-      revision: "—",
-    });
-  }
-  rows.push(...inLoopRows(spec.doc));
-  return rows;
-}
-
-const plain = (v: unknown): Record<string, unknown> | undefined =>
-  typeof v === "object" && v !== null && !Array.isArray(v)
-    ? (v as Record<string, unknown>)
-    : undefined;
-
-/** The bars the spec sets itself: its evaluation, its judge gates and its provability block. */
-function inLoopRows(doc: Record<string, unknown> | undefined): CriterionRow[] {
-  if (doc === undefined) return [];
-  const rows: CriterionRow[] = [];
-  const row = (
-    id: string,
-    block: Record<string, unknown>,
-    kind: GraderKind,
-    observingWhen: readonly string[],
-  ): CriterionRow => ({
-    id,
-    source: "spec",
-    mode: observingWhen.includes(String(block["on_fail"])) ? "observing" : "enforce",
-    protected: block["protected"] === true,
-    kinds: [kind],
-    digest: stableDigest(block),
-    revision: "in the spec",
-  });
-  const evaluation = plain(doc["evaluation"]);
-  if (evaluation !== undefined) {
-    const grader = plain(evaluation["grader"]);
-    rows.push(
-      row(
-        "spec:evaluation",
-        evaluation,
-        grader?.["type"] === "llm_judge" ? "model" : "deterministic",
-        ["note"],
-      ),
-    );
-  }
-  const steps = Array.isArray(doc["steps"]) ? (doc["steps"] as unknown[]) : [];
-  for (const step of steps) {
-    const s = plain(step);
-    const judge = plain(s?.["judge"]);
-    if (s === undefined || judge === undefined) continue;
-    rows.push(row(`spec:judge:${String(s["name"])}`, judge, "model", ["continue"]));
-  }
-  for (const [name, node] of Object.entries(plain(doc["nodes"]) ?? {})) {
-    const judge = plain(plain(node)?.["judge"]);
-    if (judge !== undefined) rows.push(row(`spec:judge:${name}`, judge, "model", ["continue"]));
-  }
-  const provability = plain(doc["provability"]);
-  if (provability !== undefined) rows.push(row("spec:provability", provability, "proof", ["note"]));
-  return rows;
-}
-
 // ---------------------------------------------------------------------------
 // the verbs
 // ---------------------------------------------------------------------------
@@ -409,7 +274,7 @@ function listVerb(session: Session, argv: readonly string[]): CriteriaCommandRes
   onlyPositional("list", args, 0, "");
   const file = readGraders(session, args);
   const spec = readSpecDoc(session, args);
-  const rows = rowsOf(file, spec, readHistory(spec.harnessDir));
+  const rows = criteriaRowsOf(file.config, spec.doc, readHistory(spec.harnessDir));
   if (args.booleans.has("json")) {
     return {
       lines: [
@@ -694,11 +559,19 @@ function readEdits(verb: string, session: Session, path: string) {
   return parsed.data;
 }
 
+/** What makes a directory a harness of its own, for the walk below. */
+const HARNESS_MARKERS: readonly string[] = [
+  "crewhaus.yaml",
+  // A harness a Home governs, whatever its spec file is named.
+  join(".crewhaus", "run", "control", "approvers.json"),
+  join(".crewhaus", "harness.json"),
+];
+
 /**
  * Whether the graders file, links resolved, belongs to the harness directory:
- * it lies inside it (by `relative()`), and no directory between the two holds
- * a `crewhaus.yaml` of its own, so the harness of --spec is the file's
- * nearest one.
+ * it lies inside it (by `relative()`), and no directory between the two is a
+ * harness of its own (a `crewhaus.yaml`, a governed harness's approver list or a
+ * harness identity), so the harness of --spec is the file's nearest one.
  */
 function gradersInHarness(gradersPath: string, harnessDir: string): boolean {
   let file: string;
@@ -712,7 +585,7 @@ function gradersInHarness(gradersPath: string, harnessDir: string): boolean {
   const rel = relative(root, file);
   if (!(rel === "" || (!rel.startsWith("..") && !isAbsolute(rel)))) return false;
   for (let dir = dirname(file); dir !== root; dir = dirname(dir)) {
-    if (existsSync(join(dir, "crewhaus.yaml"))) return false;
+    if (HARNESS_MARKERS.some((marker) => existsSync(join(dir, marker)))) return false;
     // Unreachable while `file` is inside `root`; a guard against a loop.
     if (dirname(dir) === dir) return false;
   }
@@ -751,7 +624,11 @@ function applyVerb(session: Session, argv: readonly string[]): CriteriaCommandRe
       exitCode: 1,
     };
   }
-  const owner = session.ownerCheck(spec.harnessDir);
+  // The owner of the harness of --spec, and of whichever harness holds the file
+  // written: both must allow a loosening.
+  const specOwner = session.ownerCheck(spec.harnessDir);
+  const fileOwner = session.ownerCheck(dirname(file.path));
+  const owner = !specOwner.ok ? specOwner : !fileOwner.ok ? fileOwner : specOwner;
   const loosened = loosening(file.config, result.config);
   if (loosened.length > 0) {
     const reasons = loosened.map((l) => `  ${l.criterion}: ${l.reason}`);

@@ -106,6 +106,32 @@ describe("pinBaseline over a changed protected criterion", () => {
       join(evalsDir, "index.jsonl"),
       `${JSON.stringify(old)}\n${JSON.stringify(row(NEW, nextDigest))}\n`,
     );
+    // Each run's results, as `crewhaus eval` writes them: what a pin's protected check reads.
+    for (const [runId, digest] of [
+      [OLD, "d1"],
+      [NEW, nextDigest],
+    ] as const) {
+      mkdirSync(join(evalsDir, runId), { recursive: true });
+      writeFileSync(
+        join(evalsDir, runId, "results.json"),
+        JSON.stringify({
+          runId,
+          startedAt: "t",
+          endedAt: "t",
+          samples: [],
+          aggregates: { passRate: 1, meanScore: 1, errorCount: 0 },
+          config: {
+            specHash: "h",
+            datasetName: "smoke",
+            graderNames: ["exact"],
+            model: "m",
+            concurrency: 1,
+            criteria: [{ id: "dates", digest, protected: true, graders: [{ name: "exact" }] }],
+          },
+          outDir: join(evalsDir, runId),
+        }),
+      );
+    }
     const { passRate: _p, meanScore: _m, sampleCount: _n, specHash: _h, ...pin } = old;
     const pins = JSON.stringify({ "guarded::smoke": pin });
     writeFileSync(join(evalsDir, "baselines.json"), pins);

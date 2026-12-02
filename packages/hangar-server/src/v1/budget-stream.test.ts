@@ -274,6 +274,36 @@ function since(from: { reads: number; lines: number }) {
   return { reads: now.reads - from.reads, lines: now.lines - from.lines };
 }
 
+describe("what a budget envelope carries", () => {
+  test("a raise's envelope names only a reason a raise may carry, and only a run id", async () => {
+    const h = await home.harness("budget-envelope", { specExtra: MONTH });
+    const now = Date.now();
+    const source = budgetStreamSource(h.dir, now);
+    const period = periodOf({ every: "month", usdMicros: CAP }, now).periodId;
+    const free = lineIn(h.dir, period, now, {
+      op: "topup",
+      usdMicros: 10,
+      reasonCode: "ask alice at alice@example.com",
+      run: "not a run",
+    });
+    const event = budgetLineEvent(free, h.id, h.dir, source);
+    expect(event?.type).toBe("budget.extended");
+    expect(event?.payload).toEqual({ periodId: period, usdMicros: 10 });
+    expect(event !== undefined && "run" in event).toBe(false);
+    // A closed reason and a run id do reach it: the filter is about the values.
+    const run = mintRunId();
+    const closed = lineIn(h.dir, period, now, {
+      op: "topup",
+      usdMicros: 10,
+      reasonCode: "incident",
+      run,
+    });
+    const kept = budgetLineEvent(closed, h.id, h.dir, source);
+    expect(kept?.payload).toEqual({ periodId: period, usdMicros: 10, reasonCode: "incident" });
+    expect(kept?.run).toBe(run);
+  });
+});
+
 describe("judging a period's lines", () => {
   test("a settle lands in its reservation's period, whatever its time says, and is judged there", async () => {
     const h = await home.harness("budget-late-settle", { specExtra: DAILY });

@@ -77,9 +77,12 @@ export async function hasExternalWriteTools(specYaml: string): Promise<boolean> 
  * The MCP servers a candidate spec adds or defines differently from the base (each
  * entry compared as canonical JSON of its compiled form), then the tool keys it names
  * that the base does not, then each tool key whose `tool_config` entry differs from the
- * base's (canonical JSON; a config on one side only differs), each named once; `[]` when
- * the candidate's tools, servers and tool configs all match the base's, and `undefined`
- * when either spec cannot be compiled, so the caller cannot be told it adds nothing.
+ * base's (canonical JSON; a config on one side only differs), then each sub-agent
+ * (`sub_agents.<name>`) whose compiled definition differs from the base's (a sub-agent
+ * gained or lost included: its tools, permissions or a remote peer are tools the
+ * recording never saw), then `plugins` when the plugin list differs, each named once;
+ * `[]` when all of these match the base's, and `undefined` when either spec cannot be
+ * compiled, so the caller cannot be told it adds nothing.
  */
 export function addedToolSurface(
   baseYaml: string,
@@ -116,6 +119,14 @@ export function addedToolSurface(
       ) {
         added.push(key);
       }
+    }
+    const baseAgents = new Map(base.subAgents.map((a) => [a.name, canonicalJson(a)]));
+    const candidateAgents = new Map(candidate.subAgents.map((a) => [a.name, canonicalJson(a)]));
+    for (const name of new Set([...candidateAgents.keys(), ...baseAgents.keys()])) {
+      if (baseAgents.get(name) !== candidateAgents.get(name)) added.push(`sub_agents.${name}`);
+    }
+    if (canonicalJson(base.plugins ?? []) !== canonicalJson(candidate.plugins ?? [])) {
+      added.push("plugins");
     }
     return added;
   } catch {

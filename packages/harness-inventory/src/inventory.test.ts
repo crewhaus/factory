@@ -251,6 +251,22 @@ describe("lastEvalFor", () => {
     expect(lastEvalFor([])).toBeUndefined();
   });
 
+  test("reports the newest live eval: a newer regrade or preview is passed over", () => {
+    const T1 = "2026-06-01T00:00:00Z";
+    const T2 = "2026-07-01T00:00:00Z";
+    const live: LastEvalEntry = { datasetName: "smoke", passRate: 0.6, ts: T1 };
+    const regrade: LastEvalEntry = {
+      datasetName: "smoke",
+      passRate: 0.2,
+      ts: T2,
+      purpose: "regrade",
+    };
+    expect(lastEvalFor([live, regrade])?.ts).toBe(T1);
+    expect(lastEvalFor([regrade, live])?.passRate).toBe(0.6);
+    expect(lastEvalFor([{ ...live, ts: T2, purpose: "preview" }, live])?.ts).toBe(T1);
+    expect(lastEvalFor([regrade, { ...regrade, ts: T1 }])).toBeUndefined();
+  });
+
   const AT = "2026-07-01T00:00:00Z";
 
   test("carries what makes a rate meaningless, so a fleet row need not call it 0%", () => {

@@ -9,10 +9,12 @@ import {
   EXPORT_JOB_KIND,
   JOB_KINDS,
   JobArgumentError,
+  QUALITY_CHANGE_JOB_KIND,
   RUNS_RESUME_JOB_KIND,
   exportHarnessArgv,
   isJobKind,
   jobArgv,
+  qualityChangeArgv,
   runsResumeArgv,
 } from "./job-kinds";
 
@@ -134,5 +136,58 @@ describe("the job that settles a graph run's pause", () => {
       expect(() => runsResumeArgv(GRUN, ckpt, "approve")).toThrow(JobArgumentError);
       expect(() => runsResumeArgv(GRUN, ckpt, "approve")).toThrow("checkpoint id");
     }
+  });
+});
+
+describe("the quality change job", () => {
+  const CHG = "chg_01m76e6f05hp514w9j4v3qymka";
+  const REV = `sha256:${"ab".repeat(32)}`;
+
+  test("each verb's argv is pinned", () => {
+    expect(qualityChangeArgv({ verb: "check", chg: CHG })).toEqual([
+      "changes",
+      "check",
+      CHG,
+      "--yes",
+    ]);
+    expect(qualityChangeArgv({ verb: "check", chg: CHG, live: true })).toEqual([
+      "changes",
+      "check",
+      CHG,
+      "--live",
+      "--yes",
+    ]);
+    expect(qualityChangeArgv({ verb: "adopt", chg: CHG, expect: REV })).toEqual([
+      "changes",
+      "adopt",
+      CHG,
+      "--expect",
+      REV,
+    ]);
+    expect(
+      qualityChangeArgv({ verb: "adopt", chg: CHG, expect: REV, withoutHoldout: true }),
+    ).toEqual(["changes", "adopt", CHG, "--expect", REV, "--without-holdout"]);
+    expect(qualityChangeArgv({ verb: "rollback", chg: CHG, expect: REV })).toEqual([
+      "changes",
+      "rollback",
+      CHG,
+      "--expect",
+      REV,
+    ]);
+    expect(isJobKind(QUALITY_CHANGE_JOB_KIND)).toBe(false);
+  });
+
+  test("a change id or a revision that is not one is refused", () => {
+    for (const chg of ["", "--live", "../chg", "chg_x", `${CHG}\n`, `${CHG};id`, "/tmp/chg"]) {
+      expect(() => qualityChangeArgv({ verb: "check", chg })).toThrow(JobArgumentError);
+      expect(() => qualityChangeArgv({ verb: "check", chg })).toThrow("change id");
+    }
+    for (const expect_ of ["", "--force", "sha256:xyz", `${REV}\u0000`, "/etc/passwd"]) {
+      expect(() => qualityChangeArgv({ verb: "adopt", chg: CHG, expect: expect_ })).toThrow(
+        "revision",
+      );
+    }
+    const verb = "decline" as unknown as "check";
+    expect(() => qualityChangeArgv({ verb, chg: CHG })).toThrow("check, adopt or rollback");
   });
 });

@@ -590,7 +590,7 @@ describe("the table holds together", () => {
     expect(CORE.some((op) => op.id === "deployments.rollback")).toBe(false);
   });
 
-  // A kind with no row yet carries its twin itself, so its vocabulary is used.
+  // A kind another surface carries (the inbox) holds its twin itself, so its vocabulary is used.
   const cliFirst = Object.values(COMMAND_KINDS).flatMap((kind) =>
     "noRowReason" in kind && kind.noRowReason !== undefined
       ? [{ ...OPERATIONS[0], id: kind.id, cliTwin: kind.cliTwin } as OperationRow]
@@ -598,10 +598,9 @@ describe("the table holds together", () => {
   );
 
   test("every twin verb and placeholder is used, by a row or by a kind the CLI submits first", () => {
-    expect(cliFirst.length).toBe(11);
+    // Only the inbox's two: every quality kind has its row.
+    expect(cliFirst.map((op) => op.id).sort()).toEqual(["deployments.approve", "graphs.resume"]);
     expect(unusedTwinVocabulary([...OPERATIONS, ...cliFirst], ENV, ["grant", "deny"])).toEqual([]);
-    // Without them the quality vocabulary would be unused.
-    expect(unusedTwinVocabulary(OPERATIONS, ENV, ["grant", "deny"])).toContain("{chg}");
   });
 
   test("a verb-slot {choice} counts for both verbs, or neither", () => {
@@ -1099,6 +1098,10 @@ describe("path params", () => {
         "src",
         "name",
         "week",
+        "chg",
+        "criterion",
+        "dataset",
+        "grader",
       ].sort(),
     );
     expect(isPathParam("nope", ["x"])).toBe(false);
