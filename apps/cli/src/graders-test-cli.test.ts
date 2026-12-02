@@ -6,7 +6,15 @@
  * llm_judge entries must SKIP rather than fabricate a verdict.
  */
 import { afterAll, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -109,6 +117,17 @@ describe("crewhaus graders test (CLI, offline)", () => {
     expect(got.stdout).toContain("3 golden verdict(s), 1 grader(s) tested");
     expect(got.stdout).toContain("mentions_ok (deterministic): agreement 67% (2/3)");
     expect(got.stdout).toContain("false positives (grader passed, human failed): 1 — g3");
+    // One agreement report is kept, readable only by its owner, with no answer's text.
+    const dir = join(root, ".crewhaus", "evals", "grader-tests");
+    const files = readdirSync(dir);
+    expect(files).toHaveLength(1);
+    const path = join(dir, files[0] as string);
+    if (process.platform !== "win32") expect(statSync(path).mode & 0o777).toBe(0o600);
+    const text = readFileSync(path, "utf8");
+    const report = JSON.parse(text) as { graders: Array<{ name: string; agreements: number }> };
+    expect(report.graders.map((g) => [g.name, g.agreements])).toEqual([["mentions_ok", 2]]);
+    expect(text).toContain("not accuracy");
+    expect(text).not.toContain("ok but wrong");
   }, 20_000);
 
   it("skips llm_judge graders with a notice when no credentials are visible", async () => {

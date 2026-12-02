@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import type { ProviderAdapter, StreamEvent } from "@crewhaus/adapter-anthropic";
 import type { Driver } from "@crewhaus/computer-use-driver";
+import { DEFAULT_PRICING } from "@crewhaus/cost-tracker/pricing";
+import { type SpendLedgerPort, createSpendMeter } from "@crewhaus/cost-tracker/spend";
 import { AdapterError, ProviderAuthError } from "@crewhaus/errors";
 import { auditToolScopes } from "@crewhaus/tool-builder";
 import { executeTool } from "@crewhaus/tool-executor";
-import { VisionGroundingError, createFindElementTool } from "./index.js";
+import { GroundingBudgetError, VisionGroundingError, createFindElementTool } from "./index.js";
 
 function stubDriver(pngBytes: Uint8Array): Driver {
   return {
@@ -561,5 +563,172 @@ describe("the grounding call is metered", () => {
     await tool.execute({ description: "x" }, ctx);
     expect(direct.events.length).toBe(2);
     expect(viaBridge.events.length).toBe(0);
+  });
+});
+
+describe("in a budgeted run, each grounding call reserves on the run's spend meter", () => {
+  const BOX = '```json\n{"bbox":{"x":1,"y":2,"width":3,"height":4},"confidence":"high"}\n```';
+  type Line = { op: string; id: string; usdMicros?: number | null; role?: string };
+
+  /** A period ledger that records its lines, and answers `full` reservations with a refusal. */
+  function recordingLedger(full: boolean): { port: SpendLedgerPort; lines: Line[] } {
+    const lines: Line[] = [];
+    const port: SpendLedgerPort = {
+      async reserve(e) {
+        lines.push({ op: "reserve", id: e.id, usdMicros: e.usdMicros, role: e.meta?.role ?? "" });
+        return full ? { admit: false, on: "spent" } : { admit: true };
+      },
+      async settle(e) {
+        lines.push({ op: "settle", id: e.id, usdMicros: e.usdMicros });
+      },
+      async release(id) {
+        lines.push({ op: "release", id });
+      },
+    };
+    return { port, lines };
+  }
+
+  /** An adapter that counts its requests and answers each with the next of `replies`. */
+  function countingAdapter(replies: ReadonlyArray<string | "fail-after-start">): {
+    adapter: ProviderAdapter;
+    requests: () => number;
+  } {
+    let sent = 0;
+    return {
+      requests: () => sent,
+      adapter: {
+        ...scriptedAdapter(""),
+        stream: () => {
+          const reply = replies[Math.min(sent, replies.length - 1)] ?? "";
+          sent++;
+          return (async function* (): AsyncIterable<StreamEvent> {
+            yield { kind: "message_start" };
+            if (reply === "fail-after-start") throw new Error("the stream broke");
+            yield { kind: "content_block_start", index: 0, block: { type: "text", text: "" } };
+            yield {
+              kind: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: reply },
+            };
+            yield { kind: "content_block_stop", index: 0 };
+            yield {
+              kind: "message_delta",
+              stopReason: "end_turn",
+              usage: { input: 1000, output: 20 },
+            };
+            yield { kind: "message_stop" };
+          })();
+        },
+      },
+    };
+  }
+
+  function findElement(adapter: ProviderAdapter) {
+    return createFindElementTool({
+      driver: stubDriver(new Uint8Array([0x89, 0x50, 0x4e, 0x47])),
+      model: "claude-haiku-4-5",
+      _adapter: adapter,
+    });
+  }
+
+  test("a used-up period refuses the call before it is sent, without a second attempt", async () => {
+    const { port, lines } = recordingLedger(true);
+    const spend = createSpendMeter({ pricing: DEFAULT_PRICING, ledger: port });
+    const { adapter, requests } = countingAdapter([BOX]);
+    const r = await executeTool(
+      findElement(adapter),
+      { description: "x" },
+      {
+        toolUseId: "t",
+        bridge: { spend },
+      },
+    );
+    expect(r.isError).toBe(true);
+    expect(String(r.content)).toContain("the budget for this period is used up");
+    expect(requests()).toBe(0);
+    expect(lines.map((l) => l.op)).toEqual(["reserve"]);
+  });
+
+  test("the refusal is a GroundingBudgetError naming the period", async () => {
+    const { port } = recordingLedger(true);
+    const spend = createSpendMeter({ pricing: DEFAULT_PRICING, ledger: port });
+    const tool = findElement(countingAdapter([BOX]).adapter);
+    const err = await tool.execute({ description: "x" }, { bridge: { spend } } as never).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(GroundingBudgetError);
+    expect((err as GroundingBudgetError).scope).toBe("period");
+  });
+
+  test("with room, each grounding call leaves a reserve and a settle at its priced usage", async () => {
+    const { port, lines } = recordingLedger(false);
+    const spend = createSpendMeter({ pricing: DEFAULT_PRICING, ledger: port });
+    const { adapter, requests } = countingAdapter(["not json", BOX]);
+    const r = await executeTool(
+      findElement(adapter),
+      { description: "x" },
+      {
+        toolUseId: "t",
+        bridge: { spend },
+      },
+    );
+    expect(r.isError).toBe(false);
+    expect(requests()).toBe(2);
+    const reserves = lines.filter((l) => l.op === "reserve");
+    const settles = lines.filter((l) => l.op === "settle");
+    expect(reserves).toHaveLength(2);
+    expect(reserves.every((l) => l.role === "grounding" && (l.usdMicros ?? 0) > 0)).toBe(true);
+    expect(settles.map((l) => l.id)).toEqual(reserves.map((l) => l.id));
+    // 1000 input tokens at $1/1M and 20 output tokens at $5/1M.
+    expect(settles.map((l) => l.usdMicros)).toEqual([1100, 1100]);
+    expect(spend.snapshot().spentMicros).toBe(2200);
+  });
+
+  test("a sent call that fails without usage is counted at its reserved estimate", async () => {
+    const { port, lines } = recordingLedger(false);
+    const spend = createSpendMeter({ pricing: DEFAULT_PRICING, ledger: port });
+    const { adapter } = countingAdapter(["fail-after-start"]);
+    const r = await executeTool(
+      findElement(adapter),
+      { description: "x" },
+      {
+        toolUseId: "t",
+        bridge: { spend },
+      },
+    );
+    expect(r.isError).toBe(true);
+    const reserves = lines.filter((l) => l.op === "reserve");
+    const settles = lines.filter((l) => l.op === "settle");
+    expect(reserves).toHaveLength(2);
+    expect(settles.map((l) => l.usdMicros)).toEqual(reserves.map((l) => l.usdMicros));
+  });
+
+  test("a call that reached no provider is released", async () => {
+    const { port, lines } = recordingLedger(false);
+    const spend = createSpendMeter({ pricing: DEFAULT_PRICING, ledger: port });
+    const adapter: ProviderAdapter = {
+      ...scriptedAdapter(""),
+      stream: () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: async (): Promise<IteratorResult<StreamEvent>> => {
+            const refused = new Error("connection refused");
+            (refused as { code?: string }).code = "ECONNREFUSED";
+            throw refused;
+          },
+        }),
+      }),
+    };
+    const r = await executeTool(
+      findElement(adapter),
+      { description: "x" },
+      {
+        toolUseId: "t",
+        bridge: { spend },
+      },
+    );
+    expect(r.isError).toBe(true);
+    expect(lines.filter((l) => l.op === "settle")).toEqual([]);
+    expect(lines.filter((l) => l.op === "release")).toHaveLength(2);
   });
 });

@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
-import { append, runsLedger } from "@crewhaus/control-records";
+import { append, controlPaths, harnessLedger, runsLedger } from "@crewhaus/control-records";
 import {
   type BudgetPeriodDef,
   openBudgetLedger,
@@ -362,6 +362,37 @@ export async function seedFleet(dir: string, opts: SeedFleetOptions): Promise<Fl
         const written = append(runsLedger(harnessDir), row);
         if (!written.ok) throw new Error(`the run ledger of ${specName}: ${written.reason}`);
       }
+      // One adopted change record, so the Quality index shows a change with its next
+      // commands (a rollback carries a full revision, the widest line it prints).
+      const chg = mintId("chg", {
+        now: opts.now - 60_000,
+        random: (bytes) => {
+          const digest = createHash("sha256").update(`${opts.seed}\0${target}\0change`);
+          bytes.set(digest.digest().subarray(0, bytes.length));
+        },
+      });
+      const revision = `sha256:${createHash("sha256").update(`${opts.seed}\0${target}\0rev`).digest("hex")}`;
+      const changed = append(
+        harnessLedger(
+          harnessDir,
+          { file: join(controlPaths(harnessDir).controlDir, "changes.jsonl") },
+          { machine: "change" },
+        ),
+        {
+          v: 1,
+          id: chg,
+          state: "adopted",
+          at: new Date(opts.now - 60_000).toISOString(),
+          kind: "spec",
+          source: "manual",
+          base: { revision },
+          patchDigest: createHash("sha256").update(`${opts.seed}\0${target}\0patch`).digest("hex"),
+          contentRef: join(".crewhaus", "proposals", chg),
+          touches: { surfaces: ["prompts"], protected: false, intent: false, security: false },
+          adoption: { specHash: revision, revision },
+        },
+      );
+      if (!changed.ok) throw new Error(`the change records of ${specName}: ${changed.reason}`);
       // The Advisor's eval action can only queue what the harness can run.
       mkdirSync(join(harnessDir, "eval"), { recursive: true });
       writeFileSync(join(harnessDir, "eval", "dataset.jsonl"), '{"id":"a","input":"x"}\n');

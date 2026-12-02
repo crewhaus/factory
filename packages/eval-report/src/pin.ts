@@ -22,8 +22,16 @@
  * changes (its digest moved, or it is gone or unprotected; the index row
  * carries the digests, see `./protected-criteria`) needs the harness's owner:
  * the caller's `ownerCheck`, refused (`protected`) when it is absent or says
- * no, and marked `protectedChange` when it allows it.
+ * no, and marked `protectedChange` when it allows it. A person's pin also reads
+ * both runs' results ({@link protectedPinChanges}): a run that leaves out a case
+ * inside a protected criterion's scope, or measures one differently, is the
+ * owner's to pin the same way, and so is a pin whose replaced run's results
+ * cannot be read while it lists protected criteria.
  */
+import { join } from "node:path";
+import type { EvalRunSummary } from "@crewhaus/eval-runner";
+import { openForReadSync } from "@crewhaus/tool-safety/fs";
+import { protectedChanges as summaryProtectedChanges } from "./comparability";
 import {
   type BaselineEntry,
   DEFAULT_EVALS_DIR,
@@ -34,7 +42,7 @@ import {
   pinnedUnder,
   setBaseline,
 } from "./history";
-import { instrumentChanges } from "./instrument";
+import { instrumentChanges, instrumentOf } from "./instrument";
 import { protectedDigestChanges } from "./protected-criteria";
 
 /** Why a run says nothing about the spec it ran. */
@@ -95,9 +103,71 @@ export type PinOptions = {
    * unprotected). Absent, or answering no, refuses the pin (`protected`).
    */
   readonly ownerCheck?: PinOwnerCheck;
+  /**
+   * What else this pin changes about a protected criterion, beside the digests the
+   * index rows record: {@link protectedPinChanges}'s answer, or `"from-results"` for
+   * {@link pinRun} to compute it from the two runs' results under its evals dir. A
+   * non-empty list is treated like a moved digest: the owner is asked.
+   */
+  readonly protectedChanges?: readonly string[] | "from-results";
 };
 
 export type { RebaselineReason };
+
+/** The largest run summary a pin reads to compare protected criteria. */
+const MAX_PIN_SUMMARY_BYTES = 64 * 1024 * 1024;
+
+/** A run id that names a directory under the evals dir: one safe segment, never a path. */
+const PIN_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** A run's `results.json` under `evalsDir`: contained, a regular file, whole; else `undefined`. */
+function pinSummaryOf(evalsDir: string, runId: string): EvalRunSummary | undefined {
+  if (!PIN_RUN_ID_RE.test(runId) || runId.includes("..")) return undefined;
+  const read = openForReadSync(evalsDir, join(runId, "results.json"), {
+    maxBytes: MAX_PIN_SUMMARY_BYTES,
+    followLeafSymlink: false,
+  });
+  if (!read.ok || read.truncated) return undefined;
+  try {
+    const v = JSON.parse(read.text) as Partial<EvalRunSummary>;
+    return typeof v === "object" &&
+      v !== null &&
+      Array.isArray(v.samples) &&
+      typeof v.config === "object" &&
+      v.config !== null
+      ? (v as EvalRunSummary)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What pinning `entry` over `replaced` changes about a protected criterion, read from
+ * both runs' results under `evalsDir` (each realpath-contained, a regular file, capped):
+ * eval-report's `protectedChanges` (a protected criterion gone, changed or measured
+ * differently, and cases inside its scope the run no longer holds). When the replaced
+ * pin lists protected criteria and either run's results cannot be read, the answer
+ * says so, and the owner is asked. Empty when nothing is replaced, the run is the one
+ * pinned, or nothing protected changes.
+ */
+export function protectedPinChanges(
+  evalsDir: string,
+  entry: Pick<RunIndexEntry, "runId">,
+  replaced: Pick<BaselineEntry, "runId" | "protectedCriteria"> | undefined,
+): string[] {
+  if (replaced === undefined || replaced.runId === entry.runId) return [];
+  const listsProtected = (replaced.protectedCriteria ?? []).length > 0;
+  const was = pinSummaryOf(evalsDir, replaced.runId);
+  const now = pinSummaryOf(evalsDir, entry.runId);
+  if (was === undefined) {
+    return listsProtected ? ["the replaced run's results cannot be read"] : [];
+  }
+  if (now === undefined) {
+    return listsProtected ? [`run ${entry.runId}'s results cannot be read`] : [];
+  }
+  return summaryProtectedChanges(was, now);
+}
 
 export type PinOutcome =
   | { readonly ok: true; readonly pin: BaselineEntry }
@@ -169,10 +239,12 @@ export function pinFromIndexEntry(
   // of a run it is: a later row of the pinned run that records other digests
   // changes them just the same.
   const replaced = opts.replaced;
-  const moved =
+  const digests =
     replaced !== undefined
       ? protectedDigestChanges(replaced.protectedCriteria, entry.protectedCriteria)
       : [];
+  const extra = Array.isArray(opts.protectedChanges) ? opts.protectedChanges : [];
+  const moved = [...digests, ...extra.filter((reason) => !digests.includes(reason))];
   let rebaselined = opts.rebaselined;
   if (moved.length > 0) {
     const check = opts.ownerCheck?.() ?? {
@@ -254,8 +326,8 @@ export function reanchorRefusal(
   );
   if (
     replaced !== undefined &&
-    replaced.gradersHash === undefined &&
-    entry.gradersHash === undefined
+    instrumentOf(replaced).gradersHash === undefined &&
+    instrumentOf(entry).gradersHash === undefined
   ) {
     named.push("gradersHash, not recorded");
   }
@@ -278,7 +350,11 @@ export function sameInstrumentRefusal(
   replaced: BaselineEntry | undefined,
 ): PinRefusal | undefined {
   if (replaced === undefined || replaced.runId === entry.runId) return undefined;
-  if (replaced.gradersHash === undefined || entry.gradersHash === undefined) {
+  // Decided on the recorded instrument: an empty or non-string graders hash is not recorded.
+  if (
+    instrumentOf(replaced).gradersHash === undefined ||
+    instrumentOf(entry).gradersHash === undefined
+  ) {
     return reanchorRefusal(entry, replaced);
   }
   return instrumentChanges(replaced, entry).length > 0
@@ -307,6 +383,9 @@ export function pinRun(
     replaced = undefined;
   }
   let pinOpts: PinOptions = replaced !== undefined ? { ...opts, replaced } : opts;
+  if (opts.protectedChanges === "from-results") {
+    pinOpts = { ...pinOpts, protectedChanges: protectedPinChanges(evalsDir, entry, replaced) };
+  }
   if (opts.rebaselined === undefined) {
     if (opts.sameInstrumentOnly === true) {
       const refused = sameInstrumentRefusal(entry, replaced);

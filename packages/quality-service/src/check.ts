@@ -574,10 +574,19 @@ function significanceOf(base: EvalRunSummary, candidate: EvalRunSummary): unknow
 
 type CachedHoldoutBase = { readonly dir: string; readonly runId: string };
 
+/** How a holdout run was isolated, as a holdout base is matched on: the mode only. */
+function isolationModeOf(recorded: unknown): string | undefined {
+  if (typeof recorded !== "string") return undefined;
+  return recorded.startsWith("live") ? "live" : recorded;
+}
+
 /**
- * A base holdout run an earlier change's evidence names, for the same base and holdout.
- * The evidence is read only as that change's check recorded it (its `evidenceDigest`),
- * and the run directory it names must lie under that change's own `runs/`.
+ * A base holdout run an earlier change's evidence names, for the same base and holdout,
+ * isolated the same way: the same mode (`recorded-tools` or `live`; a live check's
+ * confirmer is not part of it) and, for recorded tools, the same recording. The evidence
+ * is read only as that change's check recorded it (its `evidenceDigest`), and the run
+ * directory it names must lie under that change's own `runs/`. A base whose evidence
+ * does not record both is never reused.
  */
 async function cachedHoldoutBase(
   harnessDir: string,
@@ -585,6 +594,7 @@ async function cachedHoldoutBase(
   baseRevision: string,
   holdout: { name: string; version: string },
   gradersHash: string,
+  isolation: { readonly mode: string; readonly replayToolsDir: string | null },
 ): Promise<CachedHoldoutBase | undefined> {
   const read = readChanges(harnessDir);
   if (read.state !== "present") return undefined;
@@ -602,9 +612,12 @@ async function cachedHoldoutBase(
             gradersHash?: unknown;
           };
           dataset?: { name?: unknown; version?: unknown };
+          isolation?: unknown;
+          replayToolsDir?: unknown;
         };
       }
     ).holdout;
+    const recordedReplay = h?.replayToolsDir;
     const dir = h?.base?.dir;
     const runId = h?.base?.runId;
     if (
@@ -614,7 +627,10 @@ async function cachedHoldoutBase(
       h?.base?.specRevision === baseRevision &&
       h.base.gradersHash === gradersHash &&
       h.dataset?.name === holdout.name &&
-      h.dataset.version === holdout.version
+      h.dataset.version === holdout.version &&
+      isolationModeOf(h.isolation) === isolation.mode &&
+      (recordedReplay === null || typeof recordedReplay === "string") &&
+      recordedReplay === isolation.replayToolsDir
     ) {
       return { dir, runId };
     }
@@ -814,12 +830,17 @@ async function runCheck(opts: CheckOptions): Promise<CheckAnswer> {
             use,
             warn: () => undefined,
           });
+        const holdoutReplay =
+          holdoutIsolation.replayToolsDir !== undefined
+            ? relOf(harnessDir, holdoutIsolation.replayToolsDir)
+            : null;
         const cached = await cachedHoldoutBase(
           harnessDir,
           row.id,
           row.base.revision,
           { name: dataset.registry.name, version: dataset.registry.version },
           gradersHash,
+          { mode: holdoutIsolation.isolation, replayToolsDir: holdoutReplay },
         );
         let holdoutBase: EvalRunSummary | undefined;
         let holdoutBaseDir = runDir("holdout-base");
@@ -873,6 +894,8 @@ async function runCheck(opts: CheckOptions): Promise<CheckAnswer> {
             holdoutIsolation.isolation === "live" && opts.live !== undefined
               ? `live, confirmed by ${opts.live.confirmedBy}`
               : holdoutIsolation.isolation,
+          // The recording the holdout replayed, or `null` for a live holdout.
+          replayToolsDir: holdoutReplay,
           dataset: { name: dataset.registry.name, version: dataset.registry.version },
           base: {
             runId: holdoutBase.runId,
@@ -945,9 +968,10 @@ async function runCheck(opts: CheckOptions): Promise<CheckAnswer> {
         ...common,
       });
       const check = promotionCheck(base, candidate, { measured, instrumentChange: "expected" });
+      // A regrade of recorded answers reads no holdout: there is nothing held out to check.
       verdict = {
         comparison: check.comparison,
-        holdout: "absent",
+        holdout: "not-applicable",
         regressions: check.regressions.length,
         recoveries: check.recoveries.length,
       };
@@ -966,7 +990,7 @@ async function runCheck(opts: CheckOptions): Promise<CheckAnswer> {
         },
         check,
         cost: costOf(opts, [base, candidate]),
-        holdout: { result: "absent" },
+        holdout: { result: "not-applicable" },
       };
     } else {
       const run = await opts.runners.evalSpec({
@@ -979,9 +1003,10 @@ async function runCheck(opts: CheckOptions): Promise<CheckAnswer> {
         outDir: runDir("cases"),
       });
       const unmeasurable = unmeasurableRun(run);
+      // A dataset change runs only its own cases: no holdout is read.
       verdict = {
         comparison: unmeasurable === undefined ? "pass" : "fail",
-        holdout: "absent",
+        holdout: "not-applicable",
         regressions: 0,
         recoveries: 0,
       };
@@ -995,7 +1020,7 @@ async function runCheck(opts: CheckOptions): Promise<CheckAnswer> {
         cases: { runId: run.runId, dir: relOf(harnessDir, runDir("cases")), ...rates(run) },
         ...(unmeasurable !== undefined ? { unmeasurable } : {}),
         cost: costOf(opts, [run]),
-        holdout: { result: "absent" },
+        holdout: { result: "not-applicable" },
       };
     }
   } catch (err) {
@@ -1028,7 +1053,10 @@ async function runCheck(opts: CheckOptions): Promise<CheckAnswer> {
   if (!checked.ok)
     return { ok: false, code: "unavailable", reason: checked.reason, row: checking.row };
   const passed =
-    verdict.comparison === "pass" && (verdict.holdout === "pass" || verdict.holdout === "absent");
+    verdict.comparison === "pass" &&
+    (verdict.holdout === "pass" ||
+      verdict.holdout === "absent" ||
+      verdict.holdout === "not-applicable");
   if (!passed) return { ok: true, row: checked.row, verdict, evidenceRef };
   const opened = await openAdoptionDecision({
     harnessDir,

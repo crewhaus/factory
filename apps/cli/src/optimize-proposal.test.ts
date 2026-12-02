@@ -3,7 +3,7 @@
  * only patches the optimizer may make, from an optimize run directory whose report names
  * that run, this spec and its target, and a refusal files nothing.
  */
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import {
   existsSync,
   mkdirSync,
@@ -19,7 +19,7 @@ import { dirname, join } from "node:path";
 import { readChangeContent, readChanges } from "@crewhaus/quality-service";
 import { applySpecPatch } from "@crewhaus/spec-patch";
 import { runChangesCommand } from "./changes-cmd";
-import { readOptimizeCandidate } from "./optimize-proposal";
+import { namesSpec, readOptimizeCandidate } from "./optimize-proposal";
 
 const roots: string[] = [];
 afterAll(() => {
@@ -166,6 +166,28 @@ describe("a proposal from an optimize run", () => {
     if (read.state !== "present") throw new Error(read.state);
     const expected = applySpecPatch(SPEC, TUNED as Parameters<typeof applySpecPatch>[1]).yaml;
     expect(readChangeContent(dir, read.rows[0]?.id as string, "proposed.yaml")).toBe(expected);
+  });
+
+  test("a spec path naming a network share or a device namespace is refused before it is resolved", async () => {
+    for (const specPath of ["//host/share/crewhaus.yaml", "\\\\.\\pipe\\x", "\\\\?\\C:\\x"]) {
+      const { dir, env } = harness();
+      report(dir, { specPath });
+      put(dir, runRel("patches.json"), JSON.stringify([TUNED]));
+      const seen: string[] = [];
+      const native = realpathSync.native;
+      const spy = spyOn(realpathSync, "native").mockImplementation(((p: string) => {
+        seen.push(String(p));
+        return native(p);
+      }) as typeof realpathSync.native);
+      try {
+        await expect(propose(dir, env)).rejects.toThrow(/no optimize run opt_ab12 recorded/);
+      } finally {
+        spy.mockRestore();
+      }
+      expect([specPath, seen.includes(specPath)]).toEqual([specPath, false]);
+      expectNothingFiled(dir);
+    }
+    expect(namesSpec("//host/share/crewhaus.yaml", "/x/crewhaus.yaml")).toBe(false);
   });
 
   test("a report.json that is a link is refused", async () => {

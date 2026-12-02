@@ -186,8 +186,9 @@ export type JudgeBusOptions = {
    */
   readonly spend?: SpendMeter;
   /**
-   * Ends a wait for room on `spend` (the run's stop, its deadline, the turn's
-   * timeout): the call throws an `AbortError` and nothing is sent.
+   * The run's stop, its deadline, the turn's timeout. It ends a wait for room on
+   * `spend` (the call throws an `AbortError` and nothing is sent), and it rides
+   * on the request, so a call already sent is cancelled.
    */
   readonly signal?: AbortSignal;
 };
@@ -229,7 +230,8 @@ export type JudgeCallUsage = {
  * no provider is released; one the provider refused outright counts $0; any
  * other failure, and a stream that ended without its final counts, settles
  * at the reserved worst case. A refusal sends nothing and throws a
- * {@link JudgeBudgetError}.
+ * {@link JudgeBudgetError}. `signal` rides on the request, so a stop cancels a
+ * call already sent too.
  */
 export async function meteredJudgeCall(
   adapter: ProviderAdapter,
@@ -265,10 +267,16 @@ export async function meteredJudgeCall(
   let final: ProviderMessage;
   const report: StreamReport = {};
   const zero = { provider: adapter.providerId, modelId: request.model, input: 0, output: 0 };
+  // The same stop cancels the call in flight: a cancelled call is counted as any
+  // failed call is (below).
+  const sent: ProviderRequest =
+    meta.signal !== undefined && request.signal === undefined
+      ? { ...request, signal: meta.signal }
+      : request;
   try {
     final = await collectWithTemperatureRetry(
       adapter,
-      request,
+      sent,
       spend !== undefined ? report : undefined,
     );
   } catch (err) {

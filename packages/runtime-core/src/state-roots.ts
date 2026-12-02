@@ -831,8 +831,10 @@ function memoryFloorRoots(cwd: string): string[] {
 
 /**
  * The directory of the spec a run was started from, for the whole of that run, nested
- * loops included: `crewhaus run` and `crewhaus runs resume` enter it, so the spec's own
- * record is on the floor when the spec lives outside the working directory.
+ * loops included: `crewhaus run` and `crewhaus runs resume` enter it, so the spec
+ * directory's whole `.crewhaus/run` (the spec's record, and the period ledger and intake
+ * state a declared `budget.period` keeps there) is on the floor when the spec lives
+ * outside the working directory.
  */
 export const runSpecDirScope = new AsyncLocalStorage<string>();
 

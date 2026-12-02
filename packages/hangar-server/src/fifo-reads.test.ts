@@ -59,6 +59,31 @@ describe.skipIf(process.platform === "win32")("a named pipe in a harness", () =>
     expect(statuses["settings"]).toBe(409);
   }, 40_000); // a child that boots a Home; bounded by CHILD_DEADLINE_MS
 
+  test("eval results, memory documents and session metadata read only from regular files", async () => {
+    expect(await probe("documents")).toEqual({ evalRun: 1, memory: 1, memoryOps: 1, session: 1 });
+  }, 40_000); // a child process; bounded by CHILD_DEADLINE_MS
+
+  test("a named pipe for a spec: the lists, the status line, the spend, the stream, one tick of every sweep and the spec and health routes answer", async () => {
+    expect(await probe("spec")).toEqual({
+      harnesses: 200,
+      status: 200,
+      spend: 200,
+      stream: 200,
+      tick: 1,
+      legacySpec: 200,
+      legacyHealth: 200,
+      afterTick: 200,
+    });
+  }, 40_000); // a child that boots a Home; bounded by CHILD_DEADLINE_MS
+
+  test("a named pipe for the criteria history: the criteria reads answer", async () => {
+    expect(await probe("quality-history")).toEqual({ criteria: 200, criterion: 200 });
+  }, 40_000); // a child that boots a Home; bounded by CHILD_DEADLINE_MS
+
+  test("a named pipe for the pinned baselines: the trends, the eval views and the quality overview answer", async () => {
+    expect(await probe("quality-pins")).toEqual({ trends: 200, evals: 200, overview: 200 });
+  }, 40_000); // a child that boots a Home; bounded by CHILD_DEADLINE_MS
+
   test("a named pipe beside the settings file never holds up a settings write", async () => {
     expect(await probe("settings-beside")).toEqual({ settings: 200 });
   }, 40_000); // a child that boots a Home; bounded by CHILD_DEADLINE_MS

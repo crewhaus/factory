@@ -252,14 +252,22 @@ export type ProviderMutation = {
    * call's actual spend into a running total. A model-backed provider
    * (e.g. `prompt-optimizer-claude`) sets this from the response's
    * token counts; the rule-based provider leaves it undefined (it
-   * issues no model call → zero cost). This field is purely additive
-   * and never affects the search itself.
+   * issues no model call → zero cost). A model call that was sent and
+   * failed has no usage and is flagged `failed` instead: it is not zero
+   * cost. This field is purely additive and never affects the search
+   * itself.
    */
   readonly usage?: {
     readonly input: number;
     readonly output: number;
     readonly cacheRead?: number;
   };
+  /**
+   * The model call was sent and failed without usage, and this proposal is
+   * the provider's fallback. A cost gate counts the call at its reserved
+   * worst case. Omitted: no call failed after it was sent.
+   */
+  readonly failed?: true;
 };
 
 export type OptimizeOptions = {

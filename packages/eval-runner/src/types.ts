@@ -5,7 +5,7 @@ import type { JudgeUsageSink } from "@crewhaus/eval-judge";
 import type { Event as TranscriptEvent } from "@crewhaus/event-log";
 import type { ProofBundle, ProvabilityLevel } from "@crewhaus/provability";
 import type { RunContext } from "@crewhaus/run-context";
-import type { runChatLoop } from "@crewhaus/runtime-core";
+import type { openPeriodSpendMeter, runChatLoop } from "@crewhaus/runtime-core";
 import type { ModelRole, TraceEvent } from "@crewhaus/trace-event-bus";
 import type { CalibrationAggregates } from "./calibration-abstention";
 import type { ParaphraseConsistencySummary } from "./paraphrase-consistency";
@@ -874,12 +874,27 @@ export type RunEvalOptions = {
   readonly cwd?: string;
   /**
    * The directory of the spec this eval measures. The default invoker hands it
-   * to every sample's chat loop (`RunChatLoopOptions.specDir`), so that spec's
-   * record under `<specDir>/.crewhaus/run/spec` is on the runtime-state floor of
-   * every agent the eval starts. A caller-supplied `invoker` runs its own loop
-   * and does not read it.
+   * to every sample's chat loop (`RunChatLoopOptions.specDir`), so that spec
+   * directory's whole `.crewhaus/run` (the spec's record, and the period ledger
+   * and intake state a declared `budget.period` keeps there) is on the
+   * runtime-state floor of every agent the eval starts. A caller-supplied
+   * `invoker` runs its own loop and does not read it. A declared period's ledger
+   * is rooted here too.
    */
   readonly specDir?: string;
+  /**
+   * Stops the run as SIGINT does: no further sample starts, and a judge call
+   * waiting for room on the budget period ends its wait and is never sent.
+   */
+  readonly signal?: AbortSignal;
+  /**
+   * The budget period's meter this eval's agent and judge calls reserve on, in
+   * place of one opened from `ir.budget.period`. A caller that runs several
+   * evals over one spec (optimize, flywheel) opens it once from the period its
+   * spec declared at its start, so every eval of that run reserves on that
+   * period whatever the spec file later says.
+   */
+  readonly periodMeter?: ReturnType<typeof openPeriodSpendMeter>;
   /**
    * How the default invoker imports a tool package when it wires the spec's
    * `tools:`. The CLI passes its literal loader table (a single-binary build

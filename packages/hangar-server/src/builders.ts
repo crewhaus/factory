@@ -601,20 +601,10 @@ export const graderWrite: M3Handler = (ctx) => {
     throw new HttpError(400, `the graders file would not parse: ${maskText(errMessage(err))}`);
   }
   const file = readSpecFile(ctx);
-  let before: GradersConfig | undefined;
-  try {
-    before = present ? parseGradersConfig(stored.text).config : undefined;
-  } catch {
-    before = undefined;
-  }
-  // What the owner must make: each loosening, and, when the stored file does
-  // not parse, every criterion it marks protected. "Cannot compare" is never
-  // "does not loosen".
-  const owed: { readonly path: string; readonly why: string }[] = (
-    before !== undefined ? loosening(before, after) : []
-  ).map((l) => ({ path: `criteria.${l.criterion}`, why: `${l.criterion}: ${l.reason}` }));
-  if (present && before === undefined) owed.push(...protectedInUnparsed(stored.text));
-  const loosenedPaths = [...new Set(owed.map((o) => o.path))];
+  const { owed, paths: loosenedPaths } = criteriaLoosenings(
+    present ? stored.text : undefined,
+    after,
+  );
   if (owed.length > 0) {
     requirePermission(ctx, SPEC_SECURITY_PERMISSION, {
       paths: loosenedPaths,
@@ -654,6 +644,33 @@ export const graderWrite: M3Handler = (ctx) => {
     note: "runs scored after this write carry a new gradersHash — earlier runs keep the graders they were scored by",
   };
 };
+
+/**
+ * What only the owner may make in a graders edit: each loosening of a protected
+ * criterion, and, when the stored file does not parse, every criterion it marks
+ * protected ("cannot compare" is never "does not loosen"). `stored` is the file's text
+ * as it stands, `undefined` when there is none. `paths` names each one as
+ * `criteria.<id>`. Home's legacy editor and its Quality section both decide by it.
+ */
+export function criteriaLoosenings(
+  stored: string | undefined,
+  after: GradersConfig,
+): {
+  readonly owed: readonly { readonly path: string; readonly why: string }[];
+  readonly paths: readonly string[];
+} {
+  let before: GradersConfig | undefined;
+  try {
+    before = stored !== undefined ? parseGradersConfig(stored).config : undefined;
+  } catch {
+    before = undefined;
+  }
+  const owed: { readonly path: string; readonly why: string }[] = (
+    before !== undefined ? loosening(before, after) : []
+  ).map((l) => ({ path: `criteria.${l.criterion}`, why: `${l.criterion}: ${l.reason}` }));
+  if (stored !== undefined && before === undefined) owed.push(...protectedInUnparsed(stored));
+  return { owed, paths: [...new Set(owed.map((o) => o.path))] };
+}
 
 /**
  * The criteria a stored graders file that does not parse marks protected,

@@ -2757,3 +2757,55 @@ describe("UI route contract", () => {
     expect(missing).toEqual([]);
   });
 });
+
+describe("evalTrends counts the runs its delta is drawn from", () => {
+  test("a complete run that measured nothing is neither measured nor partial", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const row = (runId: string, ts: number, extra: Record<string, unknown>) => ({
+        runId,
+        specName: "trend",
+        specHash: "spec-1",
+        datasetName: "smoke",
+        datasetHash: "data-1",
+        gradersHash: "grade-1",
+        judgeModel: "judge-1",
+        passRate: 0.8,
+        meanScore: 0.8,
+        sampleCount: 5,
+        measuredCount: 5,
+        ts: iso(ts),
+        outDir: "/gone",
+        ...extra,
+      });
+      const dir = makeFixtureHarness(join(t.harnessesRoot, "trend"), {
+        specName: "trend",
+        evalIndex: [
+          row("run_000000000000bb01", NOW - 4 * DAY, {}),
+          // Complete, and every case unmeasured: no score at all.
+          row("run_000000000000bb02", NOW - 3 * DAY, { passRate: 0, measuredCount: 0 }),
+          row("run_000000000000bb03", NOW - 2 * DAY, { passRate: 0.2, partial: true }),
+          row("run_000000000000bb04", NOW - DAY, { passRate: 0.9 }),
+        ],
+      });
+      const reg = await t.api("/api/harnesses", { method: "POST", body: JSON.stringify({ dir }) });
+      const id = (reg.body["entry"] as { id: string }).id;
+      const { status, body } = await t.api(`/api/h/${id}/evals/trends`);
+      expect(status).toBe(200);
+      const series = body["series"] as Array<{
+        datasetName: string;
+        points: unknown[];
+        measuredCount: number;
+        partialCount: number;
+      }>;
+      const smoke = series.find((s) => s.datasetName === "smoke");
+      expect(smoke).toBeDefined();
+      expect(smoke?.points.length).toBe(4);
+      // The two runs the segment's delta is drawn from, and nothing else.
+      expect(smoke?.measuredCount).toBe(2);
+      expect(smoke?.partialCount).toBe(1);
+    } finally {
+      await t.stop();
+    }
+  });
+});

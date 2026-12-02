@@ -71,6 +71,24 @@ export function jobArgv(kind: JobKind, options: JobOptions = {}): string[] {
 }
 
 /**
+ * Set in the environment of every command Home runs as a job. A command that makes a
+ * move only a harness's owner makes (re-anchoring a lineage, pinning over a protected
+ * criterion, loosening one) refuses it there, because the person who asked is not the
+ * local user the command runs as, unless {@link HOME_JOB_OWNER_ENV} is also set.
+ */
+export const HOME_JOB_ENV = "CREWHAUS_HOME_JOB";
+
+/**
+ * Set beside {@link HOME_JOB_ENV} only for a job whose handler decided the owner's part
+ * before queueing it (the job carries the security edit permission, checked again before
+ * it starts).
+ */
+export const HOME_JOB_OWNER_ENV = "CREWHAUS_HOME_JOB_OWNER";
+
+/** The permission a job carries when its handler decided the owner's part. */
+export const OWNER_DECIDED_PERMISSION = "h.spec.edit.security";
+
+/**
  * The job that archives a whole harness for its owner: `crewhaus state backup --out <path>`.
  * It is not one of {@link JOB_KINDS}, so the job route that names a kind never starts it;
  * only the export operation does, with a path it chose itself.
@@ -115,4 +133,60 @@ export function runsResumeArgv(grun: string, ckpt: string, decision: string): st
     throw new JobArgumentError("runs resume: the decision is approve or reject");
   }
   return ["runs", "resume", grun, "--checkpoint", ckpt, "--decision", decision];
+}
+
+/**
+ * The job that carries a change record's check, adoption or rollback out for Home's
+ * Quality section: `crewhaus changes check <chg> [--live] --yes`, `changes adopt <chg>
+ * --expect <rev> [--without-holdout]` or `changes rollback <chg> --expect <rev>`. Like
+ * the export, it is not one of {@link JOB_KINDS}: only the quality operations queue it,
+ * after deciding who may act, and the command it runs can only refuse further.
+ */
+export const QUALITY_CHANGE_JOB_KIND = "quality-change";
+
+/** The change verbs a quality job runs. */
+export const QUALITY_CHANGE_VERBS = ["check", "adopt", "rollback"] as const;
+
+export type QualityChangeVerb = (typeof QUALITY_CHANGE_VERBS)[number];
+
+const CHANGE_ID_RE = /^chg_[0-9a-hjkmnp-tv-z]{26}$/;
+const REVISION_RE = /^sha256:[0-9a-f]{64}$/;
+
+export type QualityChangeJob =
+  | { readonly verb: "check"; readonly chg: string; readonly live?: boolean }
+  | {
+      readonly verb: "adopt";
+      readonly chg: string;
+      readonly expect: string;
+      readonly withoutHoldout?: boolean;
+    }
+  | { readonly verb: "rollback"; readonly chg: string; readonly expect: string };
+
+/** The argv a quality job runs: a verb from a closed set, a change id and a revision. */
+export function qualityChangeArgv(job: QualityChangeJob): string[] {
+  const verb = (job as { verb?: unknown }).verb;
+  if (!(QUALITY_CHANGE_VERBS as readonly unknown[]).includes(verb)) {
+    throw new JobArgumentError("changes: the verb is check, adopt or rollback");
+  }
+  if (typeof job.chg !== "string" || !CHANGE_ID_RE.test(job.chg)) {
+    throw new JobArgumentError("changes: the change must be a change id, chg_ and 26 characters");
+  }
+  if (job.verb === "check") {
+    // `--yes` runs the check; without it the command only prints its plan.
+    return ["changes", "check", job.chg, ...(job.live === true ? ["--live"] : []), "--yes"];
+  }
+  if (typeof job.expect !== "string" || !REVISION_RE.test(job.expect)) {
+    throw new JobArgumentError("changes: the revision must be sha256: and 64 hex");
+  }
+  if (job.verb === "adopt") {
+    return [
+      "changes",
+      "adopt",
+      job.chg,
+      "--expect",
+      job.expect,
+      ...(job.withoutHoldout === true ? ["--without-holdout"] : []),
+    ];
+  }
+  return ["changes", "rollback", job.chg, "--expect", job.expect];
 }

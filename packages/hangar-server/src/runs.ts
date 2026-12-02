@@ -37,7 +37,7 @@
  * Exit masking (the spec-credential scrubber and the Hangar allow-list) and
  * the SSE bridge stay here.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   type ExitClassification,
@@ -62,6 +62,7 @@ import { mergedSpawnEnv } from "./env-file";
 import { hasLineBreak } from "./linear-mask";
 import { type TextScrubber, maskDeep, maskText } from "./mask";
 import { resolveInside } from "./safety";
+import { readSpecFile } from "./spec-read";
 
 export {
   harnessScrubber,
@@ -91,12 +92,8 @@ export {
  */
 export function specCredentialValues(harnessDir: string): Record<string, string> {
   const out: Record<string, string> = {};
-  let text: string;
-  try {
-    text = readFileSync(join(harnessDir, SPEC_FILENAME), "utf8");
-  } catch {
-    return out;
-  }
+  const text = readSpecFile(join(harnessDir, SPEC_FILENAME));
+  if (text === undefined) return out;
   for (const line of text.split("\n")) {
     // A line holding a `\r` or a U+2028 cannot match: `(.*)$` stops at it.
     // The pattern finds that out only after giving back the run before the

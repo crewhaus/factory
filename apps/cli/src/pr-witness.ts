@@ -9,29 +9,76 @@
  * candidate only when all of these hold: its head is a `propose/` branch of this
  * repository (`isCrossRepository` is `false`), its title begins with exactly
  * `propose: <specName> <version> (`, its body holds exactly one line that begins with
- * `Spec revision:` and that line names the candidate's revision (`sameRevision`), and
- * its review decision is `APPROVED`. When more than one open PR matches, every one of
- * them is weighed and the least favourable answer stands, so no PR can turn another's
- * red or pending check green.
+ * `Spec revision:` and that line names the candidate's revision (`sameRevision`), the
+ * spec file at the PR's head commit (`headRefOid`, read with `gh api …/contents`) has
+ * exactly that revision, and its review decision is `APPROVED`. When more than one open
+ * PR matches, every one of them is weighed and the least favourable answer stands, so
+ * no PR can turn another's red or pending check green. Every `gh` call carries a
+ * `maxBuffer` that holds a full answer.
  */
 import { spawnSync } from "node:child_process";
-import { sameRevision } from "@crewhaus/ir/policy";
+import { sameRevision, specRevision } from "@crewhaus/ir/policy";
 import { type PrCheckReader, type PrCheckState, rollupConclusion } from "./approval-gate";
 
 /** The most open proposal PRs read. */
 export const PR_WITNESS_LIMIT = 100;
 
+/**
+ * The most a `gh pr list` answer may hold: every listed PR with a 64 KiB body, each
+ * byte escaped as JSON may escape it, and room for the other fields.
+ */
+export const PR_LIST_MAX_BUFFER = PR_WITNESS_LIMIT * 64 * 1024 * 6 + 1024 * 1024;
+
+/** The most a `gh api …/contents` answer may hold: a spec file, base64-encoded. */
+export const PR_CONTENT_MAX_BUFFER = 16 * 1024 * 1024;
+
 /** The `spawnSync` shape this reader uses; tests inject one. */
 export type GhSpawn = (
   command: string,
   args: readonly string[],
-  options: { readonly encoding: "utf-8" },
+  options: { readonly encoding: "utf-8"; readonly maxBuffer?: number },
 ) => { readonly status: number | null; readonly stdout: unknown };
+
+/** A git commit id: what a PR's head is read at. */
+const OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
+/** One segment of a path a contents read may name: plain characters, nothing a URL reads. */
+const SEGMENT_RE = /^[A-Za-z0-9._@+ -]+$/;
+
+/** A repo-relative path a contents read may name: segments, no `..`, no leading slash. */
+function contentsPathOf(specPath: string): string | undefined {
+  const segments = specPath.split("/");
+  if (
+    specPath === "" ||
+    specPath.startsWith("/") ||
+    segments.some((s) => s === "." || s === ".." || !SEGMENT_RE.test(s))
+  ) {
+    return undefined;
+  }
+  return segments.map((s) => encodeURIComponent(s)).join("/");
+}
+
+/** The spec revision at a PR's head commit, or `undefined` when it cannot be read. */
+function headRevisionOf(spawn: GhSpawn, specPath: string, oid: unknown): string | undefined {
+  if (typeof oid !== "string" || !OID_RE.test(oid)) return undefined;
+  const path = contentsPathOf(specPath);
+  if (path === undefined) return undefined;
+  const read = spawn(
+    "gh",
+    ["api", `repos/{owner}/{repo}/contents/${path}?ref=${oid}`, "--jq", ".content"],
+    { encoding: "utf-8", maxBuffer: PR_CONTENT_MAX_BUFFER },
+  );
+  if (read.status !== 0 || typeof read.stdout !== "string") return undefined;
+  const encoded = read.stdout.replace(/\s+/g, "");
+  if (encoded === "" || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) return undefined;
+  return specRevision(Buffer.from(encoded, "base64").toString("utf8"));
+}
 
 type ListedPr = {
   readonly number: number;
   readonly url: string;
   readonly headRefName?: string;
+  readonly headRefOid?: string;
   readonly title?: string;
   readonly body?: string;
   readonly isCrossRepository?: boolean;
@@ -106,9 +153,13 @@ export function readPrCheckViaGh(
     readonly env: string;
     readonly version: string;
     readonly specHash: string;
+    /** The spec file's path in the repository, as a proposal writes it. Absent: no witness. */
+    readonly specPath?: string | undefined;
   },
   spawn: GhSpawn = spawnSync,
 ): Awaited<ReturnType<PrCheckReader>> {
+  const specPath = query.specPath;
+  if (specPath === undefined) return { conclusion: "none" };
   try {
     const list = spawn(
       "gh",
@@ -120,22 +171,23 @@ export function readPrCheckViaGh(
         "--search",
         "head:propose/",
         "--json",
-        "number,url,headRefName,title,body,isCrossRepository,reviewDecision,statusCheckRollup",
+        "number,url,headRefName,headRefOid,title,body,isCrossRepository,reviewDecision,statusCheckRollup",
         "--limit",
         String(PR_WITNESS_LIMIT),
       ],
-      { encoding: "utf-8" },
+      { encoding: "utf-8", maxBuffer: PR_LIST_MAX_BUFFER },
     );
     if (list.status !== 0 || typeof list.stdout !== "string") return { conclusion: "none" };
     const parsed = JSON.parse(list.stdout) as unknown;
     if (!Array.isArray(parsed)) return { conclusion: "none" };
-    // Title and body bind the witness to the exact spec, version and revision; every
-    // match is weighed.
+    // Title and body bind the witness to the exact spec, version and revision, and the
+    // spec at the PR's head commit must be that revision; every match is weighed.
     const matches = (parsed as ListedPr[]).filter(
       (p) =>
         p !== null &&
         typeof p === "object" &&
-        isProposalPrFor(p, query.specName, query.version, query.specHash),
+        isProposalPrFor(p, query.specName, query.version, query.specHash) &&
+        sameRevision(headRevisionOf(spawn, specPath, p.headRefOid), query.specHash),
     );
     let worst: { pr: ListedPr; conclusion: Conclusion } | undefined;
     for (const pr of matches) {
@@ -148,5 +200,27 @@ export function readPrCheckViaGh(
     return { conclusion: worst.conclusion, prNumber: worst.pr.number, url: worst.pr.url };
   } catch {
     return { conclusion: "none" };
+  }
+}
+
+/**
+ * The spec file's path in its repository, as `crewhaus propose` writes it: the harness
+ * folder's prefix in the repository (`git rev-parse --show-prefix`) and the spec's file
+ * name. `undefined` when git cannot say.
+ */
+export function repoSpecPath(
+  harnessDir: string,
+  specFile = "crewhaus.yaml",
+  spawn: GhSpawn = spawnSync,
+): string | undefined {
+  try {
+    const read = spawn("git", ["-C", harnessDir, "rev-parse", "--show-prefix"], {
+      encoding: "utf-8",
+    });
+    if (read.status !== 0 || typeof read.stdout !== "string") return undefined;
+    const prefix = read.stdout.trim();
+    return `${prefix}${specFile}`;
+  } catch {
+    return undefined;
   }
 }

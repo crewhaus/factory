@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { SpendAdmission, SpendLedgerPort } from "@crewhaus/cost-tracker/spend";
 import type {
   MutationProvider,
   OptimizerState,
@@ -485,6 +486,160 @@ describe("optimizeSpec — FR-003 budget gate", () => {
     await expect(run(unpriced, unpricedLines, "out-unpriced-fail")).rejects.toThrow("boom");
     expect(unpricedLines.filter((l) => l.startsWith("release"))).toEqual([]);
     expect(unpricedLines.map((l) => l.split(" ")[2])).toEqual(["null"]);
+  });
+
+  /** A ledger that records its lines; `answer` decides each reservation. */
+  function recordingLedger(
+    lines: string[],
+    answer: () => SpendAdmission = () => ({ admit: true }),
+  ): SpendLedgerPort {
+    return {
+      reserve: async ({ id, usdMicros }) => {
+        lines.push(`reserve ${id.replace(/^rsv_.*_(\d+)$/, "$1")} ${usdMicros}`);
+        return answer();
+      },
+      settle: async ({ id, usdMicros }) => {
+        lines.push(`settle ${id.replace(/^rsv_.*_(\d+)$/, "$1")} ${usdMicros}`);
+      },
+      release: async (id) => {
+        lines.push(`release ${id.replace(/^rsv_.*_(\d+)$/, "$1")}`);
+      },
+    };
+  }
+
+  test("a sent mutation call the provider reports as failed settles at its reserved estimate", async () => {
+    const specPath = join(tmpRoot, "crewhaus.yaml");
+    writeFileSync(specPath, CLI_YAML);
+    const failed = (
+      modelId: string,
+    ): MutationProvider & {
+      modelId: string;
+      maxOutputTokens: number;
+    } => ({
+      name: "failed",
+      modelId,
+      maxOutputTokens: 100,
+      next: async (state) => ({ prompt: state.best.prompt, mutations: [], failed: true }),
+    });
+    const run = (mutator: MutationProvider, lines: string[], out: string) =>
+      optimizeSpec({
+        specPath,
+        fitness: async (p: string) => p.length / 100,
+        trainSet: [{ id: "t1", input: "x", expected_output: "y" }],
+        devSet: [{ id: "d1", input: "x", expected_output: "y" }],
+        iterations: 1,
+        mutator,
+        outDir: join(tmpRoot, out),
+        spendLedger: recordingLedger(lines),
+      });
+    const priced: string[] = [];
+    await run(failed("claude-sonnet-4-5"), priced, "out-failed-priced");
+    expect(priced.map((l) => l.split(" ")[0])).toEqual(["reserve", "settle"]);
+    const reserved = priced[0]?.split(" ")[2];
+    expect(Number(reserved)).toBeGreaterThan(0);
+    expect(priced[1]?.split(" ")[2]).toBe(reserved);
+    // Unpriced: nothing was reserved, so it is an unknown call.
+    const unpriced: string[] = [];
+    await run(failed("no-such-model-9"), unpriced, "out-failed-unpriced");
+    expect(unpriced.map((l) => l.split(" ")[2])).toEqual(["null"]);
+  });
+
+  /** Turns of the event loop until `done()` holds, at most `max`: a tick race, not a clock. */
+  async function ticksUntil(done: () => boolean, max = 1_000): Promise<boolean> {
+    for (let turn = 0; turn < max && !done(); turn += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    return done();
+  }
+
+  test("a stop ends a wait behind another holder's reservation: nothing is sent, settled or held", async () => {
+    const specPath = join(tmpRoot, "crewhaus.yaml");
+    writeFileSync(specPath, CLI_YAML);
+    const mutator = new StubModelMutator(BIG_PROMPT, { input: 1_000, output: 100 }, undefined, 100);
+    const stop = new AbortController();
+    const lines: string[] = [];
+    // Another holder's reservation stands in the way and never settles.
+    const ledger = recordingLedger(lines, () => {
+      queueMicrotask(() => stop.abort());
+      return { admit: false, on: "others", settled: new Promise<void>(() => {}) };
+    });
+    let outcome: unknown;
+    let settled = false;
+    void optimizeSpec({
+      specPath,
+      fitness: async (p: string) => p.length / 100,
+      trainSet: [{ id: "t1", input: "x", expected_output: "y" }],
+      devSet: [{ id: "d1", input: "x", expected_output: "y" }],
+      iterations: 3,
+      mutator,
+      outDir: join(tmpRoot, "out-stop-wait"),
+      spendLedger: ledger,
+      signal: stop.signal,
+    }).then(
+      (r) => {
+        outcome = r;
+        settled = true;
+      },
+      (err: unknown) => {
+        outcome = err;
+        settled = true;
+      },
+    );
+    expect(await ticksUntil(() => settled)).toBe(true);
+    expect(outcome).toMatchObject({ name: "AbortError" });
+    expect(mutator.callCount()).toBe(0);
+    expect(lines.map((l) => l.split(" ")[0])).toEqual(["reserve"]);
+  });
+
+  test("a stop that lands as the ledger admits the call releases it, and nothing is sent", async () => {
+    const specPath = join(tmpRoot, "crewhaus.yaml");
+    writeFileSync(specPath, CLI_YAML);
+    const mutator = new StubModelMutator(BIG_PROMPT, { input: 1_000, output: 100 }, undefined, 100);
+    const stop = new AbortController();
+    const lines: string[] = [];
+    const ledger = recordingLedger(lines, () => {
+      stop.abort();
+      return { admit: true };
+    });
+    await expect(
+      optimizeSpec({
+        specPath,
+        fitness: async (p: string) => p.length / 100,
+        trainSet: [{ id: "t1", input: "x", expected_output: "y" }],
+        devSet: [{ id: "d1", input: "x", expected_output: "y" }],
+        iterations: 3,
+        mutator,
+        outDir: join(tmpRoot, "out-stop-admit"),
+        spendLedger: ledger,
+        signal: stop.signal,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(mutator.callCount()).toBe(0);
+    expect(lines.map((l) => l.split(" ")[0])).toEqual(["reserve", "release"]);
+  });
+
+  test("a stop before the first mutation call never asks the ledger", async () => {
+    const specPath = join(tmpRoot, "crewhaus.yaml");
+    writeFileSync(specPath, CLI_YAML);
+    const mutator = new StubModelMutator(BIG_PROMPT, { input: 1_000, output: 100 }, undefined, 100);
+    const stop = new AbortController();
+    stop.abort();
+    const lines: string[] = [];
+    await expect(
+      optimizeSpec({
+        specPath,
+        fitness: async (p: string) => p.length / 100,
+        trainSet: [{ id: "t1", input: "x", expected_output: "y" }],
+        devSet: [{ id: "d1", input: "x", expected_output: "y" }],
+        iterations: 3,
+        mutator,
+        outDir: join(tmpRoot, "out-stop-before"),
+        spendLedger: recordingLedger(lines),
+        signal: stop.signal,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(mutator.callCount()).toBe(0);
+    expect(lines).toEqual([]);
   });
 
   test("omitting budgetUsd preserves iterations-cap behaviour", async () => {

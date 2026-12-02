@@ -26,10 +26,10 @@
  * is chosen once per area by `store-layout.ts`, the same rule the write routes
  * use, so these reads show the files a save would touch.
  */
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { parseArticle } from "@crewhaus/wiki-store";
 import { MAX_TAIL_LINES, MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
-import { readJsonlCapped, readTextCapped } from "./jsonl";
+import { readJsonCapped, readJsonlCapped, readTextCapped } from "./jsonl";
 import { maskDeep, maskText } from "./mask";
 import { foldFacts } from "./memory-ops";
 import { resolveInside } from "./safety";
@@ -71,12 +71,9 @@ function listDirSafe(dir: string): string[] {
   }
 }
 
+/** One JSON document, read only from a regular file and capped; anything else is absent. */
 function readJsonSafe(path: string): unknown {
-  try {
-    return JSON.parse(readFileSync(path, "utf8")) as unknown;
-  } catch {
-    return undefined;
-  }
+  return readJsonCapped(path);
 }
 
 // ---------------------------------------------------------------------------

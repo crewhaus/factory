@@ -50,22 +50,47 @@ export type EffectiveChange = {
   readonly activatedBy?: string;
   /** A monitored change whose watch has ended, not yet recorded as kept. */
   readonly watchEnded?: boolean;
+  /**
+   * The eval run the watch found worse than the change's base: recorded on a `regressed`
+   * row, or the caller's watch signal for a `monitoring` row not yet recorded.
+   */
+  readonly regressedRun?: string;
 };
+
+/** What a reader shows for a regressed change. */
+export function regressedDisplay(runId: string | undefined): string {
+  return runId === undefined ? "regressed" : `regressed (run ${runId})`;
+}
 
 /**
  * Each change's state as every reader shows it. A change waiting on a decision reads
  * the decision's state; an adopted change whose build is active reads "active, not yet
- * recorded"; a monitored change past its watch reads "watch ended". Pure.
+ * recorded"; a regressed change reads "regressed (run <id>)"; a monitored change reads
+ * the same when the caller's watch signal for it (`signals`, computed with
+ * {@link watchOf}, no writes) says `regressed`, and otherwise "watch ended" past its
+ * watch. Pure.
  */
 export function effectiveChangeState(
   rows: ReadonlyArray<ChangeRow>,
   deployments: ReadonlyArray<DeploymentView>,
   decisions: ReadonlyArray<ChangeAdoptionRow>,
   now: number,
+  signals?: ReadonlyMap<string, WatchSignal>,
 ): EffectiveChange[] {
   const byDecision = new Map(decisions.map((d) => [d.id, d]));
   return rows.map((row) => {
     const base = { chg: row.id, state: row.state };
+    if (row.state === "regressed") {
+      return {
+        ...base,
+        display: regressedDisplay(row.regressedRun),
+        ...(row.regressedRun !== undefined ? { regressedRun: row.regressedRun } : {}),
+      };
+    }
+    const signal = row.state === "monitoring" ? signals?.get(row.id) : undefined;
+    if (signal?.signal === "regressed") {
+      return { ...base, display: regressedDisplay(signal.runId), regressedRun: signal.runId };
+    }
     if (row.state === "awaiting-decision" && row.decision !== undefined) {
       const decision = byDecision.get(row.decision);
       if (decision === undefined) return { ...base, display: "awaiting a decision" };

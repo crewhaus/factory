@@ -5,7 +5,7 @@
  * the caller is and what it may do. `refs.resolve` answers where a ref points, its
  * revision and a one-line summary, through the core's resolvers and any an area adds.
  */
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { listGrants, listMembers } from "@crewhaus/access-control";
 import {
@@ -33,6 +33,7 @@ import {
 } from "@crewhaus/control-records";
 import { specRevision } from "@crewhaus/ir/policy";
 import { foldApprovals } from "../approvals";
+import { readSpecFile } from "../spec-read";
 import type { RefResolver, V1Context, V1Handler } from "./context";
 import { peopleReleased } from "./decisions";
 import { V1Error } from "./errors";
@@ -159,8 +160,10 @@ function specRevisionOf(dir: string): string | undefined {
   for (const name of ["crewhaus.yaml", "crewhaus.yml"]) {
     const path = join(dir, name);
     if (!existsSync(path)) continue;
+    const text = readSpecFile(path);
+    if (text === undefined) return undefined;
     try {
-      return specRevision(readFileSync(path, "utf8"));
+      return specRevision(text);
     } catch {
       return undefined;
     }

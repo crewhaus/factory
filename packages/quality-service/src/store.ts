@@ -80,7 +80,12 @@ export type ChangeTouches = {
 };
 
 export type CheckComparison = "pass" | "fail" | "not_comparable";
-export type HoldoutVerdict = "pass" | "fail" | "absent";
+/**
+ * What the held-out check said: `pass` or `fail`; `absent` when the change's dataset has
+ * no holdout to read; `not-applicable` when the change's check never reads one (a graders
+ * change is a regrade of recorded answers, a dataset change runs only its own cases).
+ */
+export type HoldoutVerdict = "pass" | "fail" | "absent" | "not-applicable";
 
 export type ChangeVerdict = {
   readonly comparison: CheckComparison;
@@ -146,6 +151,8 @@ export type ChangeRow = {
   readonly watchHours?: number;
   readonly rollbackTarget?: ChangeRollbackTarget;
   readonly reason?: ChangeReason;
+  /** The eval run the watch found worse than the change's base (`run_` and 16 hex). */
+  readonly regressedRun?: string;
 };
 
 export type ChangesRead =
@@ -163,6 +170,8 @@ const isTime = (v: unknown): v is string => typeof v === "string" && Number.isFi
 const isRevision = (v: unknown): v is string =>
   typeof v === "string" && /^sha256:[0-9a-f]{64}$/.test(v);
 const isDigest = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+const isEvalRunId = (v: unknown): v is string =>
+  typeof v === "string" && /^run_[0-9a-f]{16}$/.test(v);
 const optional = (v: unknown, check: (x: unknown) => boolean): boolean =>
   v === undefined || check(v);
 const plain = (v: unknown): Record<string, unknown> | undefined =>
@@ -202,6 +211,7 @@ export function changeRowOf(row: LedgerRecord): ChangeRow | undefined {
     optional(r["evidenceDigest"], isDigest) &&
     optional(r["activation"], (v) => isId("dep", v)) &&
     optional(r["until"], isTime) &&
+    optional(r["regressedRun"], isEvalRunId) &&
     optional(r["reason"], (v) => (CHANGE_REASONS as readonly unknown[]).includes(v));
   return ok ? (r as ChangeRow) : undefined;
 }
@@ -252,13 +262,18 @@ export type MoveAnswer =
 
 /**
  * Move a change from `from` (`null`: it does not exist yet) to the state `next` names,
- * through the ledger's compare-and-set. Stale, illegal and unwritable moves are answers.
+ * through the ledger's compare-and-set. Stale, illegal and unwritable moves are answers;
+ * a row the reader would not take for a change is refused (`illegal`) and never written.
  */
 export async function moveChange(
   harnessDir: string,
   from: ChangeState | null,
   next: ChangeRow,
 ): Promise<MoveAnswer> {
+  // A row the reader would not take for a change is never written.
+  if (changeRowOf(next as unknown as LedgerRecord) === undefined) {
+    return { ok: false, code: "illegal", reason: `${next.id}: the row is not a change` };
+  }
   let answer: CasAnswer;
   try {
     answer = await casAppend(

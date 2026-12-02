@@ -31,6 +31,7 @@ const QUALITY = {
   rev: `sha256:${"ab".repeat(32)}`,
   dataset: "support-cases",
   evalRun: "run_0123456789abcdef",
+  criterion: "dates-local",
 };
 
 const ACCESS = {
@@ -271,6 +272,7 @@ test("the placeholders, pinned, with empty flags", () => {
     "{dataset}",
     "{fraction}",
     "{evalRun}",
+    "{criterion}",
     "{grt}",
     "{inv}",
     "{crd}",
@@ -344,6 +346,9 @@ test("the quality placeholders take their ids and closed values, nothing else", 
     expect(holds("{changeReason}", reason)).toBe(false);
   }
   expect(holds("{evalRun}", QUALITY.evalRun)).toBe(true);
+  // A criterion is its id, never a flag or a path.
+  expect(holds("{criterion}", QUALITY.criterion)).toBe(true);
+  for (const bad of ["-x", "../x", "Dates", "a"]) expect(holds("{criterion}", bad)).toBe(false);
 });
 
 test("{supersedeReason} is the reasons a person may give, and {rule} a rule id", () => {

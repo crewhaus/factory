@@ -332,6 +332,7 @@ import {
 } from "./settings";
 import { SIGN_IN_ROUTES, isSignInPath, serveSignIn } from "./sign-in-routes";
 import { SPEC_SECURITY_PERMISSION } from "./spec-edit";
+import { readSpecFile } from "./spec-read";
 import {
   BADGE_KEYS,
   badgeSupport,
@@ -1080,11 +1081,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   };
 
   const readYamlSafe = (dir: string): string => {
-    try {
-      return readFileSync(join(dir, "crewhaus.yaml"), "utf8");
-    } catch {
-      return "";
-    }
+    return readSpecFile(join(dir, "crewhaus.yaml")) ?? "";
   };
 
   const readHeaderSafe = (dir: string): { name?: string; target?: string; model?: string } => {
@@ -1225,12 +1222,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     const report = await runPreflight({ harnessDir: dir, env: merged.env });
     const counts = { blocking: 0, warn: 0, info: 0 };
     for (const item of report.items) counts[item.level] += 1;
-    let yamlText = "";
-    try {
-      yamlText = readFileSync(join(dir, "crewhaus.yaml"), "utf8");
-    } catch {
-      yamlText = "";
-    }
+    const yamlText = readSpecFile(join(dir, "crewhaus.yaml")) ?? "";
     // Small memory-fabric counts for the Overview mini-cards: live facts +
     // wiki articles on disk. Counts only — the full views stay on their own
     // /memory/* routes.
@@ -3860,6 +3852,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     control: {
       recover: (scope) => controlService.commands.recover(scope),
       reconcile: (scope) => controlService.commands.reconcile(scope),
+      submit: (request, effect) => controlService.commands.submit(request, effect),
     },
     revocations: { catchUp: () => controlService.revocations.catchUp() },
     notificationsTick,
