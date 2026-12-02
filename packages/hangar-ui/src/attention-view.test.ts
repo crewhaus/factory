@@ -309,6 +309,36 @@ describe("the choices", () => {
   const models = (over: Record<string, unknown>, you: unknown = YOU()): Model[] =>
     acts.choiceModels(item(over), you);
 
+  test("a merge rule's alert offers all four choices, each opening the right place", () => {
+    const rule = "rule_01jc0000000000000000000002";
+    const cmd = `${A}/cmd/cmd_01jc0000000000000000000005`;
+    const alert = models(
+      {
+        kind: "delegation-alert",
+        band: "fix",
+        source: { kind: "producer", id: "rolled-back:cmd_01jc0000000000000000000005" },
+        title: { template: "delegation-alert.rolled-back", params: { pr: 12, rule } },
+        whyNow: { template: "delegation-alert.rolled-back", params: { pr: 12 } },
+        affected: { runs: [], count: 0 },
+        evidence: [{ kind: "command", ref: cmd, label: "rollback" }],
+        requiredClass: "maintainer",
+        choices: [
+          choice("acknowledge", { needs: "maintainer" }),
+          choice("inspect", { needs: "maintainer" }),
+          choice("resume", { needs: "owner" }),
+          choice("turn-off", { needs: "owner" }),
+        ],
+      },
+      YOU({ class: "owner" }),
+    );
+    expect(alert.map((m) => m.id)).toEqual(["acknowledge", "inspect", "resume", "turn-off"]);
+    const href = Object.fromEntries(alert.map((m) => [m.id, m.href]));
+    expect(href["acknowledge"]).toBeNull();
+    expect(href["inspect"]).toBe(`#/i/${cmd}`);
+    expect(href["resume"]).toBe(`#/h/${A}/setup/delegations/${rule}/resume`);
+    expect(href["turn-off"]).toBe(`#/h/${A}/setup/delegations`);
+  });
+
   test("every row the contract has is known here, does the same, and reads as the terminal does", () => {
     const rows = choiceRows();
     expect(rows.length).toBeGreaterThan(40);
@@ -613,6 +643,16 @@ describe("the choices", () => {
       if (does === "open") continue;
       expect(`${id}: ${acts.doneWords(id) !== "Done."}`).toBe(`${id}: true`);
     }
+  });
+
+  test("a person's merge choice is announced as an approval: Home merges it later, and may not", () => {
+    expect(acts.doneWords("merge")).not.toContain("Merged");
+    expect(acts.doneWords("merge")).toBe(
+      "Approved. Home merges it at the checked commit and reports here if it can't.",
+    );
+    expect(acts.choiceRow("merge-ready", "merge")?.effect).toBe(
+      "Approves the merge. Home merges it at the exact commit that was checked.",
+    );
   });
 
   test("after one is acted on, focus is on the next card, the last one, or the heading", () => {

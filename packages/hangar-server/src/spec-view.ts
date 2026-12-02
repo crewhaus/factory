@@ -19,15 +19,15 @@
  * badges unreachable for every valid spec. Each badge therefore carries the
  * parent block it may nest under, and the scan looks in both places.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { type SpecHeader, readSpecHeader } from "@crewhaus/harness-inventory";
 import { readBundleStamp, resolveBundle } from "@crewhaus/harness-supervisor";
 import { type SupportStatus, featureSupport } from "@crewhaus/ir/support";
 import { parseSpecIssues } from "@crewhaus/spec";
 import { mergedSpawnEnv } from "./env-file";
 import { maskSpecYaml } from "./mask";
+import { resolveContained } from "./safety";
 import { withoutTrailingComment } from "./spec-lines";
+import { readSpecFile } from "./spec-read";
 
 /** The M1 capability-badge set (presence of the spec block that declares it). */
 export const BADGE_KEYS = [
@@ -220,15 +220,9 @@ export function specView(
   harnessDir: string,
   baseEnv: Readonly<Record<string, string | undefined>>,
 ): SpecView {
-  const specPath = join(harnessDir, "crewhaus.yaml");
-  let yamlText: string | undefined;
-  if (existsSync(specPath)) {
-    try {
-      yamlText = readFileSync(specPath, "utf8");
-    } catch {
-      yamlText = undefined;
-    }
-  }
+  // Read as every spec view reads it: a regular file only, never waiting, never torn.
+  const specPath = resolveContained(harnessDir, "crewhaus.yaml");
+  const yamlText = specPath === undefined ? undefined : readSpecFile(specPath);
   const header: SpecHeader = yamlText !== undefined ? readSpecHeader(yamlText) : {};
   let issues: SpecIssue[] = [];
   if (yamlText !== undefined) {

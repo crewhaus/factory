@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { DISPLAY_CONTROL_SOURCE } from "@crewhaus/tool-categories";
 import { stringify } from "yaml";
 import { NOT_IN_A_PATTERN_RE, authorityIssues, decisionsIssues } from "./blocks/authority";
+import { delegationIssues } from "./blocks/delegation";
 import { DELTA_090_ISSUES, isAuthorityDestination, parseSpec } from "./index";
 
 const CLI = {
@@ -226,6 +227,35 @@ describe("permissions.decisions", () => {
     ).toBe("");
   });
 
+  test("a ship decision's fallback lands inside the seven days it is kept", () => {
+    const said = "a ship decision waits at most 7 days; shorten the deadline or drop if_unanswered";
+    for (const deadline of ["7d", "10d", "168h"]) {
+      expect(
+        refusal({ decisions: { per_class: { ship: { deadline, if_unanswered: "pause-lane" } } } }),
+      ).toContain(said);
+      expect(refusal({ decisions: { deadline, if_unanswered: "deny" } })).toContain(said);
+    }
+    // Shorter, or with no fallback, a deadline is kept as it is.
+    expect(
+      refusal({ decisions: { per_class: { ship: { deadline: "6d", if_unanswered: "deny" } } } }),
+    ).toBe("");
+    expect(refusal({ decisions: { per_class: { ship: { deadline: "10d" } } } })).toBe("");
+    // Another class's longer deadline is not a ship decision's.
+    expect(
+      refusal({ decisions: { per_class: { draft: { deadline: "10d", if_unanswered: "deny" } } } }),
+    ).toBe("");
+    // A ship row's own short deadline wins over a long one above it.
+    expect(
+      refusal({
+        decisions: {
+          deadline: "10d",
+          if_unanswered: "deny",
+          per_class: { ship: { deadline: "4h" } },
+        },
+      }),
+    ).toBe("");
+  });
+
   test("escalation comes before the deadline it sits under", () => {
     expect(
       refusal({ decisions: { deadline: "4h", escalate: { after: "4h", to: "owner" } } }),
@@ -258,8 +288,9 @@ describe("permissions.decisions", () => {
 });
 
 describe("the cross-field checks", () => {
-  test("are appended after every older one, authority then decisions", () => {
-    expect(DELTA_090_ISSUES.indexOf(authorityIssues)).toBe(DELTA_090_ISSUES.length - 2);
-    expect(DELTA_090_ISSUES.indexOf(decisionsIssues)).toBe(DELTA_090_ISSUES.length - 1);
+  test("are appended after every older one, authority then decisions, then the delegation ceiling", () => {
+    expect(DELTA_090_ISSUES.indexOf(authorityIssues)).toBe(DELTA_090_ISSUES.length - 3);
+    expect(DELTA_090_ISSUES.indexOf(decisionsIssues)).toBe(DELTA_090_ISSUES.length - 2);
+    expect(DELTA_090_ISSUES.indexOf(delegationIssues)).toBe(DELTA_090_ISSUES.length - 1);
   });
 });

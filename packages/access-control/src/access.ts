@@ -20,7 +20,7 @@ import {
   parseLinkSubject,
 } from "@crewhaus/control-contract";
 import {
-  appendClaim,
+  appendClaimLocked,
   ensureDigestKey,
   keyedDigest,
   readDigestKey,
@@ -613,7 +613,13 @@ export type RedeemRefusalCode =
 
 export type RedeemAnswer =
   | { readonly ok: true; readonly invite: InviteView; readonly epoch: number }
-  | { readonly ok: false; readonly code: RedeemRefusalCode; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly code: RedeemRefusalCode;
+      readonly reason: string;
+      /** Set when the invite was spent before the refusal: it cannot be used again. */
+      readonly spent?: true;
+    };
 
 export type RedeemOptions = {
   readonly now?: () => number;
@@ -630,7 +636,10 @@ const REDEEM_REASONS: Readonly<Record<RedeemRefusalCode, string>> = Object.freez
   "io-error": "The invite could not be redeemed.",
 });
 
-function redeemRefusal(code: RedeemRefusalCode, detail?: string): RedeemAnswer {
+/** A redeem that did not spend for this caller. */
+export type RedeemRefused = Extract<RedeemAnswer, { readonly ok: false }>;
+
+function redeemRefusal(code: RedeemRefusalCode, detail?: string): RedeemRefused {
   return {
     ok: false,
     code,
@@ -644,19 +653,74 @@ function redeemRefusal(code: RedeemRefusalCode, detail?: string): RedeemAnswer {
  * `ok: true` may act on it. It creates no member and issues nothing; accepting an invite
  * (a member, a grant, a device, a session) is the caller's.
  *
- * First consumer: the sign-in handle's `acceptInvite`.
+ * The access lock is taken once, for the claim and the revision it moves. A lock that
+ * cannot be taken in time is met before anything is claimed: the answer is `io-error`, and
+ * the same code can be tried again.
+ *
+ * First consumer: a caller that spends a code without joining. The sign-in handle's
+ * `acceptInvite` spends through {@link redeemInviteLocked}, under the one lock it holds
+ * for the whole join.
  */
 export async function redeemInvite(
   hangarRoot: string,
   code: string,
   options: RedeemOptions = {},
 ): Promise<RedeemAnswer> {
-  const now = (options.now ?? Date.now)();
+  const early = redeemPrecheck(hangarRoot, code, options);
+  if (early !== undefined) return early;
+  try {
+    const locked = await withLedgerLock(accessLedger(hangarRoot, "invites"), () =>
+      redeemInviteLocked(hangarRoot, code, options),
+    );
+    return "path" in locked ? redeemRefusal("io-error", locked.reason) : locked;
+  } catch {
+    return redeemRefusal("io-error", "The access records are busy; nothing was spent.");
+  }
+}
+
+/**
+ * What can be refused before the access lock is taken, so a refused code creates nothing:
+ * the lock lives inside `access/`. `undefined` when the code may be tried under the lock.
+ */
+export function redeemPrecheck(
+  hangarRoot: string,
+  code: string,
+  options: RedeemOptions = {},
+): RedeemRefused | undefined {
+  const shape = codeRefusal(code, options);
+  if (shape !== undefined) return shape;
+  const read = loadAccessSnapshot(hangarRoot);
+  if (read.state === "unreadable") return redeemRefusal("unreadable");
+  if (read.state === "absent") return redeemRefusal("unknown");
+  return undefined;
+}
+
+function codeRefusal(code: string, options: RedeemOptions): RedeemRefused | undefined {
   if (typeof code !== "string" || !ISSUED_SECRET_RES.invite.test(code))
     return redeemRefusal("unknown");
   if (options.principal !== undefined && !isId("prn", options.principal)) {
     return redeemRefusal("unknown");
   }
+  return undefined;
+}
+
+/**
+ * {@link redeemInvite} for a caller that already holds the access lock (any access ledger's
+ * lock: they share one). Every check runs on the records as they are under that lock; the
+ * claim decides; the revision moves under the same hold. A refusal after the claim was won
+ * carries `spent: true`. Calling it without the lock is a caller's bug: nothing here takes it.
+ *
+ * First consumer: the sign-in handle's `acceptInvite`, which writes the member, the grant
+ * and the session under the same hold.
+ */
+export async function redeemInviteLocked(
+  hangarRoot: string,
+  code: string,
+  options: RedeemOptions = {},
+): Promise<RedeemAnswer> {
+  const shape = codeRefusal(code, options);
+  if (shape !== undefined) return shape;
+  const now = (options.now ?? Date.now)();
   const read = loadAccessSnapshot(hangarRoot);
   if (read.state === "unreadable") return redeemRefusal("unreadable");
   if (read.state === "absent") return redeemRefusal("unknown");
@@ -678,22 +742,27 @@ export async function redeemInvite(
     by,
     ...(options.principal !== undefined ? { principal: options.principal } : {}),
   };
-  const ledger = accessLedger(hangarRoot, "invites");
-  // appendClaim takes the access lock itself: no lock is held here.
-  const claimed = await appendClaim(ledger, { claim: inviteEndClaim(invite.id), record: row });
+  const claimed = await appendClaimLocked(accessLedger(hangarRoot, "invites"), {
+    claim: inviteEndClaim(invite.id),
+    record: row,
+  });
   if (!claimed.ok) return redeemRefusal("io-error", claimed.reason);
   if (!claimed.won) {
     return redeemRefusal(claimed.winner.record["state"] === "revoked" ? "revoked" : "consumed");
   }
-  const bumped = await withLedgerLock(ledger, () => {
-    const revision = readRevision(hangarRoot);
-    if (revision.state === "unreadable") return { ok: false as const, reason: revision.reason };
-    const epoch = (revision.state === "present" ? revision.value.epoch : 0) + 1;
-    const written = writeRevision(hangarRoot, epoch, at);
-    return written.ok ? { ok: true as const, epoch } : written;
+  // From here the invite is spent: a refusal says so.
+  const spent = (reason: string): RedeemRefused => ({
+    ok: false,
+    code: "io-error",
+    reason: `${REDEEM_REASONS["io-error"]} ${reason}`,
+    spent: true,
   });
-  if (!bumped.ok) return redeemRefusal("io-error", bumped.reason);
-  return { ok: true, invite: inviteView(row, now), epoch: bumped.epoch };
+  const revision = readRevision(hangarRoot);
+  if (revision.state === "unreadable") return spent(revision.reason);
+  const epoch = (revision.state === "present" ? revision.value.epoch : 0) + 1;
+  const written = writeRevision(hangarRoot, epoch, at);
+  if (!written.ok) return spent(written.reason);
+  return { ok: true, invite: inviteView(row, now), epoch };
 }
 
 // ---------------------------------------------------------------------------

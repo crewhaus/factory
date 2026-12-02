@@ -176,15 +176,17 @@ export class ClaudeMutationProvider implements MutationProvider {
     // whatever was consumed (the model DID run) so spend is accounted.
     let callUsage: ProviderMutation["usage"];
     let rawText: string | undefined;
+    // Whether the model call was made: from then on a failure is not free.
+    let sent = false;
     try {
-      const final = await collectFinalMessage(
-        this.adapter.stream({
-          model: this.model,
-          system: [{ type: "text", text: this.systemBlock }],
-          messages: [{ role: "user", content: userMessage }],
-          maxTokens: this.maxTokens,
-        }),
-      );
+      const stream = this.adapter.stream({
+        model: this.model,
+        system: [{ type: "text", text: this.systemBlock }],
+        messages: [{ role: "user", content: userMessage }],
+        maxTokens: this.maxTokens,
+      });
+      sent = true;
+      const final = await collectFinalMessage(stream);
       callUsage = {
         input: final.usage.input,
         output: final.usage.output,
@@ -195,8 +197,9 @@ export class ClaudeMutationProvider implements MutationProvider {
       // Mutator unavailability is not fatal — fall back to current best.
       // The orchestrator's outer loop will record a degenerate iteration
       // (score unchanged) and the search continues. No usage is available
-      // on a stream error (the call did not complete), so spend is zero.
-      return this.fallback(state, `model error: ${(err as Error).message}`);
+      // on a stream error (the call did not complete); a call that was sent
+      // is flagged `failed`, so a cost gate counts it at its reserved worst case.
+      return this.fallback(state, `model error: ${(err as Error).message}`, undefined, sent);
     }
     if (rawText === undefined) {
       return this.fallback(state, "model returned no text block", callUsage);
@@ -306,19 +309,22 @@ export class ClaudeMutationProvider implements MutationProvider {
    * iteration. The orchestrator logs the fallback reason. When the
    * model DID round-trip (returned text/JSON that turned out unusable),
    * the `usage` actually consumed is forwarded so the cost-gate still
-   * accounts for the spend; a stream error (no completed call) passes
-   * no usage and is therefore charged zero.
+   * accounts for the spend. A stream error has no usage: when the call
+   * was sent, `failed` marks it, and a cost gate counts it at its
+   * reserved worst case; a call never made costs nothing.
    */
   private fallback(
     state: OptimizerState,
     reason: string,
     usage?: ProviderMutation["usage"],
+    failed = false,
   ): ProviderMutation {
     return {
       prompt: state.best.prompt,
       mutations: [],
       rationale: `claude-fallback: ${reason}`,
       ...(usage !== undefined ? { usage } : {}),
+      ...(failed && usage === undefined ? { failed: true as const } : {}),
     };
   }
 }

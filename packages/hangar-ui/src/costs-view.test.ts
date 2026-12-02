@@ -10,6 +10,7 @@ import {
   PRICE_AUDIT_VERB,
   UNPRICED_COST,
   dayRow,
+  modelCostText,
   totalText,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/costs.js";
@@ -45,5 +46,19 @@ describe("unknown cost in the costs view", () => {
     expect(PRICE_AUDIT_VERB).toBe("crewhaus models audit");
     expect(SOURCE).toContain("UNPRICED_COST");
     expect(SOURCE).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+  });
+
+  test("a model's cost: unknown only when every call had no price, a floor when some did", () => {
+    const row = { modelId: "m", provider: "p", calls: 3, usdMicros: 1_200_000 };
+    expect(modelCostText(row)).toBe("$1.20");
+    expect(modelCostText({ ...row, unpricedCalls: 1 })).toBe(
+      "$1.20 + unknown (1 call had no price)",
+    );
+    expect(modelCostText({ ...row, unpricedCalls: 2 })).toBe(
+      "$1.20 + unknown (2 calls had no price)",
+    );
+    expect(modelCostText({ ...row, usdMicros: 0, unpricedCalls: 3 })).toBe(UNPRICED_COST);
+    // The verb that lists models with no price stays beside any unknown part.
+    expect(SOURCE).toContain("m.unpricedCalls > 0");
   });
 });

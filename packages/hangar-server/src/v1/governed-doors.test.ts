@@ -114,7 +114,8 @@ async function governed() {
   };
   const mergeItem = () =>
     itemFor(
-      (i) => i["kind"] === "decision" && (i["source"] as Record<string, unknown>)?.["id"] === MERGE,
+      (i) =>
+        i["kind"] === "merge-ready" && (i["source"] as Record<string, unknown>)?.["id"] === MERGE,
     );
   const askItem = () =>
     itemFor(
@@ -161,7 +162,7 @@ describe("the inbox decides a merge by Home's records", () => {
       const ref = await g.mergeItem();
       g[change]();
       const before = receiptLines(g.h.dir).length;
-      const res = await g.act(ref, "resolve", { choice: "grant" }, sam.secret);
+      const res = await g.act(ref, "resolve", { choice: "merge" }, sam.secret);
       expect(res.status).toBe(403);
       expect(reasonOf(res.body)).toBe("class");
       expect(await g.mergeState()).toBe("pending");
@@ -185,7 +186,7 @@ describe("the inbox decides a merge by Home's records", () => {
     const ref = await g.mergeItem();
     g.remove();
     const before = receiptLines(g.h.dir).length;
-    const res = await g.act(ref, "resolve", { choice: "grant" });
+    const res = await g.act(ref, "resolve", { choice: "merge" });
     expect(res.status).toBe(409);
     expect(reasonOf(res.body)).toBe("approvers_unsynced");
     expect(JSON.stringify(res.body)).toContain("crewhaus access sync");

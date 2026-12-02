@@ -5776,7 +5776,7 @@
         "voice": {
           "status": "unwired",
           "code": "accepted-but-unwired",
-          "reason": "permissions is accepted on the voice shape but its emitter does not wire it yet — the realtime voice loop does not register a tool catalog, so no tool call reaches the rules",
+          "reason": "permissions.delegation.max_days is accepted on the voice shape but its emitter does not wire it yet — no delegated action reaches this shape: it opens no pull request a rule could merge",
           "since": "0.9.0"
         },
         "browser": {
@@ -5792,13 +5792,650 @@
         "onchain": {
           "status": "unwired",
           "code": "accepted-but-unwired",
-          "reason": "permissions is accepted on the onchain shape but its emitter does not wire it yet — the onchain daemon runs no agent loop yet, so no tool call reaches the rules",
+          "reason": "permissions.delegation.max_days is accepted on the onchain shape but its emitter does not wire it yet — no delegated action reaches this shape: it opens no pull request a rule could merge",
           "since": "0.9.0"
         },
         "onchain-game": {
           "status": "unwired",
           "code": "accepted-but-unwired",
-          "reason": "permissions is accepted on the onchain-game shape but its emitter does not wire it yet — the onchain-game daemon runs no agent loop yet, so no tool call reaches the rules",
+          "reason": "permissions.delegation.max_days is accepted on the onchain-game shape but its emitter does not wire it yet — no delegated action reaches this shape: it opens no pull request a rule could merge",
+          "since": "0.9.0"
+        }
+      }
+    },
+    "permissions.delegation.merge.repositories": {
+      "kind": "toolchain",
+      "at": ["permissions.delegation.merge.repositories"],
+      "cells": {
+        "cli": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "cli@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "workflow": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "workflow@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "channel": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "graph": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "graph@cf-worker": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "managed": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "pipeline": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "crew": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "research": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "batch": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "voice": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "browser": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "eval": {
+          "status": "rejected",
+          "reason": "eval harnesses do not accept this setting",
+          "since": "0.9.0"
+        },
+        "onchain": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "onchain-game": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        }
+      }
+    },
+    "permissions.delegation.merge.method": {
+      "kind": "toolchain",
+      "at": ["permissions.delegation.merge.method"],
+      "cells": {
+        "cli": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "cli@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "workflow": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "workflow@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "channel": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "graph": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "graph@cf-worker": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "managed": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "pipeline": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "crew": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "research": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "batch": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "voice": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "browser": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "eval": {
+          "status": "rejected",
+          "reason": "eval harnesses do not accept this setting",
+          "since": "0.9.0"
+        },
+        "onchain": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "onchain-game": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        }
+      }
+    },
+    "permissions.delegation.merge.max_files": {
+      "kind": "toolchain",
+      "at": ["permissions.delegation.merge.max_files"],
+      "cells": {
+        "cli": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "cli@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "workflow": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "workflow@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "channel": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "graph": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "graph@cf-worker": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "managed": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "pipeline": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "crew": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "research": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "batch": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "voice": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "browser": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "eval": {
+          "status": "rejected",
+          "reason": "eval harnesses do not accept this setting",
+          "since": "0.9.0"
+        },
+        "onchain": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "onchain-game": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        }
+      }
+    },
+    "permissions.delegation.merge.max_lines": {
+      "kind": "toolchain",
+      "at": ["permissions.delegation.merge.max_lines"],
+      "cells": {
+        "cli": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "cli@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "workflow": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "workflow@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "channel": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "graph": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "graph@cf-worker": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "managed": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "pipeline": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "crew": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "research": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "batch": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "voice": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "browser": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "eval": {
+          "status": "rejected",
+          "reason": "eval harnesses do not accept this setting",
+          "since": "0.9.0"
+        },
+        "onchain": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "onchain-game": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        }
+      }
+    },
+    "permissions.delegation.merge.protected_paths": {
+      "kind": "toolchain",
+      "at": ["permissions.delegation.merge.protected_paths"],
+      "cells": {
+        "cli": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "cli@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "workflow": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "workflow@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "channel": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "graph": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "graph@cf-worker": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "managed": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "pipeline": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "crew": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "research": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "batch": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "voice": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "browser": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "eval": {
+          "status": "rejected",
+          "reason": "eval harnesses do not accept this setting",
+          "since": "0.9.0"
+        },
+        "onchain": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "onchain-game": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        }
+      }
+    },
+    "permissions.delegation.merge.held_out_checks": {
+      "kind": "toolchain",
+      "at": ["permissions.delegation.merge.held_out_checks"],
+      "cells": {
+        "cli": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "cli@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "workflow": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "workflow@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "channel": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "graph": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "graph@cf-worker": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "managed": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "pipeline": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "crew": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "research": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "batch": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "voice": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "browser": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "eval": {
+          "status": "rejected",
+          "reason": "eval harnesses do not accept this setting",
+          "since": "0.9.0"
+        },
+        "onchain": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "onchain-game": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        }
+      }
+    },
+    "permissions.delegation.merge.watch": {
+      "kind": "toolchain",
+      "at": ["permissions.delegation.merge.watch"],
+      "cells": {
+        "cli": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "cli@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "workflow": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "workflow@cf-worker": {
+          "status": "wired",
+          "via": ["construction"],
+          "since": "0.9.0"
+        },
+        "channel": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "graph": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "graph@cf-worker": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "managed": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "pipeline": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "crew": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "research": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "batch": {
+          "status": "wired",
+          "via": ["toolchain"],
+          "since": "0.9.0"
+        },
+        "voice": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "browser": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "eval": {
+          "status": "rejected",
+          "reason": "eval harnesses do not accept this setting",
+          "since": "0.9.0"
+        },
+        "onchain": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
+          "since": "0.9.0"
+        },
+        "onchain-game": {
+          "status": "rejected",
+          "reason": "permissions.delegation.merge.repositories names app, which repositories does not declare: a delegated merge needs a hosted repository.",
           "since": "0.9.0"
         }
       }

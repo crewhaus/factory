@@ -49,6 +49,7 @@ import {
   type Projection,
   type RunHome,
   currentLocalIdentity,
+  mergeItemOf,
   readModel,
   readStoredActor,
 } from "@crewhaus/control-service";
@@ -197,7 +198,14 @@ function readerOf(
   const hangarRoot = resolveHangarRoot(env);
   const byDir = new Map(harnesses.map((h) => [h.dir, h.id]));
   const envFacts = harnessEnvFacts(env);
-  const facts = withAdvisorSnapshots(envFacts, hangarRoot, (dir) => byDir.get(dir));
+  const facts = {
+    ...withAdvisorSnapshots(envFacts, hangarRoot, (dir) => byDir.get(dir)),
+    // A merge decision's pull request and repository, from the harness's own records.
+    mergeItem: (dir: string, ref: string) => {
+      const item = mergeItemOf(dir, ref);
+      return item === undefined ? undefined : { pr: item.pr, binding: item.binding.name };
+    },
+  };
   return {
     hangarRoot,
     facts,

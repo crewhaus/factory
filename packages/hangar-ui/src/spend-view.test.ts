@@ -24,8 +24,13 @@ import {
 } from "../assets/js/views/access.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { controlsModel, receiptWords } from "../assets/js/views/harness-controls.js";
-// @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { spendRowModel, spendTotalLine } from "../assets/js/views/spend.js";
+import {
+  SPEND_LIMITS_UNREAD,
+  SPEND_UNTRACKED,
+  spendRowModel,
+  spendTotalLine,
+  // @ts-expect-error — hand-written browser JS, typed as text for the embed map
+} from "../assets/js/views/spend.js";
 
 const ROW = {
   harness: "hrn_000000000000000a",
@@ -60,6 +65,55 @@ describe("the Spend view", () => {
     const m = spendRowModel({ ...ROW, spentUsdMicros: 0, unknownCalls: 3 });
     expect(m.unknown).toBe("+ cost unknown for 3 calls");
     expect(spendRowModel({ ...ROW, unknownCalls: 1 }).unknown).toBe("+ cost unknown for 1 call");
+  });
+
+  test("a row with unknown cost or a capped read is a floor, within its limit only so far", () => {
+    for (const over of [{ unknownCalls: 2 }, { truncated: true }]) {
+      const m = spendRowModel({ ...ROW, ...over });
+      expect([m.spent, m.status]).toEqual([
+        "at least $2.50",
+        "Within its limit so far (some cost unknown)",
+      ]);
+    }
+    // A used-up limit still says it is waiting.
+    const usedUp = spendRowModel({ ...ROW, unknownCalls: 2, exhausted: true });
+    expect(usedUp.spent).toBe("at least $2.50");
+    expect(usedUp.status).toBe("Waiting for budget until 1 Dec");
+  });
+
+  test("every settled call unpriced reads Not known, never $0", () => {
+    const m = spendRowModel({ ...ROW, spentUsdMicros: 0, unknownCalls: 3 });
+    expect(m.spent).toBe("Not known");
+    expect(m.unknown).toBe("+ cost unknown for 3 calls");
+    expect(JSON.stringify(m)).not.toContain("$0.00");
+    // A capped read with no unknown calls keeps its read amount, as a floor.
+    expect(spendRowModel({ ...ROW, spentUsdMicros: 0, truncated: true }).spent).toBe(
+      "at least $0.00",
+    );
+  });
+
+  test("no limit counted says untracked only when it knows", () => {
+    const zero = {
+      harnesses: 0,
+      capUsdMicros: 0,
+      spentUsdMicros: 0,
+      reservedUsdMicros: 0,
+      unknownCalls: 0,
+    };
+    expect(SPEND_LIMITS_UNREAD).toBe("Some spending limits could not be read.");
+    expect(spendTotalLine({ ...zero, lowerBound: true }, 2)).toBe(SPEND_LIMITS_UNREAD);
+    expect(
+      spendTotalLine(zero, 2, [
+        { harness: "hrn_000000000000000b", present: false, why: "no_period" },
+        { harness: "hrn_000000000000000c", present: false, why: "spec_unreadable" },
+      ]),
+    ).toBe(SPEND_LIMITS_UNREAD);
+    expect(
+      spendTotalLine(zero, 2, [
+        { harness: "hrn_000000000000000b", present: false, why: "no_period" },
+        { harness: "hrn_000000000000000c", present: false, why: "no_period" },
+      ]),
+    ).toBe(SPEND_UNTRACKED);
   });
 
   test("a used-up limit is waiting for budget until it renews", () => {
@@ -135,6 +189,30 @@ describe("the Spend view", () => {
         1,
       ),
     ).toBe("This period: $0.00 of $1.00 spent.");
+  });
+
+  test("when every settled call was unpriced, the total and the row both say not known, never $0", () => {
+    const row = { ...ROW, capUsdMicros: 5_000_000, spentUsdMicros: 0, unknownCalls: 3 };
+    const totals = {
+      harnesses: 1,
+      capUsdMicros: 5_000_000,
+      spentUsdMicros: 0,
+      reservedUsdMicros: 0,
+      unknownCalls: 3,
+      lowerBound: true,
+    };
+    const line = String(spendTotalLine(totals, 1, [row]));
+    expect(line).toBe("This period: spending not known against $5.00 (cost unknown for 3 calls).");
+    expect(line).not.toContain("$0.00");
+    expect(spendRowModel(row).spent).toBe("Not known");
+    // Across several harnesses, scoped the same way, and one call is singular.
+    expect(spendTotalLine({ ...totals, harnesses: 2, unknownCalls: 1 }, 3)).toBe(
+      "This period, across the 2 harnesses with a limit: spending not known against $5.00 (cost unknown for 1 call).",
+    );
+    // A capped read with no unknown calls keeps its read amount, as the row does.
+    expect(spendTotalLine({ ...totals, unknownCalls: 0 }, 1)).toBe(
+      "This period: at least $0.00 of $5.00 spent.",
+    );
   });
 });
 

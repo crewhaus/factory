@@ -53,10 +53,13 @@ import {
  */
 import {
   BASELINES_FILENAME,
+  BASELINE_MOVES_FILENAME,
+  BASELINE_MOVE_REASONS,
   type BaselineLineage,
   DEFAULT_EVALS_DIR,
   INDEX_FILENAME,
   type RunIndexEntry,
+  appendBaselineMove,
   lookupBaseline,
 } from "@crewhaus/eval-report";
 import type { EvalRoutingMode } from "@crewhaus/eval-runner";
@@ -606,7 +609,7 @@ const evalBaselinePinSchema = z.object({
   action: z
     .enum(["show", "set", "clear"])
     .describe(
-      "show the pin, or move it to a run measured like it; clear only reports a lineage with no pin — a pinned baseline is never removed here",
+      "show the pin; set moves it to a run measured like it; clear removes a pin that lists no protected criterion. Every move and clear is recorded with its reason",
     ),
   spec: z.string().min(1).describe("the spec name the lineage is keyed on"),
   dataset: z.string().min(1).describe("the dataset name the lineage is keyed on"),
@@ -616,6 +619,10 @@ const evalBaselinePinSchema = z.object({
     .optional()
     .describe('how the runs routed: "static", "as-declared" or "candidate:<arm>"'),
   runId: z.string().optional().describe("for set: the recorded run to pin"),
+  reason: z
+    .enum(BASELINE_MOVE_REASONS)
+    .optional()
+    .describe("why the pin moves or is cleared, recorded with the move (default manual)"),
   evalsDir: z.string().optional().describe(`defaults to ${DEFAULT_EVALS_DIR}`),
   dryRun: z
     .boolean()
@@ -631,12 +638,12 @@ export const evalBaselinePin: RegisteredTool = buildTool({
     { field: "dataset", kind: "id", within: "spec" },
   ],
   description:
-    "Show the pinned baseline run a lineage's regression gate compares against, or move it to another run measured the same way. Use to check what a lineage is being held to — including the case that matters most, a lineage with NO pin, where the gate passes because there is nothing to fail against. A pinned baseline is never removed here and is never moved onto a run measured differently: that re-anchor is a person's, with `crewhaus eval --rebaseline --reason <code>`. The lineage comes from the run's own recorded columns, so pinning can never drop one arm's run onto another arm's key; a partial, budget-aborted run is refused outright; and dryRun runs the same checks and reports the exact pin it would write.",
+    "Show the pinned baseline run a lineage's regression gate compares against, move it to another run measured the same way, or clear it. Use to check what a lineage is being held to — including the case that matters most, a lineage with NO pin, where the gate passes because there is nothing to fail against. A pin moves only onto a run measured like it and never over a protected criterion (a pin that lists one is never cleared here either); a re-anchor across measuring instruments is a person's, with `crewhaus eval --rebaseline --reason <code>`. Each move and clear is recorded with its run, session and reason, and shown in Home's Quality section. The lineage comes from the run's own recorded columns, so pinning can never drop one arm's run onto another arm's key; a partial, budget-aborted run is refused outright; and dryRun runs the same checks and reports the exact pin it would write.",
   inputSchema: evalBaselinePinSchema,
   readOnly: false,
   destructive: true,
   concurrencySafe: false,
-  execute: async (input) => {
+  execute: async (input, ctx) => {
     const routing = parseRouting(input.routing);
     if (!routing.ok) return refusal(routing);
     const lineage = lineageOf({
@@ -677,12 +684,33 @@ export const evalBaselinePin: RegisteredTool = buildTool({
       ...(row !== undefined ? { row } : {}),
       evalsDir: index.value.dir,
       pinsLinked: pins.value.linked,
+      entries: index.value.entries,
     });
     if (!plan.ok) return refusal(plan);
 
     const dryRun = input.dryRun === true;
     const committed = plan.value.changes && !dryRun && input.action !== "show";
     if (committed) {
+      // The move is recorded before the pin is written, so no pin moves unrecorded.
+      const run = ctx?.runContext?.runId;
+      const session = ctx?.runContext?.sessionId;
+      const recorded = appendBaselineMove(index.value.dir.real, {
+        v: 1,
+        ts: new Date().toISOString(),
+        lineage: plan.value.key,
+        from: plan.value.previous?.runId ?? null,
+        to: input.action === "set" ? (plan.value.next?.runId ?? null) : null,
+        reason: input.reason ?? "manual",
+        cmd: "EvalBaselinePin",
+        ...(typeof run === "string" && run !== "" ? { run } : {}),
+        ...(typeof session === "string" && session !== "" ? { session } : {}),
+      });
+      if (!recorded.ok) {
+        return refusal({
+          code: "refused",
+          message: `the move could not be recorded in ${renderPath(dirRel)}/${BASELINE_MOVES_FILENAME} (${recorded.reason}), so the pin was not written`,
+        });
+      }
       const wrote = commitPin("EvalBaselinePin", plan.value, index.value.dir, dirRel, row);
       if (!wrote.ok) return refusal(wrote);
     }

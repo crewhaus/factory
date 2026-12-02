@@ -2,9 +2,14 @@
  * Charts a screen reader can read. The picture is decoration (`aria-hidden`
  * SVG); the data is the `<figcaption>` summary sentence and a data table in
  * a `<details>` beside it. A value the console could not obtain is
- * "unknown": it gets no bar, and it never reads as zero. A value with an
- * unknown part (`unknownPart: true`, a day whose spend includes calls with no
- * price) keeps its bar, marked with a dashed cap, and reads "… + unknown".
+ * "unknown": it gets no bar, only a dashed placeholder at the baseline in its
+ * slot, and it never reads as zero; a chart whose every value is unknown still
+ * draws its placeholders. A value with an unknown part (`unknownPart: true`, a
+ * day whose spend includes calls with no price) keeps its bar, marked with a
+ * dashed cap that always sits wholly above the bar: when any value has an
+ * unknown part, the bars are drawn into a frame `MARK_H + 1` shorter, at its
+ * foot, leaving the cap its headroom. With no such value the geometry is
+ * unchanged.
  *
  * {@link chartModel} decides everything and is pure, so the summary, the
  * table and the "unknown" rule are unit tests. The geometry comes from the
@@ -20,6 +25,12 @@ export const UNKNOWN = "unknown";
 
 const isKnown = (value) => typeof value === "number" && Number.isFinite(value);
 
+/** The height of a dashed cap or placeholder; a cap sits one unit above its bar. */
+const MARK_H = 4;
+/** The gap between bar slots, as `barRects` draws them. */
+const GAP = 3;
+const round = (x) => Math.round(x * 100) / 100;
+
 /**
  * `{ kind: "bars" | "line", title, rows: [{ label, value, unknownPart? }],
  *    format, scale, noun, width, height }` → the chart's model.
@@ -30,8 +41,10 @@ const isKnown = (value) => typeof value === "number" && Number.isFinite(value);
  *   noun          — what one row is ("day", "run"), for the summary
  *
  * Returns { kind, title, summary, rows: [{ label, text, known }], bars,
- * marks, path, width, height }. `bars` holds one rect per KNOWN value only;
- * `marks` holds one dashed cap per bar whose value has an unknown part.
+ * marks, placeholders, path, width, height }. `bars` holds one rect per KNOWN
+ * value only; `marks` holds one dashed cap per bar whose value has an unknown
+ * part, with `mark.y + mark.h <= bar.y`; `placeholders` holds one dashed stub
+ * at the baseline per UNKNOWN value of a `bars` chart.
  */
 export function chartModel(opts) {
   const o = opts && typeof opts === "object" ? opts : {};
@@ -76,20 +89,22 @@ export function chartModel(opts) {
   }
 
   let bars = [];
+  let placeholders = [];
   let path = "";
   if (kind === "bars") {
+    // Headroom for the caps: bars fill a frame MARK_H + 1 shorter, at its foot.
+    const headroom = rows.some((row) => row.partial) ? MARK_H + 1 : 0;
+    const frame = height - headroom;
+    const n = rows.length;
+    const barW = n === 0 ? 0 : (width - GAP * (n - 1)) / n;
     if (o.scale === "rate") {
-      const n = rows.length;
-      const gap = 3;
-      const barW = n === 0 ? 0 : (width - gap * (n - 1)) / n;
-      const round = (x) => Math.round(x * 100) / 100;
       bars = rows.flatMap((row, i) => {
         if (!row.known) return [];
-        const h = Math.max(0.05, Math.min(1, row.value)) * (height - 1);
+        const h = Math.max(0.05, Math.min(1, row.value)) * (frame - 1);
         return [
           {
-            x: round(i * (barW + gap)),
-            y: round(height - h),
+            x: round(i * (barW + GAP)),
+            y: round(headroom + frame - h),
             w: round(barW),
             h: round(h),
             label: row.label,
@@ -100,10 +115,28 @@ export function chartModel(opts) {
       const rects = barRects(
         rows.map((row) => (row.known ? row.value : 0)),
         width,
-        height,
+        frame,
+        GAP,
       );
-      bars = rects.flatMap((rect, i) => (rows[i].known ? [{ ...rect, label: rows[i].label }] : []));
+      bars = rects.flatMap((rect, i) =>
+        rows[i].known ? [{ ...rect, y: round(rect.y + headroom), label: rows[i].label }] : [],
+      );
     }
+    // An unknown value draws a dashed stub at the baseline in its slot: the day
+    // is there, its value is not, and it never reads as a $0 bar.
+    placeholders = rows.flatMap((row, i) =>
+      row.known
+        ? []
+        : [
+            {
+              x: round(i * (barW + GAP)),
+              y: height - MARK_H,
+              w: round(barW),
+              h: MARK_H,
+              label: row.label,
+            },
+          ],
+    );
   } else {
     path = sparklinePath(
       known.map((row) => row.value),
@@ -116,8 +149,14 @@ export function chartModel(opts) {
   const partialLabels = new Set(rows.filter((row) => row.partial).map((row) => row.label));
   const marks = bars
     .filter((bar) => partialLabels.has(bar.label))
-    .map((bar) => ({ x: bar.x, y: Math.max(0, bar.y - 4), w: bar.w, h: 4, label: bar.label }));
-  return { kind, title, summary, rows, bars, marks, path, width, height };
+    .map((bar) => ({
+      x: bar.x,
+      y: round(bar.y - MARK_H - 1),
+      w: bar.w,
+      h: MARK_H,
+      label: bar.label,
+    }));
+  return { kind, title, summary, rows, bars, marks, placeholders, path, width, height };
 }
 
 function plural(noun, n) {
@@ -144,7 +183,7 @@ export function chart(model, opts = {}) {
             },
             [svgEl("path", { d: m.path, "stroke-width": "2" })],
           )
-      : m.bars.length === 0
+      : m.bars.length === 0 && (!Array.isArray(m.placeholders) || m.placeholders.length === 0)
         ? null
         : svgEl(
             "svg",
@@ -158,7 +197,10 @@ export function chart(model, opts = {}) {
               ...m.bars.map((b) =>
                 svgEl("rect", { x: b.x, y: b.y, width: b.w, height: b.h, rx: "1" }),
               ),
-              ...(Array.isArray(m.marks) ? m.marks : []).map((b) =>
+              ...[
+                ...(Array.isArray(m.marks) ? m.marks : []),
+                ...(Array.isArray(m.placeholders) ? m.placeholders : []),
+              ].map((b) =>
                 svgEl("rect", {
                   class: "chart-unknown",
                   x: b.x,

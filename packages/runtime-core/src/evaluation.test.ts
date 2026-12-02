@@ -545,6 +545,49 @@ describe("G02 — in-loop evaluation (singleTurn)", () => {
     expect(calls()).toBe(1);
     expect(evalEvents(events)).toHaveLength(0);
   });
+
+  test("a host stop while the model streams: a blocking gate ends the run as stopped, never with the partial answer", async () => {
+    const stop = new AbortController();
+    // Streams a partial answer, then waits for the stop and ends as an abort.
+    const adapter: ProviderAdapter = {
+      providerId: "anthropic",
+      features: ADAPTER_FEATURES,
+      estimateTokens: () => 0,
+      stream: (req) => {
+        const signal = req.signal;
+        return (async function* () {
+          yield { kind: "message_start", usage: { input: 10, output: 0 } } as StreamEvent;
+          yield {
+            kind: "content_block_start",
+            index: 0,
+            block: { type: "text", text: "" },
+          } as StreamEvent;
+          yield {
+            kind: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: "PARTIAL" },
+          } as StreamEvent;
+          await new Promise<never>((_, reject) => {
+            const abort = (): void =>
+              reject(Object.assign(new Error("Request was aborted."), { name: "AbortError" }));
+            if (signal === undefined) return;
+            if (signal.aborted) abort();
+            else signal.addEventListener("abort", abort, { once: true });
+            stop.abort();
+          });
+        })();
+      },
+    };
+    const gate = evalGate([0], { onFail: "halt" });
+    const { caught, result } = await runSingleTurnCollecting({
+      _adapter: adapter,
+      evaluation: gate.evaluation,
+      runContext: createRunContext({ abortSignal: stop.signal }),
+    });
+    expect(result).toBeUndefined();
+    expect(caught).toMatchObject({ name: "AbortError" });
+    expect(gate.calls()).toBe(0);
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -268,6 +268,9 @@ describe("ship and govern are a floor", () => {
       ["bun", "bun publish"],
       ["yarn npm", "yarn npm publish"],
       ["crewhaus deploy promote", "crewhaus deploy"],
+      ["crewhaus work", "crewhaus work merge"],
+      ["crewhaus work merge", "crewhaus work merge"],
+      ["crewhaus work revert wi_1", "crewhaus work revert"],
     ];
     for (const [prefix, family] of covered) {
       expect([prefix, shipCommandFamilyOf(prefix)]).toEqual([prefix, family]);
@@ -276,12 +279,53 @@ describe("ship and govern are a floor", () => {
       "git status",
       "gh pr create",
       "gh issue",
+      "crewhaus work list",
+      "crewhaus work publish",
       "bun test",
       "npm run",
       "make",
     ]) {
       expect([prefix, shipCommandFamilyOf(prefix)]).toEqual([prefix, undefined]);
     }
+  });
+
+  test("a person's merge and revert from the command line always ask, whatever a draft prefix lists", () => {
+    const expanded = expandAuthority(
+      {
+        preset: "operate",
+        classes: {
+          draft: {
+            policy: "auto",
+            commands: ["crewhaus work", "bun test"],
+            checks_on: "this-computer",
+          },
+        },
+      },
+      { tools: ["bash"] },
+    );
+    const allows = expanded.rules.filter((r) => r.type === "alwaysAllow").map((r) => r.pattern);
+    expect(allows.some((p) => p.startsWith("Bash(crewhaus"))).toBe(false);
+    const rules = {
+      ...emptyRuleSet,
+      yaml: expanded.rules.map((r) => ({
+        type: r.type,
+        pattern: r.pattern,
+        source: "yaml" as const,
+      })),
+    };
+    const decide = (command: string) =>
+      evaluateWithReason({ toolName: "Bash", input: { command } }, "default", rules).decision;
+    expect(decide("bun test foo")).toBe("allow");
+    for (const command of [
+      "gh pr merge 12",
+      "crewhaus deploy promote x",
+      "crewhaus work merge wi_01JAAAAAAAAAAAAAAAAAAAAAAA",
+      "crewhaus work revert wi_01JAAAAAAAAAAAAAAAAAAAAAAA",
+    ]) {
+      expect([command, decide(command)]).toEqual([command, "ask"]);
+    }
+    expect(generatedRuleClass("Bash(crewhaus work merge *)")).toBe("ship");
+    expect(generatedRuleClass("Bash(crewhaus work revert)")).toBe("ship");
   });
 
   test("a hand-built prefix that covers a ship family gets no allow", () => {

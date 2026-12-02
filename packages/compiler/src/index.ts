@@ -578,6 +578,10 @@ const DECISION_QUESTION_SHAPES: ReadonlyArray<Spec["target"]> = [
   "browser",
 ];
 
+/** Why a delegation ceiling does nothing on a shape no delegated action reaches. */
+const NO_DELEGATED_ACTION =
+  "no delegated action reaches this shape: it opens no pull request a rule could merge";
+
 /** The table with each such shape's `permissions.decisions.questions` row appended. */
 function withDecisionQuestionRows(
   table: Readonly<Partial<Record<Spec["target"], ReadonlyArray<UnwiredKey>>>>,
@@ -674,6 +678,7 @@ const ACCEPTED_BUT_UNWIRED: Readonly<Partial<Record<Spec["target"], ReadonlyArra
         "the realtime voice loop runs no recovery engine, so no failure is classified",
         "0.9.0",
       ),
+      unwired("permissions.delegation.max_days", "voice", NO_DELEGATED_ACTION, "0.9.0"),
       unwired(
         "permissions",
         "voice",
@@ -700,6 +705,7 @@ const ACCEPTED_BUT_UNWIRED: Readonly<Partial<Record<Spec["target"], ReadonlyArra
       unwired("tool_config", "onchain", "the onchain daemon runs no agent loop yet"),
       ...compactionRows("onchain", "the onchain daemon runs no agent loop yet"),
       unwired("failure_taxonomy", "onchain", "the onchain daemon runs no agent loop yet", "0.9.0"),
+      unwired("permissions.delegation.max_days", "onchain", NO_DELEGATED_ACTION, "0.9.0"),
       unwired(
         "permissions",
         "onchain",
@@ -728,6 +734,7 @@ const ACCEPTED_BUT_UNWIRED: Readonly<Partial<Record<Spec["target"], ReadonlyArra
         "the onchain-game daemon runs no agent loop yet",
         "0.9.0",
       ),
+      unwired("permissions.delegation.max_days", "onchain-game", NO_DELEGATED_ACTION, "0.9.0"),
       unwired(
         "permissions",
         "onchain-game",
@@ -1955,6 +1962,10 @@ export type CfWorkerEnforcedKey = {
   readonly refuse?: { readonly values: ReadonlyArray<string>; readonly reason: string };
 };
 
+/** Why a merge rule's ceiling is met on a Worker build: a Worker never merges. */
+const MERGE_CEILING_HOW =
+  "a worker never merges a pull request and opens none a rule could merge — merges are Home's, under a rule read from a local deployment record — so no merge rule applies there";
+
 /**
  * The allow-list of the edge gate: every leaf under a gated root that a
  * Cloudflare Worker build enforces, and how. A declared leaf with no row here
@@ -2171,6 +2182,41 @@ export const CF_WORKER_ENFORCED_KEYS: ReadonlyArray<CfWorkerEnforcedKey> = Objec
     path: "permissions.delegation.max_days",
     enforcedBy: "construction",
     how: "a worker applies no delegation rule — the ceiling bounds rules a local Home reads from its deployment record, and a worker refuses every call no alwaysAllow rule covers — so every ceiling is met",
+  },
+  {
+    path: "permissions.delegation.merge.repositories",
+    enforcedBy: "construction",
+    how: MERGE_CEILING_HOW,
+  },
+  {
+    path: "permissions.delegation.merge.method",
+    enforcedBy: "construction",
+    how: MERGE_CEILING_HOW,
+  },
+  {
+    path: "permissions.delegation.merge.max_files",
+    enforcedBy: "construction",
+    how: MERGE_CEILING_HOW,
+  },
+  {
+    path: "permissions.delegation.merge.max_lines",
+    enforcedBy: "construction",
+    how: MERGE_CEILING_HOW,
+  },
+  {
+    path: "permissions.delegation.merge.protected_paths",
+    enforcedBy: "construction",
+    how: MERGE_CEILING_HOW,
+  },
+  {
+    path: "permissions.delegation.merge.held_out_checks",
+    enforcedBy: "construction",
+    how: MERGE_CEILING_HOW,
+  },
+  {
+    path: "permissions.delegation.merge.watch",
+    enforcedBy: "construction",
+    how: MERGE_CEILING_HOW,
   },
   {
     path: "limits.max_tool_iterations",
@@ -2614,7 +2660,12 @@ function lowerPermissions(spec: SpecWithPermissions): IrPermissions {
     // the runtime resolves with `askMode ?? "pause"`. NOT optimizer-reachable
     // (a safety control, excluded from OPTIMIZABLE_PATHS at the spec layer).
     ...(p.ask_mode !== undefined ? { askMode: p.ask_mode } : {}),
-    ...lowerDelegation(p),
+    ...lowerDelegation(
+      p,
+      "repositories" in spec
+        ? (spec.repositories as Parameters<typeof lowerDelegation>[1])
+        : undefined,
+    ),
     rules: (p.rules ?? []).map(
       (r: { type: IrPermissions["rules"][number]["type"]; pattern: string }) => ({
         type: r.type,

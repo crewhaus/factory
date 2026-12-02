@@ -915,6 +915,197 @@ describe("the holdout's own isolation", () => {
   });
 });
 
+describe("a holdout verdict says what was checked", () => {
+  const STRICTER = `${GRADERS}  - name: brief
+    type: exact_match
+`;
+  async function gradersChange(dir: string) {
+    const created = await createChange({
+      harnessDir: dir,
+      kind: "graders",
+      source: "manual",
+      spec: "crewhaus.yaml",
+      graders: "eval/graders.yaml",
+      dataset: "registry:cases",
+      baseText: GRADERS,
+      candidateText: STRICTER,
+      actor: ACTOR,
+      now,
+    });
+    if (!created.ok) throw new Error(created.reason);
+    return created.row;
+  }
+  const recorded = () => ({ summary: run("run_rec", { c0: "pass" }), dir: "/runs/rec" });
+
+  test("a graders change reads no holdout: it records not-applicable and adopts with no flag", async () => {
+    // A holdout exists, and a regrade still never reads it.
+    const dir = await harness({ holdout: true });
+    const row = await gradersChange(dir);
+    const { runners, calls } = fakeRunners((_l, a) => allPass(a), { recordedRun: recorded });
+    const checked = await checkChange({ harnessDir: dir, chg: row.id, runners, actor: ACTOR, now });
+    if (!checked.ok) throw new Error(checked.reason);
+    expect(checked.verdict.holdout).toBe("not-applicable");
+    expect(calls.evals).toHaveLength(0);
+    const evidence = JSON.parse(readFileSync(join(dir, checked.evidenceRef), "utf8"));
+    expect(evidence.holdout).toEqual({ result: "not-applicable" });
+    expect(readHeldOutUses(join(dir, ".crewhaus", "datasets"), "cases", "v1").uses).toEqual([]);
+    await grant(dir, checked.decision as string);
+    const adopted = await adoptChange({
+      harnessDir: dir,
+      chg: row.id,
+      expect: row.base.revision,
+      actor: ACTOR,
+      mayDecide: () => true,
+      instrumentNow: sameInstrument,
+      now,
+    });
+    if (!adopted.ok) throw new Error(adopted.reason);
+    expect(readFileSync(join(dir, "eval", "graders.yaml"), "utf8")).toBe(STRICTER);
+  });
+
+  test("a dataset change runs only its cases: it records not-applicable and adopts with no flag", async () => {
+    const dir = await harness();
+    const created = await createChange({
+      harnessDir: dir,
+      kind: "dataset",
+      source: "manual",
+      spec: "crewhaus.yaml",
+      graders: "eval/graders.yaml",
+      dataset: "registry:cases",
+      baseText: JSON.stringify({ dataset: "cases@v1" }),
+      candidateText: `${JSON.stringify({ id: "n0", input: "new", expected_output: "ok" })}\n`,
+      actor: ACTOR,
+      now,
+    });
+    if (!created.ok) throw new Error(created.reason);
+    const { runners } = fakeRunners((_l, a) => allPass(a));
+    const checked = await checkChange({
+      harnessDir: dir,
+      chg: created.row.id,
+      runners,
+      actor: ACTOR,
+      now,
+    });
+    if (!checked.ok) throw new Error(checked.reason);
+    expect(checked.verdict.holdout).toBe("not-applicable");
+    await grant(dir, checked.decision as string);
+    const adopted = await adoptChange({
+      harnessDir: dir,
+      chg: created.row.id,
+      expect: created.row.base.revision,
+      actor: ACTOR,
+      mayDecide: () => true,
+      instrumentNow: sameInstrument,
+      now,
+    });
+    if (!adopted.ok) throw new Error(adopted.reason);
+    expect(readChange(dir, created.row.id)?.state).toBe("adopted");
+  });
+
+  test("a graders change recorded with no holdout before is still adopted only with the flag", async () => {
+    const dir = await harness();
+    const row = await gradersChange(dir);
+    const { runners } = fakeRunners((_l, a) => allPass(a), { recordedRun: recorded });
+    const checked = await checkChange({ harnessDir: dir, chg: row.id, runners, actor: ACTOR, now });
+    if (!checked.ok) throw new Error(checked.reason);
+    // The rows as an earlier check recorded them: holdout absent.
+    const ledger = join(dir, ".crewhaus", "run", "control", "changes.jsonl");
+    const text = readFileSync(ledger, "utf8");
+    expect(text).toContain('"holdout":"not-applicable"');
+    writeFileSync(ledger, text.replaceAll('"holdout":"not-applicable"', '"holdout":"absent"'));
+    expect(readChange(dir, row.id)?.verdict?.holdout).toBe("absent");
+    await grant(dir, checked.decision as string);
+    const opts = {
+      harnessDir: dir,
+      chg: row.id,
+      expect: row.base.revision,
+      actor: ACTOR,
+      mayDecide: () => true,
+      instrumentNow: sameInstrument,
+      now,
+    };
+    const refused = await adoptChange(opts);
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.code).toBe("without-holdout");
+    expect(readFileSync(join(dir, "eval", "graders.yaml"), "utf8")).toBe(GRADERS);
+    const adopted = await adoptChange({ ...opts, withoutHoldout: true });
+    if (!adopted.ok) throw new Error(adopted.reason);
+  });
+});
+
+describe("a cached holdout base is reused only under the same isolation", () => {
+  test("a recorded-tools holdout base is run again for a live holdout", async () => {
+    const dir = await harness({ holdout: true });
+    const rec = join(dir, "recordings", "r1");
+    const record = (ids: ReadonlyArray<string>) => {
+      mkdirSync(rec, { recursive: true });
+      writeFileSync(
+        join(rec, "tools.jsonl"),
+        ids
+          .map((id) =>
+            JSON.stringify({ sampleId: id, toolName: "Write", argsHash: "a".repeat(64), args: {} }),
+          )
+          .join("\n")
+          .concat("\n"),
+      );
+    };
+    const recordedRun = run(
+      "run_rec",
+      { c0: "pass" },
+      { toolRecording: { mode: "record", dir: rec } },
+    );
+    const cache = new Map<string, ReturnType<typeof run>>();
+    const { runners, calls } = fakeRunners((_l, a) => allPass(a), {
+      recordedRun: () => ({ summary: recordedRun, dir: "/runs/rec" }),
+      externalWriteTools: () => true,
+      loadRun: async (path) => cache.get(path),
+    });
+    const wrapped: CheckRunners = {
+      ...runners,
+      evalSpec: async (args) => {
+        const summary = await runners.evalSpec(args);
+        cache.set(args.outDir, summary);
+        return summary;
+      },
+    };
+    // The first check replays the recording for the holdout's cases.
+    record(["c0", "h0", "h1"]);
+    const first = await propose(dir);
+    const checked = await checkChange({
+      harnessDir: dir,
+      chg: first.id,
+      runners: wrapped,
+      actor: ACTOR,
+      now,
+    });
+    if (!checked.ok) throw new Error(checked.reason);
+    const firstEvidence = JSON.parse(readFileSync(join(dir, checked.evidenceRef), "utf8"));
+    expect(firstEvidence.holdout.isolation).toBe("recorded-tools");
+    expect(firstEvidence.holdout.replayToolsDir).toBe("recordings/r1");
+    // The recording now holds nothing for the holdout: the second runs it live.
+    record(["c0", "c1", "d0"]);
+    const second = await propose(
+      dir,
+      SPEC.replace("Help the customer.", "Help the customer fast."),
+    );
+    const before = calls.evals.length;
+    const again = await checkChange({
+      harnessDir: dir,
+      chg: second.id,
+      runners: wrapped,
+      actor: ACTOR,
+      live: { confirmedBy: ACTOR },
+      now,
+    });
+    if (!again.ok) throw new Error(again.reason);
+    const labels = calls.evals.slice(before).map((e) => e.label);
+    expect(labels.filter((l) => l === "holdout-base")).toHaveLength(1);
+    const evidence = JSON.parse(readFileSync(join(dir, again.evidenceRef), "utf8"));
+    expect(evidence.holdout.base.reused).toBe(false);
+    expect(evidence.holdout.replayToolsDir).toBeNull();
+  });
+});
+
 describe("a candidate that abstains on a case the base measured", () => {
   test("fails the promotion check with its id, whatever its pass rate", () => {
     const base = run("run_b", { easy: "pass", mid: "pass", hard: "fail" });

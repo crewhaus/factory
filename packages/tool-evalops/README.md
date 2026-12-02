@@ -6,7 +6,7 @@ What the eval runs add up to, without running one.
 |---|---|
 | `EvalHistory` | where this suite is heading — per lineage, cut wherever the instrument changed |
 | `EvalAggregate` | what one run's numbers actually come to, recomputed from its own samples |
-| `EvalBaselinePin` | which run the gate is holding the line against — show, or move onto a run measured the same way |
+| `EvalBaselinePin` | which run the gate is holding the line against — show, move onto a run measured the same way, or clear |
 | `EvalCoverage` | what production does that the dataset never tries |
 | `GraderMetaTest` | how far a grader is from the humans who labelled the same outputs |
 
@@ -115,8 +115,17 @@ run (mirroring `finishEvalRun`, which refuses one on every pin path), refuses a
 run whose `results.json` cannot be read, and pins only a run measured like the
 pin it replaces: moving a baseline onto a run measured differently is a
 re-anchor a person makes with `crewhaus eval --rebaseline --reason <code>`.
-It never removes a pinned baseline either: `clear` answers only for a lineage
-with no pin.
+It never moves or clears a pin over a protected criterion: a run that changes
+one (its digest, how it is measured, or a case inside its scope, read from both
+runs' results) is refused, and so is a `clear` of a pin that lists one. A
+lineage it cleared stays held to the pin it cleared: a later `set` there takes
+only a run measured like that one.
+
+Each move and clear is recorded before the pin is written: one content-free
+line in `baseline-moves.jsonl` beside `baselines.json`, with the lineage, the
+runs it moved from and to, the `reason` the call gave (`manual` by default) and
+the run and session it came from. A receipt is written for each line afterwards,
+and Home's Quality section lists each move with its reason, run and receipt.
 
 `dryRun` runs the same planner the real call runs and then simply does not
 commit it. There is no parallel preview path — that is how `tool-hostfs`'s
@@ -131,7 +140,7 @@ skipped because resolving it means loading pack and plugin code. Both are named
 with those reasons rather than with the CLI's "no credentials visible" message,
 which would tell an operator to set a key that changes nothing here.
 
-Only `EvalBaselinePin` writes, and only to `baselines.json`.
+Only `EvalBaselinePin` writes, and only to `baselines.json` and `baseline-moves.jsonl`.
 
 Containment covers the files a tool derives, not only the paths it is given.
 `index.jsonl`, `baselines.json` and a run's `results.json` are read only when

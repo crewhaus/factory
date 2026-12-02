@@ -99,3 +99,49 @@ export function pullBody(input: PullBodyInput): string {
   }
   return `${out.join("\n")}\n`;
 }
+
+/** What a revert pull request says: the pull request it reverts and why, by id and name. */
+export type RevertBodyInput = {
+  readonly wi: string;
+  readonly pr: number;
+  readonly mergeSha: string;
+  /** The names of the base's checks that failed on the merge commit. */
+  readonly failing: readonly string[];
+  /** Home's page for the item, only when Home's address is public. */
+  readonly homeLink?: string;
+};
+
+/** A check's name as a revert names it: plain words, bounded; anything else is left out. */
+const CHECK_NAME_RE = /^[A-Za-z0-9 ._:/()-]{1,60}$/;
+
+/** A revert pull request's title. */
+export function revertTitle(pr: number): string {
+  return `Revert #${pr}`;
+}
+
+/** A revert pull request's body: closed text, ids and the failing checks' names. */
+export function revertBody(input: RevertBodyInput): string {
+  const names = input.failing.filter((n) => CHECK_NAME_RE.test(n)).slice(0, 10);
+  const out = [
+    `Reverts #${input.pr} (\`${input.mergeSha.slice(0, 12)}\`): the base's checks failed on the merge commit${names.length > 0 ? ` (${names.map((n) => `\`${n}\``).join(", ")})` : ""}.`,
+    "",
+    "---",
+    "",
+    input.homeLink !== undefined
+      ? `Work item: [${input.wi}](${input.homeLink})`
+      : `Work item: \`${input.wi}\``,
+  ];
+  return `${out.join("\n")}\n`;
+}
+
+/** The one comment a merged pull request gets, from a closed template. */
+export function mergeComment(input: {
+  readonly by: "rule" | "person";
+  readonly homeLink?: string;
+}): string {
+  const said =
+    input.by === "rule"
+      ? "Merged under a delegation rule set in CrewHaus Home."
+      : "Merged from CrewHaus Home.";
+  return input.homeLink !== undefined ? `${said} ${input.homeLink}\n` : `${said}\n`;
+}

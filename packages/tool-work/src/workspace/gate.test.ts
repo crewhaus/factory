@@ -442,7 +442,7 @@ describe("a binding's sync", () => {
         expect(call.args.some((a) => a.includes(b.token) || a.includes(base64))).toBe(false);
       }
       const fetch = spy.calls.find((c) => c.args.includes("fetch"));
-      expect(fetch?.env["GIT_CONFIG_VALUE_0"]).toContain(base64);
+      expect(fetch?.env["GIT_CONFIG_VALUE_1"]).toContain(base64);
       expect(spy.calls.filter((c) => c.args.includes("ls-remote"))).toHaveLength(0);
     },
     SLOW,
@@ -537,7 +537,7 @@ describe("the credential a connection names", () => {
       const first = await b.engine({ git: spy.run }).sync("app", { actor: HARNESS });
       expect(first.ok).toBe(true);
       const fetched = spy.calls.find((c) => c.args.includes("fetch"));
-      expect(fetched?.env["GIT_CONFIG_VALUE_0"]).toContain(base64(b.token));
+      expect(fetched?.env["GIT_CONFIG_VALUE_1"]).toContain(base64(b.token));
 
       // The connection's variable holds the token the host takes; the build's holds another value.
       const other = ["another", "host", Math.random().toString(36).slice(2), "value"].join("-");
@@ -566,8 +566,8 @@ describe("the credential a connection names", () => {
       const second = await b.engine({ git: spy2.run }).sync("app", { actor: HARNESS });
       expect(second).toMatchObject({ ok: true });
       const carried = spy2.calls.find((c) => c.args.includes("fetch"));
-      expect(carried?.env["GIT_CONFIG_VALUE_0"]).toContain(base64(b.token));
-      expect(carried?.env["GIT_CONFIG_VALUE_0"]).not.toContain(base64(other));
+      expect(carried?.env["GIT_CONFIG_VALUE_1"]).toContain(base64(b.token));
+      expect(carried?.env["GIT_CONFIG_VALUE_1"]).not.toContain(base64(other));
       for (const call of spy2.calls) {
         if (call.args.includes("--version")) continue;
         expect(call.drop).toContain(ALT);

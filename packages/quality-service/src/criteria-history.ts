@@ -5,9 +5,8 @@
  * by?}`: an id, a digest, a time, the command and a stored actor, never a value.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type AppendResult, appendContained } from "@crewhaus/tool-safety/fs";
+import { type AppendResult, appendContained, openForReadSync } from "@crewhaus/tool-safety/fs";
 
 /** Where the criteria history log lives, under the harness directory. */
 export const CRITERIA_HISTORY_REL = join(
@@ -35,12 +34,24 @@ export function gradersRevision(text: string): string {
   return `sha256:${createHash("sha256").update(text).digest("hex")}`;
 }
 
-/** Every well-formed history line, in file order; a torn line is left out. */
+/** The most of the history log a read takes. */
+const MAX_HISTORY_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Every well-formed history line, in file order; a torn line is left out. The log is
+ * read contained to the harness directory, never through a link, only when it is a
+ * regular file, and without waiting: anything else reads as no history.
+ */
 export function readCriteriaHistory(harnessDir: string): CriteriaHistoryLine[] {
-  const path = join(harnessDir, CRITERIA_HISTORY_REL);
-  if (!existsSync(path)) return [];
+  const read = openForReadSync(harnessDir, CRITERIA_HISTORY_REL, {
+    maxBytes: MAX_HISTORY_BYTES,
+    followLeafSymlink: false,
+  });
+  if (!read.ok) return [];
+  // A capped read keeps only the whole lines it holds.
+  const text = read.truncated ? read.text.slice(0, read.text.lastIndexOf("\n") + 1) : read.text;
   const out: CriteriaHistoryLine[] = [];
-  for (const line of readFileSync(path, "utf8").split("\n")) {
+  for (const line of text.split("\n")) {
     if (line.trim() === "") continue;
     try {
       const parsed = JSON.parse(line) as Partial<CriteriaHistoryLine>;

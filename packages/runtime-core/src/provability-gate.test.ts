@@ -2186,8 +2186,8 @@ describe("provability gate — aborts and the REPL", () => {
   test("singleTurn: an evaluation judge that overruns the turn timer is the timeout stop, after the gate verified first", async () => {
     // Provability runs first (§5.1) and passes; the judge passes the answer
     // too, but only after the turn's window closed: the abort check after the
-    // judge classifies the stop instead of handing a timed-out turn back as
-    // a served success.
+    // judge discards that late verdict and classifies the stop instead of
+    // handing a timed-out turn back as a served success.
     const gate = provGate(["pass"], { onFail: "halt" });
     // The judge answers right after the timer's notice is printed.
     let timerFired: () => void = () => {};
@@ -2215,7 +2215,8 @@ describe("provability gate — aborts and the REPL", () => {
     expect(run.caught).toBeInstanceOf(RunFailedError);
     if (!(run.caught instanceof RunFailedError)) return;
     expect(run.caught.report.class).toBe("timeout");
-    expect(run.events.filter((e) => e.kind === "eval_graded")).toHaveLength(1);
+    // The verdict settled after the stop: it is discarded, never published.
+    expect(run.events.filter((e) => e.kind === "eval_graded")).toHaveLength(0);
     expect(graded(run.events)).toHaveLength(1);
   });
 

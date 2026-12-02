@@ -39,19 +39,21 @@ import {
   currentLocalIdentity,
   principalOfActor,
 } from "@crewhaus/control-service";
+import type { DeclaredPricing } from "@crewhaus/cost-tracker";
 import {
   HARNESS_ID_RE,
   openHangarRegistry,
   resolveHangarRoot,
   slugOf,
 } from "@crewhaus/harness-registry";
+import type { IrBudget } from "@crewhaus/ir";
+import { openPeriodSpendMeter } from "@crewhaus/runtime-core";
 import { parseSpec } from "@crewhaus/spec";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { cliAuthorizeActor } from "./control-authority";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
 import { exitLines, jsonOut } from "./printable";
-import { runSpecDirOf } from "./surface-disclosure";
 import type { CliFamily } from "./verbs";
 
 export const CLI_FAMILY = {
@@ -228,6 +230,11 @@ export function readSpecPeriodFile(specFile: string): SpecPeriod {
       ? { kind: "no-spec" }
       : { kind: "unreadable", detail: (err as Error).message };
   }
+  return readSpecPeriodText(text);
+}
+
+/** The spec text `text`, parsed, and the period it declares (never `no-spec`). */
+export function readSpecPeriodText(text: string): SpecPeriod {
   let spec: ReturnType<typeof parseSpec>;
   try {
     spec = parseSpec(text);
@@ -490,20 +497,63 @@ async function budgetCommand(argv: readonly string[], deps: BudgetDeps): Promise
 }
 
 /**
- * The harness's period ledger for the optimizer's own model calls, opened with trigger
- * `optimize` when the spec file at `specPath` (whatever it is named) declares
- * `budget.period`, rooted at that spec's real directory; `{}` otherwise, and for a spec
- * that cannot be read or parsed.
+ * The harness's period ledger for the optimizer's own model calls (its mutations),
+ * opened once per optimize or flywheel run with trigger `optimize`, for `period`: the
+ * period the run read from its spec at its start. It is rooted at `runSpecDir`, the
+ * spec's real directory (`runSpecDirOf`). `{}` when the spec declared no period, or one
+ * the runtime cannot use. Every mutation of the run reserves on this one ledger, whatever
+ * later happens to the spec file; its evals reserve on {@link optimizeEvalPeriodMeter}.
  *
  * First consumers: `crewhaus optimize` and `crewhaus flywheel run`.
  */
-export function optimizeSpendLedger(specPath: string): {
+export function optimizeSpendLedger(
+  period: BudgetPeriodDef | undefined,
+  runSpecDir: string,
+): {
   readonly spendLedger?: ReturnType<typeof openBudgetLedger>;
 } {
-  const absSpec = resolve(specPath);
-  const read = readSpecPeriodFile(absSpec);
-  if (read.kind !== "period") return {};
+  if (period === undefined || budgetPeriodProblem(period) !== undefined) return {};
+  return { spendLedger: openBudgetLedger(runSpecDir, period, { trigger: "optimize" }) };
+}
+
+/**
+ * The period meter every eval of one optimize or flywheel run reserves on (its agent and
+ * judge calls, trigger `eval`), opened once from `period`, the period the run read from
+ * its spec at its start, priced with the prices that spec declared, and rooted at
+ * `runSpecDir`. Handed to each eval as `periodMeter`, it wins over the period of the spec
+ * text that eval lowers, so every eval of the run reserves on this period whatever later
+ * happens to the spec file. `{}` when the spec declared no usable period.
+ *
+ * First consumers: `crewhaus optimize` and `crewhaus flywheel run`.
+ */
+export function optimizeEvalPeriodMeter(
+  period: BudgetPeriodDef | undefined,
+  declaredPricing: DeclaredPricing | undefined,
+  runSpecDir: string,
+): { readonly periodMeter?: ReturnType<typeof openPeriodSpendMeter> } {
+  if (period === undefined || budgetPeriodProblem(period) !== undefined) return {};
   return {
-    spendLedger: openBudgetLedger(runSpecDirOf(absSpec), read.def, { trigger: "optimize" }),
+    periodMeter: openPeriodSpendMeter({
+      period,
+      trigger: "eval",
+      ...(declaredPricing !== undefined ? { declaredPricing } : {}),
+      root: runSpecDir,
+    }),
   };
+}
+
+/**
+ * A run's budget options from its spec's lowered `budget`: the per-run cap, and the
+ * period ledger rooted at `specDir` (the spec's real directory, wherever the run starts)
+ * when `budget.period` is declared. `{}` for a spec without `budget`.
+ *
+ * Consumers: `crewhaus run` (cli and browser targets) and `crewhaus serve --mcp`, where
+ * each served call reserves on the cap and the period.
+ */
+export function runBudgetOptions(
+  budget: IrBudget | undefined,
+  specDir: string,
+): { readonly budget?: IrBudget; readonly spendLedgerRoot?: string } {
+  if (budget === undefined) return {};
+  return { budget, ...(budget.period !== undefined ? { spendLedgerRoot: specDir } : {}) };
 }

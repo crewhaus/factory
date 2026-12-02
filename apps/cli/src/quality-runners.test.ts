@@ -211,6 +211,47 @@ describe("addedToolSurface", () => {
     expect(addedToolSurface(spec(["read"], {}), after)).toEqual(["webFetch"]);
   });
 
+  /** The base spec with one sub-agent, `helper`, in the agent block. */
+  const withHelper = (lines: readonly string[]): string =>
+    base.replace(
+      "  instructions: Help the customer.\n",
+      [
+        "  instructions: Help the customer.",
+        "  sub_agents:",
+        "    helper:",
+        "      description: helps",
+        "      instructions: help",
+        ...lines.map((l) => `      ${l}`),
+        "",
+      ].join("\n"),
+    );
+
+  test("a sub-agent that gains a tool or a remote peer is named", () => {
+    const helper = withHelper(["tools: [read]"]);
+    expect(addedToolSurface(helper, withHelper(["tools: [read, write]"]))).toEqual([
+      "sub_agents.helper",
+    ]);
+    expect(
+      addedToolSurface(
+        helper,
+        withHelper(["tools: [read]", "federation:", "  url: https://peer.example.com"]),
+      ),
+    ).toEqual(["sub_agents.helper"]);
+  });
+
+  test("a sub-agent gained or lost is named, and an identical one adds nothing", () => {
+    const helper = withHelper(["tools: [read]"]);
+    expect(addedToolSurface(base, helper)).toEqual(["sub_agents.helper"]);
+    expect(addedToolSurface(helper, base)).toEqual(["sub_agents.helper"]);
+    expect(addedToolSurface(helper, helper)).toEqual([]);
+  });
+
+  test("a plugin list that differs is named", () => {
+    expect(addedToolSurface(base, `${base}plugins:\n  - acme-tools\n`)).toEqual(["plugins"]);
+    const plugged = `${base}plugins:\n  - acme-tools\n`;
+    expect(addedToolSurface(plugged, plugged)).toEqual([]);
+  });
+
   test("a spec that cannot be read answers that it cannot tell", () => {
     expect(addedToolSurface(base, "name: [unclosed\n")).toBeUndefined();
     expect(addedToolSurface("target: 3\n", base)).toBeUndefined();

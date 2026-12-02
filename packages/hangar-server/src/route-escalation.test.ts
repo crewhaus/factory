@@ -7,7 +7,7 @@
  * sign-in route.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { loadAccessSnapshot, openAccess } from "@crewhaus/access-control";
@@ -1235,6 +1235,18 @@ describe("a baseline pin that changes a protected criterion", () => {
   }
   const pinsOf = (evalsDir: string): string =>
     readFileSync(join(evalsDir, "baselines.json"), "utf8");
+  /** A run's results, holding these cases, with protected criterion `dates` over them. */
+  function seedResults(evalsDir: string, runId: string, ids: readonly string[]): void {
+    mkdirSync(join(evalsDir, runId), { recursive: true });
+    writeFileSync(
+      join(evalsDir, runId, "results.json"),
+      JSON.stringify({
+        runId,
+        samples: ids.map((sampleId) => ({ sampleId, grades: {} })),
+        config: { criteria: [{ id: "dates", digest: "c1", protected: true, graders: [] }] },
+      }),
+    );
+  }
 
   test("needs the security permission; the typed name only confirms, and the pin names who allowed it", async () => {
     const h = await home();
@@ -1285,10 +1297,12 @@ describe("a baseline pin that changes a protected criterion", () => {
   test("a pin that changes no protected criterion needs only the quality permission", async () => {
     const h = await home();
     const maintainer = await h.member("maintainer");
-    seedIndex(h, [
+    const evalsDir = seedIndex(h, [
       [OLD, "d1"],
       [SAME, "d1"],
     ]);
+    seedResults(evalsDir, OLD, ["a", "b"]);
+    seedResults(evalsDir, SAME, ["a", "b"]);
     const route = `/api/h/${h.id}/evals/baseline`;
     // A lineage with no pin yet, then a run measured with the same protected criteria.
     for (const runId of [OLD, SAME]) {
@@ -1298,5 +1312,29 @@ describe("a baseline pin that changes a protected criterion", () => {
       expect(baseline["runId"]).toBe(runId);
       expect(baseline["rebaselined"]).toBeUndefined();
     }
+  });
+
+  test("a run that drops a case inside a protected criterion's scope is the owner's to pin", async () => {
+    const h = await home();
+    const maintainer = await h.member("maintainer");
+    const evalsDir = seedIndex(h, [
+      [OLD, "d1"],
+      [SAME, "d1"],
+    ]);
+    seedResults(evalsDir, OLD, ["a", "b"]);
+    seedResults(evalsDir, SAME, ["a"]);
+    const route = `/api/h/${h.id}/evals/baseline`;
+    expect((await call(h, h.owner, "POST", route, { runId: OLD })).status).toBe(200);
+    const pins = pinsOf(evalsDir);
+    const refused = await call(h, maintainer.headers, "POST", route, { runId: SAME });
+    expect(refused.status).toBe(403);
+    expect(refused.body["needs"]).toBe("h.spec.edit.security");
+    expect(pinsOf(evalsDir)).toBe(pins);
+    // The replaced run's results gone while its pin lists a protected criterion: the same.
+    rmSync(join(evalsDir, OLD, "results.json"));
+    seedResults(evalsDir, SAME, ["a", "b"]);
+    const unread = await call(h, maintainer.headers, "POST", route, { runId: SAME });
+    expect(unread.status).toBe(403);
+    expect(pinsOf(evalsDir)).toBe(pins);
   });
 });

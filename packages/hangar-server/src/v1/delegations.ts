@@ -10,8 +10,18 @@
  * principal: it calls the control service's port directly, never a handler here.
  */
 import { BOOTSTRAP_PRINCIPAL } from "@crewhaus/access-control";
-import { type DelegationTermsRequest, isId } from "@crewhaus/control-contract";
-import { readDelegations, withMutatingLease } from "@crewhaus/control-records";
+import {
+  type DelegationTermsRequest,
+  EVENT_TAXONOMY,
+  type EventType,
+  isId,
+} from "@crewhaus/control-contract";
+import {
+  delegationLogLedger,
+  delegationsLedger,
+  readDelegations,
+  withMutatingLease,
+} from "@crewhaus/control-records";
 import {
   type DecisionActor,
   type DelegationHarness,
@@ -26,6 +36,7 @@ import type { HomePorts } from "../sweeps";
 import type { HomeAreaRuntime } from "./areas";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
+import type { EnvelopeFields, StreamSourceDecl } from "./event-map";
 import { DECISION_FALLBACKS_SWEEP } from "./fallbacks";
 import { fleetSnapshot } from "./lists";
 import { harnessOf, liveDirOr409 } from "./resolve";
@@ -433,6 +444,85 @@ export const DELEGATION_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "delegations.watches.keep": keep,
 };
 
+/** A rule row's move as its event, by its new state (and a pause by its reason). */
+function ruleEventType(record: Readonly<Record<string, unknown>>): string | undefined {
+  switch (record["state"]) {
+    case "enabled":
+      return "delegation.enabled";
+    case "revised":
+      return "delegation.revised";
+    case "suspended":
+      return record["reason"] === "paused-by-member" ? "delegation.paused" : "delegation.suspended";
+    case "resumed":
+      return "delegation.resumed";
+    case "revoked":
+      return "delegation.revoked";
+    case "expired":
+    case "exhausted":
+      return "delegation.expired";
+    default:
+      return undefined;
+  }
+}
+
+/** An application line's event, for the lines a person hears of. */
+const LOG_EVENT_TYPES: Readonly<Record<string, string>> = {
+  refused: "delegation.refused",
+  acted: "delegation.acted",
+  kept: "delegation.kept",
+  "rolled-back": "delegation.rolled_back",
+  "rollback-failed": "delegation.rollback_failed",
+};
+
+/** A line as its event: ids, codes and counts only. */
+function delegationEnvelope(
+  type: string | undefined,
+  record: Readonly<Record<string, unknown>>,
+  harness: string,
+): EnvelopeFields | undefined {
+  if (type === undefined || !Object.hasOwn(EVENT_TAXONOMY, type)) return undefined;
+  const at =
+    typeof record["at"] === "string" && !Number.isNaN(Date.parse(record["at"]))
+      ? record["at"]
+      : new Date().toISOString();
+  const id = (name: string, prefix: string) =>
+    isId(prefix, record[name]) ? { [name]: record[name] as string } : {};
+  const code = (name: string) =>
+    typeof record[name] === "string" && /^[a-z][a-z0-9_-]{0,47}$/.test(record[name] as string)
+      ? { [name]: record[name] as string }
+      : {};
+  return {
+    type: type as EventType,
+    at,
+    ingestedAt: at,
+    harness,
+    sensitivity: EVENT_TAXONOMY[type as EventType].sensitivity,
+    payload: {
+      ...(isId("rule", record["id"]) ? { rule: record["id"] as string } : id("rule", "rule")),
+      ...(typeof record["revision"] === "number" ? { revision: record["revision"] } : {}),
+      ...id("decision", "dec"),
+      ...id("cmd", "cmd"),
+      ...code("reason"),
+      ...code("action"),
+    },
+  };
+}
+
+/** The rule ledger and the application log, as the harness's stream sends them. */
+export const DELEGATION_STREAM_SOURCES: readonly StreamSourceDecl[] = [
+  {
+    name: "delegations",
+    source: delegationsLedger,
+    eventOf: (record, harness) => delegationEnvelope(ruleEventType(record), record, harness),
+  },
+  {
+    name: "delegation-log",
+    source: (dir) => delegationLogLedger(dir, "harness"),
+    eventOf: (record, harness) =>
+      delegationEnvelope(LOG_EVENT_TYPES[String(record["event"])], record, harness),
+  },
+];
+
 /** The delegation area's slot in Home. */
 export const HOME_DELEGATION: HomeAreaRuntime = {
   area: "delegation",
@@ -440,4 +530,5 @@ export const HOME_DELEGATION: HomeAreaRuntime = {
   // no person answered, as the scheduler, under the harness's lease.
   sweeps: [DELEGATIONS_SWEEP, DECISION_FALLBACKS_SWEEP],
   handlers: DELEGATION_HANDLERS,
+  streamSources: DELEGATION_STREAM_SOURCES,
 };

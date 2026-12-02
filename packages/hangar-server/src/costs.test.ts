@@ -162,13 +162,36 @@ describe("unknown cost (#516)", () => {
       accrual({ modelId: "qwen3", provider: "openai", costUsdMicros: 0, unpriced: true }),
     ]);
     expect(costs.unpricedCalls).toBe(1);
-    expect(costs.byModel.find((r) => r.modelId === "qwen3")?.unpriced).toBe(true);
-    expect("unpriced" in (costs.byModel.find((r) => r.modelId === "m") ?? {})).toBe(false);
+    expect(costs.byModel.find((r) => r.modelId === "qwen3")?.unpricedCalls).toBe(1);
+    expect("unpricedCalls" in (costs.byModel.find((r) => r.modelId === "m") ?? {})).toBe(false);
     // The day it happened carries the count, so the chart never draws it as $0.
     expect(costs.days.find((d) => d.unpricedCalls !== undefined)?.unpricedCalls).toBe(1);
     const priced = fold([accrual({ costUsdMicros: 100 })]);
     expect(priced.unpricedCalls).toBe(0);
     expect(priced.days.every((d) => !("unpricedCalls" in d))).toBe(true);
+  });
+
+  test("a model with priced and unpriced calls counts its unpriced calls and keeps its priced spend", () => {
+    const costs = fold([
+      accrual({ modelId: "mixed", costUsdMicros: 300 }),
+      accrual({ modelId: "mixed", costUsdMicros: 0, unpriced: true }),
+      accrual({ modelId: "mixed", costUsdMicros: 200 }),
+      accrual({ modelId: "priced", costUsdMicros: 50 }),
+    ]);
+    const mixed = costs.byModel.find((r) => r.modelId === "mixed");
+    expect(mixed?.calls).toBe(3);
+    expect(mixed?.usdMicros).toBe(500);
+    expect(mixed?.unpricedCalls).toBe(1);
+    expect("unpricedCalls" in (costs.byModel.find((r) => r.modelId === "priced") ?? {})).toBe(
+      false,
+    );
+    // A call after the unpriced one does not erase the count.
+    const twice = fold([
+      accrual({ modelId: "q", costUsdMicros: 0, unpriced: true }),
+      accrual({ modelId: "q", costUsdMicros: 0, unpriced: true }),
+    ]);
+    expect(twice.byModel[0]?.unpricedCalls).toBe(2);
+    expect(twice.byModel[0]?.calls).toBe(2);
   });
 
   test("a child log plus the parent's roll-up counts the child's unknown calls once", () => {

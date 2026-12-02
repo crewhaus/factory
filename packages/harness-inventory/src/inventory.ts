@@ -48,10 +48,11 @@
  * aggregates exit codes.
  */
 import {
+  constants,
   closeSync,
   existsSync,
+  fstatSync,
   openSync,
-  readFileSync,
   readSync,
   readdirSync,
   statSync,
@@ -237,6 +238,12 @@ export type LastEvalEntry = {
   /** See {@link LastEval.measuredCount}. */
   readonly measuredCount?: number;
   readonly sampleCount?: number;
+  /**
+   * Why a run that is not a live eval was recorded: a regrade of another run's
+   * answers, or a criteria preview. The fleet row reports the newest live eval, so
+   * {@link lastEvalFor} passes over a run that carries one.
+   */
+  readonly purpose?: "regrade" | "preview";
 };
 
 /** One harness's rolled-up inventory row. */
@@ -347,11 +354,13 @@ export function countFeedback(harnessDir: string): number {
   return mergeFeedback(extractFeedbackRecords(objects)).length;
 }
 
-/** The newest run in an eval index, or undefined. Newest by `ts` (ISO-8601
- *  lexical order is chronological). */
+/** The newest live run in an eval index, or undefined. Newest by `ts` (ISO-8601
+ *  lexical order is chronological); a regrade or a preview (an entry with a
+ *  `purpose`) is not a live run and is passed over. */
 export function lastEvalFor(evalEntries: ReadonlyArray<LastEvalEntry>): LastEval | undefined {
   let best: LastEvalEntry | undefined;
   for (const e of evalEntries) {
+    if (e.purpose !== undefined) continue;
     if (best === undefined || e.ts > best.ts) best = e;
   }
   if (best === undefined) return undefined;
@@ -388,6 +397,39 @@ export type BuildInventoryDeps = {
   readonly readEvalIndex: EvalIndexReader;
 };
 
+/** The most of a spec file the inventory reads for its header. */
+const SPEC_MAX_BYTES = 1024 * 1024;
+
+/**
+ * A file's text, or `undefined` when it is missing, is not a regular file or is larger
+ * than `maxBytes`. The open never waits: a named pipe, a socket or a device reads as
+ * `undefined` at once.
+ */
+function readRegularText(path: string, maxBytes: number): string | undefined {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  } catch {
+    return undefined;
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile() || stats.size > maxBytes) return undefined;
+    const buf = Buffer.alloc(stats.size);
+    let read = 0;
+    while (read < stats.size) {
+      const got = readSync(fd, buf, read, stats.size - read, read);
+      if (got === 0) break;
+      read += got;
+    }
+    return buf.subarray(0, read).toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Aggregate one harness directory into an inventory row. All reads are
  * tolerant: a missing state dir, an unregistered spec, or an unreadable spec
@@ -400,10 +442,15 @@ export async function buildHarnessInventory(
 ): Promise<HarnessInventory> {
   let header: SpecHeader = {};
   let specUnreadable = false;
-  try {
-    header = readSpecHeader(readFileSync(harness.specPath, "utf-8"));
-  } catch {
+  const specText = readRegularText(harness.specPath, SPEC_MAX_BYTES);
+  if (specText === undefined) {
     specUnreadable = true;
+  } else {
+    try {
+      header = readSpecHeader(specText);
+    } catch {
+      specUnreadable = true;
+    }
   }
   const specName = header.name ?? basenameOf(harness.dir);
 

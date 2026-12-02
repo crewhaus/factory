@@ -118,6 +118,22 @@
     },
     {
       "type": "alwaysAsk",
+      "pattern": "Bash(crewhaus work merge)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(crewhaus work merge *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(crewhaus work revert)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(crewhaus work revert *)"
+    },
+    {
+      "type": "alwaysAsk",
       "pattern": "Bash(git push)"
     },
     {
@@ -290,6 +306,10 @@
       "Bash(npm publish *)",
       "Bash(crewhaus deploy promote)",
       "Bash(crewhaus deploy promote *)",
+      "Bash(crewhaus work merge)",
+      "Bash(crewhaus work merge *)",
+      "Bash(crewhaus work revert)",
+      "Bash(crewhaus work revert *)",
       "Bash(git push)",
       "Bash(git push *)",
       "Bash(bun publish)",

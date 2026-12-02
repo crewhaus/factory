@@ -103,7 +103,25 @@ export {
   overLimitsPort,
   raiseOverLimits,
 } from "./limits";
-export { type PublishText, pullBody, pullTitle } from "./pr-body";
+export {
+  type PublishText,
+  type RevertBodyInput,
+  mergeComment,
+  pullBody,
+  pullTitle,
+  revertBody,
+  revertTitle,
+} from "./pr-body";
+export { publicHomeLink, publicHomeOrigin } from "./home-link";
+export type {
+  HeldOutAnswer,
+  HeldOutResult,
+  MergeActor,
+  MergeAnswer,
+  MergeOps,
+  MergeRefusal,
+  RevertAnswer,
+} from "./merge";
 export {
   type BlobRead,
   type CloneReader,
@@ -115,8 +133,24 @@ export {
   type TreeListing,
   cloneReader,
   connectionCredential,
+  connectionCredentialEnvs,
   managedCloneProblem,
   parseTree,
 } from "./reader";
-export { checksDirOf, worktreeNameOf } from "./records";
+export { checksDirOf, readCheckFile, worktreeNameOf } from "./records";
 export { attemptView, workspaceSummaries, workspaceView } from "./view";
+
+// The code host's pull request reads a merge decides on, over the engine's own credential
+// (`WorkspaceEngine.withHost`), so a caller reaches them through this package alone.
+export {
+  type BranchRule,
+  type CommitCheck,
+  type MergeMethod,
+  type PullFile,
+  type PullInfo,
+  branchRules,
+  branchTip,
+  commitChecks,
+  getPull,
+  pullFiles,
+} from "@crewhaus/tool-codehost/pulls";

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 /**
  * Catalog R4 `tool-vision-grounding` — Section 25 BROW.
  *
@@ -41,14 +42,29 @@
  *    it) as a `model_request` / `model_response` pair with role
  *    `"grounding"`, so cost-tracker prices it and `budget:` counts it; it
  *    used to be spent unseen.
+ *  - In a budgeted run each grounding request reserves its worst case on the
+ *    run's spend meter (`ctx.bridge.spend`, where the runtime puts it) before
+ *    it is sent, so the run's cap and the harness's `budget.period` count it
+ *    as they count the agent's own calls. It settles on the usage the stream
+ *    reported, at its reserved worst case when a sent call failed without
+ *    one, and is released when nothing was sent. A refusal sends nothing and
+ *    fails the tool call without a second attempt.
  */
 import {
   type ProviderAdapter,
+  type ProviderRequest,
   type StreamEvent,
   consumeStream,
   extractFirstText,
 } from "@crewhaus/adapter-anthropic";
 import type { Driver } from "@crewhaus/computer-use-driver";
+import {
+  type SpendMeter,
+  type StreamReport,
+  estimateCallMicros,
+  failedCallSpend,
+  notingUsage,
+} from "@crewhaus/cost-tracker/spend";
 import { AdapterError, ConfigError, CrewhausError } from "@crewhaus/errors";
 import { buildRequestParams } from "@crewhaus/model-plan";
 import type { ModelThinking } from "@crewhaus/model-plan";
@@ -63,6 +79,24 @@ export class VisionGroundingError extends CrewhausError {
   override readonly name = "VisionGroundingError";
   constructor(message: string, cause?: unknown) {
     super("tool", message, cause);
+  }
+}
+
+const BUDGET_REFUSED = {
+  run: "this run's budget is used up",
+  share: "this agent's budget share is used up",
+  period: "the budget for this period is used up",
+} as const;
+
+/**
+ * The budget refused a grounding call: nothing was sent. `scope` names the cap
+ * that refused (`run`, a sub-agent's `share`, or the harness's `period`).
+ */
+export class GroundingBudgetError extends VisionGroundingError {
+  readonly scope: "run" | "share" | "period";
+  constructor(scope: "run" | "share" | "period") {
+    super(`[FindElement error] ${BUDGET_REFUSED[scope]}; the grounding call was not sent`);
+    this.scope = scope;
   }
 }
 
@@ -223,6 +257,12 @@ function runContextOf(
   return bridge?.runContext;
 }
 
+/** The run's spend meter, where the runtime puts it for a tool (`ctx.bridge.spend`). */
+function spendOf(ctx: ToolExecuteContext | undefined): SpendMeter | undefined {
+  const bridge = ctx?.bridge as { spend?: SpendMeter } | undefined;
+  return bridge?.spend;
+}
+
 type GroundingCall = {
   readonly adapter: ProviderAdapter;
   /** Wire model id (what the provider is called with, and what pricing keys on). */
@@ -230,7 +270,87 @@ type GroundingCall = {
   /** The model string as configured, when it differs from the wire id. */
   readonly specModel?: string;
   readonly bus?: GroundingBus;
+  /** The run's spend meter: each request reserves on it before it is sent. */
+  readonly spend?: SpendMeter;
+  /** The tool call's stop: it ends a wait for room on `spend`. */
+  readonly signal?: AbortSignal;
 };
+
+/** Whether `signal` has aborted, read afresh (never narrowed by an earlier read). */
+function isStopped(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
+
+/** The error a stopped wait for room ends with. */
+function stoppedError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error("the grounding call was stopped while it waited for budget room");
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * Reserve a grounding request's worst case on `spend`: what it sends at the
+ * input rate, its `maxTokens` at the output rate. It waits while only other
+ * calls' reservations stand in the way, until `signal` aborts (then it holds
+ * nothing and throws); a refusal throws a {@link GroundingBudgetError}.
+ */
+async function reserveGrounding(
+  spend: SpendMeter,
+  id: string,
+  call: GroundingCall,
+  request: ProviderRequest,
+): Promise<void> {
+  const chars = JSON.stringify({ system: request.system, messages: request.messages }).length;
+  const estimate = estimateCallMicros(
+    chars,
+    0,
+    request.maxTokens,
+    call.adapter.providerId,
+    call.modelId,
+    spend.pricing,
+  );
+  const meta = { role: "grounding", model: call.modelId };
+  const signal = call.signal;
+  for (;;) {
+    if (signal !== undefined && isStopped(signal)) throw stoppedError(signal);
+    const answer = await spend.reserve(id, estimate, meta);
+    if (answer.admit) {
+      // A stop that landed while the ledger answered: nothing is sent.
+      if (signal !== undefined && isStopped(signal)) {
+        await spend.release(id);
+        throw stoppedError(signal);
+      }
+      return;
+    }
+    if (answer.on === "spent") throw new GroundingBudgetError(answer.scope ?? "run");
+    await untilSettledOrStopped(answer.settled, signal);
+  }
+}
+
+/** `settled`, or the stop's error as soon as `signal` aborts. */
+function untilSettledOrStopped(
+  settled: Promise<void>,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (signal === undefined) return settled;
+  if (signal.aborted) return Promise.reject(stoppedError(signal));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => reject(stoppedError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    settled.then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 
 async function callGrounding(
   call: GroundingCall,
@@ -238,13 +358,13 @@ async function callGrounding(
   pngBytes: Uint8Array,
   params?: CreateFindElementToolOptions["params"],
 ): Promise<string> {
-  const { adapter, modelId, bus } = call;
+  const { adapter, modelId, bus, spend } = call;
   const b64 = Buffer.from(pngBytes).toString("base64");
   // 0.6.0 §4.2 — the grounding profile's pinned params over the call's own
   // 512-token ceiling; `effectiveMaxTokens` keeps a thinking budget from
   // crowding the bbox JSON out.
   const resolved = buildRequestParams(params ?? {}, { maxTokens: 512 });
-  const stream: AsyncIterable<StreamEvent> = adapter.stream({
+  const request: ProviderRequest = {
     model: modelId,
     maxTokens: resolved.effectiveMaxTokens,
     ...(resolved.thinking !== undefined ? { thinking: resolved.thinking } : {}),
@@ -268,13 +388,20 @@ async function callGrounding(
         ],
       },
     ],
-  });
+  };
   // Metered like compaction's side-call: a request/response pair on the run
   // bus, sharing one span, so cost-tracker prices it and `budget:` counts
   // it. The role is auxiliary (it serves the answer; it is not the answer).
   const specModelField =
     call.specModel !== undefined && call.specModel !== modelId ? { specModel: call.specModel } : {};
   const startEnvelope = bus?.envelope();
+  // In a budgeted run, the request's worst case is reserved before it is sent.
+  const spendId = `rsv_grounding_${startEnvelope?.spanId ?? randomBytes(8).toString("hex")}`;
+  const spendMeta = { role: "grounding", model: modelId };
+  if (spend !== undefined) await reserveGrounding(spend, spendId, call, request);
+  const report: StreamReport = {};
+  const stream: AsyncIterable<StreamEvent> =
+    spend !== undefined ? notingUsage(adapter.stream(request), report) : adapter.stream(request);
   if (bus !== undefined && startEnvelope !== undefined) {
     bus.publish({
       ...startEnvelope,
@@ -289,7 +416,42 @@ async function callGrounding(
     });
   }
   const t0 = performance.now();
-  const message = await consumeStream(stream);
+  let message: Awaited<ReturnType<typeof consumeStream>>;
+  const zero = { provider: adapter.providerId, modelId, input: 0, output: 0 };
+  try {
+    message = await consumeStream(stream);
+  } catch (err) {
+    // A call that reached no provider spends nothing; one the provider refused
+    // outright counts $0; any other is counted at the usage it reported, else at
+    // its reserved worst case.
+    if (spend !== undefined && report.usage !== undefined) {
+      await spend.settle(spendId, { ...zero, ...report.usage }, spendMeta);
+    } else if (spend !== undefined) {
+      const counted = failedCallSpend(err, report.started === true);
+      if (counted === "release") await spend.release(spendId);
+      else if (counted === "zero") await spend.settle(spendId, zero, spendMeta);
+      else await spend.settleUnreported(spendId, spendMeta);
+    }
+    throw err;
+  }
+  // A stream that ended without its final counts is counted at its worst case.
+  if (spend !== undefined && report.usage === undefined) {
+    await spend.settleUnreported(spendId, spendMeta);
+  } else if (spend !== undefined) {
+    await spend.settle(
+      spendId,
+      {
+        ...zero,
+        input: message.usage.input,
+        output: message.usage.output,
+        ...(message.usage.cacheRead !== undefined ? { cacheRead: message.usage.cacheRead } : {}),
+        ...(message.usage.cacheCreate !== undefined
+          ? { cacheCreate: message.usage.cacheCreate }
+          : {}),
+      },
+      spendMeta,
+    );
+  }
   if (bus !== undefined && startEnvelope !== undefined) {
     bus.publish({
       ...bus.envelope(),
@@ -338,11 +500,14 @@ export function createFindElementTool(opts: CreateFindElementToolOptions): Regis
       }
       const png = await opts.driver.screenshot();
       const bus = runContextOf(ctx)?.eventBus;
+      const spend = spendOf(ctx);
       const call: GroundingCall = {
         adapter: resolution.adapter,
         modelId: resolution.modelId,
         specModel: opts.model,
         ...(bus !== undefined ? { bus } : {}),
+        ...(spend !== undefined ? { spend } : {}),
+        ...(ctx?.signal !== undefined ? { signal: ctx.signal } : {}),
       };
       let lastErr: unknown;
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -361,6 +526,9 @@ export function createFindElementTool(opts: CreateFindElementToolOptions): Regis
           };
           return JSON.stringify(result);
         } catch (err) {
+          // A budget refusal or a stop is final: a second attempt would only be refused or stopped.
+          if (err instanceof GroundingBudgetError) throw err;
+          if (call.signal?.aborted === true) throw err;
           lastErr = err;
         }
       }

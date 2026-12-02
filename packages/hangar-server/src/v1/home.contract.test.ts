@@ -141,6 +141,39 @@ describe("exports.evalResults", () => {
     expect(jsonl.body["contentType"]).toBe("application/x-ndjson");
   });
 
+  test("a cell that starts like a formula is exported as text in CSV, and unchanged in JSONL", async () => {
+    const run = "run_00000000000000e4";
+    const planted = {
+      ...SUMMARY,
+      runId: run,
+      samples: [
+        {
+          ...SUMMARY.samples[0],
+          error: "@SUM(1)",
+          grades: {
+            overall: { passed: false, score: 0, rationale: "=1+1" },
+            perGrader: [{ name: "exact", passed: false, score: 0, rationale: "=1+1" }],
+          },
+        },
+      ],
+    };
+    mkdirSync(join(a.dir, ".crewhaus", "evals", run), { recursive: true });
+    writeFileSync(join(a.dir, ".crewhaus", "evals", run, "results.json"), JSON.stringify(planted));
+    const csv = await home.call("GET", `/api/v1/harnesses/${a.id}/evalruns/${run}/export`);
+    expect(csv.status).toBe(200);
+    const text = String(csv.body["text"]);
+    expect(text).toContain(",'=1+1");
+    expect(text).toContain(",'@SUM(1),");
+    expect(text).not.toMatch(/,=1\+1/);
+    expect(text).not.toMatch(/,@SUM/);
+    const jsonl = await home.call(
+      "GET",
+      `/api/v1/harnesses/${a.id}/evalruns/${run}/export?format=jsonl`,
+    );
+    const rows = buildExportRows([{ summary: planted as never, specName: "exporter" }]);
+    expect(jsonl.body["text"]).toBe(rowsToJsonl(rows));
+  });
+
   test("a format other than csv or jsonl is refused", async () => {
     const res = await home.call(
       "GET",

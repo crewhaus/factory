@@ -104,17 +104,50 @@ export const inspectReplay: Journey = {
     if (!words.startsWith("Run again as a new run? It starts fresh with the same request.")) {
       out.push(`the Run again dialog says "${words}"`);
     }
-    await page.locator("dialog[open] .modal-actions button.btn-primary").click();
-    await page.waitForFunction(
-      (old) =>
-        /\/run\/run_[0-9a-hjkmnp-tv-z]{26}/.test(location.hash) && !location.hash.includes(old),
-      run,
-      { timeout: 30_000 },
+    // Home answers `runs.create` once the new run's job has started, and the dialog says
+    // "Starting…" until then: the wait is on that answer, bounded by the journey's own budget.
+    const created = `/api/v1/harnesses/${entry.id}/runs`;
+    const answered = page.waitForResponse(
+      (r) => r.request().method() === "POST" && new URL(r.url()).pathname === created,
+      { timeout: 90_000 },
     );
+    const clicked = Date.now();
+    await page.locator("dialog[open] .modal-actions button.btn-primary").click();
+    const dialogSays = () =>
+      page
+        .locator("dialog[open] .it-status")
+        .innerText({ timeout: 1_000 })
+        .catch(() => "(no dialog open)");
+    const response = await answered.catch(async (err: unknown) => {
+      throw new Error(
+        `Run again: Home did not answer runs.create in ${Date.now() - clicked} ms; the dialog says "${await dialogSays()}" (${String(err)})`,
+      );
+    });
+    const tookMs = Date.now() - clicked;
+    // A slow answer passes, but says so in the log: it is Home's latency, not the view's.
+    if (tookMs > 10_000) console.info(`inspect-replay: runs.create answered in ${tookMs} ms`);
+    const answer = (await response.json().catch(() => null)) as {
+      run?: { id?: unknown };
+    } | null;
+    const fresh = answer?.run?.id;
+    if (response.status() !== 202 || typeof fresh !== "string" || !CANONICAL.test(fresh)) {
+      throw new Error(
+        `Run again: runs.create answered ${response.status()} in ${tookMs} ms, naming run ${JSON.stringify(fresh ?? null)}; the dialog says "${await dialogSays()}"`,
+      );
+    }
+    if (fresh === run) out.push(`Run again answered with the run it repeats, ${run}`);
+    // The view opens the run Home named, as soon as it is named.
+    await page
+      .waitForFunction((id) => decodeURIComponent(location.hash).includes(`/run/${id}`), fresh, {
+        timeout: 10_000,
+      })
+      .catch(async () => {
+        const at = decodeURIComponent(await page.evaluate(() => location.hash));
+        throw new Error(
+          `Run again: runs.create answered ${fresh} in ${tookMs} ms, but the view is at ${at}`,
+        );
+      });
     await waitFor(page, '[role="tabpanel"] .it-summary', "the new run's summary");
-    const landed = decodeURIComponent(await page.evaluate(() => location.hash));
-    const fresh = /\/runs?\/(run_[0-9a-hjkmnp-tv-z]{26})/.exec(landed)?.[1];
-    if (fresh === undefined || fresh === run) out.push(`Run again opened ${fresh}, not a new run`);
     const summary = await panelText(page);
     if (!summary.includes(`Run again of run ${run}`))
       out.push("the new run does not say which run it repeats");
@@ -123,10 +156,7 @@ export const inspectReplay: Journey = {
       await Bun.sleep(500);
     }
     if (model.count() === asked) {
-      const state =
-        fresh === undefined
-          ? undefined
-          : await v1Read(page, `/api/v1/runs/${fresh}?harness=${entry.id}`);
+      const state = await v1Read(page, `/api/v1/runs/${fresh}?harness=${entry.id}`);
       out.push(`the new run did not ask the model: ${JSON.stringify(state?.body ?? null)}`);
     }
     session.assertClean();

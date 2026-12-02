@@ -12,6 +12,7 @@ import { api } from "../api.js";
 import { clear, collapsible, dot, el, emptyState, skeleton } from "../dom.js";
 import { openRunStream } from "../runview/stream.js";
 import { chart, chartModel } from "../ui/chart.js";
+import { emptyFor } from "../ui/empty.js";
 import {
   fmtCount,
   fmtPct,
@@ -23,7 +24,7 @@ import {
 } from "../util.js";
 import { availabilityCard } from "./availability.js";
 import { budgetCard } from "./budget.js";
-import { dayRow, totalText } from "./costs.js";
+import { COSTS_UNREACHABLE, dayRow, totalText } from "./costs.js";
 import { qualityCard, v1OverviewCards } from "./overview-cards.js";
 import { procCard } from "./proc.js";
 
@@ -48,6 +49,9 @@ export async function renderOverview(root, ctx) {
   for (const node of settled(v1Res) ?? []) grid.appendChild(node);
   grid.appendChild(healthCard(ctx.detail));
   grid.appendChild(qualityCard(settled(evalsRes), ctx.id));
+
+  grid.appendChild(await (await import("./quality-index.js")).qualityLine(ctx));
+
   grid.appendChild(memoryCard(ctx.detail));
   grid.appendChild(costCard(settled(costsRes)));
   const budget = settled(budgetRes);
@@ -242,12 +246,17 @@ function memoryCard(detail) {
   );
 }
 
-function costCard(payload) {
+/**
+ * The Spend (7d) card, from `/api/h/:id/costs`'s payload alone. A sessions folder
+ * outside the harness cannot be read, so its cost is unknown: the card says so and
+ * what to move, never $0.
+ */
+export function costCard(payload) {
   // `/api/h/:id/costs` returns { id, costs: { spend7dUsdMicros, days, … } }.
   const costs = payload?.costs && typeof payload.costs === "object" ? payload.costs : null;
   const days = Array.isArray(costs?.days) ? costs.days : [];
   if (costs !== null && typeof costs.unknown === "string" && costs.unknown !== "") {
-    return card("Spend (7d)", emptyState(`Cost unknown: ${costs.unknown}`, null));
+    return card("Spend (7d)", emptyFor(COSTS_UNREACHABLE));
   }
   if (costs === null || (costs.calls === 0 && days.every((d) => d.usdMicros === 0))) {
     return card(

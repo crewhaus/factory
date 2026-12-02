@@ -16,12 +16,13 @@
  * Nothing here reads the spec or the clock on its own: the definition and the
  * time come from the caller. No new dependency.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   lstatSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   rmdirSync,
   unlinkSync,
@@ -41,7 +42,7 @@ import { type LeaseProbe, holderProvablyDead } from "./lease";
 import { append, withLedgerLock } from "./ledger";
 import { type Ledger, controlPaths } from "./paths";
 import { systemLeaseProbe } from "./process-start";
-import { retainedSegments, segmentRel } from "./segments";
+import { isSegmentName, retainedSegments, segmentRel } from "./segments";
 
 // ---------------------------------------------------------------------------
 // Period identity
@@ -864,8 +865,9 @@ export function openBudgetLedger(
           else if (where === "held") held += r.usdMicros;
         }
         if (fold.spentUsdMicros + anc + live + held >= cap) {
-          // A reservation inside its lease settles, releases or passes its lease, so
-          // the wait is bounded by the leases; past them only `held` ones are left.
+          // A wait on another process's reservation is bounded by its lease; a wait on
+          // one this port holds ends when that call settles or the caller aborts. Past
+          // the leases only `held` ones are left.
           if (live > 0) {
             return { admit: false, on: "others", settled: wait() };
           }
@@ -1085,17 +1087,28 @@ function isPlainDirectory(abs: string): boolean {
 }
 
 /** Why a period's removal stopped, for the test seam. */
-export type BudgetSweepStop = "not-a-directory" | "outside" | "chain-changed" | "failed";
+export type BudgetSweepStop =
+  | "not-a-directory"
+  | "outside"
+  | "chain-changed"
+  | "not-empty"
+  | "failed";
 
 type BudgetSweepSeams = {
-  /** After the directory's identity is recorded, before anything in it is removed. */
+  /**
+   * After the directory was moved to its sweep name and its identity checked there,
+   * before anything in it is removed. `dir` is the sweep name's path.
+   */
   readonly beforeRemove?: (dir: string) => void;
   /**
-   * At each step of the removal: `"entry"` before an entry is judged (after the
-   * entries before it were removed), `"unlink"` between an entry's `lstat` and its
-   * `unlink`, `"rmdir"` before the emptied directory is removed.
+   * At each step of the removal, with the sweep name's path: `"entry"` before an
+   * entry is judged (after the entries before it were removed), `"unlink"` between
+   * an entry's `lstat` and its `unlink`, `"rmdir"` before the emptied directory is
+   * removed.
    */
   readonly beforeStep?: (step: "entry" | "unlink" | "rmdir", dir: string, file?: string) => void;
+  /** Wraps each segment's `unlink`, with the path it removes: the test's hooked unlink. */
+  readonly aroundUnlink?: (path: string, unlink: () => void) => void;
   /** Why a removal stopped. */
   readonly onStop?: (reason: BudgetSweepStop) => void;
 };
@@ -1109,12 +1122,21 @@ export function _setBudgetSweepSeamsForTest(next: BudgetSweepSeams | undefined):
 
 /**
  * Remove one closed period's directory: only when it is a real directory that
- * resolves inside the harness, and only its regular files, each judged without
- * following it. Every directory from the harness down to the period's must
- * keep the identity it had when the checks passed, checked right before each
- * `unlink` (after that entry's `lstat`) and right before the final `rmdir`; on
- * any change the sweep stops, removes nothing more, and leaves the period for
- * the next sweep. Anything else is left, and so is the directory.
+ * resolves inside the harness, and only the ledger's own segment files
+ * (`000001.jsonl`, …), each a regular file judged without following it.
+ *
+ * The directory is first moved to a fresh random name inside the budget
+ * directory (`.sweep-<hex>`, never a period id), and that name must hold the
+ * very directory the checks recorded (same device and inode), under the same
+ * chain of directories from the harness down. The removal works on that name
+ * only: the chain and the moved directory's identity are checked again right
+ * before each `unlink` (after that entry's `lstat`) and right before the final
+ * `rmdir`. On any change the sweep stops (`chain-changed`) and removes nothing
+ * more. A directory that holds anything besides segments keeps it: its
+ * segments are removed, it is moved back to its period name when that name is
+ * free, and the sweep stops (`not-empty`); later sweeps remove nothing more
+ * from it. A `.sweep-*` directory left by a process that ended mid-sweep is
+ * left alone.
  */
 function removePeriodDir(
   harnessDir: string,
@@ -1130,25 +1152,72 @@ function removePeriodDir(
   if (!isPlainDirectory(lexical)) return stop("not-a-directory");
   const followed = resolveContained(harnessDir, join(budgetRel, name));
   if (!followed.ok || followed.real !== lexical) return stop("outside");
+  let moved: string | undefined;
   try {
     const chain = recordChain(realpathSync(harnessDir), lexical);
-    if (chain === undefined) return stop("not-a-directory");
-    sweepSeams.beforeRemove?.(lexical);
-    for (const file of readdirSync(lexical)) {
-      const entry = join(lexical, file);
-      sweepSeams.beforeStep?.("entry", lexical, file);
-      if (!lstatSync(entry).isFile()) continue;
-      sweepSeams.beforeStep?.("unlink", lexical, file);
+    const own = chain?.[chain.length - 1];
+    if (chain === undefined || own === undefined) return stop("not-a-directory");
+    // The directories above the period's: every one is followed by each path below.
+    const ancestors = chain.slice(0, -1);
+    const sweepName = join(budgetReal, `.sweep-${randomBytes(8).toString("hex")}`);
+    if (existsNoFollow(sweepName)) return stop("failed");
+    renameSync(lexical, sweepName);
+    moved = sweepName;
+    /** The chain above is unchanged, and the sweep name still holds the recorded directory. */
+    const intact = (): boolean => {
+      if (!chainUnchanged(ancestors)) return false;
+      try {
+        const st = lstatSync(sweepName);
+        return st.isDirectory() && st.dev === own.dev && st.ino === own.ino;
+      } catch {
+        return false;
+      }
+    };
+    if (!intact()) return stop("chain-changed");
+    sweepSeams.beforeRemove?.(sweepName);
+    if (!intact()) return stop("chain-changed");
+    let kept = false;
+    for (const file of readdirSync(sweepName)) {
+      const entry = join(sweepName, file);
+      sweepSeams.beforeStep?.("entry", sweepName, file);
+      if (!isSegmentName(file) || !lstatSync(entry).isFile()) {
+        kept = true;
+        continue;
+      }
+      sweepSeams.beforeStep?.("unlink", sweepName, file);
       // Every component of `entry` but the last is followed: each must still be the one checked.
-      if (!chainUnchanged(chain)) return stop("chain-changed");
-      unlinkSync(entry);
+      if (!intact()) return stop("chain-changed");
+      const unlink = (): void => unlinkSync(entry);
+      if (sweepSeams.aroundUnlink !== undefined) sweepSeams.aroundUnlink(entry, unlink);
+      else unlink();
     }
-    sweepSeams.beforeStep?.("rmdir", lexical);
-    if (!chainUnchanged(chain)) return stop("chain-changed");
-    rmdirSync(lexical);
+    if (kept) {
+      if (intact() && !existsNoFollow(lexical)) renameSync(sweepName, lexical);
+      return stop("not-empty");
+    }
+    sweepSeams.beforeStep?.("rmdir", sweepName);
+    if (!intact()) return stop("chain-changed");
+    rmdirSync(sweepName);
     return true;
   } catch {
-    // Left for the next sweep.
+    // Left for the next sweep, under its period name when it was moved and that name is free.
+    if (moved !== undefined) {
+      try {
+        if (!existsNoFollow(lexical)) renameSync(moved, lexical);
+      } catch {
+        // Left where it is.
+      }
+    }
     return stop("failed");
+  }
+}
+
+/** Whether anything, a link included, is at `abs` (an `lstat` that answers). */
+function existsNoFollow(abs: string): boolean {
+  try {
+    lstatSync(abs);
+    return true;
+  } catch {
+    return false;
   }
 }

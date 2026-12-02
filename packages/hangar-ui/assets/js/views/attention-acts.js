@@ -105,6 +105,18 @@ export const CHOICES = Object.freeze({
   ],
   "authority-proposal.apply": ["open", "Opens the spec editor, where the owner adds this limit."],
   "authority-proposal.decline": ["act", "Sets the proposal aside."],
+  "merge-ready.merge": [
+    "decide",
+    "Approves the merge. Home merges it at the exact commit that was checked.",
+  ],
+  "merge-ready.not-yet": ["decide", "Leaves it unmerged. A new commit on it asks again."],
+  "delegation-alert.acknowledge": ["act", "Marks it seen. The rule stays as it is."],
+  "delegation-alert.inspect": ["open", "Opens what happened, with its evidence."],
+  "delegation-alert.resume": [
+    "open",
+    "Opens the rule, to resume it after reading what it will do.",
+  ],
+  "delegation-alert.turn-off": ["open", "Opens the rule, to turn it off."],
 });
 
 /**
@@ -200,6 +212,11 @@ const CHOICE_LABELS = Object.freeze({
   open: "Open in Advice",
   adopt: "Review and adopt",
   review: "See what it would allow",
+  merge: "Merge",
+  "not-yet": "Not yet",
+  "delegation-alert.inspect": "See what happened",
+  resume: "Resume the rule…",
+  "turn-off": "Turn off",
 });
 
 /** What a carried-out choice is announced as. */
@@ -220,6 +237,8 @@ const DONE_WORDS = Object.freeze({
   "wait-for-renewal": "Put off until the budget renews.",
   "keep-setting": "The setting is kept.",
   decline: "Declined.",
+  merge: "Approved. Home merges it at the checked commit and reports here if it can't.",
+  "not-yet": "Left unmerged.",
 });
 
 /** What a missing permission means, in words. */
@@ -292,6 +311,13 @@ export function openHref(item, id) {
     case "raise-period":
       return harness === null ? null : hrefHarness(harness);
     case "inspect":
+      if (item?.kind === "delegation-alert") {
+        // What the rule did: its command, when the alert names one; else the rules page.
+        if (harness === null) return null;
+        return ref?.includes("/cmd/")
+          ? hrefInspect(ref)
+          : hrefHarness(harness, "setup", "delegations");
+      }
       if (Number(item?.affected?.count ?? 0) === 1 && ref !== null) return hrefInspect(ref);
       return harness === null ? hrefFleet("home", "working") : hrefHarness(harness, "work", "runs");
     case "adopt":
@@ -303,6 +329,16 @@ export function openHref(item, id) {
         ? hrefHarness(harness, "setup", "delegations", "new", action, item?.source?.id)
         : hrefHarness(harness, "setup", "delegations");
     }
+    case "resume": {
+      // The rule's own resume page, which shows what it will do before it resumes.
+      if (harness === null) return null;
+      const rule = item?.title?.params?.rule;
+      return typeof rule === "string" && /^rule_[0-9a-z]{1,40}$/.test(rule)
+        ? hrefHarness(harness, "setup", "delegations", rule, "resume")
+        : hrefHarness(harness, "setup", "delegations");
+    }
+    case "turn-off":
+      return harness === null ? null : hrefHarness(harness, "setup", "delegations");
     case "keep-agreement":
       return harness === null ? null : hrefHarness(harness, "setup", "authority");
     case "apply":

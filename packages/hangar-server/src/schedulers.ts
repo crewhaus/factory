@@ -33,6 +33,7 @@ import type { ControlStatusBody, ControlTimerReport } from "./control-client";
 import { maskDeep } from "./mask";
 import { resolveInside } from "./safety";
 import { keyedScalar } from "./spec-lines";
+import { readSpecFile } from "./spec-read";
 
 /** The fixed lanes the timeline renders, in display order. Named schedule lanes are not listed. */
 export const SCHEDULER_LANES = ["heartbeat", "schedule", "dream", "janitor"] as const;
@@ -488,9 +489,5 @@ export function buildSchedulersView(input: BuildSchedulersInput): SchedulersView
 
 /** Read a harness's spec text tolerantly (absence is not an error). */
 export function readSpecYaml(harnessDir: string): string {
-  try {
-    return readFileSync(join(harnessDir, "crewhaus.yaml"), "utf8");
-  } catch {
-    return "";
-  }
+  return readSpecFile(join(harnessDir, "crewhaus.yaml")) ?? "";
 }

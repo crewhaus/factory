@@ -1,6 +1,7 @@
 import type { Spec } from "../index";
 import { authorityIssues, decisionsIssues } from "./authority";
 import { budgetPeriodIssues } from "./budget-period";
+import { delegationIssues } from "./delegation";
 import { intentIssues } from "./intent";
 import { modelPriceIssues, modelPriceKeyIssues } from "./model-price";
 import { pluginsIssues } from "./plugins";
@@ -28,4 +29,5 @@ export const DELTA_090_ISSUES: ReadonlyArray<(data: Spec, custom: SpecAddIssue) 
     repositoriesIssues,
     authorityIssues,
     decisionsIssues,
+    delegationIssues,
   ]);

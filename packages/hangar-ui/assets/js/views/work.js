@@ -25,6 +25,7 @@ import { call, createAction } from "../v1.js";
 import {
   deliveredModel,
   deliverySections,
+  mergeModel,
   publishModel,
   rowDelivery,
   workspaceModel,
@@ -886,6 +887,7 @@ export async function renderWorkItem(root, ctx, wi) {
   const delivery = deliverySections({
     delivered: deliveredModel(detail.body?.content?.delivered, model.title, ws),
     publish: publishModel(ws, detail.body.item, can, ctx.id),
+    merge: mergeModel(ws, detail.body.item, can, ctx.id),
     workspace: workspaceModel(ws, ctx.id),
     ref,
     after,

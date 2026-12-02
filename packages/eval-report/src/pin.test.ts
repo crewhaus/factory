@@ -1,5 +1,13 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +22,7 @@ import {
   pinFromIndexEntry,
   pinRefusal,
   pinRun,
+  protectedPinChanges,
   sameInstrumentRefusal,
 } from "./pin";
 
@@ -471,5 +480,144 @@ describe("a pin over a changed protected criterion needs the owner, on every pat
     if (!replaced.ok) throw new Error("expected a pin");
     const outcome = pinFromIndexEntry(guarded("run_b", "d2"), "t2", { replaced: replaced.pin });
     expect(!outcome.ok && outcome.refusal.code).toBe("protected");
+  });
+});
+
+describe("a graders hash that is empty or null is not recorded", () => {
+  for (const blank of ["", null] as const) {
+    test(`a ${JSON.stringify(blank)} graders hash, on either side, refuses a same-instrument pin`, () => {
+      for (const [was, now] of [
+        [blank, "g1"],
+        ["g1", blank],
+        [blank, blank],
+      ] as const) {
+        const evalsDir = newTempRoot();
+        const first = pinRun(
+          entry({ runId: "run_a", gradersHash: was as unknown as string }),
+          "t1",
+          evalsDir,
+        );
+        expect(first.ok).toBe(true);
+        const before = readFileSync(join(evalsDir, BASELINES_FILENAME));
+        const outcome = pinRun(
+          entry({ runId: "run_b", gradersHash: now as unknown as string }),
+          "t2",
+          evalsDir,
+          { sameInstrumentOnly: true, cmd: "x" },
+        );
+        if (outcome.ok) throw new Error(`pinned ${String(was)} over ${String(now)}`);
+        expect(outcome.refusal.code).toBe("reanchor");
+        expect(outcome.refusal.reason).toContain(
+          was === blank && now === blank
+            ? "gradersHash, not recorded"
+            : "gradersHash, recorded on one side only",
+        );
+        expect(readFileSync(join(evalsDir, BASELINES_FILENAME)).equals(before)).toBe(true);
+      }
+    });
+  }
+});
+
+describe("protectedPinChanges reads both runs' results", () => {
+  const criterion = (digest: string, measuring?: string) => ({
+    id: "dates",
+    digest,
+    protected: true,
+    graders: [{ name: "exact", digest: "g" }],
+    ...(measuring !== undefined ? { measuring } : {}),
+  });
+  function results(
+    evalsDir: string,
+    runId: string,
+    sampleIds: readonly string[],
+    c: ReturnType<typeof criterion>,
+  ): void {
+    mkdirSync(join(evalsDir, runId), { recursive: true });
+    writeFileSync(
+      join(evalsDir, runId, "results.json"),
+      JSON.stringify({
+        runId,
+        samples: sampleIds.map((sampleId) => ({ sampleId, grades: {} })),
+        config: { criteria: [c] },
+      }),
+    );
+  }
+  const A = "run_00000000000000a1";
+  const B = "run_00000000000000b1";
+  const pinned = (
+    protectedCriteria: { id: string; digest: string }[] = [{ id: "dates", digest: "x" }],
+  ) => ({ runId: A, protectedCriteria }) as const;
+
+  test("a dropped case inside a protected criterion's scope", () => {
+    const evalsDir = newTempRoot();
+    results(evalsDir, A, ["a", "b"], criterion("d1"));
+    results(evalsDir, B, ["a"], criterion("d1"));
+    const changes = protectedPinChanges(evalsDir, { runId: B }, pinned());
+    expect(changes).toEqual(["cases inside protected criterion dates's scope are gone: b"]);
+  });
+
+  test("a changed measure digest", () => {
+    const evalsDir = newTempRoot();
+    results(evalsDir, A, ["a"], criterion("d1", "all"));
+    results(evalsDir, B, ["a"], criterion("d1", "any"));
+    const changes = protectedPinChanges(evalsDir, { runId: B }, pinned());
+    expect(changes.length).toBe(1);
+    expect(changes[0]).toContain("protected criterion dates is measured differently");
+  });
+
+  test("a replaced run whose results cannot be read, while it lists protected criteria", () => {
+    const evalsDir = newTempRoot();
+    results(evalsDir, B, ["a"], criterion("d1"));
+    expect(protectedPinChanges(evalsDir, { runId: B }, pinned())).toEqual([
+      "the replaced run's results cannot be read",
+    ]);
+    // With no protected criterion listed there is nothing the owner must see.
+    expect(protectedPinChanges(evalsDir, { runId: B }, pinned([]))).toEqual([]);
+    // A results.json that is a link is not read.
+    results(evalsDir, "run_00000000000000c1", ["a", "b"], criterion("d1"));
+    mkdirSync(join(evalsDir, A), { recursive: true });
+    symlinkSync(
+      join(evalsDir, "run_00000000000000c1", "results.json"),
+      join(evalsDir, A, "results.json"),
+    );
+    expect(protectedPinChanges(evalsDir, { runId: B }, pinned())).toEqual([
+      "the replaced run's results cannot be read",
+    ]);
+  });
+
+  test("pinRun asks the owner for a dropped case and leaves the file as it was", () => {
+    const evalsDir = newTempRoot();
+    results(evalsDir, A, ["a", "b"], criterion("d1"));
+    results(evalsDir, B, ["a"], criterion("d1"));
+    const guarded = (runId: string) =>
+      entry({
+        runId,
+        outDir: join(evalsDir, runId),
+        protectedCriteria: [{ id: "dates", digest: "x" }],
+      });
+    expect(pinRun(guarded(A), "t1", evalsDir).ok).toBe(true);
+    const before = readFileSync(join(evalsDir, BASELINES_FILENAME));
+    const refused = pinRun(guarded(B), "t2", evalsDir, {
+      cmd: "x",
+      protectedChanges: "from-results",
+      ownerCheck: () => ({ ok: false, reason: "not the owner" }),
+    });
+    if (refused.ok) throw new Error("pinned");
+    expect(refused.refusal.code).toBe("protected");
+    expect(refused.refusal.reason).toContain("scope are gone: b");
+    expect(readFileSync(join(evalsDir, BASELINES_FILENAME)).equals(before)).toBe(true);
+    const owner = pinRun(guarded(B), "t3", evalsDir, {
+      cmd: "x",
+      protectedChanges: "from-results",
+      ownerCheck: () => ({ ok: true, principal: "prn_owner" }),
+    });
+    if (!owner.ok) throw new Error(owner.refusal.reason);
+    expect(owner.pin.rebaselined?.protectedChange).toBe(true);
+    // Both index rows carry the same protected digest: only the results show the dropped case.
+    const evalsDir2 = newTempRoot();
+    results(evalsDir2, A, ["a", "b"], criterion("d1"));
+    results(evalsDir2, B, ["a"], criterion("d1"));
+    expect(pinRun(guarded(A), "t1", evalsDir2).ok).toBe(true);
+    expect(pinRun(guarded(B), "t2", evalsDir2, { cmd: "x" }).ok).toBe(true);
   });
 });

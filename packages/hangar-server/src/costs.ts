@@ -53,8 +53,12 @@ export type ModelCostRow = {
   readonly usdMicros: number;
   readonly inputTokens: number;
   readonly outputTokens: number;
-  /** Some call of this model had no price: its spend is unknown, not the `usdMicros` shown. */
-  readonly unpriced?: true;
+  /**
+   * How many of this model's `calls` had no price. Present only when at least
+   * one did: their cost is unknown, so `usdMicros` is what the priced calls
+   * cost (a floor), and when `unpricedCalls === calls` nothing is known.
+   */
+  readonly unpricedCalls?: number;
 };
 
 /**
@@ -277,13 +281,15 @@ export function foldHarnessCosts(harnessDir: string, nowMs: number): HarnessCost
         inputTokens: 0,
         outputTokens: 0,
       };
+      const modelUnpriced = (row.unpricedCalls ?? 0) + (unpriced ? 1 : 0);
       byModel.set(key, {
-        ...row,
+        provider: row.provider,
+        modelId: row.modelId,
         calls: row.calls + 1,
         usdMicros: row.usdMicros + micros,
         inputTokens: row.inputTokens + inputTokens,
         outputTokens: row.outputTokens + outputTokens,
-        ...(unpriced || row.unpriced === true ? { unpriced: true as const } : {}),
+        ...(modelUnpriced > 0 ? { unpricedCalls: modelUnpriced } : {}),
       });
     }
   }

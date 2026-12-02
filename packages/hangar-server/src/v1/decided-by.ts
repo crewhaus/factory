@@ -8,10 +8,15 @@
  * (`local:#…`), a system actor and free text are never shown as a name.
  */
 import { type AccessSnapshotRead, effectiveRole } from "@crewhaus/access-control";
-import { isId } from "@crewhaus/control-contract";
+import { type DelegationRuleRow, isId } from "@crewhaus/control-contract";
 import { decidedByText, ruleLabelOf } from "@crewhaus/control-contract/delegation";
-import { readDelegations } from "@crewhaus/control-records";
-import { type HangarHarnessEntry, slugOf } from "@crewhaus/harness-registry";
+import {
+  delegationRuleOf,
+  delegationsLedger,
+  readDelegations,
+  readPage,
+} from "@crewhaus/control-records";
+import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import type { V1Context } from "./context";
 
 /** What a decided row says about who decided it, as the stores keep it. */
@@ -67,11 +72,32 @@ export function scopedNamer(
   };
 }
 
+/** What a reader reads, as a seam: a test counts the reads. */
+export type DecidedByReads = {
+  readonly readDelegations: typeof readDelegations;
+  /** The harness's rule rows, oldest to newest, every revision. */
+  readonly history: (dir: string) => readonly DelegationRuleRow[];
+};
+
+/** The most rule rows a reader folds for when rules were turned on. */
+const HISTORY_ROWS = 1000;
+
+const DEFAULT_READS: DecidedByReads = {
+  readDelegations,
+  history: (dir) =>
+    readPage(delegationsLedger(dir), { limit: HISTORY_ROWS })
+      .items.map((item) => delegationRuleOf(item.record))
+      .filter((row): row is DelegationRuleRow => row !== undefined),
+};
+
 /**
- * One request's reader. The access snapshot is read once, each harness's delegation
- * rules once, and each rule's first revision once, however many rows name them.
+ * One request's reader. The access snapshot is read once, and each harness's delegation
+ * rules and their history once, however many rows name them.
  */
-export function decidedByReader(ctx: V1Context): DecidedByReader {
+export function decidedByReader(
+  ctx: V1Context,
+  reads: DecidedByReads = DEFAULT_READS,
+): DecidedByReader {
   let namer: ((principal: unknown, harness: NamedOn) => string | undefined) | undefined;
   const namerOf = () => {
     if (namer !== undefined) return namer;
@@ -87,37 +113,47 @@ export function decidedByReader(ctx: V1Context): DecidedByReader {
   };
   const labelOf = (actor: unknown, entry: NamedOn): string | undefined => namerOf()(actor, entry);
 
-  const rules = new Map<string, Map<string, RuleFacts | null>>();
-  const ruleFacts = (entry: HangarHarnessEntry, dir: string, rule: string): RuleFacts | null => {
-    let byRule = rules.get(entry.id);
-    if (byRule === undefined) {
-      byRule = new Map();
-      rules.set(entry.id, byRule);
+  /**
+   * Each harness's rules, folded once per request: the current rows, and the time each
+   * rule's first row was written (when it was turned on), from one read of its history.
+   */
+  const folded = new Map<
+    string,
+    {
+      readonly rows: ReadonlyMap<string, DelegationRuleRow>;
+      readonly firstAt: ReadonlyMap<string, string>;
     }
-    const known = byRule.get(rule);
+  >();
+  const harnessRules = (entry: HangarHarnessEntry, dir: string) => {
+    const known = folded.get(entry.id);
     if (known !== undefined) return known;
-    let facts: RuleFacts | null = null;
+    const rows = new Map<string, DelegationRuleRow>();
+    const firstAt = new Map<string, string>();
     try {
-      const read = readDelegations(dir);
-      const row = read.state === "present" ? read.rows.find((r) => r.id === rule) : undefined;
-      if (row !== undefined) {
-        const detail = ctx.deps.control.delegations.get(
-          { dir, id: entry.id, name: entry.slug ?? slugOf(entry.specName) },
-          rule,
-        );
-        const enabledAt = detail.ok ? detail.detail.revisions[0]?.at : undefined;
-        const ownerLabel = labelOf(row.owner, entry);
-        facts = {
-          label: ruleLabelOf(row.action),
-          ...(ownerLabel !== undefined ? { ownerLabel } : {}),
-          ...(enabledAt !== undefined ? { enabledAt } : {}),
-        };
+      const read = reads.readDelegations(dir);
+      if (read.state === "present") for (const row of read.rows) rows.set(row.id, row);
+      for (const row of reads.history(dir)) {
+        const seen = firstAt.get(row.id);
+        if (seen === undefined || row.at < seen) firstAt.set(row.id, row.at);
       }
     } catch {
-      facts = null;
+      // Unreadable rules name nothing: the text says which rule, by id.
     }
-    byRule.set(rule, facts);
-    return facts;
+    const answer = { rows, firstAt };
+    folded.set(entry.id, answer);
+    return answer;
+  };
+  const ruleFacts = (entry: HangarHarnessEntry, dir: string, rule: string): RuleFacts | null => {
+    const { rows, firstAt } = harnessRules(entry, dir);
+    const row = rows.get(rule);
+    if (row === undefined) return null;
+    const ownerLabel = labelOf(row.owner, entry);
+    const enabledAt = firstAt.get(rule);
+    return {
+      label: ruleLabelOf(row.action),
+      ...(ownerLabel !== undefined ? { ownerLabel } : {}),
+      ...(enabledAt !== undefined ? { enabledAt } : {}),
+    };
   };
 
   return {

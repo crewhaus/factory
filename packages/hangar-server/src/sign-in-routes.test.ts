@@ -15,6 +15,7 @@ import {
   openSignIn,
 } from "@crewhaus/access-control";
 import { makeSeal } from "@crewhaus/control-contract/http";
+import { type Ledger, withLedgerLock } from "@crewhaus/control-records";
 import {
   acceptInvite,
   acceptInviteTabOnly,
@@ -270,6 +271,48 @@ describe("joining from an invite", () => {
     expect(String(reused)).toContain("401");
     expect(String(reused)).toContain("consumed");
   });
+
+  test("with the access lock busy, a join answers 503 retryable and spends nothing; the code then joins", async () => {
+    const t = boot();
+    const code = await inviteFrom(t, "viewer");
+    const accessLock: Ledger = {
+      root: t.hangarRoot,
+      records: { file: join("access", "principals.jsonl") },
+      lock: join("access", "lock"),
+      claims: join("access", "claims"),
+    };
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let taken!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      taken = resolve;
+    });
+    const holder = withLedgerLock(accessLock, async () => {
+      taken();
+      await held;
+    });
+    await holding;
+    // Held for the whole join, past the access lock's wait.
+    let busy: string;
+    try {
+      busy = await acceptInvite(t.fetchRaw, code, "Ana").then(
+        () => "joined",
+        (err: Error) => err.message,
+      );
+    } finally {
+      release();
+      await holder;
+    }
+    expect(busy).toContain("accept-invite answered 503");
+    expect(busy).toContain('"retryable":true');
+    expect(busy).toContain("Try the invite again");
+    const read = loadAccessSnapshot(t.hangarRoot);
+    if (read.state !== "present") throw new Error("no access records");
+    expect(read.snapshot.invites.map((invite) => invite.state)).toEqual(["open"]);
+    expect((await acceptInvite(t.fetchRaw, code, "Ana")).session.startsWith("cha_")).toBe(true);
+  }, 20_000); // sits out the access lock's full wait, slow by construction on a loaded runner
 
   test("a tab-only join is refused on a Home started without the LAN door", async () => {
     const t = boot();

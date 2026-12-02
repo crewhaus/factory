@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -230,7 +230,9 @@ describe("createJobQueue", () => {
     const path = join(dir, "jobs.jsonl");
     const store = createFileJobStore(path);
     store.append({ jobId: "job_a", state: "pending" });
-    Bun.write(path, `${'{"jobId":"job_a","state":"pending"}'}\n{"jobId":"job_b"`);
+    writeFileSync(path, `${'{"jobId":"job_a","state":"pending"}'}\n{"jobId":"job_b"`);
+    // The read below sees the torn line, not only the appended one.
+    expect(readFileSync(path, "utf8").endsWith('\n{"jobId":"job_b"')).toBe(true);
     expect(store.read().map((j) => j.jobId)).toEqual(["job_a"]);
   });
 });

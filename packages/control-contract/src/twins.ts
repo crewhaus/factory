@@ -22,7 +22,7 @@ import {
 import { DELEGATION_ACTIONS } from "./areas/delegation.js";
 import { CONTEXT_CALL_RE, WHY_ACTION_RE } from "./areas/inspection.js";
 import { PLUGIN_NAME_RE } from "./areas/integrations.js";
-import { PERSON_CHANGE_REASONS } from "./areas/quality.js";
+import { CRITERION_ID_RE, PERSON_CHANGE_REASONS } from "./areas/quality.js";
 import { BUDGET_EXTEND_REASONS } from "./areas/runtime-budget.js";
 import { CORRECTION_SCOPES, DECLINE_REASONS } from "./areas/runtime-work.js";
 import type { CliTwin } from "./areas/types.js";
@@ -61,9 +61,10 @@ export const CLI_VERBS = deepFreeze({
     "activity",
     "erase",
   ],
-  changes: ["check", "adopt", "decline", "withdraw", "rollback"],
-  datasets: ["holdout"],
-  "eval-report": ["baseline"],
+  changes: ["check", "adopt", "decline", "withdraw", "rollback", "list", "show"],
+  datasets: ["holdout", "list", "uses"],
+  "eval-report": ["baseline", "history", "trends"],
+  criteria: ["list", "show"],
   plugins: ["grants", "revoke"],
   delegations: ["list", "show", "preview", "propose", "pause", "revoke", "apply"],
   permissions: ["classes", "preview"],
@@ -94,6 +95,8 @@ export const CLI_VERBS = deepFreeze({
     "adopt",
     "rank",
     "publish",
+    "merge",
+    "revert",
   ],
   workspace: ["list", "show"],
   budget: ["show", "history", "extend"],
@@ -114,8 +117,8 @@ export const CLI_VERBS = deepFreeze({
  * supersede a decision, and `{rule}` a standing rule's id. `{chg}` is a change
  * record's id, `{rev}` a content revision (`sha256:` and 64 hex), `{changeReason}`
  * a reason a person may give to decline or withdraw a change, `{dataset}` a
- * dataset name, `{fraction}` a holdout share above 0 and at most 0.5, and
- * `{evalRun}` an eval run's id. `{usd}` is a raise in dollars, and `{budgetReason}`
+ * dataset name, `{fraction}` a holdout share above 0 and at most 0.5,
+ * `{evalRun}` an eval run's id and `{criterion}` a criterion's id. `{usd}` is a raise in dollars, and `{budgetReason}`
  * one of the reasons a person may give for it.
  *
  * `{grt}`, `{inv}`, `{crd}` and `{lnk}` are a grant's, an invite's, a token's and a
@@ -171,6 +174,7 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{dataset}": /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/,
   "{fraction}": /^0?\.(?!0+$)(?:[0-4][0-9]{0,3}|50{0,3})$/,
   "{evalRun}": /^run_[0-9a-f]{16}$/,
+  "{criterion}": CRITERION_ID_RE,
   "{grt}": /^grt_[0-9a-hjkmnp-tv-z]{26}$/,
   "{inv}": /^inv_[0-9a-hjkmnp-tv-z]{26}$/,
   "{crd}": /^crd_[0-9a-hjkmnp-tv-z]{26}$/,

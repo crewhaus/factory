@@ -12,12 +12,13 @@
  * It stays free of server state: pure argv builders over a request body and the
  * offers, so a CLI test can parse what they build with the real flag schemas.
  */
-import { readFileSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import { RUN_ID_RE } from "./constants";
 import { HttpError } from "./http";
 import { jobArg, requireString } from "./m3";
 import { resolveInside } from "./safety";
+import { readSpecFile } from "./spec-read";
 
 const SPEC_PATH = "crewhaus.yaml";
 const CONVENTIONAL_DATASET = "eval/dataset.jsonl";
@@ -132,8 +133,10 @@ function isContainedDir(dir: string, segments: readonly string[]): boolean {
 function readLiveHeader(dir: string): { name?: string; target?: string } | undefined {
   const path = resolveInside(dir, [SPEC_PATH]);
   if (path === undefined) return undefined;
+  const text = readSpecFile(path);
+  if (text === undefined) return undefined;
   try {
-    return readSpecHeader(readFileSync(path, "utf8"));
+    return readSpecHeader(text);
   } catch {
     return undefined;
   }

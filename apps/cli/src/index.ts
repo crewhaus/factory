@@ -677,7 +677,12 @@ import {
 // argv switch on import). The block's exit-rating half lives in the RUNTIME
 // (@crewhaus/runtime-core's exit-rating module) so compiled bundles get it too.
 import { DISTILL_STATE_RELPATH, maybeAutoDistill } from "./autodistill";
-import { optimizeSpendLedger } from "./budget-cmd";
+import {
+  optimizeEvalPeriodMeter,
+  optimizeSpendLedger,
+  readSpecPeriodText,
+  runBudgetOptions,
+} from "./budget-cmd";
 // 0.7.1 — the oldest supported Bun and doctor's check of it, in a module the
 // floor guard (scripts/bun-floor.test.ts) can import.
 import { checkBunVersion } from "./bun-floor";
@@ -1059,6 +1064,11 @@ import {
 // documentation artifact). Side-effect-free module; this entry file parses
 // flags, computes the run-history gradersHash, and does the file IO.
 import { renderGradersCard } from "./graders-card";
+import {
+  persistGraderTestReport,
+  persistJudgeCalibrationReport,
+  reportLine,
+} from "./graders-report";
 // Item 32 — incident bundle assembly (trigger classification, audit-window
 // join, cost summary, eval-report-styled render), in a side-effect-free module
 // so it is unit-testable (this entry file runs an argv switch on import).
@@ -1373,7 +1383,7 @@ import {
 // Item 25 — model right-sizing downshift search core (pure enumeration + cost
 // projection + $/score ranking); side-effect-free so it is unit-testable.
 import { runPluginGrants } from "./plugins-grant-cmd";
-import { readPrCheckViaGh } from "./pr-witness";
+import { readPrCheckViaGh, repoSpecPath } from "./pr-witness";
 import {
   displayPattern,
   escapeControls,
@@ -4238,7 +4248,9 @@ async function runRun(args: ParsedArgs): Promise<void> {
   discloseSurfaceChange(absSpec, yamlText);
 
   if (ir.target === "cli") return withRunSpecDir(absSpec, () => runRunCli(args, ir, specPath));
-  if (ir.target === "browser") return withRunSpecDir(absSpec, () => runRunBrowser(args, ir));
+  if (ir.target === "browser") {
+    return withRunSpecDir(absSpec, () => runRunBrowser(args, ir, runSpecDirOf(absSpec)));
+  }
   die(
     `crewhaus run supports target: cli or browser (got "${ir.target}"). Other target shapes are compile-only — see PACKAGES.md.`,
   );
@@ -5188,12 +5200,9 @@ async function runRunCli(
       ...(ir.failureTaxonomy !== undefined && ir.failureTaxonomy.length > 0
         ? { failureTaxonomy: ir.failureTaxonomy }
         : {}),
-      // Item 27 — run-level spend cap (--budget-usd flag > spec `budget`).
-      ...(runBudget !== undefined ? { budget: runBudget } : {}),
-      // A declared period's ledger lives in the spec's directory, wherever the run starts.
-      ...(runBudget?.period !== undefined
-        ? { spendLedgerRoot: runSpecDirOf(resolve(specPath)) }
-        : {}),
+      // Item 27 — run-level spend cap (--budget-usd flag > spec `budget`). A declared
+      // period's ledger lives in the spec's directory, wherever the run starts.
+      ...runBudgetOptions(runBudget, runSpecDirOf(resolve(specPath))),
       ...(resumeId !== undefined ? { resume: { sessionId: resumeId } } : {}),
       ...(justificationJudge !== undefined ? { justificationJudge } : {}),
       ...(justificationAuditSink !== undefined ? { justificationAuditSink } : {}),
@@ -5285,6 +5294,7 @@ async function runRunCli(
 async function runRunBrowser(
   args: ParsedArgs,
   ir: Extract<ReturnType<typeof lower>, { target: "browser" }>,
+  specDir: string,
 ): Promise<void> {
   if (args.flags["resume"] !== undefined || args.flags["continue"] === true) {
     die("--resume and --continue are not supported for target: browser (single-turn)");
@@ -5440,6 +5450,8 @@ async function runRunBrowser(
       // run — the exact parity gap this wave exists to close. A `--model`
       // override drops the chain, tiers and pool exactly as on the cli path.
       ...modelRoutingRunOptions(ir.agent, modelOverride, { sessionName: ir.name }),
+      // The spec's budget: the turn reserves on `budget.usd` and the period.
+      ...runBudgetOptions(ir.budget, specDir),
       installSigintHandler: false,
       maxTokens: 4096,
     });
@@ -6087,9 +6099,12 @@ async function runServeMcp(args: ParsedArgs): Promise<void> {
  *
  * Deliberately a FOCUSED mirror of `runRunCli` (like `runRunBrowser`): the
  * REPL-only surfaces — session store / resume, the exit-rating teardown, the
- * alert & SLO sinks, incident capture, the budget cap, the MCP quarantine
- * notice — are omitted; a served projection is stateless per call. Keep the
- * tool / permission / model wiring in step with `runRunCli` when either moves.
+ * alert & SLO sinks, incident capture, the MCP quarantine notice — are
+ * omitted; a served projection is stateless per call. Each served call
+ * reserves on the spec's budget: `budget.usd` caps the call, and a declared
+ * `budget.period` is shared by every call and refuses one once it is used up.
+ * Keep the tool / permission / model / budget wiring in step with `runRunCli`
+ * when either moves.
  */
 async function buildServeRuntime(
   args: ParsedArgs,
@@ -6312,8 +6327,11 @@ async function buildServeRuntime(
     ...approvalRunOptions(args, ir),
     sessionName: ir.name,
     sessionTarget: ir.target,
-    // The served spec's record is on the floor of every turn, primary or sub-agent.
+    // The served spec directory's `.crewhaus/run` (its record and period ledger) is
+    // on the floor of every turn, primary or sub-agent.
     specDir,
+    // The spec's budget: each served call reserves on `budget.usd` and the period.
+    ...runBudgetOptions(ir.budget, specDir),
     hooks,
     skills,
     slashCommands,
@@ -7322,6 +7340,15 @@ function runDoctorContextPressure(args: ParsedArgs): void {
  * standard observability bus on this real path (CREWHAUS_TRACE_COST=1
  * echoes them to stderr); the run-total $ also prints to stdout.
  */
+/** The prices the spec text `text` declares; `undefined` when none, or when it does not lower. */
+function declaredPricingOfSpecText(text: string): DeclaredPricing | undefined {
+  try {
+    return declaredPricingOfIr(lower(parseSpec(text)) as unknown as IrNode);
+  } catch {
+    return undefined;
+  }
+}
+
 async function runOptimize(args: ParsedArgs): Promise<void> {
   if (args.flags["help"]) {
     process.stdout.write(
@@ -7546,6 +7573,17 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
   await holdCliMutatingLease(dirname(absSpec), "optimize");
   // The spec as it was before this run: the base of the change it records.
   const changeBaseYaml = readFileSync(absSpec, "utf-8");
+  // The harness's spending period, read once from that same text: every mutation of
+  // this run reserves on one ledger, and every eval on one meter, both for this period,
+  // whatever later happens to the file.
+  const startPeriod = readSpecPeriodText(changeBaseYaml);
+  const startPeriodDef = startPeriod.kind === "period" ? startPeriod.def : undefined;
+  const periodLedger = optimizeSpendLedger(startPeriodDef, runSpecDir);
+  const evalPeriod = optimizeEvalPeriodMeter(
+    startPeriodDef,
+    startPeriodDef !== undefined ? declaredPricingOfSpecText(changeBaseYaml) : undefined,
+    runSpecDir,
+  );
   const runId = `opt_${Date.now().toString(16)}`;
   const outDir =
     typeof outDirArg === "string"
@@ -7816,6 +7854,7 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
     await runOptimizeFromAdvice({
       fromAdvicePath: fromAdviceFlag,
       absSpec,
+      ...evalPeriod,
       specPath,
       runId,
       outDir,
@@ -8027,6 +8066,8 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
           // C33 — which CLI produced this run (reproducibility manifest).
           ...cliVersionOpt(),
           specDir: runSpecDir,
+          // The period this run read at its start.
+          ...evalPeriod,
           outDir: evalOutDir,
           concurrency,
           seed,
@@ -8250,7 +8291,7 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
           traceBus,
           ...(stageMutator !== undefined ? { mutator: stageMutator } : {}),
           ...(stageBudget !== undefined ? { budgetUsd: stageBudget } : {}),
-          ...optimizeSpendLedger(absSpec),
+          ...periodLedger,
         });
         process.stdout.write(
           `[optimize] stage ${stage.name} score: ${r.scoreBefore.toFixed(3)} → ${r.scoreAfter.toFixed(3)} ` +
@@ -8359,8 +8400,8 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
         traceBus,
         ...(mutatorImpl !== undefined ? { mutator: mutatorImpl } : {}),
         ...(budgetUsd !== undefined ? { budgetUsd } : {}),
-        // The harness's spending period, when its spec declares one.
-        ...optimizeSpendLedger(absSpec),
+        // The harness's spending period, when its spec declared one at the start.
+        ...periodLedger,
       }),
     );
 
@@ -8487,6 +8528,8 @@ async function runOptimizeFromAdvice(opts: {
   readonly routing?: EvalRoutingMode;
   /** Seed the frozen arm snapshot from the harness's live `arms.jsonl`. */
   readonly warmArms?: boolean;
+  /** The budget period's meter every eval reserves on: the one the run opened at its start. */
+  readonly periodMeter?: ReturnType<typeof optimizeEvalPeriodMeter>["periodMeter"];
 }): Promise<void> {
   const pct = (rate: number): string => `${(rate * 100).toFixed(1)}%`;
 
@@ -8538,6 +8581,7 @@ async function runOptimizeFromAdvice(opts: {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDirOf(opts.absSpec),
+        ...(opts.periodMeter !== undefined ? { periodMeter: opts.periodMeter } : {}),
         outDir: join(adviceDir, label),
         concurrency: opts.concurrency,
         seed: opts.seed,
@@ -8918,6 +8962,15 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
     if (err instanceof CrewhausError) die(err.message);
     throw err;
   }
+  // The harness's spending period as lowered at the start: the run's one ledger for its
+  // mutations and one meter for its evals.
+  const startPeriodDef = "budget" in ir ? ir.budget?.period : undefined;
+  const periodLedger = optimizeSpendLedger(startPeriodDef, runSpecDir);
+  const evalPeriod = optimizeEvalPeriodMeter(
+    startPeriodDef,
+    declaredPricingOfIr(ir as unknown as IrNode),
+    runSpecDir,
+  );
   if (ir.target !== "cli") {
     die(
       `crewhaus flywheel only supports target: cli (got "${ir.target}") — the flywheel's compile → eval → optimize → gate loop is cli-only. The lanes it chains are NOT: \`crewhaus optimize\` does support this shape (D36 — per-stage prompt search over workflow/graph/crew/pipeline), and \`crewhaus compile <spec> --with-eval-harness\` emits an eval bundle that measures it by driving its compiled runtime.`,
@@ -9161,6 +9214,8 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDir,
+        // The period this run read at its start.
+        ...evalPeriod,
         outDir: join(outRoot, label),
         concurrency: knobs.concurrency,
         seed: knobs.seed,
@@ -9214,6 +9269,8 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDir,
+        // The period this run read at its start.
+        ...evalPeriod,
         outDir: join(
           outRoot,
           "optimize",
@@ -9283,8 +9340,8 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
       traceBus,
       budgetUsd: knobs.budgetUsd,
       ...(mutatorImpl !== undefined ? { mutator: mutatorImpl } : {}),
-      // The harness's spending period, when its spec declares one.
-      ...optimizeSpendLedger(absSpec),
+      // The harness's spending period, when its spec declared one at the start.
+      ...periodLedger,
     });
     optimizeResult = result;
     process.stdout.write(
@@ -12862,6 +12919,7 @@ async function runEvalReportBaseline(args: ParsedArgs): Promise<void> {
           pinRun(found, new Date().toISOString(), undefined, {
             cmd: "crewhaus eval-report baseline set",
             ownerCheck: () => ownerCheck(process.cwd(), undefined, process.env),
+            protectedChanges: "from-results",
             ...(receipt !== undefined ? { receipt } : {}),
           }),
       });
@@ -15008,6 +15066,9 @@ async function runJudgeCalibrate(args: ParsedArgs): Promise<void> {
     );
   }
 
+  process.stdout.write(
+    reportLine("judge calibrate", persistJudgeCalibrationReport(process.cwd(), card)),
+  );
   if (args.flags["apply"] === true) {
     const path = join(process.cwd(), JUDGE_CALIBRATION_RELPATH);
     let existing: JudgeCalibrationFile | undefined;
@@ -17993,6 +18054,16 @@ async function runGradersTest(args: ParsedArgs): Promise<void> {
     reports.push(summarizeGraderTest(g.name, g.kind, outcomes));
   }
   process.stdout.write(renderGradersTestReport(reports, resolved.skipped, goldens.length));
+  process.stdout.write(
+    reportLine(
+      "graders test",
+      persistGraderTestReport(process.cwd(), {
+        reports,
+        skipped: resolved.skipped,
+        goldens: goldens.length,
+      }),
+    ),
+  );
 
   if (minAgreement !== undefined) {
     const failing = belowFloor(reports, minAgreement);
@@ -20375,6 +20446,7 @@ async function enforceProtectedEnvGate(opts: {
               env: opts.toEnv,
               version: opts.toVersion,
               specHash,
+              specPath: repoSpecPath(opts.harnessRoot),
             }),
         }
       : {}),

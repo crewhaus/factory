@@ -41,7 +41,13 @@ export type HomePorts = {
   accessHarnesses(): readonly AccessHarness[];
   /** Attach a daemon this Home does not hold (a no-op without a runfile, or with a pid held). */
   adoptIfRunfile(harnessDir: string): Promise<void>;
-  readonly control: Pick<ControlService["commands"], "recover" | "reconcile">;
+  /** `submit` takes a system actor: the quality sweep receipts an agent's baseline moves. */
+  readonly control: Pick<ControlService["commands"], "recover" | "reconcile" | "submit">;
+  /**
+   * Hand a person's granted merge to its executor, once: Home's own command submit. Absent,
+   * a granted merge waits for `crewhaus work merge`.
+   */
+  readonly submitMerge?: ControlService["commands"]["submit"];
   /**
    * Revoking access settles what it left: whenever the access revision is past the last
    * sweep, the work and approvals of whoever lost access are settled. Absent: nothing is.
@@ -90,7 +96,7 @@ export type HomePorts = {
 };
 
 /** Run one step, warning on a throw so the next step still runs. */
-async function step(
+export async function step(
   name: string,
   warn: (message: string) => void,
   run: () => Promise<unknown> | unknown,

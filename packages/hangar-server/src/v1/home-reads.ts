@@ -15,7 +15,12 @@
 import { hostname } from "node:os";
 import { listMembers } from "@crewhaus/access-control";
 import type { HomeSpend, HomeStatus, SpendRow } from "@crewhaus/control-contract";
-import { actionDecisionState, readActionDecisions } from "@crewhaus/control-records";
+import {
+  actionDecisionState,
+  deployQuorumState,
+  readActionDecisions,
+  readDeployQuorums,
+} from "@crewhaus/control-records";
 import { periodOf, readBudgetState } from "@crewhaus/control-records/budget";
 import { slugOf } from "@crewhaus/harness-registry";
 import { pendingApprovalsOf } from "../approvals";
@@ -89,6 +94,12 @@ export const homeStatus: V1Handler = async (ctx) => {
     if (actions.state === "unreadable") needsYouKnown = false;
     else if (actions.state === "present") {
       needsYou += actions.rows.filter((row) => actionDecisionState(row, now) === "pending").length;
+    }
+    // A protected environment's quorum waiting for a vote needs someone too.
+    const quorums = readDeployQuorums(dir);
+    if (quorums.state === "unreadable") needsYouKnown = false;
+    else if (quorums.state === "present") {
+      needsYou += quorums.rows.filter((row) => deployQuorumState(row, now) === "pending").length;
     }
     const waiting = waitingForBudget(dir, now);
     if (waiting === undefined) budgetKnown = false;

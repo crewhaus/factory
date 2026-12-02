@@ -567,8 +567,10 @@ these on: they reach every harness that uses what each one names.
   re-anchors.** `DatasetInspect`, `DatasetLint` and `DatasetPut` never return
   or write held-out cases, from any version of the dataset: they report the
   holdout's size and hash check, and a re-put carries the newest holdout
-  forward as it was. `EvalBaselinePin` never removes a pinned baseline, and
-  moves one only onto a run measured like it; a re-anchor is `crewhaus eval
+  forward as it was. `EvalBaselinePin` moves or clears a pinned baseline only
+  onto a run measured like it, never over a protected criterion, and each move
+  is recorded with the run, session, tool call and reason, and shown in Home's
+  Quality section; a re-anchor across measuring instruments is `crewhaus eval
   --rebaseline --reason <code>`.
 
 - **Write-backs and proposals keep a change record.** `crewhaus optimize

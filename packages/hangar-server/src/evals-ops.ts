@@ -55,12 +55,11 @@ import {
   type RunIndexEntry,
   breakBoundaries,
   buildTrends,
-  readBaselines,
-  readRunIndexLatest,
   segmentSeries,
 } from "@crewhaus/eval-report";
 import { buildFeedbackRecord } from "@crewhaus/feedback-distill";
 import { MAX_JSONL_LINES, MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
+import { readEvalIndexLatest, readPinnedBaselines } from "./eval-files";
 import {
   type LaunchOffer,
   type LaunchOffers,
@@ -345,7 +344,7 @@ function runIndex(ctx: M3Context): RunIndexEntry[] {
   const dir = safeContain(ctx, evalsSegments());
   if (dir === undefined) return [];
   try {
-    return readRunIndexLatest(dir);
+    return readEvalIndexLatest(dir);
   } catch {
     return [];
   }
@@ -355,7 +354,7 @@ function pinnedRunIds(ctx: M3Context): Set<string> {
   const dir = safeContain(ctx, evalsSegments());
   if (dir === undefined) return new Set();
   try {
-    return new Set(Object.values(readBaselines(dir)).map((b) => b.runId));
+    return new Set(Object.values(readPinnedBaselines(dir)).map((b) => b.runId));
   } catch {
     return new Set();
   }
@@ -704,16 +703,14 @@ export const evalSuiteRun: M3Handler = (ctx) => {
  *      costs more than the thing it is judging, and one blended number hides
  *      exactly the line item an operator would cut.
  */
-export const evalTrends: M3Handler = (ctx) => {
-  const filter = ctx.query.get("dataset");
-  const all = runIndex(ctx);
-  const entries =
-    filter === null || filter === ""
-      ? all
-      : all.filter((e) => datasetFilterMatches(filter, e.datasetName));
-  const pinned = pinnedRunIds(ctx);
+/**
+ * The trend series of a run index: one per spec and dataset, its points, its counts and
+ * the last segment's delta, cut where the instrument changed. Pure: the legacy trends
+ * route and the Quality section's `quality.trends.get` both answer it.
+ */
+export function trendSeries(entries: readonly RunIndexEntry[], pinned: ReadonlySet<string>) {
   const byRun = new Map(entries.map((e) => [e.runId, e]));
-  const series = buildTrends(entries, { pinnedRunIds: pinned }).map((s) => {
+  return buildTrends(entries, { pinnedRunIds: pinned }).map((s) => {
     const points = s.points.map((p) => {
       const entry = byRun.get(p.runId);
       return {
@@ -721,11 +718,16 @@ export const evalTrends: M3Handler = (ctx) => {
         agentCostUsd: entry?.agentCostUsd ?? null,
         judgeCostUsd: entry?.judgeCostUsd ?? null,
         replayed: entry?.replayed === true,
+        // A run that measured nothing is drawn, said so, and never counted.
+        ...(entry?.measuredCount === 0 ? { measured: false } : {}),
       };
     });
-    // The trend line is drawn over MEASURED runs only. A partial run stays in
-    // `points` (it is a fact) but never sets the delta.
-    const measured = points.filter((p) => p.partial !== true);
+    // The trend line is drawn over MEASURED runs only: the runs its delta is drawn
+    // from (eval-report's segment filter), neither partial nor zero-measured. A partial
+    // or zero-measured run stays in `points` (it is a fact) but never sets the delta.
+    const measured = points.filter(
+      (p) => p.partial !== true && byRun.get(p.runId)?.measuredCount !== 0,
+    );
     // Cut where the instrument changed; the delta is the last segment's, over
     // the runs in it that measured something.
     const { segments, boundaries } = segmentSeries(s, entries);
@@ -735,13 +737,23 @@ export const evalTrends: M3Handler = (ctx) => {
       datasetName: s.datasetName,
       points,
       measuredCount: measured.length,
-      partialCount: points.length - measured.length,
+      partialCount: points.filter((p) => p.partial === true).length,
       replayedCount: points.filter((p) => p.replayed).length,
       deltaPp: lastTrend !== null ? lastTrend.passRateDeltaPp : null,
       segments,
       boundaries: breakBoundaries(boundaries),
     };
   });
+}
+
+export const evalTrends: M3Handler = (ctx) => {
+  const filter = ctx.query.get("dataset");
+  const all = runIndex(ctx);
+  const entries =
+    filter === null || filter === ""
+      ? all
+      : all.filter((e) => datasetFilterMatches(filter, e.datasetName));
+  const series = trendSeries(entries, pinnedRunIds(ctx));
   const sum = (pick: (e: RunIndexEntry) => number | undefined): number =>
     entries.reduce((acc, e) => acc + (pick(e) ?? 0), 0);
   const agentUsd = sum((e) => e.agentCostUsd);
