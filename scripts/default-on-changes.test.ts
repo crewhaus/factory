@@ -7109,7 +7109,7 @@ describe("runs record which knowledge they used, and re-read text is screened as
 describe("the permission rule-order check does a bounded amount of work", () => {
   test("a spec past the bound gets one permission-rule-note, and a bullet names it", () => {
     // 600 allow/deny pairs that shadow nothing.
-    const yaml = `${ABSENT_CORPUS.cli}tools: [webFetch, read]\npermissions:\n  rules:\n${"    - { type: alwaysAllow, pattern: WebFetch* }\n    - { type: alwaysDeny, pattern: Read }\n".repeat(600)}`;
+    const yaml = `${ABSENT_CORPUS.cli}tools: [webFetch, read]\npermissions:\n  rules:\n${'    - { type: alwaysAllow, pattern: WebFetch* }\n    - { type: alwaysDeny, pattern: "*" }\n'.repeat(600)}`;
     const warnings = compile(yaml, { applyIrPasses: true, readme: false }).warnings;
     expect(warnings.map((w) => [w.code, w.path])).toEqual([
       ["permission-rule-note", "permissions.rules"],
