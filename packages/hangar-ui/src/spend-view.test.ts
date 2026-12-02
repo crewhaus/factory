@@ -190,6 +190,30 @@ describe("the Spend view", () => {
       ),
     ).toBe("This period: $0.00 of $1.00 spent.");
   });
+
+  test("when every settled call was unpriced, the total and the row both say not known, never $0", () => {
+    const row = { ...ROW, capUsdMicros: 5_000_000, spentUsdMicros: 0, unknownCalls: 3 };
+    const totals = {
+      harnesses: 1,
+      capUsdMicros: 5_000_000,
+      spentUsdMicros: 0,
+      reservedUsdMicros: 0,
+      unknownCalls: 3,
+      lowerBound: true,
+    };
+    const line = String(spendTotalLine(totals, 1, [row]));
+    expect(line).toBe("This period: spending not known against $5.00 (cost unknown for 3 calls).");
+    expect(line).not.toContain("$0.00");
+    expect(spendRowModel(row).spent).toBe("Not known");
+    // Across several harnesses, scoped the same way, and one call is singular.
+    expect(spendTotalLine({ ...totals, harnesses: 2, unknownCalls: 1 }, 3)).toBe(
+      "This period, across the 2 harnesses with a limit: spending not known against $5.00 (cost unknown for 1 call).",
+    );
+    // A capped read with no unknown calls keeps its read amount, as the row does.
+    expect(spendTotalLine({ ...totals, unknownCalls: 0 }, 1)).toBe(
+      "This period: at least $0.00 of $5.00 spent.",
+    );
+  });
 });
 
 describe("the header's controls", () => {

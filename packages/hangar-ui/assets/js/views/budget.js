@@ -8,6 +8,8 @@
  *     of the limit spent or held by calls in progress [Near limit];
  *   - spend with no price [Cost partly unknown]: "+ unknown", and "Add a price" with
  *     `crewhaus models audit`, in the used-up state too;
+ *   - no call this period had a price [Cost unknown]: "Spend not known (no call had a
+ *     price) of $5.00 this month", never "$0.00 + unknown", with the same action;
  *   - a capped or damaged ledger read [Cost partly unknown]: the totals are lower bounds,
  *     and the card says so;
  *   - used up [Used up]: "New work waits until 1 Dec", and the raise form for a caller the
@@ -37,6 +39,8 @@ export const BUDGET_COPY = Object.freeze({
   specUnreadable: "The harness's spec could not be read, so its spending limit is unknown.",
   unknown:
     "Some calls used a model with no price, so their cost is unknown and the spend shown is a lower bound.",
+  nothingPriced: "No call this period had a price, so what it spent is not known.",
+  notKnown: (limit, word) => `Spend not known (no call had a price) of ${limit} ${word}`,
   lowerBound: "Some spend records could not be read, so these totals are lower bounds.",
   addPrice: "Add a price",
   auditVerb: "crewhaus models audit",
@@ -60,6 +64,7 @@ export const BUDGET_BADGE = Object.freeze({
   ok: "On track",
   near: "Near limit",
   partlyUnknown: "Cost partly unknown",
+  unknown: "Cost unknown",
   usedUp: "Used up",
   unreadable: "Limit unknown",
 });
@@ -118,6 +123,8 @@ export function shortDate(iso, timeZone = "UTC") {
  * `unreadable`; `tone` is the traffic light and `badge` the word beside it. `ratio`
  * counts spent plus held by calls in progress. `unknown` (calls with no price) and
  * `lowerBound` (a capped or damaged ledger read) hold in every state that has a fold;
+ * `nothingPriced` is `unknown` with no priced spend at all: the spend is not known
+ * (badge "Cost unknown"), never "$0.00 + unknown";
  * `canExtend` is the server's `you.extend`, and only `true` offers the raise. Each
  * state that cannot read the limit carries the verb that shows it.
  */
@@ -160,7 +167,11 @@ export function budgetModel(body, harness = "<harness>") {
   const word = PERIOD_WORD[f.every] ?? "this period";
   const unknown = typeof f.unknownCalls === "number" && f.unknownCalls > 0;
   const lowerBound = f.truncated === true || (typeof f.gaps === "number" && f.gaps > 0);
-  const used = `${dollars(f.spentUsdMicros)}${unknown ? " + unknown" : ""} of ${dollars(limit)} used ${word}`;
+  // Unpriced calls and no priced spend: the whole amount is unknown, never $0.
+  const nothingPriced = unknown && f.spentUsdMicros === 0;
+  const used = nothingPriced
+    ? BUDGET_COPY.notKnown(dollars(limit), word)
+    : `${dollars(f.spentUsdMicros)}${unknown ? " + unknown" : ""} of ${dollars(limit)} used ${word}`;
   const ratio =
     limit > 0 ? Math.min(1, ((f.spentUsdMicros ?? 0) + (f.reservedUsdMicros ?? 0)) / limit) : 1;
   const date = shortDate(f.renewsAt, timeZone);
@@ -168,6 +179,7 @@ export function budgetModel(body, harness = "<harness>") {
   const common = {
     ratio,
     unknown,
+    nothingPriced,
     lowerBound,
     canExtend,
     periodId: f.periodId,
@@ -184,14 +196,21 @@ export function budgetModel(body, harness = "<harness>") {
       words: `${used}. ${BUDGET_COPY.usedUp(date)}${tail}`,
     };
   }
-  // Near the limit says so first; otherwise a partly unknown cost does.
+  // Near the limit says so first (calls in progress can hold it there); otherwise a
+  // wholly unknown cost, then a partly unknown one.
   const near = ratio >= 0.8;
   const partlyUnknown = unknown || lowerBound;
   return {
     ...common,
     state: unknown ? "unknown" : "ok",
     tone: near || partlyUnknown ? "warn" : "ok",
-    badge: near ? BUDGET_BADGE.near : partlyUnknown ? BUDGET_BADGE.partlyUnknown : BUDGET_BADGE.ok,
+    badge: near
+      ? BUDGET_BADGE.near
+      : nothingPriced
+        ? BUDGET_BADGE.unknown
+        : partlyUnknown
+          ? BUDGET_BADGE.partlyUnknown
+          : BUDGET_BADGE.ok,
     words: `${used}. ${BUDGET_COPY.renews(date)}${tail}`,
   };
 }
@@ -336,7 +355,9 @@ export async function budgetCard(ctx) {
     if (model.verb !== undefined) children.push(twin(model.verb));
     if (model.unknown === true) {
       children.push(
-        el("p", { text: BUDGET_COPY.unknown }),
+        el("p", {
+          text: model.nothingPriced === true ? BUDGET_COPY.nothingPriced : BUDGET_COPY.unknown,
+        }),
         twin(BUDGET_COPY.auditVerb, BUDGET_COPY.addPrice),
       );
     }

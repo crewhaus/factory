@@ -187,6 +187,43 @@ describe("the budget card's model", () => {
     expect(SOURCE).toContain("twin(BUDGET_COPY.auditVerb, BUDGET_COPY.addPrice)");
   });
 
+  test("no call with a price is a wholly unknown cost, never $0.00 + unknown", () => {
+    const m = budgetModel(fold({ capUsdMicros: 5_000_000, spentUsdMicros: 0, unknownCalls: 3 }));
+    expect(m.badge).toBe("Cost unknown");
+    expect(m.tone).toBe("warn");
+    expect(m.nothingPriced).toBe(true);
+    expect(m.words).toBe(
+      "Spend not known (no call had a price) of $5.00 this month. Renews on 1 Dec.",
+    );
+    expect(m.words).not.toContain("$0.00");
+    // The paragraph under it says the same, and keeps "Add a price".
+    expect(SOURCE).toContain(
+      "model.nothingPriced === true ? BUDGET_COPY.nothingPriced : BUDGET_COPY.unknown",
+    );
+    // Calls in progress holding it near the limit still say so first.
+    const held = budgetModel(
+      fold({
+        capUsdMicros: 5_000_000,
+        spentUsdMicros: 0,
+        reservedUsdMicros: 4_500_000,
+        unknownCalls: 3,
+      }),
+    );
+    expect(held.badge).toBe("Near limit");
+    expect(held.words).not.toContain("$0.00");
+  });
+
+  test("some calls priced, or a capped read, is partly unknown", () => {
+    const mixed = budgetModel(fold({ unknownCalls: 3 }));
+    expect(mixed.badge).toBe("Cost partly unknown");
+    expect(mixed.nothingPriced).toBe(false);
+    expect(mixed.words).toContain("$12.40 + unknown of $50.00");
+    // A capped read of $0 with no unpriced calls is a floor, not an unknown cost.
+    const capped = budgetModel(fold({ spentUsdMicros: 0, truncated: true }));
+    expect(capped.badge).toBe("Cost partly unknown");
+    expect(capped.words).toContain("$0.00 of $50.00");
+  });
+
   test("an unreadable answer is not a zero", () => {
     expect(budgetModel(null).state).toBe("unreadable");
     expect(shortDate("not a date")).toBe("its renewal");
