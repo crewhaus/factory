@@ -52,7 +52,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan really reads the sources", () => {
-    expect(SOURCES.length).toBe(29);
+    expect(SOURCES.length).toBe(30);
     expect(imports.length).toBeGreaterThan(40);
     expect(imports.some((i) => i.path === "node:fs")).toBe(true);
     expect(imports.some((i) => i.path === "@crewhaus/tool-safety/fs")).toBe(true);
@@ -158,6 +158,7 @@ describe("what the package exports", () => {
         "appendPreparingRun",
         "appendRecord",
         "claimedLog",
+        "clearWorkspaceBindings",
         "createDelegationReader",
         "delegationLogLedger",
         "delegationLogLineOf",
@@ -203,9 +204,12 @@ describe("what the package exports", () => {
         "intakeRoot",
         "intakeVerdict",
         "listClaims",
+        "logComplete",
         "LOCAL_ACTOR_LABEL",
         "PROPOSAL_TTL_MS",
         "RUN_SUBJECT_LABEL",
+        "SEGMENT_UNREADABLE",
+        "WORKSPACE_BINDINGS_FILE",
         "keyedDigest",
         "operatorVerdict",
         "proposalOf",

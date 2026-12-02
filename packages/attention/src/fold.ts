@@ -137,7 +137,7 @@ export function harnessAttention(
   items.push(...approvals.items);
   decisions.push(...approvals.decisions);
 
-  const dec = decisionItems(model, ctx);
+  const dec = decisionItems(model, ctx, options.facts);
   items.push(...dec.items);
   decisions.push(...dec.decisions);
 

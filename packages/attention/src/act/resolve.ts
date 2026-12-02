@@ -7,6 +7,7 @@
 import {
   type AttentionResolution,
   type AttentionState,
+  type DecisionClass,
   attentionChoiceDoes,
   isId,
 } from "@crewhaus/control-contract";
@@ -15,6 +16,7 @@ import { readBudgetState } from "@crewhaus/control-records/budget";
 import type { ResolveAnswer } from "@crewhaus/control-service";
 import { quorumVoterProblem, recordQuorumVote } from "@crewhaus/deployment-controller/quorum";
 import { pauseOf } from "../adapters/checkpoints";
+import { producerOf } from "../producers";
 import {
   approvalIdsOf,
   classProblem,
@@ -150,7 +152,18 @@ function planDecision(request: ResolveItemRequest, deps: ActDeps): ActPlan {
   if (!isId("dec", item.source.id)) {
     return refuse("conflict", "not_decidable", "This item names no decision.");
   }
-  if (choice !== "grant" && choice !== "deny") {
+  // A pull request ready to merge is merged or not yet: a grant, or a deny.
+  const verdict =
+    item.kind === "merge-ready"
+      ? choice === "merge"
+        ? "grant"
+        : choice === "not-yet"
+          ? "deny"
+          : undefined
+      : choice === "grant" || choice === "deny"
+        ? choice
+        : undefined;
+  if (verdict === undefined) {
     return refuse("conflict", "choice", "This is allowed or refused.");
   }
   return {
@@ -159,7 +172,7 @@ function planDecision(request: ResolveItemRequest, deps: ActDeps): ActPlan {
       const answer = await deps.decisions.resolve({
         harnessDir: dir,
         ref: item.source.id,
-        choice,
+        choice: verdict,
         actor,
         via,
       });
@@ -409,7 +422,12 @@ export function planResolve(request: ResolveItemRequest, deps: ActDeps): ActPlan
     });
   }
   const offered = item.choices.find((c) => c.id === choice);
-  const unreached = classProblem(request, offered?.needs ?? item.requiredClass, deps);
+  // The higher of what the choice needs and what the item does: a choice never lowers it.
+  const unreached = classProblem(
+    request,
+    higherOf(offered?.needs ?? item.requiredClass, item.requiredClass),
+    deps,
+  );
   if (unreached !== undefined) return unreached;
   switch (item.source.kind) {
     case "approval":
@@ -427,9 +445,33 @@ export function planResolve(request: ResolveItemRequest, deps: ActDeps): ActPlan
         ? planAdvisor(request, deps)
         : refuse("conflict", "choice", "This item does not offer that choice.");
     default:
-      if (choice === "wait-for-renewal") return planWaitForRenewal(request, deps);
+      if (choice === "wait-for-renewal") {
+        return item.kind === "budget"
+          ? planWaitForRenewal(request, deps)
+          : refuse("conflict", "not_startable", "This item does not wait for a renewal.");
+      }
+      // Settled by the inbox's own line only when nothing else has to happen: an
+      // acknowledgement, or a choice the item's producer names as one that only sets it aside.
+      if (choice !== "acknowledge" && !setAsideBy(item.kind, choice)) {
+        return refuse(
+          "conflict",
+          "not_startable",
+          "This is not carried out from the inbox. Open the item to act on it.",
+        );
+      }
       return planAcknowledge(request, deps, { event: "resolved", choice });
   }
+}
+
+/** Whether the producer of an item's kind settles `choice` by the inbox's own line. */
+function setAsideBy(kind: string, choice: string): boolean {
+  return producerOf(kind)?.setAside?.includes(choice) === true;
+}
+
+/** The higher of two decision classes. */
+function higherOf(a: DecisionClass, b: DecisionClass): DecisionClass {
+  const order: readonly DecisionClass[] = ["operator", "maintainer", "owner"];
+  return order[Math.max(order.indexOf(a), order.indexOf(b))] ?? "owner";
 }
 
 /** Plan and carry out a verdict. */

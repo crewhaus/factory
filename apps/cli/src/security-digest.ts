@@ -133,6 +133,9 @@ export const DECLARED_AUDIT_KINDS = [
   "slo_mitigation",
   "feedback_recorded",
   "routing_promotion",
+  // 0.9.0 — an owner's delegation rule turned on, changed, resumed, turned off, acting or
+  // rolling back, written by the control plane where the harness has an audit log.
+  "delegation_action",
 ] as const satisfies ReadonlyArray<AuditKind>;
 
 /** Every `AuditKind` {@link DECLARED_AUDIT_KINDS} leaves out: `never` while the list is complete. */

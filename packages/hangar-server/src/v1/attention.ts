@@ -49,7 +49,7 @@ import {
   parseRef,
 } from "@crewhaus/control-contract";
 import { attentionActionsLedger, writeIndexRecord } from "@crewhaus/control-records";
-import { type Projection, readModel } from "@crewhaus/control-service";
+import { type Projection, mergeItemOf, readModel } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { harnessEnvFacts, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { PEOPLE_SENSITIVITY } from "../access";
@@ -82,6 +82,12 @@ function factsFor(hangarRoot: string, hrn: string, dir: string): HarnessFacts {
     envVars: (d) => HOME_FACTS.envVars(d),
     envNameSource: (d, name) => HOME_FACTS.envNameSource(d, name),
     authoritySnapshot: (d) => (d === dir ? readAuthoritySnapshot(hangarRoot, hrn) : undefined),
+    // A merge decision's pull request and repository, from the harness's own records.
+    mergeItem: (d, ref) => {
+      if (d !== dir) return undefined;
+      const item = mergeItemOf(d, ref);
+      return item === undefined ? undefined : { pr: item.pr, binding: item.binding.name };
+    },
   };
 }
 

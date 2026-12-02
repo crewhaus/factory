@@ -5,7 +5,25 @@
  * never imports `@crewhaus/hangar-server`.
  */
 export { currentLocalIdentity, readStoredActor, storedActorFor } from "./actor";
-export { type ActiveAgreement, activeAgreement, shipDecisionPolicy } from "./agreement";
+export {
+  type ActiveAgreement,
+  activeAgreement,
+  higherClass,
+  shipDecisionClass,
+  shipDecisionPolicy,
+} from "./agreement";
+export {
+  type MergeCeiling,
+  type MergeItem,
+  activeMergeCeiling,
+  createMergeAction,
+  homeMergeEngine,
+  mergeItemOf,
+  mergeRevisionOf,
+  mergeViewOf,
+  type WorkMergeFacts,
+  raiseMergeDecisions,
+} from "./merges";
 export { type AuthorityRead, readAuthority } from "./authority-read";
 export {
   type AppliedFallback,

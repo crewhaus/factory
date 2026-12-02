@@ -43,10 +43,20 @@ const WORKSPACE = {
 } as const;
 
 export const EXAMPLES = {
+  workMergeAnswer: { receipt: RECEIPT, pr: 12, mergeSha: "c".repeat(40) },
+  workMergeView: {
+    state: "merged",
+    by: "rule",
+    method: "squash",
+    mergeSha: "c".repeat(40),
+    watch: "open",
+    watchUntil: AT,
+  },
   workPrView: PR,
   workPublishAnswer: { receipt: RECEIPT, attempt: ATTEMPT },
   workPublishVerdict: ATTEMPT.verdict,
   workPublishView: ATTEMPT,
+  workRevertAnswer: { receipt: RECEIPT, pr: 13, merged: true },
   workspaceAnswer: { workspace: WORKSPACE },
   workspaceCheckView: WORKSPACE.checks[0],
   workspaceList: { items: [SUMMARY], snapshotAt: CURSOR },

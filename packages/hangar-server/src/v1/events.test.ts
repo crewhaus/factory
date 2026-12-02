@@ -551,6 +551,8 @@ describe("a harness's stream", () => {
       "budget",
       "commands",
       "decisions",
+      "delegation-log",
+      "delegations",
       "deployments",
       "outcomes",
       "publish",

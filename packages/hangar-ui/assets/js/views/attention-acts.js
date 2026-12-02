@@ -105,6 +105,18 @@ export const CHOICES = Object.freeze({
   ],
   "authority-proposal.apply": ["open", "Opens the spec editor, where the owner adds this limit."],
   "authority-proposal.decline": ["act", "Sets the proposal aside."],
+  "merge-ready.merge": [
+    "decide",
+    "Merges the pull request now, at the exact commit that was checked.",
+  ],
+  "merge-ready.not-yet": ["decide", "Leaves it unmerged. A new commit on it asks again."],
+  "delegation-alert.acknowledge": ["act", "Marks it seen. The rule stays as it is."],
+  "delegation-alert.inspect": ["open", "Opens what happened, with its evidence."],
+  "delegation-alert.resume": [
+    "open",
+    "Opens the rule, to resume it after reading what it will do.",
+  ],
+  "delegation-alert.turn-off": ["open", "Opens the rule, to turn it off."],
 });
 
 /**
@@ -200,6 +212,11 @@ const CHOICE_LABELS = Object.freeze({
   open: "Open in Advice",
   adopt: "Review and adopt",
   review: "See what it would allow",
+  merge: "Merge",
+  "not-yet": "Not yet",
+  "delegation-alert.inspect": "See what happened",
+  resume: "Resume the rule…",
+  "turn-off": "Turn off",
 });
 
 /** What a carried-out choice is announced as. */
@@ -220,6 +237,8 @@ const DONE_WORDS = Object.freeze({
   "wait-for-renewal": "Put off until the budget renews.",
   "keep-setting": "The setting is kept.",
   decline: "Declined.",
+  merge: "Merged.",
+  "not-yet": "Left unmerged.",
 });
 
 /** What a missing permission means, in words. */

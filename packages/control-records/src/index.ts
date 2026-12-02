@@ -42,6 +42,7 @@ export {
   listClaims,
 } from "./ledger";
 export { type DropAnswer, dropSegmentsBefore } from "./retention";
+export { WORKSPACE_BINDINGS_FILE, clearWorkspaceBindings } from "./workspace-bindings";
 export {
   type TouchedLayout,
   type TouchedSessions,
@@ -208,6 +209,8 @@ export {
   type OpenClaim,
   appendDelegationLog,
   claimedLog,
+  logComplete,
+  SEGMENT_UNREADABLE,
   createDelegationReader,
   delegationLogLedger,
   delegationLogLineOf,

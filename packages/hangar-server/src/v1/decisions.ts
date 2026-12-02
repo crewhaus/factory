@@ -23,8 +23,11 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type ActionDecisionRow,
+  type DeployQuorumRow,
   actionDecisionState,
+  deployQuorumState,
   readActionDecisions,
+  readDeployQuorums,
 } from "@crewhaus/control-records";
 import { type DecisionActor, outcomeOf } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
@@ -154,6 +157,32 @@ export function actionDecisionView(
     ...pick("supersededReason"),
     state: actionDecisionState(row, now),
     ...(decidedByText !== undefined ? { decidedByText } : {}),
+    harness,
+    ref: `${harness}/decision/${row.id}`,
+  };
+}
+
+/** The most action decisions one harness lists. */
+export const ACTION_DECISIONS_CAP = 500;
+
+/**
+ * A protected environment's quorum as a decision: its id, its time, who may vote
+ * (maintainer at least) and its state. The version it is about stays on its own item.
+ */
+export function quorumDecisionView(
+  row: DeployQuorumRow,
+  harness: string,
+  now: number,
+): Record<string, unknown> {
+  return {
+    id: row.id,
+    kind: row.kind,
+    createdAt: row.createdAt,
+    requiredClass: "maintainer",
+    expiresAt: row.expiresAt,
+    ...(row.decision !== undefined ? { decision: row.decision } : {}),
+    ...(row.decidedAt !== undefined ? { decidedAt: row.decidedAt } : {}),
+    state: deployQuorumState(row, now),
     harness,
     ref: `${harness}/decision/${row.id}`,
   };
@@ -352,9 +381,24 @@ const list: V1Handler = async (ctx) => {
       );
     }
     const actions = readActionDecisions(dir);
+    // A ledger that cannot be read is named, so a short list never reads as complete.
+    if (actions.state === "unreadable") unreachable.push(entry.id);
     if (actions.state === "present") {
-      for (const row of actions.rows) {
+      // Newest first, at most a cap per harness; a capped harness is named.
+      const newest = [...actions.rows].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+      if (newest.length > ACTION_DECISIONS_CAP) cut.push(entry.id);
+      for (const row of newest.slice(0, ACTION_DECISIONS_CAP)) {
         rows.push(actionDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row)));
+      }
+    }
+    // A protected environment's quorum that waits for a vote is a decision that waits too.
+    const quorums = readDeployQuorums(dir);
+    if (quorums.state === "unreadable" && !unreachable.includes(entry.id)) {
+      unreachable.push(entry.id);
+    }
+    if (quorums.state === "present") {
+      for (const row of quorums.rows) {
+        rows.push(quorumDecisionView(row, entry.id, now));
       }
     }
   }

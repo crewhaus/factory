@@ -347,6 +347,14 @@ export type DelegationLogSection = {
   /** Every application line, oldest first, read under the lock; a landed append joins it. */
   readonly lines: readonly DelegationLogLine[];
   /**
+   * `false` when a whole segment of the log could not be read, so a claimed use may be
+   * missing from `lines`: a caller that counts uses acts on nothing then. One line that
+   * could not be read (a torn last line, sealed) leaves it `true`.
+   */
+  readonly complete: boolean;
+  /** What could not be read, one sentence each, never a value from a line. */
+  readonly anomalies: readonly string[];
+  /**
    * Append one line inside the section, checked against the closed key set as
    * {@link appendDelegationLog} checks it (a line outside it throws `TypeError` and writes
    * nothing).
@@ -376,6 +384,7 @@ export async function withDelegationLog<T>(
   return withLedgerLock(delegationLogLedger(root, scope), (lockedAppend) => {
     const read = readDelegationLog(root, { scope });
     const lines: DelegationLogLine[] = read.state === "present" ? [...read.lines] : [];
+    const anomalies = read.state === "present" ? read.anomalies : [];
     const append = (line: DelegationLogLine): AppendAnswer => {
       if (delegationLogLineOf(line as unknown as Record<string, unknown>) === undefined) {
         throw new TypeError("control-records: an application line outside its closed key set");
@@ -384,8 +393,25 @@ export async function withDelegationLog<T>(
       if (answer.ok) lines.push(line);
       return answer;
     };
-    return fn({ lines, append });
+    return fn({ lines, append, complete: logComplete(anomalies), anomalies });
   });
+}
+
+/**
+ * The anomaly a log read reports for a segment it could not read at all.
+ *
+ * First consumer: {@link logComplete}.
+ */
+export const SEGMENT_UNREADABLE = "a segment of the application log cannot be read";
+
+/**
+ * Whether a log read is whole enough to count uses from: no segment of it was unreadable.
+ * A single unreadable line (a sealed torn line) does not make it incomplete. Pure.
+ *
+ * First consumers: the delegated executor's claim and the apply pass.
+ */
+export function logComplete(anomalies: readonly string[]): boolean {
+  return !anomalies.includes(SEGMENT_UNREADABLE);
 }
 
 export type DelegationLogRead =
@@ -425,7 +451,7 @@ export function readDelegationLog(
     const page = readPage(ledger, { limit: LOG_PAGE, ...(before !== undefined ? { before } : {}) });
     for (const gap of page.gaps) {
       if (gap.reason === "unreadable" && gap.bytes === 0 && "detail" in gap) {
-        anomalies.push("a segment of the application log cannot be read");
+        anomalies.push(SEGMENT_UNREADABLE);
       } else {
         anomalies.push("a line of the application log cannot be read");
       }

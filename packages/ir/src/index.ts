@@ -2929,7 +2929,7 @@ export type { IrBudgetPeriod } from "./budget-period";
 // Named schedule lanes (#514). See ./schedule-lanes.ts.
 export type { IrScheduleLane } from "./schedule-lanes";
 // The delegation ceiling (#514). See ./delegation.ts.
-export type { IrDelegationCeiling } from "./delegation";
+export type { IrDelegationCeiling, IrDelegationMerge } from "./delegation";
 export type {
   IrActionClass,
   IrClassPolicy,

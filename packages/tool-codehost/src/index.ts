@@ -122,6 +122,7 @@ export {
   _setRawFetch,
   canonicalizeOrigin,
   getCodehostConfig,
+  isPrivateIp,
   registerCodehostConfig,
 } from "./net";
 

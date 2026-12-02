@@ -547,6 +547,7 @@ export const decision = z
 /** The harnesses whose decisions were capped are named, so a short list never reads as whole. */
 export const decisionList = listOf(decision).extend({
   truncatedHarnesses: z.array(harnessId).optional(),
+  hidden: z.array(z.literal("people")).optional(),
 });
 
 /**

@@ -204,6 +204,8 @@ describe("crewhaus work", () => {
       ["rank", wi, "--above", mintId("wi"), "--scope", "all"],
       ["start", wi],
       ["publish", wi],
+      ["merge", wi],
+      ["revert", wi],
     ]) {
       const out = await w.run(argv, { CREWHAUS_AGENT_TOOL: "Bash" });
       expect(`${argv[0]} ${out.exitCode}`).toBe(`${argv[0]} ${EXIT_FOR_ERROR.forbidden}`);

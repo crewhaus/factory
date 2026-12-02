@@ -8,9 +8,12 @@ import type * as S from "./runtime-workspace.js";
 import type { Expect, Same } from "./type-checks.js";
 
 export type RuntimeWorkspaceSchemaTypeChecks = [
+  Expect<Same<z.infer<typeof S.workMergeAnswer>, T.WorkMergeAnswer>>,
+  Expect<Same<z.infer<typeof S.workMergeView>, T.WorkMergeView>>,
   Expect<Same<z.infer<typeof S.workPrView>, T.WorkPrView>>,
   Expect<Same<z.infer<typeof S.workPublishAnswer>, T.WorkPublishAnswer>>,
   Expect<Same<z.infer<typeof S.workPublishVerdict>, T.WorkPublishVerdict>>,
+  Expect<Same<z.infer<typeof S.workRevertAnswer>, T.WorkRevertAnswer>>,
   Expect<Same<z.infer<typeof S.workPublishView>, T.WorkPublishView>>,
   Expect<Same<z.infer<typeof S.workspaceAnswer>, T.WorkspaceAnswer>>,
   Expect<Same<z.infer<typeof S.workspaceCheckView>, T.WorkspaceCheckView>>,

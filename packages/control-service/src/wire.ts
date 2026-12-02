@@ -15,8 +15,11 @@
  * Both modes get the same decision service (`decisions`, `rules`): a decision from Home
  * and one from the CLI are made by the same code against the same records.
  */
+import { lstatSync } from "node:fs";
 import { hostname, uptime } from "node:os";
+import { join } from "node:path";
 import { type LocalIdentity, loadAccessSnapshot } from "@crewhaus/access-control";
+import { openAuditLog } from "@crewhaus/audit-log";
 import {
   COMMAND_KINDS,
   type CommandReceipt,
@@ -28,6 +31,7 @@ import {
 import {
   type ApproverRead,
   type LeaseProbe,
+  createApproverReader,
   readApproverProjection,
 } from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
@@ -42,7 +46,14 @@ import {
 import type { ControlCore, ControlMode } from "./context";
 import { type Decisions, createDecisions } from "./decisions";
 import { type Delegations, createDelegations } from "./delegations";
-import type { AreaRuntime, Executor, ExecutorStamp, Reconciler, Settlement } from "./executor";
+import type {
+  AreaRuntime,
+  AuditSinkFor,
+  Executor,
+  ExecutorStamp,
+  Reconciler,
+  Settlement,
+} from "./executor";
 import { type JobAdapter, createJobAdapter } from "./jobs";
 import { type LedgerChoice, commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import { type ObjectPage, pageObjects } from "./pages";
@@ -96,6 +107,11 @@ export type ControlDeps = {
    * harness's approver projection is read.
    */
   readonly approvers?: (harnessDir: string) => ApproverRead;
+  /**
+   * Where a harness's delegation audit records go. By default its audit log at
+   * `.crewhaus/audit`, only when that directory already exists: nothing is made.
+   */
+  readonly audit?: AuditSinkFor;
 };
 
 export type ControlService = {
@@ -229,6 +245,11 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     deps.head ??
     (options.mode === "server" ? "server" : options.mode === "resident" ? "resident" : "cli");
   let self: ExecutorStamp | undefined;
+  // Who may decide: Home's own records under Home, the harness's projection otherwise.
+  const approvers = deps.approvers ?? readApproverProjection;
+  // What an executor reads at its effect: the same source, never through a cache.
+  const effectApprovers = deps.approvers ?? ((dir: string) => createApproverReader()(dir));
+  const audit = deps.audit ?? harnessAuditLog;
 
   const core: ControlCore = {
     mode: options.mode,
@@ -250,6 +271,8 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     warn,
     checksActors: deps.authorizeActor !== undefined,
     actorRefused,
+    approvers: effectApprovers,
+    audit,
     selfExecutor: () => {
       if (self !== undefined) return self;
       // Asked once: a start time does not change, and on some systems the probe is slow.
@@ -302,7 +325,6 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     if (moved === next) return { ok: true, receipt: next };
     return { ok: false, reason: moved === undefined ? "not-written" : "not-accepted" };
   };
-  const approvers = deps.approvers ?? readApproverProjection;
   const decisions = createDecisions({
     hangarRoot: deps.hangarRoot,
     identity: deps.identity,
@@ -315,6 +337,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     now,
     decisions,
     ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
+    audit,
     commands: { submit: commands.submit, settle },
     actions: delegatedActions(areas),
   });
@@ -359,3 +382,27 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     },
   };
 }
+
+/**
+ * A harness's audit log as a delegation audit sink: only where the harness already has one
+ * (`.crewhaus/audit` is a directory), and nothing at all otherwise. A record that cannot be
+ * written never stops the write it sits beside.
+ */
+export const harnessAuditLog: AuditSinkFor = (harnessDir) => {
+  const rootDir = join(harnessDir, ".crewhaus", "audit");
+  try {
+    if (!lstatSync(rootDir).isDirectory()) return undefined;
+  } catch {
+    return undefined;
+  }
+  return {
+    async append(record) {
+      try {
+        const log = await openAuditLog({ rootDir });
+        await log.append({ kind: "delegation_action", payload: record });
+      } catch {
+        // The audit chain is the log's own; a failure here leaves the rule's write as it is.
+      }
+    },
+  };
+};

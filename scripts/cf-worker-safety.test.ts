@@ -293,6 +293,36 @@ const AGREEMENT_PROBES: Readonly<Record<string, ReadonlyArray<Block>>> = {
   ),
 };
 
+/**
+ * A merge rule's ceiling, beside the repositories binding it names (whose pull requests open
+ * ready for review). A graph takes no repositories block, so on a graph the spec itself is
+ * refused (`SPEC_REFUSED`); a cli and a workflow build the same worker with or without it.
+ */
+const mergeCeiling = (extra: Block): Block => ({
+  repositories: {
+    app: { host: "github", repo: "acme/app", pull_requests: { draft: false } },
+  },
+  permissions: { delegation: { merge: { repositories: ["app"], ...extra } } },
+});
+const MERGE_PROBES: Readonly<Record<string, ReadonlyArray<Block>>> = {
+  "permissions.delegation.merge.repositories": [mergeCeiling({})],
+  "permissions.delegation.merge.method": ["merge", "squash", "rebase"].map((method) =>
+    mergeCeiling({ method }),
+  ),
+  "permissions.delegation.merge.max_files": [mergeCeiling({ max_files: 5 })],
+  "permissions.delegation.merge.max_lines": [mergeCeiling({ max_lines: 200 })],
+  "permissions.delegation.merge.protected_paths": [mergeCeiling({ protected_paths: ["test/**"] })],
+  "permissions.delegation.merge.held_out_checks": [
+    mergeCeiling({ held_out_checks: [["bun", "run", "test:integration"]] }),
+  ],
+  "permissions.delegation.merge.watch": ["1h", "24h", "7d"].map((watch) => mergeCeiling({ watch })),
+};
+
+/** Probes whose spec a shape refuses before any build: a merge ceiling on a graph. */
+const SPEC_REFUSED: Readonly<Partial<Record<Shape, ReadonlySet<string>>>> = {
+  graph: new Set(Object.keys(MERGE_PROBES)),
+};
+
 /** The probes every shape shares: the safety blocks a cli, workflow and graph all carry. */
 const SHARED: Readonly<Record<string, ReadonlyArray<Block>>> = {
   "permissions.mode": ["default", "plan", "auto"].map((mode) => ({ permissions: { mode } })),
@@ -304,6 +334,7 @@ const SHARED: Readonly<Record<string, ReadonlyArray<Block>>> = {
     permissions: { delegation: { max_days } },
   })),
   ...AGREEMENT_PROBES,
+  ...MERGE_PROBES,
   hooks: [
     { hooks: HOOK_EVENTS.map((event) => ({ event, command: "exit 2" })) },
     { hooks: [{ event: "pre-tool", matcher: "Web*", command: "exit 2", timeout_ms: 500 }] },
@@ -568,6 +599,11 @@ describe("cf-worker edge: every gated setting changes the worker, is enforced by
         for (const probe of values) {
           probes += 1;
           const yaml = JSON.stringify(overlay(BASES[shape], probe));
+          if (SPEC_REFUSED[shape]?.has(key) === true) {
+            // The shape takes no repositories block, so the ceiling cannot name one.
+            expect(() => parseSpec(yaml)).toThrow();
+            continue;
+          }
           const cli = viaCli(yaml);
           const hosted = await viaHosted(yaml);
           const label = `${shape} ${key} ${JSON.stringify(probe)}`;
@@ -640,6 +676,7 @@ describe("cf-worker edge: every gated setting changes the worker, is enforced by
         "limits.max_concurrent_tools",
         "permissions.ask_mode",
         "permissions.delegation.max_days",
+        ...Object.keys(MERGE_PROBES),
         ...agreementConstruction,
       ].sort(),
     );

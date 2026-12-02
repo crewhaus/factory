@@ -69,6 +69,7 @@ import type { CapabilityProvider, RefResolver, V1Context, V1Handler } from "./co
 import { V1Error } from "./errors";
 import type { EnvelopeFields, StreamSourceDecl } from "./event-map";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
+import { MERGE_HANDLERS } from "./merges";
 import { entryOf, harnessOf, liveDirOf, liveDirOr409, visibleHarnesses } from "./resolve";
 import { homeFor } from "./runs";
 import { acceptedAnswer, replayedCommand, submitCommand } from "./submit";
@@ -655,6 +656,8 @@ export const HOME_RUNTIME: HomeAreaRuntime = {
     ...WORK_HOME.handlers,
 
     ...WORKSPACES_HOME.handlers,
+
+    ...MERGE_HANDLERS,
 
     ...BUDGET_HOME.handlers,
   },

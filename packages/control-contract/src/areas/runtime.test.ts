@@ -27,8 +27,16 @@ import { RUNTIME_SCHEMAS } from "../schemas/runtime.js";
 import { AREA_MODULES } from "./index.js";
 
 const HRN = "hrn_0123456789abcdef";
-// The work half's rows; `work.publish` is the workspace half's (`runtime-workspace.test.ts`).
-const WORK_ROWS = OPERATIONS.filter((op) => op.id.startsWith("work.") && op.id !== "work.publish");
+// The work half's rows; `work.publish`, `work.merge` and `work.revert` are the workspace
+// half's (`runtime-workspace.test.ts`).
+const WORKSPACE_WORK_ROWS: ReadonlySet<string> = new Set([
+  "work.publish",
+  "work.merge",
+  "work.revert",
+]);
+const WORK_ROWS = OPERATIONS.filter(
+  (op) => op.id.startsWith("work.") && !WORKSPACE_WORK_ROWS.has(op.id),
+);
 
 describe("the runtime area's work half", () => {
   test("composes into the build, after the areas before it", () => {

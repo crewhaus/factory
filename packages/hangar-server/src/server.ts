@@ -3793,6 +3793,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     },
     notificationsTick,
     delegations: controlService.delegations,
+    submitMerge: (request, effect) => controlService.commands.submit(request, effect),
     pauseForDeadline: async (harness) => {
       const answer = await controlService.commands.submit(
         {

@@ -40,6 +40,11 @@ export type HomePorts = {
   /** Attach a daemon this Home does not hold (a no-op without a runfile, or with a pid held). */
   adoptIfRunfile(harnessDir: string): Promise<void>;
   readonly control: Pick<ControlService["commands"], "recover" | "reconcile">;
+  /**
+   * Hand a person's granted merge to its executor, once: Home's own command submit. Absent,
+   * a granted merge waits for `crewhaus work merge`.
+   */
+  readonly submitMerge?: ControlService["commands"]["submit"];
   /** One pass of a harness's delegation rules, as the scheduler. Never from a read. */
   readonly delegations: Pick<ControlService["delegations"], "apply">;
   /**

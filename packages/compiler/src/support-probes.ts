@@ -386,6 +386,54 @@ const REPOSITORY_SHAPES = ["cli", "workflow", "channel", "managed", "batch"] as 
 const REPOSITORIES = { app: { host: "github", repo: "acme/budget-app" } };
 const INTENT = { intent: { purpose: "Keep the budgeting app reliable and fast." } };
 
+/** A binding whose pull requests open ready for review: what a merge ceiling names. */
+const MERGE_BINDING = {
+  app: { host: "github", repo: "acme/budget-app", pull_requests: { draft: false } },
+};
+
+/**
+ * One leaf of `permissions.delegation.merge`, probed beside the binding it names on the
+ * shapes that take a repositories block (a Worker build of one carries the binding and no
+ * workspace tool). Every other shape takes no binding, so its spec is refused there.
+ */
+function mergeCeilingProbe(leaf: string, extra: SpecFragment): FeatureProbe {
+  const feature = `permissions.delegation.merge.${leaf}`;
+  const snippet = {
+    permissions: { delegation: { merge: { repositories: ["app"], ...extra } } },
+  };
+  return {
+    feature,
+    kind: "toolchain",
+    snippet,
+    readBy: "packages/control-service/src/merges.ts",
+    toolchainShapes: REPOSITORY_SHAPES,
+    place: (shape, given) => {
+      const variant = given ?? shape;
+      if ((REPOSITORY_SHAPES as readonly string[]).includes(variant)) {
+        return {
+          path: feature,
+          snippet,
+          base: { ...toolsAt(shape, ["workspaceOpen"]), repositories: MERGE_BINDING },
+        };
+      }
+      return variant === `${shape}@cf-worker` &&
+        (REPOSITORY_SHAPES as readonly string[]).includes(shape)
+        ? { path: feature, snippet, base: { repositories: MERGE_BINDING } }
+        : undefined;
+    },
+  };
+}
+
+const MERGE_CEILING_PROBES: ReadonlyArray<FeatureProbe> = [
+  mergeCeilingProbe("repositories", {}),
+  mergeCeilingProbe("method", { method: "merge" }),
+  mergeCeilingProbe("max_files", { max_files: 5 }),
+  mergeCeilingProbe("max_lines", { max_lines: 200 }),
+  mergeCeilingProbe("protected_paths", { protected_paths: ["test/**"] }),
+  mergeCeilingProbe("held_out_checks", { held_out_checks: [["bun", "run", "test:integration"]] }),
+  mergeCeilingProbe("watch", { watch: "12h" }),
+];
+
 export const FEATURE_PROBES: ReadonlyArray<FeatureProbe> = [
   // The 0.9.0 keys (`DELTA_090_KEYS`).
   {
@@ -651,6 +699,10 @@ export const FEATURE_PROBES: ReadonlyArray<FeatureProbe> = [
     snippet: { permissions: { delegation: { max_days: 14 } } },
     readBy: "packages/control-service/src/delegations.ts",
   },
+  // A merge rule's ceiling (#514, #517): recorded with the rest of the ceiling by compile
+  // and read by the merge action in control-service. It names a repositories binding that
+  // opens pull requests ready for review, so it follows the shape's repositories cell.
+  ...MERGE_CEILING_PROBES,
   // The agreement (#517), one probe per leaf. Its classes lower into rules after the spec's
   // own and its decision policy joins every approvals literal; `crewhaus compile` records
   // both in the build's deployment record. A Worker build writes rules only for a tool the

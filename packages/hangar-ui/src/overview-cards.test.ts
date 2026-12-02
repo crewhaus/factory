@@ -5,6 +5,8 @@
  * strip says the state in words and where it runs.
  */
 import { describe, expect, test } from "bun:test";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { harnessFilter } from "../assets/js/views/attention.js";
 import {
   LIMITS_UNREAD,
   headerStripModel,
@@ -76,9 +78,43 @@ describe("the Needs you card", () => {
     expect(needsYouCardModel({ items: [pending] }).empty).toBeNull();
     expect(needsYouCardModel({ items: [] })).toEqual({
       pending: [],
+      shown: [],
+      more: null,
       notes: [],
       empty: "No requests are waiting here.",
     });
+  });
+
+  test("a protected environment's vote waiting is a request here, never 'nothing waits'", () => {
+    const quorum = {
+      id: "dec_01",
+      kind: "deploy-quorum",
+      state: "pending",
+      createdAt: "2026-11-01T00:00:00Z",
+    };
+    const model = needsYouCardModel({ items: [quorum] });
+    expect(model.pending).toEqual([quorum]);
+    expect(model.empty).toBeNull();
+  });
+
+  test("requests left out for this reader: never the empty sentence", () => {
+    const model = needsYouCardModel({ items: [], hidden: ["people"] });
+    expect(model.empty).toBeNull();
+    expect(model.notes).toHaveLength(1);
+  });
+
+  test("more than three: three shown, and how many more wait, linked to this harness's inbox", () => {
+    const five = Array.from({ length: 5 }, (_, i) => ({ ...pending, id: `dec_0${i}` }));
+    const model = needsYouCardModel({ items: five }, "Alpha", "hrn_000000000000000a");
+    expect(model.shown).toHaveLength(3);
+    expect(model.more).toEqual({
+      text: "and 2 more waiting",
+      href: "#/home/needs-you?harness=hrn_000000000000000a",
+    });
+    expect(needsYouCardModel({ items: five.slice(0, 3) }).more).toBeNull();
+    // The inbox reads that filter.
+    const query = Object.fromEntries(new URLSearchParams(model.more?.href.split("?")[1] ?? ""));
+    expect(harnessFilter({ query })).toBe("hrn_000000000000000a");
   });
 
   test("a list read only in part never says nothing waits, and says why", () => {

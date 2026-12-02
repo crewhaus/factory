@@ -108,13 +108,18 @@ describe("every delegation operation answers its row's shape", () => {
     const asks: Record<string, { path: string; body?: unknown; status: number }> = {
       "delegations.list": { path: base, status: 200 },
       "delegations.get": { path: `${base}/${rule}`, status: 404 },
-      "delegations.preview": { path: `${base}/preview`, body: { action: "merge" }, status: 501 },
+      // Merging is served; a ceiling with no merge member allows none.
+      "delegations.preview": { path: `${base}/preview`, body: { action: "merge" }, status: 409 },
       "delegations.enable": {
         path: base,
-        body: { action: "merge", consequencesDigest: digest, confirm: "alpha" },
+        body: { action: "rollout", consequencesDigest: digest, confirm: "alpha" },
         status: 501,
       },
-      "delegations.propose": { path: `${base}/proposals`, body: { action: "merge" }, status: 501 },
+      "delegations.propose": {
+        path: `${base}/proposals`,
+        body: { action: "rollout" },
+        status: 501,
+      },
       "delegations.update": {
         path: `${base}/${rule}/update`,
         body: { expect: 1, consequencesDigest: digest, confirm: "alpha" },
@@ -174,15 +179,20 @@ describe("every delegation operation answers its row's shape", () => {
     expect(schemaOf("delegationList")?.safeParse(none.body).success).toBe(true);
   });
 
-  test("a refusal to turn a rule on says why, and nothing can be delegated yet", async () => {
+  test("a refusal to turn a rule on says why: an action nothing serves, or one the agreement does not allow", async () => {
     const res = await home.call("POST", `/api/v1/harnesses/${a.id}/delegations/preview`, {
-      body: { action: "merge" },
+      body: { action: "rollout" },
     });
     expect(res.status).toBe(501);
     expect(res.body["error"]).toMatchObject({
       code: "unsupported",
       message: "Nothing can be delegated this way yet.",
     });
+    const merge = await home.call("POST", `/api/v1/harnesses/${a.id}/delegations/preview`, {
+      body: { action: "merge" },
+    });
+    expect(merge.status).toBe(409);
+    expect(merge.body["error"]).toMatchObject({ code: "conflict", reason: "not_allowed" });
     const strict = await home.call("POST", `/api/v1/harnesses/${a.id}/delegations/preview`, {
       body: { action: "merge", terms: { note: "x" } },
     });

@@ -35,10 +35,13 @@ import {
   type WorkspaceEngine,
   createWorkspaceEngine,
   overLimitsPort,
+  publicHomeLink,
   readBindings,
   syncOutcomes,
 } from "@crewhaus/tool-work/workspace";
+import type { Commands } from "./commands";
 import type { Reconciliation, RetireRevoker, Settlement } from "./executor";
+import { type RaiseAnswer, raiseMergeDecisions } from "./merges";
 import { outcomeOf } from "./refusal";
 import {
   type WorkCaller,
@@ -53,21 +56,26 @@ export type WorkspaceHomeDeps = {
   readonly now?: () => number;
   readonly probe?: LeaseProbe;
   readonly engine?: Partial<EngineDeps>;
+  /**
+   * How a person's granted merge reaches its executor, once: Home's own command submit.
+   * Without it, a granted merge waits for `crewhaus work merge`.
+   */
+  readonly submit?: Commands["submit"];
 };
 
 const TRACKER_ACTOR: WorkActor = { by: "sys:runtime", via: "system", role: "system" };
 
-/** Home's page for an item, from the harness's identity and the Home it answers to. */
+/**
+ * Home's page for an item, from the harness's identity and the Home it answers to: only when
+ * Home's address is a public https one, so a pull request names the work item alone otherwise.
+ */
 function homeLink(harnessDir: string): (wi: string) => string | undefined {
   return (wi) => {
     try {
       const identity = readHarnessIdentity(harnessDir);
       const home = readApproverProjection(harnessDir);
       if (identity.state !== "present" || home.state !== "present") return undefined;
-      const base = home.projection.homeUrl;
-      return base === undefined
-        ? undefined
-        : `${base}/#/h/${identity.identity.id}/work/items/${wi}`;
+      return publicHomeLink(home.projection.homeUrl, identity.identity.id, wi);
     } catch {
       return undefined;
     }
@@ -293,7 +301,11 @@ export async function settleAttempts(
   return { settled, ...(problem !== undefined ? { problem } : {}) };
 }
 
-export type TrackAnswer = SyncAnswer & { readonly settled: number };
+export type TrackAnswer = SyncAnswer & {
+  readonly settled: number;
+  /** The merge decisions the pass raised, ended and handed on. */
+  readonly merges?: RaiseAnswer;
+};
 
 /**
  * One harness's publishes, read from the code host and recorded: an attempt a stopped process
@@ -301,7 +313,10 @@ export type TrackAnswer = SyncAnswer & { readonly settled: number };
  */
 export async function trackHarnessOutcomes(
   harnessDir: string,
-  deps: WorkspaceHomeDeps = {},
+  deps: WorkspaceHomeDeps & {
+    /** The harness's `hrn_` id, as Home's registry knows it: a merge decision names it. */
+    readonly harnessId?: string;
+  } = {},
 ): Promise<TrackAnswer> {
   const { settled, problem } = await settleAttempts(harnessDir, deps);
   const synced = await syncOutcomes(harnessDir, {
@@ -309,7 +324,29 @@ export async function trackHarnessOutcomes(
     ...(deps.now !== undefined ? { now: deps.now } : {}),
     ...(deps.engine?.provider !== undefined ? { provider: deps.engine.provider } : {}),
   });
-  return { ...(problem !== undefined ? { problem } : {}), ...synced, settled };
+  // A pull request the active ceiling lets a rule merge gets its one merge decision.
+  let merges: RaiseAnswer | undefined;
+  let mergeProblem: string | undefined;
+  try {
+    merges = await raiseMergeDecisions(harnessDir, {
+      ...(deps.harnessId !== undefined ? { harnessId: deps.harnessId } : {}),
+      ...(deps.now !== undefined ? { now: deps.now } : {}),
+      ...(deps.engine !== undefined ? { engine: deps.engine } : {}),
+      ...(deps.submit !== undefined ? { submit: deps.submit } : {}),
+    });
+  } catch (err) {
+    mergeProblem = (err as Error).message;
+  }
+  const said = problem ?? mergeProblem;
+  return {
+    ...(said !== undefined ? { problem: said } : {}),
+    ...synced,
+    settled,
+    // A pass that raised, ended and handed on nothing says nothing about merges.
+    ...(merges !== undefined && merges.raised + merges.superseded + merges.submitted > 0
+      ? { merges }
+      : {}),
+  };
 }
 
 export type CloseAnswer = {

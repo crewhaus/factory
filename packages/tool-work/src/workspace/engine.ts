@@ -19,7 +19,15 @@
  * built from the binding: no model text and no request body.
  */
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readSync,
+  readdirSync,
+  realpathSync,
+} from "node:fs";
 import { join } from "node:path";
 import { type TrustOrigin, classifyBoundary } from "@crewhaus/boundary-classifier";
 import type {
@@ -99,8 +107,14 @@ import {
   parseNumstat,
   strangeConfigKeys,
 } from "./git";
+import { type MergeOps, createMergeOps } from "./merge";
 import { type PublishText, pullBody, pullTitle } from "./pr-body";
-import { type CredentialPurpose, connectionCredential, managedCloneProblem } from "./reader";
+import {
+  type CredentialPurpose,
+  connectionCredential,
+  connectionCredentialEnvs,
+  managedCloneProblem,
+} from "./reader";
 import {
   appendAttempt,
   appendWorkspace,
@@ -234,6 +248,12 @@ export type EngineDeps = {
   readonly apiTimeoutMs?: number;
   /** Home's page for an item, when the harness knows where Home is. */
   readonly homeLink?: (wi: string) => string | undefined;
+  /**
+   * Whether the active deployment's agreement lets the checks run on this computer when no
+   * sandbox is there (`true`), from the deployment record alone. Anything else, a record
+   * that is missing or cannot be read included, means the sandbox only.
+   */
+  readonly localChecks?: () => boolean | undefined;
 };
 
 /** A binding a sync can take: the build's, or one a connection declares, its base optional. */
@@ -275,13 +295,13 @@ export type WorkspaceEngine = {
   close(
     wi: string,
     opts: { readonly actor: EngineActor; readonly signal?: AbortSignal },
-  ): Promise<{ readonly closed: boolean; readonly wip: boolean }>;
+  ): Promise<{ readonly closed: boolean; readonly wip: boolean; readonly problem?: string }>;
   /** Make or update a binding's managed clone at its base, with no worktree. */
   sync(
     binding: string | SyncBinding,
     opts: { readonly actor: EngineActor; readonly signal?: AbortSignal },
   ): Promise<BindingSyncAnswer>;
-};
+} & MergeOps;
 
 /** Which runners found a git new enough, so its version is read once per process. */
 const recentGit = new WeakSet<GitPort>();
@@ -390,6 +410,44 @@ export function ownWordsOf(
   ];
 }
 
+/** The administrative directories of a bare clone's linked worktrees: never a link. */
+function worktreeAdmins(repoDir: string): string[] {
+  const root = join(repoDir, "worktrees");
+  let names: string[];
+  try {
+    if (!lstatSync(root).isDirectory()) return [];
+    names = readdirSync(root);
+  } catch {
+    return [];
+  }
+  return names
+    .map((name) => join(root, name))
+    .filter((dir) => {
+      try {
+        return lstatSync(dir).isDirectory();
+      } catch {
+        return false;
+      }
+    });
+}
+
+/** A small file's text, never through a link; `undefined` when it is not one. */
+function readSmallFile(path: string, max = 4096): string | undefined {
+  try {
+    if (!lstatSync(path).isFile()) return undefined;
+    const fd = openSync(path, "r");
+    try {
+      const buf = Buffer.alloc(max);
+      const n = readSync(fd, buf, 0, max, 0);
+      return buf.subarray(0, n).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   const { harnessDir } = deps;
   const now = deps.now ?? Date.now;
@@ -421,18 +479,52 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   /** The variables a connection's credential was read from in this engine: never in a child's env. */
   const credentialEnvs = new Set<string>();
 
+  /**
+   * Every variable a credential may be read from, named before any git call: each env
+   * `credentialRef` of the harness's connection bindings, the build's token variable and
+   * any a provider read since. None of them reaches a child's environment.
+   */
   const gitContext = (): GitContext => {
-    const b = deps.bindings();
+    const b = bindingsOrUndefined();
     const tokenEnv = b !== undefined && "repositories" in b ? b.tokenEnv : undefined;
+    const names = new Set([...connectionCredentialEnvs(harnessDir), ...credentialEnvs]);
+    if (tokenEnv !== undefined) names.delete(tokenEnv);
     return {
       run,
       ...(tokenEnv !== undefined ? { tokenEnv } : {}),
-      ...(credentialEnvs.size > 0 ? { credentialEnvs: [...credentialEnvs] } : {}),
+      ...(names.size > 0 ? { credentialEnvs: [...names].sort() } : {}),
     };
   };
 
-  const step = (call: GitCall): Promise<GitRun> =>
-    git(gitContext(), { ...(deps.name !== undefined ? { identity: deps.name } : {}), ...call });
+  /** The bindings, or `undefined` when they cannot be read: a drop list never throws. */
+  function bindingsOrUndefined(): ReturnType<EngineDeps["bindings"]> {
+    try {
+      return deps.bindings();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * One git step. A step that carried the token is followed by a fresh read of the clone's
+   * settings: a key that appeared while it ran makes the step a failure (`steered`), so
+   * nothing it did is recorded as done.
+   */
+  const step = async (call: GitCall): Promise<GitRun & { readonly steered?: true }> => {
+    const done = await git(gitContext(), {
+      ...(deps.name !== undefined ? { identity: deps.name } : {}),
+      ...call,
+    });
+    if (call.network === undefined || call.repoDir === undefined) return done;
+    const strange = await strangeSettings(call.repoDir);
+    if (strange.length === 0) return done;
+    return {
+      ...done,
+      code: done.code === 0 ? 1 : done.code,
+      stderr: "the managed clone's settings changed while the code host was being reached",
+      steered: true,
+    };
+  };
 
   /** A step that must succeed: its failure is git's own last words, masked. */
   const must = async (call: GitCall, what: string): Promise<string> => {
@@ -675,6 +767,63 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     }
   }
 
+  /** A network step after which the clone's settings were not its own any more. */
+  function steeredRefusal(binding: Pick<RepositoryBinding, "name" | "repo">): WorkspaceRefusal {
+    return refuse(
+      "unsupported_host",
+      `The managed clone of ${binding.repo} gained git settings this harness did not make while it reached the code host, so nothing from that step counts. A person removes them from ${join(bindingDirOf(binding.name), "repo", "config")}.`,
+      { why: "clone-settings" },
+    );
+  }
+
+  /**
+   * The settings of a managed clone that git did not write when it made it: in its own
+   * config file, and in each linked worktree's `config.worktree`, and a worktree whose
+   * `commondir` is not git's own `../..`. Read with no include followed and nothing run. A
+   * clone that is not made yet has none.
+   */
+  async function strangeSettings(repoDir: string): Promise<string[]> {
+    if (!existsSync(join(repoDir, "config"))) return [];
+    const local = await git(gitContext(), {
+      repoDir,
+      args: ["config", "--local", "--no-includes", "--null", "--name-only", "--list"],
+    });
+    const strange = new Set(local.code === 0 ? strangeConfigKeys(local.stdout) : ["unreadable"]);
+    for (const admin of worktreeAdmins(repoDir)) {
+      const commondir = readSmallFile(join(admin, "commondir"));
+      if (commondir !== undefined && commondir.trim() !== "../..")
+        strange.add("worktree.commondir");
+      if (!existsSync(join(admin, "config.worktree"))) continue;
+      const own = await git(gitContext(), {
+        cwd: admin,
+        args: [
+          "config",
+          "--file",
+          join(admin, "config.worktree"),
+          "--no-includes",
+          "--null",
+          "--name-only",
+          "--list",
+        ],
+      });
+      for (const key of own.code === 0 ? strangeConfigKeys(own.stdout) : ["unreadable"]) {
+        strange.add(key);
+      }
+      if (own.code === 0 && own.stdout !== "") strange.add("worktree.config");
+    }
+    return [...strange].sort();
+  }
+
+  /** A refusal before any git call when the clone's settings are not its own, else nothing. */
+  async function entryGuard(
+    repoDir: string,
+    binding: Pick<RepositoryBinding, "name" | "repo">,
+  ): Promise<WorkspaceRefusal | undefined> {
+    const foreign = foreignClone({ repoDir }, binding);
+    if (foreign !== undefined) return foreign;
+    return cloneSteered({ repoDir }, binding);
+  }
+
   /**
    * Whether the managed clone's own configuration still holds only what git writes when it
    * makes one. Anything else could send a network call somewhere else or through something
@@ -684,11 +833,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     paths: Pick<Paths, "repoDir">,
     binding: Pick<RepositoryBinding, "name" | "repo">,
   ): Promise<WorkspaceRefusal | undefined> {
-    const done = await step({
-      repoDir: paths.repoDir,
-      args: ["config", "--local", "--no-includes", "--null", "--name-only", "--list"],
-    });
-    const strange = done.code === 0 ? strangeConfigKeys(done.stdout) : ["unreadable"];
+    const strange = await strangeSettings(paths.repoDir);
     if (strange.length === 0) return undefined;
     return refuse(
       "unsupported_host",
@@ -761,6 +906,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
         ...more,
       });
       if (done.code === 0) break;
+      if (done.steered === true) return steeredRefusal(binding);
       // Two items fetching at once: the other one's update is as good as this one's.
       if (tries < 2 && /cannot lock ref|unable to update local ref/i.test(done.stderr)) continue;
       return networkRefusal(done, `Reading ${binding.base} of ${binding.repo}`);
@@ -853,6 +999,8 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     const branch =
       ws?.branch ?? `${binding.branchPrefix}${name}-${slugOf(accepted.revision.title)}`;
     const paths = pathsFor(binding, name);
+    const guarded = await entryGuard(paths.repoDir, binding);
+    if (guarded !== undefined) return guarded;
     if (ws?.state === "open" && ws.baseSha !== undefined && worktreeReady(paths)) {
       await settleRebase(paths);
       return {
@@ -941,10 +1089,16 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     return done.stdout.trim() === `refs/heads/${branch}`;
   }
 
-  /** Whether the bindings say the owner confirmed that the checks may run on this computer. */
+  /**
+   * Whether the active deployment's agreement lets the checks run on this computer: only a
+   * `true` from the record's own port counts; without one, the sandbox only.
+   */
   const localChecks = (): boolean => {
-    const b = deps.bindings();
-    return b !== undefined && !("problem" in b) && b.localChecks === true;
+    try {
+      return deps.localChecks?.() === true;
+    } catch {
+      return false;
+    }
   };
   const runner = (): CheckRunner | undefined =>
     deps.checkRunner === null
@@ -981,6 +1135,8 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     const opened = openWorkspace(wi);
     if ("ok" in opened) return opened;
     const { ws, binding, paths } = opened;
+    const guarded = await entryGuard(paths.repoDir, binding);
+    if (guarded !== undefined) return guarded;
     if (binding.checks.length === 0) return { ok: true, results: [] };
     const runs = runner();
     if (runs === undefined) return refuse("gate_failed", NO_SANDBOX_REMEDY);
@@ -1129,6 +1285,8 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     if (unready !== undefined) return unready;
     const opened = openWorkspace(wi);
     if ("ok" in opened) return opened;
+    const guarded = await entryGuard(opened.paths.repoDir, opened.binding);
+    if (guarded !== undefined) return guarded;
     const hold = await takePublishHold(harnessDir, wi, now, deps.probe);
     if (hold === undefined) {
       return refuse(
@@ -1481,7 +1639,9 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
                 headSha: head,
                 results: answer.results.map((r) => ({ k: r.k, exit: r.exit })),
               });
-            } else if (binding.pullRequests.require.includes("checks")) {
+            } else {
+              // Needed and not run: the publish stops here, whatever `require` holds, and
+              // says why, so no criterion that names a check is judged without it.
               return await fail(
                 refuse("gate_failed", answer.reason, {
                   why: answer.reason === NO_SANDBOX_REMEDY ? "no-sandbox" : "sandbox-failed",
@@ -1632,7 +1792,13 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
         args: ["ls-remote", "--heads", host.url, `refs/heads/${ws.branch}`],
         ...more,
       });
-      if (remote.code !== 0) return await fail(networkRefusal(remote, "Reading the branch"));
+      if (remote.code !== 0) {
+        return await fail(
+          remote.steered === true
+            ? steeredRefusal(binding)
+            : networkRefusal(remote, "Reading the branch"),
+        );
+      }
       const remoteSha = remote.stdout.trim().split(/\s+/)[0] ?? "";
       if (remoteSha !== "") {
         const mine = new Set(
@@ -1665,6 +1831,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
           ],
           ...more,
         });
+        if (pushed.steered === true) return await fail(steeredRefusal(binding));
         if (pushed.code !== 0) {
           const why = networkFailure(pushed);
           if (why === "rejected") {
@@ -1874,7 +2041,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   async function close(
     wi: string,
     opts: { actor: EngineActor; signal?: AbortSignal },
-  ): Promise<{ closed: boolean; wip: boolean }> {
+  ): Promise<{ closed: boolean; wip: boolean; problem?: string }> {
     assertHarnessCwd(harnessDir);
     const ws = readWorkspaces(harnessDir).get(wi);
     if (ws === undefined || ws.state !== "open") return { closed: false, wip: false };
@@ -1891,6 +2058,8 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
         worktree: join(made.real, name),
         worktreeRel: join(bindingDir, "wt", name),
       };
+      const guarded = await entryGuard(paths.repoDir, { name: ws.binding, repo: ws.binding });
+      if (guarded !== undefined) return { closed: false, wip: false, problem: guarded.message };
       let wip = false;
       if (worktreeReady(paths)) {
         await settleRebase(paths);
@@ -1971,6 +2140,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
         args: ["ls-remote", "--symref", host.url, "HEAD"],
         ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
       });
+      if (done.steered === true) return steeredRefusal(binding);
       if (done.code !== 0) return networkRefusal(done, `Reading ${binding.repo}`);
       const named = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(done.stdout)?.[1];
       if (named === undefined || !isBranch(named)) {
@@ -1985,5 +2155,35 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     return { ok: true, baseSha: fetched, base };
   }
 
-  return { open, check, publish, reconcile, settle, close, sync };
+  const merges = createMergeOps({
+    harnessDir,
+    stamp,
+    step,
+    sha,
+    gitReady,
+    bindingNamed,
+    repoDirOf: (binding) => {
+      const made = ensureDirContained(harnessDir, bindingDirOf(binding.name), { mode: 0o700 });
+      if (!made.ok) throw new WorkspaceError(made.reason);
+      return join(made.real, "repo");
+    },
+    entryGuard: (repoDir, binding) => entryGuard(repoDir, binding),
+    hostFor: (binding, signal, purpose) => hostFor(binding, signal, purpose),
+    fetchBase: (binding, repoDir, host, signal) =>
+      fetchBase(binding, { repoDir }, host as Host, signal),
+    runner,
+    redact: (text) => redact(text),
+    leaves: async (text, host) =>
+      textHit(
+        text,
+        [...credentialValues(env), host.token],
+        undefined,
+        `codehost:${host.repoName}`,
+        [],
+      ),
+    ...(deps.homeLink !== undefined ? { homeLink: deps.homeLink } : {}),
+    apiTimeoutMs,
+  });
+
+  return { open, check, publish, reconcile, settle, close, sync, ...merges };
 }

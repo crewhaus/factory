@@ -262,9 +262,11 @@ describe("each work command writes one receipt and one line naming it", () => {
         "work.cancel",
         "work.create",
         "work.decline",
+        "work.merge",
         "work.publish",
         "work.rank",
         "work.reopen",
+        "work.revert",
         "work.update",
       ].sort(),
     );

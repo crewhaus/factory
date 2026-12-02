@@ -162,10 +162,23 @@ export function cloneReader(
   opts: {
     readonly git?: GitPort;
     readonly env?: Readonly<Record<string, string | undefined>>;
+    /** The build's token variable: never in a child's environment. */
+    readonly tokenEnv?: string;
+    /** Other credential variables (a connection's): never in a child's environment either. */
+    readonly credentialEnvs?: readonly string[];
   } = {},
 ): CloneReader {
   const repoDir = join(harnessDir, bindingDirOf(binding), "repo");
-  const ctx = { run: opts.git ?? runGit, ...(opts.env !== undefined ? { env: opts.env } : {}) };
+  // Every connection's credential variable is dropped too, named before the first call.
+  const drop = [
+    ...new Set([...(opts.credentialEnvs ?? []), ...connectionCredentialEnvs(harnessDir)]),
+  ];
+  const ctx = {
+    run: opts.git ?? runGit,
+    ...(opts.env !== undefined ? { env: opts.env } : {}),
+    ...(opts.tokenEnv !== undefined ? { tokenEnv: opts.tokenEnv } : {}),
+    ...(drop.length > 0 ? { credentialEnvs: drop.sort() } : {}),
+  };
   const commitOk = (sha: string): boolean => SHA_RE.test(sha);
   let checked: { readonly problem: string | undefined } | undefined;
   const problem = (): string | undefined => {
@@ -256,6 +269,25 @@ export function cloneReader(
       return { ok: true, commits };
     },
   };
+}
+
+/**
+ * Every variable a connection binding of this harness names for its credential (an env
+ * `credentialRef`), sorted: what no git child's environment may carry, whichever binding a
+ * call is for. A binding file that cannot be read names none.
+ */
+export function connectionCredentialEnvs(harnessDir: string): string[] {
+  try {
+    const read = readConnectionBindings(harnessDir);
+    if (read.state !== "present") return [];
+    const names = new Set<string>();
+    for (const b of Object.values(read.file.bindings)) {
+      if (b.credentialRef?.kind === "env") names.add(b.credentialRef.name);
+    }
+    return [...names].sort();
+  } catch {
+    return [];
+  }
 }
 
 /** What a network step does with the credential: reads the repository, or proposes to it. */

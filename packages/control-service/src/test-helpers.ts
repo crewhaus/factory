@@ -22,7 +22,7 @@ import {
   generateApprovalId,
   hashApprovalInput,
 } from "@crewhaus/session-store";
-import type { AreaRuntime } from "./executor";
+import type { AreaRuntime, AuditSinkFor } from "./executor";
 import { type ControlService, wireControl } from "./wire";
 
 const roots: string[] = [];
@@ -130,6 +130,7 @@ export function rig(
     ) => boolean | undefined;
     readonly permissionOf?: (kind: string) => string | undefined;
     readonly approvers?: (harnessDir: string) => ApproverRead;
+    readonly audit?: AuditSinkFor;
   } = {},
 ): Rig {
   const hangarRoot = options.hangarRoot ?? tempDir("control-service-home-");
@@ -156,6 +157,7 @@ export function rig(
       ...(options.authorizeActor !== undefined ? { authorizeActor: options.authorizeActor } : {}),
       ...(options.permissionOf !== undefined ? { permissionOf: options.permissionOf } : {}),
       ...(options.approvers !== undefined ? { approvers: options.approvers } : {}),
+      ...(options.audit !== undefined ? { audit: options.audit } : {}),
     },
     {
       mode: options.mode ?? "direct",

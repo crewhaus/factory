@@ -194,6 +194,7 @@ export const DELEGATION_LOG_REASONS = deepFreeze([
     "regression",
     "not-dispatched",
     "decision-missing",
+    "budget",
   ]),
 ] as const);
 
@@ -612,6 +613,18 @@ export const CONSEQUENCE_TEMPLATES: Readonly<Record<string, Template>> = deepFre
 
   "good.none": { text: "Nothing more to know before turning it on." },
   "good.runs-here": { text: "Held-out checks run your project's code on this computer." },
+  "good.review-required": {
+    text: "Pull requests to {binding} wait for a reviewer until you let the app bypass that rule on the code host.",
+    params: { binding: "name" },
+  },
+  "good.no-base-checks": {
+    text: "{binding} runs no checks on its base, so a merge there is never watched: nothing is reverted.",
+    params: { binding: "name" },
+  },
+  "good.host-unreadable": {
+    text: "{binding}'s rules on the code host could not be read.",
+    params: { binding: "name" },
+  },
 
   "evidence.none": { text: "No history yet." },
   "evidence.approved": {

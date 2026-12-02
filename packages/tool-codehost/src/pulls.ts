@@ -5,8 +5,10 @@
  * redactor on the way back). The steward workspace engine publishes through it.
  *
  * - {@link findPullByHead}, {@link createPull}, {@link updatePull}, {@link getPull},
- *   {@link pullReview} and {@link listBaseCommits} each take a {@link CallCtx}, which
- *   {@link withPullsCall} builds for one API origin alone.
+ *   {@link pullReview}, {@link listBaseCommits}, {@link mergePull}, {@link pullFiles},
+ *   {@link commitChecks}, {@link branchTip}, {@link branchRules} and {@link commentOnPull}
+ *   each take a {@link CallCtx}, which {@link withPullsCall} builds for one API origin
+ *   alone.
  * - A second create for one head answers `{exists: true}`: the 422 GitHub sends then is
  *   an answer, and the caller looks the pull request up.
  * - `getPull` sends an `If-None-Match` validator and answers `notModified` on a 304; a
@@ -18,6 +20,8 @@
  * send the same requests.
  */
 import { type ApiResult, type CallCtx, apiRequest, normalizeBaseUrl } from "./api";
+
+export type { CallCtx } from "./api";
 import {
   CodehostPermissionError,
   buildCodehostConfig,
@@ -94,6 +98,13 @@ export type PullInfo = {
   readonly mergeSha?: string;
   readonly mergedAt?: string;
   readonly url?: string;
+  /**
+   * GitHub's `mergeable_state` (`clean`, `blocked`, `behind`, `dirty`, `unstable`, …), as
+   * it last computed it. Absent when the answer did not carry it.
+   */
+  readonly mergeableState?: string;
+  /** The base SHA the pull request records: what it was compared against, never the tip. */
+  readonly baseSha?: string;
 };
 
 /** A request the host refused, or one that could not be read. */
@@ -143,6 +154,8 @@ export function pullInfoOf(raw: unknown): PullInfo | undefined {
   const mergedAt = str(r, "merged_at");
   const mergeSha = str(r, "merge_commit_sha");
   const url = str(r, "html_url");
+  const mergeableState = str(r, "mergeable_state");
+  const baseSha = str(base, "sha");
   return {
     number,
     state,
@@ -154,8 +167,15 @@ export function pullInfoOf(raw: unknown): PullInfo | undefined {
     ...(mergeSha !== undefined ? { mergeSha } : {}),
     ...(mergedAt !== undefined ? { mergedAt } : {}),
     ...(url !== undefined ? { url } : {}),
+    ...(mergeableState !== undefined && /^[a-z_]{1,32}$/.test(mergeableState)
+      ? { mergeableState }
+      : {}),
+    ...(baseSha !== undefined && SHA_TEXT_RE.test(baseSha) ? { baseSha } : {}),
   };
 }
+
+/** A full commit SHA, as a host spells one. */
+const SHA_TEXT_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
 function failure(res: ApiResult, what: string): PullFailure {
   const remaining = res.headers["x-ratelimit-remaining"];
@@ -330,6 +350,232 @@ export async function listBaseCommits(
     if (sha !== undefined && message !== undefined) commits.push({ sha, message });
   }
   return { ok: true, commits };
+}
+
+// ---------------------------------------------------------------------------
+// Merging, and what a merge is decided on
+// ---------------------------------------------------------------------------
+
+/** How a pull request is merged. */
+export type MergeMethod = "merge" | "squash" | "rebase";
+
+/**
+ * Merge a pull request at exactly `sha`: `PUT <repo>/pulls/<n>/merge` with `sha` and
+ * `merge_method`. The host checks the head itself, so a head that moved answers
+ * `head-moved` (409) and nothing is merged; a pull request the host will not merge (a
+ * required review, a failing required check, a conflict) answers `not-mergeable` (405).
+ */
+export async function mergePull(
+  c: CallCtx,
+  repo: RepoName,
+  number: number,
+  input: { readonly sha: string; readonly method: MergeMethod },
+): Promise<
+  | { readonly ok: true; readonly merged: true; readonly sha: string }
+  | {
+      readonly ok: false;
+      readonly refused: "head-moved" | "not-mergeable";
+      readonly status: number;
+    }
+  | PullFailure
+> {
+  if (!SHA_TEXT_RE.test(input.sha)) {
+    return { ok: false, status: 0, message: "merging: the head is not a full SHA" };
+  }
+  const res = await apiRequest(c, {
+    method: "PUT",
+    path: `${repoPathOf(repo)}/pulls/${number}/merge`,
+    body: { sha: input.sha, merge_method: input.method },
+  });
+  if (res.status === 409) return { ok: false, refused: "head-moved", status: 409 };
+  if (res.status === 405) return { ok: false, refused: "not-mergeable", status: 405 };
+  if (!res.ok) return failure(res, "merging the pull request");
+  const body = rec(res.json);
+  const sha = str(body, "sha");
+  if (body?.["merged"] !== true || sha === undefined || !SHA_TEXT_RE.test(sha)) {
+    return { ok: false, status: res.status, message: "merging: the host's answer is not a merge" };
+  }
+  return { ok: true, merged: true, sha };
+}
+
+/** One file a pull request changes: its path and its counts. */
+export type PullFile = {
+  readonly path: string;
+  readonly additions: number;
+  readonly deletions: number;
+};
+
+/** The most files read from one pull request; past it the list is not complete. */
+export const PULL_FILES_MAX = 3000;
+
+/**
+ * The files a pull request changes, page by page, at most {@link PULL_FILES_MAX}.
+ * `complete: false` when there were more, so a caller that needs every path treats the
+ * answer as unknown.
+ */
+export async function pullFiles(
+  c: CallCtx,
+  repo: RepoName,
+  number: number,
+): Promise<
+  | { readonly ok: true; readonly files: readonly PullFile[]; readonly complete: boolean }
+  | PullFailure
+> {
+  const files: PullFile[] = [];
+  for (let page = 1; ; page += 1) {
+    const res = await apiRequest(c, {
+      method: "GET",
+      path: `${repoPathOf(repo)}/pulls/${number}/files`,
+      query: { per_page: 100, page },
+    });
+    if (!res.ok) return failure(res, "listing the changed files");
+    const list = Array.isArray(res.json) ? res.json : [];
+    for (const raw of list) {
+      const r = rec(raw);
+      const path = str(r, "filename");
+      const additions = r?.["additions"];
+      const deletions = r?.["deletions"];
+      if (path === undefined) continue;
+      files.push({
+        path,
+        additions: typeof additions === "number" && additions >= 0 ? additions : 0,
+        deletions: typeof deletions === "number" && deletions >= 0 ? deletions : 0,
+      });
+      const previous = str(r, "previous_filename");
+      if (previous !== undefined) files.push({ path: previous, additions: 0, deletions: 0 });
+    }
+    if (files.length >= PULL_FILES_MAX) return { ok: true, files, complete: false };
+    if (list.length < 100) return { ok: true, files, complete: true };
+  }
+}
+
+/**
+ * One check on a commit, as {@link commitChecks} reads it: the shape a rollup verdict
+ * takes, with the check's name when it is plain words.
+ */
+export type CommitCheck = {
+  readonly conclusion?: string;
+  readonly state?: string;
+  readonly name?: string;
+};
+
+/** A check's name as a caller may repeat it: plain words, bounded. */
+const CHECK_NAME_RE = /^[A-Za-z0-9 ._:/()-]{1,60}$/;
+
+const named = (name: string | undefined): { readonly name?: string } =>
+  name !== undefined && CHECK_NAME_RE.test(name) ? { name } : {};
+
+/**
+ * Every check on a commit: its check runs (a finished one by its conclusion, uppercased;
+ * a queued or running one as `PENDING`) and its combined status's contexts (by state,
+ * uppercased). A rollup reads them fail-closed.
+ */
+export async function commitChecks(
+  c: CallCtx,
+  repo: RepoName,
+  sha: string,
+): Promise<{ readonly ok: true; readonly checks: readonly CommitCheck[] } | PullFailure> {
+  if (!SHA_TEXT_RE.test(sha)) {
+    return { ok: false, status: 0, message: "reading checks: the commit is not a full SHA" };
+  }
+  const checks: CommitCheck[] = [];
+  const runs = await apiRequest(c, {
+    method: "GET",
+    path: `${repoPathOf(repo)}/commits/${sha}/check-runs`,
+    query: { per_page: 100 },
+  });
+  if (!runs.ok) return failure(runs, "reading the check runs");
+  const list = rec(runs.json)?.["check_runs"];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const r = rec(raw);
+    const status = str(r, "status");
+    const conclusion = str(r, "conclusion");
+    const name = named(str(r, "name"));
+    if (status === "completed" && conclusion !== undefined) {
+      checks.push({ conclusion: conclusion.toUpperCase(), ...name });
+    } else checks.push({ state: "PENDING", ...name });
+  }
+  const statuses = await apiRequest(c, {
+    method: "GET",
+    path: `${repoPathOf(repo)}/commits/${sha}/status`,
+  });
+  if (!statuses.ok && statuses.status !== 404) return failure(statuses, "reading the statuses");
+  const contexts = statuses.ok ? rec(statuses.json)?.["statuses"] : undefined;
+  for (const raw of Array.isArray(contexts) ? contexts : []) {
+    const state = str(rec(raw), "state");
+    checks.push({ state: (state ?? "PENDING").toUpperCase(), ...named(str(rec(raw), "context")) });
+  }
+  return { ok: true, checks };
+}
+
+/** The SHA a branch points at now: `GET <repo>/branches/<branch>`. */
+export async function branchTip(
+  c: CallCtx,
+  repo: RepoName,
+  branch: string,
+): Promise<{ readonly ok: true; readonly sha: string } | PullFailure> {
+  const res = await apiRequest(c, {
+    method: "GET",
+    path: `${repoPathOf(repo)}/branches/${encodeURIComponent(branch)}`,
+  });
+  if (!res.ok) return failure(res, "reading the branch");
+  const sha = str(rec(rec(res.json)?.["commit"]), "sha");
+  return sha !== undefined && SHA_TEXT_RE.test(sha)
+    ? { ok: true, sha }
+    : { ok: false, status: res.status, message: "reading the branch: no commit in the answer" };
+}
+
+/** One rule a branch is under, as a merge decides on it. */
+export type BranchRule = {
+  readonly type: string;
+  /** For `pull_request`: how many approving reviews a merge needs. */
+  readonly requiredReviews?: number;
+};
+
+/**
+ * The rules that apply to a branch: `GET <repo>/rules/branches/<branch>`, readable with
+ * read access (never an administration endpoint).
+ */
+export async function branchRules(
+  c: CallCtx,
+  repo: RepoName,
+  branch: string,
+): Promise<{ readonly ok: true; readonly rules: readonly BranchRule[] } | PullFailure> {
+  const res = await apiRequest(c, {
+    method: "GET",
+    path: `${repoPathOf(repo)}/rules/branches/${encodeURIComponent(branch)}`,
+    query: { per_page: 100 },
+  });
+  if (!res.ok) return failure(res, "reading the branch's rules");
+  const rules: BranchRule[] = [];
+  for (const raw of Array.isArray(res.json) ? res.json : []) {
+    const r = rec(raw);
+    const type = str(r, "type");
+    if (type === undefined || !/^[a-z_]{1,64}$/.test(type)) continue;
+    const reviews = rec(r?.["parameters"])?.["required_approving_review_count"];
+    rules.push({
+      type,
+      ...(typeof reviews === "number" && Number.isSafeInteger(reviews) && reviews >= 0
+        ? { requiredReviews: reviews }
+        : {}),
+    });
+  }
+  return { ok: true, rules };
+}
+
+/** Add one comment to a pull request: `POST <repo>/issues/<n>/comments`. */
+export async function commentOnPull(
+  c: CallCtx,
+  repo: RepoName,
+  number: number,
+  body: string,
+): Promise<{ readonly ok: true } | PullFailure> {
+  const res = await apiRequest(c, {
+    method: "POST",
+    path: `${repoPathOf(repo)}/issues/${number}/comments`,
+    body: { body },
+  });
+  return res.ok ? { ok: true } : failure(res, "commenting on the pull request");
 }
 
 /** What {@link withPullsCall} needs: one API origin, its token and how long the call may take. */

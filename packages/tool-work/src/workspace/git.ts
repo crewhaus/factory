@@ -13,8 +13,13 @@
  * - **No program the repository supplies.** Hooks are off on every call, no transport is
  *   allowed but https (http for an admitted loopback host), redirects are refused, and
  *   submodules and external diff drivers are off.
- * - **The clone's own configuration is git's.** Before a call that carries the token, the
- *   managed clone's config file is read: a key `git init` did not write refuses the call.
+ * - **The clone's own configuration is git's.** At every entry of the engine, before any
+ *   git call, the managed clone's config file and each worktree's own are read: a key `git
+ *   init` did not write refuses the call, so no filter or merge driver the repository names
+ *   runs on a local write. A call that carries the token reads them again afterwards.
+ * - **The token goes where the binding says.** A call that carries it pins, for the host's
+ *   origin and the repository's URL, TLS verification on, no proxy and no hand-made name
+ *   resolution, on its own command line, ahead of anything a configuration file says.
  * - **The repository is named.** The bare clone by `--git-dir`, a worktree by its own
  *   administrative directory and `--work-tree`, so a `.git` file inside a worktree is never
  *   what git reads.
@@ -42,10 +47,28 @@ export const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
  */
 export function networkGitEnv(origin: string, token: string): Record<string, string> {
   return {
-    GIT_CONFIG_COUNT: "1",
+    // An empty entry first: whatever headers the repository's own configuration names for
+    // this origin are dropped, so the token's is the only one the call sends.
+    GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_0: `http.${origin}/.extraheader`,
-    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`, "utf8").toString("base64")}`,
+    GIT_CONFIG_VALUE_0: "",
+    GIT_CONFIG_KEY_1: `http.${origin}/.extraheader`,
+    GIT_CONFIG_VALUE_1: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`, "utf8").toString("base64")}`,
   };
+}
+
+/**
+ * The URL-scoped switches a call that carries the token pins on its command line, for the
+ * code host's origin and for the repository's own URL: TLS is verified, no proxy is used
+ * and no name is resolved by hand, whatever a configuration file says for that URL.
+ */
+export function networkPins(origin: string, url: string | undefined): string[] {
+  const scopes = [`${origin}/`, ...(url !== undefined && url !== `${origin}/` ? [url] : [])];
+  return scopes.flatMap((scope) => [
+    `http.${scope}.sslVerify=true`,
+    `http.${scope}.proxy=`,
+    `http.${scope}.curloptResolve=`,
+  ]);
 }
 
 /** Switches every call carries. */
@@ -70,6 +93,8 @@ export type NetworkGit = {
   /** An admitted loopback host may be plain http. */
   readonly loopback: boolean;
   readonly token: string;
+  /** The repository's URL on the host, when the call names one. */
+  readonly url?: string;
 };
 
 export type GitCall = {
@@ -116,6 +141,7 @@ export function git(ctx: GitContext, call: GitCall): Promise<GitRun> {
     config.push(
       "protocol.https.allow=always",
       ...(call.network.loopback ? ["protocol.http.allow=always"] : []),
+      ...networkPins(call.network.origin, call.network.url),
     );
   }
   const env = ctx.env ?? process.env;
@@ -172,7 +198,8 @@ export function gitIsRecent(version: string): boolean {
 
 /**
  * The keys a managed clone's own configuration may hold: the ones `git init --bare` writes,
- * and the hooks path, which every call here overrides.
+ * and the hooks path, which every call here overrides. Anything else (a filter, a merge
+ * driver, a proxy, a header, per-worktree configuration) refuses every call.
  */
 const CLONE_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "core.repositoryformatversion",

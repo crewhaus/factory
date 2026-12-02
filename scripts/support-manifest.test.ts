@@ -352,6 +352,11 @@ describe("the generator's rules", () => {
   });
 });
 
+/** Whether the shape itself refuses a setting: its Worker build then refuses it too. */
+function shapeRefuses(feature: string, shape: string): boolean {
+  return CHECKED_IN.features[feature]?.cells[shape]?.status === "rejected";
+}
+
 describe("a Cloudflare Worker build agrees with the edge allow-list", () => {
   const cfShapes = CHECKED_IN.variants["cf-worker"];
 
@@ -371,7 +376,13 @@ describe("a Cloudflare Worker build agrees with the edge allow-list", () => {
         if (admission === "refused" || baseRefused) {
           expect(cell?.status, where).toBe("rejected");
         } else if (admission === "construction") {
-          expect(cell, where).toMatchObject({ status: "wired", via: ["construction"] });
+          // A setting the shape refuses (a merge ceiling where no repositories block can be
+          // declared) never reaches its Worker build.
+          if (shapeRefuses(probe.feature, shape)) {
+            expect(cell?.status, where).toBe("rejected");
+          } else {
+            expect(cell, where).toMatchObject({ status: "wired", via: ["construction"] });
+          }
         } else if (
           cell?.status !== "rejected" ||
           !/harnesses do not accept/.test(cell.reason ?? "")
@@ -395,6 +406,7 @@ describe("a Cloudflare Worker build agrees with the edge allow-list", () => {
       if (row.enforcedBy !== "construction") continue;
       for (const probe of probes) {
         for (const shape of cfShapes) {
+          if (shapeRefuses(probe.feature, shape)) continue;
           expect(
             CHECKED_IN.features[probe.feature]?.cells[`${shape}@cf-worker`]?.via,
             row.path,

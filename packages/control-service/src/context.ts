@@ -1,9 +1,9 @@
 /** What every part of the service shares once `wireControl` has resolved its inputs. */
 import type { LocalIdentity } from "@crewhaus/access-control";
 import type { CommandReceipt } from "@crewhaus/control-contract";
-import type { LeaseProbe } from "@crewhaus/control-records";
+import type { ApproverRead, LeaseProbe } from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
-import type { Executor, ExecutorStamp, Reconciler } from "./executor";
+import type { AuditSinkFor, Executor, ExecutorStamp, Reconciler } from "./executor";
 
 /**
  * Where the control plane runs: Home in a window (`server`), Home as the installed
@@ -40,4 +40,11 @@ export type ControlCore = {
   actorRefused(receipt: CommandReceipt, needed?: string): boolean;
   /** This process, as a receipt's executor. Stamped once. */
   selfExecutor(): ExecutorStamp;
+  /**
+   * Who may decide on a harness: Home's own records under Home, the harness's projection
+   * in direct mode. Read uncached on every call.
+   */
+  readonly approvers: (harnessDir: string) => ApproverRead;
+  /** The harness's audit log, where one is configured; nothing is made when none is. */
+  readonly audit?: AuditSinkFor;
 };

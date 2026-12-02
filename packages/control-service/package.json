@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@crewhaus/access-control": "workspace:*",
+    "@crewhaus/audit-log": "workspace:*",
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/deployment-controller": "workspace:*",

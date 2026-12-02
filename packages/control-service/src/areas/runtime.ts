@@ -20,6 +20,7 @@ import { runsLedger } from "@crewhaus/control-records";
 import { workLedger } from "@crewhaus/tool-work/work-items";
 import { budgetTopupWritten } from "../budget";
 import type { AreaRuntime, Executor, Reconciler } from "../executor";
+import { createMergeAction } from "../merges";
 import { NEEDS_DECISION, RECONCILED_NOT_DONE } from "../refusal";
 import { WORKSPACE_REVOKER, reconcilePublish } from "../workspaces";
 import { ledgerNames } from "./delegation";
@@ -94,12 +95,23 @@ export const WORKSPACE_RECONCILERS: Readonly<Record<string, Reconciler>> = {
 /** No daemon takes part: the engine and the records are enough. */
 export const WORKSPACE_UNSUPERVISED: readonly string[] = Object.keys(WORKSPACE_EXECUTORS);
 
+/**
+ * Merging a pull request this harness opened, and reverting it: one executor per kind
+ * serves a person's command and a delegation rule's, with a reconciler that looks the pull
+ * request up. The merge is the action a rule may cover.
+ */
+export const MERGE = createMergeAction();
+
+export const MERGE_KINDS: readonly string[] = Object.keys(MERGE.executors);
+
 export const RUNTIME_RUNTIME: AreaRuntime = {
   area: "runtime",
   executors: {
     ...WORK_EXECUTORS,
 
     ...WORKSPACE_EXECUTORS,
+
+    ...MERGE.executors,
 
     "budget.extend": async ({ receipt, harnessDir }) =>
       budgetTopupWritten(harnessDir, receipt.id)
@@ -111,6 +123,8 @@ export const RUNTIME_RUNTIME: AreaRuntime = {
 
     ...WORKSPACE_RECONCILERS,
 
+    ...MERGE.reconcilers,
+
     "budget.extend": (receipt, { harnessDir }) =>
       harnessDir !== undefined && budgetTopupWritten(harnessDir, receipt.id) ? "done" : "unknown",
   },
@@ -119,7 +133,10 @@ export const RUNTIME_RUNTIME: AreaRuntime = {
 
     ...WORKSPACE_UNSUPERVISED,
 
+    ...MERGE_KINDS,
+
     ...BUDGET_KINDS,
   ],
   retireRevokers: [WORKSPACE_REVOKER],
+  delegatedActions: [MERGE.action],
 };

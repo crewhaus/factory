@@ -74,6 +74,11 @@ export type WorkspaceLine = {
   /** Each declared check's exit status, by its place in the binding's list. */
   readonly results?: readonly { readonly k: number; readonly exit: number }[];
   readonly wip?: boolean;
+  /**
+   * On a held-out check's line: the tree of `baseSha` merged with `headSha`, which the
+   * checks ran on. Its results are by place in the declared checks, then the held-out ones.
+   */
+  readonly mergeTree?: string;
 };
 
 /** One publish attempt line. Keys are `WORK_PUBLISH_LOG_KEYS`; fields accumulate. */
@@ -213,6 +218,18 @@ export type FoldedWorkspace = {
   readonly at: string;
   /** The newest recorded results per head SHA. */
   readonly results: ReadonlyMap<string, readonly { readonly k: number; readonly exit: number }[]>;
+  /**
+   * The newest held-out results per merge result, by `<baseSha>:<headSha>`: kept apart from
+   * `results`, which are a head's own.
+   */
+  readonly heldOut: ReadonlyMap<
+    string,
+    {
+      readonly mergeTree: string;
+      readonly results: readonly { readonly k: number; readonly exit: number }[];
+      readonly at: string;
+    }
+  >;
 };
 
 export function readWorkspaces(harnessDir: string): ReadonlyMap<string, FoldedWorkspace> {
@@ -222,6 +239,21 @@ export function readWorkspaces(harnessDir: string): ReadonlyMap<string, FoldedWo
     if (!isId("wi", line.id)) continue;
     const current = out.get(line.id);
     if (!legal("workspace", current?.state, line.state, ["open"])) continue;
+    if (typeof line.mergeTree === "string") {
+      // A held-out check names the merge result it ran on: it moves nothing but its own map.
+      if (current === undefined || line.baseSha === undefined || line.headSha === undefined) {
+        continue;
+      }
+      if (!Array.isArray(line.results)) continue;
+      const heldOut = new Map(current.heldOut);
+      heldOut.set(`${line.baseSha}:${line.headSha}`, {
+        mergeTree: line.mergeTree,
+        results: line.results,
+        at: line.at,
+      });
+      out.set(line.id, { ...current, heldOut });
+      continue;
+    }
     const results = new Map(current?.results ?? []);
     if (line.event === "checked" && line.headSha !== undefined && Array.isArray(line.results)) {
       results.set(line.headSha, line.results);
@@ -237,6 +269,7 @@ export function readWorkspaces(harnessDir: string): ReadonlyMap<string, FoldedWo
       ...(wip !== undefined ? { wip } : {}),
       at: line.at,
       results,
+      heldOut: current?.heldOut ?? new Map(),
     });
   }
   return out;

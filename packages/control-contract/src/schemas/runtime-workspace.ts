@@ -9,6 +9,8 @@ import {
   WORKSPACE_STATES,
   WORK_ACCEPTANCE_VERDICTS,
   WORK_CHECK_VERDICTS,
+  WORK_MERGE_STATES,
+  WORK_MERGE_WATCHES,
   WORK_PR_REVIEWS,
   WORK_PR_STATES,
   WORK_PUBLISH_CODES,
@@ -84,6 +86,23 @@ export const workspaceSummary = z
   })
   .passthrough();
 
+export const workMergeView = z
+  .object({
+    state: oneOf(WORK_MERGE_STATES),
+    by: z.enum(["rule", "person"]).optional(),
+    method: z.string().optional(),
+    mergeSha: z.string().optional(),
+    watch: oneOf(WORK_MERGE_WATCHES).optional(),
+    watchUntil: timestamp.optional(),
+    revertPr: z.number().int().positive().optional(),
+    notMerged: z
+      .object({ gate: z.string(), reason: z.string().optional() })
+      .passthrough()
+      .optional(),
+    decision: z.string().optional(),
+  })
+  .passthrough();
+
 export const workspaceView = workspaceSummary
   .extend({
     headSha: z.string().optional(),
@@ -94,6 +113,7 @@ export const workspaceView = workspaceSummary
     reasons: z.string().optional(),
     logs: z.array(z.object({ name: z.string(), text: z.string() }).passthrough()).optional(),
     hidden: z.array(z.literal("content")).optional(),
+    merge: workMergeView.optional(),
   })
   .passthrough();
 
@@ -109,9 +129,30 @@ export const workPublishAnswer = z
   })
   .passthrough();
 
+export const workMergeAnswer = z
+  .object({
+    receipt: commandReceipt,
+    pr: z.number().int().positive().optional(),
+    mergeSha: z.string().optional(),
+    problem: z.string().optional(),
+  })
+  .passthrough();
+
+export const workRevertAnswer = z
+  .object({
+    receipt: commandReceipt,
+    pr: z.number().int().positive().optional(),
+    merged: z.boolean().optional(),
+    problem: z.string().optional(),
+  })
+  .passthrough();
+
 export const WORKSPACE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
+  workMergeAnswer,
+  workMergeView,
   workPrView,
   workPublishAnswer,
+  workRevertAnswer,
   workPublishVerdict,
   workPublishView,
   workspaceAnswer,

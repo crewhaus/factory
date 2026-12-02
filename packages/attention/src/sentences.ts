@@ -12,6 +12,36 @@ const s = (n: unknown): string => (Number(n) === 1 ? "" : "s");
 const word = (value: unknown, fallback: string): string =>
   typeof value === "string" && value !== "" ? value : fallback;
 
+/** What each merge gate checks, in words. */
+const GATE_WORDS: Readonly<Record<string, string>> = {
+  scope: "the change is outside the rule's limits",
+  host: "the code host is not ready to merge it",
+  acceptance: "the acceptance check did not pass for this commit",
+  held_out: "the held-out checks did not pass",
+  one_at_a_time: "an earlier merge is still waiting for its checks",
+};
+
+/** Why a gate did not pass, in words. */
+const REASON_WORDS: Readonly<Record<string, string>> = {
+  checks_failed: "checks failed",
+  checks_missing: "no checks ran",
+  protected_path: "it changes a protected path",
+  review_required: "a review is required",
+  over_limit: "it is too large",
+  stale: "the base or the branch moved",
+  no_evidence: "nothing to check it against",
+};
+
+/** Why a rule paused, in words. */
+const SUSPEND_WORDS: Readonly<Record<string, string>> = {
+  "paused-by-member": "a member paused it",
+  "owner-authority-changed": "its owner no longer holds the owner's access",
+  "policy-changed": "this harness's permissions changed",
+  "ceiling-changed": "the agreement's limits changed",
+  "host-protection-changed": "the code host's branch rules changed",
+  "capability-lost": "the harness can no longer do this",
+};
+
 /** Two names side by side, or a fallback when neither is one. */
 const words = (a: unknown, b: unknown, fallback: string): string =>
   [a, b].filter((v) => typeof v === "string" && v !== "").join(" ") || fallback;
@@ -89,6 +119,21 @@ export const ATTENTION_SENTENCES: Readonly<Record<string, (p: Params) => string>
   "why.advisor-suggestion": () => "It would run better.",
   "why.setting-outranks-agreement": () => "Settings are read first, so the setting decides.",
   "why.approved-often": () => "A person approved this many times and never refused it.",
+  "merge-ready.pending": (p) =>
+    `Pull request #${p["pr"] ?? "?"} in ${p["binding"] ?? "its repository"} is ready to merge`,
+  "why.merge-not-applied": (p) =>
+    `Not merged automatically: ${GATE_WORDS[String(p["gate"])] ?? "a check did not pass"}${
+      typeof p["reason"] === "string" && REASON_WORDS[p["reason"]] !== undefined
+        ? ` (${REASON_WORDS[p["reason"]]})`
+        : ""
+    }.`,
+  "delegation-alert.rolled-back": (p) =>
+    `The base's checks failed after the merge of pull request #${p["pr"] ?? "?"}, so it was reverted. The merge rule is paused until its owner resumes it.`,
+  "delegation-alert.rollback-failed": (p) =>
+    `The revert of pull request #${p["pr"] ?? "?"} could not merge, and the base's checks are failing. A person finishes it.`,
+  "delegation-alert.suspended": (p) =>
+    `A merge rule is paused: ${SUSPEND_WORDS[String(p["reason"])] ?? "something it depends on changed"}.`,
+  "delegation-alert.ending": (p) => `A merge rule ends on ${p["date"] ?? "a date soon"}.`,
   "recommend.refused-before": () => "Refused before: the same request was refused recently.",
   "budget.raise-spec": () => "Raise the limit in the spec",
   "budget.raise-period": () => "Raise this period's limit",
@@ -151,6 +196,12 @@ export const CHOICE_EFFECTS: Readonly<Record<string, string>> = {
   "setup.open": "Opens the place that fixes it.",
   "policy-conflict.keep-agreement": "Opens Setup › Authority, which names the setting to remove.",
   "policy-conflict.keep-setting": "Keeps the setting until the agreement or the setting changes.",
+  "merge-ready.merge": "Merges the pull request now, at the exact commit that was checked.",
+  "merge-ready.not-yet": "Leaves it unmerged. A new commit on it asks again.",
+  "delegation-alert.acknowledge": "Marks it seen. The rule stays as it is.",
+  "delegation-alert.inspect": "Opens what happened, with its evidence.",
+  "delegation-alert.resume": "Opens the rule, to resume it after reading what it will do.",
+  "delegation-alert.turn-off": "Opens the rule, to turn it off.",
   "authority-proposal.apply": "Opens the spec editor, where the owner adds this limit.",
   "authority-proposal.decline": "Sets the proposal aside.",
 };

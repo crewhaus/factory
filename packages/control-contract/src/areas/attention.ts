@@ -61,6 +61,10 @@ export const ATTENTION_KIND_ROWS = deepFreeze([
   // often-approved call the agreement could name as a class limit.
   { kind: "policy-conflict", band: "decide" },
   { kind: "authority-proposal", band: "consider" },
+  // Delegated merges (#517): a pull request this harness opened, ready for a person or a
+  // rule to merge, and what a merge rule's watch did.
+  { kind: "merge-ready", band: "decide" },
+  { kind: "delegation-alert", band: "fix" },
 ] as const);
 
 export const ATTENTION_KINDS = deepFreeze(ATTENTION_KIND_ROWS.map((row) => row.kind));
@@ -219,6 +223,14 @@ export const TITLE_TEMPLATES = deepFreeze([
   "if-unanswered.deny",
   "if-unanswered.waits",
   "if-unanswered.expires",
+  // Delegated merges: a pull request ready to merge, why a rule did not merge it, and
+  // what a merge rule's watch did.
+  "merge-ready.pending",
+  "why.merge-not-applied",
+  "delegation-alert.rolled-back",
+  "delegation-alert.rollback-failed",
+  "delegation-alert.suspended",
+  "delegation-alert.ending",
 ] as const);
 
 export type TitleTemplate = (typeof TITLE_TEMPLATES)[number];
@@ -280,6 +292,12 @@ export const ATTENTION_CHOICE_ROWS = deepFreeze([
   { kind: "policy-conflict", choice: "keep-setting", does: "act" },
   { kind: "authority-proposal", choice: "apply", does: "open" },
   { kind: "authority-proposal", choice: "decline", does: "act" },
+  { kind: "merge-ready", choice: "merge", does: "decide" },
+  { kind: "merge-ready", choice: "not-yet", does: "decide" },
+  { kind: "delegation-alert", choice: "acknowledge", does: "act" },
+  { kind: "delegation-alert", choice: "inspect", does: "open" },
+  { kind: "delegation-alert", choice: "resume", does: "open" },
+  { kind: "delegation-alert", choice: "turn-off", does: "open" },
 ] as const);
 
 /** Every choice id, once, in the order the rows list them. */

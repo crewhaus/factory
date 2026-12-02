@@ -423,3 +423,81 @@ describe("what a publisher and a tracker need", () => {
     expect((await authed(fake, "GET", `${path}/reviews`)).status).toBe(200);
   }, 20_000); // several real git children
 });
+
+describe("a merge through the API, as a delegated merge makes it", () => {
+  /** A repository whose `main` holds a.txt and whose branch `b` adds b.txt; pull #1 from it. */
+  async function opened(fake: FakeGitHub): Promise<{ readonly head: string }> {
+    fake.writeOnBranch("acme/widgets", "main", { "a.txt": "a\n" }, "base");
+    const head = fake.writeOnBranch("acme/widgets", "b", { "b.txt": "b\n" }, "change", "main");
+    const created = await api(fake, "POST", "/repos/acme/widgets/pulls", {
+      title: "Add b",
+      head: "b",
+      base: "main",
+    });
+    expect(created.status).toBe(201);
+    return { head };
+  }
+
+  test("a squash writes one real commit on the base, with the head's tree, and records it", async () => {
+    const fake = start({ repos: ["acme/widgets"] });
+    const { head } = await opened(fake);
+    const files = await api(fake, "GET", "/repos/acme/widgets/pulls/1/files");
+    expect(await files.json()).toEqual([{ filename: "b.txt", additions: 1, deletions: 0 }]);
+    const read = await api(fake, "GET", "/repos/acme/widgets/pulls/1");
+    expect(((await read.json()) as { mergeable_state: string }).mergeable_state).toBe("clean");
+    const merged = await api(fake, "PUT", "/repos/acme/widgets/pulls/1/merge", {
+      sha: head,
+      merge_method: "squash",
+    });
+    expect(merged.status).toBe(200);
+    const { sha } = (await merged.json()) as { sha: string };
+    expect(fake.branchSha("acme/widgets", "main")).toBe(sha);
+    expect(fake.pullOf("acme/widgets", 1)).toMatchObject({
+      merged: true,
+      state: "closed",
+      merge_commit_sha: sha,
+    });
+    const tip = await api(fake, "GET", "/repos/acme/widgets/branches/main");
+    expect(((await tip.json()) as { commit: { sha: string } }).commit.sha).toBe(sha);
+  });
+
+  test("a head that moved is a 409, and a pull request that is not clean is a 405", async () => {
+    const fake = start({ repos: ["acme/widgets"] });
+    const { head } = await opened(fake);
+    const before = fake.branchSha("acme/widgets", "main");
+    const moved = await api(fake, "PUT", "/repos/acme/widgets/pulls/1/merge", {
+      sha: "f".repeat(40),
+      merge_method: "merge",
+    });
+    expect(moved.status).toBe(409);
+    fake.setMergeableState("acme/widgets", 1, "blocked");
+    const blocked = await api(fake, "PUT", "/repos/acme/widgets/pulls/1/merge", { sha: head });
+    expect(blocked.status).toBe(405);
+    expect(fake.branchSha("acme/widgets", "main")).toBe(before);
+  });
+
+  test("a merge commit lands on the base; statuses, check runs, rules and comments read back", async () => {
+    const fake = start({ repos: ["acme/widgets"] });
+    const { head } = await opened(fake);
+    const merged = await api(fake, "PUT", "/repos/acme/widgets/pulls/1/merge", {
+      sha: head,
+      merge_method: "merge",
+    });
+    const { sha } = (await merged.json()) as { sha: string };
+    expect(fake.branchSha("acme/widgets", "main")).toBe(sha);
+    fake.addCheckRun("acme/widgets", sha, { status: "completed", conclusion: "failure" });
+    fake.setCommitStatus("acme/widgets", sha, "success");
+    fake.setBranchRules("acme/widgets", "main", [{ type: "pull_request" }]);
+    const runs = await api(fake, "GET", `/repos/acme/widgets/commits/${sha}/check-runs`);
+    expect(((await runs.json()) as { total_count: number }).total_count).toBe(1);
+    const status = await api(fake, "GET", `/repos/acme/widgets/commits/${sha}/status`);
+    expect(((await status.json()) as { statuses: unknown[] }).statuses).toHaveLength(1);
+    const rules = await api(fake, "GET", "/repos/acme/widgets/rules/branches/main");
+    expect(await rules.json()).toEqual([{ type: "pull_request" }]);
+    const comment = await api(fake, "POST", "/repos/acme/widgets/issues/1/comments", {
+      body: "Merged.",
+    });
+    expect(comment.status).toBe(201);
+    expect(fake.commentsOn("acme/widgets", 1)).toEqual(["Merged."]);
+  });
+});

@@ -26,7 +26,7 @@ import type {
   SignalReading,
   Watch,
 } from "@crewhaus/control-contract/delegation";
-import { type LeaseProbe, holderProvablyDead } from "@crewhaus/control-records";
+import { type ApproverRead, type LeaseProbe, holderProvablyDead } from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
 import type { Outcome } from "./refusal";
 
@@ -53,7 +53,30 @@ export type ExecutorContext = {
   readonly now: () => number;
   /** The head's probe, for an executor that asks whether a recorded daemon is alive. */
   readonly probe?: LeaseProbe;
+  /**
+   * Who may decide on the harness, as the head reads it: Home's own records under Home.
+   * Absent only where no head lends one (a test), and then the harness's own projection.
+   */
+  readonly approvers?: (harnessDir: string) => ApproverRead;
+  /** The harness's audit log, where one is configured. */
+  readonly audit?: AuditSinkFor;
 };
+
+/** One content-free audit record a delegation write leaves beside itself. */
+export type DelegationAuditRecord = {
+  readonly event: "enable" | "change" | "resume" | "revoke" | "act" | "rollback";
+  readonly rule: string;
+  readonly revision: number;
+  readonly decision?: string;
+  readonly cmd?: string;
+  readonly actor: string;
+  readonly outcome: string;
+};
+
+/** Where a harness's audit records go: its audit log, or nowhere when it has none. */
+export type AuditSinkFor = (
+  harnessDir: string,
+) => { append(record: DelegationAuditRecord): Promise<void> | void } | undefined;
 
 export type Executor = (ctx: ExecutorContext) => Promise<Settlement>;
 
@@ -220,8 +243,11 @@ export type DelegatedAction = {
   signals(watch: Watch, ctx: DelegatedActionContext): Promise<SignalReading>;
   /** The signals a watch reads. */
   readonly signalIds: readonly SignalId[];
-  /** How long a watch stays open after the action. */
-  watchMs(terms: DelegationTerms, scope: DelegationScope): number;
+  /**
+   * How long a watch stays open after the action: the rule's own watch, never above what
+   * the active ceiling allows, read from `ctx.harnessDir`'s active deployment.
+   */
+  watchMs(terms: DelegationTerms, scope: DelegationScope, ctx: DelegatedActionContext): number;
   /** The host facts the consequences page states, from closed templates. */
   previewTerms(
     scope: DelegatedActionScope,

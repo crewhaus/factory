@@ -114,16 +114,11 @@ describe("Home's own key and delegation rules", () => {
     expect(listed.status).toBe(200);
     expect((listed.body["you"] as Record<string, unknown>)["manage"]).toBe(true);
     const { update, enable, revoke } = await ownerWrites(mine);
-    // No action is served in the shipped composition: past the owner's check, the
-    // change and the new rule answer that nothing can be delegated yet.
-    expect([update.status, update.body["error"]]).toEqual([
-      501,
-      expect.objectContaining({ code: "unsupported" }),
-    ]);
-    expect([enable.status, enable.body["error"]]).toEqual([
-      501,
-      expect.objectContaining({ code: "unsupported" }),
-    ]);
+    // Merging is served, and this harness's ceiling allows no merge: past the owner's
+    // check, the change and the new rule answer that the agreement does not allow it.
+    for (const res of [update, enable]) {
+      expect([res.status, reasonOf(res.body)]).toEqual([409, "not_allowed"]);
+    }
     expect(revoke.status).toBeLessThan(300);
     const ended = await asHome("GET", `/api/v1/harnesses/${mine.id}/delegations`);
     expect((ended.body["items"] as { id: string; state: string }[])[0]).toMatchObject({

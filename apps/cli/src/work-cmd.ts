@@ -31,6 +31,7 @@ import {
   isId,
   mintRunId,
 } from "@crewhaus/control-contract";
+import { actionDecisionState, readActionDecisions } from "@crewhaus/control-records";
 import {
   type ControlService,
   type RunHome,
@@ -40,7 +41,9 @@ import {
   type WorkHead,
   type WorkPlan,
   type WorkspaceHomeDeps,
+  currentLocalIdentity,
   ensureHarnessIdentity,
+  mergeItemOf,
   workCommands,
   workRefOf,
   workspaceCommands,
@@ -96,6 +99,8 @@ export const CLI_FAMILY = {
     rank: { flags: { ...COMMON, above: "value", scope: "value" } },
 
     publish: { flags: COMMON },
+    merge: { flags: COMMON },
+    revert: { flags: COMMON },
   },
 } as const satisfies CliFamily;
 
@@ -125,6 +130,7 @@ const USAGE = [
   "       crewhaus work rank <wi> --above <wi> --scope item|similar|all",
   "       crewhaus work adopt --from continuity-goal:<id> | github-issue:<owner>/<repo>#<n>",
   "       crewhaus work publish <wi> [--harness <h>] [--json]",
+  "       crewhaus work merge|revert <wi> [--harness <h>] [--json]",
   "  A harness's work items. <h> is a harness id or its directory; without it, the current",
   `  directory. <kind> is one of ${WORK_KINDS.join(", ")}.`,
 ];
@@ -141,6 +147,8 @@ const WRITES: ReadonlySet<Sub> = new Set([
   "adopt",
   "rank",
   "publish",
+  "merge",
+  "revert",
 ]);
 
 const KIND: Readonly<Record<Exclude<Sub, "list" | "show">, string>> = {
@@ -154,6 +162,8 @@ const KIND: Readonly<Record<Exclude<Sub, "list" | "show">, string>> = {
   adopt: "work.adopt",
   rank: "work.rank",
   publish: "work.publish",
+  merge: "work.merge",
+  revert: "work.revert",
 };
 
 /** The most bytes `--goal-file` reads: a goal's own bound. */
@@ -372,6 +382,100 @@ async function publishVerb(
   };
 }
 
+/**
+ * `work merge`: a person's merge of a pull request the harness opened. It decides the
+ * item's merge decision as this person, then merges at exactly the head that decision is
+ * about: two receipts, and a rule that got there first wins. `work revert` opens and
+ * merges the revert of a merged one. Both act on the code host and say what is known.
+ */
+async function mergeVerb(
+  verb: "merge" | "revert",
+  wi: string,
+  head: WorkHead,
+  json: boolean,
+  deps: WorkDeps,
+  opts: DaemonCommandOptions,
+): Promise<WorkOutput> {
+  const ref = workRefOf(head.harness, wi);
+  if (mergeItemOf(head.harnessDir, ref) === undefined) {
+    return {
+      lines: [`work ${verb}: ${wi} has no pull request this harness opened`],
+      exitCode: EXIT_FOR_ERROR.conflict,
+    };
+  }
+  const control = deps.control?.() ?? directControl(opts);
+  let target = ref;
+  if (verb === "merge") {
+    const now = (deps.now ?? Date.now)();
+    const read = readActionDecisions(head.harnessDir);
+    const rows =
+      read.state === "present"
+        ? read.rows.filter((r) => r.kind === "merge" && r.subject.ref === ref)
+        : [];
+    const row =
+      rows.filter((r) => actionDecisionState(r, now) === "pending").at(-1) ??
+      rows.filter((r) => actionDecisionState(r, now) === "granted").at(-1);
+    if (row === undefined) {
+      return {
+        lines: [
+          "work merge: this pull request is not ready to merge from here yet: its merge decision is raised once its checks and acceptance pass",
+        ],
+        exitCode: EXIT_FOR_ERROR.conflict,
+      };
+    }
+    if (actionDecisionState(row, now) === "pending") {
+      const decided = await control.decisions.resolve({
+        harnessDir: head.harnessDir,
+        ref: row.id,
+        choice: "grant",
+        actor: { kind: "local", identity: currentLocalIdentity() },
+        via: "cli",
+      } as never);
+      if (decided.outcome !== "decided" && decided.outcome !== "already-decided") {
+        return {
+          lines: [`work merge: ${decided.reason ?? `the merge decision is ${decided.outcome}`}`],
+          exitCode: EXIT_FOR_ERROR.forbidden,
+        };
+      }
+    }
+    target = `${head.harness}/decision/${row.id}`;
+  }
+  const answer = await control.commands.submit({
+    kind: KIND[verb],
+    target,
+    ledger: { harness: head.harnessDir },
+    via: "cli",
+    body: {},
+  });
+  if (!answer.ok) {
+    return {
+      lines: [`work ${verb}: ${answer.refusal.message}`],
+      exitCode: refusalExit(answer.refusal.code),
+    };
+  }
+  const { receipt } = answer;
+  const exitCode =
+    receipt.state === "succeeded"
+      ? 0
+      : receipt.state === "unknown"
+        ? EXIT_FOR_ERROR.unavailable
+        : EXIT_FOR_ERROR.conflict;
+  if (json) return { lines: [JSON.stringify({ receipt }, null, 2)], exitCode };
+  const done = receipt.effects?.find((e) => e.kind === `work.${verb}` && e.status === "done");
+  const first =
+    receipt.state === "succeeded"
+      ? verb === "merge"
+        ? `${wi} merged${done?.observed !== undefined ? ` as ${done.observed.slice(0, 12)}` : ""}`
+        : `${wi} reverted${done?.observed !== undefined ? ` (pull request #${done.observed})` : ""}`
+      : receipt.state === "unknown"
+        ? `work ${verb}: the code host did not confirm it; it is looked up before anything is tried again`
+        : `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}${receipt.outcome?.message !== undefined ? `: ${receipt.outcome.message}` : ""}`;
+  return {
+    lines: [terminalSafe(first), `  see: crewhaus workspace show ${wi}`, `  receipt ${receipt.id}`],
+    exitCode,
+  };
+}
+
 async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Promise<WorkOutput> {
   const label = `work ${verb}`;
   const args = parseArgs(label, rest, CLI_FAMILY.sub[verb].flags);
@@ -472,6 +576,9 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
     now,
   };
   if (verb === "publish") return publishVerb(itemIdOf(verb, args), head, json, deps, opts);
+  if (verb === "merge" || verb === "revert") {
+    return mergeVerb(verb, itemIdOf(verb, args), head, json, deps, opts);
+  }
   // An issue is read through the repository's binding, with the credential the harness's
   // own environment files name.
   const work = workCommands({
