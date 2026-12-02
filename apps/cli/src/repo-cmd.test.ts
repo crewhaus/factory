@@ -8,9 +8,11 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
-import { readConnectionBindings, writeHarnessIdentity } from "@crewhaus/control-records";
+import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
+import { append, readConnectionBindings, writeHarnessIdentity } from "@crewhaus/control-records";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
+import { outcomesLedger } from "@crewhaus/tool-work/work-items";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runProjectCommand } from "./project-cmd";
 import { runRepoCommand } from "./repo-cmd";
@@ -111,6 +113,23 @@ describe("crewhaus repo", () => {
 });
 
 describe("crewhaus project", () => {
+  test("outcomes print a planted row with no control, bidirectional-text or invisible character", async () => {
+    const w = world();
+    append(outcomesLedger(w.harness), {
+      v: 1,
+      at: PLANTED_TEXT,
+      id: mintId("wi"),
+      pr: 3,
+      state: "merged",
+      by: "sys:tracker",
+    });
+    const out = await w.project(["outcomes"]);
+    const text = out.lines.join("\n");
+    expect(text).toContain("#3");
+    expect(text).toContain("merged  start]52;c;Y2xpcA==mid]0;pwnedmid");
+    expect(rawMarks(text)).toEqual([...noneRaw]);
+  });
+
   test("discover a bound folder, and its sources print with names escaped", async () => {
     const w = world();
     expect((await w.project(["sources"])).lines[0]).toContain("No repository is connected");

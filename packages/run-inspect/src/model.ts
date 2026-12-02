@@ -495,13 +495,25 @@ export type ContextList = {
 };
 
 /**
- * `s` with the characters that drive a terminal removed: C0 controls other than
- * newline and tab, DEL, C1 controls, and the format characters (`\p{Cf}`: bidirectional
- * overrides, zero-width marks). Print every string through it.
+ * The characters a reader never sees and a terminal may act on: C0 controls other than
+ * newline and tab, DEL, C1 controls, the format characters (`\p{Cf}`: bidirectional
+ * overrides and isolates, zero-width marks, tag characters), the line and paragraph
+ * separators, and every other default-ignorable code point (the combining grapheme
+ * joiner U+034F, the Hangul fillers, the variation selectors outside U+FE00-U+FE0F).
+ * The variation selectors U+FE00-U+FE0F stay: an emoji presentation selector is an
+ * ordinary part of a name.
+ */
+export const UNSEEN_SOURCE =
+  "[\\u0000-\\u0008\\u000B-\\u001F\\u007F-\\u009F\\p{Cf}\\p{Zl}\\p{Zp}]|(?![\\uFE00-\\uFE0F])\\p{Default_Ignorable_Code_Point}";
+
+const TERMINAL_UNSAFE_RE = new RegExp(UNSEEN_SOURCE, "gu");
+
+/**
+ * `s` with every character {@link UNSEEN_SOURCE} names removed; newline and tab stay.
+ * Print every string through it.
  */
 export function terminalSafe(s: string): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: these are the characters it removes
-  return s.replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]|\p{Cf}/gu, "");
+  return s.replace(TERMINAL_UNSAFE_RE, "");
 }
 
 /**
@@ -532,8 +544,8 @@ export type BeforeMaskOptions = {
 /** A JSON text a string holds is walked only this deep. */
 const JSON_TEXT_DEPTH = 64;
 
-// biome-ignore lint/suspicious/noControlCharactersInRegex: these are the characters it removes
-const UNSEEN_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]|\p{Cf}/gu;
+/** The characters {@link UNSEEN_SOURCE} names, removed before a key or a JSON text is read. */
+const UNSEEN_RE = new RegExp(UNSEEN_SOURCE, "gu");
 
 function looksLikeJsonText(s: string): boolean {
   const t = s.trimStart();

@@ -53,6 +53,7 @@ import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { cliAuthorizeActor } from "./control-authority";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { exitLines, jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
 export const CLI_FAMILY = {
@@ -345,11 +346,19 @@ function usdOf(raw: string | undefined): number {
   return usd;
 }
 
-/** The one entry `index.ts` calls. */
+/**
+ * The one entry `index.ts` calls. Every line leaves through one pass ({@link exitLines}):
+ * what a ledger or a spec holds prints with its display controls escaped.
+ */
 export async function runBudgetCommand(
   argv: readonly string[],
   deps: BudgetDeps = {},
 ): Promise<BudgetOut> {
+  const out = await budgetCommand(argv, deps);
+  return { lines: exitLines(out.lines, argv.includes("--json")), exitCode: out.exitCode };
+}
+
+async function budgetCommand(argv: readonly string[], deps: BudgetDeps): Promise<BudgetOut> {
   const sub = argv[0];
   if (
     sub === undefined ||
@@ -377,7 +386,7 @@ export async function runBudgetCommand(
     if (verb === "history") {
       const history = readBudgetPeriods(dir);
       return {
-        lines: json ? [JSON.stringify(history, null, 2)] : historyLines(history.periods),
+        lines: json ? [jsonOut(history)] : historyLines(history.periods),
         exitCode: 0,
       };
     }
@@ -387,7 +396,7 @@ export async function runBudgetCommand(
         "No spending limit for a period: each run keeps only its own cap. Add `budget.period` to the spec to set one.";
       if (verb === "show") {
         return {
-          lines: json ? [JSON.stringify({ present: false, note: line }, null, 2)] : [line],
+          lines: json ? [jsonOut({ present: false, note: line })] : [line],
           exitCode: 0,
         };
       }
@@ -397,7 +406,7 @@ export async function runBudgetCommand(
     if (verb === "show") {
       const fold = foldBudget(dir, def, now());
       return {
-        lines: json ? [JSON.stringify({ present: true, fold }, null, 2)] : foldLines(fold),
+        lines: json ? [jsonOut({ present: true, fold })] : foldLines(fold),
         exitCode: 0,
       };
     }
@@ -470,7 +479,7 @@ export async function runBudgetCommand(
     }
     if (json) {
       return {
-        lines: [JSON.stringify({ receipt: answer.receipt.id, fold: value.fold }, null, 2)],
+        lines: [jsonOut({ receipt: answer.receipt.id, fold: value.fold })],
         exitCode: 0,
       };
     }

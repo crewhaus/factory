@@ -537,6 +537,24 @@ describe("beforeMask", () => {
     );
     expect(out).toEqual({ a: "abcd", b: "xy", c: "one\ntwo\tthree", key: 1 });
   });
+
+  test("a value or a key split by a default-ignorable character is whole again", () => {
+    expect(beforeMask({ content: "sec\u034fret" }, options)).toEqual({ content: "secret" });
+    // Inside a JSON text, a credential's split name is whole again and its value replaced.
+    const detail = JSON.stringify({ "api\u034f_key": "k-1" });
+    expect(JSON.parse((beforeMask({ detail }, options) as { detail: string }).detail)).toEqual({
+      api_key: REDACTED_VALUE,
+    });
+    expect(beforeMask({ "pass\u034fword": "x", tag: "a\u{E0041}b\u3164c" }, options)).toEqual({
+      password: "x",
+      tag: "abc",
+    });
+  });
+
+  test("an emoji presentation selector is kept", () => {
+    expect(beforeMask({ name: "ok\ufe0f" }, options)).toEqual({ name: "ok\ufe0f" });
+  });
+
   const pw = ["pw", "7q1"].join("-");
   const kab = ["k", "ab9"].join("");
 

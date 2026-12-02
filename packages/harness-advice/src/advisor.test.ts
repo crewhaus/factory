@@ -143,6 +143,26 @@ describe("items keyed by their evidence", () => {
     expect(feed.open.map((i) => i.id)).toEqual(["budget-near-9-total"]);
   });
 
+  test("unknown spend by role opens no judge item and does not throw", () => {
+    // A judge-heavy fold opens the item, so the null case below is a real difference.
+    const judged = deriveAdvisorItems({
+      ...CLEAN,
+      roleSpend: { totalUsdMicros: 1_000_000, byRole: { judge: 900_000, primary: 100_000 } },
+    });
+    expect(judged.map((i) => i.id)).toContain("judge-spend-dominates");
+    const unknown = deriveAdvisorItems({ ...CLEAN, roleSpend: null });
+    expect(unknown.map((i) => i.id)).not.toContain("judge-spend-dominates");
+  });
+
+  test("unknown spend with a declared budget opens no budget item", () => {
+    // Guards the type: at runtime `null / usd` is 0 and would open nothing either way.
+    // The failing proof is hangar-server's session-root-reach costs report.
+    const items = deriveAdvisorItems({ ...CLEAN, budget: { declaredUsd: 10, spentUsd: null } });
+    expect(items.filter((i) => i.id.startsWith("budget-"))).toEqual([]);
+    const none = deriveAdvisorItems({ ...CLEAN, budget: { declaredUsd: null, spentUsd: null } });
+    expect(none.filter((i) => i.id.startsWith("budget-"))).toEqual([]);
+  });
+
   test("a spec issue is keyed by its message; a positional dismissal hides nothing and is reported", () => {
     const items = deriveAdvisorItems({
       ...CLEAN,

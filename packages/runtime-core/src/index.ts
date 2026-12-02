@@ -5751,6 +5751,13 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
               ? { cacheCreationTokens: ev.cacheCreationTokens }
               : {}),
             costUsdMicros: ev.costUsdMicros,
+            // A call with no price records that it had none, so a reader of
+            // this log answers "cost unknown" rather than a priced $0. A
+            // priced line carries neither key and stays byte-identical.
+            ...(ev.unpriced === true ? { unpriced: true } : {}),
+            ...(typeof ev.unpricedCalls === "number" && ev.unpricedCalls > 0
+              ? { unpricedCalls: ev.unpricedCalls }
+              : {}),
             ...(ev.tenantId !== undefined ? { tenantId: ev.tenantId } : {}),
             // 0.6.0 (design §8.1) — attribution persists only when present,
             // so an unattributed run's cost lines stay byte-identical.

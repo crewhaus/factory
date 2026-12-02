@@ -8,6 +8,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  BUDGET_BADGE,
   BUDGET_COPY,
   REASONS,
   budgetModel,
@@ -51,9 +52,48 @@ describe("the budget card's model", () => {
     );
     expect(m).toMatchObject({
       state: "none",
+      tone: "info",
+      badge: "No limit",
       words: BUDGET_COPY.noPeriod,
       verb: "crewhaus budget show --harness h_abc",
     });
+  });
+
+  test("each state has its own word beside its colour, and none says Check", () => {
+    const usedUp = { spentUsdMicros: 50_000_000, exhausted: true };
+    const cases: Array<[unknown, string, string]> = [
+      [fold(), "ok", "On track"],
+      [fold({ spentUsdMicros: 40_000_000 }), "warn", "Near limit"],
+      // Spent plus held counts toward the limit.
+      [fold({ spentUsdMicros: 30_000_000, reservedUsdMicros: 10_000_000 }), "warn", "Near limit"],
+      [fold({ unknownCalls: 1 }), "warn", "Cost partly unknown"],
+      [fold({ truncated: true }), "warn", "Cost partly unknown"],
+      // Near the limit wins when both hold.
+      [fold({ spentUsdMicros: 45_000_000, unknownCalls: 1 }), "warn", "Near limit"],
+      [fold(usedUp), "bad", "Used up"],
+      [null, "warn", "Limit unknown"],
+      [{ present: false, why: "spec_unreadable", note: "" }, "warn", "Limit unknown"],
+      [{ present: false, why: "no_period", note: "" }, "info", "No limit"],
+    ];
+    for (const [body, tone, badge] of cases) {
+      const m = budgetModel(body, "h_abc");
+      expect(`${m.tone} ${m.badge}`).toBe(`${tone} ${badge}`);
+      expect(m.badge).not.toBe("Check");
+    }
+    expect(Object.values(BUDGET_BADGE)).not.toContain("Check");
+    expect(SOURCE).not.toContain('"Check"');
+  });
+
+  test("a limit that cannot be read names the verb that shows it, in both states", () => {
+    expect(budgetModel(null, "h_abc").verb).toBe("crewhaus budget show --harness h_abc");
+    expect(budgetModel({ present: false, why: "spec_unreadable", note: "" }, "h_abc").verb).toBe(
+      "crewhaus budget show --harness h_abc",
+    );
+  });
+
+  test("the bar's name says it counts calls in progress", () => {
+    expect(BUDGET_COPY.bar(42)).toBe("42% of the limit spent or held by calls in progress");
+    expect(SOURCE).toContain('"aria-label": BUDGET_COPY.bar(');
   });
 
   test("a spec that could not be read is unknown, never no limit", () => {
@@ -147,6 +187,43 @@ describe("the budget card's model", () => {
     expect(SOURCE).toContain("twin(BUDGET_COPY.auditVerb, BUDGET_COPY.addPrice)");
   });
 
+  test("no call with a price is a wholly unknown cost, never $0.00 + unknown", () => {
+    const m = budgetModel(fold({ capUsdMicros: 5_000_000, spentUsdMicros: 0, unknownCalls: 3 }));
+    expect(m.badge).toBe("Cost unknown");
+    expect(m.tone).toBe("warn");
+    expect(m.nothingPriced).toBe(true);
+    expect(m.words).toBe(
+      "Spend not known (no call had a price) of $5.00 this month. Renews on 1 Dec.",
+    );
+    expect(m.words).not.toContain("$0.00");
+    // The paragraph under it says the same, and keeps "Add a price".
+    expect(SOURCE).toContain(
+      "model.nothingPriced === true ? BUDGET_COPY.nothingPriced : BUDGET_COPY.unknown",
+    );
+    // Calls in progress holding it near the limit still say so first.
+    const held = budgetModel(
+      fold({
+        capUsdMicros: 5_000_000,
+        spentUsdMicros: 0,
+        reservedUsdMicros: 4_500_000,
+        unknownCalls: 3,
+      }),
+    );
+    expect(held.badge).toBe("Near limit");
+    expect(held.words).not.toContain("$0.00");
+  });
+
+  test("some calls priced, or a capped read, is partly unknown", () => {
+    const mixed = budgetModel(fold({ unknownCalls: 3 }));
+    expect(mixed.badge).toBe("Cost partly unknown");
+    expect(mixed.nothingPriced).toBe(false);
+    expect(mixed.words).toContain("$12.40 + unknown of $50.00");
+    // A capped read of $0 with no unpriced calls is a floor, not an unknown cost.
+    const capped = budgetModel(fold({ spentUsdMicros: 0, truncated: true }));
+    expect(capped.badge).toBe("Cost partly unknown");
+    expect(capped.words).toContain("$0.00 of $50.00");
+  });
+
   test("an unreadable answer is not a zero", () => {
     expect(budgetModel(null).state).toBe("unreadable");
     expect(shortDate("not a date")).toBe("its renewal");
@@ -160,7 +237,7 @@ describe("the card's markup", () => {
     expect(SOURCE).toContain('el("label", { for: amount.id');
     expect(SOURCE).toContain('el("label", { for: reason.id');
     expect(SOURCE).toContain('"aria-live": "polite"');
-    expect(SOURCE).toContain("TONE_WORD[model.tone]");
+    expect(SOURCE).toContain("statusBadge(model.tone, model.badge");
     for (const verb of [BUDGET_COPY.auditVerb, BUDGET_COPY.compileVerb]) {
       expect(verb.startsWith("crewhaus ")).toBe(true);
     }
@@ -199,9 +276,19 @@ describe("after a raise", () => {
     expect(SOURCE).toContain("heading?.focus()");
     // One announcement: the global region, never the form's status line as well.
     expect(SOURCE.match(/announce\(/g)?.length).toBe(1);
+    expect(SOURCE).not.toContain("onRaised");
     expect(SOURCE).not.toContain("status.textContent = words");
     // A refusal keeps focus on the amount and marks it.
     expect(SOURCE).toContain('amount.setAttribute("aria-invalid", "true")');
     expect(SOURCE).toContain('"aria-describedby": status.id');
+  });
+
+  test("a 412 says a new period started and takes the same done path", () => {
+    expect(BUDGET_COPY.newPeriod).toBe("A new period started; this is its limit.");
+    const at412 = SOURCE.indexOf("answer.status === 412");
+    expect(at412).toBeGreaterThan(-1);
+    const branch = SOURCE.slice(at412, SOURCE.indexOf("refuse(", at412));
+    expect(branch).toContain("onDone(BUDGET_COPY.newPeriod)");
+    expect(branch).toContain("return;");
   });
 });

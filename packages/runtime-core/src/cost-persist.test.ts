@@ -67,9 +67,12 @@ afterEach(() => {
   process.env["CREWHAUS_COST_TRACKING"] = savedTracking;
 });
 
-async function runOnce(cache?: { cacheRead: number; cacheCreate: number }): Promise<void> {
+async function runOnce(
+  cache?: { cacheRead: number; cacheCreate: number },
+  model = "claude-sonnet-4-6",
+): Promise<void> {
   await runChatLoop({
-    model: "claude-sonnet-4-6",
+    model,
     instructions: "test",
     _adapter: makeTextAdapter("anthropic", cache),
     runContext: createRunContext(),
@@ -85,6 +88,10 @@ type AccrualLine = {
     provider?: string;
     modelId?: string;
     costUsdMicros?: number;
+    unpriced?: boolean;
+    unpricedCalls?: number;
+    inputTokens?: number;
+    outputTokens?: number;
     cachedReadTokens?: number;
     cacheCreationTokens?: number;
   };
@@ -139,5 +146,29 @@ describe("cost_accrual persistence into the session JSONL (Section 27)", () => {
     const accruals = readCostAccruals();
     expect(accruals[0]?.payload?.cacheCreationTokens).toBe(0);
     expect(accruals[0]?.payload?.costUsdMicros).toBe(450);
+  });
+
+  test("a call with no price persists unpriced: true with its real token counts", async () => {
+    process.env["CREWHAUS_COST_TRACKING"] = "1";
+    // No row in the default pricing table matches this id.
+    await runOnce(undefined, "claude-no-such-model-for-pricing");
+    const accruals = readCostAccruals();
+    expect(accruals.length).toBe(1);
+    const payload = accruals[0]?.payload;
+    expect(payload?.modelId).toBe("claude-no-such-model-for-pricing");
+    expect(payload?.unpriced).toBe(true);
+    expect(payload?.inputTokens).toBe(100);
+    expect(payload?.outputTokens).toBe(10);
+    expect(payload?.costUsdMicros).toBe(0);
+    expect(payload !== undefined && "unpricedCalls" in payload).toBe(false);
+  });
+
+  test("a priced line carries no unpriced key", async () => {
+    process.env["CREWHAUS_COST_TRACKING"] = "1";
+    await runOnce();
+    const payload = readCostAccruals()[0]?.payload;
+    expect(payload?.costUsdMicros).toBe(450);
+    expect(payload !== undefined && "unpriced" in payload).toBe(false);
+    expect(payload !== undefined && "unpricedCalls" in payload).toBe(false);
   });
 });

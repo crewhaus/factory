@@ -27,6 +27,7 @@
 import { normalizeEvidenceTokens } from "@crewhaus/dataset-ops/graders-suggest";
 import type { FeedbackRecord, LoggedEvent, SessionTurn } from "./feedback";
 import { mergeFeedback, normalizeRating } from "./feedback";
+import { escapeControls, jsonOut } from "./printable";
 
 /** Thrown on malformed inputs / bad flags. The CLI routes it through `die()`. */
 export class IntentsError extends Error {
@@ -350,7 +351,7 @@ export function renderIntentsText(digest: IntentDigest): string {
       lines.push("  (none)");
       return;
     }
-    for (const i of list) lines.push(`  - ${i.representative} — ${detail(i)}`);
+    for (const i of list) lines.push(`  - ${escapeControls(i.representative)} — ${detail(i)}`);
   };
   section(
     "TOP INTENTS",
@@ -377,7 +378,7 @@ export function renderIntentsText(digest: IntentDigest): string {
 
 /** Render the digest as pretty JSON. */
 export function renderIntentsJson(digest: IntentDigest): string {
-  return `${JSON.stringify(digest, null, 2)}\n`;
+  return `${jsonOut(digest)}\n`;
 }
 
 function esc(s: string): string {

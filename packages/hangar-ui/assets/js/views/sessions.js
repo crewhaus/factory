@@ -24,6 +24,7 @@ import {
 } from "../dom.js";
 import { hrefHarness } from "../router.js";
 import { NO_TWIN_NOTES } from "../supervision.js";
+import { SESSIONS_UNREACHABLE, emptyFor } from "../ui/empty.js";
 import {
   clampText,
   fmtRelativeTime,
@@ -44,11 +45,12 @@ export async function renderSessions(root, ctx) {
   clear(root);
   const list = Array.isArray(data) ? data : Array.isArray(data?.sessions) ? data.sessions : [];
   if (list.length === 0) {
-    // An unreachable sessions folder is not "no sessions yet": it says why.
-    const note = typeof data?.note === "string" && data.note !== "" ? data.note : null;
+    // An unreachable sessions folder is not "no sessions yet": it says why and
+    // what to move. (The server sets `note` only then.)
+    const unreachable = typeof data?.note === "string" && data.note !== "";
     root.appendChild(
-      note !== null
-        ? emptyState(`Sessions are not shown: ${note}`, null)
+      unreachable
+        ? emptyFor(SESSIONS_UNREACHABLE)
         : emptyState("No sessions yet", "crewhaus run crewhaus.yaml"),
     );
     return;

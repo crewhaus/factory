@@ -23,6 +23,7 @@ import {
 } from "@crewhaus/control-records/budget";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { governedHome, linkMember, project, removeGovernedDirs } from "./__test__/governed";
 import {
   optimizeEvalPeriodMeter,
@@ -284,6 +285,21 @@ describe("a run's budget options", () => {
       budget: withPeriod,
       spendLedgerRoot: "/spec",
     });
+  });
+});
+
+describe("what a spec holds prints with its controls escaped", () => {
+  test("budget show, as text and as --json", async () => {
+    const zone = JSON.stringify(`Zone${PLANTED_TEXT}`);
+    const { run } = setup(
+      `budget:\n  usd: 5\n  period: {every: month, usd: 10, timezone: ${zone}}\n`,
+    );
+    for (const argv of [["show"], ["show", "--json"]]) {
+      const out = await run(argv);
+      const text = out.lines.join("\n");
+      expect(text).toContain("Zone");
+      expect(rawMarks(text)).toEqual([...noneRaw]);
+    }
   });
 });
 

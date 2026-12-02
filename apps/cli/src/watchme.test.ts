@@ -6,6 +6,7 @@ import type {
   WatchmeObservation,
   WatchmeState,
 } from "@crewhaus/watchme-store";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
   WatchmeError,
   formatWatchmeStatus,
@@ -384,5 +385,24 @@ describe("resolveWatchmeEnv re-export", () => {
     expect(resolveWatchmeEnv(undefined, true, undefined)).toBe("1");
     expect(resolveWatchmeEnv(true, true, "0")).toBeUndefined();
     expect(resolveWatchmeEnv(false, false, undefined)).toBeUndefined();
+  });
+});
+
+describe("watchme status shows what it read with its controls escaped", () => {
+  test("a planted session id in the watermark", () => {
+    const text = formatWatchmeStatus({
+      watching: true,
+      watermark: {
+        lastMtimeMs: Date.UTC(2026, 6, 24, 9, 58),
+        lastSessionId: `sess_${PLANTED_TEXT}`,
+      },
+      sessionsCaptured: 1,
+      sessionsAnalyzed: 1,
+      eventsCoverage: { withEvents: 1, total: 1 },
+      windows: {},
+      registeredHarnesses: 1,
+    });
+    expect(text).toContain("(sess_start\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(text)).toEqual([...noneRaw]);
   });
 });

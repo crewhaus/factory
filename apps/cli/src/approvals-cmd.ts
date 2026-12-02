@@ -47,12 +47,7 @@ import {
   outcomeOf,
 } from "@crewhaus/control-service";
 import type { ParsedArgs } from "@crewhaus/infra-utils";
-import {
-  DISPLAY_CONTROL_RE,
-  emptyRuleSet,
-  evaluate,
-  holdsDisplayControl,
-} from "@crewhaus/permission-engine";
+import { emptyRuleSet, evaluate } from "@crewhaus/permission-engine";
 import {
   DEFAULT_TTL_DAYS,
   type PendingApproval,
@@ -71,6 +66,9 @@ import {
   withdrawnMessage,
 } from "./approvals-cli";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
+import { displayPattern, escapeControls, jsonOut, printable, printableLines } from "./printable";
+
+export { displayPattern } from "./printable";
 
 /** Where the store lives under a harness. */
 const SESSIONS_SUBDIR = join(".crewhaus", "sessions");
@@ -88,31 +86,6 @@ export const NO_HARNESS_LINE =
 
 /** The sub-verbs that change something, and so refuse under an agent's tool. */
 const CHANGES: ReadonlySet<string> = new Set(["grant", "deny", "supersede", "defer", "revoke"]);
-
-/** Every control, bidirectional-text or other invisible character {@link DISPLAY_CONTROL_RE} names. */
-const DISPLAY_CONTROLS = new RegExp(DISPLAY_CONTROL_RE.source, "gu");
-
-/**
- * `text` with each control, bidirectional-text or other invisible character written as
- * `\uXXXX`, or as `\u{XXXXX}` above U+FFFF, in lowercase hex.
- */
-function escapeControls(text: string): string {
-  return text.replace(DISPLAY_CONTROLS, (char) => {
-    const code = char.codePointAt(0) ?? 0;
-    const hex = code.toString(16);
-    return code > 0xffff ? `\\u{${hex}}` : `\\u${hex.padStart(4, "0")}`;
-  });
-}
-
-/**
- * A rule's pattern, or another value a rule's line prints (its end), as a line prints
- * it: as it is, or, when it holds a control, bidirectional-text or other invisible
- * character, as a JSON string with every such character escaped, so a terminal shows
- * what the value holds rather than acting on it.
- */
-export function displayPattern(text: string): string {
-  return holdsDisplayControl(text) ? escapeControls(JSON.stringify(text)) : text;
-}
 
 /** `path` with its links followed, or as resolved when it cannot be. */
 function realOrResolved(path: string): string {
@@ -557,9 +530,9 @@ export async function runApprovalsCommand(
   action: string,
   deps: ApprovalsDeps,
 ): Promise<number> {
-  const out = deps.stdout;
+  const out = (text: string): void => deps.stdout(printableLines(text));
   const fail = (code: number, message: string): number => {
-    deps.stderr(`crewhaus: ${message}\n`);
+    deps.stderr(`crewhaus: ${printableLines(message)}\n`);
     return code;
   };
   if (args.flags["help"] === true || action === "") {
@@ -594,7 +567,7 @@ export async function runApprovalsCommand(
     }
     if (action === "list") {
       const list = listedApprovals(folded.records, now(), DEFAULT_TTL_DAYS);
-      out(json ? `${JSON.stringify(list, null, 2)}\n` : formatApprovalsTable(list));
+      out(json ? `${jsonOut(list)}\n` : formatApprovalsTable(list));
       return 0;
     }
     const id = args.positional[0];
@@ -604,7 +577,7 @@ export async function runApprovalsCommand(
     if (found === undefined) return fail(1, `no approval "${id}" under ${rootDir}`);
     out(
       json
-        ? `${JSON.stringify(found, null, 2)}\n`
+        ? `${jsonOut(found)}\n`
         : formatApprovalDetail(found, now(), { ignored: folded.ignoredById.get(id) ?? 0 }),
     );
     return 0;
@@ -682,15 +655,11 @@ export async function runApprovalsCommand(
       .join("");
     out(
       json
-        ? `${JSON.stringify(
-            {
-              record: answer.record,
-              fresh: answer.fresh,
-              ...(answer.derivedRules !== undefined ? { derivedRules: answer.derivedRules } : {}),
-            },
-            null,
-            2,
-          )}\n`
+        ? `${jsonOut({
+            record: answer.record,
+            fresh: answer.fresh,
+            ...(answer.derivedRules !== undefined ? { derivedRules: answer.derivedRules } : {}),
+          })}\n`
         : `superseded ${id} — ${answer.fresh.toolName}; ${answer.fresh.id} now waits for a decision: crewhaus approvals grant|deny ${answer.fresh.id}${ruleNotes}\n`,
     );
     if (answer.ruleError !== undefined) {
@@ -739,7 +708,7 @@ export async function runApprovalsCommand(
     }
     out(
       json
-        ? `${JSON.stringify(answer.record, null, 2)}\n`
+        ? `${jsonOut(answer.record)}\n`
         : `deferred ${id} until ${answer.record?.deferredUntil ?? until} (${reason})\n`,
     );
     return 0;
@@ -841,7 +810,7 @@ export async function runApprovalsCommand(
   }
   if (json) {
     out(
-      `${JSON.stringify(
+      `${jsonOut(
         answer.adoption !== undefined
           ? { adoption: answer.adoption }
           : isRequest
@@ -850,8 +819,6 @@ export async function runApprovalsCommand(
                 ...(answer.rule !== undefined ? { rule: answer.rule } : {}),
               }
             : answer.record,
-        null,
-        2,
       )}\n`,
     );
   } else if (answer.adoption !== undefined) {
@@ -887,7 +854,7 @@ export async function runApprovalsCommand(
 async function listRules(harnessDir: string, deps: ApprovalsDeps, json: boolean): Promise<number> {
   const listing = deps.control.rules.list(harnessDir);
   if (json) {
-    deps.stdout(`${JSON.stringify(listing, null, 2)}\n`);
+    deps.stdout(`${jsonOut(listing)}\n`);
     return listing.unreadable.length > 0 ? 1 : 0;
   }
   const lines: string[] = [];
@@ -915,7 +882,8 @@ async function listRules(harnessDir: string, deps: ApprovalsDeps, json: boolean)
     }
   }
   for (const problem of listing.unreadable) lines.push(`note: ${problem}`);
-  deps.stdout(`${lines.join("\n")}\n`);
+  // A rule's id, verb, note or a reading problem prints with its controls escaped.
+  deps.stdout(`${lines.map(printable).join("\n")}\n`);
   return listing.unreadable.length > 0 ? 1 : 0;
 }
 
