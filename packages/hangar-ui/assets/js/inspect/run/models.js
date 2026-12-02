@@ -27,14 +27,17 @@ export const INSPECT_GAP_REASONS = Object.freeze([
   "not-recorded",
 ]);
 
-/** Each gap reason in words: one line per gap. */
+/**
+ * Each gap reason in words: one line per gap. The read model's own words, drawn as
+ * plain text, so a command in them carries no code marks; what helps is shown apart.
+ */
 export const GAP_COPY = Object.freeze({
   "before-0.9": "Recorded before CrewHaus 0.9.0: no context or decision records.",
   "records-off": "Detailed records are turned off for this harness.",
   "advisor-off": "Advisor events were turned off for this run.",
   "cost-off": "Cost was not tracked for this run.",
   "not-supervised":
-    "Detailed trace not captured: this run wasn't started by Home or `crewhaus daemon`. The transcript has the essentials.",
+    "Detailed trace not captured: this run wasn't started by Home or crewhaus daemon. The transcript has the essentials.",
   pruned: "Removed by log cleanup.",
   evicted: "This run's transcript was removed. Only a summary is left.",
   truncated: "Only part of this record was read: a size limit was reached.",

@@ -99,7 +99,12 @@ describe("how a field is known, and why a part is missing", () => {
     const model = await sibling("run-inspect/src/model.ts");
     expect(Object.keys(M.GAP_COPY)).toEqual([...(area["INSPECT_GAP_REASONS"] as string[])]);
     expect(M.INSPECT_GAP_REASONS).toEqual([...(area["INSPECT_GAP_REASONS"] as string[])]);
-    expect(M.GAP_COPY).toEqual({ ...(model["GAP_WORDS"] as Record<string, string>) });
+    // The read model's words, as plain text: the console draws no code marks.
+    const words = Object.entries(model["GAP_WORDS"] as Record<string, string>).map(
+      ([reason, text]) => [reason, text.replaceAll("`", "")],
+    );
+    expect(M.GAP_COPY).toEqual(Object.fromEntries(words));
+    expect(Object.values(M.GAP_COPY).some((text) => text.includes("`"))).toBe(false);
     expect(M.WHY_NOTE).toBe(model["WHY_NOTE"] as string);
     expect(M.HIDDEN_FOR_SAFETY).toBe(model["HIDDEN_FOR_SAFETY"] as string);
     expect(M.ONLY_INSTRUCTIONS).toBe(model["ONLY_INSTRUCTIONS"] as string);
