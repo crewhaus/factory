@@ -676,6 +676,7 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
       const principal = mintId("prn");
       const redeemed = await redeemInvite(hangarRoot, input.code, { now, principal });
       if (!redeemed.ok) {
+        if (redeemed.spent === true) return refused("unavailable", JOIN_UNFINISHED, 503);
         if (redeemed.code === "unreadable" || redeemed.code === "io-error") {
           return refused(
             "unavailable",

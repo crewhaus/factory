@@ -613,7 +613,13 @@ export type RedeemRefusalCode =
 
 export type RedeemAnswer =
   | { readonly ok: true; readonly invite: InviteView; readonly epoch: number }
-  | { readonly ok: false; readonly code: RedeemRefusalCode; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly code: RedeemRefusalCode;
+      readonly reason: string;
+      /** Set when the invite was spent before the refusal: it cannot be used again. */
+      readonly spent?: true;
+    };
 
 export type RedeemOptions = {
   readonly now?: () => number;
@@ -679,20 +685,41 @@ export async function redeemInvite(
     ...(options.principal !== undefined ? { principal: options.principal } : {}),
   };
   const ledger = accessLedger(hangarRoot, "invites");
-  // appendClaim takes the access lock itself: no lock is held here.
-  const claimed = await appendClaim(ledger, { claim: inviteEndClaim(invite.id), record: row });
+  // appendClaim takes the access lock itself: no lock is held here. A lock that cannot be
+  // taken in time spends nothing, so the same code can be tried again.
+  let claimed: Awaited<ReturnType<typeof appendClaim>>;
+  try {
+    claimed = await appendClaim(ledger, { claim: inviteEndClaim(invite.id), record: row });
+  } catch {
+    return redeemRefusal("io-error", "The access records are busy; nothing was spent.");
+  }
   if (!claimed.ok) return redeemRefusal("io-error", claimed.reason);
   if (!claimed.won) {
     return redeemRefusal(claimed.winner.record["state"] === "revoked" ? "revoked" : "consumed");
   }
-  const bumped = await withLedgerLock(ledger, () => {
-    const revision = readRevision(hangarRoot);
-    if (revision.state === "unreadable") return { ok: false as const, reason: revision.reason };
-    const epoch = (revision.state === "present" ? revision.value.epoch : 0) + 1;
-    const written = writeRevision(hangarRoot, epoch, at);
-    return written.ok ? { ok: true as const, epoch } : written;
-  });
-  if (!bumped.ok) return redeemRefusal("io-error", bumped.reason);
+  // From here the invite is spent: a refusal says so.
+  let bumped:
+    | { readonly ok: true; readonly epoch: number }
+    | { readonly reason: string; ok: false };
+  try {
+    bumped = await withLedgerLock(ledger, () => {
+      const revision = readRevision(hangarRoot);
+      if (revision.state === "unreadable") return { ok: false as const, reason: revision.reason };
+      const epoch = (revision.state === "present" ? revision.value.epoch : 0) + 1;
+      const written = writeRevision(hangarRoot, epoch, at);
+      return written.ok ? { ok: true as const, epoch } : written;
+    });
+  } catch {
+    bumped = { ok: false, reason: "The access records are busy." };
+  }
+  if (!bumped.ok) {
+    return {
+      ok: false,
+      code: "io-error",
+      reason: `${REDEEM_REASONS["io-error"]} ${bumped.reason}`,
+      spent: true,
+    };
+  }
   return { ok: true, invite: inviteView(row, now), epoch: bumped.epoch };
 }
 

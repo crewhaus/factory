@@ -7,9 +7,11 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
+import { withLedgerLock } from "@crewhaus/control-records";
 import { authenticate } from "./authenticate";
 import { rotateBootstrap } from "./bootstrap";
 import { readRevision } from "./files";
+import { accessLedger } from "./paths";
 import { sha256Hex } from "./secrets";
 import { type SessionIssue, type SignInHandle, type SignInRefusal, openSignIn } from "./sign-in";
 import type { DeviceJwk } from "./sign-in-records";
@@ -463,6 +465,64 @@ describe("joining from an invite", () => {
     expect(second.ok === false && `${second.status} ${second.reason}`).toBe("401 consumed");
     expect(fixture.snapshot().principals.length).toBe(principals);
   });
+
+  test("two accepts of one code at once make one member and one grant; the others are consumed", async () => {
+    const { fixture, handle, code: inviteCode } = await invited();
+    const before = fixture.snapshot();
+    const accept = (displayName: string) =>
+      handle.acceptInvite({
+        code: inviteCode,
+        displayName,
+        sessionSecret: sessionSecret(),
+        bindHost: "192.168.1.20",
+      });
+    const answers = await Promise.all([accept("Ana"), accept("Bo"), accept("Cy")]);
+    const outcomes = answers.map((a) => (a.ok ? "ok" : `${a.status} ${a.reason}`)).sort();
+    expect(outcomes).toEqual(["401 consumed", "401 consumed", "ok"]);
+    const after = fixture.snapshot();
+    expect(after.principals.length - before.principals.length).toBe(1);
+    expect(after.grants.length - before.grants.length).toBe(1);
+  });
+
+  test("a busy access lock refuses the accept as retryable and spends nothing; the same code then joins", async () => {
+    const { fixture, handle, code: inviteCode } = await invited();
+    const before = fixture.snapshot();
+    const accept = () =>
+      handle.acceptInvite({
+        code: inviteCode,
+        displayName: "Ana",
+        sessionSecret: sessionSecret(),
+        bindHost: "192.168.1.20",
+      });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let taken!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      taken = resolve;
+    });
+    const holder = withLedgerLock(accessLedger(fixture.root, "principals"), async () => {
+      taken();
+      await held;
+    });
+    await holding;
+    // Held for the whole accept, past the access lock's wait.
+    let busy: Awaited<ReturnType<typeof accept>>;
+    try {
+      busy = await accept();
+    } finally {
+      release();
+      await holder;
+    }
+    expect(busy.ok === false && [busy.status, busy.reason]).toEqual([503, "unavailable"]);
+    expect(busy.ok === false && busy.message).toContain("Try the invite again");
+    expect(fixture.snapshot().invites.map((i) => i.state)).toEqual(["open"]);
+    expect(fixture.snapshot().principals.length).toBe(before.principals.length);
+    const again = await accept();
+    expect(again.ok).toBe(true);
+    expect(fixture.snapshot().principals.length).toBe(before.principals.length + 1);
+  }, 20_000); // sits out the access lock's full wait, slow by construction on a loaded runner
 
   test("an expired, a withdrawn or an unknown invite is refused by reason", async () => {
     const { fixture, handle, code: inviteCode } = await invited();

@@ -28,10 +28,23 @@ beforeAll(async () => {
   }
 }, 60_000);
 
+/**
+ * The bodies below run one after another, each once the one before it has settled. bun moves
+ * on when a test passes its deadline, but the late body keeps reading: without this, its
+ * reads would land under the next test's IO tap and its calls would meet a stopped Home.
+ */
+let settled: Promise<void> = Promise.resolve();
+function serial(body: () => Promise<void>): Promise<void> {
+  const run = settled.then(body);
+  settled = run.catch(() => undefined);
+  return run;
+}
+
 afterAll(async () => {
+  await settled;
   _setIoTapForTest(undefined);
   await home?.t.stop();
-});
+}, 60_000);
 
 function treeBytes(dir: string): Map<string, string> {
   const out = new Map<string, string>();
@@ -91,86 +104,114 @@ function saved() {
 }
 
 describe("the read models", () => {
-  test("no read creates cache/index, or changes a harness's records", async () => {
-    rmSync(join(home.t.hangarRoot, "cache"), { recursive: true, force: true });
-    // Sign-in keeps its own usage record per request; everything else stays as it was.
-    const tree = () => {
-      const all = treeBytes(home.t.hangarRoot);
-      for (const path of [...all.keys()]) {
-        if (path.startsWith(join(home.t.hangarRoot, "access"))) all.delete(path);
-      }
-      for (const h of harnesses) for (const [path, bytes] of treeBytes(h.dir)) all.set(path, bytes);
-      return all;
-    };
-    const before = tree();
-    await answers();
-    expect(existsSync(index())).toBe(false);
-    expect(tree()).toEqual(before);
-  });
+  test("no read creates cache/index, or changes a harness's records", () =>
+    serial(async () => {
+      rmSync(join(home.t.hangarRoot, "cache"), { recursive: true, force: true });
+      // Sign-in keeps its own usage record per request; everything else stays as it was.
+      const tree = () => {
+        const all = treeBytes(home.t.hangarRoot);
+        for (const path of [...all.keys()]) {
+          if (path.startsWith(join(home.t.hangarRoot, "access"))) all.delete(path);
+        }
+        for (const h of harnesses)
+          for (const [path, bytes] of treeBytes(h.dir)) all.set(path, bytes);
+        return all;
+      };
+      const before = tree();
+      await answers();
+      expect(existsSync(index())).toBe(false);
+      expect(tree()).toEqual(before);
+    }));
 
-  test("every composed projection rebuilt from records answers the same, apart from when", async () => {
-    expect(PROJECTIONS.map((p) => p.name).sort()).toEqual([
-      "attention",
-      "inspect",
-      "overview",
-      "runs",
-      "work",
-    ]);
-    await project();
-    const first = { answers: await answers(), saved: saved() };
-    expect((first.answers.list["items"] as Record<string, unknown>[])[0]?.["freshness"]).toBe(
-      "projection",
-    );
-    rmSync(index(), { recursive: true, force: true });
-    await project();
-    const again = { answers: await answers(), saved: saved() };
-    expect(again).toEqual(first);
-    for (const value of Object.values(first.saved)) {
-      expect((value as { state?: unknown }).state).toBeDefined();
-    }
-  });
+  test(
+    "every composed projection rebuilt from records answers the same, apart from when",
+    () =>
+      serial(async () => {
+        expect(PROJECTIONS.map((p) => p.name).sort()).toEqual([
+          "attention",
+          "inspect",
+          "overview",
+          "runs",
+          "work",
+        ]);
+        await project();
+        const first = { answers: await answers(), saved: saved() };
+        expect((first.answers.list["items"] as Record<string, unknown>[])[0]?.["freshness"]).toBe(
+          "projection",
+        );
+        rmSync(index(), { recursive: true, force: true });
+        await project();
+        const again = { answers: await answers(), saved: saved() };
+        expect(again).toEqual(first);
+        for (const value of Object.values(first.saved)) {
+          expect((value as { state?: unknown }).state).toBeDefined();
+        }
+      }),
+    // Twenty harnesses projected twice and read back: slow by construction on a Windows runner.
+    30_000,
+  );
 
-  test("a fresh projection costs harnesses.list no ledger segment; with none it reads a bounded number", async () => {
-    await project();
-    const opened: string[] = [];
-    _setIoTapForTest({ open: (given) => opened.push(given) });
-    try {
-      const fresh = await home.call("GET", "/api/v1/harnesses?limit=50");
-      const listed = (fresh.body["items"] as unknown[]).length;
-      expect(listed).toBeGreaterThanOrEqual(20);
-      // Parked tool approvals are counted from the approvals file at read time, once per
-      // row, as on every other surface; no ledger segment is opened.
-      const isApprovals = (given: string): boolean => given.endsWith("approvals.jsonl");
-      expect(opened.filter((given) => given.endsWith(".jsonl") && !isApprovals(given))).toEqual([]);
-      expect(opened.filter(isApprovals)).toHaveLength(listed);
-      opened.length = 0;
-      rmSync(index(), { recursive: true, force: true });
-      const folded = await home.call("GET", "/api/v1/harnesses?limit=50");
-      const items = folded.body["items"] as Record<string, unknown>[];
-      expect(items.every((item) => item["freshness"] === "direct-fold")).toBe(true);
-      const segments = opened.filter((given) => given.endsWith(".jsonl"));
-      expect(segments.length).toBeGreaterThan(0);
-      // At most each of the overview's four sources' files, the inbox's own five (its three
-      // ledgers, the approvals file and the review queue) and the work model's one, once
-      // per harness, and the approvals file once more for its count.
-      expect(segments.length).toBeLessThanOrEqual(items.length * 11);
-    } finally {
-      _setIoTapForTest(undefined);
-    }
-  });
+  test(
+    "a fresh projection costs harnesses.list no ledger segment; with none it reads a bounded number",
+    () =>
+      serial(async () => {
+        await project();
+        const opened: string[] = [];
+        _setIoTapForTest({ open: (given) => opened.push(given) });
+        try {
+          const fresh = await home.call("GET", "/api/v1/harnesses?limit=50");
+          const listed = (fresh.body["items"] as unknown[]).length;
+          expect(listed).toBeGreaterThanOrEqual(20);
+          // Parked tool approvals are counted from the approvals file at read time, once per
+          // row, as on every other surface; no ledger segment is opened.
+          const isApprovals = (given: string): boolean => given.endsWith("approvals.jsonl");
+          expect(opened.filter((given) => given.endsWith(".jsonl") && !isApprovals(given))).toEqual(
+            [],
+          );
+          expect(opened.filter(isApprovals)).toHaveLength(listed);
+          opened.length = 0;
+          rmSync(index(), { recursive: true, force: true });
+          const folded = await home.call("GET", "/api/v1/harnesses?limit=50");
+          const items = folded.body["items"] as Record<string, unknown>[];
+          expect(items.every((item) => item["freshness"] === "direct-fold")).toBe(true);
+          const segments = opened.filter((given) => given.endsWith(".jsonl"));
+          expect(segments.length).toBeGreaterThan(0);
+          // At most each of the overview's four sources' files, the inbox's own five (its three
+          // ledgers, the approvals file and the review queue) and the work model's one, once
+          // per harness, and the approvals file once more for its count.
+          expect(segments.length).toBeLessThanOrEqual(items.length * 11);
+        } finally {
+          _setIoTapForTest(undefined);
+        }
+      }),
+    // Covers the wait for the body before it, which may have run past its own deadline.
+    30_000,
+  );
 
-  test("an unchanged second pass writes no projection and appends no fleet line", async () => {
-    await project();
-    const before = treeBytes(index());
-    const report = await project();
-    expect(report).toMatchObject({ written: [], appended: 0, failed: [] });
-    expect(treeBytes(index())).toEqual(before);
-  });
+  test(
+    "an unchanged second pass writes no projection and appends no fleet line",
+    () =>
+      serial(async () => {
+        await project();
+        const before = treeBytes(index());
+        const report = await project();
+        expect(report).toMatchObject({ written: [], appended: 0, failed: [] });
+        expect(treeBytes(index())).toEqual(before);
+      }),
+    // Covers the wait for the body before it, which may have run past its own deadline.
+    30_000,
+  );
 
-  test("Home's tick runs the projector", async () => {
-    rmSync(index(), { recursive: true, force: true });
-    const report = await home.t.server.scheduler.tick();
-    expect(report.ran).toContain("projector");
-    expect(existsSync(join(index(), harnesses[0]?.id as string, "overview.json"))).toBe(true);
-  });
+  test(
+    "Home's tick runs the projector",
+    () =>
+      serial(async () => {
+        rmSync(index(), { recursive: true, force: true });
+        const report = await home.t.server.scheduler.tick();
+        expect(report.ran).toContain("projector");
+        expect(existsSync(join(index(), harnesses[0]?.id as string, "overview.json"))).toBe(true);
+      }),
+    // Covers the wait for the body before it, which may have run past its own deadline.
+    30_000,
+  );
 });
