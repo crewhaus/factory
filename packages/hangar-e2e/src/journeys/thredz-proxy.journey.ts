@@ -1,4 +1,6 @@
 /** The console reaches Thredz through the server, and the key stays there. */
+import { mintRunId } from "@crewhaus/control-contract";
+import { append, runsLedger } from "@crewhaus/control-records";
 import { fakeThredz } from "service-fakes";
 import { routeFor } from "../console-routes";
 import { responseRecorder, unreadResponses, whereReceived } from "../responses";
@@ -8,7 +10,7 @@ export const thredzProxy: Journey = {
   id: "thredz-proxy",
   shard: "smoke",
   proves:
-    "A harness wired to Thredz shows its tab through the server's proxy, the server sends the key upstream, and from before sign-in on the key is in no response header or body the browser receives.",
+    "A harness wired to Thredz shows its tab through the server's proxy, the server sends the key upstream, and from before sign-in on the key is in no response header or body the browser receives, nor in any frame of the live streams the page reads.",
   run: async (scope) => {
     // The tab opens on the wiki list, which the status defaults do not cover.
     const thredz = fakeThredz({
@@ -29,7 +31,28 @@ export const thredzProxy: Journey = {
     if (harness === undefined) throw new Error("the Thredz fleet has no harness");
     // From before sign-in, because the first load is when the harness list arrives.
     const recorder = responseRecorder();
-    const session = await scope.session(scope.home(fleet), { onResponse: recorder.observe });
+    const session = await scope.session(scope.home(fleet), {
+      onResponse: recorder.observe,
+      onStreamFrames: recorder.observeFrames,
+    });
+    // Home's page keeps its fleet stream open. A run starting is a change it reports,
+    // so at least one frame of it is read, and searched with everything else below.
+    const written = append(runsLedger(harness.dir), {
+      id: mintRunId(),
+      state: "running",
+      at: new Date().toISOString(),
+      trigger: { kind: "cli" },
+    });
+    if (!written.ok) throw new Error(`the run ledger: ${written.reason}`);
+    // A wait for the projector's next pass, not an assertion on time.
+    let fleetFrame = false;
+    for (let waited = 0; !fleetFrame && waited < 30_000; waited += 250) {
+      fleetFrame = /^data: /m.test(recorder.framesOf("/api/v1/events") ?? "");
+      if (!fleetFrame) await Bun.sleep(250);
+    }
+    if (!fleetFrame)
+      throw new Error("no frame of the fleet stream was read, so it was not checked");
+
     await session.visit(routeFor("#/h/:id/knowledge/thredz", harness));
     session.assertClean();
     // With a key and an answering workspace, there is no refusal to show.
@@ -48,17 +71,15 @@ export const thredzProxy: Journey = {
     }
 
     const responses = await recorder.received();
-    // Home's status line keeps its fleet stream open from the first paint. Its frames are
-    // the overview's changes (ids, states and counts), never a harness's settings or
-    // environment, and its headers are checked with every other response's below.
-    const unread = unreadResponses(responses).filter(
-      (what) => what !== "a live stream from /api/v1/events",
-    );
+    const unread = unreadResponses(responses);
     if (unread.length > 0) throw new Error(`these responses went unread: ${unread.join(", ")}`);
     // The search that finds nothing below must be able to find something: the
     // harness list carries the id, and every response carries a content type.
     if (!whereReceived(responses, harness.id).includes("body of /api/harnesses")) {
       throw new Error("the harness list was not read, so the first load was not checked");
+    }
+    if (!whereReceived(responses, harness.id).includes("frames of /api/v1/events")) {
+      throw new Error("the fleet stream's frames were not searched");
     }
     if (!whereReceived(responses, "text/html").some((place) => place.includes(" header of "))) {
       throw new Error("no response header was read, so headers were not checked");

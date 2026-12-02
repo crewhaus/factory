@@ -12,15 +12,24 @@
  *   and focus returning to what opened it; under the narrow breakpoint a
  *   full-screen dialog, which keeps focus inside while it is open. Opening or
  *   closing it never draws the page again.
+ * - The heading names the object: its kind and id, then what Home says about it
+ *   once that arrives, on both widths.
  * - Tabs: Summary (what Home says about it, its state in words, its revision),
  *   Technical (the ref, its kind, its revisions, the API request that resolves
- *   it), and Timeline for a run (the run view).
+ *   it), and the kind's own. A run with records has Summary, Timeline, Why did
+ *   this happen?, Context used, Raw records and Live events (`./run/*.js`); a
+ *   supervisor execution keeps the run view as its Timeline; a conversation and a
+ *   work item list their runs.
+ * - `inspect-tab` and `inspect-at` in the address pick the tab and what it opens
+ *   at. Choosing a tab writes `inspect-tab` in place (no history entry); a link to
+ *   the same object with another tab selects it without opening the inspector
+ *   again, and focus stays where it is. An unknown tab opens Summary.
  *
  * The DOM is built with `el` only; nothing runs at import.
  */
 
 import { el } from "../dom.js";
-import { hrefHarness, refShape, withInspect, withoutInspect } from "../router.js";
+import { hrefHarness, hrefInspect, refShape, withInspect, withoutInspect } from "../router.js";
 import { openDialog } from "../ui/dialog.js";
 import { call, discover } from "../v1.js";
 import { equivalentsFor } from "./equivalents.js";
@@ -62,7 +71,10 @@ export async function renderRefRoute(container, route, { signal, go }) {
     const ref = refOf(resolved) ?? refOf(route.ref);
     const kind = ref === null ? null : inspectKind(ref.kind);
     if (ref !== null && kind !== null) {
-      go(withInspect(kind.homeRoute(ref), `${ref.scope}/${ref.kind}/${ref.id}`));
+      // A link that names a tab or a place in it keeps them.
+      const tab = route.query?.["inspect-tab"];
+      const at = route.query?.["inspect-at"];
+      go(withInspect(kind.homeRoute(ref), `${ref.scope}/${ref.kind}/${ref.id}`, { tab, at }));
       return {};
     }
   }
@@ -103,40 +115,79 @@ export function closeInspector() {
   if (open !== null) open.close();
 }
 
+/** What the heading says: the kind and the id, then Home's own words for it. */
+export function headingText(noun, id, summary) {
+  const named = `${noun} ${id}`;
+  return typeof summary === "string" && summary.trim() !== "" ? `${summary.trim()} (${id})` : named;
+}
+
+/** The address, with this inspector's tab and target written in place (no history entry). */
+function writeAddress(refText, tab, at) {
+  if (typeof window === "undefined") return;
+  const hash = window.location.hash;
+  const q = hash.indexOf("?");
+  const named = q === -1 ? null : new URLSearchParams(hash.slice(q + 1)).get("inspect");
+  if (named !== refText) return;
+  const next = withInspect(withoutInspect(hash), refText, { tab, at });
+  if (next !== hash) window.history.replaceState(window.history.state, "", next);
+}
+
 /**
  * The inspector over the current page for `refText`. `opener` gets focus back
  * when it closes; `onClose` runs after, e.g. to drop `?inspect=` from the address.
+ * `tab` and `at` are the address's `inspect-tab` and `inspect-at`.
  */
-export function openInspector(refText, { root, opener = null, onClose } = {}) {
-  closeInspector();
+export function openInspector(refText, { root, opener = null, onClose, tab, at } = {}) {
+  // The one open before is replaced: its own address keys are this one's now.
+  if (open !== null) open.close({ replaced: true });
   const ref = refOf(refText);
   if (ref === null) return null;
   const kind = inspectKind(ref.kind);
+  const noun = kind?.noun ?? "Object";
+  const canonical = `${ref.scope}/${ref.kind}/${ref.id}`;
   const titleId = "inspector-title";
-  const heading = el("h2", { id: titleId, tabindex: "-1", text: kind?.noun ?? "Object" });
+  const heading = el("h2", { id: titleId, tabindex: "-1", text: headingText(noun, ref.id) });
   const content = el("div", { class: "inspector-body" });
-  // What a tab opened (the run view's stream) ends when another tab is chosen or it closes.
+  // What a tab opened (a stream, a play back) ends when another tab is chosen or it closes.
   let tabAbort = null;
-  const tabs = tabStrip(kind?.tabs ?? [], (tab) => {
+  let current = { id: null, at: null };
+  // The heading the reader sees: the side panel's, or the dialog's own title.
+  let shown = heading;
+  const tabs = tabStrip(kind?.tabs ?? [], (chosen, opts = {}) => {
     tabAbort?.abort();
     tabAbort = new AbortController();
-    void drawTab(content, ref, tab, tabAbort.signal);
+    current = { id: chosen.id, at: typeof opts.at === "string" ? opts.at : null };
+    if (opts.write !== false) writeAddress(canonical, chosen.id, current.at ?? undefined);
+    void drawTab(content, ref, chosen, tabAbort.signal, {
+      ...opts,
+      heading: () => shown,
+      select: (id, more = {}) => {
+        const i = tabs.indexOf(id);
+        if (i !== -1) tabs.select(i, more);
+      },
+    });
   });
   const narrow = typeof window !== "undefined" && window.matchMedia?.(NARROW).matches === true;
   const returnTo = opener instanceof HTMLElement ? opener : document.activeElement;
   let closed = false;
+  let quiet = false;
+  // This inspector's handle: `open` while it is the one on screen.
+  const me = { refText: canonical };
   const finish = () => {
     if (closed) return;
     closed = true;
     tabAbort?.abort();
-    open = null;
-    if (typeof onClose === "function") onClose();
+    if (open === me) open = null;
+    if (!quiet && typeof onClose === "function") onClose();
   };
+  let node;
   if (narrow) {
     const dialog = openDialog({
-      title: kind?.noun ?? "Object",
+      title: headingText(noun, ref.id),
       body: [tabs.node, content],
-      className: "modal card inspector inspector-full",
+      // Not the side panel's class: its fixed box would keep the dialog from filling the screen.
+      className: "modal card inspector-full",
+      dataset: { inspector: ref.kind },
       initialFocus: "heading",
       returnFocus: returnTo,
       actions: [
@@ -149,7 +200,12 @@ export function openInspector(refText, { root, opener = null, onClose } = {}) {
       ],
       onClose: finish,
     });
-    open = { close: dialog.close };
+    node = dialog.node;
+    shown = dialog.node.querySelector(`#${dialog.node.getAttribute("aria-labelledby")}`) ?? heading;
+    me.close = ({ replaced = false } = {}) => {
+      quiet = replaced;
+      dialog.close();
+    };
   } else {
     const closeBtn = el("button", {
       class: "btn btn-ghost inspector-close",
@@ -162,15 +218,17 @@ export function openInspector(refText, { root, opener = null, onClose } = {}) {
       { class: "inspector card", "aria-labelledby": titleId, dataset: { inspector: ref.kind } },
       [el("div", { class: "inspector-head" }, [heading, closeBtn]), tabs.node, content],
     );
+    node = panel;
     // Escape from the page closes it too: the app's one key layer calls closeInspector.
-    const close = () => {
+    const close = ({ replaced = false } = {}) => {
+      quiet = replaced;
       panel.remove();
-      if (returnTo instanceof HTMLElement && returnTo.isConnected) {
+      if (!replaced && returnTo instanceof HTMLElement && returnTo.isConnected) {
         returnTo.focus({ preventScroll: true });
       }
       finish();
     };
-    closeBtn.addEventListener("click", close);
+    closeBtn.addEventListener("click", () => close());
     panel.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -179,10 +237,29 @@ export function openInspector(refText, { root, opener = null, onClose } = {}) {
     });
     (root ?? document.getElementById("view") ?? document.body).appendChild(panel);
     heading.focus();
-    open = { close };
+    me.close = close;
   }
-  tabs.select(0);
-  return open;
+  open = me;
+  me.connected = () => node.isConnected;
+  me.select = (tabId, target) => {
+    const i = tabs.indexOf(tabId);
+    const next = i === -1 ? 0 : i;
+    const want = typeof target === "string" && target !== "" ? target : null;
+    if (tabs.ids[next] === current.id && want === current.at) return;
+    tabs.select(next, { ...(want !== null ? { at: want } : {}), write: false });
+  };
+  // Home's own words for the object, once they arrive, name it in the heading.
+  void resolveRef(canonical).then((answer) => {
+    const summary = answer.ok ? answer.body?.summary : undefined;
+    if (!closed && typeof summary === "string")
+      shown.textContent = headingText(noun, ref.id, summary);
+  });
+  const first = tabs.indexOf(tab);
+  tabs.select(first === -1 ? 0 : first, {
+    ...(first !== -1 && typeof at === "string" && at !== "" ? { at } : {}),
+    write: false,
+  });
+  return me;
 }
 
 /** A tab strip: buttons with `aria-selected`, Left/Right moving between them. */
@@ -199,12 +276,12 @@ function tabStrip(tabs, onSelect) {
       onClick: () => select(i),
     }),
   );
-  const select = (i) => {
+  const select = (i, opts) => {
     buttons.forEach((button, j) => {
       button.setAttribute("aria-selected", String(i === j));
       button.tabIndex = i === j ? 0 : -1;
     });
-    onSelect(tabs[i]);
+    onSelect(tabs[i], opts);
   };
   list.addEventListener("keydown", (event) => {
     const at = buttons.indexOf(document.activeElement);
@@ -217,20 +294,74 @@ function tabStrip(tabs, onSelect) {
     buttons[next].focus();
   });
   list.append(...buttons);
-  return { node: list, select: (i) => (buttons.length > 0 ? select(i) : undefined) };
+  return {
+    node: list,
+    ids: tabs.map((tab) => tab.id),
+    indexOf: (id) => tabs.findIndex((tab) => tab.id === id),
+    select: (i, opts) => (buttons.length > 0 ? select(i, opts) : undefined),
+  };
+}
+
+/** The inspection views of a run with records, each loaded when its tab is chosen. */
+async function runTabModule(id) {
+  switch (id) {
+    case "summary":
+      return import("./run/summary.js");
+    case "timeline":
+      return import("./run/timeline.js");
+    case "why":
+      return import("./run/why.js");
+    case "context":
+      return import("./run/context.js");
+    case "raw":
+      return import("./run/raw.js");
+    default:
+      return null;
+  }
 }
 
 /** Draw one tab's content. Each tab reads what it shows when it is chosen. */
-async function drawTab(content, ref, tab, signal) {
+async function drawTab(content, ref, tab, signal, opts = {}) {
   content.setAttribute("role", "tabpanel");
   content.setAttribute("aria-labelledby", `inspector-tab-${tab.id}`);
   content.replaceChildren(el("p", { class: "muted", text: "Loading…" }));
   const refText = `${ref.scope}/${ref.kind}/${ref.id}`;
+  // A run with records: its own views. `timeline` is shared with an execution, whose
+  // timeline is the run view (the inspection reads answer 404 for an execution id).
+  if (ref.kind === "run" && tab.id !== "technical") {
+    if (tab.id === "live") {
+      await mountLive(content, ref, signal);
+      return;
+    }
+    const module = await runTabModule(tab.id);
+    if (signal.aborted || module === null) return;
+    module.mountRunTab(content, {
+      ...opts,
+      harness: ref.scope,
+      run: ref.id,
+      refText,
+      signal,
+      pageHash: () => withoutInspect(window.location.hash || "#/"),
+      homeUrl: homeUrl(),
+      go: (hash) => {
+        window.location.hash = hash;
+      },
+    });
+    return;
+  }
   if (tab.id === "timeline") {
-    const { mountRunView } = await import("../runview/index.js");
-    content.replaceChildren();
+    await mountLive(content, ref, signal);
+    return;
+  }
+  if (tab.id === "runs") {
+    await drawRuns(content, ref, signal);
+    return;
+  }
+  // A conversation's Summary is what its records say: its status, its gaps, its runs.
+  if (ref.kind === "session" && tab.id === "summary") {
+    const { mountSessionSummary } = await import("./run/summary.js");
     if (signal.aborted) return;
-    mountRunView(content, { harness: ref.scope, run: ref.id, signal });
+    await mountSessionSummary(content, { harness: ref.scope, session: ref.id, signal });
     return;
   }
   const answer = await resolveRef(refText);
@@ -303,6 +434,70 @@ async function drawTab(content, ref, tab, signal) {
   );
 }
 
+/** The run view, live: a run's events as its stream sends them. */
+async function mountLive(content, ref, signal) {
+  const { mountRunView } = await import("../runview/index.js");
+  content.replaceChildren();
+  if (signal.aborted) return;
+  mountRunView(content, { harness: ref.scope, run: ref.id, signal });
+}
+
+/** The runs a conversation holds, or a work item's, each a link to its own inspector. */
+async function drawRuns(content, ref, signal) {
+  const answer =
+    ref.kind === "session"
+      ? await call("inspect.session", { params: { h: ref.scope, sess: ref.id } })
+      : await call("inspect.work", { params: { ref: `${ref.scope}/${ref.kind}/${ref.id}` } });
+  if (signal.aborted) return;
+  if (!answer.ok) {
+    content.replaceChildren(
+      el("p", { text: String(answer.error?.message ?? "Home could not answer.") }),
+      ...(typeof answer.error?.verb === "string"
+        ? [el("p", { class: "muted" }, ["What helps: ", el("code", { text: answer.error.verb })])]
+        : []),
+    );
+    return;
+  }
+  const body = answer.body ?? {};
+  const runs =
+    ref.kind === "session"
+      ? (Array.isArray(body.sessionRuns) ? body.sessionRuns : []).filter(
+          (r) => typeof r === "string",
+        )
+      : (Array.isArray(body.runs) ? body.runs : [])
+          .map((r) => r?.run)
+          .filter((r) => typeof r === "string");
+  if (runs.length === 0) {
+    const empty = body.empty !== null && typeof body.empty === "object" ? body.empty : null;
+    content.replaceChildren(
+      el("p", {
+        text:
+          typeof empty?.note === "string"
+            ? empty.note
+            : "No run with records is in this conversation. Runs from before CrewHaus 0.9.0 keep no run records.",
+      }),
+      ...(typeof empty?.verb === "string"
+        ? [el("p", { class: "muted" }, ["What helps: ", el("code", { text: empty.verb })])]
+        : []),
+    );
+    return;
+  }
+  content.replaceChildren(
+    el(
+      "ul",
+      { class: "inspect-candidates" },
+      runs.map((run) =>
+        el("li", null, [
+          el("a", { href: hrefInspect(`${ref.scope}/run/${run}`), text: `Run ${run}` }),
+        ]),
+      ),
+    ),
+    body.truncated === true
+      ? el("p", { class: "muted", text: "Only the newest runs are listed." })
+      : null,
+  );
+}
+
 /** Home's address as this browser reaches it. */
 export function homeUrl() {
   return typeof window === "undefined" ? null : window.location.origin;
@@ -319,9 +514,18 @@ export function inspectAfterRoute(route, root, { opener = null } = {}) {
     closeInspector();
     return;
   }
+  const tab = route.query["inspect-tab"];
+  const at = route.query["inspect-at"];
+  // The same object, still on screen: only its tab or target changed.
+  if (open !== null && open.refText === ref && open.connected?.() === true) {
+    open.select(tab, at);
+    return;
+  }
   openInspector(ref, {
     root,
     opener,
+    tab,
+    at,
     // Only this inspector's own `?inspect=` is dropped: a newer one may have replaced it.
     onClose: () => {
       const hash = window.location.hash;

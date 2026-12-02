@@ -10,6 +10,7 @@
     "bench": "bun src/perf/bench.ts"
   },
   "devDependencies": {
+    "@crewhaus/access-control": "workspace:*",
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/hangar-server": "workspace:*",

@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { type ReceivedResponse, unreadResponses, whereReceived } from "../responses";
+import {
+  type ReceivedResponse,
+  responseRecorder,
+  unreadResponses,
+  whereReceived,
+  withFrames,
+} from "../responses";
 
 const response = (over: Partial<ReceivedResponse>): ReceivedResponse => ({
   path: "/api/harnesses",
@@ -49,8 +55,41 @@ describe("unreadResponses", () => {
     ).toEqual([]);
   });
 
-  test("a live event stream cannot be read to its end, so it is named too", () => {
+  test("a live event stream whose frames were not captured is named; one whose frames were is read", () => {
     const stream = response({ headers: { "content-type": "text/event-stream" }, body: undefined });
     expect(unreadResponses([stream])).toEqual(["a live stream from /api/harnesses"]);
+    const read = withFrames([stream], new Map([["/api/harnesses", ": open\n\n"]]));
+    expect(read[0]?.frames).toBe(": open\n\n");
+    expect(unreadResponses(read)).toEqual([]);
+  });
+});
+
+describe("a live stream's frames", () => {
+  const KEY = ["thz", "e2e", "planted00000000"].join("_");
+  const fleetStream = response({
+    path: "/api/v1/events",
+    headers: { "content-type": "text/event-stream" },
+    body: undefined,
+  });
+
+  test("a key planted in a fleet frame is found, as frames of its path", () => {
+    const frame = `id: c1\nevent: harness.changed\ndata: {"note":"${KEY}"}\n\n`;
+    const received = withFrames([fleetStream], new Map([["/api/v1/events", `: open\n\n${frame}`]]));
+    expect(whereReceived(received, KEY)).toEqual(["frames of /api/v1/events"]);
+    expect(whereReceived(received, "absent-value")).toEqual([]);
+  });
+
+  test("the recorder folds what the page read into the stream's response, chunk by chunk", async () => {
+    const recorder = responseRecorder();
+    recorder.observeFrames("/api/v1/events", ": open\n\nid: c1\nevent: x\nda");
+    recorder.observeFrames("/api/v1/events", `ta: {"k":"${KEY}"}\n\n`);
+    expect(recorder.framesOf("/api/v1/events")).toContain(`data: {"k":"${KEY}"}`);
+    expect(recorder.framesOf("/api/other")).toBeUndefined();
+    // A frame is folded only into an event stream's response, never another body.
+    const plain = withFrames(
+      [response({ path: "/api/v1/events" })],
+      new Map([["/api/v1/events", KEY]]),
+    );
+    expect(plain[0]?.frames).toBeUndefined();
   });
 });
