@@ -12,11 +12,11 @@
  * (`budget.period`, `budget.reservations`), unsupported for a bundle compiled before
  * spending periods existed.
  */
-import { readFileSync } from "node:fs";
 import { BUDGET_CAPABILITY_KEYS } from "@crewhaus/control-contract";
 import { periodOf, sweepBudgetPeriods } from "@crewhaus/control-records/budget";
 import { applyBudgetExtend } from "@crewhaus/control-service";
 import { budgetPeriodOf, declaredBudgetPeriod, readBudget, readBudgetHistory } from "../budget";
+import { readTextCapped } from "../jsonl";
 import { resolveContained } from "../safety";
 import type { Sweep } from "../scheduler-host";
 import type { HomePorts } from "../sweeps";
@@ -33,17 +33,14 @@ const SPEC_MAX_BYTES = 1024 * 1024;
 
 /**
  * The harness's spec text, read contained to its directory; `undefined` when it is
- * missing, cannot be read or is larger than Home reads.
+ * missing, cannot be read, is not a regular file or is larger than Home reads. The open
+ * never waits.
  */
 export function readSpecText(harnessDir: string): string | undefined {
   const path = resolveContained(harnessDir, "crewhaus.yaml");
   if (path === undefined) return undefined;
-  try {
-    const text = readFileSync(path, "utf8");
-    return text.length > SPEC_MAX_BYTES ? undefined : text;
-  } catch {
-    return undefined;
-  }
+  const { text, truncated } = readTextCapped(path, SPEC_MAX_BYTES);
+  return truncated || text === "" ? undefined : text;
 }
 
 /** The harness's spec text, or "" when {@link readSpecText} has none. */

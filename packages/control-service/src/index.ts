@@ -202,6 +202,15 @@ export {
 } from "./commands";
 export type { ControlMode } from "./context";
 export { CORE_RUNTIME, reconcileDaemonStart, settleStart, settleStop } from "./core-runtime";
+/**
+ * Marking a run with what it read (person refs, restricted evidence): control-records'
+ * one writer, re-exported so Home and the runtime call the same one.
+ */
+export {
+  type RunMarkAnswer,
+  type RunSensitivityMarks,
+  recordRunSensitivity,
+} from "@crewhaus/control-records";
 export {
   type ActivationGate,
   type ActivationGateContext,
@@ -295,6 +304,7 @@ export {
   retireSteps,
 } from "./retire";
 export {
+  AUTHORITY_REVOKED,
   CANCELLED,
   type ControlRefusal,
   JOB_INTERRUPTED,
@@ -313,6 +323,7 @@ export {
   type CreateRunRequest,
   HOME_RUN_TENANT,
   RUN_ADAPTER_SHAPES,
+  RECOVERY_RECONCILERS,
   RUN_RECONCILERS,
   RUNS_MIN_BUNDLE,
   type RunActionValue,
@@ -336,19 +347,58 @@ export {
   runRowOf,
   versionAtLeast,
   withdrawQueued,
+  type QueuedCancel,
+  cancelQueuedRun,
 } from "./runs";
 export {
+  type PlannedRerun,
   RERUN_INPUT_MAX_BYTES,
+  RETRYABLE_STATES,
   type RerunInput,
+  type RerunMode,
   type RerunOptions,
+  type RetryClaim,
+  claimRetry,
+  planRerun,
   rerunInputOf,
+  runRowsOf,
 } from "./rerun";
+export { type RetryRequest, type RetryValue, planRetry } from "./retry";
+export {
+  AVAILABILITY_COPY,
+  type AvailabilityInput,
+  availabilityOf,
+} from "./availability";
+export {
+  type RetryOnceCandidate,
+  expireQueuedRuns,
+  retryOnceCandidates,
+} from "./recovery";
 export {
   type ControlDeps,
   type ControlService,
   type WireOptions,
   wireControl,
 } from "./wire";
+export {
+  type ActorVerdict,
+  type VerdictDeps,
+  isCredentialed,
+  receiptVerdict,
+} from "./verdict";
+export {
+  type CatchUpAnswer,
+  type RevocationHarness,
+  type RevocationPreview,
+  type RevocationSettledCounts,
+  type Revocations,
+  SWEEP_WINDOW_MS,
+  SWEPT_FILE,
+  type SweepAnswer,
+  type SweepOptions,
+  type SweepSelection,
+  settledCounts,
+} from "./revocation";
 export {
   APPROVAL_LOG_EVENTS,
   COMMAND_STATE_EVENTS,
@@ -362,8 +412,12 @@ export {
   CONTACT_FRESH_MS,
   CORE_PROJECTIONS,
   FLEET_SEGMENTS_KEPT,
+  type FleetChange,
+  type HomeProjection,
   type ModelRead,
   OVERVIEW_PROJECTION,
+  type OverviewRun,
+  PROJECTION_FILE_V,
   type OperatorState,
   type OverviewState,
   PASS_CAPS,
@@ -377,19 +431,25 @@ export {
   RUNS_PROJECTION,
   RUN_BOOKKEEPING,
   RUN_MODEL_MAX,
+  type RunEntry,
   type RunsState,
   caughtUpModel,
   directFold,
   harnessOfTarget,
   harnessApprovalsSource,
   harnessesOfRun,
+  idMap,
+  isRunLedgerId,
   nudge,
   nudgeFromReceipt,
   operatorMoveOf,
   operatorStateOf,
+  ownOf,
   projectOnce,
+  readHomeProjection,
   readModel,
   readProjection,
+  runMarksOf,
   servedOverview,
   servedRunRow,
 } from "./projector";

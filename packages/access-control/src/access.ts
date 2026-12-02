@@ -20,7 +20,7 @@ import {
   parseLinkSubject,
 } from "@crewhaus/control-contract";
 import {
-  appendClaim,
+  appendClaimLocked,
   ensureDigestKey,
   keyedDigest,
   readDigestKey,
@@ -34,6 +34,7 @@ import {
   type DomainChecker,
   authorize,
 } from "./authorize";
+import { type AccessChange, diffAccess } from "./changes";
 import {
   EMPTY_SUBJECTS,
   type Subjects,
@@ -70,6 +71,8 @@ import type {
   PrincipalRow,
 } from "./records";
 import { mintIssuedSecret, prefixHintOf, sha256Hex } from "./secrets";
+import { type DeviceRow, type SessionRow, foldSignIn } from "./sign-in-records";
+import { type SignInRowWrite, appendSignInRows } from "./sign-in-write";
 import {
   type AccessSnapshot,
   type AccessSnapshotRead,
@@ -137,10 +140,49 @@ export function checkDisplayName(raw: string): string | Refusal {
   if (/[\u0000-\u001f\u007f]/.test(name)) {
     return refusal("invalid", "A name cannot hold control characters.");
   }
-  if (nameKey(name) === "me" || parseId(name) !== null) {
+  if (UNSEEN_IN_NAME_RE.test(name)) {
+    return refusal(
+      "invalid",
+      "A name cannot hold invisible or direction-changing characters; type it with plain letters.",
+    );
+  }
+  if (ODD_SPACE_IN_NAME_RE.test(name)) {
+    return refusal("invalid", "A name holds one plain space at a time between words.");
+  }
+  if (nameKey(name) === "me" || parseId(name) !== null || reservedPhrasing(name)) {
     return refusal("invalid", `"${name}" is reserved; choose another name.`);
   }
   return name;
+}
+
+/**
+ * Characters a name never holds, because a reader cannot see them or they change how the
+ * text around them reads: bidirectional controls, format characters, default-ignorable
+ * code points, and the blank letters that render as nothing (U+3164, U+115F, U+1160,
+ * U+FFA0, U+2800).
+ */
+const UNSEEN_IN_NAME_RE =
+  /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\p{Cf}\p{Default_Ignorable_Code_Point}\u3164\u115f\u1160\uffa0\u2800]/u;
+
+/**
+ * Every white space but U+0020 (each `\p{Zs}` among them), and two U+0020 in a row: on a
+ * page they read as one plain space, so a name holds only that.
+ */
+const ODD_SPACE_IN_NAME_RE = /[^\S\u0020]|\u0020\u0020/u;
+
+/**
+ * Whether a name begins with words every surface uses to say who decided something other
+ * than a person: "delegation rule" or "this harness's agreement" (either apostrophe), so a
+ * person's name never reads as one of those lines. Compared as a reader sees it: compatibility
+ * forms folded, every run of white space one space.
+ */
+function reservedPhrasing(name: string): boolean {
+  const lower = name
+    .normalize("NFKC")
+    .replace(/[\p{Zs}\s]+/gu, " ")
+    .toLowerCase()
+    .replace(/\u2019/g, "'");
+  return lower.startsWith("delegation rule") || lower.startsWith("this harness's agreement");
 }
 
 function isRefusal(value: unknown): value is Refusal {
@@ -571,7 +613,13 @@ export type RedeemRefusalCode =
 
 export type RedeemAnswer =
   | { readonly ok: true; readonly invite: InviteView; readonly epoch: number }
-  | { readonly ok: false; readonly code: RedeemRefusalCode; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly code: RedeemRefusalCode;
+      readonly reason: string;
+      /** Set when the invite was spent before the refusal: it cannot be used again. */
+      readonly spent?: true;
+    };
 
 export type RedeemOptions = {
   readonly now?: () => number;
@@ -588,7 +636,10 @@ const REDEEM_REASONS: Readonly<Record<RedeemRefusalCode, string>> = Object.freez
   "io-error": "The invite could not be redeemed.",
 });
 
-function redeemRefusal(code: RedeemRefusalCode, detail?: string): RedeemAnswer {
+/** A redeem that did not spend for this caller. */
+export type RedeemRefused = Extract<RedeemAnswer, { readonly ok: false }>;
+
+function redeemRefusal(code: RedeemRefusalCode, detail?: string): RedeemRefused {
   return {
     ok: false,
     code,
@@ -602,19 +653,74 @@ function redeemRefusal(code: RedeemRefusalCode, detail?: string): RedeemAnswer {
  * `ok: true` may act on it. It creates no member and issues nothing; accepting an invite
  * (a member, a grant, a device, a session) is the caller's.
  *
- * First consumer: the sign-in handle's `acceptInvite`.
+ * The access lock is taken once, for the claim and the revision it moves. A lock that
+ * cannot be taken in time is met before anything is claimed: the answer is `io-error`, and
+ * the same code can be tried again.
+ *
+ * First consumer: a caller that spends a code without joining. The sign-in handle's
+ * `acceptInvite` spends through {@link redeemInviteLocked}, under the one lock it holds
+ * for the whole join.
  */
 export async function redeemInvite(
   hangarRoot: string,
   code: string,
   options: RedeemOptions = {},
 ): Promise<RedeemAnswer> {
-  const now = (options.now ?? Date.now)();
+  const early = redeemPrecheck(hangarRoot, code, options);
+  if (early !== undefined) return early;
+  try {
+    const locked = await withLedgerLock(accessLedger(hangarRoot, "invites"), () =>
+      redeemInviteLocked(hangarRoot, code, options),
+    );
+    return "path" in locked ? redeemRefusal("io-error", locked.reason) : locked;
+  } catch {
+    return redeemRefusal("io-error", "The access records are busy; nothing was spent.");
+  }
+}
+
+/**
+ * What can be refused before the access lock is taken, so a refused code creates nothing:
+ * the lock lives inside `access/`. `undefined` when the code may be tried under the lock.
+ */
+export function redeemPrecheck(
+  hangarRoot: string,
+  code: string,
+  options: RedeemOptions = {},
+): RedeemRefused | undefined {
+  const shape = codeRefusal(code, options);
+  if (shape !== undefined) return shape;
+  const read = loadAccessSnapshot(hangarRoot);
+  if (read.state === "unreadable") return redeemRefusal("unreadable");
+  if (read.state === "absent") return redeemRefusal("unknown");
+  return undefined;
+}
+
+function codeRefusal(code: string, options: RedeemOptions): RedeemRefused | undefined {
   if (typeof code !== "string" || !ISSUED_SECRET_RES.invite.test(code))
     return redeemRefusal("unknown");
   if (options.principal !== undefined && !isId("prn", options.principal)) {
     return redeemRefusal("unknown");
   }
+  return undefined;
+}
+
+/**
+ * {@link redeemInvite} for a caller that already holds the access lock (any access ledger's
+ * lock: they share one). Every check runs on the records as they are under that lock; the
+ * claim decides; the revision moves under the same hold. A refusal after the claim was won
+ * carries `spent: true`. Calling it without the lock is a caller's bug: nothing here takes it.
+ *
+ * First consumer: the sign-in handle's `acceptInvite`, which writes the member, the grant
+ * and the session under the same hold.
+ */
+export async function redeemInviteLocked(
+  hangarRoot: string,
+  code: string,
+  options: RedeemOptions = {},
+): Promise<RedeemAnswer> {
+  const shape = codeRefusal(code, options);
+  if (shape !== undefined) return shape;
+  const now = (options.now ?? Date.now)();
   const read = loadAccessSnapshot(hangarRoot);
   if (read.state === "unreadable") return redeemRefusal("unreadable");
   if (read.state === "absent") return redeemRefusal("unknown");
@@ -636,22 +742,27 @@ export async function redeemInvite(
     by,
     ...(options.principal !== undefined ? { principal: options.principal } : {}),
   };
-  const ledger = accessLedger(hangarRoot, "invites");
-  // appendClaim takes the access lock itself: no lock is held here.
-  const claimed = await appendClaim(ledger, { claim: inviteEndClaim(invite.id), record: row });
+  const claimed = await appendClaimLocked(accessLedger(hangarRoot, "invites"), {
+    claim: inviteEndClaim(invite.id),
+    record: row,
+  });
   if (!claimed.ok) return redeemRefusal("io-error", claimed.reason);
   if (!claimed.won) {
     return redeemRefusal(claimed.winner.record["state"] === "revoked" ? "revoked" : "consumed");
   }
-  const bumped = await withLedgerLock(ledger, () => {
-    const revision = readRevision(hangarRoot);
-    if (revision.state === "unreadable") return { ok: false as const, reason: revision.reason };
-    const epoch = (revision.state === "present" ? revision.value.epoch : 0) + 1;
-    const written = writeRevision(hangarRoot, epoch, at);
-    return written.ok ? { ok: true as const, epoch } : written;
+  // From here the invite is spent: a refusal says so.
+  const spent = (reason: string): RedeemRefused => ({
+    ok: false,
+    code: "io-error",
+    reason: `${REDEEM_REASONS["io-error"]} ${reason}`,
+    spent: true,
   });
-  if (!bumped.ok) return redeemRefusal("io-error", bumped.reason);
-  return { ok: true, invite: inviteView(row, now), epoch: bumped.epoch };
+  const revision = readRevision(hangarRoot);
+  if (revision.state === "unreadable") return spent(revision.reason);
+  const epoch = (revision.state === "present" ? revision.value.epoch : 0) + 1;
+  const written = writeRevision(hangarRoot, epoch, at);
+  if (!written.ok) return spent(written.reason);
+  return { ok: true, invite: inviteView(row, now), epoch };
 }
 
 // ---------------------------------------------------------------------------
@@ -753,11 +864,6 @@ async function grantRole(
 // Revocation and removal
 // ---------------------------------------------------------------------------
 
-export type RevokeResult =
-  | { readonly kind: "grant"; readonly grant: GrantView }
-  | { readonly kind: "invite"; readonly invite: InviteView }
-  | { readonly kind: "token"; readonly token: TokenView };
-
 function ended<T extends { state: string }>(row: T, state: Planning): T & { revokedAt: string } {
   return { ...row, state: "revoked", revokedAt: state.at, at: state.at, by: state.by };
 }
@@ -792,11 +898,94 @@ function openInvitesBy(snapshot: AccessSnapshot, creator: string, state: Plannin
     }));
 }
 
-async function revokeById(
-  ctx: AccessContext,
-  actor: AccessActor,
+/** What a revocation names: a grant, invite or token by id, or a whole member or service. */
+export type RevocationTarget =
+  /** `grt_…`, `inv_…` or `crd_…`. */
+  | { readonly id: string }
+  /** `prn_…` or a display name: a member, or a service. */
+  | { readonly member: string }
+  /** `prn_…` or a display name, which must name a service. */
+  | { readonly service: string };
+
+/** What one revocation did: the revoke's or the removal's own answer. */
+export type RevocationResult =
+  | { readonly kind: "revoke"; readonly revoked: RevokeResult }
+  | { readonly kind: "remove"; readonly removed: RemoveResult };
+
+/** A revocation as planned: the change, and the records it would leave. */
+export type PlannedRevocation = {
+  readonly change: Change<RevocationResult>;
+  /** The snapshot the change produces once it lands: what a preview reads. */
+  readonly after: AccessSnapshot;
+};
+
+const SNAPSHOT_FIELD: Readonly<Record<string, keyof AccessSnapshot>> = {
+  principals: "principals",
+  grants: "grants",
+  credentials: "tokens",
+  invites: "invites",
+  links: "links",
+  governed: "governed",
+};
+
+/** The snapshot `rows` leave: each row replaces its object by id. Pure. */
+function snapshotWith(
+  snapshot: AccessSnapshot,
+  rows: readonly PlannedRow[],
+  subjects: Subjects | undefined,
+): AccessSnapshot {
+  const out: Record<string, unknown> = { ...snapshot };
+  for (const { kind, row } of rows) {
+    const field = SNAPSHOT_FIELD[kind];
+    if (field === undefined) continue;
+    const list = (out[field] as readonly { id: string }[]).filter(
+      (other) => other.id !== row["id"],
+    );
+    out[field] = [...list, row];
+  }
+  if (subjects !== undefined) out["subjects"] = subjects;
+  return out as AccessSnapshot;
+}
+
+/**
+ * Plan one revocation over a snapshot, writing nothing: a grant, an invite or a token by
+ * id, or a member or a service with everything it holds. Removing a service also ends
+ * every scoped token it minted: its scoped-token epoch moves up by one in the same
+ * principals row that removes it, planned against the row as it was before. A refusal
+ * from any planner is the whole change's refusal.
+ *
+ * First consumers: {@link settleRevocation}, and control-service's revocation preview,
+ * which reads `after`.
+ */
+export function planRevocation(
+  snapshot: AccessSnapshot,
+  target: RevocationTarget,
+  state: Planning,
+  options: { readonly domains?: ReadonlyMap<string, DomainChecker> } = {},
+): PlannedRevocation | Refusal {
+  const planned =
+    "id" in target
+      ? planRevokeById(snapshot, target.id, state, options.domains)
+      : planRemoval(snapshot, "member" in target ? target.member : target.service, state, {
+          service: "service" in target,
+        });
+  if (isRefusal(planned)) return planned;
+  return {
+    change: planned,
+    after: snapshotWith(snapshot, rowsOfChange(planned), planned.subjects),
+  };
+}
+
+function rowsOfChange(change: Change<unknown>): PlannedRow[] {
+  return [...(change.claims ?? []), ...change.rows];
+}
+
+function planRevokeById(
+  snapshot: AccessSnapshot,
   id: string,
-): Promise<Done<RevokeResult> | Refusal> {
+  state: Planning,
+  domains: ReadonlyMap<string, DomainChecker> | undefined,
+): Change<RevocationResult> | Refusal {
   const kind = parseId(id)?.prefix;
   if (kind !== "grt" && kind !== "inv" && kind !== "crd") {
     return refusal(
@@ -804,80 +993,145 @@ async function revokeById(
       "Revoke takes a grant (grt_…), an invite (inv_…) or a token (crd_…).",
     );
   }
-  return runMutation<RevokeResult>(
-    ctx,
-    actor,
-    (state) => {
-      const snapshot = requireSnapshot(state);
-      if (kind === "grt") {
-        const grant = snapshot.grants.find((row) => row.id === id);
-        if (grant === undefined) return refusal("not-found", "No grant has that id.");
-        if (grant.state !== "active") return refusal("ended", "That grant is already revoked.");
-        const live = isLiveGrant(snapshot, grant, state.now);
-        if (live && grant.role === "owner" && grant.scope === "home") {
-          if (
-            liveHomeOwnerGrants(snapshot, state.now).filter((row) => row.id !== id).length === 0
-          ) {
-            return refusal(
-              "lockout",
-              "This is the last owner of this Home: revoking it would lock everyone out.",
-            );
-          }
-        }
-        if (grant.id === snapshot.ownerGrant) return refusal("home-owner", HOME_OWNER_REASON);
-        const row = ended(grant, state);
-        // An invite works only while whoever created it may still manage access.
-        const after: AccessSnapshot = {
-          ...snapshot,
-          grants: snapshot.grants.map((other) => (other.id === id ? row : other)),
-        };
-        const invites = mayManageAccess(snapshot, grant.principal, state.now, ctx.domains)
-          ? mayManageAccess(after, grant.principal, state.now, ctx.domains)
-            ? []
-            : openInvitesBy(snapshot, grant.principal, state)
-          : [];
-        return {
-          rows: [{ kind: "grants", row }],
-          claims: invites,
-          result: { kind: "grant", grant: grantView(snapshot, row, state.now) },
-        };
+  if (kind === "grt") {
+    const grant = snapshot.grants.find((row) => row.id === id);
+    if (grant === undefined) return refusal("not-found", "No grant has that id.");
+    if (grant.state !== "active") return refusal("ended", "That grant is already revoked.");
+    const live = isLiveGrant(snapshot, grant, state.now);
+    if (live && grant.role === "owner" && grant.scope === "home") {
+      if (liveHomeOwnerGrants(snapshot, state.now).filter((row) => row.id !== id).length === 0) {
+        return refusal(
+          "lockout",
+          "This is the last owner of this Home: revoking it would lock everyone out.",
+        );
       }
-      if (kind === "inv") {
-        const invite = snapshot.invites.find((row) => row.id === id);
-        if (invite === undefined) return refusal("not-found", "No invite has that id.");
-        if (invite.state === "consumed")
-          return refusal("ended", "That invite has already been used.");
-        if (invite.state === "revoked")
-          return refusal("ended", "That invite is already withdrawn.");
-        const row = ended(invite, state);
-        return {
-          rows: [],
-          claims: [
-            {
-              kind: "invites",
-              claim: inviteEndClaim(id),
-              row,
-              taken: refusal("ended", "That invite has already been used or withdrawn."),
-            },
-          ],
-          result: { kind: "invite", invite: inviteView(row, state.now) },
-        };
-      }
-      const credential = snapshot.tokens.find((row) => row.id === id);
-      if (credential === undefined) return refusal("not-found", "No token has that id.");
-      if (credential.kind === "bootstrap") {
-        return refusal("home-owner", "Home's own sign-in token cannot be revoked here.");
-      }
-      if (credential.state !== "active") return refusal("ended", "That token is already revoked.");
-      const row = ended(credential, state);
-      return {
-        rows: [{ kind: "credentials", row }],
-        result: { kind: "token", token: tokenView(snapshot, row, state.now) },
-      };
+    }
+    if (grant.id === snapshot.ownerGrant) return refusal("home-owner", HOME_OWNER_REASON);
+    const row = ended(grant, state);
+    // An invite works only while whoever created it may still manage access.
+    const after: AccessSnapshot = {
+      ...snapshot,
+      grants: snapshot.grants.map((other) => (other.id === id ? row : other)),
+    };
+    const invites = mayManageAccess(snapshot, grant.principal, state.now, domains)
+      ? mayManageAccess(after, grant.principal, state.now, domains)
+        ? []
+        : openInvitesBy(snapshot, grant.principal, state)
+      : [];
+    return {
+      rows: [{ kind: "grants", row }],
+      claims: invites,
+      result: {
+        kind: "revoke",
+        revoked: { kind: "grant", grant: grantView(snapshot, row, state.now) },
+      },
+    };
+  }
+  if (kind === "inv") {
+    const invite = snapshot.invites.find((row) => row.id === id);
+    if (invite === undefined) return refusal("not-found", "No invite has that id.");
+    if (invite.state === "consumed") return refusal("ended", "That invite has already been used.");
+    if (invite.state === "revoked") return refusal("ended", "That invite is already withdrawn.");
+    const row = ended(invite, state);
+    return {
+      rows: [],
+      claims: [
+        {
+          kind: "invites",
+          claim: inviteEndClaim(id),
+          row,
+          taken: refusal("ended", "That invite has already been used or withdrawn."),
+        },
+      ],
+      result: { kind: "revoke", revoked: { kind: "invite", invite: inviteView(row, state.now) } },
+    };
+  }
+  const credential = snapshot.tokens.find((row) => row.id === id);
+  if (credential === undefined) return refusal("not-found", "No token has that id.");
+  if (credential.kind === "bootstrap") {
+    return refusal("home-owner", "Home's own sign-in token cannot be revoked here.");
+  }
+  if (credential.state !== "active") return refusal("ended", "That token is already revoked.");
+  const row = ended(credential, state);
+  return {
+    rows: [{ kind: "credentials", row }],
+    result: {
+      kind: "revoke",
+      revoked: { kind: "token", token: tokenView(snapshot, row, state.now) },
     },
-    { projections: kind !== "inv" },
-  );
+  };
 }
+
+function planRemoval(
+  snapshot: AccessSnapshot,
+  member: string,
+  state: Planning,
+  options: { readonly service: boolean },
+): Change<RevocationResult> | Refusal {
+  const target = resolvePrincipal(snapshot, member);
+  if (isRefusal(target)) return target;
+  if (target.id === snapshot.owner) return refusal("home-owner", HOME_OWNER_REASON);
+  const grants = snapshot.grants.filter(
+    (row) => row.principal === target.id && row.state === "active",
+  );
+  const remaining = liveHomeOwnerGrants(snapshot, state.now).filter(
+    (row) => row.principal !== target.id,
+  );
+  if (remaining.length === 0) {
+    return refusal(
+      "lockout",
+      "This is the last owner of this Home: removing them would lock everyone out.",
+    );
+  }
+  // A service's scoped tokens end with it: the epoch moves in the row that removes it,
+  // planned against the row as it stands now, before the removal.
+  let principalRow: Record<string, unknown> = { ...target, at: state.at, by: state.by };
+  if (options.service || target.kind === "service") {
+    const bumped = scopedEpochBumpRow(target, state);
+    if (isRefusal(bumped)) return bumped;
+    principalRow = { ...bumped.row };
+  }
+  const credentials = snapshot.tokens.filter(
+    (row) => row.principal === target.id && row.state === "active",
+  );
+  const links = snapshot.links.filter((row) => row.principal === target.id);
+  const invites = openInvitesBy(snapshot, target.id, state);
+  const subjects = withNamesOf(snapshot.subjects);
+  delete subjects.principals[target.id];
+  for (const link of links) delete subjects.links[link.id];
+  const rows: PlannedRow[] = [
+    ...grants.map((row) => ({ kind: "grants" as const, row: ended(row, state) })),
+    ...credentials.map((row) => ({ kind: "credentials" as const, row: ended(row, state) })),
+    ...links
+      .filter((row) => row.state === "active")
+      .map((row) => ({ kind: "links" as const, row: ended(row, state) })),
+    { kind: "principals", row: { ...principalRow, state: "removed" } },
+  ];
+  return {
+    rows,
+    claims: invites,
+    subjects: { v: 1, ...subjects },
+    result: {
+      kind: "remove",
+      removed: {
+        principal: target.id,
+        revoked: {
+          grants: grants.length,
+          tokens: credentials.length,
+          links: links.filter((row) => row.state === "active").length,
+          invites: invites.length,
+          devices: 0,
+          sessions: 0,
+        },
+      },
+    },
+  };
+}
+
+export type RevokeResult =
+  | { readonly kind: "grant"; readonly grant: GrantView }
+  | { readonly kind: "invite"; readonly invite: InviteView }
+  | { readonly kind: "token"; readonly token: TokenView };
 
 export type RemoveResult = {
   readonly principal: string;
@@ -887,70 +1141,139 @@ export type RemoveResult = {
     readonly links: number;
     /** Open invites they created, withdrawn with them. */
     readonly invites: number;
+    /** Browsers signed in as them, each signed out. */
+    readonly devices: number;
+    /** Sessions of theirs that were still live, each ended (a tab-only one among them). */
+    readonly sessions: number;
   };
+  /**
+   * `unavailable` when the access change landed but their devices and sessions could not be
+   * recorded as ended. Their sessions are refused all the same: a session speaks only for
+   * an active member.
+   */
+  readonly signIn?: "unavailable";
 };
+
+/** What one revocation answers: its change's answer, every change it made, and the access revision after. */
+export type Settled<T> = Done<T> & {
+  readonly changes: readonly AccessChange[];
+  /** The access revision once the change landed. */
+  readonly rev: number;
+};
+
+/**
+ * The one mutation every revocation runs: a grant, invite or token by id, or a member or
+ * service with everything it holds, planned by {@link planRevocation} inside one
+ * `runMutation`, so the access rows, a service's scoped-token epoch and the revision land
+ * together under the access lock. Removing a principal then signs out each of its
+ * browsers and ends each of its sessions, tab-only ones included (`member-removed`), in a
+ * second hold of the same lock; the answer says when that could not be recorded.
+ *
+ * First consumers: the handle's `revoke` and `removeMember`, and Home's member removal.
+ */
+export async function settleRevocation(
+  ctx: AccessContext,
+  actor: AccessActor,
+  target: RevocationTarget,
+): Promise<Settled<RevocationResult> | Refusal> {
+  let before: AccessSnapshot | undefined;
+  let after: AccessSnapshot | undefined;
+  const done = await runMutation<RevocationResult>(
+    ctx,
+    actor,
+    (state) => {
+      const snapshot = requireSnapshot(state);
+      const planned = planRevocation(snapshot, target, state, { domains: ctx.domains });
+      if (isRefusal(planned)) return planned;
+      before = snapshot;
+      after = planned.after;
+      return planned.change;
+    },
+    { projections: !("id" in target && parseId(target.id)?.prefix === "inv") },
+  );
+  if (!done.ok) return done;
+  const changes: AccessChange[] =
+    before !== undefined && after !== undefined ? [...diffAccess(before, after)] : [];
+  if (done.result.kind !== "remove") return { ...done, changes, rev: done.epoch };
+  const ended = await endSignIns(ctx, done.result.removed.principal, actor.principal);
+  for (const device of ended.devices) {
+    changes.push({ kind: "device.revoked", device, principal: done.result.removed.principal });
+  }
+  const removed: RemoveResult = {
+    ...done.result.removed,
+    revoked: {
+      ...done.result.removed.revoked,
+      devices: ended.devices.length,
+      sessions: ended.sessions,
+    },
+    ...(ended.ok ? {} : { signIn: "unavailable" as const }),
+  };
+  return { ...done, result: { kind: "remove", removed }, changes, rev: done.epoch };
+}
+
+/** Sign out each active browser of a removed principal and end each of its live sessions. */
+async function endSignIns(
+  ctx: AccessContext,
+  principal: string,
+  by: string,
+): Promise<{
+  readonly ok: boolean;
+  readonly devices: readonly string[];
+  readonly sessions: number;
+}> {
+  const fold = foldSignIn(ctx.root);
+  if (!fold.ok) return { ok: false, devices: [], sessions: 0 };
+  const at = new Date(ctx.now()).toISOString();
+  const devices = [...fold.devices.values()].filter(
+    (row) => row.principal === principal && row.state === "active",
+  );
+  const sessions = [...fold.sessions.values()].filter(
+    (row) => row.principal === principal && row.state === "active",
+  );
+  if (devices.length === 0 && sessions.length === 0) return { ok: true, devices: [], sessions: 0 };
+  const rows: SignInRowWrite[] = [
+    ...devices.map((row) => ({
+      kind: "devices" as const,
+      row: { ...row, state: "revoked", revokedAt: at, at, by } satisfies DeviceRow,
+    })),
+    ...sessions.map((row) => ({
+      kind: "sessions" as const,
+      row: {
+        ...row,
+        state: "ended",
+        endedAt: at,
+        reason: "member-removed",
+        at,
+        by,
+      } satisfies SessionRow,
+    })),
+  ];
+  const written = await appendSignInRows(ctx.root, rows, { moveRevision: false, now: ctx.now });
+  return written.ok
+    ? { ok: true, devices: devices.map((row) => row.id), sessions: sessions.length }
+    : { ok: false, devices: [], sessions: 0 };
+}
+
+async function revokeById(
+  ctx: AccessContext,
+  actor: AccessActor,
+  id: string,
+): Promise<Settled<RevokeResult> | Refusal> {
+  const done = await settleRevocation(ctx, actor, { id });
+  if (!done.ok) return done;
+  if (done.result.kind !== "revoke") throw new Error("access-control: a revoke removed someone");
+  return { ...done, result: done.result.revoked };
+}
 
 async function removeMember(
   ctx: AccessContext,
   actor: AccessActor,
   member: string,
-): Promise<Done<RemoveResult> | Refusal> {
-  return runMutation<RemoveResult>(
-    ctx,
-    actor,
-    (state) => {
-      const snapshot = requireSnapshot(state);
-      const target = resolvePrincipal(snapshot, member);
-      if (isRefusal(target)) return target;
-      if (target.id === snapshot.owner) return refusal("home-owner", HOME_OWNER_REASON);
-      const grants = snapshot.grants.filter(
-        (row) => row.principal === target.id && row.state === "active",
-      );
-      const remaining = liveHomeOwnerGrants(snapshot, state.now).filter(
-        (row) => row.principal !== target.id,
-      );
-      if (remaining.length === 0) {
-        return refusal(
-          "lockout",
-          "This is the last owner of this Home: removing them would lock everyone out.",
-        );
-      }
-      const credentials = snapshot.tokens.filter(
-        (row) => row.principal === target.id && row.state === "active",
-      );
-      const links = snapshot.links.filter((row) => row.principal === target.id);
-      const invites = openInvitesBy(snapshot, target.id, state);
-      const subjects = withNamesOf(snapshot.subjects);
-      delete subjects.principals[target.id];
-      for (const link of links) delete subjects.links[link.id];
-      const rows = [
-        ...grants.map((row) => ({ kind: "grants" as const, row: ended(row, state) })),
-        ...credentials.map((row) => ({ kind: "credentials" as const, row: ended(row, state) })),
-        ...links
-          .filter((row) => row.state === "active")
-          .map((row) => ({ kind: "links" as const, row: ended(row, state) })),
-        {
-          kind: "principals" as const,
-          row: { ...target, state: "removed", at: state.at, by: state.by },
-        },
-      ];
-      return {
-        rows,
-        claims: invites,
-        subjects: { v: 1, ...subjects },
-        result: {
-          principal: target.id,
-          revoked: {
-            grants: grants.length,
-            tokens: credentials.length,
-            links: links.filter((row) => row.state === "active").length,
-            invites: invites.length,
-          },
-        },
-      };
-    },
-    { projections: true },
-  );
+): Promise<Settled<RemoveResult> | Refusal> {
+  const done = await settleRevocation(ctx, actor, { member });
+  if (!done.ok) return done;
+  if (done.result.kind !== "remove") throw new Error("access-control: a removal revoked one row");
+  return { ...done, result: done.result.removed };
 }
 
 // ---------------------------------------------------------------------------
@@ -1461,9 +1784,17 @@ export type AccessHandle = {
   createInvite(actor: AccessActor, input: InviteInput): Promise<Done<InviteResult> | Refusal>;
   grant(actor: AccessActor, input: GrantInput): Promise<Done<GrantResult> | Refusal>;
   /** Revoke a grant, an invite or a service token by id. */
-  revoke(actor: AccessActor, id: string): Promise<Done<RevokeResult> | Refusal>;
-  /** Remove a member or service: every grant, token and link, and their names. */
-  removeMember(actor: AccessActor, member: string): Promise<Done<RemoveResult> | Refusal>;
+  revoke(actor: AccessActor, id: string): Promise<Settled<RevokeResult> | Refusal>;
+  /**
+   * Remove a member or service: every grant, token and link, their names, and every way
+   * they are signed in.
+   */
+  removeMember(actor: AccessActor, member: string): Promise<Settled<RemoveResult> | Refusal>;
+  /** Any revocation, by id or by member or service: {@link settleRevocation}. */
+  settleRevocation(
+    actor: AccessActor,
+    target: RevocationTarget,
+  ): Promise<Settled<RevocationResult> | Refusal>;
   link(actor: AccessActor, input: LinkInput): Promise<Done<LinkResult> | Refusal>;
   unlink(actor: AccessActor, ref: string): Promise<Done<{ readonly link: LinkView }> | Refusal>;
   mintServiceToken(actor: AccessActor, input: MintInput): Promise<Done<MintResult> | Refusal>;
@@ -1493,6 +1824,7 @@ export function openAccess(hangarRoot: string, options: OpenAccessOptions = {}):
     grant: (actor, input) => grantRole(ctx, actor, input),
     revoke: (actor, id) => revokeById(ctx, actor, id),
     removeMember: (actor, member) => removeMember(ctx, actor, member),
+    settleRevocation: (actor, target) => settleRevocation(ctx, actor, target),
     link: (actor, input) => linkSubject(ctx, actor, input),
     unlink: (actor, ref) => unlinkSubject(ctx, actor, ref),
     mintServiceToken: (actor, input) => mintServiceToken(ctx, actor, input),

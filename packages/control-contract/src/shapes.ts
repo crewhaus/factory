@@ -5,7 +5,7 @@ import type { WorkCreateSpec } from "./areas/runtime-work.js";
  * build when the two disagree on a field.
  *
  * Field names survive Hangar's masker, which redacts by key name: `environment`,
- * `dedupeRef`, `credentialRef`, `prefixHint`, `signIn` and `deviceJwk`, never `env`,
+ * `dedupeRef`, `credentialRef`, `sessionRef`, `prefixHint`, `signIn` and `deviceJwk`, never `env`,
  * `…Key`, `…Token`, `auth` or `publicKey`.
  *
  * Actor fields hold bare stored actors: a `prn_`, `local:#<digest>` or `sys:` id,
@@ -102,6 +102,10 @@ export type RunCreateRequest = {
   readonly admission?: "reject" | "queue";
   /** A work item of this harness (`<hrn>/work/<wi>` or `wi_…`) the run serves, or one to create. */
   readonly work?: string | WorkCreateSpec;
+  /** When the run is interrupted: ask a person (default), or retry it once. */
+  readonly onInterrupt?: "ask" | "retry-once";
+  /** How long a queued run may wait (`30m`, `6h`, `2d`; at most `7d`, `24h` by default). */
+  readonly queueFor?: string;
 };
 
 export type DecisionResolveRequest = {
@@ -221,6 +225,10 @@ export type Run = {
   readonly continues?: string;
   readonly continuedIn?: string;
   readonly attemptOf?: string;
+  /** On a queued row: what happens when the run is interrupted. */
+  readonly onInterrupt?: "ask" | "retry-once";
+  /** On a queued row: when a run still queued then is cancelled instead of started. */
+  readonly queuedUntil?: string;
   readonly resumeScope?: string;
   readonly mode?: string;
   /** A keyed digest of the subject: a run row is append-only and never holds the person. */
@@ -236,6 +244,10 @@ export type Run = {
   readonly by?: string;
   /** The managed tenant the run serves: rows of one tenant are read apart from another's. */
   readonly tenant?: string;
+  /** Person refs whose records the run was given: a sensitivity mark, never served. */
+  readonly peopleProjection?: readonly string[];
+  /** Refs of restricted evidence the run read: a sensitivity mark, never served. */
+  readonly restrictedEvidence?: readonly string[];
 };
 
 export type RunCreated = {
@@ -493,6 +505,61 @@ export type InviteAccepted =
       readonly expiresAt: string;
       readonly principal?: string;
     };
+
+/** Revoking a grant, a token or a device: also stop runs the revoked access started. */
+export type RevokeRequest = { readonly stopRunning?: boolean };
+
+/** Removing a member or service: also stop runs they started. */
+export type MemberRemoveRequest = { readonly stopRunning?: boolean };
+
+/** A grant, invite or token id, or a member or service's `prn_`. */
+export type RevocationPreviewRequest = { readonly target: string };
+
+/** What revoking would settle, read without a write. */
+export type RevocationPreview = {
+  /** Queued runs that would be cancelled. */
+  readonly queuedRuns: number;
+  /** Accepted commands that would be refused. */
+  readonly acceptedCommands: number;
+  /** Approvals given and not yet used that would be asked again. */
+  readonly unusedGrants: number;
+  /** Device sign-ins allowed and not yet collected that would be denied. */
+  readonly deviceRequests: number;
+  readonly runningRuns: readonly { readonly harness: string; readonly run: string }[];
+  readonly standingRules: readonly { readonly harness: string; readonly rule: string }[];
+  /** Harnesses whose records could not be read. */
+  readonly unknown: readonly string[];
+};
+
+/** What a revocation settled, counted from its receipt's effects. */
+export type RevocationSettled = {
+  readonly queuedRuns: number;
+  readonly acceptedCommands: number;
+  readonly unusedGrants: number;
+  /** Runs still running, left as they are. */
+  readonly runningRuns: number;
+  /** Runs asked to stop. */
+  readonly stoppedRuns: number;
+  /** Standing rules the member made, kept for review. */
+  readonly standingRules: number;
+  /** Harnesses whose records could not be read. */
+  readonly unknown: number;
+};
+
+/** A member or service removed: every count is read from the one receipt. */
+export type MemberRemoved = {
+  readonly principal: string;
+  readonly revoked: {
+    readonly grants: number;
+    readonly tokens: number;
+    readonly links: number;
+    readonly invites: number;
+    readonly devices: number;
+    readonly sessions: number;
+  };
+  readonly settled: RevocationSettled;
+  readonly receipt: CommandReceipt;
+};
 
 // ---------------------------------------------------------------------------
 // Signing in a device with a short code

@@ -5,7 +5,14 @@
  * the page the CLI prints is the page Home's API answers, byte for byte.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AREA_MODULES, COMMAND_KINDS, OPERATIONS, mintId } from "@crewhaus/control-contract";
@@ -28,6 +35,7 @@ import {
   delegatedRollbackExecutor,
   wireControl,
 } from "@crewhaus/control-service";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { CLI_FAMILY, runDelegationsCommand } from "./delegations-cmd";
 
 const HRN = "hrn_00000000000000d1";
@@ -337,5 +345,21 @@ describe("crewhaus delegations", () => {
       (await w.run(["pause", mintId("rule"), "--harness", w.harness, "--reason", "because"]))
         .exitCode,
     ).toBe(55);
+  });
+});
+
+describe("every line delegations prints passes one escaping exit", () => {
+  test("a line that echoes a value shows its controls as escapes, as text and as --json", async () => {
+    const w = await world();
+    const named = `support${PLANTED_TEXT}`;
+    for (const argv of [
+      ["list", "--harness", named],
+      ["list", "--harness", named, "--json"],
+    ]) {
+      const out = await w.run(argv);
+      const text = out.lines.join("\n");
+      expect(text).toContain("support");
+      expect(rawMarks(text)).toEqual([...noneRaw]);
+    }
   });
 });

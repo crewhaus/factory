@@ -22,7 +22,7 @@ import {
 import { DELEGATION_ACTIONS } from "./areas/delegation.js";
 import { CONTEXT_CALL_RE, WHY_ACTION_RE } from "./areas/inspection.js";
 import { PLUGIN_NAME_RE } from "./areas/integrations.js";
-import { PERSON_CHANGE_REASONS } from "./areas/quality.js";
+import { CRITERION_ID_RE, PERSON_CHANGE_REASONS } from "./areas/quality.js";
 import { BUDGET_EXTEND_REASONS } from "./areas/runtime-budget.js";
 import { CORRECTION_SCOPES, DECLINE_REASONS } from "./areas/runtime-work.js";
 import type { CliTwin } from "./areas/types.js";
@@ -42,12 +42,12 @@ export type { CliTwin } from "./areas/types.js";
 /** Only the verbs a twin uses. */
 export const CLI_VERBS = deepFreeze({
   harness: ["list", "show"],
-  daemon: ["start", "stop", "restart", "drain", "pause", "resume", "disable", "enable"],
+  daemon: ["start", "stop", "restart", "drain", "pause", "resume", "disable", "enable", "status"],
   approvals: ["show", "grant", "deny", "supersede", "defer", "rules", "revoke"],
   deploy: ["activate", "list", "approve"],
   access: ["members", "tokens", "revoke", "unlink"],
   commands: ["list", "show"],
-  runs: ["list", "show", "cancel", "resume", "inspect"],
+  runs: ["list", "show", "cancel", "resume", "inspect", "retry"],
   people: [
     "init",
     "keys",
@@ -61,9 +61,10 @@ export const CLI_VERBS = deepFreeze({
     "activity",
     "erase",
   ],
-  changes: ["check", "adopt", "decline", "withdraw", "rollback"],
-  datasets: ["holdout"],
-  "eval-report": ["baseline"],
+  changes: ["check", "adopt", "decline", "withdraw", "rollback", "list", "show"],
+  datasets: ["holdout", "list", "uses"],
+  "eval-report": ["baseline", "history", "trends"],
+  criteria: ["list", "show"],
   plugins: ["grants", "revoke"],
   delegations: ["list", "show", "preview", "propose", "pause", "revoke", "apply"],
   permissions: ["classes", "preview"],
@@ -116,8 +117,8 @@ export const CLI_VERBS = deepFreeze({
  * supersede a decision, and `{rule}` a standing rule's id. `{chg}` is a change
  * record's id, `{rev}` a content revision (`sha256:` and 64 hex), `{changeReason}`
  * a reason a person may give to decline or withdraw a change, `{dataset}` a
- * dataset name, `{fraction}` a holdout share above 0 and at most 0.5, and
- * `{evalRun}` an eval run's id. `{usd}` is a raise in dollars, and `{budgetReason}`
+ * dataset name, `{fraction}` a holdout share above 0 and at most 0.5,
+ * `{evalRun}` an eval run's id and `{criterion}` a criterion's id. `{usd}` is a raise in dollars, and `{budgetReason}`
  * one of the reasons a person may give for it.
  *
  * `{grt}`, `{inv}`, `{crd}` and `{lnk}` are a grant's, an invite's, a token's and a
@@ -147,6 +148,9 @@ export const CLI_VERBS = deepFreeze({
  * harness's name for a bound repository, `{scope}` what the harness may do with it,
  * `{repoSlug}` a hosted repository as `owner/name` and `{week}` a weekly report's ISO week.
  *
+ * `{revocationTarget}` is what a revocation names: a grant's, an invite's or a token's id, or a
+ * member's or service's `prn_` id.
+ *
  * `{action}` is a step of a run to explain (`tool:`, `answer:`, `model:` or `turn:` and its
  * 16-hex span id), `{call}` a model call's number or `all`, and `{sess}` a session's id.
  */
@@ -170,6 +174,7 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{dataset}": /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/,
   "{fraction}": /^0?\.(?!0+$)(?:[0-4][0-9]{0,3}|50{0,3})$/,
   "{evalRun}": /^run_[0-9a-f]{16}$/,
+  "{criterion}": CRITERION_ID_RE,
   "{grt}": /^grt_[0-9a-hjkmnp-tv-z]{26}$/,
   "{inv}": /^inv_[0-9a-hjkmnp-tv-z]{26}$/,
   "{crd}": /^crd_[0-9a-hjkmnp-tv-z]{26}$/,
@@ -183,6 +188,7 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{att}": ATTENTION_ID_RE,
   "{attChoice}": new RegExp(`^(?:${ATTENTION_ACT_CHOICES.join("|")})$`),
   "{prn}": /^prn_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{revocationTarget}": /^(?:grt|inv|crd|prn)_[0-9a-hjkmnp-tv-z]{26}$/,
   "{dismissReason}": new RegExp(`^(?:${DISMISS_REASONS.join("|")})$`),
   "{grun}": GRAPH_RUN_ID_RE,
   "{ckpt}": GRAPH_CHECKPOINT_ID_RE,

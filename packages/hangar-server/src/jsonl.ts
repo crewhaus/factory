@@ -70,6 +70,58 @@ export function readTextCapped(
 }
 
 /**
+ * Read at most `maxBytes` from the END of a file, as {@link readTextCapped} reads its
+ * head: only a regular file, an open that never waits, the descriptor's own size. A cut
+ * read drops its first, partial line, so every line it answers is whole. `truncated`
+ * says older lines were left out.
+ */
+export function readTextTail(path: string, maxBytes: number): { text: string; truncated: boolean } {
+  let fd: number;
+  try {
+    fd = openSync(path, READ_NONBLOCK);
+  } catch {
+    return { text: "", truncated: false };
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) return { text: "", truncated: false };
+    const size = stats.size;
+    const take = Math.min(size, maxBytes);
+    const start = size - take;
+    const buf = Buffer.alloc(take);
+    let read = 0;
+    while (read < take) {
+      const got = readSync(fd, buf, read, take - read, start + read);
+      if (got === 0) break;
+      read += got;
+    }
+    const text = buf.subarray(0, read).toString("utf8");
+    if (start === 0) return { text, truncated: false };
+    const firstBreak = text.indexOf("\n");
+    return { text: firstBreak < 0 ? "" : text.slice(firstBreak + 1), truncated: true };
+  } catch {
+    return { text: "", truncated: false };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Parse one JSON document read through {@link readTextCapped}: only a regular file
+ * is read, the open never waits, and a document past `maxBytes` is never parsed
+ * torn. Anything that is not a whole, parseable document reads as `undefined`.
+ */
+export function readJsonCapped(path: string, maxBytes: number = MAX_JSONL_BYTES): unknown {
+  const { text, truncated } = readTextCapped(path, maxBytes);
+  if (truncated || text === "") return undefined;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Parse a JSONL file under both caps ({@link MAX_JSONL_LINES} lines,
  * {@link MAX_JSONL_BYTES} bytes). A byte-cap cut drops the final partial
  * line instead of parsing it torn; genuinely torn lines inside the window

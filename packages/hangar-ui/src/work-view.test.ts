@@ -280,6 +280,49 @@ describe("the feed", () => {
   });
 });
 
+describe("missed scheduled ticks", () => {
+  test("a missed-tick row says what happened and shows the command that runs its lane now", () => {
+    const verb = `crewhaus daemon wake ${HRN} --lane schedule`;
+    const model = feedModel(
+      {
+        freshness: "direct-fold",
+        sections: {
+          scheduled: {
+            items: [
+              {
+                kind: "schedule",
+                id: "schedule",
+                label: "Scheduled work",
+                statusWord: "See the schedule",
+              },
+              {
+                kind: "schedule",
+                id: "not-running:schedule:2026-11-25T14:00:00.000Z",
+                label: "Didn't run Wed 14:00 UTC: the harness wasn't running.",
+                statusWord: "Didn't run",
+                trigger: "schedule",
+                verb,
+                ticks: ["2026-11-25T14:00:00.000Z"],
+              },
+            ],
+            truncated: true,
+            note: { reason: "Only runs since Tue 14:00 UTC were read.", verb: null },
+          },
+        },
+      },
+      HRN,
+    );
+    const group = model.groups.find((g: { id: string }) => g.id === "scheduled");
+    const [header, missed] = group.parts[0].rows;
+    expect(header.twin).toBeUndefined();
+    expect(missed).toMatchObject({ word: "Didn't run", twin: verb });
+    expect(group.note).toEqual({ reason: "Only runs since Tue 14:00 UTC were read.", verb: null });
+    // The row draws its twin, and the group its note in place of the row-count line.
+    expect(SOURCE).toContain("row.twin !== undefined ? twinLine(row.twin) : null");
+    expect(SOURCE).toContain("group.note.reason");
+  });
+});
+
 describe("the item page", () => {
   test("what's asked, done when, and why, with evidence labelled in words and usage unknown never shown as demand", () => {
     const model = itemModel({
@@ -350,7 +393,7 @@ describe("the item page", () => {
         a.twin,
       ]),
     );
-    expect(twins["accept"]).toBe(`crewhaus work accept ${WI} --harness ${HRN}`);
+    expect(twins["accept"]).toBe(`crewhaus work accept ${WI} --expect 1 --harness ${HRN}`);
     expect(twins["decline"]).toBe(
       `crewhaus work decline ${WI} --reason out-of-scope --harness ${HRN}`,
     );
@@ -374,6 +417,37 @@ describe("the item page", () => {
       "needs-evidence",
       "other",
     ]);
+  });
+
+  test("an accept and a reopen name the revision the page showed, and are not offered without one", () => {
+    const all = { "h.run.submit": true, "h.control": true };
+    const accept = actionsFor(item({ state: "proposed", rev: 4 }), all, HRN).find(
+      (a: { id: string }) => a.id === "accept",
+    );
+    expect(accept.twin).toBe(`crewhaus work accept ${WI} --expect 4 --harness ${HRN}`);
+    expect(accept.body).toEqual({ expect: 4 });
+    for (const rev of [undefined, 0, 1.5, "4", null]) {
+      const ids = actionsFor(item({ state: "proposed", rev }), all, HRN).map(
+        (a: { id: string }) => a.id,
+      );
+      expect(`${String(rev)} ${ids.join(",")}`).toBe(`${String(rev)} decline,edit`);
+    }
+    // A reopen names the revision the page showed too, and is not offered without one.
+    const reopen = actionsFor(item({ state: "closed", rev: 4 }), all, HRN).find(
+      (a: { id: string }) => a.id === "reopen",
+    );
+    expect(reopen.twin).toBe(`crewhaus work reopen ${WI} --expect 4 --harness ${HRN}`);
+    expect(reopen.body).toEqual({ expect: 4 });
+    for (const rev of [undefined, 0, 1.5, "4", null]) {
+      const ids = actionsFor(item({ state: "closed", rev }), all, HRN).map(
+        (a: { id: string }) => a.id,
+      );
+      expect(`${String(rev)} ${ids.join(",")}`).toBe(`${String(rev)} `);
+    }
+    // The other moves send no body of their own.
+    for (const a of actionsFor(item({ state: "open", rev: 4 }), all, HRN)) {
+      if (a.id !== "edit") expect(a.body).toBeUndefined();
+    }
   });
 
   test("Move above… is a form with three scopes over the items of the same state", () => {

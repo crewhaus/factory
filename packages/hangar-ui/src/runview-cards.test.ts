@@ -32,10 +32,18 @@ const { fromEnvelope, fromLegacy, MARKER_WORDS } = adapter as {
     type: string,
     env: unknown,
   ): { id: string | null; marker?: string; card: Card; resumeFrom?: string }[];
-  fromLegacy(event: string, data: unknown): { marker?: string; card: Card; costMicros?: number }[];
+  fromLegacy(
+    event: string,
+    data: unknown,
+  ): { marker?: string; card: Card; costMicros?: number; unpriced?: boolean }[];
   MARKER_WORDS: Readonly<Record<string, string>>;
 };
-const { stateOf } = runview as { stateOf(items: unknown[]): string | null };
+type Cost = { micros: number; floor: boolean } | null;
+const { costOf, costText, stateOf } = runview as {
+  costOf(items: unknown[]): Cost;
+  costText(cost: Cost): string;
+  stateOf(items: unknown[]): string | null;
+};
 
 /** The trace union's kinds, read from its source. */
 function traceKinds(): string[] {
@@ -176,6 +184,67 @@ describe("cardFor", () => {
     });
     expect(fmtMicros(1_500_000)).toBe("$1.50");
   });
+
+  test("an accrual marked unpriced reads cost unknown in its card, never its placeholder $0", () => {
+    const unpriced = { kind: "cost_accrual", modelId: "m-1", costUsdMicros: 0, unpriced: true };
+    expect(cardFor(unpriced).meta).toBe("cost unknown");
+    const mixed = { kind: "cost_accrual", costUsdMicros: 2500, unpricedCalls: 2, role: "subagent" };
+    expect(cardFor(mixed).meta).toBe("$0.0025 + unknown");
+    expect(cardFor({ kind: "cost_accrual", costUsdMicros: 2500 }).meta).toBe("$0.0025");
+  });
+});
+
+describe("the run's cost so far", () => {
+  const unpriced = { kind: "cost_accrual", modelId: "m-1", costUsdMicros: 0, unpriced: true };
+  const priced = { kind: "cost_accrual", modelId: "m-2", costUsdMicros: 2500 };
+
+  test("an unpriced accrual is marked unpriced and adds no amount, on replay and on output", () => {
+    const replayed = fromLegacy("replay", { events: [unpriced] });
+    const item = replayed.find((i) => i.card.kind === "cost_accrual");
+    expect(item?.unpriced).toBe(true);
+    expect(item !== undefined && "costMicros" in item).toBe(false);
+    const out = fromLegacy("output", { events: [unpriced] });
+    expect(out[0]?.unpriced).toBe(true);
+    expect(out[0] !== undefined && "costMicros" in out[0]).toBe(false);
+  });
+
+  test("only unpriced calls: the cost is unknown, never $0", () => {
+    const items = fromLegacy("output", { events: [unpriced, unpriced] });
+    expect(costOf(items)).toBeNull();
+    expect(costText(costOf(items))).toBe("cost unknown");
+    expect(costText(costOf([]))).toBe("cost unknown");
+  });
+
+  test("priced and unpriced calls: the amount is a floor", () => {
+    const items = fromLegacy("output", { events: [priced, unpriced] });
+    expect(costOf(items)).toEqual({ micros: 2500, floor: true });
+    expect(costText(costOf(items))).toBe("at least $0.0025 (some cost unknown)");
+    const pricedOnly = fromLegacy("output", { events: [priced] });
+    expect(costOf(pricedOnly)).toEqual({ micros: 2500, floor: false });
+    expect(costText(costOf(pricedOnly))).toBe("$0.0025");
+  });
+
+  test("a priced roll-up that counts unpriced calls is a floor too", () => {
+    const rollup = {
+      kind: "cost_accrual",
+      summary: true,
+      role: "subagent",
+      costUsdMicros: 4000,
+      unpricedCalls: 1,
+    };
+    const items = fromLegacy("output", { events: [rollup] });
+    expect(items[0]?.costMicros).toBe(4000);
+    expect(items[0]?.unpriced).toBe(true);
+    expect(costOf(items)).toEqual({ micros: 4000, floor: true });
+  });
+
+  test("a role-less summary totals lines already drawn and adds nothing", () => {
+    const total = { kind: "cost_accrual", summary: true, costUsdMicros: 9999, unpriced: true };
+    const items = fromLegacy("output", { events: [priced, total] });
+    expect(items[1] !== undefined && "costMicros" in items[1]).toBe(false);
+    expect(items[1] !== undefined && "unpriced" in items[1]).toBe(false);
+    expect(costOf(items)).toEqual({ micros: 2500, floor: false });
+  });
 });
 
 describe("the two streams as one", () => {
@@ -262,5 +331,72 @@ describe("the two streams as one", () => {
       severity: "error",
       sub: "Why: auth",
     });
+  });
+});
+
+describe("when a run has ended", () => {
+  const view = runview as {
+    finished(items: unknown[]): boolean;
+    afterStreamEnd(end: { reason: string; paused?: boolean; items?: unknown[] }): string;
+    TERMINAL_RUN_EVENTS: readonly string[];
+  };
+  const { TERMINAL_RUN_EVENTS: FROM_ADAPTER } = adapter as {
+    TERMINAL_RUN_EVENTS: readonly string[];
+  };
+
+  test("an interrupted run is finished, and its stream's end schedules no reconnect", () => {
+    const interrupted = [
+      ...fromEnvelope("run.started", { id: "c1", payload: {} }),
+      ...fromEnvelope("run.interrupted", { id: "c2", payload: {} }),
+    ];
+    expect(interrupted.at(-1)?.card.title).toBe("Interrupted");
+    expect(view.finished(interrupted)).toBe(true);
+    expect(view.afterStreamEnd({ reason: "ended", items: interrupted })).toBe("stop");
+    const running = fromEnvelope("run.started", { id: "c1", payload: {} });
+    expect(view.finished(running)).toBe(false);
+    expect(view.afterStreamEnd({ reason: "ended", items: running })).toBe("retry");
+    expect(view.afterStreamEnd({ reason: "dropped", items: interrupted })).toBe("retry");
+    expect(view.afterStreamEnd({ reason: "closed", items: running })).toBe("stop");
+    expect(view.afterStreamEnd({ reason: "ended", paused: true, items: running })).toBe("stop");
+    expect(view.afterStreamEnd({ reason: "refused:404", items: running })).toBe("refused");
+    // Words alone never end a run: only a terminal event's card does.
+    expect(view.finished([{ card: { kind: "state", title: "Finished" } }])).toBe(false);
+    for (const type of FROM_ADAPTER) {
+      expect([type, view.finished(fromEnvelope(type, { id: "c9", payload: {} }))]).toEqual([
+        type,
+        true,
+      ]);
+    }
+  });
+
+  test("the terminal events are the run machine's terminal states, and the package export carries them", () => {
+    const core = readFileSync(
+      join(import.meta.dir, "..", "..", "control-contract", "src", "areas", "core.ts"),
+      "utf8",
+    );
+    const run = core.slice(core.indexOf("    run: {"));
+    const terminal = /terminal: \[([^\]]*)\]/.exec(run)?.[1] ?? "";
+    const states = [...terminal.matchAll(/"([a-z-]+)"/g)].map((m) => m[1] as string);
+    expect(states.length).toBeGreaterThan(0);
+    expect([...FROM_ADAPTER].sort()).toEqual(states.map((s) => `run.${s}`).sort());
+    expect(view.TERMINAL_RUN_EVENTS).toBe(FROM_ADAPTER);
+  });
+
+  test("the run view decides its stream's end through afterStreamEnd, with no list of titles", async () => {
+    const source = await Bun.file(new URL("../assets/js/runview/index.js", import.meta.url)).text();
+    const onEnd = source.slice(source.indexOf("onEnd: (reason) => {"));
+    expect(onEnd.indexOf("afterStreamEnd({ reason, paused, items: state.items })")).toBeGreaterThan(
+      -1,
+    );
+    expect(source.includes("FINAL_STATES")).toBe(false);
+    expect(/new Set\(\["Finished"/.test(source)).toBe(false);
+  });
+
+  test("a housekeeping step that errored is a warning; one that ran or was skipped is quiet", () => {
+    expect(cardFor({ kind: "janitor_action", step: "s", status: "error" }).severity).toBe("warn");
+    expect(cardFor({ kind: "janitor_action", step: "s", status: "ok" }).severity).toBe("quiet");
+    expect(cardFor({ kind: "janitor_action", step: "s", status: "skipped" }).severity).toBe(
+      "quiet",
+    );
   });
 });

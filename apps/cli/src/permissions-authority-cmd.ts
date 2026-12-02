@@ -19,7 +19,7 @@ import { AUTHORITY_PRESET_IDS } from "@crewhaus/control-contract";
 import { readAuthority } from "@crewhaus/control-service";
 import { type PermissionRule, loadSettingsRules } from "@crewhaus/permission-engine";
 import { resolveHarnessDir } from "./deploy-activate-cmd";
-import { printable } from "./printable";
+import { displayPattern, jsonOut, printable } from "./printable";
 
 export type AuthorityCmdOptions = {
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -77,7 +77,7 @@ export function permissionsClasses(
   const { dir, registryId } = resolveHarnessDir(flags.get("harness"), options);
   const verb = `crewhaus permissions classes --harness ${registryId ?? dir}`;
   const read = readAuthority(dir, verb);
-  if (flags.has("json")) return { lines: [JSON.stringify(read, null, 2)], exitCode: 0 };
+  if (flags.has("json")) return { lines: [jsonOut(read)], exitCode: 0 };
   const lines: string[] = [];
   if (!read.present) {
     lines.push(read.note);
@@ -102,7 +102,7 @@ export function permissionsClasses(
     );
     for (const c of read.conflicts) {
       lines.push(
-        `Conflict: the setting ${c.setting} decides before the agreement's ${c.agreement} (${c.class}).`,
+        `Conflict: the setting ${displayPattern(c.setting)} decides before the agreement's ${displayPattern(c.agreement)} (${c.class}).`,
       );
     }
   }
@@ -145,18 +145,22 @@ export function permissionsPreview(
       : {}),
     existing: settingsOf(dir),
   });
-  if (flags.has("json")) return { lines: [JSON.stringify(answer, null, 2)], exitCode: 0 };
+  if (flags.has("json")) return { lines: [jsonOut(answer)], exitCode: 0 };
   const lines: string[] = [];
   if (answer.rows.length === 0) {
     lines.push("The agreement creates no permission for the tools this spec carries.");
   }
   for (const row of answer.rows) {
-    lines.push(`${row.rule.type} ${row.rule.pattern}  (${row.class}: ${row.allows})`);
-    for (const o of row.overrides ?? []) lines.push(`  overrides ${o}`);
-    for (const o of row.overriddenBy ?? []) lines.push(`  overridden by ${o}`);
+    lines.push(
+      `${row.rule.type} ${displayPattern(row.rule.pattern)}  (${row.class}: ${row.allows})`,
+    );
+    for (const o of row.overrides ?? []) lines.push(`  overrides ${displayPattern(o)}`);
+    for (const o of row.overriddenBy ?? []) lines.push(`  overridden by ${displayPattern(o)}`);
   }
   for (const c of answer.conflicts) {
-    lines.push(`Conflict: the setting ${c.setting} decides before the agreement's ${c.agreement}.`);
+    lines.push(
+      `Conflict: the setting ${displayPattern(c.setting)} decides before the agreement's ${displayPattern(c.agreement)}.`,
+    );
   }
   for (const note of answer.notes) lines.push(note);
   return { lines: lines.map(printable), exitCode: 0 };

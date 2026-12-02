@@ -510,27 +510,74 @@ export function readRunLedger(harnessDir: string): RunLedgerEntry[] {
   return readRunLedgerView(harnessDir).entries;
 }
 
-function foldLedgerText(text: string): RunLedgerEntry[] {
-  const byId = new Map<string, RunLedgerEntry>();
-  for (const line of text.split("\n")) {
-    if (line.trim() === "") continue;
-    let obj: unknown;
-    try {
-      obj = JSON.parse(line);
-    } catch {
-      continue; // torn line — skip it, keep reading
+/**
+ * The whole run ledger, folded as {@link foldLedgerText} folds it, read a chunk at a time
+ * so no more than one chunk and one line are held as text; `undefined` when it cannot be
+ * read whole (it is not a regular file inside the harness, or a read fails).
+ */
+function foldWholeLedger(harnessDir: string): RunLedgerEntry[] | undefined {
+  const opened = openRecordFd(harnessDir, join(runDir(harnessDir), RUN_LEDGER_NAME), true);
+  if (!opened.ok) return undefined;
+  const fold = createLedgerFold();
+  try {
+    const size = opened.stats.size;
+    const decoder = new TextDecoder();
+    const chunk = new Uint8Array(LEDGER_CHUNK_BYTES);
+    let pending = "";
+    for (let at = 0; at < size; ) {
+      const got = readAt(opened.fd, chunk, Math.min(chunk.length, size - at), at);
+      if (got === 0) break;
+      at += got;
+      pending += decoder.decode(chunk.subarray(0, got), { stream: true });
+      const nl = pending.lastIndexOf("\n");
+      if (nl === -1) continue;
+      fold.lines(pending.slice(0, nl));
+      pending = pending.slice(nl + 1);
     }
-    if (typeof obj !== "object" || obj === null) continue;
-    const rec = obj as Record<string, unknown>;
-    const runId = rec["runId"];
-    if (typeof runId !== "string" || runId === "") continue;
-    const prior = byId.get(runId);
-    byId.set(runId, {
-      ...(prior ?? ({ runId } as RunLedgerEntry)),
-      ...(rec as object),
-    } as RunLedgerEntry);
+    fold.lines(pending + decoder.decode());
+    return fold.entries();
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(opened.fd);
   }
-  return [...byId.values()];
+}
+
+function foldLedgerText(text: string): RunLedgerEntry[] {
+  const fold = createLedgerFold();
+  fold.lines(text);
+  return fold.entries();
+}
+
+/** A run ledger fold fed text a block of whole lines at a time. */
+function createLedgerFold(): {
+  lines(text: string): void;
+  entries(): RunLedgerEntry[];
+} {
+  const byId = new Map<string, RunLedgerEntry>();
+  return {
+    lines(text) {
+      for (const line of text.split("\n")) {
+        if (line.trim() === "") continue;
+        let obj: unknown;
+        try {
+          obj = JSON.parse(line);
+        } catch {
+          continue; // torn line — skip it, keep reading
+        }
+        if (typeof obj !== "object" || obj === null) continue;
+        const rec = obj as Record<string, unknown>;
+        const runId = rec["runId"];
+        if (typeof runId !== "string" || runId === "") continue;
+        const prior = byId.get(runId);
+        byId.set(runId, {
+          ...(prior ?? ({ runId } as RunLedgerEntry)),
+          ...(rec as object),
+        } as RunLedgerEntry);
+      }
+    },
+    entries: () => [...byId.values()],
+  };
 }
 
 /** The most recent ledger entries, newest last (file order). */
@@ -616,10 +663,14 @@ export function pruneRuns(
   keepRunIds: readonly string[] = [],
   now: () => number = Date.now,
   probe: LeaseProbe = PUMP_LEASE_PROBE,
+  limits: { readonly ledgerReadMaxBytes?: number } = {},
 ): PruneResult {
   const dir = logsDir(harnessDir);
   if (!existsSync(dir)) return { removedRuns: [], removedBytes: 0, compactedLedger: false };
-  const ledgerView = readRunLedgerView(harnessDir);
+  const ledgerView = readRunLedgerView(
+    harnessDir,
+    limits.ledgerReadMaxBytes ?? RUN_LEDGER_READ_MAX_BYTES,
+  );
   const ledger = ledgerView.entries;
   // Ledger order is authoritative (append order = chronological); runs with
   // captured files but no ledger entry sort first (older/orphaned).
@@ -694,14 +745,13 @@ export function pruneRuns(
   }
 
   let compactedLedger = false;
-  // A ledger read only in part is never rewritten from that part.
-  if (
-    evict.length > 0 &&
-    !ledgerView.truncated &&
-    ledger.length > policy.runs * LEDGER_COMPACT_FACTOR
-  ) {
+  // The ledger is rewritten from all of it: a ledger larger than one read is folded whole,
+  // a chunk at a time, never from the part a read takes.
+  const whole =
+    evict.length === 0 ? undefined : ledgerView.truncated ? foldWholeLedger(harnessDir) : ledger;
+  if (whole !== undefined && whole.length > policy.runs * LEDGER_COMPACT_FACTOR) {
     const evicted = new Set(evict);
-    const kept = ledger.filter((e) => !evicted.has(e.runId));
+    const kept = whole.filter((e) => !evicted.has(e.runId));
     atomicWrite(
       join(runDir(harnessDir), RUN_LEDGER_NAME),
       kept.map((e) => `${JSON.stringify(e)}\n`).join(""),

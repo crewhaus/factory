@@ -4,11 +4,21 @@ import { a11ySelfTest } from "./a11y-self-test.journey";
 import { axeGate } from "./axe-gate.journey";
 import { axeStates } from "./axe-states.journey";
 import { benchDryRun } from "./bench-dry-run.journey";
+import { budgetRaise } from "./budget-raise.journey";
 import { cliBoot } from "./cli-boot.journey";
 import { crashAfterPrCreated } from "./crash-after-pr-created.journey";
 import { crawl } from "./crawl.journey";
 import { deepLinks } from "./deep-links.journey";
 import { exportJourney } from "./export.journey";
+import { inspectChannelRun } from "./inspect-channel-run.journey";
+import { inspectContext } from "./inspect-context.journey";
+import { inspectEvalProof } from "./inspect-eval-proof.journey";
+import { inspectGaps } from "./inspect-gaps.journey";
+import { inspectLarge } from "./inspect-large.journey";
+import { inspectReplay } from "./inspect-replay.journey";
+import { inspectRoles } from "./inspect-roles.journey";
+import { inspectWhy } from "./inspect-why.journey";
+import { interruptedRetry } from "./interrupted-retry.journey";
 import { invite } from "./invite.journey";
 import type { Journey } from "./journey";
 import { keyboardTour } from "./keyboard-tour.journey";
@@ -28,6 +38,7 @@ import { specReadOnly } from "./spec-read-only.journey";
 import { stewardDeliversPr } from "./steward-delivers-pr.journey";
 import { thredzProxy } from "./thredz-proxy.journey";
 import { untrustedMarkup } from "./untrusted-markup.journey";
+import { whereItRuns } from "./where-it-runs.journey";
 
 export const JOURNEYS: readonly Journey[] = [
   sessionSelfTest,
@@ -58,4 +69,15 @@ export const JOURNEYS: readonly Journey[] = [
   operatorControls,
   invite,
   roles,
+  budgetRaise,
+  inspectWhy,
+  inspectContext,
+  inspectGaps,
+  inspectReplay,
+  inspectRoles,
+  inspectChannelRun,
+  inspectLarge,
+  inspectEvalProof,
+  interruptedRetry,
+  whereItRuns,
 ];

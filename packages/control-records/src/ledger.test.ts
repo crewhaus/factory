@@ -15,6 +15,7 @@ import {
   _setLedgerSeamsForTest,
   append,
   appendClaim,
+  appendClaimLocked,
   casAppend,
   expireClaim,
   expireClaimHeldBy,
@@ -56,6 +57,36 @@ function lines(path: string): readonly Record<string, unknown>[] {
     .filter((l) => l !== "")
     .map((l) => JSON.parse(l));
 }
+
+describe("appendClaimLocked: a claim under a lock the caller holds", () => {
+  test("one held lock covers the claim and the writes after it; a second claim loses", async () => {
+    const root = tempDir();
+    const ledger = runsLedger(root);
+    const answer = await withLedgerLock(ledger, async (lockedAppend) => {
+      const won = await appendClaimLocked(ledger, {
+        claim: "idem/one",
+        record: { id: "x", who: "a" },
+      });
+      // Still under the same lock: the writes that act on winning the claim.
+      const after = lockedAppend({ id: "y", after: "x" });
+      const lost = await appendClaimLocked(ledger, {
+        claim: "idem/one",
+        record: { id: "x", who: "b" },
+      });
+      return { won, after: after.ok, lost };
+    });
+    if ("path" in answer) throw new Error(answer.reason);
+    expect(answer.won).toEqual({ ok: true, won: true, seg: 1 });
+    expect(answer.after).toBe(true);
+    if (!answer.lost.ok || answer.lost.won) throw new Error("the second claim must lose");
+    expect(answer.lost.winner.record).toEqual({ id: "x", who: "a" });
+    expect(answer.lost.repaired).toBeUndefined();
+    expect(lines(segmentPath(ledger, 1))).toEqual([
+      { id: "x", who: "a", claim: "idem/one" },
+      { id: "y", after: "x" },
+    ]);
+  });
+});
 
 describe("one claim winner under an injected lock steal (brief 324)", () => {
   test("A held before its claim: B wins, A loses and repairs nothing", async () => {

@@ -2,8 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDedupStore } from "@crewhaus/durable-state";
+import { durabilityItems } from "@crewhaus/preflight";
+import { mergedSpawnEnv } from "./env-file";
 import {
   DAEMON_ENTRY_TARGETS,
+  DEDUP_STORE_ENV,
   SpawnPlanError,
   buildSpawnEnv,
   buildSpawnPlan,
@@ -24,6 +28,7 @@ import {
   runKindFor,
   runOptionFlags,
   shellQuote,
+  supervisedDedupStore,
 } from "./spawn-contracts";
 
 const roots: string[] = [];
@@ -924,5 +929,59 @@ describe("isInside", () => {
     expect(isInside("/a/b", "/a/b")).toBe(true);
     expect(isInside("/a/b", "/a/bc")).toBe(false);
     expect(isInside("/a/b", "/a/b/../c")).toBe(false);
+  });
+});
+
+describe("a supervised channel daemon keeps its webhook dedupe on disk", () => {
+  test("unset, a channel daemon gets a sqlite store inside its harness; a set value wins; other shapes get none", () => {
+    const dir = tempHarness();
+    const channel = buildSpawnEnv({ harnessRoot: dir, processEnv: {}, target: "channel" });
+    expect(channel.env[DEDUP_STORE_ENV]).toBe(
+      `sqlite:${join(dir, ".crewhaus", "run", "dedup.sqlite")}`,
+    );
+    expect(supervisedDedupStore(dir)).toBe(channel.env[DEDUP_STORE_ENV] as string);
+    const fromProcess = buildSpawnEnv({
+      harnessRoot: dir,
+      processEnv: { [DEDUP_STORE_ENV]: "memory" },
+      target: "channel",
+    });
+    expect(fromProcess.env[DEDUP_STORE_ENV]).toBe("memory");
+    const fileDir = tempHarness({ env: `${DEDUP_STORE_ENV}=sqlite:/var/lib/bot/dedup.sqlite\n` });
+    const fromFile = buildSpawnEnv({ harnessRoot: fileDir, processEnv: {}, target: "channel" });
+    expect(fromFile.env[DEDUP_STORE_ENV]).toBe("sqlite:/var/lib/bot/dedup.sqlite");
+    for (const target of ["managed", "cli", undefined]) {
+      const other = buildSpawnEnv({
+        harnessRoot: dir,
+        processEnv: {},
+        ...(target !== undefined ? { target } : {}),
+      });
+      expect([target, other.env[DEDUP_STORE_ENV]]).toEqual([target, undefined]);
+    }
+  });
+
+  test("the start gate's record is the daemon's, so preflight raises no dedupe warning for it", async () => {
+    const dir = tempHarness();
+    const merged = mergedSpawnEnv({}, dir, "channel").env;
+    expect(merged[DEDUP_STORE_ENV]).toBe(supervisedDedupStore(dir));
+    expect(mergedSpawnEnv({}, dir).env[DEDUP_STORE_ENV]).toBeUndefined();
+    const items = durabilityItems(
+      { target: "channel", hasBudgetBlock: true, liveProviderCredentials: false } as never,
+      merged as never,
+    );
+    expect(items.map((item) => item.id)).not.toContain("durability.dedup-store");
+  });
+
+  test("a redelivered webhook id is answered once across a restart", async () => {
+    const dir = tempHarness();
+    mkdirSync(join(dir, ".crewhaus", "run"), { recursive: true });
+    // The expression the daemon evaluates, over the environment its manager gives it.
+    const storeSpec = (env: Record<string, string>) => env[DEDUP_STORE_ENV] ?? "memory";
+    const env = buildSpawnEnv({ harnessRoot: dir, processEnv: {}, target: "channel" }).env;
+    const first = createDedupStore(storeSpec(env));
+    expect(await first.remember("evt_1")).toBe(false);
+    await first.close();
+    const restarted = createDedupStore(storeSpec(env));
+    expect(await restarted.remember("evt_1")).toBe(true);
+    await restarted.close();
   });
 });

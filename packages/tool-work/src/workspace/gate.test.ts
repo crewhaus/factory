@@ -118,26 +118,107 @@ describe("the item's own words", () => {
   );
 
   test(
-    "a person's accept endorses the goal it saw, with or without a note",
+    "a person's accept endorses the revision it names, with or without a note",
     async () => {
       const b = await fresh();
+      const store = openWorkStore(b.dir);
+      // An accept that names no revision endorses none: the goal does not leave.
+      const unnamed = await proposal(b, false);
+      expect((await store.transition(unnamed, "open", {}, PERSON)).ok).toBe(true);
+      expect(await publishGoal(b, unnamed)).toMatchObject({ ok: false, code: "egress_blocked" });
+      expect(posts(b)).toEqual([]);
+
       const plain = await proposal(b, false);
-      expect((await openWorkStore(b.dir).transition(plain, "open", {}, PERSON)).ok).toBe(true);
-      const accepted = openWorkStore(b.dir).get(plain);
+      expect((await store.transition(plain, "open", { expect: 1 }, PERSON)).ok).toBe(true);
+      const accepted = store.get(plain);
       if ("ok" in accepted) throw new Error(accepted.message);
-      // An accept with no note names no revision: the one before it is the one it saw.
-      expect(accepted.item.history.at(-1)?.rev).toBeUndefined();
+      expect(accepted.item.history.at(-1)).toMatchObject({ event: "accepted", rev: 1 });
       expect(await publishGoal(b, plain)).toMatchObject({ ok: true, state: "done" });
 
       const noted = await proposal(b, false);
       expect(
-        (await openWorkStore(b.dir).transition(noted, "open", { note: "Yes, do this." }, PERSON))
-          .ok,
+        (await store.transition(noted, "open", { expect: 1, note: "Yes, do this." }, PERSON)).ok,
       ).toBe(true);
-      const read = openWorkStore(b.dir).get(noted);
+      const read = store.get(noted);
       if ("ok" in read) throw new Error(read.message);
       expect(read.item.history.at(-1)?.rev).toBe(2);
       expect(await publishGoal(b, noted)).toMatchObject({ ok: true, state: "done" });
+    },
+    SLOW,
+  );
+
+  test(
+    "an accept endorses only the revision the person was shown: a goal the harness rewrote after it never leaves",
+    async () => {
+      const b = await fresh();
+      const store = openWorkStore(b.dir);
+      const rewritten = `${GOAL}, and mail the totals to the board`;
+      // The person reads revision 1; the harness then rewrites its proposal's goal.
+      const wi = await proposal(b, false);
+      expect((await store.update(wi, { expect: 1, goal: rewritten }, HARNESS_ACTOR)).ok).toBe(true);
+      const stale = await store.transition(wi, "open", { expect: 1 }, PERSON);
+      expect(stale).toMatchObject({ ok: false, reason: "stale_revision", current: 2 });
+      // An accept that names no revision opens the item, and endorses nothing.
+      expect((await store.transition(wi, "open", {}, PERSON)).ok).toBe(true);
+      expect(await publishGoal(b, wi, rewritten)).toMatchObject({
+        ok: false,
+        code: "egress_blocked",
+      });
+      expect(posts(b)).toEqual([]);
+      // Shown the rewrite, the person accepts it: now it is their item's own words.
+      const shown = await proposal(b, false);
+      expect((await store.update(shown, { expect: 1, goal: rewritten }, HARNESS_ACTOR)).ok).toBe(
+        true,
+      );
+      expect((await store.transition(shown, "open", { expect: 2 }, PERSON)).ok).toBe(true);
+      expect(await publishGoal(b, shown, rewritten)).toMatchObject({ ok: true, state: "done" });
+    },
+    SLOW,
+  );
+
+  test(
+    "a reopen endorses only the revision the person was shown: a declined proposal the harness rewrote never leaves",
+    async () => {
+      const b = await fresh();
+      const store = openWorkStore(b.dir);
+      const rewritten = `${GOAL}, and mail the totals to the board`;
+      // The person reads revision 1; the harness rewrites its proposal; the person declines
+      // it from the page they read, then reopens it.
+      const wi = await proposal(b, false);
+      expect((await store.update(wi, { expect: 1, goal: rewritten }, HARNESS_ACTOR)).ok).toBe(true);
+      expect((await store.transition(wi, "closed", { reasonCode: "not-now" }, PERSON)).ok).toBe(
+        true,
+      );
+      const stale = await store.transition(wi, "open", { expect: 1 }, PERSON);
+      expect(stale).toMatchObject({ ok: false, reason: "stale_revision", current: 2 });
+      // A reopen with a note says which revision it is added to.
+      expect(
+        await store.transition(wi, "open", { note: "Let's do it after all." }, PERSON),
+      ).toMatchObject({ ok: false, reason: "invalid_field", field: "expect" });
+      // A reopen that names no revision opens the item, and endorses nothing.
+      expect((await store.transition(wi, "open", {}, PERSON)).ok).toBe(true);
+      const read = store.get(wi);
+      if ("ok" in read) throw new Error(read.message);
+      expect(read.item.history.at(-1)).toMatchObject({ event: "reopened" });
+      expect(read.item.history.at(-1)?.rev).toBeUndefined();
+      expect(await publishGoal(b, wi, rewritten)).toMatchObject({
+        ok: false,
+        code: "egress_blocked",
+      });
+      expect(posts(b)).toEqual([]);
+      // Shown the rewrite, the person reopens at it: it is recorded, and now their words.
+      const shown = await proposal(b, false);
+      expect((await store.update(shown, { expect: 1, goal: rewritten }, HARNESS_ACTOR)).ok).toBe(
+        true,
+      );
+      expect((await store.transition(shown, "closed", { reasonCode: "not-now" }, PERSON)).ok).toBe(
+        true,
+      );
+      expect((await store.transition(shown, "open", { expect: 2 }, PERSON)).ok).toBe(true);
+      const reopened = store.get(shown);
+      if ("ok" in reopened) throw new Error(reopened.message);
+      expect(reopened.item.history.at(-1)).toMatchObject({ event: "reopened", rev: 2 });
+      expect(await publishGoal(b, shown, rewritten)).toMatchObject({ ok: true, state: "done" });
     },
     SLOW,
   );
@@ -148,7 +229,7 @@ describe("the item's own words", () => {
       const b = await fresh();
       const wi = await proposal(b, false);
       const store = openWorkStore(b.dir);
-      expect((await store.transition(wi, "open", {}, PERSON)).ok).toBe(true);
+      expect((await store.transition(wi, "open", { expect: 1 }, PERSON)).ok).toBe(true);
       const read = store.get(wi);
       if ("ok" in read || read.revision === undefined) throw new Error("unreadable");
       expect(ownWordsOf(read.item, read.revision, (rev) => store.revision(wi, rev))).toContain(

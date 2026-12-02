@@ -20,9 +20,15 @@
  * once that period renews, the next stream it opens reads the new one.
  */
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
-import { type CursorSources, EVENT_TAXONOMY, type EventType } from "@crewhaus/control-contract";
+import {
+  BUDGET_EXTEND_REASONS,
+  type CursorSources,
+  EVENT_TAXONOMY,
+  type EventType,
+  isId,
+} from "@crewhaus/control-contract";
 import { type RecordSource, controlPaths, positionsAtEnd, resume } from "@crewhaus/control-records";
 import {
   type BudgetPeriodDef,
@@ -31,6 +37,7 @@ import {
   periodOf,
 } from "@crewhaus/control-records/budget";
 import { declaredBudgetPeriod } from "../budget";
+import { readTextCapped } from "../jsonl";
 import { resolveContained } from "../safety";
 import type { EnvelopeFields, StreamSourceDecl } from "./event-map";
 
@@ -64,12 +71,9 @@ function periodDefOf(harnessDir: string): BudgetPeriodDef | undefined {
   if (cached !== undefined && cached.stamp === stamp) return cached.def;
   let text: string | undefined;
   if (path !== undefined && stamp !== "absent") {
-    try {
-      const read = readFileSync(path, "utf8");
-      text = read.length > SPEC_MAX_BYTES ? undefined : read;
-    } catch {
-      text = undefined;
-    }
+    // Only a regular file is read, and the open never waits.
+    const read = readTextCapped(path, SPEC_MAX_BYTES);
+    text = read.truncated || read.text === "" ? undefined : read.text;
   }
   const def = text === undefined ? undefined : declaredBudgetPeriod(text);
   if (defs.size >= 256) defs.delete(defs.keys().next().value as string);
@@ -266,7 +270,8 @@ function envelope(
     ingestedAt: at,
     harness,
     sensitivity: EVENT_TAXONOMY[type].sensitivity,
-    ...(typeof run === "string" && run !== "" ? { run } : {}),
+    // Only a run id names a run; anything else on the line is left off the envelope.
+    ...(typeof run === "string" && isId("run", run) ? { run } : {}),
     payload,
   };
 }
@@ -296,16 +301,22 @@ export function budgetLineEvent(
     return envelope("budget.exhausted", record, harness, { periodId, reason: "limit_reached" });
   }
   if (record["op"] === "topup" && typeof record["usdMicros"] === "number") {
+    const reasonCode = record["reasonCode"];
     return envelope("budget.extended", record, harness, {
       periodId,
       usdMicros: record["usdMicros"],
-      ...(typeof record["reasonCode"] === "string" ? { reasonCode: record["reasonCode"] } : {}),
+      ...(isBudgetExtendReason(reasonCode) ? { reasonCode } : {}),
     });
   }
   if (record["op"] === "settle" && record["unpriced"] === true) {
     return envelope("budget.unpriced", record, harness, { periodId });
   }
   return undefined;
+}
+
+/** Whether a ledger line's reason is one a raise may carry: only those reach an envelope. */
+function isBudgetExtendReason(value: unknown): value is string {
+  return typeof value === "string" && (BUDGET_EXTEND_REASONS as readonly string[]).includes(value);
 }
 
 /** The budget's source of a harness's stream. */

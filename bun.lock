@@ -762,6 +762,7 @@
         "@crewhaus/spec-patch": "workspace:*",
         "@crewhaus/tool-executor": "workspace:*",
         "@crewhaus/tool-registry-manifest": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
         "@crewhaus/tool-work": "workspace:*",
       },
       "devDependencies": {
@@ -1348,6 +1349,7 @@
       "name": "hangar-e2e",
       "version": "0.0.0",
       "devDependencies": {
+        "@crewhaus/access-control": "workspace:*",
         "@crewhaus/control-contract": "workspace:*",
         "@crewhaus/control-records": "workspace:*",
         "@crewhaus/hangar-server": "workspace:*",
@@ -1394,6 +1396,7 @@
         "@crewhaus/plugin-loader": "workspace:*",
         "@crewhaus/plugin-sdk": "workspace:*",
         "@crewhaus/preflight": "workspace:*",
+        "@crewhaus/quality-service": "workspace:*",
         "@crewhaus/routing-store": "workspace:*",
         "@crewhaus/run-inspect": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
@@ -1413,7 +1416,6 @@
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/eval-runner": "workspace:*",
         "@crewhaus/gateway-server": "workspace:*",
-        "@crewhaus/quality-service": "workspace:*",
         "@crewhaus/runtime-core": "workspace:*",
         "service-fakes": "workspace:*",
       },
@@ -1485,6 +1487,9 @@
         "@crewhaus/harness-inventory": "workspace:*",
         "@crewhaus/ir": "workspace:*",
         "@crewhaus/preflight": "workspace:*",
+      },
+      "devDependencies": {
+        "@crewhaus/durable-state": "workspace:*",
       },
     },
     "packages/helm-chart": {
@@ -1935,6 +1940,7 @@
       "name": "@crewhaus/quality-service",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/audit-log": "workspace:*",
         "@crewhaus/control-contract": "workspace:*",
         "@crewhaus/control-records": "workspace:*",
         "@crewhaus/dataset-ops": "workspace:*",
@@ -2625,6 +2631,7 @@
         "@crewhaus/tool-registry-manifest": "workspace:*",
       },
       "devDependencies": {
+        "@crewhaus/durable-execution": "workspace:*",
         "@crewhaus/gateway-server": "workspace:*",
       },
     },
@@ -4090,6 +4097,7 @@
       "dependencies": {
         "@crewhaus/adapter-anthropic": "workspace:*",
         "@crewhaus/computer-use-driver": "workspace:*",
+        "@crewhaus/cost-tracker": "workspace:*",
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/model-plan": "workspace:*",
         "@crewhaus/model-router": "workspace:*",
@@ -4146,6 +4154,7 @@
         "@crewhaus/continuity-store": "workspace:*",
         "@crewhaus/control-contract": "workspace:*",
         "@crewhaus/control-records": "workspace:*",
+        "@crewhaus/durable-execution": "workspace:*",
         "@crewhaus/egress-classifier": "workspace:*",
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/eval-judge": "workspace:*",
@@ -4163,6 +4172,8 @@
         "zod": "^3.23.8",
       },
       "devDependencies": {
+        "@crewhaus/agent-context-isolation": "workspace:*",
+        "@crewhaus/event-log": "workspace:*",
         "@crewhaus/permission-engine": "workspace:*",
         "@crewhaus/runtime-core": "workspace:*",
         "service-fakes": "workspace:*",

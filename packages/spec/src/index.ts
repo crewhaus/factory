@@ -2866,6 +2866,10 @@ const scheduleJitter = z
   .string()
   .regex(DURATION_REGEX, 'schedule.jitter must be a duration like "30s", "5m", or "500ms"');
 
+const scheduleCatchUp = z.enum(["once", "skip"], {
+  errorMap: () => ({ message: 'schedule.catch_up must be "once" or "skip"' }),
+});
+
 const scheduleCronBlock = z
   .object({
     kind: z.literal("cron"),
@@ -2878,6 +2882,8 @@ const scheduleCronBlock = z
     /** IANA tz name the cron is evaluated in (e.g. "America/New_York"). */
     timezone: z.string().min(1).optional(),
     jitter: scheduleJitter.optional(),
+    /** Ticks missed while the daemon was down: `once` runs one wake at start, `skip` runs none. */
+    catch_up: scheduleCatchUp.optional(),
     instructions: z.string().min(1).optional(),
   })
   .strict();
@@ -2889,6 +2895,7 @@ const scheduleIntervalBlock = z
       .string()
       .regex(DURATION_REGEX, 'schedule.every must be a duration like "6h", "30m", or "60s"'),
     jitter: scheduleJitter.optional(),
+    catch_up: scheduleCatchUp.optional(),
     instructions: z.string().min(1).optional(),
   })
   .strict();

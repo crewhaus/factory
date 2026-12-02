@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AuditKind, openAuditLog } from "@crewhaus/audit-log";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
   DECLARED_AUDIT_KINDS,
   DECLARED_AUDIT_KINDS_COMPLETE,
@@ -662,5 +663,34 @@ describe("notifySecurityDigest", () => {
     await expect(notifySecurityDigest("ftp://x/y", digest())).rejects.toThrow(
       "only supports http(s)",
     );
+  });
+});
+
+describe("the digest's text shows what it read with its controls escaped", () => {
+  test("a planted tool name, reason and injection rule print with their controls escaped", () => {
+    const d = buildSecurityDigest({ rootDir: root, window: window(7), now: () => NOW });
+    const planted = {
+      ...d,
+      justification: {
+        ...d.justification,
+        topDeniedTools: [
+          {
+            toolName: `Bash${PLANTED_TEXT}`,
+            denials: 1,
+            judges: ["judge"],
+            meanConfidence: null,
+            lastReason: PLANTED_TEXT,
+          },
+        ],
+      },
+      sessions: {
+        ...d.sessions,
+        injectionRuleHits: [{ name: `rule${PLANTED_TEXT}`, count: 1 }],
+      },
+    } as typeof d;
+    const text = renderSecurityDigestText(planted).join("\n");
+    expect(text).toContain("Bashstart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(text).toContain("rulestart");
+    expect(rawMarks(text)).toEqual([...noneRaw]);
   });
 });

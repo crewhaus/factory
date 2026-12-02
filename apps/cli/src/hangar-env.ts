@@ -82,3 +82,31 @@ export function dotenvRootRefusal(input: DotenvRootInput): string | undefined {
   }
   return undefined;
 }
+
+/**
+ * The variables whose values the installed service carries from this shell: `CHVM_DIR`
+ * chooses the program the service runs, and `PATH` is written into the unit as it is.
+ */
+export const SERVICE_VARIABLES: readonly string[] = ["CHVM_DIR", "PATH"];
+
+/**
+ * The refusal when a dotenv file in `cwd` defines a variable the installed service would
+ * carry ({@link SERVICE_VARIABLES}), or `undefined`. The line names the file and the
+ * variable. As with Home's directories, the rule is about the file: an exported value
+ * already wins over the file's, so such a line is either dead or the one choosing what
+ * the service runs, and the process cannot tell which (Bun has loaded it by then). Pure
+ * apart from `readFile`.
+ */
+export function serviceDotenvRefusal(input: DotenvRootInput): string | undefined {
+  const readFile = input.readFile ?? readIfThere;
+  for (const name of SERVICE_VARIABLES) {
+    for (const file of DOTENV_FILES) {
+      const text = readFile(join(input.cwd, file));
+      if (text === undefined || !definesVariable(text, name)) continue;
+      return name === "PATH"
+        ? `crewhaus hangar install: PATH is set in ./${file}. The service uses your shell's PATH: remove that line from ./${file}, then run this again.`
+        : `crewhaus hangar install: ${name} is set in ./${file}. The service runs with what your shell sets, so it is read only from your shell: remove it from ./${file} and run \`export ${name}=<value>\` instead.`;
+    }
+  }
+  return undefined;
+}

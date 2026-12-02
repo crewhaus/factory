@@ -344,11 +344,12 @@ describe("a service's scoped epoch", () => {
     expect(await codeOf(home.actor, minted.principal)).toBe("ok");
     expect(home.snapshot().principals.find((p) => p.id === minted.principal)?.scopedEpoch).toBe(2);
 
-    // The epoch survives the service's removal, and a removed service is not bumped.
+    // Removing the service moves the epoch once more, in the row that removes it, and a
+    // removed service is not bumped again.
     ok(await home.access.removeMember(home.actor, minted.principal));
     expect(home.snapshot().principals.find((p) => p.id === minted.principal)).toMatchObject({
       state: "removed",
-      scopedEpoch: 2,
+      scopedEpoch: 3,
     });
     expect(await codeOf(home.actor, minted.principal)).toBe("ended");
   });

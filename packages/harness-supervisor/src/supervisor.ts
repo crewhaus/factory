@@ -639,7 +639,11 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       heldElsewhereSince = undefined;
       if (!heldReported) return;
       heldReported = false;
-      patchRunLedger(options.harnessDir, { runId: id, traceCapture: "captured" });
+      try {
+        patchRunLedger(options.harnessDir, { runId: id, traceCapture: "captured" });
+      } catch (err) {
+        warn(`trace capture for ${id} not recorded: ${toError(err).message}`);
+      }
       return;
     }
     const now = clock.now();
@@ -671,7 +675,11 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       const sid = event["sessionId"];
       if (sessionId === undefined && typeof sid === "string" && sid !== "") {
         sessionId = sid;
-        patchRunLedger(options.harnessDir, { runId, sessionId: sid });
+        try {
+          patchRunLedger(options.harnessDir, { runId, sessionId: sid });
+        } catch (err) {
+          warn(`the session of ${runId} not recorded: ${toError(err).message}`);
+        }
       }
       if (kind === "run_failed") lastRunFailed = event;
     }
@@ -682,7 +690,12 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     if (closed) return;
     pumpTimer = clock.setTimeout(() => {
       pumpTimer = undefined;
-      drainPump();
+      // A pump tick that throws still arms the next one: capture goes on.
+      try {
+        drainPump();
+      } catch (err) {
+        warn(`trace capture for ${runId ?? "a run"} paused for one tick: ${toError(err).message}`);
+      }
       // An ADOPTED run is not ours to await — we never held its exit
       // promise — so the pump tick doubles as its liveness poll.
       // `=== false` and not `!`: an undefined probe means the platform would

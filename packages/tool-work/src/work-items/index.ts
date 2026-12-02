@@ -133,3 +133,22 @@ export {
   readRunStates,
   viewContext,
 } from "./view";
+export {
+  type CaughtUp,
+  type LaneRun,
+  MISSED_TICKS_MAX,
+  MISSED_TICKS_WINDOW_MS,
+  type MissedTick,
+  type MissedTickFold,
+  type MissedTickInput,
+  type MissedTickLabel,
+  type MissedTickRow,
+  type MissedTickSchedule,
+  ON_TIME_MS,
+  type PauseWindow,
+  type ResumeEvent,
+  declaredSchedules,
+  foldMissedTicks,
+  missedTickRows,
+  tickWords,
+} from "./missed-ticks";

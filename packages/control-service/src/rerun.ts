@@ -13,8 +13,16 @@
  * It reads only; the new run's input is classified at `api` where it starts, like any
  * other.
  */
+import { hostname } from "node:os";
 import { join } from "node:path";
-import { controlPaths, readRecordFile } from "@crewhaus/control-records";
+import {
+  type LedgerRecord,
+  controlPaths,
+  publishClaim,
+  readPage,
+  readRecordFile,
+  runsLedger,
+} from "@crewhaus/control-records";
 import { foldSummary, loadRun } from "@crewhaus/run-inspect";
 import type { RunRefusal } from "./runs";
 
@@ -87,4 +95,124 @@ export function rerunInputOf(harnessDir: string, runId: string, opts: RerunOptio
     return { ok: false, refusal: TOO_LARGE };
   }
   return { ok: true, input: asked, source: "seed" };
+}
+
+/** How a run is started again: by a person or a caller naming it (`create-from`), or as a retry. */
+export type RerunMode = "create-from" | "retry";
+
+export type PlannedRerun =
+  | {
+      readonly ok: true;
+      readonly input: string;
+      readonly source: "input-file" | "seed";
+      /** The run's rows, newest first, as far as the ledger's newest lines reach. */
+      readonly rows: readonly LedgerRecord[];
+    }
+  | { readonly ok: false; readonly refusal: RunRefusal };
+
+/** The run ledger lines a rerun reads for one run's rows, newest first. */
+export const RERUN_LEDGER_LINES = 4096;
+
+/** A run's rows among the run ledger's newest lines, newest first. A read. */
+export function runRowsOf(harnessDir: string, runId: string): LedgerRecord[] {
+  const page = readPage(runsLedger(harnessDir), { limit: RERUN_LEDGER_LINES });
+  return page.items.map((item) => item.record).filter((record) => record["id"] === runId);
+}
+
+/** The states a run may be retried from: it ended without finishing its work. */
+export const RETRYABLE_STATES: ReadonlySet<string> = new Set(["interrupted", "failed"]);
+
+/**
+ * The one path every head takes to start a recorded run again. The run must have rows
+ * in this harness (`not_found`). A retry also needs the run to have ended `interrupted`
+ * or `failed` (`conflict`, naming its state and `runs create --from` for any other), and
+ * when its request was not kept it answers `conflict` with the verb that starts new work.
+ * Then the input is {@link rerunInputOf}'s. It reads only.
+ */
+export function planRerun(
+  harnessDir: string,
+  runId: string,
+  opts: RerunOptions & { readonly mode: RerunMode; readonly harness?: string },
+): PlannedRerun {
+  const rows = runRowsOf(harnessDir, runId);
+  const label = opts.harness ?? "<harness>";
+  if (rows.length === 0) {
+    return {
+      ok: false,
+      refusal: { code: "not_found", reason: "run_unknown", message: "No such run here." },
+    };
+  }
+  if (opts.mode === "retry") {
+    const state = String(rows[0]?.["state"] ?? "");
+    if (!RETRYABLE_STATES.has(state)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "conflict",
+          reason: "not_retryable",
+          message: `Only an interrupted or failed run is retried; this one is ${state}. Start it again from its request instead.`,
+          current: state,
+          verb: `crewhaus runs create ${label} --from ${runId}`,
+        },
+      };
+    }
+  }
+  const input = rerunInputOf(harnessDir, runId, opts);
+  if (!input.ok) {
+    if (opts.mode === "retry") {
+      return {
+        ok: false,
+        refusal: {
+          code: "conflict",
+          reason: input.refusal.reason ?? "input_not_kept",
+          message: "This run's request was not kept: start new work.",
+          verb: `crewhaus runs create ${label} --input-file <path>`,
+        },
+      };
+    }
+    return input;
+  }
+  return { ok: true, input: input.input, source: input.source, rows };
+}
+
+export type RetryClaim =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      /** `exists`: a retry of this run already started; the record says which. */
+      readonly code: string;
+      readonly attempt?: string;
+    };
+
+/**
+ * Claim the one retry a run gets: `retry/<run>` on the run ledger, where the `run/<id>`
+ * claims live. The first claim wins; a second answers `exists` with the attempt the first
+ * recorded (`current`), so two retries at once start one run. `record` names the command
+ * and who asked, or why nothing started (`skipped`).
+ */
+export function claimRetry(
+  harnessDir: string,
+  runId: string,
+  record: Readonly<Record<string, unknown>>,
+): RetryClaim {
+  const claimed = publishClaim(runsLedger(harnessDir), `retry/${runId}`, {
+    pid: process.pid,
+    host: hostname(),
+    ...record,
+  });
+  if (claimed.ok) return { ok: true };
+  if (claimed.code !== "exists") return { ok: false, code: claimed.code };
+  const attempt = runRowsOfAttempt(harnessDir, runId);
+  return { ok: false, code: "exists", ...(attempt !== undefined ? { attempt } : {}) };
+}
+
+/** The run that started again as `runId`'s attempt, when the ledger's newest lines hold it. */
+export function runRowsOfAttempt(harnessDir: string, runId: string): string | undefined {
+  const page = readPage(runsLedger(harnessDir), { limit: RERUN_LEDGER_LINES });
+  for (const item of page.items) {
+    if (item.record["attemptOf"] === runId && typeof item.record["id"] === "string") {
+      return item.record["id"];
+    }
+  }
+  return undefined;
 }

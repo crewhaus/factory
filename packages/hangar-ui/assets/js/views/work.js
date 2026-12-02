@@ -233,7 +233,13 @@ function rowOf(entry, hrn, workspaces) {
     };
   }
   if (entry?.kind === "schedule") {
-    return { ...base, href: hrefHarness(hrn, "work", "schedule") };
+    // A row about ticks shows the command that runs its lane now; Home has no button for it.
+    const twin = typeof entry.verb === "string" && entry.verb !== "" ? entry.verb : null;
+    return {
+      ...base,
+      href: hrefHarness(hrn, "work", "schedule"),
+      ...(twin !== null ? { twin } : {}),
+    };
   }
   return base;
 }
@@ -265,12 +271,20 @@ export function feedModel(feed, hrn, workspaces = []) {
               rows: rows.filter((r) => Array.isArray(g.items) && g.items.includes(r.id)),
             }))
           : [{ heading: null, rows }];
+      const note =
+        typeof section.note?.reason === "string"
+          ? {
+              reason: section.note.reason,
+              verb: typeof section.note.verb === "string" ? section.note.verb : null,
+            }
+          : null;
       groups.push({
         id: group.id,
         heading: group.heading,
         parts,
         empty: null,
         truncated: section.truncated === true,
+        ...(note !== null ? { note } : {}),
       });
       continue;
     }
@@ -416,26 +430,31 @@ export function actionsFor(item, can, hrn) {
   const submit = can?.["h.run.submit"] === true;
   const control = can?.["h.control"] === true;
   const wi = String(item?.id ?? "");
-  const rev = Number.isSafeInteger(item?.rev) ? item.rev : 1;
+  const shown = Number.isSafeInteger(item?.rev) && item.rev >= 1 ? item.rev : null;
+  const rev = shown ?? 1;
   // Each twin spelled whole, so it reads as the command it is.
   const twins = {
-    accept: `crewhaus work accept ${wi} --harness ${hrn}`,
+    accept: `crewhaus work accept ${wi} --expect ${rev} --harness ${hrn}`,
     decline: declineTwin(wi, DECLINE_CHOICES[0].value, hrn),
     start: `crewhaus work start ${wi} --harness ${hrn}`,
     cancel: `crewhaus work cancel ${wi} --harness ${hrn}`,
-    reopen: `crewhaus work reopen ${wi} --harness ${hrn}`,
+    reopen: `crewhaus work reopen ${wi} --expect ${rev} --harness ${hrn}`,
     edit: editTwin(wi, rev, hrn),
   };
   const twin = (verb) => twins[verb];
   const out = [];
   if (item?.state === "proposed" && submit) {
-    out.push({
-      id: "accept",
-      label: "Accept",
-      op: "work.accept",
-      twin: twin("accept"),
-      primary: true,
-    });
+    // An accept endorses the revision this read showed, so it sends that one; without a
+    // revision there is nothing it could name, and no accept is offered.
+    if (shown !== null)
+      out.push({
+        id: "accept",
+        label: "Accept",
+        op: "work.accept",
+        twin: twin("accept"),
+        body: { expect: shown },
+        primary: true,
+      });
     out.push({
       id: "decline",
       label: "Decline",
@@ -455,12 +474,14 @@ export function actionsFor(item, can, hrn) {
     if (control)
       out.push({ id: "cancel", label: "Cancel", op: "work.cancel", twin: twin("cancel") });
   }
-  if (item?.state === "closed" && submit) {
+  // A reopen endorses the revision this read showed too, and is offered only with one.
+  if (item?.state === "closed" && submit && shown !== null) {
     out.push({
       id: "reopen",
       label: "Reopen",
       op: "work.reopen",
       twin: twin("reopen"),
+      body: { expect: shown },
       primary: true,
     });
   }
@@ -571,12 +592,17 @@ function drawGroups(host, model, refresh) {
               row.word !== null ? [" ", statusBadge(row.tone, row.word)] : null,
               row.detail !== null ? el("span", { class: "muted", text: ` · ${row.detail}` }) : null,
               row.primary !== null && row.primary.op !== undefined ? actionButton(row) : null,
+              row.twin !== undefined ? twinLine(row.twin) : null,
             ]),
           ),
         ),
       );
     }
-    if (group.truncated)
+    if (group.note !== undefined) {
+      section.appendChild(el("p", { class: "muted", text: group.note.reason }));
+      const twin = twinLine(group.note.verb);
+      if (twin !== null) section.appendChild(twin);
+    } else if (group.truncated)
       section.appendChild(el("p", { class: "muted", text: "Showing the first hundred." }));
     host.appendChild(section);
   }
@@ -933,7 +959,7 @@ export async function renderWorkItem(root, ctx, wi) {
       button.addEventListener("click", async () => {
         button.disabled = true;
         const done = await createAction(a.op, { params: { ref: `${ctx.id}/work/${wi}` } }).run({
-          body: {},
+          body: a.body ?? {},
         });
         button.disabled = false;
         await after(done, words);

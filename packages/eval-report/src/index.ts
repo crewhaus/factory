@@ -123,6 +123,7 @@ export {
   type ExportRunInput,
   buildExportRows,
   csvCell,
+  formulaSafeCell,
   rowsToCsv,
   rowsToJsonl,
 } from "./export";
@@ -167,6 +168,22 @@ export {
   setBaseline,
   writeBaselines,
 } from "./history";
+// What an agent's tool records about each pin it moved or cleared, and the
+// receipts written for those records afterwards.
+export {
+  BASELINE_MOVES_FILENAME,
+  BASELINE_MOVE_REASONS,
+  BASELINE_MOVE_RECEIPTS_FILENAME,
+  type BaselineMove,
+  type BaselineMoveReceipt,
+  type BaselineMovesRead,
+  appendBaselineMove,
+  appendBaselineMoveReceipt,
+  baselineMoveDigest,
+  baselineMoveOf,
+  readBaselineMoveReceipts,
+  readBaselineMoves,
+} from "./baseline-moves";
 // The one way a run becomes a baseline: every pin path refuses the same runs
 // for the same reasons, through these.
 export {
@@ -182,6 +199,7 @@ export {
   pinFromIndexEntry,
   pinRefusal,
   pinRun,
+  protectedPinChanges,
 } from "./pin";
 // What the console's run and sample views show, read from the records the
 // eval stack really writes.

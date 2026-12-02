@@ -1992,6 +1992,62 @@ describe("the inspector serves and compares only the bytes of the file it checke
     }
   });
 
+  /**
+   * At the approval phase the read's file is freed and another created at its path (on
+   * Linux the new file usually takes the freed inode number at once), or the same file is
+   * rewritten in place to another size. Either way the open file's bytes are not served.
+   */
+  const changeAtApproval = async (how: "replace" | "rewrite") => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const dir = inspectHarness(t);
+      mkdirSync(join(dir, "notes"), { recursive: true });
+      const file = join(dir, "notes", "held.md");
+      const first = ["first", "file", "marker"].join("-");
+      writeFileSync(file, `${first}\n`);
+      const id = await register(t, dir);
+      let inodes: { before: bigint; after: bigint } | undefined;
+      _setInspectOpenHookForTest((resolved, at) => {
+        if (resolved !== file || at !== "before-approval") return;
+        const before = statSync(file, { bigint: true }).ino;
+        if (how === "replace") {
+          rmSync(file, { force: true });
+          writeFileSync(file, "another file, longer than the first one\n");
+        } else {
+          writeFileSync(file, "rewritten in place, to another size\n");
+        }
+        inodes = { before, after: statSync(file, { bigint: true }).ino };
+      });
+      try {
+        const { status, body } = await t.api(
+          `/api/h/${id}/inspect/raw?path=${encodeURIComponent("notes/held.md")}`,
+        );
+        expect(inodes).toBeDefined();
+        expect(JSON.stringify(body)).not.toContain(first);
+        if (status === 200) expect(body["text"] ?? "").toBe("");
+        return inodes as { before: bigint; after: bigint };
+      } finally {
+        _setInspectOpenHookForTest(undefined);
+      }
+    } finally {
+      await t.stop();
+    }
+  };
+
+  test("a file freed and another made at its path before approval is not served as the opened one", async () => {
+    if (process.platform === "win32") return;
+    const inodes = await changeAtApproval("replace");
+    // Recorded, not asserted: the descriptor is held across approval, so the freed inode
+    // cannot be taken; where it could (Linux), only that hold tells the two files apart.
+    console.info(`inode reused: ${inodes.before === inodes.after}`);
+  });
+
+  test("the same file rewritten in place to another size before approval is not the file opened", async () => {
+    if (process.platform === "win32") return;
+    const inodes = await changeAtApproval("rewrite");
+    expect(inodes.after).toBe(inodes.before);
+  });
+
   test("an entry that is a link to nothing outside the harness answers that it is not readable here", async () => {
     if (process.platform === "win32") return;
     const t = bootTestServer({ now: () => NOW });

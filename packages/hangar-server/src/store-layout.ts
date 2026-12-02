@@ -11,12 +11,13 @@
  * Not exported from the package index. Reads only: nothing here creates,
  * rebuilds or rewrites a file.
  */
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { basename, join } from "node:path";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import { SPEC_FILENAMES } from "@crewhaus/harness-supervisor";
 import { SAFE_SEGMENT_RE } from "./constants";
 import { resolveInside } from "./safety";
+import { readSpecFile } from "./spec-read";
 import { scanThredzBlock } from "./thredz";
 
 /** What marks a directory as a wiki store. */
@@ -52,11 +53,8 @@ export function readHarnessSpec(dir: string): string | undefined {
     }
     const path = resolveInside(dir, [name]);
     if (path === undefined) return undefined;
-    try {
-      return readFileSync(path, "utf8");
-    } catch {
-      return undefined;
-    }
+    // A regular file only, never waiting and never torn.
+    return readSpecFile(path);
   }
   return undefined;
 }

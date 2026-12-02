@@ -282,6 +282,10 @@ describe("GET routes change nothing", () => {
         src: mintId("src"),
         name: "app",
         week: "2026-W48",
+        chg: mintId("chg"),
+        criterion: "dates-local",
+        dataset: "cases",
+        grader: "exact",
       };
       const refFor: Readonly<Record<string, string>> = {
         "refs.resolve": `${live.id}/exec/${runId}`,

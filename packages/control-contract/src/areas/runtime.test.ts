@@ -230,6 +230,37 @@ describe("the work schemas", () => {
       }),
     ).toBe(false);
     expect(parse("workUpdateRequest", { note: "no revision" })).toBe(false);
+    // An accept names the revision the person was shown.
+    expect(OPERATIONS.find((o) => o.id === "work.accept")?.request).toBe("workAcceptRequest");
+    expect(parse("workAcceptRequest", {})).toBe(false);
+    expect(parse("workAcceptRequest", { expect: 0 })).toBe(false);
+    expect(parse("workAcceptRequest", { expect: 1.5 })).toBe(false);
+    expect(parse("workAcceptRequest", { expect: 2, note: "Yes." })).toBe(false);
+    expect(parse("workAcceptRequest", { expect: 2 })).toBe(true);
+    // A reopen names the revision the person was shown, as an accept does.
+    expect(OPERATIONS.find((o) => o.id === "work.reopen")?.request).toBe("workReopenRequest");
+    expect(parse("workReopenRequest", {})).toBe(false);
+    expect(parse("workReopenRequest", { expect: 0 })).toBe(false);
+    expect(parse("workReopenRequest", { expect: 3, note: "Again." })).toBe(false);
+    expect(parse("workReopenRequest", { expect: 3 })).toBe(true);
+    expect(
+      parse("workEvidence", {
+        label: "observed",
+        kind: "observed-usage",
+        ref: "session:sess_0123456789abcdef#3",
+        quote: "I copy every row by hand.",
+        note: "Asked for it.",
+      }),
+    ).toBe(true);
+    expect(
+      parse("workEvidence", {
+        label: "observed",
+        kind: "observed-usage",
+        ref: "session:sess_0123456789abcdef#3",
+        quote: "y".repeat(501),
+        note: "Asked for it.",
+      }),
+    ).toBe(false);
     expect(parse("workDeclineRequest", { reason: "because" })).toBe(false);
     expect(parse("workRankRequest", { below: mintId("wi"), scope: "everything" })).toBe(false);
     expect(parse("workAdoptRequest", { source: "continuity-goal:goal-0001" })).toBe(true);

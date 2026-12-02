@@ -8,10 +8,19 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { appendFileSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openAccess } from "@crewhaus/access-control";
-import { decodeCursor, encodeCursor, mintId, mintRunId } from "@crewhaus/control-contract";
+import {
+  EVENT_ID_RE,
+  SEALED_CURSOR_RE,
+  decodeCursor,
+  encodeCursor,
+  mintId,
+  mintRunId,
+} from "@crewhaus/control-contract";
 import { makeSeal } from "@crewhaus/control-contract/http";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import {
+  _setEventIdTapForTest,
+  _setIoTapForTest,
   _setRollBytesForTest,
   append,
   appendFleetChanges,
@@ -19,9 +28,15 @@ import {
   decisionsLedger,
   deploymentsLedger,
   keepFleetSegments,
+  readFleetState,
   runsLedger,
 } from "@crewhaus/control-records";
-import { commandsLedgerOf, projectOnce } from "@crewhaus/control-service";
+import {
+  READ_CAPS,
+  commandsLedgerOf,
+  projectOnce,
+  recordRunSensitivity,
+} from "@crewhaus/control-service";
 import {
   appendRunLedger,
   patchRunLedger,
@@ -32,6 +47,17 @@ import {
 import { approvalsLedger } from "@crewhaus/session-store";
 import { acceptInvite, bearer } from "../__test__/browser";
 import { type V1Home, v1Home } from "../__test__/v1-home";
+import { maskRawText } from "../inspect";
+import { maskDeep } from "../mask";
+import { _takeFleetSkipsForTest, fleetEnvelopeOf } from "./events";
+import { RUN_LOOKUP_LINES } from "./runs";
+import {
+  type CursorSealer,
+  cursorSealer,
+  harnessStreamAad,
+  readStreamCursorKey,
+  runStreamAad,
+} from "./stream-cursor";
 
 let home: V1Home;
 
@@ -44,6 +70,13 @@ afterAll(async () => {
 });
 
 afterEach(() => _setRollBytesForTest(undefined));
+
+/** The sealer of one stream, under the test Home's key: what a test opens a frame id with. */
+async function sealerOf(aad: string): Promise<CursorSealer> {
+  const key = await readStreamCursorKey(home.t.hangarRoot);
+  if (key === undefined) throw new Error("the test Home has no stream cursor key");
+  return cursorSealer(key, aad);
+}
 
 const AT = "2026-11-14T00:00:00.000Z";
 
@@ -240,21 +273,28 @@ describe("a run's stream", () => {
     const h = await home.harness("run-cursor");
     const run = mintRunId();
     row(h.dir, run, "running");
-    const a = encodeCursor({
+    const sealer = await sealerOf(runStreamAad(h.id, run));
+    const a = sealer.seal({ rows: [{ seg: 0, off: 0, tail: "" }] });
+    const b = sealer.seal({ rows: [{ seg: 1, off: 0, tail: "" }] });
+    const plain = encodeCursor({
       v: 1,
       kind: "vector",
       sources: { rows: [{ seg: 0, off: 0, tail: "" }] },
     });
-    const b = encodeCursor({
-      v: 1,
-      kind: "vector",
-      sources: { rows: [{ seg: 1, off: 0, tail: "" }] },
-    });
     const fleet = encodeCursor({ v: 1, kind: "fleet", epoch: 1, seq: 1 });
+    // One character flipped inside the sealed body.
+    const flipAt = a.length - 10;
+    const flipped = `${a.slice(0, flipAt)}${a[flipAt] === "a" ? "b" : "a"}${a.slice(flipAt + 1)}`;
+    const other = (await sealerOf(runStreamAad(h.id, mintRunId()))).seal({
+      rows: [{ seg: 0, off: 0, tail: "" }],
+    });
     for (const [path, headers] of [
       [`/api/v1/runs/${run}/events?after=${a}`, { "last-event-id": b }],
       [`/api/v1/runs/${run}/events?after=garbage`, {}],
       [`/api/v1/runs/${run}/events?after=${fleet}`, {}],
+      [`/api/v1/runs/${run}/events?after=${plain}`, {}],
+      [`/api/v1/runs/${run}/events?after=${flipped}`, {}],
+      [`/api/v1/runs/${run}/events?after=${other}`, {}],
       [`/api/v1/runs/${run}/events`, { "last-event-id": "nope" }],
     ] as const) {
       const res = await home.call("GET", path, { headers });
@@ -306,8 +346,9 @@ describe("a run's stream", () => {
     expect(events(feed.frames())).toEqual(["stream.reset", "run.cancelled"]);
     const payload = feed.frames()[0]?.data["payload"] as Record<string, unknown>;
     expect(payload["reason"]).toBe("diverged");
-    const earliest = decodeCursor(payload["earliest"]);
-    expect(earliest.ok && earliest.cursor.kind).toBe("vector");
+    const sealer = await sealerOf(runStreamAad(h.id, run));
+    expect(sealer.open(String(payload["earliest"]))).toBeDefined();
+    expect(decodeCursor(payload["earliest"]).ok).toBe(false);
     everyFrameParses(feed.frames());
   });
 
@@ -387,7 +428,14 @@ describe("a run's stream", () => {
     const viewer = await home.service("reader-no-content", [h.id]);
     const plain = await open(`/api/v1/runs/${traced}/events`, { secret: viewer.secret });
     await plain.until(() => false, 2000);
-    expect(events(plain.frames())).toEqual(["run.started", "run.succeeded"]);
+    // The lifecycle view: it says first that it reads restricted frames past, then sends the
+    // rows and the trace kinds that hold no free text.
+    expect(events(plain.frames())).toEqual([
+      "stream.gap",
+      "run.started",
+      "run.succeeded",
+      "run.trace",
+    ]);
     const reader = await home.service("reader-content", [h.id], { contentRead: true });
     const full = await open(`/api/v1/runs/${traced}/events`, { secret: reader.secret });
     await full.until(() => false, 2000);
@@ -402,7 +450,9 @@ describe("a run's stream", () => {
     const feed = await open(`/api/v1/runs/${run}/events`);
     await feed.until(() => false, 2000);
     const frames = feed.frames();
-    expect(events(frames)).toEqual(["run.started", "stream.gap"]);
+    // The mark is the run's: every frame about it is withheld from a reader without people access.
+    expect(events(frames)).toEqual(["stream.gap", "stream.gap"]);
+    expect(frames[0]?.data["payload"]).toEqual({ reason: "withheld", hidden: ["people"] });
     expect(frames[1]?.data).toMatchObject({
       type: "stream.gap",
       sensitivity: "internal",
@@ -542,10 +592,9 @@ describe("a harness's stream", () => {
       ].sort(),
     );
     for (const frame of frames) expect(frame.data["harness"]).toBe(h.id);
-    const last = decodeCursor(frames.at(-1)?.id);
-    expect(
-      last.ok && last.cursor.kind === "vector" && Object.keys(last.cursor.sources).sort(),
-    ).toEqual([
+    const last = (await sealerOf(harnessStreamAad(h.id))).open(String(frames.at(-1)?.id));
+    expect(decodeCursor(frames.at(-1)?.id).ok).toBe(false);
+    expect(last !== undefined && Object.keys(last).sort()).toEqual([
       "approvals",
       "attention",
       "budget",
@@ -965,13 +1014,10 @@ describe("a run that moves away from a trace that cannot be read", () => {
     const first = await open(`/api/v1/runs/${run}/events`, {});
     await first.until((f) => f.length >= 1);
     await first.close();
-    const cursor = decodeCursor(first.frames()[0]?.id);
-    if (!cursor.ok || cursor.cursor.kind !== "vector") throw new Error("no vector cursor");
-    const rowsOnly = encodeCursor({
-      v: 1,
-      kind: "vector",
-      sources: { rows: cursor.cursor.sources.rows ?? [] },
-    });
+    const sealer = await sealerOf(runStreamAad(h.id, run));
+    const cursor = sealer.open(String(first.frames()[0]?.id));
+    if (cursor === undefined) throw new Error("no vector cursor");
+    const rowsOnly = sealer.seal({ rows: cursor.rows ?? [] });
     const back = await open(`/api/v1/runs/${run}/events`, {
       headers: { "last-event-id": rowsOnly },
     });
@@ -1153,3 +1199,423 @@ describe.skipIf(process.platform === "win32")(
     }
   },
 );
+
+// ---------------------------------------------------------------------------
+// Event identity, views and what an envelope may carry
+// ---------------------------------------------------------------------------
+
+/** Home's stream from the start of the change log's current epoch. */
+function fleetFromStart(): string {
+  const state = readFleetState(home.t.hangarRoot);
+  const epoch = state.state === "present" ? state.fleet.epoch : 1;
+  return encodeCursor({ v: 1, kind: "fleet", epoch, seq: 0 });
+}
+
+describe("one event, one id", () => {
+  test("a run.started has one eid on the run, harness and fleet streams, and after a rebuild", async () => {
+    const h = await home.harness("eid-one");
+    const root = home.t.hangarRoot;
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    const onHarness = await open(`/api/v1/harnesses/${h.id}/events`);
+    const run = mintRunId();
+    row(h.dir, run, "running");
+    await onHarness.until((f) => f.some((x) => x.event === "run.started"));
+    await onHarness.close();
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    const onFleet = await open(`/api/v1/events?after=${fleetFromStart()}`);
+    await onFleet.until((f) => f.some((x) => x.data["run"] === run));
+    await onFleet.close();
+    const onRun = await open(`/api/v1/runs/${run}/events`);
+    await onRun.until((f) => f.some((x) => x.event === "run.started"));
+    await onRun.close();
+    const eidOf = (frames: Frame[]) =>
+      frames.find((f) => f.event === "run.started" && f.data["run"] === run)?.data["eid"];
+    const eid = eidOf(onRun.frames());
+    expect(EVENT_ID_RE.test(String(eid))).toBe(true);
+    expect(eidOf(onHarness.frames())).toBe(eid);
+    expect(eidOf(onFleet.frames())).toBe(eid);
+    // The read models deleted and rebuilt: the same line has the same id everywhere.
+    rmSync(join(root, "cache", "index"), { recursive: true, force: true });
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    const fromStart = (await sealerOf(harnessStreamAad(h.id))).seal({
+      runs: [{ seg: 1, off: 0, tail: "" }],
+    });
+    const again = await open(`/api/v1/harnesses/${h.id}/events`, {
+      headers: { "last-event-id": fromStart },
+    });
+    await again.until((f) => f.some((x) => x.event === "run.started"));
+    await again.close();
+    expect(eidOf(again.frames())).toBe(eid);
+    // A line replaced at the same offset is another line: another id.
+    const seg = join(h.dir, controlPaths(h.dir).runsDir, "000001.jsonl");
+    writeFileSync(
+      seg,
+      `${JSON.stringify({ id: run, state: "running", at: "2026-11-15T00:00:00.000Z", trigger: { kind: "api" } })}\n`,
+    );
+    const replaced = await open(`/api/v1/runs/${run}/events`);
+    await replaced.until((f) => f.some((x) => x.event === "run.started"));
+    await replaced.close();
+    expect(eidOf(replaced.frames())).not.toBe(eid);
+    expect(EVENT_ID_RE.test(String(eidOf(replaced.frames())))).toBe(true);
+    // An eid is 30 characters of one alphabet: the masker leaves it as it is.
+    expect(maskDeep({ eid })).toEqual({ eid });
+    expect(maskRawText(String(eid))).toBe(String(eid));
+  });
+
+  test("per batch, one digest per line read and one event id per frame sent", async () => {
+    const h = await home.harness("eid-counts");
+    const run = mintRunId();
+    row(h.dir, run, "queued");
+    row(h.dir, mintRunId(), "running");
+    row(h.dir, run, "running");
+    row(h.dir, mintRunId(), "running");
+    row(h.dir, run, "succeeded");
+    let digests = 0;
+    let ids = 0;
+    _setEventIdTapForTest({
+      digest: () => {
+        digests += 1;
+      },
+      eventId: () => {
+        ids += 1;
+      },
+    });
+    try {
+      const feed = await open(`/api/v1/runs/${run}/events`);
+      await feed.until(() => false, 1500);
+      await feed.close();
+      const sent = feed.frames().filter((f) => f.data["eid"] !== undefined);
+      expect(sent).toHaveLength(3);
+      expect(ids).toBe(3);
+      expect(digests).toBe(5);
+    } finally {
+      _setEventIdTapForTest(undefined);
+    }
+  });
+
+  test("resuming a run stream opens no key file and no read model: its cursor is opened in memory", async () => {
+    const h = await home.harness("eid-resume-opens");
+    const run = mintRunId();
+    row(h.dir, run, "running");
+    const first = await open(`/api/v1/runs/${run}/events`);
+    await first.until((f) => f.length >= 1);
+    await first.close();
+    const opened: string[] = [];
+    _setIoTapForTest({ open: (given) => opened.push(given) });
+    try {
+      const again = await open(`/api/v1/runs/${run}/events`, {
+        headers: { "last-event-id": String(first.frames()[0]?.id) },
+      });
+      row(h.dir, run, "succeeded");
+      await again.until((f) => f.some((x) => x.event === "run.succeeded"));
+      await again.close();
+    } finally {
+      _setIoTapForTest(undefined);
+    }
+    expect(opened.length).toBeGreaterThan(0);
+    expect(opened.filter((p) => /keys|stream-cursor|cache[\\/]index[\\/]hrn_/.test(p))).toEqual([]);
+  });
+
+  test("a frame a stream makes about itself carries no eid", async () => {
+    const h = await home.harness("eid-stream-frames");
+    const run = mintRunId();
+    row(h.dir, run, "running");
+    const viewer = await home.service("eid-viewer", [h.id]);
+    const feed = await open(`/api/v1/runs/${run}/events`, { secret: viewer.secret });
+    await feed.until((f) => f.length >= 2);
+    await feed.close();
+    const own = feed.frames().filter((f) => f.event.startsWith("stream."));
+    expect(own.length).toBeGreaterThan(0);
+    for (const frame of own) expect("eid" in frame.data).toBe(false);
+  });
+});
+
+describe("a run stream's views", () => {
+  test("a reader sees the lifecycle view: content-free trace kinds, and once, first, what it reads past", async () => {
+    const h = await home.harness("views");
+    const run = mintRunId();
+    const execution = "run_00000000000000e1";
+    row(h.dir, run, "running", { execution });
+    traceLine(h.dir, execution, { kind: "tool_call_start", runId: run, timestamp: AT });
+    traceLine(h.dir, execution, { kind: "judge_verdict", runId: run, timestamp: AT });
+    row(h.dir, run, "succeeded", { execution });
+    const viewer = await home.service("views-viewer", [h.id]);
+    const feed = await open(`/api/v1/runs/${run}/events`, { secret: viewer.secret });
+    await feed.until(() => false, 2000);
+    const frames = feed.frames();
+    expect(frames[0]?.event).toBe("stream.gap");
+    expect(frames[0]?.data["payload"]).toEqual({ reason: "withheld", hidden: ["restricted"] });
+    expect(frames[0]?.data["eid"]).toBeUndefined();
+    expect(traceKinds(frames)).toEqual(["tool_call_start"]);
+    expect(frames.filter((f) => f.event === "stream.gap")).toHaveLength(1);
+    everyFrameParses(frames);
+    const trace = await home.call("GET", `/api/v1/runs/${run}/events?view=trace`, {
+      secret: viewer.secret,
+    });
+    expect([trace.status, errorReason(trace.body), needs(trace.body)]).toEqual([
+      403,
+      "permission",
+      "h.read.content",
+    ]);
+    const nope = await home.call("GET", `/api/v1/runs/${run}/events?view=nope`);
+    expect([nope.status, errorReason(nope.body)]).toEqual([400, "view"]);
+    const full = await open(`/api/v1/runs/${run}/events`);
+    await full.until(() => false, 2000);
+    expect(events(full.frames())).not.toContain("stream.gap");
+    expect(traceKinds(full.frames())).toEqual(["tool_call_start", "judge_verdict"]);
+  });
+
+  test("free text in a time or a kind never reaches a frame; a time is re-written as an ISO string", async () => {
+    const h = await home.harness("free-text");
+    const run = mintRunId();
+    const execution = "run_00000000000000e2";
+    row(h.dir, run, "running", { execution, failureClass: "rm -rf now" });
+    traceLine(h.dir, execution, { kind: "rm -rf now", runId: run, ts: "next tuesday" });
+    traceLine(h.dir, execution, { kind: "turn_start", runId: run, ts: "next tuesday" });
+    traceLine(h.dir, execution, { kind: "turn_end", runId: run, ts: "2026-11-14T01:02:03Z" });
+    row(h.dir, run, "failed", { execution, failureClass: "rm -rf now" });
+    const feed = await open(`/api/v1/runs/${run}/events`);
+    await feed.until(() => false, 2000);
+    const text = JSON.stringify(feed.frames());
+    expect(text).not.toContain("next tuesday");
+    expect(text).not.toContain("rm -rf now");
+    expect(traceKinds(feed.frames())).toEqual(["turn_start", "turn_end"]);
+    const end = feed.frames().find((f) => traceKinds([f])[0] === "turn_end");
+    expect(end?.data["at"]).toBe("2026-11-14T01:02:03.000Z");
+  });
+
+  test("a scoped token's frame ids are sealed: none decodes as a cursor", async () => {
+    const h = await home.harness("scoped-ids");
+    const run = mintRunId();
+    row(h.dir, run, "running");
+    row(h.dir, run, "succeeded");
+    const svc = await home.service("scoped-ids-svc", [h.id], { contentRead: true });
+    const pair = await makeSeal();
+    const minted = await home.call("POST", "/api/v1/access/scoped-tokens", {
+      body: { refs: [`${h.id}/run/${run}`], acts: ["run.events.read"], seal: pair.seal },
+      secret: svc.secret,
+    });
+    expect(minted.status).toBe(200);
+    const token = await pair.open(minted.body["issued"], "access.scopedTokens.mint");
+    const feed = await open(`/api/v1/runs/${run}/events`, { secret: token });
+    await feed.until(() => false, 1500);
+    expect(feed.frames().length).toBeGreaterThan(0);
+    for (const frame of feed.frames()) {
+      expect(SEALED_CURSOR_RE.test(frame.id)).toBe(true);
+      expect(decodeCursor(frame.id).ok).toBe(false);
+    }
+  });
+});
+
+describe("Home's stream sends envelopes only", () => {
+  test("lines of an unknown type, a type holding a newline and a numeric harness send nothing", async () => {
+    const h = await home.harness("fleet-planted");
+    _takeFleetSkipsForTest();
+    const feed = await open(`/api/v1/events?after=${fleetFromStart()}`);
+    const done = await appendFleetChanges(home.t.hangarRoot, [
+      { v: 1, type: "nope.made-up", at: AT, ingestedAt: AT, harness: h.id },
+      { v: 1, type: "harness.paused\n", at: AT, ingestedAt: AT, harness: h.id },
+      { v: 1, type: "harness.paused", at: AT, ingestedAt: AT, harness: 42 },
+      { v: 1, type: "harness.resumed", at: AT, ingestedAt: AT, harness: h.id, extra: "x" },
+    ]);
+    if (!done.ok) throw new Error(done.reason);
+    await feed.until((f) =>
+      f.some((x) => x.event === "harness.resumed" && x.data["harness"] === h.id),
+    );
+    await feed.close();
+    const mine = feed
+      .frames()
+      .filter((f) => f.data["harness"] === h.id || f.data["harness"] === 42);
+    expect(events(mine)).toEqual(["harness.resumed"]);
+    expect("extra" in (mine[0]?.data ?? {})).toBe(false);
+    expect(EVENT_ID_RE.test(String(mine[0]?.data["eid"]))).toBe(true);
+    expect(_takeFleetSkipsForTest()).toBe(3);
+    expect(fleetEnvelopeOf({ type: "harness.paused", at: "next tuesday" })).toBeUndefined();
+  });
+
+  test("a people-marked run's state change reaches a reader without people access as the withheld gap", async () => {
+    const h = await home.harness("fleet-people");
+    const root = home.t.hangarRoot;
+    const run = mintRunId();
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    row(h.dir, run, "running");
+    expect(
+      await recordRunSensitivity(h.dir, run, {
+        peopleProjection: [`home/person/${mintId("psn")}`],
+      }),
+    ).toEqual({ ok: true });
+    const state = readFleetState(root);
+    const from = encodeCursor({
+      v: 1,
+      kind: "fleet",
+      epoch: state.state === "present" ? state.fleet.epoch : 1,
+      seq: state.state === "present" ? state.fleet.seq : 0,
+    });
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    const feed = await open(`/api/v1/events?after=${from}`);
+    await feed.until((f) => f.length >= 1);
+    await feed.close();
+    expect(feed.frames().some((f) => f.data["run"] === run)).toBe(false);
+    expect(feed.frames()[0]?.data).toMatchObject({
+      type: "stream.gap",
+      payload: { reason: "withheld", hidden: ["people"] },
+    });
+  });
+});
+
+describe("a people mark holds a run's frames back on every stream", () => {
+  const person = () => `home/person/${mintId("psn")}`;
+  const withheld = (frames: Frame[]) =>
+    frames.filter(
+      (f) =>
+        f.event === "stream.gap" &&
+        (f.data["payload"] as Record<string, unknown>)?.["reason"] === "withheld",
+    );
+
+  /** A sealed harness-stream cursor at the ledger's end now, taken from a frame of another run. */
+  async function harnessCursorNow(h: { id: string; dir: string }): Promise<string> {
+    const feed = await open(`/api/v1/harnesses/${h.id}/events`);
+    await feed.until(() => false, 100);
+    const other = mintRunId();
+    row(h.dir, other, "running");
+    await feed.until((f) => f.some((x) => x.data["run"] === other));
+    await feed.close();
+    const frame = feed.frames().find((x) => x.data["run"] === other);
+    if (frame === undefined) throw new Error("the harness stream sent no frame");
+    return frame.id;
+  }
+
+  test("on the harness stream, a marked run's rows read after the mark arrive as the withheld gap", async () => {
+    const h = await home.harness("people-harness-stream");
+    const cursor = await harnessCursorNow(h);
+    const run = mintRunId();
+    row(h.dir, run, "running");
+    expect(await recordRunSensitivity(h.dir, run, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    row(h.dir, run, "succeeded");
+    const feed = await open(`/api/v1/harnesses/${h.id}/events`, {
+      headers: { "last-event-id": cursor },
+    });
+    await feed.until((f) => withheld(f).length >= 2);
+    await feed.close();
+    expect(feed.frames().some((f) => f.data["run"] === run)).toBe(false);
+    expect(withheld(feed.frames())).toHaveLength(2);
+  });
+
+  test("on the harness stream, a run no read model can vouch for is held back as marked", async () => {
+    const h = await home.harness("people-harness-unvouched");
+    row(h.dir, mintRunId(), "succeeded");
+    // More lines than a read folds without a saved projection, and no projection.
+    const lines = Array.from({ length: READ_CAPS.maxLines + 1 }, () =>
+      JSON.stringify({ id: mintRunId(), state: "succeeded", at: AT }),
+    ).join("\n");
+    appendFileSync(join(h.dir, controlPaths(h.dir).runsDir, "000001.jsonl"), `${lines}\n`);
+    // Another run's frame is held back too: the cursor is taken from its gap.
+    const feed0 = await open(`/api/v1/harnesses/${h.id}/events`);
+    await feed0.until(() => false, 100);
+    row(h.dir, mintRunId(), "running");
+    await feed0.until((f) => withheld(f).length >= 1);
+    await feed0.close();
+    expect(feed0.frames().some((f) => f.event.startsWith("run."))).toBe(false);
+    const start = withheld(feed0.frames())[0]?.id;
+    if (start === undefined) throw new Error("the harness stream sent no gap");
+    const run = mintRunId();
+    row(h.dir, run, "running");
+    expect(await recordRunSensitivity(h.dir, run, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    row(h.dir, run, "succeeded");
+    const feed = await open(`/api/v1/harnesses/${h.id}/events`, {
+      headers: { "last-event-id": start },
+    });
+    await feed.until((f) => withheld(f).length >= 2);
+    await feed.close();
+    expect(feed.frames().some((f) => f.data["run"] === run)).toBe(false);
+    expect(withheld(feed.frames())).toHaveLength(2);
+  }, 20_000); // five thousand ledger lines folded per batch; slow on a loaded runner
+
+  test("on the run stream, a mark older than the lines a run is looked up in holds back its first row", async () => {
+    const h = await home.harness("people-run-stream-window");
+    const run = mintRunId();
+    row(h.dir, run, "running");
+    expect(await recordRunSensitivity(h.dir, run, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    row(h.dir, run, "waiting-for-approval");
+    const lines = Array.from({ length: RUN_LOOKUP_LINES + 1 }, () =>
+      JSON.stringify({ id: mintRunId(), state: "succeeded", at: AT }),
+    ).join("\n");
+    appendFileSync(join(h.dir, controlPaths(h.dir).runsDir, "000001.jsonl"), `${lines}\n`);
+    row(h.dir, run, "succeeded");
+    const feed = await open(`/api/v1/runs/${run}/events`);
+    await feed.until(() => false, 1500);
+    await feed.close();
+    expect(feed.frames().some((f) => f.event.startsWith("run."))).toBe(false);
+    expect(withheld(feed.frames()).length).toBeGreaterThanOrEqual(3);
+  }, 20_000); // a thousand ledger lines read by the stream; slow on a loaded runner
+
+  test("a marked run's execution stream holds back the frames its run stream holds back", async () => {
+    const h = await home.harness("people-execution");
+    const execution = "run_00000000000000e7";
+    const run = mintRunId();
+    row(h.dir, run, "running", { execution });
+    expect(await recordRunSensitivity(h.dir, run, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    appendRunLedger(h.dir, { runId: execution, kind: "daemon", argv: ["crewhaus"], startedAt: AT });
+    patchRunLedger(h.dir, { runId: execution, endedAt: AT, exitCode: 0 });
+    traceLine(h.dir, execution, {
+      kind: "turn_end",
+      runId: execution,
+      timestamp: AT,
+      ingestedAt: AT,
+    });
+    row(h.dir, run, "succeeded");
+    const byExecution = await open(`/api/v1/runs/${execution}/events`);
+    await byExecution.until((f) => withheld(f).length >= 3);
+    await byExecution.close();
+    expect(events(byExecution.frames())).toEqual(["stream.gap", "stream.gap", "stream.gap"]);
+    expect(withheld(byExecution.frames())).toHaveLength(3);
+    const byRun = await open(`/api/v1/runs/${run}/events`);
+    await byRun.until((f) => withheld(f).length >= 3);
+    await byRun.close();
+    expect(byRun.frames().some((f) => f.event !== "stream.gap")).toBe(false);
+  });
+
+  test("on Home's stream, a mark written after the run ended still holds back its logged frames", async () => {
+    const h = await home.harness("people-fleet-late");
+    const root = home.t.hangarRoot;
+    const run = mintRunId();
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    const state = readFleetState(root);
+    const from = encodeCursor({
+      v: 1,
+      kind: "fleet",
+      epoch: state.state === "present" ? state.fleet.epoch : 1,
+      seq: state.state === "present" ? state.fleet.seq : 0,
+    });
+    row(h.dir, run, "running");
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    row(h.dir, run, "succeeded");
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    // Logged before the mark, as internal.
+    expect(await recordRunSensitivity(h.dir, run, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    await projectOnce({ hangarRoot: root, harnesses: [h], now: Date.now() });
+    const feed = await open(`/api/v1/events?after=${from}`);
+    await feed.until((f) => withheld(f).length >= 2);
+    await feed.close();
+    expect(feed.frames().some((f) => f.data["run"] === run)).toBe(false);
+    expect(withheld(feed.frames()).length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+function errorReason(body: Record<string, unknown>): unknown {
+  return (body["error"] as Record<string, unknown> | undefined)?.["reason"];
+}
+
+function needs(body: Record<string, unknown>): unknown {
+  return (body["error"] as Record<string, unknown> | undefined)?.["needs"];
+}

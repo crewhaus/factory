@@ -2587,7 +2587,7 @@ export const TOOL_REGISTRY: Readonly<Record<string, RegistryEntry>> = {
     key: "evalBaselinePin",
     name: "EvalBaselinePin",
     description:
-      "Show the pinned baseline run a lineage's regression gate compares against, or move it to another run measured the same way. Use to check what a lineage is being held to — including the case that matters most, a lineage with NO pin, where the gate passes because there is nothing to fail against. A pinned baseline is never removed here and is never moved onto a run measured differently: that re-anchor is a person's, with `crewhaus eval --rebaseline --reason <code>`. The lineage comes from the run's own recorded columns, so pinning can never drop one arm's run onto another arm's key; a partial, budget-aborted run is refused outright; and dryRun runs the same checks and reports the exact pin it would write.",
+      "Show the pinned baseline run a lineage's regression gate compares against, move it to another run measured the same way, or clear it. Use to check what a lineage is being held to — including the case that matters most, a lineage with NO pin, where the gate passes because there is nothing to fail against. A pin moves only onto a run measured like it and never over a protected criterion (a pin that lists one is never cleared here either); a re-anchor across measuring instruments is a person's, with `crewhaus eval --rebaseline --reason <code>`. Each move and clear is recorded with its run, session and reason, and shown in Home's Quality section. The lineage comes from the run's own recorded columns, so pinning can never drop one arm's run onto another arm's key; a partial, budget-aborted run is refused outright; and dryRun runs the same checks and reports the exact pin it would write.",
     readOnly: false,
     destructive: true,
     scope: "internal",
@@ -9425,7 +9425,7 @@ export const TOOL_REGISTRY: Readonly<Record<string, RegistryEntry>> = {
     key: "workPropose",
     name: "WorkPropose",
     description:
-      "Propose work for this harness. A person (or the owner's policy) decides whether it is accepted. Say why it matters (basis) and, for a feature, what happens if nothing is done. Label evidence honestly: observed, reported, or hypothesis — a guess or a simulated reaction is a hypothesis, never a request. Proposing the same source again returns the existing item.",
+      "Propose work for this harness. A person (or the owner's policy) decides whether it is accepted. Say why it matters (basis) and, for a feature, what happens if nothing is done. Label evidence honestly: observed, reported, or hypothesis — a guess or a simulated reaction is a hypothesis, never a request. The owner's policy accepts a feature or a speculative proposal on its own only when observed evidence quotes a person's own message exactly, by session and line, from a conversation a person started that is not this run's. Proposing the same source again returns the existing item.",
     readOnly: false,
     destructive: false,
     scope: "internal",

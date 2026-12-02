@@ -41,6 +41,7 @@ class FormDispatchUnion<T extends readonly [z.ZodTypeAny, z.ZodTypeAny]> extends
 }
 
 type OptionalString = z.ZodOptional<z.ZodString>;
+type OptionalCatchUp = z.ZodOptional<z.ZodEnum<["once", "skip"]>>;
 
 /** The object schemas `index.ts` declares for the two kinds. */
 export type ScheduleCronObject = z.ZodObject<
@@ -49,6 +50,7 @@ export type ScheduleCronObject = z.ZodObject<
     cron: z.ZodString;
     timezone: OptionalString;
     jitter: OptionalString;
+    catch_up: OptionalCatchUp;
     instructions: OptionalString;
   },
   "strict"
@@ -58,6 +60,7 @@ export type ScheduleIntervalObject = z.ZodObject<
     kind: z.ZodLiteral<"interval">;
     every: z.ZodString;
     jitter: OptionalString;
+    catch_up: OptionalCatchUp;
     instructions: OptionalString;
   },
   "strict"

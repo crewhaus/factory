@@ -24,6 +24,7 @@ import {
   bench,
   plainGit,
 } from "../../../packages/tool-work/src/workspace/test-helpers";
+import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { mergeOutcomeLine, runWorkCommand } from "./work-cmd";
 
 const HRN = "hrn_00000000000000e1";
@@ -121,6 +122,17 @@ describe("crewhaus work", () => {
     );
     if (!proposed.ok) throw new Error(proposed.message);
     const p = proposed.item.id;
+    // An accept names the revision the person read.
+    const unnamed = await w.run(["accept", p]);
+    expect(unnamed.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    expect(unnamed.lines.join("\n")).toContain("--expect is required");
+    const notANumber = await w.run(["accept", p, "--expect", "x"]);
+    expect(notANumber.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    expect(notANumber.lines.join("\n")).toContain("--expect is a revision number");
+    const staleAccept = await w.run(["accept", p, "--expect", "2"]);
+    expect(staleAccept.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
+    expect(staleAccept.lines.join("\n")).toContain("revision 1");
+    expect(store.get(p)).toMatchObject({ item: { state: "proposed" } });
     const noReason = await w.run(["decline", p]);
     expect(noReason.exitCode).toBe(EXIT_FOR_ERROR.invalid);
     expect(noReason.lines.join("\n")).toContain("--reason is required");
@@ -130,7 +142,23 @@ describe("crewhaus work", () => {
     const twice = await w.run(["decline", p, "--reason", "not-now"]);
     expect(twice.exitCode).toBe(EXIT_FOR_ERROR.conflict);
     expect(twice.lines[0]).toContain("now: closed");
-    expect((await w.run(["reopen", p])).exitCode).toBe(0);
+    // A reopen names the revision the person read, as an accept does.
+    const unnamedReopen = await w.run(["reopen", p]);
+    expect(unnamedReopen.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    expect(unnamedReopen.lines.join("\n")).toContain("--expect is required");
+    const notARevision = await w.run(["reopen", p, "--expect", "x"]);
+    expect(notARevision.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    expect(notARevision.lines.join("\n")).toContain("--expect is a revision number");
+    const staleReopen = await w.run(["reopen", p, "--expect", "2"]);
+    expect(staleReopen.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
+    expect(staleReopen.lines.join("\n")).toContain("revision 1");
+    expect(store.get(p)).toMatchObject({ item: { state: "closed" } });
+    expect((await w.run(["reopen", p, "--expect", "1"])).exitCode).toBe(0);
+    const reopened = store.get(p);
+    expect("ok" in reopened ? undefined : reopened.item.history.at(-1)).toMatchObject({
+      event: "reopened",
+      rev: 1,
+    });
     const ranked = await w.run(["rank", p, "--above", wi, "--scope", "item"]);
     expect(ranked.exitCode).toBe(0);
     const order = JSON.parse((await w.run(["list", "--json"])).lines.join("\n")) as {
@@ -200,7 +228,9 @@ describe("crewhaus work", () => {
     for (const argv of [
       ["add", "--title", "x"],
       ["accept", wi],
+      ["accept", wi, "--expect", "1"],
       ["decline", wi, "--reason", "other"],
+      ["reopen", wi, "--expect", "1"],
       ["rank", wi, "--above", mintId("wi"), "--scope", "all"],
       ["start", wi],
       ["publish", wi],
@@ -224,7 +254,7 @@ describe("crewhaus work", () => {
       { by: "sys:runtime", via: "tool", role: "harness" },
     );
     if (!proposed.ok) throw new Error(proposed.message);
-    expect((await w.run(["accept", proposed.item.id])).exitCode).toBe(0);
+    expect((await w.run(["accept", proposed.item.id, "--expect", "1"])).exitCode).toBe(0);
     const start = await w.run(["start", proposed.item.id]);
     expect(start.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
     expect(start.lines[0]).toContain("Turn on the Work tools");
@@ -371,6 +401,49 @@ describe("what work merge and work revert say", () => {
     expect(of("revert", "failed", "conflict")).toContain("conflicts with newer work on the base");
     for (const state of ["unknown", "accepted", "running"]) {
       expect(of("merge", state)).toContain("has not confirmed it yet");
+    }
+  });
+});
+
+describe("what a harness proposed prints with its controls escaped", () => {
+  test("work list and work show, as text and as --json", async () => {
+    const w = world();
+    const title = `Tidy \u001b]52;c;Y2xpcA==\u0007 the ${PLANTED.slice(1).join(" ")} notes`;
+    const goal = "Hide \u001b[8mthis\u001b[0m\nsecond line \u202e";
+    const proposed = await openWorkStore(w.harness).propose(
+      {
+        title,
+        goal,
+        acceptance: [`passes \u009b31m ${PLANTED[6]}`],
+        kind: "fix",
+        basis: "speculative",
+      },
+      { by: "sys:runtime", via: "tool", role: "harness" },
+    );
+    if (!proposed.ok) throw new Error(proposed.message);
+    const wi = proposed.item.id;
+
+    const listed = (await w.run(["list", "--state", "all"])).lines.join("\n");
+    expect(rawMarks(listed)).toEqual([...noneRaw]);
+    expect(listed).toContain("Tidy \\u001b]52;c;Y2xpcA==\\u0007 the");
+
+    const shown = await w.run(["show", wi]);
+    const text = shown.lines.join("\n");
+    expect(rawMarks(text)).toEqual([...noneRaw]);
+    expect(text).toContain("Tidy \\u001b]52;c;Y2xpcA==\\u0007 the");
+    expect(text).toContain("Hide \\u001b[8mthis\\u001b[0m");
+    // The goal's own line break still starts its next line.
+    expect(shown.lines).toContain("    second line \\u202e");
+    expect(text).toContain("passes \\u009b31m \\u{e0041}");
+
+    for (const argv of [
+      ["list", "--state", "all", "--json"],
+      ["show", wi, "--json"],
+    ]) {
+      const json = (await w.run(argv)).lines.join("\n");
+      expect(rawMarks(json)).toEqual([...noneRaw]);
+      expect(json).toContain(JSON.stringify(title).slice(1, 6));
+      expect(JSON.stringify(JSON.parse(json))).toContain(JSON.stringify(title).slice(1, -1));
     }
   });
 });

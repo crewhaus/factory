@@ -8,11 +8,13 @@
  * A receipt holds ids, refs, keyed digests and states: never an argument, an input or a
  * secret. Every row is the whole receipt, so the fold's current row is the receipt.
  *
- * A dispatched command runs only while the credential that submitted it, or for a receipt
- * without one its actor, may still do it: before `accepted → running`, and before recovery
- * runs a `running` one again, that authority is checked again, so a command whose authority
- * was withdrawn in between settles `rejected` (`failed`, once it had started) and does not
- * run.
+ * A dispatched command runs only while the credential or sign-in session that submitted it,
+ * or for a receipt with neither its actor, may still do it: before `accepted → running`,
+ * and before recovery runs a `running` one again, that authority is checked again, so a
+ * command whose authority was withdrawn in between settles `rejected` (`failed`, once it had
+ * started) and does not run. A receipt that names a credential or a session runs only when
+ * that check answers yes: at submit, an answer that cannot be decided settles it `rejected`
+ * (`forbidden`); in recovery, it is left `accepted` for a head that can decide.
  */
 import { mkdirSync } from "node:fs";
 import {
@@ -49,6 +51,7 @@ import {
 } from "./idempotency";
 import { type LedgerChoice, ensureLedgerKey, ledgerFor, readLedgerKey } from "./ledgers";
 import { type ControlRefusal, outcomeOf, refuse } from "./refusal";
+import { isCredentialed } from "./verdict";
 
 export type SubmitRequest = {
   /** A command kind, or `legacy.<route key>`. */
@@ -61,10 +64,16 @@ export type SubmitRequest = {
   readonly actor?: string;
   /**
    * The credential (`crd_…`) `actor` authenticated with, when it used one. A command
-   * dispatched from its receipt, when it is submitted or recovered, is checked against
-   * exactly it. Given only with `actor`.
+   * dispatched from its receipt, when it is submitted or recovered, runs only while exactly
+   * it still holds the permission. Given only with `actor`.
    */
   readonly credentialRef?: string;
+  /**
+   * The sign-in session (`crd_…`) `actor` came through, when it came through one. A command
+   * dispatched from its receipt runs only while that session was not ended with its device
+   * or its member. Given only with `actor`.
+   */
+  readonly sessionRef?: string;
   /** The most specific ref the request names. Absent: the receipt itself, `home/cmd/<id>`. */
   readonly target?: string;
   readonly ledger: LedgerChoice;
@@ -222,11 +231,17 @@ export type CommandsInternals = Commands & {
   ledgerOf(choice: LedgerChoice | Ledger): Ledger;
   /** Move `from` to `next` with a compare-and-set; the current receipt when it lost. */
   move(ledger: Ledger, from: string, next: CommandReceipt): Promise<CommandReceipt | undefined>;
-  /** Run the kind's executor: `accepted → running` first when `from` is `accepted`. */
+  /**
+   * Run the kind's executor: `accepted → running` first when `from` is `accepted`. `at`
+   * says who asks: at `submit` (the default), a receipt whose re-check cannot be decided
+   * and that names a credential or session settles `rejected`; in `recovery`, it is left
+   * as it is.
+   */
   dispatch(
     ledger: Ledger,
     receipt: CommandReceipt,
     harnessDir: string | undefined,
+    options?: { readonly at?: "submit" | "recovery" },
   ): Promise<CommandReceipt>;
 };
 
@@ -301,10 +316,15 @@ export function createCommands(core: ControlCore): CommandsInternals {
     ledger: Ledger,
     receipt: CommandReceipt,
     harnessDir: string | undefined,
+    options: { readonly at?: "submit" | "recovery" } = {},
   ): Promise<CommandReceipt> => {
     let running = receipt;
     if (receipt.state === "accepted") {
-      if (core.actorRefused(receipt)) {
+      const verdict = core.actorVerdict(receipt);
+      const credentialed = isCredentialed(receipt);
+      // Recovery leaves a credentialed receipt it cannot decide for a head that can.
+      if (verdict === "undecided" && credentialed && options.at === "recovery") return receipt;
+      if (verdict === "refused" || (verdict === "undecided" && credentialed)) {
         const rejected = settledRow(
           receipt,
           { state: "rejected", outcome: outcomeOf("forbidden") },
@@ -432,6 +452,17 @@ export function createCommands(core: ControlCore): CommandsInternals {
         };
       }
     }
+    if (request.sessionRef !== undefined) {
+      if (!isId("crd", request.sessionRef)) {
+        return { ok: false, refusal: refuse("invalid", "the command's session is not one") };
+      }
+      if (request.actor === undefined || !isId("prn", request.actor)) {
+        return {
+          ok: false,
+          refusal: refuse("invalid", "a command's session is given with its principal"),
+        };
+      }
+    }
     const ledger = ledgerOf(request.ledger);
     if (request.ledger === "workspace") {
       try {
@@ -479,6 +510,7 @@ export function createCommands(core: ControlCore): CommandsInternals {
       target: request.target ?? `home/cmd/${id}`,
       actor,
       ...(request.credentialRef !== undefined ? { credentialRef: request.credentialRef } : {}),
+      ...(request.sessionRef !== undefined ? { sessionRef: request.sessionRef } : {}),
       via: request.via,
       ...(dedupeRef !== undefined ? { dedupeRef } : {}),
       fingerprint,

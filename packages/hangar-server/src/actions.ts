@@ -20,18 +20,17 @@
  * edit gated against the same measurement — so the run being pinned supplies
  * both, and a run that is not in this harness's index cannot be pinned.
  */
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { lstatSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadRetentionConfig } from "@crewhaus/data-retention-engine";
-import {
-  type BaselineEntry,
-  ReportError,
-  pinRun,
-  readBaselines,
-  readRunIndex,
-} from "@crewhaus/eval-report";
+import { type BaselineEntry, ReportError, pinRun } from "@crewhaus/eval-report";
 import { SESSION_ID_RE } from "./constants";
+import { readEvalIndex, readPinnedBaselines } from "./eval-files";
+import { readTextCapped } from "./jsonl";
 import { resolveInside } from "./safety";
+
+/** The most of `retention.json` a pin reads. */
+const RETENTION_MAX_BYTES = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Session pinning
@@ -64,6 +63,16 @@ export async function pinSession(args: {
   if (path === undefined) {
     return { outcome: "rejected", reason: "retention.json escapes the harness dir" };
   }
+  // Only a regular file (or none) is read or replaced: a named pipe there is never opened.
+  let kind: "none" | "file" | "other" = "none";
+  try {
+    kind = lstatSync(path).isFile() ? "file" : "other";
+  } catch {
+    kind = "none";
+  }
+  if (kind === "other") {
+    return { outcome: "rejected", reason: ".crewhaus/retention.json is not a regular file" };
+  }
   // Parse-check with the enforcers' own loader FIRST: a policy this server
   // cannot read is a policy it must not replace.
   try {
@@ -78,9 +87,13 @@ export async function pinSession(args: {
   }
 
   let existing: Record<string, unknown> = {};
-  if (existsSync(path)) {
+  if (kind === "file") {
+    const { text, truncated } = readTextCapped(path, RETENTION_MAX_BYTES);
+    if (truncated) {
+      return { outcome: "rejected", reason: ".crewhaus/retention.json is larger than Home reads" };
+    }
     try {
-      const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+      const parsed: unknown = JSON.parse(text);
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
         existing = parsed as Record<string, unknown>;
       }
@@ -110,9 +123,10 @@ export async function pinSession(args: {
 
 /** The pinned session ids currently recorded, for the sessions view. */
 export function readPins(harnessDir: string): string[] {
-  const path = join(harnessDir, ".crewhaus", "retention.json");
+  const path = resolveInside(harnessDir, [".crewhaus", "retention.json"]);
+  if (path === undefined) return [];
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    const parsed: unknown = JSON.parse(readTextCapped(path, RETENTION_MAX_BYTES).text);
     if (typeof parsed !== "object" || parsed === null) return [];
     const pins = (parsed as Record<string, unknown>)["pins"];
     if (!Array.isArray(pins)) return [];
@@ -169,9 +183,9 @@ export function pinBaseline(args: {
   if (evalsDir === undefined) {
     return { outcome: "rejected", reason: "the evals dir escapes the harness dir" };
   }
-  let index: ReturnType<typeof readRunIndex>;
+  let index: ReturnType<typeof readEvalIndex>;
   try {
-    index = readRunIndex(evalsDir);
+    index = readEvalIndex(evalsDir);
   } catch (err) {
     return {
       outcome: "rejected",
@@ -194,6 +208,9 @@ export function pinBaseline(args: {
     const specName = run.specName;
     pinned = pinRun(run, args.nowIso, evalsDir, {
       cmd: "hangar",
+      // A run that drops a protected criterion's case, or measures one differently,
+      // is the owner's to pin, as a moved digest is.
+      protectedChanges: "from-results",
       ownerCheck: () => {
         // The permission decides; the typed name only confirms.
         const verdict = args.authorize();
@@ -228,7 +245,7 @@ export function pinBaseline(args: {
 /** The currently pinned baselines, for the effect check after a re-pin. */
 export function currentBaselines(harnessDir: string): Record<string, BaselineEntry> {
   try {
-    return readBaselines(join(harnessDir, ".crewhaus", "evals"));
+    return readPinnedBaselines(join(harnessDir, ".crewhaus", "evals"));
   } catch {
     return {};
   }

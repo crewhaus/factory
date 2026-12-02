@@ -426,15 +426,23 @@ async function gatherInputs(ctx: M3Context, dir: string): Promise<AdvisorInputs>
     openIncidents: openIncidentsOf(ctx),
     procState,
     pendingApprovals: pendingApprovalsInput(dir),
+    // A sessions folder this harness cannot reach, or calls none of which had a
+    // price, leave spend unknown: null, never a $0 the budget and judge-share
+    // rules would read as none. With some calls priced the amount is a floor,
+    // and a floor past a limit is past it.
     budget: {
       declaredUsd: declaredBudgetUsd(yamlText),
-      spentUsd: costs.totalUsdMicros / 1_000_000,
+      spentUsd:
+        costs.unknown === null && !nothingPriced(costs) ? costs.totalUsdMicros / 1_000_000 : null,
     },
     adviceProposals: countAdviceProposals(ctx),
     overdueDreams,
     routing,
     routeStats: { decisions: routeStats.decisions, escalations: routeStats.escalations },
-    roleSpend: { totalUsdMicros: costs.totalUsdMicros, byRole },
+    roleSpend:
+      costs.unknown === null && !nothingPriced(costs)
+        ? { totalUsdMicros: costs.totalUsdMicros, byRole }
+        : null,
     sunsets: view.specUnreadable ? [] : rosterSunsets(yamlText, ctx.now()),
     unservedPins: unservedPins
       .filter((p) => p.state === "not-served")
@@ -742,45 +750,94 @@ function reportStamp(nowMs: number): string {
     .replace(/\.\d{3}Z$/, "Z");
 }
 
+/**
+ * What a cost report says when the sessions folder sits outside the harness:
+ * nothing under it is read, so its spend is unknown, never "no calls".
+ */
+export const SPEND_UNREACHABLE_FINDING =
+  "the sessions folder is unreachable, so spend is unknown — move .crewhaus/sessions inside the harness folder, or unset CREWHAUS_SESSION_DIR";
+
+/**
+ * How a cost report names calls that had no price: their cost is unknown, so
+ * every amount beside them is a floor, never the whole spend.
+ */
+export function unpricedCallsNote(n: number): string {
+  return `${n} call${n === 1 ? "" : "s"} had no price, so ${n === 1 ? "its" : "their"} cost is unknown — run \`crewhaus models audit\``;
+}
+
+/** Recorded calls exist and none of them had a price: the amount is unknown, not $0. */
+const nothingPriced = (costs: { calls: number; unpricedCalls: number }): boolean =>
+  costs.calls > 0 && costs.unpricedCalls >= costs.calls;
+
 function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<string, unknown> {
   const costs = foldHarnessCosts(dir, ctx.now());
+  // An unreachable sessions folder: every cost answer is unknown, never $0.
+  const unknown = costs.unknown;
+  // Calls with no price: an amount beside them is a floor, and when no call had
+  // a price the amount is unknown (null), never the placeholder $0.
+  const unpriced = costs.unpricedCalls;
+  const noPrice = nothingPriced(costs);
+  const recordedUsdMicros = noPrice ? null : costs.totalUsdMicros;
   switch (kind) {
     case "model-usage": {
+      if (unknown !== null) {
+        return { byModel: [], totals: null, unknown, finding: SPEND_UNREACHABLE_FINDING };
+      }
       const rows = [...costs.byModel].sort((a, b) => b.usdMicros - a.usdMicros);
       const top = rows[0];
       return {
         byModel: rows,
-        totals: { usdMicros: costs.totalUsdMicros, calls: costs.calls },
+        totals: { usdMicros: recordedUsdMicros, calls: costs.calls, unpricedCalls: unpriced },
         finding:
           top === undefined
             ? "no priced model calls recorded"
-            : `${top.provider}/${top.modelId} carries ${
-                costs.totalUsdMicros > 0
-                  ? Math.round((top.usdMicros / costs.totalUsdMicros) * 100)
-                  : 0
-              }% of recorded spend — right-size it first if the bill needs cutting`,
+            : noPrice
+              ? `cost unknown: ${unpricedCallsNote(unpriced)}`
+              : `${top.provider}/${top.modelId} carries ${
+                  costs.totalUsdMicros > 0
+                    ? Math.round((top.usdMicros / costs.totalUsdMicros) * 100)
+                    : 0
+                }% of priced spend — right-size it first if the bill needs cutting${
+                  unpriced > 0 ? `; ${unpricedCallsNote(unpriced)}` : ""
+                }`,
       };
     }
     case "costs": {
       const yamlText = readSpecYaml(dir);
       const declaredUsd = declaredBudgetUsd(yamlText);
-      const spentUsd = costs.totalUsdMicros / 1_000_000;
+      if (unknown !== null) {
+        return {
+          days: [],
+          totals: null,
+          unknown,
+          budget: { declaredUsd, spentUsd: null, ratio: null },
+          finding: SPEND_UNREACHABLE_FINDING,
+        };
+      }
+      const spentUsd = noPrice ? null : costs.totalUsdMicros / 1_000_000;
+      const floorNote = unpriced > 0 ? `; ${unpricedCallsNote(unpriced)}` : "";
       return {
         days: costs.days,
         totals: {
-          usdMicros: costs.totalUsdMicros,
-          spend7dUsdMicros: costs.spend7dUsdMicros,
+          usdMicros: recordedUsdMicros,
+          spend7dUsdMicros: noPrice ? null : costs.spend7dUsdMicros,
           calls: costs.calls,
+          unpricedCalls: unpriced,
         },
         budget: {
           declaredUsd,
           spentUsd,
-          ratio: declaredUsd !== null && declaredUsd > 0 ? spentUsd / declaredUsd : null,
+          ratio:
+            spentUsd !== null && declaredUsd !== null && declaredUsd > 0
+              ? spentUsd / declaredUsd
+              : null,
         },
         finding:
           declaredUsd === null
-            ? "no budget: block declared — spend has no ceiling"
-            : `$${spentUsd.toFixed(2)} of the $${declaredUsd.toFixed(2)} ceiling is used`,
+            ? `no budget: block declared — spend has no ceiling${floorNote}`
+            : spentUsd === null
+              ? `cost unknown: how much of the $${declaredUsd.toFixed(2)} ceiling is used is not known; ${unpricedCallsNote(unpriced)}`
+              : `${unpriced > 0 ? "at least " : ""}$${spentUsd.toFixed(2)} of the $${declaredUsd.toFixed(2)} ceiling is used${floorNote}`,
       };
     }
     case "usefulness": {
@@ -826,10 +883,22 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
       };
     }
     case "hybrid": {
-      const costs = foldHarnessCosts(dir, ctx.now());
       const stats = foldRouteStats(dir);
       const sunsets = rosterSunsets(readSpecYaml(dir), ctx.now());
       const escalationRate = stats.decisions > 0 ? stats.escalations / stats.decisions : null;
+      if (unknown !== null) {
+        return {
+          byRole: [],
+          byProfile: [],
+          totals: null,
+          unknown,
+          routeStats: stats,
+          escalationRate,
+          judgeShare: null,
+          sunsets,
+          finding: SPEND_UNREACHABLE_FINDING,
+        };
+      }
       const judgeUsdMicros =
         (costs.byRole.find((r) => r.role === "judge")?.usdMicros ?? 0) +
         (costs.byRole.find((r) => r.role === "committee")?.usdMicros ?? 0);
@@ -837,22 +906,24 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
         byRole: costs.byRole,
         byProfile: costs.byProfile,
         totals: {
-          usdMicros: costs.totalUsdMicros,
+          usdMicros: recordedUsdMicros,
           calls: costs.calls,
           rollups: costs.rollups,
+          unpricedCalls: unpriced,
         },
         routeStats: stats,
         escalationRate,
+        // Of priced spend: a call with no price adds nothing to either side.
         judgeShare: costs.totalUsdMicros > 0 ? judgeUsdMicros / costs.totalUsdMicros : null,
         sunsets,
         finding:
           costs.calls === 0
             ? "no priced model calls recorded — the shape of a turn is unmeasured until the harness runs"
-            : `${costs.byRole.length} role(s) and ${costs.byProfile.length} profile bucket(s) on record; ${
+            : `${noPrice ? "cost unknown: " : ""}${costs.byRole.length} role(s) and ${costs.byProfile.length} profile bucket(s) on record; ${
                 escalationRate === null
                   ? "no routed turns yet"
                   : `${Math.round(escalationRate * 100)}% of routed turns escalated`
-              }`,
+              }${unpriced > 0 ? `; ${unpricedCallsNote(unpriced)}` : ""}`,
       };
     }
     case "optimization": {

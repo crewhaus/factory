@@ -116,7 +116,7 @@ import {
 import { encodeQr, renderQrLines, renderedWidth } from "@crewhaus/qr-code";
 import { inviteAsLocalUser } from "./access-cmd";
 import { cliAuthorizeActor } from "./control-authority";
-import { dotenvRootRefusal } from "./hangar-env";
+import { dotenvRootRefusal, serviceDotenvRefusal } from "./hangar-env";
 import { rotateTokenVerb } from "./hangar-rotate";
 import {
   type ServiceDeps,
@@ -200,7 +200,16 @@ export type HangarCommandOptions = {
    * directory, PATH lookup, command runner and the rest. Each defaults to the real one.
    */
   readonly service?: Partial<ServiceDeps>;
+  /**
+   * Waits between looks at a foreground Home's lock while `serve --resident`
+   * waits for that window to close ({@link RESIDENT_TAKEOVER_POLL_MS}); injected by
+   * tests so no real time passes.
+   */
+  readonly sleep?: (ms: number) => Promise<void>;
 };
+
+/** How often `serve --resident` looks again at an open Home window's lock. */
+export const RESIDENT_TAKEOVER_POLL_MS = 5_000;
 
 const HANGAR_USAGE_LINES: readonly string[] = [
   "usage:",
@@ -1136,7 +1145,7 @@ async function hangarServe(
 
   // Fail fast BEFORE booting anything when a live instance holds the lock. The installed
   // service is the Home a window would show: `crewhaus hangar` opens it.
-  const existing = readHangarLock(hangarRoot);
+  let existing = readHangarLock(hangarRoot);
   if (existing !== undefined && existing.pid !== pid && isPidAlive(existing.pid)) {
     if (lockMode(existing) === "resident" && !flags.resident && !flags.smoke) {
       const opened = await hangarOpen([], opts);
@@ -1145,7 +1154,18 @@ async function hangarServe(
         exitCode: opened.exitCode,
       };
     }
-    throw alreadyRunning(existing);
+    if (!(flags.resident && !flags.smoke && lockMode(existing) === "foreground")) {
+      throw alreadyRunning(existing);
+    }
+    // The service waits for an open Home window to close, then takes over through the
+    // same lock claim as any boot. Another resident that holds the lock still refuses.
+    write(`Home is open in a window (pid ${existing.pid}); the service takes over when it closes.`);
+    const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+    while (existing !== undefined && existing.pid !== pid && isPidAlive(existing.pid)) {
+      if (lockMode(existing) === "resident") throw alreadyRunning(existing);
+      await sleep(RESIDENT_TAKEOVER_POLL_MS);
+      existing = readHangarLock(hangarRoot);
+    }
   }
 
   // Seed the registry from the legacy watchme store — best-effort by
@@ -1301,15 +1321,28 @@ async function hangarServe(
 // the installed service
 // ---------------------------------------------------------------------------
 
-/** One y/N question at the terminal. */
-async function confirmAtTerminal(question: string): Promise<boolean> {
+/**
+ * One y/N question at the terminal. Only a typed yes is a yes: input that ends (Ctrl-D, a
+ * closed pipe) and Ctrl-C both answer no.
+ */
+export async function confirmAtTerminal(
+  question: string,
+  streams: {
+    readonly input?: NodeJS.ReadableStream;
+    readonly output?: NodeJS.WritableStream;
+  } = {},
+): Promise<boolean> {
   const { createInterface } = await import("node:readline");
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const rl = createInterface({
+    input: streams.input ?? process.stdin,
+    output: streams.output ?? process.stdout,
+  });
   try {
-    const answer = await new Promise<string>((resolve) =>
-      rl.question(`${question} [y/N] `, resolve),
-    );
-    return /^y(es)?$/i.test(answer.trim());
+    return await new Promise<boolean>((resolve) => {
+      rl.once("close", () => resolve(false));
+      rl.once("SIGINT", () => resolve(false));
+      rl.question(`${question} [y/N] `, (answer) => resolve(/^y(es)?$/i.test(answer.trim())));
+    });
   } finally {
     rl.close();
   }
@@ -1346,6 +1379,8 @@ function serviceDepsOf(opts: HangarCommandOptions, hangarRoot: string): ServiceD
         return { code: ran.status ?? 1, stdout: ran.stdout ?? "", stderr: ran.stderr ?? "" };
       }),
     write: given.write ?? write,
+    readLock: given.readLock ?? (() => readHangarLock(hangarRoot)),
+    isPidAlive: given.isPidAlive ?? opts.isPidAlive ?? defaultIsPidAlive,
     isTty: given.isTty ?? (process.stdin.isTTY === true && process.stdout.isTTY === true),
     confirm: given.confirm ?? confirmAtTerminal,
     receipt:
@@ -1394,6 +1429,13 @@ async function hangarInstall(
     throw new Error(`hangar ${verb}: unexpected argument "${args.positional[0]}"`);
   }
   refuseDotenvRoots(opts);
+  if (verb === "install") {
+    const refusal = serviceDotenvRefusal({
+      cwd: opts.cwd ?? process.cwd(),
+      ...(opts.readFile !== undefined ? { readFile: opts.readFile } : {}),
+    });
+    if (refusal !== undefined) return { lines: [refusal], exitCode: EXIT_FOR_ERROR.invalid };
+  }
   const deps = serviceDepsOf(opts, resolveHangarRoot(opts.env ?? process.env));
   const yes = args.flags.get("yes") === true;
   return verb === "install"

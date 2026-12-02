@@ -131,6 +131,7 @@ export {
   type SuspendReason,
 } from "./areas/delegation.js";
 export { AREA_MODULES } from "./areas/index.js";
+export { QUEUE_FOR_DEFAULT, QUEUE_FOR_MAX_MS, QUEUE_FOR_RE, queueForMs } from "./queue-for.js";
 export { RUNTIME_MODULE } from "./areas/runtime.js";
 export {
   BUDGET_CAPABILITY_KEYS,
@@ -145,6 +146,15 @@ export {
   type BudgetRead,
   type BudgetRights,
 } from "./areas/runtime-budget.js";
+export {
+  type AvailabilityStatement,
+  type HarnessAvailability,
+  type HostFactsView,
+  type HostRead,
+  RECOVERY_CAPABILITY_KEYS,
+  RECOVERY_REASON_CODES,
+  type RunRetryRequest,
+} from "./areas/runtime-recovery.js";
 export {
   CORRECTION_SCOPES,
   type CorrectionScope,
@@ -166,6 +176,7 @@ export {
   WORK_SOURCE_LABEL,
   WORK_STATES,
   WORK_STATUSES,
+  type WorkAcceptRequest,
   type WorkAdoptRequest,
   type WorkAnswer,
   type WorkAssessment,
@@ -193,6 +204,7 @@ export {
   type WorkNoteView,
   type WorkRankDimension,
   type WorkRankRequest,
+  type WorkReopenRequest,
   type WorkSourceKind,
   type WorkState,
   type WorkStatus,
@@ -406,8 +418,55 @@ export {
   type ChangeSource,
   type ChangeState,
   type ChangeSurface,
+  CRITERION_ID_RE,
+  DATASET_NAME_RE,
+  EVAL_RUN_ID_RE,
+  type FleetQualitySummary,
+  type PersonChangeReason,
+  type QualityAgreement,
+  type QualityBaselinePinRequest,
+  type QualityCases,
+  type QualityChange,
+  type QualityChangeAdoptRequest,
+  type QualityChangeCheckRequest,
+  type QualityChangeCreateRequest,
+  type QualityChangeDeclineRequest,
+  type QualityChangeRollbackRequest,
+  type QualityChangeWithdrawRequest,
+  type QualityChanges,
+  type QualityCriteria,
+  type QualityCriteriaEdit,
+  type QualityCriteriaPreview,
+  type QualityCriteriaPreviewRequest,
+  type QualityCriteriaSaveRequest,
+  type QualityCriterion,
+  type QualityCriterionLine,
+  type QualityEvalRun,
+  type QualityEvalRuns,
+  type QualityEvalsRunRequest,
+  type QualityHoldoutCreateRequest,
+  type QualityHoldoutUses,
+  type QualityProof,
+  type QualityRebaselineRequest,
+  type QualityTrends,
+  GRADER_NAME_RE,
   PERSON_CHANGE_REASONS,
+  QUALITY_FILE_RE,
+  QUALITY_HEALTH,
+  QUALITY_HOLDOUT_VERDICTS,
   QUALITY_MODULE,
+  type QualityBaselineMove,
+  type QualityChangeLine,
+  type QualityCheckCost,
+  type QualityHoldoutVerdict,
+  type QualityUsd,
+  type QualityHealth,
+  type QualityOverview,
+  type QualityProofSummary,
+  type QualityReadBase,
+  type QualityRunLine,
+  REBASELINE_REASONS,
+  type RebaselineReasonCode,
 } from "./areas/quality.js";
 export type {
   AreaModule,
@@ -523,11 +582,18 @@ export {
   type EventFrame,
   type EventSensitivity,
   type EventType,
+  EVENT_TOKEN_RE,
+  RUN_STREAM_VIEWS,
+  type RunStreamViewDecl,
   STREAM_REASONS,
   type StreamFrameType,
   type StreamReason,
+  TRACE_KIND_SENSITIVITY,
+  audienceOf,
   isEventType,
   isStreamReason,
+  moreSensitive,
+  sensitivityOf,
 } from "./events.js";
 export {
   APPROVAL_ID_PATTERN,
@@ -562,6 +628,7 @@ export {
   type ListTruncated,
   PAGE_LIMIT_DEFAULT,
   PAGE_LIMIT_MAX,
+  type RunStreamQuery,
   type StreamQuery,
 } from "./lists.js";
 export {
@@ -644,9 +711,24 @@ export { type RunIdClass, type RunIdFamily, classifyRunId } from "./run-ids.js";
 export {
   type EffectiveRunInput,
   type EffectiveRunState,
+  RUN_SENSITIVITY_FIELDS,
+  RUN_SERVED_FIELDS,
+  RUN_SERVED_SUBFIELDS,
+  RUN_START_FIELDS,
+  type RunSensitivityField,
   type RunStateRecord,
   effectiveRunState,
+  runSensitivityOf,
 } from "./runs.js";
+export {
+  EVENT_ID_RE,
+  type EventIdInputs,
+  SEALED_CURSOR_RE,
+  eventIdFromDigest,
+  eventIdKey,
+  isEventId,
+  isStreamCursor,
+} from "./event-id.js";
 export type * from "./shapes.js";
 export {
   CLI_VERBS,

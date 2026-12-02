@@ -90,6 +90,7 @@ export {
   WHY_NOTE,
   type WhyAction,
   type WhyRecord,
+  TOO_DEEP_MARKER,
   beforeMask,
   flatText,
   ownValue,

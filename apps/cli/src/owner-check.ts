@@ -6,6 +6,9 @@
  *  - a command started by an agent's tool (`CREWHAUS_AGENT_TOOL` set and
  *    non-empty): refused before anything is read, because a person makes this
  *    change;
+ *  - a command Home runs as a job (`CREWHAUS_HOME_JOB` set): refused the same
+ *    way, because the person who asked is not the local user it runs as, unless
+ *    Home decided the owner's part before queueing it (`CREWHAUS_HOME_JOB_OWNER`);
  *  - the harness is governed by the nearest approver projection
  *    (`.crewhaus/run/control/approvers.json`) in its directory or any
  *    directory above it, links resolved, so a directory inside a governed
@@ -23,6 +26,7 @@ import { dirname, resolve } from "node:path";
 import type { LocalIdentity } from "@crewhaus/access-control";
 import { type ApproverRead, readApproverProjection } from "@crewhaus/control-records";
 import { type ControlService, currentLocalIdentity } from "@crewhaus/control-service";
+import { HOME_JOB_ENV, HOME_JOB_OWNER_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { directControl } from "./daemon-cmd";
 
@@ -57,6 +61,14 @@ export function ownerCheck(
     return {
       ok: false,
       reason: "this command was started by an agent's tool; a person makes this change",
+    };
+  }
+  const homeJob = env[HOME_JOB_ENV];
+  if (homeJob !== undefined && homeJob !== "" && env[HOME_JOB_OWNER_ENV] !== "1") {
+    return {
+      ok: false,
+      reason:
+        "this command was run by Home for someone it did not decide is the owner; the owner makes this change",
     };
   }
   const governing = governingProjection(harnessDir, reader);

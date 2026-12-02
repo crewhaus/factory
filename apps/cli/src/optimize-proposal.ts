@@ -17,7 +17,7 @@
  * nothing.
  */
 import { readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { parseSpec } from "@crewhaus/spec";
 import { type SpecPatch, applySpecPatch, validatePatch } from "@crewhaus/spec-patch";
 import { openForReadSync } from "@crewhaus/tool-safety/fs";
@@ -50,11 +50,27 @@ function parseJson(text: string, what: string, label: string): unknown {
   }
 }
 
-/** Whether `recorded` is an absolute path that resolves to the same file as `spec`. */
-function namesSpec(recorded: unknown, spec: string): boolean {
-  if (typeof recorded !== "string" || !isAbsolute(recorded)) return false;
+/**
+ * Whether `recorded` is an absolute path that names the same file as `spec`: first by an
+ * exact lexical match with the spec's path or its real path, then by resolving both. A
+ * value that starts with two slashes or two backslashes (a network share or a device
+ * namespace) is refused before anything resolves it.
+ */
+export function namesSpec(recorded: unknown, spec: string): boolean {
+  if (typeof recorded !== "string") return false;
+  if (/^[\\/]{2}/.test(recorded)) return false;
+  if (!isAbsolute(recorded)) return false;
+  const given = resolve(recorded);
+  if (given === resolve(spec)) return true;
+  let real: string;
   try {
-    return realpathSync.native(recorded) === realpathSync.native(spec);
+    real = realpathSync.native(spec);
+  } catch {
+    return false;
+  }
+  if (given === real) return true;
+  try {
+    return realpathSync.native(recorded) === real;
   } catch {
     return false;
   }

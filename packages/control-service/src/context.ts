@@ -4,6 +4,7 @@ import type { CommandReceipt } from "@crewhaus/control-contract";
 import type { ApproverRead, LeaseProbe } from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
 import type { AuditSinkFor, Executor, ExecutorStamp, Reconciler } from "./executor";
+import type { ActorVerdict } from "./verdict";
 
 /**
  * Where the control plane runs: Home in a window (`server`), Home as the installed
@@ -34,10 +35,11 @@ export type ControlCore = {
   /** Whether this head checks a receipt's actor again before it runs (Home does). */
   readonly checksActors: boolean;
   /**
-   * Whether a receipt's actor has lost the authority to do what it asked: checked before it
-   * runs. `needed` asks about that permission in place of the kind's.
+   * Whether a receipt's command may still run, checked before it runs: `allowed`,
+   * `refused`, or `undecided`. A receipt that names a credential or a session runs only on
+   * `allowed`. `needed` asks about that permission in place of the kind's.
    */
-  actorRefused(receipt: CommandReceipt, needed?: string): boolean;
+  actorVerdict(receipt: CommandReceipt, needed?: string): ActorVerdict;
   /** This process, as a receipt's executor. Stamped once. */
   selfExecutor(): ExecutorStamp;
   /**

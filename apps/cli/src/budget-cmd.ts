@@ -14,8 +14,13 @@
  * directory by default. A raise applies to the current period only, and refuses when the
  * command was started by an agent's tool. Side-effect-free on import.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import {
+  type LocalIdentity,
+  approverReadFromRecords,
+  loadAccessSnapshot,
+} from "@crewhaus/access-control";
 import { BUDGET_EXTEND_REASONS, EXIT_FOR_ERROR, type ErrorCode } from "@crewhaus/control-contract";
 import {
   type BudgetFold,
@@ -29,13 +34,26 @@ import {
   renewalDay,
 } from "@crewhaus/control-records/budget";
 import type { BudgetExtendAnswer, ControlService } from "@crewhaus/control-service";
-import { applyBudgetExtend } from "@crewhaus/control-service";
-import { HARNESS_ID_RE, openHangarRegistry, slugOf } from "@crewhaus/harness-registry";
+import {
+  applyBudgetExtend,
+  currentLocalIdentity,
+  principalOfActor,
+} from "@crewhaus/control-service";
+import type { DeclaredPricing } from "@crewhaus/cost-tracker";
+import {
+  HARNESS_ID_RE,
+  openHangarRegistry,
+  resolveHangarRoot,
+  slugOf,
+} from "@crewhaus/harness-registry";
+import type { IrBudget } from "@crewhaus/ir";
+import { openPeriodSpendMeter } from "@crewhaus/runtime-core";
 import { parseSpec } from "@crewhaus/spec";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { cliAuthorizeActor } from "./control-authority";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
-import { runSpecDirOf } from "./surface-disclosure";
+import { exitLines, jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
 export const CLI_FAMILY = {
@@ -65,6 +83,8 @@ export type BudgetDeps = {
   readonly cwd?: string;
   readonly now?: () => number;
   readonly control?: () => ControlService;
+  /** The OS user acting; this process's by default. */
+  readonly identity?: LocalIdentity;
 };
 
 const USAGE = [
@@ -83,6 +103,82 @@ class Refused extends Error {
 }
 
 const exitFor = (code: ErrorCode): number => EXIT_FOR_ERROR[code];
+
+/** A directory's real path, or `undefined` when it cannot be resolved. */
+function realOf(dir: string): string | undefined {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Who raises a governed harness's limit, decided from Home's own records and never from a
+ * file inside the harness. The harness is the registry's entry for `dir` (by its real
+ * path); when Home's access records govern it, the raise is the member the local user is
+ * linked to in those records, and only while they hold `h.budget.extend` (maintainer or
+ * above) on that entry. A harness the records do not govern is this user's own. Records or
+ * a registry that cannot be read refuse.
+ */
+function governingActor(
+  dir: string,
+  deps: BudgetDeps,
+  now: () => number,
+):
+  | { readonly ok: true; readonly principal?: string }
+  | { readonly ok: false; readonly reason: string } {
+  const env = (deps.env ?? process.env) as Record<string, string | undefined>;
+  const hangarRoot = resolveHangarRoot(env);
+  const snapshot = loadAccessSnapshot(hangarRoot);
+  if (snapshot.state === "unreadable") {
+    return {
+      ok: false,
+      reason: `Home's access records cannot be read (${snapshot.reason}); run \`crewhaus access members\` to see why`,
+    };
+  }
+  if (snapshot.state !== "present" || snapshot.snapshot.owner === undefined) return { ok: true };
+  let entry: { readonly id: string; readonly dir: string; readonly groups: readonly string[] };
+  try {
+    const real = realOf(dir);
+    const found = openHangarRegistry({ env })
+      .list()
+      .find((e) => e.dir === dir || (real !== undefined && realOf(e.dir) === real));
+    if (found === undefined) return { ok: true };
+    entry = { id: found.id, dir: found.dir, groups: found.groups ?? [] };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `the list of registered harnesses cannot be read (${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
+  const at = now();
+  const read = approverReadFromRecords({ root: hangarRoot, snapshot, harness: entry, now: at });
+  if (read === undefined) return { ok: true };
+  if (read.state !== "present") {
+    return {
+      ok: false,
+      reason: `who may act on this harness cannot be read from Home's access records${read.state === "unreadable" ? ` (${read.reason})` : ""}`,
+    };
+  }
+  const identity = deps.identity ?? currentLocalIdentity();
+  const { principal } = principalOfActor({ kind: "local", identity }, hangarRoot);
+  const holds =
+    principal !== undefined &&
+    cliAuthorizeActor({ hangarRoot, env, now })(
+      principal,
+      "h.budget.extend",
+      `home/harness/${entry.id}`,
+    ) === true;
+  if (!holds) {
+    return {
+      ok: false,
+      reason:
+        "raising this harness's limit needs h.budget.extend (maintainer or above), which you don't hold here; ask its owner",
+    };
+  }
+  return { ok: true, principal };
+}
 
 /** The harness `--harness` names: a registered id or name, else a directory; the cwd by default. */
 function harnessDirOf(raw: string | undefined, deps: BudgetDeps): string {
@@ -134,6 +230,11 @@ export function readSpecPeriodFile(specFile: string): SpecPeriod {
       ? { kind: "no-spec" }
       : { kind: "unreadable", detail: (err as Error).message };
   }
+  return readSpecPeriodText(text);
+}
+
+/** The spec text `text`, parsed, and the period it declares (never `no-spec`). */
+export function readSpecPeriodText(text: string): SpecPeriod {
   let spec: ReturnType<typeof parseSpec>;
   try {
     spec = parseSpec(text);
@@ -245,11 +346,19 @@ function usdOf(raw: string | undefined): number {
   return usd;
 }
 
-/** The one entry `index.ts` calls. */
+/**
+ * The one entry `index.ts` calls. Every line leaves through one pass ({@link exitLines}):
+ * what a ledger or a spec holds prints with its display controls escaped.
+ */
 export async function runBudgetCommand(
   argv: readonly string[],
   deps: BudgetDeps = {},
 ): Promise<BudgetOut> {
+  const out = await budgetCommand(argv, deps);
+  return { lines: exitLines(out.lines, argv.includes("--json")), exitCode: out.exitCode };
+}
+
+async function budgetCommand(argv: readonly string[], deps: BudgetDeps): Promise<BudgetOut> {
   const sub = argv[0];
   if (
     sub === undefined ||
@@ -277,7 +386,7 @@ export async function runBudgetCommand(
     if (verb === "history") {
       const history = readBudgetPeriods(dir);
       return {
-        lines: json ? [JSON.stringify(history, null, 2)] : historyLines(history.periods),
+        lines: json ? [jsonOut(history)] : historyLines(history.periods),
         exitCode: 0,
       };
     }
@@ -287,7 +396,7 @@ export async function runBudgetCommand(
         "No spending limit for a period: each run keeps only its own cap. Add `budget.period` to the spec to set one.";
       if (verb === "show") {
         return {
-          lines: json ? [JSON.stringify({ present: false, note: line }, null, 2)] : [line],
+          lines: json ? [jsonOut({ present: false, note: line })] : [line],
           exitCode: 0,
         };
       }
@@ -297,7 +406,7 @@ export async function runBudgetCommand(
     if (verb === "show") {
       const fold = foldBudget(dir, def, now());
       return {
-        lines: json ? [JSON.stringify({ present: true, fold }, null, 2)] : foldLines(fold),
+        lines: json ? [jsonOut({ present: true, fold })] : foldLines(fold),
         exitCode: 0,
       };
     }
@@ -325,9 +434,13 @@ export async function runBudgetCommand(
     const expect = args.values.get("expect")?.[0] ?? current.periodId;
     const control =
       deps.control?.() ?? directControl({ ...(deps.env !== undefined ? { env: deps.env } : {}) });
+    const governed = governingActor(dir, deps, now);
+    if (!governed.ok)
+      return { lines: [`budget extend: ${governed.reason}`], exitCode: exitFor("forbidden") };
     const answer = await control.commands.submit<BudgetExtendAnswer>(
       {
         kind: "budget.extend",
+        ...(governed.principal !== undefined ? { actor: governed.principal } : {}),
         ledger: { harness: dir },
         via: "cli",
         body: { usd, reasonCode, expect },
@@ -366,7 +479,7 @@ export async function runBudgetCommand(
     }
     if (json) {
       return {
-        lines: [JSON.stringify({ receipt: answer.receipt.id, fold: value.fold }, null, 2)],
+        lines: [jsonOut({ receipt: answer.receipt.id, fold: value.fold })],
         exitCode: 0,
       };
     }
@@ -384,20 +497,63 @@ export async function runBudgetCommand(
 }
 
 /**
- * The harness's period ledger for the optimizer's own model calls, opened with trigger
- * `optimize` when the spec file at `specPath` (whatever it is named) declares
- * `budget.period`, rooted at that spec's real directory; `{}` otherwise, and for a spec
- * that cannot be read or parsed.
+ * The harness's period ledger for the optimizer's own model calls (its mutations),
+ * opened once per optimize or flywheel run with trigger `optimize`, for `period`: the
+ * period the run read from its spec at its start. It is rooted at `runSpecDir`, the
+ * spec's real directory (`runSpecDirOf`). `{}` when the spec declared no period, or one
+ * the runtime cannot use. Every mutation of the run reserves on this one ledger, whatever
+ * later happens to the spec file; its evals reserve on {@link optimizeEvalPeriodMeter}.
  *
  * First consumers: `crewhaus optimize` and `crewhaus flywheel run`.
  */
-export function optimizeSpendLedger(specPath: string): {
+export function optimizeSpendLedger(
+  period: BudgetPeriodDef | undefined,
+  runSpecDir: string,
+): {
   readonly spendLedger?: ReturnType<typeof openBudgetLedger>;
 } {
-  const absSpec = resolve(specPath);
-  const read = readSpecPeriodFile(absSpec);
-  if (read.kind !== "period") return {};
+  if (period === undefined || budgetPeriodProblem(period) !== undefined) return {};
+  return { spendLedger: openBudgetLedger(runSpecDir, period, { trigger: "optimize" }) };
+}
+
+/**
+ * The period meter every eval of one optimize or flywheel run reserves on (its agent and
+ * judge calls, trigger `eval`), opened once from `period`, the period the run read from
+ * its spec at its start, priced with the prices that spec declared, and rooted at
+ * `runSpecDir`. Handed to each eval as `periodMeter`, it wins over the period of the spec
+ * text that eval lowers, so every eval of the run reserves on this period whatever later
+ * happens to the spec file. `{}` when the spec declared no usable period.
+ *
+ * First consumers: `crewhaus optimize` and `crewhaus flywheel run`.
+ */
+export function optimizeEvalPeriodMeter(
+  period: BudgetPeriodDef | undefined,
+  declaredPricing: DeclaredPricing | undefined,
+  runSpecDir: string,
+): { readonly periodMeter?: ReturnType<typeof openPeriodSpendMeter> } {
+  if (period === undefined || budgetPeriodProblem(period) !== undefined) return {};
   return {
-    spendLedger: openBudgetLedger(runSpecDirOf(absSpec), read.def, { trigger: "optimize" }),
+    periodMeter: openPeriodSpendMeter({
+      period,
+      trigger: "eval",
+      ...(declaredPricing !== undefined ? { declaredPricing } : {}),
+      root: runSpecDir,
+    }),
   };
+}
+
+/**
+ * A run's budget options from its spec's lowered `budget`: the per-run cap, and the
+ * period ledger rooted at `specDir` (the spec's real directory, wherever the run starts)
+ * when `budget.period` is declared. `{}` for a spec without `budget`.
+ *
+ * Consumers: `crewhaus run` (cli and browser targets) and `crewhaus serve --mcp`, where
+ * each served call reserves on the cap and the period.
+ */
+export function runBudgetOptions(
+  budget: IrBudget | undefined,
+  specDir: string,
+): { readonly budget?: IrBudget; readonly spendLedgerRoot?: string } {
+  if (budget === undefined) return {};
+  return { budget, ...(budget.period !== undefined ? { spendLedgerRoot: specDir } : {}) };
 }

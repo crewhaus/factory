@@ -143,6 +143,13 @@ export type OptimizeSpecOptions = {
    */
   readonly spendLedger?: SpendLedgerPort;
   /**
+   * Stops the search: a mutation call not yet sent is never sent, a wait for
+   * room on `spendLedger` behind another holder's reservation ends, and the
+   * run rejects with an `AbortError`. Nothing is held: a reservation the
+   * ledger admitted as the stop landed is released.
+   */
+  readonly signal?: AbortSignal;
+  /**
    * D43 — declared numeric dials the search may step alongside the
    * instruction rewrite. Each `path` must be in this target's
    * `OPTIMIZABLE_PATHS` (validated here before anything is spent, and again
@@ -391,6 +398,7 @@ export async function optimizeSpec(opts: OptimizeSpecOptions): Promise<OptimizeS
             stoppedEarly = true;
           },
           opts.spendLedger,
+          opts.signal,
         )
       : undefined;
 
@@ -668,7 +676,11 @@ function estimateInputChars(mutator: MutationProvider, state: OptimizerState): n
  * the search converges cheaply on the best-so-far without throwing — which
  * keeps `optimize()` untouched and preserves the full trajectory. After a
  * delegated call we record its actual usage and (optionally) publish a
- * `cost_accrual` event onto the trace bus.
+ * `cost_accrual` event onto the trace bus. A call the provider reports as
+ * sent and `failed` settles at its reserved worst case. A stop (`signal`)
+ * is not a budget stop: a call not yet sent never is, a wait for room on
+ * the period ends, nothing is held, and the search rejects with an
+ * `AbortError`.
  */
 function wrapWithBudgetGate(
   base: MutationProvider,
@@ -678,11 +690,18 @@ function wrapWithBudgetGate(
   runId: string,
   onStop: () => void,
   ledger: SpendLedgerPort | undefined,
+  signal: AbortSignal | undefined,
 ): MutationProvider {
   let tripped = false;
+  /** The stop: nothing more is sent, and the search rejects with an `AbortError`. */
+  const stopped = (): Error => {
+    tripped = true;
+    return mutationAbortError(signal);
+  };
   return {
     name: base.name,
     async next(state: OptimizerState): Promise<ProviderMutation> {
+      if (isStopped(signal)) throw stopped();
       // FR-003 — price the FULL serialized input the provider will send
       // (system block + rendered dev-set failure block), not just the
       // candidate prompt, when the provider exposes the exact-length hook.
@@ -710,17 +729,23 @@ function wrapWithBudgetGate(
         const estimate = meter.estimate(inputChars);
         if (estimate !== undefined) {
           for (;;) {
+            if (isStopped(signal)) throw stopped();
             const answer = await ledger.reserve({
               id: reservation,
               usdMicros: estimate,
               meta: spendMeta,
             });
             if (answer.admit) {
+              // A stop that landed while the ledger answered: nothing is sent or held.
+              if (isStopped(signal)) {
+                await ledger.release(reservation);
+                throw stopped();
+              }
               reservedMicros = estimate;
               break;
             }
             if (answer.on === "others") {
-              await answer.settled;
+              await settledOrAborted(answer.settled, signal);
               continue;
             }
             tripped = true;
@@ -743,8 +768,13 @@ function wrapWithBudgetGate(
         throw err;
       }
       if (mutation.usage === undefined) {
-        // It answered without usage: its cost is unknown, never $0.
-        await ledger?.settle({ id: reservation, usdMicros: null, meta: spendMeta });
+        // A sent call that failed is counted at its reserved worst case; any other
+        // answer without usage has an unknown cost, never $0.
+        await ledger?.settle({
+          id: reservation,
+          usdMicros: mutation.failed === true ? (reservedMicros ?? null) : null,
+          meta: spendMeta,
+        });
         return mutation;
       }
       const micros = meter.record(state.iteration, mutation.usage);
@@ -772,6 +802,40 @@ function wrapWithBudgetGate(
       return mutation;
     },
   };
+}
+
+/** Read through a call, so a check after an `await` is not narrowed away. */
+function isStopped(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+/** The stop's reason when it is an error, else an `AbortError`. */
+function mutationAbortError(signal: AbortSignal | undefined): Error {
+  const reason: unknown = signal?.reason;
+  if (reason instanceof Error && reason.name === "AbortError") return reason;
+  const err = new Error("the optimizer was stopped before its mutation call was sent");
+  err.name = "AbortError";
+  return err;
+}
+
+/** `settled`, or the stop's `AbortError` as soon as `signal` aborts. */
+function settledOrAborted(settled: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+  if (signal === undefined) return settled;
+  if (signal.aborted) return Promise.reject(mutationAbortError(signal));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => reject(mutationAbortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    settled.then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 // Re-export the spec-patch types so callers don't need a second import.

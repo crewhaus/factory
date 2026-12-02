@@ -27,6 +27,7 @@ import { APPROVALS_UNKNOWN, dirTail, normalizeRows } from "../util.js";
 import { HOME_WIDE, actionTwin, writeTwin } from "./control.js";
 import { renderJobs } from "./jobs.js";
 import { procActionBar } from "./proc.js";
+import { renderRecovery } from "./recovery.js";
 
 // ---------------------------------------------------------------------------
 // #/runs — the fleet board
@@ -386,6 +387,11 @@ export async function renderRuns(root, ctx) {
     );
   }
 
+  // Runs that stopped short, with what can be done about each.
+  const recovery = el("div");
+  root.appendChild(recovery);
+  void renderRecovery(recovery, ctx, reload).catch(() => {});
+
   const data = runsRes.status === "fulfilled" ? runsRes.value : null;
   const runs = data && Array.isArray(data.runs) ? data.runs : [];
   if (runs.length === 0) {
@@ -410,6 +416,14 @@ export async function renderRuns(root, ctx) {
             ...(typeof ctx.dir === "string" && ctx.dir !== "" ? { dir: ctx.dir } : {}),
             operation: { id: "runs.get", params: { run: row.runId }, query: { harness: ctx.id } },
           }),
+          // A canonical run's proof evidence, claim by claim, in the Quality section.
+          /^run_[0-9a-hjkmnp-tv-z]{26}$/.test(row.runId)
+            ? el("a", {
+                class: "chip",
+                href: hrefHarness(ctx.id, "quality", "proof", row.runId),
+                text: "Proof evidence",
+              })
+            : null,
         ]),
         el("td", { class: "mono", text: row.kind }),
         el("td", { text: row.startedLabel }),

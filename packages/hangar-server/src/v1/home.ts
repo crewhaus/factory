@@ -182,7 +182,7 @@ const exportEvalResults: V1Handler = async (ctx) => {
       contentType: format === "csv" ? "text/csv" : "application/x-ndjson",
       format,
       runId: run,
-      text: format === "csv" ? rowsToCsv(rows) : rowsToJsonl(rows),
+      text: format === "csv" ? rowsToCsv(rows, { escapeFormulas: true }) : rowsToJsonl(rows),
       rows: rows.length,
       masked: true,
     },

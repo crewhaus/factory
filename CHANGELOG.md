@@ -567,8 +567,10 @@ these on: they reach every harness that uses what each one names.
   re-anchors.** `DatasetInspect`, `DatasetLint` and `DatasetPut` never return
   or write held-out cases, from any version of the dataset: they report the
   holdout's size and hash check, and a re-put carries the newest holdout
-  forward as it was. `EvalBaselinePin` never removes a pinned baseline, and
-  moves one only onto a run measured like it; a re-anchor is `crewhaus eval
+  forward as it was. `EvalBaselinePin` moves or clears a pinned baseline only
+  onto a run measured like it, never over a protected criterion, and each move
+  is recorded with the run, session, tool call and reason, and shown in Home's
+  Quality section; a re-anchor across measuring instruments is `crewhaus eval
   --rebaseline --reason <code>`.
 
 - **Write-backs and proposals keep a change record.** `crewhaus optimize
@@ -1029,6 +1031,26 @@ these on: they reach every harness that uses what each one names.
   agreement lets a tool in either class run on its own. The class is recorded on
   every new parked request, which a 0.8.x reader reads as before. Recompile a
   daemon to pick this up.
+
+- **A managed daemon's `schedule:` object honours its time zone and waits any
+  length.** It arms with the same schedule runtime as channel and batch: a cron
+  is read in its declared `timezone`, in UTC when none is declared, and a wake
+  of any length fires once at its time. `/control/v1/status` shows the armed
+  wake's time as the lane's next wake. Declare `timezone:` to run on a local
+  clock. Recompile a daemon to pick this up.
+
+- **Supervised channel daemons keep webhook dedupe on disk.** A channel daemon
+  Home or `crewhaus daemon` starts records the webhook ids it has seen in
+  `.crewhaus/run/dedup.sqlite` unless `CREWHAUS_DEDUP_STORE` is set, so a
+  platform's retry after a restart is answered once. A value set in the
+  harness's env files or the manager's environment still wins.
+
+- **A queued run waits at most 24 hours unless it says otherwise.** A run
+  queued through Home's `runs.create` with `admission: "queue"`, or with
+  `crewhaus runs create --admission queue`, that has not started within 24
+  hours is cancelled with reason `queue_expired`, by Home and by a managed
+  daemon's follower. `queueFor` (or `--queue-for`, up to `7d`) sets another
+  limit.
 
 ## [0.8.3] - 2026-11-15
 

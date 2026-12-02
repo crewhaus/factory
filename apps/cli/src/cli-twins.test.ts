@@ -343,6 +343,7 @@ describe("the server's twins, by import", () => {
       rev: `sha256:${"ab".repeat(32)}`,
       dataset: "support-cases",
       evalRun: "run_0123456789abcdef",
+      criterion: "dates-local",
     };
     const INBOX = {
       att: attIdFromDigest(new Uint8Array(32).fill(7)),
@@ -360,6 +361,7 @@ describe("the server's twins, by import", () => {
       lnk: mintId("lnk"),
       cmd: mintId("cmd"),
       run: mintRunId(),
+      revocationTarget: mintId("grt"),
     };
     const WORK = {
       wi: mintId("wi"),

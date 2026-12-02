@@ -107,6 +107,10 @@ function errorOf(status, body) {
     ...(typeof error.needs === "string" ? { needs: error.needs } : {}),
     ...(typeof error.reason === "string" ? { reason: error.reason } : {}),
     ...(typeof error.retryAfterMs === "number" ? { retryAfterMs: error.retryAfterMs } : {}),
+    // What a refusal names beside its words: the paths a loosening touches, the name to type.
+    ...(error.details !== null && typeof error.details === "object"
+      ? { details: error.details }
+      : {}),
     // The record as it stands now, on a 409 or a 412: who decided it, and through which door.
     ...(error.current !== null && typeof error.current === "object"
       ? { current: error.current }

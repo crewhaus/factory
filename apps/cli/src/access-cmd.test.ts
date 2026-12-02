@@ -17,8 +17,17 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { PassThrough } from "node:stream";
+import { mintRunId } from "@crewhaus/control-contract";
+import { append, foldStates, runsLedger } from "@crewhaus/control-records";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
-import { type AccessCommandResult, parseDuration, runAccessCommand } from "./access-cmd";
+import {
+  type AccessCommandResult,
+  observedLine,
+  parseDuration,
+  runAccessCommand,
+  terminalConfirm,
+} from "./access-cmd";
 
 let base: string;
 let hangarRoot: string;
@@ -670,5 +679,143 @@ describe("access approve", () => {
     const wrong = await run(["approve", "BBBB-BBBB"]);
     expect(wrong.exitCode).toBe(1);
     expect(wrong.lines.join("\n")).toContain("does not match");
+  });
+});
+
+describe("revoking access settles what it left", () => {
+  /** A member with an operator grant on the registered harness, and a run they queued there. */
+  async function memberWithQueuedRun(): Promise<{ readonly run: string; readonly prn: string }> {
+    const hrn = registerHarness();
+    const granted = await run([
+      "grant",
+      "--member",
+      "Ana",
+      "--create",
+      "--role",
+      "operator",
+      "--harness",
+      hrn,
+    ]);
+    expect(granted.exitCode).toBe(0);
+    const members = await membersJson();
+    const prn = members.members.find((m) => m.displayName === "Ana")?.id as string;
+    const runId = mintRunId();
+    const answer = append(runsLedger(harnessDir), {
+      id: runId,
+      state: "queued",
+      at: new Date(clock).toISOString(),
+      trigger: { kind: "api" },
+      by: prn,
+    });
+    if (!answer.ok) throw new Error(answer.code);
+    return { run: runId, prn };
+  }
+
+  const runStateOf = (id: string): unknown => {
+    const fold = foldStates(runsLedger(harnessDir));
+    return fold.ok ? fold.objects.get(id)?.record["state"] : undefined;
+  };
+
+  test("--dry-run prints what would change and writes nothing", async () => {
+    const { run: queued } = await memberWithQueuedRun();
+    const before = treeOf(base);
+    const preview = await run(["revoke", "--member", "Ana", "--dry-run"]);
+    expect(preview.exitCode).toBe(0);
+    expect(preview.lines).toContain("Nothing was changed. Revoking this would:");
+    expect(preview.lines).toContain("  Would cancel 1 queued run.");
+    expect(treeOf(base)).toEqual(before);
+    expect(runStateOf(queued)).toBe("queued");
+  });
+
+  test("with Home stopped, removing a member cancels the run they queued, in this process", async () => {
+    const { run: queued } = await memberWithQueuedRun();
+    const removed = await run(["revoke", "--member", "Ana"]);
+    expect(removed.exitCode).toBe(0);
+    expect(removed.lines).toContain("Cancelled 1 queued run.");
+    expect(runStateOf(queued)).toBe("cancelled");
+  });
+  test("a control ledger that cannot be written never keeps access in place", async () => {
+    for (const breakLedger of [
+      // The ledger's digest key cannot be read: a directory stands where it goes.
+      () => mkdirSync(join(hangarRoot, "control", "keys", "digest.key"), { recursive: true }),
+      // Nothing under control/ can be written: a file stands where the directory goes.
+      () => {
+        rmSync(join(hangarRoot, "control"), { recursive: true, force: true });
+        writeFileSync(join(hangarRoot, "control"), "");
+      },
+    ]) {
+      rmSync(base, { recursive: true, force: true });
+      mkdirSync(harnessDir, { recursive: true });
+      writeFileSync(join(harnessDir, "crewhaus.yaml"), "name: alpha\ntarget: cli\n");
+      const { run: queued } = await memberWithQueuedRun();
+      breakLedger();
+      const removed = await run(["revoke", "--member", "Ana"]);
+      expect(removed.exitCode).toBe(0);
+      expect(removed.lines[0]).toStartWith("Removed Ana:");
+      expect(removed.lines.some((line) => line.startsWith("Couldn't write the record"))).toBe(true);
+      expect((await membersJson()).members.map((m) => m.displayName)).not.toContain("Ana");
+      expect(runStateOf(queued)).toBe("cancelled");
+    }
+    // Two Homes set up from scratch, each through the real registry and access records.
+  }, 20_000);
+});
+
+describe("asking at a terminal", () => {
+  test("input that ends answers no", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const answer = terminalConfirm(["A sign-in is waiting:"], "Allow it?", { input, output });
+    input.end();
+    expect(await answer).toBe(false);
+  });
+
+  test("Ctrl-C answers no", async () => {
+    const input = new PassThrough();
+    const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80 });
+    const answer = terminalConfirm([], "Allow it?", { input, output });
+    input.write("\u0003");
+    expect(await answer).toBe(false);
+  });
+
+  test("only a typed yes is a yes", async () => {
+    for (const [typed, expected] of [
+      ["y\n", true],
+      ["yes\n", true],
+      ["\n", false],
+      ["no\n", false],
+    ] as const) {
+      const input = new PassThrough();
+      const answer = terminalConfirm([], "Allow it?", { input, output: new PassThrough() });
+      input.write(typed);
+      expect(await answer).toBe(expected);
+    }
+  });
+});
+
+describe("where a waiting sign-in came from", () => {
+  const at = "2026-11-01T00:00:00.000Z";
+  const now = Date.parse(at) + 60_000;
+
+  test("from Home's own socket or a loopback address, the line says any program here could ask", () => {
+    for (const line of [
+      observedLine({ via: "home" }, at, now),
+      observedLine({ via: "direct", address: "127.0.0.1" }, at, now),
+      observedLine({ via: "direct", address: "::1" }, at, now),
+    ]) {
+      expect(line).toEndWith(" Any program on this computer can ask from here, agents included.");
+    }
+    expect(observedLine({ via: "direct", address: "127.0.0.1" }, at, now)).toStartWith(
+      "Asked from 127.0.0.1, ",
+    );
+  });
+
+  test("from another address or a proxy, it does not", () => {
+    for (const line of [
+      observedLine({ via: "direct", address: "203.0.113.5" }, at, now),
+      observedLine({ via: "proxy", address: "127.0.0.1" }, at, now),
+      observedLine({ via: "direct" }, at, now),
+    ]) {
+      expect(line).not.toContain("Any program on this computer");
+    }
   });
 });

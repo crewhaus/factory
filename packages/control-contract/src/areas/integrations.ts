@@ -109,9 +109,10 @@ export const INTEGRATIONS_MODULE = {
   ],
   refKinds: [],
   eventFamilies: [
-    // Declared for the event stream; nothing emits them yet.
+    // On Home's stream, from the plugin grants ledger and the installed plugins.
     {
       family: "plugin",
+      audience: "home.read",
       types: [
         { type: "plugin.installed", sensitivity: "internal" },
         { type: "plugin.granted", sensitivity: "internal" },

@@ -5,6 +5,7 @@ import {
   type ExportRow,
   buildExportRows,
   csvCell,
+  formulaSafeCell,
   rowsToCsv,
   rowsToJsonl,
 } from "./export";
@@ -260,6 +261,35 @@ describe("csv + jsonl emitters", () => {
     const csv = rowsToCsv(withComma);
     expect(csv).toContain('"good, but terse"');
     expect(csv.trimEnd().split("\n")).toHaveLength(2);
+  });
+
+  test("escapeFormulas makes every formula-like cell text, and only on request", () => {
+    for (const lead of ["=", "+", "-", "@", "\t", "\r"]) {
+      expect(formulaSafeCell(`${lead}1`)).toBe(`'${lead}1`);
+    }
+    expect(formulaSafeCell("plain")).toBe("plain");
+    expect(formulaSafeCell("a=b")).toBe("a=b");
+    const planted = buildExportRows([
+      {
+        summary: summary({
+          samples: [
+            sample({
+              sampleId: "s1",
+              grades: {
+                overall: { passed: false, score: 0, rationale: "=1+1" },
+                perGrader: [{ name: "judge", passed: false, score: 0, rationale: "=1+1" }],
+              },
+            }),
+          ],
+        }),
+      },
+    ]);
+    const escaped = rowsToCsv(planted, { escapeFormulas: true });
+    expect(escaped).toContain(",'=1+1");
+    expect(escaped).not.toMatch(/,=1\+1/);
+    // Off by default: the run's text, byte for byte.
+    expect(rowsToCsv(planted)).toContain(",=1+1");
+    expect(rowsToCsv(rows, { escapeFormulas: true })).toBe(rowsToCsv(rows));
   });
 
   test("jsonl emits one parseable object per row", () => {

@@ -542,6 +542,13 @@ export const CORE_MODULE = {
       cliTwin: null,
     },
     {
+      id: "access.members.remove",
+      permission: "home.access.manage",
+      idempotent: true,
+      effect: "local",
+      cliTwin: TWINS.accessRemoveMember,
+    },
+    {
       id: "auth.acceptInvite",
       permission: "public",
       idempotent: false,
@@ -590,6 +597,12 @@ export const CORE_MODULE = {
     { id: "h.subject.assert", scope: "harness", floor: "none", service: "grantable" },
   ],
   scopedActs: ["run.events.read", "run.result.read"],
+  // A run's stream: its rows and content-free trace frames for a reader, every frame for a
+  // content reader.
+  runStreamViews: [
+    { name: "lifecycle", permission: "h.read", hides: ["restricted"] },
+    { name: "trace", permission: "h.read.content", scopedAct: "run.events.read", hides: [] },
+  ],
   reasonCodes: {
     supersede: [
       ...OPERATOR_SUPERSEDE_REASONS,

@@ -42,6 +42,7 @@ import { HOME_INSPECTION } from "./inspect";
 import { HOME_INTEGRATIONS } from "./integrations";
 import { CORE_REF_RESOLVERS, META_HANDLERS } from "./meta";
 import { PROJECT_HANDLERS, PROJECT_REF_RESOLVERS } from "./project";
+import { HOME_QUALITY } from "./quality";
 import { RULE_HANDLERS } from "./rules";
 import { RUN_HANDLERS } from "./runs";
 import { HOME_RUNTIME } from "./work";
@@ -114,7 +115,7 @@ export const HOME_AREAS: readonly HomeAreaRuntime[] = [
 
   // HOME_PEOPLE,
 
-  // HOME_QUALITY,
+  HOME_QUALITY,
 
   HOME_RUNTIME,
 

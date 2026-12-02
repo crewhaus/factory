@@ -161,20 +161,76 @@ export function renderControlLane(opts: ControlLaneEmit): string {
   return `${indentBlock(body, opts.indent ?? "")}\n`;
 }
 
-/** One named schedule lane to render: its wake schedule, plus the prompt each wake runs. */
-export type ScheduleLaneEmit = { readonly name: string; readonly instructions: string } & (
+/** A wake schedule as an emitter renders it: the IR's schedule without its prompt. */
+export type WakeScheduleEmit =
   | {
       readonly kind: "cron";
       readonly cron: string;
       readonly timezone?: string;
       readonly jitterMs?: number;
+      readonly catchUp?: "once" | "skip";
     }
   | {
       readonly kind: "interval";
       readonly everyMs: number;
       readonly jitterMs?: number;
-    }
-);
+      readonly catchUp?: "once" | "skip";
+    };
+
+/** One named schedule lane to render: its wake schedule, plus the prompt each wake runs. */
+export type ScheduleLaneEmit = {
+  readonly name: string;
+  readonly instructions: string;
+} & WakeScheduleEmit;
+
+/**
+ * A schedule as durable-execution's `WakeSchedule` JSON literal: `kind`, then `cron`,
+ * `timezone` or `everyMs`, then `jitterMs` and `catchUp`, each only when present (the
+ * prompt and a lane's name are never in it). Every daemon shape's schedule renders
+ * through this one function.
+ */
+export function wakeScheduleLiteral(schedule: WakeScheduleEmit): string {
+  const wake =
+    schedule.kind === "cron"
+      ? {
+          kind: schedule.kind,
+          cron: schedule.cron,
+          ...(schedule.timezone !== undefined ? { timezone: schedule.timezone } : {}),
+          ...(schedule.jitterMs !== undefined ? { jitterMs: schedule.jitterMs } : {}),
+          ...(schedule.catchUp !== undefined ? { catchUp: schedule.catchUp } : {}),
+        }
+      : {
+          kind: schedule.kind,
+          everyMs: schedule.everyMs,
+          ...(schedule.jitterMs !== undefined ? { jitterMs: schedule.jitterMs } : {}),
+          ...(schedule.catchUp !== undefined ? { catchUp: schedule.catchUp } : {}),
+        };
+  return JSON.stringify(wake);
+}
+
+/**
+ * The `armSchedule` handler lines for the single `schedule` lane: its wake fires the
+ * lane, and with `catchUp` declared the wake's catch-up count reaches the lane's tick and
+ * the loop reads the lane's last tick from the control plane. `indent` prefixes each line.
+ */
+export function renderScheduleWakeHandlers(opts: {
+  readonly schedule: WakeScheduleEmit;
+  readonly laneVar: string;
+  readonly planeVar?: string;
+  readonly indent?: string;
+}): string {
+  const plane = opts.planeVar ?? "__control";
+  const lines =
+    opts.schedule.catchUp !== undefined
+      ? [
+          "onWake: async (__wake) => {",
+          `  await ${opts.laneVar}.tick(__wake);`,
+          "},",
+          `lastWakeAt: () => ${plane}.lastTickAt("schedule"),`,
+        ]
+      : ["onWake: async () => {", `  await ${opts.laneVar}.tick();`, "},"];
+  return lines.map((line) => `${opts.indent ?? ""}${line}`).join("\n");
+}
 
 /** What a schedule lane's tick body is rendered from. */
 export type ScheduleLaneBodyContext = {
@@ -211,23 +267,6 @@ export function scheduleLaneCadence(lane: ScheduleLaneEmit): string {
       ? `cron "${lane.cron}" ${lane.timezone ?? "UTC"}`
       : `every ${lane.everyMs}ms`;
   return lane.jitterMs !== undefined ? `${base} +/-${lane.jitterMs}ms jitter` : base;
-}
-
-function wakeLiteral(lane: ScheduleLaneEmit): string {
-  const wake =
-    lane.kind === "cron"
-      ? {
-          kind: lane.kind,
-          cron: lane.cron,
-          ...(lane.timezone !== undefined ? { timezone: lane.timezone } : {}),
-          ...(lane.jitterMs !== undefined ? { jitterMs: lane.jitterMs } : {}),
-        }
-      : {
-          kind: lane.kind,
-          everyMs: lane.everyMs,
-          ...(lane.jitterMs !== undefined ? { jitterMs: lane.jitterMs } : {}),
-        };
-  return JSON.stringify(wake);
 }
 
 /** Code-unit order, so the output does not depend on the compiling machine's locale. */
@@ -279,7 +318,7 @@ export function renderScheduleLanes(opts: {
     "const __scheduleLanes = [",
     ...lanes.map(
       (lane) =>
-        `  { name: ${q(lane.name)}, wake: ${wakeLiteral(lane)}, cadence: ${q(scheduleLaneCadence(lane))}, instructions: ${q(lane.instructions)} },`,
+        `  { name: ${q(lane.name)}, wake: ${wakeScheduleLiteral(lane)}, cadence: ${q(scheduleLaneCadence(lane))}, instructions: ${q(lane.instructions)} },`,
     ),
     "] as const;",
   ].join("\n");
@@ -309,13 +348,25 @@ export function renderScheduleLanes(opts: {
     ...lanes.map((lane, index) => `  [${q(lane.name)}, __scheduleLane${index}],`),
     "]);",
   ].join("\n");
+  // A lane that catches up hears its last tick and passes its wake's count to the tick.
+  const catchesUp = lanes.some((lane) => lane.catchUp !== undefined);
+  const plane = opts.planeVar ?? "__control";
   const arm = [
     `${SCHEDULE_LANES_ARMED_VAR} = armScheduleLanes(`,
     "  __scheduleLanes.map((__l) => ({ name: __l.name, ...__l.wake })),",
     "  {",
-    "    onWake: async (__name) => {",
-    "      await __scheduleLaneByName.get(__name)?.tick();",
-    "    },",
+    ...(catchesUp
+      ? [
+          "    onWake: async (__name, __wake) => {",
+          "      await __scheduleLaneByName.get(__name)?.tick(__wake);",
+          "    },",
+          `    lastWakeAt: (__name) => ${plane}.lastTickAt("schedule:" + __name),`,
+        ]
+      : [
+          "    onWake: async (__name) => {",
+          "      await __scheduleLaneByName.get(__name)?.tick();",
+          "    },",
+        ]),
     "    onError: (__err, __name) => {",
     indentBlock(opts.onErrorBody, "      "),
     "    },",

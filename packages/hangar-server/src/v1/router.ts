@@ -8,8 +8,9 @@
  * 2. An operation declared and not served yet answers 501 `unsupported` with its twin.
  * 3. The query holds only the names the operation takes, and the body parses strictly
  *    with the operation's request schema: an unknown field is 400 `invalid` naming it.
- * 4. The handler answers; every answer passes the dispatch masker at this one exit, with
- *    the harness's scrubber or the fleet's.
+ * 4. The handler answers; every answer passes the dispatch masker at this one exit (made
+ *    ready for it by `readyForMask`, then `maskDeep`), with the harness's scrubber or the
+ *    fleet's.
  */
 import {
   IDEMPOTENCY_HEADER,
@@ -27,7 +28,7 @@ import { readRequestBodyCapped } from "@crewhaus/gateway-protocol/body-limit";
 import { HARNESS_ID_RE } from "@crewhaus/harness-registry";
 import { type Caller, type RequestAccess, currentRequestAccess } from "../access";
 import { HttpError, json } from "../http";
-import { maskDeep } from "../mask";
+import { maskDeep, readyForMask } from "../mask";
 import type { RequestMatch } from "../route-match";
 import {
   HOME_AREAS,
@@ -57,6 +58,7 @@ const QUERY_NAMES: Readonly<Record<string, readonly string[]>> = {
   listQuery: ["limit", "cursor"],
   decisionListQuery: ["limit", "cursor", "harness", "state"],
   streamQuery: ["after"],
+  runStreamQuery: ["after", "view"],
   noBody: [],
   attentionListQuery: ["harness", "kind", "band", "state", "limit", "cursor"],
   attentionMetricsQuery: ["harness", "since"],
@@ -167,12 +169,14 @@ export function createV1Router(
   const projections = projectionsOf(areas);
   const streamSources = streamSourcesOf(areas);
 
-  const exit = (status: number, body: unknown, scrubDir?: string, headers = {}): Response =>
-    json(
-      maskDeep(body, scrubDir === undefined ? deps.fleetScrub() : deps.harnessScrub(scrubDir)),
-      status,
-      { ...protocolHeaders(), "cache-control": "no-store", ...headers },
-    );
+  const exit = (status: number, body: unknown, scrubDir?: string, headers = {}): Response => {
+    const scrub = scrubDir === undefined ? deps.fleetScrub() : deps.harnessScrub(scrubDir);
+    return json(maskDeep(readyForMask(body, scrub), scrub), status, {
+      ...protocolHeaders(),
+      "cache-control": "no-store",
+      ...headers,
+    });
+  };
 
   /**
    * A stream's answer: the one writer, with the scrubber `exit` would choose, the protocol
@@ -360,6 +364,7 @@ export function createV1Router(
           ? {
               actor: caller.principal,
               ...("credential" in caller.actor ? { credentialRef: caller.actor.credential } : {}),
+              ...(caller.sessionRef !== undefined ? { sessionRef: caller.sessionRef } : {}),
             }
           : {}),
       };

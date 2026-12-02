@@ -31,6 +31,7 @@ const QUALITY = {
   rev: `sha256:${"ab".repeat(32)}`,
   dataset: "support-cases",
   evalRun: "run_0123456789abcdef",
+  criterion: "dates-local",
 };
 
 const ACCESS = {
@@ -40,6 +41,9 @@ const ACCESS = {
   lnk: mintId("lnk"),
   cmd: mintId("cmd"),
 };
+
+/** What a revocation names: any of the access ids, or a member's. */
+const REVOCATION = { revocationTarget: mintId("prn") };
 
 const RUN = mintRunId();
 
@@ -81,6 +85,7 @@ const SAMPLES = [
     changeReason: "not-worth-it",
     fraction: "0.2",
     ...ACCESS,
+    ...REVOCATION,
     until: "2026-12-01T09:00:00Z",
     deferReason: "scheduled",
     plugin: "notes-pane",
@@ -112,6 +117,7 @@ const SAMPLES = [
     changeReason: "other",
     fraction: ".5",
     ...ACCESS,
+    ...REVOCATION,
     until: "2026-12-01T09:00:00.000+01:00",
     deferReason: "awaiting-someone",
     plugin: "abc",
@@ -266,6 +272,7 @@ test("the placeholders, pinned, with empty flags", () => {
     "{dataset}",
     "{fraction}",
     "{evalRun}",
+    "{criterion}",
     "{grt}",
     "{inv}",
     "{crd}",
@@ -279,6 +286,7 @@ test("the placeholders, pinned, with empty flags", () => {
     "{att}",
     "{attChoice}",
     "{prn}",
+    "{revocationTarget}",
     "{dismissReason}",
     "{grun}",
     "{ckpt}",
@@ -338,6 +346,9 @@ test("the quality placeholders take their ids and closed values, nothing else", 
     expect(holds("{changeReason}", reason)).toBe(false);
   }
   expect(holds("{evalRun}", QUALITY.evalRun)).toBe(true);
+  // A criterion is its id, never a flag or a path.
+  expect(holds("{criterion}", QUALITY.criterion)).toBe(true);
+  for (const bad of ["-x", "../x", "Dates", "a"]) expect(holds("{criterion}", bad)).toBe(false);
 });
 
 test("{supersedeReason} is the reasons a person may give, and {rule} a rule id", () => {

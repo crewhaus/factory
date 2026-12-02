@@ -1021,6 +1021,38 @@ function cleanLabel(value: unknown): string | undefined {
   return trimmed;
 }
 
+/**
+ * The characters a person's label never holds, because a reader cannot see them: format
+ * characters, default-ignorable code points, and the blank letters that render as nothing.
+ */
+const UNSEEN_IN_LABEL_RE =
+  /[\p{Cf}\p{Default_Ignorable_Code_Point}\u3164\u115f\u1160\uffa0\u2800]/u;
+
+/** Every white space but U+0020, and two U+0020 in a row: a page shows each as one space. */
+const ODD_SPACE_IN_LABEL_RE = /[^\S\u0020]|\u0020\u0020/u;
+
+/**
+ * A person's display label, or `undefined` when it could be read as something other than a
+ * person: it begins with how a rule or the agreement is named ("delegation rule", "this
+ * harness's agreement", either apostrophe, compared with compatibility forms folded), holds
+ * a character a reader cannot see, or holds a space other than one plain U+0020.
+ */
+function personLabel(value: unknown): string | undefined {
+  const label = cleanLabel(value);
+  if (label === undefined || UNSEEN_IN_LABEL_RE.test(label) || ODD_SPACE_IN_LABEL_RE.test(label)) {
+    return undefined;
+  }
+  const lower = label
+    .normalize("NFKC")
+    .replace(/[\p{Zs}\s]+/gu, " ")
+    .toLowerCase()
+    .replace(/\u2019/g, "'");
+  if (lower.startsWith("delegation rule") || lower.startsWith("this harness's agreement")) {
+    return undefined;
+  }
+  return label;
+}
+
 /** An ISO time's calendar date, in UTC, as words. */
 function dayOf(value: unknown): string | undefined {
   const ms = timeOf(value);
@@ -1053,14 +1085,14 @@ export function decidedByText(input: DecidedByInput): string {
       cleanLabel(input.ruleLabel) ??
       (typeof input.delegation?.rule === "string" ? input.delegation.rule : "a delegation rule");
     const revision = countOf(input.delegation?.revision);
-    const owner = cleanLabel(input.ownerLabel) ?? "its owner";
+    const owner = personLabel(input.ownerLabel) ?? "its owner";
     const on = dayOf(input.enabledAt);
     return `Decided by delegation rule ${label}${revision !== undefined ? ` (revision ${revision})` : ""}, turned on by ${owner}${on !== undefined ? ` on ${on}` : ""}`;
   }
   if (input?.resolvedBy === "policy") {
     return "Decided by this harness's agreement, because no one answered in time";
   }
-  return `Decided by ${cleanLabel(input?.deciderLabel) ?? "a person"}`;
+  return `Decided by ${personLabel(input?.deciderLabel) ?? "a person"}`;
 }
 
 /** Whether a reason code is one a rule's suspension carries. */

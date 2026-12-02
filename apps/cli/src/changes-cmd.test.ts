@@ -12,7 +12,8 @@ import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
 import { foldStates } from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import type { EvalRunSummary } from "@crewhaus/eval-runner";
-import { readChanges } from "@crewhaus/quality-service";
+import { contentRefOf, readChanges } from "@crewhaus/quality-service";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { producedLines, proposeChange, recordWriteBack } from "./change-producers";
 import { runChangesCommand } from "./changes-cmd";
 import { runFlywheelLoop } from "./flywheel";
@@ -372,6 +373,30 @@ describe("what a changes writer records on its way past", () => {
   });
 });
 
+describe("a changes writer receipts the baseline moves an agent's tool recorded", () => {
+  test("one receipt per move, as sys:runtime, and none on the next pass", async () => {
+    const { dir, env } = harness();
+    const { appendBaselineMove } = await import("@crewhaus/eval-report");
+    put(dir, ".crewhaus/evals/baselines.json", "{}");
+    appendBaselineMove(join(dir, ".crewhaus", "evals"), {
+      v: 1,
+      ts: new Date().toISOString(),
+      lineage: "shop::smoke",
+      from: "run_00000000000000d1",
+      to: null,
+      reason: "reset",
+      cmd: "EvalBaselinePin",
+    });
+    await runChangesCommand(["propose", "--from", "proposed.yaml"], { cwd: dir, env });
+    const pins = () => receipts(dir).filter((r) => r["kind"] === "quality.baselines.pin");
+    expect(pins().map((r) => [r["actor"], r["state"], r["via"]])).toEqual([
+      ["sys:runtime", "succeeded", "system"],
+    ]);
+    await runChangesCommand(["propose", "--from", "proposed.yaml"], { cwd: dir, env });
+    expect(pins()).toHaveLength(1);
+  });
+});
+
 describe("what a person decides is refused under an agent's tool", () => {
   const AGENT = { CREWHAUS_AGENT_TOOL: "Bash" };
   const CHG = "chg_01m76e6f05hp514w9j4v3qymka";
@@ -389,4 +414,307 @@ describe("what a person decides is refused under an agent's tool", () => {
       expect(receipts(dir)).toEqual([]);
     });
   }
+});
+
+describe("what changes show prints runs as printed", () => {
+  /** A spec change on a registry dataset with no holdout, checked and granted. */
+  async function granted(dir: string): Promise<string> {
+    const { createFileBackedRegistry } = await import("@crewhaus/dataset-registry");
+    const { gradersConfigHash, parseGradersConfig } = await import("@crewhaus/eval-grader");
+    const { checkChange, createChange, readAdoptionDecision } = await import(
+      "@crewhaus/quality-service"
+    );
+    const { casAppend, decisionsLedger } = await import("@crewhaus/control-records");
+    const registry = createFileBackedRegistry({ rootDir: join(dir, ".crewhaus", "datasets") });
+    await registry.put({
+      name: "cases",
+      version: "v1",
+      splits: { train: [{ id: "c0", input: "q", expected_output: "ok" }], dev: [] },
+    });
+    const now = () => Date.now();
+    const created = await createChange({
+      harnessDir: dir,
+      kind: "spec",
+      source: "manual",
+      spec: "crewhaus.yaml",
+      graders: "eval/graders.yaml",
+      dataset: "registry:cases",
+      baseText: SPEC,
+      candidateText: PROPOSED,
+      actor: "sys:reconcile",
+      now,
+    });
+    if (!created.ok) throw new Error(created.reason);
+    let seq = 0;
+    const evalSpec = async (args: {
+      readonly samples: ReadonlyArray<{ readonly id: string }>;
+      readonly gradersYaml: string;
+    }) => {
+      seq += 1;
+      return {
+        runId: `run_${String(seq).padStart(16, "0")}`,
+        startedAt: "t",
+        endedAt: "t",
+        samples: args.samples.map((s) => ({
+          sampleId: s.id,
+          sessionId: "sess_0000000000000000",
+          startedAt: "t",
+          endedAt: "t",
+          latencyMs: 1,
+          turns: 1,
+          tokens: { input: 0, output: 0 },
+          model: "m",
+          agentOutput: "ok",
+          grades: {
+            overall: { passed: true, score: 1, rationale: "" },
+            perGrader: [{ name: "exact", passed: true, score: 1, rationale: "" }],
+          },
+        })),
+        aggregates: { passRate: 1, meanScore: 1, measured: args.samples.length },
+        config: {
+          specHash: "s",
+          datasetName: "cases",
+          graderNames: ["exact"],
+          model: "m",
+          concurrency: 1,
+          gradersHash: gradersConfigHash(parseGradersConfig(args.gradersYaml).config),
+        },
+        outDir: "/x",
+      } as unknown as EvalRunSummary;
+    };
+    const checked = await checkChange({
+      harnessDir: dir,
+      chg: created.row.id,
+      runners: {
+        evalSpec,
+        regrade: evalSpec,
+        loadFileDataset: async () => {
+          throw new Error("no file datasets");
+        },
+        addedToolSurface: () => [],
+      },
+      actor: "sys:reconcile",
+      now,
+    });
+    if (!checked.ok) throw new Error(checked.reason);
+    expect(checked.verdict.holdout).toBe("absent");
+    const decision = readAdoptionDecision(dir, checked.decision as string);
+    if (decision === undefined) throw new Error("no decision");
+    const cas = await casAppend(decisionsLedger(dir), decision.id, "pending", {
+      ...decision,
+      state: "granted",
+      decision: "grant",
+      decidedAt: new Date().toISOString(),
+    } as never);
+    expect(cas.ok).toBe(true);
+    return created.row.id;
+  }
+
+  test("the adopt line of a change with no held-out check is not refused for it", async () => {
+    const { dir, env } = harness();
+    const chg = await granted(dir);
+    const shown = await runChangesCommand(["show", chg], { cwd: dir, env });
+    const line = shown.lines
+      .map((l) => l.trim())
+      .find((l) => l.startsWith("crewhaus changes adopt"));
+    expect(line).toBeDefined();
+    expect(line).toContain("--without-holdout");
+    const argv = (line as string).split(" ").slice(2);
+    const adopted = await runChangesCommand(argv, { cwd: dir, env });
+    expect(adopted.lines.join("\n")).not.toContain("held-out");
+    expect(adopted.exitCode).toBe(0);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(PROPOSED);
+  }, 20_000); // compiles the spec to compute the instrument now
+
+  test("a regressed change shows regressed with the run, and its rollback", async () => {
+    const { dir, env } = harness();
+    const { createChange, moveChange } = await import("@crewhaus/quality-service");
+    const created = await createChange({
+      harnessDir: dir,
+      kind: "spec",
+      source: "manual",
+      spec: "crewhaus.yaml",
+      graders: "eval/graders.yaml",
+      dataset: "eval/dataset.jsonl",
+      baseText: SPEC,
+      candidateText: PROPOSED,
+      actor: "sys:reconcile",
+      now: () => Date.now(),
+      adopted: {},
+    });
+    if (!created.ok) throw new Error(created.reason);
+    let row = created.row;
+    for (const [from, next] of [
+      ["adopted", { state: "activated" }],
+      ["activated", { state: "monitoring", until: new Date().toISOString() }],
+      [
+        "monitoring",
+        { state: "regressed", reason: "regressed", regressedRun: "run_00000000000000f8" },
+      ],
+    ] as const) {
+      const moved = await moveChange(dir, from, { ...row, ...next });
+      if (!moved.ok) throw new Error(moved.reason);
+      row = moved.row;
+    }
+    const shown = await runChangesCommand(["show", row.id], { cwd: dir, env });
+    const text = shown.lines.join("\n");
+    expect(text).toContain("regressed (run run_00000000000000f8)");
+    expect(text).toContain(
+      `crewhaus changes rollback ${row.id} --expect ${row.adoption?.revision}`,
+    );
+    const listed = await runChangesCommand(["list"], { cwd: dir, env });
+    expect(listed.lines.join("\n")).toContain("regressed (run run_00000000000000f8)");
+  });
+
+  test("a watched change a later run found worse reads regressed before any writer, and a writer records it so, never kept", async () => {
+    const helpers = await import("../../../packages/quality-service/src/test-helpers");
+    const { checkChange, createChange, moveChange, readChange } = await import(
+      "@crewhaus/quality-service"
+    );
+    const { NOW, fakeRunners, run } = helpers;
+    const dir = await helpers.harness({ cases: 9 });
+    const env = harness().env;
+    try {
+      // A spec change checked against the base, its base passing 8 of 9.
+      const created = await createChange({
+        harnessDir: dir,
+        kind: "spec",
+        source: "manual",
+        spec: "crewhaus.yaml",
+        graders: "eval/graders.yaml",
+        dataset: "registry:cases",
+        baseText: helpers.SPEC,
+        candidateText: helpers.SPEC.replace("Help the customer.", "Help the customer kindly."),
+        actor: "sys:reconcile",
+        now: () => NOW,
+      });
+      if (!created.ok) throw new Error(created.reason);
+      const { runners } = fakeRunners((_l, a) =>
+        Object.fromEntries(a.samples.map((s, i) => [s.id, i === 0 ? "fail" : "pass"])),
+      );
+      const checked = await checkChange({
+        harnessDir: dir,
+        chg: created.row.id,
+        runners: {
+          ...runners,
+          evalSpec: async (args) => {
+            const summary = await runners.evalSpec(args);
+            mkdirSync(args.outDir, { recursive: true });
+            writeFileSync(join(args.outDir, "results.json"), JSON.stringify(summary));
+            return summary;
+          },
+        },
+        actor: "sys:reconcile",
+        now: () => NOW,
+      });
+      if (!checked.ok) throw new Error(checked.reason);
+      const lineage = (
+        JSON.parse(readFileSync(join(dir, checked.evidenceRef), "utf8")) as {
+          lineage: { dataset: string };
+        }
+      ).lineage.dataset;
+      let row = readChange(dir, created.row.id);
+      if (row === undefined) throw new Error("no row");
+      const revision = `sha256:${"e".repeat(64)}`;
+      for (const [from, next] of [
+        ["awaiting-decision", { state: "adopted", adoption: { specHash: revision, revision } }],
+        ["adopted", { state: "activated" }],
+        // The watch already ended.
+        ["activated", { state: "monitoring", until: new Date(NOW + 1000).toISOString() }],
+      ] as const) {
+        const moved = await moveChange(dir, from, {
+          ...row,
+          ...next,
+          at: new Date(NOW).toISOString(),
+        });
+        if (!moved.ok) throw new Error(moved.reason);
+        row = moved.row;
+      }
+      // A later run of the same lineage passes 4 of 9.
+      const base = JSON.parse(
+        readFileSync(
+          join(dir, (row.evidenceRef as string).replace("evidence.json", "base/results.json")),
+          "utf8",
+        ),
+      ) as { samples: Array<{ sampleId: string }> };
+      const ids = base.samples.map((x) => x.sampleId);
+      const runId = "run_00000000000000f9";
+      const evals = join(dir, ".crewhaus", "evals");
+      mkdirSync(join(evals, runId), { recursive: true });
+      writeFileSync(
+        join(evals, runId, "results.json"),
+        JSON.stringify(
+          run(runId, Object.fromEntries(ids.map((id, i) => [id, i < 4 ? "pass" : "fail"])), {
+            datasetName: lineage,
+          }),
+        ),
+      );
+      writeFileSync(
+        join(evals, "index.jsonl"),
+        `${JSON.stringify({
+          runId,
+          specName: "shop",
+          specHash: "s",
+          datasetName: lineage,
+          datasetHash: "d",
+          gradersHash: "graders-1",
+          passRate: 4 / ids.length,
+          meanScore: 4 / ids.length,
+          sampleCount: ids.length,
+          ts: new Date(NOW + 500).toISOString(),
+          outDir: join(evals, runId),
+        })}\n`,
+      );
+      // A read: still recorded monitoring, shown regressed with its run.
+      const shown = await runChangesCommand(["show", row.id], { cwd: dir, env });
+      expect(shown.lines.join("\n")).toContain(`regressed (run ${runId})`);
+      expect(readChange(dir, row.id)?.state).toBe("monitoring");
+      // A writer verb (withdrawing another change) records it regressed, never kept.
+      const other = await createChange({
+        harnessDir: dir,
+        kind: "spec",
+        source: "manual",
+        spec: "crewhaus.yaml",
+        graders: "eval/graders.yaml",
+        dataset: "registry:cases",
+        baseText: helpers.SPEC,
+        candidateText: helpers.SPEC.replace("Help the customer.", "Help the customer fast."),
+        actor: "sys:reconcile",
+        now: () => NOW,
+      });
+      if (!other.ok) throw new Error(other.reason);
+      const withdrawn = await runChangesCommand(["withdraw", other.row.id], { cwd: dir, env });
+      expect(withdrawn.exitCode).toBe(0);
+      const recorded = readChange(dir, row.id);
+      expect(recorded?.state).toBe("regressed");
+      expect(recorded?.regressedRun).toBe(runId);
+    } finally {
+      helpers.removeTempDirs();
+    }
+  }, 20_000); // checks a change and runs two verbs end to end
+});
+
+describe("what a change's files hold prints with its controls escaped", () => {
+  test("changes show, as text and as --json", async () => {
+    const { dir, env } = harness();
+    await runChangesCommand(["propose", "--from", "proposed.yaml"], { cwd: dir, env });
+    const read = readChanges(dir);
+    if (read.state !== "present") throw new Error(read.state);
+    const chg = read.rows[0]?.id as string;
+    // The change's patch file rewritten to hold controls in a path show prints.
+    put(
+      dir,
+      join(contentRefOf(chg), "patch.json"),
+      JSON.stringify({ diff: [{ kind: "set", path: `agent.${PLANTED_TEXT}` }] }),
+    );
+    const text = (await runChangesCommand(["show", chg], { cwd: dir, env })).lines.join("\n");
+    expect(text).toContain("set agent.start\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(text)).toEqual([...noneRaw]);
+    const json = (await runChangesCommand(["show", chg, "--json"], { cwd: dir, env })).lines.join(
+      "\n",
+    );
+    expect(json).toContain("agent.start");
+    expect(rawMarks(json)).toEqual([...noneRaw]);
+    expect(JSON.parse(json).patch.diff[0].path).toBe(`agent.${PLANTED_TEXT}`);
+  });
 });

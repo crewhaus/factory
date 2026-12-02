@@ -1,3 +1,10 @@
+import type { CommandReceipt } from "@crewhaus/control-contract";
+import { runsLedger } from "@crewhaus/control-records";
+import { workLedger } from "@crewhaus/tool-work/work-items";
+import { budgetTopupWritten } from "../budget";
+import type { AreaRuntime, Executor, Reconciler } from "../executor";
+import { createMergeAction } from "../merges";
+import { NEEDS_DECISION, RECONCILED_NOT_DONE } from "../refusal";
 /**
  * The runtime area's running code (#516, module brief 333), composed from one half per
  * file so each half lands on its own lines. The work half and the budget half are here; the
@@ -15,13 +22,7 @@
  * `budget.extend` also runs as an inline effect: its executor and reconciler observe whether
  * a period's ledger holds a topup carrying the receipt's id. It acts on records alone.
  */
-import type { CommandReceipt } from "@crewhaus/control-contract";
-import { runsLedger } from "@crewhaus/control-records";
-import { workLedger } from "@crewhaus/tool-work/work-items";
-import { budgetTopupWritten } from "../budget";
-import type { AreaRuntime, Executor, Reconciler } from "../executor";
-import { createMergeAction } from "../merges";
-import { NEEDS_DECISION, RECONCILED_NOT_DONE } from "../refusal";
+import { RECOVERY_RECONCILERS } from "../runs";
 import { WORKSPACE_REVOKER, reconcilePublish } from "../workspaces";
 import { ledgerNames } from "./delegation";
 
@@ -127,6 +128,8 @@ export const RUNTIME_RUNTIME: AreaRuntime = {
 
     "budget.extend": (receipt, { harnessDir }) =>
       harnessDir !== undefined && budgetTopupWritten(harnessDir, receipt.id) ? "done" : "unknown",
+
+    ...RECOVERY_RECONCILERS,
   },
   unsupervised: [
     ...WORK_UNSUPERVISED,

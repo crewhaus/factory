@@ -436,6 +436,54 @@ describe("crewhaus eval-report history/baseline (run-history item 3)", () => {
     });
   }, 30_000);
 
+  test("baseline set of a run that drops a protected criterion's case needs the owner", async () => {
+    const root = newTempRoot();
+    const evalsDir = join(root, ".crewhaus", "evals");
+    mkdirSync(evalsDir, { recursive: true });
+    const protectedCriteria = [{ id: "cites", digest: "d1" }];
+    const old = { ...JSON.parse(indexEntry("run_aaaa1111aaaa1111")), protectedCriteria };
+    const fewer = { ...JSON.parse(indexEntry("run_bbbb2222bbbb2222")), protectedCriteria };
+    writeFileSync(
+      join(evalsDir, "index.jsonl"),
+      `${JSON.stringify(old)}\n${JSON.stringify(fewer)}\n`,
+    );
+    const criterion = { id: "cites", digest: "c1", protected: true, graders: [] };
+    for (const [runId, ids] of [
+      ["run_aaaa1111aaaa1111", ["a", "b"]],
+      ["run_bbbb2222bbbb2222", ["a"]],
+    ] as const) {
+      mkdirSync(join(evalsDir, runId), { recursive: true });
+      writeFileSync(
+        join(evalsDir, runId, "results.json"),
+        JSON.stringify({
+          runId,
+          samples: ids.map((sampleId) => ({ sampleId, grades: {} })),
+          config: { criteria: [criterion] },
+        }),
+      );
+    }
+    const { sampleCount: _n, passRate: _p, meanScore: _m, specHash: _h, ...pin } = old;
+    const pins = JSON.stringify({ "concierge::smoke": pin });
+    writeFileSync(join(evalsDir, "baselines.json"), pins);
+    // An approver list that cannot be read: the owner check says no.
+    mkdirSync(join(root, ".crewhaus", "run", "control"), { recursive: true });
+    writeFileSync(join(root, ".crewhaus", "run", "control", "approvers.json"), "{not json");
+    const child = Bun.spawn(
+      [process.execPath, CLI_PATH, "eval-report", "baseline", "set", "run_bbbb2222bbbb2222"],
+      {
+        cwd: root,
+        env: { PATH: process.env["PATH"] ?? "", ...HERMETIC_REGISTRY },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("cases inside protected criterion cites's scope are gone: b");
+    expect(readFileSync(join(evalsDir, "baselines.json"), "utf-8")).toBe(pins);
+  }, 30_000);
+
   test("a manual pin carries the run's latency and cost, as Hangar's always did", async () => {
     const root = newTempRoot();
     const evalsDir = join(root, ".crewhaus", "evals");

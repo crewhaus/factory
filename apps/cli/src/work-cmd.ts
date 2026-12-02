@@ -9,7 +9,9 @@
  * | `show <wi>` | one item: what's asked, done when, why, notes, runs, history |
  * | `add --title <t> [--goal-file <p>] [--kind <k>] [--parent <wi>] [--priority 1-4] [--start]` | an item, up next |
  * | `edit <wi> --expect <rev> [--title …] [--goal-file …] [--kind …] [--priority …] [--note <text>]` | an edit, guarded by the revision read |
- * | `accept` · `reopen` · `cancel` · `start <wi>` | the lifecycle; `cancel` also cancels its runs |
+ * | `accept <wi> --expect <rev>` | accepts a proposal at the revision read, and endorses that one |
+ * | `reopen <wi> --expect <rev>` | reopens a closed item at the revision read, and endorses that one |
+ * | `cancel` · `start <wi>` | the lifecycle; `cancel` also cancels its runs |
  * | `decline <wi> --reason <code> [--note <text>]` | declines a proposal |
  * | `rank <wi> --above <wi> --scope item\|similar\|all` | puts an item ahead of another |
  * | `adopt --from continuity-goal:<id> \| github-issue:<owner>/<repo>#<n>` | one item per source; a repeat names the item it opened |
@@ -50,7 +52,6 @@ import {
   workspaceCommands,
 } from "@crewhaus/control-service";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
-import { terminalSafe } from "@crewhaus/run-inspect";
 import { issueSource } from "@crewhaus/tool-project/repo-discovery";
 import {
   type WorkSpecFacts,
@@ -71,6 +72,7 @@ import {
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { escapeControls, exitLines, jsonOut } from "./printable";
 import { cliRunHome } from "./runs-cmd";
 import type { CliFamily } from "./verbs";
 
@@ -91,10 +93,10 @@ export const CLI_FAMILY = {
     show: { flags: COMMON },
     add: { flags: { ...COMMON, ...FIELDS, start: "boolean" } },
     edit: { flags: { ...COMMON, ...FIELDS, expect: "value", note: "value" } },
-    accept: { flags: COMMON },
+    accept: { flags: { ...COMMON, expect: "value" } },
     decline: { flags: { ...COMMON, reason: "value", note: "value" } },
     cancel: { flags: COMMON },
-    reopen: { flags: COMMON },
+    reopen: { flags: { ...COMMON, expect: "value" } },
     start: { flags: COMMON },
     adopt: { flags: { ...COMMON, from: "value" } },
     rank: { flags: { ...COMMON, above: "value", scope: "value" } },
@@ -126,7 +128,8 @@ const USAGE = [
   "       crewhaus work show <wi> [--harness <h>] [--json]",
   "       crewhaus work add --title <title> [--goal-file <path>] [--kind <kind>] [--parent <wi>] [--priority 1-4] [--start]",
   "       crewhaus work edit <wi> --expect <rev> [--title <t>] [--goal-file <path>] [--kind <kind>] [--priority 1-4] [--note <text>]",
-  "       crewhaus work accept|reopen|cancel|start <wi> [--harness <h>]",
+  "       crewhaus work accept|reopen <wi> --expect <rev> [--harness <h>]",
+  "       crewhaus work cancel|start <wi> [--harness <h>]",
   `       crewhaus work decline <wi> --reason ${DECLINE_REASONS.join("|")} [--note <text>]`,
   "       crewhaus work rank <wi> --above <wi> --scope item|similar|all",
   "       crewhaus work adopt --from continuity-goal:<id> | github-issue:<owner>/<repo>#<n>",
@@ -288,19 +291,25 @@ export async function runWorkCommand(
   }
   if (argv.includes("--help") || argv.includes("-h")) return { lines: USAGE, exitCode: 0 };
   const verb = sub as Sub;
+  // Every line leaves through one pass: what a work item holds prints with its controls escaped.
+  const json = argv.includes("--json");
+  const done = (output: WorkOutput): WorkOutput => ({
+    lines: exitLines(output.lines, json),
+    exitCode: output.exitCode,
+  });
   const env = deps.env ?? process.env;
   const agentTool = env[AGENT_TOOL_ENV];
   if (WRITES.has(verb) && agentTool !== undefined && agentTool !== "") {
-    return {
+    return done({
       lines: [`work ${verb}: this command was started by an agent's tool; a person does this`],
       exitCode: EXIT_FOR_ERROR.forbidden,
-    };
+    });
   }
   try {
-    return await runVerb(verb, argv.slice(1), deps);
+    return done(await runVerb(verb, argv.slice(1), deps));
   } catch (err) {
     if (err instanceof WorkCmdError)
-      return { lines: [err.message], exitCode: refusalExit(err.code) };
+      return done({ lines: [err.message], exitCode: refusalExit(err.code) });
     throw err;
   }
 }
@@ -358,15 +367,11 @@ async function publishVerb(
   if (json) {
     return {
       lines: [
-        JSON.stringify(
-          {
-            receipt,
-            ...(attempt !== undefined ? { attempt: attemptView(attempt) } : {}),
-            ...(value?.problem !== undefined ? { problem: value.problem } : {}),
-          },
-          null,
-          2,
-        ),
+        jsonOut({
+          receipt,
+          ...(attempt !== undefined ? { attempt: attemptView(attempt) } : {}),
+          ...(value?.problem !== undefined ? { problem: value.problem } : {}),
+        }),
       ],
       exitCode,
     };
@@ -378,7 +383,7 @@ async function publishVerb(
         ? "work publish: the code host did not confirm the pull request; it is looked up before anything is tried again"
         : `work publish: not published${value?.problem !== undefined ? `: ${value.problem}` : ""}`;
   return {
-    lines: [terminalSafe(first), `  see: crewhaus workspace show ${wi}`, `  receipt ${receipt.id}`],
+    lines: [first, `  see: crewhaus workspace show ${wi}`, `  receipt ${receipt.id}`],
     exitCode,
   };
 }
@@ -499,7 +504,11 @@ async function mergeVerb(
   if (json) return { lines: [JSON.stringify({ receipt }, null, 2)], exitCode };
   const first = mergeOutcomeLine(verb, wi, receipt);
   return {
-    lines: [terminalSafe(first), `  see: crewhaus workspace show ${wi}`, `  receipt ${receipt.id}`],
+    lines: [
+      escapeControls(first),
+      `  see: crewhaus workspace show ${wi}`,
+      `  receipt ${receipt.id}`,
+    ],
     exitCode,
   };
 }
@@ -537,7 +546,7 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
     );
     if (json) {
       return {
-        lines: [JSON.stringify({ items: views, anomalies: fold.anomalies }, null, 2)],
+        lines: [jsonOut({ items: views, anomalies: fold.anomalies })],
         exitCode: 0,
       };
     }
@@ -553,7 +562,15 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
     }
     return {
       lines: [
-        ...views.map((v) => [v.id, v.statusWord.padEnd(22), v.kind.padEnd(11), v.title].join("  ")),
+        // Each field is escaped before it is padded, so the columns count what shows.
+        ...views.map((v) =>
+          [
+            escapeControls(v.id),
+            escapeControls(v.statusWord).padEnd(22),
+            escapeControls(v.kind).padEnd(11),
+            escapeControls(v.title),
+          ].join("  "),
+        ),
         ...(fold.anomalies > 0 ? [`(${fold.anomalies} log lines were not applied)`] : []),
       ],
       exitCode: 0,
@@ -571,22 +588,25 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
     const detail = itemDetail(store, item, fold, viewContext(dir, fold, weights), {
       content: true,
     });
-    if (json) return { lines: [JSON.stringify(detail, null, 2)], exitCode: 0 };
+    if (json) return { lines: [jsonOut(detail)], exitCode: 0 };
     const content = detail.content;
     return {
       lines: [
-        `${item.id}  ${detail.item.statusWord}  ${detail.item.title}`,
-        `  kind ${item.kind}${item.basis !== undefined ? ` · basis ${item.basis}` : ""}${item.priority !== undefined ? ` · priority ${item.priority}` : ""} · revision ${item.rev}`,
+        `${escapeControls(item.id)}  ${escapeControls(detail.item.statusWord)}  ${escapeControls(detail.item.title)}`,
+        `  kind ${escapeControls(item.kind)}${item.basis !== undefined ? ` · basis ${escapeControls(String(item.basis))}` : ""}${item.priority !== undefined ? ` · priority ${escapeControls(String(item.priority))}` : ""} · revision ${escapeControls(String(item.rev))}`,
         ...(content?.goal !== undefined
           ? ["  What's asked:", ...content.goal.split("\n").map((l) => `    ${l}`)]
           : []),
         ...(content?.acceptance !== undefined
-          ? ["  Done when:", ...content.acceptance.map((c) => `    - ${c}`)]
+          ? ["  Done when:", ...content.acceptance.map((c) => `    - ${escapeControls(c)}`)]
           : []),
-        ...(item.runs.length > 0 ? [`  Runs: ${item.runs.join(", ")}`] : []),
+        ...(item.runs.length > 0
+          ? [`  Runs: ${item.runs.map((run) => escapeControls(run)).join(", ")}`]
+          : []),
         "  History:",
         ...historyOf(item).map(
-          (h) => `    ${h.at}  ${h.event}  by ${h.by}${h.via !== undefined ? ` (${h.via})` : ""}`,
+          (h) =>
+            `    ${escapeControls(h.at)}  ${escapeControls(h.event)}  by ${escapeControls(h.by)}${h.via !== undefined ? ` (${escapeControls(h.via)})` : ""}`,
         ),
       ],
       exitCode: 0,
@@ -641,11 +661,24 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
       plan = work.update(head, PERSON, wi, body as never);
       break;
     }
-    case "accept":
+    case "accept": {
+      const wi = itemIdOf(verb, args);
+      target = workRefOf(id, wi);
+      const expect = requireValue(verb, args, "expect");
+      if (!/^[1-9][0-9]{0,8}$/.test(expect))
+        throw new WorkCmdError("work accept: --expect is a revision number");
+      body = { expect: Number(expect) };
+      plan = work.accept(head, PERSON, wi, body as never);
+      break;
+    }
     case "reopen": {
       const wi = itemIdOf(verb, args);
       target = workRefOf(id, wi);
-      plan = verb === "accept" ? work.accept(head, PERSON, wi) : work.reopen(head, PERSON, wi);
+      const expect = requireValue(verb, args, "expect");
+      if (!/^[1-9][0-9]{0,8}$/.test(expect))
+        throw new WorkCmdError("work reopen: --expect is a revision number");
+      body = { expect: Number(expect) };
+      plan = work.reopen(head, PERSON, wi, body as never);
       break;
     }
     case "decline": {
@@ -689,10 +722,10 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
       if (args.positional.length > 0) throw new WorkCmdError("work adopt: unexpected argument");
       const from = requireValue(verb, args, "from");
       if (from.startsWith("thredz-task:")) {
-        throw new WorkCmdError(
-          `work adopt: ${THREDZ_ADOPTION_NEEDS_HOME}\n  try: crewhaus hangar serve`,
-          "unsupported",
-        );
+        return {
+          lines: [`work adopt: ${THREDZ_ADOPTION_NEEDS_HOME}`, "  try: crewhaus hangar serve"],
+          exitCode: refusalExit("unsupported"),
+        };
       }
       body = { source: from };
       plan = work.adopt(head, PERSON, from);
@@ -715,20 +748,14 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
   if (json) {
     return {
       lines: [
-        JSON.stringify(
-          {
-            receipt,
-            ...(value?.item !== undefined
-              ? { item: { id: value.item.id, state: value.item.state, rev: value.item.rev } }
-              : {}),
-            ...(value?.run !== undefined ? { run: value.run } : {}),
-            ...(value !== undefined && value.warnings.length > 0
-              ? { warnings: value.warnings }
-              : {}),
-          },
-          null,
-          2,
-        ),
+        jsonOut({
+          receipt,
+          ...(value?.item !== undefined
+            ? { item: { id: value.item.id, state: value.item.state, rev: value.item.rev } }
+            : {}),
+          ...(value?.run !== undefined ? { run: value.run } : {}),
+          ...(value !== undefined && value.warnings.length > 0 ? { warnings: value.warnings } : {}),
+        }),
       ],
       exitCode: receipt.state === "succeeded" ? 0 : EXIT_FOR_ERROR.conflict,
     };

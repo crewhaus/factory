@@ -1,25 +1,31 @@
 /**
  * Overview › Budget: the harness's spending period (#516), read through `budget.get` and
  * raised through `budget.extend`, both by operation id in `v1.js`. The states, each in
- * words beside its colour:
+ * words beside its colour (the badge word in brackets):
  *
- *   - no period: each run keeps only its own cap, with the verb that shows it;
- *   - under the limit: a bar and "$12.40 of $50.00 used this month";
- *   - spend with no price: "+ unknown", and "Add a price" with `crewhaus models audit`,
- *     in the used-up state too;
- *   - a capped or damaged ledger read: the totals are lower bounds, and the card says so;
- *   - used up: "New work waits until 1 Dec", and the raise form for a caller the server
- *     says may raise it (`you.extend`), or "Ask a maintainer to raise the limit." with
- *     the CLI twin otherwise (a 403 on submit says the same);
- *   - a spec that could not be read: the limit is unknown, never "no limit";
+ *   - no period [No limit]: each run keeps only its own cap, with the verb that shows it;
+ *   - under the limit [On track]: a bar and "$12.40 of $50.00 used this month"; from 80%
+ *     of the limit spent or held by calls in progress [Near limit];
+ *   - spend with no price [Cost partly unknown]: "+ unknown", and "Add a price" with
+ *     `crewhaus models audit`, in the used-up state too;
+ *   - no call this period had a price [Cost unknown]: "Spend not known (no call had a
+ *     price) of $5.00 this month", never "$0.00 + unknown", with the same action;
+ *   - a capped or damaged ledger read [Cost partly unknown]: the totals are lower bounds,
+ *     and the card says so;
+ *   - used up [Used up]: "New work waits until 1 Dec", and the raise form for a caller the
+ *     server says may raise it (`you.extend`), or "Ask a maintainer to raise the limit."
+ *     with the CLI twin otherwise (a 403 on submit says the same);
+ *   - a limit that could not be read [Limit unknown]: never "no limit", with the verb
+ *     that shows it;
  *   - enforcement unavailable: the build is older than spending periods; `crewhaus compile`.
  *
  * Every renewal day is read in the period's own zone (`fold.timezone`). Every action
  * shows its exact CLI twin, for this harness (`--harness <id>`); the raise's twin follows
- * the typed amount and the chosen reason. After a raise, the card is drawn again, the
- * sentence that says so stays on screen outside the redrawn part and is announced once,
- * and focus moves to the card's heading. DOM by `createElement` and `textContent` only;
- * the models below are pure, so the tests read them without a DOM.
+ * the typed amount and the chosen reason. After a raise, or a raise refused because a new
+ * period has started (412: "A new period started; this is its limit."), the card is drawn
+ * again, the sentence that says so stays on screen outside the redrawn part and is
+ * announced once, and focus moves to the card's heading. DOM by `createElement` and
+ * `textContent` only; the models below are pure, so the tests read them without a DOM.
  */
 
 import { el, statusBadge } from "../dom.js";
@@ -33,6 +39,8 @@ export const BUDGET_COPY = Object.freeze({
   specUnreadable: "The harness's spec could not be read, so its spending limit is unknown.",
   unknown:
     "Some calls used a model with no price, so their cost is unknown and the spend shown is a lower bound.",
+  nothingPriced: "No call this period had a price, so what it spent is not known.",
+  notKnown: (limit, word) => `Spend not known (no call had a price) of ${limit} ${word}`,
   lowerBound: "Some spend records could not be read, so these totals are lower bounds.",
   addPrice: "Add a price",
   auditVerb: "crewhaus models audit",
@@ -46,6 +54,19 @@ export const BUDGET_COPY = Object.freeze({
   reason: "Reason",
   submit: "Raise the limit",
   raised: (amount, word, date) => `Raised by ${amount} for ${word}. It resets on ${date}.`,
+  newPeriod: "A new period started; this is its limit.",
+  bar: (percent) => `${percent}% of the limit spent or held by calls in progress`,
+});
+
+/** The word beside each state's colour: status is never by colour alone. */
+export const BUDGET_BADGE = Object.freeze({
+  none: "No limit",
+  ok: "On track",
+  near: "Near limit",
+  partlyUnknown: "Cost partly unknown",
+  unknown: "Cost unknown",
+  usedUp: "Used up",
+  unreadable: "Limit unknown",
 });
 
 /** The reasons a raise may give, as the contract closes them, with their words. */
@@ -97,16 +118,26 @@ export function shortDate(iso, timeZone = "UTC") {
 }
 
 /**
- * The card's model from a `budget.get` answer, for harness `harness`: `{state, words,
- * ratio?, …}`. `state` is one of `none`, `ok`, `unknown`, `used-up`, `unreadable`;
- * `tone` is the traffic light the words carry. `unknown` (calls with no price) and
+ * The card's model from a `budget.get` answer, for harness `harness`: `{state, tone,
+ * badge, words, ratio?, …}`. `state` is one of `none`, `ok`, `unknown`, `used-up`,
+ * `unreadable`; `tone` is the traffic light and `badge` the word beside it. `ratio`
+ * counts spent plus held by calls in progress. `unknown` (calls with no price) and
  * `lowerBound` (a capped or damaged ledger read) hold in every state that has a fold;
- * `canExtend` is the server's `you.extend`, and only `true` offers the raise.
+ * `nothingPriced` is `unknown` with no priced spend at all: the spend is not known
+ * (badge "Cost unknown"), never "$0.00 + unknown";
+ * `canExtend` is the server's `you.extend`, and only `true` offers the raise. Each
+ * state that cannot read the limit carries the verb that shows it.
  */
 export function budgetModel(body, harness = "<harness>") {
   const verbs = budgetVerbs(harness);
   if (body === null || typeof body !== "object") {
-    return { state: "unreadable", tone: "warn", words: "The spending limit could not be read." };
+    return {
+      state: "unreadable",
+      tone: "warn",
+      badge: BUDGET_BADGE.unreadable,
+      words: "The spending limit could not be read.",
+      verb: verbs.show,
+    };
   }
   const canExtend = body.you?.extend === true;
   if (body.present !== true || typeof body.fold !== "object" || body.fold === null) {
@@ -114,14 +145,21 @@ export function budgetModel(body, harness = "<harness>") {
       return {
         state: "unreadable",
         tone: "warn",
+        badge: BUDGET_BADGE.unreadable,
         words:
           typeof body.note === "string" && body.note !== ""
             ? body.note
             : BUDGET_COPY.specUnreadable,
-        ...(typeof body.verb === "string" ? { verb: body.verb } : {}),
+        verb: typeof body.verb === "string" && body.verb !== "" ? body.verb : verbs.show,
       };
     }
-    return { state: "none", tone: "ok", words: BUDGET_COPY.noPeriod, verb: verbs.show };
+    return {
+      state: "none",
+      tone: "info",
+      badge: BUDGET_BADGE.none,
+      words: BUDGET_COPY.noPeriod,
+      verb: verbs.show,
+    };
   }
   const f = body.fold;
   const timeZone = typeof f.timezone === "string" && f.timezone !== "" ? f.timezone : "UTC";
@@ -129,7 +167,11 @@ export function budgetModel(body, harness = "<harness>") {
   const word = PERIOD_WORD[f.every] ?? "this period";
   const unknown = typeof f.unknownCalls === "number" && f.unknownCalls > 0;
   const lowerBound = f.truncated === true || (typeof f.gaps === "number" && f.gaps > 0);
-  const used = `${dollars(f.spentUsdMicros)}${unknown ? " + unknown" : ""} of ${dollars(limit)} used ${word}`;
+  // Unpriced calls and no priced spend: the whole amount is unknown, never $0.
+  const nothingPriced = unknown && f.spentUsdMicros === 0;
+  const used = nothingPriced
+    ? BUDGET_COPY.notKnown(dollars(limit), word)
+    : `${dollars(f.spentUsdMicros)}${unknown ? " + unknown" : ""} of ${dollars(limit)} used ${word}`;
   const ratio =
     limit > 0 ? Math.min(1, ((f.spentUsdMicros ?? 0) + (f.reservedUsdMicros ?? 0)) / limit) : 1;
   const date = shortDate(f.renewsAt, timeZone);
@@ -137,6 +179,7 @@ export function budgetModel(body, harness = "<harness>") {
   const common = {
     ratio,
     unknown,
+    nothingPriced,
     lowerBound,
     canExtend,
     periodId: f.periodId,
@@ -149,18 +192,28 @@ export function budgetModel(body, harness = "<harness>") {
       ...common,
       state: "used-up",
       tone: "bad",
+      badge: BUDGET_BADGE.usedUp,
       words: `${used}. ${BUDGET_COPY.usedUp(date)}${tail}`,
     };
   }
+  // Near the limit says so first (calls in progress can hold it there); otherwise a
+  // wholly unknown cost, then a partly unknown one.
+  const near = ratio >= 0.8;
+  const partlyUnknown = unknown || lowerBound;
   return {
     ...common,
     state: unknown ? "unknown" : "ok",
-    tone: unknown || lowerBound ? "warn" : ratio >= 0.8 ? "warn" : "ok",
+    tone: near || partlyUnknown ? "warn" : "ok",
+    badge: near
+      ? BUDGET_BADGE.near
+      : nothingPriced
+        ? BUDGET_BADGE.unknown
+        : partlyUnknown
+          ? BUDGET_BADGE.partlyUnknown
+          : BUDGET_BADGE.ok,
     words: `${used}. ${BUDGET_COPY.renews(date)}${tail}`,
   };
 }
-
-const TONE_WORD = Object.freeze({ ok: "On track", warn: "Check", bad: "Used up" });
 
 /** A CLI twin line: "<lead>: <code>verb</code>", "CLI" when no lead is given. */
 function twin(verb, lead = "CLI") {
@@ -169,10 +222,11 @@ function twin(verb, lead = "CLI") {
 
 /**
  * The raise form: an amount and a reason, both labelled, and the CLI twin that follows
- * them. `onRaised(words)` runs after a raise succeeds; a refusal stays in the form, in
- * its status line, with focus on the amount.
+ * them. `onDone(words)` runs after a raise succeeds, and after a 412 that says a new
+ * period has started (the card is redrawn with that period's limit); any other refusal
+ * stays in the form, in its status line, with focus on the amount.
  */
-function raiseForm(ctx, model, onRaised) {
+function raiseForm(ctx, model, onDone) {
   const id = `budget-raise-${String(ctx.id ?? "h").replace(/[^A-Za-z0-9_-]/g, "")}`;
   const verbs = budgetVerbs(ctx.id);
   const status = el("p", {
@@ -233,13 +287,18 @@ function raiseForm(ctx, model, onRaised) {
     button.disabled = false;
     if (answer.ok) {
       const fold = answer.body?.fold;
-      onRaised(
+      onDone(
         BUDGET_COPY.raised(
           `$${usd.toFixed(2)}`,
           PERIOD_WORD[model.every] ?? "this period",
           shortDate(fold?.renewsAt ?? model.renewsAt, fold?.timezone ?? model.timeZone),
         ),
       );
+      return;
+    }
+    if (answer.status === 412) {
+      // The period this form was raising has ended: show the new one and its limit.
+      onDone(BUDGET_COPY.newPeriod);
       return;
     }
     refuse(
@@ -280,7 +339,7 @@ export async function budgetCard(ctx) {
     }
     children.push(
       el("p", { class: "budget-state" }, [
-        statusBadge(model.tone, TONE_WORD[model.tone] ?? ""),
+        statusBadge(model.tone, model.badge ?? ""),
         el("span", { text: ` ${model.words}` }),
       ]),
     );
@@ -289,14 +348,16 @@ export async function budgetCard(ctx) {
         el("progress", {
           max: "100",
           value: String(Math.round(model.ratio * 100)),
-          "aria-label": `${Math.round(model.ratio * 100)}% of the limit used or held`,
+          "aria-label": BUDGET_COPY.bar(Math.round(model.ratio * 100)),
         }),
       );
     }
     if (model.verb !== undefined) children.push(twin(model.verb));
     if (model.unknown === true) {
       children.push(
-        el("p", { text: BUDGET_COPY.unknown }),
+        el("p", {
+          text: model.nothingPriced === true ? BUDGET_COPY.nothingPriced : BUDGET_COPY.unknown,
+        }),
         twin(BUDGET_COPY.auditVerb, BUDGET_COPY.addPrice),
       );
     }

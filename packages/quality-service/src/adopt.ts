@@ -25,6 +25,7 @@ import { nextVersion, parseRegistryRef } from "@crewhaus/dataset-ops/datasets";
 import { createFileBackedRegistry, latestVersion } from "@crewhaus/dataset-registry";
 import { criteriaChanged, gradersConfigHash, parseGradersConfig } from "@crewhaus/eval-grader";
 import { type Instrument, instrumentChanges } from "@crewhaus/eval-report";
+import type { EvalRunSummary } from "@crewhaus/eval-runner";
 import { specRevision } from "@crewhaus/ir/policy";
 import { diffSpecYaml } from "@crewhaus/spec-patch";
 import { type ActorRef, commitSpec } from "@crewhaus/spec-patch/commit";
@@ -718,11 +719,14 @@ export async function rollbackChange(opts: RollbackOptions): Promise<RollbackAns
   const { harnessDir } = opts;
   const row = readChange(harnessDir, opts.chg);
   if (row === undefined) return { ok: false, code: "not-found", reason: `no change ${opts.chg}` };
-  if ((row.state !== "adopted" && row.state !== "monitoring") || row.adoption === undefined) {
+  if (
+    (row.state !== "adopted" && row.state !== "monitoring" && row.state !== "regressed") ||
+    row.adoption === undefined
+  ) {
     return {
       ok: false,
       code: "stale",
-      reason: `${row.id} is ${row.state}; only an adopted or watched change is rolled back`,
+      reason: `${row.id} is ${row.state}; only an adopted, watched or regressed change is rolled back`,
       row,
     };
   }
@@ -898,14 +902,19 @@ async function endChange(
   return { ok: true, row: moved.row };
 }
 
+/** The states a change is declined from: checked, or waiting on its decision. */
+export const DECLINE_FROM: ReadonlyArray<ChangeRow["state"]> = ["checked", "awaiting-decision"];
+/** The states a change is withdrawn from: nobody has decided on it. */
+export const WITHDRAW_FROM: ReadonlyArray<ChangeRow["state"]> = ["proposed", "failed", "checked"];
+
 /** Decline a checked change, or one waiting on its decision. */
 export function declineChange(opts: EndOptions): Promise<EndAnswer> {
-  return endChange(opts, "declined", ["checked", "awaiting-decision"]);
+  return endChange(opts, "declined", DECLINE_FROM);
 }
 
 /** Withdraw a change nobody has decided on. */
 export function withdrawChange(opts: EndOptions): Promise<EndAnswer> {
-  return endChange(opts, "withdrawn", ["proposed", "failed", "checked"]);
+  return endChange(opts, "withdrawn", WITHDRAW_FROM);
 }
 
 // ---------------------------------------------------------------------------
@@ -917,6 +926,24 @@ export type ObserveOptions = {
   readonly now: () => number;
   /** Runs of the default lineage, for the watch; absent: no regression signal. */
   readonly runs?: ReadonlyArray<WatchRun>;
+  /**
+   * A watched change's own lineage's runs, in place of {@link runs} for that change
+   * (`observeInputs` answers it): a change is held only to runs of the dataset it was
+   * checked on.
+   */
+  readonly runsOf?: (row: ChangeRow) => ReadonlyArray<WatchRun>;
+  /**
+   * A watched change's base run: the run its check measured the unchanged harness with.
+   * Absent, or `undefined` for a change: no regression signal for it (a dataset change's
+   * check has no base run).
+   */
+  readonly baseOf?: (row: ChangeRow) => EvalRunSummary | undefined;
+  /**
+   * Why a watched change's watch cannot be decided now (`observeInputs` answers it): its
+   * evidence, its base run or its lineage's newest run could not be read. Such a change
+   * is never recorded kept; it waits for a pass that can read them.
+   */
+  readonly undecided?: (row: ChangeRow) => string | undefined;
   /** The audit tail, for the SLO rollback rung. `"unreadable"`: the audit could not be
    *  read, so no watch is decided (nothing is recorded kept or rolled back). */
   readonly audit?: ReadonlyArray<AuditView> | "unreadable";
@@ -934,6 +961,8 @@ export type Observed = {
   /** Checks that were interrupted, now `failed` (they can be checked again). */
   readonly failed: readonly string[];
   readonly kept: readonly string[];
+  /** Watched changes a later run of their lineage found worse than their base. */
+  readonly regressed: readonly string[];
   readonly rolledBack: readonly string[];
   readonly declined: readonly string[];
 };
@@ -943,9 +972,12 @@ export type Observed = {
  * (it can be checked again); an adopted change whose build is now active
  * becomes `activated` and then `monitoring` until its watch ends; a change whose
  * decision was denied becomes `declined`; a watched change whose spec's SLO rollback
- * fired becomes `rolled-back` by `sys:slo`; one past its watch with no signal becomes
- * `kept`. Only a writer calls this; a read computes the same through
- * `effectiveChangeState` and writes nothing.
+ * fired becomes `rolled-back` by `sys:slo`; a watched change a later run of its lineage
+ * found worse than its base becomes `regressed`, carrying that run, and waits for a
+ * person (it is never recorded `kept`, whether or not its watch has ended); one past
+ * its watch with no signal becomes `kept`, but only when everything its watch reads
+ * could be read (`undecided` says nothing). Only a writer calls this; a read computes
+ * the same through `effectiveChangeState` and writes nothing.
  */
 export async function observeChanges(opts: ObserveOptions): Promise<Observed> {
   const { harnessDir } = opts;
@@ -954,6 +986,7 @@ export async function observeChanges(opts: ObserveOptions): Promise<Observed> {
     activated: [] as string[],
     failed: [] as string[],
     kept: [] as string[],
+    regressed: [] as string[],
     rolledBack: [] as string[],
     declined: [] as string[],
   };
@@ -1020,8 +1053,10 @@ export async function observeChanges(opts: ObserveOptions): Promise<Observed> {
     }
     if (row.state === "monitoring") {
       if (opts.audit === "unreadable") continue;
+      const base = opts.baseOf?.(row);
       const signal = watchOf(row, {
-        runs: opts.runs ?? [],
+        ...(base !== undefined ? { base } : {}),
+        runs: opts.runsOf?.(row) ?? opts.runs ?? [],
         audit: opts.audit ?? [],
         activatedAt: row.at,
         now: nowMs,
@@ -1035,7 +1070,17 @@ export async function observeChanges(opts: ObserveOptions): Promise<Observed> {
           reason: "slo-rollback",
         });
         if (moved.ok) out.rolledBack.push(row.id);
-      } else if (signal.signal === "ended") {
+      } else if (signal.signal === "regressed") {
+        const moved = await moveChange(harnessDir, "monitoring", {
+          ...row,
+          state: "regressed",
+          at: iso(nowMs),
+          actor: "sys:reconcile",
+          reason: "regressed",
+          regressedRun: signal.runId,
+        });
+        if (moved.ok) out.regressed.push(row.id);
+      } else if (signal.signal === "ended" && opts.undecided?.(row) === undefined) {
         const moved = await moveChange(harnessDir, "monitoring", {
           ...row,
           state: "kept",

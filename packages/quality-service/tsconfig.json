@@ -6,6 +6,9 @@
   },
   "references": [
     {
+      "path": "../audit-log"
+    },
+    {
       "path": "../control-contract"
     },
     {

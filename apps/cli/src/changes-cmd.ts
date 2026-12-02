@@ -17,9 +17,8 @@
  * exit code, and bad arguments throw plain `Error`s that `index.ts` routes through
  * `die()`.
  */
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { openAuditLog } from "@crewhaus/audit-log";
 import {
   CHANGE_SOURCES,
   type ChangeReason,
@@ -39,8 +38,6 @@ import { type ControlService, currentLocalIdentity, outcomeOf } from "@crewhaus/
 import { parseRegistryRef } from "@crewhaus/dataset-ops/datasets";
 import { createFileBackedRegistry, latestVersion } from "@crewhaus/dataset-registry";
 import {
-  type AuditView,
-  type ChangeRow,
   type CheckPlan,
   adoptChange,
   checkChange,
@@ -50,18 +47,23 @@ import {
   effectiveChangeState,
   listLegacyProposals,
   mintChangeId,
+  nextCommandsOf,
   observeChanges,
+  observeInputs,
   planCheck,
   readChange,
   readChangeContent,
   readChanges,
+  reconcileBaselineMoves,
   rollbackChange,
+  watchSignals,
   withdrawChange,
 } from "@crewhaus/quality-service";
 import { parseSpec } from "@crewhaus/spec";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { holdCliMutatingLease, holdsCliMutatingLease } from "./mutating-lease";
 import { OPTIMIZE_RUN_ID, readOptimizeCandidate } from "./optimize-proposal";
+import { exitLines, jsonOut } from "./printable";
 import { localStoredActor, qualityControl, withQualityReceipt } from "./quality-receipts";
 import { currentCheckInstrument, hasExternalWriteTools, qualityRunners } from "./quality-runners";
 import type { CliFamily } from "./verbs";
@@ -242,66 +244,36 @@ function agentToolRefusal(session: Session, what: string): ChangesCommandResult 
   };
 }
 
-/** The audit log's day files, newest last. */
-const AUDIT_DAY_RE = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
-
 /**
- * The SLO mitigation records the run path's SLO sink wrote to the harness's audit log
- * since `sinceMs`: what the watch after activation reads for an SLO rollback. A log
- * that cannot be read is `"unreadable"`, never an empty tail.
+ * The SLO mitigation records the run path's SLO sink wrote since a time: quality-service's
+ * own reader, which Home's writers read with too.
  */
-export async function sloAuditSince(
-  harnessDir: string,
-  sinceMs: number,
-): Promise<AuditView[] | "unreadable"> {
-  const dir = join(harnessDir, ".crewhaus", "audit");
-  if (!existsSync(dir)) return [];
-  try {
-    // A day before, so a day file named in another zone than the record's time is read.
-    const sinceDay = new Date(sinceMs - 86_400_000).toISOString().slice(0, 10);
-    const days = readdirSync(dir)
-      .filter((name) => AUDIT_DAY_RE.test(name))
-      .map((name) => name.slice(0, 10))
-      .filter((day) => day >= sinceDay)
-      .sort();
-    if (days.length === 0) return [];
-    const log = await openAuditLog({ rootDir: dir });
-    const out: AuditView[] = [];
-    for (const day of days) {
-      for await (const record of log.read({ day })) {
-        if (record.kind === "slo_mitigation" && record.ts >= sinceMs) {
-          out.push({ kind: record.kind, ts: record.ts, payload: record.payload });
-        }
-      }
-    }
-    return out;
-  } catch {
-    return "unreadable";
-  }
-}
+export { sloAuditSince } from "@crewhaus/quality-service";
 
 /**
- * A writer's courtesy pass: record what the other records already say. It reads the
- * SLO mitigation records written since the oldest watched change was activated, and a
- * `checking` change is taken for an interrupted check when this process holds the
- * harness's mutating lease (a check holds it for as long as it runs).
+ * A writer's courtesy pass: record what the other records already say. Its inputs are
+ * quality-service's `observeInputs`, as Home's writers and its sweep read them: each
+ * watched change's base run, its lineage's newest run and the SLO audit since the oldest
+ * watched change was activated. A `checking` change is taken for an interrupted check
+ * when this process holds the harness's mutating lease (a check holds it for as long as
+ * it runs).
  */
 async function observe(session: Session): Promise<void> {
   try {
-    const read = readChanges(session.harnessDir);
-    const watched =
-      read.state === "present"
-        ? read.rows.filter((r) => r.state === "monitoring").map((r) => Date.parse(r.at))
-        : [];
-    const since = watched.filter(Number.isFinite);
-    const audit =
-      since.length > 0 ? await sloAuditSince(session.harnessDir, Math.min(...since)) : [];
+    const inputs = await observeInputs(session.harnessDir);
     await observeChanges({
       harnessDir: session.harnessDir,
       now: session.now,
-      audit,
+      baseOf: inputs.baseOf,
+      undecided: inputs.undecided,
+      runsOf: inputs.runsOf,
+      audit: inputs.audit,
       interruptedCheck: () => holdsCliMutatingLease(session.harnessDir, session.env),
     });
+    // The baseline moves an agent's tool recorded get their receipts.
+    await reconcileBaselineMoves(session.harnessDir, (request, effect) =>
+      session.control.commands.submit(request, effect),
+    );
   } catch {
     // Observation never stops the verb a person asked for.
   }
@@ -313,9 +285,11 @@ const done = (lines: readonly string[]): ChangesCommandResult => ({ lines, exitC
 // reads
 // ---------------------------------------------------------------------------
 
-function effectiveRows(session: Session) {
+async function effectiveRows(session: Session) {
   const read = readChanges(session.harnessDir);
   if (read.state !== "present") return { read, effective: [] };
+  // What the watch says now, before a writer records it: read, never written.
+  const inputs = await observeInputs(session.harnessDir, { audit: false });
   const deployments = readDeployments(session.harnessDir);
   const views =
     deployments.state === "present"
@@ -330,14 +304,15 @@ function effectiveRows(session: Session) {
     views,
     decisions.state === "present" ? decisions.rows : [],
     session.now(),
+    watchSignals(read.rows, inputs, session.now()),
   );
   return { read, effective };
 }
 
-function listVerb(session: Session, argv: readonly string[]): ChangesCommandResult {
+async function listVerb(session: Session, argv: readonly string[]): Promise<ChangesCommandResult> {
   const args = parseArgs("list", argv, CLI_FAMILY.sub.list.flags);
   if (args.positional.length > 0) throw new Error("changes list: takes no arguments");
-  const { read, effective } = effectiveRows(session);
+  const { read, effective } = await effectiveRows(session);
   const legacy = listLegacyProposals(session.harnessDir);
   if (read.state === "unreadable") {
     return { lines: [`the change records can't be read: ${read.reason}`], exitCode: 1 };
@@ -345,18 +320,14 @@ function listVerb(session: Session, argv: readonly string[]): ChangesCommandResu
   const rows = read.state === "present" ? read.rows : [];
   if (args.booleans.has("json")) {
     return done([
-      JSON.stringify(
-        {
-          changes: rows.map((row) => ({
-            ...row,
-            effective: effective.find((e) => e.chg === row.id),
-          })),
-          legacy,
-          anomalies: read.state === "present" ? read.anomalies : [],
-        },
-        null,
-        2,
-      ),
+      jsonOut({
+        changes: rows.map((row) => ({
+          ...row,
+          effective: effective.find((e) => e.chg === row.id),
+        })),
+        legacy,
+        anomalies: read.state === "present" ? read.anomalies : [],
+      }),
     ]);
   }
   if (rows.length === 0 && legacy.length === 0) {
@@ -377,43 +348,10 @@ function listVerb(session: Session, argv: readonly string[]): ChangesCommandResu
   return done(lines);
 }
 
-/** The commands that move a change on from where it is. */
-function nextCommands(row: ChangeRow, decisionState: string | undefined): string[] {
-  const id = row.id;
-  switch (row.state) {
-    case "proposed":
-    case "failed":
-      return [`crewhaus changes check ${id}`, `crewhaus changes withdraw ${id}`];
-    case "checked":
-      return [
-        `crewhaus changes decline ${id} --reason not-worth-it`,
-        `crewhaus changes withdraw ${id}`,
-      ];
-    case "awaiting-decision":
-      if (row.decision === undefined) return [];
-      return decisionState === "granted"
-        ? [`crewhaus changes adopt ${id} --expect ${row.base.revision}`]
-        : [`crewhaus approvals grant ${row.decision}`, `crewhaus approvals deny ${row.decision}`];
-    case "adopted":
-      return [
-        "crewhaus deploy activate",
-        ...(row.adoption !== undefined
-          ? [`crewhaus changes rollback ${id} --expect ${row.adoption.revision}`]
-          : []),
-      ];
-    case "monitoring":
-      return row.adoption !== undefined
-        ? [`crewhaus changes rollback ${id} --expect ${row.adoption.revision}`]
-        : [];
-    default:
-      return [];
-  }
-}
-
-function showVerb(session: Session, argv: readonly string[]): ChangesCommandResult {
+async function showVerb(session: Session, argv: readonly string[]): Promise<ChangesCommandResult> {
   const args = parseArgs("show", argv, CLI_FAMILY.sub.show.flags);
   const chg = changeId("show", args);
-  const { effective } = effectiveRows(session);
+  const { effective } = await effectiveRows(session);
   const row = readChange(session.harnessDir, chg);
   if (row === undefined) return { lines: [`no change ${chg} here`], exitCode: 1 };
   const e = effective.find((x) => x.chg === chg);
@@ -423,9 +361,9 @@ function showVerb(session: Session, argv: readonly string[]): ChangesCommandResu
   } catch {
     patch = {};
   }
-  const next = nextCommands(row, e?.decision);
+  const next = nextCommandsOf(row, e?.decision);
   if (args.booleans.has("json")) {
-    return done([JSON.stringify({ change: row, effective: e, patch, next }, null, 2)]);
+    return done([jsonOut({ change: row, effective: e, patch, next })]);
   }
   const lines = [
     `${row.id}  ${e?.display ?? row.state}`,
@@ -445,6 +383,9 @@ function showVerb(session: Session, argv: readonly string[]): ChangesCommandResu
     );
   }
   if (row.adoption !== undefined) lines.push(`  adopted: the spec is at ${row.adoption.revision}`);
+  if (e?.regressedRun !== undefined) {
+    lines.push(`  regressed: run ${e.regressedRun} is worse than the change's base`);
+  }
   if (next.length > 0) {
     lines.push("  next:");
     for (const command of next) lines.push(`    ${command}`);
@@ -905,10 +846,21 @@ async function rollbackVerb(
   return receiptLines(answer);
 }
 
-/** Run `crewhaus changes <verb> …`. */
+/**
+ * Run `crewhaus changes <verb> …`. Every line leaves through one pass ({@link exitLines}):
+ * what a change record holds prints with its display controls escaped.
+ */
 export async function runChangesCommand(
   argv: readonly string[],
   options: ChangesCommandOptions = {},
+): Promise<ChangesCommandResult> {
+  const out = await changesCommand(argv, options);
+  return { lines: exitLines(out.lines, argv.includes("--json")), exitCode: out.exitCode };
+}
+
+async function changesCommand(
+  argv: readonly string[],
+  options: ChangesCommandOptions,
 ): Promise<ChangesCommandResult> {
   const [verb, ...rest] = argv;
   if (verb === undefined || verb === "--help" || verb === "-h" || verb === "help") {

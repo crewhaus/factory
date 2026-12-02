@@ -18,6 +18,10 @@
  *                                       with the inspector over it
  *   #/i/<id>[?harness=<h>]              a bare id: Home says where it lives
  *   …?inspect=<ref>                     on any route: the inspector over that view
+ *   …&inspect-tab=<tab>                 the inspector's open tab (summary, timeline, why,
+ *                                       context, raw, live, technical)
+ *   …&inspect-at=<target>               what that tab opens at: a timeline entry id, a
+ *                                       step to explain, or a model call's number or span
  *
  * The fleet pages come from `destinations.js` and the harness sub-views from
  * `sections/*.js`, so a new page is a table row, not a router edit. Ids in
@@ -281,28 +285,38 @@ export function hrefInspect(ref, harness = null) {
   return harness === null ? path : `${path}?harness=${encodeURIComponent(harness)}`;
 }
 
-/** `hash` with `?inspect=<ref>` set: the inspector over that view. */
-export function withInspect(hash, ref) {
-  const raw = typeof hash === "string" ? hash : "";
-  const at = raw.indexOf("?");
-  const path = at === -1 ? raw : raw.slice(0, at);
-  const kept = (at === -1 ? "" : raw.slice(at + 1))
+/** The address keys the inspector owns: which object, which tab, and where in it. */
+export const INSPECT_KEYS = Object.freeze(["inspect", "inspect-tab", "inspect-at"]);
+
+/** `hash`'s query pairs, without the inspector's own keys. */
+function pairsWithoutInspect(raw, at) {
+  return (at === -1 ? "" : raw.slice(at + 1))
     .split("&")
-    .filter((pair) => pair !== "" && safeDecode(pair.split("=")[0]) !== "inspect");
-  const pairs = [...kept, `inspect=${encodeURIComponent(ref)}`];
+    .filter((pair) => pair !== "" && !INSPECT_KEYS.includes(safeDecode(pair.split("=")[0])));
+}
+
+/**
+ * `hash` with `?inspect=<ref>` set: the inspector over that view. `tab` and `at`
+ * set `inspect-tab` and `inspect-at` when given; the ones not given are dropped,
+ * so a link never carries a tab or a target from another object.
+ */
+export function withInspect(hash, ref, { tab, at } = {}) {
+  const raw = typeof hash === "string" ? hash : "";
+  const q = raw.indexOf("?");
+  const path = q === -1 ? raw : raw.slice(0, q);
+  const pairs = [...pairsWithoutInspect(raw, q), `inspect=${encodeURIComponent(ref)}`];
+  if (typeof tab === "string" && tab !== "") pairs.push(`inspect-tab=${encodeURIComponent(tab)}`);
+  if (typeof at === "string" && at !== "") pairs.push(`inspect-at=${encodeURIComponent(at)}`);
   return `${path}?${pairs.join("&")}`;
 }
 
-/** `hash` without its `?inspect=`: the view the inspector was over. */
+/** `hash` without its `?inspect=`, `inspect-tab` and `inspect-at`: the view the inspector was over. */
 export function withoutInspect(hash) {
   const raw = typeof hash === "string" ? hash : "";
-  const at = raw.indexOf("?");
-  if (at === -1) return raw;
-  const kept = raw
-    .slice(at + 1)
-    .split("&")
-    .filter((pair) => pair !== "" && safeDecode(pair.split("=")[0]) !== "inspect");
-  return kept.length === 0 ? raw.slice(0, at) : `${raw.slice(0, at)}?${kept.join("&")}`;
+  const q = raw.indexOf("?");
+  if (q === -1) return raw;
+  const kept = pairsWithoutInspect(raw, q);
+  return kept.length === 0 ? raw.slice(0, q) : `${raw.slice(0, q)}?${kept.join("&")}`;
 }
 
 function fleetRoute(area, sub, query) {

@@ -191,11 +191,32 @@ export function csvCell(value: string): string {
   return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
 }
 
+/** The first characters a spreadsheet reads as the start of a formula. */
+const FORMULA_LEAD = /^[=+\-@\t\r]/;
+
+/**
+ * A cell a spreadsheet shows as text: one that starts like a formula (`=`, `+`, `-`,
+ * `@`, a tab or a carriage return) gets a leading `'`. Anything else is unchanged.
+ */
+export function formulaSafeCell(value: string): string {
+  return FORMULA_LEAD.test(value) ? `'${value}` : value;
+}
+
+export type CsvOptions = {
+  /**
+   * Prefix `'` to every cell that starts like a formula ({@link formulaSafeCell}),
+   * for a file a person opens in a spreadsheet. Default off: the rows are the run's
+   * text, byte for byte.
+   */
+  readonly escapeFormulas?: boolean;
+};
+
 /** CSV with a header row, `\n`-terminated (one trailing newline). */
-export function rowsToCsv(rows: ReadonlyArray<ExportRow>): string {
+export function rowsToCsv(rows: ReadonlyArray<ExportRow>, opts: CsvOptions = {}): string {
+  const cell = opts.escapeFormulas === true ? formulaSafeCell : (value: string) => value;
   const lines = [EXPORT_COLUMNS.join(",")];
   for (const row of rows) {
-    lines.push(EXPORT_COLUMNS.map((c) => csvCell(String(row[c]))).join(","));
+    lines.push(EXPORT_COLUMNS.map((c) => csvCell(cell(String(row[c])))).join(","));
   }
   return `${lines.join("\n")}\n`;
 }

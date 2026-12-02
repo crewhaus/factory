@@ -163,6 +163,26 @@ function open(
 }
 
 describe("the frames", () => {
+  test("a value split by a control character is whole again before the masker sees it", async () => {
+    let sent = false;
+    const split = `${SECRET.slice(0, 7)}\u0007${SECRET.slice(7)}`;
+    const s = open(() => {
+      if (sent) return { frames: [], next: idOf(1) };
+      sent = true;
+      return {
+        frames: [frameAt(1, { payload: { state: "running", note: `env: ${split}` } })],
+        next: idOf(1),
+      };
+    });
+    await s.clock.advance(0);
+    const [frame] = s.body.frames();
+    const text = JSON.stringify(frame?.data);
+    expect(text).not.toContain(SECRET);
+    expect(text).not.toContain(SECRET.slice(7));
+    expect((frame?.data?.["payload"] as Record<string, unknown>)["note"]).toBe("env: [env]");
+    await s.body.cancel();
+  });
+
   test("each is id, event and data; data is masked; the body opens with a comment, and pings", async () => {
     let sent = false;
     const s = open(() => {

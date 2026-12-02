@@ -24,7 +24,7 @@ import { INTEGRATIONS_SCHEMAS } from "./integrations.js";
 
 import { PEOPLE_SCHEMAS } from "./people.js";
 
-// import { QUALITY_SCHEMAS } from "./quality.js";
+import { QUALITY_SCHEMAS } from "./quality.js";
 
 import { RUNTIME_SCHEMAS } from "./runtime.js";
 
@@ -51,7 +51,7 @@ export const AREA_SCHEMAS: readonly Readonly<Record<string, z.ZodTypeAny>>[] = [
 
   PEOPLE_SCHEMAS,
 
-  // QUALITY_SCHEMAS,
+  QUALITY_SCHEMAS,
 
   RUNTIME_SCHEMAS,
 

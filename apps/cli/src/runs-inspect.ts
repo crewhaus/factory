@@ -43,6 +43,7 @@ import {
 } from "@crewhaus/run-inspect";
 import { REDACTED_VALUE, isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
 import { resolveHarness } from "./daemon-cmd";
+import { jsonOut } from "./printable";
 import type { RunsDeps, RunsOutput } from "./runs-cmd";
 
 /** `runs inspect`'s parsed arguments, as `runs-cmd.ts` hands them over. */
@@ -112,14 +113,6 @@ export function shownView(view: unknown, harnessDir: string): unknown {
     return value;
   };
   return cut(maskedView(view, harnessDir));
-}
-
-/** JSON text with DEL and the C1 controls escaped too: `JSON.stringify` leaves them raw. */
-export function jsonSafe(value: unknown): string {
-  return JSON.stringify(value, null, 2).replace(
-    /[\u007f-\u009f]/g,
-    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
 }
 
 const BADGES: Readonly<Record<string, string>> = {
@@ -463,6 +456,6 @@ export async function runRunsInspect(args: InspectArgs, deps: RunsDeps): Promise
     };
   }
   const masked = shownView(view, harness.dir);
-  if (args.json) return { lines: [jsonSafe(masked)], exitCode: 0 };
+  if (args.json) return { lines: [jsonOut(masked)], exitCode: 0 };
   return { lines: render(masked).map(terminalSafe), exitCode: 0 };
 }

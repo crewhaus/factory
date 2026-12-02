@@ -19,13 +19,17 @@
  * per command; `idle()` resolves when every move has landed.
  *
  * A job that carries a command starts only after its receipt is checked again
- * (`actorRefused`), whatever state the receipt is in: for its kind's permission and for
- * every permission the command's submit needed (the job's `needs`). Whoever wraps the store
- * and the runner of one queue gets that check when a job is submitted and when the queue's
- * restore puts it back after a restart. A refused job never reaches the inner runner, even
- * when its receipt's move does not land.
+ * (`actorVerdict`), whatever state the receipt is in: for its kind's permission and for
+ * every permission the command's submit needed (the job's `needs`). A receipt that names a
+ * credential or a session starts its job only when every check answers yes. Whoever wraps
+ * the store and the runner of one queue gets that check when a job is submitted and when
+ * the queue's restore puts it back after a restart. A refused job never reaches the inner
+ * runner, even when its receipt's move does not land; its receipt's `forbidden` outcome
+ * names the permission the actor no longer holds, when it is the kind's own or a `needs`
+ * entry. A job that names a command neither ledger holds does not run either: it ends
+ * `cancelled`, with one warning naming it.
  */
-import type { CommandReceipt, ReceiptEffect } from "@crewhaus/control-contract";
+import { COMMAND_KINDS, type CommandReceipt, type ReceiptEffect } from "@crewhaus/control-contract";
 import type { Ledger } from "@crewhaus/control-records";
 import {
   type JobRecord,
@@ -38,6 +42,7 @@ import type { ControlCore } from "./context";
 import type { Settlement } from "./executor";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import { CANCELLED, JOB_INTERRUPTED, NEEDS_DECISION, outcomeOf } from "./refusal";
+import { type ActorVerdict, isCredentialed } from "./verdict";
 
 export type JobAdapter = {
   wrapStore(store: JobStore): JobStore;
@@ -55,13 +60,19 @@ export type JobAdapter = {
 
 type Patch = Partial<JobRecord> & { readonly jobId: string };
 
+/** Why a job's command was refused at its start: the permission lost, when it can be named. */
+type Refused = { readonly needs?: string };
+
 const TERMINAL: ReadonlySet<string> = new Set(["done", "failed", "cancelled", "interrupted"]);
 
 export function createJobAdapter(core: ControlCore, commands: CommandsInternals): JobAdapter {
   const chains = new Map<string, Promise<void>>();
   const stores: JobStore[] = [];
-  /** Each starting job's answer, by job id: whether its command was refused. */
-  const verdicts = new Map<string, boolean>();
+  /**
+   * Each starting job's answer, by job id: `null` when its command may run, else the refusal
+   * (naming the `needs` entry the actor lost, when that is why).
+   */
+  const verdicts = new Map<string, Refused | null>();
   let runners = 0;
   const iso = (ms: number): string => new Date(ms).toISOString();
 
@@ -81,30 +92,57 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
   };
 
   /** A refused job's receipt: `rejected` before it started, else a failed start. */
-  const refusedRow = (receipt: CommandReceipt, jobId: string, at: string): CommandReceipt =>
+  const refusedRow = (
+    receipt: CommandReceipt,
+    jobId: string,
+    at: string,
+    refused: Refused,
+  ): CommandReceipt =>
     settledRow(
       receipt,
       {
         state: receipt.state === "accepted" ? "rejected" : "failed",
         effects: [{ kind: "job", ref: jobId, status: "skipped" }],
-        outcome: outcomeOf("forbidden"),
+        outcome: {
+          ...outcomeOf("forbidden"),
+          ...(refused.needs !== undefined ? { needs: refused.needs } : {}),
+        },
       },
       at,
     );
 
   /**
-   * Whether a job's command is refused: its kind's permission, and every permission its
-   * submit needed (the job's `needs`), must still hold.
+   * Why a job's command is refused, or `null` while it may run: its kind's permission, and
+   * every permission its submit needed (the job's `needs`, named when lost), must still hold.
    */
-  const refusedNow = (job: JobRecord, receipt: CommandReceipt): boolean =>
-    core.actorRefused(receipt) ||
-    (job.needs ?? []).some((need) => core.actorRefused(receipt, need));
+  const refusedNow = (job: JobRecord, receipt: CommandReceipt): Refused | null => {
+    const credentialed = isCredentialed(receipt);
+    const refused = (verdict: ActorVerdict): boolean =>
+      verdict === "refused" || (verdict === "undecided" && credentialed);
+    if (refused(core.actorVerdict(receipt))) {
+      const own = (COMMAND_KINDS as Readonly<Record<string, { permission?: string }>>)[receipt.kind]
+        ?.permission;
+      return own !== undefined ? { needs: own } : {};
+    }
+    const lost = (job.needs ?? []).find((need) => refused(core.actorVerdict(receipt, need)));
+    return lost !== undefined ? { needs: lost } : null;
+  };
+
+  /** Jobs already warned about for naming a command no ledger holds. */
+  const warnedMissing = new Set<string>();
+  const warnMissing = (job: JobRecord, commandId: string): void => {
+    if (warnedMissing.has(job.jobId)) return;
+    warnedMissing.add(job.jobId);
+    core.warn(
+      `control-service: job ${job.jobId} names command ${commandId}, which no ledger holds; it does not run`,
+    );
+  };
 
   /**
    * Whether a starting job's command is refused: asked once per job, by whichever of the
    * store's `running` append and the runner reaches it first, so both act on one answer.
    */
-  const verdictFor = (job: JobRecord, receipt: CommandReceipt): boolean => {
+  const verdictFor = (job: JobRecord, receipt: CommandReceipt): Refused | null => {
     const known = verdicts.get(job.jobId);
     if (known !== undefined) return known;
     const refused = refusedNow(job, receipt);
@@ -122,8 +160,9 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
     ledger: Ledger,
     receipt: CommandReceipt,
     jobId: string,
+    refused: Refused,
   ): Promise<void> => {
-    const next = refusedRow(receipt, jobId, iso(core.now()));
+    const next = refusedRow(receipt, jobId, iso(core.now()), refused);
     const moved = await commands.move(ledger, receipt.state, next);
     // An unwritten move is said by `move` itself.
     if (moved !== undefined && moved.state !== next.state) {
@@ -175,20 +214,29 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
   const moveFor = async (job: JobRecord, patch: Patch, previous: JobRecord["state"]) => {
     const commandId = job.commandId;
     if (commandId === undefined) return;
-    const refusedBefore = verdicts.get(job.jobId) === true;
+    const refusedBefore = verdicts.get(job.jobId) ?? null;
     if (patch.state !== undefined && TERMINAL.has(patch.state)) verdicts.delete(job.jobId);
     const found = receiptFor(job, commandId);
-    if (found === undefined) return;
+    if (found === undefined) {
+      // Nothing to move. A job about to start through a wrapped runner is refused there.
+      if (patch.state === "running" && runners > 0) {
+        warnMissing(job, commandId);
+        verdicts.set(job.jobId, {});
+      }
+      return;
+    }
     const { ledger, receipt } = found;
     if (receipt.state !== "accepted" && receipt.state !== "running") return;
     // A job about to start through a wrapped runner: its command is checked first.
-    if (patch.state === "running" && runners > 0 && verdictFor(job, receipt)) {
-      await moveRefused(ledger, receipt, job.jobId);
+    const refusedAtStart =
+      patch.state === "running" && runners > 0 ? verdictFor(job, receipt) : null;
+    if (refusedAtStart !== null) {
+      await moveRefused(ledger, receipt, job.jobId, refusedAtStart);
       return;
     }
     // The refused job's end: its receipt settles as refused when it has not yet.
-    if (patch.state === "cancelled" && refusedBefore) {
-      await moveRefused(ledger, receipt, job.jobId);
+    if (patch.state === "cancelled" && refusedBefore !== null) {
+      await moveRefused(ledger, receipt, job.jobId, refusedBefore);
       return;
     }
     const next = nextFor(receipt, job, patch, previous);
@@ -232,23 +280,29 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
         if (commandId === undefined) return run(job, ctx);
         const cancelled = { cancelled: true } as const;
         const known = verdicts.get(job.jobId);
-        if (known !== undefined) return known ? Promise.resolve(cancelled) : run(job, ctx);
+        if (known !== undefined) return known !== null ? Promise.resolve(cancelled) : run(job, ctx);
         const found = receiptFor(job, commandId);
-        if (found === undefined) return run(job, ctx);
+        if (found === undefined) {
+          // A job whose command no ledger holds is checked against nothing: it does not run.
+          warnMissing(job, commandId);
+          verdicts.set(job.jobId, {});
+          return Promise.resolve(cancelled);
+        }
         const { ledger, receipt } = found;
         if (settledForbidden(receipt)) return Promise.resolve(cancelled);
         // A store this adapter wrapped chained the receipt's move when the queue appended the
         // job's `running` row; it moves a refused receipt itself. Otherwise the move is here.
         if (chains.has(commandId)) {
-          return verdictFor(job, receipt) ? Promise.resolve(cancelled) : run(job, ctx);
+          return verdictFor(job, receipt) !== null ? Promise.resolve(cancelled) : run(job, ctx);
         }
-        if (!refusedNow(job, receipt)) return run(job, ctx);
+        const refused = refusedNow(job, receipt);
+        if (refused === null) return run(job, ctx);
         // Whatever state its receipt is in, a refused job does not run; only a receipt that
         // has not settled moves.
         if (receipt.state !== "accepted" && receipt.state !== "running") {
           return Promise.resolve(cancelled);
         }
-        return moveRefused(ledger, receipt, job.jobId).then(() => cancelled);
+        return moveRefused(ledger, receipt, job.jobId, refused).then(() => cancelled);
       };
     },
     idle: async () => {

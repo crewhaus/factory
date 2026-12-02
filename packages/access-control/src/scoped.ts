@@ -295,8 +295,10 @@ function claimsOf(payload: string): ScopedClaims | undefined {
 /**
  * Check a presented scoped token. Refused, in this order: a bad shape or MAC
  * (`token_invalid`), a passed `exp` (`token_expired`), a minting credential that is not a
- * live service token (`credential_unknown`), and an epoch below the minting service's
- * current one (`token_revoked`). Pure but for WebCrypto: it reads no file.
+ * service token (`credential_unknown`), an epoch below the one the minting service's row
+ * stores (`token_revoked`; a removed service's row moved it as it was removed), and a
+ * minting credential that is no longer live (`credential_unknown`). Pure but for
+ * WebCrypto: it reads no file.
  *
  * First consumer: `authenticate`, for a `chx_` bearer.
  */
@@ -329,16 +331,15 @@ export async function verifyScopedToken(
   if (claims === undefined) return { ok: false, reason: "token_invalid" };
   if (claims.exp <= now) return { ok: false, reason: "token_expired" };
   const credential = snapshot?.tokens.find((row) => row.id === claims.cred);
-  if (
-    snapshot === undefined ||
-    credential === undefined ||
-    credential.kind !== "service" ||
-    !isLiveCredential(snapshot, credential, now)
-  ) {
+  if (snapshot === undefined || credential === undefined || credential.kind !== "service") {
     return { ok: false, reason: "credential_unknown" };
   }
-  if (claims.ep < scopedEpochOf(snapshot, credential.principal)) {
-    return { ok: false, reason: "token_revoked" };
+  // The epoch is the service's row as stored, removed or not: a service that was removed
+  // moved its epoch in the row that removed it, so every token it minted answers revoked.
+  const stored = snapshot.principals.find((row) => row.id === credential.principal);
+  if (claims.ep < (stored?.scopedEpoch ?? 0)) return { ok: false, reason: "token_revoked" };
+  if (!isLiveCredential(snapshot, credential, now)) {
+    return { ok: false, reason: "credential_unknown" };
   }
   return {
     ok: true,

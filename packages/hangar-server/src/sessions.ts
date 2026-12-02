@@ -19,13 +19,13 @@
  * IGNORED — the manager only ever reads inside registered roots — and the
  * response says so instead of silently reading the default.
  */
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { containedSessionRoot, resolveHarnessSessionRoot } from "@crewhaus/session-store";
 import { maskCredentialTokens } from "@crewhaus/spec-patch";
 import { MAX_RAW_LINES, SESSION_ID_RE, SESSION_JSON_RE } from "./constants";
 import { readHarnessEnvFiles } from "./env-file";
-import { readJsonlCapped } from "./jsonl";
+import { readJsonCapped, readJsonlCapped } from "./jsonl";
 import { maskDeep } from "./mask";
 import { resolveContained } from "./safety";
 
@@ -121,14 +121,12 @@ function listDirSafe(dir: string): string[] {
   }
 }
 
+/** Session metadata, read only from a regular file and capped; torn or garbage
+ *  metadata degrades the row, and the scan survives. */
 function readJsonSafe(path: string): Record<string, unknown> | undefined {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    // torn/garbage metadata — the row degrades, the scan survives
+  const parsed = readJsonCapped(path);
+  if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
   }
   return undefined;
 }
