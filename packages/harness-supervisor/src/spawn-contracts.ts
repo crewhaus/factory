@@ -38,6 +38,7 @@ import {
   GRAPH_RUN_ID_RE,
 } from "@crewhaus/control-contract";
 import { readDeployments } from "@crewhaus/control-records";
+import { isReservedEnvName } from "./job-kinds";
 import { readManagerSettings } from "./manager-settings";
 import type { EnvOverride, RunClass, RunKind } from "./types";
 
@@ -544,7 +545,12 @@ export type SpawnEnv = {
   /** The full chain including declared-but-absent shared files. */
   readonly envFileRefs: readonly EnvFileRef[];
   readonly overrides: readonly EnvOverride[];
-  /** Loader settings the env files named and the spawn left out: names only. */
+  /**
+   * Names the env files set and the spawn left out, names only: loader settings, and the
+   * names CrewHaus sets for the commands it starts (`RESERVED_ENV_NAMES`,
+   * `@crewhaus/harness-supervisor/job-kinds`), which a spawn takes only from the manager's
+   * environment and its caller.
+   */
   readonly dropped: readonly string[];
 };
 
@@ -698,7 +704,10 @@ export function buildSpawnEnv(input: SpawnEnvInput): SpawnEnv {
   };
   const dropped = new Set<string>();
   for (const [k, v] of Object.entries(chain.vars)) {
-    if (isLoaderEnvKey(k, platform)) {
+    // A loader setting, or a name CrewHaus sets for the commands it starts, is never taken
+    // from an env file. The process environment's value of a reserved name passes through
+    // below, so a command started by a Home job keeps the value Home gave it.
+    if (isLoaderEnvKey(k, platform) || isReservedEnvName(k, platform)) {
       dropped.add(k);
       continue;
     }
@@ -721,7 +730,9 @@ export function buildSpawnEnv(input: SpawnEnvInput): SpawnEnv {
       dropped.add(k);
       continue;
     }
-    if (loader) for (const d of [...dropped]) if (compared(d) === name) dropped.delete(d);
+    if (loader || isReservedEnvName(k, platform)) {
+      for (const d of [...dropped]) if (compared(d) === name) dropped.delete(d);
+    }
     set(k, v);
   }
   set("CREWHAUS_TRACE", "json");

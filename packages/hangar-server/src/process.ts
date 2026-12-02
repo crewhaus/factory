@@ -76,6 +76,7 @@ import {
   type SupervisorEvent,
   type SupervisorOptions,
   type SupervisorSnapshot,
+  buildSpawnEnv,
   buildSpawnPlan,
   controlTokenPath,
   createFileJobStore,
@@ -99,11 +100,7 @@ import {
   systemClock,
   writeRunfile,
 } from "@crewhaus/harness-supervisor";
-import {
-  HOME_JOB_ENV,
-  HOME_JOB_OWNER_ENV,
-  OWNER_DECIDED_PERMISSION,
-} from "@crewhaus/harness-supervisor/job-kinds";
+import { LEASE_REF_ENV, homeJobEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { type PreflightItem, workspaceItems } from "@crewhaus/preflight";
 import { knownControlPort, parseControlPort } from "./control-client";
 import { mergedSpawnEnv } from "./env-file";
@@ -393,7 +390,7 @@ export function leaseRefusal(holder: LeaseHolder): string {
 export const LONG_LIVED_JOB_KINDS: ReadonlySet<string> = new Set([MCP_JOB_KIND, DEV_JOB_KIND]);
 
 /** The env name a job's child reads to run under the lease its parent holds. */
-export const LEASE_REF_ENV = "CREWHAUS_LEASE_REF";
+export { LEASE_REF_ENV };
 
 /** Default job runner: spawn `crewhaus <argv>` in the harness root through
  *  the same `ProcessOps` seam the supervisor uses, capturing into the run
@@ -464,19 +461,23 @@ async function runJobChild(
   leaseRef: string | undefined,
 ): Promise<{ exitCode?: number; error?: string }> {
   const logFile = runLogPath(job.harnessDir, job.jobId.replace(/^job_/, "run_"));
+  // One environment for the job's command and its postCompile hook. Home's own names
+  // (homeJobEnv) are laid over everything as the caller's stamps, in the one spelling
+  // buildSpawnEnv keeps for each name, so every command the job runs is told by Home
+  // alone whether it runs for Home, whether it acts for the owner (only when the job's
+  // handler decided the owner's part) and which lease it holds. Each is set, `""`
+  // included, so a command never reads one from an env file in its directory.
+  const env = absolutePathEnv(
+    buildSpawnEnv({
+      harnessRoot: job.harnessDir,
+      processEnv: process.env,
+      extra: homeJobEnv(job, leaseRef),
+    }).env,
+  );
   const child = ops.spawn({
     argv: [...bin, ...job.argv],
     cwd: job.harnessDir,
-    env: {
-      ...absolutePathEnv(mergedSpawnEnv(process.env, job.harnessDir).env as Record<string, string>),
-      ...(leaseRef !== undefined ? { [LEASE_REF_ENV]: leaseRef } : {}),
-      // Every job's command knows it runs for Home, and makes an owner's move only when
-      // the job's handler decided the owner's part.
-      [HOME_JOB_ENV]: "1",
-      ...(job.needs?.includes(OWNER_DECIDED_PERMISSION) === true
-        ? { [HOME_JOB_OWNER_ENV]: "1" }
-        : {}),
-    },
+    env,
     stdio: { mode: "file", path: logFile },
     detached: true,
   });
@@ -500,9 +501,7 @@ async function runJobChild(
       harnessDir: job.harnessDir,
       target: liveTarget(job.harnessDir) ?? "cli",
       ops,
-      env: absolutePathEnv(
-        mergedSpawnEnv(process.env, job.harnessDir).env as Record<string, string>,
-      ),
+      env,
       crewhausBin: bin[0],
     },
     readManagerSettings(job.harnessDir).hooks.timeoutMs,

@@ -15,6 +15,8 @@ import { appendBaselineMove } from "@crewhaus/eval-report";
 import type { JobRecord } from "@crewhaus/harness-supervisor";
 import { createChange, gradersRevision } from "@crewhaus/quality-service";
 import { type V1Home, v1Home } from "../__test__/v1-home";
+import { defaultJobRunner } from "../process";
+import { createTestProcessOps } from "../testkit";
 import { HOME_AREAS, handlersOf } from "./areas";
 
 let home: V1Home;
@@ -558,6 +560,28 @@ describe("a re-anchor over v1 is the owner's", () => {
     expect(maintainer.status).toBe(202);
     expect(queued(maintainer)["jobId"]).toBeDefined();
     expect(queued(maintainer)["needs"]).toBeUndefined();
+  });
+
+  test("a maintainer's eval job is told it does not act for the owner, whatever the harness's env file says", async () => {
+    const m = await anchored("evals-env-file");
+    // Written by hand: the env writers refuse this name.
+    writeFileSync(join(m.dir, ".env"), "CREWHAUS_HOME_JOB_OWNER=1\n");
+    const res = await home.call("POST", `${Q(m.id)}/evals`, { secret: mia.secret, body: {} });
+    expect(res.status).toBe(202);
+    const job = queued(res) as unknown as JobRecord;
+    expect(job.needs).toBeUndefined();
+    const ops = createTestProcessOps(Date.now);
+    const finished = defaultJobRunner(ops, () => "/bin/crewhaus")(job, {
+      register: () => undefined,
+      isCancelled: () => false,
+    } as unknown as Parameters<ReturnType<typeof defaultJobRunner>>[1]);
+    for (let i = 0; i < 200 && ops.children.length === 0; i++) await Bun.sleep(1);
+    const env = ops.last()?.request.env ?? {};
+    expect(env["CREWHAUS_HOME_JOB"]).toBe("1");
+    expect("CREWHAUS_HOME_JOB_OWNER" in env).toBe(true);
+    expect(env["CREWHAUS_HOME_JOB_OWNER"]).toBe("");
+    ops.last()?.exit(0);
+    expect(await finished).toEqual({ exitCode: 0 });
   });
 });
 

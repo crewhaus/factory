@@ -190,3 +190,52 @@ export function qualityChangeArgv(job: QualityChangeJob): string[] {
   }
   return ["changes", "rollback", job.chg, "--expect", job.expect];
 }
+
+/** The env name a job's command reads to run under the mutating lease its parent holds. */
+export const LEASE_REF_ENV = "CREWHAUS_LEASE_REF";
+
+/**
+ * Names CrewHaus sets for the commands it starts and never reads from a harness's env
+ * files: Home's job markers, the lease a job runs under, the agent-tool marker and the
+ * intake-pause marker. The `.env` writers refuse each of them in any letter case, and a
+ * supervised start takes them only from the manager's own environment (see
+ * {@link isReservedEnvName}). Upper case, as the commands read them.
+ */
+export const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
+  HOME_JOB_ENV,
+  HOME_JOB_OWNER_ENV,
+  "CREWHAUS_AGENT_TOOL",
+  LEASE_REF_ENV,
+  "CREWHAUS_INTAKE_PAUSE_IGNORED",
+]);
+
+/**
+ * Whether a spawn treats `name` as one of {@link RESERVED_ENV_NAMES}. On Windows
+ * (`platform`, `process.platform` when omitted), where an environment name is one name in
+ * any letter case, every spelling matches; elsewhere a name is compared as written, the
+ * way the child reads it.
+ */
+export function isReservedEnvName(
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return RESERVED_ENV_NAMES.has(platform === "win32" ? name.toUpperCase() : name);
+}
+
+/**
+ * The names Home sets on every command it runs for a job, laid over everything else in
+ * the job's environment: {@link HOME_JOB_ENV} is `"1"`; {@link HOME_JOB_OWNER_ENV} is `"1"`
+ * only for a job that carries {@link OWNER_DECIDED_PERMISSION} and `""` for every other
+ * job; {@link LEASE_REF_ENV} is the lease the job holds, or `""` when it holds none. Each
+ * name is always present, so a command never takes it from an env file.
+ */
+export function homeJobEnv(
+  job: { readonly needs?: readonly string[] },
+  leaseRef: string | undefined,
+): Record<string, string> {
+  return {
+    [HOME_JOB_ENV]: "1",
+    [HOME_JOB_OWNER_ENV]: job.needs?.includes(OWNER_DECIDED_PERMISSION) === true ? "1" : "",
+    [LEASE_REF_ENV]: leaseRef ?? "",
+  };
+}

@@ -8,7 +8,15 @@
  * and "0600" have to be checked as bytes and as a mode, not as a shape.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ENV_KEY_RE, readEnvFile, upsertEnvVar } from "./env-file";
@@ -339,5 +347,41 @@ describe("upsertEnvVar — file mode", () => {
     upsertEnvVar(envPath, "TOKEN", "v1");
     expect(upsertEnvVar(envPath, "TOKEN", "v1").how).toBe("unchanged");
     expect(permissions()).toBe(0o600);
+  });
+});
+
+describe("a name CrewHaus sets for the commands it starts is never written", () => {
+  const names = [
+    "CREWHAUS_HOME_JOB",
+    "CREWHAUS_HOME_JOB_OWNER",
+    "CREWHAUS_AGENT_TOOL",
+    "CREWHAUS_LEASE_REF",
+    "CREWHAUS_INTAKE_PAUSE_IGNORED",
+  ];
+  for (const name of names) {
+    for (const spelling of [
+      name,
+      name.toLowerCase(),
+      `${name.slice(0, 3).toLowerCase()}${name.slice(3)}`,
+    ]) {
+      test(`${spelling} is refused, naming it, and no file is created`, () => {
+        let caught: unknown;
+        try {
+          upsertEnvVar(envPath, spelling, "1");
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(ServiceSetupError);
+        expect((caught as Error).message).toContain(spelling);
+        expect((caught as Error).message).toContain("set by CrewHaus");
+        expect(existsSync(envPath)).toBe(false);
+      });
+    }
+  }
+
+  test("an existing file is left byte for byte", () => {
+    seed("A=1\n# B=\n");
+    expect(() => upsertEnvVar(envPath, "CREWHAUS_HOME_JOB_OWNER", "1")).toThrow(ServiceSetupError);
+    expect(bytes()).toBe("A=1\n# B=\n");
   });
 });

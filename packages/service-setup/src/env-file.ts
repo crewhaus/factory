@@ -38,6 +38,20 @@ import { ServiceSetupError } from "./types";
 /** A syntactically valid env variable name. */
 export const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
+/**
+ * Names CrewHaus sets for the commands it starts, never written to an env file. A
+ * literal copy of `RESERVED_ENV_NAMES` (`@crewhaus/harness-supervisor/job-kinds`), since
+ * this package depends on neither the supervisor nor the server; the CLI's tests check
+ * that this writer refuses every name in that set.
+ */
+const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
+  "CREWHAUS_HOME_JOB",
+  "CREWHAUS_HOME_JOB_OWNER",
+  "CREWHAUS_AGENT_TOOL",
+  "CREWHAUS_LEASE_REF",
+  "CREWHAUS_INTAKE_PAUSE_IGNORED",
+]);
+
 const ENV_ASSIGN_RE = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=/;
 const ENV_STUB_RE = /^[ \t]*#[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=/;
 const ENV_EXPORT_PREFIX_RE = /^[ \t]*export[ \t]+/;
@@ -99,6 +113,13 @@ export function upsertEnvVar(
     throw new ServiceSetupError("harness", `"${key}" is not a valid variable name`, {
       fix: "env variable names must match [A-Za-z_][A-Za-z0-9_]*",
     });
+  }
+  if (RESERVED_ENV_NAMES.has(key.toUpperCase())) {
+    throw new ServiceSetupError(
+      "harness",
+      `${key} is set by CrewHaus for the commands it starts, never written to an env file`,
+      { fix: "choose another variable name" },
+    );
   }
   if (value.includes("\n") || value.includes("\0")) {
     throw new ServiceSetupError(

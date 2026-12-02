@@ -490,6 +490,73 @@ describe("a loader setting an env file names never reaches the child, whatever i
   });
 });
 
+describe("a name CrewHaus sets for the commands it starts comes from the manager, never an env file", () => {
+  function emptyDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), "chsup-manager-"));
+    roots.push(dir);
+    return dir;
+  }
+
+  test("the env files' values are left out and listed", () => {
+    const dir = tempHarness({
+      env: "CREWHAUS_HOME_JOB_OWNER=1\nCREWHAUS_LEASE_REF=from-the-file\nGREETING=hi\n",
+    });
+    const spawn = buildSpawnEnv({
+      harnessRoot: dir,
+      managerCwd: emptyDir(),
+      processEnv: { PATH: "/usr/bin" },
+      platform: "linux",
+    });
+    expect("CREWHAUS_HOME_JOB_OWNER" in spawn.env).toBe(false);
+    expect("CREWHAUS_LEASE_REF" in spawn.env).toBe(false);
+    expect(spawn.env["GREETING"]).toBe("hi");
+    expect(spawn.dropped).toEqual(["CREWHAUS_HOME_JOB_OWNER", "CREWHAUS_LEASE_REF"]);
+  });
+
+  test("on Windows every spelling an env file uses is left out and listed as written", () => {
+    const dir = tempHarness({ env: "Crewhaus_Home_Job_Owner=1\ncrewhaus_agent_tool=x\n" });
+    const spawn = buildSpawnEnv({
+      harnessRoot: dir,
+      managerCwd: emptyDir(),
+      processEnv: { Path: "C:\\Windows\\system32" },
+      platform: "win32",
+    });
+    const names = Object.keys(spawn.env).map((k) => k.toUpperCase());
+    expect(names).not.toContain("CREWHAUS_HOME_JOB_OWNER");
+    expect(names).not.toContain("CREWHAUS_AGENT_TOOL");
+    expect(spawn.dropped).toEqual(["Crewhaus_Home_Job_Owner", "crewhaus_agent_tool"]);
+  });
+
+  test("the manager's own values pass through as given, an empty one included", () => {
+    const dir = tempHarness({ env: "CREWHAUS_HOME_JOB_OWNER=1\nCREWHAUS_HOME_JOB=\n" });
+    const spawn = buildSpawnEnv({
+      harnessRoot: dir,
+      managerCwd: dir,
+      processEnv: { PATH: "/usr/bin", CREWHAUS_HOME_JOB: "1", CREWHAUS_HOME_JOB_OWNER: "" },
+      platform: "linux",
+    });
+    expect(spawn.env["CREWHAUS_HOME_JOB"]).toBe("1");
+    expect("CREWHAUS_HOME_JOB_OWNER" in spawn.env).toBe(true);
+    expect(spawn.env["CREWHAUS_HOME_JOB_OWNER"]).toBe("");
+    expect(spawn.dropped).toEqual([]);
+  });
+
+  test("on Windows a caller's value is the one spelling the spawn holds", () => {
+    const dir = tempHarness({ env: "CREWHAUS_HOME_JOB_OWNER=1\n" });
+    const spawn = buildSpawnEnv({
+      harnessRoot: dir,
+      managerCwd: emptyDir(),
+      processEnv: { crewhaus_home_job_owner: "1" },
+      extra: { CREWHAUS_HOME_JOB_OWNER: "" },
+      platform: "win32",
+    });
+    const owners = Object.entries(spawn.env).filter(
+      ([k]) => k.toUpperCase() === "CREWHAUS_HOME_JOB_OWNER",
+    );
+    expect(owners).toEqual([["CREWHAUS_HOME_JOB_OWNER", ""]]);
+  });
+});
+
 describe("on Windows a loader setting is one name in any letter case", () => {
   const WIN_ENV = "bun_options=--preload ./x.ts\nPath=.\\bin\nNode_Options=--require x\n";
   const MANAGER_PATH = "C:\\Windows\\system32";

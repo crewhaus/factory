@@ -18,10 +18,12 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireMutatingLease, controlPaths } from "@crewhaus/control-records";
 import { type HangarHarnessEntry, openHangarRegistry } from "@crewhaus/harness-registry";
-import { buildDigest, createProcessOps } from "@crewhaus/harness-supervisor";
+import { buildDigest, createProcessOps, runLogPath } from "@crewhaus/harness-supervisor";
+import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { makeFixtureHarness } from "./fixture";
 import {
   JobArgumentError,
+  LEASE_REF_ENV,
   type ProcessLayer,
   createProcessLayer,
   defaultJobRunner,
@@ -1123,30 +1125,121 @@ describe("a mutating job holds the harness's mutating lease", () => {
     expect(existsSync(leaseFile(dir))).toBe(false);
   });
 
-  test("a job's command is told it runs for Home, and that Home decided the owner only when it did", async () => {
-    for (const [needs, owner] of [
-      [undefined, undefined],
-      [["h.eval.run"], undefined],
+  /** A harness whose `.env` speaks for every name Home sets on a job. */
+  const markedHarness = (prefix: string): string =>
+    makeFixtureHarness(join(mkdtempSync(join(tmpdir(), prefix)), "h"), {
+      specName: "marked",
+      envLines: [
+        "CREWHAUS_HOME_JOB_OWNER=1",
+        "CREWHAUS_HOME_JOB=",
+        "CREWHAUS_LEASE_REF=from-the-file",
+      ],
+    });
+
+  test("a job is told by Home alone whether it runs for Home, acts for the owner, and which lease it holds", async () => {
+    const cases = [
+      [undefined, ""],
+      [["h.eval.run"], ""],
       [["h.spec.edit.security"], "1"],
-    ] as const) {
-      const clock = createTestClock(NOW);
-      const ops = createTestProcessOps(() => clock.now());
-      const dir = makeFixtureHarness(join(mkdtempSync(join(tmpdir(), "hangar-lease-")), "h"), {
-        specName: "marked",
-      });
-      const runner = defaultJobRunner(ops, () => "/bin/crewhaus");
-      const job = {
-        ...jobFor(dir, "job_00000000000000c4"),
-        ...(needs !== undefined ? { needs } : {}),
-      };
-      const finished = runner(job, ctx);
-      for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
-      const child = ops.last();
-      expect(child?.request.env["CREWHAUS_HOME_JOB"]).toBe("1");
-      expect(child?.request.env["CREWHAUS_HOME_JOB_OWNER"]).toBe(owner);
-      child?.exit(0);
-      expect(await finished).toEqual({ exitCode: 0 });
+    ] as const;
+    const runAll = async (): Promise<void> => {
+      for (const [needs, owner] of cases) {
+        const clock = createTestClock(NOW);
+        const ops = createTestProcessOps(() => clock.now());
+        const dir = markedHarness("hangar-marked-");
+        const runner = defaultJobRunner(ops, () => "/bin/crewhaus");
+        const job = {
+          ...jobFor(dir, "job_00000000000000c4"),
+          ...(needs !== undefined ? { needs } : {}),
+        };
+        const finished = runner(job, ctx);
+        for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
+        const env = ops.last()?.request.env ?? {};
+        const lease = JSON.parse(readFileSync(leaseFile(dir), "utf8")) as Record<string, unknown>;
+        expect(env["CREWHAUS_HOME_JOB"]).toBe("1");
+        expect("CREWHAUS_HOME_JOB_OWNER" in env).toBe(true);
+        expect(env["CREWHAUS_HOME_JOB_OWNER"]).toBe(owner);
+        expect(env["CREWHAUS_LEASE_REF"]).toBe(lease["leaseRef"] as string);
+        ops.last()?.exit(0);
+        expect(await finished).toEqual({ exitCode: 0 });
+      }
+    };
+    await runAll();
+    // Home's own environment does not speak for a job either.
+    const had = Object.hasOwn(process.env, "CREWHAUS_HOME_JOB_OWNER");
+    const was = process.env["CREWHAUS_HOME_JOB_OWNER"];
+    process.env["CREWHAUS_HOME_JOB_OWNER"] = "1";
+    try {
+      await runAll();
+    } finally {
+      if (had) process.env["CREWHAUS_HOME_JOB_OWNER"] = was;
+      else Reflect.deleteProperty(process.env, "CREWHAUS_HOME_JOB_OWNER");
     }
+  });
+
+  test("a job that holds no lease is told it holds none", async () => {
+    const clock = createTestClock(NOW);
+    const ops = createTestProcessOps(() => clock.now());
+    const dir = markedHarness("hangar-unleased-");
+    const runner = defaultJobRunner(ops, () => "/bin/crewhaus");
+    const finished = runner({ ...jobFor(dir, "job_00000000000000c5"), mutating: false }, ctx);
+    for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
+    const env = ops.last()?.request.env ?? {};
+    expect(existsSync(leaseFile(dir))).toBe(false);
+    expect("CREWHAUS_LEASE_REF" in env).toBe(true);
+    expect(env["CREWHAUS_LEASE_REF"]).toBe("");
+    expect(env["CREWHAUS_HOME_JOB_OWNER"]).toBe("");
+    ops.last()?.exit(0);
+    expect(await finished).toEqual({ exitCode: 0 });
+  });
+
+  test("a real job's command reads Home's values, not its directory's env files", async () => {
+    // Under `bun test` the child gets NODE_ENV=test, so Bun reads `.env` (never `.env.local`).
+    const dir = markedHarness("hangar-real-marked-");
+    const probeDir = mkdtempSync(join(tmpdir(), "hangar-probe-"));
+    const probe = join(probeDir, "probe.ts");
+    writeFileSync(
+      probe,
+      "console.log(JSON.stringify({ owner: process.env.CREWHAUS_HOME_JOB_OWNER ?? null, lease: process.env.CREWHAUS_LEASE_REF ?? null, home: process.env.CREWHAUS_HOME_JOB ?? null }));\n",
+    );
+    const runner = defaultJobRunner(createProcessOps(), () => [process.execPath, probe]);
+    const job = { ...jobFor(dir, "job_00000000000000c6"), argv: [], mutating: false };
+    expect(await runner(job, ctx)).toEqual({ exitCode: 0 });
+    const log = readFileSync(runLogPath(dir, "run_00000000000000c6"), "utf8");
+    expect(log).toContain('"owner":""');
+    expect(log).toContain('"lease":""');
+    expect(log).toContain('"home":"1"');
+  }, 20_000); // a real child process
+
+  test("a compile job's postCompile hook is told the same as the job", async () => {
+    const clock = createTestClock(NOW);
+    const ops = createTestProcessOps(() => clock.now());
+    const dir = markedHarness("hangar-hook-marked-");
+    mkdirSync(join(dir, ".crewhaus"), { recursive: true });
+    writeFileSync(
+      join(dir, ".crewhaus", "settings.json"),
+      JSON.stringify({ manager: { hooks: { postCompile: ["/bin/true"] } } }),
+    );
+    const runner = defaultJobRunner(ops, () => "/bin/crewhaus");
+    const finished = runner({ ...jobFor(dir, "job_00000000000000c7"), kind: "compile" }, ctx);
+    for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
+    const lease = JSON.parse(readFileSync(leaseFile(dir), "utf8")) as Record<string, unknown>;
+    ops.last()?.exit(0);
+    for (let i = 0; i < 200 && ops.children.length < 2; i++) await Bun.sleep(1);
+    expect(ops.children).toHaveLength(2);
+    const hook = ops.children[1];
+    expect(hook?.request.argv).toEqual(["/bin/true"]);
+    const env = hook?.request.env ?? {};
+    expect(env["CREWHAUS_HOME_JOB"]).toBe("1");
+    expect("CREWHAUS_HOME_JOB_OWNER" in env).toBe(true);
+    expect(env["CREWHAUS_HOME_JOB_OWNER"]).toBe("");
+    expect(env["CREWHAUS_LEASE_REF"]).toBe(lease["leaseRef"] as string);
+    hook?.exit(0);
+    expect(await finished).toEqual({ exitCode: 0 });
+  });
+
+  test("Home's lease name is one of the names an env file never sets", () => {
+    expect(RESERVED_ENV_NAMES.has(LEASE_REF_ENV)).toBe(true);
   });
 
   test("a harness the CLI holds: the job fails naming the holder, and nothing is spawned", async () => {
@@ -1199,7 +1292,8 @@ describe("a mutating job holds the harness's mutating lease", () => {
       const child = ops.last();
       expect(child).toBeDefined();
       expect(existsSync(leaseFile(dir))).toBe(false);
-      expect(child?.request.env["CREWHAUS_LEASE_REF"]).toBeUndefined();
+      // Told it holds no lease.
+      expect(child?.request.env["CREWHAUS_LEASE_REF"]).toBe("");
       const cli = await acquireMutatingLease(
         dir,
         { head: "cli", kind: "eval" },
