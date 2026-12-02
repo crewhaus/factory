@@ -54,13 +54,27 @@ export function sourceFor(run) {
   return CANONICAL_RE.test(String(run)) ? "v1" : "legacy";
 }
 
-/** The cost a feed's items add up to, in micro-dollars, or null when none was priced. */
+/**
+ * The cost a feed's items add up to: null when nothing was priced (no cost yet, or
+ * every call had no price), else `{micros, floor}`, where `floor` says some call had
+ * no price, so the real cost is at least `micros`.
+ */
 export function costOf(items) {
   let total = null;
+  let floor = false;
   for (const item of items) {
     if (typeof item.costMicros === "number") total = (total ?? 0) + item.costMicros;
+    if (item.unpriced === true) floor = true;
   }
-  return total;
+  return total === null ? null : { micros: total, floor };
+}
+
+/** `costOf`'s answer in words: an unknown cost is "cost unknown", never $0. */
+export function costText(cost) {
+  if (cost === null || cost === undefined) return "cost unknown";
+  return cost.floor === true
+    ? `at least ${fmtMicros(cost.micros)} (some cost unknown)`
+    : fmtMicros(cost.micros);
 }
 
 /**
@@ -140,8 +154,7 @@ function headerNode(opts) {
     node,
     update(items) {
       state.textContent = stateOf(items) ?? "Waiting for events";
-      const micros = costOf(items);
-      cost.textContent = micros === null ? "cost unknown" : fmtMicros(micros);
+      cost.textContent = costText(costOf(items));
     },
   };
 }

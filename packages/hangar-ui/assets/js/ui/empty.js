@@ -32,11 +32,24 @@ export const EMPTY_CAUSES = Object.freeze({
 });
 
 /**
- * `{ cause, subject, detail, action, verb }` → what the empty state says.
- * `subject` fills the cause's sentence (the service, the reason); `detail`
- * is one more sentence about what creates the data; `action` overrides the
- * cause's default label; `verb` is the CLI command that fills the list.
- * An unknown cause throws: an empty state that cannot say why is a bug.
+ * A harness whose sessions folder sits outside it: nothing under it is read, so
+ * its sessions, and the cost they record, cannot be shown. The Sessions, Costs
+ * and Overview views all say it in these words.
+ */
+export const SESSIONS_UNREACHABLE = Object.freeze({
+  cause: "unreachable",
+  message: "Sessions can't be shown. The sessions folder is outside this harness.",
+  action: "Move .crewhaus/sessions inside the harness folder, or unset CREWHAUS_SESSION_DIR.",
+});
+
+/**
+ * `{ cause, subject, message, detail, action, verb }` → what the empty state
+ * says. `subject` fills the cause's sentence (the service, the reason);
+ * `message` replaces that sentence outright when one cause needs its own
+ * words; `detail` is one more sentence about what creates the data; `action`
+ * overrides the cause's default label; `verb` is the CLI command that fills
+ * the list. The cause stays required even with a `message`: an unknown cause
+ * throws, because an empty state that cannot say why is a bug.
  */
 export function emptyModel(opts) {
   const o = opts && typeof opts === "object" ? opts : {};
@@ -47,7 +60,10 @@ export function emptyModel(opts) {
   const action = typeof o.action === "string" && o.action !== "" ? o.action : spec.action;
   return {
     cause,
-    message: spec.message.replace("{subject}", subject),
+    message:
+      typeof o.message === "string" && o.message !== ""
+        ? o.message
+        : spec.message.replace("{subject}", subject),
     detail: typeof o.detail === "string" && o.detail !== "" ? o.detail : null,
     action,
     verb: typeof o.verb === "string" && o.verb !== "" ? o.verb : null,

@@ -4,6 +4,7 @@ import { a11ySelfTest } from "./a11y-self-test.journey";
 import { axeGate } from "./axe-gate.journey";
 import { axeStates } from "./axe-states.journey";
 import { benchDryRun } from "./bench-dry-run.journey";
+import { budgetRaise } from "./budget-raise.journey";
 import { cliBoot } from "./cli-boot.journey";
 import { crashAfterPrCreated } from "./crash-after-pr-created.journey";
 import { crawl } from "./crawl.journey";
@@ -68,6 +69,7 @@ export const JOURNEYS: readonly Journey[] = [
   operatorControls,
   invite,
   roles,
+  budgetRaise,
   inspectWhy,
   inspectContext,
   inspectGaps,

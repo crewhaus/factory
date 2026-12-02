@@ -37,6 +37,26 @@ const APPR = "appr_00000000000000b9";
 const ITEM = `rev_rater_disagreement_${SESS}_t1`;
 const COMMENT = ["rating", "comment", "marker"].join("-");
 
+/** One advisor report's answer (`report.body`), run through `POST /api/h/:id/advisor/reports`. */
+async function report(t: TestServer, id: string, kind: string): Promise<Record<string, unknown>> {
+  const res = await t.api(`/api/h/${id}/advisor/reports`, {
+    method: "POST",
+    body: JSON.stringify({ kind }),
+  });
+  expect(res.status).toBe(200);
+  return (res.body["report"] as { body: Record<string, unknown> }).body;
+}
+
+/** A hybrid report on an unreachable sessions folder: its spend is unknown, never none. */
+async function expectHybridUnknown(t: TestServer, id: string): Promise<void> {
+  const hybrid = await report(t, id, "hybrid");
+  expect(hybrid["totals"]).toBeNull();
+  expect(hybrid["judgeShare"]).toBeNull();
+  expect(String(hybrid["unknown"])).toContain("unreachable");
+  expect(String(hybrid["finding"])).toContain("unreachable");
+  expect(String(hybrid["finding"])).not.toContain("no priced model calls");
+}
+
 async function register(t: TestServer, dir: string): Promise<string> {
   const res = await t.api("/api/harnesses", { method: "POST", body: JSON.stringify({ dir }) });
   return (res.body["entry"] as { id: string }).id;
@@ -160,6 +180,18 @@ describe.skipIf(process.platform === "win32")(
         expect(String(fold["unknown"])).toContain("unreachable");
         expect(fold["calls"]).toBe(0);
 
+        // The advisor's cost reports say the same: unknown, never $0.
+        await expectHybridUnknown(t, id);
+        const costReport = await report(t, id, "costs");
+        expect(costReport["totals"]).toBeNull();
+        expect(String(costReport["unknown"])).toContain("unreachable");
+        const budget = costReport["budget"] as Record<string, unknown>;
+        expect(budget["spentUsd"]).toBeNull();
+        expect(budget["ratio"]).toBeNull();
+        const usage = await report(t, id, "model-usage");
+        expect(usage["totals"]).toBeNull();
+        expect(String(usage["finding"])).not.toContain("no priced model calls");
+
         const route = await t.api(`/api/h/${id}/models/routes/${SESS}`);
         expect(String(route.body["note"])).toContain("unreachable");
         expect(route.body["entries"]).toEqual([]);
@@ -230,6 +262,8 @@ describe.skipIf(process.platform === "win32")(
         expect(JSON.stringify(ratings.body)).not.toContain(SESS);
         expect(JSON.stringify(ratings.body)).not.toContain(COMMENT);
         expect(String(ratings.body["note"])).toContain("unreachable");
+
+        await expectHybridUnknown(t, id);
 
         const approvals = await t.api("/api/approvals?all=1");
         expect(approvals.status).toBe(200);
