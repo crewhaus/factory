@@ -25,7 +25,7 @@ import {
   plainGit,
 } from "../../../packages/tool-work/src/workspace/test-helpers";
 import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
-import { runWorkCommand } from "./work-cmd";
+import { mergeOutcomeLine, runWorkCommand } from "./work-cmd";
 
 const HRN = "hrn_00000000000000e1";
 const IDENTITY = { username: "sam", hostname: "laptop" } as const;
@@ -234,6 +234,8 @@ describe("crewhaus work", () => {
       ["rank", wi, "--above", mintId("wi"), "--scope", "all"],
       ["start", wi],
       ["publish", wi],
+      ["merge", wi],
+      ["revert", wi],
     ]) {
       const out = await w.run(argv, { CREWHAUS_AGENT_TOOL: "Bash" });
       expect(`${argv[0]} ${out.exitCode}`).toBe(`${argv[0]} ${EXIT_FOR_ERROR.forbidden}`);
@@ -368,6 +370,38 @@ describe("the Work page's twins, run", () => {
     expect(store.get(proposed.item.id)).toMatchObject({
       item: { state: "closed", outcome: "declined" },
     });
+  });
+});
+
+describe("what work merge and work revert say", () => {
+  const wi = "wi_01m76e6f05hp514w9j4v3qymka";
+  test("a revert pull request left open is named, so a person can finish it", () => {
+    const line = mergeOutcomeLine("revert", wi, {
+      state: "failed",
+      outcome: { code: "precondition_failed", message: "refused" },
+      effects: [{ kind: "work.revert", ref: `x/work/${wi}`, status: "failed", observed: "13" }],
+    } as never);
+    expect(line).toBe(
+      "work revert: revert pull request #13 was opened but couldn't merge; finish it on the code host",
+    );
+  });
+
+  test("a known cause is said in words, and a running or unconfirmed one is not a failure", () => {
+    const of = (verb: "merge" | "revert", state: string, code?: string) =>
+      mergeOutcomeLine(verb, wi, {
+        state,
+        ...(code !== undefined ? { outcome: { code, message: "refused" } } : {}),
+      } as never);
+    expect(of("merge", "failed", "conflict")).toContain(
+      "the pull request changed after it was checked",
+    );
+    expect(of("merge", "failed", "precondition_failed")).toContain(
+      "the code host would not merge it",
+    );
+    expect(of("revert", "failed", "conflict")).toContain("conflicts with newer work on the base");
+    for (const state of ["unknown", "accepted", "running"]) {
+      expect(of("merge", state)).toContain("has not confirmed it yet");
+    }
   });
 });
 

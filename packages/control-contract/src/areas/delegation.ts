@@ -94,6 +94,25 @@ export const RECEIPT_AUTHORITY_KINDS = deepFreeze(["delegation", "assistant-rule
 export type ReceiptAuthorityKind = (typeof RECEIPT_AUTHORITY_KINDS)[number];
 
 /**
+ * The delegation events, on the harness stream: what a rule and its applications did, as
+ * ids, codes and counts.
+ */
+export const DELEGATION_EVENT_TYPES = deepFreeze([
+  "delegation.enabled",
+  "delegation.revised",
+  "delegation.paused",
+  "delegation.suspended",
+  "delegation.resumed",
+  "delegation.revoked",
+  "delegation.expired",
+  "delegation.refused",
+  "delegation.acted",
+  "delegation.kept",
+  "delegation.rolled_back",
+  "delegation.rollback_failed",
+] as const);
+
+/**
  * The closed key set of a rule row. A row holds ids, keyed digests, counts, times and
  * codes from closed lists: never free text or a person's name. A key is added here on
  * purpose, and its test changes with it.
@@ -568,7 +587,13 @@ export const DELEGATION_MODULE = {
     },
   ],
   refKinds: [],
-  eventFamilies: [],
+  eventFamilies: [
+    {
+      family: "delegation",
+      // Payloads are ids, codes and counts only.
+      types: DELEGATION_EVENT_TYPES.map((type) => ({ type, sensitivity: "internal" as const })),
+    },
+  ],
   machines: {
     delegation: {
       states: [...DELEGATION_RULE_STATES],
@@ -657,5 +682,7 @@ export const DELEGATION_MODULE = {
     { id: "h.delegation.suspend", scope: "harness", floor: "maintainer", service: "never" },
   ],
   // Recorded by the system alone: no request can claim either.
-  reasonCodes: { supersede: ["rule-revoked", "paused"] },
+  // A merge decision a person settled on the code host (merged there, or closed) ends as
+  // `merged-elsewhere` or `closed`; an exhausted budget period asks again with `budget`.
+  reasonCodes: { supersede: ["rule-revoked", "paused", "budget", "merged-elsewhere", "closed"] },
 } as const satisfies AreaModule;

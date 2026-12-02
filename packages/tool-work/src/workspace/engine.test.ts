@@ -306,9 +306,18 @@ describe("the credential", () => {
         const talks = call.args.some((a) => network.includes(a));
         if (talks) {
           withToken += 1;
-          expect(carried.map(([k]) => k)).toEqual(["GIT_CONFIG_VALUE_0"]);
-          expect(call.env["GIT_CONFIG_COUNT"]).toBe("1");
+          expect(carried.map(([k]) => k)).toEqual(["GIT_CONFIG_VALUE_1"]);
+          // The repository's own headers for the origin are reset first, then the token's.
+          expect(call.env["GIT_CONFIG_COUNT"]).toBe("2");
           expect(call.env["GIT_CONFIG_KEY_0"]).toBe(`http.${b.fake.url}/.extraheader`);
+          expect(call.env["GIT_CONFIG_VALUE_0"]).toBe("");
+          expect(call.env["GIT_CONFIG_KEY_1"]).toBe(`http.${b.fake.url}/.extraheader`);
+          // TLS verified, no proxy and no hand-made resolution, for the origin and the repository.
+          for (const scope of [`${b.fake.url}/`, `${b.fake.url}/${REPO}.git`]) {
+            expect(call.args).toContain(`http.${scope}.sslVerify=true`);
+            expect(call.args).toContain(`http.${scope}.proxy=`);
+            expect(call.args).toContain(`http.${scope}.curloptResolve=`);
+          }
         } else {
           expect(carried).toEqual([]);
           expect(call.env["GIT_CONFIG_COUNT"]).toBeUndefined();
@@ -363,14 +372,19 @@ describe("the credential", () => {
     SLOW,
   );
 
-  test("is one header entry for one origin", () => {
+  test("is one header entry for one origin, after a reset of the repository's own", () => {
     const made = networkGitEnv("https://github.com", "t");
     expect(Object.keys(made).sort()).toEqual([
       "GIT_CONFIG_COUNT",
       "GIT_CONFIG_KEY_0",
+      "GIT_CONFIG_KEY_1",
       "GIT_CONFIG_VALUE_0",
+      "GIT_CONFIG_VALUE_1",
     ]);
     expect(made["GIT_CONFIG_KEY_0"]).toBe("http.https://github.com/.extraheader");
+    expect(made["GIT_CONFIG_VALUE_0"]).toBe("");
+    expect(made["GIT_CONFIG_KEY_1"]).toBe("http.https://github.com/.extraheader");
+    expect(made["GIT_CONFIG_VALUE_1"]).toStartWith("AUTHORIZATION: basic ");
   });
 });
 
@@ -1228,7 +1242,7 @@ describe("the owner's agreement line: the project's checks run on this computer"
   });
 
   test(
-    "without a sandbox, a confirmed line runs WorkspaceCheck and the publish's checks here",
+    "without a sandbox, the active agreement's line runs WorkspaceCheck and the publish's checks here, and bindings.json's flag alone runs nothing",
     async () => {
       const b = await fresh();
       b.bindings = {
@@ -1241,12 +1255,31 @@ describe("the owner's agreement line: the project's checks run on this computer"
           }),
         ],
       };
+      const noSandbox = { ...b.env, CREWHAUS_SANDBOX: "noop" };
+      // The file says the checks may run here; the active agreement does not.
+      const refusing = b.engine({
+        checkRunner: undefined,
+        env: noSandbox,
+        localChecks: () => false,
+      } as never);
+      const { wi, worktree } = await opened(b, refusing);
+      b.write(worktree, "src/dates.ts", "export const parse = 2;\n");
+      expect(await refusing.check(wi, { actor: HARNESS })).toMatchObject({
+        ok: false,
+        code: "gate_failed",
+      });
+      expect(await b.publish(refusing, wi)).toMatchObject({
+        ok: false,
+        code: "gate_failed",
+        why: "no-sandbox",
+      });
+      expect(existsSync(join(b.dir, worktree, "ran"))).toBe(false);
+      // The agreement's line, from the deployment record's port: they run here.
       const engine = b.engine({
         checkRunner: undefined,
-        env: { ...b.env, CREWHAUS_SANDBOX: "noop" },
+        env: noSandbox,
+        localChecks: () => true,
       } as never);
-      const { wi, worktree } = await opened(b, engine);
-      b.write(worktree, "src/dates.ts", "export const parse = 2;\n");
       const checked = await engine.check(wi, { actor: HARNESS });
       expect(checked).toMatchObject({ ok: true });
       expect(existsSync(join(b.dir, worktree, "ran"))).toBe(true);

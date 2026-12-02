@@ -51,7 +51,7 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { mintRunId as mintCanonicalRunId } from "@crewhaus/control-contract";
-import { readDeployments } from "@crewhaus/control-records";
+import { clearWorkspaceBindings, readDeployments } from "@crewhaus/control-records";
 import { sameRevision, specRevision } from "@crewhaus/ir/policy";
 import {
   type ActiveDeployment,
@@ -1392,6 +1392,9 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       let ledgerOpened = false;
       try {
         ensureRunDir(options.harnessDir);
+        // Home publishes and merges only through the running build's repository bindings:
+        // the build writes them again as it boots, and a build without the block leaves none.
+        clearWorkspaceBindings(options.harnessDir);
         const logFile = runLogPath(options.harnessDir, id);
         // Touch the log so the pump has a file to stat from the first tick,
         // and so an fd-redirected child appends rather than creates.

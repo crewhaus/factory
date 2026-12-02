@@ -21,6 +21,7 @@
  */
 
 import { el, statusBadge } from "../dom.js";
+import { confirmAction } from "../ui/dialog.js";
 import { announce } from "../ui/live.js";
 import { createAction } from "../v1.js";
 
@@ -31,6 +32,9 @@ export const DELIVERY_COPY = Object.freeze({
   checking: "Checking with GitHub…",
   checkingDetail:
     "The last publish was not confirmed by GitHub. Home looks it up before anything is tried again.",
+  publishing: "Publishing…",
+  publishingDetail:
+    "A publish is running: the change is being checked and sent. This page shows how it ends.",
   unfinished: "Publish didn't finish",
   retry: "Retry publishing",
   runAgain:
@@ -46,6 +50,7 @@ export const DELIVERY_COPY = Object.freeze({
   sandboxFailed: "The checks could not start in the sandbox.",
   technical: "Technical details",
   afterApproval: "Publish after approval",
+  publishAgain: "Publish again",
   needsYou: "Open Needs you",
   hiddenLogs: "Check output is hidden: you can't read this harness's content.",
 });
@@ -64,7 +69,11 @@ export const PUBLISH_REASONS = Object.freeze({
   },
   credential_unavailable: {
     text: "GitHub refused the credential, or none is set for this harness.",
-    retry: true,
+    retry: false,
+    fix: "Set the harness's code host token, or give it access to the repository, then publish again.",
+    // Publishing again is the step after the fix, never a retry that can help before it.
+    againAfterFix: true,
+    technical: "The token is read from the variable named by tool_config.codehost.token_env.",
   },
   not_accepted: { text: "The item is not open.", retry: false },
   already_publishing: { text: "Another publish was running.", retry: true },
@@ -79,8 +88,11 @@ export const PUBLISH_REASONS = Object.freeze({
   },
 });
 
-/** Where a change past the size limits is decided. */
-export const NEEDS_YOU_ROUTE = "#/home/needs-you?type=approvals";
+/**
+ * Where a change past the size limits is decided: the inbox's permission requests, where
+ * the over-limits request is listed.
+ */
+export const NEEDS_YOU_ROUTE = "#/home/needs-you?kind=permission";
 
 /** The sandbox remedy, as the engine words it; shown in technical details. */
 const NO_SANDBOX_FIX =
@@ -254,7 +266,18 @@ export function publishModel(workspace, item, can, hrn) {
   const newest = attempts.at(-1);
   if (newest === undefined) return null;
   const wi = String(item?.id ?? workspace?.work ?? "");
-  if (newest.state === "unknown" || newest.state === "started" || newest.state === "pushed") {
+  // A publish still running on this computer has not reached GitHub yet.
+  if (newest.state === "started") {
+    return {
+      kind: "publishing",
+      word: DELIVERY_COPY.publishing,
+      tone: "info",
+      detail: DELIVERY_COPY.publishingDetail,
+      retry: null,
+      twin: workspaceTwin(wi, hrn),
+    };
+  }
+  if (newest.state === "unknown" || newest.state === "pushed") {
     return {
       kind: "checking",
       word: DELIVERY_COPY.checking,
@@ -298,6 +321,16 @@ export function publishModel(workspace, item, can, hrn) {
           }
         : null,
     link: sizeDecision ? { href: NEEDS_YOU_ROUTE, text: DELIVERY_COPY.needsYou } : null,
+    // After a fix only a person makes, the publish to run once it is made.
+    again:
+      reason.againAfterFix === true && open
+        ? {
+            label: DELIVERY_COPY.publishAgain,
+            op: "work.publish",
+            twin: publishTwin(wi, hrn),
+            may,
+          }
+        : null,
     next:
       typeof reason.fix === "string"
         ? reason.fix
@@ -307,6 +340,214 @@ export function publishModel(workspace, item, can, hrn) {
     technical: typeof reason.technical === "string" ? reason.technical : null,
     verdict: verdictWords(newest.verdict),
     twin: workspaceTwin(wi, hrn),
+  };
+}
+
+/** What a merge gate checks, and why one did not pass, in words. */
+const MERGE_GATE_WORDS = Object.freeze({
+  scope: "the change is outside the rule's limits",
+  host: "GitHub is not ready to merge it",
+  acceptance: "the acceptance check did not pass for this commit",
+  held_out: "the held-out checks did not pass",
+  one_at_a_time: "an earlier merge is still waiting for its checks",
+});
+const MERGE_REASON_WORDS = Object.freeze({
+  checks_failed: "checks failed",
+  checks_missing: "no checks ran",
+  protected_path: "it changes a protected path",
+  review_required: "a review is required",
+  over_limit: "it is too large",
+  stale: "the base or the branch moved",
+  no_evidence: "nothing to check it against",
+});
+
+/** The words a merge says. */
+export const MERGE_COPY = Object.freeze({
+  ready: "Ready to merge",
+  needsDecision: "Needs your decision",
+  readyDetail: "Its checks and its acceptance check passed for this exact commit.",
+  merge: "Merge…",
+  mergeAnyway: "Merge anyway…",
+  revert: "Revert…",
+  inspect: "Inspect",
+  merged: "Merged.",
+  reverted: "Reverted.",
+  unconfirmed: "GitHub hasn't confirmed it yet. Home checks before anything is tried again.",
+  changed: "The pull request changed after it was checked. The new commit gets its own decision.",
+  hostRefused: "GitHub wouldn't merge it: its branch rules or checks aren't met.",
+  revertConflict:
+    "The revert conflicts with newer work on the base. A person finishes it on GitHub.",
+  revertOpened: (pr) =>
+    `Revert pull request #${pr} was opened but couldn't merge. Finish it on GitHub.`,
+  notAllowed: "You may not do this here.",
+  notMerged: (message) => `Not merged: ${message ?? "something went wrong."}`,
+  notReverted: (message) => `Not reverted: ${message ?? "something went wrong."}`,
+});
+
+/** A pull request's page on the code host, from the item's own pull request's address. */
+function pullUrlOf(itemPullUrl, pr) {
+  const url = safeUrl(itemPullUrl);
+  return url !== null && Number.isSafeInteger(pr) && /\/pull\/\d+$/.test(url)
+    ? url.replace(/\/pull\/\d+$/, `/pull/${pr}`)
+    : null;
+}
+
+/**
+ * What a merge or revert answered, in words, with a link where there is somewhere to go:
+ * not confirmed yet, the pull request changed, GitHub refused, or a revert pull request
+ * left open. `null` when it succeeded. Pure.
+ */
+export function mergeAnswerWords(op, done, itemPullUrl = null) {
+  const revert = op === "work.revert";
+  if (done?.ok !== true) {
+    const message = typeof done?.error?.message === "string" ? done.error.message : undefined;
+    return { text: revert ? MERGE_COPY.notReverted(message) : MERGE_COPY.notMerged(message) };
+  }
+  const receipt = done.body?.receipt;
+  const state = receipt?.state;
+  if (state === "succeeded") return null;
+  if (state === "unknown" || state === "accepted" || state === "running") {
+    return { text: MERGE_COPY.unconfirmed };
+  }
+  const effects = Array.isArray(receipt?.effects) ? receipt.effects : [];
+  const opened = effects.find((e) => e?.kind === "work.revert" && e?.status === "failed");
+  const openedPr = Number(opened?.observed);
+  if (revert && Number.isSafeInteger(openedPr) && openedPr > 0) {
+    return {
+      text: MERGE_COPY.revertOpened(openedPr),
+      href: pullUrlOf(itemPullUrl, openedPr),
+    };
+  }
+  const code = receipt?.outcome?.code;
+  if (code === "forbidden") return { text: MERGE_COPY.notAllowed };
+  if (code === "conflict") return { text: revert ? MERGE_COPY.revertConflict : MERGE_COPY.changed };
+  if (code === "precondition_failed") {
+    return { text: revert ? MERGE_COPY.notReverted() : MERGE_COPY.hostRefused };
+  }
+  return { text: revert ? MERGE_COPY.notReverted() : MERGE_COPY.notMerged() };
+}
+
+/** `crewhaus work merge` and `crewhaus work revert`, for one item. */
+export function mergeTwin(wi, hrn) {
+  return `crewhaus work merge ${wi} --harness ${hrn}`;
+}
+export function revertTwin(wi, hrn) {
+  return `crewhaus work revert ${wi} --harness ${hrn}`;
+}
+
+/** A time as a person reads it, in their own zone; `null` for one that is not a time. */
+function whenWord(iso) {
+  const ms = Date.parse(String(iso ?? ""));
+  return Number.isFinite(ms)
+    ? new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
+    : null;
+}
+
+/**
+ * What became of the item's pull request's merge, as words and the buttons it offers:
+ * ready (with why a rule did not merge it yet), merged by a rule (and watched) or by a
+ * person, reverted, or a revert that could not merge. `null` when there is none to show.
+ */
+export function mergeModel(workspace, item, can, hrn) {
+  const merge = workspace?.merge;
+  if (merge === null || typeof merge !== "object") return null;
+  const wi = String(item?.id ?? workspace?.work ?? "");
+  const may = can?.["h.run.submit"] === true;
+  const sha = shortSha(merge.mergeSha);
+  const how = [typeof merge.method === "string" ? merge.method : null, sha]
+    .filter((p) => p !== null)
+    .join(", ");
+  const base = typeof merge.base === "string" && merge.base !== "" ? merge.base : "its base branch";
+  const pullUrl = safeUrl(workspace?.outcome?.url);
+  const revert = may
+    ? {
+        label: MERGE_COPY.revert,
+        op: "work.revert",
+        twin: revertTwin(wi, hrn),
+        confirm: {
+          title: "Revert this merge",
+          lead: `This opens a pull request that undoes the merge, and merges it into ${base} once its checks pass.`,
+          action: "Revert",
+        },
+      }
+    : null;
+  const revertedPr = Number.isSafeInteger(merge.revertPr) ? merge.revertPr : null;
+  if (merge.state === "ready") {
+    const gate = MERGE_GATE_WORDS[merge.notMerged?.gate];
+    const reason = MERGE_REASON_WORDS[merge.notMerged?.reason];
+    const failed = gate !== undefined;
+    const why = failed ? `${gate}${reason !== undefined ? ` (${reason})` : ""}` : null;
+    return {
+      word: failed ? MERGE_COPY.needsDecision : MERGE_COPY.ready,
+      tone: failed ? "warn" : "info",
+      detail: failed ? `Not merged automatically: ${why}.` : MERGE_COPY.readyDetail,
+      action: may
+        ? {
+            label: failed ? MERGE_COPY.mergeAnyway : MERGE_COPY.merge,
+            op: "work.merge",
+            twin: mergeTwin(wi, hrn),
+            confirm: {
+              title: failed ? "Merge without a passing check" : "Merge this pull request",
+              lead: failed
+                ? `A check did not pass: ${why}. Merging now merges it into ${base} anyway, at the commit that was checked.`
+                : `This merges it into ${base}, at exactly the commit that was checked.`,
+              action: failed ? "Merge anyway" : "Merge",
+            },
+          }
+        : null,
+      pullUrl,
+    };
+  }
+  // A person's revert that already merged reads as reverted, before the next look at GitHub.
+  if (merge.state === "merged" && revertedPr !== null) {
+    return {
+      word: "Reverted",
+      tone: "warn",
+      detail: `It was reverted (PR #${revertedPr}).`,
+      action: null,
+      pullUrl,
+    };
+  }
+  if (merge.state === "reverted") {
+    return {
+      word: "Reverted",
+      tone: "warn",
+      detail:
+        merge.by === "rule"
+          ? `The base's checks failed after the merge, so it was reverted${Number.isSafeInteger(merge.revertPr) ? ` (PR #${merge.revertPr})` : ""}. The merge rule is paused until its owner resumes it.`
+          : `It was reverted${Number.isSafeInteger(merge.revertPr) ? ` (PR #${merge.revertPr})` : ""}.`,
+      action: null,
+      pullUrl,
+    };
+  }
+  if (merge.state === "revert-failed") {
+    return {
+      word: "Revert didn't merge",
+      tone: "bad",
+      detail: `The revert${Number.isSafeInteger(merge.revertPr) ? ` (PR #${merge.revertPr})` : ""} could not merge, and the base's checks are failing. Open the revert pull request on GitHub to finish it.`,
+      action: null,
+      pullUrl,
+    };
+  }
+  if (merge.by === "rule") {
+    const until = whenWord(merge.watchUntil);
+    return {
+      word: "Merged",
+      tone: "ok",
+      detail:
+        merge.watch === "kept"
+          ? "Merged · the base stayed green."
+          : `Merged by your delegation rule${how !== "" ? ` (${how})` : ""}.${until !== null ? ` Watching the base's checks until ${until}.` : ""}`,
+      action: merge.watch === "kept" ? null : revert,
+      pullUrl,
+    };
+  }
+  return {
+    word: "Merged",
+    tone: "ok",
+    detail: `Merged from Home${how !== "" ? ` (${how})` : ""}.`,
+    action: revert,
+    pullUrl,
   };
 }
 
@@ -414,12 +655,62 @@ function foldedProse(summary, text) {
 }
 
 /**
+ * The merge row: where it stands, and its one action with the command that does it. The
+ * action asks first: a merge or a revert writes to the base.
+ */
+function mergeRow(merge, ref, after) {
+  const status = el("p", { class: "muted", role: "status", "aria-live": "polite" });
+  const row = el("div", { class: "work-action" }, [
+    el("p", {}, [statusBadge(merge.tone, merge.word)]),
+    el("p", { text: merge.detail }),
+  ]);
+  if (merge.action !== null) {
+    const { action } = merge;
+    const button = el("button", {
+      class: action.op === "work.merge" ? "btn btn-primary" : "btn",
+      type: "button",
+      text: action.label,
+    });
+    const run = async () => {
+      button.disabled = true;
+      const done = await createAction(action.op, { params: { ref } }).run({ body: {} });
+      button.disabled = false;
+      const said = mergeAnswerWords(action.op, done, merge.pullUrl ?? null);
+      if (said === null) {
+        await after(done, action.op === "work.merge" ? MERGE_COPY.merged : MERGE_COPY.reverted);
+        return;
+      }
+      status.textContent = said.text;
+      if (typeof said.href === "string") {
+        status.append(
+          " ",
+          el("a", { href: said.href, rel: "noopener noreferrer", text: "Open it on GitHub" }),
+        );
+      }
+      announce(said.text);
+    };
+    button.addEventListener("click", () => {
+      confirmAction({
+        level: "confirm",
+        title: action.confirm.title,
+        lead: action.confirm.lead,
+        action: action.confirm.action,
+        onConfirm: () => run(),
+      });
+    });
+    row.append(button, " ", twinLine(action.twin));
+  }
+  row.append(status);
+  return row;
+}
+
+/**
  * The item page's Delivered and Workspace sections. `after(answer, words)` is the page's
  * own redraw after an action; `ref` is the item's `<harness>/work/<wi>`.
  */
-export function deliverySections({ delivered, publish, workspace, ref, after }) {
+export function deliverySections({ delivered, publish, merge = null, workspace, ref, after }) {
   const out = [];
-  if (delivered.length > 0 || publish !== null) {
+  if (delivered.length > 0 || publish !== null || merge !== null) {
     const status = el("p", { class: "muted", role: "status", "aria-live": "polite" });
     const cards = el(
       "ul",
@@ -485,8 +776,34 @@ export function deliverySections({ delivered, publish, workspace, ref, after }) 
         });
         row.append(button, " ", twinLine(publish.retry.twin));
       }
+      if (publish.again !== undefined && publish.again !== null) {
+        // A secondary button, for once the fix above is made; its command either way.
+        if (publish.again.may) {
+          const again = el("button", { class: "btn", type: "button", text: publish.again.label });
+          again.addEventListener("click", async () => {
+            again.disabled = true;
+            const done = await createAction(publish.again.op, { params: { ref } }).run({
+              body: {},
+            });
+            again.disabled = false;
+            const receipt = done.ok ? done.body?.receipt : undefined;
+            if (receipt?.state === "succeeded") {
+              await after(done, DELIVERY_COPY.published);
+              return;
+            }
+            status.textContent =
+              receipt?.state === "unknown"
+                ? DELIVERY_COPY.unconfirmed
+                : DELIVERY_COPY.notPublished(done.ok ? done.body?.problem : done.error?.message);
+            announce(status.textContent);
+          });
+          row.append(again, " ");
+        }
+        row.append(twinLine(publish.again.twin));
+      }
       section.append(row, status);
     }
+    if (merge !== null) section.append(mergeRow(merge, ref, after));
     out.push(section);
   }
   if (workspace !== null) {

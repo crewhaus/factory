@@ -124,8 +124,8 @@ describe("repositories", () => {
   });
 
   test("its cross-field check is appended after every older one", () => {
-    // The agreement's two checks were appended after it.
-    expect(DELTA_090_ISSUES.indexOf(repositoriesIssues)).toBe(DELTA_090_ISSUES.length - 3);
+    // The agreement's two checks and the delegation ceiling's were appended after it.
+    expect(DELTA_090_ISSUES.indexOf(repositoriesIssues)).toBe(DELTA_090_ISSUES.length - 4);
     expect(parseYaml("a: 1")).toEqual({ a: 1 });
   });
 });

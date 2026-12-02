@@ -721,7 +721,9 @@ these on: they reach every harness that uses what each one names.
   other character Unicode marks as default-ignorable (a Hangul filler, the
   combining grapheme joiner, a variation selector past U+FE0F), a multi-line
   command's newline included (the value "cannot be written as a rule"). The
-  variation selectors U+FE00-U+FE0F, as in an emoji, are kept. A tool whose approved calls hold such
+  variation selectors U+FE00-U+FE0F, as in an emoji, are kept.
+  An agreement's `sources`, `commands` and `destinations` (`permissions.authority`) refuse the same characters.
+  A tool whose approved calls hold such
   a value gets no allow proposal from `crewhaus permissions suggest` or
   `PermissionsSuggest`, neither for that value nor for the whole tool, and
   the report names the tool. `crewhaus approvals` prints any such pattern it

@@ -44,6 +44,11 @@ export type HomePorts = {
   /** `submit` takes a system actor: the quality sweep receipts an agent's baseline moves. */
   readonly control: Pick<ControlService["commands"], "recover" | "reconcile" | "submit">;
   /**
+   * Hand a person's granted merge to its executor, once: Home's own command submit. Absent,
+   * a granted merge waits for `crewhaus work merge`.
+   */
+  readonly submitMerge?: ControlService["commands"]["submit"];
+  /**
    * Revoking access settles what it left: whenever the access revision is past the last
    * sweep, the work and approvals of whoever lost access are settled. Absent: nothing is.
    */

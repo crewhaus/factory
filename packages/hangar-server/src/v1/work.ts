@@ -78,6 +78,7 @@ import { V1Error } from "./errors";
 import type { EnvelopeFields, StreamSourceDecl } from "./event-map";
 import { HOST_HOME, readHostRecord } from "./host";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
+import { MERGE_HANDLERS } from "./merges";
 import { RECOVERY_HOME } from "./recovery";
 import { entryOf, harnessOf, liveDirOf, liveDirOr409, visibleHarnesses } from "./resolve";
 import { homeFor } from "./runs";
@@ -746,6 +747,8 @@ export const HOME_RUNTIME: HomeAreaRuntime = {
     ...WORK_HOME.handlers,
 
     ...WORKSPACES_HOME.handlers,
+
+    ...MERGE_HANDLERS,
 
     ...BUDGET_HOME.handlers,
 

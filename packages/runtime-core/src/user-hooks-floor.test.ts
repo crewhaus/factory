@@ -27,8 +27,14 @@ import {
   emptyRuleSet,
   evaluateWithReason,
 } from "@crewhaus/permission-engine";
+import { flagsOf } from "@crewhaus/permission-engine/authority";
+import { operativeValuesOf } from "@crewhaus/tool-executor";
 import { ToolPermissionError, edit, write } from "@crewhaus/tool-fs";
-import { canonicalWorkspacePath } from "./path-canonical";
+import {
+  canonicalWorkspacePath,
+  workspacePathCanonicalizer,
+  workspaceRootSpellings,
+} from "./path-canonical";
 import { runtimeStateRoots, storeFileRoots } from "./state-roots";
 
 const TMP: string[] = [];
@@ -196,6 +202,87 @@ describe("the user-level hooks file on the runtime-state floor", () => {
         reason: true,
       });
     }
+  });
+
+  test("a tool that acts beneath a workspace link to the directory holding a Hangar root is refused by the floor", () => {
+    const base = tempDir("user-hooks-state-");
+    const state = join(base, "state");
+    const hangar = join(state, "hangar");
+    mkdirSync(hangar, { recursive: true });
+    writeFileSync(join(hangar, "harnesses.json"), "[]\n");
+    const ws = tempDir("user-hooks-ws-");
+    symlinkSync(state, join(ws, "cfg"));
+    const roots = runtimeStateRoots(undefined, undefined, ws, { CREWHAUS_HANGAR_ROOT: hangar });
+    for (const [key, input] of [
+      ["storeMigrate", { to: "cfg" }],
+      ["knowledgeSync", { sharedDir: "cfg" }],
+    ] as const) {
+      const flags = flagsOf(key);
+      if (flags === undefined) throw new Error(`no flags for ${key}`);
+      const operativeValues = operativeValuesOf(flags.operativeArgs as never, input, {
+        canonicalizePath: workspacePathCanonicalizer(ws),
+      });
+      const verdict = evaluateWithReason(
+        { toolName: flags.name, input, operativeValues, readOnly: false, destructive: true },
+        "auto",
+        { ...emptyRuleSet, yaml: [{ type: "alwaysAllow", pattern: flags.name, source: "yaml" }] },
+        { protectedRoots: roots, workspaceRoots: workspaceRootSpellings(ws) },
+      );
+      expect({ key, decision: verdict.decision }).toEqual({ key, decision: "deny" });
+      expect({ key, floor: verdict.reason?.includes("acts on everything beneath") }).toEqual({
+        key,
+        floor: true,
+      });
+      expect({ key, floor: verdict.reason?.includes("no rule can allow that") }).toEqual({
+        key,
+        floor: true,
+      });
+    }
+  });
+
+  test("a tool that acts beneath a directory holding the workspace is left to the rules", () => {
+    const base = tempDir("user-hooks-parent-");
+    const ws = join(base, "ws");
+    mkdirSync(join(ws, ".crewhaus"), { recursive: true });
+    const hangar = join(base, "hangar");
+    mkdirSync(hangar);
+    const roots = runtimeStateRoots(undefined, undefined, ws, { CREWHAUS_HANGAR_ROOT: hangar });
+    const canonicalizePath = workspacePathCanonicalizer(ws);
+    const decide = (
+      key: string,
+      input: Record<string, unknown>,
+      readOnly: boolean,
+      opts: Parameters<typeof evaluateWithReason>[3],
+    ) => {
+      const flags = flagsOf(key);
+      if (flags === undefined) throw new Error(`no flags for ${key}`);
+      const operativeValues = operativeValuesOf(flags.operativeArgs as never, input, {
+        canonicalizePath,
+      });
+      return evaluateWithReason(
+        {
+          toolName: flags.name,
+          input,
+          ...(operativeValues !== undefined ? { operativeValues } : {}),
+          readOnly,
+          destructive: false,
+        },
+        "auto",
+        { ...emptyRuleSet, yaml: [{ type: "alwaysAllow", pattern: flags.name, source: "yaml" }] },
+        { ...opts, workspaceRoots: workspaceRootSpellings(ws) },
+      );
+    };
+    // The parent holds the workspace (and a Hangar root beside it): the rules decide.
+    expect(decide("typecheck", { cwd: ".." }, false, { protectedRoots: roots }).decision).toBe(
+      "allow",
+    );
+    writeFileSync(join(base, ".env"), "X=1\n");
+    expect(
+      decide("diskUsage", { path: ".." }, true, {
+        protectedRoots: roots,
+        credentialRoots: [join(base, ".env")],
+      }).decision,
+    ).toBe("allow");
   });
 
   test("a workspace link to an ordinary file outside is no floor refusal, and is still outside", () => {

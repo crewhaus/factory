@@ -363,6 +363,8 @@ export function createCommands(core: ControlCore): CommandsInternals {
           drainRequest: core.drainRequest(harnessDir),
           now: core.now,
           probe: core.probe,
+          approvers: core.approvers,
+          ...(core.audit !== undefined ? { audit: core.audit } : {}),
         });
       } catch {
         settle = {

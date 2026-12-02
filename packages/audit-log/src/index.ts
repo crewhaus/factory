@@ -199,7 +199,14 @@ export type AuditKind =
   //     gate: { passed, reason, specName?, datasetName?, candidateRunId?,
   //             baselineRunId?, routing?, armsDigest?, policyVersion?,
   //             learningSeed?, warnings } }
-  | "routing_promotion";
+  | "routing_promotion"
+  // 0.9.0 — an owner's delegation rule: one record when a rule is turned on, changed,
+  // resumed or turned off, when it acts and when it rolls back, written by the control
+  // plane beside the rule row or the application line, where the harness has an audit log.
+  // Payload shape (content-free: ids, codes and counts; never a subject, a path or text):
+  //   { event: "enable"|"change"|"resume"|"revoke"|"act"|"rollback", rule, revision,
+  //     decision?, cmd?, actor, outcome }
+  | "delegation_action";
 
 export type AuditRecord = {
   readonly ts: number;

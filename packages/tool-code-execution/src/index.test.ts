@@ -198,6 +198,22 @@ describe("config", () => {
     await shell.execute({ code: "x" });
     expect(stub.calls[0]?.mounts).toEqual([{ src: "/host/path", dst: "/work", readonly: true }]);
   });
+
+  test("every mount any of the three tools hands its sandbox is read-only", async () => {
+    const stub = new StubSandbox({});
+    registerCodeExecutionConfig({
+      sandbox: stub,
+      mounts: { "/host/project": "/work", "/host/project/specs": "/specs" },
+    });
+    await shell.execute({ code: "x" });
+    await python.execute({ code: "x" });
+    await javascript.execute({ code: "x" });
+    expect(stub.calls).toHaveLength(3);
+    for (const call of stub.calls) {
+      expect(call.mounts?.length).toBe(2);
+      for (const mount of call.mounts ?? []) expect(mount.readonly).toBe(true);
+    }
+  });
 });
 
 describe("input schema", () => {

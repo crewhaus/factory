@@ -168,3 +168,6 @@ export {
 // The agreement's producers are part of every inbox this package folds.
 import { registerAuthorityProducers as registerAuthority } from "./authority-producers";
 registerAuthority();
+// So is what an owner's merge rule did.
+import { registerDelegationProducers as registerDelegation } from "./delegation-producers";
+registerDelegation();

@@ -105,8 +105,20 @@ describe("the composition", () => {
       "delegations",
       "workspaces",
     ]);
-    // Nothing is delegable until an area registers an action.
-    expect(delegatedActions(AREA_RUNTIMES)).toEqual([]);
+    // The runtime area registers merging a harness's own pull requests, and nothing else is
+    // delegable yet; its decision kind, claim and gates are the vocabulary's own.
+    expect(delegatedActions(AREA_RUNTIMES).map((a) => a.action)).toEqual(["merge"]);
+    const [merge] = delegatedActions(AREA_RUNTIMES);
+    expect(merge?.decisionKind).toBe("merge");
+    expect(merge?.executeKind).toBe("work.merge");
+    expect(merge?.rollbackKind).toBe("work.revert");
+    expect(merge?.requiredGates).toEqual([
+      "scope",
+      "host",
+      "acceptance",
+      "held_out",
+      "one_at_a_time",
+    ]);
     expect(wireWith(AREA_RUNTIMES)).not.toThrow();
   });
 
@@ -227,16 +239,16 @@ describe("the composition", () => {
       area: "quality",
       executors: { "quality.changes.withdraw": noop, "quality.changes.decline": noop },
     };
+    // The shipped merge action stands aside: the planted one is checked on its own.
+    const shipped = AREA_RUNTIMES.map((area) =>
+      area.delegatedActions === undefined ? area : { ...area, delegatedActions: [] },
+    );
     expect(
-      compositionProblems([
-        ...AREA_RUNTIMES,
-        served,
-        { area: "quality", delegatedActions: [action] },
-      ]),
+      compositionProblems([...shipped, served, { area: "quality", delegatedActions: [action] }]),
     ).toEqual([]);
     expect(
       compositionProblems([
-        ...AREA_RUNTIMES,
+        ...shipped,
         served,
         { area: "quality", delegatedActions: [action] },
         { area: "people", delegatedActions: [action] },
@@ -244,7 +256,7 @@ describe("the composition", () => {
     ).toEqual(['delegated action "merge" registered twice (areas "quality" and "people")']);
     expect(
       compositionProblems([
-        ...AREA_RUNTIMES,
+        ...shipped,
         served,
         {
           area: "quality",
@@ -256,14 +268,14 @@ describe("the composition", () => {
     ]);
     expect(
       compositionProblems([
-        ...AREA_RUNTIMES,
+        ...shipped,
         served,
         { area: "quality", delegatedActions: [{ ...action, decisionKind: "rollout" }] },
       ]),
     ).toEqual(['delegated action "merge" does not claim "rollout" (area "quality")']);
     expect(
       compositionProblems([
-        ...AREA_RUNTIMES,
+        ...shipped,
         { area: "quality", delegatedActions: [{ ...action, rollbackKind: "quality.nope" }] },
       ]),
     ).toEqual([

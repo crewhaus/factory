@@ -16,6 +16,7 @@ import { readPage } from "@crewhaus/control-records";
 import {
   type WorkspaceHomeDeps,
   closeFinishedWorkspaces,
+  mergeViewOf,
   trackHarnessOutcomes,
   workRefOf,
   workspaceCommands,
@@ -108,7 +109,13 @@ const get: V1Handler = async (ctx) => {
       message: "This item has no workspace yet. A run opens one when it starts on the item.",
     });
   }
-  return { status: 200, body: { workspace: view }, scrubDir: found.dir };
+  // Its pull request's merge, from the harness's own records: ids, codes, a SHA and a time.
+  const merge = mergeViewOf(found.dir, found.entry.id, found.wi, ctx.deps.now());
+  return {
+    status: 200,
+    body: { workspace: { ...view, ...(merge !== undefined ? { merge } : {}) } },
+    scrubDir: found.dir,
+  };
 };
 
 const publish: V1Handler = async (ctx) => {
@@ -244,11 +251,11 @@ export function workspaceSweeps(
   const each = async (
     ctx: Parameters<Sweep<HomePorts>["run"]>[0],
     what: string,
-    fn: (dir: string) => Promise<{ readonly problem?: string }>,
+    fn: (dir: string, id: string) => Promise<{ readonly problem?: string }>,
   ): Promise<void> => {
     for (const harness of ctx.home.liveHarnesses()) {
       try {
-        const done = await fn(harness.dir);
+        const done = await fn(harness.dir, harness.id);
         if (done.problem !== undefined) ctx.warn(`${what} of ${harness.id}: ${done.problem}`);
       } catch (err) {
         ctx.warn(`${what} of ${harness.id}: ${(err as Error).message}`);
@@ -260,8 +267,14 @@ export function workspaceSweeps(
       name: "work-outcomes",
       everyMs: OUTCOMES_EVERY_MS,
       run: (ctx) =>
-        each(ctx, "the pull requests", (dir) =>
-          trackHarnessOutcomes(dir, { now: () => ctx.now, ...deps }),
+        each(ctx, "the pull requests", (dir, id) =>
+          trackHarnessOutcomes(dir, {
+            harnessId: id,
+            now: () => ctx.now,
+            // A person's granted merge reaches its executor through Home's own commands.
+            ...(ctx.home.submitMerge !== undefined ? { submit: ctx.home.submitMerge } : {}),
+            ...deps,
+          }),
         ),
     },
     {

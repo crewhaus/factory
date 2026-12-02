@@ -5,6 +5,46 @@
       "pattern": "Write(.env)"
     },
     {
+      "type": "alwaysAllow",
+      "pattern": "Write(.crewhaus/workspaces/*/wt/**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(**/crewhaus.yaml)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(**/crewhaus.yml)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(**/.crewhaus/**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(skills/**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(AGENTS.md)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(CLAUDE.md)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(CODE-COMPANION.md)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(AGENT.md)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(LESSONS.md)"
+    },
+    {
       "type": "alwaysAsk",
       "pattern": "Bash(gh pr merge)"
     },
@@ -78,6 +118,106 @@
     },
     {
       "type": "alwaysAsk",
+      "pattern": "Bash(crewhaus work merge)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(crewhaus work merge *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(crewhaus work revert)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(crewhaus work revert *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(git push *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(bun publish)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(bun publish *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(pnpm publish)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(pnpm publish *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(yarn publish)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(yarn publish *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(yarn npm publish)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(yarn npm publish *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(gh api)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(gh api *)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**crewhaus.yaml**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**crewhaus.yml**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**.crewhaus**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**skills/**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**AGENTS.md**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**CLAUDE.md**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**CODE-COMPANION.md**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**AGENT.md**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**LESSONS.md**)"
+    },
+    {
+      "type": "alwaysAsk",
       "pattern": "DeployRollback"
     },
     {
@@ -131,6 +271,7 @@
       "govern": "owner"
     },
     "allow": [
+      "Write(.crewhaus/workspaces/*/wt/**)",
       "Read(**)",
       "Write(**)",
       "Bash(bun test)",
@@ -138,6 +279,15 @@
       "PrCreate(https://api.github.com/acme/app)"
     ],
     "ask": [
+      "Write(**/crewhaus.yaml)",
+      "Write(**/crewhaus.yml)",
+      "Write(**/.crewhaus/**)",
+      "Write(skills/**)",
+      "Write(AGENTS.md)",
+      "Write(CLAUDE.md)",
+      "Write(CODE-COMPANION.md)",
+      "Write(AGENT.md)",
+      "Write(LESSONS.md)",
       "Bash(gh pr merge)",
       "Bash(gh pr merge *)",
       "Bash(git push --force)",
@@ -156,6 +306,31 @@
       "Bash(npm publish *)",
       "Bash(crewhaus deploy promote)",
       "Bash(crewhaus deploy promote *)",
+      "Bash(crewhaus work merge)",
+      "Bash(crewhaus work merge *)",
+      "Bash(crewhaus work revert)",
+      "Bash(crewhaus work revert *)",
+      "Bash(git push)",
+      "Bash(git push *)",
+      "Bash(bun publish)",
+      "Bash(bun publish *)",
+      "Bash(pnpm publish)",
+      "Bash(pnpm publish *)",
+      "Bash(yarn publish)",
+      "Bash(yarn publish *)",
+      "Bash(yarn npm publish)",
+      "Bash(yarn npm publish *)",
+      "Bash(gh api)",
+      "Bash(gh api *)",
+      "Bash(**crewhaus.yaml**)",
+      "Bash(**crewhaus.yml**)",
+      "Bash(**.crewhaus**)",
+      "Bash(**skills/**)",
+      "Bash(**AGENTS.md**)",
+      "Bash(**CLAUDE.md**)",
+      "Bash(**CODE-COMPANION.md**)",
+      "Bash(**AGENT.md**)",
+      "Bash(**LESSONS.md**)",
       "DeployRollback",
       "SpecPatchApply",
       "Bash",

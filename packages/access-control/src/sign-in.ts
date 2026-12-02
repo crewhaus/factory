@@ -30,10 +30,16 @@ import {
   withLedgerLock,
 } from "@crewhaus/control-records";
 import { appendContained } from "@crewhaus/tool-safety/fs";
-import { checkDisplayName, ensureAccessSetUp, redeemInvite } from "./access";
+import {
+  type RedeemRefused,
+  checkDisplayName,
+  ensureAccessSetUp,
+  redeemInviteLocked,
+  redeemPrecheck,
+} from "./access";
 import { type BootTickets, createBootTickets } from "./bootstrap";
 import { readRevision, sealTornLine } from "./files";
-import { type AccessContext, refusal, runMutation } from "./mutate";
+import { type AccessContext, refusal, runMutationLocked } from "./mutate";
 import { accessLedger, accessPaths } from "./paths";
 import type { AccessHarness } from "./projection";
 import type { GrantRow, PrincipalRow } from "./records";
@@ -49,7 +55,7 @@ import {
   foldSignIn,
   isDeviceJwk,
 } from "./sign-in-records";
-import { appendSignInRows } from "./sign-in-write";
+import { type SignInWritten, appendSignInRows, appendSignInRowsLocked } from "./sign-in-write";
 import { type AccessSnapshotRead, isActivePrincipal, loadAccessSnapshot } from "./snapshot";
 
 const MINUTE_MS = 60_000;
@@ -244,6 +250,18 @@ const INVITE_REFUSALS: Readonly<Record<"unknown" | "expired" | "revoked" | "cons
 const JOIN_UNFINISHED =
   "Joining could not be finished, and the invite cannot be used again. Ask the owner for a new invite.";
 
+/** Said when joining stopped before the invite was spent: the same invite can be tried again. */
+const JOIN_AGAIN = "Home's access records could not be changed. Try the invite again.";
+
+/** The answer to an invite the access records refused to spend. */
+function redeemRefused(redeemed: RedeemRefused): SignInRefusal {
+  if (redeemed.spent === true) return refused("unavailable", JOIN_UNFINISHED, 503);
+  if (redeemed.code === "unreadable" || redeemed.code === "io-error") {
+    return refused("unavailable", JOIN_AGAIN, 503);
+  }
+  return refused(redeemed.code, INVITE_REFUSALS[redeemed.code]);
+}
+
 const AGAIN = "Sign in again with a link from `crewhaus hangar open`.";
 
 function randomCode(): string {
@@ -435,7 +453,11 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
   ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> =>
     appendSignInRows(hangarRoot, rows, { moveRevision, now });
 
-  /** Issue a session to `device`, sealed for `op`. */
+  /**
+   * Issue a session to `device`, sealed for `op`. Its rows go through `writeRows`: by
+   * default `write`, which takes the access lock; a caller already holding it passes a
+   * locked writer.
+   */
   const issue = async (
     input: {
       readonly principal: string;
@@ -446,6 +468,9 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
       readonly ending?: SessionRow;
     },
     op: SealedOperation,
+    writeRows: (
+      rows: ReadonlyArray<{ readonly kind: "devices" | "sessions"; readonly row: object }>,
+    ) => Promise<SignInWritten> | SignInWritten = (rows) => write(rows, false),
   ): Promise<{ readonly answer: SessionIssue | SignInRefusal; readonly sessionRef?: string }> => {
     const at = now();
     const iso = new Date(at).toISOString();
@@ -481,7 +506,7 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
       rows.push({ kind: "sessions", row: ended });
     }
     rows.push({ kind: "sessions", row });
-    const written = await write(rows, false);
+    const written = await writeRows(rows);
     if (!written.ok) {
       return {
         answer: refused("unavailable", `Signing in could not be recorded: ${written.reason}`, 503),
@@ -674,97 +699,113 @@ export function openSignIn(hangarRoot: string, options: SignInOptions): SignInHa
       if (typeof name !== "string") return refused("invalid", name.reason, 400);
       // The principal is minted first so the claim on the invite names it; the claim decides.
       const principal = mintId("prn");
-      const redeemed = await redeemInvite(hangarRoot, input.code, { now, principal });
-      if (!redeemed.ok) {
-        if (redeemed.code === "unreadable" || redeemed.code === "io-error") {
-          return refused(
-            "unavailable",
-            "Home's access records could not be changed. Try the invite again.",
-            503,
-          );
-        }
-        return refused(redeemed.code, INVITE_REFUSALS[redeemed.code]);
-      }
-      const invite = redeemed.invite;
-      // The claim is this caller's: only now are the member, its name and its grant written.
+      // Refused here, a code creates nothing: the access lock lives inside `access/`.
+      const early = redeemPrecheck(hangarRoot, input.code, { now, principal });
+      if (early !== undefined) return redeemRefused(early);
       const ctx: AccessContext = {
         root: hangarRoot,
         now,
         harnesses: options.harnesses ?? (() => []),
         domains: new Map(),
       };
-      const joined = await runMutation<{ readonly principal: string }>(
-        ctx,
-        undefined,
-        (state) => {
-          const snapshot = state.snapshot;
-          if (snapshot === undefined) {
-            return refusal("not-set-up", "Nobody else has access to this Home yet.");
-          }
-          const member: PrincipalRow = {
-            id: principal,
-            kind: "member",
+      const joinLocked = async (): Promise<SessionIssue | TabOnlyIssue | SignInRefusal> => {
+        const redeemed = await redeemInviteLocked(hangarRoot, input.code, { now, principal });
+        if (!redeemed.ok) return redeemRefused(redeemed);
+        const invite = redeemed.invite;
+        // The claim is this caller's: only now are the member, its name and its grant written.
+        const joined = await runMutationLocked<{ readonly principal: string }>(
+          ctx,
+          undefined,
+          (state) => {
+            const snapshot = state.snapshot;
+            if (snapshot === undefined) {
+              return refusal("not-set-up", "Nobody else has access to this Home yet.");
+            }
+            const member: PrincipalRow = {
+              id: principal,
+              kind: "member",
+              state: "active",
+              at: state.at,
+              by: principal,
+            };
+            const grant: GrantRow = {
+              id: mintId("grt"),
+              principal,
+              role: invite.role,
+              scope: invite.scope,
+              grantedBy: invite.createdBy,
+              state: "active",
+              at: state.at,
+              by: principal,
+            };
+            return {
+              rows: [
+                { kind: "principals", row: member },
+                { kind: "grants", row: grant },
+              ],
+              subjects: {
+                v: 1,
+                principals: { ...snapshot.subjects.principals, [principal]: { displayName: name } },
+                links: { ...snapshot.subjects.links },
+              },
+              result: { principal },
+            };
+          },
+          { projections: true, setup: { by: () => principal } },
+        );
+        if (!joined.ok) return refused("unavailable", JOIN_UNFINISHED, 503);
+        const writeLocked = (
+          rows: ReadonlyArray<{ readonly kind: "devices" | "sessions"; readonly row: object }>,
+        ) => appendSignInRowsLocked(hangarRoot, rows, { moveRevision: false, now });
+        if (tabOnly) {
+          const at = now();
+          const row: SessionRow = {
+            id: mintId("crd"),
             state: "active",
-            at: state.at,
+            at: new Date(at).toISOString(),
             by: principal,
-          };
-          const grant: GrantRow = {
-            id: mintId("grt"),
             principal,
-            role: invite.role,
-            scope: invite.scope,
-            grantedBy: invite.createdBy,
-            state: "active",
-            at: state.at,
-            by: principal,
+            tabOnly: true,
+            bindHost: input.bindHost,
+            sha256: await sha256Hex(`cha_${input.sessionSecret}`),
+            expiresAt: new Date(at + SIGN_IN_LIMITS.sessionMaxMs).toISOString(),
           };
-          return {
-            rows: [
-              { kind: "principals", row: member },
-              { kind: "grants", row: grant },
-            ],
-            subjects: {
-              v: 1,
-              principals: { ...snapshot.subjects.principals, [principal]: { displayName: name } },
-              links: { ...snapshot.subjects.links },
-            },
-            result: { principal },
-          };
-        },
-        { projections: true, setup: { by: () => principal } },
-      );
-      if (!joined.ok) return refused("unavailable", JOIN_UNFINISHED, 503);
-      if (tabOnly) {
-        const at = now();
-        const row: SessionRow = {
-          id: mintId("crd"),
+          const written = writeLocked([{ kind: "sessions", row }]);
+          if (!written.ok) return refused("unavailable", JOIN_UNFINISHED, 503);
+          lastUse.set(row.id, at);
+          return { ok: true, tabOnly: true, expiresAt: row.expiresAt, principal };
+        }
+        const device: DeviceRow = {
+          id: mintId("dev"),
           state: "active",
-          at: new Date(at).toISOString(),
+          at: new Date(now()).toISOString(),
           by: principal,
           principal,
-          tabOnly: true,
-          bindHost: input.bindHost,
-          sha256: await sha256Hex(`cha_${input.sessionSecret}`),
-          expiresAt: new Date(at + SIGN_IN_LIMITS.sessionMaxMs).toISOString(),
+          deviceJwk: { kty: "EC", crv: "P-256", x: input.deviceJwk.x, y: input.deviceJwk.y },
         };
-        const written = await write([{ kind: "sessions", row }], false);
-        if (!written.ok) return refused("unavailable", JOIN_UNFINISHED, 503);
-        lastUse.set(row.id, at);
-        return { ok: true, tabOnly: true, expiresAt: row.expiresAt, principal };
-      }
-      const device: DeviceRow = {
-        id: mintId("dev"),
-        state: "active",
-        at: new Date(now()).toISOString(),
-        by: principal,
-        principal,
-        deviceJwk: { kty: "EC", crv: "P-256", x: input.deviceJwk.x, y: input.deviceJwk.y },
+        const { answer } = await issue(
+          { principal, device: device.id, seal: input.seal, enrol: device },
+          "auth.acceptInvite",
+          writeLocked,
+        );
+        return answer.ok ? answer : refused("unavailable", JOIN_UNFINISHED, 503);
       };
-      const { answer } = await issue(
-        { principal, device: device.id, seal: input.seal, enrol: device },
-        "auth.acceptInvite",
-      );
-      return answer.ok ? answer : refused("unavailable", JOIN_UNFINISHED, 503);
+      // One hold of the access lock covers the whole join: the claim on the invite, the
+      // revision, the member, its name, its grant and the session. A lock that cannot be
+      // taken in time is therefore met before the invite is spent, and is worth a retry.
+      let entered = false;
+      try {
+        const locked = await withLedgerLock(accessLedger(hangarRoot, "principals"), async () => {
+          entered = true;
+          return joinLocked();
+        });
+        if ("path" in locked && locked.ok === false) return refused("unavailable", JOIN_AGAIN, 503);
+        return locked as SessionIssue | TabOnlyIssue | SignInRefusal;
+      } catch {
+        // Not entered: the lock was never taken and nothing was spent. Entered: the join
+        // stopped part-way, and the invite may already be spent.
+        return refused("unavailable", entered ? JOIN_UNFINISHED : JOIN_AGAIN, 503);
+      }
     },
 
     async signOut(sessionRef) {

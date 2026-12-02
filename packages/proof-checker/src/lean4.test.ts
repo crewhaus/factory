@@ -12,6 +12,7 @@ import {
   type LeanPrescanOptions,
   createLean4Checker,
   lexLean,
+  lexLeanCounted,
   parseLeanOutput,
   prescanLean,
   readAxioms,
@@ -78,28 +79,34 @@ describe("stripLean", () => {
     expect(() => stripLean('-- wow!\n"abc"')).not.toThrow();
   });
 
-  test("many strings strip in linear time", () => {
-    // Looking back through the kept code for the `!` of `s!"…"` once per
-    // string is quadratic here. The same text at n and 16n strings, timed
-    // interleaved, the least of three runs each: linear work grows about 16x
-    // and quadratic about 256x, so a bound of 64x sits 4x from each, and a
-    // loaded runner slows both sizes alike. A baseline of another shape, or
-    // an absolute bound, is a flake there.
-    const small = '"a" '.repeat(1_000);
-    const large = '"a" '.repeat(16_000);
-    expect(stripLean(large).length).toBe(large.length);
-    let smallMs = Number.POSITIVE_INFINITY;
-    let largeMs = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < 3; i++) {
-      let t = performance.now();
-      stripLean(small);
-      smallMs = Math.min(smallMs, performance.now() - t);
-      t = performance.now();
-      stripLean(large);
-      largeMs = Math.min(largeMs, performance.now() - t);
+  test("stripping 16 times the text takes at most 16 times the steps, for every kind of token", () => {
+    // Counted, not timed: a look-back through the kept code (for the `!` of
+    // `s!"…"`) or any other rescan per token makes the steps grow with the
+    // square of the text, and the ratio below then fails at 16n. Each shape
+    // exercises one branch of the lexer. Measured: at most about 5 steps per
+    // code unit (a char literal's fixed 16-unit window), so 8 leaves room.
+    const shapes = ['"a" ', "-- c\n", "/- c -/ ", "«n» ", "'a' ", 'r#"x"# ', "x "];
+    for (const shape of shapes) {
+      const small = shape.repeat(1_000);
+      const large = shape.repeat(16_000);
+      const s = lexLeanCounted(small).steps;
+      const l = lexLeanCounted(large).steps;
+      expect({ shape, small: s, large: l, linear: l <= 16 * s + 16 }).toMatchObject({
+        shape,
+        linear: true,
+      });
+      expect({
+        shape,
+        large: l,
+        units: large.length,
+        bounded: l <= 8 * large.length,
+      }).toMatchObject({
+        shape,
+        bounded: true,
+      });
+      expect(stripLean(large).length).toBe(large.length);
     }
-    expect(largeMs).toBeLessThan(smallMs * 64 + 20);
-  }, 20_000);
+  });
 
   test("a «…» name is a name: a quote or comment opener inside it hides nothing", () => {
     const out = stripLean('have «"» := 1\n  set_option x true in\n  have «"» := 2');

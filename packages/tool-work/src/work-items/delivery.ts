@@ -13,6 +13,7 @@
  *
  * Every line is content-free: ids, SHAs, codes, counts and times.
  */
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import {
   type CursorPosition,
@@ -27,6 +28,7 @@ import {
   type WorkspaceEvent,
   type WorkspaceState,
   canTransition,
+  canonicalJson,
   isId,
 } from "@crewhaus/control-contract";
 import { type Ledger, harnessLedger, readPage } from "@crewhaus/control-records";
@@ -74,6 +76,16 @@ export type WorkspaceLine = {
   /** Each declared check's exit status, by its place in the binding's list. */
   readonly results?: readonly { readonly k: number; readonly exit: number }[];
   readonly wip?: boolean;
+  /**
+   * On a held-out check's line: the tree of `baseSha` merged with `headSha`, which the
+   * checks ran on. Its results are by place in the declared checks, then the held-out ones.
+   */
+  readonly mergeTree?: string;
+  /**
+   * On a held-out check's line: `sha256:` over the exact check list that ran (the declared
+   * checks, then the held-out ones). Results count only for that list.
+   */
+  readonly checkSet?: string;
 };
 
 /** One publish attempt line. Keys are `WORK_PUBLISH_LOG_KEYS`; fields accumulate. */
@@ -213,7 +225,29 @@ export type FoldedWorkspace = {
   readonly at: string;
   /** The newest recorded results per head SHA. */
   readonly results: ReadonlyMap<string, readonly { readonly k: number; readonly exit: number }[]>;
+  /**
+   * The newest held-out results per merge result and check list, by
+   * `<baseSha>:<headSha>:<checkSet>`: kept apart from `results`, which are a head's own.
+   */
+  readonly heldOut: ReadonlyMap<
+    string,
+    {
+      readonly mergeTree: string;
+      readonly results: readonly { readonly k: number; readonly exit: number }[];
+      readonly at: string;
+    }
+  >;
 };
+
+/** `sha256:` over a check list, as a held-out line records the list it ran. */
+export function checkSetDigest(checks: readonly (readonly string[])[]): string {
+  return `sha256:${createHash("sha256").update(canonicalJson(checks), "utf8").digest("hex")}`;
+}
+
+/** The key a folded workspace's held-out results are kept under. */
+export function heldOutKey(baseSha: string, headSha: string, checkSet: string): string {
+  return `${baseSha}:${headSha}:${checkSet}`;
+}
 
 export function readWorkspaces(harnessDir: string): ReadonlyMap<string, FoldedWorkspace> {
   const out = new Map<string, FoldedWorkspace>();
@@ -222,6 +256,21 @@ export function readWorkspaces(harnessDir: string): ReadonlyMap<string, FoldedWo
     if (!isId("wi", line.id)) continue;
     const current = out.get(line.id);
     if (!legal("workspace", current?.state, line.state, ["open"])) continue;
+    if (typeof line.mergeTree === "string") {
+      // A held-out check names the merge result it ran on: it moves nothing but its own map.
+      if (current === undefined || line.baseSha === undefined || line.headSha === undefined) {
+        continue;
+      }
+      if (!Array.isArray(line.results) || typeof line.checkSet !== "string") continue;
+      const heldOut = new Map(current.heldOut);
+      heldOut.set(heldOutKey(line.baseSha, line.headSha, line.checkSet), {
+        mergeTree: line.mergeTree,
+        results: line.results,
+        at: line.at,
+      });
+      out.set(line.id, { ...current, heldOut });
+      continue;
+    }
     const results = new Map(current?.results ?? []);
     if (line.event === "checked" && line.headSha !== undefined && Array.isArray(line.results)) {
       results.set(line.headSha, line.results);
@@ -237,6 +286,7 @@ export function readWorkspaces(harnessDir: string): ReadonlyMap<string, FoldedWo
       ...(wip !== undefined ? { wip } : {}),
       at: line.at,
       results,
+      heldOut: current?.heldOut ?? new Map(),
     });
   }
   return out;

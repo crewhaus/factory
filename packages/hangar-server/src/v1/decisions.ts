@@ -23,8 +23,11 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type ActionDecisionRow,
+  type DeployQuorumRow,
   actionDecisionState,
+  deployQuorumState,
   readActionDecisions,
+  readDeployQuorums,
 } from "@crewhaus/control-records";
 import { type DecisionActor, outcomeOf } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
@@ -159,6 +162,32 @@ export function actionDecisionView(
   };
 }
 
+/** The most action decisions one harness lists. */
+export const ACTION_DECISIONS_CAP = 500;
+
+/**
+ * A protected environment's quorum as a decision: its id, its time, who may vote
+ * (maintainer at least) and its state. The version it is about stays on its own item.
+ */
+export function quorumDecisionView(
+  row: DeployQuorumRow,
+  harness: string,
+  now: number,
+): Record<string, unknown> {
+  return {
+    id: row.id,
+    kind: row.kind,
+    createdAt: row.createdAt,
+    requiredClass: "maintainer",
+    expiresAt: row.expiresAt,
+    ...(row.decision !== undefined ? { decision: row.decision } : {}),
+    ...(row.decidedAt !== undefined ? { decidedAt: row.decidedAt } : {}),
+    state: deployQuorumState(row, now),
+    harness,
+    ref: `${harness}/decision/${row.id}`,
+  };
+}
+
 type Located = {
   readonly entry: HangarHarnessEntry;
   readonly dir: string;
@@ -167,19 +196,33 @@ type Located = {
   | { readonly record?: undefined; readonly action: ActionDecisionRow }
 );
 
+/** A protected environment's quorum, found by id: served read-only, voted on in the inbox. */
+type QuorumLocated = {
+  readonly entry: HangarHarnessEntry;
+  readonly dir: string;
+  readonly quorum: DeployQuorumRow;
+};
+
 /** The decision's id, whichever kind it is. */
 const idOf = (located: Located): string =>
   located.record !== undefined ? located.record.id : located.action.id;
 
-/** A tool approval or a merge or rollout decision of one harness, by id. */
+/** A tool approval, a merge or rollout decision, or a quorum of one harness, by id. */
 function findIn(
   dir: string,
   id: string,
-): { record: PendingApproval } | { action: ActionDecisionRow } | undefined {
+):
+  | { record: PendingApproval }
+  | { action: ActionDecisionRow }
+  | { quorum: DeployQuorumRow }
+  | undefined {
   if (isId("dec", id)) {
     const read = readActionDecisions(dir);
     const action = read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
-    return action === undefined ? undefined : { action };
+    if (action !== undefined) return { action };
+    const quorums = readDeployQuorums(dir);
+    const quorum = quorums.state === "present" ? quorums.rows.find((r) => r.id === id) : undefined;
+    return quorum === undefined ? undefined : { quorum };
   }
   const record = foldApprovals(dir).approvals.find((a) => a.id === id);
   return record === undefined ? undefined : { record };
@@ -205,6 +248,32 @@ const MISSING = () =>
     message: "No decision has that ref here.",
   });
 
+/** What deciding a quorum here answers: its vote is cast on its item in the inbox. */
+const VOTE_IN_INBOX = (located: QuorumLocated) =>
+  new V1Error({
+    status: 409,
+    code: "conflict",
+    reason: "vote_in_inbox",
+    message:
+      "This is a vote on a deployment to a protected environment. Vote on it in the inbox, where its version and environment are shown.",
+    remedy: `Open ${inboxHrefOf(located.entry.id)} and vote there, or run \`crewhaus inbox\`.`,
+  });
+
+/** The inbox, filtered to one harness's deployment votes. */
+export function inboxHrefOf(harness: string): string {
+  return `/#/home/needs-you?harness=${encodeURIComponent(harness)}&kind=deploy-approval`;
+}
+
+/**
+ * The decision `{ref}` names, to act on: a quorum answers 409 `vote_in_inbox`, since its
+ * vote is cast on its item in the inbox.
+ */
+function locate(ctx: V1Context): Located {
+  const found = locateAny(ctx);
+  if ("quorum" in found) throw VOTE_IN_INBOX(found);
+  return found;
+}
+
 /**
  * The decision `{ref}` names, in a harness the caller may read. A bare id is looked up
  * only in the harness `?harness=` names; without one it is 422 `harness_needed` with the
@@ -212,10 +281,13 @@ const MISSING = () =>
  * harness the request named. A decision about a person that the caller may not see
  * answers the same 404 as one that does not exist.
  */
-function locate(ctx: V1Context): Located {
+function locateAny(ctx: V1Context): Located | QuorumLocated {
   const raw = ctx.params["ref"] ?? "";
   const parsed = parseRef(raw);
-  const lookIn = (entry: HangarHarnessEntry | undefined, id: string): Located | undefined => {
+  const lookIn = (
+    entry: HangarHarnessEntry | undefined,
+    id: string,
+  ): Located | QuorumLocated | undefined => {
     const dir = entry === undefined ? undefined : liveDirOf(entry);
     if (entry === undefined || dir === undefined || !ctx.access.canRead(entry.id)) return undefined;
     const found = findIn(dir, id);
@@ -225,6 +297,7 @@ function locate(ctx: V1Context): Located {
       if (!peopleReleased(ctx, entry.id, id, sensitivity)) return undefined;
       return { entry, dir, record: found.record };
     }
+    if ("quorum" in found) return { entry, dir, quorum: found.quorum };
     return { entry, dir, action: found.action };
   };
   if (!("error" in parsed)) {
@@ -241,7 +314,7 @@ function locate(ctx: V1Context): Located {
   }
   const found = visibleHarnesses(ctx.deps)
     .map((entry) => lookIn(entry, raw))
-    .filter((f): f is Located => f !== undefined);
+    .filter((f): f is Located | QuorumLocated => f !== undefined);
   throw new V1Error({
     status: 422,
     code: "invalid",
@@ -333,6 +406,8 @@ const list: V1Handler = async (ctx) => {
   const rows: Record<string, unknown>[] = [];
   const cut: string[] = [];
   const unreachable: string[] = [];
+  /** Harnesses whose decisions or quorums record cannot be read: a different cause and fix. */
+  const unreadable: string[] = [];
   let withheld = false;
   for (const entry of harnesses) {
     const dir = liveDirOf(entry);
@@ -352,9 +427,24 @@ const list: V1Handler = async (ctx) => {
       );
     }
     const actions = readActionDecisions(dir);
+    // A ledger that cannot be read is named, so a short list never reads as complete.
+    if (actions.state === "unreadable") unreadable.push(entry.id);
     if (actions.state === "present") {
-      for (const row of actions.rows) {
+      // Newest first, at most a cap per harness; a capped harness is named.
+      const newest = [...actions.rows].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+      if (newest.length > ACTION_DECISIONS_CAP) cut.push(entry.id);
+      for (const row of newest.slice(0, ACTION_DECISIONS_CAP)) {
         rows.push(actionDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row)));
+      }
+    }
+    // A protected environment's quorum that waits for a vote is a decision that waits too.
+    const quorums = readDeployQuorums(dir);
+    if (quorums.state === "unreadable" && !unreadable.includes(entry.id)) {
+      unreadable.push(entry.id);
+    }
+    if (quorums.state === "present") {
+      for (const row of quorums.rows) {
+        rows.push(quorumDecisionView(row, entry.id, now));
       }
     }
   }
@@ -381,6 +471,8 @@ const list: V1Handler = async (ctx) => {
       ...(cut.length > 0 ? { truncatedHarnesses: cut } : {}),
       // Named whether or not anything is listed, so a short list never reads as complete.
       ...(unreachable.length > 0 ? { unreachable } : {}),
+      // A harness whose decisions record is damaged: named apart, with its own fix.
+      ...(unreadable.length > 0 ? { unreadable } : {}),
       ...(withheld ? { hidden: [PEOPLE_SENSITIVITY] } : {}),
       ...(items.length === 0
         ? {
@@ -391,7 +483,13 @@ const list: V1Handler = async (ctx) => {
                     remedy:
                       "A harness keeps its sessions folder outside its own folder, so Home shows no decisions from it. Keep the sessions folder inside the harness folder.",
                   }
-                : { reason: "no-data", remedy: "Nothing is waiting for a decision." },
+                : unreadable.length > 0
+                  ? {
+                      reason: "unreachable",
+                      remedy:
+                        "A harness's decisions record cannot be read, so Home shows no decisions from it. Run `crewhaus doctor` in that harness.",
+                    }
+                  : { reason: "no-data", remedy: "Nothing is waiting for a decision." },
           }
         : {}),
     },
@@ -399,7 +497,18 @@ const list: V1Handler = async (ctx) => {
 };
 
 const get: V1Handler = async (ctx) => {
-  const located = locate(ctx);
+  const located = locateAny(ctx);
+  // A quorum is served as the list shows it, read-only, with where its vote is cast.
+  if ("quorum" in located) {
+    return {
+      status: 200,
+      body: {
+        ...quorumDecisionView(located.quorum, located.entry.id, ctx.deps.now()),
+        voteAt: inboxHrefOf(located.entry.id),
+      },
+      scrubDir: located.dir,
+    };
+  }
   return {
     status: 200,
     body: viewOf(ctx, located, decidedByReader(ctx)),

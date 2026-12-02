@@ -76,7 +76,7 @@ function openProblem(request: ActRequest): ActRefusal | undefined {
 // ---------------------------------------------------------------------------
 
 export function planAssign(request: ActRequest & { readonly to: string }, deps: ActDeps): ActPlan {
-  const problem = openProblem(request);
+  const problem = openProblem(request) ?? classProblem(request, request.item.requiredClass, deps);
   if (problem !== undefined) return problem;
   if (!isId("prn", request.to)) {
     return refuse("invalid", "to", "Name a member: prn_ and 26 characters.");
@@ -90,7 +90,7 @@ export function planAssign(request: ActRequest & { readonly to: string }, deps: 
 }
 
 export function planUnassign(request: ActRequest, deps: ActDeps): ActPlan {
-  const problem = openProblem(request);
+  const problem = openProblem(request) ?? classProblem(request, request.item.requiredClass, deps);
   if (problem !== undefined) return problem;
   if (request.item.assignee === undefined) {
     return refuse("conflict", "not_assigned", "This is not assigned to anyone.");
@@ -313,7 +313,10 @@ export function planDismiss(
   request: ActRequest & { readonly reasonCode: DismissReason; readonly note?: string },
   deps: ActDeps,
 ): ActPlan {
-  const problem = asideProblem(request) ?? asideNoteProblem(request, request.note);
+  const problem =
+    asideProblem(request) ??
+    asideNoteProblem(request, request.note) ??
+    classProblem(request, request.item.requiredClass, deps);
   if (problem !== undefined) return problem;
   if (!(DISMISS_REASONS as readonly string[]).includes(request.reasonCode)) {
     return refuse("invalid", "reasonCode", `A reason is one of: ${DISMISS_REASONS.join(", ")}.`);
@@ -340,7 +343,10 @@ export function planAcknowledge(
   deps: ActDeps,
   as: ActAs = { event: "acknowledged" },
 ): ActPlan {
-  const problem = asideProblem(request) ?? asideNoteProblem(request, request.note);
+  const problem =
+    asideProblem(request) ??
+    asideNoteProblem(request, request.note) ??
+    classProblem(request, request.item.requiredClass, deps);
   if (problem !== undefined) return problem;
   return {
     ok: true,
@@ -374,7 +380,10 @@ export function planReopen(
       current: { state: item.state },
     });
   }
-  const problem = expectProblem(request) ?? asideNoteProblem(request, request.note);
+  const problem =
+    expectProblem(request) ??
+    asideNoteProblem(request, request.note) ??
+    classProblem(request, item.requiredClass, deps);
   if (problem !== undefined) return problem;
   return {
     ok: true,

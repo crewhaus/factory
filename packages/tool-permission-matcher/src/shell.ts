@@ -824,6 +824,12 @@ const SHELLS: ReadonlySet<string> = new Set([
   "tcsh",
 ]);
 
+/** The programs a deny or ask reads a command through, by name. */
+export const WRAPPER_PROGRAMS: readonly string[] = Object.freeze([...WRAPPERS.keys()]);
+
+/** The shells whose `-c` a deny or ask reads as a line of its own, by name. */
+export const SHELL_PROGRAMS: readonly string[] = Object.freeze([...SHELLS]);
+
 /** A program name as the lookup sees it: its last path segment, lower case, without `.exe`. */
 function programName(word: string): string {
   const base = word.slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1);

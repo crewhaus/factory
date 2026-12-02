@@ -393,8 +393,9 @@ describe("the system half", () => {
     });
 
     test("spawnHangar", async () => {
+      // The trap is set before the URL is printed: stop() may signal the moment it reads it.
       const { dir, marker } = standIn(
-        "echo '│  url       http://127.0.0.1:43210'\ntrap 'exit 0' TERM\nwhile :; do sleep 0.05; done",
+        "trap 'exit 0' TERM\necho '│  url       http://127.0.0.1:43210'\nwhile :; do sleep 0.05; done",
       );
       const hangar = await spawnHangar(childEnv(dir), dir);
       try {

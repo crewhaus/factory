@@ -1,4 +1,9 @@
-import { BUILTIN_TOOLS, shipCommandFamilyOf } from "@crewhaus/tool-categories";
+import {
+  BUILTIN_TOOLS,
+  DISPLAY_CONTROL_SOURCE,
+  commandWrapperOf,
+  shipCommandFamilyOf,
+} from "@crewhaus/tool-categories";
 import { z } from "zod";
 import type { Spec } from "../index";
 import type { SpecAddIssue } from "./delta-090";
@@ -49,11 +54,18 @@ const GITHUB_DESTINATION_RE = /^github:([A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100
 const SLACK_DESTINATION_RE = /^slack:#[a-z0-9][a-z0-9._-]{0,79}$/;
 const EMAIL_DESTINATION_RE = /^email:@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+$/;
 const URL_DESTINATION_RE = /^https:\/\/[A-Za-z0-9*.-]+(?::\d{1,5})?(?:\/\S*)?$/;
-/** A character a value spliced into a rule's pattern never holds. */
-// biome-ignore lint/suspicious/noControlCharactersInRegex: refusing control characters is the point
-const NOT_IN_A_PATTERN_RE = /[()\u0000-\u001f\u007f-\u009f\p{Cf}\p{Zl}\p{Zp}]/u;
-/** A command prefix is plain words: no glob characters, no parentheses. */
-const COMMAND_PREFIX_RE = /^[^\s*?\\()][^*?\\()]*$/;
+/**
+ * A character a value spliced into a rule's pattern never holds: a parenthesis, or one of
+ * the control, bidirectional-text and invisible characters no rule's pattern holds
+ * (`DISPLAY_CONTROL_SOURCE`, which permission-engine's `DISPLAY_CONTROL_RE` is built from
+ * too).
+ */
+export const NOT_IN_A_PATTERN_RE = new RegExp(`[()]|${DISPLAY_CONTROL_SOURCE}`, "u");
+/**
+ * A command prefix is plain words: no glob characters, no parentheses, no quote and no
+ * shell operator, so the words a person reads are the words a shell runs.
+ */
+const COMMAND_PREFIX_RE = /^[^\s*?\\()"'`$;&|<>][^*?\\()"'`$;&|<>]*$/;
 
 const duration = (path: string) =>
   z.string().regex(DURATION_RE, `${path} is a duration such as 30m, 4h or 2d`);
@@ -303,7 +315,7 @@ export function authorityIssues(data: Spec, custom: SpecAddIssue): void {
     if (!COMMAND_PREFIX_RE.test(command) || command.trim() !== command) {
       custom(
         [...at, "classes", "draft", "commands", i],
-        `${classPath("draft")}.commands[${i}] is a command's first words, with no *, ?, \\ or parenthesis`,
+        `${classPath("draft")}.commands[${i}] is a command's first words, with no *, ?, \\, parenthesis, quote or shell operator`,
       );
       return;
     }
@@ -312,6 +324,14 @@ export function authorityIssues(data: Spec, custom: SpecAddIssue): void {
       custom(
         [...at, "classes", "draft", "commands", i],
         `${classPath("draft")}.commands[${i}] covers ${family}, which can merge, push, release or publish: those commands ask a person unless the owner delegates them`,
+      );
+      return;
+    }
+    const wrapper = commandWrapperOf(command);
+    if (wrapper !== undefined) {
+      custom(
+        [...at, "classes", "draft", "commands", i],
+        `${classPath("draft")}.commands[${i}] starts with ${wrapper}, which runs another command: list the command it runs, such as "npx tsc"`,
       );
     }
   });
@@ -383,4 +403,18 @@ export function decisionsIssues(data: Spec, custom: SpecAddIssue): void {
   if (block.questions !== undefined) {
     levelIssues(block.questions, block.deadline, [...at, "questions"], custom);
   }
+  // A ship decision is kept for at most seven days: a fallback must land inside them.
+  const ship = block.per_class?.ship;
+  const shipDeadline = ship?.deadline ?? block.deadline;
+  const shipFallback = ship?.if_unanswered ?? block.if_unanswered;
+  const shipMs = shipDeadline === undefined ? undefined : authorityDurationMs(shipDeadline);
+  if (shipFallback !== undefined && shipMs !== undefined && shipMs >= SHIP_DECISION_MAX_MS) {
+    custom(
+      ship?.deadline !== undefined ? [...at, "per_class", "ship", "deadline"] : [...at, "deadline"],
+      "a ship decision waits at most 7 days; shorten the deadline or drop if_unanswered",
+    );
+  }
 }
+
+/** The longest a ship decision is kept: its deadline and its fallback land inside it. */
+const SHIP_DECISION_MAX_MS = 7 * 24 * 60 * 60 * 1000;

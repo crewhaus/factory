@@ -116,22 +116,44 @@ export function operatingLimitsModel(delegations, budget, harness = "<harness>")
  * waiting here, and what a list read only in part says. "Nothing waits" is said only of
  * a list read whole. Pure.
  */
-export function needsYouCardModel(list, harnessName = null) {
+export function needsYouCardModel(list, harnessName = null, harnessId = null) {
   const items = Array.isArray(list?.items) ? list.items : [];
   const pending = items.filter((d) => d?.state === "pending");
+  const named = (ids) =>
+    harnessName === null || !Array.isArray(ids) ? [] : ids.map((id) => ({ id, name: harnessName }));
   const notes = partialNotes({
     ...(list ?? {}),
-    names:
-      harnessName === null || !Array.isArray(list?.unreachable)
-        ? []
-        : list.unreachable.map((id) => ({ id, name: harnessName })),
+    names: [...named(list?.unreachable), ...named(list?.unreadable)],
   });
+  // Requests left out for this reader: the list is not whole, so it never says none wait.
+  const hidden = Array.isArray(list?.hidden) && list.hidden.length > 0;
+  if (hidden) notes.push("Some requests here are about people's records, which you can't see.");
+  const more = Math.max(0, pending.length - NEEDS_YOU_SHOWN);
+  // A list cut short holds a count of what was read, not of what waits: no number then.
+  const cut = list?.truncated !== null && typeof list?.truncated === "object";
   return {
     pending,
+    shown: pending.slice(0, NEEDS_YOU_SHOWN),
+    more:
+      more === 0 && !(cut && pending.length >= NEEDS_YOU_SHOWN)
+        ? null
+        : {
+            text: cut ? "and more waiting" : `and ${more} more waiting`,
+            href:
+              typeof harnessId === "string" && harnessId !== ""
+                ? `#/home/needs-you?harness=${encodeURIComponent(harnessId)}`
+                : "#/home/needs-you",
+          },
     notes,
-    empty: pending.length === 0 && notes.length === 0 ? "No requests are waiting here." : null,
+    empty:
+      pending.length === 0 && notes.length === 0 && !hidden
+        ? "No requests are waiting here."
+        : null,
   };
 }
+
+/** How many requests the Needs you card shows before it says how many more wait. */
+export const NEEDS_YOU_SHOWN = 3;
 
 /** The fields that make two evaluation runs comparable. */
 const LINEAGE = Object.freeze(["datasetName", "datasetHash", "gradersHash", "judgeModel"]);
@@ -255,10 +277,13 @@ export async function v1OverviewCards(ctx) {
   }
   if (decisions.ok) {
     const name = harness.ok && typeof harness.body?.name === "string" ? harness.body.name : null;
-    const model = needsYouCardModel(decisions.body, name);
+    const model = needsYouCardModel(decisions.body, name, ctx.id);
     cards.push(
       card("Needs you", [
-        ...model.pending.slice(0, 3).map((d) => renderDecisionCard(d)),
+        ...model.shown.map((d) => renderDecisionCard(d)),
+        model.more !== null
+          ? el("p", {}, [el("a", { href: model.more.href, text: model.more.text })])
+          : null,
         model.empty !== null ? muted(model.empty) : null,
         ...model.notes.map((note) => muted(note)),
         el("a", { href: "#/home/needs-you", text: "Everything that needs you" }),

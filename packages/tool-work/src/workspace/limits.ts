@@ -91,25 +91,26 @@ export function overLimitsPort(
   return async (over) => {
     const hash = hashApprovalInput(OVER_LIMITS_TOOL, overLimitsInput(over));
     const scope = scopeOf(over.wi);
+    // A grant is spent only through the store's own verified consume: a store that has
+    // none never approves, and a grant already spent is never approved again.
+    const consume = approvals.store.consume;
+    if (typeof consume !== "function") return { approved: false };
     const record = await approvals.store.get(OVER_LIMITS_TOOL, hash, { resumeScope: scope });
     if (record === null || record.decision !== "grant") return { approved: false };
+    if (record.consumedAt !== undefined) return { approved: false };
     return {
       approved: true,
       spend: async () => {
-        if (typeof approvals.store.consume === "function") {
-          const answer = await approvals.store.consume(record.id, {
-            ...spender,
-            resumeScope: scope,
-            resourceRevision: over.change,
-            places: [],
-            approvers: readApproverProjection(harnessDir),
-            reask: false,
-            ...(approvals.surface !== undefined ? { surface: approvals.surface } : {}),
-          });
-          return answer.outcome === "consumed";
-        }
-        await approvals.store.persist({ ...record, consumedAt: new Date().toISOString() });
-        return true;
+        const answer = await consume.call(approvals.store, record.id, {
+          ...spender,
+          resumeScope: scope,
+          resourceRevision: over.change,
+          places: [],
+          approvers: readApproverProjection(harnessDir),
+          reask: false,
+          ...(approvals.surface !== undefined ? { surface: approvals.surface } : {}),
+        });
+        return answer.outcome === "consumed";
       },
     };
   };

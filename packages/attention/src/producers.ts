@@ -14,13 +14,19 @@
 import {
   ATTENTION_KINDS,
   type AttentionChoice,
+  type AttentionEvidence,
   type AttentionItem,
   type AttentionKind,
+  type AttentionText,
+  CANONICAL_RUN_ID_RE,
   type CliTwin,
+  DECISION_CLASSES,
   type DecisionClass,
   TITLE_TEMPLATES,
   type TwinParams,
   attentionBandOf,
+  attentionChoiceDoes,
+  isRef,
 } from "@crewhaus/control-contract";
 import { KEY_SHAPE_RE, attRefOf } from "./ids";
 import { msOf, timeOf, twinOf } from "./items";
@@ -54,6 +60,17 @@ export type AttentionProducer = {
   readonly templates: readonly string[];
   /** Its items for one harness, read-only. */
   fold(harnessDir: string, facts: HarnessFacts, ctx: ItemContext): readonly ProducedItem[];
+  /**
+   * The `act` choices its items take that are settled by the inbox's own `resolved` line
+   * and nothing else (a choice that only sets the item aside). Every other `act` choice on
+   * its items is refused unless a writer of its own carries it out. Closed per producer.
+   */
+  readonly setAside?: readonly string[];
+  /**
+   * How soon a person hears of a new item: `immediate` or in the `digest`. Read by the
+   * delivery planner; an item says nothing of it.
+   */
+  readonly urgency?: (item: ProducedItem) => "immediate" | "digest";
 };
 
 const PRODUCERS = new Map<string, AttentionProducer>();
@@ -77,12 +94,45 @@ export function producers(): readonly AttentionProducer[] {
 /** Said on a choice whose command could not be built from a closed template. */
 const NO_COMMAND = "No command does this. Open the item in Home.";
 
-function servedChoice(choice: ProducedChoice): AttentionChoice {
+function servedChoice(choice: ProducedChoice, floor: DecisionClass): AttentionChoice {
   const cliTwin =
     choice.twin === undefined ? undefined : twinOf(choice.twin.template, choice.twin.params);
+  // A class that is not one reads as the item's own, never lower.
+  const needs = isClass(choice.needs) ? choice.needs : floor;
   return cliTwin !== undefined
-    ? { id: choice.id, needs: choice.needs, cliTwin }
-    : { id: choice.id, needs: choice.needs, cliTwin: null, nullReason: NO_COMMAND };
+    ? { id: choice.id, needs, cliTwin }
+    : { id: choice.id, needs, cliTwin: null, nullReason: NO_COMMAND };
+}
+
+const isClass = (value: unknown): value is DecisionClass =>
+  (DECISION_CLASSES as readonly unknown[]).includes(value);
+
+/** A param a reader without the content may see: a number, or an id or a name. */
+const PARAM_TEXT_RE = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
+
+function closedText(text: AttentionText): AttentionText {
+  const params: Record<string, string | number> = {};
+  for (const [name, value] of Object.entries(text.params ?? {})) {
+    if (typeof value === "number" && Number.isFinite(value)) params[name] = value;
+    else if (typeof value === "string" && PARAM_TEXT_RE.test(value)) params[name] = value;
+  }
+  return { template: text.template, params };
+}
+
+/** Evidence a reader without the content may see: a ref, and a label that is one too. */
+function closedEvidence(list: readonly AttentionEvidence[]): AttentionEvidence[] {
+  const out: AttentionEvidence[] = [];
+  for (const e of list) {
+    if (typeof e.ref !== "string" || !isRef(e.ref) || !/^[a-z][a-z0-9-]{0,47}$/.test(e.kind)) {
+      continue;
+    }
+    out.push({
+      kind: e.kind,
+      ref: e.ref,
+      label: typeof e.label === "string" && PARAM_TEXT_RE.test(e.label) ? e.label : e.kind,
+    });
+  }
+  return out;
 }
 
 const EVIDENCE_REV_RE = /^[0-9a-f]{16}$/;
@@ -112,16 +162,61 @@ function producedItem(
   }
   const { body, bodyWithheld, ...rest } = item;
   const withheld = !ctx.content && (body !== undefined || bodyWithheld === true);
-  return {
+  // A class that is not one reads as the highest, so nobody decides it by a typo.
+  const requiredClass: DecisionClass = isClass(item.requiredClass) ? item.requiredClass : "owner";
+  // Without the content, only the choices its kind may offer, by id.
+  const choices = ctx.content
+    ? item.choices
+    : item.choices.filter((c) => attentionChoiceDoes(producer.kind, c.id) !== undefined);
+  const served = {
     ...rest,
+    requiredClass,
     ref: attRefOf(ctx.harness, producer.kind, key),
     band,
     // A producer's item is settled by the producer's own writer, never by another source's.
-    source: { kind: "producer", id: item.source.id },
-    choices: item.choices.map(servedChoice),
+    source: { kind: "producer" as const, id: item.source.id },
+    choices: choices.map((c) => servedChoice(c, requiredClass)),
     ...(ctx.content && body !== undefined ? { body } : {}),
     ...(withheld || (ctx.content && bodyWithheld === true) ? { bodyWithheld: true as const } : {}),
   };
+  if (ctx.content) return served;
+  // A reader without the content gets the item rebuilt from closed values only.
+  return {
+    ...served,
+    title: closedText(item.title),
+    whyNow: closedText(item.whyNow),
+    source: {
+      kind: "producer",
+      id:
+        typeof item.source.id === "string" && KEY_SHAPE_RE.test(item.source.id)
+          ? item.source.id
+          : key,
+    },
+    evidence: closedEvidence(item.evidence ?? []),
+    affected: {
+      runs: (item.affected?.runs ?? []).filter(
+        (r) => typeof r === "string" && CANONICAL_RUN_ID_RE.test(r),
+      ),
+      count:
+        typeof item.affected?.count === "number" && Number.isFinite(item.affected.count)
+          ? item.affected.count
+          : 0,
+    },
+    ...(item.recommendation !== undefined &&
+    choices.some((c) => c.id === item.recommendation?.choiceId)
+      ? {
+          recommendation: {
+            choiceId: item.recommendation.choiceId,
+            reason: closedText(item.recommendation.reason),
+          },
+        }
+      : {}),
+  };
+}
+
+/** The registered producer of an item's kind, when one is. */
+export function producerOf(kind: string): AttentionProducer | undefined {
+  return PRODUCERS.get(kind);
 }
 
 /** Every registered producer's items for one harness, each as its registration may add it. */
