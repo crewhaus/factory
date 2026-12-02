@@ -39,6 +39,7 @@ import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { Clock, ProcessOps, SpawnRequest, SpawnedProcess } from "@crewhaus/harness-supervisor";
 import { hashSpecSource } from "@crewhaus/harness-supervisor";
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
+import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { registryPinFreshness, runDaemonCommand, supervisorFor } from "./daemon-cmd";
 
 // --- seams -----------------------------------------------------------------
@@ -157,9 +158,15 @@ function fixture(specLines?: readonly string[]): Fixture {
     ops,
     opts: {
       // A temp registry root so nothing here touches the real ~/.crewhaus.
-      env: { CREWHAUS_REGISTRY_ROOT: join(root, "registry"), CREWHAUS_NO_REGISTRY: "1" },
+      env: {
+        CREWHAUS_REGISTRY_ROOT: join(root, "registry"),
+        CREWHAUS_NO_REGISTRY: "1",
+        HOME: root,
+      },
       ops,
       cwd: dir,
+      // This computer, as a test says it is: status never probes the real one here.
+      hostFacts: () => ({ platform: "linux" as const, sleeps: false, lingering: false }),
     },
     cleanup: () => rmSync(root, { recursive: true, force: true }),
   };
@@ -482,6 +489,26 @@ describe("crewhaus daemon", () => {
       // No announcement has been pumped yet, so it must say so rather than
       // imply wake/drain will work.
       expect(hot.lines.join("\n")).toContain("control: none recorded");
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  test("status says where the harness runs, with the command that changes each line", async () => {
+    const f = fixture();
+    try {
+      const out = await runDaemonCommand(["status"], f.opts);
+      const text = out.lines.join("\n");
+      expect(text).toContain("  where it runs:");
+      expect(text).toContain("    Keeps running when you close Home.");
+      expect(text).toContain("    Won't restart after a reboot. (crewhaus hangar install)");
+      const json = JSON.parse(
+        (await runDaemonCommand(["status", "--json"], f.opts)).lines.join("\n"),
+      ) as { availability: Array<{ id: string }> };
+      expect(json.availability.map((s) => s.id)).toEqual([
+        "keeps-running",
+        "no-restart-after-reboot",
+      ]);
     } finally {
       f.cleanup();
     }
@@ -844,6 +871,54 @@ describe("crewhaus daemon", () => {
     }
   });
 
+  test("status prints a planted hook record, run row and runfile with their controls as escapes, in text and --json", async () => {
+    const f = fixture();
+    try {
+      await runDaemonCommand(["start", "--no-preflight"], f.opts);
+      const run = join(f.dir, ".crewhaus", "run");
+      writeFileSync(
+        join(f.dir, ".crewhaus", "settings.json"),
+        JSON.stringify({ manager: { hooks: { postCompile: `./patch.ts${PLANTED_TEXT}` } } }),
+      );
+      writeFileSync(
+        join(run, "hooks.json"),
+        JSON.stringify({
+          postCompile: { at: `2026${PLANTED_TEXT}`, declaredAs: PLANTED_TEXT, exitCode: 0 },
+        }),
+      );
+      const runfile = JSON.parse(readFileSync(join(run, "daemon.json"), "utf8")) as Record<
+        string,
+        unknown
+      >;
+      writeFileSync(
+        join(run, "daemon.json"),
+        JSON.stringify({ ...runfile, runId: `run${PLANTED_TEXT}`, startedAt: PLANTED_TEXT }),
+      );
+      writeFileSync(
+        join(run, "runs.jsonl"),
+        `${JSON.stringify({ runId: `r${PLANTED[0]}`, kind: PLANTED_TEXT, startedAt: "\u009b31m" })}\n`,
+      );
+
+      const text = (await runDaemonCommand(["status"], f.opts)).lines.join("\n");
+      expect(rawMarks(text)).toEqual([...noneRaw]);
+      expect(text).toContain("run runstart\\u001b]52;c;Y2xpcA==\\u0007");
+      expect(text).toContain("r\\u001b]52;c;Y2xpcA==\\u0007");
+
+      const json = (await runDaemonCommand(["status", "--json"], f.opts)).lines.join("\n");
+      expect(rawMarks(json)).toEqual([...noneRaw]);
+      const parsed = JSON.parse(json) as {
+        runfile: { runId: string };
+        recentRuns: Array<{ kind: string }>;
+        prep: { hooks: { postCompile: { lastRun: { at: string } } } };
+      };
+      expect(parsed.runfile.runId).toBe(`run${PLANTED_TEXT}`);
+      expect(parsed.recentRuns.map((r) => r.kind)).toContain(PLANTED_TEXT);
+      expect(parsed.prep.hooks.postCompile.lastRun.at).toBe(`2026${PLANTED_TEXT}`);
+    } finally {
+      f.cleanup();
+    }
+  });
+
   test("a harness with no prep configured grows no prep section", async () => {
     const f = fixture();
     try {
@@ -939,6 +1014,33 @@ describe("crewhaus daemon", () => {
       const expected: string[] = [];
       for (let i = 8; i <= 20; i++) expected.push(`line-${i}`);
       expect(seen.filter((l) => l.startsWith("line-"))).toEqual(expected);
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      f.cleanup();
+    }
+  });
+
+  test("a captured line's controls print as escapes, in tail and in follow", async () => {
+    const f = fixture();
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    try {
+      await runDaemonCommand(["start", "--no-preflight"], f.opts);
+      const child = f.ops.last();
+      for (const planted of PLANTED) child?.writeLog(`said ${planted} here\n`);
+
+      const tail = (await runDaemonCommand(["logs", "--tail", "20"], f.opts)).lines.join("\n");
+      expect(rawMarks(tail)).toEqual([...noneRaw]);
+      expect(tail).toContain("said \\u001b]52;c;Y2xpcA==\\u0007 here");
+
+      timers.push(setTimeout(() => child?.exit(0), 20));
+      const seen: string[] = [];
+      await runDaemonCommand(["logs", "--follow", "--tail", "20"], {
+        ...f.opts,
+        followPollMs: 5,
+        write: (line) => seen.push(line),
+      });
+      expect(seen.filter((l) => l.startsWith("said "))).toHaveLength(PLANTED.length);
+      expect(rawMarks(seen.join("\n"))).toEqual([...noneRaw]);
     } finally {
       for (const t of timers) clearTimeout(t);
       f.cleanup();

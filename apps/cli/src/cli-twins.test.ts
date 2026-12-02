@@ -360,6 +360,7 @@ describe("the server's twins, by import", () => {
       lnk: mintId("lnk"),
       cmd: mintId("cmd"),
       run: mintRunId(),
+      revocationTarget: mintId("grt"),
     };
     const WORK = {
       wi: mintId("wi"),

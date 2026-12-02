@@ -5,6 +5,7 @@
     "outDir": "dist"
   },
   "references": [
+    { "path": "../durable-execution" },
     { "path": "../errors" },
     { "path": "../evaluation-service" },
     { "path": "../gateway-protocol" },

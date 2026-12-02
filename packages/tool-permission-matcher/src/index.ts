@@ -561,9 +561,9 @@ function automatonIncludedIn(
  * and its build spends one step per state, once (which also pays for reading
  * its alphabet and for its working array); a later call with the same budget
  * and the same glob reuses it. When `inner` has no wildcard, a call reads
- * its one string through `outer`'s automaton, and each closure worked out
- * after a character spends one step per state it visits (which also pays for
- * reading the next character from the states it found). Otherwise a call
+ * its one string through `outer`'s automaton: each character spends one step
+ * plus one per state in the set it is read from, and each closure worked out
+ * after it spends one step per state it visits. Otherwise a call
  * spends one step per letter of its two globs' alphabets, plus three, to
  * join them; each character read from a pair of state sets spends one step
  * plus one per state in either set, and each closure worked out after it
@@ -638,16 +638,19 @@ function preparedWithin(glob: string, budget: InclusionBudget): PreparedGlob | u
 }
 
 /**
- * Does `glob`'s automaton accept `text`? Each closure worked out spends one
- * step per state it visits ({@link closureWithin}). That also pays for
- * reading the next character from the states it found, and reading stops at
- * the first character no state reads. `false` once `budget` is spent.
+ * Does `glob`'s automaton accept `text`? Each character read spends one step
+ * plus one per state in the set it is read from, before it is read, and each
+ * closure worked out after it spends one step per state it visits
+ * ({@link closureWithin}). Reading stops at the first character no state
+ * reads. `false` once `budget` is spent.
  */
 function acceptsWithin(glob: PreparedGlob, text: string, budget: InclusionBudget): boolean {
   const { automaton, scratch } = glob;
   let set = closureWithin(automaton, [automaton.start], scratch, budget);
   for (let i = 0; i < text.length; i++) {
     if (budget.steps <= 0 || set.length === 0) return false;
+    budget.steps -= 1 + set.length;
+    if (budget.steps <= 0) return false;
     set = stepWithin(automaton, set, text.charCodeAt(i), scratch, budget);
   }
   return budget.steps > 0 && set.includes(0);

@@ -33,10 +33,27 @@ export type EventSensitivity = "internal" | "restricted" | "people";
 
 export type EventFamilyDecl = {
   readonly family: string;
+  /**
+   * The home permission a subscriber of Home's stream holds to receive this family's
+   * frames, judged per batch. Absent: the stream's own permission is enough.
+   */
+  readonly audience?: string;
   readonly types: readonly {
     readonly type: string;
     readonly sensitivity: EventSensitivity;
   }[];
+};
+
+/**
+ * One view of a run's stream: the permission it needs, the scoped act a scoped token reads
+ * it with, and the sensitivity classes it reads past without a frame (the stream says so
+ * once, in its opening `stream.gap {reason: "withheld", hidden}`).
+ */
+export type RunStreamViewDecl = {
+  readonly name: string;
+  readonly permission: string;
+  readonly scopedAct?: string;
+  readonly hides: readonly EventSensitivity[];
 };
 
 /** One object's lifecycle. `transitions` and `recoveryOwner` are total over `states`. */
@@ -137,6 +154,8 @@ export type AreaModule = {
   readonly operations: readonly OperationRow[];
   readonly refKinds: readonly RefKindDecl[];
   readonly eventFamilies: readonly EventFamilyDecl[];
+  /** The views a run's stream can be opened with; an area adds its own. */
+  readonly runStreamViews?: readonly RunStreamViewDecl[];
   readonly machines: Readonly<Record<string, MachineDef>>;
   readonly commandKinds: readonly CommandKindDecl[];
   readonly permissions: readonly PermissionDecl[];

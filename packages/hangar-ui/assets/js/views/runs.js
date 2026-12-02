@@ -27,6 +27,7 @@ import { APPROVALS_UNKNOWN, dirTail, normalizeRows } from "../util.js";
 import { HOME_WIDE, actionTwin, writeTwin } from "./control.js";
 import { renderJobs } from "./jobs.js";
 import { procActionBar } from "./proc.js";
+import { renderRecovery } from "./recovery.js";
 
 // ---------------------------------------------------------------------------
 // #/runs — the fleet board
@@ -385,6 +386,11 @@ export async function renderRuns(root, ctx) {
       ]),
     );
   }
+
+  // Runs that stopped short, with what can be done about each.
+  const recovery = el("div");
+  root.appendChild(recovery);
+  void renderRecovery(recovery, ctx, reload).catch(() => {});
 
   const data = runsRes.status === "fulfilled" ? runsRes.value : null;
   const runs = data && Array.isArray(data.runs) ? data.runs : [];

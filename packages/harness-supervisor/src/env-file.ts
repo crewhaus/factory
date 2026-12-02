@@ -47,7 +47,8 @@ export function readHarnessEnvFiles(harnessDir: string): HarnessEnvFiles {
  * stamps `CREWHAUS_TRACE` / `CREWHAUS_COST_TRACKING`. M1 layered the chain
  * on TOP here, so the console could pass preflight against a value the
  * daemon would never see — "it passed preflight and then died on a missing
- * key", inverted. Rather than restate the rule, this delegates to
+ * key", inverted. Given the harness's `target`, it is the record a daemon of that shape
+ * gets (a channel daemon's dedupe store included). Rather than restate the rule, this delegates to
  * `buildSpawnEnv`, the same function the plan builds `plan.env` with: there
  * is now exactly ONE encoding of the precedence, and the pins in
  * `env-file.test.ts` here and hangar-server's `env-precedence.test.ts` fail if
@@ -56,6 +57,7 @@ export function readHarnessEnvFiles(harnessDir: string): HarnessEnvFiles {
 export function mergedSpawnEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   harnessDir: string,
+  target?: string,
 ): {
   env: Record<string, string | undefined>;
   envFiles: readonly string[];
@@ -64,6 +66,7 @@ export function mergedSpawnEnv(
   const { env, envFiles, envFileRefs } = buildSpawnEnv({
     harnessRoot: harnessDir,
     processEnv: baseEnv,
+    ...(target !== undefined ? { target } : {}),
   });
   return { env, envFiles, envFileRefs };
 }

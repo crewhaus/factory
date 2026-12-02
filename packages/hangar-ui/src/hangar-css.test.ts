@@ -383,3 +383,22 @@ describe("a work item's folded check log", () => {
     expect(log).toContain("max-height: 16rem");
   });
 });
+
+describe("the inspector on a narrow screen", () => {
+  test("is a full-screen dialog: no inset, the whole dynamic viewport, no margin, square", () => {
+    const body = rule("dialog.inspector-full");
+    expect(body).toContain("inset: 0;");
+    expect(body).toContain("width: 100vw;");
+    expect(body).toContain("height: 100dvh;");
+    expect(body).toContain("max-height: 100dvh;");
+    expect(body).toContain("margin: 0;");
+    expect(body).toContain("border-radius: 0;");
+  });
+
+  test("comes after dialog.modal, so the same specificity lets it win", () => {
+    const modal = CSS.indexOf("\ndialog.modal {");
+    const full = CSS.indexOf("\ndialog.inspector-full {");
+    expect(modal).toBeGreaterThan(-1);
+    expect(full).toBeGreaterThan(modal);
+  });
+});

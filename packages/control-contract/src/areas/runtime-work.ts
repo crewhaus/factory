@@ -220,6 +220,11 @@ export type WorkEvidence = {
   readonly kind: EvidenceKind;
   /** Where it can be checked: required for `observed` and `reported`. */
   readonly ref?: string;
+  /**
+   * A person's words, exactly as written in the message `ref` names
+   * (`session:<session id>#<line>`).
+   */
+  readonly quote?: string;
   readonly note: string;
   readonly observedAt?: string;
   /** When the harness took it in; the store fills it when a writer leaves it out. */
@@ -373,6 +378,10 @@ export type WorkFeedEntry = {
     readonly unit?: string;
   };
   readonly steps?: readonly { readonly title: string; readonly status: string }[];
+  /** A schedule row: the CLI command that does what its button does. */
+  readonly verb?: string;
+  /** A schedule row: the ticks it is about, ISO, newest first. */
+  readonly ticks?: readonly string[];
 };
 
 /** A feed section: its rows, or why it has none. Proposed also groups its rows by basis. */
@@ -380,6 +389,8 @@ export type WorkFeedSection = {
   readonly items?: readonly WorkFeedEntry[];
   /** More rows exist than the section shows. */
   readonly truncated?: boolean;
+  /** What the section could not check, and the command that shows more, when one does. */
+  readonly note?: { readonly reason: string; readonly verb: string | null };
   readonly empty?: WorkFeedEmpty;
   readonly groups?: readonly { readonly basis: WorkBasis; readonly items: readonly string[] }[];
 };
@@ -433,6 +444,18 @@ export type WorkUpdateRequest = {
   readonly priority?: number;
   readonly assessment?: WorkAssessment;
   readonly note?: string;
+};
+
+/** An accept names the revision the person was shown: it endorses that one only. */
+export type WorkAcceptRequest = {
+  /** The revision the caller read. */
+  readonly expect: number;
+};
+
+/** A reopen names the revision the person was shown: it endorses that one only. */
+export type WorkReopenRequest = {
+  /** The revision the caller read. */
+  readonly expect: number;
 };
 
 export type WorkDeclineRequest = {
@@ -587,7 +610,7 @@ export const WORK_OPERATIONS = [
     method: "POST",
     path: `${ITEM}/accept`,
     permission: "h.run.submit",
-    request: "emptyRequest",
+    request: "workAcceptRequest",
     response: "workAnswer",
     cliTwin: TWINS.accept,
     qualifiers: ["human-only"],
@@ -612,7 +635,7 @@ export const WORK_OPERATIONS = [
     method: "POST",
     path: `${ITEM}/reopen`,
     permission: "h.run.submit",
-    request: "emptyRequest",
+    request: "workReopenRequest",
     response: "workAnswer",
     cliTwin: TWINS.reopen,
     qualifiers: ["human-only"],

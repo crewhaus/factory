@@ -500,3 +500,246 @@ describe("the per-rule checks do a bounded amount of work", () => {
     expect(repeated.at(-1)?.code).toBe("rule-not-checked");
   }, 20_000); // 200 rules of 100,000 characters: slow on CI runners
 });
+
+/**
+ * Each charge of the per-rule checks, restated from rule-problems.ts so a
+ * test can count a call's work term by term. A test built on these fails
+ * when the one charge it isolates is no longer made.
+ */
+const charge = {
+  /** A rule's text, read a few times. */
+  text: (pattern: string): number => 4 * pattern.length + 1,
+  /** A pattern compiled. */
+  compile: (pattern: string): number => 4 * pattern.length + 1,
+  /** A tool glob folded. */
+  fold: (glob: string): number => 2 * glob.length + 1,
+  /** What every string a tool glob matches has, read from its text. */
+  facts: (glob: string): number => glob.length + 1,
+  /** A literal looked up, or a wildcard's earlier reach reused: one step, and one per tool it holds. */
+  lookup: (hits: number): number => 1 + hits,
+  /** A binary search of `n` sorted strings. */
+  search: (n: number): number => 1 + Math.ceil(Math.log2(n + 1)),
+  /** Every read of the declared servers. */
+  serversRead: (servers: ReadonlyArray<string>): number =>
+    servers.reduce((n, s) => n + 1 + s.length, 0) + 1,
+  /** One known name looked up. */
+  isKnownName: 1,
+  /** The lengths a near-miss search reads, within `cap` of the name's. */
+  lengthWindow: (cap: number): number => 2 * cap + 1,
+  /** One server looked up. */
+  isServer: 1,
+  /** One tool's declared arguments read by the argument check. */
+  argumentsOf: (declared: number): number => 1 + declared,
+  /** The names of the tools a finding lists, joined. */
+  joinedNames: (names: ReadonlyArray<string>): number =>
+    names.reduce((n, name) => n + name.length + 2, 1),
+  // The builds, each made once for every call that shares a budget and the
+  // same tool and server lists.
+  /** One tool list's strings for one field. */
+  table: (tools: ReadonlyArray<RuleToolDescriptor>): number => charsOf(tools),
+  /** A table's index by string. */
+  index: (values: number): number => values + 1,
+  /** A table's strings sorted. */
+  sort: (strings: number): number => (strings + 1) * Math.ceil(Math.log2(strings + 2)),
+  /** The granted tools, then the known ones. */
+  pool: (granted: number, known: number): number => granted + known,
+  /** The known names, as a set. */
+  knownNames: (known: number): number => known + 1,
+  /** The known names, by length. */
+  knownByLength: (known: number): number => known + 1,
+  /** The declared servers, as a set. */
+  serverSet: (servers: ReadonlyArray<string>): number =>
+    servers.reduce((n, s) => n + 1 + s.length, 0) + 1,
+} as const;
+
+describe("every charge of the per-rule checks is counted", () => {
+  test("a wildcard glob repeated in later rules pays a step for each tool it reached, each time", () => {
+    // `*` reaches all 50 granted tools. A repeat of it reads its text,
+    // compiles it, reads its facts and reuses what it reached.
+    const granted = Array.from({ length: 50 }, (_, i) => ({ name: `Tool${letters(i)}` }));
+    const one = checked([deny("*")], 1e12, { granted });
+    const many = checked(
+      Array.from({ length: 99 }, () => deny("*")),
+      1e12,
+      { granted },
+    );
+    expect(many.found).toEqual([]);
+    const repeat =
+      charge.text("*") + charge.compile("*") + charge.facts("*") + charge.lookup(granted.length);
+    expect(many.charged - one.charged).toBe(98 * repeat);
+  });
+
+  test("each server a rule names is looked up and charged", () => {
+    const n = 40;
+    const declared = Array.from({ length: n }, (_, i) => `s${letters(i)}`);
+    // Same lengths, same lookups: the declared servers' rules end at the
+    // declared server; the others look their server up and are reported.
+    const onDeclared = checked(
+      declared.map((s) => deny(`mcp__${s}__x`)),
+      1e12,
+      { mcpServers: declared },
+    );
+    const onUndeclared = checked(
+      Array.from({ length: n }, (_, i) => deny(`mcp__t${letters(i)}__x`)),
+      1e12,
+      { mcpServers: declared },
+    );
+    expect(onDeclared.found).toEqual([]);
+    expect(onUndeclared.found.map((p) => p.code)).toEqual(Array(n).fill("unknown-mcp-server"));
+    expect(onUndeclared.charged - onDeclared.charged).toBe(n * charge.isServer);
+  });
+
+  test("a literal name no tool has is looked up among the known names, and the lengths within reach are read", () => {
+    // Names out of reach of every known one (none within 2 of their
+    // length), starting with a capital and holding no `_`, `-` or space.
+    const rules = Array.from({ length: 300 }, (_, i) =>
+      deny(`Nn${letters(i)}W`.padEnd(LONGEST_KNOWN + 3 + (i % 5), "v")),
+    );
+    const all = checked(rules, 1e12);
+    const first = checked(rules.slice(0, 1), 1e12);
+    expect(all.found.map((p) => p.code)).toEqual(Array(rules.length).fill("tool-not-known"));
+    // Past the builds the first rule pays, each rule reads its text, is
+    // compiled with its fold, is looked up in six tables, reads the declared
+    // servers, then the known names and the lengths within reach.
+    const each = (pattern: string): number =>
+      charge.text(pattern) +
+      2 * charge.compile(pattern) +
+      2 * charge.facts(pattern) +
+      charge.fold(pattern) +
+      6 * charge.lookup(0) +
+      charge.serversRead([]) +
+      charge.isKnownName +
+      charge.lengthWindow(2);
+    const later = rules.slice(1).reduce((n, r) => n + each(r.pattern), 0);
+    expect(all.charged - first.charged).toBe(later);
+  });
+
+  test("each wildcard glob with a fixed start pays a binary search of each table it reads", () => {
+    const granted = Array.from({ length: 30 }, (_, i) => ({ name: `Url${letters(i)}` }));
+    // No tool, and no folded name, starts with `Zq`.
+    const rules = Array.from({ length: 200 }, (_, i) => deny(`Zq${letters(i)}*`));
+    const all = checked(rules, 1e12, { granted });
+    const first = checked(rules.slice(0, 1), 1e12, { granted });
+    expect(all.found).toEqual([]);
+    // The granted names; the pool's keys, names, folded names and folded
+    // keys (no tool here has a key).
+    const pool = granted.length + KNOWN.length;
+    const searches = charge.search(granted.length) + 2 * charge.search(pool) + 2 * charge.search(0);
+    const each = (pattern: string): number =>
+      charge.text(pattern) +
+      2 * charge.compile(pattern) +
+      2 * charge.facts(pattern) +
+      charge.fold(pattern) +
+      charge.serversRead([]) +
+      charge.lookup(0) +
+      searches;
+    const later = rules.slice(1).reduce((n, r) => n + each(r.pattern), 0);
+    expect(all.charged - first.charged).toBe(later);
+  });
+
+  test("the argument check pays a step for each tool it reads and each argument it declares", () => {
+    const urlTools = (declared: number) =>
+      Array.from({ length: 25 }, (_, i) => ({
+        name: `Url${letters(i)}`,
+        operativeArgs: Array.from({ length: declared }, (_, k) => ({
+          kind: "url",
+          field: `url${k}`,
+        })),
+      }));
+    // No URL starts `GET `, and no argument is its own service: every tool
+    // is read, and the rule can never match.
+    const rule = deny("Url*(GET https://x)");
+    const oneArg = urlTools(1);
+    const threeArgs = urlTools(3);
+    const a = checked([rule], 1e12, { granted: oneArg, known: oneArg });
+    const b = checked([rule], 1e12, { granted: threeArgs, known: threeArgs });
+    expect(a.found.map((p) => p.code)).toEqual(["argument-cannot-match"]);
+    expect(b.found.map((p) => p.code)).toEqual(["argument-cannot-match"]);
+    expect(b.charged - a.charged).toBe(25 * (charge.argumentsOf(3) - charge.argumentsOf(1)));
+  });
+
+  test("a finding that names the tools a rule reaches pays for their names", () => {
+    const names = Array.from({ length: 40 }, (_, i) => `Url${letters(i)}`.padEnd(60, "q"));
+    const unscoped = names.map((name) => ({ name, operativeArgs: [] }));
+    const undeclared = names.map((name) => ({ name }));
+    const rule = deny("Url*(x)");
+    const withNames = checked([rule], 1e12, { granted: unscoped, known: unscoped });
+    const without = checked([rule], 1e12, { granted: undeclared, known: undeclared });
+    expect(withNames.found.map((p) => p.code)).toEqual(["argument-not-scoped"]);
+    // A tool that declares nothing ends the argument check at once.
+    expect(without.found).toEqual([]);
+    expect(withNames.charged - without.charged).toBe(
+      names.length * charge.argumentsOf(0) + charge.joinedNames(names),
+    );
+  });
+
+  test("each table and index is built once for the calls that share a budget, and again for a new budget", () => {
+    const granted: RuleToolDescriptor[] = [
+      { name: "Alpha", key: "alpha" },
+      { name: "Beta", key: "beta" },
+      { name: "Gamma" },
+    ];
+    const known: RuleToolDescriptor[] = [
+      ...granted,
+      { name: "Delta", key: "delta" },
+      { name: "Epsilon" },
+      { name: "Zeta", key: "zeta" },
+    ];
+    const mcpServers = ["alpha", "beta"];
+    // A literal name no tool has, out of reach of every known name, and a
+    // wildcard with a fixed start no tool has.
+    const rules = [deny("Nnnnnnnnnn"), deny("Zq*")];
+    const input = { rules, granted, known, mcpServers };
+    const budget = { steps: 1e12 };
+    expect(permissionRuleProblems({ ...input, budget }).map((p) => p.code)).toEqual([
+      "tool-not-known",
+    ]);
+    const first = 1e12 - budget.steps;
+    expect(permissionRuleProblems({ ...input, budget }).map((p) => p.code)).toEqual([
+      "tool-not-known",
+    ]);
+    const second = 1e12 - budget.steps - first;
+    // The tables read: the granted names, and the pool's keys, names,
+    // folded names and folded keys. Each is indexed and sorted.
+    const pool = [...granted, ...known];
+    const keyed = pool.filter((t) => t.key !== undefined).length;
+    const builds =
+      charge.table(granted) +
+      4 * charge.table(pool) +
+      charge.index(granted.length) +
+      4 * charge.index(pool.length) +
+      charge.sort(granted.length) +
+      charge.sort(keyed) +
+      charge.sort(pool.length) +
+      charge.sort(pool.length) +
+      charge.sort(keyed) +
+      charge.pool(granted.length, known.length) +
+      charge.knownNames(known.length) +
+      charge.knownByLength(known.length) +
+      charge.serverSet(mcpServers);
+    // The second call also reuses what the wildcard reached in each table,
+    // a step each, where the first searched it.
+    const reused =
+      charge.search(granted.length) -
+      charge.lookup(0) +
+      2 * (charge.search(keyed) - charge.lookup(0)) +
+      2 * (charge.search(pool.length) - charge.lookup(0));
+    expect(first - second).toBe(builds + reused);
+    // A new budget builds them all again.
+    expect(checked(rules, 1e12, { granted, known, mcpServers }).charged).toBe(first);
+  });
+});
+
+describe("a literal tool name is looked up", () => {
+  test("a literal name reaches an MCP tool by its old spelling", () => {
+    const granted: RuleToolDescriptor[] = [{ name: "mcp__fs__read_file", operativeArgs: [] }];
+    expect(
+      permissionRuleProblems({
+        rules: [deny("fs__read_file(x)")],
+        granted,
+        known: KNOWN,
+        mcpServers: [],
+      }).map((p) => [p.code, p.pattern]),
+    ).toEqual([["argument-not-scoped", "fs__read_file(x)"]]);
+  });
+});

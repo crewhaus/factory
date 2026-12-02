@@ -7109,7 +7109,7 @@ describe("runs record which knowledge they used, and re-read text is screened as
 describe("the permission rule-order check does a bounded amount of work", () => {
   test("a spec past the bound gets one permission-rule-note, and a bullet names it", () => {
     // 600 allow/deny pairs that shadow nothing.
-    const yaml = `${ABSENT_CORPUS.cli}tools: [webFetch, read]\npermissions:\n  rules:\n${"    - { type: alwaysAllow, pattern: WebFetch* }\n    - { type: alwaysDeny, pattern: Read }\n".repeat(600)}`;
+    const yaml = `${ABSENT_CORPUS.cli}tools: [webFetch, read]\npermissions:\n  rules:\n${'    - { type: alwaysAllow, pattern: WebFetch* }\n    - { type: alwaysDeny, pattern: "*" }\n'.repeat(600)}`;
     const warnings = compile(yaml, { applyIrPasses: true, readme: false }).warnings;
     expect(warnings.map((w) => [w.code, w.path])).toEqual([
       ["permission-rule-note", "permissions.rules"],
@@ -7597,5 +7597,76 @@ describe("the release notes name the agreement's default-on changes", () => {
       "holds no parenthesis, control or invisible character",
     );
     expect(agreement("bun test")).toBe("");
+  });
+});
+
+describe("the release notes name the recovery and host changes that reach every harness", () => {
+  const bulletFor = (needle: string): string =>
+    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+
+  test("a managed schedule object arms with the shared scheduler, and a bullet says what that changes", () => {
+    const source = readFileSync(join(ROOT, "packages/target-managed/src/index.ts"), "utf8");
+    const from = source.indexOf("function renderScheduleWake(");
+    const to = source.indexOf("\nfunction ", from + 1);
+    expect(from).toBeGreaterThan(-1);
+    expect(to).toBeGreaterThan(from);
+    const renderer = source.slice(from, to);
+    expect(renderer).toContain("armSchedule(");
+    expect(renderer).not.toContain("setInterval(");
+    expect(renderer).not.toContain("setTimeout(");
+    const bullet = bulletFor("A managed daemon's `schedule:` object");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("`timezone`");
+    expect(bullet).toContain("in UTC when none is declared");
+    expect(bullet).toContain("a wake of any length fires once at its time");
+  });
+
+  test("a supervised channel daemon's dedupe store is on disk, and a bullet says where", async () => {
+    const { buildSpawnEnv, DEDUP_STORE_ENV } = await import(
+      "../packages/harness-supervisor/src/spawn-contracts"
+    );
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-dedup-")));
+    try {
+      const channel = buildSpawnEnv({ harnessRoot: root, processEnv: {}, target: "channel" });
+      expect(String(channel.env[DEDUP_STORE_ENV])).toBe(
+        `sqlite:${join(root, ".crewhaus", "run", "dedup.sqlite")}`,
+      );
+      const set = buildSpawnEnv({
+        harnessRoot: root,
+        processEnv: { [DEDUP_STORE_ENV]: "memory" },
+        target: "channel",
+      });
+      expect(set.env[DEDUP_STORE_ENV]).toBe("memory");
+      const managed = buildSpawnEnv({ harnessRoot: root, processEnv: {}, target: "managed" });
+      expect(managed.env[DEDUP_STORE_ENV]).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("Supervised channel daemons keep webhook dedupe on disk");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("`.crewhaus/run/dedup.sqlite`");
+    expect(bullet).toContain("`CREWHAUS_DEDUP_STORE`");
+  });
+
+  test("a queued run that names no queue limit waits 24 hours, and a bullet says so", async () => {
+    const { QUEUE_FOR_DEFAULT, queueForMs } = await import(
+      "../packages/control-contract/src/index"
+    );
+    expect(queueForMs(QUEUE_FOR_DEFAULT)).toBe(24 * 3_600_000);
+    // Both heads that queue a run record its limit from the default when none is named.
+    const home = readFileSync(join(ROOT, "packages/hangar-server/src/v1/runs.ts"), "utf8");
+    const from = home.indexOf("function queuedUntilOf(");
+    expect(from).toBeGreaterThan(-1);
+    const body = home.slice(from, home.indexOf("\n}\n", from));
+    expect(body).toContain(": QUEUE_FOR_DEFAULT;");
+    const cli = readFileSync(join(ROOT, "apps/cli/src/runs-cmd.ts"), "utf8");
+    expect(cli).toContain("queueForMs(queueFor ?? QUEUE_FOR_DEFAULT)");
+    const bullet = bulletFor("A queued run waits at most 24 hours");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("`queue_expired`");
+    expect(bullet).toContain("`queueFor`");
   });
 });

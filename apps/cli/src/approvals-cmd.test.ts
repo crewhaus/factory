@@ -45,6 +45,7 @@ import {
 import { bootTestServer } from "../../../packages/hangar-server/src/testkit";
 import { managerHookArgv } from "../../../packages/runtime-core/src/hook-targets";
 import { _setApprovalSeamsForTest } from "../../../packages/session-store/src/approvals/decide";
+import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
   AGENT_TOOL_REFUSAL,
   type ApprovalsDeps,
@@ -749,6 +750,27 @@ describe("a local user's authority comes from the Home that wrote the approver l
   }, 30_000);
 });
 
+describe("what an approval holds prints with its controls escaped", () => {
+  test("approvals list and show, as text and as --json", async () => {
+    const { hangarRoot } = await home();
+    const r = rig(hangarRoot);
+    const toolName = `Write${PLANTED[0]}${PLANTED[3]}`;
+    const input = { path: PLANTED_TEXT };
+    const p = await park(sessionsOf(r.harness), toolName, input);
+    for (const argv of [["list"], ["show", p.id]]) {
+      const text = (await r.run(argv)).stdout;
+      expect(rawMarks(text)).toEqual([...noneRaw]);
+      expect(text).toContain("Write\\u001b]52;c;Y2xpcA==\\u0007\\u202e");
+    }
+    const listed = (await r.run(["list", "--json"])).stdout;
+    expect(rawMarks(listed)).toEqual([...noneRaw]);
+    expect((JSON.parse(listed) as PendingApproval[])[0]?.toolName).toBe(toolName);
+    const shown = (await r.run(["show", p.id, "--json"])).stdout;
+    expect(rawMarks(shown)).toEqual([...noneRaw]);
+    expect((JSON.parse(shown) as PendingApproval).input).toEqual(input);
+  }, 30_000);
+});
+
 describe("a rule's pattern prints as it is held", () => {
   test("displayPattern: a plain pattern as it is, one with a control character as an escaped string", () => {
     expect(displayPattern("Write(notes/a.md)")).toBe("Write(notes/a.md)");
@@ -806,6 +828,22 @@ describe("a rule's pattern prints as it is held", () => {
     expect(done.stdout).toContain("also covers 2 approval(s)");
     expect(done.stdout.indexOf("notes/a\\u202eb.md")).toBeGreaterThan(-1);
     expect(done.stdout.includes("\u202e")).toBe(false);
+  }, 30_000);
+
+  test("rules prints a rule's verb and a reading note with their controls as escapes", async () => {
+    const { hangarRoot, owner } = await home();
+    const r = rig(hangarRoot, tmp(`approvals-harness-${PLANTED_TEXT}-`));
+    project(r.harness, owner, [], hangarRoot);
+    const p = await park(sessionsOf(r.harness));
+    expect((await r.run(["grant", p.id, "--always"])).code).toBe(0);
+    const file = join(r.harness, ".crewhaus", "run", "control", "standing-rules.jsonl");
+    writeFileSync(file, `${readFileSync(file, "utf8")}{ torn ${PLANTED_TEXT}\n`);
+    const listed = await r.run(["rules"]);
+    expect(listed.stdout).toContain("crewhaus approvals revoke ");
+    expect(listed.stdout).toContain("approvals-harness-start\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(listed.stdout)).toEqual([...noneRaw]);
+    const json = await r.run(["rules", "--json"]);
+    expect(rawMarks(json.stdout)).toEqual([...noneRaw]);
   }, 30_000);
 
   test("a rule record with a line that cannot be read: listed with a note, exit 1", async () => {

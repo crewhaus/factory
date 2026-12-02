@@ -182,7 +182,8 @@ function scanLedger(harnessDir: string, maxRows: number, run: string | undefined
   const byRun = new Map<string, RunRow[]>();
   for (const row of newestFirst.reverse()) {
     const id = row["id"];
-    if (typeof id !== "string") continue;
+    // A stateless row (a run's sensitivity mark) moves no run: every newest-row read skips it.
+    if (typeof id !== "string" || typeof row["state"] !== "string") continue;
     const rows = byRun.get(id) ?? [];
     rows.push(row);
     byRun.set(id, rows);

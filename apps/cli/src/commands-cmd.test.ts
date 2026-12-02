@@ -1,8 +1,17 @@
 /** `crewhaus commands list|show`: a harness's receipts, newest first, read from its ledger. */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { runCommandsCommand } from "./commands-cmd";
 import { directControl } from "./daemon-cmd";
 
@@ -73,5 +82,53 @@ describe("crewhaus commands", () => {
         })
       ).exitCode,
     ).toBe(56);
+  });
+});
+
+describe("what a receipt holds prints with its controls escaped", () => {
+  /** Every JSONL file under `root` that holds `needle`. */
+  const filesHolding = (root: string, needle: string): string[] =>
+    readdirSync(root, { recursive: true, encoding: "utf8" })
+      .map((name) => join(root, name))
+      .filter((path) => path.endsWith(".jsonl") && readFileSync(path, "utf8").includes(needle));
+
+  test("commands list and show, as text and as --json", async () => {
+    const control = directControl({ env });
+    const answer = await control.commands.submit(
+      { kind: "controls.pause", ledger: { harness: dir }, via: "cli" },
+      async () => ({ settle: { state: "succeeded" }, value: 0 }),
+    );
+    if (!answer.ok) throw new Error(answer.refusal.message);
+    const id = answer.receipt.id;
+    // A record on disk rewritten to hold controls in what show prints.
+    const via = `cli${PLANTED_TEXT}`;
+    const files = filesHolding(dir, id);
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      const rows = readFileSync(file, "utf8").trimEnd().split("\n");
+      const planted = rows.map((row) => {
+        const record = JSON.parse(row) as Record<string, unknown>;
+        return JSON.stringify(
+          record["id"] === id ? { ...record, via, target: `hrn_x/${PLANTED_TEXT}` } : record,
+        );
+      });
+      writeFileSync(file, `${planted.join("\n")}\n`);
+    }
+    const text = (
+      await runCommandsCommand(["show", id, "--harness", dir], { env, control: () => control })
+    ).lines.join("\n");
+    expect(text).toContain("via cli");
+    expect(rawMarks(text)).toEqual([...noneRaw]);
+    expect(text).toContain("via clistart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    for (const argv of [
+      ["show", id, "--harness", dir, "--json"],
+      ["list", "--harness", dir, "--json"],
+    ]) {
+      const json = (await runCommandsCommand(argv, { env, control: () => control })).lines.join(
+        "\n",
+      );
+      expect(json).toContain("clistart");
+      expect(rawMarks(json)).toEqual([...noneRaw]);
+    }
   });
 });

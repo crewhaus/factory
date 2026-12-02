@@ -10,6 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EvalRunSummary, SampleResult } from "@crewhaus/eval-runner";
+import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 
 const CLI_PATH = join(import.meta.dir, "index.ts");
 
@@ -80,6 +81,7 @@ function writeRun(
     costUsd?: number;
     flakyCount?: number;
     datasetName?: string;
+    specName?: string;
   },
 ): string {
   const outDir = join(root, ".crewhaus", "evals", opts.runId);
@@ -119,7 +121,7 @@ function writeRun(
   writeFileSync(join(outDir, "results.json"), JSON.stringify(summary, null, 2));
   const entry = {
     runId: opts.runId,
-    specName: "concierge",
+    specName: opts.specName ?? "concierge",
     specHash: "spec1",
     datasetName: opts.datasetName ?? "smoke",
     datasetHash: "d".repeat(64),
@@ -363,6 +365,123 @@ describe("eval-report history (C34 marking)", () => {
     expect(stdout).toContain("flaky");
     expect(stdout).toContain("run(s) contain flaky samples (worst: run_2222222222222222, 1 sample");
     expect(stdout).toContain("crewhaus eval-report export --runs");
+  }, 20_000);
+});
+
+describe("eval-report history prints what an index entry holds with its controls escaped", () => {
+  test("a planted spec name, dataset and run directory show as escapes", async () => {
+    const root = newTempRoot();
+    mkdirSync(join(root, ".crewhaus", "evals"), { recursive: true });
+    const entry = {
+      runId: "run_3333333333333333",
+      specName: `concierge${PLANTED_TEXT}`,
+      specHash: "spec1",
+      datasetName: `smoke${PLANTED[0]}`,
+      datasetHash: "d".repeat(64),
+      passRate: 0.5,
+      meanScore: 0.5,
+      sampleCount: 2,
+      p95LatencyMs: 900,
+      flakyCount: 1,
+      ts: "2026-07-03T00:00:00.000Z",
+      outDir: join(root, `out${PLANTED_TEXT}`),
+    };
+    writeFileSync(join(root, ".crewhaus", "evals", "index.jsonl"), `${JSON.stringify(entry)}\n`);
+    const { exitCode, stdout } = await runCli(["eval-report", "history"], root);
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("concierge" + "start\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(stdout).toContain("run(s) contain flaky samples");
+    expect(rawMarks(stdout)).toEqual([...noneRaw]);
+  }, 20_000);
+});
+
+describe("eval-report trends, baseline, export and diff print what a record holds with its controls escaped", () => {
+  /** Two runs of one lineage whose spec name, output and rationales hold every planted control. */
+  function plantedHistory(root: string): { first: string; second: string } {
+    const planted = (id: string, passed: boolean): SampleResult =>
+      sampleResult(id, passed, passed ? 1 : 0, {
+        agentOutput: `said ${PLANTED_TEXT}`,
+        grades: {
+          overall: { passed, score: passed ? 1 : 0, rationale: `why ${PLANTED_TEXT}` },
+          perGrader: [
+            { name: "exact", passed, score: passed ? 1 : 0, rationale: `why ${PLANTED_TEXT}` },
+          ],
+        },
+      });
+    const first = writeRun(root, {
+      runId: "run_4444444444444444",
+      ts: "2026-07-01T00:00:00.000Z",
+      passRate: 0.5,
+      meanScore: 0.5,
+      specName: `concierge${PLANTED_TEXT}`,
+      samples: [planted("s1", true), planted("s2", false)],
+    });
+    const second = writeRun(root, {
+      runId: "run_5555555555555555",
+      ts: "2026-07-05T00:00:00.000Z",
+      passRate: 1,
+      meanScore: 1,
+      specName: `concierge${PLANTED_TEXT}`,
+      samples: [planted("s1", true), planted("s2", true)],
+    });
+    return { first, second };
+  }
+
+  test("trends: a planted spec name shows as escapes in the table and the movement lines", async () => {
+    const root = newTempRoot();
+    plantedHistory(root);
+    const { exitCode, stdout } = await runCli(["eval-report", "trends"], root);
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("[eval-report] trends conciergestart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(stdout)).toEqual([...noneRaw]);
+  }, 20_000);
+
+  test("baseline set and show: a planted spec name shows as escapes", async () => {
+    const root = newTempRoot();
+    plantedHistory(root);
+    const set = await runCli(["eval-report", "baseline", "set", "run_5555555555555555"], root);
+    expect(set.exitCode).toBe(0);
+    expect(set.stdout).toContain("baseline set: conciergestart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(set.stdout)).toEqual([...noneRaw]);
+    const show = await runCli(["eval-report", "baseline", "show"], root);
+    expect(show.exitCode).toBe(0);
+    expect(show.stdout).toContain("conciergestart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(show.stdout)).toEqual([...noneRaw]);
+  }, 20_000);
+
+  test("export to stdout: a planted output shows as escapes in csv, and jsonl parses back to it", async () => {
+    const root = newTempRoot();
+    plantedHistory(root);
+    const csv = await runCli(
+      ["eval-report", "export", "--runs", "last:2", "--format", "csv"],
+      root,
+    );
+    expect(csv.exitCode).toBe(0);
+    expect(csv.stdout).toContain("why start\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(csv.stdout)).toEqual([...noneRaw]);
+    const jsonl = await runCli(
+      ["eval-report", "export", "--runs", "last:2", "--format", "jsonl"],
+      root,
+    );
+    expect(jsonl.exitCode).toBe(0);
+    expect(rawMarks(jsonl.stdout)).toEqual([...noneRaw]);
+    const rows = jsonl.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.some((row) => Object.values(row).includes(`why ${PLANTED_TEXT}`))).toBe(true);
+    expect(rows.every((row) => row["specName"] === `concierge${PLANTED_TEXT}`)).toBe(true);
+  }, 20_000);
+
+  test("diff to stdout: a planted rationale in the report shows as escapes", async () => {
+    const root = newTempRoot();
+    const { first, second } = plantedHistory(root);
+    const { exitCode, stdout } = await runCli(["eval-report", "diff", first, second], root);
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("regressions=");
+    expect(stdout).toContain("why start\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(stdout)).toEqual([...noneRaw]);
   }, 20_000);
 });
 

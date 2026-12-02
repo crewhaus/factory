@@ -31,8 +31,13 @@ export type DeviceRow = {
   readonly revokedAt?: string;
 };
 
-/** Why a session ended. */
-export type SessionEndReason = "signed-out" | "refreshed" | "rotated" | "device-revoked";
+/** Why a session ended. `member-removed`: its principal was removed from the Home. */
+export type SessionEndReason =
+  | "signed-out"
+  | "refreshed"
+  | "rotated"
+  | "device-revoked"
+  | "member-removed";
 
 export type SessionRow = {
   /** `crd_…`: the session's reference, never its secret. */
@@ -62,7 +67,13 @@ const HEX64_RE = /^[0-9a-f]{64}$/;
 /** An address the LAN door binds: an IPv4 or IPv6 literal, or a host name. */
 const BIND_HOST_RE = /^[A-Za-z0-9.:-]{1,253}$/;
 const COORDINATE_RE = /^[A-Za-z0-9_-]{43}$/;
-const END_REASONS: readonly string[] = ["signed-out", "refreshed", "rotated", "device-revoked"];
+const END_REASONS: readonly string[] = [
+  "signed-out",
+  "refreshed",
+  "rotated",
+  "device-revoked",
+  "member-removed",
+];
 
 function isTime(value: unknown): value is string {
   return typeof value === "string" && !Number.isNaN(Date.parse(value));

@@ -11,6 +11,7 @@ import {
   armSchedule,
   createIdempotencyStore,
   idempotencyKey,
+  missedTicks,
   nextCronMatch,
   nextWakeDelayMs,
   runOnce,
@@ -326,6 +327,151 @@ describe("armSchedule", () => {
     expect(armed.nextAt()).toBeUndefined();
     await expect(t.fire()).rejects.toThrow("no timer pending");
     expect(wakes).toBe(0);
+  });
+});
+
+describe("catching up on ticks missed while nothing was armed", () => {
+  /** A fake clock and timer queue that fires due timers in time order. */
+  function clock(start: number) {
+    let now = start;
+    let id = 0;
+    let pending: Array<{ id: number; at: number; fn: () => void }> = [];
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    };
+    return {
+      now: () => now,
+      setTimer: (fn: () => void, ms: number): unknown => {
+        id += 1;
+        pending.push({ id, at: now + ms, fn });
+        return id;
+      },
+      clearTimer: (handle: unknown): void => {
+        pending = pending.filter((p) => p.id !== handle);
+      },
+      /** Move the clock to `t` without firing anything: a computer asleep. */
+      jump(t: number): void {
+        now = t;
+      },
+      async advanceTo(t: number): Promise<void> {
+        await flush();
+        for (;;) {
+          const due = pending.filter((p) => p.at <= t).sort((a, b) => a.at - b.at)[0];
+          if (due === undefined) break;
+          pending = pending.filter((p) => p.id !== due.id);
+          now = Math.max(now, due.at);
+          due.fn();
+          await flush();
+        }
+        now = Math.max(now, t);
+      },
+    };
+  }
+  const HOUR = 3_600_000;
+  // Daily at 14:00 UTC; the daemon last woke Monday 14:00, and starts Wednesday 15:00.
+  const daily = (catchUp?: "once" | "skip"): WakeSchedule => ({
+    kind: "cron",
+    cron: "0 14 * * *",
+    ...(catchUp !== undefined ? { catchUp } : {}),
+  });
+  const LAST = Date.parse("2026-11-23T14:00:00.000Z");
+  const START = Date.parse("2026-11-25T15:00:00.000Z");
+
+  test("once: down across two ticks, one wake at once is told it missed two", async () => {
+    const c = clock(START);
+    const ticks: unknown[] = [];
+    const armed = armSchedule(daily("once"), {
+      onWake: (tick) => {
+        ticks.push(tick ?? null);
+      },
+      lastWakeAt: () => LAST,
+      now: c.now,
+      setTimer: c.setTimer,
+      clearTimer: c.clearTimer,
+    });
+    await c.advanceTo(START);
+    expect(ticks).toEqual([{ catchUp: { missed: 2 } }]);
+    // Then the next due time, as usual.
+    expect(armed.nextAt()).toBe(Date.parse("2026-11-26T14:00:00.000Z"));
+    await c.advanceTo(Date.parse("2026-11-26T14:00:00.000Z"));
+    expect(ticks).toEqual([{ catchUp: { missed: 2 } }, null]);
+    armed.cancel();
+  });
+
+  test("once: nothing missed, or no last wake known, arms as usual", async () => {
+    for (const last of [START - 30 * 60_000, undefined]) {
+      const c = clock(START);
+      const ticks: unknown[] = [];
+      const armed = armSchedule(daily("once"), {
+        onWake: (tick) => {
+          ticks.push(tick ?? null);
+        },
+        lastWakeAt: () => last,
+        now: c.now,
+        setTimer: c.setTimer,
+        clearTimer: c.clearTimer,
+      });
+      await c.advanceTo(START + HOUR);
+      expect(ticks).toEqual([]);
+      expect(armed.nextAt()).toBe(Date.parse("2026-11-26T14:00:00.000Z"));
+      armed.cancel();
+    }
+  });
+
+  test("skip: no wake for ticks missed, and a timer that fires three hours late does not wake", async () => {
+    const c = clock(START);
+    const ticks: unknown[] = [];
+    const armed = armSchedule(daily("skip"), {
+      onWake: (tick) => {
+        ticks.push(tick ?? null);
+      },
+      lastWakeAt: () => LAST,
+      now: c.now,
+      setTimer: c.setTimer,
+      clearTimer: c.clearTimer,
+    });
+    await c.advanceTo(START);
+    expect(ticks).toEqual([]);
+    // The computer sleeps through Thursday 14:00 and wakes at 17:00.
+    c.jump(Date.parse("2026-11-26T17:00:00.000Z"));
+    await c.advanceTo(Date.parse("2026-11-26T17:00:00.000Z"));
+    expect(ticks).toEqual([]);
+    expect(armed.nextAt()).toBe(Date.parse("2026-11-27T14:00:00.000Z"));
+    await c.advanceTo(Date.parse("2026-11-27T14:00:00.000Z"));
+    expect(ticks).toEqual([null]);
+    armed.cancel();
+  });
+
+  test("absent: nothing for ticks missed, and a late timer still wakes once", async () => {
+    const c = clock(START);
+    const ticks: unknown[] = [];
+    let asked = 0;
+    const armed = armSchedule(daily(), {
+      onWake: (tick) => {
+        ticks.push(tick ?? null);
+      },
+      lastWakeAt: () => {
+        asked += 1;
+        return LAST;
+      },
+      now: c.now,
+      setTimer: c.setTimer,
+      clearTimer: c.clearTimer,
+    });
+    await c.advanceTo(START);
+    expect(ticks).toEqual([]);
+    expect(asked).toBe(0);
+    c.jump(Date.parse("2026-11-26T17:00:00.000Z"));
+    await c.advanceTo(Date.parse("2026-11-26T17:00:00.000Z"));
+    expect(ticks).toEqual([null]);
+    armed.cancel();
+  });
+
+  test("an interval counts its missed ticks by its period, capped", () => {
+    const every = { kind: "interval" as const, everyMs: HOUR };
+    expect(missedTicks(every, 0, 3 * HOUR + 1)).toBe(3);
+    expect(missedTicks(every, 0, 5_000 * HOUR)).toBe(1000);
+    expect(missedTicks(every, 10, 5)).toBe(0);
   });
 });
 

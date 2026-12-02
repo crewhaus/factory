@@ -10,6 +10,8 @@
  * wrapper wires the file read + the follow poll loop behind these seams.
  */
 
+import { printable } from "./printable";
+
 /** One parsed session-log line. `kind` is the event-log EventKind; `payload`
  *  stays `unknown` — each renderer branches on the kinds it knows. */
 export type SessionLogEvent = {
@@ -386,7 +388,8 @@ export function formatSessionEvent(
     }
   })();
   if (body === undefined) return undefined;
-  return opts.withTime === false ? body : `${formatSessionEventTime(ev.ts)} ${body}`;
+  // What a session recorded prints with its display controls escaped.
+  return printable(opts.withTime === false ? body : `${formatSessionEventTime(ev.ts)} ${body}`);
 }
 
 /** Tolerantly parse one JSONL line into a session event (or `undefined`). */

@@ -81,6 +81,7 @@ import {
 } from "./arg-schemas";
 import { buildProductionKnowledgeRedactor } from "./knowledge-redactor";
 import { type OwnerCheck, ownerCheck } from "./owner-check";
+import { jsonSafe, printable } from "./printable";
 
 /** The verbs this module answers; `sync` is the older one beside them. */
 export const KNOWLEDGE_ACTIONS = [
@@ -902,22 +903,6 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
     }
   }
   return done.failed.length > 0 ? 1 : 0;
-}
-
-// biome-ignore lint/suspicious/noControlCharactersInRegex: removing control characters is the point
-const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/g;
-
-/** A printed line with no C0 or C1 control character, so text a harness wrote cannot drive the terminal. */
-function printable(line: string): string {
-  return line.replace(CONTROL_RE, "");
-}
-
-/** JSON with DEL and the C1 controls escaped as well: `JSON.stringify` escapes C0 itself. */
-function jsonSafe(text: string): string {
-  return text.replace(
-    /[\u007f-\u009f]/g,
-    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
 }
 
 /** Run one `crewhaus knowledge` verb. Answers the exit code. */

@@ -196,6 +196,8 @@ const EXPECTED = {
       // its execution id, so the runs it records name the process.
       // Added on purpose: the deployment a run was started from, stamped from the active
       // record (a harness with no record is recorded and activated at its first start).
+      // Added on purpose: a channel daemon a manager starts keeps its webhook dedupe on disk.
+      "CREWHAUS_DEDUP_STORE",
       "CREWHAUS_DEPLOYMENT_ID",
       "CREWHAUS_EXECUTION_ID",
       "CREWHAUS_NO_REGISTRY",
@@ -204,6 +206,8 @@ const EXPECTED = {
       // bundle's stamped manifest names the saved spec's, and this fixture's bundle carries
       // no stamp, so the spawn carries no CREWHAUS_SPEC_HASH.
       "CREWHAUS_TRACE",
+      // The test's own home directory, so the installed-service check reads no real one.
+      "HOME",
       "SEQ_API_KEY",
     ],
     controlPort: "0",
@@ -231,6 +235,10 @@ const EXPECTED = {
         "    .env",
         // Added on purpose: the daemon reads no env file itself.
         "  would run: cd '<tmp>/harness' && 'bun' '--no-env-file' '<tmp>/harness/dist/daemon.ts'",
+        // Added on purpose: where the harness runs, and the command that changes each line.
+        "  where it runs:",
+        "    Keeps running when you close Home.",
+        "    Won't restart after a reboot. (crewhaus hangar install)",
       ],
     },
     {
@@ -331,9 +339,15 @@ describe("crewhaus daemon, as one sequence", () => {
 
       const ops = fakeOps(() => Date.now());
       const opts = {
-        env: { CREWHAUS_REGISTRY_ROOT: join(root, "registry"), CREWHAUS_NO_REGISTRY: "1" },
+        env: {
+          CREWHAUS_REGISTRY_ROOT: join(root, "registry"),
+          CREWHAUS_NO_REGISTRY: "1",
+          HOME: root,
+        },
         ops,
         cwd: dir,
+        // This computer, as the test says it is: the sequence never probes the real one.
+        hostFacts: () => ({ platform: "linux" as const, sleeps: false, lingering: false }),
       };
       const norm = normalizer(root);
       const verbs: Array<{ argv: readonly string[]; exitCode: number; lines: string[] }> = [];

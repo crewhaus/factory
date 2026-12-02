@@ -946,6 +946,8 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/decisions.ts decisionCommand",
         "v1/decisions.ts idsShownTo",
         "v1/delegations.ts list",
+        "v1/events.ts fleetEvents",
+        "v1/events.ts viewOf",
         "v1/harnesses.ts get",
         "v1/home.ts seesHostPaths",
         "v1/meta.ts me",
@@ -954,6 +956,7 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/project.ts connectionViews",
         "v1/runs.ts create",
         "v1/runs.ts requireContentForFrom",
+        "v1/runs.ts retryHandler",
       ].sort(),
     );
     // A bare `ctx.authorize(P)` that does not note the need: two, both in the spec editor's

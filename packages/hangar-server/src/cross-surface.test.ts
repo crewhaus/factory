@@ -582,7 +582,7 @@ describe("a stream dropped mid-run resumes with every frame once", () => {
     ]);
   }, 20_000);
 
-  test("a copied harness that diverged answers the original's cursor with a reset; one taken before the copy resumes on it", async () => {
+  test("a copied harness's stream refuses the original's cursors: each is sealed to its own stream", async () => {
     const h = await home.harness("fc3-original");
     const opened = await openStream(`/api/v1/harnesses/${h.id}/events`);
     const run = mintRunId();
@@ -611,21 +611,15 @@ describe("a stream dropped mid-run resumes with every frame once", () => {
     expect(what(onOriginal.frames)).toEqual(["run.succeeded:succeeded"]);
     const diverged = onOriginal.frames.at(-1)?.id as string;
     row(copyDir, run, "failed", { failureClass: "interrupted", reason: "copied" });
-    row(copyDir, mintRunId(), "queued");
-    // The original's cursor, on the copy: a reset, not a gap and not a silent replay.
-    const reset = await readStream(`/api/v1/harnesses/${copy}/events`, 1, {
-      "last-event-id": diverged,
-    });
-    expect(reset.frames[0]?.event).toBe("stream.reset");
-    expect((reset.frames[0]?.data["payload"] as Record<string, unknown>)["reason"]).toBe(
-      "diverged",
-    );
-    // A cursor from before the copy: the copy's own rows after it, each once, no reset.
-    const resumed = await readStream(`/api/v1/harnesses/${copy}/events`, 2, {
-      "last-event-id": forkCursor,
-    });
-    expect(what(resumed.frames)).toEqual(["run.failed:failed", "run.queued:queued"]);
-    expect(new Set(resumed.frames.map((f) => f.id)).size).toBe(2);
+    // The original's cursors, on the copy: refused before any record is read.
+    for (const cursor of [diverged, forkCursor]) {
+      const res = await fetch(`${home.t.base}/api/v1/harnesses/${copy}/events`, {
+        headers: { ...bearer(home.session), "last-event-id": cursor },
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error?: Record<string, unknown> };
+      expect(body.error?.["reason"]).toBe("cursor");
+    }
   }, 20_000);
 });
 

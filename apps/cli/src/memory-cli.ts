@@ -24,6 +24,7 @@ import { basename, join } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
 import { MEMORY_SCHEMA_VERSION, type MemoryListItem, isMemoryEntry } from "@crewhaus/memory-store";
 import { type Migration, MigrationEngine } from "@crewhaus/migration-engine";
+import { printable } from "./printable";
 
 export class MemoryCliError extends CrewhausError {
   override readonly name = "MemoryCliError";
@@ -99,7 +100,10 @@ export function renderMemoryListRow(item: MemoryListItem, nowMs: number): string
   const statusCol = (status === "live" ? "" : status).padEnd(10);
   const provCol = (entry.provenance !== undefined ? "prov" : "").padEnd(4);
   const tagsCol = entry.tags.length > 0 ? ` [${entry.tags.join(", ")}]` : "";
-  return `  ${entry.id}  ${age}  ${statusCol}  ${provCol}  ${previewText(entry.text)}${tagsCol}`;
+  // What a memory entry holds prints with its display controls escaped.
+  return printable(
+    `  ${entry.id}  ${age}  ${statusCol}  ${provCol}  ${previewText(entry.text)}${tagsCol}`,
+  );
 }
 
 /** Render the `memory list` block for one spec's items. */
@@ -112,7 +116,7 @@ export function renderMemoryList(
   const superseded = items.filter((i) => i.status === "superseded").length;
   const expired = items.filter((i) => i.status === "expired").length;
   const lines = [
-    `[memory] ${specName} — ${live} live, ${superseded} superseded, ${expired} expired`,
+    printable(`[memory] ${specName} — ${live} live, ${superseded} superseded, ${expired} expired`),
   ];
   for (const item of items) lines.push(renderMemoryListRow(item, nowMs));
   return lines;
@@ -144,7 +148,8 @@ export function renderMemoryShow(item: MemoryListItem): string[] {
     lines.push(`provenance:    ${bits.length > 0 ? bits.join(" · ") : "(empty)"}`);
   }
   lines.push(`text:          ${entry.text}`);
-  return lines;
+  // Each line prints with its display controls escaped; a line break in the text shows as `\n`.
+  return lines.map(printable);
 }
 
 // -------- crewhaus migrate memories --------

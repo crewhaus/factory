@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { feedbackRecord, logLine, makeFixtureHarness } from "./fixture";
 import { inspectStore } from "./inspect";
 import type { M3Context } from "./m3";
-import { maskDeep, maskKeyedText, maskSpecYaml, maskText } from "./mask";
+import { maskDeep, maskKeyedText, maskSpecYaml, maskText, readyForMask } from "./mask";
 import { runDetail, safeSpawnEnvScrubber, specCredentialValues } from "./runs";
 import { type TestServer, bootTestServer } from "./testkit";
 
@@ -126,6 +126,31 @@ describe("credential hygiene (unit)", () => {
     // Without the scrubber nothing can catch it — which is why it has to be
     // applied at the dispatch site rather than remembered per handler.
     expect(maskDeep({ body: PLANTED })).toEqual({ body: PLANTED });
+  });
+
+  test("readyForMask serves text with nothing to mask exactly as it came, and no two keys as one", () => {
+    const body = {
+      text: "line1\r\nline2 \u{1F468}\u200D\u{1F469}\u200D\u{1F467} \u200F\u05E9\u05DC\u05D5\u05DD",
+      persian: "\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645",
+      ansi: "\u001b[31mFAIL",
+      soft: "co\u00ADoperate",
+      "a\u200B": 1,
+      a: 2,
+    };
+    const ready = readyForMask(body) as Record<string, unknown>;
+    expect(JSON.stringify(ready)).toBe(JSON.stringify(body));
+    expect(Object.keys(ready).slice(-2)).toEqual(["a\u200B", "a"]);
+    // A value split by an unseen character is served whole when the masker then acts on it.
+    const scrub = (text: string): string => text.split(PLANTED).join(PLANTED_MARK);
+    const split = `${PLANTED.slice(0, 6)}\u0007${PLANTED.slice(6)}`;
+    const masked = maskDeep(readyForMask({ body: `x ${split} y` }, scrub), scrub);
+    expect(masked).toEqual({ body: `x ${PLANTED_MARK} y` });
+    // A credential's name split the same way still has its value replaced.
+    const named = readyForMask({ ["pass\u200Bword"]: "pw-1", password: "pw-2" }) as Record<
+      string,
+      unknown
+    >;
+    expect(named).toEqual({ ["pass\u200Bword"]: "[redacted]", password: "pw-2" });
   });
 
   test("maskDeep redacts values under credential keys and token shapes in strings", () => {

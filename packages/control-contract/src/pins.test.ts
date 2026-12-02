@@ -346,7 +346,7 @@ describe("a stream's frames about itself", () => {
     const every = Object.entries(STREAM_REASONS).flatMap(([type, reasons]) =>
       reasons.map((reason) => `${type}:${reason}`),
     );
-    expect(seen.sort()).toEqual(every.sort());
+    expect([...new Set(seen)].sort()).toEqual(every.sort());
     expect(isStreamReason("stream.gap", "diverged")).toBe(false);
     expect(isStreamReason("run.queued", "evicted")).toBe(false);
   });

@@ -29,7 +29,16 @@ describe("the console's operations", () => {
         named.set(match[1] as string, relative(ASSETS, path));
       }
     }
-    for (const id of ["home.status", "home.spend", "home.harnessAccess", "decisions.resolve"]) {
+    for (const id of [
+      "home.status",
+      "home.spend",
+      "home.harnessAccess",
+      "decisions.resolve",
+      "inspect.summary",
+      "inspect.timeline",
+      "inspect.why",
+      "runs.create",
+    ]) {
       expect(`${id}: ${named.has(id)}`).toBe(`${id}: true`);
     }
     for (const [id, where] of named) {

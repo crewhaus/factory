@@ -1047,6 +1047,35 @@ describe("queued runs", () => {
     expect(s.calls).toHaveLength(1);
   });
 
+  test("a run past its queue limit is cancelled queue_expired by the follower and never runs", async () => {
+    const s = setup();
+    const late = queue(s.harnessDir, { queuedUntil: new Date(Date.now() - 1000).toISOString() });
+    const fresh = queue(s.harnessDir, {
+      queuedUntil: new Date(Date.now() + 3_600_000).toISOString(),
+      onInterrupt: "retry-once",
+    });
+    expect(rowsOf(s.harnessDir, fresh)[0]).toMatchObject({ onInterrupt: "retry-once" });
+    await s.runs.claimQueued();
+    expect(statesOf(s.harnessDir, late)).toEqual(["queued", "cancelled"]);
+    expect(rowsOf(s.harnessDir, late).at(-1)).toMatchObject({
+      reason: "queue_expired",
+      by: "sys:reconcile",
+      tenant: "tenant-a",
+    });
+    expect(inputsOf(s.harnessDir)).not.toContain(`${late}.json`);
+    expect(statesOf(s.harnessDir, fresh)).toEqual(["queued", "running", "succeeded"]);
+    expect(s.calls.map((call) => call.runContext.runId)).toEqual([fresh]);
+  });
+
+  test("a retry Home queued on its own keeps its retry trigger on every row", async () => {
+    const s = setup();
+    const id = queue(s.harnessDir, { triggerKind: "retry", attemptOf: mintRunId() });
+    await s.runs.claimQueued();
+    expect(
+      rowsOf(s.harnessDir, id).map((row) => (row["trigger"] as { kind: string }).kind),
+    ).toEqual(["retry", "retry", "retry"]);
+  });
+
   test("a run queued for a work item resumes as the item, and its context carries it", async () => {
     const s = setup();
     const workItem = mintId("wi");
