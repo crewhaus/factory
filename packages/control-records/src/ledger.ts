@@ -347,26 +347,51 @@ export async function appendClaim(
   input: { readonly claim: string; readonly record: LedgerRecord },
 ): Promise<AppendClaimAnswer> {
   const seam = seams;
+  return withLedgerLock<AppendClaimAnswer>(ledger, (lockedAppend) =>
+    claimUnderLock(ledger, lockedAppend, seam, input),
+  );
+}
+
+/**
+ * {@link appendClaim} for a caller that already holds the lock `ledger.lock` names, taken
+ * through {@link withLedgerLock} on this ledger or on another that shares the lock. One
+ * lock can then cover the claim and the writes that act on winning it, so a lock that
+ * cannot be taken is met before anything is claimed. Calling it without the lock is a
+ * caller's bug: nothing here takes it.
+ *
+ * First consumer: access-control's invite accept.
+ */
+export async function appendClaimLocked(
+  ledger: Ledger,
+  input: { readonly claim: string; readonly record: LedgerRecord },
+): Promise<AppendClaimAnswer> {
+  return claimUnderLock(ledger, lockedAppendFor(ledger), seams, input);
+}
+
+async function claimUnderLock(
+  ledger: Ledger,
+  lockedAppend: LockedAppend,
+  seam: LedgerSeams,
+  input: { readonly claim: string; readonly record: LedgerRecord },
+): Promise<AppendClaimAnswer> {
   const { claim, record } = input;
-  return withLedgerLock<AppendClaimAnswer>(ledger, async (lockedAppend) => {
-    const published = publishClaim(ledger, claim, record);
-    if (!published.ok) {
-      if (published.code !== "exists") return published;
-      const winner = readClaim(ledger, claim);
-      if (!winner.ok) return winner;
-      const repair = repairClaim(ledger, winner.content, lockedAppend);
-      if ("ok" in repair) return repair;
-      return {
-        ok: true,
-        won: false,
-        winner: winner.content,
-        ...(repair.repaired ? { repaired: true as const } : {}),
-      };
-    }
-    await seam.afterClaim?.();
-    const written = lockedAppend({ ...record, claim });
-    return written.ok ? { ok: true, won: true, seg: written.seg } : written;
-  });
+  const published = publishClaim(ledger, claim, record);
+  if (!published.ok) {
+    if (published.code !== "exists") return published;
+    const winner = readClaim(ledger, claim);
+    if (!winner.ok) return winner;
+    const repair = repairClaim(ledger, winner.content, lockedAppend);
+    if ("ok" in repair) return repair;
+    return {
+      ok: true,
+      won: false,
+      winner: winner.content,
+      ...(repair.repaired ? { repaired: true as const } : {}),
+    };
+  }
+  await seam.afterClaim?.();
+  const written = lockedAppend({ ...record, claim });
+  return written.ok ? { ok: true, won: true, seg: written.seg } : written;
 }
 
 /** At most this many names come back from {@link listClaims}; the rest are reported cut. */

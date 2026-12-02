@@ -287,11 +287,26 @@ export type LeanLexed = {
  * it cannot read the way Lean would.
  */
 export function lexLean(text: string): LeanLexed {
+  return lexLeanCounted(text).lexed;
+}
+
+/**
+ * {@link lexLean}, plus the number of steps the lexer took: for tests, which
+ * prove the lexer linear by counting its work rather than timing it. Not
+ * exported from the package.
+ *
+ * A step is one pass of the main loop plus every code unit an inner scan
+ * visits, skips, slices or rewrites. Rule: any scan added to the lexer adds
+ * what it visits to `steps`, so a look-back or a rescan shows up in the count.
+ */
+export function lexLeanCounted(text: string): { lexed: LeanLexed; steps: number } {
   const code: string[] = [];
   const shape: string[] = [];
   const n = text.length;
   const continues = new Uint8Array(n);
+  let steps = 0;
   const blank = (from: number, to: number): void => {
+    steps += to - from;
     // Per UTF-16 unit, so a blanked astral character keeps its width.
     const s = text.slice(from, to).replace(/[^\n]/g, " ");
     code.push(s);
@@ -308,11 +323,13 @@ export function lexLean(text: string): LeanLexed {
   let state: "none" | "ident" | "other" = "none";
   let i = 0;
   while (i < n) {
+    steps += 1;
     const c = text.charAt(i);
     const d = text.charAt(i + 1);
     if (c === "-" && d === "-") {
       let j = i;
       while (j < n && text.charAt(j) !== "\n") j += 1;
+      steps += j - i;
       blank(i, j);
       state = "none";
       i = j;
@@ -333,6 +350,7 @@ export function lexLean(text: string): LeanLexed {
           j += 1;
         }
       }
+      steps += j - i;
       if (depth !== 0) throw new LeanRefusal("a `/-` comment is never closed");
       blank(i, j);
       state = "none";
@@ -348,6 +366,7 @@ export function lexLean(text: string): LeanLexed {
         hashes += 1;
         j += 1;
       }
+      steps += hashes;
       if (text.charAt(j) === '"') {
         if (!literalMayStartAt(text, i)) {
           throw new LeanRefusal(
@@ -357,6 +376,7 @@ export function lexLean(text: string): LeanLexed {
         const close = `"${"#".repeat(hashes)}`;
         const end = text.indexOf(close, j + 1);
         if (end < 0) throw new LeanRefusal("a raw string is never closed");
+        steps += end - j;
         blank(i, end + close.length);
         state = "none";
         i = end + close.length;
@@ -369,6 +389,8 @@ export function lexLean(text: string): LeanLexed {
       // and `«)»` must not close a bracket Lean leaves open).
       const end = text.indexOf("»", i + 1);
       if (end < 0) throw new LeanRefusal("a `«` name is never closed");
+      // The search, then the copy and the masked copy of the name.
+      steps += 3 * (end - i);
       code.push(text.slice(i, end + 1));
       shape.push(`«${text.slice(i + 1, end).replace(/[^\n]/g, "x")}»`);
       lastCode = "»";
@@ -387,6 +409,8 @@ export function lexLean(text: string): LeanLexed {
       let j = i + 1;
       while (j < n && text.charAt(j) !== '"') j += text.charAt(j) === "\\" ? 2 : 1;
       if (j >= n) throw new LeanRefusal("a string is never closed");
+      // The scan to the closing quote, then the `{` check over the same span.
+      steps += 2 * (j - i);
       if (text.slice(i + 1, j).includes("{")) {
         // `dbg_trace "{e}"`, `throwError "{e}"`, `trace[c] "{e}"` and the `!`
         // forms all read `{e}` as code, so a brace in any string is refused
@@ -413,6 +437,9 @@ export function lexLean(text: string): LeanLexed {
         continue;
       }
       const m = CHAR_LITERAL.exec(text.slice(i, i + 16));
+      // The window is at most 16 units: count it whole, so a literal near the
+      // end of the text costs what one anywhere else does.
+      steps += 16;
       if (literalMayStartAt(text, i)) {
         if (m === null) {
           throw new LeanRefusal(
@@ -453,7 +480,7 @@ export function lexLean(text: string): LeanLexed {
     if (!/\s/.test(ch)) lastCode = ch;
     i += width;
   }
-  return { code: code.join(""), shape: shape.join(""), continues };
+  return { lexed: { code: code.join(""), shape: shape.join(""), continues }, steps };
 }
 
 /**

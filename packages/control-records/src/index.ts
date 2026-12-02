@@ -31,6 +31,7 @@ export {
   type PublishAnswer,
   append,
   appendClaim,
+  appendClaimLocked,
   casAppend,
   casAppendLocked,
   foldStates,

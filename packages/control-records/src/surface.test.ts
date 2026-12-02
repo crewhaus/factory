@@ -156,6 +156,7 @@ describe("what the package exports", () => {
         "actionDecisionState",
         "append",
         "appendClaim",
+        "appendClaimLocked",
         "appendDelegationLog",
         "appendPreparingRun",
         "appendRecord",

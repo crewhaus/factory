@@ -157,6 +157,81 @@ export async function signInPath(home: HomeAddress): Promise<string> {
 
 let traceCounter = 0;
 
+/** How long Home may take to answer a join, the browser's key making before the request included. */
+const JOIN_ANSWER_MS = 30_000;
+/**
+ * How long the join screen may stay after Home accepts: the page opens the sealed session,
+ * keeps the device key and draws the console.
+ */
+const JOIN_SCREEN_LEAVES_MS = 10_000;
+
+/** A refusal's own words, read from a non-200 answer: never the request, never a 200's body. */
+async function refusalWords(response: Response): Promise<string> {
+  try {
+    const body = (await response.json()) as Record<string, unknown>;
+    const error =
+      typeof body["error"] === "object" && body["error"] !== null ? body["error"] : body;
+    const { code, reason, message } = error as Record<string, unknown>;
+    return JSON.stringify({ code, reason, message });
+  } catch {
+    return "(no JSON body)";
+  }
+}
+
+/**
+ * Join from an invite in `page`: the join is decided by Home's answer to the accept, then by
+ * the join screen leaving. On failure the error names that answer's status (and a refusal's
+ * code, reason and message), the trace is kept as a failing session's is, and the context
+ * is closed, since no session exists yet to close it.
+ */
+async function joinFromInvite(
+  page: Page,
+  context: BrowserContext,
+  invite: { readonly link: string; readonly name: string },
+  label: string | undefined,
+): Promise<void> {
+  try {
+    await page.goto(invite.link);
+    const joining = page.getByRole("heading", { name: "Join Home" });
+    await joining.waitFor({ timeout: 10_000 });
+    await page.getByLabel("Your name").fill(invite.name);
+    const answered = page.waitForResponse(
+      (r) =>
+        r.request().method() === "POST" &&
+        new URL(r.url()).pathname === "/api/v1/auth/accept-invite",
+      { timeout: JOIN_ANSWER_MS },
+    );
+    const clicked = Date.now();
+    await page.getByRole("button", { name: "Join Home" }).click();
+    const response = await answered.catch((err: unknown) => {
+      throw new Error(
+        `the join: Home did not answer accept-invite in ${Date.now() - clicked} ms (${String(err)})`,
+      );
+    });
+    const took = Date.now() - clicked;
+    if (response.status() !== 200) {
+      throw new Error(
+        `the join: accept-invite answered ${response.status()} in ${took} ms: ${await refusalWords(response)}`,
+      );
+    }
+    await joining.waitFor({ state: "detached", timeout: JOIN_SCREEN_LEAVES_MS }).catch(() => {
+      throw new Error(
+        `the join: accept-invite answered 200 in ${took} ms, and the join screen was still up ${JOIN_SCREEN_LEAVES_MS} ms later`,
+      );
+    });
+  } catch (error) {
+    const artifacts = process.env["HANGAR_E2E_ARTIFACTS"];
+    if (artifacts !== undefined && artifacts !== "") {
+      mkdirSync(artifacts, { recursive: true });
+      traceCounter += 1;
+      const name = `${label ?? "session"}-join-${traceCounter}.trace.zip`;
+      await context.tracing.stop({ path: join(artifacts, name) }).catch(() => undefined);
+    }
+    await context.close().catch(() => undefined);
+    throw error;
+  }
+}
+
 /** Open a context, sign in through the real boot path (or join from an invite), and wait for it to settle. */
 export async function openSession(
   home: HomeAddress,
@@ -308,12 +383,7 @@ export async function openSession(
     await page.goto(`${home.url}${await signInPath(home)}`);
   } else {
     route = "join";
-    await page.goto(opts.invite.link);
-    const joining = page.getByRole("heading", { name: "Join Home" });
-    await joining.waitFor({ timeout: 10_000 });
-    await page.getByLabel("Your name").fill(opts.invite.name);
-    await page.getByRole("button", { name: "Join Home" }).click();
-    await joining.waitFor({ state: "detached", timeout: 10_000 });
+    await joinFromInvite(page, context, opts.invite, opts.label);
   }
   await settle(page, route);
 
