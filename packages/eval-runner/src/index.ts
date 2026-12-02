@@ -772,10 +772,12 @@ export async function runEval(args: RunEvalArgs): Promise<EvalRunSummary> {
   // handed to every sample's loop and every judge call, so each model call the eval
   // makes reserves and settles on the period as a run's calls do. A used-up period
   // stops a sample's next call with the classified `crewhaus_budget` report, and a
-  // judge's call with a judge error. No period, no meter.
+  // judge's call with a judge error. No period, no meter. A caller's meter (one
+  // opened at the start of an optimize or flywheel run) wins over the spec's.
   const period = ir.budget?.period;
   const periodMeter =
-    period !== undefined
+    opts.periodMeter ??
+    (period !== undefined
       ? openPeriodSpendMeter({
           period,
           trigger: "eval",
@@ -784,8 +786,11 @@ export async function runEval(args: RunEvalArgs): Promise<EvalRunSummary> {
             : {}),
           ...(opts.specDir !== undefined ? { root: opts.specDir } : {}),
         })
-      : undefined;
-  const judgeSpend = periodMeter !== undefined ? { spend: periodMeter } : {};
+      : undefined);
+  // The run's stop (SIGINT or `opts.signal`) ends a judge's wait for room on the period.
+  const runStop = new AbortController();
+  const judgeSpend =
+    periodMeter !== undefined ? { spend: periodMeter, signal: runStop.signal } : {};
   const resolveEntry = (g: CompiledGrader, arm: string | undefined): GraderEntry => {
     if (g.judgeSpec) {
       // 0.6.0 §6.2 — this arm's override, already merged (file-level under
@@ -1356,8 +1361,11 @@ export async function runEval(args: RunEvalArgs): Promise<EvalRunSummary> {
   let interrupted = false;
   const abortHandler = () => {
     interrupted = true;
+    runStop.abort();
   };
   process.once("SIGINT", abortHandler);
+  opts.signal?.addEventListener("abort", abortHandler, { once: true });
+  if (opts.signal?.aborted === true) abortHandler();
 
   // G54 — the spec's `failure_taxonomy`, threaded into the runner's own
   // noise auto-retry so the retry decision is CLASSIFIED: a matched entry
@@ -1553,6 +1561,7 @@ export async function runEval(args: RunEvalArgs): Promise<EvalRunSummary> {
   );
 
   process.removeListener("SIGINT", abortHandler);
+  opts.signal?.removeEventListener("abort", abortHandler);
 
   const results: SampleResult[] = settled.map((r, i) => {
     if (r.status === "fulfilled") return r.value;
