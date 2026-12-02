@@ -133,6 +133,10 @@ export const SHIP_COMMANDS: readonly string[] = Object.freeze([
   "npm publish *",
   "crewhaus deploy promote",
   "crewhaus deploy promote *",
+  "crewhaus work merge",
+  "crewhaus work merge *",
+  "crewhaus work revert",
+  "crewhaus work revert *",
 ]);
 
 /** The tools whose command is a command line: only listed command prefixes run on their own. */

@@ -3857,6 +3857,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     revocations: { catchUp: () => controlService.revocations.catchUp() },
     notificationsTick,
     delegations: controlService.delegations,
+    submitMerge: (request, effect) => controlService.commands.submit(request, effect),
     pauseForDeadline: async (harness) => {
       const answer = await controlService.commands.submit(
         {

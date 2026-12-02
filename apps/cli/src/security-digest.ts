@@ -134,6 +134,9 @@ export const DECLARED_AUDIT_KINDS = [
   "slo_mitigation",
   "feedback_recorded",
   "routing_promotion",
+  // 0.9.0 — an owner's delegation rule turned on, changed, resumed, turned off, acting or
+  // rolling back, written by the control plane where the harness has an audit log.
+  "delegation_action",
 ] as const satisfies ReadonlyArray<AuditKind>;
 
 /** Every `AuditKind` {@link DECLARED_AUDIT_KINDS} leaves out: `never` while the list is complete. */
@@ -403,8 +406,10 @@ export function buildSecurityDigest(opts: {
   let pOther = 0;
   const policyDeniedTools = new Map<string, number>();
 
-  if (existsSync(auditDir)) {
-    const dayFiles = readdirSync(auditDir)
+  // The harness's own chain, then the control plane's delegation records, kept in a chain
+  // of their own beside it.
+  for (const dir of [auditDir, join(auditDir, "delegation")].filter((d) => existsSync(d))) {
+    const dayFiles = readdirSync(dir)
       .filter((f) => {
         const m = AUDIT_DAY_FILE_REGEX.exec(f);
         if (m === null) return false;
@@ -413,7 +418,7 @@ export function buildSecurityDigest(opts: {
       })
       .sort();
     for (const file of dayFiles) {
-      for (const raw of readFileSync(join(auditDir, file), "utf8").split("\n")) {
+      for (const raw of readFileSync(join(dir, file), "utf8").split("\n")) {
         if (raw === "") continue;
         let record: AuditRecord;
         try {

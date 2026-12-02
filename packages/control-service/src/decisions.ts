@@ -93,6 +93,7 @@ import {
   needsClassReason,
   resolveHarnessSessionRoot,
 } from "@crewhaus/session-store";
+import { higherClass, shipDecisionClass } from "./agreement";
 import {
   type ResolveAnswer,
   type ResolveHooks,
@@ -652,12 +653,19 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
         reason: "a service credential never decides whether this runs; a person does",
       };
     }
-    if (!mayDecideAdoption(harnessDir, who, row.requiredClass)) {
+    // A merge is decided at the higher of the row's class and the one Home holds for the
+    // action itself (the agreement's ship class, maintainer at least): a row's own class
+    // never lowers it.
+    const required =
+      row.kind === "merge"
+        ? higherClass(row.requiredClass, shipDecisionClass(harnessDir))
+        : row.requiredClass;
+    if (!mayDecideAdoption(harnessDir, who, required)) {
       return {
         outcome: "forbidden",
         record: null,
         actionDecision: row,
-        reason: needsClassReason(row.requiredClass),
+        reason: needsClassReason(required),
       };
     }
     const nowMs = deps.now();

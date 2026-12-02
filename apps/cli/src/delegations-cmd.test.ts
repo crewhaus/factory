@@ -69,6 +69,15 @@ function borrowed(): { area: string; execute: string; rollback: string } {
   throw new Error("no free kinds");
 }
 
+/** The shipped areas with their own merge action left out: this file drives a fake one. */
+function withoutShippedMerge(areas: readonly AreaRuntime[]): AreaRuntime[] {
+  return areas.map((area) =>
+    area.delegatedActions === undefined
+      ? area
+      : { ...area, delegatedActions: area.delegatedActions.filter((a) => a.action !== "merge") },
+  );
+}
+
 async function world() {
   const hangarRoot = tmp("delegations-cmd-home-");
   const harness = tmp("delegations-cmd-harness-");
@@ -135,7 +144,7 @@ async function world() {
       identity: IDENTITY,
       probe: { isAlive: () => true, startTimeMs: () => Date.now() - 1000 },
     },
-    { mode: "direct", areas: [...AREA_RUNTIMES, runtime] },
+    { mode: "direct", areas: [...withoutShippedMerge(AREA_RUNTIMES), runtime] },
   );
   const env = {
     CREWHAUS_REGISTRY_ROOT: join(hangarRoot, "registry"),

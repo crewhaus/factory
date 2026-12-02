@@ -69,7 +69,8 @@ function isBranchName(value: string): boolean {
 
 const UNIT_MS = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
 
-function durationMs(value: string): number | undefined {
+/** A duration such as `10m` or `24h`, in milliseconds; `undefined` when it is not one. */
+export function durationMs(value: string): number | undefined {
   const m = /^(\d{1,9})(ms|s|m|h|d)$/.exec(value);
   if (m === null) return undefined;
   return Number.parseInt(m[1] as string, 10) * UNIT_MS[m[2] as keyof typeof UNIT_MS];
@@ -81,7 +82,8 @@ const checkWord = z
   .max(CHECK_WORD_CHARS, `a check's word is at most ${CHECK_WORD_CHARS} characters`)
   .refine((w) => !/[\0\n\r]/.test(w), "a check's word holds no line break");
 
-const checkArgv = z
+/** One check: a program and its arguments, never a shell line. */
+export const checkArgv = z
   .array(checkWord)
   .min(1, "a check is a program and its arguments")
   .max(CHECK_WORDS_MAX, `a check has at most ${CHECK_WORDS_MAX} words`)

@@ -205,4 +205,27 @@ describe("the decision card", () => {
       }),
     ).toBe("Someone already decided this. Decided by Ana. It was decided in Slack.");
   });
+
+  test("a deployment vote is named, links to its inbox item and offers no choice decisions.resolve cannot find", () => {
+    const quorum = {
+      id: "dec_01jc0000000000000000000009",
+      kind: "deploy-quorum",
+      harness: "hrn_000000000000000a",
+      ref: "hrn_000000000000000a/decision/dec_01jc0000000000000000000009",
+      state: "pending",
+      requiredClass: "maintainer",
+      createdAt: "2026-11-01T00:00:00Z",
+    };
+    const model = card.decisionCardModel(quorum, Date.parse("2026-11-20T00:00:00Z"));
+    expect(model.title).toBe("Vote on a deployment");
+    expect(model.choices).toEqual([]);
+    expect(model.voteHref).toBe(
+      "#/home/needs-you?harness=hrn_000000000000000a&kind=deploy-approval",
+    );
+    const drawn = card.renderDecisionCard(quorum) as FakeNode;
+    const nodes = all(drawn);
+    expect(nodes.filter((n) => n.tag === "button")).toEqual([]);
+    const link = nodes.find((n) => n.tag === "a" && n.ownText === "Vote in the inbox");
+    expect(link?.attrs["href"]).toBe(model.voteHref);
+  });
 });

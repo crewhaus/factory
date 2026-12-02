@@ -128,10 +128,14 @@ export function registerAuthorityProducers(): void {
   registered = true;
   registerProducer("policy-conflict", {
     templates: ["policy-conflict.setting-allows"],
+    // Keeping the setting changes nothing: the inbox's own line settles it.
+    setAside: ["keep-setting"],
     fold: (dir, facts, ctx) => conflictItems(facts.authoritySnapshot?.(dir), ctx),
   });
   registerProducer("authority-proposal", {
     templates: ["authority-proposal.narrow-limit"],
+    // Declining the proposal changes nothing: the inbox's own line settles it.
+    setAside: ["decline"],
     fold: (dir, facts, ctx) => growthItems(facts.authoritySnapshot?.(dir), ctx),
   });
 }

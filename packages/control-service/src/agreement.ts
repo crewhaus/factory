@@ -45,3 +45,27 @@ export function shipDecisionPolicy(harnessDir: string): OpenActionDecision["poli
     agreementRevision: active.policyRevision,
   };
 }
+
+/** The decision classes, lowest first. */
+const CLASS_ORDER = ["operator", "maintainer", "owner"] as const;
+type DecisionClassName = (typeof CLASS_ORDER)[number];
+
+/** The higher of two decision classes; a value that is not a class reads as `owner`. */
+export function higherClass(a: string, b: string): DecisionClassName {
+  const rank = (c: string) => {
+    const at = (CLASS_ORDER as readonly string[]).indexOf(c);
+    return at < 0 ? CLASS_ORDER.length - 1 : at;
+  };
+  return CLASS_ORDER[Math.max(rank(a), rank(b))] as DecisionClassName;
+}
+
+/**
+ * Who decides a `ship` decision under the active agreement: the class its `ship` row
+ * raises it to (`ship.decided_by`), `maintainer` when it names none or there is no
+ * agreement. A merge decision is decided at this class at least, whatever its row says.
+ */
+export function shipDecisionClass(harnessDir: string): "maintainer" | "owner" {
+  const active = activeAgreement(harnessDir);
+  if (active.state !== "present") return "maintainer";
+  return active.policy.raises?.ship === "owner" ? "owner" : "maintainer";
+}

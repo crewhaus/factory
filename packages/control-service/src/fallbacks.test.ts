@@ -3,12 +3,15 @@
  * the harness's own records alone. Every clock here is given: nothing reads the wall clock.
  */
 import { afterAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { mintId } from "@crewhaus/control-contract";
+import { attIdFromDigest, attentionKey, mintId } from "@crewhaus/control-contract";
 import {
+  attentionActionsLedger,
   casAppend,
   decisionsLedger,
+  foldStates,
   openActionDecision,
   readActionDecisions,
 } from "@crewhaus/control-records";
@@ -24,6 +27,7 @@ import { NOW, park, plantProjection, removeTempDirs, rig, tempDir } from "./test
 afterAll(removeTempDirs);
 
 const DAY = 86_400_000;
+const HOUR = 3_600_000;
 const REVISION = "sha256:agreement";
 const SESSIONS = (harness: string) => join(harness, ".crewhaus", "sessions");
 const HRN = "hrn_00000000000000c1";
@@ -315,14 +319,57 @@ describe("a decision (dec_) past its deadline", () => {
   test("put off in the inbox, it still gets its fallback at its own recorded deadline", async () => {
     const { harness } = rig();
     const d = await openDec(harness, "deny");
-    // An inbox deferral is an overlay line; it moves nothing on the decision.
-    const overlays = join(harness, ".crewhaus", "run", "attention");
-    mkdirSync(overlays, { recursive: true });
-    writeFileSync(
-      join(overlays, "actions.jsonl"),
-      `${JSON.stringify({ v: 1, id: "att_x", event: "deferred", state: "deferred", at: new Date(NOW).toISOString(), until: new Date(NOW + 9 * DAY).toISOString() })}\n`,
+    // The deferral as attention writes it: on its own actions ledger, keyed by the item's
+    // `att_` id, with the round the item is in.
+    const ledger = attentionActionsLedger(harness);
+    const att = attIdFromDigest(
+      new Uint8Array(
+        createHash("sha256")
+          .update(attentionKey(HRN, "merge-ready", `dec:${d.id}`), "utf8")
+          .digest(),
+      ),
     );
-    expect((await pass(harness, NOW + DAY + 1)).applied).toEqual([{ ref: d.id, outcome: "deny" }]);
+    const deferred = await casAppend(ledger, att, null, {
+      v: 1,
+      id: att,
+      state: "deferred",
+      event: "deferred",
+      at: new Date(NOW).toISOString(),
+      by: mintId("prn"),
+      via: "home",
+      evidenceRev: "rev-1",
+      until: new Date(NOW + 9 * DAY).toISOString(),
+      reasonCode: "awaiting-someone",
+      round: d.createdAt,
+    });
+    expect(deferred).toMatchObject({ ok: true, applied: true });
+    // Attention's fold reads it as put off.
+    const fold = foldStates(ledger);
+    expect(fold.ok && fold.objects.get(att)?.state).toBe("deferred");
+    // The fallback still lands at the decision's own deadline, not the deferral's.
+    expect((await pass(harness, Date.parse(d.expiresAt) - 1)).applied).toEqual([]);
+    expect((await pass(harness, Date.parse(d.expiresAt))).applied).toEqual([
+      { ref: d.id, outcome: "deny" },
+    ]);
+    expect(decRow(harness, d.id)?.state).toBe("denied");
+  });
+
+  test("a merge decision with a four-hour deny fallback is denied at four hours", async () => {
+    const { harness } = rig();
+    const opened = await openActionDecision(harness, {
+      kind: "merge",
+      subject: { ref: `${HRN}/work/${mintId("wi")}`, revision: "1" },
+      requiredClass: "maintainer",
+      proposedBy: "sys:outcomes",
+      now: NOW,
+      policy: { deadlineMs: 4 * HOUR, ifUnanswered: "deny", agreementRevision: REVISION },
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+    expect((await pass(harness, NOW + 4 * HOUR - 1)).applied).toEqual([]);
+    expect((await pass(harness, NOW + 4 * HOUR)).applied).toEqual([
+      { ref: opened.row.id, outcome: "deny" },
+    ]);
+    expect(decRow(harness, opened.row.id)).toMatchObject({ state: "denied", resolvedBy: "policy" });
   });
 
   test("an act on an overdue decision applies the fallback first", async () => {

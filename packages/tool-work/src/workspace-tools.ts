@@ -19,7 +19,11 @@
  */
 import { resolve } from "node:path";
 import { isId, parseRef } from "@crewhaus/control-contract";
-import { readApproverProjection, readHarnessIdentity } from "@crewhaus/control-records";
+import {
+  readApproverProjection,
+  readDeployments,
+  readHarnessIdentity,
+} from "@crewhaus/control-records";
 import { EXIT_CODES, RunFailedError } from "@crewhaus/errors";
 import type { RunContext } from "@crewhaus/run-context";
 import { buildTool } from "@crewhaus/tool-builder";
@@ -42,6 +46,7 @@ import {
   type WorkspaceRefusal,
   createWorkspaceEngine,
 } from "./workspace/engine";
+import { publicHomeLink } from "./workspace/home-link";
 import { createAcceptanceJudge } from "./workspace/judge";
 import {
   type OverLimitsApprovals,
@@ -111,14 +116,32 @@ export function homeLinkFor(harnessDir: string): (wi: string) => string | undefi
       const identity = readHarnessIdentity(harnessDir);
       const home = readApproverProjection(harnessDir);
       if (identity.state !== "present" || home.state !== "present") return undefined;
-      const base = home.projection.homeUrl;
-      return base === undefined
-        ? undefined
-        : `${base}/#/h/${identity.identity.id}/work/items/${wi}`;
+      // Only a public https Home is named in text a code host publishes.
+      return publicHomeLink(home.projection.homeUrl, identity.identity.id, wi);
     } catch {
       return undefined;
     }
   };
+}
+
+/**
+ * Whether the ACTIVE deployment's agreement lets checks run on this computer without a
+ * sandbox: its record's decision policy says so (`localChecks: true`). A record that is
+ * missing or cannot be read means the sandbox only.
+ */
+export function activeLocalChecks(harnessDir: string): boolean {
+  try {
+    const read = readDeployments(harnessDir);
+    if (read.state !== "present" || read.active === undefined) return false;
+    const policy = (read.active as Record<string, unknown>)["decisionPolicy"];
+    return (
+      typeof policy === "object" &&
+      policy !== null &&
+      (policy as Record<string, unknown>)["localChecks"] === true
+    );
+  } catch {
+    return false;
+  }
 }
 
 function nameOf(harnessDir: string): string | undefined {
@@ -193,6 +216,7 @@ export function createWorkspaceTools(deps: WorkspaceToolsDeps = {}): {
       bindings: activeBindings,
       ...(name !== undefined ? { name } : {}),
       homeLink: homeLinkFor(dir),
+      localChecks: () => activeLocalChecks(dir),
       ...(deps.now !== undefined ? { now: deps.now } : {}),
       ...(deps.checkRunner !== undefined ? { checkRunner: deps.checkRunner } : {}),
       ...deps.engine,

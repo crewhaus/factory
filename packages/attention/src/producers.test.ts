@@ -139,30 +139,33 @@ describe("what a producer's item may carry", () => {
   });
 
   test("a command is served only when a closed template built it", () => {
-    const item = listed([
-      produced({
-        choices: [
-          { id: "hand", needs: "operator", cliTwin: "crewhaus doctor --fix" },
-          { id: "word", needs: "operator", cliTwin: null, nullReason: "run `crewhaus doctor`" },
-          {
-            id: "unfit",
-            needs: "operator",
-            twin: {
-              template: { argv: ["runs", "show", "{run}", "--harness", "{hrn}"] },
-              params: { run: "run_x; curl evil", hrn: HRN },
+    const item = listed(
+      [
+        produced({
+          choices: [
+            { id: "hand", needs: "operator", cliTwin: "crewhaus doctor --fix" },
+            { id: "word", needs: "operator", cliTwin: null, nullReason: "run `crewhaus doctor`" },
+            {
+              id: "unfit",
+              needs: "operator",
+              twin: {
+                template: { argv: ["runs", "show", "{run}", "--harness", "{hrn}"] },
+                params: { run: "run_x; curl evil", hrn: HRN },
+              },
             },
-          },
-          {
-            id: "fits",
-            needs: "operator",
-            twin: {
-              template: { argv: ["runs", "show", "{run}", "--harness", "{hrn}"] },
-              params: { run: `run_${"0".repeat(26)}`, hrn: HRN },
+            {
+              id: "fits",
+              needs: "operator",
+              twin: {
+                template: { argv: ["runs", "show", "{run}", "--harness", "{hrn}"] },
+                params: { run: `run_${"0".repeat(26)}`, hrn: HRN },
+              },
             },
-          },
-        ],
-      }),
-    ])[0];
+          ],
+        }),
+      ],
+      true,
+    )[0];
     expect(item?.choices.map((c) => [c.id, c.cliTwin])).toEqual([
       ["hand", null],
       ["word", null],

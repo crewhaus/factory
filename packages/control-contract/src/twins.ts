@@ -95,6 +95,8 @@ export const CLI_VERBS = deepFreeze({
     "adopt",
     "rank",
     "publish",
+    "merge",
+    "revert",
   ],
   workspace: ["list", "show"],
   budget: ["show", "history", "extend"],

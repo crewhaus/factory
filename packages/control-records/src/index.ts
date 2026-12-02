@@ -43,6 +43,7 @@ export {
   listClaims,
 } from "./ledger";
 export { type DropAnswer, dropSegmentsBefore } from "./retention";
+export { WORKSPACE_BINDINGS_FILE, clearWorkspaceBindings } from "./workspace-bindings";
 export {
   type TouchedLayout,
   type TouchedSessions,
@@ -50,7 +51,7 @@ export {
   touchedUndetermined,
 } from "./people";
 export { type IoTap, _setIoTapForTest } from "./io";
-export { appendRecord, openRecordFd, readAt, readRecordFile } from "./io";
+export { appendRecord, openRecordFd, readAt, readRecordFile, withControlLock } from "./io";
 export { CHUNK_BYTES } from "./lines";
 export {
   type RetainedSegments,
@@ -234,6 +235,8 @@ export {
   type OpenClaim,
   appendDelegationLog,
   claimedLog,
+  logComplete,
+  SEGMENT_UNREADABLE,
   createDelegationReader,
   delegationLogLedger,
   delegationLogLineOf,

@@ -7,6 +7,7 @@
   "references": [
     { "path": "../continuity-store" },
     { "path": "../access-control" },
+    { "path": "../audit-log" },
     { "path": "../control-contract" },
     { "path": "../control-records" },
     { "path": "../deployment-controller" },

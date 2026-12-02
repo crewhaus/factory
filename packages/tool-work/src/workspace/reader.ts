@@ -15,7 +15,7 @@
  *   build's bindings name, read from the harness's own environment. Only the variable's NAME
  *   is ever stored.
  */
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { readConnectionBindings } from "@crewhaus/control-records";
 import { type CredentialProvider, tokenEnvProvider } from "@crewhaus/tool-codehost/credentials";
@@ -148,7 +148,65 @@ export function managedCloneProblem(harnessDir: string, repoDir: string): string
   if (linkLeadingOut(real, root) !== undefined) {
     return `${problem}: it holds a link leading outside the harness.`;
   }
+  if (rewritesHistory(real)) {
+    return `${problem}: it holds replace refs or grafts, which change what its commits hold.`;
+  }
   return undefined;
+}
+
+/** The most entries walked under a clone's `refs/replace`. */
+const REPLACE_WALK_MAX = 10_000;
+
+/**
+ * Whether a git directory says a commit holds something other than what it names: a grafts
+ * file, or any replace ref, loose, packed or in a reftable. Every git call turns both off;
+ * a clone that holds either is refused before any call anyway. `true` when it cannot tell.
+ */
+export function rewritesHistory(gitDir: string): boolean {
+  try {
+    lstatSync(join(gitDir, "info", "grafts"));
+    return true;
+  } catch {
+    // No grafts file.
+  }
+  const stack = [join(gitDir, "refs", "replace")];
+  let seen = 0;
+  while (stack.length > 0) {
+    const dir = stack.pop() as string;
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      return true;
+    }
+    for (const name of names) {
+      seen += 1;
+      if (seen > REPLACE_WALK_MAX) return true;
+      try {
+        const st = lstatSync(join(dir, name));
+        if (!st.isDirectory()) return true;
+        stack.push(join(dir, name));
+      } catch {
+        return true;
+      }
+    }
+  }
+  const holds = (path: string): boolean => {
+    try {
+      return readFileSync(path).includes("refs/replace/");
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code !== "ENOENT";
+    }
+  };
+  if (holds(join(gitDir, "packed-refs"))) return true;
+  let tables: string[] = [];
+  try {
+    tables = readdirSync(join(gitDir, "reftable"));
+  } catch {
+    tables = [];
+  }
+  return tables.some((name) => name.endsWith(".ref") && holds(join(gitDir, "reftable", name)));
 }
 
 /**
@@ -162,10 +220,23 @@ export function cloneReader(
   opts: {
     readonly git?: GitPort;
     readonly env?: Readonly<Record<string, string | undefined>>;
+    /** The build's token variable: never in a child's environment. */
+    readonly tokenEnv?: string;
+    /** Other credential variables (a connection's): never in a child's environment either. */
+    readonly credentialEnvs?: readonly string[];
   } = {},
 ): CloneReader {
   const repoDir = join(harnessDir, bindingDirOf(binding), "repo");
-  const ctx = { run: opts.git ?? runGit, ...(opts.env !== undefined ? { env: opts.env } : {}) };
+  // Every connection's credential variable is dropped too, named before the first call.
+  const drop = [
+    ...new Set([...(opts.credentialEnvs ?? []), ...connectionCredentialEnvs(harnessDir)]),
+  ];
+  const ctx = {
+    run: opts.git ?? runGit,
+    ...(opts.env !== undefined ? { env: opts.env } : {}),
+    ...(opts.tokenEnv !== undefined ? { tokenEnv: opts.tokenEnv } : {}),
+    ...(drop.length > 0 ? { credentialEnvs: drop.sort() } : {}),
+  };
   const commitOk = (sha: string): boolean => SHA_RE.test(sha);
   let checked: { readonly problem: string | undefined } | undefined;
   const problem = (): string | undefined => {
@@ -256,6 +327,25 @@ export function cloneReader(
       return { ok: true, commits };
     },
   };
+}
+
+/**
+ * Every variable a connection binding of this harness names for its credential (an env
+ * `credentialRef`), sorted: what no git child's environment may carry, whichever binding a
+ * call is for. A binding file that cannot be read names none.
+ */
+export function connectionCredentialEnvs(harnessDir: string): string[] {
+  try {
+    const read = readConnectionBindings(harnessDir);
+    if (read.state !== "present") return [];
+    const names = new Set<string>();
+    for (const b of Object.values(read.file.bindings)) {
+      if (b.credentialRef?.kind === "env") names.add(b.credentialRef.name);
+    }
+    return [...names].sort();
+  } catch {
+    return [];
+  }
 }
 
 /** What a network step does with the credential: reads the repository, or proposes to it. */

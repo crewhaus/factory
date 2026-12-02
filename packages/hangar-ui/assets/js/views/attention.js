@@ -78,6 +78,39 @@ const version = (p, fallback) =>
  * name or a count, never a person's words. An id this console does not know
  * reads "Something needs a look".
  */
+/** What each merge gate checks, in words. */
+const GATE_WORDS = Object.freeze({
+  scope: "the change is outside the rule's limits",
+  host: "the code host is not ready to merge it",
+  acceptance: "the acceptance check did not pass for this commit",
+  held_out: "the held-out checks did not pass",
+  one_at_a_time: "an earlier merge is still waiting for its checks",
+});
+
+/** Why a merge gate did not pass, in words. */
+const GATE_REASON_WORDS = Object.freeze({
+  checks_failed: "checks failed",
+  checks_missing: "no checks ran",
+  protected_path: "it changes a protected path",
+  review_required: "a review is required",
+  over_limit: "it is too large",
+  stale: "the base or the branch moved",
+  no_evidence: "nothing to check it against",
+});
+
+/** Why a rule paused, in words. */
+const SUSPEND_WORDS = Object.freeze({
+  "paused-by-member": "a member paused it",
+  "owner-authority-changed": "its owner no longer holds the owner's access",
+  "policy-changed": "this harness's permissions changed",
+  "ceiling-changed": "the agreement's limits changed",
+  "host-protection-changed": "the code host's branch rules changed",
+  "capability-lost": "the harness can no longer do this",
+});
+
+/** A pull request's number, as words. */
+const prWord = (pr) => (Number.isSafeInteger(Number(pr)) && Number(pr) > 0 ? `#${pr}` : "?");
+
 export const ATTENTION_TEXT = Object.freeze({
   "permission.ask": (p) => `Permission to use ${word(p.tool, "a tool")}`,
   "question.ask": (p) => `A question, asked while using ${word(p.tool, "a tool")}`,
@@ -149,6 +182,21 @@ export const ATTENTION_TEXT = Object.freeze({
   "why.advisor-suggestion": () => "It would run better.",
   "why.setting-outranks-agreement": () => "Settings are read first, so the setting decides.",
   "why.approved-often": () => "A person approved this many times and never refused it.",
+  "merge-ready.pending": (p) =>
+    prWord(p.pr) === "?"
+      ? `A pull request in ${word(p.binding, "its repository")} is ready to merge`
+      : `Pull request ${prWord(p.pr)} in ${word(p.binding, "its repository")} is ready to merge`,
+  "why.merge-not-applied": (p) =>
+    `Not merged automatically: ${GATE_WORDS[p.gate] ?? "a check did not pass"}${
+      Object.hasOwn(GATE_REASON_WORDS, p.reason) ? ` (${GATE_REASON_WORDS[p.reason]})` : ""
+    }.`,
+  "delegation-alert.rolled-back": (p) =>
+    `The base's checks failed after the merge of pull request ${prWord(p.pr)}, so it was reverted. The merge rule is paused until its owner resumes it.`,
+  "delegation-alert.rollback-failed": (p) =>
+    `The revert of pull request ${prWord(p.pr)} could not merge, and the base's checks are failing. A person finishes it.`,
+  "delegation-alert.suspended": (p) =>
+    `A merge rule is paused: ${SUSPEND_WORDS[p.reason] ?? "something it depends on changed"}.`,
+  "delegation-alert.ending": (p) => `A merge rule ends on ${word(p.date, "a date soon")}.`,
   "recommend.refused-before": () => "Refused before: the same request was refused recently.",
   "budget.raise-spec": () => "Raise the limit in the spec",
   "budget.raise-period": () => "Raise this period's limit",
@@ -418,10 +466,18 @@ export const KIND_WORDS = Object.freeze({
   setup: "Setup",
   "policy-conflict": "Settings that outrank the agreement",
   "authority-proposal": "Agreement suggestions",
+  "merge-ready": "Pull requests to merge",
+  "delegation-alert": "Delegation alerts",
 });
 
 /** The old `?type=` addresses, as the kind each became. */
 const KIND_OF_TYPE = Object.freeze({ approvals: "permission", review: "review" });
+
+/** The one harness a route shows (`?harness=hrn_…`), or `null` for every one. Pure. */
+export function harnessFilter(route) {
+  const harness = route?.query?.harness;
+  return typeof harness === "string" && /^hrn_[0-9a-z]{16}$/.test(harness) ? harness : null;
+}
 
 /** The kind a route shows, or `null` for all of them. Pure. */
 export function kindFilter(route) {
@@ -478,6 +534,16 @@ export function partialNotes(list) {
       who.length === 1
         ? `Couldn't read the requests of ${who[0]}: its sessions folder is outside its folder.`
         : `Couldn't read the requests of ${who.slice(0, -1).join(", ")} and ${who[who.length - 1]}: each keeps its sessions folder outside its folder.`,
+    );
+  }
+  // A decisions record that cannot be read: another cause, with its own fix.
+  const unreadable = Array.isArray(list?.unreadable) ? list.unreadable : [];
+  if (unreadable.length > 0) {
+    const who = unreadable.map((id) => nameOf(names, id));
+    notes.push(
+      who.length === 1
+        ? `Couldn't read the requests of ${who[0]}: its decisions record is damaged. Run crewhaus doctor in it.`
+        : `Couldn't read the requests of ${who.slice(0, -1).join(", ")} and ${who[who.length - 1]}: each one's decisions record is damaged. Run crewhaus doctor in each.`,
     );
   }
   const truncated = list?.truncated;
@@ -894,9 +960,14 @@ export async function renderAttention(host, ctx = {}) {
 }
 
 async function drawInbox(host, view, ctx, redraw, over) {
+  const harness = harnessFilter(ctx.route);
   const fetchList = () =>
     call("attention.list", {
-      query: { limit: "500", ...(view.settled ? { state: "all" } : {}) },
+      query: {
+        limit: "500",
+        ...(view.settled ? { state: "all" } : {}),
+        ...(harness !== null ? { harness } : {}),
+      },
     });
   view.seq += 1;
   const mine = view.seq;

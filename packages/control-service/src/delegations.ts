@@ -33,6 +33,7 @@ import {
   loadAccessSnapshot,
 } from "@crewhaus/access-control";
 import {
+  type CommandReceipt,
   type DelegationAction,
   type DelegationList,
   type DelegationLogLine,
@@ -93,8 +94,10 @@ import {
   delegationRuleOf,
   delegationsLedger,
   ensureDigestKey,
+  foldStates,
   intakeVerdict,
   keyedDigest,
+  logComplete,
   openActionDecision,
   openClaims,
   proposalState,
@@ -111,17 +114,20 @@ import {
   withLedgerLock,
 } from "@crewhaus/control-records";
 import { shipDecisionPolicy } from "./agreement";
-import type { Commands, SettleAnswer } from "./commands";
+import { type Commands, type SettleAnswer, receiptOf } from "./commands";
 import type { DecisionActor, Decisions } from "./decisions";
 import { isServiceActor } from "./deployments";
 import type {
+  AuditSinkFor,
   DelegatedAction,
   DelegatedActionScope,
+  DelegationAuditRecord,
   Executor,
   ExecutorContext,
   RetireRevoker,
   Settlement,
 } from "./executor";
+import { commandsLedgerOf } from "./ledgers";
 import { outcomeOf } from "./refusal";
 
 const DAY_MS = 86_400_000;
@@ -322,8 +328,15 @@ export type DelegationsDeps = {
   };
   /** The actions this composition serves (`delegatedActions(areas)`). */
   readonly actions: readonly DelegatedAction[];
-  /** The approver projection reader; uncached by default. */
+  /**
+   * Who may decide on a harness, for the pass and the rule writes: under Home, Home's own
+   * records. Without one, the harness's projection through a short per-path cache by the
+   * service's clock. The effect never reads through it: it reads the head's own reader on
+   * the executor's context, uncached.
+   */
   readonly approvers?: (harnessDir: string) => ApproverRead;
+  /** The harness's audit log, where one is configured: a record beside each rule write. */
+  readonly audit?: AuditSinkFor;
 };
 
 // ---------------------------------------------------------------------------
@@ -454,6 +467,14 @@ export function ruleViewOf(
   };
 }
 
+/** A receipt in the harness's own ledger, folded now; `undefined` when there is none. */
+export function readReceipt(harnessDir: string, id: string): CommandReceipt | undefined {
+  const fold = foldStates(commandsLedgerOf(harnessDir));
+  if (!fold.ok) return undefined;
+  const found = fold.objects.get(id);
+  return found === undefined ? undefined : receiptOf(found.record);
+}
+
 /** The application lines, whole, for a write; a read that cannot be made reads as none. */
 function wholeLog(harnessDir: string): DelegationLogLine[] {
   const read = readDelegationLog(harnessDir);
@@ -539,7 +560,7 @@ function commandOfTarget(target: string): string | undefined {
 }
 
 /** `{policy}` for a fresh ship decision under the active agreement, or nothing. */
-function withShipPolicy(harnessDir: string): { readonly policy?: OpenActionDecisionPolicy } {
+export function withShipPolicy(harnessDir: string): { readonly policy?: OpenActionDecisionPolicy } {
   const policy = shipDecisionPolicy(harnessDir);
   return policy === undefined ? {} : { policy };
 }
@@ -550,10 +571,10 @@ type OpenActionDecisionPolicy = NonNullable<Parameters<typeof openActionDecision
  * Supersede a grant a person must now decide, and ask again in its place: a fresh pending
  * decision for the same subject, at its current revision when it is known.
  */
-async function reask(
+export async function reask(
   harnessDir: string,
   row: ActionDecisionRow,
-  reason: "rule-revoked" | "revision-changed" | "paused" | "re-asked",
+  reason: "rule-revoked" | "revision-changed" | "paused" | "re-asked" | "budget",
   revision: string | undefined,
   now: number,
 ): Promise<string | undefined> {
@@ -579,6 +600,35 @@ async function reask(
   };
   await casAppend(decisionsLedger(harnessDir), row.id, row.state, next as unknown as LedgerRecord);
   return fresh.ok ? fresh.row.id : undefined;
+}
+
+/**
+ * One content-free record in the harness's audit log, where it has one: ids, codes and
+ * counts, never a subject, a path or text. A sink that fails never stops the write it sits
+ * beside.
+ */
+export async function auditDelegation(
+  sink: AuditSinkFor | undefined,
+  harnessDir: string,
+  record: DelegationAuditRecord,
+): Promise<void> {
+  try {
+    await sink?.(harnessDir)?.append(record);
+  } catch {
+    // The rule's own record is the authority; its audit copy is best effort.
+  }
+}
+
+/**
+ * Whether an intake verdict is closed by the budget alone: nothing an operator did. A
+ * decision re-asked for it says `budget`, and it still fails closed.
+ */
+function budgetOnly(operator: ReturnType<typeof intakeVerdict>): boolean {
+  return (
+    operator.state === "closed" &&
+    operator.reasons.length > 0 &&
+    operator.reasons.every((r) => r.kind === "budget")
+  );
 }
 
 /**
@@ -658,19 +708,25 @@ export function delegatedExecutor(
       },
     ): Promise<Section> => {
       try {
-        const answer = await withDelegationLog(harnessDir, ({ lines, append }): Section => {
-          if (openClaims(lines).has(decisionId)) return { ok: true, held: true };
-          const { why, row } = decide(lines);
-          const written = append(
-            why !== undefined ? lineOf("refused", why.reason) : lineOf("decided"),
-          );
-          return {
-            ok: true,
-            ...(why !== undefined ? { why } : {}),
-            landed: written.ok,
-            ...(row !== undefined ? { row } : {}),
-          };
-        });
+        const answer = await withDelegationLog(
+          harnessDir,
+          ({ lines, append, complete }): Section => {
+            // A log with a segment that cannot be read may hide a claimed use: nothing is
+            // claimed and nothing runs, and the decision goes back to a person.
+            if (!complete) return { ok: false };
+            if (openClaims(lines).has(decisionId)) return { ok: true, held: true };
+            const { why, row } = decide(lines);
+            const written = append(
+              why !== undefined ? lineOf("refused", why.reason) : lineOf("decided"),
+            );
+            return {
+              ok: true,
+              ...(why !== undefined ? { why } : {}),
+              landed: written.ok,
+              ...(row !== undefined ? { row } : {}),
+            };
+          },
+        );
         return answer.ok ? answer : { ok: false };
       } catch {
         return { ok: false };
@@ -733,8 +789,12 @@ export function delegatedExecutor(
         row.delegation?.rule === authority.rule &&
         row.delegation.revision === authority.revision;
       const operator = intakeVerdict(harnessDir, { read: refreshOperatorRecord });
-      // A reader of its own: its first read is the file as it is now.
-      const holdsNow = ownerHolds(createApproverReader()(harnessDir), rule.owner, now);
+      // Who may decide, as the head reads it (Home's own records under Home), now.
+      const holdsNow = ownerHolds(
+        (ctx.approvers ?? createApproverReader())(harnessDir),
+        rule.owner,
+        now,
+      );
       const view = claimedLog(lines);
       const state = effectiveRuleState(rule, now, ruleUses(view, rule.id));
       const verdict = verifyDecision({
@@ -757,7 +817,9 @@ export function delegatedExecutor(
       }
       const why: Why | undefined =
         operator.state !== "open"
-          ? { supersede: "paused", reason: "paused" }
+          ? budgetOnly(operator)
+            ? { supersede: "budget", reason: "budget" }
+            : { supersede: "paused", reason: "paused" }
           : !verdict.ok
             ? verdict.reason === "decider-not-authorized" &&
               bound &&
@@ -826,6 +888,17 @@ export function delegatedExecutor(
       settle.state === "succeeded" ? "acted" : "refused",
       settle.state === "succeeded" ? undefined : "effect-failed",
     );
+    if (settle.state === "succeeded") {
+      await auditDelegation(ctx.audit, harnessDir, {
+        event: "act",
+        rule: authority.rule,
+        revision: authority.revision,
+        decision: decisionId,
+        cmd: receipt.id,
+        actor: receipt.actor,
+        outcome: recorded ? "acted" : "not-recorded",
+      });
+    }
     if (!recorded && settle.state === "succeeded") {
       // The action ran and its record did not land: the receipt carries that as a failed
       // effect, so the missing watch and use count are on record where a person reads.
@@ -914,6 +987,22 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
   // By the service's own clock, so a demotion is read within a second of it.
   const approvers = deps.approvers ?? createApproverReader({ now: deps.now });
   const cached = createDelegationReader({ now: deps.now });
+
+  /** The audit record beside a rule row a person's write landed. */
+  const ruleAudit = (
+    dir: string,
+    event: "enable" | "change" | "resume" | "revoke",
+    row: DelegationRuleRow,
+  ): Promise<void> =>
+    auditDelegation(deps.audit, dir, {
+      event,
+      rule: row.id,
+      revision: row.revision,
+      ...(row.decision !== undefined ? { decision: row.decision } : {}),
+      cmd: row.cmd,
+      actor: row.by ?? row.owner,
+      outcome: row.state,
+    });
 
   const servedFor = (action: DelegationAction): DelegatedAction | undefined =>
     action === "assistant" ? undefined : deps.actions.find((a) => a.action === action);
@@ -1264,6 +1353,8 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
     readonly rules: DelegationRuleRow[];
     readonly lines: DelegationLogLine[];
     readonly ceiling: CeilingRead;
+    /** `false` when a segment of the log could not be read: no rule applies this pass. */
+    readonly complete: boolean;
   };
 
   const ZERO = {
@@ -1276,6 +1367,63 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
     rolledBack: 0,
     rollbackFailed: 0,
     kept: 0,
+  };
+
+  /**
+   * Settle each claim the executor could not finish: a `decided` line no line of its own
+   * command settled, and an `outcome-unknown` one, for any registered action. Its receipt
+   * says how the effect ended: `succeeded` writes `acted`, `failed` or `rejected` writes
+   * `refused` (`effect-failed`), each with the claim's own command, under the log's lock.
+   * A receipt still running, accepted or unknown leaves the claim counted.
+   */
+  const settleOpenClaims = async (dir: string, lines: DelegationLogLine[]): Promise<void> => {
+    const served = new Set(deps.actions.map((a) => a.executeKind));
+    for (const [decision, claim] of openClaims(lines)) {
+      if (claim.cmd === undefined) continue;
+      const receipt = readReceipt(dir, claim.cmd);
+      if (receipt === undefined || !served.has(receipt.kind)) continue;
+      const ended =
+        receipt.state === "succeeded"
+          ? "acted"
+          : receipt.state === "failed" || receipt.state === "rejected"
+            ? "refused"
+            : undefined;
+      if (ended === undefined) continue;
+      const claimed = lines[claim.at] as DelegationLogLine;
+      try {
+        await withDelegationLog(dir, ({ lines: now, append }) => {
+          const still = openClaims(now).get(decision);
+          if (still === undefined || still.cmd !== claim.cmd) return;
+          append({
+            v: 1,
+            at: iso(deps.now()),
+            event: ended,
+            rule: claimed.rule,
+            revision: claimed.revision,
+            decision,
+            ...(claimed.subject !== undefined ? { subject: claimed.subject } : {}),
+            cmd: claim.cmd,
+            ...(claimed.appliedBy !== undefined ? { appliedBy: claimed.appliedBy } : {}),
+            ...(ended === "refused" ? { reason: "effect-failed" } : {}),
+          });
+        });
+      } catch {
+        // Left counted: the next pass settles it.
+      }
+      if (ended === "acted") {
+        await auditDelegation(deps.audit, dir, {
+          event: "act",
+          rule: claimed.rule,
+          revision: claimed.revision,
+          decision,
+          cmd: claim.cmd,
+          actor: receipt.actor,
+          outcome: "acted",
+        });
+      }
+    }
+    const after = readDelegationLog(dir);
+    if (after.state === "present") lines.splice(0, lines.length, ...after.lines);
   };
 
   const runPass = async (
@@ -1396,6 +1544,11 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       }
     }
 
+    // Claims whose effect ended without a line of their own: each is settled from its
+    // receipt, once the receipt says how the effect ended. One still running or unknown
+    // keeps counting.
+    await settleOpenClaims(dir, lines);
+
     // The decisions an active rule may resolve, oldest first.
     const operator = intakeVerdict(dir, { read: refreshOperatorRecord });
     const decisions = readActionDecisions(dir);
@@ -1410,6 +1563,9 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
             .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0))
         : [];
     for (const decision of pending) {
+      // A log with a segment that cannot be read may hide a claimed use: no rule is
+      // active for this pass, and every decision waits for a person.
+      if (!plan.complete) break;
       const served = deps.actions.find((a) => a.decisionKind === decision.kind);
       if (served === undefined) continue;
       // Uses and one at a time count every claimed use, settled or not.
@@ -1427,7 +1583,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       const holds = (rule: DelegationRuleRow): boolean => {
         if (scope === undefined) return false;
         try {
-          return served.inScope(rule.terms, scope, decision.subject);
+          return served.inScope(rule.terms, scope, decision.subject, ctxOf(dir, now));
         } catch {
           return false;
         }
@@ -1512,6 +1668,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
             bindTo: decision.subject.revision,
             harnessDir: dir,
             now,
+            terms: rule.terms,
           });
           verdicts.push(
             verdict?.gate === gate
@@ -1612,7 +1769,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       if (row === undefined || served === undefined || acted.cmd === undefined) continue;
       let span = 0;
       try {
-        span = served.watchMs(row.terms, row.scope);
+        span = served.watchMs(row.terms, row.scope, ctxOf(dir, now));
       } catch {
         span = 0;
       }
@@ -1673,6 +1830,15 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
           ...base,
           event: done ? "rolled-back" : "rollback-failed",
           reason: "regression",
+        });
+        await auditDelegation(deps.audit, dir, {
+          event: "rollback",
+          rule: row.id,
+          revision: open.line.revision,
+          ...(open.line.decision !== undefined ? { decision: open.line.decision } : {}),
+          cmd: submitted.ok ? submitted.receipt.id : open.watch.cmd,
+          actor: "sys:executor",
+          outcome: done ? "rolled-back" : "rollback-failed",
         });
         if (done) counts.rolledBack += 1;
         else counts.rollbackFailed += 1;
@@ -2000,6 +2166,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
           : refusal("already-decided", "That request has already been answered.");
       });
       if (!written.ok) return written;
+      await ruleAudit(dir, "enable", row);
       return {
         ok: true,
         rule: row,
@@ -2103,6 +2270,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         cmd: request.cmd,
       };
       const written = await writeRules(dir, [{ from: rule, row }]);
+      if (written.ok) await ruleAudit(dir, "change", row);
       return written.ok
         ? { ok: true, rule: row, view: ruleViewOf(row, wholeLog(dir), now) }
         : written;
@@ -2193,6 +2361,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         cmd: request.cmd,
       };
       const written = await writeRules(dir, [{ from: rule, row }]);
+      if (written.ok) await ruleAudit(dir, "resume", row);
       return written.ok
         ? { ok: true, rule: row, view: ruleViewOf(row, wholeLog(dir), now) }
         : written;
@@ -2233,6 +2402,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       }));
       if (writes.length === 0) return { ok: true, rules: [] };
       const written = await writeRules(dir, writes);
+      if (written.ok) for (const write of writes) await ruleAudit(dir, "revoke", write.row);
       return written.ok
         ? {
             ...written,
@@ -2247,10 +2417,12 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       if (!HARNESS_ID_RE.test(harness.id)) return { ran: false, ...ZERO, reason: "no-harness-id" };
       const read = cached(harness.dir);
       if (read.state !== "present" || read.rows.length === 0) return { ran: false, ...ZERO };
+      const logRead = readDelegationLog(harness.dir);
       const plan: Plan = {
         rules: [...read.rows],
-        lines: wholeLog(harness.dir),
+        lines: logRead.state === "present" ? [...logRead.lines] : [],
         ceiling: activeCeiling(harness.dir),
+        complete: logRead.state !== "present" || logComplete(logRead.anomalies),
       };
       // A receipt is written only when the pass writes a rule row, and names that pass.
       let opened: string | undefined = options.cmd;

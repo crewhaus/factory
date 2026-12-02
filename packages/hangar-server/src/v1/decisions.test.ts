@@ -567,7 +567,8 @@ describe("who decided, by id, only for a caller who may look people up", () => {
     const own = await v1Home();
     try {
       const h = await own.harness("ids", { approvals: [approval("appr_00000000000000d1")] });
-      const sam = await own.member("Sam", "operator", { scope: `harness:${h.id}` });
+      // A merge is decided at maintainer at least, whatever its row says.
+      const sam = await own.member("Sam", "maintainer", { scope: `harness:${h.id}` });
       await own.sync();
       const dec = "dec_01jc0000000000000000000d02";
       const opened = await openActionDecision(h.dir, {

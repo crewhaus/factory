@@ -383,4 +383,18 @@ export function decisionsIssues(data: Spec, custom: SpecAddIssue): void {
   if (block.questions !== undefined) {
     levelIssues(block.questions, block.deadline, [...at, "questions"], custom);
   }
+  // A ship decision is kept for at most seven days: a fallback must land inside them.
+  const ship = block.per_class?.ship;
+  const shipDeadline = ship?.deadline ?? block.deadline;
+  const shipFallback = ship?.if_unanswered ?? block.if_unanswered;
+  const shipMs = shipDeadline === undefined ? undefined : authorityDurationMs(shipDeadline);
+  if (shipFallback !== undefined && shipMs !== undefined && shipMs >= SHIP_DECISION_MAX_MS) {
+    custom(
+      ship?.deadline !== undefined ? [...at, "per_class", "ship", "deadline"] : [...at, "deadline"],
+      "a ship decision waits at most 7 days; shorten the deadline or drop if_unanswered",
+    );
+  }
 }
+
+/** The longest a ship decision is kept: its deadline and its fallback land inside it. */
+const SHIP_DECISION_MAX_MS = 7 * 24 * 60 * 60 * 1000;

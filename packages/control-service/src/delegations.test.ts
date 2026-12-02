@@ -10,11 +10,13 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { openAuditLog, verify } from "@crewhaus/audit-log";
 import {
   AREA_MODULES,
   COMMAND_KINDS,
@@ -30,10 +32,14 @@ import type {
   SignalReading,
 } from "@crewhaus/control-contract/delegation";
 import {
+  type ApproverRead,
+  SEGMENT_UNREADABLE,
+  _setRollBytesForTest,
   acquireMutatingLease,
   appendDelegationLog,
   casAppend,
   controlPaths,
+  createApproverReader,
   decisionsLedger,
   deploymentsLedger,
   openActionDecision,
@@ -43,6 +49,7 @@ import {
   readProposals,
   writeOperatorRecord,
 } from "@crewhaus/control-records";
+import { writeBudgetState } from "@crewhaus/control-records/budget";
 import { foldReadOnly } from "@crewhaus/session-store";
 import { AREA_RUNTIMES } from "./areas";
 import type { DecisionActor } from "./decisions";
@@ -55,7 +62,14 @@ import {
   delegatedExecutor,
   delegatedRollbackExecutor,
 } from "./delegations";
-import type { AreaRuntime, DelegatedAction, DelegatedActionScope, Settlement } from "./executor";
+import type {
+  AreaRuntime,
+  AuditSinkFor,
+  DelegatedAction,
+  DelegatedActionScope,
+  DelegationAuditRecord,
+  Settlement,
+} from "./executor";
 import { commandsLedgerOf } from "./ledgers";
 import {
   IDENTITY,
@@ -67,8 +81,10 @@ import {
   rig,
   rowsOf,
   setUpOwner,
+  tempDir,
   treeBytes,
 } from "./test-helpers";
+import { DELEGATION_AUDIT_DIR, harnessAuditLog } from "./wire";
 
 afterAll(removeTempDirs);
 
@@ -214,13 +230,31 @@ function fakeAction(s: Script): { action: DelegatedAction; runtime: AreaRuntime 
   return { action, runtime };
 }
 
+/** The shipped areas with the merge action taken out: the fake one stands in for it here. */
+function withoutShippedMerge(areas: readonly AreaRuntime[]): AreaRuntime[] {
+  return areas.map((area) =>
+    area.delegatedActions === undefined
+      ? area
+      : { ...area, delegatedActions: area.delegatedActions.filter((a) => a.action !== "merge") },
+  );
+}
+
 /** A rig with the fake action registered, an active deployment that allows merges. */
 async function setup(
-  options: { readonly ceiling?: Record<string, unknown> | null; readonly active?: boolean } = {},
+  options: {
+    readonly ceiling?: Record<string, unknown> | null;
+    readonly active?: boolean;
+    readonly audit?: AuditSinkFor;
+    readonly approvers?: (harnessDir: string) => ApproverRead;
+  } = {},
 ) {
   const s = script();
   const { action, runtime } = fakeAction(s);
-  const r = rig({ areas: [...AREA_RUNTIMES, runtime] });
+  const r = rig({
+    areas: [...withoutShippedMerge(AREA_RUNTIMES), runtime],
+    ...(options.audit !== undefined ? { audit: options.audit } : {}),
+    ...(options.approvers !== undefined ? { approvers: options.approvers } : {}),
+  });
   const harness: DelegationHarness = { dir: r.harness, id: HRN, name: "codebase-steward" };
   const ceiling = options.ceiling === undefined ? { maxDays: 30, merge: {} } : options.ceiling;
   await deploy(r.harness, { ceiling, active: options.active ?? true, policy: POLICY, at: NOW });
@@ -611,7 +645,7 @@ describe("a rule stays inside the ceiling", () => {
     expect(listed.unreadable.length).toBeGreaterThan(0);
   });
 
-  test("the shipped composition serves no action, so every action is unsupported", async () => {
+  test("the shipped composition serves merging alone, so every other action is unsupported", async () => {
     const r = rig();
     await deploy(r.harness, {
       ceiling: { maxDays: 30, merge: {} },
@@ -620,15 +654,17 @@ describe("a rule stays inside the ceiling", () => {
       at: NOW,
     });
     const harness = { dir: r.harness, id: HRN, name: "codebase-steward" };
-    for (const action of ["merge", "rollout", "adopt", "assistant"] as const) {
+    for (const action of ["rollout", "adopt", "assistant"] as const) {
       const answer = await r.service.delegations.preview(harness, { action });
       expect([action, answer]).toMatchObject([action, { ok: false, code: "unsupported" }]);
     }
-    expect(
-      (await r.service.delegations.preview(harness, { action: "merge" })) as DelegationRefusal,
-    ).toMatchObject({
-      reason: NOTHING_DELEGABLE,
-    });
+    for (const action of ["rollout", "adopt"] as const) {
+      const answer = await r.service.delegations.preview(harness, { action });
+      expect((answer as DelegationRefusal).reason).toBe(NOTHING_DELEGABLE);
+    }
+    // Merging is served; a ceiling whose merge member names no repository allows none.
+    const merge = await r.service.delegations.preview(harness, { action: "merge" });
+    expect((merge as DelegationRefusal).reason).not.toBe(NOTHING_DELEGABLE);
     expect(r.service.delegations.list(harness)).toMatchObject({
       items: [],
       offers: [],
@@ -704,6 +740,24 @@ describe("the delegated path", () => {
     const approvals = foldReadOnly(join(t.r.harness, ".crewhaus", "sessions")).records;
     const still = approvals.find((r) => r.id === parked.id);
     expect(still).toBeDefined();
+    expect(still?.decision).toBeUndefined();
+    expect(still).not.toHaveProperty("resolvedBy");
+    expect(still?.actionClass).toBe("ship");
+  });
+
+  test("a person's merge from the command line, run by a tool, is parked for a person too, even with a live merge rule", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    const parked = await park(
+      t.r.harness,
+      "Bash",
+      { command: "crewhaus work merge wi_01JAAAAAAAAAAAAAAAAAAAAAAA" },
+      { actionClass: "ship", requiredClass: "maintainer" },
+    );
+    await decision(t.r.harness);
+    expect(await apply(t)).toMatchObject({ ran: true, decided: 1 });
+    const approvals = foldReadOnly(join(t.r.harness, ".crewhaus", "sessions")).records;
+    const still = approvals.find((r) => r.id === parked.id);
     expect(still?.decision).toBeUndefined();
     expect(still).not.toHaveProperty("resolvedBy");
     expect(still?.actionClass).toBe("ship");
@@ -2274,5 +2328,303 @@ describe("a receipt's authority", () => {
     if (!a.ok || !b.ok) throw new Error("refused");
     expect(a.receipt.authority).toEqual({ kind: "delegation", rule, revision: 1 });
     expect(a.receipt.fingerprint).not.toBe(b.receipt.fingerprint);
+  });
+});
+
+describe("the audit trail, where the harness keeps one", () => {
+  test("an enable, a delegated action and a rollback append exactly those records, content-free", async () => {
+    const records: DelegationAuditRecord[] = [];
+    const sink: AuditSinkFor = () => ({ append: (record) => void records.push(record) });
+    const t = await setup({ audit: sink });
+    const rule = ruleOf(await enable(t));
+    const d = await decision(t.r.harness);
+    await apply(t);
+    t.s.signal = "regression";
+    await apply(t);
+    expect(records.map((r) => r.event)).toEqual(["enable", "act", "rollback"]);
+    expect(records.every((r) => r.rule === rule)).toBe(true);
+    expect(records[1]).toMatchObject({ decision: d.id, outcome: "acted" });
+    expect(records[2]).toMatchObject({ outcome: "rolled-back", actor: "sys:executor" });
+    const text = JSON.stringify(records);
+    expect(text).not.toContain(d.subject.ref);
+    expect(text).not.toContain(d.subject.revision);
+    expect(text).not.toContain(t.r.harness);
+    for (const record of records) {
+      expect(
+        Object.keys(record).every((k) =>
+          ["event", "rule", "revision", "decision", "cmd", "actor", "outcome"].includes(k),
+        ),
+      ).toBe(true);
+    }
+  });
+
+  test("without a sink nothing is written, and no audit directory is made", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    await decision(t.r.harness);
+    await apply(t);
+    expect(existsSync(join(t.r.harness, ".crewhaus", "audit"))).toBe(false);
+    // The default sink writes only where the directory already is.
+    expect(harnessAuditLog(t.r.harness)).toBeUndefined();
+    mkdirSync(join(t.r.harness, ".crewhaus", "audit"), { recursive: true });
+    expect(harnessAuditLog(t.r.harness)).toBeDefined();
+  });
+
+  test("the default sink keeps its own chain beside the harness daemon's, and both verify", async () => {
+    const harness = tempDir("control-service-audit-");
+    const root = join(harness, ".crewhaus", "audit");
+    mkdirSync(root, { recursive: true });
+    // The harness's daemon writes its own chain in that directory.
+    const daemon = await openAuditLog({ rootDir: root });
+    const sink = harnessAuditLog(harness);
+    expect(sink).toBeDefined();
+    const record: DelegationAuditRecord = {
+      event: "act",
+      rule: mintId("rule"),
+      revision: 1,
+      actor: "sys:executor",
+      outcome: "acted",
+    };
+    for (let i = 0; i < 3; i += 1) {
+      await daemon.append({ kind: "tool_call", payload: { i } });
+      await sink?.append(record);
+    }
+    await daemon.append({ kind: "tool_call", payload: { i: 3 } });
+    const own = await verify(root);
+    expect(own).toMatchObject({ ok: true, recordsChecked: 4 });
+    const theirs = await verify(join(root, DELEGATION_AUDIT_DIR));
+    expect(theirs).toMatchObject({ ok: true, recordsChecked: 3 });
+    // The daemon's chain holds only the daemon's records.
+    const kinds: string[] = [];
+    for await (const r of daemon.read()) kinds.push(r.kind);
+    expect(kinds).toEqual(["tool_call", "tool_call", "tool_call", "tool_call"]);
+  });
+});
+
+describe("a log the pass cannot read whole", () => {
+  // A segment is hidden with mode 000: Windows ignores that mode, and root reads through it.
+  const posixUnprivileged = process.platform !== "win32" && process.getuid?.() !== 0;
+  const logDir = (harness: string) =>
+    join(harness, ".crewhaus", "run", "control", "delegation-log");
+  /**
+   * Make the segment that holds the rule's first `acted` line unreadable, with every older
+   * one: the use it records is then hidden from a read. Answers a function that restores them.
+   */
+  const hideFirstUse = (harness: string): (() => void) => {
+    const dir = logDir(harness);
+    const segments = readdirSync(dir)
+      .filter((n) => n.endsWith(".jsonl"))
+      .sort();
+    const at = segments.findIndex((n) =>
+      readFileSync(join(dir, n), "utf8").includes('"event":"acted"'),
+    );
+    expect(at).toBeGreaterThan(-1);
+    // A newer segment stays readable, so the read is partial rather than empty.
+    expect(segments.length).toBeGreaterThan(at + 1);
+    const hidden = segments.slice(0, at + 1);
+    for (const name of hidden) chmodSync(join(dir, name), 0o000);
+    return () => {
+      for (const name of hidden) chmodSync(join(dir, name), 0o600);
+    };
+  };
+  /** One use acted under a cap of one, then enough lines that it lies in an older segment. */
+  const oneUseThenMore = async () => {
+    const t = await setup();
+    ruleOf(await enable(t, { maxUses: 1 }));
+    await decision(t.r.harness);
+    await apply(t);
+    expect(t.s.effects).toBe(1);
+    for (let i = 0; i < 6; i += 1) {
+      await appendDelegationLog(t.r.harness, {
+        v: 1,
+        at: new Date(NOW).toISOString(),
+        event: "kept",
+        rule: mintId("rule"),
+        revision: 1,
+        cmd: mintId("cmd"),
+        reason: "not-measured",
+      });
+    }
+    return t;
+  };
+
+  test.if(posixUnprivileged)(
+    "the pass: a use in an older segment that cannot be read leaves every decision with a person",
+    async () => {
+      _setRollBytesForTest(400);
+      try {
+        const t = await oneUseThenMore();
+        const restore = hideFirstUse(t.r.harness);
+        let second: Awaited<ReturnType<typeof decision>>;
+        try {
+          const read = readDelegationLog(t.r.harness);
+          expect(read.state === "present" ? read.anomalies : []).toContain(SEGMENT_UNREADABLE);
+          second = await decision(t.r.harness);
+          expect(await apply(t)).toMatchObject({ decided: 0 });
+          expect(t.s.effects).toBe(1);
+        } finally {
+          restore();
+        }
+        // Nothing was tried for it: it waits, as it was, for a person.
+        expect(decisionRow(t.r.harness, second.id)?.state).toBe("pending");
+        expect(linesOf(t.r.harness).filter((l) => l.decision === second.id)).toEqual([]);
+      } finally {
+        _setRollBytesForTest(undefined);
+      }
+    },
+  );
+
+  test.if(posixUnprivileged)(
+    "the effect: a use another pass recorded, in a segment that cannot be read at the claim, means nothing is claimed and the decision goes back to a person",
+    async () => {
+      _setRollBytesForTest(400);
+      try {
+        const t = await setup();
+        const rule = ruleOf(await enable(t, { maxUses: 1 }));
+        let restore: (() => void) | undefined;
+        // The pass reads the log whole and finds no use. Before the claim, another pass's use
+        // lands, then enough lines that it lies in an older segment, which cannot be read.
+        t.s.duringPlan = async () => {
+          t.s.duringPlan = undefined;
+          await appendDelegationLog(t.r.harness, {
+            v: 1,
+            at: new Date(NOW).toISOString(),
+            event: "acted",
+            rule,
+            revision: 1,
+            decision: mintId("dec"),
+            cmd: mintId("cmd"),
+          });
+          for (let i = 0; i < 4; i += 1) {
+            await appendDelegationLog(t.r.harness, {
+              v: 1,
+              at: new Date(NOW).toISOString(),
+              event: "kept",
+              rule: mintId("rule"),
+              revision: 1,
+              cmd: mintId("cmd"),
+              reason: "not-measured",
+            });
+          }
+          restore = hideFirstUse(t.r.harness);
+        };
+        let d: Awaited<ReturnType<typeof decision>>;
+        try {
+          d = await decision(t.r.harness);
+          await apply(t);
+          expect(restore).toBeDefined();
+          expect(t.s.effects).toBe(0);
+        } finally {
+          restore?.();
+        }
+        const mine = linesOf(t.r.harness).filter((l) => l.decision === d.id);
+        expect(mine.map((l) => l.event)).not.toContain("decided");
+        expect(mine.at(-1)).toMatchObject({ event: "refused", reason: "not-dispatched" });
+        expect(decisionRow(t.r.harness, d.id)).toMatchObject({
+          state: "superseded",
+          supersededReason: "re-asked",
+        });
+      } finally {
+        _setRollBytesForTest(undefined);
+      }
+    },
+  );
+});
+
+describe("a claim whose outcome is not known is settled from its receipt", () => {
+  test("an unknown claim under a cap of one blocks a second decision until it is settled refused", async () => {
+    const t = await setup();
+    ruleOf(await enable(t, { maxUses: 1 }));
+    t.s.run = async () => ({ state: "unknown" });
+    const first = await decision(t.r.harness);
+    await apply(t);
+    expect(t.s.effects).toBe(1);
+    expect(linesOf(t.r.harness).map((l) => l.event)).toContain("outcome-unknown");
+    t.s.run = undefined;
+    await decision(t.r.harness);
+    await apply(t);
+    expect(t.s.effects).toBe(1);
+    // The receipt says the effect failed: the settler writes refused under the claim's command.
+    const claim = linesOf(t.r.harness).find(
+      (l) => l.event === "decided" && l.decision === first.id,
+    );
+    const ledger = commandsLedgerOf(t.r.harness);
+    const current = t.r.service.commands.get({ harness: t.r.harness }, claim?.cmd as string);
+    expect(current?.state).toBe("unknown");
+    await casAppend(ledger, claim?.cmd as string, "unknown", {
+      ...(current as unknown as Record<string, unknown>),
+      state: "failed",
+    } as never);
+    await apply(t);
+    const settled = linesOf(t.r.harness).filter(
+      (l) => l.decision === first.id && l.event === "refused" && l.cmd === claim?.cmd,
+    );
+    expect(settled).toHaveLength(1);
+    expect(settled[0]?.reason).toBe("effect-failed");
+    await decision(t.r.harness);
+    await apply(t);
+    expect(t.s.effects).toBe(2);
+  });
+});
+
+describe("a budget-only stop", () => {
+  test("an exhausted period with an open operator asks again with reason budget", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    t.s.duringPlan = async () => {
+      t.s.duringPlan = undefined;
+      writeBudgetState(t.r.harness, {
+        v: 1,
+        periodId: "2026-11",
+        exhaustedAt: new Date(Date.now() - 60_000).toISOString(),
+        renewsAt: new Date(Date.now() + 86_400_000).toISOString(),
+      });
+    };
+    const d = await decision(t.r.harness);
+    await apply(t);
+    expect(t.s.effects).toBe(0);
+    expect(decisionRow(t.r.harness, d.id)).toMatchObject({
+      state: "superseded",
+      supersededReason: "budget",
+    });
+    expect(
+      linesOf(t.r.harness)
+        .filter((l) => l.decision === d.id)
+        .at(-1),
+    ).toMatchObject({
+      event: "refused",
+      reason: "budget",
+    });
+  });
+});
+
+describe("the effect reads who may decide from Home", () => {
+  test("an owner demoted in Home's records, with the harness's file forged to keep them, is refused", async () => {
+    const homeDir = tempDir("control-service-home-records-");
+    // Home's records, read as they are on every call.
+    const t = await setup({ approvers: () => createApproverReader()(homeDir) });
+    const owner = await setUpOwner(t.r.hangarRoot);
+    const accessRoot = realpathSync(t.r.hangarRoot);
+    plantProjection(homeDir, owner, [], { accessRoot });
+    plantProjection(t.r.harness, owner);
+    ruleOf(await enable(t));
+    t.s.duringPlan = async () => {
+      t.s.duringPlan = undefined;
+      // Home's records demote the owner; the harness's own file still names them.
+      plantProjection(homeDir, mintId("prn"), [{ principal: owner, decide: "maintainer" }], {
+        accessRoot,
+      });
+    };
+    const d = await decision(t.r.harness);
+    await apply(t);
+    expect(t.s.effects).toBe(0);
+    expect(
+      linesOf(t.r.harness)
+        .filter((l) => l.decision === d.id)
+        .at(-1),
+    ).toMatchObject({
+      event: "refused",
+      reason: "rule-revoked",
+    });
   });
 });

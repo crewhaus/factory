@@ -159,6 +159,9 @@ function describeEntry(entry: Stats): string {
  * is created, with file-lock's own wording: file-lock judges the name only after its
  * exclusive create fails, and on Windows that create follows a dangling link and makes
  * the file the link points at, outside the root.
+ *
+ * First consumers: this package's own ledgers; outside it, control-service's delegation
+ * audit sink, whose writers (Home, the command line) take turns on one chain.
  */
 export async function withControlLock<T>(
   lockPath: string,

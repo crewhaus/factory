@@ -492,7 +492,13 @@ export async function discoverProject(
     const collected = await collectRepository(
       {
         kind: "clone",
-        reader: cloneReader(harnessDir, name, deps.git !== undefined ? { git: deps.git } : {}),
+        reader: cloneReader(harnessDir, name, {
+          ...(deps.git !== undefined ? { git: deps.git } : {}),
+          // The build's token variable is dropped from every child, like a connection's.
+          ...(declaredBindings(harnessDir)?.tokenEnv !== undefined
+            ? { tokenEnv: declaredBindings(harnessDir)?.tokenEnv as string }
+            : {}),
+        }),
         sha: synced.baseSha,
       },
       policy,

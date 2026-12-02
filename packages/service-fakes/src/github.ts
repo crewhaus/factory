@@ -63,6 +63,33 @@ export type FakeGitHub = FakeService & {
   reopenPull(fullName: string, number: number): void;
   /** Add an empty commit with `message` on a branch, and answer its SHA. */
   commitOnBranch(fullName: string, branch: string, message: string): string;
+  /**
+   * Write `files` (path to content) as one commit on a branch, and answer its SHA. A branch
+   * that does not exist yet starts from `from` (a branch), or from nothing.
+   */
+  writeOnBranch(
+    fullName: string,
+    branch: string,
+    files: Readonly<Record<string, string>>,
+    message?: string,
+    from?: string,
+  ): string;
+  /** What a pull request's `mergeable_state` reads as; `clean` for an open one by default. */
+  setMergeableState(fullName: string, number: number, state: string): void;
+  /** Add a check run on a commit, as an app would report it. */
+  addCheckRun(
+    fullName: string,
+    sha: string,
+    run: { readonly status: string; readonly conclusion?: string | null; readonly name?: string },
+  ): void;
+  /** Add a combined-status context on a commit. */
+  setCommitStatus(fullName: string, sha: string, state: string, context?: string): void;
+  /** The rules a branch is under, as GitHub's rules endpoint lists them. */
+  setBranchRules(fullName: string, branch: string, rules: readonly Json[]): void;
+  /** The comments on an issue or a pull request. */
+  commentsOn(fullName: string, number: number): readonly string[];
+  /** A pull request as the API shows it, or `undefined`. */
+  pullOf(fullName: string, number: number): Json | undefined;
   /** The next `count` REST requests are answered 429, with a wait when one is given. */
   rateLimitNext(count: number, retryAfterSeconds?: number): void;
   /** The next REST request whose path ends with `pathEnd` is answered `status`, once. */
@@ -89,6 +116,10 @@ type Repo = {
   readonly comments: Map<number, Json[]>;
   readonly checks: Json[];
   readonly reviews: Map<number, Json[]>;
+  /** Combined-status contexts, by commit SHA. */
+  readonly statuses: Map<string, Json[]>;
+  /** The rules a branch is under, as `GET …/rules/branches/<branch>` lists them. */
+  readonly rules: Map<string, Json[]>;
   nextNumber: number;
   bareReady: boolean;
 };
@@ -144,6 +175,8 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       comments: new Map(),
       checks: [],
       reviews: new Map(),
+      statuses: new Map(),
+      rules: new Map(),
       nextNumber: 1,
       bareReady: false,
     };
@@ -216,6 +249,75 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     if (pull["merged"] === true || typeof head["sha"] === "string") return pull;
     const sha = shaOf(repo, String(head["ref"]));
     return sha === undefined ? pull : { ...pull, head: { ...head, sha } };
+  };
+
+  /** The files a pull request changes, from its merge base to its head, as the API lists them. */
+  const filesOf = (repo: Repo, pull: Json): Json[] => {
+    const head =
+      (pull["head"] as Json)["sha"] ?? shaOf(repo, String((pull["head"] as Json)["ref"]));
+    const base =
+      typeof pull["base_sha"] === "string"
+        ? pull["base_sha"]
+        : shaOf(repo, String((pull["base"] as Json)["ref"]));
+    if (typeof head !== "string" || base === undefined) return [];
+    const from = bareGit(repo, ["merge-base", base, head]) ?? base;
+    const out = bareGit(repo, ["diff", "--numstat", "--no-renames", from, head]) ?? "";
+    return out
+      .split("\n")
+      .filter((line) => line !== "")
+      .map((line) => {
+        const [added, deleted, ...name] = line.split("\t");
+        return {
+          filename: name.join("\t"),
+          additions: Number.parseInt(added ?? "0", 10) || 0,
+          deletions: Number.parseInt(deleted ?? "0", 10) || 0,
+        };
+      });
+  };
+
+  /** A commit on `branch` that writes `files` over its parent's tree. */
+  const writeOn = (
+    repo: Repo,
+    branch: string,
+    files: Readonly<Record<string, string>>,
+    message: string,
+    from?: string,
+  ): string => {
+    const parent = shaOf(repo, branch) ?? (from !== undefined ? shaOf(repo, from) : undefined);
+    const index = join(gitRoot, `index-${randomBytes(6).toString("hex")}`);
+    const env = { GIT_INDEX_FILE: index };
+    try {
+      if (parent !== undefined) bareGit(repo, ["read-tree", parent], env);
+      else bareGit(repo, ["read-tree", "--empty"], env);
+      for (const [path, content] of Object.entries(files)) {
+        ensureBare(repo);
+        const blob = Bun.spawnSync(
+          ["git", "--git-dir", bareDir(repo), "hash-object", "-w", "--stdin"],
+          { env: gitEnv(), stdin: Buffer.from(content), stderr: "pipe" },
+        );
+        const id = blob.stdout.toString().trim();
+        if (blob.exitCode !== 0 || id === "") throw new Error(`${path} could not be written`);
+        bareGit(repo, ["update-index", "--add", "--cacheinfo", `100644,${id},${path}`], env);
+      }
+      const tree = bareGit(repo, ["write-tree"], env);
+      if (tree === undefined) throw new Error(`a tree on ${branch} could not be made`);
+      const sha = bareGit(repo, [
+        "commit-tree",
+        tree,
+        ...(parent !== undefined ? ["-p", parent] : []),
+        "-m",
+        message,
+      ]);
+      if (
+        sha === undefined ||
+        bareGit(repo, ["update-ref", `refs/heads/${branch}`, sha]) === undefined
+      ) {
+        throw new Error(`${branch} could not be moved`);
+      }
+      return sha;
+    } finally {
+      rmSync(index, { force: true });
+    }
   };
 
   let limited = 0;
@@ -400,7 +502,12 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       const pull = repo.pulls.get(Number(second));
       if (pull === undefined) return notFound();
       if (third === undefined && method === "GET") {
-        const view = pullView(repo, pull);
+        const view = {
+          ...pullView(repo, pull),
+          ...(pull["state"] === "open" && pull["mergeable_state"] === undefined
+            ? { mergeable_state: pull["draft"] === true ? "draft" : "clean" }
+            : {}),
+        };
         const etag = `"${createHmac("sha256", "etag").update(JSON.stringify(view)).digest("hex").slice(0, 16)}"`;
         if (req.headers.get("if-none-match") === etag) {
           return new Response(null, { status: 304, headers: { etag } });
@@ -420,14 +527,67 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       if (third === "reviews" && method === "GET") {
         return jsonResponse(200, repo.reviews.get(Number(second)) ?? []);
       }
+      if (third === "files" && method === "GET") {
+        return jsonResponse(200, filesOf(repo, pull));
+      }
       if (third === "merge" && method === "PUT") {
-        if (pull["merged"] === true) {
+        if (pull["merged"] === true || pull["state"] !== "open") {
           return jsonResponse(405, { message: "Pull Request is not mergeable" });
         }
-        const sha = randomBytes(20).toString("hex");
+        const headRef = String((pull["head"] as Json)["ref"]);
+        const baseRef = String((pull["base"] as Json)["ref"]);
+        const headSha = shaOf(repo, headRef);
+        if (typeof body["sha"] === "string" && body["sha"] !== headSha) {
+          return jsonResponse(409, {
+            message: "Head branch was modified. Review and try the merge again.",
+          });
+        }
+        const state = pull["mergeable_state"];
+        if (typeof state === "string" && state !== "clean") {
+          return jsonResponse(405, { message: "At least 1 approving review is required" });
+        }
+        const baseSha = shaOf(repo, baseRef);
+        if (headSha === undefined || baseSha === undefined) {
+          // A pull request with no history to merge merges as a record alone.
+          const sha = randomBytes(20).toString("hex");
+          pull["merged"] = true;
+          pull["state"] = "closed";
+          pull["merged_at"] = new Date().toISOString();
+          pull["merge_commit_sha"] = sha;
+          return jsonResponse(200, {
+            sha,
+            merged: true,
+            message: "Pull Request successfully merged",
+          });
+        }
+        const tree = bareGit(repo, ["merge-tree", "--write-tree", baseSha, headSha])?.split(
+          "\n",
+        )[0];
+        if (tree === undefined || !/^[0-9a-f]{40}$/.test(tree)) {
+          return jsonResponse(405, { message: "Merge conflict" });
+        }
+        const methodName =
+          typeof body["merge_method"] === "string" ? body["merge_method"] : "merge";
+        const parents = methodName === "merge" ? [baseSha, headSha] : [baseSha];
+        const sha = bareGit(repo, [
+          "commit-tree",
+          tree,
+          ...parents.flatMap((p) => ["-p", p]),
+          "-m",
+          methodName === "merge" ? `Merge pull request #${second}` : String(pull["title"] ?? ""),
+        ]);
+        if (
+          sha === undefined ||
+          bareGit(repo, ["update-ref", `refs/heads/${baseRef}`, sha, baseSha]) === undefined
+        ) {
+          return jsonResponse(409, { message: "Base branch was modified." });
+        }
+        pull["head"] = { ...(pull["head"] as Json), sha: headSha };
         pull["merged"] = true;
         pull["state"] = "closed";
         pull["merged_at"] = new Date().toISOString();
+        pull["merge_commit_sha"] = sha;
+        pull["merge_method"] = methodName;
         return jsonResponse(200, {
           sha,
           merged: true,
@@ -506,6 +666,22 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
           return { sha, commit: { message: (message ?? "").trim(), committer: { date } } };
         });
       return jsonResponse(200, rows);
+    }
+    if (head === "commits" && second !== undefined && third === "status" && method === "GET") {
+      const contexts = repo.statuses.get(second) ?? [];
+      return jsonResponse(200, {
+        state: contexts.length === 0 ? "pending" : "success",
+        statuses: contexts,
+      });
+    }
+    if (head === "branches" && second !== undefined && method === "GET") {
+      const branch = decodeURIComponent(rest.slice(1).join("/"));
+      const sha = shaOf(repo, branch);
+      return sha === undefined ? notFound() : jsonResponse(200, { name: branch, commit: { sha } });
+    }
+    if (head === "rules" && second === "branches" && third !== undefined && method === "GET") {
+      const branch = decodeURIComponent(rest.slice(2).join("/"));
+      return jsonResponse(200, repo.rules.get(branch) ?? []);
     }
     if (head === "commits" && second !== undefined && third === "check-runs" && method === "GET") {
       const rows = repo.checks.filter((check) => check["head_sha"] === second);
@@ -637,6 +813,46 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       if (repo === undefined) throw new Error(`no repository ${fullName}`);
       const parent = shaOf(repo, branch);
       return commitOn(repo, branch, message, parent === undefined ? [] : [parent]);
+    },
+    writeOnBranch: (fullName, branch, files, message, from) => {
+      const repo = repos.get(fullName);
+      if (repo === undefined) throw new Error(`no repository ${fullName}`);
+      return writeOn(repo, branch, files, message ?? "A change", from);
+    },
+    setMergeableState: (fullName, number, state) => {
+      const pull = repos.get(fullName)?.pulls.get(number);
+      if (pull === undefined) throw new Error(`no pull ${fullName}#${number}`);
+      pull["mergeable_state"] = state;
+    },
+    addCheckRun: (fullName, sha, run) => {
+      const repo = repos.get(fullName);
+      if (repo === undefined) throw new Error(`no repository ${fullName}`);
+      repo.checks.push({
+        id: ++nextId,
+        name: run.name ?? "ci",
+        head_sha: sha,
+        status: run.status,
+        conclusion: run.conclusion ?? null,
+      });
+    },
+    setCommitStatus: (fullName, sha, state, context = "ci/status") => {
+      const repo = repos.get(fullName);
+      if (repo === undefined) throw new Error(`no repository ${fullName}`);
+      const list = repo.statuses.get(sha) ?? [];
+      list.push({ id: ++nextId, state, context });
+      repo.statuses.set(sha, list);
+    },
+    setBranchRules: (fullName, branch, rules) => {
+      const repo = repos.get(fullName);
+      if (repo === undefined) throw new Error(`no repository ${fullName}`);
+      repo.rules.set(branch, [...rules]);
+    },
+    commentsOn: (fullName, number) =>
+      (repos.get(fullName)?.comments.get(number) ?? []).map((c) => String(c["body"] ?? "")),
+    pullOf: (fullName, number) => {
+      const repo = repos.get(fullName);
+      const pull = repo?.pulls.get(number);
+      return repo === undefined || pull === undefined ? undefined : pullView(repo, pull);
     },
     setReviews: (fullName, number, reviews) => {
       const repo = repos.get(fullName);

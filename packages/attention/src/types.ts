@@ -33,6 +33,14 @@ export type HarnessFacts = {
   advisorSnapshot?(dir: string): AdvisorSnapshot | undefined;
   /** The agreement's conflicts and proposals as Home last gathered them; absent before. */
   authoritySnapshot?(dir: string): AuthoritySnapshot | undefined;
+  /**
+   * The pull request a merge decision's work item opened, and its repository binding, from
+   * the harness's own records; `undefined` when they do not say.
+   */
+  mergeItem?(
+    dir: string,
+    ref: string,
+  ): { readonly pr: number; readonly binding: string } | undefined;
 };
 
 /**
@@ -115,6 +123,8 @@ export type DecisionFact = {
   readonly chg?: string;
   /** A protected environment's quorum: the version it is about. */
   readonly quorum?: DeployQuorumSubject;
+  /** A merge's work item, `<harness>/work/<wi>`. */
+  readonly subject?: string;
 };
 
 /** One review-queue entry, its newest line. */

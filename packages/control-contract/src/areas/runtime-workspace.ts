@@ -128,6 +128,8 @@ export const WORKSPACE_LOG_KEYS = deepFreeze([
   "wip",
   "claim",
   "repaired",
+  "mergeTree",
+  "checkSet",
 ] as const);
 
 /** The closed key set of a publish attempt line. */
@@ -262,6 +264,39 @@ export type WorkspaceView = WorkspaceSummaryView & {
   /** Each check's log, for a reader with content access, newest attempt's head only. */
   readonly logs?: readonly { readonly name: string; readonly text: string }[];
   readonly hidden?: readonly "content"[];
+  /** Its pull request's merge: waiting for one, merged (by a rule or a person), reverted. */
+  readonly merge?: WorkMergeView;
+};
+
+/** The states a work item's merge reads in. */
+export const WORK_MERGE_STATES = deepFreeze([
+  "ready",
+  "merged",
+  "reverted",
+  "revert-failed",
+] as const);
+
+/** A merge's watch: open, kept, or ended by a revert (that merged or could not). */
+export const WORK_MERGE_WATCHES = deepFreeze([
+  "open",
+  "kept",
+  "rolled-back",
+  "rollback-failed",
+] as const);
+
+/** A work item's merge, as the Work card shows it: ids, codes, a SHA and a time. */
+export type WorkMergeView = {
+  readonly state: (typeof WORK_MERGE_STATES)[number];
+  readonly by?: "rule" | "person";
+  readonly method?: string;
+  readonly mergeSha?: string;
+  readonly watch?: (typeof WORK_MERGE_WATCHES)[number];
+  readonly watchUntil?: string;
+  readonly revertPr?: number;
+  readonly notMerged?: { readonly gate: string; readonly reason?: string };
+  readonly decision?: string;
+  /** The branch the pull request merges into, as the binding names it. */
+  readonly base?: string;
 };
 
 export type WorkspaceAnswer = { readonly workspace: WorkspaceView };
@@ -273,12 +308,33 @@ export type WorkPublishAnswer = {
   readonly problem?: string;
 };
 
+/**
+ * `work.merge`'s answer: its receipt, the pull request it merged and the merge commit, or
+ * why it did not merge.
+ */
+export type WorkMergeAnswer = {
+  readonly receipt: CommandReceipt;
+  readonly pr?: number;
+  readonly mergeSha?: string;
+  readonly problem?: string;
+};
+
+/** `work.revert`'s answer: its receipt, the revert pull request, or why there is none. */
+export type WorkRevertAnswer = {
+  readonly receipt: CommandReceipt;
+  readonly pr?: number;
+  readonly merged?: boolean;
+  readonly problem?: string;
+};
+
 // ---------------------------------------------------------------------------
 // The module
 // ---------------------------------------------------------------------------
 
 const TWINS = {
   publish: { argv: ["work", "publish", "{wi}", "--harness", "{hrn}"] },
+  merge: { argv: ["work", "merge", "{wi}", "--harness", "{hrn}"] },
+  revert: { argv: ["work", "revert", "{wi}", "--harness", "{hrn}"] },
   list: { argv: ["workspace", "list", "--harness", "{hrn}"] },
   show: { argv: ["workspace", "show", "{wi}", "--harness", "{hrn}"] },
 } as const;
@@ -299,6 +355,35 @@ export const WORKSPACE_OPERATIONS = [
     request: "emptyRequest",
     response: "workPublishAnswer",
     cliTwin: TWINS.publish,
+    qualifiers: [],
+    ref: WORK_REF,
+  },
+  {
+    receipt: "harness",
+    // A person's merge of a pull request this harness opened: it consumes the person's grant
+    // of the item's merge decision, once.
+    idempotency: "required",
+    id: "work.merge",
+    method: "POST",
+    path: `${ITEM}/merge`,
+    permission: "h.run.submit",
+    request: "emptyRequest",
+    response: "workMergeAnswer",
+    cliTwin: TWINS.merge,
+    qualifiers: [],
+    ref: WORK_REF,
+  },
+  {
+    receipt: "harness",
+    // A revert opens a pull request, so it publishes.
+    idempotency: "required",
+    id: "work.revert",
+    method: "POST",
+    path: `${ITEM}/revert`,
+    permission: "h.run.submit",
+    request: "emptyRequest",
+    response: "workRevertAnswer",
+    cliTwin: TWINS.revert,
     qualifiers: [],
     ref: WORK_REF,
   },
@@ -377,6 +462,21 @@ export const WORKSPACE_COMMAND_KINDS = [
     idempotent: false,
     effect: "external",
     cliTwin: TWINS.publish,
+  },
+  {
+    id: "work.merge",
+    permission: "h.run.submit",
+    // A merge is looked up on the code host before it is ever asked for again.
+    idempotent: false,
+    effect: "external",
+    cliTwin: TWINS.merge,
+  },
+  {
+    id: "work.revert",
+    permission: "h.run.submit",
+    idempotent: false,
+    effect: "external",
+    cliTwin: TWINS.revert,
   },
 ] as const satisfies AreaModule["commandKinds"];
 
