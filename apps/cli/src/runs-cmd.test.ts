@@ -27,6 +27,7 @@ import {
   generateApprovalId,
   hashApprovalInput,
 } from "@crewhaus/session-store";
+import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { RUNS_SCHEMA } from "./arg-schemas";
 import { directControl } from "./daemon-cmd";
 import { readRunInputRecord, resolveRunsResumeTarget } from "./runs";
@@ -280,6 +281,117 @@ describe("crewhaus runs list, show and create", () => {
     expect(unknown.exitCode).toBe(56);
   });
 
+  test("retry starts an interrupted run again once; a finished run exits 53, an unknown one 56", async () => {
+    const starts: ApiRunInput[] = [];
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    writeFileSync(join(dir, "dist", "agent.ts"), "// bundle\n");
+    writeFileSync(
+      join(dir, "dist", "package.json"),
+      JSON.stringify({
+        name: "crewhaus-compiled-bundle",
+        crewhaus: { specHash: "x", compiledWith: "0.9.0" },
+      }),
+    );
+    const inputs = join(dir, controlPaths(dir).inputsDir);
+    mkdirSync(inputs, { recursive: true });
+    const ended = (state: string): string => {
+      const id = mintRunId();
+      plant({ id, state: "queued", cmd: mintId("cmd") });
+      plant({ id, state });
+      writeFileSync(join(inputs, `${id}.txt`), "Summarise the quarterly report.", { mode: 0o600 });
+      return id;
+    };
+    const control = directControl({ env, cwd: dir });
+    const deps = {
+      env,
+      cwd: dir,
+      control: () => control,
+      home: () => ({
+        startRunJob: async (_d: string, apiRun: ApiRunInput) => {
+          starts.push(apiRun);
+          return { ok: true as const, runId: "run_0000000000000001", pid: 1 };
+        },
+      }),
+    };
+    const lost = ended("interrupted");
+    const retried = await runRunsCommand(["retry", lost, "--harness", dir, "--json"], deps);
+    expect(retried.exitCode).toBe(0);
+    const body = JSON.parse(retried.lines.join("\n")) as { run: { id: string } };
+    expect(ledgerRows().find((row) => row["id"] === body.run.id)).toMatchObject({
+      state: "queued",
+      attemptOf: lost,
+    });
+    expect(starts).toHaveLength(1);
+    const again = await runRunsCommand(["retry", lost, "--harness", dir], deps);
+    expect(again.exitCode).toBe(53);
+    expect(again.lines[0]).toBe(`runs retry: ${lost} was already retried as ${body.run.id}`);
+    const done = ended("succeeded");
+    const finished = await runRunsCommand(["retry", done, "--harness", dir], deps);
+    expect(finished.exitCode).toBe(53);
+    expect(finished.lines.join("\n")).toContain("crewhaus runs create");
+    const unknown = await runRunsCommand(["retry", mintRunId(), "--harness", dir], deps);
+    expect(unknown.exitCode).toBe(56);
+    expect(starts).toHaveLength(1);
+  });
+
+  test("create --queue-for needs --admission queue and at most 7d; --on-interrupt is ask or retry-once", async () => {
+    const file = join(base, "input.txt");
+    writeFileSync(file, "x");
+    const deps = { env, cwd: dir, home: () => ({}) };
+    for (const argv of [
+      ["create", dir, "--input-file", file, "--queue-for", "2h"],
+      ["create", dir, "--input-file", file, "--admission", "queue", "--queue-for", "8d"],
+      ["create", dir, "--input-file", file, "--on-interrupt", "always"],
+    ]) {
+      const out = await runRunsCommand(argv, deps);
+      expect([argv.join(" "), out.exitCode]).toEqual([argv.join(" "), EXIT_INVALID]);
+    }
+  });
+
+  test("create refuses under an agent's tool before it reads a flag, and starts nothing", async () => {
+    const starts: ApiRunInput[] = [];
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    writeFileSync(join(dir, "dist", "agent.ts"), "// bundle\n");
+    writeFileSync(
+      join(dir, "dist", "package.json"),
+      JSON.stringify({
+        name: "crewhaus-compiled-bundle",
+        crewhaus: { specHash: "x", compiledWith: "0.9.0" },
+      }),
+    );
+    const file = join(base, "input.txt");
+    writeFileSync(file, "Summarise the quarterly report.");
+    const control = directControl({ env, cwd: dir });
+    const deps = {
+      env: { ...env, CREWHAUS_AGENT_TOOL: "Bash" },
+      cwd: dir,
+      control: () => control,
+      home: () => ({
+        startRunJob: async (_d: string, apiRun: ApiRunInput) => {
+          starts.push(apiRun);
+          return { ok: true as const, runId: "run_0000000000000001", pid: 1 };
+        },
+      }),
+    };
+    plant({ id: mintRunId(), state: "queued", cmd: mintId("cmd") });
+    const rowsBefore = ledgerRows().length;
+    for (const argv of [
+      ["create", dir, "--input-file", file],
+      ["create", dir, "--from", mintRunId()],
+      ["create", "--no-such-flag"],
+    ]) {
+      const out = await runRunsCommand(argv, deps);
+      expect(`${argv.join(" ")} ${out.exitCode}`).toBe(
+        `${argv.join(" ")} ${EXIT_FOR_ERROR.forbidden}`,
+      );
+      expect(out.lines[0]).toContain("a person starts a run");
+    }
+    expect(starts).toEqual([]);
+    expect(ledgerRows()).toHaveLength(rowsBefore);
+    // A read still answers.
+    expect((await runRunsCommand(["list", "--harness", dir], deps)).exitCode).toBe(0);
+  });
+
   test("refusals exit by their code", async () => {
     const file = join(base, "input.txt");
     writeFileSync(file, "x");
@@ -318,6 +430,44 @@ describe("crewhaus runs list, show and create", () => {
         `${flag.name} ${flag.takesValue === true ? "value" : "boolean"}`,
       );
     }
+  });
+});
+
+describe("crewhaus runs show: what a run's rows say", () => {
+  test("the parent from the running row when the newest leaves it out; a mark row moves no run", async () => {
+    const parent = mintRunId();
+    const runId = mintRunId();
+    plant({ id: runId, state: "running", parent, session: "sess_00000000000000aa" });
+    plant({ id: runId, state: "waiting-for-approval", decision: "appr_00000000000000ab" });
+    const shown = await runRunsCommand(["show", runId, "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    expect(shown.exitCode).toBe(0);
+    expect(JSON.parse(shown.lines.join("\n"))).toMatchObject({
+      id: runId,
+      state: "waiting-for-approval",
+      parent,
+    });
+    const text = await runRunsCommand(["show", runId, "--harness", dir], { env, cwd: dir });
+    expect(text.lines).toContain(`  parent ${parent}`);
+    plant({ id: runId, state: "succeeded" });
+    plant({ id: runId, mark: "sensitivity", peopleProjection: [`home/person/${mintId("psn")}`] });
+    const after = await runRunsCommand(["show", runId, "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    expect(JSON.parse(after.lines.join("\n"))["state"]).toBe("succeeded");
+    expect(JSON.stringify(after.lines)).not.toContain("peopleProjection");
+    const listed = await runRunsCommand(["list", "--harness", dir, "--json"], { env, cwd: dir });
+    expect(listed.lines.join("\n")).toContain("succeeded");
+    const odd = mintRunId();
+    plant({ id: odd, state: "running", parent: "x\u001b]0;y" });
+    const oddShown = await runRunsCommand(["show", odd, "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    expect("parent" in JSON.parse(oddShown.lines.join("\n"))).toBe(false);
   });
 });
 
@@ -385,5 +535,68 @@ describe("crewhaus run --input-file: the input record", () => {
     const unqueued = mintRunId();
     const stray = record(unqueued);
     expect(() => readRunInputRecord(stray, dir, envFor(unqueued))).toThrow("do not hand");
+  });
+});
+
+describe("a planted run row's controls print as escapes", () => {
+  test("runs list and runs show, as text and as --json", async () => {
+    const runId = mintRunId();
+    const first = {
+      id: runId,
+      state: `queued${PLANTED[0]}`,
+      trigger: { kind: `api${PLANTED[2]}` },
+      at: `2026-12-01${PLANTED[1]}`,
+      session: `sess${PLANTED[3]}${PLANTED[4]}`,
+    };
+    const last = {
+      id: runId,
+      state: `failed${PLANTED[5]}${PLANTED[6]}`,
+      trigger: { kind: `api${PLANTED[1]}${PLANTED[3]}` },
+      at: `2026-12-02${PLANTED[2]}`,
+      failureClass: `crash${PLANTED[0]}${PLANTED[4]}`,
+    };
+    plant(first);
+    plant(last);
+    const odd = `run_${PLANTED[0]}`;
+    plant({ id: odd, state: "queued" });
+
+    const listed = await runRunsCommand(["list", "--harness", dir], { env, cwd: dir });
+    const listText = listed.lines.join("\n");
+    expect(rawMarks(listText)).toEqual([...noneRaw]);
+    expect(listText).toContain("run_\\u001b]52;c;Y2xpcA==\\u0007");
+    expect(listText).toContain("failed\\u034f\\u{e0041}");
+    expect(listText).toContain("api\\u001b]0;pwned\\u0007\\u202e");
+
+    const shown = await runRunsCommand(["show", runId, "--harness", dir], { env, cwd: dir });
+    const showText = shown.lines.join("\n");
+    expect(rawMarks(showText)).toEqual([...noneRaw]);
+    expect(showText).toContain("session sess\\u202e\\u200b");
+    expect(showText).toContain("failed: crash\\u001b]52;c;Y2xpcA==\\u0007\\u200b");
+    expect(showText).toContain("first recorded 2026-12-01\\u001b]0;pwned\\u0007");
+
+    const listedJson = await runRunsCommand(["list", "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    const listJson = listedJson.lines.join("\n");
+    expect(rawMarks(listJson)).toEqual([...noneRaw]);
+    const views = JSON.parse(listJson) as Array<Record<string, unknown>>;
+    expect(views.map((v) => v["id"]).sort()).toEqual([odd, runId].sort());
+
+    const shownJson = await runRunsCommand(["show", runId, "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    const showJson = shownJson.lines.join("\n");
+    expect(rawMarks(showJson)).toEqual([...noneRaw]);
+    expect(JSON.parse(showJson)).toEqual({
+      id: runId,
+      state: last.state,
+      trigger: last.trigger.kind,
+      firstAt: first.at,
+      lastAt: last.at,
+      session: first.session,
+      failureClass: last.failureClass,
+    });
   });
 });

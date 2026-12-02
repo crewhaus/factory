@@ -14,8 +14,10 @@
  * are refused there (`Bash` and `RunCommand` stay outside what the floor
  * sees): as part of `.crewhaus/run` when a run starts in the spec's own
  * directory (as Home and the supervisor start one), and, for `crewhaus run`
- * and `crewhaus runs resume`, as the spec directory's `.crewhaus/run/spec`
- * when the spec lives elsewhere ({@link withRunSpecDir}), and for every agent
+ * and `crewhaus runs resume`, as part of the spec directory's whole
+ * `.crewhaus/run` (the spec's record, and the period ledger and intake state a
+ * declared `budget.period` keeps there) when the spec lives elsewhere
+ * ({@link withRunSpecDir}), and for every agent
  * an in-process eval, a change check or `crewhaus serve --mcp` starts, through
  * the loop's `specDir` ({@link runSpecDirOf}).
  * Only this boot step writes it; the spec commit helper never does, so no
@@ -121,8 +123,10 @@ function hasCommitLine(path: string): boolean {
 
 /**
  * Run `fn` with the spec's real directory as the run's spec directory, so the
- * spec's own record (`<spec dir>/.crewhaus/run/spec`) is on the runtime-state
- * floor for the whole run when the spec lives outside the working directory.
+ * spec directory's whole `.crewhaus/run` (the spec's record, and the period
+ * ledger and intake state a declared `budget.period` keeps there) is on the
+ * runtime-state floor for the whole run when the spec lives outside the working
+ * directory.
  */
 export function withRunSpecDir<T>(absSpec: string, fn: () => T): T {
   return runSpecDirScope.run(runSpecDirOf(absSpec), fn);

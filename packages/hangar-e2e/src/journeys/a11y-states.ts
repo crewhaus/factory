@@ -45,7 +45,10 @@ export type A11yFleet = {
   readonly expectedStatuses: readonly ExpectedStatus[];
 };
 
-/** A rich one-harness fleet wired to a fake Thredz that answers every panel. */
+/**
+ * A rich one-harness fleet wired to a fake Thredz that answers every panel, with its
+ * spending period used up, so the Overview's spending limit offers its raise.
+ */
 export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11yFleet> {
   const thredz = fakeThredz({ routes: THREDZ_PANEL_ROUTES });
   scope.defer(() => thredz.stop());
@@ -55,6 +58,9 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
     seed,
     shapes: ["cli"],
     rich: true,
+    budget: "exhausted",
+    // A canonical run with records, so the run inspector's views are swept.
+    inspect: true,
     specExtra: ["thredz:", "  api_key: $THREDZ_API_KEY", `  base_url: ${thredz.baseUrl}`].join(
       "\n",
     ),
@@ -348,7 +354,7 @@ export function screenStates(harness: RouteHarness): readonly ScreenState[] {
         await page.evaluate((hash) => {
           globalThis.location.hash = hash;
         }, `#/i/home/harness/${harness.id}`);
-        await waitFor(page, "aside.inspector h2, dialog.inspector[open] h2", "the inspector");
+        await waitFor(page, "aside.inspector h2, dialog.inspector-full[open] h2", "the inspector");
       },
     },
     {
@@ -362,9 +368,14 @@ export function screenStates(harness: RouteHarness): readonly ScreenState[] {
           },
           `#/i/${harness.id}/exec/${harness.runId ?? ""}`,
         );
-        await waitFor(page, "aside.inspector h2, dialog.inspector[open] h2", "the run's inspector");
+        await waitFor(
+          page,
+          "aside.inspector h2, dialog.inspector-full[open] h2",
+          "the run's inspector",
+        );
       },
     },
+    ...runInspectorStates(harness),
     {
       template: HARNESSES_ROUTE,
       state: "More open",
@@ -582,6 +593,17 @@ export function screenStates(harness: RouteHarness): readonly ScreenState[] {
       },
     });
   }
+  // The seeded period is used up: the Overview's spending limit offers its raise.
+  states.push({
+    template: "#/h/:id",
+    state: "budget raise form open",
+    route: h("#/h/:id"),
+    open: async (page) => {
+      await waitFor(page, "details.budget-raise-wrap > summary", "the raise for a used-up limit");
+      await page.locator("details.budget-raise-wrap > summary").click();
+      await waitFor(page, "details.budget-raise-wrap[open] form.budget-raise", "the raise form");
+    },
+  });
   // Last: they leave the tab signed out.
   states.push({
     template: SIGN_IN_TEMPLATE,
@@ -601,6 +623,58 @@ export function screenStates(harness: RouteHarness): readonly ScreenState[] {
     },
   });
   return states;
+}
+
+/**
+ * A canonical run's inspector with each of its views open: Summary, a step's "Why did
+ * this happen?" opened from the Timeline, Context used, Raw records, Play back and the
+ * Run again dialog. Only for a fleet seeded with runs that have records.
+ */
+function runInspectorStates(harness: RouteHarness): ScreenState[] {
+  const run = harness.inspectRunId;
+  if (run === undefined) return [];
+  const route = routeFor("#/h/:id/work/runs", harness);
+  const at =
+    (tab: string, ready: string, then?: (page: Page) => Promise<void>) => async (page: Page) => {
+      await page.evaluate((hash) => {
+        globalThis.location.hash = hash;
+      }, `#/i/${harness.id}/run/${run}?inspect-tab=${tab}`);
+      await waitFor(page, `[role="tabpanel"] ${ready}`, `the run inspector's ${tab}`);
+      await settle(page, `inspector ${tab}`);
+      if (then !== undefined) await then(page);
+    };
+  const state = (name: string, open: (page: Page) => Promise<void>): ScreenState => ({
+    template: "#/h/:id/work/runs",
+    state: `run inspector ${name}`,
+    route,
+    open,
+  });
+  return [
+    state("summary", at("summary", ".it-summary .it-actions")),
+    state(
+      "why from the timeline",
+      at("timeline", ".it-entry .it-why", async (page) => {
+        await page.locator(".it-entry .it-why").first().click();
+        await waitFor(page, '[role="tabpanel"] .it-why-section', "a step's Why");
+      }),
+    ),
+    state("context used", at("context", ".it-call")),
+    state("raw records", at("raw", ".it-raw-line")),
+    state(
+      "play back",
+      at("timeline", ".it-entry", async (page) => {
+        await page.getByRole("button", { name: "Play back", exact: true }).first().click();
+        await waitFor(page, ".it-playback-list li", "Play back's steps");
+      }),
+    ),
+    state(
+      "run again dialog",
+      at("summary", ".it-run-again button", async (page) => {
+        await page.locator(".it-run-again button").first().click();
+        await waitFor(page, "dialog[open] .it-equivalents", "the Run again dialog");
+      }),
+    ),
+  ];
 }
 
 /** Store exactly these Readability choices (the rest default) and reload,

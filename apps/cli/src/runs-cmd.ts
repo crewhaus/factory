@@ -5,6 +5,9 @@
  * parked cli session or run, as it always has, and settles a paused graph run when it names
  * one (`./graph-resume`). `inspect` explains a run from its records
  * (`./runs-inspect`).
+ *
+ * `create` starts a run a person asked for, so it refuses when the command was started by
+ * an agent's tool (`CREWHAUS_AGENT_TOOL` set), before it reads a flag.
  */
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
@@ -14,7 +17,10 @@ import {
   EXIT_FOR_ERROR,
   type ErrorCode,
   GRAPH_RUN_ID_RE,
+  QUEUE_FOR_DEFAULT,
+  QUEUE_FOR_MAX_MS,
   mintRunId,
+  queueForMs,
 } from "@crewhaus/control-contract";
 import { readPage, runsLedger } from "@crewhaus/control-records";
 import {
@@ -22,12 +28,14 @@ import {
   type RunHome,
   type RunPlan,
   ensureHarnessIdentity,
-  rerunInputOf,
+  planRerun,
+  planRetry,
   runAdapterFor,
   runRefOf,
 } from "@crewhaus/control-service";
 import { createControlClient } from "@crewhaus/gateway-protocol/control-client";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
+import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
   type DaemonCommandOptions,
   controlTargetFor,
@@ -38,6 +46,7 @@ import {
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
 import { runGraphResume } from "./graph-resume";
+import { escapeControls, exitLines, jsonOut } from "./printable";
 import { RunsError } from "./runs";
 import { runRunsInspect } from "./runs-inspect";
 import type { CliFamily } from "./verbs";
@@ -51,7 +60,14 @@ export const CLI_FAMILY = {
     show: { flags: { harness: "value", json: "boolean" } },
 
     create: {
-      flags: { "input-file": "value", from: "value", admission: "value", json: "boolean" },
+      flags: {
+        "input-file": "value",
+        from: "value",
+        admission: "value",
+        "on-interrupt": "value",
+        "queue-for": "value",
+        json: "boolean",
+      },
     },
 
     cancel: { flags: { harness: "value", json: "boolean" } },
@@ -94,7 +110,7 @@ export const CLI_FAMILY = {
       },
     },
 
-    // A later change adds `retry` here.
+    retry: { flags: { harness: "value", json: "boolean" } },
   },
 } as const satisfies CliFamily;
 
@@ -115,8 +131,10 @@ export type RunsOutput = { readonly lines: readonly string[]; readonly exitCode:
 const USAGE = [
   "usage: crewhaus runs list [--harness <h>] [--limit n] [--json]",
   "       crewhaus runs show <run> [--harness <h>] [--json]",
-  "       crewhaus runs create <harness> --input-file <path> | --from <run> [--admission reject|queue] [--json]",
+  "       crewhaus runs create <harness> --input-file <path> | --from <run> [--admission reject|queue]",
+  "                            [--on-interrupt ask|retry-once] [--queue-for <30m|6h|2d>] [--json]",
   "       crewhaus runs cancel <run> [--harness <h>] [--json]",
+  "       crewhaus runs retry <run> [--harness <h>] [--json]",
   "       crewhaus runs resume <session|run> [--spec <path>] [--prompt <text>] [--ignore-pause] …",
   "       crewhaus runs resume <grun_…> --decision approve|reject|<words> [--checkpoint <ckpt_…>] [--harness <h>]",
   "       crewhaus runs inspect <run|session> [--run <run>] [--timeline key|full | --why <step> |",
@@ -124,7 +142,10 @@ const USAGE = [
   "  A harness's runs, newest first, and the run commands. <h> is a harness id or its",
   "  directory; without it, the current directory. `create` reads the input from a plain",
   "  text file, or with --from starts a run again with that run's recorded request.",
-  "  `cancel` of a run parked on a decision withdraws what it waits on.",
+  "  `cancel` of a run parked on a decision withdraws what it waits on. `retry` starts an",
+  "  interrupted or failed run again with its recorded request, once.",
+  "  --on-interrupt retry-once lets Home retry the run once if it is interrupted;",
+  "  --queue-for sets how long a queued run may wait (24h by default, at most 7d).",
   "  `resume <grun_…>` settles a graph run paused for a decision: it runs on once.",
   "  `inspect` explains a run from its records and writes nothing.",
 ];
@@ -183,7 +204,10 @@ function newestRuns(harnessDir: string): Array<Readonly<Record<string, unknown>>
     const page = readPage(ledger, { limit: 1000, ...(before !== undefined ? { before } : {}) });
     for (const item of page.items) {
       const id = item.record["id"];
-      if (typeof id !== "string" || seen.has(id)) continue;
+      // A stateless row (a run's sensitivity mark) moves no run.
+      if (typeof id !== "string" || seen.has(id) || typeof item.record["state"] !== "string") {
+        continue;
+      }
       seen.add(id);
       out.push(item.record);
     }
@@ -208,8 +232,12 @@ function rowsOfRun(harnessDir: string, runId: string): Array<Readonly<Record<str
 /** A run as these verbs show it: ids, states, what started it and when. Content-free. */
 function viewOf(rows: ReadonlyArray<Readonly<Record<string, unknown>>>): Record<string, unknown> {
   const first = rows[0] ?? {};
-  const last = rows.at(-1) ?? {};
+  // The newest row with a state: a stateless mark row moves no run.
+  const last = rows.findLast((row) => typeof row["state"] === "string") ?? rows.at(-1) ?? {};
   const session = rows.map((row) => row["session"]).find((value) => typeof value === "string");
+  const parent = rows
+    .map((row) => row["parent"])
+    .find((value) => typeof value === "string" && CANONICAL_RUN_ID_RE.test(value));
   const trigger = (last["trigger"] ?? first["trigger"]) as { kind?: unknown } | undefined;
   return {
     id: last["id"],
@@ -218,16 +246,23 @@ function viewOf(rows: ReadonlyArray<Readonly<Record<string, unknown>>>): Record<
     ...(typeof first["at"] === "string" ? { firstAt: first["at"] } : {}),
     ...(typeof last["at"] === "string" ? { lastAt: last["at"] } : {}),
     ...(typeof session === "string" ? { session } : {}),
+    ...(typeof parent === "string" ? { parent } : {}),
     ...(typeof last["failureClass"] === "string" ? { failureClass: last["failureClass"] } : {}),
   };
 }
 
+/** One field of a view as a line shows it, its display controls escaped. */
+function shown(value: unknown): string {
+  return escapeControls(String(value));
+}
+
+/** A run's one line. Each field is escaped before it is padded, so columns count what shows. */
 function lineOf(view: Record<string, unknown>): string {
   return [
-    String(view["id"]),
-    String(view["state"]).padEnd(20),
-    String(view["trigger"] ?? "-").padEnd(8),
-    String(view["lastAt"] ?? ""),
+    shown(view["id"]),
+    shown(view["state"]).padEnd(20),
+    shown(view["trigger"] ?? "-").padEnd(8),
+    shown(view["lastAt"] ?? ""),
   ].join("  ");
 }
 
@@ -236,7 +271,7 @@ const refusalExit = (code: ErrorCode): number => EXIT_FOR_ERROR[code] ?? 1;
 /** Run a planned command through the control service; its receipt, or the refusal. */
 async function carryOut<T>(
   control: ControlService,
-  kind: "runs.create" | "runs.cancel",
+  kind: "runs.create" | "runs.cancel" | "runs.retry",
   harnessDir: string,
   target: string,
   plan: RunPlan<T>,
@@ -367,8 +402,30 @@ export async function runRunsCommand(
   }
   if (argv.includes("--help") || argv.includes("-h")) return { lines: USAGE, exitCode: 0 };
   const verb = sub as Sub;
+  if (verb === "create") {
+    const agentTool = (deps.env ?? process.env)[AGENT_TOOL_ENV];
+    if (agentTool !== undefined && agentTool !== "") {
+      return {
+        lines: ["runs create: this command was started by an agent's tool; a person starts a run"],
+        exitCode: EXIT_FOR_ERROR.forbidden,
+      };
+    }
+  }
   const args = flagsOf(verb, argv.slice(1));
   if (verb === "inspect") return runRunsInspect(args, deps);
+  const output = await ledgerCommand(verb, args, deps);
+  return { lines: exitLines(output.lines, args.json), exitCode: output.exitCode };
+}
+
+/**
+ * `runs list|show|create|cancel`. Its lines pass {@link exitLines} in
+ * {@link runRunsCommand}, so what a ledger row holds prints with its controls escaped.
+ */
+async function ledgerCommand(
+  verb: Exclude<Sub, "inspect">,
+  args: ReturnType<typeof flagsOf>,
+  deps: RunsDeps,
+): Promise<RunsOutput> {
   const opts = optionsOf(deps);
   const control = (): ControlService => deps.control?.() ?? directControl(opts);
   const home = deps.home ?? cliRunHome(opts, deps.now);
@@ -386,7 +443,7 @@ export async function runRunsCommand(
     const views = newest
       .slice(0, limit)
       .map((row) => viewOf(rowsOfRun(harness.dir, String(row["id"]))));
-    if (args.json) return { lines: [JSON.stringify(views, null, 2)], exitCode: 0 };
+    if (args.json) return { lines: [jsonOut(views)], exitCode: 0 };
     if (views.length === 0)
       return { lines: ["No runs are recorded for this harness yet."], exitCode: 0 };
     return {
@@ -415,15 +472,14 @@ export async function runRunsCommand(
       };
     }
     const view = viewOf(rows);
-    if (args.json) return { lines: [JSON.stringify(view, null, 2)], exitCode: 0 };
+    if (args.json) return { lines: [jsonOut(view)], exitCode: 0 };
     return {
       lines: [
         lineOf(view),
-        ...(view["firstAt"] !== undefined ? [`  first recorded ${String(view["firstAt"])}`] : []),
-        ...(view["session"] !== undefined ? [`  session ${String(view["session"])}`] : []),
-        ...(view["failureClass"] !== undefined
-          ? [`  failed: ${String(view["failureClass"])}`]
-          : []),
+        ...(view["firstAt"] !== undefined ? [`  first recorded ${shown(view["firstAt"])}`] : []),
+        ...(view["session"] !== undefined ? [`  session ${shown(view["session"])}`] : []),
+        ...(view["parent"] !== undefined ? [`  parent ${shown(view["parent"])}`] : []),
+        ...(view["failureClass"] !== undefined ? [`  failed: ${shown(view["failureClass"])}`] : []),
       ],
       exitCode: 0,
     };
@@ -459,23 +515,50 @@ export async function runRunsCommand(
         exitCode: EXIT_FOR_ERROR.invalid,
       };
     }
+    const onInterrupt = args.values["on-interrupt"];
+    if (onInterrupt !== undefined && onInterrupt !== "ask" && onInterrupt !== "retry-once") {
+      return {
+        lines: ["runs create: --on-interrupt is ask or retry-once"],
+        exitCode: EXIT_FOR_ERROR.invalid,
+      };
+    }
+    const queueFor = args.values["queue-for"];
+    if (queueFor !== undefined) {
+      const ms = queueForMs(queueFor);
+      if (!Number.isFinite(ms) || ms > QUEUE_FOR_MAX_MS) {
+        return {
+          lines: ["runs create: --queue-for is a duration like 30m, 6h or 2d, at most 7d"],
+          exitCode: EXIT_FOR_ERROR.invalid,
+        };
+      }
+      if (admission !== "queue") {
+        return {
+          lines: ["runs create: --queue-for applies only with --admission queue"],
+          exitCode: EXIT_FOR_ERROR.invalid,
+        };
+      }
+    }
+    const nowMs = deps.now?.() ?? Date.now();
+    const queuedUntil =
+      admission === "queue"
+        ? new Date(nowMs + queueForMs(queueFor ?? QUEUE_FOR_DEFAULT)).toISOString()
+        : undefined;
     const harness = harnessOf(deps, args.positional[0]);
     let input: string;
     if (from !== undefined) {
-      if (rowsOfRun(harness.dir, from).length === 0) {
-        return {
-          lines: [`runs create: no run ${from} in ${harness.dir}`],
-          exitCode: EXIT_FOR_ERROR.not_found,
-        };
-      }
-      // The recorded request, read whole: never a masked view.
-      const rerun = rerunInputOf(harness.dir, from, {
+      // The recorded request, read whole: never a masked view. The same path Home takes.
+      const rerun = planRerun(harness.dir, from, {
+        mode: "create-from",
         envVars: readHarnessEnvFiles(harness.dir).vars,
-        now: deps.now?.() ?? Date.now(),
+        now: nowMs,
       });
       if (!rerun.ok) {
         return {
-          lines: [`runs create: ${rerun.refusal.message}`],
+          lines: [
+            rerun.refusal.code === "not_found"
+              ? `runs create: no run ${from} in ${harness.dir}`
+              : `runs create: ${rerun.refusal.message}`,
+          ],
           exitCode: refusalExit(rerun.refusal.code),
         };
       }
@@ -494,15 +577,21 @@ export async function runRunsCommand(
       input,
       admission,
       ...(from !== undefined ? { attemptOf: from } : {}),
+      ...(onInterrupt === "retry-once" ? { onInterrupt } : {}),
+      ...(queuedUntil !== undefined ? { queuedUntil } : {}),
       home: home(harness.dir),
     });
+    const extra = {
+      ...(onInterrupt !== undefined ? { onInterrupt } : {}),
+      ...(queueFor !== undefined ? { queueFor } : {}),
+    };
     const done = await carryOut(
       control(),
       "runs.create",
       harness.dir,
       runRefOf(id, runId),
       plan,
-      from !== undefined ? { from, admission } : { input, admission },
+      from !== undefined ? { from, admission, ...extra } : { input, admission, ...extra },
     );
     if (!done.ok) {
       return {
@@ -516,9 +605,7 @@ export async function runRunsCommand(
     const value = done.value;
     if (args.json) {
       return {
-        lines: [
-          JSON.stringify({ run: value?.run ?? { id: runId }, receipt: done.receipt }, null, 2),
-        ],
+        lines: [jsonOut({ run: value?.run ?? { id: runId }, receipt: done.receipt })],
         exitCode: 0,
       };
     }
@@ -540,6 +627,8 @@ export async function runRunsCommand(
       exitCode: 0,
     };
   }
+
+  if (verb === "retry") return runsRetry(args, deps, opts, control, home);
 
   // cancel
   const runId = args.positional[0];
@@ -568,8 +657,7 @@ export async function runRunsCommand(
       exitCode: refusalExit(done.code),
     };
   }
-  if (args.json)
-    return { lines: [JSON.stringify({ receipt: done.receipt }, null, 2)], exitCode: 0 };
+  if (args.json) return { lines: [jsonOut({ receipt: done.receipt })], exitCode: 0 };
   if (done.receipt.state !== "succeeded") {
     return {
       lines: [
@@ -581,6 +669,91 @@ export async function runRunsCommand(
     };
   }
   return { lines: [`run ${runId} cancelled`, `  receipt ${done.receipt.id}`], exitCode: 0 };
+}
+
+/**
+ * `runs retry <run>`: start an interrupted or failed run again with its recorded request,
+ * once, through the same planner Home uses. Exits 53 when the run cannot be retried or was
+ * already retried (naming the attempt), 56 when there is no such run.
+ */
+async function runsRetry(
+  args: ReturnType<typeof flagsOf>,
+  deps: RunsDeps,
+  opts: ReturnType<typeof optionsOf>,
+  control: () => ControlService,
+  home: (harnessDir: string) => RunHome,
+): Promise<RunsOutput> {
+  const runId = args.positional[0];
+  if (runId === undefined || !CANONICAL_RUN_ID_RE.test(runId)) {
+    return {
+      lines: ["runs retry: name a run, run_ and 26 characters"],
+      exitCode: EXIT_FOR_ERROR.invalid,
+    };
+  }
+  const harness = harnessOf(deps, args.values["harness"]);
+  const id = harnessIdOf(harness.dir, opts) ?? ensureIdentity(harness.dir);
+  const newRunId = mintRunId();
+  const plan = await planRetry({
+    harnessDir: harness.dir,
+    harness: id,
+    target: harness.target,
+    runId,
+    newRunId,
+    envVars: readHarnessEnvFiles(harness.dir).vars,
+    now: deps.now?.() ?? Date.now(),
+    home: home(harness.dir),
+  });
+  if (!plan.ok && plan.refusal.code === "not_found") {
+    return {
+      lines: [`runs retry: no run ${runId} in ${harness.dir}`],
+      exitCode: EXIT_FOR_ERROR.not_found,
+    };
+  }
+  const done = await carryOut(control(), "runs.retry", harness.dir, runRefOf(id, runId), plan);
+  if (!done.ok) {
+    return {
+      lines: [
+        `runs retry: ${done.message}`,
+        ...(done.verb !== undefined ? [`  try: ${done.verb}`] : []),
+      ],
+      exitCode: refusalExit(done.code),
+    };
+  }
+  const value = done.value;
+  if (value?.attempt !== undefined || done.receipt.state === "rejected") {
+    return {
+      lines: [
+        `runs retry: ${runId} was already retried${value?.attempt !== undefined ? ` as ${value.attempt}` : ""}`,
+        `  receipt ${done.receipt.id}`,
+      ],
+      exitCode: EXIT_FOR_ERROR.conflict,
+    };
+  }
+  if (args.json) {
+    return {
+      lines: [
+        JSON.stringify({ run: value?.run ?? { id: newRunId }, receipt: done.receipt }, null, 2),
+      ],
+      exitCode: 0,
+    };
+  }
+  if (done.receipt.state !== "succeeded") {
+    return {
+      lines: [
+        `runs retry: run ${newRunId} was not started${value?.problem !== undefined ? `: ${value.problem}` : ""}`,
+        `  receipt ${done.receipt.id}`,
+      ],
+      exitCode: EXIT_FOR_ERROR.unavailable,
+    };
+  }
+  return {
+    lines: [
+      `run ${newRunId} started, retrying ${runId}`,
+      ...(value?.warnings ?? []).map((w) => `  note: ${w}`),
+      `  receipt ${done.receipt.id}`,
+    ],
+    exitCode: 0,
+  };
 }
 
 function ensureIdentity(harnessDir: string): string {

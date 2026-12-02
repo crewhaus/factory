@@ -212,7 +212,7 @@ const CORE_ROWS = [
     "/api/v1/runs/{run}/events",
     "h.read",
     "none",
-    "streamQuery",
+    "runStreamQuery",
     "eventFrame",
   ],
   [
@@ -404,7 +404,7 @@ const CORE_ROWS = [
     "/api/v1/access/grants/{grt}/revoke",
     "home.access.manage",
     "workspace",
-    "emptyRequest",
+    "revokeRequest",
     "commandAccepted",
   ],
   [
@@ -413,7 +413,7 @@ const CORE_ROWS = [
     "/api/v1/access/tokens/{crd}/revoke",
     "home.access.manage",
     "workspace",
-    "emptyRequest",
+    "revokeRequest",
     "commandAccepted",
   ],
   [
@@ -431,8 +431,26 @@ const CORE_ROWS = [
     "/api/v1/access/devices/{dev}/revoke",
     "home.access.manage",
     "workspace",
-    "emptyRequest",
+    "revokeRequest",
     "commandAccepted",
+  ],
+  [
+    "access.members.remove",
+    "POST",
+    "/api/v1/access/members/{prn}/remove",
+    "home.access.manage",
+    "workspace",
+    "memberRemoveRequest",
+    "memberRemoved",
+  ],
+  [
+    "access.revocations.preview",
+    "POST",
+    "/api/v1/access/revocations/preview",
+    "home.access.manage",
+    "none",
+    "revocationPreviewRequest",
+    "revocationPreview",
   ],
   [
     "access.scopedTokens.mint",
@@ -556,6 +574,7 @@ const CORE_KIND_PERMISSIONS = {
   "access.tokens.revoke": "home.access.manage",
   "access.links.revoke": "home.access.manage",
   "access.devices.revoke": "home.access.manage",
+  "access.members.remove": "home.access.manage",
   "auth.acceptInvite": "public",
   "auth.device.decide": "authenticated",
 } as const;
@@ -563,11 +582,11 @@ const CORE_KIND_PERMISSIONS = {
 describe("the table holds together", () => {
   test("no rule is broken", () => {
     expect(checkOperations(OPERATIONS, ENV)).toEqual([]);
-    expect(OPERATIONS.length).toBeGreaterThanOrEqual(64);
+    expect(OPERATIONS.length).toBeGreaterThanOrEqual(66);
   });
 
-  test("the core has exactly 64 rows, and rollback is not one of them", () => {
-    expect(CORE).toHaveLength(64);
+  test("the core has exactly 66 rows, and rollback is not one of them", () => {
+    expect(CORE).toHaveLength(66);
     expect(CORE.some((op) => op.id === "deployments.rollback")).toBe(false);
   });
 
@@ -780,7 +799,7 @@ describe("rows, pinned", () => {
       op.response,
     ]);
     expect(actual).toEqual(CORE_ROWS.map((cells) => [...cells]));
-    expect(actual).toHaveLength(64);
+    expect(actual).toHaveLength(66);
   });
 
   test("each core command kind's permission, written apart from its row", () => {
@@ -788,7 +807,7 @@ describe("rows, pinned", () => {
       CORE_MODULE.commandKinds.map((kind) => [kind.id, kind.permission]),
     );
     expect(actual).toEqual(CORE_KIND_PERMISSIONS);
-    expect(Object.keys(actual)).toHaveLength(29);
+    expect(Object.keys(actual)).toHaveLength(30);
   });
 
   test("permissions where the cell is not a member", () => {
@@ -826,6 +845,7 @@ describe("rows, pinned", () => {
       op.noReceiptReason,
     ]);
     expect(reasons).toEqual([
+      ["access.revocations.preview", "a preview reads and writes nothing"],
       ["access.scopedTokens.mint", "stateless"],
       ["auth.session", "authentication, not a command"],
       ["auth.exchange", "authentication, not a command"],
@@ -848,6 +868,7 @@ describe("rows, pinned", () => {
       "access.tokens.revoke",
       "access.links.revoke",
       "access.devices.revoke",
+      "access.members.remove",
       "auth.acceptInvite",
       "auth.device.decide",
     ]);
@@ -979,6 +1000,8 @@ describe("rows, pinned", () => {
       ["access.grants.revoke", "access revoke {grt}"],
       ["access.tokens.revoke", "access revoke {crd}"],
       ["access.links.revoke", "access unlink {lnk}"],
+      ["access.members.remove", "access revoke --member {prn}"],
+      ["access.revocations.preview", "access revoke {revocationTarget} --dry-run"],
     ]);
     // A code is a secret and a twin is shown on screen, so approving a device has none.
     for (const id of ["auth.device.lookup", "auth.device.decide"]) {
@@ -1022,11 +1045,12 @@ describe("rows, pinned", () => {
         "access.tokens.revoke",
         "access.links.revoke",
         "access.devices.revoke",
+        "access.members.remove",
       ].sort(),
     );
     const receipted = CORE.filter((op) => op.receipt !== "none");
-    expect(receipted).toHaveLength(29);
-    expect(CORE_MODULE.commandKinds).toHaveLength(29);
+    expect(receipted).toHaveLength(30);
+    expect(CORE_MODULE.commandKinds).toHaveLength(30);
     expect(CORE_MODULE.commandKinds.every((kind) => kind.effect === "local")).toBe(true);
   });
 
@@ -1060,6 +1084,7 @@ describe("path params", () => {
         "h",
         "inv",
         "lnk",
+        "prn",
         "ref",
         "rule",
         "run",
@@ -1250,13 +1275,18 @@ describe("the creation area's rows", () => {
 });
 
 describe("a scoped read names its act and its object", () => {
-  test("the run event stream is the one v1 row a scoped token reads, as run.events.read on {run}", () => {
+  test("a run's result and its event stream are the v1 rows a scoped token reads, each on {run}", () => {
     expect(badScopedOperations(OPERATIONS)).toEqual([]);
     const scoped = OPERATIONS.filter((op) => op.scopedAct !== undefined);
-    expect(scoped.map((op) => `${op.id}=${op.scopedAct}`)).toEqual(["runs.events=run.events.read"]);
-    const events = OPERATIONS.find((op) => op.id === "runs.events") as OperationRow;
-    expect(events.ref).toEqual({ kind: "run", param: "run" });
-    expect(events.path.includes(`{${events.ref?.param}}`)).toBe(true);
+    expect(scoped.map((op) => `${op.id}=${op.scopedAct}`)).toEqual([
+      "runs.result=run.result.read",
+      "runs.events=run.events.read",
+    ]);
+    for (const id of ["runs.result", "runs.events"]) {
+      const row = OPERATIONS.find((op) => op.id === id) as OperationRow;
+      expect(row.ref).toEqual({ kind: "run", param: "run" });
+      expect(row.path.includes(`{${row.ref?.param}}`)).toBe(true);
+    }
   });
 
   test("a scoped row that is not a GET, names no object, or names an act not in the list is refused", () => {

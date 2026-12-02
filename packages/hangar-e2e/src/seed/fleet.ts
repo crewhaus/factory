@@ -12,6 +12,11 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "
 import { join } from "node:path";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { append, controlPaths, harnessLedger, runsLedger } from "@crewhaus/control-records";
+import {
+  type BudgetPeriodDef,
+  openBudgetLedger,
+  readBudgetState,
+} from "@crewhaus/control-records/budget";
 import { feedbackRecord, logLine, makeFixtureHarness } from "@crewhaus/hangar-server";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createMemoryStore } from "@crewhaus/memory-store";
@@ -20,6 +25,7 @@ import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { loadConsoleGrammar } from "../console-routes";
 import { sandboxEnv } from "../system";
+import { type InspectSeed, seedInspect } from "./inspect";
 
 /**
  * Script that must stay text wherever the console shows outside content, and a
@@ -54,7 +60,51 @@ export type SeedFleetOptions = {
    * journey's fleet is unchanged.
    */
   readonly rich?: boolean;
+  /**
+   * `"exhausted"`: give every harness a monthly spending period in a named zone
+   * ({@link EXHAUSTED_BUDGET_SPEC}) and spend it past its limit through the real
+   * period ledger, so the Overview shows its used-up card and the raise form. Off by
+   * default: without it nothing budget-related is written.
+   */
+  readonly budget?: "exhausted";
+  /**
+   * Plant runs with records the run inspector reads (`./inspect.ts`): a finished run
+   * with its checks, a channel run, gaps of each kind, and an eval sample with a proof
+   * check. Off by default, so every other journey's fleet is unchanged.
+   */
+  readonly inspect?: boolean;
 };
+
+/** The spending period the `budget: "exhausted"` seed declares, as spec YAML. */
+export const EXHAUSTED_BUDGET_SPEC =
+  "budget:\n  usd: 5\n  period: {every: month, usd: 1, timezone: Pacific/Auckland}";
+/** The same period as the ledger reads it. */
+export const EXHAUSTED_BUDGET_DEF: BudgetPeriodDef = {
+  every: "month",
+  usdMicros: 1_000_000,
+  timezone: "Pacific/Auckland",
+};
+
+/**
+ * Spend the seeded period past its limit through the real ledger, at the seed's clock
+ * and with a fixed holder, so the bytes are the same every time: one reservation
+ * settled above the limit, then one refused, which writes `budget-state.json`.
+ */
+async function seedExhaustedBudget(harnessDir: string, now: number): Promise<void> {
+  const ledger = openBudgetLedger(harnessDir, EXHAUSTED_BUDGET_DEF, {
+    now: () => now,
+    host: "seed-host",
+    pid: 4242,
+    probe: { isAlive: () => false, startTimeMs: () => undefined },
+  });
+  const first = await ledger.reserve({ id: "rsv_seed_spent", usdMicros: 10 });
+  if (!first.admit) throw new Error("the seeded budget refused its first reservation");
+  await ledger.settle({ id: "rsv_seed_spent", usdMicros: 2 * EXHAUSTED_BUDGET_DEF.usdMicros });
+  const refused = await ledger.reserve({ id: "rsv_seed_refused", usdMicros: 10 });
+  if (refused.admit || readBudgetState(harnessDir).state !== "present") {
+    throw new Error("the seeded budget is not used up");
+  }
+}
 
 /** The tools the rich seed's approvals ask for, in order. */
 export const RICH_APPROVAL_TOOLS = ["Bash", "SendMessage", "Fetch"] as const;
@@ -80,6 +130,10 @@ export type SeededHarness = {
   readonly reviewId: string | null;
   /** A work item's id, deterministic; every seed writes it as a proposal through the work store. */
   readonly workItem: string;
+  /** The inspect seed's main run, a canonical run with records; absent without it. */
+  readonly inspectRunId?: string;
+  /** Every run the inspect seed planted; absent without it. */
+  readonly inspect?: InspectSeed;
 };
 
 const DAY_MS = 86_400_000;
@@ -217,7 +271,7 @@ export async function seedFleet(dir: string, opts: SeedFleetOptions): Promise<Fl
       specName,
       target,
       model,
-      ...(opts.specExtra !== undefined ? { specExtra: opts.specExtra } : {}),
+      ...specExtraOf(opts),
       // Built from parts: a test value that only ever reaches loopback fakes.
       envLines: [
         `ANTHROPIC_API_KEY=${["sk", "ant", "seed", hexFor(opts.seed, target, "key")].join("-")}`,
@@ -276,6 +330,8 @@ export async function seedFleet(dir: string, opts: SeedFleetOptions): Promise<Fl
       focus: `${untrusted("Ship the first version.")}\n`,
       goals: `goals:\n  - ${JSON.stringify(untrusted("Answer every question."))}\n`,
     });
+
+    if (opts.budget === "exhausted") await seedExhaustedBudget(harnessDir, opts.now);
 
     if (rich !== null) {
       // One run that failed signing in, through the run ledger's own writer, so the
@@ -375,6 +431,10 @@ export async function seedFleet(dir: string, opts: SeedFleetOptions): Promise<Fl
     if (memories.length !== 1 || memories[0]?.entry.id !== memoryId) {
       throw new Error(`the memory store did not read back the seeded entry for ${specName}`);
     }
+    const inspect =
+      opts.inspect === true
+        ? await seedInspect(harnessDir, { seed: opts.seed, target, specName, now: opts.now })
+        : undefined;
 
     // Two proposals with their case, in every harness, so the Work view always has a row
     // that links to an item page, and the item page has another item to move it above.
@@ -440,10 +500,20 @@ export async function seedFleet(dir: string, opts: SeedFleetOptions): Promise<Fl
       approvalIds: rich?.approvalIds ?? [],
       reviewId: rich?.reviewId ?? null,
       workItem,
+      ...(inspect !== undefined ? { inspectRunId: inspect.main, inspect } : {}),
     });
   }
 
   return { dir, registryRoot, env, harnesses };
+}
+
+/** The caller's spec lines and the seeded period's, as one `specExtra`, or none. */
+function specExtraOf(opts: SeedFleetOptions): { specExtra?: string } {
+  const parts = [
+    ...(opts.specExtra !== undefined ? [opts.specExtra] : []),
+    ...(opts.budget === "exhausted" ? [EXHAUSTED_BUDGET_SPEC] : []),
+  ];
+  return parts.length > 0 ? { specExtra: parts.join("\n") } : {};
 }
 
 function walk(dir: string, prefix: string, out: string[]): void {

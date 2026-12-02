@@ -337,20 +337,20 @@ describe("loadCommands — builtin + user + project roots (PR 12)", () => {
   });
 });
 
-describe("loadCommands — error wrapping (SlashCommandError)", () => {
+describe("loadCommands — a command file that cannot be loaded", () => {
   afterEach(() => {
     restoreRealFs();
   });
 
-  test("a readFileSync failure is wrapped in a SlashCommandError", async () => {
+  test("an unreadable command file is named in one warning and every other command still loads", async () => {
     await withTempCwd(
       (cwd) => {
         writeCommand(cwd, "boom", "body");
+        writeCommand(cwd, "fine", "Explain $ARGUMENTS.");
       },
       async (cwd) => {
         const mdFile = join(cwd, ".crewhaus", "commands", "boom.md");
-        // statSync passes (real file), but the read fails — exercises the
-        // readFileSync catch and the SlashCommandError constructor.
+        // statSync passes (real file), but the read fails.
         mock.module("node:fs", () => ({
           ...REAL_FS,
           readFileSync: (p: Parameters<typeof realReadFileSync>[0], ...rest: unknown[]) => {
@@ -362,16 +362,39 @@ describe("loadCommands — error wrapping (SlashCommandError)", () => {
           },
         }));
 
-        const err = await loadCommands({ cwd, homeDir: EMPTY_HOME }).then(
-          () => null,
-          (e) => e,
-        );
-        expect(err).toBeInstanceOf(SlashCommandError);
-        expect((err as SlashCommandError).name).toBe("SlashCommandError");
-        expect((err as Error).message).toContain("failed to read");
-        expect((err as Error).message).toContain("EACCES");
-        // The original error is threaded through as `cause`.
-        expect((err as SlashCommandError).cause).toBeInstanceOf(Error);
+        const warnings: string[] = [];
+        const cmds = await loadCommands({
+          cwd,
+          homeDir: EMPTY_HOME,
+          warn: (line) => warnings.push(line),
+        });
+        expect([...cmds.keys()]).toEqual(["fine"]);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toContain(mdFile);
+        expect(warnings[0]).toContain("failed to read");
+        expect(warnings[0]).toContain("EACCES");
+        expect(warnings[0]).toContain("that command was not loaded");
+      },
+    );
+  });
+
+  test("a command whose frontmatter is not YAML loads its body beside every other command", async () => {
+    await withTempCwd(
+      (cwd) => {
+        writeCommand(cwd, "odd", "---\ndescription: [unclosed\n---\nOdd body.");
+        writeCommand(cwd, "fine", "Explain $ARGUMENTS.");
+      },
+      async (cwd) => {
+        const warnings: string[] = [];
+        const cmds = await loadCommands({
+          cwd,
+          homeDir: EMPTY_HOME,
+          warn: (line) => warnings.push(line),
+        });
+        expect([...cmds.keys()].sort()).toEqual(["fine", "odd"]);
+        expect(cmds.get("odd")?.body).toBe("Odd body.");
+        expect(cmds.get("odd")?.description).toBeUndefined();
+        expect(warnings).toEqual([]);
       },
     );
   });

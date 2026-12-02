@@ -41,9 +41,9 @@ describe("#/device", () => {
     expect(DEVICE_APPROVE_VERB).toBe("crewhaus access approve <code>");
   });
 
-  test("the code field is labelled, takes a one-time code, and says what it takes", () => {
+  test("the code field is labelled, is never filled by the browser, and says what it takes", () => {
     expect(SOURCE).toContain('el("label", { for: "device-code"');
-    expect(SOURCE).toContain('autocomplete: "one-time-code"');
+    expect(SOURCE).toContain('autocomplete: "off"');
     expect(SOURCE).toContain('"aria-describedby": "device-code-help"');
     for (const words of ["Look up", "Allow this sign-in", "Deny"])
       expect(SOURCE).toContain(`text: "${words}"`);
@@ -365,6 +365,12 @@ describe("#/device, rendered", () => {
     expect(page.heading.textContent).toBe("A sign-in is waiting");
   });
 
+  test("the code field never asks the browser for a one-time code", () => {
+    const page = mount();
+    expect(page.input.getAttribute("autocomplete")).toBe("off");
+    expect(page.input.getAttribute("autocomplete")).not.toBe("one-time-code");
+  });
+
   test("the code field starts empty whatever the address says", () => {
     const saved = g["location"];
     g["location"] = { hash: "#/device?code=BCDF-GHJK" };
@@ -418,10 +424,19 @@ describe("#/device, rendered", () => {
     expect(reported.root.textContent).toContain(
       "Asked through your proxy, which reports 198.51.100.7, 2m ago.",
     );
+    expect(reported.root.textContent).not.toContain("Any program on this computer");
     fakeBody.textContent = "";
     lookedUpBody = { ...LOOKED_UP, requestedFrom: { via: "home" } };
     const own = await lookedUp(() => Response.json({}));
-    expect(own.root.textContent).toContain("Asked on this Home's own computer, 2m ago.");
+    expect(own.root.textContent).toContain(
+      "Asked on this Home's own computer, 2m ago. Any program on this computer can ask from here, agents included.",
+    );
+    fakeBody.textContent = "";
+    lookedUpBody = { ...LOOKED_UP, requestedFrom: { via: "direct", address: "127.0.0.1" } };
+    const loopback = await lookedUp(() => Response.json({}));
+    expect(loopback.root.textContent).toContain(
+      "Asked from 127.0.0.1, 2m ago. Any program on this computer can ask from here, agents included.",
+    );
     fakeBody.textContent = "";
     lookedUpBody = { ...LOOKED_UP, clientName: undefined, requestedFrom: { via: "direct" } };
     const bare = await lookedUp(() => Response.json({}));

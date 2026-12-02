@@ -25,6 +25,7 @@
  */
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
+import { escapeControls } from "./printable";
 
 /**
  * F5 — sanitise an mcp_servers KEY into a single safe filename segment before it
@@ -294,7 +295,8 @@ export function quarantineNotice(server: string, reason: string): string {
 
 // -------- report rendering --------
 
-/** Render the per-server health table lines for `crewhaus mcp doctor`. */
+/** Render the per-server health table lines for `crewhaus mcp doctor`. A server name
+ *  prints with its display controls escaped. */
 export function formatHealthReport(health: ReadonlyArray<McpServerHealth>): string[] {
   if (health.length === 0) {
     return ["no MCP call history yet — run the agent against its MCP servers first"];
@@ -303,7 +305,7 @@ export function formatHealthReport(health: ReadonlyArray<McpServerHealth>): stri
   for (const h of health) {
     const mark = h.chronic ? "✗" : h.errorRate > 0 ? "~" : "✓";
     lines.push(
-      `  ${mark} ${h.server}: ${h.calls} call(s), ${(h.errorRate * 100).toFixed(1)}% errors, ` +
+      `  ${mark} ${escapeControls(h.server)}: ${h.calls} call(s), ${(h.errorRate * 100).toFixed(1)}% errors, ` +
         `p50 ${Math.round(h.p50Ms)}ms / p95 ${Math.round(h.p95Ms)}ms, max error streak ${h.maxErrorStreak}` +
         `${h.chronic ? " — CHRONIC (quarantine candidate)" : ""}`,
     );
@@ -311,14 +313,16 @@ export function formatHealthReport(health: ReadonlyArray<McpServerHealth>): stri
   return lines;
 }
 
-/** Render the drift lines for one server. Empty array when no drift. */
+/** Render the drift lines for one server. Empty array when no drift. Server and tool
+ *  names print with their display controls escaped. */
 export function formatDriftReport(server: string, drift: McpDrift): string[] {
   if (driftIsEmpty(drift)) return [];
-  const lines: string[] = [`  drift on "${server}":`];
-  if (drift.added.length > 0) lines.push(`    + added: ${drift.added.join(", ")}`);
-  if (drift.removed.length > 0) lines.push(`    - removed: ${drift.removed.join(", ")}`);
+  const names = (list: readonly string[]): string => list.map(escapeControls).join(", ");
+  const lines: string[] = [`  drift on "${escapeControls(server)}":`];
+  if (drift.added.length > 0) lines.push(`    + added: ${names(drift.added)}`);
+  if (drift.removed.length > 0) lines.push(`    - removed: ${names(drift.removed)}`);
   if (drift.schemaChanged.length > 0) {
-    lines.push(`    ~ schema-changed: ${drift.schemaChanged.join(", ")}`);
+    lines.push(`    ~ schema-changed: ${names(drift.schemaChanged)}`);
   }
   return lines;
 }

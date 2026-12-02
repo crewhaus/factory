@@ -721,7 +721,7 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
             gate: (gateOptions) =>
               runPreflightGate({
                 harnessDir,
-                env: mergedSpawnEnv(options.env, harnessDir).env,
+                env: mergedSpawnEnv(options.env, harnessDir, target).env,
                 ...gateOptions,
               }),
           }),
@@ -828,7 +828,7 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
               runPreflightGate({
                 harnessDir,
                 // The env the spawn will really see (chain UNDER process env).
-                env: mergedSpawnEnv(options.env, harnessDir).env,
+                env: mergedSpawnEnv(options.env, harnessDir, target).env,
                 ...gateOptions,
               }),
           }),

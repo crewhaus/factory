@@ -6,8 +6,8 @@
  *   connection (and any proxy) awake.
  * - Every frame is `id: <cursor>`, `event: <type>`, `data: <envelope>`. Its `id` is a
  *   cursor a client resumes from with no duplicate. Each frame passes the stream's people
- *   exit, then the dispatch masker with the scrubber the router chose (`scrub` is
- *   required).
+ *   exit, then the dispatch masker (`readyForMask`, then `maskDeep`) with the scrubber the
+ *   router chose (`scrub` is required).
  * - A cap of frames or of time ends the stream with `stream.pause {reason, resumeFrom}`,
  *   never with a terminal event: a client that reconnects from `resumeFrom` gets the next
  *   frame. A session that ends closes it with `auth.expired`, and a session or a re-check
@@ -22,7 +22,7 @@
  */
 import type { EventEnvelope, EventType } from "@crewhaus/control-contract";
 import { PEOPLE_SENSITIVITY, type RequestAccess, withholdPeople } from "../access";
-import { type TextScrubber, maskDeep } from "../mask";
+import { type TextScrubber, maskDeep, readyForMask } from "../mask";
 import { MAX_SSE_FRAMES, SSE_HEADERS, SSE_HEARTBEAT_MS } from "../runs";
 
 /** One frame, before the people exit and the masker. */
@@ -186,7 +186,7 @@ export function v1EventStream(options: V1StreamOptions): Response {
       };
 
       const send = (frame: StreamFrame): boolean => {
-        const masked = maskDeep(frame.data, options.scrub);
+        const masked = maskDeep(readyForMask(frame.data, options.scrub), options.scrub);
         return write(`id: ${frame.id}\nevent: ${frame.event}\ndata: ${JSON.stringify(masked)}\n\n`);
       };
 

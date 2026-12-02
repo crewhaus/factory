@@ -186,7 +186,8 @@ export type AdvisorInputs = {
   readonly procState: string | null;
   /** The pending approvals, or `null` when they could not be read (nothing is raised). */
   readonly pendingApprovals: PendingApprovalsInput | null;
-  readonly budget: { readonly declaredUsd: number | null; readonly spentUsd: number };
+  /** `spentUsd` is `null` when spend is unknown (the sessions folder is unreachable). */
+  readonly budget: { readonly declaredUsd: number | null; readonly spentUsd: number | null };
   readonly adviceProposals: number;
   readonly overdueDreams: readonly string[];
   // ---- 0.6.0 — the hybrid-routing signals ---------------------------------
@@ -194,8 +195,11 @@ export type AdvisorInputs = {
   readonly routing: RoutingInputs | null;
   /** Folded from the session logs' durable routing lines. */
   readonly routeStats: RouteStatsInput;
-  /** Priced spend by role, from the SAME cost fold the budget item reads. */
-  readonly roleSpend: RoleSpendInput;
+  /**
+   * Priced spend by role, from the SAME cost fold the budget item reads;
+   * `null` when spend is unknown (the sessions folder is unreachable).
+   */
+  readonly roleSpend: RoleSpendInput | null;
   /** Models named anywhere in the spec that carry a compiled-in sunset date. */
   readonly sunsets: readonly SunsetInput[];
   /** Registry pins the running (or compiled) bundle was NOT built from. */
@@ -466,8 +470,9 @@ export function deriveAdvisorItems(
   }
 
   // --- is it spending safely ----------------------------------------------
+  // Unknown spend opens no budget item: it is neither near a limit nor none.
   const { declaredUsd, spentUsd } = inputs.budget;
-  if (declaredUsd !== null && declaredUsd > 0) {
+  if (spentUsd !== null && declaredUsd !== null && declaredUsd > 0) {
     const ratio = spentUsd / declaredUsd;
     if (ratio >= 1) {
       open({
@@ -495,7 +500,7 @@ export function deriveAdvisorItems(
         action: linkAction("Open costs"),
       });
     }
-  } else if (spentUsd > 0) {
+  } else if (spentUsd !== null && spentUsd > 0) {
     open({
       id: "budget-absent",
       severity: "suggestion",
@@ -672,10 +677,12 @@ export function deriveAdvisorItems(
     }
   }
 
-  const spendTotal = inputs.roleSpend.totalUsdMicros;
-  if (spendTotal > 0) {
+  // Unknown spend has no judge share to measure.
+  const roleSpend = inputs.roleSpend;
+  const spendTotal = roleSpend?.totalUsdMicros ?? 0;
+  if (roleSpend !== null && spendTotal > 0) {
     let auxiliary = 0;
-    for (const role of JUDGE_ROLES) auxiliary += inputs.roleSpend.byRole[role] ?? 0;
+    for (const role of JUDGE_ROLES) auxiliary += roleSpend.byRole[role] ?? 0;
     const share = auxiliary / spendTotal;
     if (share > JUDGE_SPEND_SHARE) {
       open({

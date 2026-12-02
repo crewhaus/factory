@@ -1,14 +1,16 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readPage, runsLedger } from "@crewhaus/control-records";
+import { foldBudget, readBudgetState } from "@crewhaus/control-records/budget";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { createSessionStore } from "@crewhaus/session-store";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { loadConsoleGrammar } from "../console-routes";
 import {
+  EXHAUSTED_BUDGET_DEF,
   MARKUP_PAYLOAD,
   RICH_APPROVAL_TOOLS,
   RICH_SPEC_VERSION,
@@ -16,6 +18,7 @@ import {
   digestTree,
   seedFleet,
 } from "../seed/fleet";
+import { HIDDEN_MEMORY_CANARY } from "../seed/inspect";
 import {
   childEnv,
   crewhausArgv,
@@ -151,6 +154,121 @@ describe("seedFleet", () => {
       const plainCrewhaus = join(plain.harnesses[0]?.dir ?? "", ".crewhaus");
       expect(readFileSync(join(plainCrewhaus, articlePath), "utf8")).not.toContain("__e2eSentinel");
     });
+  });
+});
+
+describe('with budget: "exhausted"', () => {
+  test("is byte-stable, and its period is used up in its declared zone", async () => {
+    const dir = tempDir();
+    const opts = { seed: "s", now: NOW, shapes: ["cli"], budget: "exhausted" } as const;
+    const first = digestFleet(await seedFleet(dir, opts));
+    rmSync(dir, { recursive: true, force: true });
+    const fleet = await seedFleet(dir, opts);
+    expect(digestFleet(fleet)).toEqual(first);
+    const [harness] = fleet.harnesses;
+    if (harness === undefined) throw new Error("no harness");
+    const fold = foldBudget(harness.dir, EXHAUSTED_BUDGET_DEF, NOW);
+    expect(fold.exhausted).toBe(true);
+    expect(fold.timezone).toBe("Pacific/Auckland");
+    expect(fold.spentUsdMicros).toBeGreaterThan(fold.capUsdMicros);
+    const state = readBudgetState(harness.dir);
+    expect(state.state).toBe("present");
+    if (state.state === "present") {
+      expect(state.record.periodId).toBe(fold.periodId);
+      expect(state.record.timezone).toBe("Pacific/Auckland");
+    }
+    const spec = readFileSync(join(harness.dir, "crewhaus.yaml"), "utf8");
+    expect(spec.match(/^budget:/gm)).toHaveLength(1);
+    expect(spec).toContain("timezone: Pacific/Auckland");
+  });
+
+  test("joins the caller's spec lines, and the plain seed writes nothing budget-related", async () => {
+    const joined = await seedFleet(tempDir(), {
+      seed: "s",
+      now: NOW,
+      shapes: ["cli"],
+      budget: "exhausted",
+      specExtra: "thredz:\n  base_url: http://127.0.0.1:1",
+    });
+    const joinedSpec = readFileSync(join(joined.harnesses[0]?.dir ?? "", "crewhaus.yaml"), "utf8");
+    expect(joinedSpec).toContain("thredz:");
+    expect(joinedSpec.match(/^budget:/gm)).toHaveLength(1);
+
+    const plain = await seedFleet(tempDir(), { seed: "s", now: NOW, shapes: ["cli"] });
+    const dir = plain.harnesses[0]?.dir ?? "";
+    expect(readBudgetState(dir).state).toBe("absent");
+    expect(existsSync(join(dir, ".crewhaus", "run", "control", "budget"))).toBe(false);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).not.toContain("budget:");
+  });
+});
+
+describe("with inspect: true", () => {
+  test("is deterministic, and the plain seed is unchanged by it", async () => {
+    const dir = tempDir();
+    const seeded = await seedFleet(dir, { seed: "s", now: NOW, shapes: ["cli"], inspect: true });
+    const first = digestFleet(seeded);
+    const ids = seeded.harnesses[0]?.inspect;
+    rmSync(dir, { recursive: true, force: true });
+    const again = await seedFleet(dir, { seed: "s", now: NOW, shapes: ["cli"], inspect: true });
+    expect(digestFleet(again)).toEqual(first);
+    expect(again.harnesses[0]?.inspect).toEqual(ids);
+    rmSync(dir, { recursive: true, force: true });
+    const plain = await seedFleet(dir, { seed: "s", now: NOW, shapes: ["cli"] });
+    expect(digestFleet(plain)["cli"]).not.toBe(first["cli"]);
+    expect(plain.harnesses[0]?.inspectRunId).toBeUndefined();
+    rmSync(dir, { recursive: true, force: true });
+    // The plain seed's bytes are the same with the option off as before it existed.
+    const off = await seedFleet(dir, { seed: "s", now: NOW, shapes: ["cli"], inspect: false });
+    expect(digestFleet(off)).toEqual(digestFleet(plain));
+  });
+
+  test("plants canonical runs with records, rows naming each, and the hidden memory on disk", async () => {
+    const fleet = await seedFleet(tempDir(), {
+      seed: "s",
+      now: NOW,
+      shapes: ["cli"],
+      inspect: true,
+    });
+    const [harness] = fleet.harnesses;
+    const seeded = harness?.inspect;
+    if (harness === undefined || seeded === undefined) throw new Error("no inspect seed");
+    expect(harness.inspectRunId).toBe(seeded.main);
+    const runs = [
+      seeded.main,
+      seeded.channel,
+      seeded.recordsOff,
+      seeded.evicted,
+      seeded.killed,
+      seeded.pruned,
+      seeded.eval,
+    ];
+    for (const run of runs) expect(run).toMatch(/^run_[0-9a-hjkmnp-tv-z]{26}$/);
+    expect(new Set(runs).size).toBe(runs.length);
+    const rows = readPage(runsLedger(harness.dir), { limit: 1000 }).items.map(
+      (item) => item.record,
+    );
+    for (const run of runs) expect(rows.some((row) => row["id"] === run)).toBe(true);
+    // The main run is the newest written, so Overview lists it first.
+    expect(rows[0]?.["id"]).toBe(seeded.main);
+    const sessions = join(harness.dir, ".crewhaus", "sessions");
+    const mainLog = readFileSync(
+      join(
+        sessions,
+        `${rows.find((r) => r["id"] === seeded.main && typeof r["session"] === "string")?.["session"]}.jsonl`,
+      ),
+      "utf8",
+    );
+    expect(mainLog).toContain('"kind":"run_stamp"');
+    expect(mainLog).toContain(seeded.hiddenMemoryId);
+    expect(mainLog).not.toContain(HIDDEN_MEMORY_CANARY);
+    const memories = readFileSync(
+      join(harness.dir, ".crewhaus", "memories", `${harness.specName}.jsonl`),
+      "utf8",
+    );
+    expect(memories).toContain(HIDDEN_MEMORY_CANARY);
+    expect(readFileSync(join(sessions, `${seeded.legacySession}.json`), "utf8")).toContain(
+      seeded.legacySession,
+    );
   });
 });
 

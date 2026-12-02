@@ -8,7 +8,9 @@ import {
   renderControlStart,
   renderControlTimer,
   renderScheduleLanes,
+  renderScheduleWakeHandlers,
   scheduleNextDueAtExpr,
+  wakeScheduleLiteral,
 } from "@crewhaus/gateway-protocol/control-codegen";
 import { escapeJsonString } from "@crewhaus/infra-utils";
 import {
@@ -437,30 +439,6 @@ const REQUIRE_QUEUE_ENV_FN = `function requireQueueEnv(name: string, hint: strin
   return v;
 }`;
 
-/**
- * Loop contract 0.4 (Batch F) — render the `IrSchedule` as a
- * durable-execution `WakeSchedule` object literal (the IR MINUS
- * `instructions`, which the worker enqueues as a job on each wake). Numeric
- * fields are ms-normalized at lower time, so JSON.stringify is valid,
- * byte-stable JS. Shared verbatim with target-channel-bot — keep in sync.
- */
-function wakeScheduleLiteral(schedule: IrSchedule): string {
-  const literal =
-    schedule.kind === "cron"
-      ? {
-          kind: "cron" as const,
-          cron: schedule.cron,
-          ...(schedule.timezone !== undefined ? { timezone: schedule.timezone } : {}),
-          ...(schedule.jitterMs !== undefined ? { jitterMs: schedule.jitterMs } : {}),
-        }
-      : {
-          kind: "interval" as const,
-          everyMs: schedule.everyMs,
-          ...(schedule.jitterMs !== undefined ? { jitterMs: schedule.jitterMs } : {}),
-        };
-  return JSON.stringify(literal);
-}
-
 /** A one-line human description of a schedule for the boot log. Shared
  *  verbatim with target-channel-bot — keep in sync. */
 function describeSchedule(schedule: IrSchedule): string {
@@ -641,9 +619,7 @@ ${renderControlLane({
   ownsSession: false,
   body: scheduleTickBody("__scheduleInstructions", "__scheduleTick"),
 })}  const __schedule = armSchedule(__scheduleSpec, {
-    onWake: async () => {
-      await __scheduleLane.tick();
-    },
+${renderScheduleWakeHandlers({ schedule: ir.schedule, laneVar: "__scheduleLane", indent: "    " })}
     onError: (err) => emit({ kind: "scheduled_wake_error", error: (err as Error).message ?? String(err) }),
   });
   emit({ kind: "schedule_armed", schedule: ${escapeJsonString(describeSchedule(ir.schedule))} });

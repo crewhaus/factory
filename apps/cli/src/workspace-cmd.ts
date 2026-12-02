@@ -29,6 +29,7 @@ import {
 } from "@crewhaus/tool-work/workspace";
 import { type DaemonCommandOptions, resolveHarness } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
 const COMMON = { harness: "value", json: "boolean" } as const;
@@ -158,6 +159,16 @@ export async function runWorkspaceCommand(
   argv: readonly string[],
   deps: WorkspaceCmdDeps = {},
 ): Promise<WorkspaceOutput> {
+  const out = await workspaceCommandLines(argv, deps);
+  // Every line, a record's own text included, reaches the terminal through
+  // terminalSafe: no control, bidirectional-text or invisible character.
+  return { ...out, lines: out.lines.map(terminalSafe) };
+}
+
+async function workspaceCommandLines(
+  argv: readonly string[],
+  deps: WorkspaceCmdDeps,
+): Promise<WorkspaceOutput> {
   const sub = argv[0];
   if (sub === undefined || sub === "--help" || sub === "-h") return { lines: USAGE, exitCode: 0 };
   if (!Object.hasOwn(CLI_FAMILY.sub, sub)) {
@@ -192,7 +203,7 @@ function runVerb(verb: Sub, rest: readonly string[], deps: WorkspaceCmdDeps): Wo
       throw new Refused("workspace list: unexpected argument", "invalid");
     }
     const items = workspaceSummaries(dir, bindings !== undefined ? { bindings } : {});
-    if (json) return { lines: [JSON.stringify({ items }, null, 2)], exitCode: 0 };
+    if (json) return { lines: [jsonOut({ items })], exitCode: 0 };
     if (items.length === 0) {
       return {
         lines: [
@@ -242,6 +253,6 @@ function runVerb(verb: Sub, rest: readonly string[], deps: WorkspaceCmdDeps): Wo
       "not_found",
     );
   }
-  if (json) return { lines: [JSON.stringify({ workspace: view }, null, 2)], exitCode: 0 };
+  if (json) return { lines: [jsonOut({ workspace: view })], exitCode: 0 };
   return { lines: showLines(view).map(terminalSafe), exitCode: 0 };
 }

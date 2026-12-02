@@ -1,8 +1,3 @@
-/**
- * The core's zod schemas, one per shape. Requests are strict: an unknown field is
- * refused. Responses pass unknown fields through, because they only ever gain
- * fields. `type-checks.ts` holds each schema to its type in the main entry.
- */
 import { z } from "zod";
 import {
   APPROVAL_ID_RE,
@@ -20,6 +15,7 @@ import {
   EMPTY_REASONS,
   ENVIRONMENT_NAME_RE,
   ERROR_CODES,
+  EVENT_ID_RE,
   type EventType,
   HARNESS_DISPLAY_STATES,
   HARNESS_ID_RE,
@@ -35,6 +31,7 @@ import {
   REF_MAX_LENGTH,
   ROLES,
   RUN_CAUSE_KINDS,
+  RUN_STREAM_VIEWS,
   type RunState,
   SCOPED_ACTS,
   SESSION_ID_RE,
@@ -54,9 +51,16 @@ import {
   isPermission,
   isRef,
   isStoredActor,
+  isStreamCursor,
   parseLinkSubject,
   parseResumeScope,
 } from "../index.js";
+/**
+ * The core's zod schemas, one per shape. Requests are strict: an unknown field is
+ * refused. Responses pass unknown fields through, because they only ever gain
+ * fields. `type-checks.ts` holds each schema to its type in the main entry.
+ */
+import { QUEUE_FOR_MAX_MS, QUEUE_FOR_RE, queueForMs } from "../queue-for.js";
 
 /** `z.enum` over one of the contract's frozen lists. */
 function oneOf<const T extends readonly [string, ...string[]]>(list: T) {
@@ -103,6 +107,12 @@ export const refString = z.string().refine(isRef, "expected a ref");
 export const storedActor = z.string().refine(isStoredActor, "expected a stored actor");
 
 export const cursorString = z.string().refine(isCursor, "expected a cursor");
+
+/**
+ * A stream frame's id and a stream's resume point: a sealed cursor (a run's, an
+ * execution's or a harness's stream) or a plain one (Home's stream).
+ */
+export const streamCursorString = z.string().refine(isStreamCursor, "expected a stream cursor");
 
 const timestamp = z
   .string()
@@ -217,7 +227,21 @@ export const listQuery = z
   })
   .strict();
 
-export const streamQuery = z.object({ after: cursorString.optional() }).strict();
+export const streamQuery = z.object({ after: streamCursorString.optional() }).strict();
+
+/** A run stream's query: where to resume, and which of `RUN_STREAM_VIEWS` to read. */
+export const runStreamQuery = z
+  .object({
+    after: streamCursorString.optional(),
+    view: z
+      .string()
+      .refine(
+        (name) => RUN_STREAM_VIEWS.some((view) => view.name === name),
+        "expected a run stream view",
+      )
+      .optional(),
+  })
+  .strict();
 
 // ---------------------------------------------------------------------------
 // Runs and receipts
@@ -240,6 +264,7 @@ export const trigger = z
     workItem: workItemId.optional(),
     synthetic: z.literal(true).optional(),
     source: triggerSource.optional(),
+    catchUp: z.object({ missed: count }).passthrough().optional(),
   })
   .passthrough();
 
@@ -261,6 +286,8 @@ export const run = z
     continues: z.string().optional(),
     continuedIn: z.string().optional(),
     attemptOf: z.string().optional(),
+    onInterrupt: z.enum(["ask", "retry-once"]).optional(),
+    queuedUntil: timestamp.optional(),
     resumeScope: resumeScope.optional(),
     mode: z.string().optional(),
     subjectRef: subjectDigest.optional(),
@@ -272,6 +299,9 @@ export const run = z
     cause: runCause.optional(),
     by: storedActor.optional(),
     tenant: z.string().min(1).optional(),
+    // What the run read, as sensitivity marks: never served (`RUN_SENSITIVITY_FIELDS`).
+    peopleProjection: z.array(refString).optional(),
+    restrictedEvidence: z.array(refString).optional(),
   })
   .passthrough();
 
@@ -283,6 +313,7 @@ export const commandReceipt = z
     target: refString,
     actor: storedActor,
     credentialRef: credentialId.optional(),
+    sessionRef: credentialId.optional(),
     via: oneOf(RECEIPT_VIA),
     dedupeRef: z.string().optional(),
     fingerprint: z.string(),
@@ -359,6 +390,14 @@ export const runCreateRequest = z
     admission: z.enum(["reject", "queue"]).default("reject"),
     // A work item of this harness (`<hrn>/work/<wi>` or a bare `wi_` id), or one to create.
     work: z.union([refString, workItemId, workCreateSpec]).optional(),
+    // What happens when the run is interrupted: ask a person (default), or retry it once.
+    onInterrupt: z.enum(["ask", "retry-once"]).optional(),
+    // How long a queued run may wait before it is cancelled: at most 7d, 24h by default.
+    queueFor: z
+      .string()
+      .regex(QUEUE_FOR_RE, "queueFor is a duration like 30m, 6h or 2d")
+      .refine((value) => queueForMs(value) <= QUEUE_FOR_MAX_MS, "queueFor is at most 7d")
+      .optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -369,7 +408,17 @@ export const runCreateRequest = z
         message: "name the run's input or the run to start again (from), not both",
       });
     }
+    if (value.queueFor !== undefined && value.admission !== "queue") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["queueFor"],
+        message: 'queueFor applies only with admission: "queue"',
+      });
+    }
   });
+
+/** A run's own retry: optionally the state the caller saw it in. */
+export const runRetryRequest = z.object({ expect: runState.optional() }).strict();
 
 export const runCreated = z.object({ run, receipt: commandReceipt }).passthrough();
 
@@ -927,6 +976,61 @@ export const inviteAccepted = z.union([
 
 export const signedOut = z.object({ signedOut: z.literal(true) }).passthrough();
 
+/** Revoking a grant, a token or a device, and removing a member: also stop runs it started. */
+export const revokeRequest = z.object({ stopRunning: z.boolean().optional() }).strict();
+
+export const memberRemoveRequest = z.object({ stopRunning: z.boolean().optional() }).strict();
+
+/** What a revocation would settle: a grant, invite or token id, or a member or service. */
+export const revocationPreviewRequest = z
+  .object({ target: z.string().regex(/^(?:grt|inv|crd|prn)_[0-9a-z]{1,64}$/) })
+  .strict();
+
+const harnessRun = z.object({ harness: harnessId, run: z.string().min(1) }).passthrough();
+const harnessRule = z.object({ harness: harnessId, rule: z.string().min(1) }).passthrough();
+
+export const revocationPreview = z
+  .object({
+    queuedRuns: count,
+    acceptedCommands: count,
+    unusedGrants: count,
+    deviceRequests: count,
+    runningRuns: z.array(harnessRun),
+    standingRules: z.array(harnessRule),
+    unknown: z.array(harnessId),
+  })
+  .passthrough();
+
+export const revocationSettled = z
+  .object({
+    queuedRuns: count,
+    acceptedCommands: count,
+    unusedGrants: count,
+    runningRuns: count,
+    stoppedRuns: count,
+    standingRules: count,
+    unknown: count,
+  })
+  .passthrough();
+
+export const memberRemoved = z
+  .object({
+    principal: principalId,
+    revoked: z
+      .object({
+        grants: count,
+        tokens: count,
+        links: count,
+        invites: count,
+        devices: count,
+        sessions: count,
+      })
+      .passthrough(),
+    settled: revocationSettled,
+    receipt: commandReceipt,
+  })
+  .passthrough();
+
 export const authChallenge = z.object({ nonce: z.string(), expiresAt: timestamp }).passthrough();
 
 export const authSessionRequest = z
@@ -959,14 +1063,23 @@ export const authRefreshRequest = z.object({ seal }).strict();
 
 /**
  * What a device names itself on the page that allows it: a short label, never authority.
- * It holds no control or format character (bidi and invisible ones among them) and no
- * line or paragraph separator, so it reads as what it is.
+ * It holds no control or format character (bidi and invisible ones among them), no line or
+ * paragraph separator, no space but U+0020 and never two of those in a row, no surrogate,
+ * private-use or unassigned code point, and at least one letter or digit once the blank
+ * letters that render as nothing (U+3164, U+115F, U+1160, U+FFA0, U+2800) are set aside,
+ * so it reads as what it is.
  */
 const clientName = z
   .string()
   .min(1)
   .max(64)
-  .regex(/^[^\p{Cc}\p{Cf}\u2028\u2029]+$/u);
+  .regex(/^[^\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\u2028\u2029]+$/u)
+  // Every white space but U+0020 (each \p{Zs} among them), and two spaces in a row.
+  .refine((name) => !/[^\S\u0020]|\u0020\u0020/u.test(name), "one plain space at a time")
+  .refine(
+    (name) => /[\p{L}\p{N}]/u.test(name.replace(/[\u3164\u115f\u1160\uffa0\u2800]/g, "")),
+    "a letter or a digit",
+  );
 
 export const deviceStartRequest = z
   .object({ seal, clientName: clientName.optional(), readOnly: z.boolean().optional() })
@@ -1026,7 +1139,8 @@ export const deviceDecideRequest = z
 export const eventEnvelope = z
   .object({
     v: z.literal(1),
-    id: cursorString,
+    id: streamCursorString,
+    eid: z.string().regex(EVENT_ID_RE).optional(),
     type: z.custom<EventType>(isEventType, "unknown event type"),
     at: timestamp,
     ingestedAt: timestamp,
@@ -1051,7 +1165,7 @@ export const eventEnvelope = z
 
 export const eventFrame = z
   .object({
-    id: cursorString,
+    id: streamCursorString,
     event: z.custom<EventType>(isEventType, "unknown event type"),
     data: eventEnvelope,
   })
@@ -1144,6 +1258,7 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   commandId,
   credentialId,
   cursorString,
+  streamCursorString,
   decisionId,
   deploymentId,
   deviceId,
@@ -1219,11 +1334,17 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   me,
   member,
   memberList,
+  memberRemoveRequest,
+  memberRemoved,
   noBody,
   pauseRequest,
   refResolved,
   retireRequest,
   retireResponse,
+  revocationPreview,
+  revocationPreviewRequest,
+  revocationSettled,
+  revokeRequest,
   ruleCreateRequest,
   ruleList,
   run,
@@ -1231,6 +1352,7 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   runCost,
   runCreateRequest,
   runCreated,
+  runRetryRequest,
   runList,
   runResult,
   scopedTokenMintRequest,
@@ -1239,6 +1361,7 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   signedOut,
   standingRule,
   streamQuery,
+  runStreamQuery,
   tokenIssued,
   tokenList,
   tokenMintRequest,

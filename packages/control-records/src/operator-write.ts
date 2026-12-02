@@ -37,7 +37,17 @@ export type OperatorChange = {
 
 export type OperatorWrite =
   | { readonly ok: true; readonly record: OperatorRecord }
-  | { readonly ok: false; readonly reason: string };
+  | { readonly ok: false; readonly reason: string }
+  /** `unless` answered a reason on the record as it was under the lock: nothing was written. */
+  | { readonly ok: false; readonly skipped: true; readonly reason: string };
+
+export type OperatorWriteOptions = {
+  /**
+   * Asked on the record as it is under the lock, fresh, before anything is written: a
+   * reason writes nothing and answers `{ok: false, skipped: true, reason}`.
+   */
+  readonly unless?: (current: OperatorRecord | undefined) => string | undefined;
+};
 
 function unreadable(rel: string, read: Extract<OperatorRead, { state: "unreadable" }>): string {
   return `${rel} can't be read (${read.reason}), so it was left as it is; repair or remove it by hand`;
@@ -60,13 +70,15 @@ function unknownFields(harnessDir: string, rel: string): Record<string, unknown>
  * Write `.crewhaus/run/control/operator.json`: under the control lock, from a fresh read
  * (never the one-second cache), atomically (`0600`, the control directory `0700`), never
  * through a link. Then the default reader is refreshed, so every door in this process
- * answers the new record at once.
+ * answers the new record at once. `unless`, when given, decides on that fresh read whether
+ * to write at all, inside the same lock.
  *
  * First consumers: control-service's operator controls and `recordDesired`.
  */
 export async function writeOperatorRecord(
   harnessDir: string,
   change: OperatorChange,
+  options: OperatorWriteOptions = {},
 ): Promise<OperatorWrite> {
   const paths = controlPaths(harnessDir);
   const rel = paths.operatorFile;
@@ -82,6 +94,8 @@ export async function writeOperatorRecord(
       async (): Promise<OperatorWrite> => {
         const read = readOperatorRecord.refresh(harnessDir);
         if (read.state === "unreadable") return { ok: false, reason: unreadable(rel, read) };
+        const skip = options.unless?.(read.state === "present" ? read.record : undefined);
+        if (skip !== undefined) return { ok: false, skipped: true, reason: skip };
         const base: OperatorRecord =
           read.state === "present"
             ? read.record

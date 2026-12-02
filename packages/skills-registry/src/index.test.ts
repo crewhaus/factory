@@ -236,17 +236,26 @@ describe("discoverSkills", () => {
     );
   });
 
-  test("malformed SKILL.md in a discovered dir surfaces SkillParseError", async () => {
+  test("a malformed SKILL.md is named in one warning and every other skill still loads", async () => {
     await withTempHomeAndCwd(
       ({ cwd }) => {
         const dir = join(cwd, ".crewhaus", "skills", "broken");
         mkdirSync(dir, { recursive: true });
         writeFileSync(join(dir, "SKILL.md"), "---\nname: broken\n---\nno description");
+        writeSkill(cwd, "good", "name: good\ndescription: Work with PDF files", "body");
       },
       async ({ home, cwd }) => {
-        await expect(discoverSkills({ cwd, homeDir: home })).rejects.toBeInstanceOf(
-          SkillParseError,
-        );
+        const warnings: string[] = [];
+        const skills = await discoverSkills({
+          cwd,
+          homeDir: home,
+          warn: (line) => warnings.push(line),
+        });
+        expect(skills.map((s) => s.name)).toEqual(["good"]);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toContain(join(cwd, ".crewhaus", "skills", "broken", "SKILL.md"));
+        expect(warnings[0]).toContain("failed to parse");
+        expect(warnings[0]).toContain("that skill was not loaded");
       },
     );
   });

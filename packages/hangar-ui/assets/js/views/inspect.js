@@ -1,5 +1,5 @@
 /**
- * Inspect — the browsers that make "inspect ALL captured data" literally
+ * Files — the browsers that make "inspect ALL captured data" literally
  * true: scope-audit, the prompt-cache rotation record, logs, skills,
  * commands, preferences, settings.json, knowledge.json, identity.json,
  * meta.json and environments.json — plus a generic raw browser for anything
@@ -202,13 +202,13 @@ function indexCard(view, openStore, openRaw) {
 
   const card = el("section", { class: "card ov-wide" }, [
     el("h3", { class: "card-title" }, [
-      el("span", { text: "Inspect" }),
+      el("span", { text: "Files" }),
       dot(present > 0 ? "ok" : "off", `${present} of ${stores.length} stores written`),
       el("span", { class: "muted card-sub", text: String(view.root ?? ".crewhaus") }),
     ]),
     stores.length === 0
       ? emptyState(
-          typeof view.note === "string" ? view.note : "No inspectable stores yet",
+          typeof view.note === "string" ? view.note : "No stored files yet",
           typeof view.verb === "string" ? view.verb : null,
         )
       : scrollRegion("Stores", [

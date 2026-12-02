@@ -211,7 +211,13 @@ const CARDS = {
     severity: "quiet",
     title: "Cost so far",
     badge: str(e.modelId) ?? str(e.model) ?? undefined,
-    meta: fmtMicros(e.costUsdMicros),
+    // A call with no price carries a placeholder $0: its cost is unknown.
+    meta:
+      e.unpriced === true
+        ? "cost unknown"
+        : typeof e.unpricedCalls === "number" && e.unpricedCalls > 0
+          ? `${fmtMicros(e.costUsdMicros)} + unknown`
+          : fmtMicros(e.costUsdMicros),
   }),
   budget_unpriced: (e) => ({
     severity: "notice",
@@ -265,7 +271,7 @@ const CARDS = {
     sub: joined(str(e.requested), str(e.reason)),
   }),
   janitor_action: (e) => ({
-    severity: e.status === "failed" ? "warn" : "quiet",
+    severity: e.status === "error" ? "warn" : "quiet",
     title: `Housekeeping: ${str(e.step) ?? "a step"}`,
     sub: str(e.detail) ?? undefined,
   }),

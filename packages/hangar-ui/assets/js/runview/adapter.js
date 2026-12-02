@@ -7,7 +7,11 @@
  *                                     states, `run.trace`, and the stream's own
  *                                     `stream.gap`, `stream.reset`, `stream.pause`
  *
- * An item is `{id, at, card, marker?, resumeFrom?, costMicros?}`. `id` is the stream's cursor
+ * An item is `{id, at, card, marker?, resumeFrom?, costMicros?, unpriced?}`. A
+ * `cost_accrual` with a price gives `costMicros`; one marked `unpriced` (no price, so
+ * its `$0` is a placeholder) gives `unpriced: true` and no `costMicros`; a priced
+ * roll-up that also counts unpriced calls gives both. A role-less `summary` roll-up
+ * totals lines already drawn and gives neither. `id` is the stream's cursor
  * just past the item (`null` on the legacy stream, which has none): the view
  * resumes from the last one it drew and drops an item whose `id` it already has.
  * `marker` names what a stream says about itself: `gap`, `reset`, `pause`,
@@ -28,6 +32,17 @@ export const MARKER_WORDS = Object.freeze({
   closed: "The stream ended.",
   signedOut: "You were signed out. Sign in again to keep watching.",
 });
+
+/**
+ * The run events after which a run sends nothing more: one per terminal state of the
+ * run machine. The state card a stream builds from one says it is final.
+ */
+export const TERMINAL_RUN_EVENTS = Object.freeze([
+  "run.succeeded",
+  "run.failed",
+  "run.cancelled",
+  "run.interrupted",
+]);
 
 /** A run state, in words. */
 const STATE_WORDS = Object.freeze({
@@ -52,13 +67,19 @@ function marker(kind, title, extra = {}) {
   };
 }
 
+/** What a `cost_accrual` adds to the run's cost: see the item docblock above. */
+function costFields(event) {
+  if (event?.kind !== "cost_accrual") return {};
+  if (event.summary === true && event.role === undefined) return {};
+  if (event.unpriced === true) return { unpriced: true };
+  if (typeof event.costUsdMicros !== "number") return {};
+  const someUnpriced = typeof event.unpricedCalls === "number" && event.unpricedCalls > 0;
+  return { costMicros: event.costUsdMicros, ...(someUnpriced ? { unpriced: true } : {}) };
+}
+
 function eventItem(event, id = null) {
   const at = typeof event?.timestamp === "string" ? event.timestamp : null;
-  const micros =
-    event?.kind === "cost_accrual" && typeof event.costUsdMicros === "number"
-      ? { costMicros: event.costUsdMicros }
-      : {};
-  return { id, at, card: cardFor(event), ...micros };
+  return { id, at, card: cardFor(event), ...costFields(event) };
 }
 
 /** A banner's dot as a card severity: a clean end is a notice, never a problem. */
@@ -205,7 +226,8 @@ export function fromEnvelope(type, envelope) {
     const [title, severity] = STATE_WORDS[type];
     const failure =
       typeof payload.failureClass === "string" ? { sub: `Why: ${payload.failureClass}` } : {};
-    return [{ id, at, card: { kind: "state", title, severity, ...failure } }];
+    const final = TERMINAL_RUN_EVENTS.includes(type) ? { final: true } : {};
+    return [{ id, at, card: { kind: "state", title, severity, ...failure, ...final } }];
   }
   return [
     {

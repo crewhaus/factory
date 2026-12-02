@@ -14,7 +14,9 @@ import {
   renderControlTimer,
   renderPublicGateFetch,
   renderScheduleLanes,
+  renderScheduleWakeHandlers,
   scheduleNextDueAtExpr,
+  wakeScheduleLiteral,
 } from "@crewhaus/gateway-protocol/control-codegen";
 import { escapeJsonString } from "@crewhaus/infra-utils";
 import {
@@ -1893,31 +1895,6 @@ function renderObservabilityEnvStamp(ir: IrChannelV0): string {
 // File 4: daemon.ts — entrypoint. Boots everything and serves HTTP.
 // ---------------------------------------------------------------------------
 
-/**
- * Loop contract 0.4 (Batch F) — render the `IrSchedule` as a
- * durable-execution `WakeSchedule` object literal (the IR MINUS
- * `instructions`, which the daemon threads into `onWake` separately). Numeric
- * fields are already ms-normalized at lower time, so JSON.stringify yields
- * valid, byte-stable JS. Shared verbatim with target-batch-worker — keep in
- * sync.
- */
-function wakeScheduleLiteral(schedule: IrSchedule): string {
-  const literal =
-    schedule.kind === "cron"
-      ? {
-          kind: "cron" as const,
-          cron: schedule.cron,
-          ...(schedule.timezone !== undefined ? { timezone: schedule.timezone } : {}),
-          ...(schedule.jitterMs !== undefined ? { jitterMs: schedule.jitterMs } : {}),
-        }
-      : {
-          kind: "interval" as const,
-          everyMs: schedule.everyMs,
-          ...(schedule.jitterMs !== undefined ? { jitterMs: schedule.jitterMs } : {}),
-        };
-  return JSON.stringify(literal);
-}
-
 /** A one-line human description of a schedule for the daemon's [schedule]
  *  boot log. Shared verbatim with target-batch-worker — keep in sync. */
 function describeSchedule(schedule: IrSchedule): string {
@@ -2370,9 +2347,7 @@ ${renderControlLane({
   indent: "  ",
   body: scheduleTickBody({ fixed: "schedule" }, "__scheduleInstructions", "__scheduleTick"),
 })}  const __schedule = armSchedule(__scheduleSpec, {
-    onWake: async () => {
-      await __scheduleLane.tick();
-    },
+${renderScheduleWakeHandlers({ schedule: ir.schedule, laneVar: "__scheduleLane", indent: "    " })}
     onError: (__err) => {
       // Defensive: the lane already renders + absorbs a failed wake, so this
       // only fires for an armSchedule-internal fault.

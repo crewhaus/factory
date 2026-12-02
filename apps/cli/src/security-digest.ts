@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { AuditKind, AuditRecord } from "@crewhaus/audit-log";
+import { printable } from "./printable";
 
 /**
  * Item 48 — `crewhaus security digest` plumbing, factored out of the entry
@@ -712,7 +713,8 @@ export function renderSecurityDigestText(d: SecurityDigest): ReadonlyArray<strin
   if (d.audit.absentDeclaredKinds.length > 0) {
     lines.push(`  ~ declared kinds with no records: ${d.audit.absentDeclaredKinds.join(", ")}`);
   }
-  return lines;
+  // Every line prints with its display controls escaped.
+  return lines.map(printable);
 }
 
 // ---------------------------------------------------------------------------

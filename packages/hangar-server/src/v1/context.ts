@@ -26,6 +26,10 @@ export type DaemonStatus =
 
 export type V1Deps = {
   readonly hangarRoot: string;
+  /** Home's installed service: absent, installed, or this Home running as it. */
+  readonly residentState?: () => "absent" | "installed" | "running";
+  /** The OS user Home runs as, for a command line it shows (never a host name). */
+  readonly hostUser?: string;
   /** Where installed plugins live (`~/.crewhaus/plugins`). */
   readonly pluginsDir: string;
   readonly registry: HangarRegistry;
@@ -120,6 +124,12 @@ export type V1Deps = {
    * its handler returned, so each batch decides on this, never on the request's own.
    */
   readonly accessNow?: (caller: Caller) => RequestAccess;
+  /**
+   * The key a run's, an execution's and a harness's stream seal their cursors with, made
+   * once where Home starts; `undefined` when it cannot be read. Absent, or `undefined`: those
+   * streams refuse to open (503), never sending a plain cursor.
+   */
+  readonly streamCursorKey?: () => Promise<Uint8Array | undefined>;
   /** A stream's pacing, shortened by tests. */
   readonly streamTimings?: StreamTimings;
   /**
@@ -147,6 +157,8 @@ export type V1Context = {
   readonly actor?: string;
   /** The credential (`crd_…`) the caller authenticated with, when it used one. */
   readonly credentialRef?: string;
+  /** The sign-in session (`crd_…`) the caller came through, when it came through one. */
+  readonly sessionRef?: string;
   /** Every area's ref resolvers, by kind. */
   readonly refResolvers: ReadonlyMap<string, RefResolver>;
   /** Every area's capability providers. */

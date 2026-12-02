@@ -435,6 +435,43 @@ describe("crewhaus runs inspect", () => {
     }
   }, 20_000); // two full runs and four inspections over real files
 
+  test("a credential split by a combining grapheme joiner never prints whole, nor the joiner", async () => {
+    const dir = harness();
+    const sessions = join(dir, ".crewhaus", "sessions");
+    const split = `${SECRET_VALUE.slice(0, 9)}\u034f${SECRET_VALUE.slice(9)}`;
+    const tool = buildTool({
+      name: "joiner",
+      description: "returns a value split by a joiner",
+      inputSchema: z.object({ x: z.number() }).strict(),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      execute: async () => `value=${split} end`,
+    });
+    const context = createRunContext();
+    await runChatLoop({
+      ...LOOP,
+      runContext: context,
+      sessionRootDir: sessions,
+      runLedgerDir: dir,
+      permissionMode: "bypass",
+      tools: [tool],
+      _adapter: scriptedAdapter("joiner"),
+    });
+    for (const argv of [
+      ["inspect", context.runId, "--timeline", "full"],
+      ["inspect", context.runId, "--timeline", "full", "--json"],
+    ]) {
+      const out = await runRunsCommand(argv, { cwd: dir, env: env(dir) });
+      expect([argv.join(" "), out.exitCode]).toEqual([argv.join(" "), 0]);
+      const text = out.lines.join("\n");
+      expect(text).toContain("Used joiner");
+      expect(text).toContain("«SERVICE_PASSWORD»");
+      expect(text).not.toContain(SECRET_VALUE.slice(9));
+      expect(text.includes("\u034f")).toBe(false);
+    }
+  }, 20_000); // one full run and two inspections over real files
+
   test("an operator wake's reason holding a newline and a direction override prints on one line", async () => {
     const dir = harness();
     const sessions = join(dir, ".crewhaus", "sessions");

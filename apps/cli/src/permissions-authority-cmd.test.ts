@@ -3,7 +3,15 @@
  * Setup › Authority. A temp Home and a temp harness only; both verbs write nothing.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
@@ -157,5 +165,42 @@ describe("crewhaus permissions preview", () => {
     const out = permissionsPreview(["--harness", dir, "--preset", "everything"], { env });
     expect(out.exitCode).toBe(2);
     expect(out.lines.join("\n")).toContain('"observe", "prepare" or "operate"');
+  });
+});
+
+describe("a settings rule's pattern prints as it is held", () => {
+  const PATTERN = "Bash(gh pr merge \u202e\u200b*)";
+  const ESCAPED = '"alwaysAllow Bash(gh pr merge \\u202e\\u200b*)';
+  const settle = (dir: string) => {
+    mkdirSync(join(dir, ".crewhaus"), { recursive: true });
+    writeFileSync(
+      join(dir, ".crewhaus", "settings.json"),
+      JSON.stringify({ permissions: { rules: [{ type: "alwaysAllow", pattern: PATTERN }] } }),
+    );
+  };
+  const raw = (text: string) =>
+    ["\u202e", "\u200b"].map((c) => `${c.codePointAt(0)?.toString(16)}:${text.includes(c)}`);
+
+  test("classes: the conflict line shows the pattern escaped, and so does --json", async () => {
+    const { dir, env } = await harness(true);
+    settle(dir);
+    const text = permissionsClasses(["--harness", dir], { env }).lines.join("\n");
+    expect(raw(text)).toEqual(["202e:false", "200b:false"]);
+    expect(text).toContain(`Conflict: the setting ${ESCAPED}`);
+    const json = permissionsClasses(["--harness", dir, "--json"], { env }).lines.join("\n");
+    expect(raw(json)).toEqual(["202e:false", "200b:false"]);
+    expect(JSON.parse(json).conflicts[0].setting).toBe(`alwaysAllow ${PATTERN}`);
+  });
+
+  test("preview: the conflict and overridden-by lines show the pattern escaped, and so does --json", async () => {
+    const { dir, env } = await harness(false);
+    settle(dir);
+    const text = permissionsPreview(["--harness", dir], { env }).lines.join("\n");
+    expect(raw(text)).toEqual(["202e:false", "200b:false"]);
+    expect(text).toContain(`Conflict: the setting ${ESCAPED}`);
+    expect(text).toContain(`  overridden by ${ESCAPED} (settings)"`);
+    const json = permissionsPreview(["--harness", dir, "--json"], { env }).lines.join("\n");
+    expect(raw(json)).toEqual(["202e:false", "200b:false"]);
+    expect(JSON.parse(json).conflicts[0].setting).toBe(`alwaysAllow ${PATTERN}`);
   });
 });

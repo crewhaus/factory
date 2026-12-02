@@ -4,7 +4,13 @@
  * is checked against Home's access records as they are at that moment, from Home and from
  * the CLI alike.
  */
-import { type DomainChecker, loadAccessSnapshot, queuedActorHolds } from "@crewhaus/access-control";
+import {
+  type AccessSnapshotRead,
+  type DomainChecker,
+  foldSignIn,
+  loadAccessSnapshot,
+  queuedActorHolds,
+} from "@crewhaus/access-control";
 import { parseRef } from "@crewhaus/control-contract";
 import type { ControlDeps } from "./wire";
 
@@ -16,18 +22,49 @@ export type HomeAuthorizeOptions = {
   readonly now: () => number;
   /** The checkers of the permission domains this head registers; without one, a domain permission is refused. */
   readonly domains?: ReadonlyMap<string, DomainChecker>;
+  /**
+   * The access records to answer from: a fresh read of Home's by default. A revocation's
+   * preview passes the records the revocation would leave.
+   */
+  readonly read?: () => AccessSnapshotRead;
 };
 
 /**
+ * Whether a sign-in session still speaks for what was queued through it: `false` once its
+ * device was signed out or its member removed (an ended session's reason says so too), and
+ * for a session Home does not hold or one that names another principal; `true` otherwise,
+ * whether it has expired or its person signed out (neither ends what they queued); and
+ * `undefined` while the sign-in records cannot be read.
+ */
+function sessionHolds(hangarRoot: string, actor: string, sessionRef: string): boolean | undefined {
+  const fold = foldSignIn(hangarRoot);
+  if (!fold.ok) return undefined;
+  const session = fold.sessions.get(sessionRef);
+  if (session === undefined || session.principal !== actor) return false;
+  if (session.device !== undefined && fold.devices.get(session.device)?.state !== "active") {
+    return false;
+  }
+  return !(
+    session.state === "ended" &&
+    (session.reason === "device-revoked" || session.reason === "member-removed")
+  );
+}
+
+/**
  * Whether a receipt's actor still holds its permission on what its target names, through
- * exactly the credential it names when it names one, over a fresh read of the access
- * records: `true`, `false`, or `undefined` while the records are not there to answer.
+ * exactly the credential it names when it names one, and only while the sign-in session it
+ * names, when it names one, still speaks for it, over a fresh read of the access records:
+ * `true`, `false`, or `undefined` while the records are not there to answer.
  */
 export function homeAuthorizeActor(
   options: HomeAuthorizeOptions,
 ): NonNullable<ControlDeps["authorizeActor"]> {
-  return (actor, permission, target, credentialRef) => {
-    const read = loadAccessSnapshot(options.hangarRoot);
+  return (actor, permission, target, credentialRef, sessionRef) => {
+    if (sessionRef !== undefined) {
+      const holds = sessionHolds(options.hangarRoot, actor, sessionRef);
+      if (holds !== true) return holds;
+    }
+    const read = (options.read ?? (() => loadAccessSnapshot(options.hangarRoot)))();
     if (read.state !== "present") return undefined;
     const parsed = parseRef(target);
     const harness =

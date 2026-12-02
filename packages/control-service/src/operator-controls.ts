@@ -32,7 +32,7 @@ import {
 } from "@crewhaus/control-records";
 import { readRunfile } from "@crewhaus/harness-supervisor";
 import type { Executor, Reconciler, Settlement } from "./executor";
-import { outcomeOf } from "./refusal";
+import { SUPERSEDED, outcomeOf } from "./refusal";
 
 export const OPERATOR_CONTROL_KINDS = [
   "controls.pause",
@@ -212,6 +212,24 @@ async function daemonEffect(
   return soon;
 }
 
+const OVERTAKEN = "a later disable was recorded after this command was accepted";
+
+/**
+ * Whether a record's deployment block is a disable another command recorded at or after
+ * the receipt was accepted: running the receipt now could only undo it or repeat it.
+ */
+function overtakenBy(current: OperatorRecord | undefined, receipt: CommandReceipt): boolean {
+  const deployment = current?.deployment;
+  if (deployment === null || deployment === undefined || deployment.disabled !== true) {
+    return false;
+  }
+  if (typeof deployment.cmd !== "string" || deployment.cmd === receipt.id) return false;
+  if (typeof deployment.since !== "string") return false;
+  const since = Date.parse(deployment.since);
+  const accepted = Date.parse(receipt.acceptedAt);
+  return Number.isFinite(since) && Number.isFinite(accepted) && since >= accepted;
+}
+
 /**
  * Write the operator record for one control, then ask a running daemon to read it.
  * The record write is the effect: written, the receipt is `succeeded`; refused, it is
@@ -262,7 +280,22 @@ export async function applyOperatorControl(
   const written = await writeOperatorRecord(
     ctx.harnessDir,
     changeFor(kind, fields, request.quiet === true && !recovered),
+    // A recovered deployment write lands only if no later disable has been recorded since
+    // the receipt was accepted: decided on the record as it is under the lock.
+    recovered && block === "deployment"
+      ? { unless: (current) => (overtakenBy(current, receipt) ? OVERTAKEN : undefined) }
+      : {},
   );
+  if (!written.ok && "skipped" in written) {
+    return {
+      settle: {
+        state: "unknown",
+        effects: [{ kind: "operator", status: "skipped", note: "superseded" }],
+        outcome: SUPERSEDED,
+      },
+      line: `Not changed: ${written.reason}`,
+    };
+  }
   if (!written.ok) {
     return {
       settle: {

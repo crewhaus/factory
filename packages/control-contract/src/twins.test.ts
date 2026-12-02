@@ -42,6 +42,9 @@ const ACCESS = {
   cmd: mintId("cmd"),
 };
 
+/** What a revocation names: any of the access ids, or a member's. */
+const REVOCATION = { revocationTarget: mintId("prn") };
+
 const RUN = mintRunId();
 
 /** An attention item's id as the area derives it, from a digest's bytes. */
@@ -82,6 +85,7 @@ const SAMPLES = [
     changeReason: "not-worth-it",
     fraction: "0.2",
     ...ACCESS,
+    ...REVOCATION,
     until: "2026-12-01T09:00:00Z",
     deferReason: "scheduled",
     plugin: "notes-pane",
@@ -113,6 +117,7 @@ const SAMPLES = [
     changeReason: "other",
     fraction: ".5",
     ...ACCESS,
+    ...REVOCATION,
     until: "2026-12-01T09:00:00.000+01:00",
     deferReason: "awaiting-someone",
     plugin: "abc",
@@ -281,6 +286,7 @@ test("the placeholders, pinned, with empty flags", () => {
     "{att}",
     "{attChoice}",
     "{prn}",
+    "{revocationTarget}",
     "{dismissReason}",
     "{grun}",
     "{ckpt}",

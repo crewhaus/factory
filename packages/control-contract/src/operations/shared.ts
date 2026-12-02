@@ -56,11 +56,14 @@ export const TWINS = {
   accessRevokeInvite: { argv: ["access", "revoke", "{inv}"] },
   accessRevokeToken: { argv: ["access", "revoke", "{crd}"] },
   accessUnlink: { argv: ["access", "unlink", "{lnk}"] },
+  accessRemoveMember: { argv: ["access", "revoke", "--member", "{prn}"] },
+  accessRevokePreview: { argv: ["access", "revoke", "{revocationTarget}", "--dry-run"] },
   commandsShow: { argv: ["commands", "show", "{cmd}"] },
   commandsList: { argv: ["commands", "list", "--harness", "{hrn}"] },
   runsList: { argv: ["runs", "list", "--harness", "{hrn}"] },
   runsShow: { argv: ["runs", "show", "{run}", "--harness", "{hrn}"] },
   runsCancel: { argv: ["runs", "cancel", "{run}", "--harness", "{hrn}"] },
+  runsRetry: { argv: ["runs", "retry", "{run}", "--harness", "{hrn}"] },
 } as const;
 
 export const NO_VERB = "The CLI has no command for this.";

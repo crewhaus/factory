@@ -1,8 +1,8 @@
 /**
  * The benchmark's machinery: `bun src/perf/bench.ts --profile smoke --out <file>`.
  *
- * The smoke profile boots over the seed and navigates a few routes, to prove the
- * report can be written. Its numbers are labelled `baseline` and gate nothing. The
+ * The smoke profile boots over the seed and navigates a few routes, and opens a run's
+ * inspector at its summary, to prove the report can be written. Its numbers are labelled `baseline` and gate nothing. The
  * reference profile needs a reference dataset, which is not in this build, and it
  * refuses rather than measure something else under that name.
  */
@@ -39,7 +39,12 @@ export async function runBench(opts: {
 }): Promise<BenchReport> {
   const dir = mkdtempSync(join(tmpdir(), "hangar-e2e-bench-"));
   try {
-    const fleet = await seedFleet(dir, { seed: "bench", now: Date.now(), shapes: ["cli"] });
+    const fleet = await seedFleet(dir, {
+      seed: "bench",
+      now: Date.now(),
+      shapes: ["cli"],
+      inspect: true,
+    });
     const home = bootHome(fleet);
     try {
       const session = await openSession(home, { label: "bench" });
@@ -60,6 +65,21 @@ export async function runBench(opts: {
           await session.visit(pass % 2 === 0 ? "#/settings" : "#/harnesses/health");
           const started = performance.now();
           await session.visit(route);
+          samples[key]?.push(Math.round(performance.now() - started));
+        }
+      }
+      // The inspector over a run: from a link to its drawn summary.
+      const run = fleet.harnesses[0]?.inspectRunId;
+      if (run !== undefined) {
+        const key = "#/i/:id/run/:run (summary)";
+        samples[key] = [];
+        for (let pass = 0; pass < SMOKE_PASSES; pass++) {
+          await session.visit("#/settings");
+          const started = performance.now();
+          await session.page.evaluate((hash) => {
+            globalThis.location.hash = hash;
+          }, `#/i/${id}/run/${run}`);
+          await session.page.waitForSelector('[role="tabpanel"] .it-summary', { timeout: 30_000 });
           samples[key]?.push(Math.round(performance.now() - started));
         }
       }

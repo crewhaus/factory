@@ -17,6 +17,11 @@ import type { Ledger, RecordSource, RecordsAt } from "./paths";
 /** A segment past this many bytes rolls. */
 const ROLL_BYTES = 8 * 1024 * 1024;
 const SEGMENT_NAME_RE = /^(\d{6})\.jsonl$/;
+
+/** Whether `name` is a segment file's name (`000001.jsonl`). */
+export function isSegmentName(name: string): boolean {
+  return SEGMENT_NAME_RE.test(name);
+}
 /** Six digits name at most this many segments; the last one takes every further line. */
 const LAST_SEGMENT = 999_999;
 const WATERMARK_FILE = "watermark.json";

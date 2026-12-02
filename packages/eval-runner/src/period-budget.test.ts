@@ -2,8 +2,9 @@
  * The harness's budget period reaches every eval sample (#516): each model call a
  * sample makes reserves and settles on the period's ledger with trigger `eval`, a
  * used-up period stops a sample at its first call with the classified budget report
- * (and no second attempt), every judge call reserves and settles there too, and a spec
- * without a period writes nothing under `budget/`.
+ * (and no second attempt), every judge call reserves and settles there too, a stopped
+ * eval ends a judge waiting for room, and a spec without a period writes nothing under
+ * `budget/`.
  *
  * The real chat loop runs each sample, with a scripted adapter through its `_adapter`
  * seam; the session runner is injected through `RunEvalOptions.chatLoop`.
@@ -25,7 +26,7 @@ import { lower } from "@crewhaus/compiler";
 import type { Sample } from "@crewhaus/eval-dataset";
 import { parseGradersConfig } from "@crewhaus/eval-grader";
 import type { IrNode, IrV0 } from "@crewhaus/ir";
-import { runChatLoop } from "@crewhaus/runtime-core";
+import { openPeriodSpendMeter, runChatLoop } from "@crewhaus/runtime-core";
 import { parseSpec } from "@crewhaus/spec";
 import { type EvalChatLoopFn, runEval } from "./index";
 
@@ -290,4 +291,88 @@ describe("an eval under a budget period", () => {
     expect(summary.samples.every((s) => s.error === undefined)).toBe(true);
     expect(existsSync(join(harness, ".crewhaus", "run", "control", "budget"))).toBe(false);
   }, 20_000); // two real chat-loop runs, each wiring the spec's tools
+});
+
+describe("a stopped eval", () => {
+  test("ends a judge waiting on another holder's reservation, which sends nothing", async () => {
+    const harness = tempDir("stopped-judge");
+    const other = openPeriodSpendMeter({
+      period: { every: "month", usdMicros: CAP_MICROS },
+      root: harness,
+    });
+    let holds!: () => void;
+    const otherHolds = new Promise<void>((resolve) => {
+      holds = resolve;
+    });
+    // The sample's answer streams; meanwhile another holder reserves the rest of the period.
+    const adapter: ProviderAdapter = {
+      providerId: "anthropic",
+      features: {
+        caching: false,
+        tool_use: true,
+        vision: false,
+        thinking: false,
+        web_search: false,
+      },
+      estimateTokens: () => 0,
+      stream(): AsyncIterable<StreamEvent> {
+        return (async function* () {
+          yield { kind: "message_start", usage: { input: 100, output: 0 } };
+          yield { kind: "content_block_start", index: 0, block: { type: "text", text: "" } };
+          yield { kind: "content_block_delta", index: 0, delta: { type: "text_delta", text: "4" } };
+          yield { kind: "content_block_stop", index: 0 };
+          await other.reserve("elsewhere", CAP_MICROS);
+          holds();
+          yield {
+            kind: "message_delta",
+            stopReason: "end_turn",
+            usage: { input: 100, output: 10 },
+          };
+          yield { kind: "message_stop" };
+        })();
+      },
+    };
+    const chatLoop: EvalChatLoopFn = (opts) =>
+      runChatLoop({ ...opts, _adapter: adapter, installSigintHandler: false, spinner: false });
+    const ir = lower(parseSpec(SPEC(WITH_PERIOD))) as IrNode;
+    if (ir.target !== "cli") throw new Error("expected target cli");
+    const judge = judgeAdapter();
+    const stop = new AbortController();
+    let settled = false;
+    const run = runEval({
+      ir: ir as IrV0,
+      dataset: { name: "period", samples: yieldSamples([SAMPLES[0] as Sample]) },
+      compiledGraders: parseGradersConfig(JUDGED).compiled,
+      opts: {
+        chatLoop,
+        judgeAdapter: judge,
+        outDir: join(harness, "out"),
+        specDir: harness,
+        concurrency: 1,
+        datasetHash: "ds",
+        gradersHash: "gr",
+        signal: stop.signal,
+      },
+    }).finally(() => {
+      settled = true;
+    });
+    await otherHolds;
+    stop.abort();
+    // Turns of the event loop, not a clock: the run's own ledger and file writes need some
+    // thousands; a judge still waiting would need the other holder's release, which comes
+    // only after the assertions.
+    for (let turn = 0; turn < 200_000 && !settled; turn += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    const lines = ledgerLines(harness);
+    const settledInTime = settled;
+    await other.release("elsewhere");
+    const summary = await run;
+    expect(settledInTime).toBe(true);
+    expect(judge.requests).toHaveLength(0);
+    expect(lines.filter((l) => String(l["id"]).startsWith("rsv_judge_"))).toEqual([]);
+    // The other holder still held when the run had ended.
+    expect(lines.filter((l) => l["op"] !== "reserve" && l["id"] === "elsewhere")).toEqual([]);
+    expect(summary.samples[0]?.agentOutput).toBe("4");
+  }, 20_000); // a real chat-loop run, wiring the spec's tools
 });

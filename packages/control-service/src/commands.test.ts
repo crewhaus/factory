@@ -713,6 +713,54 @@ describe("the actor is the caller, and is checked again before a command runs", 
     expect(warnings.filter((w) => w.includes("could not be determined"))).toHaveLength(1);
   });
 
+  test("a receipt that names a credential is rejected at submit when its check cannot be decided, and never runs", async () => {
+    const SERVICE = "prn_01jc000000000000000000000b";
+    const CRD = "crd_01jc000000000000000000000b";
+    const { service, harness, supervisor, warnings } = rig({ authorizeActor: () => undefined });
+    const answer = await service.commands.submit({
+      kind: "controls.stop",
+      target: HRN,
+      ledger: { harness },
+      via: "home",
+      actor: SERVICE,
+      credentialRef: CRD,
+    });
+    if (!answer.ok || answer.replayed) throw new Error("submit refused");
+    expect([answer.receipt.state, answer.receipt.outcome?.code]).toEqual(["rejected", "forbidden"]);
+    expect(supervisor.calls).toEqual([]);
+    expect(warnings.filter((w) => w.includes("could not be determined"))).toEqual([]);
+  });
+
+  test("recovery leaves a credentialed receipt it cannot decide exactly as it is", async () => {
+    const SERVICE = "prn_01jc000000000000000000000c";
+    const CRD = "crd_01jc000000000000000000000c";
+    const r = rig({ authorizeActor: () => undefined });
+    const ledger = commandsLedgerOf(r.harness);
+    // From a dead executor: one safe to repeat, and one recovery would otherwise observe.
+    plantReceipt(ledger, {
+      id: "cmd_01jc00000000000000000000b1",
+      actor: SERVICE,
+      credentialRef: CRD,
+    });
+    plantReceipt(ledger, {
+      id: "cmd_01jc00000000000000000000b2",
+      kind: "controls.start",
+      actor: SERVICE,
+      credentialRef: CRD,
+      retry: { retryable: true, safety: "reconcile-first" },
+    });
+    const before = rowsOf(ledger).length;
+    await r.service.commands.recover({ harness: r.harness });
+    expect(rowsOf(ledger)).toHaveLength(before);
+    expect(r.service.commands.get(ledger, "cmd_01jc00000000000000000000b1")?.state).toBe(
+      "accepted",
+    );
+    expect(r.service.commands.get(ledger, "cmd_01jc00000000000000000000b2")?.state).toBe(
+      "accepted",
+    );
+    expect(r.supervisor.calls).toEqual([]);
+  });
+
   test("two principals with one idempotency key get two receipts", async () => {
     const { service, harness } = rig({ authorizeActor: () => true });
     const ask = (actor: string) =>
@@ -807,7 +855,9 @@ describe("the actor is the caller, and is checked again before a command runs", 
       credentialRef: CRD,
     });
     await r.service.commands.recover({ harness: r.harness });
-    expect(asked).toEqual([[SERVICE, "h.control", HRN, CRD]]);
+    // Recovery asks before it acts and dispatch asks again: always this one question.
+    expect(asked.length).toBeGreaterThan(0);
+    for (const question of asked) expect(question).toEqual([SERVICE, "h.control", HRN, CRD]);
     expect(r.supervisor.calls).not.toContain("stop");
     const last = rowsOf(ledger).at(-1);
     expect([
@@ -837,7 +887,8 @@ describe("the actor is the caller, and is checked again before a command runs", 
         startedAt: new Date(NOW - 30_000).toISOString(),
       });
       await r.service.commands.recover({ harness: r.harness });
-      expect(asked).toEqual([[SERVICE, "h.control", HRN, CRD]]);
+      expect(asked.length).toBeGreaterThan(0);
+      for (const question of asked) expect(question).toEqual([SERVICE, "h.control", HRN, CRD]);
       const last = rowsOf(ledger).at(-1);
       if (allowed) {
         expect(r.supervisor.calls).toContain("stop");

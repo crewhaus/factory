@@ -19,7 +19,7 @@ import {
   REPORT_KINDS,
   deriveAdvisorItems,
 } from "./advisor";
-import { makeFixtureHarness } from "./fixture";
+import { logLine, makeFixtureHarness } from "./fixture";
 import { type TestServer, bootTestServer } from "./testkit";
 
 const NOW = Date.parse("2026-08-03T00:00:00.000Z");
@@ -1043,4 +1043,98 @@ describe("the advisor reads what the harness records", () => {
       await t.stop();
     }
   }, 20_000);
+});
+
+describe("the advisor's cost reports when calls had no price", () => {
+  type Body = Record<string, unknown>;
+  const accrual = (modelId: string, costUsdMicros: number, unpriced: boolean): unknown =>
+    logLine(
+      "cost_accrual",
+      { provider: "openai", modelId, costUsdMicros, ...(unpriced ? { unpriced: true } : {}) },
+      iso(NOW - DAY),
+    );
+  const harness = async (t: TestServer, name: string, log: unknown[]): Promise<string> => {
+    const dir = makeFixtureHarness(join(t.harnessesRoot, name), {
+      specName: name,
+      specExtra: "budget:\n  usd: 5",
+      sessions: [{ id: "sess_00000000000000c1", updatedAt: iso(NOW - DAY), log }],
+    });
+    const { body } = await t.api("/api/harnesses", {
+      method: "POST",
+      body: JSON.stringify({ dir }),
+    });
+    return (body["entry"] as { id: string }).id;
+  };
+  const run = async (t: TestServer, id: string, kind: string): Promise<Body> => {
+    const res = await t.api(`/api/h/${id}/advisor/reports`, {
+      method: "POST",
+      body: JSON.stringify({ kind }),
+    });
+    expect(res.status).toBe(200);
+    return (res.body["report"] as { body: Body }).body;
+  };
+
+  test("when no call had a price, the amount is unknown, never $0", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const id = await harness(t, "unpriced-only", [accrual("qwen3", 0, true)]);
+      const costs = await run(t, id, "costs");
+      expect(costs["budget"]).toEqual({ declaredUsd: 5, spentUsd: null, ratio: null });
+      expect((costs["totals"] as Body)["usdMicros"]).toBeNull();
+      expect((costs["totals"] as Body)["unpricedCalls"]).toBe(1);
+      expect(String(costs["finding"])).toContain("cost unknown");
+      expect(String(costs["finding"])).toContain("1 call had no price");
+      expect(String(costs["finding"])).not.toContain("$0.00");
+
+      const usage = await run(t, id, "model-usage");
+      expect((usage["totals"] as Body)["usdMicros"]).toBeNull();
+      expect(String(usage["finding"])).toContain("cost unknown");
+      expect(String(usage["finding"])).not.toContain("0%");
+
+      const hybrid = await run(t, id, "hybrid");
+      expect(hybrid["totals"]).toMatchObject({ usdMicros: null, calls: 1, unpricedCalls: 1 });
+      expect(hybrid["judgeShare"]).toBeNull();
+      expect(String(hybrid["finding"])).toContain("cost unknown");
+    } finally {
+      await t.stop();
+    }
+  }, 20_000); // a Home and four requests; slow on a loaded runner
+
+  test("when some calls had a price, the amount is a floor and says how many had none", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const id = await harness(t, "unpriced-mixed", [
+        accrual("gpt-5", 1_000_000, false),
+        accrual("qwen3", 0, true),
+      ]);
+      const costs = await run(t, id, "costs");
+      expect(costs["budget"]).toEqual({ declaredUsd: 5, spentUsd: 1, ratio: 0.2 });
+      expect((costs["totals"] as Body)["unpricedCalls"]).toBe(1);
+      expect(String(costs["finding"])).toStartWith("at least $1.00 of the $5.00 ceiling is used");
+      expect(String(costs["finding"])).toContain("1 call had no price");
+
+      const usage = await run(t, id, "model-usage");
+      expect(usage["totals"]).toMatchObject({ usdMicros: 1_000_000, calls: 2, unpricedCalls: 1 });
+      expect(String(usage["finding"])).toContain("of priced spend");
+      expect(String(usage["finding"])).toContain("1 call had no price");
+
+      const hybrid = await run(t, id, "hybrid");
+      expect(hybrid["totals"]).toMatchObject({ usdMicros: 1_000_000, unpricedCalls: 1 });
+      expect(String(hybrid["finding"])).toContain("1 call had no price");
+    } finally {
+      await t.stop();
+    }
+  }, 20_000); // a Home and four requests; slow on a loaded runner
+
+  test("a fully priced harness reports its spend plainly", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const id = await harness(t, "priced", [accrual("gpt-5", 1_000_000, false)]);
+      const costs = await run(t, id, "costs");
+      expect(costs["finding"]).toBe("$1.00 of the $5.00 ceiling is used");
+      expect((costs["totals"] as Body)["unpricedCalls"]).toBe(0);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000); // a Home and two requests; slow on a loaded runner
 });

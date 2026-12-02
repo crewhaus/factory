@@ -4,10 +4,17 @@
  * receipted command that works with Home stopped.
  */
 import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import {
   foldBudget,
   openBudgetLedger,
@@ -15,11 +22,23 @@ import {
   readBudgetState,
 } from "@crewhaus/control-records/budget";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
-import { optimizeSpendLedger, readSpecPeriod, runBudgetCommand, specPeriodOf } from "./budget-cmd";
+import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { governedHome, linkMember, project, removeGovernedDirs } from "./__test__/governed";
+import {
+  optimizeEvalPeriodMeter,
+  optimizeSpendLedger,
+  readSpecPeriod,
+  readSpecPeriodText,
+  runBudgetCommand,
+  runBudgetOptions,
+  specPeriodOf,
+} from "./budget-cmd";
 
 const roots: string[] = [];
 afterAll(() => {
   for (const r of roots) rmSync(r, { recursive: true, force: true });
+  removeGovernedDirs();
 });
 const temp = (label: string): string => {
   const dir = mkdtempSync(join(tmpdir(), `budget-cmd-${label}-`));
@@ -196,26 +215,191 @@ describe("the optimizer's period ledger", () => {
     (Date.now as unknown as { mockRestore?: () => void }).mockRestore?.();
   });
 
-  test("comes from the spec it is given, whatever its name, never a sibling crewhaus.yaml", () => {
-    spyOn(Date, "now").mockReturnValue(FIXED);
+  test("the period comes from the spec text given, never a sibling crewhaus.yaml", () => {
     const dir = temp("opt");
-    writeFileSync(join(dir, "agent.yaml"), SPEC("{every: month, usd: 1}"));
     writeFileSync(join(dir, "crewhaus.yaml"), SPEC("{every: week, usd: 1}"));
-    const { spendLedger } = optimizeSpendLedger(join(dir, "agent.yaml"));
-    expect(spendLedger?.periodId).toBe(
-      periodOf({ every: "month", usdMicros: 1_000_000 }, FIXED).periodId,
-    );
+    const read = readSpecPeriodText(SPEC("{every: month, usd: 1}"));
+    expect(read).toEqual({ kind: "period", def: { every: "month", usdMicros: 1_000_000 } });
     // `budget show|history|extend` still read the directory's crewhaus.yaml.
-    const read = readSpecPeriod(dir);
-    expect(read.kind === "period" && read.def.every).toBe("week");
+    const shown = readSpecPeriod(dir);
+    expect(shown.kind === "period" && shown.def.every).toBe("week");
   });
 
-  test("a missing or unparseable spec opens nothing", () => {
+  test("opens the period it is given at the directory it is given, whatever the spec there says now", () => {
+    spyOn(Date, "now").mockReturnValue(FIXED);
+    const dir = temp("opt-start");
+    // The spec in the directory declares no period any more.
+    writeFileSync(
+      join(dir, "crewhaus.yaml"),
+      "name: spend\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\n",
+    );
+    const def = { every: "month" as const, usdMicros: 1_000_000 };
+    const { spendLedger } = optimizeSpendLedger(def, dir);
+    expect(spendLedger?.periodId).toBe(periodOf(def, FIXED).periodId);
+  });
+
+  test("no period, or one the runtime cannot use, opens nothing; unparseable text is unreadable", () => {
     const dir = temp("opt-bad");
-    expect(optimizeSpendLedger(join(dir, "agent.yaml"))).toEqual({});
-    writeFileSync(join(dir, "broken.yaml"), "name: [unclosed\n");
-    expect(optimizeSpendLedger(join(dir, "broken.yaml"))).toEqual({});
-    writeFileSync(join(dir, "crewhaus.yaml"), SPEC("{every: month, usd: 1}"));
-    expect(optimizeSpendLedger(join(dir, "agent.yaml"))).toEqual({});
+    expect(optimizeSpendLedger(undefined, dir)).toEqual({});
+    expect(optimizeSpendLedger({ every: "month", usdMicros: -1 }, dir)).toEqual({});
+    expect(readSpecPeriodText("name: [unclosed\n").kind).toBe("unreadable");
+    expect(
+      readSpecPeriodText(SPEC("{every: month, usd: 1}").replace(/budget:[\s\S]*/, "")),
+    ).toEqual({ kind: "none" });
+  });
+});
+
+describe("the eval period meter of an optimize run", () => {
+  test("reserves on the period given, under the spec's directory, and opens nothing without one", async () => {
+    const dir = temp("opt-eval");
+    expect(optimizeEvalPeriodMeter(undefined, undefined, dir)).toEqual({});
+    expect(optimizeEvalPeriodMeter({ every: "month", usdMicros: -1 }, undefined, dir)).toEqual({});
+    const { periodMeter } = optimizeEvalPeriodMeter(
+      { every: "month", usdMicros: 1_000_000 },
+      undefined,
+      dir,
+    );
+    expect(await periodMeter?.reserve("call", 10)).toEqual({ admit: true });
+    const budget = join(dir, ".crewhaus", "run", "control", "budget");
+    const lines = readdirSync(budget)
+      .filter((p) => p.startsWith("month-"))
+      .flatMap((p) =>
+        readdirSync(join(budget, p)).flatMap((seg) =>
+          readFileSync(join(budget, p, seg), "utf8")
+            .split("\n")
+            .filter((l) => l !== "")
+            .map((l) => JSON.parse(l) as Record<string, unknown>),
+        ),
+      );
+    expect(lines).toMatchObject([{ op: "reserve", id: "call", usdMicros: 10, trigger: "eval" }]);
+  });
+});
+
+describe("a run's budget options", () => {
+  test("carry the cap, and the spec directory as the ledger root only when a period is declared", () => {
+    const capOnly = { usdMicros: 5_000_000, onExceed: { kind: "stop" as const } };
+    expect(runBudgetOptions(undefined, "/spec")).toEqual({});
+    expect(runBudgetOptions(capOnly, "/spec")).toEqual({ budget: capOnly });
+    const withPeriod = { ...capOnly, period: { every: "day" as const, usdMicros: 1 } };
+    expect(runBudgetOptions(withPeriod, "/spec")).toEqual({
+      budget: withPeriod,
+      spendLedgerRoot: "/spec",
+    });
+  });
+});
+
+describe("what a spec holds prints with its controls escaped", () => {
+  test("budget show, as text and as --json", async () => {
+    const zone = JSON.stringify(`Zone${PLANTED_TEXT}`);
+    const { run } = setup(
+      `budget:\n  usd: 5\n  period: {every: month, usd: 10, timezone: ${zone}}\n`,
+    );
+    for (const argv of [["show"], ["show", "--json"]]) {
+      const out = await run(argv);
+      const text = out.lines.join("\n");
+      expect(text).toContain("Zone");
+      expect(rawMarks(text)).toEqual([...noneRaw]);
+    }
+  });
+});
+
+describe("a raise on a governed harness", () => {
+  const OWNER_USER = { username: "owner", hostname: "laptop" } as const;
+  const OPERATOR_USER = { username: "rae", hostname: "laptop" } as const;
+
+  /** A grant row for `member`, as the access records hold one. */
+  const grantRow = (member: string, role: string, scope: string, owner: string): string =>
+    `${JSON.stringify({
+      id: mintId("grt"),
+      principal: member,
+      role,
+      scope,
+      grantedBy: owner,
+      state: "active",
+      at: new Date(NOW - 1000).toISOString(),
+      by: owner,
+    })}\n`;
+
+  async function governedSetup(role: "operator" | "maintainer") {
+    const dir = harness(PERIOD);
+    const home = await governedHome(OWNER_USER);
+    const env = {
+      CREWHAUS_REGISTRY_ROOT: join(home.hangarRoot, "registry"),
+      CREWHAUS_HANGAR_ROOT: home.hangarRoot,
+      HOME: home.hangarRoot,
+    };
+    const hrn = openHangarRegistry({ env, now: () => NOW }).upsert({
+      dir,
+      specName: "budgeted",
+      target: "cli",
+    }).id;
+    const member = linkMember(home.hangarRoot, OPERATOR_USER, home.owner);
+    project(dir, home.owner, [{ principal: member, decide: role }], home.hangarRoot);
+    // The member's role on the registered harness, as the access records hold it.
+    appendFileSync(
+      join(home.hangarRoot, "access", "grants.jsonl"),
+      grantRow(member, role, `harness:${hrn}`, home.owner),
+    );
+    const service: ControlService = wireControl(
+      {
+        hangarRoot: home.hangarRoot,
+        supervisorFor: () => undefined,
+        drainRequest: () => async () => undefined,
+        identity: OPERATOR_USER,
+        probe: { isAlive: () => true, startTimeMs: () => Date.now() - 1000 },
+      },
+      { mode: "direct", areas: AREA_RUNTIMES },
+    );
+    const run = (argv: readonly string[]) =>
+      runBudgetCommand(argv, {
+        env,
+        cwd: dir,
+        now: () => NOW,
+        control: () => service,
+        identity: OPERATOR_USER,
+      });
+    return { dir, run, member, home };
+  }
+
+  test("an operator is refused, naming h.budget.extend, and the budget ledger is unchanged", async () => {
+    const { dir, run } = await governedSetup("operator");
+    const before = readBudgetState(dir);
+    const out = await run(["extend", "--usd", "5", "--reason", "incident"]);
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    expect(out.lines.join("\n")).toContain("h.budget.extend");
+    expect(readBudgetState(dir)).toEqual(before);
+  });
+
+  test("a harness's own approver file never decides: deleted, or naming another harness", async () => {
+    // Deleted: Home's records still govern the harness.
+    const deleted = await governedSetup("operator");
+    rmSync(join(deleted.dir, ".crewhaus", "run", "control", "approvers.json"));
+    const before = readBudgetState(deleted.dir);
+    const out = await deleted.run(["extend", "--usd", "5", "--reason", "incident"]);
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    expect(out.lines.join("\n")).toContain("h.budget.extend");
+    expect(readBudgetState(deleted.dir)).toEqual(before);
+
+    // Naming another harness, where the member is a maintainer: the check stays on this one.
+    const other = await governedSetup("operator");
+    const elsewhere = "hrn_00000000000000d2";
+    appendFileSync(
+      join(other.home.hangarRoot, "access", "grants.jsonl"),
+      grantRow(other.member, "maintainer", `harness:${elsewhere}`, other.home.owner),
+    );
+    const file = join(other.dir, ".crewhaus", "run", "control", "approvers.json");
+    writeFileSync(
+      file,
+      `${JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), harness: elsewhere })}\n`,
+    );
+    const moved = await other.run(["extend", "--usd", "5", "--reason", "incident"]);
+    expect(moved.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    expect(moved.lines.join("\n")).toContain("h.budget.extend");
+  });
+
+  test("a maintainer raises it, as themselves", async () => {
+    const { run } = await governedSetup("maintainer");
+    const out = await run(["extend", "--usd", "5", "--reason", "incident", "--json"]);
+    expect(out.exitCode).toBe(0);
   });
 });

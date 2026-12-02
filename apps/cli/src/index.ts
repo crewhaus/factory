@@ -562,9 +562,6 @@ import {
   parseSuggestionsFile,
   stampAdviceWriteBack,
 } from "./advice-apply";
-// Item 31 — alert-watchdog delivery sink builder (audit append + settings.json
-// alert hook + webhook), in a side-effect-free module so it is unit-testable
-// (this entry file runs an argv switch on import).
 import { alertWebhookFromSettings, buildAlertSink, settingsAlertHookRunner } from "./alert-sink";
 // Item 59 — approval-gated promotion. The protected-env policy + quorum
 // decision for `deploy promote --require-approval`, in a side-effect-free
@@ -680,7 +677,12 @@ import {
 // argv switch on import). The block's exit-rating half lives in the RUNTIME
 // (@crewhaus/runtime-core's exit-rating module) so compiled bundles get it too.
 import { DISTILL_STATE_RELPATH, maybeAutoDistill } from "./autodistill";
-import { optimizeSpendLedger } from "./budget-cmd";
+import {
+  optimizeEvalPeriodMeter,
+  optimizeSpendLedger,
+  readSpecPeriodText,
+  runBudgetOptions,
+} from "./budget-cmd";
 // 0.7.1 — the oldest supported Bun and doctor's check of it, in a module the
 // floor guard (scripts/bun-floor.test.ts) can import.
 import { checkBunVersion } from "./bun-floor";
@@ -760,6 +762,10 @@ import { INFORMATIONAL_COMPILE_WARNING_CODES, wrapCodes } from "./compile-warnin
 // Item 34 — scheduling ergonomics for `compliance evidence` (--period current
 // resolution + the empty-evidence gate), side-effect-free for the same reason.
 import { findEmptyControls, resolvePeriodFlag } from "./compliance-schedule";
+// Item 31 — alert-watchdog delivery sink builder (audit append + settings.json
+// alert hook + webhook), in a side-effect-free module so it is unit-testable
+// (this entry file runs an argv switch on import).
+import { writeContainerNotice } from "./container-notice";
 // Item 17 (completion) — `doctor --context-pressure` (fold persisted
 // recovery/compaction events into the pressure report + command hints), in a
 // side-effect-free module so it is unit-testable (this entry file runs an
@@ -1378,6 +1384,14 @@ import {
 // projection + $/score ranking); side-effect-free so it is unit-testable.
 import { runPluginGrants } from "./plugins-grant-cmd";
 import { readPrCheckViaGh, repoSpecPath } from "./pr-witness";
+import {
+  displayPattern,
+  escapeControls,
+  jsonOut,
+  jsonSafe,
+  printable,
+  printableLines,
+} from "./printable";
 // Item 59 — PR-based optimize/advise proposals. `crewhaus propose` packages a
 // spec change into a review artifact + opens a PR (never auto-merges), in a
 // side-effect-free module so it is unit-testable (this entry file runs an argv
@@ -1824,7 +1838,8 @@ function help(): never {
  */
 function die(message: string | CrewhausError): never {
   const rendered = renderCliFailure(message);
-  process.stderr.write(`${rendered.text}\n`);
+  // A failure can quote what a record holds: it prints with its display controls escaped.
+  process.stderr.write(`${printableLines(rendered.text)}\n`);
   process.exit(rendered.exitCode);
 }
 
@@ -4233,7 +4248,9 @@ async function runRun(args: ParsedArgs): Promise<void> {
   discloseSurfaceChange(absSpec, yamlText);
 
   if (ir.target === "cli") return withRunSpecDir(absSpec, () => runRunCli(args, ir, specPath));
-  if (ir.target === "browser") return withRunSpecDir(absSpec, () => runRunBrowser(args, ir));
+  if (ir.target === "browser") {
+    return withRunSpecDir(absSpec, () => runRunBrowser(args, ir, runSpecDirOf(absSpec)));
+  }
   die(
     `crewhaus run supports target: cli or browser (got "${ir.target}"). Other target shapes are compile-only — see PACKAGES.md.`,
   );
@@ -4396,7 +4413,7 @@ async function runRunsResume(args: ParsedArgs): Promise<void> {
   }
   if (session.name !== ir.name) {
     die(
-      `session "${sessionId}" belongs to spec "${session.name}", but ${specPath} is "${ir.name}". Pass --spec for the session's own spec.`,
+      `session "${sessionId}" belongs to spec "${escapeControls(session.name)}", but ${specPath} is "${ir.name}". Pass --spec for the session's own spec.`,
     );
   }
 
@@ -5183,12 +5200,9 @@ async function runRunCli(
       ...(ir.failureTaxonomy !== undefined && ir.failureTaxonomy.length > 0
         ? { failureTaxonomy: ir.failureTaxonomy }
         : {}),
-      // Item 27 — run-level spend cap (--budget-usd flag > spec `budget`).
-      ...(runBudget !== undefined ? { budget: runBudget } : {}),
-      // A declared period's ledger lives in the spec's directory, wherever the run starts.
-      ...(runBudget?.period !== undefined
-        ? { spendLedgerRoot: runSpecDirOf(resolve(specPath)) }
-        : {}),
+      // Item 27 — run-level spend cap (--budget-usd flag > spec `budget`). A declared
+      // period's ledger lives in the spec's directory, wherever the run starts.
+      ...runBudgetOptions(runBudget, runSpecDirOf(resolve(specPath))),
       ...(resumeId !== undefined ? { resume: { sessionId: resumeId } } : {}),
       ...(justificationJudge !== undefined ? { justificationJudge } : {}),
       ...(justificationAuditSink !== undefined ? { justificationAuditSink } : {}),
@@ -5280,6 +5294,7 @@ async function runRunCli(
 async function runRunBrowser(
   args: ParsedArgs,
   ir: Extract<ReturnType<typeof lower>, { target: "browser" }>,
+  specDir: string,
 ): Promise<void> {
   if (args.flags["resume"] !== undefined || args.flags["continue"] === true) {
     die("--resume and --continue are not supported for target: browser (single-turn)");
@@ -5435,6 +5450,8 @@ async function runRunBrowser(
       // run — the exact parity gap this wave exists to close. A `--model`
       // override drops the chain, tiers and pool exactly as on the cli path.
       ...modelRoutingRunOptions(ir.agent, modelOverride, { sessionName: ir.name }),
+      // The spec's budget: the turn reserves on `budget.usd` and the period.
+      ...runBudgetOptions(ir.budget, specDir),
       installSigintHandler: false,
       maxTokens: 4096,
     });
@@ -6082,9 +6099,12 @@ async function runServeMcp(args: ParsedArgs): Promise<void> {
  *
  * Deliberately a FOCUSED mirror of `runRunCli` (like `runRunBrowser`): the
  * REPL-only surfaces — session store / resume, the exit-rating teardown, the
- * alert & SLO sinks, incident capture, the budget cap, the MCP quarantine
- * notice — are omitted; a served projection is stateless per call. Keep the
- * tool / permission / model wiring in step with `runRunCli` when either moves.
+ * alert & SLO sinks, incident capture, the MCP quarantine notice — are
+ * omitted; a served projection is stateless per call. Each served call
+ * reserves on the spec's budget: `budget.usd` caps the call, and a declared
+ * `budget.period` is shared by every call and refuses one once it is used up.
+ * Keep the tool / permission / model / budget wiring in step with `runRunCli`
+ * when either moves.
  */
 async function buildServeRuntime(
   args: ParsedArgs,
@@ -6307,8 +6327,11 @@ async function buildServeRuntime(
     ...approvalRunOptions(args, ir),
     sessionName: ir.name,
     sessionTarget: ir.target,
-    // The served spec's record is on the floor of every turn, primary or sub-agent.
+    // The served spec directory's `.crewhaus/run` (its record and period ledger) is
+    // on the floor of every turn, primary or sub-agent.
     specDir,
+    // The spec's budget: each served call reserves on `budget.usd` and the period.
+    ...runBudgetOptions(ir.budget, specDir),
     hooks,
     skills,
     slashCommands,
@@ -6608,15 +6631,15 @@ async function runDoctor(args: ParsedArgs): Promise<void> {
   // audit record) so an operator can correlate traces/audits to this agent.
   // Read-only: doctor never mints one (a run does, on first boot) — an absent
   // file is reported informationally, not created.
-  process.stdout.write(`${describeAgentIdentityLine(process.cwd())}\n`);
+  process.stdout.write(`${printable(describeAgentIdentityLine(process.cwd()))}\n`);
 
   for (const c of checks) {
     if (c.warn && c.pass) {
-      process.stdout.write(`~ ${c.label}: ${c.reason ?? "informational"}\n`);
+      process.stdout.write(`${printable(`~ ${c.label}: ${c.reason ?? "informational"}`)}\n`);
     } else if (c.pass) {
-      process.stdout.write(`✓ ${c.label}\n`);
+      process.stdout.write(`${printable(`✓ ${c.label}`)}\n`);
     } else {
-      process.stdout.write(`✗ ${c.label}: ${c.reason ?? "failed"}\n`);
+      process.stdout.write(`${printable(`✗ ${c.label}: ${c.reason ?? "failed"}`)}\n`);
     }
   }
 
@@ -6695,12 +6718,12 @@ function runDoctorModels(): void {
   let anyFail = false;
   for (const c of checks) {
     if (c.warn && c.pass) {
-      process.stdout.write(`~ ${c.label}: ${c.reason ?? "informational"}\n`);
+      process.stdout.write(`${printable(`~ ${c.label}: ${c.reason ?? "informational"}`)}\n`);
     } else if (c.pass) {
-      process.stdout.write(`✓ ${c.label}\n`);
+      process.stdout.write(`${printable(`✓ ${c.label}`)}\n`);
     } else {
       anyFail = true;
-      process.stdout.write(`✗ ${c.label}: ${c.reason ?? "failed"}\n`);
+      process.stdout.write(`${printable(`✗ ${c.label}: ${c.reason ?? "failed"}`)}\n`);
     }
   }
   for (const s of sentinelResolutions) {
@@ -6821,7 +6844,7 @@ async function runDoctorSlo(): Promise<void> {
     sessionsJsonl,
     pricing: loadUserPricing(),
   });
-  for (const line of result.lines) process.stdout.write(`${line}\n`);
+  for (const line of result.lines) process.stdout.write(`${printable(line)}\n`);
   process.exit(result.exitCode);
 }
 
@@ -6858,7 +6881,7 @@ async function runDoctorDetect(args: ParsedArgs): Promise<void> {
     configPaths,
     skipProbe: args.flags["no-probe"] === true,
   });
-  process.stdout.write(formatInventory(inventory));
+  process.stdout.write(printableLines(formatInventory(inventory)));
   process.exit(0);
 }
 
@@ -7295,7 +7318,7 @@ function runDoctorContextPressure(args: ParsedArgs): void {
 
   const report = buildContextPressureReport(sessions, spec !== undefined ? { spec } : {});
   for (const line of formatContextPressureLines(report)) {
-    process.stdout.write(`${line}\n`);
+    process.stdout.write(`${printable(line)}\n`);
   }
 }
 
@@ -7317,6 +7340,15 @@ function runDoctorContextPressure(args: ParsedArgs): void {
  * standard observability bus on this real path (CREWHAUS_TRACE_COST=1
  * echoes them to stderr); the run-total $ also prints to stdout.
  */
+/** The prices the spec text `text` declares; `undefined` when none, or when it does not lower. */
+function declaredPricingOfSpecText(text: string): DeclaredPricing | undefined {
+  try {
+    return declaredPricingOfIr(lower(parseSpec(text)) as unknown as IrNode);
+  } catch {
+    return undefined;
+  }
+}
+
 async function runOptimize(args: ParsedArgs): Promise<void> {
   if (args.flags["help"]) {
     process.stdout.write(
@@ -7541,6 +7573,17 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
   await holdCliMutatingLease(dirname(absSpec), "optimize");
   // The spec as it was before this run: the base of the change it records.
   const changeBaseYaml = readFileSync(absSpec, "utf-8");
+  // The harness's spending period, read once from that same text: every mutation of
+  // this run reserves on one ledger, and every eval on one meter, both for this period,
+  // whatever later happens to the file.
+  const startPeriod = readSpecPeriodText(changeBaseYaml);
+  const startPeriodDef = startPeriod.kind === "period" ? startPeriod.def : undefined;
+  const periodLedger = optimizeSpendLedger(startPeriodDef, runSpecDir);
+  const evalPeriod = optimizeEvalPeriodMeter(
+    startPeriodDef,
+    startPeriodDef !== undefined ? declaredPricingOfSpecText(changeBaseYaml) : undefined,
+    runSpecDir,
+  );
   const runId = `opt_${Date.now().toString(16)}`;
   const outDir =
     typeof outDirArg === "string"
@@ -7811,6 +7854,7 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
     await runOptimizeFromAdvice({
       fromAdvicePath: fromAdviceFlag,
       absSpec,
+      ...evalPeriod,
       specPath,
       runId,
       outDir,
@@ -8022,6 +8066,8 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
           // C33 — which CLI produced this run (reproducibility manifest).
           ...cliVersionOpt(),
           specDir: runSpecDir,
+          // The period this run read at its start.
+          ...evalPeriod,
           outDir: evalOutDir,
           concurrency,
           seed,
@@ -8245,7 +8291,7 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
           traceBus,
           ...(stageMutator !== undefined ? { mutator: stageMutator } : {}),
           ...(stageBudget !== undefined ? { budgetUsd: stageBudget } : {}),
-          ...optimizeSpendLedger(absSpec),
+          ...periodLedger,
         });
         process.stdout.write(
           `[optimize] stage ${stage.name} score: ${r.scoreBefore.toFixed(3)} → ${r.scoreAfter.toFixed(3)} ` +
@@ -8354,8 +8400,8 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
         traceBus,
         ...(mutatorImpl !== undefined ? { mutator: mutatorImpl } : {}),
         ...(budgetUsd !== undefined ? { budgetUsd } : {}),
-        // The harness's spending period, when its spec declares one.
-        ...optimizeSpendLedger(absSpec),
+        // The harness's spending period, when its spec declared one at the start.
+        ...periodLedger,
       }),
     );
 
@@ -8482,6 +8528,8 @@ async function runOptimizeFromAdvice(opts: {
   readonly routing?: EvalRoutingMode;
   /** Seed the frozen arm snapshot from the harness's live `arms.jsonl`. */
   readonly warmArms?: boolean;
+  /** The budget period's meter every eval reserves on: the one the run opened at its start. */
+  readonly periodMeter?: ReturnType<typeof optimizeEvalPeriodMeter>["periodMeter"];
 }): Promise<void> {
   const pct = (rate: number): string => `${(rate * 100).toFixed(1)}%`;
 
@@ -8533,6 +8581,7 @@ async function runOptimizeFromAdvice(opts: {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDirOf(opts.absSpec),
+        ...(opts.periodMeter !== undefined ? { periodMeter: opts.periodMeter } : {}),
         outDir: join(adviceDir, label),
         concurrency: opts.concurrency,
         seed: opts.seed,
@@ -8913,6 +8962,15 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
     if (err instanceof CrewhausError) die(err.message);
     throw err;
   }
+  // The harness's spending period as lowered at the start: the run's one ledger for its
+  // mutations and one meter for its evals.
+  const startPeriodDef = "budget" in ir ? ir.budget?.period : undefined;
+  const periodLedger = optimizeSpendLedger(startPeriodDef, runSpecDir);
+  const evalPeriod = optimizeEvalPeriodMeter(
+    startPeriodDef,
+    declaredPricingOfIr(ir as unknown as IrNode),
+    runSpecDir,
+  );
   if (ir.target !== "cli") {
     die(
       `crewhaus flywheel only supports target: cli (got "${ir.target}") — the flywheel's compile → eval → optimize → gate loop is cli-only. The lanes it chains are NOT: \`crewhaus optimize\` does support this shape (D36 — per-stage prompt search over workflow/graph/crew/pipeline), and \`crewhaus compile <spec> --with-eval-harness\` emits an eval bundle that measures it by driving its compiled runtime.`,
@@ -9156,6 +9214,8 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDir,
+        // The period this run read at its start.
+        ...evalPeriod,
         outDir: join(outRoot, label),
         concurrency: knobs.concurrency,
         seed: knobs.seed,
@@ -9209,6 +9269,8 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
         // C33 — which CLI produced this run (reproducibility manifest).
         ...cliVersionOpt(),
         specDir: runSpecDir,
+        // The period this run read at its start.
+        ...evalPeriod,
         outDir: join(
           outRoot,
           "optimize",
@@ -9278,8 +9340,8 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
       traceBus,
       budgetUsd: knobs.budgetUsd,
       ...(mutatorImpl !== undefined ? { mutator: mutatorImpl } : {}),
-      // The harness's spending period, when its spec declares one.
-      ...optimizeSpendLedger(absSpec),
+      // The harness's spending period, when its spec declared one at the start.
+      ...periodLedger,
     });
     optimizeResult = result;
     process.stdout.write(
@@ -12539,7 +12601,7 @@ async function runEvalReportDiff(args: ParsedArgs): Promise<void> {
     writeFileSync(join(absOut, "diff.json"), result.json);
     process.stdout.write(`[eval-report] diff: ${join(absOut, "index.html")}\n`);
   } else {
-    process.stdout.write(result.html);
+    process.stdout.write(printableLines(result.html));
   }
   process.stdout.write(
     `[eval-report] regressions=${result.diff.regressions.length} ` +
@@ -12550,16 +12612,18 @@ async function runEvalReportDiff(args: ParsedArgs): Promise<void> {
   // C29 — the plain-language significance line (decision support; the
   // strict gate above never consults it).
   if (result.diff.significance !== undefined) {
-    process.stdout.write(`[eval-report] ${formatSignificanceLine(result.diff.significance)}\n`);
+    process.stdout.write(
+      `${printable(`[eval-report] ${formatSignificanceLine(result.diff.significance)}`)}\n`,
+    );
   }
   // B13 — per-slice deltas for the slice keys both runs share.
   for (const line of formatSliceDeltaLines(result.diff.sliceDeltas ?? [])) {
-    process.stdout.write(`[eval-report] ${line}\n`);
+    process.stdout.write(`${printable(`[eval-report] ${line}`)}\n`);
   }
   // A1 — the pairwise summary block (only under --pairwise).
   if (result.diff.pairwise !== undefined) {
     for (const line of formatPairwiseLines(result.diff.pairwise)) {
-      process.stdout.write(`[eval-report] ${line}\n`);
+      process.stdout.write(`${printable(`[eval-report] ${line}`)}\n`);
     }
   }
 }
@@ -12588,8 +12652,12 @@ function matchesEvalFilters(args: ParsedArgs, specName: string, datasetName: str
   return true;
 }
 
-/** Render rows as space-padded columns (last column unpadded). */
-function writeTable(header: ReadonlyArray<string>, rows: ReadonlyArray<ReadonlyArray<string>>) {
+/**
+ * Render rows as space-padded columns (last column unpadded). Each cell prints with its
+ * display controls escaped, and is escaped before the widths are counted.
+ */
+function writeTable(header: ReadonlyArray<string>, cells: ReadonlyArray<ReadonlyArray<string>>) {
+  const rows = cells.map((r) => r.map((c) => escapeControls(c)));
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)));
   const line = (cells: ReadonlyArray<string>): string =>
     cells
@@ -12661,7 +12729,7 @@ function runEvalReportHistory(args: ParsedArgs): void {
     const worst = flakyRuns.reduce((a, b) => ((a.flakyCount ?? 0) >= (b.flakyCount ?? 0) ? a : b));
     const inspect = `crewhaus eval-report export --runs ${worst.outDir} --format csv`;
     process.stdout.write(
-      `[eval-report] ${flakyRuns.length} run(s) contain flaky samples (worst: ${worst.runId}, ${worst.flakyCount} sample(s) whose trials disagreed) — inspect with \`${inspect}\` and consider tagging them in the dataset before they keep tripping the strict flip gate.\n`,
+      `${printable(`[eval-report] ${flakyRuns.length} run(s) contain flaky samples (worst: ${worst.runId}, ${worst.flakyCount} sample(s) whose trials disagreed) — inspect with \`${inspect}\` and consider tagging them in the dataset before they keep tripping the strict flip gate.`)}\n`,
     );
   }
 }
@@ -12689,10 +12757,10 @@ function runEvalReportTrends(args: ParsedArgs): void {
   const { header, rows } = trendTable(series);
   writeTable(header, rows);
   for (const line of formatTrendSummaryLines(series, segmented)) {
-    process.stdout.write(`[eval-report] ${line}\n`);
+    process.stdout.write(`${printable(`[eval-report] ${line}`)}\n`);
   }
   for (const line of formatTrendBoundaryLines(series, segmented)) {
-    process.stdout.write(`[eval-report] ${line}\n`);
+    process.stdout.write(`${printable(`[eval-report] ${line}`)}\n`);
   }
   const outArg = args.flags["out"];
   if (typeof outArg === "string") {
@@ -12785,7 +12853,7 @@ async function runEvalReportExport(args: ParsedArgs): Promise<void> {
       `[eval-report] export: ${rows.length} row(s) from ${runs.length} run(s) → ${absOut}\n`,
     );
   } else {
-    process.stdout.write(text);
+    process.stdout.write(formatFlag === "csv" ? printableLines(text) : jsonSafe(text));
   }
 }
 
@@ -12858,15 +12926,13 @@ async function runEvalReportBaseline(args: ParsedArgs): Promise<void> {
       if (!pinned.ok) die(`eval-report baseline set: ${pinned.refusal.reason}`);
       if (pinned.pin.rebaselined !== undefined) {
         process.stdout.write(
-          `[eval-report] the pin it replaces (${pinned.pin.rebaselined.from ?? "none"}) was measured with a different instrument — this pin records a manual re-anchor\n`,
+          `${printable(`[eval-report] the pin it replaces (${pinned.pin.rebaselined.from ?? "none"}) was measured with a different instrument — this pin records a manual re-anchor`)}\n`,
         );
       }
       const armLabel =
         entry.armId ?? (entry.routing !== undefined && entry.routing !== "static" ? "routed" : "");
       process.stdout.write(
-        `[eval-report] baseline set: ${entry.specName}/${entry.datasetName}${
-          armLabel === "" ? "" : `#${armLabel}`
-        } → ${entry.runId}\n`,
+        `${printable(`[eval-report] baseline set: ${entry.specName}/${entry.datasetName}${armLabel === "" ? "" : `#${armLabel}`} → ${entry.runId}`)}\n`,
       );
       return;
     }
@@ -15866,21 +15932,17 @@ async function runPermissions(action: string, args: ParsedArgs): Promise<void> {
 
   if (args.flags["json"] === true) {
     process.stdout.write(
-      `${JSON.stringify(
-        {
-          sessionIds: sessions.map((s) => s.sessionId),
-          suggestions,
-          rejected,
-          skipped,
-          diff: diffForDisplay(diff),
-          overrideCheck: {
-            spec: overrideCheck.spec ?? null,
-            ...(overrideCheck.unread !== undefined ? { unread: overrideCheck.unread } : {}),
-          },
+      `${jsonOut({
+        sessionIds: sessions.map((s) => s.sessionId),
+        suggestions,
+        rejected,
+        skipped,
+        diff: diffForDisplay(diff),
+        overrideCheck: {
+          spec: overrideCheck.spec ?? null,
+          ...(overrideCheck.unread !== undefined ? { unread: overrideCheck.unread } : {}),
         },
-        null,
-        2,
-      )}\n`,
+      })}\n`,
     );
     if (args.flags["apply"] !== true) return;
   } else {
@@ -15889,21 +15951,26 @@ async function runPermissions(action: string, args: ParsedArgs): Promise<void> {
     );
     if (overrideCheck.unread !== undefined) {
       process.stdout.write(
-        `note: ${overrideCheck.unread} — the proposals were not checked against its deny and ask rules\n`,
+        `${printable(`note: ${overrideCheck.unread} — the proposals were not checked against its deny and ask rules`)}\n`,
       );
     }
     if (suggestions.length === 0) {
       process.stdout.write("no recurring ask/deny patterns to turn into rules\n");
     }
-    for (const line of formatSuggestionLines(suggestions)) process.stdout.write(`${line}\n`);
+    // Every rule, pattern and recorded value prints with its display controls escaped.
+    for (const line of formatSuggestionLines(suggestions)) {
+      process.stdout.write(`${printable(line)}\n`);
+    }
     for (const r of rejected) {
-      process.stdout.write(`[refused] ${r.pattern}\n  · ${r.reason}\n`);
+      process.stdout.write(`[refused] ${displayPattern(r.pattern)}\n  · ${printable(r.reason)}\n`);
     }
     for (const skip of skipped) {
-      process.stdout.write(`[skipped] ${skip.toolName}\n  · ${skip.note}\n`);
+      process.stdout.write(
+        `[skipped] ${escapeControls(skip.toolName)}\n  · ${printable(skip.note)}\n`,
+      );
     }
     process.stdout.write("\n");
-    for (const line of formatSettingsDiff(diff)) process.stdout.write(`${line}\n`);
+    for (const line of formatSettingsDiff(diff)) process.stdout.write(`${printable(line)}\n`);
   }
 
   if (args.flags["apply"] !== true) {
@@ -16301,7 +16368,7 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     let entries = readReviewQueue(root);
     if (kind !== undefined) entries = entries.filter((e) => e.kind === kind);
     if (args.flags["all"] !== true) entries = entries.filter((e) => e.status === "open");
-    process.stdout.write(formatReviewList(entries));
+    process.stdout.write(printableLines(formatReviewList(entries)));
     return;
   }
 
@@ -16322,11 +16389,13 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     if (result.outcome === "unavailable") die(`review item ${id}: ${result.reason}`);
     if (result.outcome === "already-resolved") {
       process.stdout.write(
-        result.winner !== undefined
-          ? alreadyTakenLine(id, result.winner)
-          : `review item ${id} was already resolved${
-              result.entry.resolution !== undefined ? ` (${result.entry.resolution})` : ""
-            }\n`,
+        printableLines(
+          result.winner !== undefined
+            ? alreadyTakenLine(id, result.winner)
+            : `review item ${id} was already resolved${
+                result.entry.resolution !== undefined ? ` (${result.entry.resolution})` : ""
+              }\n`,
+        ),
       );
       return;
     }
@@ -16340,7 +16409,7 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     process.stdout.write("review queue is clear — no open items.\n");
     return;
   }
-  process.stdout.write(formatReviewItem(item));
+  process.stdout.write(printableLines(formatReviewItem(item)));
   const ref = item.sourceRef;
   const canAdjudicate = typeof ref.sessionId === "string" && typeof ref.turn === "number";
 
@@ -16348,11 +16417,13 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     // Non-TTY: print the item and exit — never hang a script/CI pipe on a
     // prompt (mirrors `dataset mine --review`'s non-TTY policy).
     process.stdout.write(
-      `\n(non-interactive) resolve with \`crewhaus review resolve ${item.id} [--note <t>]\`${
-        canAdjudicate
-          ? ` or adjudicate with \`crewhaus rate --session ${ref.sessionId} --turn ${ref.turn} --thumbs up|down --adjudicate\``
-          : ""
-      }\n`,
+      printableLines(
+        `\n(non-interactive) resolve with \`crewhaus review resolve ${item.id} [--note <t>]\`${
+          canAdjudicate
+            ? ` or adjudicate with \`crewhaus rate --session ${ref.sessionId} --turn ${ref.turn} --thumbs up|down --adjudicate\``
+            : ""
+        }\n`,
+      ),
     );
     return;
   }
@@ -16386,7 +16457,7 @@ async function runReview(args: ParsedArgs, action: string): Promise<void> {
     });
     if (claim.outcome === "unavailable") die(`review item ${item.id}: ${claim.reason}`);
     if (claim.outcome === "taken") {
-      process.stdout.write(alreadyTakenLine(item.id, claim.winner));
+      process.stdout.write(printableLines(alreadyTakenLine(item.id, claim.winner)));
       return;
     }
     // Route through the SAME capture machinery `crewhaus rate` uses, marked
@@ -17045,11 +17116,11 @@ async function runLessons(args: ParsedArgs): Promise<void> {
   // Everything new, exactly as it will be written, before anything is.
   if (newLessons.length > 0) {
     process.stdout.write(`[lessons] new in ${lessonsFile}:\n`);
-    for (const l of newLessons) process.stdout.write(`- ${l.text}\n`);
+    for (const l of newLessons) process.stdout.write(`- ${printable(l.text)}\n`);
   }
   for (const file of [...new Set(newNotes.map((n) => n.file))]) {
-    process.stdout.write(`[lessons] new in ${file}:\n`);
-    for (const n of newNotes) if (n.file === file) process.stdout.write(`- ${n.note}\n`);
+    process.stdout.write(`[lessons] new in ${printable(file)}:\n`);
+    for (const n of newNotes) if (n.file === file) process.stdout.write(`- ${printable(n.note)}\n`);
   }
   if (withheld > 0) {
     process.stdout.write(
@@ -17378,7 +17449,7 @@ async function runEditVerb(
   try {
     const code = await run(args, {
       cwd: process.cwd(),
-      stdout: (line) => process.stdout.write(`${line}\n`),
+      stdout: (line) => process.stdout.write(`${printable(line)}\n`),
       now: () => new Date(),
       confirm: async (prompt) => {
         if (process.stdin.isTTY !== true) {
@@ -17389,7 +17460,8 @@ async function runEditVerb(
     });
     if (code !== 0) process.exit(code);
   } catch (err) {
-    if (err instanceof mod.KnowledgeEditError || err instanceof CrewhausError) die(err.message);
+    if (err instanceof mod.KnowledgeEditError || err instanceof CrewhausError)
+      die(printableLines(err.message));
     throw err;
   }
 }
@@ -17451,7 +17523,7 @@ async function runMemory(args: ParsedArgs): Promise<void> {
       for (const spec of specs) {
         const item = (await storeFor(spec).list()).find((i) => i.entry.id === id);
         if (item !== undefined) {
-          process.stdout.write(`spec:          ${spec}\n`);
+          process.stdout.write(`spec:          ${printable(spec)}\n`);
           for (const line of renderMemoryShow(item)) process.stdout.write(`${line}\n`);
           return;
         }
@@ -17512,7 +17584,7 @@ async function runMemory(args: ParsedArgs): Promise<void> {
       for (const spec of specs) {
         const result = await storeFor(spec).sweep();
         process.stdout.write(
-          `[memory] ${spec}: swept ${result.swept} expired memory(ies), ${result.live} live\n`,
+          `[memory] ${escapeControls(spec)}: swept ${result.swept} expired memory(ies), ${result.live} live\n`,
         );
       }
       if (args.flags["compact"] === true) {
@@ -17526,7 +17598,7 @@ async function runMemory(args: ParsedArgs): Promise<void> {
         for (const spec of specs) {
           const result = await storeFor(spec).compact();
           process.stdout.write(
-            `[memory] ${spec}: compacted — kept ${result.kept} line(s), dropped ${result.dropped}\n`,
+            `[memory] ${escapeControls(spec)}: compacted — kept ${result.kept} line(s), dropped ${result.dropped}\n`,
           );
         }
       }
@@ -21195,6 +21267,7 @@ async function runBuildImage(args: ParsedArgs): Promise<void> {
     );
     return;
   }
+  writeContainerNotice();
   const target = args.positional[0];
   if (typeof target !== "string") die("missing <target> (one of cli, workflow, channel, ...)");
   const tag = args.flags["tag"];
@@ -21269,6 +21342,7 @@ async function runCloud(args: ParsedArgs, action: string): Promise<void> {
   };
 
   if (action === "deploy") {
+    writeContainerNotice();
     const result = await cloudMod.deployCloud({
       config,
       workingDir: typeof workingDirFlag === "string" ? workingDirFlag : undefined,
@@ -21967,32 +22041,28 @@ async function runMcpDoctor(args: ParsedArgs): Promise<void> {
   const anyChronic = health.some((h) => h.chronic);
   if (format === "json") {
     process.stdout.write(
-      `${JSON.stringify(
-        {
-          health,
-          quarantine: decision,
-          quarantined: [...nextQuarantined].sort(),
-          ...(wantProbe ? { driftDetected, drift: driftEntries } : {}),
-        },
-        null,
-        2,
-      )}\n`,
+      `${jsonOut({
+        health,
+        quarantine: decision,
+        quarantined: [...nextQuarantined].sort(),
+        ...(wantProbe ? { driftDetected, drift: driftEntries } : {}),
+      })}\n`,
     );
   } else {
-    for (const line of formatHealthReport(health)) process.stdout.write(`${line}\n`);
+    for (const line of formatHealthReport(health)) process.stdout.write(`${printable(line)}\n`);
     if (wantProbe) {
       const withDrift = driftEntries.filter((d) => d.lines.length > 0);
       if (withDrift.length === 0) process.stdout.write("no tool drift detected\n");
-      for (const d of withDrift) for (const l of d.lines) process.stdout.write(`${l}\n`);
+      for (const d of withDrift) for (const l of d.lines) process.stdout.write(`${printable(l)}\n`);
     }
     for (const s of decision.quarantine) {
       const h = health.find((x) => x.server === s);
       process.stdout.write(
-        `${quarantineNotice(s, `${((h?.errorRate ?? 0) * 100).toFixed(0)}% errors over ${h?.calls ?? 0} calls`)}\n`,
+        `${printable(quarantineNotice(s, `${((h?.errorRate ?? 0) * 100).toFixed(0)}% errors over ${h?.calls ?? 0} calls`))}\n`,
       );
     }
     for (const s of decision.restore) {
-      process.stdout.write(`[mcp] server "${s}" recovered — tools restored\n`);
+      process.stdout.write(`${printable(`[mcp] server "${s}" recovered — tools restored`)}\n`);
     }
   }
   // Exit 1 on a chronic server or (probe mode) detected drift; else 0.
@@ -22232,7 +22302,7 @@ async function runSecurityDigest(args: ParsedArgs): Promise<void> {
 
   const rendered =
     format === "json"
-      ? `${JSON.stringify(digest, null, 2)}\n`
+      ? `${jsonOut(digest)}\n`
       : format === "html"
         ? renderSecurityDigestHtml(digest)
         : `security digest: ${rootDir}\n${renderSecurityDigestText(digest)
@@ -23593,9 +23663,7 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
       }
       const summary = watchmeStatus({ store, registry, sessionFiles });
       process.stdout.write(
-        args.flags["json"] === true
-          ? `${JSON.stringify(summary, null, 2)}\n`
-          : `${formatWatchmeStatus(summary)}\n`,
+        args.flags["json"] === true ? `${jsonOut(summary)}\n` : `${formatWatchmeStatus(summary)}\n`,
       );
       return;
     }
@@ -23663,7 +23731,7 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
           },
         );
         if (args.flags["json"] === true) {
-          process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+          process.stdout.write(`${jsonOut(report)}\n`);
         } else {
           for (const f of files) process.stdout.write(`[watchme] wrote ${f}\n`);
         }
@@ -23693,7 +23761,7 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
         await publishWatchmeArticles({ specName: ir.name, crewhausDir, dryRun: false });
       }
       if (args.flags["json"] === true) {
-        process.stdout.write(`${JSON.stringify(result.report, null, 2)}\n`);
+        process.stdout.write(`${jsonOut(result.report)}\n`);
       } else {
         for (const f of result.files) process.stdout.write(`[watchme] wrote ${f}\n`);
       }
@@ -23759,15 +23827,15 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
           };
         });
         if (args.flags["json"] === true) {
-          process.stdout.write(`${JSON.stringify({ ...digest, harnesses }, null, 2)}\n`);
+          process.stdout.write(`${jsonOut({ ...digest, harnesses })}\n`);
         } else {
           const lines = [renderIntentsText(digest).trimEnd(), "", "PER-HARNESS"];
           if (harnesses.length === 0) lines.push("  (none registered)");
           for (const h of harnesses) {
             lines.push(
-              `  - ${h.specName} — ${h.turns} turn(s) across ${h.sessions} session(s) (${h.dir})`,
+              `  - ${escapeControls(h.specName)} — ${h.turns} turn(s) across ${h.sessions} session(s) (${escapeControls(h.dir)})`,
             );
-            for (const rep of h.topIntents) lines.push(`      · ${rep}`);
+            for (const rep of h.topIntents) lines.push(`      · ${escapeControls(rep)}`);
           }
           process.stdout.write(`${lines.join("\n")}\n`);
         }

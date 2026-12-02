@@ -32,7 +32,7 @@ import { type AccessContext, type Refusal, runMutationLocked } from "./mutate";
 import { accessLedger, accessPaths } from "./paths";
 import { PERSONAL_TOKEN_TTL_MS, type PersonalIssue, planPersonalToken } from "./personal";
 import { mintShortCode, normalizeShortCode, shortCodeDigest } from "./short-code";
-import { loadAccessSnapshot } from "./snapshot";
+import { isLiveGrant, loadAccessSnapshot } from "./snapshot";
 
 /**
  * The limits a device sign-in keeps.
@@ -421,6 +421,17 @@ export function openDeviceRequests(
       intervalMs,
     );
 
+  /** Whether the member who allowed a request still is one, holding a live grant. */
+  const mayStillAllow = (principal: string, at: number): boolean => {
+    const read = loadAccessSnapshot(hangarRoot);
+    if (read.state !== "present") return false;
+    const who = read.snapshot.principals.find((p) => p.id === principal);
+    if (who === undefined || who.state !== "active" || who.kind !== "member") return false;
+    return read.snapshot.grants.some(
+      (grant) => grant.principal === principal && isLiveGrant(read.snapshot, grant, at),
+    );
+  };
+
   /** A poll of a live request, under the access lock: read again, then answer and record it. */
   const pollLocked = async (digest: string): Promise<DevicePoll> => {
     const at = now();
@@ -434,6 +445,16 @@ export function openDeviceRequests(
       rows[index] = { ...slower, lastPollAt: new Date(at).toISOString() };
       writeRows(rows);
       return slowDown(slower.intervalMs);
+    }
+    if (
+      row.state === "allowed" &&
+      row.decidedBy !== undefined &&
+      !mayStillAllow(row.decidedBy, at)
+    ) {
+      // Whoever allowed it no longer holds access here: nothing is minted for them.
+      rows[index] = { ...row, state: "denied", lastPollAt: new Date(at).toISOString() };
+      writeRows(rows.filter((r) => r === rows[index] || !expired(r, at)));
+      return { ok: true, state: "denied" };
     }
     if (row.state === "allowed" && row.decidedBy !== undefined) {
       const minted = await runMutationLocked<PersonalIssue>(

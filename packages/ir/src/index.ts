@@ -1860,6 +1860,8 @@ export type IrSchedule =
       readonly timezone?: string;
       /** Random +/- delay per wake, normalized to ms. Absent → no jitter. */
       readonly jitterMs?: number;
+      /** Ticks missed while the daemon was down: one wake at start, or none. Absent → no catch-up. */
+      readonly catchUp?: "once" | "skip";
       /** Synthetic prompt each wake runs. Absent → the daemon's default tick. */
       readonly instructions?: string;
     }
@@ -1868,6 +1870,7 @@ export type IrSchedule =
       /** Wake cadence in ms (spec `every` duration, normalized at lower time). */
       readonly everyMs: number;
       readonly jitterMs?: number;
+      readonly catchUp?: "once" | "skip";
       readonly instructions?: string;
     };
 
