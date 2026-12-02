@@ -2402,6 +2402,8 @@ describe("the audit trail, where the harness keeps one", () => {
 });
 
 describe("a log the pass cannot read whole", () => {
+  // A segment is hidden with mode 000: Windows ignores that mode, and root reads through it.
+  const posixUnprivileged = process.platform !== "win32" && process.getuid?.() !== 0;
   const logDir = (harness: string) =>
     join(harness, ".crewhaus", "run", "control", "delegation-log");
   /**
@@ -2446,81 +2448,87 @@ describe("a log the pass cannot read whole", () => {
     return t;
   };
 
-  test("the pass: a use in an older segment that cannot be read leaves every decision with a person", async () => {
-    _setRollBytesForTest(400);
-    try {
-      const t = await oneUseThenMore();
-      const restore = hideFirstUse(t.r.harness);
-      let second: Awaited<ReturnType<typeof decision>>;
+  test.if(posixUnprivileged)(
+    "the pass: a use in an older segment that cannot be read leaves every decision with a person",
+    async () => {
+      _setRollBytesForTest(400);
       try {
-        const read = readDelegationLog(t.r.harness);
-        expect(read.state === "present" ? read.anomalies : []).toContain(SEGMENT_UNREADABLE);
-        second = await decision(t.r.harness);
-        expect(await apply(t)).toMatchObject({ decided: 0 });
-        expect(t.s.effects).toBe(1);
+        const t = await oneUseThenMore();
+        const restore = hideFirstUse(t.r.harness);
+        let second: Awaited<ReturnType<typeof decision>>;
+        try {
+          const read = readDelegationLog(t.r.harness);
+          expect(read.state === "present" ? read.anomalies : []).toContain(SEGMENT_UNREADABLE);
+          second = await decision(t.r.harness);
+          expect(await apply(t)).toMatchObject({ decided: 0 });
+          expect(t.s.effects).toBe(1);
+        } finally {
+          restore();
+        }
+        // Nothing was tried for it: it waits, as it was, for a person.
+        expect(decisionRow(t.r.harness, second.id)?.state).toBe("pending");
+        expect(linesOf(t.r.harness).filter((l) => l.decision === second.id)).toEqual([]);
       } finally {
-        restore();
+        _setRollBytesForTest(undefined);
       }
-      // Nothing was tried for it: it waits, as it was, for a person.
-      expect(decisionRow(t.r.harness, second.id)?.state).toBe("pending");
-      expect(linesOf(t.r.harness).filter((l) => l.decision === second.id)).toEqual([]);
-    } finally {
-      _setRollBytesForTest(undefined);
-    }
-  });
+    },
+  );
 
-  test("the effect: a use another pass recorded, in a segment that cannot be read at the claim, means nothing is claimed and the decision goes back to a person", async () => {
-    _setRollBytesForTest(400);
-    try {
-      const t = await setup();
-      const rule = ruleOf(await enable(t, { maxUses: 1 }));
-      let restore: (() => void) | undefined;
-      // The pass reads the log whole and finds no use. Before the claim, another pass's use
-      // lands, then enough lines that it lies in an older segment, which cannot be read.
-      t.s.duringPlan = async () => {
-        t.s.duringPlan = undefined;
-        await appendDelegationLog(t.r.harness, {
-          v: 1,
-          at: new Date(NOW).toISOString(),
-          event: "acted",
-          rule,
-          revision: 1,
-          decision: mintId("dec"),
-          cmd: mintId("cmd"),
-        });
-        for (let i = 0; i < 4; i += 1) {
+  test.if(posixUnprivileged)(
+    "the effect: a use another pass recorded, in a segment that cannot be read at the claim, means nothing is claimed and the decision goes back to a person",
+    async () => {
+      _setRollBytesForTest(400);
+      try {
+        const t = await setup();
+        const rule = ruleOf(await enable(t, { maxUses: 1 }));
+        let restore: (() => void) | undefined;
+        // The pass reads the log whole and finds no use. Before the claim, another pass's use
+        // lands, then enough lines that it lies in an older segment, which cannot be read.
+        t.s.duringPlan = async () => {
+          t.s.duringPlan = undefined;
           await appendDelegationLog(t.r.harness, {
             v: 1,
             at: new Date(NOW).toISOString(),
-            event: "kept",
-            rule: mintId("rule"),
+            event: "acted",
+            rule,
             revision: 1,
+            decision: mintId("dec"),
             cmd: mintId("cmd"),
-            reason: "not-measured",
           });
+          for (let i = 0; i < 4; i += 1) {
+            await appendDelegationLog(t.r.harness, {
+              v: 1,
+              at: new Date(NOW).toISOString(),
+              event: "kept",
+              rule: mintId("rule"),
+              revision: 1,
+              cmd: mintId("cmd"),
+              reason: "not-measured",
+            });
+          }
+          restore = hideFirstUse(t.r.harness);
+        };
+        let d: Awaited<ReturnType<typeof decision>>;
+        try {
+          d = await decision(t.r.harness);
+          await apply(t);
+          expect(restore).toBeDefined();
+          expect(t.s.effects).toBe(0);
+        } finally {
+          restore?.();
         }
-        restore = hideFirstUse(t.r.harness);
-      };
-      let d: Awaited<ReturnType<typeof decision>>;
-      try {
-        d = await decision(t.r.harness);
-        await apply(t);
-        expect(restore).toBeDefined();
-        expect(t.s.effects).toBe(0);
+        const mine = linesOf(t.r.harness).filter((l) => l.decision === d.id);
+        expect(mine.map((l) => l.event)).not.toContain("decided");
+        expect(mine.at(-1)).toMatchObject({ event: "refused", reason: "not-dispatched" });
+        expect(decisionRow(t.r.harness, d.id)).toMatchObject({
+          state: "superseded",
+          supersededReason: "re-asked",
+        });
       } finally {
-        restore?.();
+        _setRollBytesForTest(undefined);
       }
-      const mine = linesOf(t.r.harness).filter((l) => l.decision === d.id);
-      expect(mine.map((l) => l.event)).not.toContain("decided");
-      expect(mine.at(-1)).toMatchObject({ event: "refused", reason: "not-dispatched" });
-      expect(decisionRow(t.r.harness, d.id)).toMatchObject({
-        state: "superseded",
-        supersededReason: "re-asked",
-      });
-    } finally {
-      _setRollBytesForTest(undefined);
-    }
-  });
+    },
+  );
 });
 
 describe("a claim whose outcome is not known is settled from its receipt", () => {
