@@ -6,14 +6,19 @@
  * one place (`usdFromMicros`). Capped reads are flagged, never hidden.
  *
  * A call with no price has an unknown cost, never $0: a total that includes
- * one reads "$1.20 + unknown", a model with no price reads "Unknown: no price"
- * and names `crewhaus models audit`, and a day whose calls were all unpriced
- * gets no bar (a partly unpriced one gets a dashed cap and "+ unknown").
+ * one reads "$1.20 + unknown"; a model reads "Unknown: no price" only when
+ * every one of its calls had none, and "$1.20 + unknown (2 calls had no
+ * price)" when only some did, naming `crewhaus models audit` either way; a
+ * day whose calls were all unpriced gets a dashed placeholder and no bar (a
+ * partly unpriced one gets a dashed cap and "+ unknown"). A sessions folder
+ * outside the harness is unreadable, so its cost is unknown: the view says
+ * so and what to move, never $0.
  */
 
 import { api } from "../api.js";
 import { clear, el, emptyState, scrollRegion, skeleton } from "../dom.js";
 import { chart, chartModel } from "../ui/chart.js";
+import { SESSIONS_UNREACHABLE, emptyFor } from "../ui/empty.js";
 import { fmtCount, fmtUsd, usdFromMicros } from "../util.js";
 
 /** What a model with no price shows in place of a cost. */
@@ -27,6 +32,26 @@ export function totalText(micros, unpricedCalls) {
   const base = fmtUsd(usdFromMicros(micros));
   return typeof unpricedCalls === "number" && unpricedCalls > 0 ? `${base} + unknown` : base;
 }
+
+/**
+ * A model's cost cell, in words: "Unknown: no price" when every call had no
+ * price, the priced amount "+ unknown (N calls had no price)" when some did,
+ * plain dollars when none did.
+ */
+export function modelCostText(row) {
+  const calls = typeof row?.calls === "number" ? row.calls : 0;
+  const n = typeof row?.unpricedCalls === "number" ? row.unpricedCalls : 0;
+  const dollars = fmtUsd(usdFromMicros(row?.usdMicros));
+  if (n <= 0) return dollars;
+  if (n >= calls) return UNPRICED_COST;
+  return `${dollars} + unknown (${n} call${n === 1 ? "" : "s"} had no price)`;
+}
+
+/** The empty state for a cost that cannot be read: the sessions folder is unreachable. */
+export const COSTS_UNREACHABLE = Object.freeze({
+  ...SESSIONS_UNREACHABLE,
+  detail: "Its cost is unknown.",
+});
 
 /** One chart row per day: unknown when every call had no price, partly unknown when some did. */
 export function dayRow(d) {
@@ -49,7 +74,7 @@ export async function renderCosts(root, ctx) {
   const days = Array.isArray(costs?.days) ? costs.days : [];
   // Unobtainable is not zero: when the logs could not be read, the cost is unknown.
   if (costs !== null && typeof costs.unknown === "string" && costs.unknown !== "") {
-    root.appendChild(emptyState(`Cost unknown: ${costs.unknown}`, null));
+    root.appendChild(emptyFor(COSTS_UNREACHABLE));
     return;
   }
   if (costs === null || (models.length === 0 && costs.calls === 0)) {
@@ -107,13 +132,13 @@ export async function renderCosts(root, ctx) {
           el("td", { class: "num", text: fmtCount(numOr(m.calls)) }),
           el("td", { class: "num", text: fmtCount(numOr(m.inputTokens)) }),
           el("td", { class: "num", text: fmtCount(numOr(m.outputTokens)) }),
-          m.unpriced === true
+          typeof m.unpricedCalls === "number" && m.unpricedCalls > 0
             ? el("td", { class: "num" }, [
-                el("span", { text: UNPRICED_COST }),
+                el("span", { text: modelCostText(m) }),
                 el("span", { class: "muted", text: " · " }),
                 el("code", { text: PRICE_AUDIT_VERB }),
               ])
-            : el("td", { class: "num", text: fmtUsd(usdFromMicros(m.usdMicros)) }),
+            : el("td", { class: "num", text: modelCostText(m) }),
         ]),
       );
     }

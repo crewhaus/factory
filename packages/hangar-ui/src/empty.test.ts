@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { EMPTY_CAUSES, emptyModel } from "../assets/js/ui/empty.js";
+import { EMPTY_CAUSES, SESSIONS_UNREACHABLE, emptyModel } from "../assets/js/ui/empty.js";
 
 describe("empty states", () => {
   test("there are exactly seven causes, and each has its words", () => {
@@ -51,5 +51,24 @@ describe("empty states", () => {
     expect(() => emptyModel({ cause: "nothing" })).toThrow("unknown empty-state cause");
     expect(() => emptyModel({})).toThrow();
     expect(() => emptyModel({ cause: "toString" })).toThrow();
+  });
+
+  test("a message override replaces the cause's sentence, and the cause is still checked", () => {
+    const m = emptyModel({ cause: "unreachable", message: "Sessions can't be shown." });
+    expect(m.message).toBe("Sessions can't be shown.");
+    expect(m.cause).toBe("unreachable");
+    expect(emptyModel({ cause: "unreachable", message: "" }).message).toBe("Couldn't read it.");
+    expect(() => emptyModel({ cause: "nothing", message: "Sessions can't be shown." })).toThrow(
+      "unknown empty-state cause",
+    );
+  });
+
+  test("an unreachable sessions folder says why and what to move", () => {
+    const m = emptyModel(SESSIONS_UNREACHABLE);
+    expect(m.cause).toBe("unreachable");
+    expect(m.message).toBe("Sessions can't be shown. The sessions folder is outside this harness.");
+    expect(m.action).toBe(
+      "Move .crewhaus/sessions inside the harness folder, or unset CREWHAUS_SESSION_DIR.",
+    );
   });
 });

@@ -426,15 +426,17 @@ async function gatherInputs(ctx: M3Context, dir: string): Promise<AdvisorInputs>
     openIncidents: openIncidentsOf(ctx),
     procState,
     pendingApprovals: pendingApprovalsInput(dir),
+    // A sessions folder this harness cannot reach leaves its spend unknown:
+    // null, never a $0 the budget and judge-share rules would read as none.
     budget: {
       declaredUsd: declaredBudgetUsd(yamlText),
-      spentUsd: costs.totalUsdMicros / 1_000_000,
+      spentUsd: costs.unknown === null ? costs.totalUsdMicros / 1_000_000 : null,
     },
     adviceProposals: countAdviceProposals(ctx),
     overdueDreams,
     routing,
     routeStats: { decisions: routeStats.decisions, escalations: routeStats.escalations },
-    roleSpend: { totalUsdMicros: costs.totalUsdMicros, byRole },
+    roleSpend: costs.unknown === null ? { totalUsdMicros: costs.totalUsdMicros, byRole } : null,
     sunsets: view.specUnreadable ? [] : rosterSunsets(yamlText, ctx.now()),
     unservedPins: unservedPins
       .filter((p) => p.state === "not-served")
@@ -742,10 +744,22 @@ function reportStamp(nowMs: number): string {
     .replace(/\.\d{3}Z$/, "Z");
 }
 
+/**
+ * What a cost report says when the sessions folder sits outside the harness:
+ * nothing under it is read, so its spend is unknown, never "no calls".
+ */
+export const SPEND_UNREACHABLE_FINDING =
+  "the sessions folder is unreachable, so spend is unknown — move .crewhaus/sessions inside the harness folder, or unset CREWHAUS_SESSION_DIR";
+
 function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<string, unknown> {
   const costs = foldHarnessCosts(dir, ctx.now());
+  // An unreachable sessions folder: every cost answer is unknown, never $0.
+  const unknown = costs.unknown;
   switch (kind) {
     case "model-usage": {
+      if (unknown !== null) {
+        return { byModel: [], totals: null, unknown, finding: SPEND_UNREACHABLE_FINDING };
+      }
       const rows = [...costs.byModel].sort((a, b) => b.usdMicros - a.usdMicros);
       const top = rows[0];
       return {
@@ -764,6 +778,15 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
     case "costs": {
       const yamlText = readSpecYaml(dir);
       const declaredUsd = declaredBudgetUsd(yamlText);
+      if (unknown !== null) {
+        return {
+          days: [],
+          totals: null,
+          unknown,
+          budget: { declaredUsd, spentUsd: null, ratio: null },
+          finding: SPEND_UNREACHABLE_FINDING,
+        };
+      }
       const spentUsd = costs.totalUsdMicros / 1_000_000;
       return {
         days: costs.days,
@@ -826,10 +849,22 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
       };
     }
     case "hybrid": {
-      const costs = foldHarnessCosts(dir, ctx.now());
       const stats = foldRouteStats(dir);
       const sunsets = rosterSunsets(readSpecYaml(dir), ctx.now());
       const escalationRate = stats.decisions > 0 ? stats.escalations / stats.decisions : null;
+      if (unknown !== null) {
+        return {
+          byRole: [],
+          byProfile: [],
+          totals: null,
+          unknown,
+          routeStats: stats,
+          escalationRate,
+          judgeShare: null,
+          sunsets,
+          finding: SPEND_UNREACHABLE_FINDING,
+        };
+      }
       const judgeUsdMicros =
         (costs.byRole.find((r) => r.role === "judge")?.usdMicros ?? 0) +
         (costs.byRole.find((r) => r.role === "committee")?.usdMicros ?? 0);

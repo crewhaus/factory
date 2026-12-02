@@ -45,7 +45,10 @@ export type A11yFleet = {
   readonly expectedStatuses: readonly ExpectedStatus[];
 };
 
-/** A rich one-harness fleet wired to a fake Thredz that answers every panel. */
+/**
+ * A rich one-harness fleet wired to a fake Thredz that answers every panel, with its
+ * spending period used up, so the Overview's spending limit offers its raise.
+ */
 export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11yFleet> {
   const thredz = fakeThredz({ routes: THREDZ_PANEL_ROUTES });
   scope.defer(() => thredz.stop());
@@ -55,6 +58,7 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
     seed,
     shapes: ["cli"],
     rich: true,
+    budget: "exhausted",
     specExtra: ["thredz:", "  api_key: $THREDZ_API_KEY", `  base_url: ${thredz.baseUrl}`].join(
       "\n",
     ),
@@ -582,6 +586,17 @@ export function screenStates(harness: RouteHarness): readonly ScreenState[] {
       },
     });
   }
+  // The seeded period is used up: the Overview's spending limit offers its raise.
+  states.push({
+    template: "#/h/:id",
+    state: "budget raise form open",
+    route: h("#/h/:id"),
+    open: async (page) => {
+      await waitFor(page, "details.budget-raise-wrap > summary", "the raise for a used-up limit");
+      await page.locator("details.budget-raise-wrap > summary").click();
+      await waitFor(page, "details.budget-raise-wrap[open] form.budget-raise", "the raise form");
+    },
+  });
   // Last: they leave the tab signed out.
   states.push({
     template: SIGN_IN_TEMPLATE,

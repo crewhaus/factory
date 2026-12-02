@@ -1,9 +1,11 @@
 /**
  * Spend (`#/harnesses/spend`): this period's spend of every harness you can see, against
  * its limit, from one `home.spend` read. A call nothing could price is "cost unknown",
- * never $0: the row says how many calls, and the total says "at least". Spending is
- * tracked only where a harness has a spending limit, so the total names that scope, and a
- * Home where no harness has one shows no total at all. A harness whose limit is used up
+ * never $0: the row says how many calls, its spend reads "at least" (or "Not known" when
+ * no call had a price), its status says it is within its limit only so far, and the total
+ * says "at least". Spending is tracked only where a harness has a spending limit, so the
+ * total names that scope, and a Home where no harness has one shows no total at all; one
+ * whose limits could not all be read says so instead. A harness whose limit is used up
  * says it is waiting for budget until its renewal day, in its own zone.
  * The table scrolls inside its own container, so the page reflows at any width.
  */
@@ -23,7 +25,10 @@ export function usdOf(micros) {
 
 /**
  * One row's words: `{harness, name, spent, limit, renews, status, unknown}`, each a
- * plain sentence piece. Pure.
+ * plain sentence piece. A row with unknown calls or a capped read is a floor: `spent`
+ * reads "at least $X" ("Not known" when every settled call was unpriced, never
+ * "at least $0.00"), and `status` "Within its limit so far (some cost unknown)" unless
+ * the limit is used up. Pure.
  */
 export function spendRowModel(row) {
   const name = String(row?.name ?? row?.harness ?? "");
@@ -43,17 +48,27 @@ export function spendRowModel(row) {
   const limit = (row.capUsdMicros ?? 0) + (row.extensionsUsdMicros ?? 0);
   const calls = typeof row.unknownCalls === "number" ? row.unknownCalls : 0;
   const renewal = shortDate(row.renewsAt, zone);
+  const floor = calls > 0 || row.truncated === true;
+  const amount = usdOf(row.spentUsdMicros);
+  // Every settled call unpriced: the amount is unknown, never "at least $0.00". A
+  // capped read with no unknown calls keeps its read amount as a floor.
+  const spent =
+    !floor || amount === null
+      ? amount
+      : calls > 0 && row.spentUsdMicros === 0
+        ? "Not known"
+        : `at least ${amount}`;
   return {
     harness,
     name,
-    spent: usdOf(row.spentUsdMicros),
+    spent,
     limit: usdOf(limit),
     renews: renewal,
     status:
       row.exhausted === true
         ? `Waiting for budget until ${renewal}`
-        : row.truncated === true
-          ? "Some spending was not read"
+        : floor
+          ? "Within its limit so far (some cost unknown)"
           : "Within its limit",
     unknown: calls > 0 ? `+ cost unknown for ${calls} call${calls === 1 ? "" : "s"}` : null,
   };
@@ -62,16 +77,26 @@ export function spendRowModel(row) {
 /** What the total says when no harness has a spending limit. */
 export const SPEND_UNTRACKED = "No harness has a spending limit, so spending is not tracked.";
 
+/** What the total says when no limit was counted but some could not be read. */
+export const SPEND_LIMITS_UNREAD = "Some spending limits could not be read.";
+
 /**
  * The total line over the harnesses with a spending limit, saying "at least" when some
  * cost is unknown or was not read, and naming its scope when some harnesses have no
- * limit. No limit anywhere is no total, never $0. `shown` is how many rows the view
- * lists. Pure.
+ * limit. No limit anywhere is no total, never $0; and it says no harness has a limit only
+ * when it knows: when a limit could not be read (`totals.lowerBound`, or a row whose
+ * `why` is `spec_unreadable`), it says so instead. `shown` is how many rows the view
+ * lists; `rows` are those rows. Pure.
  */
-export function spendTotalLine(totals, shown = null) {
+export function spendTotalLine(totals, shown = null, rows = []) {
   if (totals === null || typeof totals !== "object") return null;
   const tracked = Number.isSafeInteger(totals.harnesses) ? totals.harnesses : 0;
-  if (tracked === 0) return SPEND_UNTRACKED;
+  if (tracked === 0) {
+    const unread =
+      totals.lowerBound === true ||
+      (Array.isArray(rows) && rows.some((row) => row?.why === "spec_unreadable"));
+    return unread ? SPEND_LIMITS_UNREAD : SPEND_UNTRACKED;
+  }
   const spent = usdOf(totals.spentUsdMicros);
   if (spent === null) return "This period's spending could not be read.";
   const limit = usdOf(totals.capUsdMicros);
@@ -113,7 +138,7 @@ export async function renderSpend(root, ctx = {}) {
     );
     return;
   }
-  const total = spendTotalLine(answer.body?.totals, rows.length);
+  const total = spendTotalLine(answer.body?.totals, rows.length, rows);
   if (total !== null) root.appendChild(el("p", { class: "spend-total", text: total }));
   const head = el("tr", null, [
     el("th", { scope: "col", text: "Harness" }),

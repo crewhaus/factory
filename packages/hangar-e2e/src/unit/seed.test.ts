@@ -1,14 +1,16 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readPage, runsLedger } from "@crewhaus/control-records";
+import { foldBudget, readBudgetState } from "@crewhaus/control-records/budget";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { createSessionStore } from "@crewhaus/session-store";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { loadConsoleGrammar } from "../console-routes";
 import {
+  EXHAUSTED_BUDGET_DEF,
   MARKUP_PAYLOAD,
   RICH_APPROVAL_TOOLS,
   RICH_SPEC_VERSION,
@@ -151,6 +153,51 @@ describe("seedFleet", () => {
       const plainCrewhaus = join(plain.harnesses[0]?.dir ?? "", ".crewhaus");
       expect(readFileSync(join(plainCrewhaus, articlePath), "utf8")).not.toContain("__e2eSentinel");
     });
+  });
+});
+
+describe('with budget: "exhausted"', () => {
+  test("is byte-stable, and its period is used up in its declared zone", async () => {
+    const dir = tempDir();
+    const opts = { seed: "s", now: NOW, shapes: ["cli"], budget: "exhausted" } as const;
+    const first = digestFleet(await seedFleet(dir, opts));
+    rmSync(dir, { recursive: true, force: true });
+    const fleet = await seedFleet(dir, opts);
+    expect(digestFleet(fleet)).toEqual(first);
+    const [harness] = fleet.harnesses;
+    if (harness === undefined) throw new Error("no harness");
+    const fold = foldBudget(harness.dir, EXHAUSTED_BUDGET_DEF, NOW);
+    expect(fold.exhausted).toBe(true);
+    expect(fold.timezone).toBe("Pacific/Auckland");
+    expect(fold.spentUsdMicros).toBeGreaterThan(fold.capUsdMicros);
+    const state = readBudgetState(harness.dir);
+    expect(state.state).toBe("present");
+    if (state.state === "present") {
+      expect(state.record.periodId).toBe(fold.periodId);
+      expect(state.record.timezone).toBe("Pacific/Auckland");
+    }
+    const spec = readFileSync(join(harness.dir, "crewhaus.yaml"), "utf8");
+    expect(spec.match(/^budget:/gm)).toHaveLength(1);
+    expect(spec).toContain("timezone: Pacific/Auckland");
+  });
+
+  test("joins the caller's spec lines, and the plain seed writes nothing budget-related", async () => {
+    const joined = await seedFleet(tempDir(), {
+      seed: "s",
+      now: NOW,
+      shapes: ["cli"],
+      budget: "exhausted",
+      specExtra: "thredz:\n  base_url: http://127.0.0.1:1",
+    });
+    const joinedSpec = readFileSync(join(joined.harnesses[0]?.dir ?? "", "crewhaus.yaml"), "utf8");
+    expect(joinedSpec).toContain("thredz:");
+    expect(joinedSpec.match(/^budget:/gm)).toHaveLength(1);
+
+    const plain = await seedFleet(tempDir(), { seed: "s", now: NOW, shapes: ["cli"] });
+    const dir = plain.harnesses[0]?.dir ?? "";
+    expect(readBudgetState(dir).state).toBe("absent");
+    expect(existsSync(join(dir, ".crewhaus", "run", "control", "budget"))).toBe(false);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).not.toContain("budget:");
   });
 });
 
