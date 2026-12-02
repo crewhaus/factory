@@ -182,8 +182,11 @@ spawn environment is built with, so a value comes back byte for byte. They keep
 comments and line order, promote a `# KEY=` stub in place, never delete a line
 (unset leaves a `# KEY=` stub), and leave the file at mode 0600. A name that is
 not a variable name, or a value with a newline or a NUL, is refused with an
-`EnvWriteError` that names the variable and never the value. Any other failure
-is thrown as it came.
+`EnvWriteError` that names the variable and never the value. So is a name
+CrewHaus sets for the commands it starts (`RESERVED_ENV_NAMES` in `./job-kinds`),
+in any letter case: those come only from the process that starts the command,
+and `unsetEnvVar` can still comment such a line out. Any other failure is thrown
+as it came.
 
 ## Testing
 

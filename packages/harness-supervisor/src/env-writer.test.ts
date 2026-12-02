@@ -8,7 +8,15 @@
  * file ends up 0600 however loose it was.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -19,6 +27,7 @@ import {
   unsetEnvVar,
   upsertEnvVar,
 } from "./env-writer";
+import { RESERVED_ENV_NAMES } from "./job-kinds";
 import { parseEnvText } from "./spawn-contracts";
 
 const scratch: string[] = [];
@@ -187,5 +196,53 @@ describe("the line grammar the readers share", () => {
     expect("# TOKEN=".match(ENV_STUB_RE)?.[1]).toBe("TOKEN");
     expect("#TOKEN=".match(ENV_STUB_RE)?.[1]).toBe("TOKEN");
     expect("# a comment about TOKEN".match(ENV_STUB_RE)).toBeNull();
+  });
+});
+
+describe("a name CrewHaus sets for the commands it starts is never written to an env file", () => {
+  const mixed = (name: string): string =>
+    [...name].map((c, i) => (i % 2 === 0 ? c.toLowerCase() : c)).join("");
+
+  for (const name of RESERVED_ENV_NAMES) {
+    for (const spelling of [name, name.toLowerCase(), mixed(name)]) {
+      test(`${spelling} is refused, naming it, and the file is left as it was`, () => {
+        const path = envPath();
+        writeFileSync(path, "# a comment\nGREETING=hi\n");
+        const before = read(path);
+        let caught: unknown;
+        try {
+          upsertEnvVar(path, spelling, "1");
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(EnvWriteError);
+        expect((caught as Error).message).toContain(spelling);
+        expect((caught as Error).message).toContain("set by CrewHaus");
+        expect(read(path)).toBe(before);
+
+        const absent = envPath();
+        expect(() => upsertEnvVar(absent, spelling, "")).toThrow(EnvWriteError);
+        expect(existsSync(absent)).toBe(false);
+      });
+    }
+  }
+
+  test("such a line can still be commented out", () => {
+    const path = envPath();
+    writeFileSync(path, "GREETING=hi\nCREWHAUS_HOME_JOB_OWNER=1\n");
+    const result = unsetEnvVar(path, "CREWHAUS_HOME_JOB_OWNER");
+    expect(result.how).toBe("commented");
+    expect(read(path)).toBe("GREETING=hi\n# CREWHAUS_HOME_JOB_OWNER=\n");
+    expect(parseEnvText(read(path))["CREWHAUS_HOME_JOB_OWNER"]).toBeUndefined();
+  });
+
+  test("a name that only resembles one is written as usual", () => {
+    const path = envPath();
+    upsertEnvVar(path, "CREWHAUS_HOME_JOBS", "1");
+    upsertEnvVar(path, "MY_CREWHAUS_LEASE_REF", "x");
+    expect(parseEnvText(read(path))).toEqual({
+      CREWHAUS_HOME_JOBS: "1",
+      MY_CREWHAUS_LEASE_REF: "x",
+    });
   });
 });
