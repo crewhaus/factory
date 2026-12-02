@@ -1915,11 +1915,22 @@ function leavingValue(joined: string, written: string): OperativeValue {
  * A path the tool walks when it names a directory (`beneath` on its
  * OperativeArg): each of its spellings as a prefix a deny or ask reads with
  * anything after it. A path the canonicaliser found to be an existing
- * non-directory stands for itself alone, and one outside the workspace
- * already fires every deny.
+ * non-directory stands for itself alone. One outside the workspace already
+ * fires every deny and ask; it carries its absolute spellings (where a
+ * workspace link to a directory lands among them) as prefixes, so the
+ * runtime-state floor finds a protected root that lies beneath it.
  */
 function withBeneath(value: OperativeValue, mode: "all" | "visible"): OperativeValue {
-  if (value.outsideWorkspace === true || value.notDirectory === true) return value;
+  if (value.notDirectory === true) return value;
+  if (value.outsideWorkspace === true) {
+    const places = (value.spellings ?? []).filter((p) => isAbsolutePath(p));
+    if (places.length === 0) return value;
+    return {
+      ...value,
+      beneath: underPrefixes(places),
+      ...(mode === "visible" ? { beneathSkipsHidden: true } : {}),
+    };
+  }
   return {
     ...value,
     beneath: underPrefixes([...value.canonical, ...(value.spellings ?? [])]),

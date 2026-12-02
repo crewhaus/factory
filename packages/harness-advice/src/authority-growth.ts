@@ -8,12 +8,16 @@
  * Only a person's decisions count: a request the agreement's fallback settled, or a
  * delegation rule did, is not an approval. `ship` and `govern` never grow this way, nor
  * does a command prefix that covers merging, pushing, releasing or publishing
- * (`shipCommandFamilyOf`), and nothing here reads an eval result. Pure: the caller hands in the records.
+ * (`shipCommandFamilyOf`) or starts with a program that runs another command it does not
+ * fix (`commandWrapperOf`), and nothing here reads an eval result. Pure: the caller hands in the records.
  */
 import { createHash } from "node:crypto";
 import { type ActionClass, resolveActionClass } from "@crewhaus/permission-engine";
-import { shipCommandFamilyOf } from "@crewhaus/permission-engine/authority";
-import { TOOL_FLAGS_BY_NAME } from "@crewhaus/tool-registry-manifest/flags";
+import {
+  commandWrapperOf,
+  flagsOf,
+  shipCommandFamilyOf,
+} from "@crewhaus/permission-engine/authority";
 
 /** How many approvals of one tool and scope, at least. */
 export const GROWTH_MIN_APPROVALS = 12;
@@ -99,7 +103,7 @@ function destination(input: unknown): string | undefined {
 }
 
 function classOf(record: GrowthRecord): ActionClass {
-  const flags = TOOL_FLAGS_BY_NAME.get(record.toolName);
+  const flags = flagsOf(record.toolName);
   return resolveActionClass(record.toolName, {
     readOnly: flags?.readOnly ?? false,
     ...(flags?.scope !== undefined ? { scope: flags.scope } : {}),
@@ -112,7 +116,13 @@ function limitOf(
 ): { readonly cls: GrowthProposal["class"]; readonly limit: GrowthLimit } | undefined {
   if (COMMAND_TOOLS.has(record.toolName)) {
     const value = commandPrefix(record.input);
-    if (value === undefined || shipCommandFamilyOf(value) !== undefined) return undefined;
+    if (
+      value === undefined ||
+      shipCommandFamilyOf(value) !== undefined ||
+      commandWrapperOf(value) !== undefined
+    ) {
+      return undefined;
+    }
     return { cls: "draft", limit: { kind: "command", value } };
   }
   const cls = classOf(record);

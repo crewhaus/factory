@@ -240,7 +240,7 @@ import {
   refusedPhrase,
   withdrawOnCancel,
 } from "./decision-binding";
-import { dueFallbackApplied, fallbackDenial, stampsAtPark } from "./decision-policy";
+import { dueFallbackApplied, fallbackDenial, stampsAtPark, writtenArgsOf } from "./decision-policy";
 import { createMemoryEventLog, createMemorySessionStore } from "./ephemeral";
 import { type ExitRatingFeedback, FEEDBACK_EVENT_KIND, runExitRating } from "./exit-rating";
 import { type JsonSchemaLike, flattenUnionToObject } from "./flatten-union";
@@ -268,7 +268,7 @@ import {
   attachRoutingPersistence,
   attachWatchmeCapture,
 } from "./observability";
-import { placeRecordingCanonicalizer } from "./path-canonical";
+import { placeRecordingCanonicalizer, workspaceRootSpellings } from "./path-canonical";
 import {
   type PreRouteArm,
   type PreRouteClassifierVerdict,
@@ -4586,6 +4586,35 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     );
   };
   /**
+   * The values of the fields a call writes, for a park's reading of whether it changes the
+   * harness's own setup (`touchesHarnessSetup`): every operative field but a store the tool
+   * keeps through its own layout (`relocates`) and one it only reads from (`source`,
+   * `reads`, `readsWhen` when the call names that field). `undefined` ⇒ every value counts
+   * (a tool with no such field, or one that declares none).
+   */
+  const writtenValuesOf = (
+    tool: RegisteredTool,
+    parsedInput: unknown,
+  ): ReturnType<typeof operativeValuesFor> => {
+    if (tool.operativeArgs?.length === 0) return [];
+    const written = writtenArgsOf(tool.operativeArgs, parsedInput);
+    if (written === undefined) return undefined;
+    if (written.length === 0) return [];
+    return (
+      operativeValuesFor({ ...tool, operativeArgs: written }, parsedInput, {
+        canonicalizePath: placeRecordingCanonicalizer().canonicalizePath,
+      }) ?? []
+    );
+  };
+  /** `subject` with the values of the fields it writes, when they are read apart. */
+  const withWrittenValues = <S extends { readonly input: unknown }>(
+    tool: RegisteredTool,
+    subject: S,
+  ): S & { readonly writtenValues?: ReturnType<typeof operativeValuesFor> } => {
+    const writtenValues = writtenValuesOf(tool, subject.input);
+    return writtenValues === undefined ? subject : { ...subject, writtenValues };
+  };
+  /**
    * `floorValues` as a gate hands them to the engine: `floorValuesOf` for a call
    * that writes, and for a tool that declares `[]` whatever it does, since the
    * engine reads that empty list as "this call carries text" when it looks for a
@@ -7371,6 +7400,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
         protectedRoots,
         ...(protectedFiles.length > 0 ? { protectedFiles } : {}),
         ...(credentialRoots !== undefined ? { credentialRoots } : {}),
+        workspaceRoots: workspaceRootSpellings(),
       },
     );
     const decision = decisionDetails.decision;
@@ -7650,6 +7680,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
                     protectedRoots,
                     ...(protectedFiles.length > 0 ? { protectedFiles } : {}),
                     ...(credentialRoots !== undefined ? { credentialRoots } : {}),
+                    workspaceRoots: workspaceRootSpellings(),
                   },
                 )
               : { decision: "deny" as const, reason: approvedSubject.reason };
@@ -7767,7 +7798,12 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
                   sessionId,
                   surface: approvalSurface,
                   createdAt: parkedAt,
-                  ...stampsAtPark(tool, subject, approvals.policy, parkedAt),
+                  ...stampsAtPark(
+                    tool,
+                    withWrittenValues(tool, subject),
+                    approvals.policy,
+                    parkedAt,
+                  ),
                   binding: await bindingFor({ runContext, sessionId, tool, operativeInput }),
                 };
           if (park !== null) await approvals.store.persist(park);

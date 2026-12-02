@@ -9,12 +9,22 @@
  * match winning:
  *
  *   1. the spec's own `rules`, as written;
- *   2. `alwaysAsk` for every `ship` and `govern` tool the spec carries, and for the fixed
- *      ship commands on `Bash` and `RunCommand` ({@link SHIP_COMMANDS});
+ *   2. `alwaysAsk` for every `ship` and `govern` tool the spec carries, for the fixed
+ *      ship commands on `Bash` and `RunCommand` ({@link SHIP_COMMANDS}), and, for every
+ *      writer whose class runs on its own, for the harness's own setup
+ *      ({@link HARNESS_SETUP_PATHS}: its spec, `.crewhaus/`, skills and memory files, and
+ *      the files its stdio MCP servers start from), which the owner decides, after one
+ *      draft allow for a work item's checkout ({@link WORK_ITEM_CHECKOUTS}); where listed
+ *      commands run on this computer, also for a command line that names that setup
+ *      ({@link COMMAND_SETUP_PATTERNS});
  *   3. `alwaysAllow` for each class that runs on its own, scoped by its limits: research
- *      `sources`, draft `commands`, publish `destinations` ({@link DESTINATION_TOOLS});
- *   4. `alwaysAsk` for the rest of each class that asks, and for every publishing tool when
- *      publishing runs on its own (anything not named asks).
+ *      `sources`, draft `commands` (on `Bash` and `RunCommand` only once the owner
+ *      confirmed that the project's checks run on this computer, `checks_on:
+ *      this-computer`; a sandboxed tool runs them in its sandbox), publish
+ *      `destinations` ({@link DESTINATION_TOOLS});
+ *   4. `alwaysAsk` for the rest of each class that asks, for every publishing tool when
+ *      publishing runs on its own (anything not named asks), and, when research is
+ *      limited to sources, for every research tool the sources cannot scope.
  *
  * A preset never makes `ship` run on its own or `govern` anyone's but the owner's, and the
  * sandbox floor still refuses a sandboxed tool with no sandbox: a generated allow lifts no
@@ -31,13 +41,17 @@ import type {
   IrPermissions,
 } from "@crewhaus/ir";
 import { policyRevision } from "@crewhaus/ir/policy";
-import { BUILTIN_TOOLS, shipCommandFamilyOf } from "@crewhaus/tool-categories";
+import { BUILTIN_TOOLS, commandWrapperOf, shipCommandFamilyOf } from "@crewhaus/tool-categories";
 import {
   compilePattern,
   escapeGlobLiteral,
   matchesToolName,
 } from "@crewhaus/tool-permission-matcher";
-import { TOOL_FLAGS, TOOL_FLAGS_BY_NAME } from "@crewhaus/tool-registry-manifest/flags";
+import {
+  NON_CLI_TOOL_FLAGS,
+  TOOL_FLAGS,
+  TOOL_FLAGS_BY_NAME,
+} from "@crewhaus/tool-registry-manifest/flags";
 import type { PermissionRule } from "../index";
 import {
   ACTION_CLASSES,
@@ -47,9 +61,22 @@ import {
   resolveActionClass,
 } from "./classes";
 import { guardsOverridden } from "./override";
+import {
+  HARNESS_MEMORY_FILES,
+  HARNESS_SETUP_ASK,
+  HARNESS_SETUP_PATHS,
+  HARNESS_SETUP_ROOT_PATHS,
+  HARNESS_SETUP_TEXT,
+  WORK_ITEM_CHECKOUTS,
+} from "./setup-paths";
 
 export * from "./classes";
-export { SHIP_COMMAND_FAMILIES, shipCommandFamilyOf } from "@crewhaus/tool-categories";
+export * from "./setup-paths";
+export {
+  SHIP_COMMAND_FAMILIES,
+  commandWrapperOf,
+  shipCommandFamilyOf,
+} from "@crewhaus/tool-categories";
 export { type ProposedAllow, guardsOverridden, overrideNote } from "./override";
 
 export type Preset = "observe" | "prepare" | "operate";
@@ -137,7 +164,30 @@ export const SHIP_COMMANDS: readonly string[] = Object.freeze([
   "crewhaus work merge *",
   "crewhaus work revert",
   "crewhaus work revert *",
+  "git push",
+  "git push *",
+  "bun publish",
+  "bun publish *",
+  "pnpm publish",
+  "pnpm publish *",
+  "yarn publish",
+  "yarn publish *",
+  "yarn npm publish",
+  "yarn npm publish *",
+  "gh api",
+  "gh api *",
 ]);
+
+/**
+ * The harness's own setup as a command line names it: a command line the agreement lets
+ * run on this computer asks the owner when it names one of these anywhere in it (a
+ * redirection into the spec, a report written over a memory file).
+ */
+export const COMMAND_SETUP_PATTERNS: readonly string[] = Object.freeze(
+  ["crewhaus.yaml", "crewhaus.yml", ".crewhaus", "skills/", ...HARNESS_MEMORY_FILES].map(
+    (name) => `**${escapeGlobLiteral(name)}**`,
+  ),
+);
 
 /** The tools whose command is a command line: only listed command prefixes run on their own. */
 const COMMAND_TOOLS: ReadonlySet<string> = new Set(["Bash", "RunCommand"]);
@@ -209,6 +259,12 @@ export type CarriedTools = {
   readonly tools: readonly string[];
   /** The MCP servers the spec declares, by name. */
   readonly mcpServers?: readonly string[];
+  /**
+   * The files the spec's stdio MCP servers start from, as their command lines name them
+   * (`mcp/server.js` in `node mcp/server.js`): relative to the spec's directory, where the
+   * harness runs. See {@link mcpServerFiles}.
+   */
+  readonly mcpServerFiles?: readonly string[];
   /** The `owner/name` of each `repositories:` binding on GitHub. */
   readonly githubRepositories?: readonly string[];
   /** Whether a `repositories:` binding is on another host. */
@@ -240,22 +296,51 @@ type Carried = {
   readonly hasArgs: boolean;
   readonly explicit?: ActionClass;
   readonly mcp: boolean;
+  /**
+   * Whether a path field names where it writes: one that is not a store the tool keeps
+   * through its own layout (`relocates`) and not one it only reads from (`source`, `reads`).
+   */
+  readonly writesPath?: boolean;
+  /** Whether such a field acts on everything beneath the directory it names (`beneath`). */
+  readonly walksPath?: boolean;
 };
+
+/** One builtin's flags, as the manifest generates them. */
+type ToolFlags = (typeof TOOL_FLAGS)[string];
+
+const NON_CLI_TOOL_FLAGS_BY_NAME: ReadonlyMap<string, ToolFlags> = new Map(
+  Object.values(NON_CLI_TOOL_FLAGS).map((flags) => [flags.name, flags]),
+);
+
+/**
+ * A builtin's flags by spec key (`sendMessage`) or registered name (`SendMessage`): the
+ * cli manifest's, then those of the builtins no cli bundle carries (the evm tools,
+ * `SendMessage`), so every builtin is classed by its own flags on every shape.
+ */
+export function flagsOf(keyOrName: string): ToolFlags | undefined {
+  // Own keys only: a name may be an Object.prototype member (`constructor`).
+  if (Object.hasOwn(TOOL_FLAGS, keyOrName)) return TOOL_FLAGS[keyOrName];
+  if (Object.hasOwn(NON_CLI_TOOL_FLAGS, keyOrName)) return NON_CLI_TOOL_FLAGS[keyOrName];
+  return TOOL_FLAGS_BY_NAME.get(keyOrName) ?? NON_CLI_TOOL_FLAGS_BY_NAME.get(keyOrName);
+}
 
 function builtinByKeyOrName(tool: string): { readonly key: string; readonly name: string } {
   const row = (BUILTIN_TOOLS as Readonly<Record<string, { readonly name: string }>>)[tool];
   if (row !== undefined) return { key: tool, name: row.name };
-  const flags = TOOL_FLAGS_BY_NAME.get(tool);
+  const flags = flagsOf(tool);
   return flags !== undefined ? { key: flags.key, name: flags.name } : { key: tool, name: tool };
 }
 
 function carriedOf(tool: string): Carried {
   const { key, name } = builtinByKeyOrName(tool);
-  const flags = TOOL_FLAGS[key];
+  const flags = flagsOf(key);
   const row = (BUILTIN_TOOLS as Readonly<Record<string, { readonly actionClass?: ActionClass }>>)[
     key
   ];
   const args = flags?.operativeArgs ?? [];
+  const written = args.filter(
+    (a) => a.kind === "path" && a.relocates !== true && a.source !== true && a.reads !== true,
+  );
   return {
     name,
     readOnly: flags?.readOnly ?? false,
@@ -264,7 +349,60 @@ function carriedOf(tool: string): Carried {
     hasArgs: args.length > 0,
     ...(row?.actionClass !== undefined ? { explicit: row.actionClass } : {}),
     mcp: name.startsWith("mcp__"),
+    ...(written.length > 0 ? { writesPath: true } : {}),
+    ...(written.some((a) => a.beneath !== undefined) ? { walksPath: true } : {}),
   };
+}
+
+/** A script's extension: a word with one names a file the program runs. */
+const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?|py|rb|pl|php|lua|sh|bash|zsh|ps1|jar|wasm)$/i;
+
+/**
+ * The files a stdio MCP server's command line starts from, as permission globs relative
+ * to the spec's directory: the command or an argument that names a file (a path, or a
+ * script by its extension), and the directory such a file sits in below the root, whose
+ * other files it may load; a module run with `-m` (`python -m tools.server`) names its
+ * package's directory. An option's value written `--x=file` is read too; an absolute
+ * path is kept as written.
+ */
+export function mcpServerFiles(command: string, args: readonly string[]): string[] {
+  const out = new Set<string>();
+  const words = [command, ...args];
+  const addFile = (word: string): void => {
+    const absolute = word.startsWith("/");
+    const parts: string[] = [];
+    for (const part of word.replace(/\\/g, "/").split("/")) {
+      if (part === "" || part === ".") continue;
+      if (part === "..") {
+        // Above the spec's directory: outside the workspace, where every ask fires.
+        if (parts.length === 0) return;
+        parts.pop();
+      } else parts.push(part);
+    }
+    if (parts.length === 0) return;
+    const file = `${absolute ? "/" : ""}${parts.join("/")}`;
+    out.add(escapeGlobLiteral(file));
+    if (!absolute && parts.length > 1) {
+      out.add(`${escapeGlobLiteral(parts.slice(0, -1).join("/"))}/**`);
+    }
+  };
+  for (let i = 0; i < words.length; i++) {
+    const raw = words[i] ?? "";
+    if (raw === "-m" && i + 1 < words.length) {
+      const mod = (words[i + 1] ?? "").split(".")[0] ?? "";
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(mod)) {
+        out.add(`${mod}/**`);
+        out.add(`${mod}.py`);
+      }
+      i++;
+      continue;
+    }
+    const word = raw.startsWith("-") ? raw.slice(raw.indexOf("=") + 1) : raw;
+    if (raw.startsWith("-") && !raw.includes("=")) continue;
+    if (word.startsWith("@") || word.includes("://")) continue;
+    if (word.includes("/") || word.includes("\\") || SCRIPT_FILE.test(word)) addFile(word);
+  }
+  return [...out].sort();
 }
 
 /** Each class's policy: the agreement's own, over the preset's, with ship and govern fixed. */
@@ -354,8 +492,12 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
   const notes: string[] = [];
   const ask = (into: GeneratedRule[], pattern: string, cls: ActionClass, allowsText: string) =>
     into.push({ type: "alwaysAsk", pattern, class: cls, allows: allowsText });
-  const allow = (pattern: string, cls: ActionClass, allowsText: string) =>
-    allows.push({ type: "alwaysAllow", pattern, class: cls, allows: allowsText });
+  const allow = (
+    pattern: string,
+    cls: ActionClass,
+    allowsText: string,
+    into: GeneratedRule[] = allows,
+  ) => into.push({ type: "alwaysAllow", pattern, class: cls, allows: allowsText });
 
   const sources = block.classes?.research?.sources ?? [];
   const urlSources = sources.filter(isUrl);
@@ -369,16 +511,28 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
     destinations.filter((d) => d.kind === "github").map((d) => d.place),
   );
 
+  // A listed command runs on its own on this computer only once the owner confirmed it;
+  // otherwise it runs on its own only in a sandbox, through a sandboxed tool.
+  const checksHere = block.classes?.draft?.checks_on === "this-computer";
   const commandAllows = (tool: Carried): void => {
-    if (classPolicy.draft !== "auto") return;
-    for (const prefix of commands) {
-      // The spec refuses such a prefix; a literal built by hand still gets no allow for it.
-      if (shipCommandFamilyOf(prefix) !== undefined) continue;
+    if (classPolicy.draft !== "auto" || !checksHere) return;
+    // The spec refuses such a prefix; a literal built by hand still gets no allow for it.
+    const listed = commands.filter(
+      (prefix) =>
+        shipCommandFamilyOf(prefix) === undefined && commandWrapperOf(prefix) === undefined,
+    );
+    if (listed.length === 0) return;
+    // A command line that names the harness's own setup asks the owner first.
+    for (const pattern of COMMAND_SETUP_PATTERNS) {
+      ask(shipAsks, `${tool.name}(${pattern})`, "govern", HARNESS_SETUP_ASK);
+    }
+    for (const prefix of listed) {
       const literal = escapeGlobLiteral(prefix);
       allow(`${tool.name}(${literal})`, "draft", `Runs ${prefix} on its own`);
       allow(`${tool.name}(${literal} *)`, "draft", `Runs ${prefix} on its own`);
     }
   };
+  const serverFiles = [...new Set(carried.mcpServerFiles ?? [])].sort();
 
   for (const tool of tools) {
     const cls = classFor(tool);
@@ -387,6 +541,23 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
     if (cls === "ship" || cls === "govern") {
       ask(shipAsks, tool.name, cls, cls === "ship" ? "Asks a person first" : "Asks the owner");
       continue;
+    }
+    // A writer that runs on its own asks the owner before changing the harness's own setup
+    // or a file a stdio MCP server starts from. One that acts beneath a directory reads the
+    // setup at the root alone; a work item's checkout is not the setup.
+    if (policy === "auto" && !tool.readOnly && tool.writesPath === true) {
+      if (cls === "draft") {
+        allow(
+          `${tool.name}(${WORK_ITEM_CHECKOUTS})`,
+          cls,
+          "Changes a work item's checkout",
+          shipAsks,
+        );
+      }
+      const globs = tool.walksPath === true ? HARNESS_SETUP_ROOT_PATHS : HARNESS_SETUP_PATHS;
+      for (const glob of [...globs, ...serverFiles]) {
+        ask(shipAsks, `${tool.name}(${glob})`, "govern", HARNESS_SETUP_ASK);
+      }
     }
     // A command line drafts only for the commands the agreement lists; a ship command asks.
     if (COMMAND_TOOLS.has(tool.name)) {
@@ -400,11 +571,14 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
     // 3. What a class that runs on its own allows, within its limits.
     if (policy === "auto") {
       if (cls === "research") {
-        if (tool.kinds.has("url")) {
+        if (!tool.readOnly && !tool.mcp) {
+          // A tool that changes something is never allowed as research: it asks.
+        } else if (tool.kinds.has("url")) {
           for (const src of urlSources)
             allow(`${tool.name}(${src})`, cls, `Reads ${src} on its own`);
         } else if (tool.kinds.has("path")) {
-          const globs = pathSources.length > 0 ? pathSources : ["**"];
+          // Sources that name no path leave a path reader nothing it may read on its own.
+          const globs = pathSources.length > 0 ? pathSources : sources.length > 0 ? [] : ["**"];
           for (const glob of globs) {
             allow(
               `${tool.name}(${glob})`,
@@ -412,6 +586,8 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
               glob === "**" ? "Reads the workspace on its own" : `Reads ${glob} on its own`,
             );
           }
+        } else if (sources.length > 0) {
+          // The sources cannot scope it: it asks.
         } else if (tool.mcp) {
           allow(tool.name, cls, "Runs on its own");
         } else if (tool.scope !== "external") {
@@ -445,13 +621,13 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
         }
       }
     }
-    // 4. The rest of a class that asks, anything a publishing class does not name, and
-    // anything outside the sources a research class is limited to.
+    // 4. The rest of a class that asks, anything a publishing class does not name,
+    // anything outside the sources a research class is limited to (every research tool,
+    // scoped or not), and a research tool that changes something.
     const limitedResearch =
       cls === "research" &&
       policy === "auto" &&
-      sources.length > 0 &&
-      (tool.kinds.has("url") || tool.kinds.has("path"));
+      (sources.length > 0 || (!tool.readOnly && !tool.mcp));
     if (policy === "ask" || (cls === "publish" && policy === "auto") || limitedResearch) {
       ask(asks, tool.name, cls, "Asks first");
     }
@@ -514,7 +690,7 @@ function partsOf(pattern: string): { readonly tool: string; readonly arg?: strin
 /** A rule's allow as {@link guardsOverridden} reads it. */
 function proposedOf(rule: Pick<PermissionRule, "pattern">) {
   const { tool, arg } = partsOf(rule.pattern);
-  const kind = TOOL_FLAGS_BY_NAME.get(tool)?.operativeArgs?.[0]?.kind;
+  const kind = flagsOf(tool)?.operativeArgs?.[0]?.kind;
   return {
     toolName: tool,
     ...(arg !== undefined ? { scopedValue: arg } : {}),
@@ -525,7 +701,9 @@ function proposedOf(rule: Pick<PermissionRule, "pattern">) {
 /**
  * The class an agreement's generated rule belongs to, read back from its pattern alone (a
  * deployment record keeps the patterns): a fixed ship command on a command tool is `ship`,
- * anything else its tool's class under the agreement.
+ * a protected-setup path ({@link HARNESS_SETUP_PATHS}, {@link HARNESS_SETUP_ROOT_PATHS},
+ * {@link COMMAND_SETUP_PATTERNS}) on a tool that is not read-only is `govern`, anything
+ * else its tool's class under the agreement.
  *
  * First consumers: the active agreement's read and the attention producers' snapshot.
  */
@@ -535,7 +713,18 @@ export function generatedRuleClass(
 ): ActionClass {
   const { tool, arg } = partsOf(pattern);
   if (COMMAND_TOOLS.has(tool) && arg !== undefined && SHIP_COMMANDS.includes(arg)) return "ship";
-  const flags = TOOL_FLAGS_BY_NAME.get(tool);
+  if (COMMAND_TOOLS.has(tool) && arg !== undefined && COMMAND_SETUP_PATTERNS.includes(arg)) {
+    return "govern";
+  }
+  const flags = flagsOf(tool);
+  if (
+    arg !== undefined &&
+    !COMMAND_TOOLS.has(tool) &&
+    flags?.readOnly !== true &&
+    (HARNESS_SETUP_PATHS.includes(arg) || HARNESS_SETUP_ROOT_PATHS.includes(arg))
+  ) {
+    return "govern";
+  }
   return resolveActionClass(
     tool,
     {
@@ -791,7 +980,6 @@ export function authorityView(
     switch (cls) {
       case "research": {
         const sources = limits.sources ?? [];
-        const paths = sources.filter((s) => !isUrl(s));
         return {
           class: cls,
           label,
@@ -802,9 +990,7 @@ export function authorityView(
               ? []
               : sources.length === 0
                 ? ["Reads this workspace on its own"]
-                : paths.length === 0
-                  ? [`Reads this workspace and these sources on its own: ${sources.join(", ")}`]
-                  : [`Only these sources: ${sources.join(", ")}`],
+                : [`Only these sources: ${sources.join(", ")}`],
           otherwise:
             p === "ask" || (p === "auto" && sources.length > 0) ? "Anything else asks" : unset,
         };
@@ -819,13 +1005,20 @@ export function authorityView(
             ...(p === "auto"
               ? [
                   "Writes in the workspace on its own",
-                  (limits.commands ?? []).length > 0
-                    ? `Only these commands run on their own: ${(limits.commands ?? []).join(", ")}`
-                    : "No command runs on its own",
+                  (limits.commands ?? []).length === 0
+                    ? "No command runs on its own"
+                    : policy.localChecks === true
+                      ? `These commands run on their own: ${(limits.commands ?? []).join(", ")}`
+                      : `These commands run on their own in a sandbox: ${(limits.commands ?? []).join(", ")}`,
                 ]
               : []),
+            ...(p !== undefined
+              ? [`Asks the owner before changing its own setup (${HARNESS_SETUP_TEXT})`]
+              : []),
             ...(policy.localChecks === true
-              ? ["Your project's checks may run on this computer when there is no sandbox"]
+              ? [
+                  "Your project's checks may run on this computer when there is no sandbox, where they can change any file, its own setup included",
+                ]
               : []),
           ],
           otherwise: p === undefined ? unset : "Any other command asks",

@@ -7464,15 +7464,20 @@ describe("the release notes name the agreement's default-on changes", () => {
     );
 
   test("every tool has an action class: each merge, deploy, money and owner-only tool is named", async () => {
-    const { TOOL_FLAGS } = await import("../packages/tool-registry-manifest/src/flags");
+    const { NON_CLI_TOOL_FLAGS, TOOL_FLAGS } = await import(
+      "../packages/tool-registry-manifest/src/flags"
+    );
     const { requiredClassOf } = await import("../packages/runtime-core/src/decision-policy");
     const { expandAuthority } = await import("../packages/permission-engine/src/authority/index");
-    const raised = Object.values(TOOL_FLAGS).filter(
+    const raised = [...Object.values(TOOL_FLAGS), ...Object.values(NON_CLI_TOOL_FLAGS)].filter(
       (row) => row.actionClass === "ship" || row.actionClass === "govern",
     );
     expect(raised.length).toBeGreaterThan(0);
     const bullet = bulletFor("Every tool has an action class");
     expect(bullet).not.toBe("");
+    // The bullet names exactly the merge, deploy, money and owner-only tools, no more.
+    const named = [...bullet.matchAll(/`([A-Z][A-Za-z0-9]+)`/g)].map((m) => m[1]).sort();
+    expect(named).toEqual(raised.map((row) => row.name).sort());
     for (const row of raised) {
       expect({ name: row.name, named: bullet.includes(`\`${row.name}\``) }).toEqual({
         name: row.name,
@@ -7519,8 +7524,8 @@ describe("the release notes name the agreement's default-on changes", () => {
       const home = join(base, "home");
       mkdirSync(join(home, ".crewhaus"), { recursive: true });
       writeFileSync(userSettingsFile(home), "{}\n");
-      const hangar = join(base, "hangar");
-      mkdirSync(hangar);
+      const hangar = join(base, "state", "hangar");
+      mkdirSync(hangar, { recursive: true });
       writeFileSync(join(hangar, "harnesses.json"), "[]\n");
       const ws = join(base, "ws");
       mkdirSync(ws);
@@ -7558,6 +7563,44 @@ describe("the release notes name the agreement's default-on changes", () => {
           floor: true,
         });
       }
+      // A tool that acts on everything beneath a workspace link to the directory above a
+      // root (one that does not hold the workspace) is refused by the floor too.
+      const { operativeValuesOf } = await import("../packages/tool-executor/src/index");
+      const { workspacePathCanonicalizer } = await import(
+        "../packages/runtime-core/src/path-canonical"
+      );
+      const { TOOL_FLAGS } = await import("../packages/tool-registry-manifest/src/flags");
+      symlinkSync(join(base, "state"), join(ws, "above"));
+      const migrate = TOOL_FLAGS["storeMigrate"];
+      expect(migrate).toBeDefined();
+      const walk = evaluateWithReason(
+        {
+          toolName: "StoreMigrate",
+          input: { to: "above" },
+          operativeValues: operativeValuesOf(
+            migrate?.operativeArgs as never,
+            { to: "above" },
+            {
+              canonicalizePath: workspacePathCanonicalizer(ws),
+            },
+          ),
+          readOnly: false,
+          destructive: true,
+        },
+        "auto",
+        {
+          ...emptyRuleSet,
+          yaml: [{ type: "alwaysAllow", pattern: "StoreMigrate", source: "yaml" }],
+        },
+        { protectedRoots: roots, workspaceRoots: [ws] },
+      );
+      expect({
+        decision: walk.decision,
+        floor: walk.reason?.includes("no rule can allow that"),
+      }).toEqual({
+        decision: "deny",
+        floor: true,
+      });
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -7588,6 +7631,7 @@ describe("the release notes name the agreement's default-on changes", () => {
 
   test("a rule's pattern refuses every default-ignorable character but the emoji selectors", async () => {
     const { holdsDisplayControl } = await import("../packages/permission-engine/src/index");
+    const { parseSpec } = await import("../packages/spec/src/index");
     for (const ch of ["ㅤ", "͏", "ᅟ", "\u{E0100}", "\u{E0080}"]) {
       expect({ ch: ch.codePointAt(0), held: holdsDisplayControl(`a${ch}b`) }).toEqual({
         ch: ch.codePointAt(0),
@@ -7599,6 +7643,32 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(bullet).toContain("default-ignorable");
     expect(bullet).toContain("Hangul filler");
     expect(bullet).toContain("U+FE00-U+FE0F");
+    // An agreement's values refuse the same characters, and the bullet says so.
+    expect(bullet).toContain(
+      "An agreement's `sources`, `commands` and `destinations` (`permissions.authority`) refuse the same characters.",
+    );
+    const agreement = (command: string): string => {
+      try {
+        parseSpec(
+          [
+            "name: x",
+            "target: cli",
+            "agent: {model: claude-opus-4-7, instructions: Help.}",
+            "tools: [bash]",
+            "permissions:",
+            "  authority:",
+            `    classes: {draft: {commands: [${JSON.stringify(command)}]}}`,
+          ].join("\n"),
+        );
+      } catch (err) {
+        return (err as Error).message;
+      }
+      return "";
+    };
+    expect(agreement("bun\u3164test")).toContain(
+      "holds no parenthesis, control or invisible character",
+    );
+    expect(agreement("bun test")).toBe("");
   });
 });
 

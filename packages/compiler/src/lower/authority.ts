@@ -5,7 +5,11 @@ import type {
   IrNode,
   IrPermissions,
 } from "@crewhaus/ir";
-import { type AuthorityBlock, expandAuthority } from "@crewhaus/permission-engine/authority";
+import {
+  type AuthorityBlock,
+  expandAuthority,
+  mcpServerFiles,
+} from "@crewhaus/permission-engine/authority";
 import { parseDurationToMs } from "./schedule";
 
 /** `permissions.decisions` as the spec holds it. */
@@ -76,6 +80,20 @@ function carriedKeys(sites: ReadonlyArray<{ readonly tools: readonly string[] }>
   return out;
 }
 
+/** The files the IR's stdio MCP servers start from (`mcpServerFiles`), every server's. */
+function stdioServerFiles(mcp: Readonly<Record<string, unknown>> | undefined): string[] {
+  const out = new Set<string>();
+  for (const server of Object.values(mcp ?? {})) {
+    const s = server as { readonly transport?: string; command?: unknown; args?: unknown };
+    if (s.transport !== "stdio" || typeof s.command !== "string") continue;
+    const args = Array.isArray(s.args)
+      ? s.args.filter((a): a is string => typeof a === "string")
+      : [];
+    for (const file of mcpServerFiles(s.command, args)) out.add(file);
+  }
+  return [...out].sort();
+}
+
 type SpecPermissions = {
   readonly authority?: AuthorityBlock;
   readonly decisions?: DecisionsBlock;
@@ -109,6 +127,7 @@ export function withAuthority(
       : expandAuthority(p.authority, {
           tools: carriedKeys(sites),
           mcpServers: Object.keys(mcp ?? {}),
+          mcpServerFiles: stdioServerFiles(mcp),
           githubRepositories: repositories
             .filter((r) => r.server.api === "https://api.github.com")
             .map((r) => r.repo),

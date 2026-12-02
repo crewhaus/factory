@@ -157,3 +157,14 @@ four more `alwaysAsk` rules (`Bash(crewhaus work merge)`, `Bash(crewhaus work me
 `authority.present.ir.json` moves with them, and in `authority.present.digests.json` only `cli-authority`'s
 `agent.ts`, the one spec in that corpus whose tools include Bash. A spec without `permissions.authority` compiles
 to the same bytes.
+
+**The agreement spares the harness's own setup.** A writer whose class runs on its own gets
+`alwaysAsk <Tool>(<path>)` for the spec (`**/crewhaus.yaml`, `**/crewhaus.yml`), `**/.crewhaus/**`,
+`skills/**`, the memory files at the root and the files a stdio MCP server starts from, ahead of the
+agreement's allows (a tool that acts beneath a directory gets the same paths at the root alone), with
+one allow ahead of them for a work item's checkout (`.crewhaus/workspaces/*/wt/**`). `Bash` and
+`RunCommand` ask for every merge, push, release, publish and `gh api` line, and, where the owner let
+listed commands run on this computer, for a line that names the setup. Moved: the cli spec's `agent.ts`
+in `authority.present.digests.json` and its lowered rules and `ask` list in `authority.present.ir.json`
+(it carries `write` and `bash` and lists `bun test` with `checks_on: this-computer`). The nine shapes'
+agreement pins and every other digest stay as they were.
