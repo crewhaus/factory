@@ -81,6 +81,17 @@ describe("settingsWriteGuard", () => {
   });
 });
 
+describe("the raw-stores card is Files", () => {
+  test("it says Files, and no Inspect heading remains", async () => {
+    const source = await Bun.file(new URL("../assets/js/views/inspect.js", import.meta.url)).text();
+    expect(source.includes('el("span", { text: "Files" })')).toBe(true);
+    expect(source.includes('text: "Inspect"')).toBe(false);
+    expect(source.includes("No stored files yet")).toBe(true);
+    expect(source.includes("No inspectable stores yet")).toBe(false);
+    expect(source.split("\n")[1]).toStartWith(" * Files ");
+  });
+});
+
 describe("the view module's own hygiene", () => {
   test("the editor consults the guard on the way IN and on the way OUT", async () => {
     const source = await Bun.file(new URL("../assets/js/views/inspect.js", import.meta.url)).text();

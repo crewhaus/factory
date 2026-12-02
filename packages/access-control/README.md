@@ -35,7 +35,7 @@ Every path is under the Hangar root (`~/.crewhaus/hangar` by default). Directori
 | `keys/subject.key` | the key `subjectRef` is a keyed digest under |
 | `lock`, `claims/` | the one access lock, and the claims that settle how an invite ends |
 | `devices.jsonl` | `{id: dev_, principal, deviceJwk, state: active\|revoked, revokedAt?}`: each browser's PUBLIC signing key |
-| `sessions.jsonl` | `{id: crd_, principal, device, sha256, expiresAt, state: active\|ended, endedAt?, reason?}`: the digest of each session's secret |
+| `sessions.jsonl` | `{id: crd_, principal, device, sha256, expiresAt, state: active\|ended, endedAt?, reason?}`: the digest of each session's secret; `reason` is `signed-out`, `refreshed`, `rotated`, `device-revoked` or `member-removed` |
 | `security.jsonl` | `{v: 1, at, event: "identity_header_ignored", listener, peerRef}`: a proxy identity header that did not count, at most once per peer per hour; `peerRef` is a keyed digest, never the address |
 
 Every ledger row is `{id, state, at, by, …}`, one file per kind, folded by `id`. `by` is always a
@@ -78,7 +78,9 @@ own key do. Their fold is tolerant: a torn line is skipped, never a reason to si
   its own seal. It is unusable 30 days after it last signed in.
 - **A session** (`cha_…`) lasts an hour from its last use and 12 hours at most. The sliding deadline is
   kept in memory (from the session's row after a restart), so checking a session writes nothing. A
-  refresh issues a new secret with the same deadline.
+  refresh issues a new secret with the same deadline. A session speaks for its principal only while
+  that principal is an active member: removing someone ends each of their sessions (`member-removed`),
+  a tab-only one included, and signs out each of their browsers.
 - **Sealed issuance.** A request that gets a secret sends `seal`, a one-off ECDH P-256 public key. Home
   answers `{alg: "ECDH-ES+A256GCM", epk, iv, ct}`: ECDH with its own one-off key (`epk`, the raw
   uncompressed point), HKDF-SHA256 (empty salt, info `crewhaus.hangar.v1/issued`), AES-256-GCM with the
@@ -122,7 +124,11 @@ own key do. Their fold is tolerant: a torn line is skipped, never a reason to si
 | Export | Does | First consumer |
 |---|---|---|
 | `ensureAccessSetUp(hangarRoot, {localActor, now?, displayName?})` | The bootstrap migration, idempotent and piece by piece: the owner, its `owner` grant over the whole Home, a `local` link from the OS user, and the bootstrap's digest | every mutating `crewhaus access` verb |
-| `openAccess(hangarRoot, {now?, harnesses?})` | A handle: `createInvite`, `grant`, `revoke`, `removeMember`, `link`, `unlink`, `mintServiceToken`, `bumpScopedEpoch`, `sync`, `authorize`, `registerDomain`, `load` | `crewhaus access` |
+| `openAccess(hangarRoot, {now?, harnesses?})` | A handle: `createInvite`, `grant`, `revoke`, `removeMember`, `settleRevocation`, `link`, `unlink`, `mintServiceToken`, `bumpScopedEpoch`, `sync`, `authorize`, `registerDomain`, `load` | `crewhaus access` |
+| `settleRevocation(ctx, actor, target)` | The one mutation every revocation runs: a grant, invite or token by id, or a member or service, under one lock with its revision move; a removed service's scoped tokens end in the row that removes it; a removed principal's browsers are signed out and every session of theirs ends (`member-removed`). Answers the change's result, `changes` and `rev` | `revoke`, `removeMember`, Home's member removal |
+| `planRevocation(snapshot, target, state, {domains?})` | Pure: the change a revocation makes and the snapshot it leaves (`after`); a planner's refusal is the change's | `settleRevocation`, control-service's revocation preview |
+| `diffAccess(before, after, devices?)` | Pure: every change that takes access away, by ids and roles only (`grant.revoked`, `grant.lowered`, `member.removed`, `service.revoked`, `credential.revoked`, `device.revoked`, `link.revoked`, `service.epoch`) | `settleRevocation`, `openAccessWatch` |
+| `openAccessWatch(hangarRoot)` | `{onChange, check}`: `check` reads again only when the access revision or the devices file moved, and delivers what changed, in order; a listener that throws is isolated | Home's reconcile sweep |
 | `redeemInvite(hangarRoot, code, {now?, principal?})` | Spend an invite once: the claim on its end decides | the sign-in handle's `acceptInvite` |
 | `loadAccessSnapshot(hangarRoot)` | `absent` (no `access/`: one owner implied), `present` with a frozen snapshot, or `unreadable` naming the file | `crewhaus access members`, `tokens`, every mutation |
 | `authorize(snapshot, actor, permission, target, {now, domains?, ref?})` | Pure: `{allow: true, grant}` or `{allow: false, needs, role}`; a domain's checker gets `ref` unchanged | every mutating verb (`home.access.manage`), Home's choke point |

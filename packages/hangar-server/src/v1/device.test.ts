@@ -101,7 +101,7 @@ describe("a device signs in with a short code", () => {
 describe("a device's name", () => {
   test("is refused with a bidi or invisible character, and nothing is recorded", async () => {
     const before = openDeviceRequests(home.t.hangarRoot).read().length;
-    for (const clientName of ["lap\u202etop", "lap\u2066top", "lap\u200btop"]) {
+    for (const clientName of ["lap\u202etop", "lap\u2066top", "lap\u200btop", "lap  top"]) {
       const pair = await makeSeal();
       const res = await home.call("POST", "/api/v1/auth/device", {
         body: { seal: pair.seal, clientName },

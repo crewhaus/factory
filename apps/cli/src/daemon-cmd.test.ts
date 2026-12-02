@@ -158,9 +158,15 @@ function fixture(specLines?: readonly string[]): Fixture {
     ops,
     opts: {
       // A temp registry root so nothing here touches the real ~/.crewhaus.
-      env: { CREWHAUS_REGISTRY_ROOT: join(root, "registry"), CREWHAUS_NO_REGISTRY: "1" },
+      env: {
+        CREWHAUS_REGISTRY_ROOT: join(root, "registry"),
+        CREWHAUS_NO_REGISTRY: "1",
+        HOME: root,
+      },
       ops,
       cwd: dir,
+      // This computer, as a test says it is: status never probes the real one here.
+      hostFacts: () => ({ platform: "linux" as const, sleeps: false, lingering: false }),
     },
     cleanup: () => rmSync(root, { recursive: true, force: true }),
   };
@@ -483,6 +489,26 @@ describe("crewhaus daemon", () => {
       // No announcement has been pumped yet, so it must say so rather than
       // imply wake/drain will work.
       expect(hot.lines.join("\n")).toContain("control: none recorded");
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  test("status says where the harness runs, with the command that changes each line", async () => {
+    const f = fixture();
+    try {
+      const out = await runDaemonCommand(["status"], f.opts);
+      const text = out.lines.join("\n");
+      expect(text).toContain("  where it runs:");
+      expect(text).toContain("    Keeps running when you close Home.");
+      expect(text).toContain("    Won't restart after a reboot. (crewhaus hangar install)");
+      const json = JSON.parse(
+        (await runDaemonCommand(["status", "--json"], f.opts)).lines.join("\n"),
+      ) as { availability: Array<{ id: string }> };
+      expect(json.availability.map((s) => s.id)).toEqual([
+        "keeps-running",
+        "no-restart-after-reboot",
+      ]);
     } finally {
       f.cleanup();
     }

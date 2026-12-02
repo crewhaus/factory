@@ -532,6 +532,13 @@ export function flatText(s: string): string {
 export type BeforeMaskOptions = {
   readonly isSecretName: (name: string) => boolean;
   readonly redacted: string;
+  /**
+   * Whether the masker that runs next would change a text. Given, a string keeps its
+   * controls and format characters unless the text without them has a value replaced here
+   * or would be changed by that masker: legitimate text (a line ending, a joined emoji, a
+   * direction mark) is served as it was. Absent, they are taken out of every string.
+   */
+  readonly wouldMask?: (text: string) => boolean;
 };
 
 /** A JSON text a string holds is walked only this deep. */
@@ -545,17 +552,109 @@ function looksLikeJsonText(s: string): boolean {
   return t.startsWith("{") || t.startsWith("[");
 }
 
+/** Define `key` on `out` as its own property: a key named `__proto__` stays a field. */
+function defineOwn(out: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/** What a subtree past the walk's depth cap becomes: never the subtree itself. */
+export const TOO_DEEP_MARKER = "[too deep to show]";
+
+/**
+ * Whether a parsed value holds a secret's name as a key anywhere, walked without recursion:
+ * a string it meets is read too, for a quoted secret's name and, when it holds a JSON text,
+ * as that text parsed.
+ */
+function holdsSecretName(value: unknown, options: BeforeMaskOptions): boolean {
+  const stack: unknown[] = [value];
+  let visited = 0;
+  while (stack.length > 0) {
+    const at = stack.pop();
+    // A structure too large to look through whole is treated as holding one.
+    if (++visited > 100_000) return true;
+    if (typeof at === "string") {
+      const seen = at.replace(UNSEEN_RE, "");
+      if (quotedSecretsRedacted(seen, options) !== seen) return true;
+      if (looksLikeJsonText(seen)) {
+        try {
+          stack.push(JSON.parse(seen));
+        } catch {
+          // Not JSON: its quoted names were read above.
+        }
+      }
+    } else if (Array.isArray(at)) stack.push(...at);
+    else if (typeof at === "object" && at !== null) {
+      for (const [key, item] of Object.entries(at)) {
+        if (options.isSecretName(key.replace(UNSEEN_RE, ""))) return true;
+        stack.push(item);
+      }
+    }
+  }
+  return false;
+}
+
+/** A quoted key name, at any escape depth: `"name":` or `\"name\":`, then the value's quote. */
+const QUOTED_KEY_RE = /(\\{0,7})"([A-Za-z0-9_.-]{1,64})\1"\s*:\s*\1"/g;
+
+/**
+ * In any text, the quoted value after a quoted secret's name becomes `redacted`, whatever
+ * its length and whether or not the text is (whole) JSON: a value is everything to the
+ * next quote at the key's own escape depth, or to the end of a text cut short.
+ */
+function quotedSecretsRedacted(s: string, options: BeforeMaskOptions): string {
+  if (!s.includes('"')) return s;
+  let out = "";
+  let from = 0;
+  QUOTED_KEY_RE.lastIndex = 0;
+  for (;;) {
+    const match = QUOTED_KEY_RE.exec(s);
+    if (match === null) break;
+    const escapes = match[1] as string;
+    const name = match[2] as string;
+    const valueAt = match.index + match[0].length;
+    if (!options.isSecretName(name)) {
+      QUOTED_KEY_RE.lastIndex = match.index + 1;
+      continue;
+    }
+    // The value ends at the first quote at the key's own escape depth.
+    let end = valueAt;
+    let close = -1;
+    while (end < s.length) {
+      const quote = s.indexOf('"', end);
+      if (quote === -1) break;
+      let before = 0;
+      while (quote - before - 1 >= valueAt && s[quote - before - 1] === "\\") before += 1;
+      if (before === escapes.length) {
+        close = quote - escapes.length;
+        break;
+      }
+      end = quote + 1;
+    }
+    const valueEnd = close === -1 ? s.length : close;
+    out += s.slice(from, valueAt) + options.redacted;
+    from = valueEnd;
+    QUOTED_KEY_RE.lastIndex = Math.max(valueEnd, valueAt);
+    if (close === -1) break;
+  }
+  return from === 0 ? s : out + s.slice(from);
+}
+
 /** Replace each value under a secret's name inside parsed JSON; `changed` says whether one was. */
 function redactParsed(
   value: unknown,
   options: BeforeMaskOptions,
   depth: number,
 ): { readonly value: unknown; readonly changed: boolean } {
-  if (depth > JSON_TEXT_DEPTH) return { value, changed: false };
+  if (depth > JSON_TEXT_DEPTH) {
+    // Past the cap, a subtree is not walked: one that holds a secret's name is replaced.
+    return holdsSecretName(value, options)
+      ? { value: options.redacted, changed: true }
+      : { value, changed: false };
+  }
   if (typeof value === "string") {
-    // A JSON text's own strings are rejoined too: an escaped control splits a value the
-    // same way a raw one does.
-    const inner = jsonTextRedacted(value.replace(UNSEEN_RE, ""), options, depth + 1);
+    // A JSON text's own strings are read rejoined too: an escaped control splits a value
+    // the same way a raw one does.
+    const inner = stringReady(value, options, depth + 1);
     return { value: inner, changed: inner !== value };
   }
   if (Array.isArray(value)) {
@@ -571,15 +670,16 @@ function redactParsed(
     let changed = false;
     const out: Record<string, unknown> = {};
     for (const [raw, item] of Object.entries(value)) {
-      const key = raw.replace(UNSEEN_RE, "");
+      const seen = raw.replace(UNSEEN_RE, "");
+      const key = keyOut(raw, seen, value, out, options);
       changed ||= key !== raw;
-      if (options.isSecretName(key) && item !== null && item !== undefined) {
-        out[key] = options.redacted;
+      if (options.isSecretName(seen) && item !== null && item !== undefined) {
+        defineOwn(out, key, options.redacted);
         changed = true;
       } else {
         const r = redactParsed(item, options, depth + 1);
         changed ||= r.changed;
-        out[key] = r.value;
+        defineOwn(out, key, r.value);
       }
     }
     return { value: out, changed };
@@ -587,40 +687,88 @@ function redactParsed(
   return { value, changed: false };
 }
 
-/** A string that holds a JSON object or array, its secrets' values replaced; else itself. */
-function jsonTextRedacted(s: string, options: BeforeMaskOptions, depth: number): string {
-  if (!looksLikeJsonText(s)) return s;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(s);
-  } catch {
-    return s;
-  }
-  if (typeof parsed !== "object" || parsed === null) return s;
-  const r = redactParsed(parsed, options, depth);
-  return r.changed ? JSON.stringify(r.value) : s;
+/**
+ * The key a view's `raw` key is written under: without its controls and format characters
+ * when they are taken out of every string and no other key of `from` (or one written
+ * already) has that name; else as it came, so two keys never become one.
+ */
+function keyOut(
+  raw: string,
+  seen: string,
+  from: object,
+  out: Record<string, unknown>,
+  options: BeforeMaskOptions,
+): string {
+  if (seen === raw || options.wouldMask !== undefined) return raw;
+  return Object.hasOwn(from, seen) || Object.hasOwn(out, seen) ? raw : seen;
 }
 
 /**
- * Get a view ready for a masker that redacts by key name and by token shape. In every
- * string, keys included, the controls (other than newline and tab) and the format
- * characters are removed first, so a value split by one is whole again when the masker
- * sees it; then a string that holds a JSON object or array has each value under a
- * secret's name replaced with `redacted`, and is written back as JSON, so a credential
- * inside a recorded tool result is redacted by its name like any other field. It masks
- * nothing else: the head's own masker runs after it, and only then is anything cut short.
+ * One string made ready: its controls and format characters taken out to read it, a value
+ * after a quoted secret's name and, in a JSON text, under a secret's name replaced. With
+ * `wouldMask`, the string as it came when that replaced nothing and the masker would not
+ * change the text without them.
+ */
+function stringReady(s: string, options: BeforeMaskOptions, depth: number): string {
+  const seen = s.replace(UNSEEN_RE, "");
+  const ready = jsonTextRedacted(seen, options, depth);
+  if (seen === s || options.wouldMask === undefined || ready !== seen) return ready;
+  return options.wouldMask(seen) ? seen : s;
+}
+
+/**
+ * A string with each value after a quoted secret's name replaced, and, when it holds a
+ * JSON object or array, each value under a secret's name replaced; else itself.
+ */
+function jsonTextRedacted(s: string, options: BeforeMaskOptions, depth: number): string {
+  const text = quotedSecretsRedacted(s, options);
+  if (!looksLikeJsonText(text)) return text;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (typeof parsed !== "object" || parsed === null) return text;
+  const r = redactParsed(parsed, options, depth);
+  return r.changed ? JSON.stringify(r.value) : text;
+}
+
+/**
+ * Get a view ready for a masker that redacts by key name and by token shape. Every string
+ * is read with its controls (other than newline and tab) and format characters taken out,
+ * so a value split by one is whole again when it is matched; in it, the quoted value after
+ * a quoted secret's name is replaced with `redacted` whatever its length (a response body
+ * after its headers, a text cut short); and a string that holds a JSON object or array has
+ * each value under a secret's name replaced, and is written back as JSON, so a credential
+ * inside a recorded tool result is redacted by its name like any other field. Without
+ * `wouldMask`, every string is served without those characters; with it, a string keeps
+ * them unless something in it was replaced or the masker would change it. A key keeps
+ * them when taking them out would make it another key's name, and a key that is a
+ * secret's name once they are out has its value replaced. A JSON text nested past the
+ * depth cap that holds a secret's name, in any of its keys or strings, becomes
+ * `redacted`, and a subtree past the walk's cap becomes {@link TOO_DEEP_MARKER}. Every
+ * key is the output's own property. It masks nothing else: the head's own masker runs
+ * after it, and only then is anything cut short.
  */
 export function beforeMask(view: unknown, options: BeforeMaskOptions): unknown {
   const walk = (value: unknown, depth: number): unknown => {
-    if (typeof value === "string") {
-      return jsonTextRedacted(value.replace(UNSEEN_RE, ""), options, 0);
+    if (typeof value === "string") return stringReady(value, options, 0);
+    // Past the cap a subtree is never returned as it is: it becomes a fixed marker.
+    if (depth > JSON_TEXT_DEPTH * 4) {
+      return typeof value === "object" && value !== null ? TOO_DEEP_MARKER : value;
     }
-    if (depth > JSON_TEXT_DEPTH * 4) return value;
     if (Array.isArray(value)) return value.map((item) => walk(item, depth + 1));
     if (typeof value === "object" && value !== null) {
       const out: Record<string, unknown> = {};
-      for (const [key, item] of Object.entries(value)) {
-        out[key.replace(UNSEEN_RE, "")] = walk(item, depth + 1);
+      for (const [raw, item] of Object.entries(value)) {
+        const seen = raw.replace(UNSEEN_RE, "");
+        const key = keyOut(raw, seen, value, out, options);
+        // A secret's name split by an unseen character is a secret's name: the masker
+        // reads the key as written, so its value is replaced here.
+        const split =
+          key !== seen && options.isSecretName(seen) && item !== null && item !== undefined;
+        defineOwn(out, key, split ? options.redacted : walk(item, depth + 1));
       }
       return out;
     }

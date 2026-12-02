@@ -556,6 +556,97 @@ export const SUPPORT_MANIFEST: SupportManifest = {
         },
       },
     },
+    "schedule.catch_up": {
+      kind: "runtime",
+      at: ["schedule.catch_up"],
+      cells: {
+        cli: {
+          status: "rejected",
+          reason: "cli harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        "cli@cf-worker": {
+          status: "rejected",
+          reason: "cli harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        workflow: {
+          status: "rejected",
+          reason: "workflow harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        "workflow@cf-worker": {
+          status: "rejected",
+          reason: "workflow harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        channel: {
+          status: "wired",
+          via: ["bundle"],
+          since: "0.9.0",
+        },
+        graph: {
+          status: "rejected",
+          reason: "graph harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        "graph@cf-worker": {
+          status: "rejected",
+          reason: "graph harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        managed: {
+          status: "wired",
+          via: ["bundle"],
+          since: "0.9.0",
+        },
+        pipeline: {
+          status: "rejected",
+          reason: "pipeline harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        crew: {
+          status: "rejected",
+          reason: "crew harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        research: {
+          status: "rejected",
+          reason: "research harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        batch: {
+          status: "wired",
+          via: ["bundle"],
+          since: "0.9.0",
+        },
+        voice: {
+          status: "rejected",
+          reason: "voice harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        browser: {
+          status: "rejected",
+          reason: "browser harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        eval: {
+          status: "rejected",
+          reason: "eval harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        onchain: {
+          status: "rejected",
+          reason: "onchain harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+        "onchain-game": {
+          status: "rejected",
+          reason: "onchain-game harnesses do not accept this setting",
+          since: "0.9.0",
+        },
+      },
+    },
     branchingFactor: {
       kind: "runtime",
       at: ["branchingFactor"],
@@ -12511,6 +12602,19 @@ export const SUPPORT_MANIFEST: SupportManifest = {
       "runs.create": {
         supported: true,
       },
+      "runs.retry": {
+        supported: true,
+      },
+      "schedule.catchUp": {
+        supported: false,
+        reason: "A cli harness declares no schedule: there are no ticks to catch up on.",
+        verb: null,
+      },
+      "runs.dedupeAcrossRestart": {
+        supported: false,
+        reason: "A cli harness takes no deliveries that a restart could repeat.",
+        verb: null,
+      },
     },
     workflow: {
       "controls.pauseIntake": {
@@ -12533,6 +12637,19 @@ export const SUPPORT_MANIFEST: SupportManifest = {
       },
       "runs.create": {
         supported: true,
+      },
+      "runs.retry": {
+        supported: true,
+      },
+      "schedule.catchUp": {
+        supported: false,
+        reason: "A workflow harness declares no schedule: there are no ticks to catch up on.",
+        verb: null,
+      },
+      "runs.dedupeAcrossRestart": {
+        supported: false,
+        reason: "A workflow harness takes no deliveries that a restart could repeat.",
+        verb: null,
       },
     },
     channel: {
@@ -12557,6 +12674,18 @@ export const SUPPORT_MANIFEST: SupportManifest = {
         reason: "A channel harness takes its work as messages: message it in the channel.",
         verb: null,
       },
+      "runs.retry": {
+        supported: false,
+        reason:
+          "A channel harness's runs are not started through the control API, so none is retried there.",
+        verb: null,
+      },
+      "schedule.catchUp": {
+        supported: true,
+      },
+      "runs.dedupeAcrossRestart": {
+        supported: true,
+      },
     },
     graph: {
       "controls.pauseIntake": {
@@ -12580,6 +12709,19 @@ export const SUPPORT_MANIFEST: SupportManifest = {
       "runs.create": {
         supported: true,
       },
+      "runs.retry": {
+        supported: true,
+      },
+      "schedule.catchUp": {
+        supported: false,
+        reason: "A graph harness declares no schedule: there are no ticks to catch up on.",
+        verb: null,
+      },
+      "runs.dedupeAcrossRestart": {
+        supported: false,
+        reason: "A graph harness takes no deliveries that a restart could repeat.",
+        verb: null,
+      },
     },
     managed: {
       "controls.pauseIntake": {
@@ -12599,6 +12741,15 @@ export const SUPPORT_MANIFEST: SupportManifest = {
         reason: "Not yet checked for this shape.",
       },
       "runs.create": {
+        supported: true,
+      },
+      "runs.retry": {
+        supported: true,
+      },
+      "schedule.catchUp": {
+        supported: true,
+      },
+      "runs.dedupeAcrossRestart": {
         supported: true,
       },
     },
@@ -12626,6 +12777,22 @@ export const SUPPORT_MANIFEST: SupportManifest = {
         reason: "A pipeline harness's build reads no input, so there is nothing to start it with.",
         verb: null,
       },
+      "runs.retry": {
+        supported: false,
+        reason:
+          "A pipeline harness's runs are not started through the control API, so none is retried there.",
+        verb: null,
+      },
+      "schedule.catchUp": {
+        supported: false,
+        reason: "A pipeline harness declares no schedule: there are no ticks to catch up on.",
+        verb: null,
+      },
+      "runs.dedupeAcrossRestart": {
+        supported: false,
+        reason: "A pipeline harness takes no deliveries that a restart could repeat.",
+        verb: null,
+      },
     },
     crew: {
       "controls.pauseIntake": {
@@ -12648,6 +12815,19 @@ export const SUPPORT_MANIFEST: SupportManifest = {
       },
       "runs.create": {
         supported: true,
+      },
+      "runs.retry": {
+        supported: true,
+      },
+      "schedule.catchUp": {
+        supported: false,
+        reason: "A crew harness declares no schedule: there are no ticks to catch up on.",
+        verb: null,
+      },
+      "runs.dedupeAcrossRestart": {
+        supported: false,
+        reason: "A crew harness takes no deliveries that a restart could repeat.",
+        verb: null,
       },
     },
     research: {
@@ -12674,6 +12854,22 @@ export const SUPPORT_MANIFEST: SupportManifest = {
         reason: "A research harness's build reads no input, so there is nothing to start it with.",
         verb: null,
       },
+      "runs.retry": {
+        supported: false,
+        reason:
+          "A research harness's runs are not started through the control API, so none is retried there.",
+        verb: null,
+      },
+      "schedule.catchUp": {
+        supported: false,
+        reason: "A research harness declares no schedule: there are no ticks to catch up on.",
+        verb: null,
+      },
+      "runs.dedupeAcrossRestart": {
+        supported: false,
+        reason: "A research harness takes no deliveries that a restart could repeat.",
+        verb: null,
+      },
     },
     batch: {
       "controls.pauseIntake": {
@@ -12697,6 +12893,20 @@ export const SUPPORT_MANIFEST: SupportManifest = {
         reason: "A batch harness takes its work from its queue: enqueue it.",
         verb: null,
       },
+      "runs.retry": {
+        supported: false,
+        reason:
+          "A batch harness's runs are not started through the control API, so none is retried there.",
+        verb: null,
+      },
+      "schedule.catchUp": {
+        supported: true,
+      },
+      "runs.dedupeAcrossRestart": {
+        supported: false,
+        reason: "A batch worker does not yet remember which jobs it finished across a restart.",
+        verb: null,
+      },
     },
     voice: {
       "controls.pauseIntake": {
@@ -12718,6 +12928,22 @@ export const SUPPORT_MANIFEST: SupportManifest = {
       "runs.create": {
         supported: false,
         reason: "A voice harness takes its work as calls.",
+        verb: null,
+      },
+      "runs.retry": {
+        supported: false,
+        reason:
+          "A voice harness's runs are not started through the control API, so none is retried there.",
+        verb: null,
+      },
+      "schedule.catchUp": {
+        supported: false,
+        reason: "A voice harness declares no schedule: there are no ticks to catch up on.",
+        verb: null,
+      },
+      "runs.dedupeAcrossRestart": {
+        supported: false,
+        reason: "A voice harness takes no deliveries that a restart could repeat.",
         verb: null,
       },
     },
@@ -12744,6 +12970,22 @@ export const SUPPORT_MANIFEST: SupportManifest = {
         supported: false,
         reason: "A browser harness takes its task in the terminal.",
         verb: "crewhaus run crewhaus.yaml --prompt <text>",
+      },
+      "runs.retry": {
+        supported: false,
+        reason:
+          "A browser harness's runs are not started through the control API, so none is retried there.",
+        verb: null,
+      },
+      "schedule.catchUp": {
+        supported: false,
+        reason: "A browser harness declares no schedule: there are no ticks to catch up on.",
+        verb: null,
+      },
+      "runs.dedupeAcrossRestart": {
+        supported: false,
+        reason: "A browser harness takes no deliveries that a restart could repeat.",
+        verb: null,
       },
     },
   },

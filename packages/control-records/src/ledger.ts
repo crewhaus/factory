@@ -609,6 +609,8 @@ export function foldStates(ledger: Ledger): FoldAnswer {
         }
         const current = objects.get(id);
         const state = row["state"];
+        // A stateless mark row (a run's sensitivity marks) moves no object: read past.
+        if (state === undefined && typeof row["mark"] === "string") return "go";
         if (rowIsLegal(ledger, current?.state, state)) {
           objects.set(id, {
             id,

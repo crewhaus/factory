@@ -30,6 +30,7 @@ import {
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { parseYamlOnly } from "@crewhaus/spec-patch/commit";
 import { pendingApprovalsOf } from "../approvals";
+import { declaredCadences } from "../schedulers";
 import { ATTENTION_PROJECTION, attentionCountsOf } from "./attention";
 import { readSpecText } from "./budget";
 import type { DaemonStatus, V1Context, V1Handler } from "./context";
@@ -38,9 +39,13 @@ import { V1Error } from "./errors";
 import { emptyOf, fleetSnapshot } from "./lists";
 import { harnessOf, liveDirOf, visibleHarnesses } from "./resolve";
 
-/** The daemon's last heartbeat, read contained and capped; `undefined` when none is there. */
+/**
+ * The daemon's last heartbeat, read contained and capped; `undefined` when none is there or
+ * what is there cannot be read as a beat (a link, an oversize or torn file).
+ */
 export function heartbeatOf(dir: string): Partial<Heartbeat> | undefined {
-  return readHeartbeat(dir);
+  const read = readHeartbeat(dir);
+  return read.state === "present" ? read.beat : undefined;
 }
 
 /** A harness's display state: what its operator record and its daemon say now. Reads only. */
@@ -299,6 +304,34 @@ function runsCreateOf(
   return { supported: true };
 }
 
+const NO_CONTROLS = (entry: HangarHarnessEntry): CapabilityDescriptor => ({
+  supported: false,
+  reason: `A ${entry.target} harness has no run controls.`,
+  verb: null,
+});
+
+/**
+ * `schedule.catchUp` for one harness: its shape's cell, and, where the shape takes a
+ * schedule, whether this harness's spec declares one (read contained, loosely).
+ */
+function catchUpOf(
+  entry: HangarHarnessEntry,
+  dir: string | undefined,
+  shape: CapabilityDescriptor | undefined,
+): CapabilityDescriptor {
+  if (shape === undefined || shape.supported !== true) return shape ?? NO_CONTROLS(entry);
+  if (dir === undefined) return { supported: "unknown", reason: "The harness folder is missing." };
+  const cadences = declaredCadences(readSpecText(dir) ?? "");
+  const scheduled = cadences.schedule !== undefined || (cadences.scheduleLanes?.length ?? 0) > 0;
+  return scheduled
+    ? { supported: true }
+    : {
+        supported: false,
+        reason: "This harness declares no schedule, so there are no ticks to catch up on.",
+        verb: null,
+      };
+}
+
 const capabilities: V1Handler = async (ctx) => {
   const entry = harnessOf(ctx);
   const dir = liveDirOf(entry);
@@ -322,6 +355,15 @@ const capabilities: V1Handler = async (ctx) => {
   }
   // Starting a run: the adapter table decides, the one admission reads too.
   out["runs.create"] = runsCreateOf(entry, dir, status, row?.["runs.create"]);
+  // Recovery: from the table and the harness itself, never from the daemon's list.
+  // A harness that cannot start a run now (an older build) cannot retry one either.
+  const retryCell = row?.["runs.retry"] ?? NO_CONTROLS(entry);
+  out["runs.retry"] =
+    retryCell.supported === true && out["runs.create"]?.supported !== true
+      ? (out["runs.create"] ?? retryCell)
+      : retryCell;
+  out["schedule.catchUp"] = catchUpOf(entry, dir, row?.["schedule.catchUp"]);
+  out["runs.dedupeAcrossRestart"] = row?.["runs.dedupeAcrossRestart"] ?? NO_CONTROLS(entry);
   out["runs.clientRunId"] =
     RUN_ADAPTER_SHAPES[entry.target as RunControlShape] === "managed"
       ? fromDaemon("runs.clientRunId", undefined, status)

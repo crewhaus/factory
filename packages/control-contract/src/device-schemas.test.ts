@@ -27,6 +27,31 @@ describe("a device's name", () => {
     );
   });
 
+  test("holds one plain space at a time, no unassigned or private character, and a letter or digit", () => {
+    for (const clientName of [
+      "lap\u00a0top",
+      "lap  top",
+      "lap\u3000top",
+      "lap\u2009top",
+      "lap\ttop",
+      "lap\ud800top",
+      "lap\ue000top",
+      "lap\u0378top",
+      "\u3164",
+      "\u3164\u3164",
+      "\u2800",
+      "\u2800 \u2800",
+      "\u115f\u1160\uffa0",
+      " ",
+    ]) {
+      expect(deviceStartRequest.safeParse({ seal: SEAL, clientName }).success).toBe(false);
+    }
+    expect(deviceStartRequest.safeParse({ seal: SEAL, clientName: "Ana's laptop" }).success).toBe(
+      true,
+    );
+    expect(deviceStartRequest.safeParse({ seal: SEAL, clientName: "7" }).success).toBe(true);
+  });
+
   test("is any short plain label, in any script", () => {
     for (const clientName of [
       "crewhaus CLI on my-mac.local",

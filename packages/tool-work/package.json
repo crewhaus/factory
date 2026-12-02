@@ -18,6 +18,7 @@
     "@crewhaus/continuity-store": "workspace:*",
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
+    "@crewhaus/durable-execution": "workspace:*",
     "@crewhaus/egress-classifier": "workspace:*",
     "@crewhaus/errors": "workspace:*",
     "@crewhaus/eval-judge": "workspace:*",
@@ -35,6 +36,8 @@
     "zod": "^3.23.8"
   },
   "devDependencies": {
+    "@crewhaus/agent-context-isolation": "workspace:*",
+    "@crewhaus/event-log": "workspace:*",
     "@crewhaus/permission-engine": "workspace:*",
     "@crewhaus/runtime-core": "workspace:*",
     "service-fakes": "workspace:*"

@@ -155,10 +155,16 @@ describe("the object form's errors", () => {
       'schedule.cron must be a 5- or 6-field cron expression, e.g. "0 */6 * * *"',
     ],
     [
-      "an unknown key",
+      "a catch_up that is neither once nor skip",
       "schedule:\n  kind: interval\n  every: 6h\n  catch_up: true\n",
+      ["schedule", "catch_up"],
+      'schedule.catch_up must be "once" or "skip"',
+    ],
+    [
+      "an unknown key",
+      "schedule:\n  kind: interval\n  every: 6h\n  backfill: true\n",
       ["schedule"],
-      "Unrecognized key(s) in object: 'catch_up'",
+      "Unrecognized key(s) in object: 'backfill'",
     ],
   ];
   for (const [label, block, path, message] of cases) {

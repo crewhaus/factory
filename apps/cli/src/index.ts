@@ -562,9 +562,6 @@ import {
   parseSuggestionsFile,
   stampAdviceWriteBack,
 } from "./advice-apply";
-// Item 31 — alert-watchdog delivery sink builder (audit append + settings.json
-// alert hook + webhook), in a side-effect-free module so it is unit-testable
-// (this entry file runs an argv switch on import).
 import { alertWebhookFromSettings, buildAlertSink, settingsAlertHookRunner } from "./alert-sink";
 // Item 59 — approval-gated promotion. The protected-env policy + quorum
 // decision for `deploy promote --require-approval`, in a side-effect-free
@@ -760,6 +757,10 @@ import { INFORMATIONAL_COMPILE_WARNING_CODES, wrapCodes } from "./compile-warnin
 // Item 34 — scheduling ergonomics for `compliance evidence` (--period current
 // resolution + the empty-evidence gate), side-effect-free for the same reason.
 import { findEmptyControls, resolvePeriodFlag } from "./compliance-schedule";
+// Item 31 — alert-watchdog delivery sink builder (audit append + settings.json
+// alert hook + webhook), in a side-effect-free module so it is unit-testable
+// (this entry file runs an argv switch on import).
+import { writeContainerNotice } from "./container-notice";
 // Item 17 (completion) — `doctor --context-pressure` (fold persisted
 // recovery/compaction events into the pressure report + command hints), in a
 // side-effect-free module so it is unit-testable (this entry file runs an
@@ -21194,6 +21195,7 @@ async function runBuildImage(args: ParsedArgs): Promise<void> {
     );
     return;
   }
+  writeContainerNotice();
   const target = args.positional[0];
   if (typeof target !== "string") die("missing <target> (one of cli, workflow, channel, ...)");
   const tag = args.flags["tag"];
@@ -21268,6 +21270,7 @@ async function runCloud(args: ParsedArgs, action: string): Promise<void> {
   };
 
   if (action === "deploy") {
+    writeContainerNotice();
     const result = await cloudMod.deployCloud({
       config,
       workingDir: typeof workingDirFlag === "string" ? workingDirFlag : undefined,

@@ -61,6 +61,8 @@ export type RouteHarness = {
   readonly wikiSlug?: string;
   /** A work item of the harness, for the item page. */
   readonly workItem?: string;
+  /** A canonical run with records, for the run inspector's states. */
+  readonly inspectRunId?: string;
 };
 
 /**

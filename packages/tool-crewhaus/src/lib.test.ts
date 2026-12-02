@@ -7,6 +7,13 @@
 import { describe, expect, test } from "bun:test";
 import { collectSpecModels } from "@crewhaus/preflight";
 import { parseSpec } from "@crewhaus/spec";
+import { compilePattern, matchesToolName } from "@crewhaus/tool-permission-matcher";
+import {
+  NON_CLI_TOOL_FLAGS,
+  RUNTIME_TOOL_NAMES,
+  TOOL_FLAGS,
+  TOOL_FLAGS_BY_NAME,
+} from "@crewhaus/tool-registry-manifest/flags";
 import {
   DEFAULT_SCORE_EPSILON,
   compareEvalRuns,
@@ -16,7 +23,7 @@ import {
 import { readSpecIdentity } from "./lib/identity";
 import {
   auditPermissions,
-  compileToolGlob,
+  compileRulePattern,
   isExternalTool,
   patternCoverage,
   splitPattern,
@@ -576,11 +583,11 @@ describe("permission patterns", () => {
   });
 
   test("globs match the way the runtime matcher does", () => {
-    expect(compileToolGlob("Read").test("Read")).toBe(true);
-    expect(compileToolGlob("Read").test("ReadImage")).toBe(false);
-    expect(compileToolGlob("*").test("Anything")).toBe(true);
-    expect(compileToolGlob("mcp__*").test("mcp__thredz__post")).toBe(true);
-    expect(compileToolGlob("Read?").test("Reads")).toBe(true);
+    expect(patternCoverage("Read", "Read")).toBe("full");
+    expect(patternCoverage("Read", "ReadImage")).toBe("none");
+    expect(patternCoverage("*", "Anything")).toBe("full");
+    expect(patternCoverage("mcp__*", "mcp__thredz__post")).toBe("full");
+    expect(patternCoverage("Read?", "Reads")).toBe("full");
   });
 
   test("an argument-scoped rule covers a tool only conditionally", () => {
@@ -671,35 +678,126 @@ describe("permission audit", () => {
     expect(result.tools[0]?.decision).toBe("ask");
   });
 
+  /** `i` written in the letters a to y. */
+  const lettersOf = (i: number): string => {
+    let out = "";
+    let n = i;
+    do {
+      out = String.fromCharCode(0x61 + (n % 25)) + out;
+      n = Math.floor(n / 25);
+    } while (n > 0);
+    return out;
+  };
+  /** 200 tool names ending in `y`, none of them a builtin. */
+  const Y_TOOLS = Array.from({ length: 200 }, (_, i) => `tool${lettersOf(i)}x`.padEnd(30, "y"));
+  /** About 8 KB: a deny whose matches against Y_TOOLS spend the rule checks' bound. */
+  const OVER_BOUND = `${"**".repeat(4000)}y`;
+  /** A builtin's flags, looked up as PermissionAudit looks them up. */
+  const manifestFlagsOf = (tool: string) =>
+    TOOL_FLAGS[tool] ??
+    TOOL_FLAGS_BY_NAME.get(tool) ??
+    NON_CLI_TOOL_FLAGS[tool] ??
+    Object.values(NON_CLI_TOOL_FLAGS).find((flags) => flags.name === tool);
+  const MANIFEST_KNOWN = [
+    ...Object.values(TOOL_FLAGS),
+    ...Object.values(NON_CLI_TOOL_FLAGS),
+    ...RUNTIME_TOOL_NAMES.map((name) => ({ name })),
+  ];
+
   test("a rule the bounded rule checks stopped at still decides the tools it matches", () => {
     // 200 granted tools whose names end in `y`, and a deny whose matches
     // against them spend the checks' bound: it is not checked, not dead.
-    const letters = (i: number): string => {
-      let out = "";
-      let n = i;
-      do {
-        out = String.fromCharCode(0x61 + (n % 25)) + out;
-        n = Math.floor(n / 25);
-      } while (n > 0);
-      return out;
-    };
-    const tools = Array.from({ length: 200 }, (_, i) => `tool${letters(i)}x`.padEnd(30, "y"));
-    const pattern = `${"**".repeat(4000)}y`;
     const result = auditPermissions({
-      tools,
+      tools: Y_TOOLS,
       mode: "default",
       askMode: "pause",
-      rules: [{ type: "alwaysDeny", pattern }],
+      rules: [{ type: "alwaysDeny", pattern: OVER_BOUND }],
     });
     expect(result.ruleProblems.map((p) => [p.code, p.pattern])).toEqual([
-      ["rule-not-checked", pattern],
+      ["rule-not-checked", OVER_BOUND],
     ]);
     expect(result.unusedRules).toEqual([]);
     expect(result.tools.length).toBe(200);
-    expect(result.tools.every((t) => t.decision === "deny" && t.rule?.pattern === pattern)).toBe(
+    expect(result.tools.every((t) => t.decision === "deny" && t.rule?.pattern === OVER_BOUND)).toBe(
       true,
     );
+    // Each decision rests on the rule where the checks stopped: unverified.
+    expect(result.tools.every((t) => t.unverified === true)).toBe(true);
   }, 20_000); // 200 matches of an 8,000-state glob, twice: slow on CI runners
+
+  test("one audit checks every rule list of a spec within one bound", () => {
+    const result = auditPermissions({
+      tools: Y_TOOLS,
+      mode: "default",
+      askMode: "pause",
+      rules: [{ type: "alwaysDeny", pattern: OVER_BOUND }],
+      otherRuleLists: [
+        {
+          path: "agent.sub_agents.a.permissions.deny",
+          rules: [{ type: "alwaysDeny", pattern: OVER_BOUND }],
+        },
+      ],
+    });
+    // The first list spends the bound, so the later list is not checked and
+    // gets no second note.
+    expect(result.ruleProblems.map((p) => [p.code, p.list])).toEqual([
+      ["rule-not-checked", "permissions.rules"],
+    ]);
+  }, 20_000); // 200 matches of an 8,000-state glob for each list it reads: slow on CI runners
+
+  test("a decision that rests on a rule the bounded checks did not reach is marked unverified", () => {
+    const evil = "WebFetch(GET https://evil.example/**)";
+    const result = auditPermissions({
+      tools: ["webFetch", "read", ...Y_TOOLS],
+      mode: "default",
+      askMode: "pause",
+      flagsOf: manifestFlagsOf,
+      knownTools: MANIFEST_KNOWN,
+      rules: [
+        { type: "alwaysAllow", pattern: "Read" },
+        { type: "alwaysDeny", pattern: OVER_BOUND },
+        // Can never match a URL, so it can never fire; it sits after the stop.
+        { type: "alwaysDeny", pattern: evil },
+      ],
+    });
+    expect(result.ruleProblems.map((p) => [p.code, p.pattern])).toEqual([
+      ["rule-not-checked", OVER_BOUND],
+    ]);
+    const webFetch = result.tools.find((t) => t.tool === "webFetch");
+    expect(webFetch?.rule?.pattern).toBe(evil);
+    expect(webFetch?.unverified).toBe(true);
+    // A decision that rests on a rule above the stop is verified.
+    const read = result.tools.find((t) => t.tool === "read");
+    expect(read?.decision).toBe("allow");
+    expect(read?.rule?.pattern).toBe("Read");
+    expect(read !== undefined && "unverified" in read).toBe(false);
+    expect(result.findings.filter((f) => f.tool === "<every tool>")).toEqual([
+      {
+        tool: "<every tool>",
+        reason: `the permission rule checks do a bounded amount of work and stopped at the rule "alwaysDeny ${OVER_BOUND}" in permissions.rules, so a decision that rests on it or on a rule after it is marked unverified: that rule may be one that can never fire`,
+      },
+    ]);
+  }, 20_000); // 200 matches of an 8,000-state glob: slow on CI runners
+
+  test("an audit whose rule checks finish marks no decision unverified", () => {
+    const result = auditPermissions({
+      tools: ["webFetch", "read"],
+      mode: "default",
+      askMode: "pause",
+      flagsOf: manifestFlagsOf,
+      knownTools: MANIFEST_KNOWN,
+      rules: [
+        { type: "alwaysAllow", pattern: "Read" },
+        { type: "alwaysDeny", pattern: "WebFetch(https://evil.example/**)" },
+      ],
+    });
+    expect(result.ruleProblems).toEqual([]);
+    expect(result.tools.map((t) => [t.tool, t.decision, "unverified" in t])).toEqual([
+      ["read", "allow", false],
+      ["webFetch", "deny", false],
+    ]);
+    expect(result.findings.some((f) => f.reason.includes("unverified"))).toBe(false);
+  });
 
   test("a rule that matches nothing granted is reported as unused", () => {
     const result = auditPermissions({
@@ -1735,37 +1833,60 @@ describe("redactArgs", () => {
   });
 });
 
-describe("compileToolGlob mirrors the runtime matcher", () => {
+describe("a rule's tool pattern is matched by the runtime matcher", () => {
   test("a backslash escapes the next character instead of demanding a literal backslash", () => {
     // `escapeGlobLiteral("Web*Fetch")` emits `Web\*Fetch`, which the runtime
-    // matcher compiles to "the literal Web*Fetch". Reading the backslash as
-    // an ordinary character made this package disagree with the engine.
-    expect(compileToolGlob("Web\\*Fetch").test("Web*Fetch")).toBe(true);
-    expect(compileToolGlob("Web\\*Fetch").test("WebSearchFetch")).toBe(false);
+    // matcher compiles to "the literal Web*Fetch".
+    expect(patternCoverage("Web\\*Fetch", "Web*Fetch")).toBe("full");
+    expect(patternCoverage("Web\\*Fetch", "WebSearchFetch")).toBe("none");
   });
 
   test("an escaped question mark is a literal, not an optional atom", () => {
-    expect(compileToolGlob("Bash\\?").test("Bash?")).toBe(true);
-    expect(compileToolGlob("Bash\\?").test("Bash")).toBe(false);
+    expect(patternCoverage("Bash\\?", "Bash?")).toBe("full");
+    expect(patternCoverage("Bash\\?", "Bash")).toBe("none");
   });
 
   test("the three wildcards still mean what they meant", () => {
-    expect(compileToolGlob("*").test("Read")).toBe(true);
-    expect(compileToolGlob("**").test("mcp__srv__do")).toBe(true);
-    expect(compileToolGlob("Read?").test("Reads")).toBe(true);
-    expect(compileToolGlob("Read?").test("Read")).toBe(false);
+    expect(patternCoverage("*", "Read")).toBe("full");
+    expect(patternCoverage("**", "mcp__srv__do")).toBe("full");
+    expect(patternCoverage("Read?", "Reads")).toBe("full");
+    expect(patternCoverage("Read?", "Read")).toBe("none");
   });
 
-  test("a run of stars does not backtrack exponentially", () => {
-    // `.*.*.*.*…Z` against a long name with no `Z` is the classic blow-up;
-    // folding the run to one `.*` keeps it linear. So count the `.*`s rather
-    // than time the match: unfolded, the match below never returns, and bun
-    // cannot stop a synchronous test at its budget, so a timed bound hung
-    // instead of failing. An odd run ends in a lone `*` after a `**`, which
-    // adds nothing either.
-    for (const stars of [40, 41]) {
-      expect(compileToolGlob(`${"*".repeat(stars)}Z`).source).toBe("^.*Z$");
+  test("a tool is covered exactly when the runtime matcher names it, old MCP spelling included", () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ["Read/**", "Read"],
+      ["**/Read", "Read"],
+      ["R*d", "Read"],
+      ["github__*", "mcp__github__create_issue"],
+      ["mcp__github__*", "github__create_issue"],
+      ["*", "a/b"],
+      ["**", "a/b"],
+      ["Bash(git *)", "Bash"],
+    ];
+    for (const [pattern, tool] of cases) {
+      const compiled = compilePattern(pattern);
+      const named = matchesToolName(compiled, tool);
+      expect({ pattern, tool, coverage: patternCoverage(pattern, tool) }).toEqual({
+        pattern,
+        tool,
+        coverage: !named ? "none" : compiled.argGlob === null ? "full" : "conditional",
+      });
     }
-    expect(compileToolGlob(`${"*".repeat(40)}Z`).test("M".repeat(200))).toBe(false);
+    expect(compileRulePattern("Bash(git")).toBeUndefined();
+    expect(patternCoverage(compileRulePattern("Bash(git"), "Bash")).toBe("none");
+  });
+
+  test("a match does work that grows with the pattern and the name", () => {
+    // Alternating stars and letters against a long run of one letter: the
+    // automaton keeps one set of states per character read, so the work is
+    // at most the name's length (plus one) times the automaton's states,
+    // which are at most two per character of the pattern, plus one.
+    const pattern = `${"*a".repeat(20)}*b`;
+    const tool = "a".repeat(60);
+    const work = { steps: 0 };
+    expect(patternCoverage(pattern, tool, work)).toBe("none");
+    expect(work.steps).toBeGreaterThan(0);
+    expect(work.steps).toBeLessThanOrEqual((tool.length + 1) * (2 * pattern.length + 1));
   });
 });

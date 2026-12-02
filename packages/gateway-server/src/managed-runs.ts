@@ -148,10 +148,10 @@ const API_TRIGGER: Trigger = Object.freeze({ kind: "api" });
  * command came through when it was queued by one (a work item's grant is spent by a run
  * a person started).
  */
-function triggerFor(workItem: string | undefined, via?: ReceiptVia): Trigger {
-  if (workItem === undefined && via === undefined) return API_TRIGGER;
+function triggerFor(workItem: string | undefined, via?: ReceiptVia, kind?: "retry"): Trigger {
+  if (workItem === undefined && via === undefined && kind === undefined) return API_TRIGGER;
   return {
-    kind: "api",
+    kind: kind ?? "api",
     ...(workItem !== undefined ? { workItem } : {}),
     ...(via !== undefined ? { via } : {}),
   };
@@ -487,6 +487,12 @@ export type QueueManagedRunOptions = {
   readonly workItem?: string;
   /** The run this one starts again, on its `queued` row. */
   readonly attemptOf?: string;
+  /** A retry Home started on its own: the trigger's kind is `retry`. Absent, `api`. */
+  readonly triggerKind?: "retry";
+  /** What to do when the run is interrupted: `retry-once`, on its `queued` row. */
+  readonly onInterrupt?: "ask" | "retry-once";
+  /** When a run still queued then is cancelled instead of started (ISO), on its `queued` row. */
+  readonly queuedUntil?: string;
   /** The door the command that queued it came through, on its trigger. */
   readonly via?: ReceiptVia;
   readonly now?: () => number;
@@ -542,6 +548,9 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
   if (opts.attemptOf !== undefined && !CANONICAL_RUN_ID_RE.test(opts.attemptOf)) {
     return { ok: false, reason: "attemptOf must be a crewhaus run id: run_ and 26 characters" };
   }
+  if (opts.queuedUntil !== undefined && !Number.isFinite(Date.parse(opts.queuedUntil))) {
+    return { ok: false, reason: "queuedUntil must be a time" };
+  }
   const now = opts.now ?? Date.now;
   const record: QueuedInput = {
     v: 1,
@@ -575,7 +584,7 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
     id: runId,
     state: "queued",
     at: new Date(now()).toISOString(),
-    trigger: triggerFor(opts.workItem, opts.via),
+    trigger: triggerFor(opts.workItem, opts.via, opts.triggerKind),
     ...(opts.workItem !== undefined ? { workItem: opts.workItem } : {}),
     tenant: opts.tenant,
     by: opts.by,
@@ -583,6 +592,8 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
     ...(opts.deployment !== undefined ? { deployment: opts.deployment } : {}),
     ...(opts.cmd !== undefined ? { cmd: opts.cmd } : {}),
     ...(opts.attemptOf !== undefined ? { attemptOf: opts.attemptOf } : {}),
+    ...(opts.onInterrupt !== undefined ? { onInterrupt: opts.onInterrupt } : {}),
+    ...(opts.queuedUntil !== undefined ? { queuedUntil: opts.queuedUntil } : {}),
   });
   if (!queued.ok) {
     rmSync(file, { force: true });
@@ -659,13 +670,14 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
       readonly resumeScope: string | undefined;
       readonly workItem?: string;
       readonly via?: ReceiptVia;
+      readonly kind?: "retry";
     },
   ): RunRows {
     const running = append(ledger, {
       id: runId,
       state: "running",
       at: stamp(),
-      trigger: triggerFor(fields.workItem, fields.via),
+      trigger: triggerFor(fields.workItem, fields.via, fields.kind),
       session: fields.session,
       ...(fields.resumeScope !== undefined ? { resumeScope: fields.resumeScope } : {}),
       ...(fields.workItem !== undefined ? { workItem: fields.workItem } : {}),
@@ -693,7 +705,7 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
           id: runId,
           state: ending.state,
           at: stamp(),
-          trigger: API_TRIGGER,
+          trigger: fields.kind === "retry" ? { kind: "retry" } : API_TRIGGER,
           tenant: tenantId,
           ...("failureClass" in ending ? { failureClass: ending.failureClass } : {}),
           ...(subjectRef !== undefined ? { subjectRef } : {}),
@@ -1135,6 +1147,7 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
     tenantId: string,
     workItem?: string,
     via?: ReceiptVia,
+    kind?: "retry",
   ): Promise<void> {
     const run: LiveRun = { tenantId, cancelled: false };
     live.set(runId, run);
@@ -1154,6 +1167,7 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
         resumeScope,
         ...(workItem !== undefined ? { workItem } : {}),
         ...(via !== undefined ? { via } : {}),
+        ...(kind !== undefined ? { kind } : {}),
       });
       const subject = input?.subject;
       let tenant: Tenant;
@@ -1264,6 +1278,30 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
     }
   }
 
+  /**
+   * Cancel a queued run that waited past its `queuedUntil`: win its `run/<id>` claim (the
+   * claim a start races for; one already taken means it started), then append `cancelled`
+   * with `reason: "queue_expired"`, keeping its trigger and tenant, and remove its input.
+   */
+  function expireQueued(id: string, queued: Readonly<Record<string, unknown>>): void {
+    const claimed = publishClaim(ledger, `run/${id}`, holderRecord());
+    if (!claimed.ok) {
+      if (claimed.code !== "exists") warnOnce(claimed.code);
+      return;
+    }
+    const written = append(ledger, {
+      id,
+      state: "cancelled",
+      at: stamp(),
+      trigger: queued["trigger"] ?? API_TRIGGER,
+      ...(typeof queued["tenant"] === "string" ? { tenant: queued["tenant"] } : {}),
+      by: "sys:reconcile",
+      reason: "queue_expired",
+    });
+    if (!written.ok) warnOnce(written.code);
+    forgetInput(id);
+  }
+
   async function claimQueued(): Promise<void> {
     if (!ledgerOn || stopped) return;
     const candidates = claimCandidates();
@@ -1305,6 +1343,14 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
         settled.add(id);
         continue;
       }
+      // A run that waited past its queue limit is cancelled, never started: the same
+      // claim a start wins, then `cancelled` with the reason.
+      const until = Date.parse(String(object.record["queuedUntil"]));
+      if (Number.isFinite(until) && now() > until) {
+        settled.add(id);
+        expireQueued(id, object.record);
+        continue;
+      }
       if (intakeVerdict(harnessDir).state === "closed") break;
       if (opts.intakeGate?.().paused === true) break;
       const claimed = publishClaim(ledger, `run/${id}`, holderRecord());
@@ -1314,12 +1360,14 @@ export function createManagedRuns(opts: CreateManagedRunsOptions): ManagedRuns {
         continue;
       }
       const workItem = object.record["workItem"];
+      const queuedKind = (object.record["trigger"] as { kind?: unknown } | undefined)?.kind;
       runs.push(
         runQueued(
           id,
           tenantId,
           isId("wi", workItem) ? (workItem as string) : undefined,
           viaOf(object.record["trigger"]),
+          queuedKind === "retry" ? "retry" : undefined,
         ),
       );
     }

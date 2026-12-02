@@ -13,6 +13,7 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { _setIoTapForTest } from "@crewhaus/control-records";
+import { machineId } from "./machine-id";
 import { runsView } from "./run-detail";
 import {
   RUN_ID_RE,
@@ -402,6 +403,7 @@ describe("retention", () => {
         pidStartTimeMs: 5_000,
         argv: ["crewhaus", "hangar"],
         host: hostname(),
+        ...(machineId() !== undefined ? { machine: machineId() } : {}),
         at: "2020-01-01T00:00:00.000Z",
         pump: "p",
       });
@@ -659,13 +661,17 @@ describe("the run ledger is read within a byte budget", () => {
     expect(runsView(dir)).toMatchObject({ truncated: false });
   });
 
-  test("a ledger read only in part is never rewritten from that part", () => {
+  test("a ledger larger than one read is compacted from all of it", () => {
     const dir = tempHarness();
-    ensureRunDir(dir);
-    const ledger = join(runDir(dir), "runs.jsonl");
-    writeFileSync(ledger, "");
-    truncateSync(ledger, RUN_LEDGER_READ_MAX_BYTES + 1024);
-    appendFileSync(ledger, "\n");
+    // A run older than the read, with no captured files of its own: compaction keeps it.
+    const oldest = "run_00000000000000ff";
+    appendRunLedger(dir, {
+      runId: oldest,
+      kind: "daemon",
+      argv: ["bun"],
+      startedAt: "t",
+      logFile: "x",
+    });
     const ids = Array.from({ length: 70 }, (_, i) => `run_${String(i).padStart(16, "0")}`);
     for (const id of ids) {
       appendRunLedger(dir, {
@@ -677,10 +683,19 @@ describe("the run ledger is read within a byte budget", () => {
       });
       writeFileSync(runLogPath(dir, id), "x");
     }
-    const size = statSync(ledger).size;
-    const done = pruneRuns(dir, { runs: 1, bytes: DEFAULT_RETENTION.bytes });
+    expect(readRunLedgerView(dir, 4096).truncated).toBe(true);
+    const done = pruneRuns(
+      dir,
+      { runs: 1, bytes: DEFAULT_RETENTION.bytes },
+      [],
+      Date.now,
+      undefined,
+      {
+        ledgerReadMaxBytes: 4096,
+      },
+    );
     expect(done.removedRuns.length).toBe(69);
-    expect(done.compactedLedger).toBe(false);
-    expect(statSync(ledger).size).toBe(size);
-  }, 20_000); // writes a ledger past the read budget
+    expect(done.compactedLedger).toBe(true);
+    expect(readRunLedger(dir).map((e) => e.runId)).toEqual([oldest, ids[69] as string]);
+  });
 });

@@ -16,6 +16,7 @@ import {
   digestTree,
   seedFleet,
 } from "../seed/fleet";
+import { HIDDEN_MEMORY_CANARY } from "../seed/inspect";
 import {
   childEnv,
   crewhausArgv,
@@ -151,6 +152,76 @@ describe("seedFleet", () => {
       const plainCrewhaus = join(plain.harnesses[0]?.dir ?? "", ".crewhaus");
       expect(readFileSync(join(plainCrewhaus, articlePath), "utf8")).not.toContain("__e2eSentinel");
     });
+  });
+});
+
+describe("with inspect: true", () => {
+  test("is deterministic, and the plain seed is unchanged by it", async () => {
+    const dir = tempDir();
+    const seeded = await seedFleet(dir, { seed: "s", now: NOW, shapes: ["cli"], inspect: true });
+    const first = digestFleet(seeded);
+    const ids = seeded.harnesses[0]?.inspect;
+    rmSync(dir, { recursive: true, force: true });
+    const again = await seedFleet(dir, { seed: "s", now: NOW, shapes: ["cli"], inspect: true });
+    expect(digestFleet(again)).toEqual(first);
+    expect(again.harnesses[0]?.inspect).toEqual(ids);
+    rmSync(dir, { recursive: true, force: true });
+    const plain = await seedFleet(dir, { seed: "s", now: NOW, shapes: ["cli"] });
+    expect(digestFleet(plain)["cli"]).not.toBe(first["cli"]);
+    expect(plain.harnesses[0]?.inspectRunId).toBeUndefined();
+    rmSync(dir, { recursive: true, force: true });
+    // The plain seed's bytes are the same with the option off as before it existed.
+    const off = await seedFleet(dir, { seed: "s", now: NOW, shapes: ["cli"], inspect: false });
+    expect(digestFleet(off)).toEqual(digestFleet(plain));
+  });
+
+  test("plants canonical runs with records, rows naming each, and the hidden memory on disk", async () => {
+    const fleet = await seedFleet(tempDir(), {
+      seed: "s",
+      now: NOW,
+      shapes: ["cli"],
+      inspect: true,
+    });
+    const [harness] = fleet.harnesses;
+    const seeded = harness?.inspect;
+    if (harness === undefined || seeded === undefined) throw new Error("no inspect seed");
+    expect(harness.inspectRunId).toBe(seeded.main);
+    const runs = [
+      seeded.main,
+      seeded.channel,
+      seeded.recordsOff,
+      seeded.evicted,
+      seeded.killed,
+      seeded.pruned,
+      seeded.eval,
+    ];
+    for (const run of runs) expect(run).toMatch(/^run_[0-9a-hjkmnp-tv-z]{26}$/);
+    expect(new Set(runs).size).toBe(runs.length);
+    const rows = readPage(runsLedger(harness.dir), { limit: 1000 }).items.map(
+      (item) => item.record,
+    );
+    for (const run of runs) expect(rows.some((row) => row["id"] === run)).toBe(true);
+    // The main run is the newest written, so Overview lists it first.
+    expect(rows[0]?.["id"]).toBe(seeded.main);
+    const sessions = join(harness.dir, ".crewhaus", "sessions");
+    const mainLog = readFileSync(
+      join(
+        sessions,
+        `${rows.find((r) => r["id"] === seeded.main && typeof r["session"] === "string")?.["session"]}.jsonl`,
+      ),
+      "utf8",
+    );
+    expect(mainLog).toContain('"kind":"run_stamp"');
+    expect(mainLog).toContain(seeded.hiddenMemoryId);
+    expect(mainLog).not.toContain(HIDDEN_MEMORY_CANARY);
+    const memories = readFileSync(
+      join(harness.dir, ".crewhaus", "memories", `${harness.specName}.jsonl`),
+      "utf8",
+    );
+    expect(memories).toContain(HIDDEN_MEMORY_CANARY);
+    expect(readFileSync(join(sessions, `${seeded.legacySession}.json`), "utf8")).toContain(
+      seeded.legacySession,
+    );
   });
 });
 

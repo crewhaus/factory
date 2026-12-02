@@ -23,6 +23,7 @@
     { "path": "../spec-patch" },
     { "path": "../tool-builder" },
     { "path": "../tool-executor" },
+    { "path": "../tool-safety" },
     { "path": "../tool-registry-manifest" },
     { "path": "../tool-work" }
   ],
