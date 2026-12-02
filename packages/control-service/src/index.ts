@@ -295,6 +295,7 @@ export {
   type CreateRunRequest,
   HOME_RUN_TENANT,
   RUN_ADAPTER_SHAPES,
+  RECOVERY_RECONCILERS,
   RUN_RECONCILERS,
   RUNS_MIN_BUNDLE,
   type RunActionValue,
@@ -320,11 +321,29 @@ export {
   withdrawQueued,
 } from "./runs";
 export {
+  type PlannedRerun,
   RERUN_INPUT_MAX_BYTES,
+  RETRYABLE_STATES,
   type RerunInput,
+  type RerunMode,
   type RerunOptions,
+  type RetryClaim,
+  claimRetry,
+  planRerun,
   rerunInputOf,
+  runRowsOf,
 } from "./rerun";
+export { type RetryRequest, type RetryValue, planRetry } from "./retry";
+export {
+  AVAILABILITY_COPY,
+  type AvailabilityInput,
+  availabilityOf,
+} from "./availability";
+export {
+  type RetryOnceCandidate,
+  expireQueuedRuns,
+  retryOnceCandidates,
+} from "./recovery";
 export {
   type ControlDeps,
   type ControlService,

@@ -6,7 +6,7 @@
  *
  * The shapes are the compiler's targets that run work an operator controls. `eval`,
  * `onchain` and `onchain-game` have no run controls: an eval harness is graded, not
- * operated, and an on-chain build answers to its chain. The five keys are the
+ * operated, and an on-chain build answers to its chain. The eight keys are the
  * run-control capabilities; `runs.ledger`, `decisions.consumeChecks` and `events.trace`
  * are answered per bundle and per daemon, never per shape.
  *
@@ -39,6 +39,9 @@ export const RUN_CONTROL_KEYS = deepFreeze([
   "controls.drain",
   "controls.disable",
   "runs.create",
+  "runs.retry",
+  "schedule.catchUp",
+  "runs.dedupeAcrossRestart",
 ] as const);
 
 export type RunControlKey = (typeof RUN_CONTROL_KEYS)[number];
@@ -69,8 +72,52 @@ function cellsFor(shape: RunControlShape): Readonly<Record<RunControlKey, Capabi
     "controls.drain": runsOnce ? noIntake : NOT_CHECKED,
     "controls.disable": NOT_CHECKED,
     "runs.create": RUNS_CREATE[shape],
+    // A retry starts the run again through the same adapter `runs.create` does.
+    "runs.retry":
+      RUNS_CREATE[shape].supported === true
+        ? { supported: true }
+        : {
+            supported: false,
+            reason: `A ${shape} harness's runs are not started through the control API, so none is retried there.`,
+            verb: null,
+          },
+    "schedule.catchUp": SCHEDULED.has(shape)
+      ? { supported: true }
+      : {
+          supported: false,
+          reason: `A ${shape} harness declares no schedule: there are no ticks to catch up on.`,
+          verb: null,
+        },
+    "runs.dedupeAcrossRestart": DEDUPE[shape],
   };
 }
+
+/** The shapes whose spec takes a `schedule:` (and so `schedule.catch_up`). */
+const SCHEDULED: ReadonlySet<RunControlShape> = new Set(["channel", "managed", "batch"]);
+
+/**
+ * Whether a delivery seen before a restart is answered once after it: a channel daemon a
+ * manager starts keeps its webhook dedupe on disk, and a managed run's idempotency is the
+ * run ledger's claim. Every other shape says why not.
+ */
+const DEDUPE: Readonly<Record<RunControlShape, CapabilityDescriptor>> = Object.fromEntries(
+  RUN_CONTROL_SHAPES.map((shape): [RunControlShape, CapabilityDescriptor] => [
+    shape,
+    shape === "channel" || shape === "managed"
+      ? { supported: true }
+      : shape === "batch"
+        ? {
+            supported: false,
+            reason: "A batch worker does not yet remember which jobs it finished across a restart.",
+            verb: null,
+          }
+        : {
+            supported: false,
+            reason: `A ${shape} harness takes no deliveries that a restart could repeat.`,
+            verb: null,
+          },
+  ]),
+) as Record<RunControlShape, CapabilityDescriptor>;
 
 /**
  * Whether the control API can start a run of each shape: the shapes whose entry reads its

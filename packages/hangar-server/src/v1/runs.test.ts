@@ -21,6 +21,7 @@ import {
 import { join } from "node:path";
 import { openAccess } from "@crewhaus/access-control";
 import { IDEMPOTENT_REPLAYED_HEADER, mintId, mintRunId } from "@crewhaus/control-contract";
+import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { append, controlPaths, foldStates, readPage, runsLedger } from "@crewhaus/control-records";
 import { projectOnce, reconcileRunCreate } from "@crewhaus/control-service";
 import {
@@ -984,5 +985,130 @@ describe("Home holds a bounded number of API runs at once", () => {
       .map((answer) => (answer.body["receipt"] as Record<string, unknown> | undefined)?.["state"])
       .sort();
     expect(states).toEqual(["failed", "succeeded"]);
+  });
+});
+
+describe("retrying a run", () => {
+  /** A managed harness with a run that ended `state`, its request kept or not. */
+  async function endedRun(name: string, state: string, kept = true) {
+    const h = await home.harness(name, { target: "managed" });
+    stamp(h.dir, "daemon.ts", "0.9.0");
+    const id = mintRunId();
+    const at = new Date().toISOString();
+    for (const row of [
+      { state: "queued", tenant: "home", by: "sys:reconcile" },
+      { state: "running", tenant: "home" },
+      { state, tenant: "home" },
+    ]) {
+      append(runsLedger(h.dir), { id, at, trigger: { kind: "api" }, ...row });
+    }
+    if (kept) {
+      const dir = join(h.dir, controlPaths(h.dir).inputsDir);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, `${id}.json`),
+        `${JSON.stringify({ v: 1, run: id, input: "Brief." })}\n`,
+      );
+    }
+    return { ...h, run: id };
+  }
+  const retry = (h: { id: string; run: string }, body: unknown = {}, secret?: string) =>
+    home.call("POST", `/api/v1/runs/${h.run}/retry?harness=${h.id}`, {
+      body,
+      // A service names its retry, so a repeat is answered rather than retried again.
+      ...(secret !== undefined ? { secret, headers: { "Idempotency-Key": `retry-${h.run}` } } : {}),
+    });
+
+  test("an interrupted run starts again once, linked by attemptOf; a second retry names the first", async () => {
+    const h = await endedRun("retry-interrupted", "interrupted");
+    const res = await retry(h);
+    expect(res.status).toBe(202);
+    const run = res.body["run"] as Record<string, unknown>;
+    expect(run).toMatchObject({ state: "queued", attemptOf: h.run, harness: h.id });
+    expect((res.body["receipt"] as Record<string, unknown>)["kind"]).toBe("runs.retry");
+    // Its request was copied for the new run.
+    expect(inputsIn(h.dir)).toContain(`${String(run["id"])}.json`);
+    const again = await retry(h);
+    expect(again.status).toBe(409);
+    expect(errorOf(again.body)).toMatchObject({ code: "conflict", reason: "retry_claimed" });
+    expect((errorOf(again.body)["details"] as Record<string, unknown>)["current"]).toBe(run["id"]);
+    expect(rowsOf(h.dir).filter((row) => row["attemptOf"] === h.run)).toHaveLength(1);
+  });
+
+  test("runs.list serves a retry's attemptOf on the row it stands at, whatever its state", async () => {
+    const h = await endedRun("retry-listed", "interrupted");
+    const res = await retry(h);
+    expect(res.status).toBe(202);
+    const attempt = String((res.body["run"] as Record<string, unknown>)["id"]);
+    const listed = async () => {
+      const got = await home.call("GET", `/api/v1/harnesses/${h.id}/runs`);
+      expect(got.status).toBe(200);
+      const runList = (
+        SCHEMAS as unknown as Record<string, { safeParse(v: unknown): { success: boolean } }>
+      )["runList"];
+      expect(runList?.safeParse(got.body).success).toBe(true);
+      return (got.body["items"] as Array<Record<string, unknown>>).find((r) => r["id"] === attempt);
+    };
+    // The follower's later rows carry no link of their own.
+    for (const state of ["running", "succeeded"]) {
+      append(runsLedger(h.dir), {
+        id: attempt,
+        state,
+        at: new Date().toISOString(),
+        trigger: { kind: "api" },
+        tenant: "home",
+      });
+      expect(await listed()).toMatchObject({ state, attemptOf: h.run });
+    }
+  });
+
+  test("a run that finished, or whose request was not kept, is refused with what to do instead", async () => {
+    const done = await endedRun("retry-succeeded", "succeeded");
+    const finished = await retry(done);
+    expect(finished.status).toBe(409);
+    expect(errorOf(finished.body)).toMatchObject({
+      code: "conflict",
+      verb: `crewhaus runs create ${done.id} --from ${done.run}`,
+    });
+    const lost = await endedRun("retry-lost", "interrupted", false);
+    const gone = await retry(lost);
+    expect(gone.status).toBe(409);
+    expect(String(errorOf(gone.body)["message"])).toContain("start new work");
+    expect(rowsOf(lost.dir).some((row) => row["attemptOf"] !== undefined)).toBe(false);
+  });
+
+  test("a state that moved is 412, and a caller who may not read content is 403", async () => {
+    const h = await endedRun("retry-precondition", "failed");
+    const moved = await retry(h, { expect: "interrupted" });
+    expect(moved.status).toBe(412);
+    expect(errorOf(moved.body)["code"]).toBe("precondition_failed");
+    const submitter = await home.service("retrier", [h.id], {
+      permissions: ["h.read", "h.run.submit"],
+    });
+    const blind = await retry(h, {}, submitter.secret);
+    expect(blind.status).toBe(403);
+    expect(errorOf(blind.body)["needs"]).toBe("h.read.content");
+    expect(rowsOf(h.dir).some((row) => row["attemptOf"] !== undefined)).toBe(false);
+  });
+
+  test("queueFor is at most 7d and only with admission queue; a queued run records when it expires", async () => {
+    const h = await home.harness("queue-for", { target: "managed" });
+    stamp(h.dir, "daemon.ts", "0.9.0");
+    const long = await home.call("POST", `/api/v1/harnesses/${h.id}/runs`, {
+      body: { input: "Brief.", admission: "queue", queueFor: "8d" },
+    });
+    expect(long.status).toBe(400);
+    const loose = await home.call("POST", `/api/v1/harnesses/${h.id}/runs`, {
+      body: { input: "Brief.", queueFor: "1h" },
+    });
+    expect(loose.status).toBe(400);
+    const queued = await home.call("POST", `/api/v1/harnesses/${h.id}/runs`, {
+      body: { input: "Brief.", admission: "queue", queueFor: "2h", onInterrupt: "retry-once" },
+    });
+    expect(queued.status).toBe(202);
+    const run = queued.body["run"] as Record<string, unknown>;
+    expect(run["onInterrupt"]).toBe("retry-once");
+    const until = Date.parse(String(run["queuedUntil"]));
+    expect(Math.abs(until - (Date.now() + 2 * 3_600_000))).toBeLessThan(60_000);
   });
 });

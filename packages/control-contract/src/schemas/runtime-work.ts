@@ -254,6 +254,8 @@ const feedEntry = z
       .passthrough()
       .optional(),
     steps: z.array(z.object({ title: z.string(), status: z.string() }).passthrough()).optional(),
+    verb: z.string().optional(),
+    ticks: z.array(z.string()).optional(),
   })
   .passthrough();
 
@@ -261,6 +263,7 @@ const feedSection = z
   .object({
     items: z.array(feedEntry).optional(),
     truncated: z.boolean().optional(),
+    note: z.object({ reason: z.string(), verb: z.string().nullable() }).passthrough().optional(),
     empty: feedEmpty.optional(),
     groups: z
       .array(z.object({ basis: oneOf(WORK_BASES), items: z.array(z.string()) }).passthrough())

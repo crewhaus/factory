@@ -1,8 +1,3 @@
-/**
- * The core's zod schemas, one per shape. Requests are strict: an unknown field is
- * refused. Responses pass unknown fields through, because they only ever gain
- * fields. `type-checks.ts` holds each schema to its type in the main entry.
- */
 import { z } from "zod";
 import {
   APPROVAL_ID_RE,
@@ -57,6 +52,12 @@ import {
   parseLinkSubject,
   parseResumeScope,
 } from "../index.js";
+/**
+ * The core's zod schemas, one per shape. Requests are strict: an unknown field is
+ * refused. Responses pass unknown fields through, because they only ever gain
+ * fields. `type-checks.ts` holds each schema to its type in the main entry.
+ */
+import { QUEUE_FOR_MAX_MS, QUEUE_FOR_RE, queueForMs } from "../queue-for.js";
 
 /** `z.enum` over one of the contract's frozen lists. */
 function oneOf<const T extends readonly [string, ...string[]]>(list: T) {
@@ -240,6 +241,7 @@ export const trigger = z
     workItem: workItemId.optional(),
     synthetic: z.literal(true).optional(),
     source: triggerSource.optional(),
+    catchUp: z.object({ missed: count }).passthrough().optional(),
   })
   .passthrough();
 
@@ -261,6 +263,8 @@ export const run = z
     continues: z.string().optional(),
     continuedIn: z.string().optional(),
     attemptOf: z.string().optional(),
+    onInterrupt: z.enum(["ask", "retry-once"]).optional(),
+    queuedUntil: timestamp.optional(),
     resumeScope: resumeScope.optional(),
     mode: z.string().optional(),
     subjectRef: subjectDigest.optional(),
@@ -359,6 +363,14 @@ export const runCreateRequest = z
     admission: z.enum(["reject", "queue"]).default("reject"),
     // A work item of this harness (`<hrn>/work/<wi>` or a bare `wi_` id), or one to create.
     work: z.union([refString, workItemId, workCreateSpec]).optional(),
+    // What happens when the run is interrupted: ask a person (default), or retry it once.
+    onInterrupt: z.enum(["ask", "retry-once"]).optional(),
+    // How long a queued run may wait before it is cancelled: at most 7d, 24h by default.
+    queueFor: z
+      .string()
+      .regex(QUEUE_FOR_RE, "queueFor is a duration like 30m, 6h or 2d")
+      .refine((value) => queueForMs(value) <= QUEUE_FOR_MAX_MS, "queueFor is at most 7d")
+      .optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -369,7 +381,17 @@ export const runCreateRequest = z
         message: "name the run's input or the run to start again (from), not both",
       });
     }
+    if (value.queueFor !== undefined && value.admission !== "queue") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["queueFor"],
+        message: 'queueFor applies only with admission: "queue"',
+      });
+    }
   });
+
+/** A run's own retry: optionally the state the caller saw it in. */
+export const runRetryRequest = z.object({ expect: runState.optional() }).strict();
 
 export const runCreated = z.object({ run, receipt: commandReceipt }).passthrough();
 
@@ -1231,6 +1253,7 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   runCost,
   runCreateRequest,
   runCreated,
+  runRetryRequest,
   runList,
   runResult,
   scopedTokenMintRequest,

@@ -280,6 +280,73 @@ describe("crewhaus runs list, show and create", () => {
     expect(unknown.exitCode).toBe(56);
   });
 
+  test("retry starts an interrupted run again once; a finished run exits 53, an unknown one 56", async () => {
+    const starts: ApiRunInput[] = [];
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    writeFileSync(join(dir, "dist", "agent.ts"), "// bundle\n");
+    writeFileSync(
+      join(dir, "dist", "package.json"),
+      JSON.stringify({
+        name: "crewhaus-compiled-bundle",
+        crewhaus: { specHash: "x", compiledWith: "0.9.0" },
+      }),
+    );
+    const inputs = join(dir, controlPaths(dir).inputsDir);
+    mkdirSync(inputs, { recursive: true });
+    const ended = (state: string): string => {
+      const id = mintRunId();
+      plant({ id, state: "queued", cmd: mintId("cmd") });
+      plant({ id, state });
+      writeFileSync(join(inputs, `${id}.txt`), "Summarise the quarterly report.", { mode: 0o600 });
+      return id;
+    };
+    const control = directControl({ env, cwd: dir });
+    const deps = {
+      env,
+      cwd: dir,
+      control: () => control,
+      home: () => ({
+        startRunJob: async (_d: string, apiRun: ApiRunInput) => {
+          starts.push(apiRun);
+          return { ok: true as const, runId: "run_0000000000000001", pid: 1 };
+        },
+      }),
+    };
+    const lost = ended("interrupted");
+    const retried = await runRunsCommand(["retry", lost, "--harness", dir, "--json"], deps);
+    expect(retried.exitCode).toBe(0);
+    const body = JSON.parse(retried.lines.join("\n")) as { run: { id: string } };
+    expect(ledgerRows().find((row) => row["id"] === body.run.id)).toMatchObject({
+      state: "queued",
+      attemptOf: lost,
+    });
+    expect(starts).toHaveLength(1);
+    const again = await runRunsCommand(["retry", lost, "--harness", dir], deps);
+    expect(again.exitCode).toBe(53);
+    expect(again.lines[0]).toBe(`runs retry: ${lost} was already retried as ${body.run.id}`);
+    const done = ended("succeeded");
+    const finished = await runRunsCommand(["retry", done, "--harness", dir], deps);
+    expect(finished.exitCode).toBe(53);
+    expect(finished.lines.join("\n")).toContain("crewhaus runs create");
+    const unknown = await runRunsCommand(["retry", mintRunId(), "--harness", dir], deps);
+    expect(unknown.exitCode).toBe(56);
+    expect(starts).toHaveLength(1);
+  });
+
+  test("create --queue-for needs --admission queue and at most 7d; --on-interrupt is ask or retry-once", async () => {
+    const file = join(base, "input.txt");
+    writeFileSync(file, "x");
+    const deps = { env, cwd: dir, home: () => ({}) };
+    for (const argv of [
+      ["create", dir, "--input-file", file, "--queue-for", "2h"],
+      ["create", dir, "--input-file", file, "--admission", "queue", "--queue-for", "8d"],
+      ["create", dir, "--input-file", file, "--on-interrupt", "always"],
+    ]) {
+      const out = await runRunsCommand(argv, deps);
+      expect([argv.join(" "), out.exitCode]).toEqual([argv.join(" "), EXIT_INVALID]);
+    }
+  });
+
   test("refusals exit by their code", async () => {
     const file = join(base, "input.txt");
     writeFileSync(file, "x");

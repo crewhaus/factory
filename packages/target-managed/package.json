@@ -25,6 +25,7 @@
     "@crewhaus/tool-registry-manifest": "workspace:*"
   },
   "devDependencies": {
+    "@crewhaus/durable-execution": "workspace:*",
     "@crewhaus/gateway-server": "workspace:*"
   },
   "license": "Apache-2.0",

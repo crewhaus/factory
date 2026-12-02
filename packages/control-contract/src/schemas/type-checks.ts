@@ -130,6 +130,7 @@ export type SchemaTypeChecks = [
   Expect<Same<z.infer<typeof S.runCreated>, T.RunCreated>>,
   Expect<Same<z.infer<typeof S.runList>, T.RunList>>,
   Expect<Same<z.infer<typeof S.runResult>, T.RunResult>>,
+  Expect<Same<z.infer<typeof S.runRetryRequest>, T.RunRetryRequest>>,
   Expect<Same<z.infer<typeof S.scopedTokenMintRequest>, T.ScopedTokenMintRequest>>,
   Expect<Same<z.infer<typeof S.seal>, T.Seal>>,
   Expect<Same<z.infer<typeof S.sessionIssued>, T.SessionIssued>>,

@@ -174,7 +174,10 @@ function capped<T>(map: Record<string, T>, id: string, value: T): boolean {
   return dropped;
 }
 
-/** `runs`: the newest row per run, as `runs.get` serves it. */
+/**
+ * `runs`: the newest row per run, as `runs.get` serves it. A retry's link (`attemptOf`),
+ * written on its queued row only, is carried onto every later row of that run.
+ */
 export const RUNS_PROJECTION: Projection<RunsState> = {
   name: "runs",
   empty: () => ({ rows: {} }),
@@ -183,7 +186,10 @@ export const RUNS_PROJECTION: Projection<RunsState> = {
     if (item.kind !== "line") return state;
     const id = item.record["id"];
     if (typeof id !== "string") return state;
-    if (capped(state.rows, id, servedRunRow(item.record))) state.truncated = true;
+    const row = servedRunRow(item.record);
+    const link = Object.hasOwn(state.rows, id) ? state.rows[id]?.["attemptOf"] : undefined;
+    if (typeof link === "string" && row["attemptOf"] === undefined) row["attemptOf"] = link;
+    if (capped(state.rows, id, row)) state.truncated = true;
     return state;
   },
 };

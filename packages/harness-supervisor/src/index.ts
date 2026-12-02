@@ -109,6 +109,24 @@ export type {
 } from "./adoption";
 export { adoptRunning, observeRunfile, verifyRunfile } from "./adoption";
 export { type RebootReason, type RebootVerdict, rebootVerdict } from "./reboot";
+export {
+  HOST_PROBE_TIMEOUT_MS,
+  type HostFacts,
+  type HostProbeAnswer,
+  type HostProbeExec,
+  PMSET_ARGV,
+  SUSPEND_ARGV,
+  defaultHostProbeExec,
+  lingerArgv,
+  readHostFacts,
+} from "./host-facts";
+export {
+  MACHINE_ID_TIMEOUT_MS,
+  type MachineIdSources,
+  machineDigest,
+  machineId,
+  readMachineId,
+} from "./machine-id";
 
 export type { EnvScrubberOptions, Scrubber } from "./scrub";
 export {
@@ -122,7 +140,10 @@ export {
 
 export type {
   Drained,
+  LeaseJudge,
   LeaseProbe,
+  LeaseSighting,
+  LeaseWatch,
   LogPump,
   LogPumpOptions,
   LogTailOptions,
@@ -145,6 +166,7 @@ export {
   parseAnnouncedControlPort,
   PUMP_HELD_REPORT_MS,
   PUMP_LEASE_PROBE,
+  PUMP_LEASE_TTL_MS,
   ownCommandArgv,
   parseRunIndex,
   pumpLeaseUnproven,
@@ -244,6 +266,8 @@ export {
   rootBundleCompiled,
   buildSpawnEnv,
   buildSpawnPlan,
+  DEDUP_STORE_ENV,
+  supervisedDedupStore,
   cliTwin,
   DAEMON_ENTRY_TARGETS,
   ENV_FILENAMES,

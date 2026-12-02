@@ -232,7 +232,13 @@ function rowOf(entry, hrn, workspaces) {
     };
   }
   if (entry?.kind === "schedule") {
-    return { ...base, href: hrefHarness(hrn, "work", "schedule") };
+    // A row about ticks shows the command that runs its lane now; Home has no button for it.
+    const twin = typeof entry.verb === "string" && entry.verb !== "" ? entry.verb : null;
+    return {
+      ...base,
+      href: hrefHarness(hrn, "work", "schedule"),
+      ...(twin !== null ? { twin } : {}),
+    };
   }
   return base;
 }
@@ -264,12 +270,20 @@ export function feedModel(feed, hrn, workspaces = []) {
               rows: rows.filter((r) => Array.isArray(g.items) && g.items.includes(r.id)),
             }))
           : [{ heading: null, rows }];
+      const note =
+        typeof section.note?.reason === "string"
+          ? {
+              reason: section.note.reason,
+              verb: typeof section.note.verb === "string" ? section.note.verb : null,
+            }
+          : null;
       groups.push({
         id: group.id,
         heading: group.heading,
         parts,
         empty: null,
         truncated: section.truncated === true,
+        ...(note !== null ? { note } : {}),
       });
       continue;
     }
@@ -570,12 +584,17 @@ function drawGroups(host, model, refresh) {
               row.word !== null ? [" ", statusBadge(row.tone, row.word)] : null,
               row.detail !== null ? el("span", { class: "muted", text: ` · ${row.detail}` }) : null,
               row.primary !== null && row.primary.op !== undefined ? actionButton(row) : null,
+              row.twin !== undefined ? twinLine(row.twin) : null,
             ]),
           ),
         ),
       );
     }
-    if (group.truncated)
+    if (group.note !== undefined) {
+      section.appendChild(el("p", { class: "muted", text: group.note.reason }));
+      const twin = twinLine(group.note.verb);
+      if (twin !== null) section.appendChild(twin);
+    } else if (group.truncated)
       section.appendChild(el("p", { class: "muted", text: "Showing the first hundred." }));
     host.appendChild(section);
   }

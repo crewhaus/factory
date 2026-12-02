@@ -30,7 +30,7 @@ import {
   mintRunId,
   parseRef,
 } from "@crewhaus/control-contract";
-import { readPage } from "@crewhaus/control-records";
+import { readOperatorRecord, readPage, runsLedger } from "@crewhaus/control-records";
 import {
   type Projection,
   type WorkCaller,
@@ -61,6 +61,12 @@ import {
   workLedger,
   workSpecFacts,
 } from "@crewhaus/tool-work/work-items";
+import {
+  type LaneRun,
+  type MissedTickFold,
+  declaredSchedules,
+  foldMissedTicks,
+} from "@crewhaus/tool-work/work-items";
 import { declaredCadences } from "../schedulers";
 import { readYamlLoose } from "../yaml-scan";
 import type { HomeAreaRuntime } from "./areas";
@@ -68,7 +74,9 @@ import { BUDGET_HOME } from "./budget";
 import type { CapabilityProvider, RefResolver, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import type { EnvelopeFields, StreamSourceDecl } from "./event-map";
+import { HOST_HOME, readHostRecord } from "./host";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
+import { RECOVERY_HOME } from "./recovery";
 import { entryOf, harnessOf, liveDirOf, liveDirOr409, visibleHarnesses } from "./resolve";
 import { homeFor } from "./runs";
 import { acceptedAnswer, replayedCommand, submitCommand } from "./submit";
@@ -227,6 +235,77 @@ function thredzPortOf(ctx: V1Context, entry: HangarHarnessEntry): ThredzTasksPor
   };
 }
 
+/** The run ledger lines one missed-ticks read takes, newest first. */
+const MISSED_TICKS_LEDGER_LINES = 4096;
+
+/**
+ * The harness's scheduled ticks over the last week that did not run: its declared
+ * schedules (the spec, read contained and loosely) against the runs its schedule lanes
+ * started (the run ledger's newest lines, each run at its first row there), the times
+ * this computer slept (Home's host record) and the operator's current pause. Ticks before
+ * the harness was registered do not count, nor ticks older than the oldest row read when
+ * the read was capped: the fold then says so (`readCapped`). A read: nothing is written.
+ */
+function missedTicksOf(ctx: V1Context, entry: HangarHarnessEntry, dir: string): MissedTickFold {
+  const now = ctx.deps.now();
+  let schedules: ReturnType<typeof declaredSchedules> = [];
+  for (const name of ["crewhaus.yaml", "crewhaus.yml"]) {
+    const read = openForReadSync(dir, name, { maxBytes: 1024 * 1024, followLeafSymlink: false });
+    if (!read.ok || read.truncated) continue;
+    schedules = declaredSchedules(readYamlLoose(read.text));
+    break;
+  }
+  const firstRows = new Map<string, LaneRun>();
+  const page = readPage(runsLedger(dir), { limit: MISSED_TICKS_LEDGER_LINES });
+  let oldestRead = Number.POSITIVE_INFINITY;
+  for (const item of page.items) {
+    const row = item.record;
+    const id = row["id"];
+    const trigger = row["trigger"] as { kind?: unknown; lane?: unknown; catchUp?: unknown };
+    const at = Date.parse(String(row["at"]));
+    if (Number.isFinite(at)) oldestRead = Math.min(oldestRead, at);
+    if (typeof id !== "string" || typeof trigger?.lane !== "string" || !Number.isFinite(at)) {
+      continue;
+    }
+    if (trigger.kind !== "schedule" || (trigger as { synthetic?: unknown }).synthetic === true) {
+      continue;
+    }
+    const caught = trigger.catchUp as { missed?: unknown } | undefined;
+    // Newest first: the last row seen for a run is its first.
+    firstRows.set(id, {
+      lane: trigger.lane,
+      at,
+      ...(typeof caught?.missed === "number" ? { catchUp: { missed: caught.missed } } : {}),
+    });
+  }
+  const registered = Date.parse(entry.registeredAt);
+  // A capped read sees no run older than its oldest row: no tick before it is judged.
+  const capped = page.next !== undefined && Number.isFinite(oldestRead);
+  const since = Math.max(Number.isFinite(registered) ? registered : 0, capped ? oldestRead : 0);
+  const resumes = (readHostRecord(ctx.deps.hangarRoot)?.resumes ?? []).flatMap((r) => {
+    const at = Date.parse(String(r?.at));
+    return Number.isFinite(at) && typeof r?.gapMs === "number" && r.gapMs > 0
+      ? [{ at, gapMs: r.gapMs }]
+      : [];
+  });
+  const operator = readOperatorRecord(dir);
+  const pausedSince =
+    operator.state === "present" && operator.record.intake?.paused === true
+      ? Date.parse(String(operator.record.intake.since))
+      : Number.NaN;
+  const fold = foldMissedTicks({
+    schedules,
+    runs: [...firstRows.values()],
+    resumes,
+    ...(Number.isFinite(pausedSince) ? { pauses: [{ from: pausedSince }] } : {}),
+    now,
+    ...(since > 0 ? { since } : {}),
+  });
+  return capped
+    ? { ...fold, truncated: true, readCapped: { from: new Date(oldestRead).toISOString() } }
+    : fold;
+}
+
 const feed: V1Handler = async (ctx) => {
   const entry = harnessOf(ctx);
   const dir = liveDirOr409(entry);
@@ -237,6 +316,8 @@ const feed: V1Handler = async (ctx) => {
     specName: entry.specName,
     tools: spec.tools,
     schedules: spec.schedules,
+    ...(spec.schedules ? { missed: () => missedTicksOf(ctx, entry, dir) } : {}),
+    harness: entry.id,
     content: ctx.access.canReadContent(entry.id),
     ...(spec.config?.ranking !== undefined ? { weights: spec.config.ranking.weights } : {}),
     ...(thredz !== undefined ? { thredz } : {}),
@@ -650,6 +731,10 @@ export const HOME_RUNTIME: HomeAreaRuntime = {
     ...WORKSPACES_HOME.sweeps,
 
     ...BUDGET_HOME.sweeps,
+
+    ...RECOVERY_HOME.sweeps,
+
+    ...HOST_HOME.sweeps,
   ],
   handlers: {
     ...WORK_HOME.handlers,
@@ -657,6 +742,10 @@ export const HOME_RUNTIME: HomeAreaRuntime = {
     ...WORKSPACES_HOME.handlers,
 
     ...BUDGET_HOME.handlers,
+
+    ...RECOVERY_HOME.handlers,
+
+    ...HOST_HOME.handlers,
   },
   refResolvers: {
     ...WORK_HOME.refResolvers,

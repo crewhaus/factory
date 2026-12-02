@@ -210,6 +210,8 @@ export type BootOptions = Omit<
   readonly prepare?: (dirs: { readonly workspace: string; readonly hangarRoot: string }) => void;
   /** The built-in layer's caps on live API runs (`ProcessLayerOptions.apiRunLimits`). */
   readonly apiRunLimits?: { readonly perHarness?: number; readonly perHome?: number };
+  /** The built-in layer's job concurrency (`ProcessLayerOptions.jobConcurrency`). */
+  readonly jobConcurrency?: number;
 };
 
 /** Boot an isolated server on an ephemeral loopback port. */
@@ -230,6 +232,7 @@ export function bootTestServer(opts: BootOptions = {}): TestServer {
     runJob,
     prepare,
     apiRunLimits,
+    jobConcurrency,
     ...rest
   } = opts;
   if (prepare !== undefined) {
@@ -274,6 +277,7 @@ export function bootTestServer(opts: BootOptions = {}): TestServer {
       runJob: (job, ctx) => (wrappedRun ?? baseRun)(job, ctx),
       ...(preflight === true ? {} : { noPreflight: true }),
       ...(apiRunLimits !== undefined ? { apiRunLimits } : {}),
+      ...(jobConcurrency !== undefined ? { jobConcurrency } : {}),
       wrapJobStore: (store) => {
         jobStore = store;
         return {

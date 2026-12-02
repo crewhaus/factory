@@ -258,6 +258,8 @@ export type Trigger = {
   readonly synthetic?: true;
   /** A channel message's origin, on the rows of the run that answers it. */
   readonly source?: TriggerSource;
+  /** A schedule wake that caught up on ticks missed while its daemon was down: how many. */
+  readonly catchUp?: { readonly missed: number };
 };
 
 export const RUN_CAUSE_KINDS = deepFreeze([

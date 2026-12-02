@@ -42,12 +42,12 @@ export type { CliTwin } from "./areas/types.js";
 /** Only the verbs a twin uses. */
 export const CLI_VERBS = deepFreeze({
   harness: ["list", "show"],
-  daemon: ["start", "stop", "restart", "drain", "pause", "resume", "disable", "enable"],
+  daemon: ["start", "stop", "restart", "drain", "pause", "resume", "disable", "enable", "status"],
   approvals: ["show", "grant", "deny", "supersede", "defer", "rules", "revoke"],
   deploy: ["activate", "list", "approve"],
   access: ["members", "tokens", "revoke", "unlink"],
   commands: ["list", "show"],
-  runs: ["list", "show", "cancel", "resume", "inspect"],
+  runs: ["list", "show", "cancel", "resume", "inspect", "retry"],
   people: [
     "init",
     "keys",

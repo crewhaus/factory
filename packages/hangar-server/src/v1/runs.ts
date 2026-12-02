@@ -19,10 +19,12 @@ import {
   ERROR_CODES,
   EXECUTION_RUN_ID_RE,
   type ErrorCode,
+  QUEUE_FOR_DEFAULT,
   type WorkCreateSpec,
   isId,
   mintRunId,
   parseRef,
+  queueForMs,
 } from "@crewhaus/control-contract";
 import {
   type LedgerRecord,
@@ -37,7 +39,8 @@ import {
   type RunRefusal,
   caughtUpModel,
   harnessesOfRun,
-  rerunInputOf,
+  planRerun,
+  planRetry,
   runAdapterFor,
   runRefOf,
 } from "@crewhaus/control-service";
@@ -266,6 +269,7 @@ function refusalError(refusal: RunRefusal): V1Error {
     ...(refusal.verb !== undefined ? { verb: refusal.verb } : {}),
     ...(refusal.remedy !== undefined ? { remedy: refusal.remedy } : {}),
     ...(refusal.retryAfterMs !== undefined ? { retryAfterMs: refusal.retryAfterMs } : {}),
+    ...(refusal.current !== undefined ? { details: { current: refusal.current } } : {}),
   });
 }
 
@@ -333,6 +337,7 @@ const list: V1Handler = async (ctx) => {
   let before = paging.before;
   let next: CursorPosition | undefined;
   const seen = new Set<string>();
+  const links = new Map<string, string>();
   outer: for (;;) {
     const page = readPage(ledger, {
       limit: Math.max(paging.limit, 64),
@@ -343,6 +348,8 @@ const list: V1Handler = async (ctx) => {
     for (const item of page.items) {
       const id = item.record["id"];
       if (typeof id !== "string") continue;
+      const link = item.record["attemptOf"];
+      if (typeof link === "string" && !links.has(id)) links.set(id, link);
       const state = String(item.record["state"]);
       if (seen.has(id) || (state !== "queued" && state !== "running")) continue;
       if (own !== undefined && (own === "" || item.record["byCredential"] !== own)) continue;
@@ -359,7 +366,18 @@ const list: V1Handler = async (ctx) => {
   // Each listed run as it stands now, from the run read model or the whole ledger: never
   // from this page's lines alone.
   const newest = newestRowsOf(ctx, entry.id, dir, entries);
-  const items = entries.map((e) => servedRun(newest.rows.get(e.id) ?? e.record, entry.id));
+  // A retry's link (`attemptOf`) is written on its queued row only: every listed run
+  // carries it whatever row it stands at now, from whichever row read names it.
+  const items = entries.map((e) => {
+    const row = newest.rows.get(e.id) ?? e.record;
+    const link = links.get(e.id) ?? newest.links.get(e.id);
+    return servedRun(
+      typeof link === "string" && row["attemptOf"] === undefined
+        ? { ...row, attemptOf: link }
+        : row,
+      entry.id,
+    );
+  });
   const verb = `crewhaus runs list --harness ${entry.id}`;
   return {
     status: 200,
@@ -407,12 +425,15 @@ function newestRowsOf(
   entries: ReadonlyArray<{ readonly id: string; readonly at: CursorPosition }>,
 ): {
   readonly rows: ReadonlyMap<string, LedgerRecord>;
+  /** A retry's `attemptOf`, from any row of a listed run the read passed. */
+  readonly links: ReadonlyMap<string, string>;
   readonly capped: boolean;
   readonly freshness: "projection" | "direct-fold";
   /** The read model's own catch-up stopped at its caps. */
   readonly stale: boolean;
 } {
   const rows = new Map<string, LedgerRecord>();
+  const links = new Map<string, string>();
   const model = caughtUpModel(ctx.deps.hangarRoot, hrn, dir, RUNS_PROJECTION, ctx.deps.now());
   const wanted = new Set<string>();
   for (const { id } of entries) {
@@ -423,20 +444,24 @@ function newestRowsOf(
   const freshness = model === undefined ? ("direct-fold" as const) : ("projection" as const);
   const stale = model?.stale ?? false;
   const oldest = entries.at(-1)?.at;
-  if (wanted.size === 0 || oldest === undefined) return { rows, capped: false, freshness, stale };
+  if (wanted.size === 0 || oldest === undefined) {
+    return { rows, links, capped: false, freshness, stale };
+  }
   const ledger = runsLedger(dir);
   let before: CursorPosition | undefined;
   let walked = 0;
   for (;;) {
     const page = readPage(ledger, { limit: 512, ...(before !== undefined ? { before } : {}) });
     for (const item of page.items) {
-      if (atOrBefore(item.at, oldest)) return { rows, capped: false, freshness, stale };
+      if (atOrBefore(item.at, oldest)) return { rows, links, capped: false, freshness, stale };
       walked += 1;
       const id = item.record["id"];
       if (typeof id === "string" && wanted.has(id) && !rows.has(id)) rows.set(id, item.record);
-      if (walked >= NEWEST_FOLD_LINES) return { rows, capped: true, freshness, stale };
+      const link = item.record["attemptOf"];
+      if (typeof id === "string" && typeof link === "string") links.set(id, link);
+      if (walked >= NEWEST_FOLD_LINES) return { rows, links, capped: true, freshness, stale };
     }
-    if (page.next === undefined) return { rows, capped: false, freshness, stale };
+    if (page.next === undefined) return { rows, links, capped: false, freshness, stale };
     before = page.next;
   }
 }
@@ -519,13 +544,24 @@ function createInputOf(
   const from = ctx.body["from"];
   if (typeof from !== "string") return { input: String(ctx.body["input"]) };
   requireContentForFrom(ctx, entry);
-  if (rowsIn(dir, from).length === 0) throw notFound();
-  const rerun = rerunInputOf(dir, from, {
+  const rerun = planRerun(dir, from, {
+    mode: "create-from",
+    harness: entry.id,
     envVars: readHarnessEnvFiles(dir).vars,
     now: ctx.deps.now(),
   });
-  if (!rerun.ok) throw refusalError(rerun.refusal);
+  if (!rerun.ok)
+    throw rerun.refusal.code === "not_found" ? notFound() : refusalError(rerun.refusal);
   return { input: rerun.input, attemptOf: from };
+}
+
+/** The queued row's `queuedUntil` for a queued run: `queueFor` (24h by default) from now. */
+function queuedUntilOf(ctx: V1Context, admission: "reject" | "queue"): string | undefined {
+  if (admission !== "queue") return undefined;
+  const queueFor =
+    typeof ctx.body["queueFor"] === "string" ? ctx.body["queueFor"] : QUEUE_FOR_DEFAULT;
+  const ms = queueForMs(queueFor);
+  return Number.isFinite(ms) ? new Date(ctx.deps.now() + ms).toISOString() : undefined;
 }
 
 const create: V1Handler = async (ctx) => {
@@ -555,6 +591,8 @@ const create: V1Handler = async (ctx) => {
   if (replay !== undefined) return createdReplay(replay, entry, dir);
   const { input, attemptOf } = createInputOf(ctx, entry, dir);
   const runId = mintRunId();
+  const onInterrupt = ctx.body["onInterrupt"] === "retry-once" ? "retry-once" : undefined;
+  const queuedUntil = queuedUntilOf(ctx, admission);
   const plan = await runAdapterFor(entry.target).createRun({
     harnessDir: dir,
     harness: entry.id,
@@ -565,6 +603,8 @@ const create: V1Handler = async (ctx) => {
     admission,
     ...(work !== undefined ? { work } : {}),
     ...(attemptOf !== undefined ? { attemptOf } : {}),
+    ...(onInterrupt !== undefined ? { onInterrupt } : {}),
+    ...(queuedUntil !== undefined ? { queuedUntil } : {}),
     home: await homeFor(ctx, entry),
   });
   if (!plan.ok) throw refusalError(plan.refusal);
@@ -664,6 +704,82 @@ function runCommand(kind: "runs.cancel" | "runs.resume"): V1Handler {
     return acceptedAnswer(submitted, {}, dir);
   };
 }
+
+/**
+ * `runs.retry`: start an interrupted or failed run again with its recorded request, once.
+ * Reading that request needs `h.read.content` too. The new run's `queued` row carries
+ * `attemptOf`; a second retry of the same run starts nothing and answers 409 naming the
+ * attempt already started.
+ */
+export const retryHandler: V1Handler = async (ctx) => {
+  const found = runOf(ctx);
+  const dir = liveDirOr409(found.entry);
+  if (!ctx.access.authorize("h.read.content", { harness: found.entry.id }).allow) {
+    throw new V1Error({
+      status: 403,
+      code: "forbidden",
+      reason: "permission",
+      needs: "h.read.content",
+      message: "Retrying a run reads its recorded request: that needs h.read.content.",
+    });
+  }
+  const command = {
+    target: runRefOf(found.entry.id, found.runId),
+    ledger: { harness: dir },
+  } as const;
+  const replay = await replayedCommand(ctx, command);
+  if (replay !== undefined) return createdReplay(replay, found.entry, dir);
+  const expect = typeof ctx.body["expect"] === "string" ? ctx.body["expect"] : undefined;
+  const runId = mintRunId();
+  const plan = await planRetry({
+    harnessDir: dir,
+    harness: found.entry.id,
+    target: found.entry.target,
+    runId: found.runId,
+    newRunId: runId,
+    envVars: readHarnessEnvFiles(dir).vars,
+    now: ctx.deps.now(),
+    home: await homeFor(ctx, found.entry),
+    ...(expect !== undefined ? { expect } : {}),
+  });
+  if (!plan.ok) {
+    throw plan.refusal.code === "not_found" ? notFound() : refusalError(plan.refusal);
+  }
+  const submitted = await submitCommand(ctx, {
+    ...command,
+    effect: async (receipt) => plan.effect(receipt),
+  });
+  if (submitted.replayed) return createdReplay(submitted, found.entry, dir);
+  const value = submitted.value;
+  if (value?.attempt !== undefined || submitted.receipt.state === "rejected") {
+    throw new V1Error({
+      status: 409,
+      code: "conflict",
+      reason: "retry_claimed",
+      message: "This run was already retried.",
+      ...(value?.attempt !== undefined ? { details: { current: value.attempt } } : {}),
+      verb: `crewhaus runs show ${value?.attempt ?? found.runId} --harness ${found.entry.id}`,
+    });
+  }
+  if (value?.run === undefined) {
+    throw new V1Error({
+      status: 503,
+      code: "unavailable",
+      reason: "not_started",
+      message: `The run was not started: ${value?.problem ?? "it could not be recorded"}.`,
+      details: { receipt: submitted.receipt.id },
+    });
+  }
+  return {
+    status: 202,
+    body: {
+      run: servedRun(value.run as LedgerRecord, found.entry.id),
+      receipt: submitted.receipt,
+      ...(value.warnings.length > 0 ? { warnings: value.warnings } : {}),
+    },
+    scrubDir: dir,
+  };
+};
 
 export const RUN_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "runs.list": list,

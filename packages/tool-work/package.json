@@ -18,6 +18,7 @@
     "@crewhaus/continuity-store": "workspace:*",
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
+    "@crewhaus/durable-execution": "workspace:*",
     "@crewhaus/egress-classifier": "workspace:*",
     "@crewhaus/errors": "workspace:*",
     "@crewhaus/eval-judge": "workspace:*",

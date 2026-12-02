@@ -280,6 +280,49 @@ describe("the feed", () => {
   });
 });
 
+describe("missed scheduled ticks", () => {
+  test("a missed-tick row says what happened and shows the command that runs its lane now", () => {
+    const verb = `crewhaus daemon wake ${HRN} --lane schedule`;
+    const model = feedModel(
+      {
+        freshness: "direct-fold",
+        sections: {
+          scheduled: {
+            items: [
+              {
+                kind: "schedule",
+                id: "schedule",
+                label: "Scheduled work",
+                statusWord: "See the schedule",
+              },
+              {
+                kind: "schedule",
+                id: "not-running:schedule:2026-11-25T14:00:00.000Z",
+                label: "Didn't run Wed 14:00 UTC: the harness wasn't running.",
+                statusWord: "Didn't run",
+                trigger: "schedule",
+                verb,
+                ticks: ["2026-11-25T14:00:00.000Z"],
+              },
+            ],
+            truncated: true,
+            note: { reason: "Only runs since Tue 14:00 UTC were read.", verb: null },
+          },
+        },
+      },
+      HRN,
+    );
+    const group = model.groups.find((g: { id: string }) => g.id === "scheduled");
+    const [header, missed] = group.parts[0].rows;
+    expect(header.twin).toBeUndefined();
+    expect(missed).toMatchObject({ word: "Didn't run", twin: verb });
+    expect(group.note).toEqual({ reason: "Only runs since Tue 14:00 UTC were read.", verb: null });
+    // The row draws its twin, and the group its note in place of the row-count line.
+    expect(SOURCE).toContain("row.twin !== undefined ? twinLine(row.twin) : null");
+    expect(SOURCE).toContain("group.note.reason");
+  });
+});
+
 describe("the item page", () => {
   test("what's asked, done when, and why, with evidence labelled in words and usage unknown never shown as demand", () => {
     const model = itemModel({
