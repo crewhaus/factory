@@ -280,6 +280,50 @@ describe("crewhaus runs list, show and create", () => {
     expect(unknown.exitCode).toBe(56);
   });
 
+  test("create refuses under an agent's tool before it reads a flag, and starts nothing", async () => {
+    const starts: ApiRunInput[] = [];
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    writeFileSync(join(dir, "dist", "agent.ts"), "// bundle\n");
+    writeFileSync(
+      join(dir, "dist", "package.json"),
+      JSON.stringify({
+        name: "crewhaus-compiled-bundle",
+        crewhaus: { specHash: "x", compiledWith: "0.9.0" },
+      }),
+    );
+    const file = join(base, "input.txt");
+    writeFileSync(file, "Summarise the quarterly report.");
+    const control = directControl({ env, cwd: dir });
+    const deps = {
+      env: { ...env, CREWHAUS_AGENT_TOOL: "Bash" },
+      cwd: dir,
+      control: () => control,
+      home: () => ({
+        startRunJob: async (_d: string, apiRun: ApiRunInput) => {
+          starts.push(apiRun);
+          return { ok: true as const, runId: "run_0000000000000001", pid: 1 };
+        },
+      }),
+    };
+    plant({ id: mintRunId(), state: "queued", cmd: mintId("cmd") });
+    const rowsBefore = ledgerRows().length;
+    for (const argv of [
+      ["create", dir, "--input-file", file],
+      ["create", dir, "--from", mintRunId()],
+      ["create", "--no-such-flag"],
+    ]) {
+      const out = await runRunsCommand(argv, deps);
+      expect(`${argv.join(" ")} ${out.exitCode}`).toBe(
+        `${argv.join(" ")} ${EXIT_FOR_ERROR.forbidden}`,
+      );
+      expect(out.lines[0]).toContain("a person starts a run");
+    }
+    expect(starts).toEqual([]);
+    expect(ledgerRows()).toHaveLength(rowsBefore);
+    // A read still answers.
+    expect((await runRunsCommand(["list", "--harness", dir], deps)).exitCode).toBe(0);
+  });
+
   test("refusals exit by their code", async () => {
     const file = join(base, "input.txt");
     writeFileSync(file, "x");

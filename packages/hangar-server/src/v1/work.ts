@@ -21,9 +21,11 @@ import {
   type ErrorCode,
   type EventType,
   MACHINES,
+  type WorkAcceptRequest,
   type WorkCreateRequest,
   type WorkDeclineRequest,
   type WorkRankRequest,
+  type WorkReopenRequest,
   type WorkUpdateRequest,
   canTransition,
   isId,
@@ -410,7 +412,9 @@ const update: V1Handler = async (ctx) => {
 const accept: V1Handler = async (ctx) => {
   humanOnly(ctx, "Accepting work");
   const spec = onItem(ctx);
-  return receipted(ctx, spec, (w, head) => w.accept(head, callerOf(ctx), spec.wi as string));
+  return receipted(ctx, spec, (w, head) =>
+    w.accept(head, callerOf(ctx), spec.wi as string, ctx.body as unknown as WorkAcceptRequest),
+  );
 };
 
 const decline: V1Handler = async (ctx) => {
@@ -424,7 +428,9 @@ const decline: V1Handler = async (ctx) => {
 const reopen: V1Handler = async (ctx) => {
   humanOnly(ctx, "Reopening work");
   const spec = onItem(ctx);
-  return receipted(ctx, spec, (w, head) => w.reopen(head, callerOf(ctx), spec.wi as string));
+  return receipted(ctx, spec, (w, head) =>
+    w.reopen(head, callerOf(ctx), spec.wi as string, ctx.body as unknown as WorkReopenRequest),
+  );
 };
 
 const cancel: V1Handler = async (ctx) => {

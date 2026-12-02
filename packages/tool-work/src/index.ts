@@ -18,8 +18,9 @@
  * decline or cancel, never rewrite an accepted item, and never claim an operator's or an
  * API caller's source: the store refuses each (`WORK_ACTOR_RULES`). Only the owner's
  * policy (`tool_config.work.accept`, through {@link registerWorkConfig}) lets the runtime
- * accept a proposal of a listed kind, and never a feature or a speculative proposal with
- * nothing observed.
+ * accept a proposal of a listed kind, and a feature or a speculative proposal only when its
+ * observed evidence quotes a person's own message exactly, from a conversation a person
+ * started outside the proposing run's family (`verifiedObservedEvidence`).
  *
  * ## One work list per harness, never per tenant
  *
@@ -38,6 +39,7 @@
  * origin) with the redaction notice. Kept text is tagged into the run's data lineage at its
  * origin, so the sink side can attribute it.
  */
+import { join, resolve } from "node:path";
 import {
   type BoundaryResult,
   type TrustOrigin,
@@ -137,18 +139,50 @@ function actorOf(rc: RunContext | undefined): WorkActor {
   };
 }
 
+/** The session-log directory the runtime uses when none is named, from the working directory. */
+const DEFAULT_SESSION_ROOT = join(".crewhaus", "sessions");
+
+/**
+ * The directory the runtime writes this run's session logs to, when the runtime's bridge
+ * names it among the roots it keeps this run's tools from writing (`protectedRoots`): the
+ * named session root, else the default one, resolved from the working directory as the
+ * runtime resolves both. Anything else (no bridge, no protected roots, a root they do not
+ * hold) answers `undefined`, and a cited message then counts nothing.
+ */
+function sessionRootOf(ctx: ToolExecuteContext | undefined): string | undefined {
+  const bridge = ctx?.bridge;
+  if (typeof bridge !== "object" || bridge === null) return undefined;
+  const { sessionRootDir, protectedRoots } = bridge as {
+    readonly sessionRootDir?: unknown;
+    readonly protectedRoots?: unknown;
+  };
+  if (!Array.isArray(protectedRoots)) return undefined;
+  if (sessionRootDir !== undefined && (typeof sessionRootDir !== "string" || sessionRootDir === ""))
+    return undefined;
+  const root = resolve(sessionRootDir ?? DEFAULT_SESSION_ROOT);
+  return protectedRoots.some((r) => typeof r === "string" && resolve(r) === root)
+    ? root
+    : undefined;
+}
+
 /**
  * Who proposes, for the accept policy's evidence check: the top run (a sub-agent proposes
- * as the run it belongs to), its session and the run it continues. A run with no canonical
- * id proposes as nobody, so none of its own records can count as evidence.
+ * as the run it belongs to), the session the call ran in, the run it continues, and the
+ * session directory the runtime keeps its tools from writing. Their whole family is never
+ * evidence; what counts is a person's message, quoted exactly, from a run a person started
+ * outside it, read from that directory. A run with no canonical id proposes as nobody, so
+ * nothing counts for it.
  */
-function proposerOf(rc: RunContext | undefined): Proposer | undefined {
+function proposerOf(ctx: ToolExecuteContext | undefined): Proposer | undefined {
+  const rc = runContextOf(ctx);
   const top = rc?.parent ?? rc?.runId;
   if (rc === undefined || top === undefined || !CANONICAL_RUN_ID_RE.test(top)) return undefined;
+  const sessionRoot = sessionRootOf(ctx);
   return {
     run: top,
     ...(rc.sessionId !== undefined && rc.sessionId !== "" ? { session: rc.sessionId } : {}),
     ...(rc.continues !== undefined ? { continues: rc.continues } : {}),
+    ...(sessionRoot !== undefined ? { sessionRoot } : {}),
   };
 }
 
@@ -227,7 +261,7 @@ function assessmentText(a: WorkAssessment): string {
     lines.push(`${heading}:`);
     for (const e of list) {
       lines.push(
-        `- (${evidenceWords(e)}, ${e.kind}${e.ref !== undefined ? `, ${e.ref}` : ""}) ${e.note}`,
+        `- (${evidenceWords(e)}, ${e.kind}${e.ref !== undefined ? `, ${e.ref}` : ""}${e.quote !== undefined ? `, quoting "${e.quote}"` : ""}) ${e.note}`,
       );
     }
   }
@@ -281,7 +315,22 @@ const evidenceInput = z
       "inferred",
       "simulated",
     ]),
-    ref: z.string().min(1).max(500).optional(),
+    ref: z
+      .string()
+      .min(1)
+      .max(500)
+      .optional()
+      .describe(
+        "Where it can be checked. To quote a person, name their message as session:<session id>#<line>, the line as EventQuery numbers it.",
+      ),
+    quote: z
+      .string()
+      .min(1)
+      .max(500)
+      .optional()
+      .describe(
+        "A person's words, copied exactly from the message ref names (at least 12 characters to count for the owner's policy).",
+      ),
     note: z.string().min(1).max(2048),
     observedAt: z.string().optional(),
   })
@@ -545,7 +594,7 @@ export function createWorkTools(deps: WorkToolsDeps = {}): {
   const workPropose = buildTool({
     name: "WorkPropose",
     description:
-      "Propose work for this harness. A person (or the owner's policy) decides whether it is accepted. Say why it matters (basis) and, for a feature, what happens if nothing is done. Label evidence honestly: observed, reported, or hypothesis — a guess or a simulated reaction is a hypothesis, never a request. Proposing the same source again returns the existing item.",
+      "Propose work for this harness. A person (or the owner's policy) decides whether it is accepted. Say why it matters (basis) and, for a feature, what happens if nothing is done. Label evidence honestly: observed, reported, or hypothesis — a guess or a simulated reaction is a hypothesis, never a request. The owner's policy accepts a feature or a speculative proposal on its own only when observed evidence quotes a person's own message exactly, by session and line, from a conversation a person started that is not this run's. Proposing the same source again returns the existing item.",
     inputSchema: proposeInput,
     readOnly: false,
     destructive: false,
@@ -576,7 +625,7 @@ export function createWorkTools(deps: WorkToolsDeps = {}): {
         actorOf(rc),
         {
           ...(accept !== undefined ? { policy: { accept } } : {}),
-          proposer: proposerOf(rc) ?? null,
+          proposer: proposerOf(ctx) ?? null,
         },
       );
       if (!written.ok) fail(written);

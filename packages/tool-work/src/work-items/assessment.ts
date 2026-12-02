@@ -82,7 +82,7 @@ const KNOWN = new Set<string>([
 function parseEvidence(raw: unknown, at: string, now: string): WorkEvidence | AssessmentRefusal {
   if (!isRecord(raw)) return refuse(at, "each piece of evidence is an object");
   for (const key of Object.keys(raw)) {
-    if (!["label", "kind", "ref", "note", "observedAt", "ingestedAt"].includes(key)) {
+    if (!["label", "kind", "ref", "quote", "note", "observedAt", "ingestedAt"].includes(key)) {
       return refuse(`${at}.${key}`, `evidence has no field "${key}"`);
     }
   }
@@ -109,6 +109,15 @@ function parseEvidence(raw: unknown, at: string, now: string): WorkEvidence | As
   if ((label === "observed" || label === "reported") && ref === undefined) {
     return refuse(`${at}.ref`, `${String(label)} evidence names where it can be checked (ref)`);
   }
+  const quote = raw["quote"];
+  if (quote !== undefined) {
+    if (ref === undefined) {
+      return refuse(`${at}.quote`, "a quote names the message it is from (ref)");
+    }
+    if (text(quote, 500) === undefined) {
+      return refuse(`${at}.quote`, "a quote is up to 500 characters, exactly as written");
+    }
+  }
   for (const field of ["observedAt", "ingestedAt"] as const) {
     if (raw[field] !== undefined && !isTime(raw[field])) {
       return refuse(`${at}.${field}`, `${field} is a date and time`);
@@ -118,6 +127,7 @@ function parseEvidence(raw: unknown, at: string, now: string): WorkEvidence | As
     label: label as EvidenceLabel,
     kind: kind as EvidenceKind,
     ...(ref !== undefined ? { ref: ref as string } : {}),
+    ...(quote !== undefined ? { quote: quote as string } : {}),
     note,
     ...(raw["observedAt"] !== undefined ? { observedAt: raw["observedAt"] as string } : {}),
     ingestedAt: (raw["ingestedAt"] as string | undefined) ?? now,
