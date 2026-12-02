@@ -786,53 +786,72 @@ async function revokeVerb(
     member !== undefined
       ? { member: memberRef(member, acting.principal) }
       : { id: positional as string };
-  const service = control();
+  // The access change comes first and stands on its own: it needs only Home's access
+  // records, so a control ledger that cannot be written never keeps access in place.
+  const done = await session.access.settleRevocation(actor, target);
+  if (!done.ok) return refused(done, acting.lines);
   const runHome =
     opts.runHome ??
     cliRunHome({ ...(opts.env !== undefined ? { env: opts.env } : {}) }, session.now);
-  // One receipt: the change, then what it left settled, with Home running or not.
-  type Outcome = {
-    readonly done: Settled<RevocationResult> | Refusal;
-    readonly effects: readonly ReceiptEffect[];
+  const sweepOptions = {
+    actor: acting.principal,
+    stopRunning,
+    runHomeOf: (harness: { readonly dir: string }) => runHome(harness.dir),
   };
-  const submitted = await service.commands.submit<Outcome>(
-    {
-      kind: revokeKindOf("id" in target ? target.id : "prn_"),
-      actor: acting.principal,
-      ledger: "workspace",
-      via: "cli",
-      ...("member" in target && isId("prn", target.member)
-        ? { target: `home/principal/${target.member}` }
-        : {}),
-      ...(stopRunning ? { body: { stopRunning: true } } : {}),
-    },
-    async (receipt) => {
-      const done = await session.access.settleRevocation(actor, target);
-      if (!done.ok) {
-        return { settle: { state: "rejected" as const }, value: { done, effects: [] } };
-      }
-      const swept = await service.revocations.sweep(
-        { changes: done.changes },
-        {
-          actor: acting.principal,
-          receipt,
-          stopRunning,
-          runHomeOf: (harness) => runHome(harness.dir),
-        },
-      );
-      return {
-        settle: { state: "succeeded" as const, effects: [...swept.effects] },
-        value: { done, effects: swept.effects },
-      };
-    },
-  );
-  if (!submitted.ok) return { lines: [...acting.lines, submitted.refusal.message], exitCode: 1 };
-  if (submitted.replayed || submitted.value === undefined) {
-    return { lines: [...acting.lines, "This was already done."], exitCode: 0 };
+  // Then one receipt records it with what it left settled, with Home running or not.
+  let effects: readonly ReceiptEffect[] = [];
+  let recorded = false;
+  let settledHere = false;
+  let service: ControlService | undefined;
+  try {
+    const svc = control();
+    service = svc;
+    const submitted = await svc.commands.submit<readonly ReceiptEffect[]>(
+      {
+        kind: revokeKindOf("id" in target ? target.id : "prn_"),
+        actor: acting.principal,
+        ledger: "workspace",
+        via: "cli",
+        ...("member" in target && isId("prn", target.member)
+          ? { target: `home/principal/${target.member}` }
+          : {}),
+        ...(stopRunning ? { body: { stopRunning: true } } : {}),
+      },
+      async (receipt) => {
+        const swept = await svc.revocations.sweep(
+          { changes: done.changes },
+          { ...sweepOptions, receipt },
+        );
+        return {
+          settle: { state: "succeeded" as const, effects: [...swept.effects] },
+          value: swept.effects,
+        };
+      },
+    );
+    if (submitted.ok) {
+      recorded = true;
+      settledHere = true;
+      effects = (!submitted.replayed ? submitted.value : undefined) ?? submitted.receipt.effects;
+    }
+  } catch {
+    // Settled below without a receipt, or by Home.
   }
-  const { done, effects } = submitted.value;
-  if (!done.ok) return refused(done, acting.lines);
-  const settled = revocationLines(settledCounts(effects), "done");
+  if (!recorded && service !== undefined) {
+    try {
+      effects = (await service.revocations.sweep({ changes: done.changes }, sweepOptions)).effects;
+      settledHere = true;
+    } catch {
+      // Home settles it: its catch-up sweeps whenever the access records move.
+    }
+  }
+  const unrecorded = recorded
+    ? []
+    : [
+        settledHere
+          ? "Couldn't write the record of this revocation in Home's command history."
+          : "Couldn't write the record of this revocation; what it left is settled when Home next runs.",
+      ];
+  const settled = [...revocationLines(settledCounts(effects), "done"), ...unrecorded];
   if (done.result.kind === "remove") {
     const removed = done.result.removed;
     const { grants, tokens, links, invites, devices, sessions } = removed.revoked;

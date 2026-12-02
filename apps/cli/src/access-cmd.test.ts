@@ -734,6 +734,30 @@ describe("revoking access settles what it left", () => {
     expect(removed.lines).toContain("Cancelled 1 queued run.");
     expect(runStateOf(queued)).toBe("cancelled");
   });
+  test("a control ledger that cannot be written never keeps access in place", async () => {
+    for (const breakLedger of [
+      // The ledger's digest key cannot be read: a directory stands where it goes.
+      () => mkdirSync(join(hangarRoot, "control", "keys", "digest.key"), { recursive: true }),
+      // Nothing under control/ can be written: a file stands where the directory goes.
+      () => {
+        rmSync(join(hangarRoot, "control"), { recursive: true, force: true });
+        writeFileSync(join(hangarRoot, "control"), "");
+      },
+    ]) {
+      rmSync(base, { recursive: true, force: true });
+      mkdirSync(harnessDir, { recursive: true });
+      writeFileSync(join(harnessDir, "crewhaus.yaml"), "name: alpha\ntarget: cli\n");
+      const { run: queued } = await memberWithQueuedRun();
+      breakLedger();
+      const removed = await run(["revoke", "--member", "Ana"]);
+      expect(removed.exitCode).toBe(0);
+      expect(removed.lines[0]).toStartWith("Removed Ana:");
+      expect(removed.lines.some((line) => line.startsWith("Couldn't write the record"))).toBe(true);
+      expect((await membersJson()).members.map((m) => m.displayName)).not.toContain("Ana");
+      expect(runStateOf(queued)).toBe("cancelled");
+    }
+    // Two Homes set up from scratch, each through the real registry and access records.
+  }, 20_000);
 });
 
 describe("asking at a terminal", () => {

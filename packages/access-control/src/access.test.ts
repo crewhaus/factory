@@ -21,10 +21,27 @@ describe("checkDisplayName", () => {
     ]) {
       expect(checkDisplayName(name)).toMatchObject({ ok: false, code: "invalid" });
     }
+    // Spaces a page shows as one plain space never make a name read as one.
+    for (const name of [
+      "Delegation\u00a0rule nightly",
+      "Delegation\u2009rule nightly",
+      "Delegation\u3000rule nightly",
+      "Delegation  rule nightly",
+      "this harness\u2019s\u00a0agreement",
+    ]) {
+      expect(checkDisplayName(name)).toMatchObject({ ok: false, code: "invalid" });
+    }
     // The words elsewhere in a name are fine.
     expect(checkDisplayName("Ana of the delegation rule team")).toBe(
       "Ana of the delegation rule team",
     );
+  });
+
+  test("a name holds one plain space at a time", () => {
+    for (const name of ["Ana\u00a0Lima", "Ana\u2009Lima", "Ana\u3000Lima", "Ana  Lima"]) {
+      expect(checkDisplayName(name)).toMatchObject({ ok: false, code: "invalid" });
+    }
+    expect(checkDisplayName("Ana Lima")).toBe("Ana Lima");
   });
 
   test("invisible, blank and direction-changing characters are refused", () => {

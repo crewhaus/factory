@@ -1,16 +1,22 @@
 /**
  * Revoking access settles what it left: the sweep, its preview, and the catch-up.
  *
- * When access is taken away, every harness the change covers is read (at most seven days of
- * rows each) and what the access was carrying is settled:
+ * When access is taken away, every harness the change covers is read and what the access was
+ * carrying is settled:
  *
  * | What | Settled as |
  * |---|---|
  * | a queued run whose creator no longer holds `h.run.submit` there (through the token it named, when it named one) | cancelled through the run's own claim, `reason: "authority-revoked"`; a run the follower already claimed is reported `already-started` |
- * | an accepted command whose re-check now refuses it | `accepted → rejected`, `forbidden`, "the access it was submitted with was removed" |
+ * | an accepted command nobody is carrying out, whose re-check now refuses it | `accepted → rejected`, `forbidden`, "the access it was submitted with was removed" |
  * | an approval the principal granted and nobody used, which they may no longer decide | superseded `decider-revoked`, and asked again |
  * | a run the principal started that is running | listed `still-running`, or, when asked to, stopped |
  * | a standing rule the principal made | listed for review, never removed |
+ *
+ * Every queued run is read, however old. An accepted command is read when it was accepted
+ * within the last seven days and no live executor is carrying it out (a queued job's
+ * receipt always is: its start needs the move); a command being carried out keeps its own
+ * settlement, and a kind whose operation authorizes through a qualifier (a person acting on
+ * their own token, say) is never judged against its base permission alone.
  *
  * Each item is one effect on the revoking command's receipt, ids only. A harness whose
  * records cannot be read is one `unknown` effect, and the catch-up comes back to it. Claims
@@ -37,6 +43,8 @@ import {
 } from "@crewhaus/access-control";
 import {
   type CommandReceipt,
+  OPERATIONS,
+  type Qualifier,
   type ReceiptEffect,
   isId,
   memberMayDecide,
@@ -55,6 +63,7 @@ import { ensureDirContained, openForReadSync, writeFileSafe } from "@crewhaus/to
 import { type CommandsInternals, receiptOf, settledRow } from "./commands";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import { homeAuthorizeActor } from "./queued-authority";
+import { isJobReceipt } from "./recover";
 import { AUTHORITY_REVOKED } from "./refusal";
 import type { Rules } from "./rules";
 import { type RunHome, type RunRow, cancelQueuedRun, runAdapterFor, runRefOf } from "./runs";
@@ -62,8 +71,29 @@ import { type VerdictDeps, receiptVerdict } from "./verdict";
 import type { ControlDeps } from "./wire";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** How far back a sweep reads: older rows are left as they are. */
+/**
+ * How far back a sweep reads accepted commands. Queued runs are read whatever their age; a
+ * command older than this is left to the re-check its dispatch, recovery or job start runs.
+ */
 export const SWEEP_WINDOW_MS = 7 * DAY_MS;
+
+/** Qualifiers that only narrow who passes an operation's permission, or shape its body. */
+const NARROWING_QUALIFIERS: ReadonlySet<Qualifier> = new Set<Qualifier>([
+  "filtered",
+  "content-fields",
+  "human-only",
+  "maintainer-or-above",
+]);
+
+/**
+ * The command kinds whose operation lets someone through on more than its base permission
+ * (`self`, `creating-service`, …): the sweep cannot re-judge those from the receipt alone.
+ */
+const QUALIFIED_KINDS: ReadonlySet<string> = new Set(
+  OPERATIONS.filter((row) =>
+    row.qualifiers.some((qualifier) => !NARROWING_QUALIFIERS.has(qualifier)),
+  ).map((row) => row.id),
+);
 
 /** The watermark, relative to the Hangar root: written only here. */
 export const SWEPT_FILE = join("control", "swept.json");
@@ -144,6 +174,11 @@ export type RevocationsDeps = {
   readonly permissionOf?: (kind: string) => string | undefined;
   readonly approvers: (harnessDir: string) => ApproverRead;
   readonly commands: Pick<CommandsInternals, "move">;
+  /**
+   * Whether the executor a receipt names is alive, so the command may be being carried out
+   * right now. Answering `true` when unsure is the safe side: the sweep leaves it.
+   */
+  readonly executorLive: (executor: unknown) => boolean;
   readonly rules: Pick<Rules, "list">;
   readonly domains?: ReadonlyMap<string, DomainChecker>;
 };
@@ -333,6 +368,10 @@ export function createRevocations(deps: RevocationsDeps): Revocations {
       for (const receipt of receipts) {
         if (receipt.state !== "accepted" || !within(receipt.acceptedAt, now)) continue;
         if (!reaches(reach, receipt.actor)) continue;
+        // Being carried out: its effect may already be under way, and it settles itself.
+        // A queued job's receipt waits for its start, which needs this same move.
+        if (!isJobReceipt(receipt) && deps.executorLive(receipt.executor)) continue;
+        if (QUALIFIED_KINDS.has(receipt.kind)) continue;
         if (receiptVerdict(receipt, undefined, verdicts) === "refused") {
           await act.command(ledger, receipt);
         }
@@ -350,7 +389,7 @@ export function createRevocations(deps: RevocationsDeps): Revocations {
       for (const row of rows) {
         if (!reaches(reach, row["by"])) continue;
         const state = String(row["state"]);
-        if (state === "queued" && within(row["at"], now) && authorizeActor !== undefined) {
+        if (state === "queued" && authorizeActor !== undefined) {
           const credential =
             typeof row["byCredential"] === "string" ? row["byCredential"] : undefined;
           let holds: boolean | undefined;

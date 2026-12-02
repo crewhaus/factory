@@ -44,7 +44,14 @@ import {
 import type { ControlCore, ControlMode } from "./context";
 import { type Decisions, createDecisions } from "./decisions";
 import { type Delegations, createDelegations } from "./delegations";
-import type { AreaRuntime, Executor, ExecutorStamp, Reconciler, Settlement } from "./executor";
+import {
+  type AreaRuntime,
+  type Executor,
+  type ExecutorStamp,
+  type Reconciler,
+  type Settlement,
+  executorDead,
+} from "./executor";
 import { type JobAdapter, createJobAdapter } from "./jobs";
 import { type LedgerChoice, commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import { type ObjectPage, pageObjects } from "./pages";
@@ -331,6 +338,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     ...(deps.permissionOf !== undefined ? { permissionOf: deps.permissionOf } : {}),
     approvers,
     commands,
+    executorLive: (executor) => !executorDead(executor, core.probe, core.host, core.hostBootedAt()),
     rules,
     ...(deps.domains !== undefined ? { domains: deps.domains } : {}),
   });

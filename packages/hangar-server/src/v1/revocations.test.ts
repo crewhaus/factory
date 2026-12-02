@@ -169,10 +169,13 @@ describe("removing a member through Home", () => {
     const member = await acceptInvite(h.t.fetchRaw, await invite(h, "viewer"), "Ana");
     const principal = String(member.answer["principal"]);
     const accessDir = join(h.t.hangarRoot, "access");
+    // The access records only: usage.json records last use, flushed on its own after a
+    // sign-in, and is not access state.
     const snapshot = () =>
       Object.fromEntries(
         readdirSync(accessDir)
           .filter((name) => name.endsWith(".jsonl") || name.endsWith(".json"))
+          .filter((name) => name !== "usage.json")
           .map((name) => [name, readFileSync(join(accessDir, name), "utf8")]),
       );
     const before = snapshot();

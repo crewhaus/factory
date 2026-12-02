@@ -1015,15 +1015,25 @@ function cleanLabel(value: unknown): string | undefined {
 const UNSEEN_IN_LABEL_RE =
   /[\p{Cf}\p{Default_Ignorable_Code_Point}\u3164\u115f\u1160\uffa0\u2800]/u;
 
+/** Every white space but U+0020, and two U+0020 in a row: a page shows each as one space. */
+const ODD_SPACE_IN_LABEL_RE = /[^\S\u0020]|\u0020\u0020/u;
+
 /**
  * A person's display label, or `undefined` when it could be read as something other than a
  * person: it begins with how a rule or the agreement is named ("delegation rule", "this
- * harness's agreement", either apostrophe), or holds a character a reader cannot see.
+ * harness's agreement", either apostrophe, compared with compatibility forms folded), holds
+ * a character a reader cannot see, or holds a space other than one plain U+0020.
  */
 function personLabel(value: unknown): string | undefined {
   const label = cleanLabel(value);
-  if (label === undefined || UNSEEN_IN_LABEL_RE.test(label)) return undefined;
-  const lower = label.toLowerCase().replace(/\u2019/g, "'");
+  if (label === undefined || UNSEEN_IN_LABEL_RE.test(label) || ODD_SPACE_IN_LABEL_RE.test(label)) {
+    return undefined;
+  }
+  const lower = label
+    .normalize("NFKC")
+    .replace(/[\p{Zs}\s]+/gu, " ")
+    .toLowerCase()
+    .replace(/\u2019/g, "'");
   if (lower.startsWith("delegation rule") || lower.startsWith("this harness's agreement")) {
     return undefined;
   }

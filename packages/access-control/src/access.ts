@@ -146,6 +146,9 @@ export function checkDisplayName(raw: string): string | Refusal {
       "A name cannot hold invisible or direction-changing characters; type it with plain letters.",
     );
   }
+  if (ODD_SPACE_IN_NAME_RE.test(name)) {
+    return refusal("invalid", "A name holds one plain space at a time between words.");
+  }
   if (nameKey(name) === "me" || parseId(name) !== null || reservedPhrasing(name)) {
     return refusal("invalid", `"${name}" is reserved; choose another name.`);
   }
@@ -162,12 +165,23 @@ const UNSEEN_IN_NAME_RE =
   /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\p{Cf}\p{Default_Ignorable_Code_Point}\u3164\u115f\u1160\uffa0\u2800]/u;
 
 /**
+ * Every white space but U+0020 (each `\p{Zs}` among them), and two U+0020 in a row: on a
+ * page they read as one plain space, so a name holds only that.
+ */
+const ODD_SPACE_IN_NAME_RE = /[^\S\u0020]|\u0020\u0020/u;
+
+/**
  * Whether a name begins with words every surface uses to say who decided something other
  * than a person: "delegation rule" or "this harness's agreement" (either apostrophe), so a
- * person's name never reads as one of those lines.
+ * person's name never reads as one of those lines. Compared as a reader sees it: compatibility
+ * forms folded, every run of white space one space.
  */
 function reservedPhrasing(name: string): boolean {
-  const lower = name.toLowerCase().replace(/\u2019/g, "'");
+  const lower = name
+    .normalize("NFKC")
+    .replace(/[\p{Zs}\s]+/gu, " ")
+    .toLowerCase()
+    .replace(/\u2019/g, "'");
   return lower.startsWith("delegation rule") || lower.startsWith("this harness's agreement");
 }
 

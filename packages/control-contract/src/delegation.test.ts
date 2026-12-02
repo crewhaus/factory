@@ -567,15 +567,31 @@ describe("decidedByText", () => {
       "Dana\u200b",
       "\u3164",
       "Da\u2800na",
+      // Spaces a page shows as one plain space.
+      "Delegation\u00a0rule nightly",
+      "Delegation\u2009rule nightly",
+      "Delegation\u3000rule nightly",
+      "Delegation  rule nightly",
+      "this harness\u2019s\u00a0agreement",
+      "Dana\u00a0Lima",
     ]) {
       expect(decidedByText({ deciderLabel: label })).toBe("Decided by a person");
     }
+    expect(decidedByText({ deciderLabel: "Dana Lima" })).toBe("Decided by Dana Lima");
     expect(
       decidedByText({
         resolvedBy: "delegation",
         delegation: { rule: "rule_x", revision: 1 },
         ruleLabel: "Merge own PRs",
         ownerLabel: "delegation rule y",
+      }),
+    ).toBe("Decided by delegation rule Merge own PRs (revision 1), turned on by its owner");
+    expect(
+      decidedByText({
+        resolvedBy: "delegation",
+        delegation: { rule: "rule_x", revision: 1 },
+        ruleLabel: "Merge own PRs",
+        ownerLabel: "delegation\u00a0rule y",
       }),
     ).toBe("Decided by delegation rule Merge own PRs (revision 1), turned on by its owner");
     expect(decidedByText({ deciderLabel: "Dana‮" })).toBe("Decided by a person");

@@ -4,7 +4,7 @@
  * are signed in, a tab-only LAN session among them.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { planRevocation, scopedEpochBumpRow } from "./access";
 import { authenticate } from "./authenticate";
@@ -162,7 +162,11 @@ describe("removing a member ends every way they are signed in", () => {
     expect(session).toMatchObject({ state: "ended", reason: "member-removed" });
   });
 
-  test("a session of a removed member is refused even when its row was never ended", async () => {
+  /**
+   * A member signed in on a tab-only LAN session, then removed while the sign-in ledger
+   * could not take the ending: the session's row still says active.
+   */
+  async function removedWithLiveRow() {
     const home = await homeFixture();
     const invite = ok(
       await home.access.createInvite(home.actor, { role: "viewer", scope: "home" }),
@@ -179,7 +183,6 @@ describe("removing a member ends every way they are signed in", () => {
     // The sign-in ledger cannot take the ending: a directory stands where the file goes.
     const sessions = join(home.root, accessPaths().signIn.sessions);
     const kept = readFileSync(sessions);
-    const { rmSync, mkdirSync, writeFileSync } = await import("node:fs");
     rmSync(sessions);
     mkdirSync(sessions);
     const removed = await home.access.removeMember(home.actor, joined.principal);
@@ -187,14 +190,56 @@ describe("removing a member ends every way they are signed in", () => {
     expect(removed.result.signIn).toBe("unavailable");
     rmSync(sessions, { recursive: true });
     writeFileSync(sessions, kept, { mode: 0o600 });
-    const answer = await authenticate(
-      new Request("http://192.168.1.20:4200/api/harnesses", {
-        headers: { host: "192.168.1.20:4200", authorization: `Bearer cha_${secret}` },
-      }),
-      { address: "192.168.1.31", listener: "tcp" },
-      { lanHost: "192.168.1.20" },
-      { signIn, bootToken: undefined, now: home.clock.now },
+    const fold = foldSignIn(home.root);
+    const row = fold.ok
+      ? [...fold.sessions.values()].find((session) => session.principal === joined.principal)
+      : undefined;
+    expect(row?.state).toBe("active");
+    const fromLan = (handle: typeof signIn) =>
+      authenticate(
+        new Request("http://192.168.1.20:4200/api/harnesses", {
+          headers: { host: "192.168.1.20:4200", authorization: `Bearer cha_${secret}` },
+        }),
+        { address: "192.168.1.31", listener: "tcp" },
+        { lanHost: "192.168.1.20" },
+        { signIn: handle, bootToken: undefined, now: home.clock.now },
+      );
+    return {
+      signIn,
+      bearer: `cha_${secret}`,
+      principal: joined.principal,
+      sessionRef: row?.id as string,
+      fromLan,
+    };
+  }
+
+  test("a session of a removed member is refused even when its row was never ended", async () => {
+    const { signIn, fromLan } = await removedWithLiveRow();
+    const answer = await fromLan(signIn);
+    expect(answer.kind === "refused" && `${answer.status} ${answer.reason}`).toBe(
+      "401 session_unknown",
     );
+  });
+
+  test("the sign-in check alone refuses a removed member's session whose row still says active", async () => {
+    const { signIn, bearer } = await removedWithLiveRow();
+    expect(await signIn.verifyBearer(bearer)).toEqual({ ok: false, reason: "session_unknown" });
+  });
+
+  test("authenticate alone refuses a session that speaks for a removed member", async () => {
+    const { signIn, principal, sessionRef, fromLan } = await removedWithLiveRow();
+    // A sign-in that vouches for the session anyway: only authenticate's own check is left.
+    const vouching: typeof signIn = {
+      ...signIn,
+      verifyBearer: async () => ({
+        ok: true,
+        principal,
+        sessionRef,
+        tabOnly: true,
+        bindHost: "192.168.1.20",
+      }),
+    };
+    const answer = await fromLan(vouching);
     expect(answer.kind === "refused" && `${answer.status} ${answer.reason}`).toBe(
       "401 session_unknown",
     );

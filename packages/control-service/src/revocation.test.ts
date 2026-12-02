@@ -25,7 +25,7 @@ import {
   hashApprovalInput,
 } from "@crewhaus/session-store";
 import { isCredentialKey } from "@crewhaus/spec-patch";
-import { commandsLedgerOf } from "./ledgers";
+import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import { homeAuthorizeActor } from "./queued-authority";
 import { AUTHORITY_REVOKED } from "./refusal";
 import { type RevocationHarness, SWEPT_FILE, settledCounts } from "./revocation";
@@ -361,6 +361,92 @@ describe("the sweep", () => {
     const names = new Set(answer.effects.flatMap((effect) => Object.keys(effect)));
     expect([...names].filter(isCredentialKey)).toEqual([]);
     expect(JSON.stringify(answer.effects)).not.toContain("Ana");
+  });
+
+  test("a queued run, however old, is cancelled when its creator loses access", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    const old = runRow(h.r.harness, {
+      state: "queued",
+      by: ana.principal,
+      at: at(NOW - 8 * 24 * 60 * 60 * 1000),
+    });
+    const answer = await h.r.service.revocations.sweep(
+      { changes: await removed(h, ana.principal) },
+      { actor: h.owner, receipt: revokingReceipt(h) },
+    );
+    expect(runState(h.r.harness, old)).toMatchObject({
+      state: "cancelled",
+      reason: "authority-revoked",
+    });
+    expect(settledCounts(answer.effects).queuedRuns).toBe(1);
+  });
+
+  test("a command being carried out keeps its own settlement through a sweep and a catch-up", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    let release: () => void = () => undefined;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered: () => void = () => undefined;
+    const inEffect = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let effects = 0;
+    const submitted = h.r.service.commands.submit(
+      {
+        kind: "controls.stop",
+        target: `home/harness/${HRN}`,
+        actor: ana.principal,
+        ledger: { harness: h.r.harness },
+        via: "cli",
+      },
+      async () => {
+        effects += 1;
+        entered();
+        await hold;
+        return { settle: { state: "succeeded" }, value: undefined };
+      },
+    );
+    const first = await Promise.race([inEffect.then(() => "in"), submitted]);
+    if (first !== "in") throw new Error(`submit answered first: ${JSON.stringify(first)}`);
+    const swept = await h.r.service.revocations.sweep(
+      { changes: await removed(h, ana.principal) },
+      { actor: h.owner, receipt: revokingReceipt(h) },
+    );
+    const caught = await h.r.service.revocations.catchUp();
+    release();
+    const done = await submitted;
+    if (!done.ok) throw new Error("submit refused");
+    expect(effects).toBe(1);
+    expect(done.receipt.state).toBe("succeeded");
+    expect(h.r.service.commands.get(commandsLedgerOf(h.r.harness), done.receipt.id)?.state).toBe(
+      "succeeded",
+    );
+    expect(settledCounts(swept.effects).acceptedCommands).toBe(0);
+    expect(caught.swept && settledCounts(caught.effects).acceptedCommands).toBe(0);
+  });
+
+  test("a full catch-up leaves a still-authorized member's own self-service command alone", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana");
+    const ledger = workspaceCommandsLedger(h.r.hangarRoot);
+    // Nobody is carrying it out (its executor is gone), and the base permission of its kind
+    // is one Ana does not hold: only the operation's own qualifier lets her act on her token.
+    plantReceipt(ledger, {
+      id: "cmd_01jc00000000000000000000f4",
+      kind: "access.tokens.revoke",
+      target: "home/cmd/cmd_01jc00000000000000000000f4",
+      actor: ana.principal,
+      acceptedAt: at(NOW - 60_000),
+    });
+    const caught = await h.r.service.revocations.catchUp();
+    expect(caught.swept).toBe(true);
+    expect(h.r.service.commands.get(ledger, "cmd_01jc00000000000000000000f4")?.state).toBe(
+      "accepted",
+    );
+    expect(caught.swept && settledCounts(caught.effects).acceptedCommands).toBe(0);
   });
 
   test("revoking one harness's grant opens only that harness's ledgers, among fifty", async () => {
