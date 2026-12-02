@@ -13265,6 +13265,10 @@
             {
               "name": "json",
               "takesValue": false
+            },
+            {
+              "name": "expect",
+              "takesValue": true
             }
           ]
         },
@@ -13309,6 +13313,10 @@
             {
               "name": "json",
               "takesValue": false
+            },
+            {
+              "name": "expect",
+              "takesValue": true
             }
           ]
         },

@@ -80,6 +80,7 @@ import { DEPLOYMENT_ID_RE, PROTOCOL_ID, isId, mintRunId } from "@crewhaus/contro
 import { refreshOperatorRecord } from "@crewhaus/control-records";
 import {
   AREA_RUNTIMES,
+  type HomeProjection,
   type RecoverCounts,
   type RunHome,
   activateDeployment,
@@ -238,7 +239,7 @@ import {
 } from "./listeners";
 import { type M3Context, type M3Harness, requireBoolean, requireString } from "./m3";
 import { type M3Match, matchM3 } from "./m3-routes";
-import { type TextScrubber, maskDeep } from "./mask";
+import { type TextScrubber, maskDeep, readyForMask } from "./mask";
 import {
   dreamView,
   factsView,
@@ -270,6 +271,7 @@ import {
   installStarter,
   suggestScanRoots,
 } from "./onboarding";
+import { pluginEventsProjection } from "./plugin-events";
 import { readPluginGrants, servedPlugins, standingFrom, waitingOn } from "./plugin-grants";
 import {
   defaultPluginsDir,
@@ -353,6 +355,7 @@ import {
 import { scopedNamer } from "./v1/decided-by";
 import { createV1Router, daemonStateOf } from "./v1/router";
 import type { StreamTimings } from "./v1/stream";
+import { ensureStreamCursorKey } from "./v1/stream-cursor";
 
 export type StaticAsset = {
   readonly body: string | Uint8Array;
@@ -2682,10 +2685,10 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         if (!requestAllows("h.files.raw", entry.id)) throw forbiddenOn("h.files.raw", entry.id);
         const raw = readTranscriptRaw(rootInfo.root, sess);
         if (raw === undefined) throw new HttpError(404, "no transcript recorded yet");
-        return jsonMasked(raw);
+        return jsonMasked(readyForMask(raw, scrubOf()));
       }
       const view = readTranscript(rootInfo.root, sess);
-      if (view !== undefined) return jsonMasked(view);
+      if (view !== undefined) return jsonMasked(readyForMask(view, scrubOf()));
       // Fall through to the durable index for evicted sessions. Resolved
       // from the HARNESS dir (an overridden session root's parent is not
       // ours), containment-checked, and masked like every other payload.
@@ -3453,6 +3456,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return env["USER"] ?? undefined;
     }
   };
+  // The stream cursor key, made once here; a stream only reads what this resolved to.
+  const streamCursorKey = ensureStreamCursorKey(hangarRoot);
   const v1Router = createV1Router({
     hangarRoot,
     residentState: () => serviceView().state,
@@ -3547,6 +3552,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         },
       }),
     accessNow: (caller) => requestAccessFor(caller, accessView(signIn.snapshot())),
+    streamCursorKey: () => streamCursorKey,
     ...(opts.streamTimings !== undefined ? { streamTimings: opts.streamTimings } : {}),
   });
 
@@ -3925,6 +3931,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         }
       : {}),
     projections: projectionsOf(areas).map((row) => row.projection),
+    homeProjections: [
+      pluginEventsProjection({
+        hangarRoot,
+        pluginsDir,
+        liveHarnesses: () => liveHarnesses().map((h) => ({ id: h.id, dir: h.dir })),
+      }) as HomeProjection<unknown>,
+    ],
     advisorItems:
       opts.advisorItems ??
       ((harness) =>

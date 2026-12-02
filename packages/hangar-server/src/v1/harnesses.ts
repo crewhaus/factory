@@ -39,9 +39,13 @@ import { V1Error } from "./errors";
 import { emptyOf, fleetSnapshot } from "./lists";
 import { harnessOf, liveDirOf, visibleHarnesses } from "./resolve";
 
-/** The daemon's last heartbeat, read contained and capped; `undefined` when none is there. */
+/**
+ * The daemon's last heartbeat, read contained and capped; `undefined` when none is there or
+ * what is there cannot be read as a beat (a link, an oversize or torn file).
+ */
 export function heartbeatOf(dir: string): Partial<Heartbeat> | undefined {
-  return readHeartbeat(dir);
+  const read = readHeartbeat(dir);
+  return read.state === "present" ? read.beat : undefined;
 }
 
 /** A harness's display state: what its operator record and its daemon say now. Reads only. */

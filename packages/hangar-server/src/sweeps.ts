@@ -3,6 +3,7 @@ import { refreshApproverProjections } from "@crewhaus/access-control";
 import {
   CORE_PROJECTIONS,
   type ControlService,
+  type HomeProjection,
   type Projection,
   commandsLedgerOf,
   endExpiredRules,
@@ -55,6 +56,8 @@ export type HomePorts = {
   notificationsTick(): void;
   /** The projections the projector keeps; the core's when absent. */
   readonly projections?: readonly Projection<unknown>[];
+  /** Home's own projections the projector keeps (its plugin events); none when absent. */
+  readonly homeProjections?: readonly HomeProjection<unknown>[];
   /**
    * One harness's open Advisor findings, gathered as its Advisor feed gathers them (a
    * preflight among them). Only the attention sweep calls it; no read does. Absent: no
@@ -170,6 +173,7 @@ const projector: Sweep<HomePorts> = {
       hangarRoot: home.hangarRoot,
       harnesses: home.liveHarnesses(),
       projections: home.projections ?? CORE_PROJECTIONS,
+      ...(home.homeProjections !== undefined ? { homeProjections: home.homeProjections } : {}),
       now,
     });
     for (const failure of report.failed) {

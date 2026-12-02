@@ -16,6 +16,7 @@ import {
   shadowedPermissionRules,
   specPermissionRuleLists,
 } from "./index";
+import { ORDER_COMPARE_STEPS } from "./rule-problems";
 
 type Rule = { readonly type: string; readonly pattern: string };
 const allow = (pattern: string): Rule => ({ type: "alwaysAllow", pattern });
@@ -106,6 +107,78 @@ const MCP_WIDE_LIST: Rule[] = [
     ask(`mcp__${MCP_SERVERS[i % MCP_SERVERS.length]}_admin__write_${i}`),
   ),
   deny("mcp__github__delete_repo"),
+];
+/** Ten verbs an MCP server's tools commonly start with. */
+const MCP_TEN_VERBS = [...MCP_VERBS, "query", "find", "show", "count"];
+/**
+ * 861 rules: each of the 20 servers' tools allowed by ten verb wildcards
+ * (200 allows), 660 tools asked for by name, then a deny the first `get_*`
+ * allow beats.
+ */
+const MCP_TEN_VERB_LIST: Rule[] = [
+  ...MCP_SERVERS.flatMap((s) => MCP_TEN_VERBS.map((v) => allow(`mcp__${s}__${v}_*`))),
+  ...Array.from({ length: 660 }, (_, i) =>
+    ask(`mcp__${MCP_SERVERS[i % MCP_SERVERS.length]}__update_${i}`),
+  ),
+  deny("mcp__github__get_secret"),
+];
+/**
+ * 801 rules: MCP_TEN_VERB_LIST's shape with 600 named asks, every server
+ * named with the same long prefix (`google_workspace_github`, …).
+ */
+const MCP_PREFIXED_LIST: Rule[] = (() => {
+  const servers = MCP_SERVERS.map((s) => `google_workspace_${s}`);
+  return [
+    ...servers.flatMap((s) => MCP_TEN_VERBS.map((v) => allow(`mcp__${s}__${v}_*`))),
+    ...Array.from({ length: 600 }, (_, i) =>
+      ask(`mcp__${servers[i % servers.length]}__update_${i}`),
+    ),
+    deny("mcp__google_workspace_github__get_secret"),
+  ];
+})();
+/**
+ * 1,101 rules: one server's tools allowed by 100 verb wildcards (`get0_*`
+ * to `count9_*`), 1,000 tools asked for by name, then a deny the first
+ * allow beats.
+ */
+const MCP_ONE_SERVER_LIST: Rule[] = [
+  ...Array.from({ length: 100 }, (_, k) =>
+    allow(`mcp__google_workspace_admin__${MCP_TEN_VERBS[k % 10]}${Math.floor(k / 10)}_*`),
+  ),
+  ...Array.from({ length: 1000 }, (_, i) => ask(`mcp__google_workspace_admin__update_${i}`)),
+  deny("mcp__google_workspace_admin__get0_secret"),
+];
+/** The 120 verb wildcards of MCP_VERB_LIST: six for each of the 20 servers. */
+const MCP_VERB_ALLOWS: Rule[] = MCP_SERVERS.flatMap((s) =>
+  MCP_VERBS.map((v) => allow(`mcp__${s}__${v}_*`)),
+);
+/**
+ * A spec whose lists share the bounds: `permissions.rules` with the 120 verb
+ * wildcards above 550 named asks and a deny the first `get_*` allow beats,
+ * and a sub-agent with the same allows and 550 named denies, the last one
+ * beaten by `mcp__slack__get_*`.
+ */
+const MCP_SHARED_LISTS: PermissionRuleList[] = [
+  {
+    path: "permissions.rules",
+    rules: [
+      ...MCP_VERB_ALLOWS,
+      ...Array.from({ length: 550 }, (_, i) =>
+        ask(`mcp__${MCP_SERVERS[i % MCP_SERVERS.length]}__update_${i}`),
+      ),
+      deny("mcp__github__get_secret"),
+    ],
+  },
+  { path: "agent.sub_agents.a.permissions.allow", rules: MCP_VERB_ALLOWS },
+  {
+    path: "agent.sub_agents.a.permissions.deny",
+    rules: [
+      ...Array.from({ length: 549 }, (_, i) =>
+        deny(`mcp__${MCP_SERVERS[i % MCP_SERVERS.length]}__delete_${i}`),
+      ),
+      deny("mcp__slack__get_token"),
+    ],
+  },
 ];
 /** `n` distinct characters no glob reads specially (CJK ideographs). */
 const distinctChars = (n: number, from = 0x4e00): string =>
@@ -344,9 +417,14 @@ describe("the rule-order check does a bounded amount of work", () => {
     spies.push(spy);
     return spy;
   };
-  /** `n` bare wildcard allows and `n` denies, alternating, no tool pattern including another. */
+  /**
+   * `n` bare wildcard allows and `n` wildcard denies, alternating, no tool
+   * pattern including another. Each deny's tool pattern is `*`, which every
+   * comparison settles at its first state set, and only its argument tells
+   * one from another.
+   */
   const alternating = (n: number): Rule[] =>
-    Array.from({ length: n }, (_, i) => [allow(`A${i}x*`), deny(`B${i}y`)]).flat();
+    Array.from({ length: n }, (_, i) => [allow(`A${i}x*`), deny(`*(B${i}y)`)]).flat();
   /** The budget the comparisons charged, read from the spy's first call. */
   const chargedBy = (calls: ReturnType<typeof countComparisons>, steps: number): number => {
     const budget = calls.mock.calls[0]?.[2] as InclusionBudget | undefined;
@@ -377,9 +455,9 @@ describe("the rule-order check does a bounded amount of work", () => {
     // The k-th deny is compared with the k wildcard allows above it. The
     // 512th is the first whose comparisons (1 + 2 + … + 512) pass 131,072:
     // the denies before it make 130,816.
-    expect(`${note?.type} ${note?.pattern}`).toBe("alwaysDeny B511y");
+    expect(`${note?.type} ${note?.pattern}`).toBe("alwaysDeny *(B511y)");
     expect(note?.message).toBe(
-      'rule "alwaysDeny B511y" in permissions.rules: the rule-order check does a bounded amount of work and stopped here, so this rule, the rules after it and any later list were not checked for an allow above them that always matches first.',
+      'rule "alwaysDeny *(B511y)" in permissions.rules: the rule-order check does a bounded amount of work and stopped here, so this rule, the rules after it and any later list were not checked for an allow above them that always matches first.',
     );
     // The pair bound stopped it, not the automaton work: with no step bound
     // the same list makes the same comparisons and stops at the same rule.
@@ -389,7 +467,7 @@ describe("the rule-order check does a bounded amount of work", () => {
     });
     expect(calls).toHaveBeenCalledTimes(RULE_ORDER_LIMITS.pairs);
     expect(unstepped).toEqual(found);
-  });
+  }, 20_000); // 1,200 rules, twice to the pair bound: slow on CI runners
 
   test("the findings shown before the bound are kept, and the note comes last", () => {
     const rules = [allow("Bash"), deny("Bash(rm **)"), ...alternating(20)];
@@ -398,12 +476,13 @@ describe("the rule-order check does a bounded amount of work", () => {
       limits: { pairs: 10 },
     });
     // `Bash` names one tool, so `Bash(rm **)` is found by that name, at no
-    // pair. Each B{k}y is compared with the k + 1 wildcard allows above it:
-    // B0y to B3y make the 10 comparisons, and B4y is where the check stops.
+    // pair. Each `*(B{k}y)` is compared with the k + 1 wildcard allows above
+    // it: those for B0y to B3y make the 10 comparisons, and `*(B4y)` is where
+    // the check stops.
     expect(calls).toHaveBeenCalledTimes(10);
     expect(found.map((p) => [p.code, `${p.type} ${p.pattern}`])).toEqual([
       ["shadowed-by-allow", "alwaysDeny Bash(rm **)"],
-      ["order-not-checked", "alwaysDeny B4y"],
+      ["order-not-checked", "alwaysDeny *(B4y)"],
     ]);
     // In a plan-mode spec the note is the same note.
     const plan = shadowedPermissionRules([{ path: "permissions.rules", rules }], {
@@ -509,6 +588,15 @@ describe("the rule-order check does a bounded amount of work", () => {
           rules: MCP_NAMED_LIST.filter((r) => r.type !== "alwaysAllow").map((r) => deny(r.pattern)),
         },
       ],
+      // Ten verb wildcards for each of 20 servers above hundreds of named
+      // asks, and such lists in a spec's rules and a sub-agent's, sharing
+      // the bounds.
+      [{ path: "permissions.rules", rules: MCP_TEN_VERB_LIST }],
+      MCP_SHARED_LISTS,
+      // The same shape whatever the servers' names, and one server's 100
+      // verb wildcards above a thousand named asks.
+      [{ path: "permissions.rules", rules: MCP_PREFIXED_LIST }],
+      [{ path: "permissions.rules", rules: MCP_ONE_SERVER_LIST }],
       // The compiler's edge-reading fixture, as a plain spec object.
       specPermissionRuleLists({
         agent: {
@@ -544,6 +632,61 @@ describe("the rule-order check does a bounded amount of work", () => {
     }
     expect(table[table.length - 1]?.length).toBe(3);
     expect(hits).toBeGreaterThanOrEqual(15);
+  }, 20_000); // lists of over a thousand rules, checked bounded and unbounded: slow on CI runners
+
+  test("hundreds of wildcard allows above hundreds of named asks are checked in full, in one list or shared by several", () => {
+    expect(MCP_TEN_VERB_LIST.length).toBe(861);
+    const calls = countComparisons();
+    const found = shadowedPermissionRules([
+      { path: "permissions.rules", rules: MCP_TEN_VERB_LIST },
+    ]);
+    expect(found.map((p) => [p.code, `${p.type} ${p.pattern}`, p.shadowedBy])).toEqual([
+      ["shadowed-by-allow", "alwaysDeny mcp__github__get_secret", "mcp__github__get_*"],
+    ]);
+    // A named ask is compared only with the allows whose fixed start its
+    // name carries: none of the verb wildcards, so only the deny is.
+    expect(calls.mock.calls.length).toBe(1);
+    calls.mockClear();
+    const shared = shadowedPermissionRules(MCP_SHARED_LISTS);
+    expect(shared.map((p) => [p.code, p.list, `${p.type} ${p.pattern}`, p.shadowedBy])).toEqual([
+      [
+        "shadowed-by-allow",
+        "permissions.rules",
+        "alwaysDeny mcp__github__get_secret",
+        "mcp__github__get_*",
+      ],
+      [
+        "shadowed-by-allow",
+        "agent.sub_agents.a.permissions.deny",
+        "alwaysDeny mcp__slack__get_token",
+        "mcp__slack__get_*",
+      ],
+    ]);
+    expect(calls.mock.calls.length).toBe(2);
+    // The same, whatever the servers' names, and for one server's 100 verb
+    // wildcards above a thousand named asks.
+    for (const [rules, size, denied, by] of [
+      [
+        MCP_PREFIXED_LIST,
+        801,
+        "mcp__google_workspace_github__get_secret",
+        "mcp__google_workspace_github__get_*",
+      ],
+      [
+        MCP_ONE_SERVER_LIST,
+        1101,
+        "mcp__google_workspace_admin__get0_secret",
+        "mcp__google_workspace_admin__get0_*",
+      ],
+    ] as const) {
+      expect(rules.length).toBe(size);
+      calls.mockClear();
+      const found = shadowedPermissionRules([{ path: "permissions.rules", rules }]);
+      expect(found.map((p) => [p.code, `${p.type} ${p.pattern}`, p.shadowedBy])).toEqual([
+        ["shadowed-by-allow", `alwaysDeny ${denied}`, by],
+      ]);
+      expect(calls.mock.calls.length).toBe(1);
+    }
   });
 
   test("a list of MCP tools named one by one is checked in full, and a named allow costs no comparison", () => {
@@ -562,7 +705,10 @@ describe("the rule-order check does a bounded amount of work", () => {
     expect(long.map((p) => [p.code, `${p.type} ${p.pattern}`, p.shadowedBy])).toEqual([
       ["shadowed-by-allow", "alwaysDeny mcp__github__delete_repo", "mcp__github__*"],
     ]);
-    expect(calls.mock.calls.length).toBe(200 * 20 + 1);
+    // An admin ask's name carries no server wildcard's fixed start
+    // (`mcp__github_admin__…` against `mcp__github__`): only the deny is
+    // compared.
+    expect(calls.mock.calls.length).toBe(1);
     expect(calls.mock.calls.length).toBeLessThan(RULE_ORDER_LIMITS.pairs);
     // 258 rules of verb wildcards above named asks, and 841 of server
     // wildcards above named asks: the deny at the end is found in each.
@@ -606,6 +752,17 @@ describe("the rule-order check does a bounded amount of work", () => {
     // An allow written with escapes names the same tool.
     expect(shadowed([allow("R\\ead"), deny("Read(secrets/**)")])).toEqual([
       ["alwaysDeny Read(secrets/**)", "R\\ead"],
+    ]);
+    expect(calls).toHaveBeenCalledTimes(0);
+  });
+
+  test("the first literal allow that names a deny's tool is the one named, and no wildcard below it is compared", () => {
+    const calls = countComparisons();
+    expect(shadowed([allow("R\\ead"), allow("Read"), deny("Read")])).toEqual([
+      ["alwaysDeny Read", "R\\ead"],
+    ]);
+    expect(shadowed([allow("Read"), allow("R*"), allow("Read"), deny("Read")])).toEqual([
+      ["alwaysDeny Read", "Read"],
     ]);
     expect(calls).toHaveBeenCalledTimes(0);
   });
@@ -657,7 +814,7 @@ describe("the rule-order check does a bounded amount of work", () => {
   });
 
   test("each pattern's automaton is built once and charged once, and the step bound stops a list of distinct long patterns", () => {
-    // Ten distinct long wildcard allows above a short deny: their text is
+    // Ten distinct long wildcard allows above a short wildcard deny: their text is
     // charged as each is read (about 100,000 steps), and each is built, and
     // charged, for its own comparison, which spends the rest within a few
     // pairs.
@@ -665,7 +822,7 @@ describe("the rule-order check does a bounded amount of work", () => {
       ...Array.from({ length: 10 }, (_, i) =>
         allow(`z${String.fromCharCode(0x61 + i).repeat(5000)}*`),
       ),
-      deny("z0"),
+      deny("z*"),
     ];
     const calls = countComparisons();
     const found = shadowedPermissionRules([{ path: "permissions.rules", rules }], {
@@ -716,14 +873,14 @@ describe("the rule-order check does a bounded amount of work", () => {
     const steps = 1e12;
     const rules = [
       allow(`z${"b".repeat(5000)}*`),
-      ...Array.from({ length: 50 }, (_, i) => deny(`z${i}`)),
+      ...Array.from({ length: 50 }, (_, i) => deny(`z${i}*`)),
     ];
     const calls = countComparisons();
     expect(
       shadowedPermissionRules([{ path: "permissions.rules", rules }], { limits: { steps } }),
     ).toEqual([]);
     expect(calls).toHaveBeenCalledTimes(50);
-    // The allow builds to 5,003 states, once. Each deny builds to at most 4,
+    // The allow builds to 5,003 states, once. Each deny builds to at most 6,
     // joins two alphabets of at most 3 letters, and settles within its first
     // few characters: well under 200 steps each. Each rule's text is charged
     // a few steps a character as it is read.
@@ -774,6 +931,126 @@ describe("the rule-order check does a bounded amount of work", () => {
     expect(added).toBeLessThanOrEqual(charged);
     expect(allocated).toBeGreaterThan(3000);
     expect(allocated).toBeLessThanOrEqual(charged);
+  });
+
+  /**
+   * Runs the order check over one list with no real bound, counting what its
+   * comparisons spent on their own (the calls' automaton work), apart from
+   * what the check charged around them.
+   */
+  const orderWork = (rules: Rule[]) => {
+    const steps = 1e12;
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    const real = matcher.globIncludedIn;
+    let inner = 0;
+    const outers: string[] = [];
+    const calls = countComparisons().mockImplementation(
+      (a: string, b: string, budget?: InclusionBudget) => {
+        const before = budget?.steps ?? 0;
+        const covered = real(a, b, budget);
+        inner += before - (budget?.steps ?? 0);
+        outers.push(b);
+        return covered;
+      },
+    );
+    const found = shadowedPermissionRules([{ path: "permissions.rules", rules }], {
+      limits: { steps },
+    });
+    // Each rule's text: ORDER_TEXT_STEPS (2) a character, and one.
+    const text = rules.reduce((n, r) => n + 2 * r.pattern.length + 1, 0);
+    return { found, outers, inner, text, charged: chargedBy(calls, steps) };
+  };
+
+  test("a deny that names one tool is compared only with the allows whose fixed start its name carries, in order", () => {
+    const rules = [
+      allow("*x"),
+      allow("Wr*"),
+      allow("Rex*"),
+      allow("Read/**"),
+      allow("Rea*"),
+      deny("Read"),
+    ];
+    const { found, outers, inner, text, charged } = orderWork(rules);
+    // `*x` (fixed start ""), then `Read/**` (fixed start `Read`), which covers
+    // it; `Rea*` is written later, and `Wr*` and `Rex*` are never compared.
+    expect(found.map((p) => [`${p.type} ${p.pattern}`, p.shadowedBy])).toEqual([
+      ["alwaysDeny Read", "Read/**"],
+    ]);
+    expect(outers).toEqual(["*x", "Read/**"]);
+    // Looking `Read` up reads five nodes (the root and one per character),
+    // finds three allows at three lengths and puts them back in order
+    // (3 × ceil(log2 4)); each of the two comparisons pays ORDER_COMPARE_STEPS.
+    expect(charged).toBe(text + 5 + 3 + 3 * 2 + 2 * ORDER_COMPARE_STEPS + inner);
+    // An allow written below the first literal allow that names the tool is
+    // not taken from the lookup: `Re*` is passed over, and only `*q` is
+    // compared. The lookup reads three nodes (the root, `R` and `e`: no
+    // fixed start goes further) and takes one allow.
+    const below = orderWork([allow("*q"), allow("Rx*"), allow("Read"), allow("Re*"), deny("Read")]);
+    expect(below.found.map((p) => [`${p.type} ${p.pattern}`, p.shadowedBy])).toEqual([
+      ["alwaysDeny Read", "Read"],
+    ]);
+    expect(below.outers).toEqual(["*q"]);
+    expect(below.charged).toBe(below.text + 3 + 1 + ORDER_COMPARE_STEPS + below.inner);
+  });
+
+  test("a deny that names one tool gets the answer a comparison with every allow above it gives", () => {
+    const allows = [
+      "*x",
+      "R*",
+      "Read/**",
+      "Re\\?d*",
+      "?ead",
+      "a\\*b*",
+      "x/**/y*",
+      "mcp__x__*",
+      "x__*",
+      "**",
+    ];
+    const names = ["Read", "Re\\?d", "Rexd", "a\\*bc", "x/y", "x/q/y", "mcp__x__a", "x__a", "zz"];
+    let hits = 0;
+    for (let first = 0; first < allows.length; first++) {
+      // Every rotation of the allows, so each is tried first.
+      const order = [...allows.slice(first), ...allows.slice(0, first)];
+      for (const name of names) {
+        const expected = order.find((a) => globIncludedIn(name, a));
+        const found = shadowedPermissionRules([
+          { path: "permissions.rules", rules: [...order.map(allow), deny(name)] },
+        ]);
+        expect({ order, name, by: found[0]?.shadowedBy }).toEqual({ order, name, by: expected });
+        if (expected !== undefined) hits++;
+      }
+    }
+    expect(hits).toBeGreaterThanOrEqual(60);
+  });
+
+  test("each comparison of a deny that names one tool is charged a fixed cost besides its read", () => {
+    // 50 allows with no fixed start, none of which matches `b`: the name is
+    // looked up at the root (one step) and the next character (none), finds
+    // the 50 allows, and each comparison settles at its first character.
+    const n = 50;
+    const rules = [...Array.from({ length: n }, (_, i) => allow(`*x${i}`)), deny("b")];
+    const { found, outers, inner, text, charged } = orderWork(rules);
+    expect(found).toEqual([]);
+    expect(outers.length).toBe(n);
+    expect(charged).toBe(text + 1 + n + n * ORDER_COMPARE_STEPS + inner);
+  });
+
+  test("a literal read is charged a step and each state in its set, for each character", () => {
+    // `<L letters>*` builds a chain of L literal states, then the `*`. Read
+    // along the chain, the set each character is read from holds the one
+    // literal state that reads it (K = 1), and each closure after it visits
+    // one state (the last, the `*`'s few).
+    const L = 200;
+    const K = 1;
+    const name = distinctChars(L);
+    const budget: InclusionBudget = { steps: 1e12 };
+    // The first call builds both globs on the budget; the second is the read.
+    expect(globIncludedIn(name, `${name}*`, budget)).toBe(true);
+    const before = budget.steps;
+    expect(globIncludedIn(name, `${name}*`, budget)).toBe(true);
+    const read = before - budget.steps;
+    // Each character read, and the closure after it.
+    expect(read).toBeGreaterThanOrEqual(L * (1 + K) + L);
   });
 
   test("each symbol read is charged", () => {

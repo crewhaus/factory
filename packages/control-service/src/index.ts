@@ -184,6 +184,15 @@ export {
 } from "./commands";
 export type { ControlMode } from "./context";
 export { CORE_RUNTIME, reconcileDaemonStart, settleStart, settleStop } from "./core-runtime";
+/**
+ * Marking a run with what it read (person refs, restricted evidence): control-records'
+ * one writer, re-exported so Home and the runtime call the same one.
+ */
+export {
+  type RunMarkAnswer,
+  type RunSensitivityMarks,
+  recordRunSensitivity,
+} from "@crewhaus/control-records";
 export {
   type ActivationGate,
   type ActivationGateContext,
@@ -363,8 +372,12 @@ export {
   CONTACT_FRESH_MS,
   CORE_PROJECTIONS,
   FLEET_SEGMENTS_KEPT,
+  type FleetChange,
+  type HomeProjection,
   type ModelRead,
   OVERVIEW_PROJECTION,
+  type OverviewRun,
+  PROJECTION_FILE_V,
   type OperatorState,
   type OverviewState,
   PASS_CAPS,
@@ -378,19 +391,25 @@ export {
   RUNS_PROJECTION,
   RUN_BOOKKEEPING,
   RUN_MODEL_MAX,
+  type RunEntry,
   type RunsState,
   caughtUpModel,
   directFold,
   harnessOfTarget,
   harnessApprovalsSource,
   harnessesOfRun,
+  idMap,
+  isRunLedgerId,
   nudge,
   nudgeFromReceipt,
   operatorMoveOf,
   operatorStateOf,
+  ownOf,
   projectOnce,
+  readHomeProjection,
   readModel,
   readProjection,
+  runMarksOf,
   servedOverview,
   servedRunRow,
 } from "./projector";

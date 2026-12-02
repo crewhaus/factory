@@ -220,6 +220,11 @@ export type WorkEvidence = {
   readonly kind: EvidenceKind;
   /** Where it can be checked: required for `observed` and `reported`. */
   readonly ref?: string;
+  /**
+   * A person's words, exactly as written in the message `ref` names
+   * (`session:<session id>#<line>`).
+   */
+  readonly quote?: string;
   readonly note: string;
   readonly observedAt?: string;
   /** When the harness took it in; the store fills it when a writer leaves it out. */
@@ -441,6 +446,18 @@ export type WorkUpdateRequest = {
   readonly note?: string;
 };
 
+/** An accept names the revision the person was shown: it endorses that one only. */
+export type WorkAcceptRequest = {
+  /** The revision the caller read. */
+  readonly expect: number;
+};
+
+/** A reopen names the revision the person was shown: it endorses that one only. */
+export type WorkReopenRequest = {
+  /** The revision the caller read. */
+  readonly expect: number;
+};
+
 export type WorkDeclineRequest = {
   readonly reason: DeclineReason;
   readonly note?: string;
@@ -593,7 +610,7 @@ export const WORK_OPERATIONS = [
     method: "POST",
     path: `${ITEM}/accept`,
     permission: "h.run.submit",
-    request: "emptyRequest",
+    request: "workAcceptRequest",
     response: "workAnswer",
     cliTwin: TWINS.accept,
     qualifiers: ["human-only"],
@@ -618,7 +635,7 @@ export const WORK_OPERATIONS = [
     method: "POST",
     path: `${ITEM}/reopen`,
     permission: "h.run.submit",
-    request: "emptyRequest",
+    request: "workReopenRequest",
     response: "workAnswer",
     cliTwin: TWINS.reopen,
     qualifiers: ["human-only"],

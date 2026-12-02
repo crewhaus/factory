@@ -347,6 +347,50 @@ describe("crewhaus runs list, show and create", () => {
     }
   });
 
+  test("create refuses under an agent's tool before it reads a flag, and starts nothing", async () => {
+    const starts: ApiRunInput[] = [];
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    writeFileSync(join(dir, "dist", "agent.ts"), "// bundle\n");
+    writeFileSync(
+      join(dir, "dist", "package.json"),
+      JSON.stringify({
+        name: "crewhaus-compiled-bundle",
+        crewhaus: { specHash: "x", compiledWith: "0.9.0" },
+      }),
+    );
+    const file = join(base, "input.txt");
+    writeFileSync(file, "Summarise the quarterly report.");
+    const control = directControl({ env, cwd: dir });
+    const deps = {
+      env: { ...env, CREWHAUS_AGENT_TOOL: "Bash" },
+      cwd: dir,
+      control: () => control,
+      home: () => ({
+        startRunJob: async (_d: string, apiRun: ApiRunInput) => {
+          starts.push(apiRun);
+          return { ok: true as const, runId: "run_0000000000000001", pid: 1 };
+        },
+      }),
+    };
+    plant({ id: mintRunId(), state: "queued", cmd: mintId("cmd") });
+    const rowsBefore = ledgerRows().length;
+    for (const argv of [
+      ["create", dir, "--input-file", file],
+      ["create", dir, "--from", mintRunId()],
+      ["create", "--no-such-flag"],
+    ]) {
+      const out = await runRunsCommand(argv, deps);
+      expect(`${argv.join(" ")} ${out.exitCode}`).toBe(
+        `${argv.join(" ")} ${EXIT_FOR_ERROR.forbidden}`,
+      );
+      expect(out.lines[0]).toContain("a person starts a run");
+    }
+    expect(starts).toEqual([]);
+    expect(ledgerRows()).toHaveLength(rowsBefore);
+    // A read still answers.
+    expect((await runRunsCommand(["list", "--harness", dir], deps)).exitCode).toBe(0);
+  });
+
   test("refusals exit by their code", async () => {
     const file = join(base, "input.txt");
     writeFileSync(file, "x");
@@ -385,6 +429,44 @@ describe("crewhaus runs list, show and create", () => {
         `${flag.name} ${flag.takesValue === true ? "value" : "boolean"}`,
       );
     }
+  });
+});
+
+describe("crewhaus runs show: what a run's rows say", () => {
+  test("the parent from the running row when the newest leaves it out; a mark row moves no run", async () => {
+    const parent = mintRunId();
+    const runId = mintRunId();
+    plant({ id: runId, state: "running", parent, session: "sess_00000000000000aa" });
+    plant({ id: runId, state: "waiting-for-approval", decision: "appr_00000000000000ab" });
+    const shown = await runRunsCommand(["show", runId, "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    expect(shown.exitCode).toBe(0);
+    expect(JSON.parse(shown.lines.join("\n"))).toMatchObject({
+      id: runId,
+      state: "waiting-for-approval",
+      parent,
+    });
+    const text = await runRunsCommand(["show", runId, "--harness", dir], { env, cwd: dir });
+    expect(text.lines).toContain(`  parent ${parent}`);
+    plant({ id: runId, state: "succeeded" });
+    plant({ id: runId, mark: "sensitivity", peopleProjection: [`home/person/${mintId("psn")}`] });
+    const after = await runRunsCommand(["show", runId, "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    expect(JSON.parse(after.lines.join("\n"))["state"]).toBe("succeeded");
+    expect(JSON.stringify(after.lines)).not.toContain("peopleProjection");
+    const listed = await runRunsCommand(["list", "--harness", dir, "--json"], { env, cwd: dir });
+    expect(listed.lines.join("\n")).toContain("succeeded");
+    const odd = mintRunId();
+    plant({ id: odd, state: "running", parent: "x\u001b]0;y" });
+    const oddShown = await runRunsCommand(["show", odd, "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    expect("parent" in JSON.parse(oddShown.lines.join("\n"))).toBe(false);
   });
 });
 

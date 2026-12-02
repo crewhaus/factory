@@ -231,6 +231,8 @@ export const EXAMPLES: Readonly<Record<string, unknown>> = {
   signedOut: { signedOut: true },
   standingRule: RULE,
   streamQuery: {},
+  runStreamQuery: {},
+  streamCursorString: CURSOR,
   tokenIssued: { issued: ISSUED },
   tokenList: list(TOKEN_ROW),
   tokenMintRequest: { principal: mintId("prn"), seal: SEAL },
@@ -258,6 +260,8 @@ export const STREAM_FRAME_EXAMPLES: readonly unknown[] = [
   streamFrame("stream.gap", { reason: "evicted" }),
   streamFrame("stream.gap", { reason: "unreadable" }),
   streamFrame("stream.gap", { reason: "withheld", hidden: ["people"] }),
+  // A run stream whose view reads restricted frames past says so once, as its first frame.
+  streamFrame("stream.gap", { reason: "withheld", hidden: ["restricted"] }),
   streamFrame("stream.reset", { reason: "diverged", earliest: CURSOR }),
   streamFrame("stream.reset", { reason: "epoch" }),
   streamFrame("stream.pause", { reason: "frame-cap", resumeFrom: CURSOR }),

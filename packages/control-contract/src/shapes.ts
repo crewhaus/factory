@@ -244,6 +244,10 @@ export type Run = {
   readonly by?: string;
   /** The managed tenant the run serves: rows of one tenant are read apart from another's. */
   readonly tenant?: string;
+  /** Person refs whose records the run was given: a sensitivity mark, never served. */
+  readonly peopleProjection?: readonly string[];
+  /** Refs of restricted evidence the run read: a sensitivity mark, never served. */
+  readonly restrictedEvidence?: readonly string[];
 };
 
 export type RunCreated = {
