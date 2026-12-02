@@ -1301,21 +1301,48 @@ export type ShadowedRuleProblem = PermissionRuleProblem & {
 
 /**
  * How much work one {@link shadowedPermissionRules} call does at most, over
- * every list it reads. `pairs`: how many (deny or ask, allow above it) pairs
- * of tool patterns it compares with automaton inclusion, which is a deny's
- * comparison with each bare allow whose tool pattern holds a wildcard. An
- * allow whose tool pattern is a literal name costs no pair: it covers a deny
- * exactly when the deny names the same tool, which is a string comparison.
- * `steps`: how much work the comparisons do together, counted as
- * {@link InclusionBudget} counts it, plus a few steps for each character of
- * each rule's text, which is compiled and read once, so a few very long
- * patterns are bounded as well as many short ones. On a list of ordinary
- * rules, MCP tool names included, neither bound is reached.
+ * every list it reads.
+ *
+ * `pairs`: how many comparisons of a deny or ask whose tool pattern holds a
+ * wildcard with a bare allow above it whose tool pattern holds one too, each
+ * worked out by automaton inclusion. Two kinds of comparison spend no pair.
+ * An allow whose tool pattern is a literal name covers a deny exactly when
+ * the deny names the same tool, which is a string comparison. A deny or ask
+ * whose tool pattern is a literal name is compared only with the wildcard
+ * allows whose fixed start (the text before their first wildcard) its name
+ * starts with, because every name such an allow matches starts that way;
+ * each of those comparisons reads the name through the allow's automaton, a
+ * character at a time, and is charged to `steps`.
+ *
+ * `steps`: everything else, counted as {@link InclusionBudget} counts it:
+ * the automaton work of every comparison, literal reads included; a fixed
+ * {@link ORDER_COMPARE_STEPS} for each comparison of a name; one step for
+ * each character of a name looked up among the allows' fixed starts, and
+ * one for each allow that lookup finds; plus a few steps for each character
+ * of each rule's text, which is compiled and read once, so a few very long
+ * patterns are bounded as well as many short ones.
+ *
+ * Neither bound is reached on the lists the tests measure: ordinary rules;
+ * MCP tool names allowed by server or verb wildcards, hundreds of them,
+ * above hundreds or a thousand tools asked for or denied by name, whatever
+ * the servers' names; and such lists spread over a spec's
+ * `permissions.rules` and a sub-agent's allow and deny, which share the
+ * bounds.
  */
 export const RULE_ORDER_LIMITS = { pairs: 1 << 17, steps: 1 << 23 } as const;
 
-/** Steps of {@link RULE_ORDER_LIMITS} charged per character of a rule's text, compiled and read once. */
+/**
+ * Steps of {@link RULE_ORDER_LIMITS} charged per character of a rule's text:
+ * compiled and read once, and a wildcard allow's fixed start filed once.
+ */
 const ORDER_TEXT_STEPS = 2;
+
+/**
+ * Steps of {@link RULE_ORDER_LIMITS} charged for each comparison of a deny or
+ * ask that names one tool with a wildcard allow, before the comparison's own
+ * automaton work: what a call costs however soon its read settles.
+ */
+export const ORDER_COMPARE_STEPS = 4;
 
 /** Options for {@link shadowedPermissionRules}. */
 export type ShadowedRuleOptions = {
@@ -1357,10 +1384,13 @@ export type ShadowedRuleOptions = {
  * order its rules are read in when they replace the parent's.
  *
  * The whole call does a bounded amount of work ({@link RULE_ORDER_LIMITS},
- * or `opts.limits`): at most `pairs` comparisons of a deny or ask with a
- * wildcard allow above it, and at most `steps` of work across them and the
- * reading of each rule's text. An allow that names one tool is compared by
- * that name, at no pair, so on a list of ordinary rules the findings are
+ * or `opts.limits`): at most `pairs` comparisons of a wildcard deny or ask
+ * with a wildcard allow above it, and at most `steps` of work across every
+ * comparison and the reading of each rule's text. An allow that names one
+ * tool is compared by that name, at no pair, and a deny or ask that names
+ * one tool is read through each wildcard allow above it whose fixed start
+ * its name carries, charged to `steps` alone; so on the lists
+ * {@link RULE_ORDER_LIMITS} names, the findings are
  * those of a check with no bound. When a bound is reached, the check stops
  * there: the findings already shown are kept, and one `order-not-checked`
  * note names the rule and the list where it stopped. Nothing after that rule
@@ -1450,9 +1480,16 @@ type OrderBudget = {
  * whose tool pattern is the same literal (escapes resolved): every wildcard
  * matches more than one name. So the literal allows are looked up by name,
  * at no pair, and only the wildcard allows above the first literal one that
- * matches are compared by automaton inclusion. Each such comparison spends
- * one pair of `budget`, and its automaton work spends `budget.inclusion`, as
- * does each rule's text before it is read. When either bound is reached,
+ * matches are compared by automaton inclusion. A deny whose tool pattern
+ * holds a wildcard is compared with each of them, and each comparison spends
+ * one pair of `budget`. A deny that names one tool is compared only with
+ * those whose fixed start its name starts with: every name a glob matches
+ * starts with the text before its first wildcard, so no other allow matches
+ * it. Its name is looked up among the fixed starts a character at a time,
+ * and each comparison is a read of that name; it spends no pair, but a fixed
+ * {@link ORDER_COMPARE_STEPS} of `budget.inclusion` besides the read. Every
+ * comparison's automaton work spends `budget.inclusion`, as does each rule's
+ * text before it is read. When either bound is reached,
  * `stoppedAt` is the rule being checked: it and every rule after it are
  * unchecked, and `hits` holds what was shown before it.
  */
@@ -1473,11 +1510,9 @@ function shadowsIn(
   // The bare allows with a wildcard in their tool pattern, in order, each
   // with its position among all the rules; and each literal one's tool name,
   // with the first allow that names it.
-  const wildcardAllows: Array<{
-    readonly pattern: string;
-    readonly toolGlob: string;
-    readonly at: number;
-  }> = [];
+  const wildcardAllows: WildcardAllow[] = [];
+  // The same allows filed by their fixed start, one character per level.
+  const starts: StartNode = { next: new Map(), allows: [] };
   const literalAllows = new Map<string, { readonly pattern: string; readonly at: number }>();
   for (const [at, rule] of rules.entries()) {
     // Each rule's text is compiled and read once, charged by its length.
@@ -1494,7 +1529,9 @@ function shadowsIn(
     if (rule.type === "alwaysAllow") {
       if (compiled.argGlob === null) {
         if (!compiled._toolRe.isLiteral) {
-          wildcardAllows.push({ pattern: rule.pattern, toolGlob: compiled.toolGlob, at });
+          const wildcard = { pattern: rule.pattern, toolGlob: compiled.toolGlob, at };
+          wildcardAllows.push(wildcard);
+          fileByStart(starts, fixedStart(compiled.toolGlob), wildcard);
         } else {
           const name = literalPrefix(compiled.toolGlob);
           if (!literalAllows.has(name)) literalAllows.set(name, { pattern: rule.pattern, at });
@@ -1507,12 +1544,26 @@ function shadowsIn(
       ? literalAllows.get(literalPrefix(compiled.toolGlob))
       : undefined;
     let covering = named?.pattern;
-    for (const allow of wildcardAllows) {
-      // An allow below the first literal one that names this tool is never
-      // the first that covers it.
-      if (named !== undefined && allow.at > named.at) break;
-      if (budget.pairs <= 0) return { hits, stoppedAt: rule };
-      budget.pairs -= 1;
+    // An allow below the first literal one that names this tool is never
+    // the first that covers it.
+    const before = named?.at ?? Number.POSITIVE_INFINITY;
+    const literal = compiled._toolRe.isLiteral;
+    // A deny or ask that names one tool is compared only with the allows
+    // whose fixed start its name carries, each read of the name charged to
+    // `budget.inclusion` with a fixed cost besides: it spends no pair.
+    const candidates = literal
+      ? allowsStartingIn(starts, literalPrefix(compiled.toolGlob), before, budget.inclusion)
+      : wildcardAllows;
+    if (candidates === undefined) return { hits, stoppedAt: rule };
+    for (const allow of candidates) {
+      if (allow.at > before) break;
+      if (literal) {
+        budget.inclusion.steps -= ORDER_COMPARE_STEPS;
+        if (budget.inclusion.steps <= 0) return { hits, stoppedAt: rule };
+      } else {
+        if (budget.pairs <= 0) return { hits, stoppedAt: rule };
+        budget.pairs -= 1;
+      }
       const covered = globIncludedIn(compiled.toolGlob, allow.toolGlob, budget.inclusion);
       // A spent budget's `false` proves nothing: the rule is unchecked.
       if (budget.inclusion.steps <= 0) return { hits, stoppedAt: rule };
@@ -1524,4 +1575,74 @@ function shadowsIn(
     if (covering !== undefined) hits.push({ rule, allow: covering });
   }
   return { hits };
+}
+
+/** A bare allow whose tool pattern holds a wildcard, with its position among all the rules. */
+type WildcardAllow = { readonly pattern: string; readonly toolGlob: string; readonly at: number };
+
+/**
+ * The wildcard allows filed by their fixed start: a node per character, each
+ * holding the allows whose fixed start ends there, in the order they are
+ * written.
+ */
+type StartNode = { readonly next: Map<number, StartNode>; readonly allows: WildcardAllow[] };
+
+/**
+ * The text every name a tool glob with a wildcard matches starts with: what
+ * comes before its first wildcard, escapes resolved, less a final `/`,
+ * because a trailing `/**` also matches the text before its `/`.
+ */
+function fixedStart(toolGlob: string): string {
+  const start = literalPrefix(toolGlob);
+  return start.endsWith("/") ? start.slice(0, -1) : start;
+}
+
+function fileByStart(root: StartNode, start: string, allow: WildcardAllow): void {
+  let node = root;
+  for (let i = 0; i < start.length; i++) {
+    const c = start.charCodeAt(i);
+    let next = node.next.get(c);
+    if (next === undefined) {
+      next = { next: new Map(), allows: [] };
+      node.next.set(c, next);
+    }
+    node = next;
+  }
+  node.allows.push(allow);
+}
+
+/**
+ * The wildcard allows written before position `before` whose fixed start
+ * `name` starts with, in the order they are written. Looking `name` up
+ * spends one step of `budget` per character read, and one more; each allow
+ * found spends one, and putting allows found at several lengths back in
+ * order spends one per allow per halving. Undefined once `budget` is spent.
+ */
+function allowsStartingIn(
+  root: StartNode,
+  name: string,
+  before: number,
+  budget: InclusionBudget,
+): ReadonlyArray<WildcardAllow> | undefined {
+  const found: WildcardAllow[] = [];
+  let lists = 0;
+  let node: StartNode | undefined = root;
+  for (let i = 0; node !== undefined; i++) {
+    budget.steps -= 1;
+    const size = found.length;
+    for (const allow of node.allows) {
+      if (allow.at > before) break;
+      found.push(allow);
+    }
+    if (found.length > size) lists++;
+    budget.steps -= found.length - size;
+    if (budget.steps <= 0) return undefined;
+    node = i < name.length ? node.next.get(name.charCodeAt(i)) : undefined;
+  }
+  if (lists > 1) {
+    budget.steps -= found.length * Math.ceil(Math.log2(found.length + 1));
+    if (budget.steps <= 0) return undefined;
+    found.sort((a, b) => a.at - b.at);
+  }
+  return found;
 }
