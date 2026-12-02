@@ -524,6 +524,53 @@ describe("joining from an invite", () => {
     expect(fixture.snapshot().principals.length).toBe(before.principals.length + 1);
   }, 20_000); // sits out the access lock's full wait, slow by construction on a loaded runner
 
+  test("a writer that queues on the access lock after the claim waits for the whole join, which finishes", async () => {
+    const { fixture, code: inviteCode } = await invited();
+    const before = fixture.snapshot();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let holder: Promise<unknown> | undefined;
+    let holderIn = false;
+    // Called while the member is written, after the invite's claim was won: another writer
+    // queues on the access lock and keeps it until the accept has answered.
+    const handle = openSignIn(fixture.root, {
+      now: fixture.clock.now,
+      localActor: LOCAL,
+      harnesses: () => {
+        holder ??= withLedgerLock(accessLedger(fixture.root, "principals"), async () => {
+          holderIn = true;
+          await held;
+        });
+        return fixture.harnesses;
+      },
+    });
+    let answer: Awaited<ReturnType<typeof handle.acceptInvite>>;
+    let inDuringAccept: boolean;
+    try {
+      answer = await handle.acceptInvite({
+        code: inviteCode,
+        displayName: "Ana",
+        sessionSecret: sessionSecret(),
+        bindHost: "192.168.1.20",
+      });
+      inDuringAccept = holderIn;
+    } finally {
+      release();
+      await holder;
+    }
+    expect(holder).toBeDefined();
+    expect(answer.ok ? "ok" : `${answer.status} ${answer.reason} ${answer.message}`).toBe("ok");
+    // The queued writer took the lock only after the join was whole.
+    expect(inDuringAccept).toBe(false);
+    expect(holderIn).toBe(true);
+    const after = fixture.snapshot();
+    expect(after.invites.map((i) => i.state)).toEqual(["consumed"]);
+    expect(after.principals.length - before.principals.length).toBe(1);
+    expect(after.grants.length - before.grants.length).toBe(1);
+  }, 20_000); // a regression waits out the access lock's full wait, slow on a loaded runner
+
   test("an expired, a withdrawn or an unknown invite is refused by reason", async () => {
     const { fixture, handle, code: inviteCode } = await invited();
     const accept = (codeText: string) =>
