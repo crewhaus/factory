@@ -100,6 +100,7 @@ export const workMergeView = z
       .passthrough()
       .optional(),
     decision: z.string().optional(),
+    base: z.string().optional(),
   })
   .passthrough();
 

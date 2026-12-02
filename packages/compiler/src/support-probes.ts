@@ -386,9 +386,17 @@ const REPOSITORY_SHAPES = ["cli", "workflow", "channel", "managed", "batch"] as 
 const REPOSITORIES = { app: { host: "github", repo: "acme/budget-app" } };
 const INTENT = { intent: { purpose: "Keep the budgeting app reliable and fast." } };
 
-/** A binding whose pull requests open ready for review: what a merge ceiling names. */
+/**
+ * A binding whose pull requests open ready for review, with a check to run on the merge
+ * result: what a merge ceiling names.
+ */
 const MERGE_BINDING = {
-  app: { host: "github", repo: "acme/budget-app", pull_requests: { draft: false } },
+  app: {
+    host: "github",
+    repo: "acme/budget-app",
+    checks: [["bun", "test"]],
+    pull_requests: { draft: false },
+  },
 };
 
 /**

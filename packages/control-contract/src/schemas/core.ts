@@ -548,6 +548,7 @@ export const decision = z
 export const decisionList = listOf(decision).extend({
   truncatedHarnesses: z.array(harnessId).optional(),
   hidden: z.array(z.literal("people")).optional(),
+  unreadable: z.array(harnessId).optional(),
 });
 
 /**

@@ -343,6 +343,28 @@ describe("buildSecurityDigest — audit rollup", () => {
     expect(DECLARED_AUDIT_KINDS).toContain("routing_promotion");
   });
 
+  test("a delegation_action record in the control plane's own chain beside the harness's is counted", async () => {
+    await seedAudit([{ kind: "model_call", payload: {}, atMs: NOW - MS_PER_DAY }]);
+    const log = await openAuditLog({
+      rootDir: join(auditDir(), "delegation"),
+      now: () => NOW - MS_PER_DAY,
+      day: () => new Date(NOW - MS_PER_DAY).toISOString().slice(0, 10),
+    });
+    await log.append({
+      kind: "delegation_action",
+      payload: {
+        event: "act",
+        rule: "rule_1",
+        revision: 1,
+        actor: "sys:executor",
+        outcome: "acted",
+      },
+    });
+    const d = buildSecurityDigest({ rootDir: root, window: window(7), now: () => NOW });
+    expect(d.audit.countsByKind).toEqual({ model_call: 1, delegation_action: 1 });
+    expect(d.audit.absentDeclaredKinds).not.toContain("delegation_action");
+  });
+
   // 0.8.0 (design §5.3, §15) — the provability gate's `provability_evaluated`
   // is a closed-union member like every kind above: a gated harness whose sink
   // was never wired must show it under "declared kinds with no records".

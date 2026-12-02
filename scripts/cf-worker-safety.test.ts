@@ -295,12 +295,17 @@ const AGREEMENT_PROBES: Readonly<Record<string, ReadonlyArray<Block>>> = {
 
 /**
  * A merge rule's ceiling, beside the repositories binding it names (whose pull requests open
- * ready for review). A graph takes no repositories block, so on a graph the spec itself is
+ * ready for review, with a check to run on the merge result). A graph takes no repositories block, so on a graph the spec itself is
  * refused (`SPEC_REFUSED`); a cli and a workflow build the same worker with or without it.
  */
 const mergeCeiling = (extra: Block): Block => ({
   repositories: {
-    app: { host: "github", repo: "acme/app", pull_requests: { draft: false } },
+    app: {
+      host: "github",
+      repo: "acme/app",
+      checks: [["bun", "test"]],
+      pull_requests: { draft: false },
+    },
   },
   permissions: { delegation: { merge: { repositories: ["app"], ...extra } } },
 });

@@ -168,6 +168,20 @@ describe("what waits, as Home's reads say it", () => {
         { kind: "deploy-quorum", state: "pending", requiredClass: "maintainer" },
       ]);
       expect(list.body["empty"]).toBeUndefined();
+      // Every pending item the list serves can be read by its ref; a quorum's vote is cast
+      // in the inbox, so deciding it here says where instead.
+      for (const item of list.body["items"] as { ref: string }[]) {
+        const got = await home.call("GET", `/api/v1/decisions/${item.ref}`);
+        expect([item.ref, got.status]).toEqual([item.ref, 200]);
+        expect(got.body).toMatchObject({ kind: "deploy-quorum", state: "pending" });
+        expect(String(got.body["voteAt"])).toContain("kind=deploy-approval");
+        const resolved = await home.call("POST", `/api/v1/decisions/${item.ref}/resolve`, {
+          body: { choice: "grant" },
+          headers: { [IDEMPOTENCY_HEADER]: mintId("cmd") },
+        });
+        expect(resolved.status).toBe(409);
+        expect(resolved.body).toMatchObject({ error: { reason: "vote_in_inbox" } });
+      }
       const status = await home.call("GET", "/api/v1/home/status");
       expect(status.status).toBe(200);
       expect((status.body["counts"] as Record<string, unknown>)["needsYou"]).toBeGreaterThanOrEqual(
@@ -188,9 +202,9 @@ describe("what waits, as Home's reads say it", () => {
       const list = await home.call("GET", `/api/v1/decisions?harness=${c.id}`);
       expect(list.status).toBe(200);
       expect(problemsOf("decisionList", list.body)).toEqual([]);
-      const unreachable = (list.body["unreachable"] as string[] | undefined) ?? [];
-      const capped = (list.body["truncatedHarnesses"] as string[] | undefined) ?? [];
-      expect([...unreachable, ...capped]).toContain(c.id);
+      // Named apart from a harness whose sessions folder is out of reach: another cause.
+      expect(list.body["unreadable"]).toEqual([c.id]);
+      expect(list.body["unreachable"]).toBeUndefined();
     },
     SLOW,
   );

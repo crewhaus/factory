@@ -536,6 +536,16 @@ export function partialNotes(list) {
         : `Couldn't read the requests of ${who.slice(0, -1).join(", ")} and ${who[who.length - 1]}: each keeps its sessions folder outside its folder.`,
     );
   }
+  // A decisions record that cannot be read: another cause, with its own fix.
+  const unreadable = Array.isArray(list?.unreadable) ? list.unreadable : [];
+  if (unreadable.length > 0) {
+    const who = unreadable.map((id) => nameOf(names, id));
+    notes.push(
+      who.length === 1
+        ? `Couldn't read the requests of ${who[0]}: its decisions record is damaged. Run crewhaus doctor in it.`
+        : `Couldn't read the requests of ${who.slice(0, -1).join(", ")} and ${who[who.length - 1]}: each one's decisions record is damaged. Run crewhaus doctor in each.`,
+    );
+  }
   const truncated = list?.truncated;
   if (truncated !== null && typeof truncated === "object") {
     const what =

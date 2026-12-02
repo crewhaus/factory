@@ -15,7 +15,7 @@
  * Both modes get the same decision service (`decisions`, `rules`): a decision from Home
  * and one from the CLI are made by the same code against the same records.
  */
-import { lstatSync } from "node:fs";
+import { lstatSync, mkdirSync } from "node:fs";
 import { hostname, uptime } from "node:os";
 import { join } from "node:path";
 import { type LocalIdentity, loadAccessSnapshot } from "@crewhaus/access-control";
@@ -33,6 +33,7 @@ import {
   type LeaseProbe,
   createApproverReader,
   readApproverProjection,
+  withControlLock,
 } from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
 import { AREA_RUNTIMES, compositionProblems, delegatedActions } from "./areas";
@@ -383,23 +384,33 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
   };
 }
 
+/** The directory, inside a harness's audit directory, that holds delegation records' chain. */
+export const DELEGATION_AUDIT_DIR = "delegation";
+
 /**
  * A harness's audit log as a delegation audit sink: only where the harness already has one
- * (`.crewhaus/audit` is a directory), and nothing at all otherwise. A record that cannot be
- * written never stops the write it sits beside.
+ * (`.crewhaus/audit` is a directory), and nothing at all otherwise. The harness's own daemon
+ * keeps its chain in that directory; delegation records keep a chain of their own beside
+ * it, in `delegation/`, so no two processes ever extend one chain, and the processes that
+ * write delegation records (Home, the command line) take turns under one lock. A record
+ * that cannot be written never stops the write it sits beside.
  */
 export const harnessAuditLog: AuditSinkFor = (harnessDir) => {
-  const rootDir = join(harnessDir, ".crewhaus", "audit");
+  const parent = join(harnessDir, ".crewhaus", "audit");
   try {
-    if (!lstatSync(rootDir).isDirectory()) return undefined;
+    if (!lstatSync(parent).isDirectory()) return undefined;
   } catch {
     return undefined;
   }
+  const rootDir = join(parent, DELEGATION_AUDIT_DIR);
   return {
     async append(record) {
       try {
-        const log = await openAuditLog({ rootDir });
-        await log.append({ kind: "delegation_action", payload: record });
+        mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+        await withControlLock(join(rootDir, ".lock"), async () => {
+          const log = await openAuditLog({ rootDir });
+          await log.append({ kind: "delegation_action", payload: record });
+        });
       } catch {
         // The audit chain is the log's own; a failure here leaves the rule's write as it is.
       }

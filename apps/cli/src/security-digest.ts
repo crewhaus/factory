@@ -405,8 +405,10 @@ export function buildSecurityDigest(opts: {
   let pOther = 0;
   const policyDeniedTools = new Map<string, number>();
 
-  if (existsSync(auditDir)) {
-    const dayFiles = readdirSync(auditDir)
+  // The harness's own chain, then the control plane's delegation records, kept in a chain
+  // of their own beside it.
+  for (const dir of [auditDir, join(auditDir, "delegation")].filter((d) => existsSync(d))) {
+    const dayFiles = readdirSync(dir)
       .filter((f) => {
         const m = AUDIT_DAY_FILE_REGEX.exec(f);
         if (m === null) return false;
@@ -415,7 +417,7 @@ export function buildSecurityDigest(opts: {
       })
       .sort();
     for (const file of dayFiles) {
-      for (const raw of readFileSync(join(auditDir, file), "utf8").split("\n")) {
+      for (const raw of readFileSync(join(dir, file), "utf8").split("\n")) {
         if (raw === "") continue;
         let record: AuditRecord;
         try {

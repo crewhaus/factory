@@ -196,7 +196,7 @@ export const CHOICE_EFFECTS: Readonly<Record<string, string>> = {
   "setup.open": "Opens the place that fixes it.",
   "policy-conflict.keep-agreement": "Opens Setup › Authority, which names the setting to remove.",
   "policy-conflict.keep-setting": "Keeps the setting until the agreement or the setting changes.",
-  "merge-ready.merge": "Merges the pull request now, at the exact commit that was checked.",
+  "merge-ready.merge": "Approves the merge. Home merges it at the exact commit that was checked.",
   "merge-ready.not-yet": "Leaves it unmerged. A new commit on it asks again.",
   "delegation-alert.acknowledge": "Marks it seen. The rule stays as it is.",
   "delegation-alert.inspect": "Opens what happened, with its evidence.",

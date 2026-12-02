@@ -7,9 +7,12 @@
  * - {@link MergeOps.runHeldOutChecks} merges the base and the head in the managed clone
  *   (`git merge-tree --write-tree`), makes that tree a commit with a fixed identity and
  *   date, and runs the declared checks and then the held-out ones on a throwaway export of
- *   exactly that commit, never on the agent's worktree. The export is removed afterwards,
- *   and a check that changed the export's git link or left a git directory in it fails.
- *   One workspace line records the results for that `{baseSha, headSha}`.
+ *   exactly that commit, never in the agent's worktree. The clone's objects are shared with
+ *   the agent's worktree, so every git call turns replace refs and grafts off, and a clone
+ *   that holds either is refused before any call. The export is removed afterwards, and a
+ *   check that changed the export's git link or left a git directory in it fails. One
+ *   workspace line records the results for that `{baseSha, headSha}` and that exact check
+ *   list; with no check to run, nothing is recorded and nothing passes.
  * - {@link MergeOps.mergePullRequest} asks the host to merge at exactly `headSha` (the
  *   host's own `sha` check), and comments once from a closed template.
  * - {@link MergeOps.openRevert} makes the revert of a merge commit from the base, checks
@@ -31,7 +34,12 @@ import {
 } from "@crewhaus/tool-codehost/pulls";
 import type { GitRun } from "@crewhaus/tool-git/run";
 import { ensureDirContained } from "@crewhaus/tool-safety/fs";
-import { type FoldedWorkspace, type WorkspaceLine, readWorkspaces } from "../work-items/index";
+import {
+  type FoldedWorkspace,
+  type WorkspaceLine,
+  checkSetDigest,
+  readWorkspaces,
+} from "../work-items/index";
 import { type RepositoryBinding, assertHarnessCwd, bindingDirOf } from "./bindings";
 import { type CheckRunner, NO_SANDBOX_REMEDY, runDeclaredChecks } from "./checks";
 import { type GitCall, type NetworkGit, SHA_RE } from "./git";
@@ -99,8 +107,13 @@ export type HeldOutAnswer =
       readonly outcome: "pass" | "fail" | "not-run";
       readonly mergeTree?: string;
       readonly results: readonly HeldOutResult[];
-      /** Why the checks did not run, or why the result failed without a failing check. */
-      readonly why?: "no-sandbox" | "sandbox-failed" | "conflict" | "export-changed";
+      /** `sha256:` over the exact check list (declared, then held-out) these results are for. */
+      readonly checkSet?: string;
+      /**
+       * Why the checks did not run (`no-checks`: neither the binding nor the ceiling names
+       * one), or why the result failed without a failing check.
+       */
+      readonly why?: "no-sandbox" | "sandbox-failed" | "conflict" | "export-changed" | "no-checks";
     }
   | MergeRefusal;
 
@@ -316,9 +329,15 @@ export function createMergeOps(port: MergePort): MergeOps {
     const { ws, binding, repoDir } = found;
     const guarded = await port.entryGuard(repoDir, binding);
     if (guarded !== undefined) return guarded;
+    const checks = [...binding.checks, ...input.extra].map((argv) => [...argv]);
+    const checkSet = checkSetDigest(checks);
+    // Nothing to run is never a result: no line is written, and nothing passes on it.
+    if (checks.length === 0) {
+      return { ok: true, outcome: "not-run", results: [], checkSet, why: "no-checks" };
+    }
     const runner = port.runner();
     if (runner === undefined)
-      return { ok: true, outcome: "not-run", results: [], why: "no-sandbox" };
+      return { ok: true, outcome: "not-run", results: [], checkSet, why: "no-sandbox" };
     // Both commits are this clone's, fetched and verified, before anything is merged.
     if (!(await present(repoDir, baseSha)) || !(await present(repoDir, headSha))) {
       const host = await port.hostFor(binding, signal, "read");
@@ -360,7 +379,7 @@ export function createMergeOps(port: MergePort): MergeOps {
     });
     const tree = merged.stdout.split("\n")[0]?.trim() ?? "";
     if (merged.code === 1) {
-      return { ok: true, outcome: "fail", results: [], why: "conflict" };
+      return { ok: true, outcome: "fail", results: [], checkSet, why: "conflict" };
     }
     if (merged.code !== 0 || !SHA_RE.test(tree)) {
       return {
@@ -407,7 +426,6 @@ export function createMergeOps(port: MergePort): MergeOps {
         };
       }
       const link = readLink(exportDir);
-      const checks = [...binding.checks, ...input.extra.map((argv) => [...argv])];
       const answer = await runDeclaredChecks({
         binding: { ...binding, checks },
         worktree: exportDir,
@@ -422,7 +440,7 @@ export function createMergeOps(port: MergePort): MergeOps {
       if (!answer.ran) {
         why = answer.reason === NO_SANDBOX_REMEDY ? undefined : "sandbox-failed";
         if (why === undefined) {
-          return { ok: true, outcome: "not-run", results: [], why: "no-sandbox" };
+          return { ok: true, outcome: "not-run", results: [], checkSet, why: "no-sandbox" };
         }
       } else {
         for (const r of answer.results) {
@@ -442,16 +460,17 @@ export function createMergeOps(port: MergePort): MergeOps {
       removeContainedDir(harnessDir, exportRel);
       await port.step({ repoDir, args: ["worktree", "prune"] });
     }
-    if (why === "sandbox-failed") return { ok: true, outcome: "not-run", results, why };
+    if (why === "sandbox-failed") return { ok: true, outcome: "not-run", results, checkSet, why };
     const fields: Pick<
       WorkspaceLine,
-      "state" | "event" | "baseSha" | "headSha" | "mergeTree" | "results"
+      "state" | "event" | "baseSha" | "headSha" | "mergeTree" | "checkSet" | "results"
     > = {
       state: ws.state,
       event: "checked",
       baseSha,
       headSha,
       mergeTree: tree,
+      checkSet,
       results: results.map((r) => ({ k: r.k, exit: why === "export-changed" ? 1 : r.exit })),
     };
     await appendWorkspace(harnessDir, {
@@ -465,12 +484,14 @@ export function createMergeOps(port: MergePort): MergeOps {
       branch: ws.branch,
       ...fields,
     });
-    const passed = why === undefined && results.length > 0 && results.every((r) => r.exit === 0);
+    const passed =
+      why === undefined && results.length === checks.length && results.every((r) => r.exit === 0);
     return {
       ok: true,
       outcome: passed ? "pass" : "fail",
       mergeTree: tree,
       results,
+      checkSet,
       ...(why !== undefined ? { why } : {}),
     };
   }
@@ -719,7 +740,14 @@ export function createMergeOps(port: MergePort): MergeOps {
     try {
       return await withPullsCall(call, async (c): Promise<RevertAnswer> => {
         const existing = await findPullByHead(c, host.repo, branch);
+        // A pull request found by its head is this revert's only when it targets the base.
         if (existing.ok && existing.pull?.state === "open") {
+          if (existing.pull.baseRef !== binding.base) {
+            return {
+              state: "conflict",
+              message: `${branch} already has a pull request elsewhere.`,
+            };
+          }
           return {
             state: "opened",
             pr: existing.pull.number,

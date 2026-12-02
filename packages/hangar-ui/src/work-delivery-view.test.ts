@@ -12,10 +12,12 @@ import { join } from "node:path";
 import { KIND_WORDS, kindFilter } from "../assets/js/views/attention.js";
 import {
   DELIVERY_COPY,
+  MERGE_COPY,
   NEEDS_YOU_ROUTE,
   PUBLISH_REASONS,
   PUBLISH_WHYS,
   deliveredModel,
+  mergeAnswerWords,
   mergeModel,
   mergeTwin,
   publishModel,
@@ -178,10 +180,23 @@ describe("where the last publish stands", () => {
       next: null,
     });
     // A credential GitHub refused is fixed first: trying again cannot help until then.
-    expect(publishModel(failed("credential_unavailable"), open, can, HRN)).toMatchObject({
+    const credential = publishModel(failed("credential_unavailable"), open, can, HRN);
+    expect(credential).toMatchObject({
       retry: null,
-      next: "Set the harness's code host token (tool_config.codehost.token_env) or give it access to the repository, then publish again.",
+      next: "Set the harness's code host token, or give it access to the repository, then publish again.",
+      technical: "The token is read from the variable named by tool_config.codehost.token_env.",
+      // Once the fix is made: a secondary publish, with the command that does it.
+      again: { label: "Publish again", op: "work.publish", twin: publishTwin(WI, HRN), may: true },
     });
+    expect(credential.next).not.toContain("tool_config");
+    // Who may not still reads the command; a closed item offers nothing.
+    expect(publishModel(failed("credential_unavailable"), open, {}, HRN)?.again).toMatchObject({
+      twin: publishTwin(WI, HRN),
+      may: false,
+    });
+    expect(
+      publishModel(failed("credential_unavailable"), { id: WI, state: "closed" }, can, HRN)?.again,
+    ).toBeNull();
     const again = publishModel(failed("checks_failed"), open, can, HRN);
     expect(again).toMatchObject({ retry: null, next: DELIVERY_COPY.runAgain });
     expect(again.detail).toBe("A check failed.");
@@ -467,11 +482,16 @@ describe("a pull request's merge", () => {
       can,
       HRN,
     );
+    // A check did not pass: it needs a person's decision, never "ready", and the dialog says which.
     expect(ready).toMatchObject({
-      word: "Ready to merge",
+      word: "Needs your decision",
       detail: "Not merged automatically: the held-out checks did not pass (checks failed).",
-      action: { label: "Merge", op: "work.merge", twin: mergeTwin(WI, HRN) },
+      action: { label: "Merge anyway…", op: "work.merge", twin: mergeTwin(WI, HRN) },
     });
+    expect(ready?.action?.confirm?.lead).toContain("the held-out checks did not pass");
+    const clean = mergeModel(merged({ state: "ready", base: "main" }), item, can, HRN);
+    expect(clean).toMatchObject({ word: "Ready to merge", action: { label: "Merge…" } });
+    expect(clean?.action?.confirm?.lead).toContain("main");
     expect(mergeModel(merged({ state: "ready" }), item, {}, HRN)?.action).toBeNull();
   });
 
@@ -496,6 +516,8 @@ describe("a pull request's merge", () => {
       op: "work.revert",
       twin: revertTwin(WI, HRN),
     });
+    // The revert asks first, and says what it writes to.
+    expect(watching?.action?.confirm?.lead).toContain("merges it into its base branch");
     const kept = mergeModel(merged({ state: "merged", by: "rule", watch: "kept" }), item, can, HRN);
     expect(kept).toMatchObject({ detail: "Merged · the base stayed green.", action: null });
   });
@@ -508,5 +530,54 @@ describe("a pull request's merge", () => {
     expect(failed).toMatchObject({ tone: "bad", action: null });
     expect(failed?.detail).toContain("PR #13");
     expect(mergeModel(workspace(), item, can, HRN)).toBeNull();
+  });
+
+  test("a person's revert that already merged reads as reverted, with nothing left to press", () => {
+    const model = mergeModel(
+      merged({ state: "merged", by: "person", revertPr: 12 }),
+      item,
+      can,
+      HRN,
+    );
+    expect(model).toMatchObject({ word: "Reverted", action: null });
+    expect(model?.detail).toContain("PR #12");
+    expect(MERGE_COPY.reverted).toBe("Reverted.");
+  });
+
+  test("what a merge or a revert answered, in words: never 'something went wrong' for a known cause", () => {
+    const answer = (receipt: Record<string, unknown>) => ({ ok: true, body: { receipt } });
+    expect(mergeAnswerWords("work.merge", answer({ state: "succeeded" }))).toBeNull();
+    for (const state of ["unknown", "accepted", "running"]) {
+      expect(mergeAnswerWords("work.merge", answer({ state }))?.text).toBe(
+        "GitHub hasn't confirmed it yet. Home checks before anything is tried again.",
+      );
+    }
+    expect(
+      mergeAnswerWords("work.merge", answer({ state: "failed", outcome: { code: "conflict" } }))
+        ?.text,
+    ).toBe("The pull request changed after it was checked. The new commit gets its own decision.");
+    expect(
+      mergeAnswerWords(
+        "work.merge",
+        answer({ state: "failed", outcome: { code: "precondition_failed" } }),
+      )?.text,
+    ).toBe("GitHub wouldn't merge it: its branch rules or checks aren't met.");
+    const opened = mergeAnswerWords(
+      "work.revert",
+      answer({
+        state: "failed",
+        outcome: { code: "precondition_failed" },
+        effects: [{ kind: "work.revert", status: "failed", observed: "13" }],
+      }),
+      "https://github.com/acme/app/pull/12",
+    );
+    expect(opened).toEqual({
+      text: "Revert pull request #13 was opened but couldn't merge. Finish it on GitHub.",
+      href: "https://github.com/acme/app/pull/13",
+    });
+    expect(
+      mergeAnswerWords("work.revert", answer({ state: "failed", outcome: { code: "conflict" } }))
+        ?.text,
+    ).not.toContain("something went wrong");
   });
 });

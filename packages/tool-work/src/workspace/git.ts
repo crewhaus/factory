@@ -86,6 +86,8 @@ const BASE_CONFIG: readonly string[] = [
   "fetch.recurseSubmodules=false",
   "http.followRedirects=false",
   "protocol.allow=never",
+  // A commit is what it names: no replace ref stands in for an object.
+  "core.useReplaceRefs=false",
 ];
 
 export type NetworkGit = {
@@ -167,6 +169,9 @@ export function git(ctx: GitContext, call: GitCall): Promise<GitRun> {
     env: {
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: "/dev/null",
+      // Set after the drop: no replace object and no graft changes what a commit holds.
+      GIT_NO_REPLACE_OBJECTS: "1",
+      GIT_GRAFT_FILE: "/dev/null",
       GIT_AUTHOR_NAME: name,
       GIT_AUTHOR_EMAIL: `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}@crewhaus.invalid`,
       GIT_COMMITTER_NAME: name,

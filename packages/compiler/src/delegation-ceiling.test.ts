@@ -198,6 +198,22 @@ describe("the merge member", () => {
     );
   });
 
+  test("a merge with no check to run on its result is refused; one check from either list is enough", () => {
+    const bare = `${cli}tools: [workspaceOpen]\nrepositories:\n  app:\n    host: github\n    repo: acme/app\n    pull_requests:\n      draft: false\n`;
+    expect(parses(`${bare}${MERGE("      repositories: [app]\n")}`)).toContain(
+      "a delegated merge needs at least one check to run on the merge result",
+    );
+    expect(
+      parses(`${bare}${MERGE("      repositories: [app]\n      held_out_checks: []\n")}`),
+    ).toContain("a delegated merge needs at least one check to run on the merge result");
+    expect(
+      parses(
+        `${bare}${MERGE("      repositories: [app]\n      held_out_checks: [[bun, test]]\n")}`,
+      ),
+    ).toBe("");
+    expect(parses(`${cli}${REPO(false)}${MERGE("      repositories: [app]\n")}`)).toBe("");
+  });
+
   test("present: the golden, built-in protected paths first, then each path a check names", () => {
     const golden = readFileSync(
       new URL("./__fixtures__/delta-090/delegation-merge.present.ir.json", import.meta.url),

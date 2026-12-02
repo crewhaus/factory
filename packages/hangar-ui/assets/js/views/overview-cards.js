@@ -119,25 +119,26 @@ export function operatingLimitsModel(delegations, budget, harness = "<harness>")
 export function needsYouCardModel(list, harnessName = null, harnessId = null) {
   const items = Array.isArray(list?.items) ? list.items : [];
   const pending = items.filter((d) => d?.state === "pending");
+  const named = (ids) =>
+    harnessName === null || !Array.isArray(ids) ? [] : ids.map((id) => ({ id, name: harnessName }));
   const notes = partialNotes({
     ...(list ?? {}),
-    names:
-      harnessName === null || !Array.isArray(list?.unreachable)
-        ? []
-        : list.unreachable.map((id) => ({ id, name: harnessName })),
+    names: [...named(list?.unreachable), ...named(list?.unreadable)],
   });
   // Requests left out for this reader: the list is not whole, so it never says none wait.
   const hidden = Array.isArray(list?.hidden) && list.hidden.length > 0;
   if (hidden) notes.push("Some requests here are about people's records, which you can't see.");
   const more = Math.max(0, pending.length - NEEDS_YOU_SHOWN);
+  // A list cut short holds a count of what was read, not of what waits: no number then.
+  const cut = list?.truncated !== null && typeof list?.truncated === "object";
   return {
     pending,
     shown: pending.slice(0, NEEDS_YOU_SHOWN),
     more:
-      more === 0
+      more === 0 && !(cut && pending.length >= NEEDS_YOU_SHOWN)
         ? null
         : {
-            text: `and ${more} more waiting`,
+            text: cut ? "and more waiting" : `and ${more} more waiting`,
             href:
               typeof harnessId === "string" && harnessId !== ""
                 ? `#/home/needs-you?harness=${encodeURIComponent(harnessId)}`

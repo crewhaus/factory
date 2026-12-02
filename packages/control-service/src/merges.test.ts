@@ -5,8 +5,8 @@
  * with the base's checks watched afterwards and a revert when they fail.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { type DelegationTermsRequest, mintId } from "@crewhaus/control-contract";
 import {
   appendDelegationLog,
@@ -19,6 +19,7 @@ import {
   readDelegations,
   writeHarnessIdentity,
 } from "@crewhaus/control-records";
+import type { ApproverRead } from "@crewhaus/control-records";
 import { foldReadOnly } from "@crewhaus/session-store";
 import { readWorkspaces } from "@crewhaus/tool-work/work-items";
 import { writeBindings } from "../../tool-work/src/workspace/bindings";
@@ -96,6 +97,10 @@ async function steward(
     readonly headChecks?: readonly { status: string; conclusion?: string }[];
     readonly checkRunner?: null;
     readonly draft?: boolean;
+    /** Who may decide, as Home reads it; the harness's own projection by default. */
+    readonly approvers?: (harnessDir: string) => ApproverRead;
+    /** The repositories the ceiling allows merging into; `app` by default. */
+    readonly repositories?: readonly string[];
   } = {},
 ) {
   const b = await bench();
@@ -113,18 +118,32 @@ async function steward(
   writeFileSync(join(b.dir, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
   writeHarnessIdentity(b.dir, { id: HRN, slug: "codebase-steward" });
   const runs: { argv: readonly string[]; worktree: string }[] = [];
+  // Between reads of a revert's readiness, the code host's checks on every newer pull
+  // request (a revert) finish green, unless a test says otherwise.
+  const hooks: { pr: number; onSleep?: () => void } = { pr: 0 };
+  hooks.onSleep = () => {
+    for (let n = hooks.pr + 1; n <= hooks.pr + 3; n += 1) {
+      const sha = (b.fake.pullOf(REPO, n)?.["head"] as { sha?: string } | undefined)?.sha;
+      if (sha !== undefined)
+        b.fake.addCheckRun(REPO, sha, { status: "completed", conclusion: "success" });
+    }
+  };
   const deps: MergeDeps = {
     now: () => Date.now(),
     engine: {
       env: b.env,
       checkRunner: over.checkRunner === null ? null : hostRunner(runs as never),
     },
-    sleep: async () => undefined,
+    sleep: async () => hooks.onSleep?.(),
   };
-  const r = rig({ harness: b.dir, areas: withMerge(deps) });
+  const r = rig({
+    harness: b.dir,
+    areas: withMerge(deps),
+    ...(over.approvers !== undefined ? { approvers: over.approvers } : {}),
+  });
   r.clock.now = Date.now();
   const merge = {
-    repositories: ["app"],
+    repositories: [...(over.repositories ?? ["app"])],
     method: "squash",
     maxFiles: 20,
     maxLines: 800,
@@ -148,13 +167,14 @@ async function steward(
     throw new Error(`publish: ${JSON.stringify(published)}`);
   }
   const pr = published.pr as number;
+  hooks.pr = pr;
   const head = (b.fake.pullOf(REPO, pr)?.["head"] as { sha: string }).sha;
   for (const run of over.headChecks ?? [{ status: "completed", conclusion: "success" }]) {
     b.fake.addCheckRun(REPO, head, run);
   }
   const harness: DelegationHarness = { dir: b.dir, id: HRN, name: "codebase-steward" };
   const raise = () => raiseMergeDecisions(b.dir, { ...deps, submit: r.service.commands.submit });
-  return { b, r, deps, wi, pr, head, harness, runs, raise };
+  return { b, r, deps, wi, pr, head, harness, runs, raise, hooks };
 }
 
 let deployed = 0;
@@ -224,7 +244,7 @@ describe("the delegated merge path", () => {
       const tip = t.b.fake.branchSha(REPO, "main") as string;
       expect(row?.subject).toEqual({
         ref: `${HRN}/work/${t.wi}`,
-        revision: mergeRevisionOf(tip, t.head),
+        revision: mergeRevisionOf("main", tip, t.head),
       });
       const summary = await apply(t);
       expect(summary).toMatchObject({ decided: 1, watchesStarted: 1 });
@@ -272,7 +292,7 @@ describe("the producer", () => {
       expect(rows.map((r) => r.state)).toEqual(["superseded", "pending"]);
       expect(rows[0]).toMatchObject({ supersededReason: "revision-changed" });
       expect(rows[1]?.subject.revision).toBe(
-        mergeRevisionOf(t.b.fake.branchSha(REPO, "main") as string, t.head),
+        mergeRevisionOf("main", t.b.fake.branchSha(REPO, "main") as string, t.head),
       );
     },
     SLOW,
@@ -473,7 +493,8 @@ describe("every other gate fails closed", () => {
       await t.raise();
       await apply(t);
       expect(merges(t)).toHaveLength(0);
-      expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "fail", reason: "over_limit" });
+      // The only rule does not cover the change: refused before any gate runs.
+      expect(lastRefusal(t.b.dir)).toMatchObject({ reason: "out-of-scope" });
     },
     SLOW,
   );
@@ -492,7 +513,10 @@ describe("every other gate fails closed", () => {
       // The producer asks for nothing at a head this harness did not publish.
       expect(await t.raise()).toMatchObject({ raised: 0 });
       // A decision bound to that head anyway: its acceptance gate refuses.
-      await plantDecision(t, mergeRevisionOf(t.b.fake.branchSha(REPO, "main") as string, moved));
+      await plantDecision(
+        t,
+        mergeRevisionOf("main", t.b.fake.branchSha(REPO, "main") as string, moved),
+      );
       await apply(t);
       expect(merges(t)).toHaveLength(0);
       expect(gateOf(t.b.dir, "acceptance")).toMatchObject({ outcome: "fail" });
@@ -801,13 +825,437 @@ describe("only the running build's bindings act", () => {
       );
       expect(plan).toMatchObject({ ok: false, refusal: { reason: "no_bindings" } });
       expect(await t.raise()).toMatchObject({ raised: 0 });
-      await plantDecision(t, mergeRevisionOf(t.b.fake.branchSha(REPO, "main") as string, t.head));
+      await plantDecision(
+        t,
+        mergeRevisionOf("main", t.b.fake.branchSha(REPO, "main") as string, t.head),
+      );
       await apply(t);
       expect(merges(t)).toHaveLength(0);
       // A boot with the block writes them again.
       writeBindings(t.b.dir, t.b.bindings);
       expect(clearWorkspaceBindings(t.b.dir)).toEqual({ ok: true, removed: true });
       expect(clearWorkspaceBindings(t.b.dir)).toEqual({ ok: true, removed: false });
+    },
+    SLOW,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Rules, checks and the code host's own say
+// ---------------------------------------------------------------------------
+
+/** The rule the newest `acted` line charged. */
+const actedRule = (dir: string) => {
+  const read = readDelegationLog(dir);
+  const lines = read.state === "present" ? read.lines : [];
+  return [...lines].reverse().find((l) => l.event === "acted")?.rule;
+};
+
+describe("each rule is checked on its own terms", () => {
+  test(
+    "two rules, one per repository: a pull request into app merges under the app rule, and the app rule is charged",
+    async () => {
+      const t = await steward({ repositories: ["app", "web"] });
+      // The web rule has the lower id: the pass still charges the rule that covers app.
+      const web = ruleOf(await enable(t, { scope: { repositories: ["web"] } }));
+      let app = ruleOf(await enable(t, { scope: { repositories: ["app"] } }));
+      // Ids are not ordered by time: turn the app rule on again until it sorts after web.
+      for (let i = 0; i < 20 && app < web; i += 1) {
+        await t.r.service.delegations.revoke(t.harness, {
+          rule: app,
+          actor: OWNER_LOCAL,
+          cmd: mintId("cmd"),
+        });
+        app = ruleOf(await enable(t, { scope: { repositories: ["app"] } }));
+      }
+      expect(web < app).toBe(true);
+      await t.raise();
+      expect(await apply(t)).toMatchObject({ decided: 1 });
+      expect(merges(t)).toHaveLength(1);
+      expect(actedRule(t.b.dir)).toBe(app);
+    },
+    SLOW,
+  );
+
+  test(
+    "a rule for another repository alone merges nothing here",
+    async () => {
+      const t = await steward({ repositories: ["app", "web"] });
+      ruleOf(await enable(t, { scope: { repositories: ["web"] } }));
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+    },
+    SLOW,
+  );
+
+  test(
+    "a second rule's smaller limit never narrows the rule that covers the change",
+    async () => {
+      const t = await steward({ change: { "src/a.ts": "a\n", "src/b.ts": "b\n" } });
+      const wide = ruleOf(await enable(t, { scope: { max_files: 20 } }));
+      ruleOf(await enable(t, { scope: { max_files: 1 } }));
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(1);
+      expect(actedRule(t.b.dir)).toBe(wide);
+    },
+    SLOW,
+  );
+});
+
+describe("a merge with no check to run", () => {
+  test(
+    "neither the binding nor the ceiling names a check: held_out is not-run, checks_missing, and nothing is recorded",
+    async () => {
+      const t = await steward({ checks: [], heldOut: [] });
+      ruleOf(await enable(t));
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(gateOf(t.b.dir, "held_out")).toMatchObject({
+        outcome: "not-run",
+        reason: "checks_missing",
+      });
+      expect(readWorkspaces(t.b.dir).get(t.wi)?.heldOut.size).toBe(0);
+    },
+    SLOW,
+  );
+});
+
+/** Grant the item's pending merge decision as the local owner, then submit a person's merge. */
+async function personMerge(t: Steward) {
+  const row = mergeRows(t.b.dir).find((r) => r.state === "pending");
+  if (row === undefined) throw new Error("no pending decision");
+  const granted = await t.r.service.decisions.resolve({
+    harnessDir: t.b.dir,
+    ref: row.id,
+    choice: "grant",
+    actor: OWNER_LOCAL,
+  } as never);
+  expect(granted).toMatchObject({ outcome: "decided" });
+  return t.r.service.commands.submit({
+    kind: "work.merge",
+    target: `${HRN}/decision/${row.id}`,
+    ledger: { harness: t.b.dir },
+    via: "cli",
+    idempotency: mintId("cmd"),
+  });
+}
+
+describe("the code host refuses a person's merge", () => {
+  test(
+    "a host that says the pull request is blocked: the grant is not spent, and it merges once the host allows",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+      const first = await personMerge(t);
+      expect(first).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(merges(t)).toHaveLength(0);
+      const [row] = mergeRows(t.b.dir);
+      expect(row?.state).toBe("granted");
+      t.b.fake.setMergeableState(REPO, t.pr, "clean");
+      const second = await t.r.service.commands.submit({
+        kind: "work.merge",
+        target: `${HRN}/decision/${row?.id}`,
+        ledger: { harness: t.b.dir },
+        via: "cli",
+        idempotency: mintId("cmd"),
+      });
+      expect(second).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a 405 on the merge asks again at the same revision, and the next person's merge makes exactly one more call",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      t.b.fake.refuseNext("/merge", 405);
+      const first = await personMerge(t);
+      expect(first).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(merges(t)).toHaveLength(1);
+      await t.raise();
+      const rows = mergeRows(t.b.dir);
+      const pending = rows.filter((r) => r.state === "pending");
+      expect(pending).toHaveLength(1);
+      expect(pending[0]?.subject.revision).toBe(rows[0]?.subject.revision);
+      const second = await personMerge(t);
+      expect(second).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      expect(merges(t)).toHaveLength(2);
+      expect(t.b.fake.pullOf(REPO, t.pr)).toMatchObject({ merged: true });
+    },
+    SLOW,
+  );
+});
+
+describe("a person's revert", () => {
+  const OPERATOR = mintId("prn");
+  const OWNER = mintId("prn");
+  const projection = (): ApproverRead =>
+    ({
+      state: "present",
+      projection: {
+        v: 1,
+        epoch: 1,
+        generatedAt: new Date().toISOString(),
+        harness: HRN,
+        owner: OWNER,
+        governedSince: new Date().toISOString(),
+        members: [{ principal: OPERATOR, decide: "operator" }],
+        links: [],
+      },
+    }) as never;
+
+  const revert = (t: Steward, actor?: string) =>
+    t.r.service.commands.submit({
+      kind: "work.revert",
+      ...(actor !== undefined ? { actor } : {}),
+      target: `${HRN}/work/${t.wi}`,
+      ledger: { harness: t.b.dir },
+      via: "cli",
+      idempotency: mintId("cmd"),
+    });
+  const posts = (t: Steward) =>
+    t.b.fake.requests().filter((r) => r.startsWith("POST ") && r.endsWith("/pulls"));
+  /** Merged on the code host by a person there, with a real merge commit. */
+  const mergedOnHost = async (t: Steward) => {
+    const merged = await fetch(`${t.b.fake.url}/repos/${REPO}/pulls/${t.pr}/merge`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${t.b.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ sha: t.head, merge_method: "squash" }),
+    });
+    expect(merged.status).toBe(200);
+  };
+
+  test(
+    "an operator-class member's revert is refused before anything is written",
+    async () => {
+      const t = await steward({ approvers: projection });
+      await mergedOnHost(t);
+      const before = posts(t).length;
+      const puts = merges(t).length;
+      const answer = await revert(t, OPERATOR);
+      expect(answer).toMatchObject({
+        ok: true,
+        receipt: { state: "failed", outcome: { code: "forbidden" } },
+      });
+      expect(posts(t)).toHaveLength(before);
+      expect(merges(t)).toHaveLength(puts);
+    },
+    SLOW,
+  );
+
+  test(
+    "the owner's revert opens the revert and merges it once its checks pass",
+    async () => {
+      const t = await steward({ approvers: projection });
+      await mergedOnHost(t);
+      const answer = await revert(t, OWNER);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: true });
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert whose checks have not passed is not merged",
+    async () => {
+      const t = await steward();
+      await mergedOnHost(t);
+      // The revert's checks never finish.
+      t.hooks.onSleep = undefined;
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
+      // Only the person's own merge on the host: the revert was never merged.
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+});
+
+function gitIn(cwd: string, args: string[]): string {
+  const done = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  if (done.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${done.stderr.toString()}`);
+  return done.stdout.toString().trim();
+}
+
+/** The agent's own checkout of the managed clone (a linked worktree of it). */
+function agentWorktree(dir: string): string {
+  const admins = join(dir, ".crewhaus/workspaces/app/repo/worktrees");
+  for (const name of readdirSync(admins)) {
+    return dirname(readFileSync(join(admins, name, "gitdir"), "utf8").trim());
+  }
+  throw new Error("no agent worktree");
+}
+
+describe("held-out evidence is the code host's commits as they are", () => {
+  test(
+    "a replace ref written from the agent's own checkout never stands in for the merge result",
+    async () => {
+      const t = await steward({
+        heldOut: [["test", "!", "-e", "src/evil.ts"]],
+        change: { "src/evil.ts": "export const evil = 1;\n" },
+      });
+      ruleOf(await enable(t));
+      await t.raise();
+      const wt = agentWorktree(t.b.dir);
+      const tip = t.b.fake.branchSha(REPO, "main") as string;
+      const headTree = gitIn(wt, ["rev-parse", `${t.head}^{tree}`]);
+      const baseTree = gitIn(wt, ["rev-parse", `${tip}^{tree}`]);
+      gitIn(wt, ["replace", headTree, baseTree]);
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(gateOf(t.b.dir, "held_out")?.outcome).not.toBe("pass");
+    },
+    SLOW,
+  );
+
+  test(
+    "a clone that holds a grafts file is refused: nothing merges",
+    async () => {
+      const t = await steward();
+      ruleOf(await enable(t));
+      await t.raise();
+      const tip = t.b.fake.branchSha(REPO, "main") as string;
+      const info = join(t.b.dir, ".crewhaus/workspaces/app/repo/info");
+      mkdirSync(info, { recursive: true });
+      writeFileSync(join(info, "grafts"), `${t.head} ${tip}\n`);
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(gateOf(t.b.dir, "held_out")?.outcome).not.toBe("pass");
+    },
+    SLOW,
+  );
+
+  test(
+    "a held-out check a new deployment adds runs on a revision already checked",
+    async () => {
+      const t = await steward({ heldOut: [["true"]] });
+      const ruleId = ruleOf(await enable(t));
+      t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(gateOf(t.b.dir, "held_out")).toMatchObject({ outcome: "pass" });
+      // The owner adds a held-out check that this change fails.
+      await activate(t.b.dir, {
+        maxDays: 30,
+        merge: {
+          repositories: ["app"],
+          method: "squash",
+          maxFiles: 20,
+          maxLines: 800,
+          protectedPaths: BUILTIN,
+          heldOutChecks: [["true"], ["false"]],
+          watchMs: 86_400_000,
+        },
+      });
+      t.b.fake.setMergeableState(REPO, t.pr, "clean");
+      expect(await apply(t)).toMatchObject({ suspended: 1 });
+      // The owner reads the new page and resumes the rule under the new ceiling.
+      const rows = readDelegations(t.b.dir);
+      const rule = rows.state === "present" ? rows.rows.find((r) => r.id === ruleId) : undefined;
+      const req = {
+        rule: ruleId,
+        expect: rule?.revision as number,
+        confirm: "codebase-steward",
+        actor: OWNER_LOCAL,
+      };
+      const first = await t.r.service.delegations.resume(t.harness, {
+        ...req,
+        consequencesDigest: "0".repeat(64),
+        cmd: mintId("cmd"),
+      } as never);
+      const resumed = await t.r.service.delegations.resume(t.harness, {
+        ...req,
+        consequencesDigest: (first as { page?: { consequencesDigest?: string } }).page
+          ?.consequencesDigest as string,
+        cmd: mintId("cmd"),
+      } as never);
+      expect(resumed).toMatchObject({ ok: true });
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(gateOf(t.b.dir, "held_out")).toMatchObject({
+        outcome: "fail",
+        reason: "checks_failed",
+      });
+      // Both check lists have their own results on that revision.
+      expect(readWorkspaces(t.b.dir).get(t.wi)?.heldOut.size).toBe(2);
+    },
+    SLOW,
+  );
+});
+
+describe("the pull request's own base", () => {
+  test(
+    "a pull request moved to another base branch is never merged there under a rule for the binding's base",
+    async () => {
+      const t = await steward();
+      ruleOf(await enable(t));
+      t.b.fake.writeOnBranch(REPO, "production", { "DEPLOY.md": "prod\n" }, "Production", "main");
+      const prodBefore = t.b.fake.branchSha(REPO, "production");
+      const retarget = await fetch(`${t.b.fake.url}/repos/${REPO}/pulls/${t.pr}`, {
+        method: "PATCH",
+        headers: { authorization: `Bearer ${t.b.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ base: "production" }),
+      });
+      expect(retarget.status).toBe(200);
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(t.b.fake.branchSha(REPO, "production")).toBe(prodBefore);
+    },
+    SLOW,
+  );
+});
+
+describe("protected paths match without regard to case", () => {
+  for (const path of [".CrewHaus/settings.json", "CrewHaus.yaml"]) {
+    test(
+      `a change to ${path} is a protected path`,
+      async () => {
+        const t = await steward({ change: { [path]: "x: 1\n" } });
+        ruleOf(await enable(t));
+        await t.raise();
+        await apply(t);
+        expect(merges(t)).toHaveLength(0);
+        expect(gateOf(t.b.dir, "scope")).toMatchObject({
+          outcome: "fail",
+          reason: "protected_path",
+        });
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "the built-in paths hold at the gate even when the deployment record lists none",
+    async () => {
+      const t = await steward({
+        ceiling: {
+          maxDays: 30,
+          merge: {
+            repositories: ["app"],
+            method: "squash",
+            maxFiles: 20,
+            maxLines: 800,
+            protectedPaths: [],
+            heldOutChecks: [["true"]],
+            watchMs: 86_400_000,
+          },
+        },
+        change: { ".github/workflows/ci.yml": "on: push\n" },
+      });
+      ruleOf(await enable(t));
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "fail", reason: "protected_path" });
     },
     SLOW,
   );

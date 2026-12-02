@@ -131,6 +131,7 @@ describe("what the package exports", () => {
         "openRecordFd",
         "readAt",
         "readRecordFile",
+        "withControlLock",
         "_setRollBytesForTest",
         "advanceVector",
         "appendFleetChanges",

@@ -163,6 +163,7 @@ export function delegationIssues(data: Spec, custom: SpecAddIssue): void {
                 string,
                 {
                   readonly host?: string;
+                  readonly checks?: readonly unknown[];
                   readonly pull_requests?: {
                     readonly draft?: boolean;
                     readonly max_files?: number;
@@ -186,6 +187,12 @@ export function delegationIssues(data: Spec, custom: SpecAddIssue): void {
       custom(
         [...at, "repositories", i],
         `repositories.${name}.pull_requests.draft is not false: delegated merges need pull requests opened ready for review. Set repositories.${name}.pull_requests.draft: false.`,
+      );
+    }
+    if ((binding.checks ?? []).length === 0 && (merge.held_out_checks ?? []).length === 0) {
+      custom(
+        [...at, "held_out_checks"],
+        `repositories.${name} declares no checks and permissions.delegation.merge.held_out_checks is empty: a delegated merge needs at least one check to run on the merge result.`,
       );
     }
     const maxFiles = binding.pull_requests?.max_files ?? REPOSITORY_DEFAULTS.maxFiles;

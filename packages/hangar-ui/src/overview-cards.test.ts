@@ -117,6 +117,36 @@ describe("the Needs you card", () => {
     expect(harnessFilter({ query })).toBe("hrn_000000000000000a");
   });
 
+  test("a list cut at its page never claims how many more wait", () => {
+    const five = Array.from({ length: 5 }, (_, i) => ({ ...pending, id: `dec_0${i}` }));
+    const model = needsYouCardModel(
+      { items: five, truncated: { reason: "page_limit", verb: "crewhaus approvals list" } },
+      "Alpha",
+      "hrn_000000000000000a",
+    );
+    expect(model.more?.text).toBe("and more waiting");
+    expect(model.more?.text).not.toContain("2");
+    // Exactly three read, and the list says more wait: still "and more waiting".
+    const three = needsYouCardModel({
+      items: five.slice(0, 3),
+      truncated: { reason: "page_limit" },
+    });
+    expect(three.more?.text).toBe("and more waiting");
+  });
+
+  test("a damaged decisions record is named with its own cause and fix", () => {
+    const model = needsYouCardModel(
+      { items: [], unreadable: ["hrn_000000000000000a"] },
+      "Bot",
+      "hrn_000000000000000a",
+    );
+    expect(model.empty).toBeNull();
+    expect(model.notes).toEqual([
+      "Couldn't read the requests of Bot: its decisions record is damaged. Run crewhaus doctor in it.",
+    ]);
+    expect(model.notes.join(" ")).not.toContain("sessions folder");
+  });
+
   test("a list read only in part never says nothing waits, and says why", () => {
     const cut = needsYouCardModel(
       {

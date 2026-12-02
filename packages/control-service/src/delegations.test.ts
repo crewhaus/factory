@@ -16,6 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { openAuditLog, verify } from "@crewhaus/audit-log";
 import {
   AREA_MODULES,
   COMMAND_KINDS,
@@ -32,6 +33,7 @@ import type {
 } from "@crewhaus/control-contract/delegation";
 import {
   type ApproverRead,
+  SEGMENT_UNREADABLE,
   _setRollBytesForTest,
   acquireMutatingLease,
   appendDelegationLog,
@@ -82,7 +84,7 @@ import {
   tempDir,
   treeBytes,
 } from "./test-helpers";
-import { harnessAuditLog } from "./wire";
+import { DELEGATION_AUDIT_DIR, harnessAuditLog } from "./wire";
 
 afterAll(removeTempDirs);
 
@@ -738,6 +740,24 @@ describe("the delegated path", () => {
     const approvals = foldReadOnly(join(t.r.harness, ".crewhaus", "sessions")).records;
     const still = approvals.find((r) => r.id === parked.id);
     expect(still).toBeDefined();
+    expect(still?.decision).toBeUndefined();
+    expect(still).not.toHaveProperty("resolvedBy");
+    expect(still?.actionClass).toBe("ship");
+  });
+
+  test("a person's merge from the command line, run by a tool, is parked for a person too, even with a live merge rule", async () => {
+    const t = await setup();
+    ruleOf(await enable(t));
+    const parked = await park(
+      t.r.harness,
+      "Bash",
+      { command: "crewhaus work merge wi_01JAAAAAAAAAAAAAAAAAAAAAAA" },
+      { actionClass: "ship", requiredClass: "maintainer" },
+    );
+    await decision(t.r.harness);
+    expect(await apply(t)).toMatchObject({ ran: true, decided: 1 });
+    const approvals = foldReadOnly(join(t.r.harness, ".crewhaus", "sessions")).records;
+    const still = approvals.find((r) => r.id === parked.id);
     expect(still?.decision).toBeUndefined();
     expect(still).not.toHaveProperty("resolvedBy");
     expect(still?.actionClass).toBe("ship");
@@ -2349,42 +2369,154 @@ describe("the audit trail, where the harness keeps one", () => {
     mkdirSync(join(t.r.harness, ".crewhaus", "audit"), { recursive: true });
     expect(harnessAuditLog(t.r.harness)).toBeDefined();
   });
+
+  test("the default sink keeps its own chain beside the harness daemon's, and both verify", async () => {
+    const harness = tempDir("control-service-audit-");
+    const root = join(harness, ".crewhaus", "audit");
+    mkdirSync(root, { recursive: true });
+    // The harness's daemon writes its own chain in that directory.
+    const daemon = await openAuditLog({ rootDir: root });
+    const sink = harnessAuditLog(harness);
+    expect(sink).toBeDefined();
+    const record: DelegationAuditRecord = {
+      event: "act",
+      rule: mintId("rule"),
+      revision: 1,
+      actor: "sys:executor",
+      outcome: "acted",
+    };
+    for (let i = 0; i < 3; i += 1) {
+      await daemon.append({ kind: "tool_call", payload: { i } });
+      await sink?.append(record);
+    }
+    await daemon.append({ kind: "tool_call", payload: { i: 3 } });
+    const own = await verify(root);
+    expect(own).toMatchObject({ ok: true, recordsChecked: 4 });
+    const theirs = await verify(join(root, DELEGATION_AUDIT_DIR));
+    expect(theirs).toMatchObject({ ok: true, recordsChecked: 3 });
+    // The daemon's chain holds only the daemon's records.
+    const kinds: string[] = [];
+    for await (const r of daemon.read()) kinds.push(r.kind);
+    expect(kinds).toEqual(["tool_call", "tool_call", "tool_call", "tool_call"]);
+  });
 });
 
 describe("a log the pass cannot read whole", () => {
-  test("a use in an older segment that cannot be read still blocks a second decision at a cap of one", async () => {
+  const logDir = (harness: string) =>
+    join(harness, ".crewhaus", "run", "control", "delegation-log");
+  /**
+   * Make the segment that holds the rule's first `acted` line unreadable, with every older
+   * one: the use it records is then hidden from a read. Answers a function that restores them.
+   */
+  const hideFirstUse = (harness: string): (() => void) => {
+    const dir = logDir(harness);
+    const segments = readdirSync(dir)
+      .filter((n) => n.endsWith(".jsonl"))
+      .sort();
+    const at = segments.findIndex((n) =>
+      readFileSync(join(dir, n), "utf8").includes('"event":"acted"'),
+    );
+    expect(at).toBeGreaterThan(-1);
+    // A newer segment stays readable, so the read is partial rather than empty.
+    expect(segments.length).toBeGreaterThan(at + 1);
+    const hidden = segments.slice(0, at + 1);
+    for (const name of hidden) chmodSync(join(dir, name), 0o000);
+    return () => {
+      for (const name of hidden) chmodSync(join(dir, name), 0o600);
+    };
+  };
+  /** One use acted under a cap of one, then enough lines that it lies in an older segment. */
+  const oneUseThenMore = async () => {
+    const t = await setup();
+    ruleOf(await enable(t, { maxUses: 1 }));
+    await decision(t.r.harness);
+    await apply(t);
+    expect(t.s.effects).toBe(1);
+    for (let i = 0; i < 6; i += 1) {
+      await appendDelegationLog(t.r.harness, {
+        v: 1,
+        at: new Date(NOW).toISOString(),
+        event: "kept",
+        rule: mintId("rule"),
+        revision: 1,
+        cmd: mintId("cmd"),
+        reason: "not-measured",
+      });
+    }
+    return t;
+  };
+
+  test("the pass: a use in an older segment that cannot be read leaves every decision with a person", async () => {
+    _setRollBytesForTest(400);
+    try {
+      const t = await oneUseThenMore();
+      const restore = hideFirstUse(t.r.harness);
+      let second: Awaited<ReturnType<typeof decision>>;
+      try {
+        const read = readDelegationLog(t.r.harness);
+        expect(read.state === "present" ? read.anomalies : []).toContain(SEGMENT_UNREADABLE);
+        second = await decision(t.r.harness);
+        expect(await apply(t)).toMatchObject({ decided: 0 });
+        expect(t.s.effects).toBe(1);
+      } finally {
+        restore();
+      }
+      // Nothing was tried for it: it waits, as it was, for a person.
+      expect(decisionRow(t.r.harness, second.id)?.state).toBe("pending");
+      expect(linesOf(t.r.harness).filter((l) => l.decision === second.id)).toEqual([]);
+    } finally {
+      _setRollBytesForTest(undefined);
+    }
+  });
+
+  test("the effect: a use another pass recorded, in a segment that cannot be read at the claim, means nothing is claimed and the decision goes back to a person", async () => {
     _setRollBytesForTest(400);
     try {
       const t = await setup();
-      ruleOf(await enable(t, { maxUses: 1 }));
-      await decision(t.r.harness);
-      await apply(t);
-      expect(t.s.effects).toBe(1);
-      // Enough lines that the first use lies in an older segment, which then cannot be read.
-      for (let i = 0; i < 6; i += 1) {
+      const rule = ruleOf(await enable(t, { maxUses: 1 }));
+      let restore: (() => void) | undefined;
+      // The pass reads the log whole and finds no use. Before the claim, another pass's use
+      // lands, then enough lines that it lies in an older segment, which cannot be read.
+      t.s.duringPlan = async () => {
+        t.s.duringPlan = undefined;
         await appendDelegationLog(t.r.harness, {
           v: 1,
           at: new Date(NOW).toISOString(),
-          event: "kept",
-          rule: mintId("rule"),
+          event: "acted",
+          rule,
           revision: 1,
+          decision: mintId("dec"),
           cmd: mintId("cmd"),
-          reason: "not-measured",
         });
-      }
-      const dir = join(t.r.harness, ".crewhaus", "run", "control", "delegation-log");
-      const segments = readdirSync(dir)
-        .filter((n) => n.endsWith(".jsonl"))
-        .sort();
-      expect(segments.length).toBeGreaterThan(1);
-      chmodSync(join(dir, segments[0] as string), 0o000);
+        for (let i = 0; i < 4; i += 1) {
+          await appendDelegationLog(t.r.harness, {
+            v: 1,
+            at: new Date(NOW).toISOString(),
+            event: "kept",
+            rule: mintId("rule"),
+            revision: 1,
+            cmd: mintId("cmd"),
+            reason: "not-measured",
+          });
+        }
+        restore = hideFirstUse(t.r.harness);
+      };
+      let d: Awaited<ReturnType<typeof decision>>;
       try {
-        await decision(t.r.harness);
+        d = await decision(t.r.harness);
         await apply(t);
-        expect(t.s.effects).toBe(1);
+        expect(restore).toBeDefined();
+        expect(t.s.effects).toBe(0);
       } finally {
-        chmodSync(join(dir, segments[0] as string), 0o600);
+        restore?.();
       }
+      const mine = linesOf(t.r.harness).filter((l) => l.decision === d.id);
+      expect(mine.map((l) => l.event)).not.toContain("decided");
+      expect(mine.at(-1)).toMatchObject({ event: "refused", reason: "not-dispatched" });
+      expect(decisionRow(t.r.harness, d.id)).toMatchObject({
+        state: "superseded",
+        supersededReason: "re-asked",
+      });
     } finally {
       _setRollBytesForTest(undefined);
     }

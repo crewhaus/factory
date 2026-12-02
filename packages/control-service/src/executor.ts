@@ -184,6 +184,11 @@ export type DelegatedActionContext = {
 /** What a gate is asked to check: the exact revision a verdict binds to. */
 export type GateContext = DelegatedActionContext & {
   readonly bindTo: string;
+  /**
+   * The terms of the rule the pass would charge for this decision. A gate that narrows to
+   * a rule's own terms checks these, never the other live rules'.
+   */
+  readonly terms?: DelegationTerms;
 };
 
 /**
@@ -219,8 +224,16 @@ export type DelegatedAction = {
   readonly requiredGates: readonly GateId[];
   /** The action's scope inside the active ceiling, or `undefined` when it allows none. */
   scopeOf(ceiling: Readonly<Record<string, unknown>>): DelegatedActionScope | undefined;
-  /** Whether a rule's terms, inside the scope, hold this subject. */
-  inScope(terms: DelegationTerms, scope: DelegatedActionScope, subject: DelegationSubject): boolean;
+  /**
+   * Whether a rule's own terms, inside the scope, hold this subject. The pass charges the
+   * first active rule (by id) that holds it.
+   */
+  inScope(
+    terms: DelegationTerms,
+    scope: DelegatedActionScope,
+    subject: DelegationSubject,
+    ctx?: DelegatedActionContext,
+  ): boolean;
   /**
    * The action's one-at-a-time condition, read from the application log. Asked by the
    * pass before a decision is taken, and again at the effect under the application log's

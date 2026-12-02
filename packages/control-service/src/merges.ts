@@ -1,17 +1,20 @@
 /**
  * Delegated merges (#517, #516, #514, module brief 333): the `merge` action a delegation
  * rule may cover, a person's merge and revert of a pull request this harness opened, and
- * the decision RUN-4's outcome sync raises for one.
+ * the decision Home's outcome sync (`trackHarnessOutcomes`) raises for one.
  *
  * - **The decision.** {@link raiseMergeDecisions}, at the end of Home's outcome sync, raises
  *   one `merge` decision (`dec_`, ship class) for a pull request this harness opened, open
  *   and ready for review, whose published head passed the acceptance check, on a binding
  *   the active deployment's ceiling names. Its subject is the work item; its revision is a
- *   digest of `{baseSha, headSha}`. A new base or head asks again in its place; a merge or a
- *   close on the code host ends it. Without a merge ceiling nothing is raised.
+ *   digest of `{base, baseSha, headSha}`. A new base or head asks again in its place; a
+ *   merge or a close on the code host ends it. Without a merge ceiling nothing is raised.
+ *   A pull request whose base or head branch is not the binding's and the item's is never
+ *   decided on.
  * - **The gates**, each fail-closed and bound to that revision: `scope` (this harness's own
- *   pull request, within the ceiling's and every live merge rule's limits, touching no
- *   protected path), `host` (the host says it is clean, with a successful check rollup),
+ *   pull request, within the ceiling's limits and the limits of the rule that covers it,
+ *   touching no protected path, the built-in ones always among them, matched without regard
+ *   to case), `host` (the host says it is clean, with a successful check rollup),
  *   `acceptance` (the acceptance verdict for exactly the published commit), `held_out` (the
  *   declared and held-out checks, run by Home on the merge result in a throwaway export)
  *   and `one_at_a_time` (no earlier merge into the same base still waits for its first
@@ -64,9 +67,12 @@ import {
 } from "@crewhaus/control-records";
 import { rollupConclusion } from "@crewhaus/deployment-controller/approval-gate";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
+import { BUILTIN_PROTECTED_PATHS } from "@crewhaus/ir";
 import {
   type FoldedAttempt,
   type WorkActor,
+  checkSetDigest,
+  heldOutKey,
   readAttempts,
   readOutcomes,
   readWorkspaces,
@@ -179,9 +185,12 @@ export function activeMergeCeiling(harnessDir: string): MergeCeiling | undefined
   return read.state === "present" ? mergeCeilingOf(read.ceiling.raw["merge"]) : undefined;
 }
 
-/** The revision a merge decision binds to: `sha256:` over `{baseSha, headSha}`. */
-export function mergeRevisionOf(baseSha: string, headSha: string): string {
-  return `sha256:${createHash("sha256").update(canonicalJson({ baseSha, headSha }), "utf8").digest("hex")}`;
+/**
+ * The revision a merge decision binds to: `sha256:` over `{base, baseSha, headSha}`, the
+ * base branch's name among them, so a decision is never for another branch.
+ */
+export function mergeRevisionOf(base: string, baseSha: string, headSha: string): string {
+  return `sha256:${createHash("sha256").update(canonicalJson({ base, baseSha, headSha }), "utf8").digest("hex")}`;
 }
 
 /** A duration such as `24h`, in milliseconds. */
@@ -204,6 +213,8 @@ export type MergeItem = {
   readonly wi: string;
   readonly harnessId: string;
   readonly binding: RepositoryBinding;
+  /** The workspace branch the pull request was opened from. */
+  readonly branch: string;
   readonly attempt: FoldedAttempt;
   readonly pr: number;
   /** The commit the publish pushed: the pull request's head as this harness made it. */
@@ -236,11 +247,19 @@ export function mergeItemOf(harnessDir: string, ref: string): MergeItem | undefi
   const ws = readWorkspaces(harnessDir).get(parts.wi);
   const binding = bindingsOf(harnessDir)?.repositories.find((r) => r.name === ws?.binding);
   const attempt = readAttempts(harnessDir).get(parts.wi)?.at(-1);
-  if (binding === undefined || attempt === undefined) return undefined;
+  if (ws === undefined || binding === undefined || attempt === undefined) return undefined;
   if (attempt.state !== "done" || attempt.pr === undefined) return undefined;
   const published = attempt.pushedSha ?? attempt.headSha;
   if (published === undefined) return undefined;
-  return { wi: parts.wi, harnessId: parts.harness, binding, attempt, pr: attempt.pr, published };
+  return {
+    wi: parts.wi,
+    harnessId: parts.harness,
+    binding,
+    branch: ws.branch,
+    attempt,
+    pr: attempt.pr,
+    published,
+  };
 }
 
 /** What the host says now: the pull request and its base's tip. */
@@ -252,6 +271,13 @@ export type HostFacts = {
 
 function isProblem(value: unknown): value is { readonly ok: false; readonly message: string } {
   return typeof value === "object" && value !== null && (value as { ok?: unknown }).ok === false;
+}
+
+/** A host read that found the pull request on another base or head branch than its item's. */
+type Retargeted = { readonly ok: false; readonly message: string; readonly retargeted: true };
+
+function isRetargeted(value: unknown): value is Retargeted {
+  return isProblem(value) && (value as { retargeted?: unknown }).retargeted === true;
 }
 
 /** The ports a test replaces: the clock, the probe, and the engine's own deps. */
@@ -303,18 +329,27 @@ export function homeMergeEngine(harnessDir: string, deps: MergeDeps = {}): Works
 export async function hostFactsOf(
   engine: WorkspaceEngine,
   item: MergeItem,
-): Promise<HostFacts | { readonly ok: false; readonly message: string }> {
+): Promise<HostFacts | { readonly ok: false; readonly message: string } | Retargeted> {
   try {
     const read = await engine.withHost(item.wi, "read", async (c, repo, binding) => {
       const pull = await getPull(c, repo, item.pr);
       if (!pull.ok) return { ok: false as const, message: pull.message };
       if (!("pull" in pull)) return { ok: false as const, message: "no pull request" };
+      // The host merges into the pull request's current base: it is decided on only while
+      // that is the binding's base, from the branch this item published.
+      if (pull.pull.baseRef !== binding.base || pull.pull.headRef !== item.branch) {
+        return {
+          ok: false as const,
+          message: "the pull request is on another branch",
+          retargeted: true as const,
+        };
+      }
       const tip = await branchTip(c, repo, binding.base);
       if (!tip.ok) return { ok: false as const, message: tip.message };
       return {
         pull: pull.pull,
         baseTip: tip.sha,
-        revision: mergeRevisionOf(tip.sha, pull.pull.headSha),
+        revision: mergeRevisionOf(binding.base, tip.sha, pull.pull.headSha),
       };
     });
     return read;
@@ -360,53 +395,50 @@ function mergeShaOf(harnessDir: string, cmd: string, wi: string | undefined): st
 // The live merge rules a change must fit
 // ---------------------------------------------------------------------------
 
-type RuleLimits = {
-  readonly repositories?: readonly string[];
-  readonly maxFiles?: number;
-  readonly maxLines?: number;
-  readonly protectedPaths: readonly string[];
-};
-
-/**
- * The narrowest of every live merge rule's terms: a change must fit each of them. A rule
- * names repositories, limits and extra protected paths in its scope; one that names none
- * narrows nothing.
- */
-function liveRuleLimits(harnessDir: string): RuleLimits {
-  const read = readDelegations(harnessDir);
-  const rows = read.state === "present" ? read.rows : [];
-  let repositories: string[] | undefined;
-  let maxFiles: number | undefined;
-  let maxLines: number | undefined;
-  const protectedPaths: string[] = [];
-  for (const rule of rows) {
-    if (rule.action !== "merge" || !(LIVE_RULE_STATES as readonly string[]).includes(rule.state)) {
-      continue;
-    }
-    const scope = rule.terms.scope ?? {};
-    const repos = strings(scope["repositories"]);
-    if (repos !== undefined) {
-      repositories =
-        repositories === undefined ? [...repos] : repositories.filter((r) => repos.includes(r));
-    }
-    const files = scope["max_files"];
-    if (isPositive(files)) maxFiles = Math.min(maxFiles ?? files, files);
-    const lines = scope["max_lines"];
-    if (isPositive(lines)) maxLines = Math.min(maxLines ?? lines, lines);
-    protectedPaths.push(...(strings(scope["protected_paths"]) ?? []));
-  }
-  return {
-    ...(repositories !== undefined ? { repositories } : {}),
-    ...(maxFiles !== undefined ? { maxFiles } : {}),
-    ...(maxLines !== undefined ? { maxLines } : {}),
-    protectedPaths,
-  };
+/** A rule's scope as a list of strings, a single string being a list of one. */
+function listOf(value: unknown): readonly string[] | undefined {
+  return typeof value === "string" ? [value] : strings(value);
 }
 
-/** Whether a path matches a glob, `**` across directories. */
-function globMatches(glob: string, path: string): boolean {
+/**
+ * Whether one rule's own terms cover a merge item: its `repositories` name the item's
+ * binding (a rule that names none covers every one the ceiling allows), and the published
+ * change fits its `max_files` and `max_lines`. The protected paths it adds are checked by
+ * the scope gate against the host's file list.
+ */
+export function ruleCovers(terms: DelegationTerms, item: MergeItem): boolean {
+  const scope = terms.scope ?? {};
+  const repos = listOf(scope["repositories"]);
+  if (repos !== undefined && !repos.includes(item.binding.name)) return false;
+  const files = scope["max_files"];
+  if (isPositive(files) && (item.attempt.files ?? Number.POSITIVE_INFINITY) > files) return false;
+  const lines = scope["max_lines"];
+  if (isPositive(lines) && (item.attempt.lines ?? Number.POSITIVE_INFINITY) > lines) return false;
+  return true;
+}
+
+/** The terms of every live merge rule. */
+function liveMergeTerms(harnessDir: string): DelegationTerms[] {
+  const read = readDelegations(harnessDir);
+  const rows = read.state === "present" ? read.rows : [];
+  return rows
+    .filter(
+      (rule) =>
+        rule.action === "merge" && (LIVE_RULE_STATES as readonly string[]).includes(rule.state),
+    )
+    .map((rule) => rule.terms);
+}
+
+/**
+ * Whether a path matches a glob, `**` across directories, without regard to case or
+ * Unicode normalisation: on a case-insensitive file system `.CrewHaus/settings.json` is
+ * `.crewhaus/settings.json`. A glob that cannot be compiled matches everything.
+ */
+export function protectedPathMatches(glob: string, path: string): boolean {
   try {
-    return new Bun.Glob(glob).match(path);
+    return new Bun.Glob(glob.normalize("NFC").toLowerCase()).match(
+      path.normalize("NFC").toLowerCase(),
+    );
   } catch {
     return true;
   }
@@ -452,6 +484,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
     if (item === undefined) return { fail: "no_evidence" };
     const engine = engineFor(ctx.harnessDir);
     const facts = await hostFactsOf(engine, item);
+    if (isRetargeted(facts)) return { fail: "stale" };
     if (isProblem(facts)) return { fail: "no_evidence" };
     // The base or the head moved since this decision: its verdicts are for another revision.
     if (facts.revision !== ctx.bindTo) return { fail: "stale" };
@@ -466,20 +499,17 @@ export function createMergeAction(deps: MergeDeps = {}): {
       const ceiling = activeMergeCeiling(ctx.harnessDir);
       const evidence = [`${item.harnessId}/work/${item.wi}`];
       if (ceiling === undefined) return verdict("scope", ctx, "fail", { reason: "no_evidence" });
-      const rules = liveRuleLimits(ctx.harnessDir);
-      const name = item.binding.name;
-      if (
-        !ceiling.repositories.includes(name) ||
-        (rules.repositories !== undefined && !rules.repositories.includes(name))
-      ) {
+      // The rule the pass charges, when it names one; else any live rule that covers it.
+      const covering = (
+        ctx.terms !== undefined ? [ctx.terms] : liveMergeTerms(ctx.harnessDir)
+      ).filter((terms) => ruleCovers(terms, item));
+      if (!ceiling.repositories.includes(item.binding.name) || covering.length === 0) {
         return verdict("scope", ctx, "fail", { reason: "over_limit", evidence });
       }
-      const maxFiles = Math.min(ceiling.maxFiles, rules.maxFiles ?? ceiling.maxFiles);
-      const maxLines = Math.min(ceiling.maxLines, rules.maxLines ?? ceiling.maxLines);
       const { attempt } = item;
       if (
-        (attempt.files ?? Number.POSITIVE_INFINITY) > maxFiles ||
-        (attempt.lines ?? Number.POSITIVE_INFINITY) > maxLines
+        (attempt.files ?? Number.POSITIVE_INFINITY) > ceiling.maxFiles ||
+        (attempt.lines ?? Number.POSITIVE_INFINITY) > ceiling.maxLines
       ) {
         return verdict("scope", ctx, "fail", { reason: "over_limit", evidence });
       }
@@ -494,16 +524,28 @@ export function createMergeAction(deps: MergeDeps = {}): {
       }
       const paths = new Set(files.files.map((f) => f.path));
       const lines = files.files.reduce((n, f) => n + f.additions + f.deletions, 0);
-      if (paths.size > maxFiles || lines > maxLines) {
-        return verdict("scope", ctx, "fail", { reason: "over_limit", evidence });
-      }
-      const globs = [...ceiling.protectedPaths, ...rules.protectedPaths];
-      for (const path of paths) {
-        if (globs.some((g) => globMatches(g, path))) {
-          return verdict("scope", ctx, "fail", { reason: "protected_path", evidence });
+      // The built-in paths always, whatever the record lists, then the ceiling's own.
+      const always = [...BUILTIN_PROTECTED_PATHS, ...ceiling.protectedPaths];
+      let reason: "over_limit" | "protected_path" = "over_limit";
+      for (const terms of covering) {
+        const scope = terms.scope ?? {};
+        const maxFiles = Math.min(
+          ceiling.maxFiles,
+          isPositive(scope["max_files"]) ? scope["max_files"] : ceiling.maxFiles,
+        );
+        const maxLines = Math.min(
+          ceiling.maxLines,
+          isPositive(scope["max_lines"]) ? scope["max_lines"] : ceiling.maxLines,
+        );
+        if (paths.size > maxFiles || lines > maxLines) continue;
+        const globs = [...always, ...(listOf(scope["protected_paths"]) ?? [])];
+        if ([...paths].some((path) => globs.some((g) => protectedPathMatches(g, path)))) {
+          reason = "protected_path";
+          continue;
         }
+        return verdict("scope", ctx, "pass", { evidence });
       }
-      return verdict("scope", ctx, "pass", { evidence });
+      return verdict("scope", ctx, "fail", { reason, evidence });
     },
   };
 
@@ -572,10 +614,20 @@ export function createMergeAction(deps: MergeDeps = {}): {
       const evidence = [`${item.harnessId}/work/${item.wi}`];
       const ceiling = activeMergeCeiling(ctx.harnessDir);
       if (ceiling === undefined) return verdict("held_out", ctx, "fail", { reason: "no_evidence" });
-      const key = `${facts.baseTip}:${facts.pull.headSha}`;
+      // A recorded verdict counts only for exactly the checks that would run now: a check
+      // a new deployment adds runs again on a revision already checked.
+      const checks = [...item.binding.checks, ...ceiling.heldOutChecks];
+      if (checks.length === 0) {
+        return verdict("held_out", ctx, "not-run", { reason: "checks_missing", evidence });
+      }
+      const key = heldOutKey(facts.baseTip, facts.pull.headSha, checkSetDigest(checks));
       const recorded = readWorkspaces(ctx.harnessDir).get(item.wi)?.heldOut.get(key);
-      if (recorded !== undefined) {
-        const passed = recorded.results.length > 0 && recorded.results.every((r) => r.exit === 0);
+      const whole =
+        recorded !== undefined &&
+        recorded.results.length === checks.length &&
+        checks.every((_, k) => recorded.results.some((r) => r.k === k));
+      if (recorded !== undefined && whole) {
+        const passed = recorded.results.every((r) => r.exit === 0);
         return passed
           ? verdict("held_out", ctx, "pass", { evidence })
           : verdict("held_out", ctx, "fail", { reason: "checks_failed", evidence });
@@ -590,7 +642,10 @@ export function createMergeAction(deps: MergeDeps = {}): {
       if (!ran.ok) return verdict("held_out", ctx, "unknown", { reason: "no_evidence", evidence });
       if (ran.outcome === "pass") return verdict("held_out", ctx, "pass", { evidence });
       if (ran.outcome === "not-run") {
-        return verdict("held_out", ctx, "not-run", { reason: "no_evidence", evidence });
+        return verdict("held_out", ctx, "not-run", {
+          reason: ran.why === "no-checks" ? "checks_missing" : "no_evidence",
+          evidence,
+        });
       }
       return verdict("held_out", ctx, "fail", { reason: "checks_failed", evidence });
     },
@@ -712,10 +767,13 @@ export function createMergeAction(deps: MergeDeps = {}): {
         ceiling: ceiling["merge"] as Readonly<Record<string, unknown>>,
       };
     },
-    // A change must fit every live merge rule's terms: the scope gate checks them all, so
-    // any rule that covers merging covers this subject's kind.
-    inScope: (_terms: DelegationTerms, _scope: DelegatedActionScope, subject) =>
-      workRefParts(subject.ref) !== undefined,
+    // A rule holds a subject when its own repositories and size limits cover it: the pass
+    // charges the rule that covers the pull request, and the scope gate checks that rule.
+    inScope: (terms: DelegationTerms, _scope: DelegatedActionScope, subject, ctx) => {
+      if (workRefParts(subject.ref) === undefined || ctx === undefined) return false;
+      const item = mergeItemOf(ctx.harnessDir, subject.ref);
+      return item !== undefined && ruleCovers(terms, item);
+    },
     oneAtATime(log, subject) {
       const plans = plansOf(log);
       const mine = [...plans.entries()].reverse().find(([, p]) => p.ref === subject.ref)?.[1];
@@ -832,8 +890,9 @@ export function createMergeAction(deps: MergeDeps = {}): {
     if (item === undefined) return { state: "rejected", outcome: outcomeOf("not_found") };
     const engine = engineFor(ctx.harnessDir);
     const facts = await hostFactsOf(engine, item);
+    // On another branch, or the base or the head moved since the decision: nothing merges.
+    if (isRetargeted(facts)) return { state: "rejected", outcome: outcomeOf("conflict") };
     if (isProblem(facts)) return { state: "rejected", outcome: outcomeOf("unavailable") };
-    // The base or the head moved since the decision: nothing merges on it.
     if (facts.revision !== row.subject.revision) {
       return { state: "rejected", outcome: outcomeOf("conflict") };
     }
@@ -861,10 +920,15 @@ export function createMergeAction(deps: MergeDeps = {}): {
         // at another SHA. A new head gets a decision of its own.
         return { state: "rejected", outcome: outcomeOf("conflict") };
       case "not-mergeable":
+        // The host would not merge it (a required review, a branch rule): nothing merged,
+        // so the same revision is asked again, and a person or the rule can try once the
+        // host allows it.
+        await reaskSpent(ctx.harnessDir, row.id, ctx.now());
         return { state: "rejected", outcome: outcomeOf("precondition_failed") };
       case "unknown":
         return { state: "unknown", outcome: outcomeOf("unavailable") };
       default:
+        await reaskSpent(ctx.harnessDir, row.id, ctx.now());
         return { state: "failed", outcome: outcomeOf("unavailable") };
     }
   };
@@ -891,6 +955,19 @@ export function createMergeAction(deps: MergeDeps = {}): {
       !memberMayDecide(approvers.projection, row.decidedByPrincipal as string, needed, now)
     ) {
       return { state: "rejected", outcome: outcomeOf("forbidden") };
+    }
+    // The grant is spent only on a merge the host says it can make now: one it would refuse
+    // (a review required, checks not done) leaves the grant for when it can.
+    const item = mergeItemOf(harnessDir, row.subject.ref);
+    if (item === undefined) return { state: "rejected", outcome: outcomeOf("not_found") };
+    const facts = await hostFactsOf(engineFor(harnessDir), item);
+    if (isRetargeted(facts)) return { state: "rejected", outcome: outcomeOf("conflict") };
+    if (isProblem(facts)) return { state: "rejected", outcome: outcomeOf("unavailable") };
+    if (facts.revision !== row.subject.revision) {
+      return { state: "rejected", outcome: outcomeOf("conflict") };
+    }
+    if (facts.pull.mergeableState !== "clean") {
+      return { state: "rejected", outcome: outcomeOf("precondition_failed") };
     }
     const consumed = await casAppend(decisionsLedger(harnessDir), row.id, "granted", {
       ...row,
@@ -927,8 +1004,8 @@ export function createMergeAction(deps: MergeDeps = {}): {
       };
     }
     const revertRef = { kind: "work.revert", ref, observed: String(opened.pr) } as const;
-    // Merged only when the host says it is ready and none of its checks failed: a revert
-    // restores a state that was accepted before, so it runs no held-out checks.
+    // Merged only when the host says it is ready and every one of its checks passed: a
+    // revert restores a state that was accepted before, so it runs no held-out checks.
     let ready = false;
     for (let tries = 0; tries < 3; tries += 1) {
       const read = await engine
@@ -940,14 +1017,17 @@ export function createMergeAction(deps: MergeDeps = {}): {
         })
         .catch(() => undefined);
       const state = read === undefined || isProblem(read) ? undefined : read;
-      if (state?.pull.mergeableState === "clean" && state.rollup !== "failure") {
+      if (state?.pull.mergeableState === "clean" && state.rollup === "success") {
         ready = true;
         break;
       }
+      // The host will not merge it, or one of its checks failed: a person takes it from here.
       if (
         state !== undefined &&
-        state.pull.mergeableState !== undefined &&
-        state.pull.mergeableState !== "unknown"
+        (state.rollup === "failure" ||
+          (state.pull.mergeableState !== undefined &&
+            state.pull.mergeableState !== "unknown" &&
+            state.pull.mergeableState !== "clean"))
       ) {
         break;
       }
@@ -990,8 +1070,23 @@ export function createMergeAction(deps: MergeDeps = {}): {
     return runRevert(ctx, item, mergeSha);
   });
 
-  /** A person's revert of a merged pull request this harness opened: the target is its item. */
+  /**
+   * A person's revert of a merged pull request this harness opened: the target is its item.
+   * A revert writes to the base as a merge does, so its actor holds the higher of the
+   * agreement's ship class and maintainer, checked before anything is written.
+   */
   const personRevert: Executor = async (ctx) => {
+    const approvers: ApproverRead = (ctx.approvers ?? createApproverReader())(ctx.harnessDir);
+    const needed = higherClass(shipDecisionClass(ctx.harnessDir), "maintainer");
+    if (approvers.state === "unreadable") {
+      return { state: "rejected", outcome: outcomeOf("forbidden") };
+    }
+    if (
+      approvers.state === "present" &&
+      !memberMayDecide(approvers.projection, ctx.receipt.actor, needed, ctx.now())
+    ) {
+      return { state: "rejected", outcome: outcomeOf("forbidden") };
+    }
     const item = mergeItemOf(ctx.harnessDir, ctx.receipt.target);
     if (item === undefined) return { state: "rejected", outcome: outcomeOf("not_found") };
     const outcome = readOutcomes(ctx.harnessDir).get(item.wi);
@@ -1042,6 +1137,21 @@ export function createMergeAction(deps: MergeDeps = {}): {
     executors,
     reconcilers: { "work.merge": reconcileMerge, "work.revert": reconcileRevert },
   };
+}
+
+/**
+ * Ask again, at the same revision, for a merge decision whose grant was spent on a merge the
+ * code host did not make: the producer then finds a pending decision for that revision.
+ */
+async function reaskSpent(harnessDir: string, id: string, now: number): Promise<void> {
+  try {
+    const read = readActionDecisions(harnessDir);
+    const row = read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
+    if (row === undefined || row.state !== "consumed") return;
+    await reask(harnessDir, row, "re-asked", row.subject.revision, now);
+  } catch {
+    // The decision stays spent; the next base or head asks again.
+  }
 }
 
 /** The decision a receipt's target names, `<h>/decision/<dec>`. */
@@ -1240,6 +1350,8 @@ export type WorkMergeFacts = {
   /** Why a rule did not merge it yet: the first gate that did not pass, and its reason. */
   readonly notMerged?: { readonly gate: string; readonly reason?: string };
   readonly decision?: string;
+  /** The branch the pull request merges into. */
+  readonly base?: string;
 };
 
 const CODE_TEXT_RE = /^[a-z][a-z0-9_-]{0,47}$/;
@@ -1250,6 +1362,22 @@ const CODE_TEXT_RE = /^[a-z][a-z0-9_-]{0,47}$/;
  * `undefined` when the item has no merge to speak of. Reads records only.
  */
 export function mergeViewOf(
+  harnessDir: string,
+  harnessId: string,
+  wi: string,
+  now: number,
+): WorkMergeFacts | undefined {
+  const ref = `${harnessId}/work/${wi}`;
+  const facts = mergeFactsOf(harnessDir, harnessId, wi, now);
+  if (facts === undefined) return undefined;
+  const base = mergeItemOf(harnessDir, ref)?.binding.base;
+  return base !== undefined && REF_TEXT_RE.test(base) ? { ...facts, base } : facts;
+}
+
+/** A branch name as a reader may be shown it. */
+const REF_TEXT_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+
+function mergeFactsOf(
   harnessDir: string,
   harnessId: string,
   wi: string,

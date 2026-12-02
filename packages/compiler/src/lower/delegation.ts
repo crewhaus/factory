@@ -1,4 +1,8 @@
-import type { IrDelegationCeiling, IrDelegationMerge } from "@crewhaus/ir";
+import {
+  BUILTIN_PROTECTED_PATHS,
+  type IrDelegationCeiling,
+  type IrDelegationMerge,
+} from "@crewhaus/ir";
 
 /** The ceiling's `max_days` when the spec names none. */
 export const DEFAULT_CEILING_DAYS = 30;
@@ -9,22 +13,8 @@ const DEFAULT_WATCH_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_FILES = 20;
 const DEFAULT_MAX_LINES = 800;
 
-/**
- * The paths a delegated merge never touches, whatever the spec adds: CI definitions,
- * ownership files and CrewHaus's own files. A change to any of them waits for a person.
- */
-export const BUILTIN_PROTECTED_PATHS: readonly string[] = Object.freeze([
-  ".github/**",
-  ".gitlab/**",
-  ".gitlab-ci.yml",
-  ".circleci/**",
-  ".buildkite/**",
-  "CODEOWNERS",
-  "**/CODEOWNERS",
-  ".crewhaus/**",
-  "crewhaus.yaml",
-  "crewhaus.yml",
-]);
+/** The paths a delegated merge never touches: one list, shared with the control plane. */
+export { BUILTIN_PROTECTED_PATHS };
 
 /** A path glob as a protected path holds it: relative, plain, never climbing out. */
 const PATH_GLOB_RE = /^[A-Za-z0-9._*?{}[\],!@+=-][A-Za-z0-9._*?/{}[\],!@+=-]{0,199}$/;

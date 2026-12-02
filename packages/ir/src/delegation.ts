@@ -25,3 +25,22 @@ export type IrDelegationMerge = {
   readonly repositories: readonly string[];
   readonly watchMs: number;
 };
+
+/**
+ * The paths a delegated merge never touches, whatever a spec or a rule adds: CI
+ * definitions, ownership files and CrewHaus's own files. The compiler writes them first into
+ * a ceiling's `protectedPaths`, and the control plane checks them again at its own gate, so
+ * a record that lists fewer never narrows them. Matched without regard to case.
+ */
+export const BUILTIN_PROTECTED_PATHS: readonly string[] = Object.freeze([
+  ".github/**",
+  ".gitlab/**",
+  ".gitlab-ci.yml",
+  ".circleci/**",
+  ".buildkite/**",
+  "CODEOWNERS",
+  "**/CODEOWNERS",
+  ".crewhaus/**",
+  "crewhaus.yaml",
+  "crewhaus.yml",
+]);

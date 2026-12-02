@@ -22,6 +22,7 @@ import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync 
 import { isAbsolute, resolve } from "node:path";
 import {
   CORRECTION_SCOPES,
+  type CommandReceipt,
   DECLINE_REASONS,
   type DeclineReason,
   EXIT_FOR_ERROR,
@@ -383,6 +384,41 @@ async function publishVerb(
 }
 
 /**
+ * The first line `work merge|revert` prints for a receipt: what was merged or reverted, or
+ * why not, in words. A revert pull request left open on the code host is named, so a
+ * person can finish it. Pure.
+ */
+export function mergeOutcomeLine(
+  verb: "merge" | "revert",
+  wi: string,
+  receipt: Pick<CommandReceipt, "state" | "effects" | "outcome">,
+): string {
+  const done = receipt.effects?.find((e) => e.kind === `work.${verb}` && e.status === "done");
+  // A revert pull request left open on the code host is named, so a person can finish it.
+  const opened = Number(
+    receipt.effects?.find((e) => e.kind === "work.revert" && e.status === "failed")?.observed,
+  );
+  const code = receipt.outcome?.code;
+  return receipt.state === "succeeded"
+    ? verb === "merge"
+      ? `${wi} merged${done?.observed !== undefined ? ` as ${done.observed.slice(0, 12)}` : ""}`
+      : `${wi} reverted${done?.observed !== undefined ? ` (pull request #${done.observed})` : ""}`
+    : receipt.state === "unknown" || receipt.state === "accepted" || receipt.state === "running"
+      ? `work ${verb}: the code host has not confirmed it yet; it is looked up before anything is tried again`
+      : verb === "revert" && Number.isSafeInteger(opened) && opened > 0
+        ? `work revert: revert pull request #${opened} was opened but couldn't merge; finish it on the code host`
+        : code === "conflict"
+          ? verb === "merge"
+            ? "work merge: not merged: the pull request changed after it was checked; the new commit gets its own decision"
+            : "work revert: not reverted: the revert conflicts with newer work on the base; a person finishes it on the code host"
+          : code === "precondition_failed" && verb === "merge"
+            ? "work merge: not merged: the code host would not merge it; its branch rules or checks are not met"
+            : code === "forbidden"
+              ? `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}: you may not do this on this harness`
+              : `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}${receipt.outcome?.message !== undefined ? `: ${receipt.outcome.message}` : ""}`;
+}
+
+/**
  * `work merge`: a person's merge of a pull request the harness opened. It decides the
  * item's merge decision as this person, then merges at exactly the head that decision is
  * about: two receipts, and a rule that got there first wins. `work revert` opens and
@@ -461,15 +497,7 @@ async function mergeVerb(
         ? EXIT_FOR_ERROR.unavailable
         : EXIT_FOR_ERROR.conflict;
   if (json) return { lines: [JSON.stringify({ receipt }, null, 2)], exitCode };
-  const done = receipt.effects?.find((e) => e.kind === `work.${verb}` && e.status === "done");
-  const first =
-    receipt.state === "succeeded"
-      ? verb === "merge"
-        ? `${wi} merged${done?.observed !== undefined ? ` as ${done.observed.slice(0, 12)}` : ""}`
-        : `${wi} reverted${done?.observed !== undefined ? ` (pull request #${done.observed})` : ""}`
-      : receipt.state === "unknown"
-        ? `work ${verb}: the code host did not confirm it; it is looked up before anything is tried again`
-        : `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}${receipt.outcome?.message !== undefined ? `: ${receipt.outcome.message}` : ""}`;
+  const first = mergeOutcomeLine(verb, wi, receipt);
   return {
     lines: [terminalSafe(first), `  see: crewhaus workspace show ${wi}`, `  receipt ${receipt.id}`],
     exitCode,

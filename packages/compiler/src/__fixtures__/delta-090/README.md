@@ -135,3 +135,11 @@ protected paths first, then each path a binding's `checks` or a `held_out_checks
 `delegation-merge.present.ir.json` pins a cli spec's lowered permissions. No emitter reads the ceiling, so no
 digest moves. On voice, onchain and onchain-game a declared ceiling now says that no delegated action reaches the
 shape (an `accepted-but-unwired` warning), and emits the same files.
+
+**A person's merge and revert are ship commands.** `crewhaus work merge` and `crewhaus work revert` join the
+ship commands a command tool always asks before running, so an agreement over `Bash` or `RunCommand` appends
+four more `alwaysAsk` rules (`Bash(crewhaus work merge)`, `Bash(crewhaus work merge *)` and the same for
+`revert`) after `Bash(crewhaus deploy promote *)`, and its `decisionPolicy` lists them in `ask`.
+`authority.present.ir.json` moves with them, and in `authority.present.digests.json` only `cli-authority`'s
+`agent.ts`, the one spec in that corpus whose tools include Bash. A spec without `permissions.authority` compiles
+to the same bytes.

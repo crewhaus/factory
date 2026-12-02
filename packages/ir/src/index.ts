@@ -2930,6 +2930,7 @@ export type { IrBudgetPeriod } from "./budget-period";
 export type { IrScheduleLane } from "./schedule-lanes";
 // The delegation ceiling (#514). See ./delegation.ts.
 export type { IrDelegationCeiling, IrDelegationMerge } from "./delegation";
+export { BUILTIN_PROTECTED_PATHS } from "./delegation";
 export type {
   IrActionClass,
   IrClassPolicy,

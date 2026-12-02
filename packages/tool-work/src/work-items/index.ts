@@ -36,6 +36,8 @@ export {
   type OutcomeLine,
   type PublishLine,
   type WorkspaceLine,
+  checkSetDigest,
+  heldOutKey,
   outcomesLedger,
   publishLedger,
   readAttempts,

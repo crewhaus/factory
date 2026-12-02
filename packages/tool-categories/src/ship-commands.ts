@@ -20,6 +20,8 @@ export const SHIP_COMMAND_FAMILIES: readonly (readonly string[])[] = Object.free
   Object.freeze(["yarn", "publish"]),
   Object.freeze(["yarn", "npm", "publish"]),
   Object.freeze(["crewhaus", "deploy"]),
+  Object.freeze(["crewhaus", "work", "merge"]),
+  Object.freeze(["crewhaus", "work", "revert"]),
 ]);
 
 const SHIP_PROGRAMS: ReadonlySet<string> = new Set(SHIP_COMMAND_FAMILIES.map((f) => f[0] ?? ""));

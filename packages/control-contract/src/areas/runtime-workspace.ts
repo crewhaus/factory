@@ -129,6 +129,7 @@ export const WORKSPACE_LOG_KEYS = deepFreeze([
   "claim",
   "repaired",
   "mergeTree",
+  "checkSet",
 ] as const);
 
 /** The closed key set of a publish attempt line. */
@@ -294,6 +295,8 @@ export type WorkMergeView = {
   readonly revertPr?: number;
   readonly notMerged?: { readonly gate: string; readonly reason?: string };
   readonly decision?: string;
+  /** The branch the pull request merges into, as the binding names it. */
+  readonly base?: string;
 };
 
 export type WorkspaceAnswer = { readonly workspace: WorkspaceView };

@@ -21,6 +21,7 @@
  */
 
 import { el, statusBadge } from "../dom.js";
+import { confirmAction } from "../ui/dialog.js";
 import { announce } from "../ui/live.js";
 import { createAction } from "../v1.js";
 
@@ -49,6 +50,7 @@ export const DELIVERY_COPY = Object.freeze({
   sandboxFailed: "The checks could not start in the sandbox.",
   technical: "Technical details",
   afterApproval: "Publish after approval",
+  publishAgain: "Publish again",
   needsYou: "Open Needs you",
   hiddenLogs: "Check output is hidden: you can't read this harness's content.",
 });
@@ -68,7 +70,10 @@ export const PUBLISH_REASONS = Object.freeze({
   credential_unavailable: {
     text: "GitHub refused the credential, or none is set for this harness.",
     retry: false,
-    fix: "Set the harness's code host token (tool_config.codehost.token_env) or give it access to the repository, then publish again.",
+    fix: "Set the harness's code host token, or give it access to the repository, then publish again.",
+    // Publishing again is the step after the fix, never a retry that can help before it.
+    againAfterFix: true,
+    technical: "The token is read from the variable named by tool_config.codehost.token_env.",
   },
   not_accepted: { text: "The item is not open.", retry: false },
   already_publishing: { text: "Another publish was running.", retry: true },
@@ -316,6 +321,16 @@ export function publishModel(workspace, item, can, hrn) {
           }
         : null,
     link: sizeDecision ? { href: NEEDS_YOU_ROUTE, text: DELIVERY_COPY.needsYou } : null,
+    // After a fix only a person makes, the publish to run once it is made.
+    again:
+      reason.againAfterFix === true && open
+        ? {
+            label: DELIVERY_COPY.publishAgain,
+            op: "work.publish",
+            twin: publishTwin(wi, hrn),
+            may,
+          }
+        : null,
     next:
       typeof reason.fix === "string"
         ? reason.fix
@@ -349,15 +364,68 @@ const MERGE_REASON_WORDS = Object.freeze({
 /** The words a merge says. */
 export const MERGE_COPY = Object.freeze({
   ready: "Ready to merge",
+  needsDecision: "Needs your decision",
   readyDetail: "Its checks and its acceptance check passed for this exact commit.",
-  merge: "Merge",
+  merge: "Merge…",
+  mergeAnyway: "Merge anyway…",
   revert: "Revert…",
   inspect: "Inspect",
   merged: "Merged.",
-  reverted: "Revert opened.",
+  reverted: "Reverted.",
+  unconfirmed: "GitHub hasn't confirmed it yet. Home checks before anything is tried again.",
+  changed: "The pull request changed after it was checked. The new commit gets its own decision.",
+  hostRefused: "GitHub wouldn't merge it: its branch rules or checks aren't met.",
+  revertConflict:
+    "The revert conflicts with newer work on the base. A person finishes it on GitHub.",
+  revertOpened: (pr) =>
+    `Revert pull request #${pr} was opened but couldn't merge. Finish it on GitHub.`,
+  notAllowed: "You may not do this here.",
   notMerged: (message) => `Not merged: ${message ?? "something went wrong."}`,
   notReverted: (message) => `Not reverted: ${message ?? "something went wrong."}`,
 });
+
+/** A pull request's page on the code host, from the item's own pull request's address. */
+function pullUrlOf(itemPullUrl, pr) {
+  const url = safeUrl(itemPullUrl);
+  return url !== null && Number.isSafeInteger(pr) && /\/pull\/\d+$/.test(url)
+    ? url.replace(/\/pull\/\d+$/, `/pull/${pr}`)
+    : null;
+}
+
+/**
+ * What a merge or revert answered, in words, with a link where there is somewhere to go:
+ * not confirmed yet, the pull request changed, GitHub refused, or a revert pull request
+ * left open. `null` when it succeeded. Pure.
+ */
+export function mergeAnswerWords(op, done, itemPullUrl = null) {
+  const revert = op === "work.revert";
+  if (done?.ok !== true) {
+    const message = typeof done?.error?.message === "string" ? done.error.message : undefined;
+    return { text: revert ? MERGE_COPY.notReverted(message) : MERGE_COPY.notMerged(message) };
+  }
+  const receipt = done.body?.receipt;
+  const state = receipt?.state;
+  if (state === "succeeded") return null;
+  if (state === "unknown" || state === "accepted" || state === "running") {
+    return { text: MERGE_COPY.unconfirmed };
+  }
+  const effects = Array.isArray(receipt?.effects) ? receipt.effects : [];
+  const opened = effects.find((e) => e?.kind === "work.revert" && e?.status === "failed");
+  const openedPr = Number(opened?.observed);
+  if (revert && Number.isSafeInteger(openedPr) && openedPr > 0) {
+    return {
+      text: MERGE_COPY.revertOpened(openedPr),
+      href: pullUrlOf(itemPullUrl, openedPr),
+    };
+  }
+  const code = receipt?.outcome?.code;
+  if (code === "forbidden") return { text: MERGE_COPY.notAllowed };
+  if (code === "conflict") return { text: revert ? MERGE_COPY.revertConflict : MERGE_COPY.changed };
+  if (code === "precondition_failed") {
+    return { text: revert ? MERGE_COPY.notReverted() : MERGE_COPY.hostRefused };
+  }
+  return { text: revert ? MERGE_COPY.notReverted() : MERGE_COPY.notMerged() };
+}
 
 /** `crewhaus work merge` and `crewhaus work revert`, for one item. */
 export function mergeTwin(wi, hrn) {
@@ -389,20 +457,55 @@ export function mergeModel(workspace, item, can, hrn) {
   const how = [typeof merge.method === "string" ? merge.method : null, sha]
     .filter((p) => p !== null)
     .join(", ");
+  const base = typeof merge.base === "string" && merge.base !== "" ? merge.base : "its base branch";
+  const pullUrl = safeUrl(workspace?.outcome?.url);
   const revert = may
-    ? { label: MERGE_COPY.revert, op: "work.revert", twin: revertTwin(wi, hrn) }
+    ? {
+        label: MERGE_COPY.revert,
+        op: "work.revert",
+        twin: revertTwin(wi, hrn),
+        confirm: {
+          title: "Revert this merge",
+          lead: `This opens a pull request that undoes the merge, and merges it into ${base} once its checks pass.`,
+          action: "Revert",
+        },
+      }
     : null;
+  const revertedPr = Number.isSafeInteger(merge.revertPr) ? merge.revertPr : null;
   if (merge.state === "ready") {
     const gate = MERGE_GATE_WORDS[merge.notMerged?.gate];
     const reason = MERGE_REASON_WORDS[merge.notMerged?.reason];
+    const failed = gate !== undefined;
+    const why = failed ? `${gate}${reason !== undefined ? ` (${reason})` : ""}` : null;
     return {
-      word: MERGE_COPY.ready,
-      tone: "info",
-      detail:
-        gate !== undefined
-          ? `Not merged automatically: ${gate}${reason !== undefined ? ` (${reason})` : ""}.`
-          : MERGE_COPY.readyDetail,
-      action: may ? { label: MERGE_COPY.merge, op: "work.merge", twin: mergeTwin(wi, hrn) } : null,
+      word: failed ? MERGE_COPY.needsDecision : MERGE_COPY.ready,
+      tone: failed ? "warn" : "info",
+      detail: failed ? `Not merged automatically: ${why}.` : MERGE_COPY.readyDetail,
+      action: may
+        ? {
+            label: failed ? MERGE_COPY.mergeAnyway : MERGE_COPY.merge,
+            op: "work.merge",
+            twin: mergeTwin(wi, hrn),
+            confirm: {
+              title: failed ? "Merge without a passing check" : "Merge this pull request",
+              lead: failed
+                ? `A check did not pass: ${why}. Merging now merges it into ${base} anyway, at the commit that was checked.`
+                : `This merges it into ${base}, at exactly the commit that was checked.`,
+              action: failed ? "Merge anyway" : "Merge",
+            },
+          }
+        : null,
+      pullUrl,
+    };
+  }
+  // A person's revert that already merged reads as reverted, before the next look at GitHub.
+  if (merge.state === "merged" && revertedPr !== null) {
+    return {
+      word: "Reverted",
+      tone: "warn",
+      detail: `It was reverted (PR #${revertedPr}).`,
+      action: null,
+      pullUrl,
     };
   }
   if (merge.state === "reverted") {
@@ -414,6 +517,7 @@ export function mergeModel(workspace, item, can, hrn) {
           ? `The base's checks failed after the merge, so it was reverted${Number.isSafeInteger(merge.revertPr) ? ` (PR #${merge.revertPr})` : ""}. The merge rule is paused until its owner resumes it.`
           : `It was reverted${Number.isSafeInteger(merge.revertPr) ? ` (PR #${merge.revertPr})` : ""}.`,
       action: null,
+      pullUrl,
     };
   }
   if (merge.state === "revert-failed") {
@@ -422,6 +526,7 @@ export function mergeModel(workspace, item, can, hrn) {
       tone: "bad",
       detail: `The revert${Number.isSafeInteger(merge.revertPr) ? ` (PR #${merge.revertPr})` : ""} could not merge, and the base's checks are failing. Open the revert pull request on GitHub to finish it.`,
       action: null,
+      pullUrl,
     };
   }
   if (merge.by === "rule") {
@@ -434,6 +539,7 @@ export function mergeModel(workspace, item, can, hrn) {
           ? "Merged · the base stayed green."
           : `Merged by your delegation rule${how !== "" ? ` (${how})` : ""}.${until !== null ? ` Watching the base's checks until ${until}.` : ""}`,
       action: merge.watch === "kept" ? null : revert,
+      pullUrl,
     };
   }
   return {
@@ -441,6 +547,7 @@ export function mergeModel(workspace, item, can, hrn) {
     tone: "ok",
     detail: `Merged from Home${how !== "" ? ` (${how})` : ""}.`,
     action: revert,
+    pullUrl,
   };
 }
 
@@ -547,7 +654,10 @@ function foldedProse(summary, text) {
   ]);
 }
 
-/** The merge row: where it stands, and its one action with the command that does it. */
+/**
+ * The merge row: where it stands, and its one action with the command that does it. The
+ * action asks first: a merge or a revert writes to the base.
+ */
 function mergeRow(merge, ref, after) {
   const status = el("p", { class: "muted", role: "status", "aria-live": "polite" });
   const row = el("div", { class: "work-action" }, [
@@ -555,31 +665,40 @@ function mergeRow(merge, ref, after) {
     el("p", { text: merge.detail }),
   ]);
   if (merge.action !== null) {
+    const { action } = merge;
     const button = el("button", {
-      class: merge.action.op === "work.merge" ? "btn btn-primary" : "btn",
+      class: action.op === "work.merge" ? "btn btn-primary" : "btn",
       type: "button",
-      text: merge.action.label,
+      text: action.label,
     });
-    button.addEventListener("click", async () => {
+    const run = async () => {
       button.disabled = true;
-      const done = await createAction(merge.action.op, { params: { ref } }).run({ body: {} });
+      const done = await createAction(action.op, { params: { ref } }).run({ body: {} });
       button.disabled = false;
-      const receipt = done.ok ? done.body?.receipt : undefined;
-      if (receipt?.state === "succeeded") {
-        await after(
-          done,
-          merge.action.op === "work.merge" ? MERGE_COPY.merged : MERGE_COPY.reverted,
-        );
+      const said = mergeAnswerWords(action.op, done, merge.pullUrl ?? null);
+      if (said === null) {
+        await after(done, action.op === "work.merge" ? MERGE_COPY.merged : MERGE_COPY.reverted);
         return;
       }
-      const message = done.ok ? undefined : done.error?.message;
-      status.textContent =
-        merge.action.op === "work.merge"
-          ? MERGE_COPY.notMerged(message)
-          : MERGE_COPY.notReverted(message);
-      announce(status.textContent);
+      status.textContent = said.text;
+      if (typeof said.href === "string") {
+        status.append(
+          " ",
+          el("a", { href: said.href, rel: "noopener noreferrer", text: "Open it on GitHub" }),
+        );
+      }
+      announce(said.text);
+    };
+    button.addEventListener("click", () => {
+      confirmAction({
+        level: "confirm",
+        title: action.confirm.title,
+        lead: action.confirm.lead,
+        action: action.confirm.action,
+        onConfirm: () => run(),
+      });
     });
-    row.append(button, " ", twinLine(merge.action.twin));
+    row.append(button, " ", twinLine(action.twin));
   }
   row.append(status);
   return row;
@@ -656,6 +775,31 @@ export function deliverySections({ delivered, publish, merge = null, workspace, 
           announce(status.textContent);
         });
         row.append(button, " ", twinLine(publish.retry.twin));
+      }
+      if (publish.again !== undefined && publish.again !== null) {
+        // A secondary button, for once the fix above is made; its command either way.
+        if (publish.again.may) {
+          const again = el("button", { class: "btn", type: "button", text: publish.again.label });
+          again.addEventListener("click", async () => {
+            again.disabled = true;
+            const done = await createAction(publish.again.op, { params: { ref } }).run({
+              body: {},
+            });
+            again.disabled = false;
+            const receipt = done.ok ? done.body?.receipt : undefined;
+            if (receipt?.state === "succeeded") {
+              await after(done, DELIVERY_COPY.published);
+              return;
+            }
+            status.textContent =
+              receipt?.state === "unknown"
+                ? DELIVERY_COPY.unconfirmed
+                : DELIVERY_COPY.notPublished(done.ok ? done.body?.problem : done.error?.message);
+            announce(status.textContent);
+          });
+          row.append(again, " ");
+        }
+        row.append(twinLine(publish.again.twin));
       }
       section.append(row, status);
     }

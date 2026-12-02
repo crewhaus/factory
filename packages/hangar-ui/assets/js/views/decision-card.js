@@ -50,6 +50,7 @@ const FALLBACK_WORDS = Object.freeze({
 });
 
 const KIND_WORDS = Object.freeze({
+  "deploy-quorum": "Vote on a deployment",
   merge: "Merge",
   rollout: "Roll out",
   "change-adoption": "Adopt a change",
@@ -124,7 +125,13 @@ export function decisionCardModel(decision, nowMs = Date.now()) {
     door: DOOR_WORDS[text(d.decidedVia) ?? ""] ?? null,
     decidedAt: text(d.decidedAt),
     expect: text(d.bindingDigest),
-    choices: state === "pending" ? ["grant", "deny"] : [],
+    // A deployment's vote is cast on its own item in the inbox, where its version and
+    // environment are shown: this card links there and offers no choice of its own.
+    choices: state === "pending" && kind !== "deploy-quorum" ? ["grant", "deny"] : [],
+    voteHref:
+      kind === "deploy-quorum" && state === "pending" && harness !== null
+        ? `#/home/needs-you?harness=${encodeURIComponent(harness)}&kind=deploy-approval`
+        : null,
   };
 }
 
@@ -245,6 +252,9 @@ export function renderDecisionCard(decision, opts = {}) {
           { class: "inbox-actions" },
           buttons.map((b) => b.button),
         )
+      : null,
+    model.voteHref !== null
+      ? el("p", null, [el("a", { href: model.voteHref, text: "Vote in the inbox" })])
       : null,
     status,
   ]);

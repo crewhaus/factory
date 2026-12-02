@@ -648,6 +648,8 @@ export type DecisionList = ListEnvelope<Decision> & {
   readonly truncatedHarnesses?: readonly string[];
   /** Decisions about people's records left out for this caller: the list is short by them. */
   readonly hidden?: readonly "people"[];
+  /** The harnesses whose decisions record cannot be read: the list is short by theirs. */
+  readonly unreadable?: readonly string[];
 };
 export type RuleList = ListEnvelope<StandingRule>;
 export type CommandList = ListEnvelope<CommandReceipt>;

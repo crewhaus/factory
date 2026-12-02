@@ -50,7 +50,7 @@ export {
   touchedUndetermined,
 } from "./people";
 export { type IoTap, _setIoTapForTest } from "./io";
-export { appendRecord, openRecordFd, readAt, readRecordFile } from "./io";
+export { appendRecord, openRecordFd, readAt, readRecordFile, withControlLock } from "./io";
 export { CHUNK_BYTES } from "./lines";
 export {
   type RetainedSegments,

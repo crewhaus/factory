@@ -1583,7 +1583,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       const holds = (rule: DelegationRuleRow): boolean => {
         if (scope === undefined) return false;
         try {
-          return served.inScope(rule.terms, scope, decision.subject);
+          return served.inScope(rule.terms, scope, decision.subject, ctxOf(dir, now));
         } catch {
           return false;
         }
@@ -1668,6 +1668,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
             bindTo: decision.subject.revision,
             harnessDir: dir,
             now,
+            terms: rule.terms,
           });
           verdicts.push(
             verdict?.gate === gate

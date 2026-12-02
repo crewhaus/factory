@@ -8,18 +8,18 @@
  * that were needed and did not run.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { writeConnectionBindings } from "@crewhaus/control-records";
 import { runGit } from "@crewhaus/tool-git/run";
-import { readAttempts, readWorkspaces } from "../work-items/index";
+import { checkSetDigest, heldOutKey, readAttempts, readWorkspaces } from "../work-items/index";
 import { createWorkspaceTools } from "../workspace-tools";
-import type { GitPort } from "./git";
+import { type GitPort, git } from "./git";
 import { publicHomeLink, publicHomeOrigin } from "./home-link";
 import { overLimitsPort } from "./limits";
 import { mergeComment, revertBody } from "./pr-body";
-import { cloneReader } from "./reader";
+import { cloneReader, rewritesHistory } from "./reader";
 import { type Bench, HARNESS, PERSON, REPO, bench, hostRunner, plainGit } from "./test-helpers";
 
 const open: Bench[] = [];
@@ -97,7 +97,10 @@ describe("held-out checks on the merge result", () => {
           true,
         );
       }
-      expect(readWorkspaces(b.dir).get(p.wi)?.heldOut.get(`${base}:${p.head}`)).toMatchObject({
+      // Recorded for exactly that check list: the declared one, then the held-out one.
+      expect(answer.checkSet).toBe(checkSetDigest([["true"], ["false"]]));
+      const key = heldOutKey(base, p.head, answer.checkSet as string);
+      expect(readWorkspaces(b.dir).get(p.wi)?.heldOut.get(key)).toMatchObject({
         mergeTree: answer.mergeTree,
         results: [
           { k: 0, exit: 0 },
@@ -147,8 +150,83 @@ describe("held-out checks on the merge result", () => {
         extra: [["true"]],
         actor: { by: "sys:executor", via: "system" },
       });
-      expect(answer).toEqual({ ok: true, outcome: "not-run", results: [], why: "no-sandbox" });
+      expect(answer).toMatchObject({
+        ok: true,
+        outcome: "not-run",
+        results: [],
+        why: "no-sandbox",
+      });
       expect(readWorkspaces(b.dir).get(p.wi)?.heldOut.size).toBe(0);
+    },
+    SLOW,
+  );
+
+  test(
+    "with no check to run at all, nothing passes and nothing is recorded",
+    async () => {
+      const b = await fresh();
+      b.bindings = { ...b.bindings, repositories: [b.binding({ checks: [] })] };
+      const p = await published(b);
+      const answer = await p.engine.runHeldOutChecks(p.wi, {
+        baseSha: b.fake.branchSha(REPO, "main") as string,
+        headSha: p.head,
+        extra: [],
+        actor: { by: "sys:executor", via: "system" },
+      });
+      expect(answer).toMatchObject({ ok: true, outcome: "not-run", results: [], why: "no-checks" });
+      expect(readWorkspaces(b.dir).get(p.wi)?.heldOut.size).toBe(0);
+      expect(exportsOf(b)).toEqual([]);
+    },
+    SLOW,
+  );
+
+  test(
+    "replace refs and grafts change nothing a held-out check runs on: every git call turns them off, and a clone holding either is refused",
+    async () => {
+      const b = await fresh();
+      const p = await published(b);
+      const repo = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+      expect(rewritesHistory(repo)).toBe(false);
+      // A replace ref, loose then packed, and a grafts file: each is seen.
+      const ref = join(repo, "refs", "replace", p.head);
+      mkdirSync(join(repo, "refs", "replace"), { recursive: true });
+      writeFileSync(ref, `${p.head}\n`);
+      expect(rewritesHistory(repo)).toBe(true);
+      rmSync(ref);
+      expect(rewritesHistory(repo)).toBe(false);
+      const packed = join(repo, "packed-refs");
+      const before = existsSync(packed) ? readFileSync(packed, "utf8") : "";
+      writeFileSync(packed, `${before}${p.head} refs/replace/${p.head}\n`);
+      expect(rewritesHistory(repo)).toBe(true);
+      writeFileSync(packed, before);
+      mkdirSync(join(repo, "info"), { recursive: true });
+      writeFileSync(join(repo, "info", "grafts"), `${p.head}\n`);
+      expect(rewritesHistory(repo)).toBe(true);
+      const answer = await p.engine.runHeldOutChecks(p.wi, {
+        baseSha: b.fake.branchSha(REPO, "main") as string,
+        headSha: p.head,
+        extra: [["true"]],
+        actor: { by: "sys:executor", via: "system" },
+      });
+      expect(answer).toMatchObject({ ok: false, why: "clone-settings" });
+      rmSync(join(repo, "info", "grafts"));
+      // Every call carries the switches that turn both off.
+      const calls: { args: readonly string[]; env?: Record<string, string> }[] = [];
+      await git(
+        {
+          run: async (args, opts) => {
+            calls.push({ args: [...(opts.configArgs ?? []), ...args], env: opts.env });
+            return { code: 0, stdout: "", stderr: "", timedOut: false } as never;
+          },
+          env: {},
+        },
+        { repoDir: repo, args: ["rev-parse", "HEAD"] },
+      );
+      expect(calls[0]?.args.join(" ")).toContain("core.useReplaceRefs=false");
+      expect(calls[0]?.env).toMatchObject({
+        GIT_NO_REPLACE_OBJECTS: "1",
+        GIT_GRAFT_FILE: "/dev/null",
+      });
     },
     SLOW,
   );
