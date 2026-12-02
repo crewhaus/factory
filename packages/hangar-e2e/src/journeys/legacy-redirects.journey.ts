@@ -42,7 +42,7 @@ function harnessCases(h: SeededHarness): readonly Case[] {
     ["evals", "/quality/results", "Results"],
     ["memory", "/knowledge/memory", "Memory"],
     [`memory/wiki/${h.wikiSlug}`, `/knowledge/wiki/${h.wikiSlug}`, "Wiki article"],
-    ["data", "/quality/datasets", "Datasets"],
+    ["data", "/quality/datasets", "Cases"],
     ["feedback", "/quality/feedback", "Feedback"],
     ["costs", "/setup/budget", "Budget"],
     ["models", "/setup/models", "Models"],

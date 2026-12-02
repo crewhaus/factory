@@ -183,7 +183,8 @@ export async function renderCriteria(root, ctx) {
   const save = el("button", { class: "btn btn-primary", type: "button", text: "Save criteria" });
 
   const showResult = (words, extra = []) => {
-    clear(result).append(el("p", { text: words }), ...extra);
+    // `append` would draw a null as the word "null": only the parts this answer has.
+    clear(result).append(el("p", { text: words }), ...extra.filter((part) => part !== null));
     result.focus();
   };
 

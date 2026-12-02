@@ -21,6 +21,6 @@ export const QUALITY = Object.freeze({
     { id: "feedback", label: "Feedback", describe: "Ratings and comments people left, and what was learned from them.", load: () => import("../views/feedback.js"), render: (m, root, ctx) => m.renderFeedback(root, ctx), rest: true, gate: { shapes: ["cli", "channel", "managed"], why: "this target's schema admits no feedback: block, so the ratings loop — reactions, distill sinks, advice — is not wired here", plain: "This kind of harness does not collect feedback." } },
     { id: "criteria", label: "Criteria", describe: "What a good answer looks like, and how to change it.", load: () => import("../views/quality-criteria.js"), render: (m, root, ctx) => m.renderCriteria(root, ctx) },
     { id: "graders", label: "Graders", describe: "How each criterion is measured, and how far each check agrees with people.", load: () => import("../views/quality-graders.js"), render: (m, root, ctx) => m.renderGraders(root, ctx) },
-    { id: "proof", label: "Proof evidence", describe: "The evidence behind one run's answers, claim by claim.", load: () => import("../views/quality-proof.js"), render: (m, root, ctx) => m.renderProof(root, ctx), capture: ["runId"], deep: true },
+    { id: "proof", label: "Proof evidence", describe: "The evidence behind one run's answers, claim by claim.", load: () => import("../views/quality-proof.js"), render: (m, root, ctx) => m.renderProof(root, ctx), capture: ["runId"] },
   ]),
 });

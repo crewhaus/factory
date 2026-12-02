@@ -108,6 +108,11 @@ describe("the harness grammar", () => {
     expect(parseRoute(`#/h/${ID}/quality/results/run1/s42`)).toEqual(
       harness("quality", "results", { runId: "run1", sampleId: "s42", rest: ["run1", "s42"] }),
     );
+    // One run's proof evidence is still a deep link, captured like a result.
+    const run = "run_01m8tjft2n6v3amca3t62xbngc";
+    expect(parseRoute(`#/h/${ID}/quality/proof/${run}`)).toEqual(
+      harness("quality", "proof", { runId: run, rest: [run] }),
+    );
     expect(parseRoute(`#/h/${ID}/knowledge/wiki/pricing-notes`)).toEqual(
       harness("knowledge", "wiki", { wikiSlug: "pricing-notes", rest: ["pricing-notes"] }),
     );
@@ -185,10 +190,12 @@ describe("ROUTE_TEMPLATES", () => {
     expect(fleetTemplates.length).toBe(22);
     // Setup › Delegations is the twenty-eighth; Work › Work items and an item's page
     // follow, then Setup › Access, then Setup › Authority, then Quality's Criteria,
-    // Graders, Proof evidence and one run's proof evidence.
-    expect(harnessTemplates.length).toBe(36);
+    // Graders and Proof evidence. One run's proof evidence is reached from the Proof
+    // evidence page's own list, so its captured form is not a template of its own.
+    expect(harnessTemplates.length).toBe(35);
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/quality/criteria");
-    expect(ROUTE_TEMPLATES).toContain("#/h/:id/quality/proof/:run");
+    expect(ROUTE_TEMPLATES).toContain("#/h/:id/quality/proof");
+    expect(ROUTE_TEMPLATES).not.toContain("#/h/:id/quality/proof/:run");
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/setup/authority");
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/setup/delegations");
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/work/items");

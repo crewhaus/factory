@@ -91,7 +91,6 @@ export const GATE_EXPECTS: Readonly<Record<string, string>> = {
   "#/h/:id/quality/criteria": 'section[aria-label="Criterion editor"] textarea',
   "#/h/:id/quality/graders": 'section[aria-label="Graders"] .card-title + *',
   "#/h/:id/quality/proof": 'section[aria-label="Proof evidence"] .card-title + *',
-  "#/h/:id/quality/proof/:run": 'section[aria-label="Proof evidence"] .card-title + *',
   "#/h/:id/knowledge": ".section-index a",
   "#/h/:id/knowledge/memory": 'nav[aria-label="memory fabric panels"] [aria-current="true"]',
   "#/h/:id/knowledge/thredz": "#view .tab-body .card .dot-label",

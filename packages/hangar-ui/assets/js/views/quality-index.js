@@ -120,13 +120,16 @@ export async function renderQualityIndex(root, ctx) {
     header.appendChild(el("p", { role: "status", text: m.words }));
     return;
   }
+  // `append` would draw a null as the word "null": only the lines this harness has.
   header.append(
-    el("p", { class: "muted", text: QUALITY_COPY.question }),
-    el("p", { text: m.criteria }),
-    el("p", null, [chip(m.health.tone, m.health.word), " ", m.latest]),
-    m.stale !== null ? el("p", { class: "muted", text: m.stale }) : null,
-    m.proof !== null ? el("p", { class: "muted", text: m.proof }) : null,
-    m.badge !== null ? el("p", null, [chip(m.badge.tone, m.badge.word)]) : null,
+    ...[
+      el("p", { class: "muted", text: QUALITY_COPY.question }),
+      el("p", { text: m.criteria }),
+      el("p", null, [chip(m.health.tone, m.health.word), " ", m.latest]),
+      m.stale !== null ? el("p", { class: "muted", text: m.stale }) : null,
+      m.proof !== null ? el("p", { class: "muted", text: m.proof }) : null,
+      m.badge !== null ? el("p", null, [chip(m.badge.tone, m.badge.word)]) : null,
+    ].filter((line) => line !== null),
   );
   if (m.state === "empty")
     header.appendChild(emptyState(m.note ?? QUALITY_COPY.notMeasured, m.verb));
