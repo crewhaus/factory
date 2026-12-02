@@ -3103,6 +3103,7 @@ figure.chart svg {
 .cli-twins code,
 .quality-change code,
 .quality-moves code,
+.proof-runs a,
 .proof-claims {
   overflow-wrap: anywhere;
   word-break: break-all;
