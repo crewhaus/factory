@@ -11,7 +11,7 @@
 import { copyBtn, el } from "../../dom.js";
 import { announce } from "../../ui/live.js";
 import { call as v1Call } from "../../v1.js";
-import { operationRow, refusalBlock } from "./common.js";
+import { fill, operationRow, refusalBlock } from "./common.js";
 import { refusalWords } from "./models.js";
 
 /** What Play back says while it plays. */
@@ -127,14 +127,14 @@ function printedTimeline(row, run) {
 
 /** Play back over the whole record: the banner, its controls, and the entries, one lit. */
 export async function mountPlayback(host, ctx, onStop) {
-  host.replaceChildren(el("p", { class: "muted", text: "Reading the whole record…" }));
+  fill(host, el("p", { class: "muted", text: "Reading the whole record…" }));
   const [all, row] = await Promise.all([
     loadAllEntries({ harness: ctx.harness, run: ctx.run }),
     operationRow("inspect.timeline"),
   ]);
   if (ctx.signal.aborted) return;
   if (!all.ok) {
-    host.replaceChildren(refusalBlock(refusalWords(all.answer, { what: "this run" })));
+    fill(host, refusalBlock(refusalWords(all.answer, { what: "this run" })));
     return;
   }
   const controls = playbackControls(reducedMotion());
@@ -220,7 +220,8 @@ export async function mountPlayback(host, ctx, onStop) {
   speed.addEventListener("change", () => player.speed(Number(speed.value)));
   const printed = printedTimeline(row, ctx.run);
   ctx.signal.addEventListener("abort", stopTimer, { once: true });
-  host.replaceChildren(
+  fill(
+    host,
     el("p", { class: "it-banner", role: "note", text: PLAYBACK_BANNER }),
     all.complete
       ? null

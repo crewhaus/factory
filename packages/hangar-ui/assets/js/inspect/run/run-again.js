@@ -16,7 +16,7 @@ import { el } from "../../dom.js";
 import { hrefInspect } from "../../router.js";
 import { openDialog } from "../../ui/dialog.js";
 import { createAction as v1CreateAction } from "../../v1.js";
-import { equivalentNodes, helps, operationRow } from "./common.js";
+import { equivalentNodes, fill, helps, operationRow } from "./common.js";
 import { RUN_AGAIN_WORDS, runAgainModel } from "./models.js";
 
 /**
@@ -94,10 +94,7 @@ async function openRunAgain(ctx, opener) {
       ctx.go(hrefInspect(`${ctx.harness}/run/${result.run}`));
       return;
     }
-    status.replaceChildren(
-      el("p", { text: result.words }),
-      ...(result.verb ? [helps(result.verb)] : []),
-    );
+    fill(status, el("p", { text: result.words }), ...(result.verb ? [helps(result.verb)] : []));
   });
 }
 
@@ -112,11 +109,12 @@ export function offerRunAgain(slot, ctx, descriptor) {
       text: "Run again",
       onClick: () => void openRunAgain(ctx, button),
     });
-    slot.replaceChildren(button);
+    fill(slot, button);
     return;
   }
   if (model.reason === null) return;
-  slot.replaceChildren(
+  fill(
+    slot,
     el("span", { class: "muted it-not-offered", text: model.reason }),
     model.verb !== null ? [" ", el("code", { text: model.verb })] : null,
   );

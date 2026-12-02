@@ -11,6 +11,19 @@ import { openDialog } from "../../ui/dialog.js";
 import { discover } from "../../v1.js";
 import { equivalentsFor } from "../equivalents.js";
 
+/**
+ * Replace `node`'s children with `children`, nested arrays flattened and absent ones
+ * (`null`, `undefined`, `false`) left out: `replaceChildren` itself would draw them as
+ * words.
+ */
+export function fill(node, ...children) {
+  node.replaceChildren(
+    ...children
+      .flat(Number.POSITIVE_INFINITY)
+      .filter((c) => c !== null && c !== undefined && c !== false),
+  );
+}
+
 /** How a field is known, as a word beside it (never colour alone). */
 export function badge(word) {
   return el("span", { class: "chip it-badge", text: String(word) });

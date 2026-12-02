@@ -492,9 +492,9 @@ async function drawRuns(content, ref, signal) {
         ]),
       ),
     ),
-    body.truncated === true
-      ? el("p", { class: "muted", text: "Only the newest runs are listed." })
-      : null,
+    ...(body.truncated === true
+      ? [el("p", { class: "muted", text: "Only the newest runs are listed." })]
+      : []),
   );
 }
 

@@ -16,7 +16,7 @@ import { el } from "../../dom.js";
 import { hrefHarness } from "../../router.js";
 import { sectionById, subViewOf } from "../../sections/index.js";
 import { call } from "../../v1.js";
-import { badge, equivalentsButton, helps, refusalBlock, sectionHead } from "./common.js";
+import { badge, equivalentsButton, fill, helps, refusalBlock, sectionHead } from "./common.js";
 import { WHY_ACTION_RE, refusalWords, whySections } from "./models.js";
 
 /** Where a run's proof is opened, when this console has a proof view; else null. */
@@ -125,7 +125,8 @@ function backButton(ctx) {
 export async function mountRunTab(content, ctx) {
   const action = typeof ctx.at === "string" && WHY_ACTION_RE.test(ctx.at) ? ctx.at : null;
   if (action === null) {
-    content.replaceChildren(
+    fill(
+      content,
       el("p", { text: "Choose a step on the Timeline to see why it happened." }),
       el("button", {
         type: "button",
@@ -143,12 +144,13 @@ export async function mountRunTab(content, ctx) {
   if (ctx.signal.aborted) return;
   const back = backButton(ctx);
   if (!answer.ok) {
-    content.replaceChildren(back, refusalBlock(refusalWords(answer, { what: "this step" })));
+    fill(content, back, refusalBlock(refusalWords(answer, { what: "this step" })));
     ctx.heading?.()?.focus();
     return;
   }
   const sections = whySections(answer.body);
-  content.replaceChildren(
+  fill(
+    content,
     back,
     el("p", { class: "muted" }, [
       "Step ",

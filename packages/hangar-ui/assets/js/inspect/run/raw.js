@@ -11,7 +11,7 @@
 
 import { el } from "../../dom.js";
 import { call } from "../../v1.js";
-import { equivalentsButton, gapList, refusalBlock } from "./common.js";
+import { equivalentsButton, fill, gapList, refusalBlock } from "./common.js";
 import { RAW_BANNER, gapLines, rawRows, refusalWords } from "./models.js";
 
 function lineNode(row) {
@@ -41,7 +41,7 @@ export async function mountRunTab(content, ctx) {
   const answer = await read();
   if (ctx.signal.aborted) return;
   if (!answer.ok) {
-    content.replaceChildren(refusalBlock(refusalWords(answer, { what: "this run" })));
+    fill(content, refusalBlock(refusalWords(answer, { what: "this run" })));
     return;
   }
   const list = el("ol", { class: "it-raw" });
@@ -65,7 +65,8 @@ export async function mountRunTab(content, ctx) {
   });
   list.setAttribute("tabindex", "-1");
   list.append(...rawRows(answer.body).map(lineNode));
-  content.replaceChildren(
+  fill(
+    content,
     el("p", { class: "it-banner", role: "note", text: RAW_BANNER }),
     answer.body?.truncated === true
       ? el("p", {

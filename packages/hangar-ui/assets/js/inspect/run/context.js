@@ -13,7 +13,7 @@
 
 import { el } from "../../dom.js";
 import { call } from "../../v1.js";
-import { equivalentsButton, gapList, refusalBlock } from "./common.js";
+import { equivalentsButton, fill, gapList, refusalBlock } from "./common.js";
 import { CONTEXT_CALL_RE, SPAN_RE, contextRows, gapLines, refusalWords } from "./models.js";
 
 /** Which call to read, and which one to open: a number reads that call, a span reads all. */
@@ -62,7 +62,7 @@ export async function mountRunTab(content, ctx) {
   });
   if (ctx.signal.aborted) return;
   if (!answer.ok) {
-    content.replaceChildren(refusalBlock(refusalWords(answer, { what: "this model call" })));
+    fill(content, refusalBlock(refusalWords(answer, { what: "this model call" })));
     return;
   }
   const rows = contextRows(answer.body);
@@ -73,7 +73,8 @@ export async function mountRunTab(content, ctx) {
         ? row.span === target.open.span
         : row.call === target.open.call;
   const nodes = rows.map((row, i) => callNode(row, opens(row, i)));
-  content.replaceChildren(
+  fill(
+    content,
     gapList(gapLines(answer.body?.gaps)),
     rows.length === 0
       ? el("p", { text: "No model call of this run recorded what it was given." })

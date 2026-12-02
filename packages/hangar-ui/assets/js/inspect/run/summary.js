@@ -17,7 +17,7 @@ import { hrefInspect } from "../../router.js";
 import { openDialog } from "../../ui/dialog.js";
 import { call } from "../../v1.js";
 import { saveText } from "../actions.js";
-import { badge, equivalentsButton, gapList, helps, refusalBlock } from "./common.js";
+import { badge, equivalentsButton, fill, gapList, helps, refusalBlock } from "./common.js";
 import { refusalWords, summaryLines, whyActionFor } from "./models.js";
 import { knownAttemptOf, offerRunAgain } from "./run-again.js";
 
@@ -158,14 +158,15 @@ export async function mountSessionSummary(content, ctx) {
   });
   if (ctx.signal.aborted) return;
   if (!answer.ok) {
-    content.replaceChildren(refusalBlock(refusalWords(answer, { what: "this conversation" })));
+    fill(content, refusalBlock(refusalWords(answer, { what: "this conversation" })));
     return;
   }
   const lines = summaryLines(answer.body?.summary, { now: Date.now() });
   const runs = (Array.isArray(answer.body?.sessionRuns) ? answer.body.sessionRuns : []).filter(
     (run) => typeof run === "string",
   );
-  content.replaceChildren(
+  fill(
+    content,
     el("div", { class: "it-summary" }, [
       ...summaryCard(lines, ctx.harness),
       runs.length > 0
@@ -191,7 +192,7 @@ export async function mountRunTab(content, ctx) {
   ]);
   if (ctx.signal.aborted) return;
   if (!answer.ok) {
-    content.replaceChildren(refusalBlock(refusalWords(answer, { what: "this run" })));
+    fill(content, refusalBlock(refusalWords(answer, { what: "this run" })));
     return;
   }
   const lines = summaryLines(answer.body, { now: Date.now() });
@@ -258,7 +259,8 @@ export async function mountRunTab(content, ctx) {
     }),
   );
 
-  content.replaceChildren(
+  fill(
+    content,
     el("div", { class: "it-summary" }, [
       ...summaryCard(lines, ctx.harness, attemptOf),
       el(

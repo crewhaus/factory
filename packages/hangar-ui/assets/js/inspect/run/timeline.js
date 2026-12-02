@@ -29,7 +29,7 @@ import { TERMINAL_RUN_EVENTS } from "../../runview/adapter.js";
 import { openRunStream } from "../../runview/stream.js";
 import { announce } from "../../ui/live.js";
 import { call as v1Call } from "../../v1.js";
-import { badge, equivalentsButton, gapList, refusalBlock } from "./common.js";
+import { badge, equivalentsButton, fill, gapList, refusalBlock } from "./common.js";
 import {
   NO_CONTENT_ACCESS,
   TIMELINE_GROUPS,
@@ -313,7 +313,8 @@ export async function mountRunTab(content, ctx) {
     text: "Play back",
     onClick: () => startPlayback(),
   });
-  content.replaceChildren(
+  fill(
+    content,
     el("div", { class: "it-tools", role: "group", "aria-label": "What to show" }, [fullToggle]),
     el("div", { class: "it-tools", role: "group", "aria-label": "Show only" }, groupButtons),
     el("div", { class: "it-actions" }, [
@@ -461,7 +462,7 @@ export async function mountRunTab(content, ctx) {
     }
     const gaps = gapList(gapLines(s.gaps, s.hidden ? ["no-access"] : []));
     if (gaps !== null && s.empty !== "no-data") lines.push(gaps);
-    notices.replaceChildren(...lines);
+    fill(notices, ...lines);
   }
 
   function draw() {
@@ -473,7 +474,7 @@ export async function mountRunTab(content, ctx) {
       tree.replaceChildren();
       nodes.clear();
       empty.hidden = false;
-      empty.replaceChildren(refusalBlock(refusalWords(s.error, { what: "this run" })));
+      fill(empty, refusalBlock(refusalWords(s.error, { what: "this run" })));
       return;
     }
     const shown = filterEntries(s.entries, groups);
@@ -481,7 +482,8 @@ export async function mountRunTab(content, ctx) {
     const nothing = timelineEmpty(s, shown.length);
     if (nothing !== null) {
       empty.hidden = false;
-      empty.replaceChildren(
+      fill(
+        empty,
         el("p", { text: nothing.text }),
         nothing.offer !== null
           ? el("button", {
@@ -496,7 +498,7 @@ export async function mountRunTab(content, ctx) {
     } else {
       if (empty.contains(document.activeElement)) scroller.focus({ preventScroll: true });
       empty.hidden = true;
-      empty.replaceChildren();
+      fill(empty);
     }
   }
 
