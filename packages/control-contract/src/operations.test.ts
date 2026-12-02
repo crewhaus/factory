@@ -212,7 +212,7 @@ const CORE_ROWS = [
     "/api/v1/runs/{run}/events",
     "h.read",
     "none",
-    "streamQuery",
+    "runStreamQuery",
     "eventFrame",
   ],
   [
@@ -1272,13 +1272,18 @@ describe("the creation area's rows", () => {
 });
 
 describe("a scoped read names its act and its object", () => {
-  test("the run event stream is the one v1 row a scoped token reads, as run.events.read on {run}", () => {
+  test("a run's result and its event stream are the v1 rows a scoped token reads, each on {run}", () => {
     expect(badScopedOperations(OPERATIONS)).toEqual([]);
     const scoped = OPERATIONS.filter((op) => op.scopedAct !== undefined);
-    expect(scoped.map((op) => `${op.id}=${op.scopedAct}`)).toEqual(["runs.events=run.events.read"]);
-    const events = OPERATIONS.find((op) => op.id === "runs.events") as OperationRow;
-    expect(events.ref).toEqual({ kind: "run", param: "run" });
-    expect(events.path.includes(`{${events.ref?.param}}`)).toBe(true);
+    expect(scoped.map((op) => `${op.id}=${op.scopedAct}`)).toEqual([
+      "runs.result=run.result.read",
+      "runs.events=run.events.read",
+    ]);
+    for (const id of ["runs.result", "runs.events"]) {
+      const row = OPERATIONS.find((op) => op.id === id) as OperationRow;
+      expect(row.ref).toEqual({ kind: "run", param: "run" });
+      expect(row.path.includes(`{${row.ref?.param}}`)).toBe(true);
+    }
   });
 
   test("a scoped row that is not a GET, names no object, or names an act not in the list is refused", () => {

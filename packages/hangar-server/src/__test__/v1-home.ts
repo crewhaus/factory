@@ -45,7 +45,7 @@ export type V1Home = {
     name: string,
     role: string,
     opts?: { readOnly?: boolean; scope?: string },
-  ): Promise<{ principal: string; secret: string; credential: string }>;
+  ): Promise<{ principal: string; secret: string; credential: string; grant: string }>;
 };
 
 export async function v1Home(opts: BootOptions = {}): Promise<V1Home> {
@@ -142,6 +142,7 @@ export async function v1Home(opts: BootOptions = {}): Promise<V1Home> {
         principal: granted.result.principal,
         secret: polled.secret,
         credential: polled.token.id,
+        grant: granted.result.grant.id,
       };
     },
   };

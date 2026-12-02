@@ -12,10 +12,16 @@
  *   an operator wake's words, every timeline entry's detail and the request's input are
  *   left out, and the answer says so (`hidden: ["content"]` and a `no-access` gap), never
  *   an empty string in their place.
- * - **One masker.** Before an answer leaves, `beforeMask` takes control and format
- *   characters out of every string and replaces a JSON text's credential-named values;
- *   the router's one exit then scrubs the harness's env values and masks by key name and
- *   token shape. Nothing here masks on its own.
+ * - **One masker.** Nothing here masks on its own: the router's one exit makes every
+ *   answer ready for the masker (`beforeMask` reads every string without its control and
+ *   format characters and replaces credential-named values in JSON text and after a quoted
+ *   credential name), then scrubs the harness's env values and masks by key name and
+ *   token shape.
+ * - **People.** A run marked `people` (its records name a person's) is explained only to a
+ *   caller the people domain releases it to: any other caller is refused every read of it
+ *   (`forbidden`, `people_withheld`, `hidden: ["people"]`), and a session or work item
+ *   view names no session of such a run. The mark is read from all of the run's rows; when
+ *   that cannot be done, the run is read as marked.
  * - **The read model.** `inspect` keeps, per harness, the content-free skeleton of each
  *   run (its session, execution, parent, work item and state); a summary takes a run's
  *   children from it and, when it is caught up, the rows it would read the ledger for. A
@@ -28,6 +34,7 @@ import {
   type ErrorCode,
   INSPECTION_CAPABILITY_KEYS,
   WHY_ACTION_RE,
+  isId,
 } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import {
@@ -37,7 +44,7 @@ import {
   readRecordFile,
   runsLedger,
 } from "@crewhaus/control-records";
-import { type Projection, caughtUpModel } from "@crewhaus/control-service";
+import { type Projection, caughtUpModel, runRefOf } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { readRunLedgerView } from "@crewhaus/harness-supervisor";
 import {
@@ -50,7 +57,6 @@ import {
   type SessionLine,
   type TimelineEntry,
   type TimelinePage,
-  beforeMask,
   childrenFromModel,
   emptyInspectModel,
   foldContext,
@@ -64,14 +70,13 @@ import {
   runsOfWork,
   timelineAll,
 } from "@crewhaus/run-inspect";
-import { REDACTED_VALUE, isCredentialKey } from "@crewhaus/spec-patch";
 import { readHarnessEnvFiles } from "../env-file";
 import type { HomeAreaRuntime } from "./areas";
 import { readCompiledWith } from "./compiler";
 import type { CapabilityProvider, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { harnessOf, liveDirOr409 } from "./resolve";
-import { type RunFound, runOf } from "./runs";
+import { type RunFound, modelMarksOf, peopleWithheld, runOf } from "./runs";
 import { locate as locateWorkItem } from "./work-shared";
 
 /** The most entries an export holds. */
@@ -118,11 +123,11 @@ function refusalError(refusal: InspectRefusal): V1Error {
   });
 }
 
-/** An answer as it leaves: made ready for the router's one masker, with the harness to scrub. */
+/** An answer as it leaves, for the router's one masker, with the harness to scrub. */
 function answer(dir: string, view: unknown, headers?: Readonly<Record<string, string>>) {
   return {
     status: 200,
-    body: beforeMask(view, { isSecretName: isCredentialKey, redacted: REDACTED_VALUE }),
+    body: view,
     scrubDir: dir,
     ...(headers !== undefined ? { headers } : {}),
   };
@@ -170,7 +175,34 @@ function located(ctx: V1Context): {
 } {
   const found = runOf(ctx);
   const dir = liveDirOr409(found.entry);
+  if (peopleWithheld(ctx, found, found.runId)) throw peopleRefused();
   return { found, dir, content: ctx.access.canReadContent(found.entry.id) };
+}
+
+/** The refusal for a run whose records name a person's, to a caller they are not released to. */
+function peopleRefused(): V1Error {
+  return new V1Error({
+    status: 403,
+    code: "forbidden",
+    reason: "people_withheld",
+    message: "This run read a person's records, and they are not released to you.",
+    details: { hidden: ["people"] },
+  });
+}
+
+/**
+ * Which of a harness's runs this caller may see the sessions of: a run marked `people` (or
+ * one whose marks cannot be read) only when the people domain releases it.
+ */
+function sessionShownOf(
+  ctx: V1Context,
+  entry: HangarHarnessEntry,
+  dir: string,
+): (run: string) => boolean {
+  const marks = modelMarksOf(ctx.deps, entry.id, dir);
+  return (run) =>
+    (marks(run) ?? "people") !== "people" ||
+    ctx.access.peopleAllowed({ ref: runRefOf(entry.id, run), sensitivity: "people" });
 }
 
 const NO_ACCESS: InspectGap = { reason: "no-access" };
@@ -240,7 +272,14 @@ const summary: V1Handler = async (ctx) => {
             const session = model.runs[run]?.session;
             return { run, ...(session !== undefined ? { session } : {}), via: "row" as const };
           });
-  const withChildren: InspectSummary = { ...view, children: [...view.children, ...extra] };
+  // A child marked `people` is named without its session unless it is released.
+  const shown = sessionShownOf(ctx, found.entry, dir);
+  const children = [...view.children, ...extra].map((child) => {
+    if (child.session === undefined || shown(child.run)) return child;
+    const { session: _session, ...rest } = child;
+    return rest;
+  });
+  const withChildren: InspectSummary = { ...view, children };
   return answer(dir, summaryShown(withChildren, content));
 };
 
@@ -322,7 +361,8 @@ const request: V1Handler = async (ctx) => {
   // The row it entered with: a queued row names the receipt that queued it.
   const queued = found.rows.find((row) => row["state"] === "queued");
   const cmd = queued?.["cmd"];
-  if (typeof cmd !== "string") {
+  // Only a command id is looked up or named: anything else in the row is not one.
+  if (typeof cmd !== "string" || !isId("cmd", cmd)) {
     return answer(dir, {
       present: false,
       note: "This run was not started through the API, so there is no request to show.",
@@ -458,6 +498,9 @@ const session: V1Handler = async (ctx) => {
   const dir = liveDirOr409(entry);
   const content = ctx.access.canReadContent(entry.id);
   const loaded = load(dir, String(ctx.params["sess"]), ctx);
+  // A session one of whose runs is marked `people` is explained only to whom it is released.
+  const shown = sessionShownOf(ctx, entry, dir);
+  if (!loaded.sessionRuns.every(shown)) throw peopleRefused();
   return answer(dir, {
     summary: summaryShown(foldSummary(loaded), content),
     sessionRuns: loaded.sessionRuns,
@@ -491,6 +534,7 @@ function workRunsScanned(dir: string, wi: string): { runs: WorkRun[]; truncated:
       seg: 0,
       off: i,
       record,
+      digest: "",
       after: { seg: 0, off: i + 1, tail: "" },
     }))
     .reduce(foldInspectModel, emptyInspectModel());
@@ -508,8 +552,15 @@ const work: V1Handler = async (ctx) => {
     model !== undefined
       ? { runs: workRunsOf(model, found.wi), truncated: false }
       : workRunsScanned(found.dir, found.wi);
+  // A run marked `people` is listed without its session unless it is released.
+  const shown = sessionShownOf(ctx, found.entry, found.dir);
+  const runs = read.runs.map((run) => {
+    if (run["session"] === undefined || shown(run.run)) return run;
+    const { session: _session, ...rest } = run;
+    return rest as WorkRun;
+  });
   return answer(found.dir, {
-    runs: read.runs,
+    runs,
     ...(read.truncated ? { truncated: true } : {}),
     ...(read.runs.length === 0
       ? {

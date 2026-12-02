@@ -23,7 +23,12 @@ export function refuse(code: ErrorCode, message: string): ControlRefusal {
 /** The closed codes an outcome may carry: the error codes, plus two the core settles. */
 export type OutcomeCode = ErrorCode | "interrupted" | "cancelled";
 
-export type Outcome = { readonly code: OutcomeCode; readonly message: string };
+export type Outcome = {
+  readonly code: OutcomeCode;
+  readonly message: string;
+  /** For a `forbidden` outcome: the permission the actor no longer holds, when one is named. */
+  readonly needs?: string;
+};
 
 /** One sentence per error code, for a receipt that was refused or failed after acceptance. */
 export const OUTCOME_MESSAGES: Readonly<Record<ErrorCode, string>> = Object.freeze({

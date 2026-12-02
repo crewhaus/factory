@@ -10,6 +10,7 @@ export const COMPILER_FEATURE_KEYS = [
   "features.provability.protected",
   "features.judge.protected",
   "features.schedule",
+  "features.schedule.catch_up",
   "features.branchingFactor",
   "features.cf_worker.public_chat",
   "features.budget",

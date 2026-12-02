@@ -1,3 +1,17 @@
+import type { AccessHarness } from "@crewhaus/access-control";
+import { refreshApproverProjections } from "@crewhaus/access-control";
+import {
+  CORE_PROJECTIONS,
+  type ControlService,
+  type HomeProjection,
+  type Projection,
+  commandsLedgerOf,
+  endExpiredRules,
+  expireIdempotencyClaims,
+  projectOnce,
+  workspaceCommandsLedger,
+} from "@crewhaus/control-service";
+import type { AdvisorItem } from "@crewhaus/harness-advice/advisor";
 /**
  * The core's sweeps: what Home's tick keeps true while Home runs, in a window or as the
  * installed service. Each runs under its own system principal (`scheduler-host.ts`), and
@@ -14,19 +28,7 @@
  *
  * Each step of `reconcile` is isolated: one that throws is warned about and the next runs.
  */
-import type { AccessHarness } from "@crewhaus/access-control";
-import { refreshApproverProjections } from "@crewhaus/access-control";
-import {
-  CORE_PROJECTIONS,
-  type ControlService,
-  type Projection,
-  commandsLedgerOf,
-  endExpiredRules,
-  expireIdempotencyClaims,
-  projectOnce,
-  workspaceCommandsLedger,
-} from "@crewhaus/control-service";
-import type { AdvisorItem } from "@crewhaus/harness-advice/advisor";
+import type { HostFacts } from "@crewhaus/harness-supervisor";
 import { sweepInboundRecords } from "./ingress";
 import type { Sweep } from "./scheduler-host";
 
@@ -59,6 +61,8 @@ export type HomePorts = {
   notificationsTick(): void;
   /** The projections the projector keeps; the core's when absent. */
   readonly projections?: readonly Projection<unknown>[];
+  /** Home's own projections the projector keeps (its plugin events); none when absent. */
+  readonly homeProjections?: readonly HomeProjection<unknown>[];
   /**
    * One harness's open Advisor findings, gathered as its Advisor feed gathers them (a
    * preflight among them). Only the attention sweep calls it; no read does. Absent: no
@@ -67,6 +71,22 @@ export type HomePorts = {
   advisorItems?(harness: { readonly id: string; readonly dir: string }): Promise<
     readonly AdvisorItem[]
   >;
+  /**
+   * Retry an interrupted run once, as the person who queued it: `started` when a run
+   * started, `refused` when they no longer hold `h.run.submit` (the run's one retry is then
+   * claimed as skipped), `skipped` otherwise. Absent: no run is retried on its own.
+   */
+  retryOnce?(
+    harness: { readonly id: string; readonly dir: string },
+    run: { readonly runId: string; readonly by: string; readonly credential?: string },
+  ): Promise<"started" | "refused" | "skipped">;
+  /** This computer's facts, probed now (`readHostFacts`). Absent: Home does not probe. */
+  hostFacts?(): HostFacts;
+  /** Give up the place a start holds for a queued run (its pending job). */
+  stopRunJob?(
+    harness: { readonly id: string; readonly dir: string },
+    runId: string,
+  ): Promise<boolean>;
 };
 
 /** Run one step, warning on a throw so the next step still runs. */
@@ -162,6 +182,7 @@ const projector: Sweep<HomePorts> = {
       hangarRoot: home.hangarRoot,
       harnesses: home.liveHarnesses(),
       projections: home.projections ?? CORE_PROJECTIONS,
+      ...(home.homeProjections !== undefined ? { homeProjections: home.homeProjections } : {}),
       now,
     });
     for (const failure of report.failed) {

@@ -2,7 +2,8 @@
  * The runtime area (#516, #514, #513, module brief 333): where a harness's work comes from,
  * how it runs and what it may spend. The module composes one half per file, so each half
  * lands on its own lines: `./runtime-work.ts` holds work items, `./runtime-workspace.ts`
- * their delivery as pull requests, and `./runtime-budget.ts` spending periods.
+ * their delivery as pull requests, `./runtime-budget.ts` spending periods, and
+ * `./runtime-recovery.ts` interrupted and missed work and where a harness runs.
  */
 import {
   BUDGET_CAPABILITY_KEYS,
@@ -12,6 +13,13 @@ import {
   BUDGET_PERMISSIONS,
   BUDGET_REASON_CODES,
 } from "./runtime-budget.js";
+import {
+  RECOVERY_CAPABILITY_KEYS,
+  RECOVERY_COMMAND_KINDS,
+  RECOVERY_EVENT_FAMILIES,
+  RECOVERY_OPERATIONS,
+  RECOVERY_REASON_CODES,
+} from "./runtime-recovery.js";
 import {
   WORK_CAPABILITY_KEYS,
   WORK_COMMAND_KINDS,
@@ -40,6 +48,8 @@ export const RUNTIME_MODULE = {
     ...WORKSPACE_OPERATIONS,
 
     ...BUDGET_OPERATIONS,
+
+    ...RECOVERY_OPERATIONS,
   ],
   refKinds: [],
   eventFamilies: [
@@ -48,6 +58,8 @@ export const RUNTIME_MODULE = {
     ...WORKSPACE_EVENT_FAMILIES,
 
     ...BUDGET_EVENT_FAMILIES,
+
+    ...RECOVERY_EVENT_FAMILIES,
   ],
   machines: {
     ...WORK_MACHINES,
@@ -60,6 +72,8 @@ export const RUNTIME_MODULE = {
     ...WORKSPACE_COMMAND_KINDS,
 
     ...BUDGET_COMMAND_KINDS,
+
+    ...RECOVERY_COMMAND_KINDS,
   ],
   permissions: [...BUDGET_PERMISSIONS],
   reasonCodes: {
@@ -68,6 +82,8 @@ export const RUNTIME_MODULE = {
     ...WORKSPACE_REASON_CODES,
 
     ...BUDGET_REASON_CODES,
+
+    ...RECOVERY_REASON_CODES,
   },
   capabilityKeys: [
     ...WORK_CAPABILITY_KEYS,
@@ -75,6 +91,8 @@ export const RUNTIME_MODULE = {
     ...WORKSPACE_CAPABILITY_KEYS,
 
     ...BUDGET_CAPABILITY_KEYS,
+
+    ...RECOVERY_CAPABILITY_KEYS,
   ],
   rawExclusions: [
     ...WORK_RAW_EXCLUSIONS,

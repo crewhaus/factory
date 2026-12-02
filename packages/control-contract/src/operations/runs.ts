@@ -87,6 +87,8 @@ export const RUN_OPERATIONS = [
     cliTwin: null,
     noTwinReason: RUNS_RESULT_VERB,
     qualifiers: [],
+    scopedAct: "run.result.read",
+    ref: { kind: "run", param: "run" },
   },
   {
     ...READ,
@@ -94,7 +96,7 @@ export const RUN_OPERATIONS = [
     method: "GET",
     path: "/api/v1/runs/{run}/events",
     permission: "h.read",
-    request: "streamQuery",
+    request: "runStreamQuery",
     response: "eventFrame",
     stream: "sse",
     cliTwin: null,

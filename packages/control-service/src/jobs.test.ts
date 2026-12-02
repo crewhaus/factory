@@ -602,6 +602,10 @@ describe("a job that carries a command starts only while its submitter may still
     expect(jobRowsOf(s, second.jobId).at(-1)?.["state"]).toBe("cancelled");
     expect(statesOf(s, second.receiptId)).toEqual(["accepted", "rejected"]);
     expect(stateOf(s, second.receiptId)?.outcome?.code).toBe("forbidden");
+    // The receipt names the permission that was lost.
+    expect((stateOf(s, second.receiptId)?.outcome as { needs?: string } | undefined)?.needs).toBe(
+      "h.deploy",
+    );
     expect(s.authority.calls).toEqual([
       [MEMBER, "h.job.run", HRN, CRD],
       [MEMBER, "h.deploy", HRN, CRD],

@@ -18,7 +18,14 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CAPABILITY_NAMES, mintRunId } from "@crewhaus/control-contract";
-import { type OperatorRead, createOperatorReader, intakeRoot } from "@crewhaus/control-records";
+import {
+  type OperatorRead,
+  append,
+  controlPaths,
+  createOperatorReader,
+  intakeRoot,
+  runsLedger,
+} from "@crewhaus/control-records";
 import {
   type RunContext,
   activeRunCount,
@@ -1028,6 +1035,55 @@ describe("a lane's run scope", () => {
       lane: "schedule:discovery",
       synthetic: true,
     });
+  });
+});
+
+describe("a schedule lane's catch-up and its last tick", () => {
+  test("a wake that caught up carries its count on the run's trigger; a plain tick does not", async () => {
+    const seen: RunContext[] = [];
+    const { plane } = harness();
+    const lane = plane.lane({
+      lane: "schedule",
+      cadence: 'cron "0 14 * * *" UTC',
+      run: async () => {
+        seen.push(createRunContext());
+      },
+    });
+    await lane.tick({ catchUp: { missed: 2 } });
+    await lane.tick();
+    expect(seen[0]?.trigger).toEqual({
+      kind: "schedule",
+      lane: "schedule",
+      catchUp: { missed: 2 },
+    });
+    expect(seen[1]?.trigger).toEqual({ kind: "schedule", lane: "schedule" });
+  });
+
+  test("the last tick is the newest run row with that lane's trigger, read and never written", () => {
+    const { plane } = harness();
+    expect(plane.lastTickAt("schedule")).toBeUndefined();
+    const ledger = runsLedger(tmp);
+    const row = (lane: string, at: string) =>
+      append(ledger, {
+        id: mintRunId(),
+        state: "succeeded",
+        at,
+        trigger: { kind: "schedule", lane },
+      });
+    row("schedule", "2026-11-24T14:00:00.000Z");
+    row("schedule:other", "2026-11-25T09:00:00.000Z");
+    row("schedule", "2026-11-25T14:00:00.000Z");
+    row("schedule:other", "2026-11-26T09:00:00.000Z");
+    const dir = join(tmp, controlPaths(tmp).runsDir);
+    const snapshot = () =>
+      readdirSync(dir)
+        .sort()
+        .map((name) => `${name}:${readFileSync(join(dir, name), "utf8")}`);
+    const before = snapshot();
+    expect(plane.lastTickAt("schedule")).toBe(Date.parse("2026-11-25T14:00:00.000Z"));
+    expect(plane.lastTickAt("schedule:other")).toBe(Date.parse("2026-11-26T09:00:00.000Z"));
+    expect(plane.lastTickAt("heartbeat")).toBeUndefined();
+    expect(snapshot()).toEqual(before);
   });
 });
 

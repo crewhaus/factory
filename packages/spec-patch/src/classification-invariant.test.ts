@@ -386,6 +386,11 @@ describe("the owner-keys table — every leaf under a row is human-owned", () =>
       // The object form's leaves, and the list form's (under an array index).
       expect(paths.some((path) => path === "schedule.cron")).toBe(true);
       expect(paths.some((path) => path !== "schedule.name" && path.endsWith(".name"))).toBe(true);
+      // catch_up is the schedule row's, so a human owns it in both forms.
+      expect(paths.some((path) => path === "schedule.catch_up")).toBe(true);
+      expect(paths.some((path) => path !== "schedule.catch_up" && path.endsWith(".catch_up"))).toBe(
+        true,
+      );
     }
   });
 

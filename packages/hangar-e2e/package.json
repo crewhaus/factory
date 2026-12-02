@@ -7,9 +7,11 @@
   "scripts": {
     "test": "bun test src/unit",
     "test:browser": "bun test ./src/journeys/suite.ts",
-    "bench": "bun src/perf/bench.ts"
+    "bench": "bun src/perf/bench.ts",
+    "host-smoke": "bun src/host-smoke.ts"
   },
   "devDependencies": {
+    "@crewhaus/access-control": "workspace:*",
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/hangar-server": "workspace:*",

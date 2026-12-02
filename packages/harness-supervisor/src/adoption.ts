@@ -24,9 +24,10 @@
 import { existsSync } from "node:fs";
 import { type ProcessOps, argvMatchesCommandLine, startTimesMatch } from "./process-ops";
 import {
+  RUN_LEDGER_READ_MAX_BYTES,
   clearRunfile,
   patchRunLedger,
-  readRunLedger,
+  readRunLedgerView,
   readRunfile,
   runCursorPath,
   runEventsPath,
@@ -66,6 +67,11 @@ export type VerifyOptions = {
   /** The argv the runfile's fingerprint was built from, when the caller has
    *  it; enables the command-line check against the live process. */
   readonly expectedArgv?: readonly string[];
+  /**
+   * The run ledger's row for this run could not be read (it is older than the part of
+   * the ledger one read takes): its argv is unknown, so a live verdict is unverified.
+   */
+  readonly ledgerRowUnread?: boolean;
 };
 
 /** Verify one runfile against the running system. Pure with respect to the
@@ -112,6 +118,7 @@ export function verifyRunfile(
     };
   }
   const commandLine = ops.commandLine(runfile.pid);
+  if (options.expectedArgv === undefined && options.ledgerRowUnread === true) verified = false;
   if (options.expectedArgv !== undefined) {
     if (commandLine === undefined) {
       verified = false;
@@ -133,6 +140,24 @@ export function verifyRunfile(
   };
 }
 
+/**
+ * The argv the run ledger records for a run, and whether its row could not be read: a
+ * ledger larger than one read takes holds rows older than the read, and a run whose row is
+ * among them has an argv nobody can check here.
+ */
+function ledgerArgvOf(
+  harnessDir: string,
+  runId: string,
+  maxBytes: number | undefined,
+): { readonly argv?: readonly string[]; readonly unread: boolean } {
+  const view = readRunLedgerView(harnessDir, maxBytes ?? RUN_LEDGER_READ_MAX_BYTES);
+  // A row in view without its command line (a later partial row) leaves the line unread
+  // when the read was capped: the row that names it may sit before the window.
+  const row = view.entries.find((e) => e.runId === runId);
+  if (row?.argv !== undefined) return { argv: row.argv, unread: false };
+  return { unread: view.truncated };
+}
+
 export type RunfileObservation =
   | { readonly state: "none" }
   | { readonly state: "live"; readonly runfile: DaemonRunfile; readonly verdict: LivenessVerdict }
@@ -150,14 +175,15 @@ export type RunfileObservation =
 export function observeRunfile(
   harnessDir: string,
   ops: ProcessOps,
-  options: { readonly toleranceMs?: number } = {},
+  options: { readonly toleranceMs?: number; readonly ledgerReadMaxBytes?: number } = {},
 ): RunfileObservation {
   const runfile = readRunfile(harnessDir);
   if (runfile === undefined) return { state: "none" };
-  const ledgerArgv = readRunLedger(harnessDir).find((e) => e.runId === runfile.runId)?.argv;
+  const ledger = ledgerArgvOf(harnessDir, runfile.runId, options.ledgerReadMaxBytes);
   const verdict = verifyRunfile(runfile, ops, {
     ...(options.toleranceMs !== undefined ? { toleranceMs: options.toleranceMs } : {}),
-    ...(ledgerArgv !== undefined ? { expectedArgv: ledgerArgv } : {}),
+    ...(ledger.argv !== undefined ? { expectedArgv: ledger.argv } : {}),
+    ...(ledger.unread ? { ledgerRowUnread: true } : {}),
   });
   return verdict.live
     ? { state: "live", runfile, verdict }
@@ -195,6 +221,8 @@ export type AdoptOptions = {
   /** Remove the runfile and close the ledger entry when the runfile is
    *  stale. Default true: leaving it behind would block the next start. */
   readonly clearStale?: boolean;
+  /** How much of the run ledger is read for the run's argv; default {@link RUN_LEDGER_READ_MAX_BYTES}. */
+  readonly ledgerReadMaxBytes?: number;
 };
 
 /**
@@ -215,14 +243,18 @@ export function adoptRunning(harnessDir: string, options: AdoptOptions): Adoptio
   // The runfile stores a fingerprint, not the argv — but the ledger entry
   // for the same runId stores the argv verbatim, so the command-line check
   // against the live process needs no cooperation from the caller.
-  const ledgerArgv =
-    options.expectedArgv ?? readRunLedger(harnessDir).find((e) => e.runId === runfile.runId)?.argv;
+  // A run whose ledger row is older than the read is live but unverified.
+  const ledger =
+    options.expectedArgv !== undefined
+      ? { argv: options.expectedArgv, unread: false }
+      : ledgerArgvOf(harnessDir, runfile.runId, options.ledgerReadMaxBytes);
   const verdict = verifyRunfile(runfile, options.ops, {
     ...(options.toleranceMs !== undefined ? { toleranceMs: options.toleranceMs } : {}),
     ...(options.expectedFingerprint !== undefined
       ? { expectedFingerprint: options.expectedFingerprint }
       : {}),
-    ...(ledgerArgv !== undefined ? { expectedArgv: ledgerArgv } : {}),
+    ...(ledger.argv !== undefined ? { expectedArgv: ledger.argv } : {}),
+    ...(ledger.unread ? { ledgerRowUnread: true } : {}),
   });
   const logFile = runLogPath(harnessDir, runfile.runId);
 

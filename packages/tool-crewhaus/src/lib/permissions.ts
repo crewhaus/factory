@@ -28,11 +28,14 @@
  */
 
 import { isOutwardName } from "@crewhaus/tool-builder";
-import { legacyMcpToolName } from "@crewhaus/tool-catalog";
 import {
+  type CompiledPattern,
   type PermissionRuleList,
   type PermissionRuleProblem,
+  RULE_PROBLEM_LIMITS,
   type RuleToolDescriptor,
+  compilePattern,
+  matchesToolName,
   mcpServersReachedBy,
   permissionRuleProblems,
 } from "@crewhaus/tool-permission-matcher";
@@ -90,6 +93,14 @@ export type ToolPermission = {
    * declared) was available.
    */
   readonly flagsFrom: "builtin" | "name";
+  /**
+   * Present, and true, when the rule that decides this tool sits at or after
+   * the rule where the bounded rule checks stopped (a `rule-not-checked`
+   * entry in `ruleProblems`): that rule was not checked and may be one that
+   * can never fire, so the decision is not verified. Absent for a decision
+   * that rests on an earlier rule or on the mode's fallback.
+   */
+  readonly unverified?: true;
 };
 
 export type PermissionFinding = {
@@ -171,74 +182,38 @@ export function splitPattern(
 }
 
 /**
- * Compile a tool-name glob to a regex, mirroring `globToRegex` in
- * `@crewhaus/tool-permission-matcher` for the tool-name half of a pattern.
- *
- * Three wildcards, as there: `**` is any run of characters, `*` is any run
- * that is not `/`, `?` is one such character. A BACKSLASH is the escape
- * lead-in — `\*` matches a literal asterisk — which the matcher supports and
- * `escapeGlobLiteral` emits; treating it as an ordinary literal here (the
- * previous behaviour) made `Web\*Fetch` compile to a regex demanding an
- * actual backslash in the tool name, so this module and the engine disagreed
- * about which tools a rule covers. Tool names contain no separators, so the
- * matcher's path-aware `**` cases collapse to a plain `.*`.
- *
- * Runs of `*` are folded to ONE `.*`: `.*.*.*.*a` and `.*a` accept the same
- * strings, but the first backtracks exponentially against a name that has no
- * `a` in it, and both the pattern and the tool name come from a spec.
+ * A rule's pattern compiled by the runtime matcher (`compilePattern` in
+ * `@crewhaus/tool-permission-matcher`), or `undefined` when it is malformed
+ * and the matcher would throw on it. Its tool half is the matcher's own
+ * automaton, so this module and the engine agree on which tools a rule
+ * names, escapes (`Web\*Fetch`) and wildcards included, and a match does
+ * work that grows with the pattern and the name.
  */
-export function compileToolGlob(glob: string): RegExp {
-  let re = "";
-  let i = 0;
-  let lastWasAnyRun = false;
-  const anyRun = (): void => {
-    if (!lastWasAnyRun) re += ".*";
-    lastWasAnyRun = true;
-  };
-  while (i < glob.length) {
-    const ch = glob[i] as string;
-    if (ch === "\\" && i + 1 < glob.length) {
-      // Escape lead-in: the next character is a literal, escaped against the
-      // FULL regex metachar set (including `*`/`?`, which are quantifiers).
-      re += (glob[i + 1] as string).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      lastWasAnyRun = false;
-      i += 2;
-    } else if (ch === "*" && glob[i + 1] === "*") {
-      anyRun();
-      i += 2;
-    } else if (ch === "*") {
-      // A `*` next to a `**` adds nothing: `.*` already covers it.
-      if (lastWasAnyRun) {
-        i += 1;
-        continue;
-      }
-      re += "[^/]*";
-      i += 1;
-    } else if (ch === "?") {
-      re += "[^/]";
-      lastWasAnyRun = false;
-      i += 1;
-    } else {
-      re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-      lastWasAnyRun = false;
-      i += 1;
-    }
+export function compileRulePattern(pattern: string): CompiledPattern | undefined {
+  if (splitPattern(pattern) === undefined) return undefined;
+  try {
+    return compilePattern(pattern);
+  } catch {
+    return undefined;
   }
-  return new RegExp(`^${re}$`, "s");
 }
 
 /**
- * How well `pattern` covers `toolName`. A malformed pattern covers nothing.
+ * How well `pattern` (a rule's pattern, or one {@link compileRulePattern}
+ * compiled) covers `toolName`. A malformed pattern covers nothing.
  * An MCP tool (`mcp__<server>__<tool>`) is also covered by a pattern written
  * against its pre-0.7.1 spelling `<server>__<tool>`, as the engine does.
+ * `work`, when passed, has the automaton states the match visits added to
+ * `work.steps`.
  */
-export function patternCoverage(pattern: string, toolName: string): Coverage {
-  const split = splitPattern(pattern);
-  if (split === undefined) return "none";
-  const glob = compileToolGlob(split.toolGlob);
-  const legacy = legacyMcpToolName(toolName);
-  if (!glob.test(toolName) && (legacy === undefined || !glob.test(legacy))) return "none";
-  return split.argGlob === null ? "full" : "conditional";
+export function patternCoverage(
+  pattern: string | CompiledPattern | undefined,
+  toolName: string,
+  work?: { steps: number },
+): Coverage {
+  const compiled = typeof pattern === "string" ? compileRulePattern(pattern) : pattern;
+  if (compiled === undefined || !matchesToolName(compiled, toolName, work)) return "none";
+  return compiled.argGlob === null ? "full" : "conditional";
 }
 
 function decisionOf(ruleType: string): string {
@@ -393,13 +368,16 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
         ]
       : [{ name: registeredNameOf(tool, undefined) }];
   });
+  // One bound for every list of the spec, and the same tool and server
+  // lists for each, so the work the checks build once is reused across them.
+  const known = input.knownTools ?? [];
+  const mcpServers = input.mcpServers ?? [];
+  const budget = { steps: RULE_PROBLEM_LIMITS.steps };
   const problemsIn = (list: PermissionRuleList): LocatedRuleProblem[] =>
-    permissionRuleProblems({
-      rules: list.rules,
-      granted,
-      known: input.knownTools ?? [],
-      mcpServers: input.mcpServers ?? [],
-    }).map((p) => ({ ...p, list: list.path }));
+    permissionRuleProblems({ rules: list.rules, granted, known, mcpServers, budget }).map((p) => ({
+      ...p,
+      list: list.path,
+    }));
   const topProblems = problemsIn({ path: "permissions.rules", rules: input.rules });
   const ruleProblems = [
     ...topProblems,
@@ -417,6 +395,21 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
       )
       .map((p) => `${p.type} ${p.pattern}`),
   );
+  // Where the bounded checks stopped: the first rule with the note's text
+  // (conservative when the same text is written twice). That rule and every
+  // rule after it were not checked.
+  const stop = topProblems.find((p) => p.code === "rule-not-checked");
+  const uncheckedFrom =
+    stop === undefined
+      ? undefined
+      : input.rules.findIndex((r) => r.type === stop.type && r.pattern === stop.pattern);
+
+  // Each rule's pattern is compiled once for the whole audit.
+  const compiledRules = new Map<string, CompiledPattern | undefined>();
+  const compiledOf = (pattern: string): CompiledPattern | undefined => {
+    if (!compiledRules.has(pattern)) compiledRules.set(pattern, compileRulePattern(pattern));
+    return compiledRules.get(pattern);
+  };
 
   for (const tool of grantedTools) {
     const flags = flagsOf(tool);
@@ -424,8 +417,8 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
     // flags: `toRegisteredName` gets `javascript` → "Javascript" wrong, and a
     // live `alwaysDeny JavaScript` was then reported as unused (C032).
     const registered = registeredNameOf(tool, flags);
-    let matched: { rule: RuleLike; coverage: Coverage } | undefined;
-    for (const rule of input.rules) {
+    let matched: { rule: RuleLike; coverage: Coverage; at: number } | undefined;
+    for (const [at, rule] of input.rules.entries()) {
       if (modeOverridesRules && rule.type === "alwaysAllow") continue;
       if (deadRules.has(`${rule.type} ${rule.pattern}`)) continue;
       if (splitPattern(rule.pattern) === undefined) {
@@ -433,7 +426,7 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
         // not. Scanning in declaration order, so this rule wins here exactly
         // when it would win there.
         if (rule.type === "alwaysDeny" || rule.type === "alwaysAsk") {
-          matched = { rule, coverage: "full" };
+          matched = { rule, coverage: "full", at };
           usedRules.add(`${rule.type} ${rule.pattern}`);
           break;
         }
@@ -444,19 +437,20 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
       // (`web*` against `webFetch`) never fires at run time and must not be
       // reported as the tool's decision. A tool the manifest does not
       // describe keeps both spellings, since its registered name is a guess.
+      const compiled = compiledOf(rule.pattern);
       const coverage =
         flags !== undefined || runtimeTools.has(tool)
-          ? patternCoverage(rule.pattern, registered)
-          : patternCoverage(rule.pattern, tool) !== "none"
-            ? patternCoverage(rule.pattern, tool)
-            : patternCoverage(rule.pattern, registered);
+          ? patternCoverage(compiled, registered)
+          : patternCoverage(compiled, tool) !== "none"
+            ? patternCoverage(compiled, tool)
+            : patternCoverage(compiled, registered);
       if (coverage !== "none") {
         // The first rule that speaks to the tool is its decision; one that
         // speaks only to some calls (`Edit(curriculum.md)`) leaves the rules
         // after it reachable for the others (`Edit(eval/**)`), so they are
         // not reported as matching nothing. A rule that covers every call
         // shadows the rest.
-        matched ??= { rule, coverage };
+        matched ??= { rule, coverage, at };
         usedRules.add(`${rule.type} ${rule.pattern}`);
         if (coverage === "full") break;
       }
@@ -492,6 +486,9 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
           }
         : {}),
       flagsFrom: flags !== undefined ? "builtin" : "name",
+      ...(matched !== undefined && uncheckedFrom !== undefined && matched.at >= uncheckedFrom
+        ? { unverified: true as const }
+        : {}),
     };
     tools.push(entry);
 
@@ -555,7 +552,8 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
       mcpServerRules.push({ ...rule, servers });
       continue;
     }
-    const named = mayRegister.filter((tool) => patternCoverage(rule.pattern, tool) !== "none");
+    const compiled = compiledOf(rule.pattern);
+    const named = mayRegister.filter((tool) => patternCoverage(compiled, tool) !== "none");
     if (named.length > 0) runtimeToolRules.push({ ...rule, tools: named });
     else unusedRules.push(rule);
   }
@@ -567,6 +565,12 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
     findings.push({
       tool: "<every tool>",
       reason: `the rule "${blanketGate.type} ${blanketGate.pattern}" does not compile, and the engine fails a broken ${blanketGate.type === "alwaysDeny" ? "deny" : "ask"} CLOSED — it gates every call regardless of what it was meant to name`,
+    });
+  }
+  if (stop !== undefined) {
+    findings.push({
+      tool: "<every tool>",
+      reason: `the permission rule checks do a bounded amount of work and stopped at the rule "${stop.type} ${stop.pattern}" in permissions.rules, so a decision that rests on it or on a rule after it is marked unverified: that rule may be one that can never fire`,
     });
   }
   if (modeOverridesRules) {

@@ -16,6 +16,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -40,6 +41,7 @@ import {
   type HangarLock,
   LAN_INVITE_TTL_MS,
   LAN_QR_CAPTION,
+  RESIDENT_TAKEOVER_POLL_MS,
   acquireHangarLock,
   confirmAtTerminal,
   defaultIsPidAlive,
@@ -1593,6 +1595,131 @@ describe("hangar and the installed service", () => {
       expect([flag, out.exitCode]).toEqual([flag, 55]);
       expect(out.lines.join("\n")).toContain(flag);
       expect(booted).toBe(false);
+    }
+  });
+
+  test("serve --resident waits for an open Home window to close, then boots and exits 0", async () => {
+    const ws = newWorkspace();
+    writeHangarLock(ws.hangarRoot, { ...LOCK, pid: 777 });
+    const lines: string[] = [];
+    const log: string[] = [];
+    const exits: number[] = [];
+    const sleeps: number[] = [];
+    let booted = 0;
+    const baseline = process.listenerCount("SIGTERM");
+    const run = runHangarCommand(["serve", "--resident"], {
+      env: ws.env,
+      pid: 4242,
+      isPidAlive: (pid) => pid === 777 && sleeps.length < 3,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      write: (line) => lines.push(line),
+      startServer: () => {
+        booted += 1;
+        return fakeServer({ handles: new Map(), runningJobs: [] }, log);
+      },
+      exit: (code) => exits.push(code),
+    });
+    await awaitSignalWait(baseline);
+    process.emit("SIGTERM");
+    const out = await run;
+    expect(lines[0]).toBe(
+      "Home is open in a window (pid 777); the service takes over when it closes.",
+    );
+    expect(sleeps).toEqual([
+      RESIDENT_TAKEOVER_POLL_MS,
+      RESIDENT_TAKEOVER_POLL_MS,
+      RESIDENT_TAKEOVER_POLL_MS,
+    ]);
+    expect(booted).toBe(1);
+    expect(out.exitCode).toBe(0);
+    expect(exits).toEqual([0]);
+  });
+
+  test("serve --resident refuses when another live service holds the lock", async () => {
+    const ws = newWorkspace();
+    writeHangarLock(ws.hangarRoot, { ...LOCK, pid: 777, mode: "resident" });
+    let booted = false;
+    const sleeps: number[] = [];
+    await expect(
+      runHangarCommand(["serve", "--resident"], {
+        env: ws.env,
+        pid: 4242,
+        isPidAlive: () => true,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+        startServer: () => {
+          booted = true;
+          throw new Error("not reached");
+        },
+      }),
+    ).rejects.toThrow("hangar is already running");
+    expect(booted).toBe(false);
+    expect(sleeps).toEqual([]);
+  });
+
+  test("serve --resident refuses when a service takes the lock while it waits", async () => {
+    const ws = newWorkspace();
+    writeHangarLock(ws.hangarRoot, { ...LOCK, pid: 777 });
+    let booted = false;
+    await expect(
+      runHangarCommand(["serve", "--resident"], {
+        env: ws.env,
+        pid: 4242,
+        isPidAlive: () => true,
+        write: () => {},
+        sleep: async () => {
+          writeHangarLock(ws.hangarRoot, { ...LOCK, pid: 888, mode: "resident" });
+        },
+        startServer: () => {
+          booted = true;
+          throw new Error("not reached");
+        },
+      }),
+    ).rejects.toThrow("(pid 888)");
+    expect(booted).toBe(false);
+  });
+
+  test("install refuses CHVM_DIR or PATH set in a dotenv file, naming both, with nothing written or run", async () => {
+    for (const [file, name] of [
+      [".env", "CHVM_DIR"],
+      [".env.local", "PATH"],
+    ] as const) {
+      const ws = newWorkspace();
+      const ran: string[][] = [];
+      const receipts: string[] = [];
+      const before = readdirSync(ws.root, { recursive: true }).sort();
+      const out = await runHangarCommand(["install", "--yes"], {
+        env: ws.env,
+        cwd: "/project",
+        readFile: (path) =>
+          path === join("/project", file) ? `export ${name}=/elsewhere\n` : undefined,
+        service: {
+          platform: "darwin",
+          homedir: ws.root,
+          which: () => "/usr/local/bin/crewhaus",
+          isExecutable: () => true,
+          runner: (argv) => {
+            ran.push([...argv]);
+            return { code: 0, stdout: "", stderr: "" };
+          },
+          receipt: async (kind) => {
+            receipts.push(kind);
+            return { ok: true, id: "cmd_1" };
+          },
+        },
+      });
+      expect(out.exitCode).toBe(55);
+      expect(out.lines).toContain(
+        name === "PATH"
+          ? `crewhaus hangar install: PATH is set in ./${file}. The service uses your shell's PATH: remove that line from ./${file}, then run this again.`
+          : `crewhaus hangar install: CHVM_DIR is set in ./${file}. The service runs with what your shell sets, so it is read only from your shell: remove it from ./${file} and run \`export CHVM_DIR=<value>\` instead.`,
+      );
+      expect(ran).toEqual([]);
+      expect(receipts).toEqual([]);
+      expect(readdirSync(ws.root, { recursive: true }).sort()).toEqual(before);
     }
   });
 

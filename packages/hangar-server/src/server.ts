@@ -76,17 +76,22 @@ import {
   openSignIn,
   readOwnerSettings,
 } from "@crewhaus/access-control";
-import { DEPLOYMENT_ID_RE, PROTOCOL_ID } from "@crewhaus/control-contract";
+import { DEPLOYMENT_ID_RE, PROTOCOL_ID, isId, mintRunId } from "@crewhaus/control-contract";
 import { refreshOperatorRecord } from "@crewhaus/control-records";
 import {
   AREA_RUNTIMES,
+  type HomeProjection,
   type RecoverCounts,
+  type RunHome,
   activateDeployment,
   activationGates,
   applyOperatorControl,
+  claimRetry,
   currentLocalIdentity,
   homeAuthorizeActor,
   isServiceActor,
+  planRetry,
+  runRefOf,
   wireControl,
   withOwnStartTime,
 } from "@crewhaus/control-service";
@@ -107,7 +112,9 @@ import {
   runsOwnCode,
 } from "@crewhaus/harness-registry";
 import {
+  type ApiRunInput,
   type GateDecision,
+  type HostFacts,
   type RunfileObservation,
   SpawnPlanError,
   type StartResult,
@@ -116,6 +123,8 @@ import {
   createProcessOps,
   isUnforceable,
   observeRunfile,
+  readHarnessEnvFiles,
+  readHostFacts,
   readRunfile,
   resolveBundle,
   runClassFor,
@@ -230,7 +239,7 @@ import {
 } from "./listeners";
 import { type M3Context, type M3Harness, requireBoolean, requireString } from "./m3";
 import { type M3Match, matchM3 } from "./m3-routes";
-import { type TextScrubber, maskDeep } from "./mask";
+import { type TextScrubber, maskDeep, readyForMask } from "./mask";
 import {
   dreamView,
   factsView,
@@ -262,6 +271,7 @@ import {
   installStarter,
   suggestScanRoots,
 } from "./onboarding";
+import { pluginEventsProjection } from "./plugin-events";
 import { readPluginGrants, servedPlugins, standingFrom, waitingOn } from "./plugin-grants";
 import {
   defaultPluginsDir,
@@ -284,6 +294,8 @@ import { isProofRunId, proofTenants, proofView } from "./proofs";
 import {
   type HomeMode,
   type RecoveryReport,
+  isSameBoot,
+  lastResidentBoot,
   readRecoveryReport,
   restartAfterReboot,
   writeRecoveryReport,
@@ -343,6 +355,7 @@ import {
 import { scopedNamer } from "./v1/decided-by";
 import { createV1Router, daemonStateOf } from "./v1/router";
 import type { StreamTimings } from "./v1/stream";
+import { ensureStreamCursorKey } from "./v1/stream-cursor";
 
 export type StaticAsset = {
   readonly body: string | Uint8Array;
@@ -440,6 +453,8 @@ export type HangarServerOptions = {
   readonly areas?: readonly HomeAreaRuntime[];
   /** The timers Home's tick arms; injected in tests, which drive `scheduler.tick()`. */
   readonly schedulerTimers?: SchedulerTimers;
+  /** This computer's facts, probed (`readHostFacts` by default); injected in tests. */
+  readonly hostFacts?: () => HostFacts;
   /** Gathers one harness's Advisor findings for the attention sweep; injected in tests. */
   readonly advisorItems?: HomePorts["advisorItems"];
   /** How an Advisor read a person opened looks at a port; injected in tests. */
@@ -691,6 +706,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   });
   // Every command is persisted before it is acknowledged. The supervisor and the drain
   // call are lent lazily, so the job store below can be wrapped without a cycle.
+  // Who may still do what a stored actor asked for: the commands Home dispatches from a
+  // receipt, and the runs it retries on someone's behalf.
+  const authorizeActor = homeAuthorizeActor({
+    hangarRoot,
+    groupsOf: (hrn) => registry.get(hrn)?.groups ?? [],
+    now,
+    domains: homeAccess.domains,
+  });
   const controlService = wireControl(
     {
       hangarRoot,
@@ -723,12 +746,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       // with neither its actor, may still do it. A receipt that names a credential or a
       // session runs only on a yes: one this check cannot decide is refused at submit, and
       // recovery leaves it for a later pass.
-      authorizeActor: homeAuthorizeActor({
-        hangarRoot,
-        groupsOf: (hrn) => registry.get(hrn)?.groups ?? [],
-        now,
-        domains: homeAccess.domains,
-      }),
+      authorizeActor,
       // A job's command is checked against its route's permission before the job starts.
       permissionOf: legacyKindPermission,
       // What a revocation sweeps: every live registered harness, with its groups and shape.
@@ -1203,7 +1221,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       const { state, note } = evalHealth(evalsDir, specName);
       return { healthy: state !== "regressed", note, state };
     });
-    const merged = mergedSpawnEnv(env, dir);
+    const merged = mergedSpawnEnv(env, dir, entry.target);
     const report = await runPreflight({ harnessDir: dir, env: merged.env });
     const counts = { blocking: 0, warn: 0, info: 0 };
     for (const item of report.items) counts[item.level] += 1;
@@ -1356,7 +1374,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     const view = specView(dir, env);
     let preflight: { items: readonly HealthPreflightItem[] } | null = null;
     try {
-      const merged = mergedSpawnEnv(env, dir);
+      const merged = mergedSpawnEnv(env, dir, entry.target);
       const report = await runPreflight({ harnessDir: dir, env: merged.env });
       preflight = { items: report.items };
     } catch (err) {
@@ -2676,10 +2694,10 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         if (!requestAllows("h.files.raw", entry.id)) throw forbiddenOn("h.files.raw", entry.id);
         const raw = readTranscriptRaw(rootInfo.root, sess);
         if (raw === undefined) throw new HttpError(404, "no transcript recorded yet");
-        return jsonMasked(raw);
+        return jsonMasked(readyForMask(raw, scrubOf()));
       }
       const view = readTranscript(rootInfo.root, sess);
-      if (view !== undefined) return jsonMasked(view);
+      if (view !== undefined) return jsonMasked(readyForMask(view, scrubOf()));
       // Fall through to the durable index for evicted sessions. Resolved
       // from the HARNESS dir (an overridden session root's parent is not
       // ours), containment-checked, and masked like every other payload.
@@ -3439,8 +3457,20 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
 
   // The versioned API: its operations are its routes, behind the same choke point.
   const deviceRequests = openDeviceRequests(hangarRoot, { now });
+  /** The OS user Home runs as, for a command line it shows; never a host name. */
+  const hostUserName = (): string | undefined => {
+    try {
+      return userInfo().username;
+    } catch {
+      return env["USER"] ?? undefined;
+    }
+  };
+  // The stream cursor key, made once here; a stream only reads what this resolved to.
+  const streamCursorKey = ensureStreamCursorKey(hangarRoot);
   const v1Router = createV1Router({
     hangarRoot,
+    residentState: () => serviceView().state,
+    hostUser: hostUserName(),
     pluginsDir,
     registry,
     control: controlService,
@@ -3531,6 +3561,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         },
       }),
     accessNow: (caller) => requestAccessFor(caller, accessView(signIn.snapshot())),
+    streamCursorKey: () => streamCursorKey,
     ...(opts.streamTimings !== undefined ? { streamTimings: opts.streamTimings } : {}),
   });
 
@@ -3787,6 +3818,33 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   };
 
   // ---- Home's tick: the composed sweeps, while Home runs --------------------
+  /** What Home lends a run it starts on its own (a retry): the same parts a request's run gets. */
+  const recoveryRunHome = async (entry: HangarHarnessEntry): Promise<RunHome> => {
+    const target = controlTarget(await processFor(entry));
+    return {
+      ...(processes.startApiRun !== undefined
+        ? {
+            startRunJob: (_dir: string, apiRun: ApiRunInput) =>
+              (processes.startApiRun as NonNullable<typeof processes.startApiRun>)(entry, apiRun),
+          }
+        : {}),
+      ...(processes.stopApiRun !== undefined
+        ? {
+            stopRunJob: (_dir: string, runId: string) =>
+              (processes.stopApiRun as NonNullable<typeof processes.stopApiRun>)(entry, runId),
+          }
+        : {}),
+      ...(processes.apiRunCapacity !== undefined
+        ? {
+            apiRunCapacity: () =>
+              (processes.apiRunCapacity as NonNullable<typeof processes.apiRunCapacity>)(entry),
+          }
+        : {}),
+      controlClient: control,
+      controlTarget: () => target,
+      now,
+    };
+  };
   const homePorts: HomePorts = {
     hangarRoot,
     liveHarnesses: () => liveHarnesses().map((h) => ({ id: h.id, dir: h.dir })),
@@ -3828,7 +3886,71 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       const read = refreshOperatorRecord(harness.dir);
       return answer.ok && read.state === "present" && read.record.intake?.paused === true;
     },
+    hostFacts: opts.hostFacts ?? (() => readHostFacts({ user: hostUserName() })),
+    retryOnce: async (harness, run) => {
+      const entry = registry.get(harness.id);
+      if (entry === undefined) return "skipped";
+      // As the person who queued it: they must still hold h.run.submit here.
+      if (isId("prn", run.by)) {
+        const allowed = authorizeActor(
+          run.by,
+          "h.run.submit",
+          `home/harness/${harness.id}`,
+          ...(run.credential !== undefined ? [run.credential] : []),
+        );
+        if (allowed === undefined) return "skipped";
+        if (allowed === false) {
+          claimRetry(harness.dir, run.runId, { skipped: "permission", by: run.by });
+          return "refused";
+        }
+      }
+      const plan = await planRetry({
+        harnessDir: harness.dir,
+        harness: harness.id,
+        target: entry.target,
+        runId: run.runId,
+        newRunId: mintRunId(),
+        envVars: readHarnessEnvFiles(harness.dir).vars,
+        now: now(),
+        home: await recoveryRunHome(entry),
+        automatic: true,
+      });
+      if (!plan.ok) {
+        // Nothing a later pass would change: the run's one retry is spent, as skipped.
+        if (plan.refusal.code === "conflict" || plan.refusal.code === "not_found") {
+          claimRetry(harness.dir, run.runId, { skipped: plan.refusal.reason, by: run.by });
+        }
+        return "skipped";
+      }
+      const answer = await controlService.commands.submit(
+        {
+          kind: "runs.retry",
+          target: runRefOf(harness.id, run.runId),
+          ledger: { harness: harness.dir },
+          via: "home",
+          actor: run.by,
+          ...(run.credential !== undefined ? { credentialRef: run.credential } : {}),
+        },
+        plan.effect,
+      );
+      return answer.ok && answer.receipt.state === "succeeded" ? "started" : "skipped";
+    },
+    ...(processes.stopApiRun !== undefined
+      ? {
+          stopRunJob: async (harness, runId) => {
+            const entry = registry.get(harness.id);
+            return entry !== undefined && (await processes.stopApiRun?.(entry, runId)) === true;
+          },
+        }
+      : {}),
     projections: projectionsOf(areas).map((row) => row.projection),
+    homeProjections: [
+      pluginEventsProjection({
+        hangarRoot,
+        pluginsDir,
+        liveHarnesses: () => liveHarnesses().map((h) => ({ id: h.id, dir: h.dir })),
+      }) as HomeProjection<unknown>,
+    ],
     advisorItems:
       opts.advisorItems ??
       ((harness) =>
@@ -3978,6 +4100,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     // both modes leave the report.
     .then(async (booted): Promise<RecoveryReport> => {
       const none = { restarted: [], skipped: [], failed: [] };
+      // The service restarts once per machine boot: the previous report says when the last
+      // resident boot was, whichever mode wrote it.
+      const previous = readRecoveryReport(hangarRoot);
+      const bootedAt = hostBootedAt();
+      const previousResident = lastResidentBoot(previous);
+      const residentBootedAt = homeMode === "resident" ? bootedAt : previousResident;
       const outcome =
         homeMode === "resident"
           ? await withRequestAccess(systemAccess("reboot-recovery"), () =>
@@ -3988,6 +4116,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
                 processes,
                 ops: processes.ops,
                 now,
+                sameBoot: isSameBoot(previous, bootedAt),
               }),
             ).catch((err) => {
               onWarn(
@@ -4000,7 +4129,10 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         v: 1,
         at: new Date(now()).toISOString(),
         mode: homeMode,
-        hostBootedAt: new Date(hostBootedAt()).toISOString(),
+        hostBootedAt: new Date(bootedAt).toISOString(),
+        ...(residentBootedAt !== undefined
+          ? { residentBootedAt: new Date(residentBootedAt).toISOString() }
+          : {}),
         adopted: booted.adopted,
         lost: booted.lost,
         jobs: booted.jobs,

@@ -4,6 +4,7 @@
  * again.
  *
  *   cache/index/<hrn>/<name>.json      one projection of one harness, written whole
+ *   cache/index/home/<name>.json       one of Home's own projections, written whole
  *   cache/index/refs.json              which harnesses a bare id is recorded in
  *   cache/index/fleet.json             `{v: 1, epoch, seq}`: the change log's epoch and its last seq
  *   cache/index/fleet-changes/         the change log: segments of `{seq, epoch, …envelope}` lines
@@ -47,6 +48,7 @@ export const RESERVED_INDEX_NAMES: readonly string[] = Object.freeze([
   "fleet-changes",
   "fleet",
   "refs",
+  "home",
 ]);
 
 const INDEX_NAME_RE = /^[a-z][a-z0-9-]{0,63}$/;
@@ -119,6 +121,20 @@ export function projectionRel(hrn: string, name: string): string {
     throw new TypeError(`control-records: not a projection: ${JSON.stringify([hrn, name])}`);
   }
   return join(hrn, `${name}.json`);
+}
+
+/**
+ * Where one of Home's own projections is, relative to the index: `home/<name>.json`. A
+ * harness id is `hrn_…`, so `home` never names a harness's folder. A name that is not a
+ * projection's throws.
+ *
+ * First consumer: Home's projector, for its plugin events.
+ */
+export function homeProjectionRel(name: string): string {
+  if (!isProjectionName(name)) {
+    throw new TypeError(`control-records: not a projection: ${JSON.stringify(name)}`);
+  }
+  return join("home", `${name}.json`);
 }
 
 // ---------------------------------------------------------------------------

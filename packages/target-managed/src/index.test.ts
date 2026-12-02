@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type WakeSchedule, armSchedule } from "@crewhaus/durable-execution";
 import { CrewhausError } from "@crewhaus/errors";
 import {
   type EvaluationFragment,
@@ -249,42 +250,137 @@ describe("emitManaged — builtin tools + tool_config (loop contract 0.4, Batch 
 describe("emitManaged — schedule wake loop (loop contract 0.4, Batch F, ITEM 7)", () => {
   const daemonOf = (i: IrManagedV0): string =>
     emitManaged(i).files.find((f) => f.path === "daemon.ts")?.content ?? "";
+  /** The object form's block: from its comment to the armed line. */
+  const blockOf = (daemon: string): string => {
+    const from = daemon.indexOf(
+      "// Loop contract 0.4 (Batch F, temporal contract) — schedule: wake loop.",
+    );
+    const to = daemon.indexOf("[schedule] wake armed", from);
+    expect(from).toBeGreaterThan(-1);
+    expect(to).toBeGreaterThan(from);
+    return daemon.slice(from, to);
+  };
+  /** The wake schedule the daemon arms, read back from the emitted literal. */
+  const specOf = (daemon: string): WakeSchedule => {
+    const m = daemon.match(/const __scheduleSpec = (\{[^\n]*\}) as const;/);
+    expect(m).not.toBeNull();
+    return JSON.parse(m?.[1] ?? "{}") as WakeSchedule;
+  };
+  /** Arm `spec` under a fake clock and injected timers; advance until `wakes` wakes or `untilMs`. */
+  const runUnderFakeClock = async (spec: WakeSchedule, startMs: number, untilMs: number) => {
+    let now = startMs;
+    const timers: Array<{ at: number; fn: () => void; ms: number }> = [];
+    const set: number[] = [];
+    const wakes: number[] = [];
+    const armed = armSchedule(spec, {
+      now: () => now,
+      rand: () => 0.5,
+      setTimer: (fn, ms) => {
+        set.push(ms);
+        const timer = { at: now + ms, fn, ms };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimer: () => {},
+      onWake: () => {
+        wakes.push(now);
+      },
+    });
+    while (timers.length > 0) {
+      timers.sort((a, b) => a.at - b.at);
+      const next = timers.shift() as { at: number; fn: () => void };
+      if (next.at > untilMs) break;
+      now = next.at;
+      next.fn();
+      // Let the async wake settle and re-arm.
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    }
+    armed.cancel();
+    return { wakes, set };
+  };
 
-  test("interval schedule arms a setInterval wake per declared tenant", () => {
+  test("an interval arms durable-execution's armSchedule, fanning out per declared tenant", () => {
     const daemon = daemonOf({ ...ir, schedule: { kind: "interval", everyMs: 3_600_000 } });
-    expect(daemon).toContain("async function __fireScheduledWake()");
+    expect(daemon).toContain('import { armSchedule } from "@crewhaus/durable-execution";');
+    expect(daemon).toContain(
+      'const __scheduleSpec = {"kind":"interval","everyMs":3600000} as const;',
+    );
+    expect(daemon).toContain("__schedule = armSchedule(__scheduleSpec, {");
     expect(daemon).toContain("for (const __tenantId of Object.keys(TENANT_OVERRIDES))");
-    expect(daemon).toContain("__scheduleTimer = setInterval(async () => {");
-    expect(daemon).toContain("}, 3600000);");
     expect(daemon).toContain('if (process.env.CREWHAUS_SCHEDULE !== "0")');
     // Fresh session per tick + classified error handling keeps the daemon up.
     expect(daemon).toContain('const __sessionId = `sess_${randomBytes(8).toString("hex")}`;');
     expect(daemon).toContain("if (isRunFailedError(__err)) {");
-    // The timer is cleared on shutdown (both signals).
-    // Cleared by both signal handlers AND the control.v1 drain step.
-    expect(daemon.split("clearInterval(__scheduleTimer)").length - 1).toBe(3);
+    // Cancelled by both signal handlers AND the control.v1 drain step.
+    expect(daemon.split("__schedule?.cancel();").length - 1).toBe(3);
   });
 
-  test("interval jitter adds a randomized pre-tick delay", () => {
+  test("the schedule block sets no timer of its own", () => {
+    for (const schedule of [
+      { kind: "interval" as const, everyMs: 6_000, jitterMs: 500 },
+      { kind: "cron" as const, cron: "0 */6 * * *", timezone: "America/New_York", jitterMs: 500 },
+    ]) {
+      const block = blockOf(daemonOf({ ...ir, schedule }));
+      expect(block).not.toContain("setInterval(");
+      expect(block).not.toContain("setTimeout(");
+      expect(block).toContain("armSchedule(");
+    }
+  });
+
+  test("jitter rides the wake literal", () => {
     const daemon = daemonOf({
       ...ir,
       schedule: { kind: "interval", everyMs: 6_000, jitterMs: 500 },
     });
-    expect(daemon).toContain("const __jitterMs = Math.floor(Math.random() * 500);");
+    expect(specOf(daemon)).toEqual({ kind: "interval", everyMs: 6_000, jitterMs: 500 });
   });
 
-  test("cron schedule emits the minute-ticker + matcher and carries the expression verbatim", () => {
+  test("a cron carries its time zone, and the armed line is one JSON literal", () => {
     const daemon = daemonOf({
       ...ir,
       schedule: { kind: "cron", cron: "0 */6 * * *", timezone: "America/New_York" },
     });
-    expect(daemon).toContain("function __cronMatches(expr: string, date: Date): boolean");
-    expect(daemon).toContain("function __cronFieldMatches(field: string, value: number): boolean");
-    expect(daemon).toContain('const __cronExpr = "0 */6 * * *";');
-    expect(daemon).toContain("if (!__cronMatches(__cronExpr, __now)) return;");
-    // 30s ticker, deduped to one fire per matching minute.
-    expect(daemon).toContain("}, 30_000);");
-    expect(daemon).toContain("if (__minuteKey === __lastCronMinute) return;");
+    expect(specOf(daemon)).toEqual({
+      kind: "cron",
+      cron: "0 */6 * * *",
+      timezone: "America/New_York",
+    });
+    expect(daemon).toContain(
+      'console.error("[schedule] wake armed (cron \\"0 */6 * * *\\" America/New_York)");',
+    );
+    expect(daemon).toContain('cadence: "cron \\"0 */6 * * *\\" America/New_York",');
+    // With no time zone declared, the cron is read in UTC.
+    const utc = daemonOf({ ...ir, schedule: { kind: "cron", cron: "0 9 * * 1" } });
+    expect(utc).toContain('cadence: "cron \\"0 9 * * 1\\" UTC",');
+  });
+
+  test("a Monday 09:00 Berlin cron first wakes at 08:00Z in winter", async () => {
+    const daemon = daemonOf({
+      ...ir,
+      schedule: { kind: "cron", cron: "0 9 * * 1", timezone: "Europe/Berlin" },
+    });
+    const start = Date.parse("2026-01-05T00:00:00.000Z");
+    const { wakes } = await runUnderFakeClock(specOf(daemon), start, start + 86_400_000);
+    expect(wakes.map((at) => new Date(at).toISOString())).toEqual(["2026-01-05T08:00:00.000Z"]);
+  });
+
+  test("a 30-day interval sets no timer past the largest one a timer holds, and wakes once at 30 days", async () => {
+    const daemon = daemonOf({ ...ir, schedule: { kind: "interval", everyMs: 30 * 86_400_000 } });
+    const start = Date.parse("2026-01-01T00:00:00.000Z");
+    const { wakes, set } = await runUnderFakeClock(
+      specOf(daemon),
+      start,
+      start + 30 * 86_400_000 + 1,
+    );
+    expect(set.length).toBeGreaterThan(1);
+    expect(Math.max(...set)).toBeLessThanOrEqual(2_147_483_647);
+    expect(wakes).toEqual([start + 30 * 86_400_000]);
+  });
+
+  test("a cron outside the cron characters is refused before anything renders", () => {
+    for (const cron of ["0 9 * * 1`", "${globalThis.x=1} * * * *", '0 9 * * 1"); evil("']) {
+      expect(() => emitManaged({ ...ir, schedule: { kind: "cron", cron } })).toThrow(TypeError);
+    }
   });
 
   test("the schedule instructions default when the spec omits them, else ride verbatim", () => {
@@ -299,10 +395,9 @@ describe("emitManaged — schedule wake loop (loop contract 0.4, Batch F, ITEM 7
 
   test("no schedule block → no wake-loop codegen (byte-stable)", () => {
     const daemon = daemonOf(ir);
-    expect(daemon).not.toContain("__fireScheduledWake");
-    expect(daemon).not.toContain("__scheduleTimer");
+    expect(daemon).not.toContain("__scheduleSpec");
+    expect(daemon).not.toContain("armSchedule");
     expect(daemon).not.toContain("CREWHAUS_SCHEDULE");
-    expect(daemon).not.toContain("__cronMatches");
   });
 });
 
@@ -338,9 +433,8 @@ describe("emitManaged — named schedule lanes (#514)", () => {
     expect(daemon).not.toContain("nextWakeDelayMs");
     expect(count('__scheduleLanesArmed?.nextAt("discovery")')).toBe(1);
     expect(count('__scheduleLanesArmed?.nextAt("weekly-report")')).toBe(1);
-    // The lane form uses the shared scheduler, not the object form's local timers.
-    expect(daemon).not.toContain("__scheduleTimer");
-    expect(daemon).not.toContain("__cronMatches");
+    // The lane form arms its lanes only, never the object form's single loop.
+    expect(daemon).not.toContain("__scheduleSpec");
   });
 
   test("a lane id appears only inside a JSON string literal", () => {
@@ -1688,12 +1782,10 @@ describe("emitManaged — crewhaus.control.v1", () => {
   test("the schedule fan-out becomes the pokeable lane", () => {
     const d = daemon({ ...ir, schedule: { kind: "interval", everyMs: 3_600_000 } });
     expect(d).toContain('const __scheduleLane = __control.lane({\n  lane: "schedule",');
-    expect(d).toContain("everyMs: 3600000,");
-    // The pre-existing entrypoint still exists and simply fires the lane, so
-    // the timer and an operator wake share ONE body.
-    expect(d).toContain(
-      "async function __fireScheduledWake(): Promise<void> {\n  await __scheduleLane.tick();\n}",
-    );
+    // Its next wake is the armed timer's recorded fire time.
+    expect(d).toContain("__schedule?.nextAt()");
+    // The armed loop fires the lane, so the timer and an operator wake share ONE body.
+    expect(d).toContain("onWake: async () => {\n      await __scheduleLane.tick();\n    },");
     expect(d).toContain("for (const __tenantId of Object.keys(TENANT_OVERRIDES))");
   });
 
@@ -1713,7 +1805,7 @@ describe("emitManaged — crewhaus.control.v1", () => {
     const step = d.slice(d.indexOf("__control.onDrain("), d.indexOf("await __control.start();"));
     expect(step).toContain("janitor.stop();");
     expect(step).toContain("managedRuns.stop();");
-    expect(step).toContain("clearInterval(__scheduleTimer);");
+    expect(step).toContain("__schedule?.cancel();");
     expect(step).toContain("await handle.close();");
     // The janitor sweep is housekeeping the next boot repeats, so it runs LAST
     // and under its own budget: inside the drain deadline it spent the

@@ -39,7 +39,8 @@ export function parseDurationToMs(duration: string): number {
  * The list form (#514) lowers to `scheduleLanes` instead: each lane lowered by
  * the same per-entry code with `name` first, the lanes sorted by name in
  * code-unit order, so the IR does not depend on the order a spec lists them in.
- * The two keys are never present together.
+ * The two keys are never present together. A declared `catch_up` lowers to
+ * `catchUp`, after `jitterMs` and before `instructions`; absent, no key.
  */
 type SpecSchedule =
   | {
@@ -47,12 +48,14 @@ type SpecSchedule =
       readonly cron: string;
       readonly timezone?: string;
       readonly jitter?: string;
+      readonly catch_up?: "once" | "skip";
       readonly instructions?: string;
     }
   | {
       readonly kind: "interval";
       readonly every: string;
       readonly jitter?: string;
+      readonly catch_up?: "once" | "skip";
       readonly instructions?: string;
     };
 
@@ -65,6 +68,7 @@ function lowerOne(schedule: SpecSchedule): IrSchedule {
       cron: schedule.cron,
       ...(schedule.timezone !== undefined ? { timezone: schedule.timezone } : {}),
       ...(schedule.jitter !== undefined ? { jitterMs: parseDurationToMs(schedule.jitter) } : {}),
+      ...(schedule.catch_up !== undefined ? { catchUp: schedule.catch_up } : {}),
       ...(schedule.instructions !== undefined ? { instructions: schedule.instructions } : {}),
     };
   }
@@ -72,6 +76,7 @@ function lowerOne(schedule: SpecSchedule): IrSchedule {
     kind: "interval",
     everyMs: parseDurationToMs(schedule.every),
     ...(schedule.jitter !== undefined ? { jitterMs: parseDurationToMs(schedule.jitter) } : {}),
+    ...(schedule.catch_up !== undefined ? { catchUp: schedule.catch_up } : {}),
     ...(schedule.instructions !== undefined ? { instructions: schedule.instructions } : {}),
   };
 }
