@@ -183,7 +183,10 @@ function newestRuns(harnessDir: string): Array<Readonly<Record<string, unknown>>
     const page = readPage(ledger, { limit: 1000, ...(before !== undefined ? { before } : {}) });
     for (const item of page.items) {
       const id = item.record["id"];
-      if (typeof id !== "string" || seen.has(id)) continue;
+      // A stateless row (a run's sensitivity mark) moves no run.
+      if (typeof id !== "string" || seen.has(id) || typeof item.record["state"] !== "string") {
+        continue;
+      }
       seen.add(id);
       out.push(item.record);
     }
@@ -208,8 +211,12 @@ function rowsOfRun(harnessDir: string, runId: string): Array<Readonly<Record<str
 /** A run as these verbs show it: ids, states, what started it and when. Content-free. */
 function viewOf(rows: ReadonlyArray<Readonly<Record<string, unknown>>>): Record<string, unknown> {
   const first = rows[0] ?? {};
-  const last = rows.at(-1) ?? {};
+  // The newest row with a state: a stateless mark row moves no run.
+  const last = rows.findLast((row) => typeof row["state"] === "string") ?? rows.at(-1) ?? {};
   const session = rows.map((row) => row["session"]).find((value) => typeof value === "string");
+  const parent = rows
+    .map((row) => row["parent"])
+    .find((value) => typeof value === "string" && CANONICAL_RUN_ID_RE.test(value));
   const trigger = (last["trigger"] ?? first["trigger"]) as { kind?: unknown } | undefined;
   return {
     id: last["id"],
@@ -218,6 +225,7 @@ function viewOf(rows: ReadonlyArray<Readonly<Record<string, unknown>>>): Record<
     ...(typeof first["at"] === "string" ? { firstAt: first["at"] } : {}),
     ...(typeof last["at"] === "string" ? { lastAt: last["at"] } : {}),
     ...(typeof session === "string" ? { session } : {}),
+    ...(typeof parent === "string" ? { parent } : {}),
     ...(typeof last["failureClass"] === "string" ? { failureClass: last["failureClass"] } : {}),
   };
 }
@@ -421,6 +429,7 @@ export async function runRunsCommand(
         lineOf(view),
         ...(view["firstAt"] !== undefined ? [`  first recorded ${String(view["firstAt"])}`] : []),
         ...(view["session"] !== undefined ? [`  session ${String(view["session"])}`] : []),
+        ...(view["parent"] !== undefined ? [`  parent ${String(view["parent"])}`] : []),
         ...(view["failureClass"] !== undefined
           ? [`  failed: ${String(view["failureClass"])}`]
           : []),

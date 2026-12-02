@@ -58,3 +58,8 @@ export type DecisionListQuery = ListQuery & {
 export type StreamQuery = {
   readonly after?: string;
 };
+
+/** A run stream's query: where to resume, and which view (`RUN_STREAM_VIEWS`) to read. */
+export type RunStreamQuery = StreamQuery & {
+  readonly view?: string;
+};

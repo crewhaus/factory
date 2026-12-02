@@ -5,15 +5,25 @@
  * was missed (`stream.gap`), when its records were replaced (`stream.reset`) and when it
  * stopped at a cap (`stream.pause`). Every frame's `id` is the cursor just past it.
  *
- * - A run stream follows the run's rows and, for a caller who may read the harness's
- *   content, the trace of the newest execution its rows name (or its session's events).
+ * - A run stream follows the run's rows and the trace of the newest execution its rows name
+ *   (or its session's events), through a view (`RUN_STREAM_VIEWS`): `lifecycle` sends the
+ *   rows and the trace kinds that hold no free text, and says once, first, that it reads
+ *   the rest past; `trace` sends every frame and needs `h.read.content`. A content reader
+ *   gets `trace` by default, any other reader `lifecycle`.
  *   When a later row names another execution, the stream pauses, and the reconnect reads
  *   the new trace. It ends once the run has ended and its trace is read. A supervisor's
  *   execution (`run_<16 hex>`) streams its own ledger lines and trace.
  * - A harness stream follows the registered sources (the core's: runs, commands,
  *   deployments, decisions, approvals) from now, or from its cursor.
  * - Home's stream follows the fleet's change log, delivering a frame about a harness only
- *   to a caller who may read that harness as the access records stand at that batch.
+ *   to a caller who may read that harness, and a frame of a family with an audience only to
+ *   a caller who holds it, as the access records stand at that batch. A line is sent only
+ *   when it is an envelope: a known type, a harness id or none, and only the envelope's
+ *   own fields, each of its type.
+ * - Every frame read from a record line carries the line's event id (`eid`), the same in
+ *   each stream and after the read models are rebuilt. A run's, an execution's and a
+ *   harness's stream ids are sealed (`stream-cursor.ts`); a forged, altered or foreign one,
+ *   and a plain one, is refused before any record is read.
  *
  * Reads only: no stream creates or writes a file.
  */
@@ -22,11 +32,21 @@ import {
   type Cursor,
   type CursorSource,
   type CursorSources,
+  EVENT_ID_RE,
+  EVENT_TAXONOMY,
   EXECUTION_RUN_ID_RE,
   type EventEnvelope,
+  type EventSensitivity,
+  HARNESS_ID_RE,
+  RUN_STREAM_VIEWS,
+  type RunStreamViewDecl,
   SESSION_ID_RE,
+  audienceOf,
   decodeCursor,
   encodeCursor,
+  isEventType,
+  moreSensitive,
+  runSensitivityOf,
 } from "@crewhaus/control-contract";
 import {
   type LedgerRecord,
@@ -35,13 +55,16 @@ import {
   type ResumeItem,
   type ResumeSources,
   advanceVector,
+  eventIdOf,
   fleetChangesLedger,
   readFleetState,
   readPage,
   resume,
   runsLedger,
   snapshotAt,
+  sourcePathOf,
 } from "@crewhaus/control-records";
+import { RUNS_PROJECTION, type RunsState, ownOf, readModel } from "@crewhaus/control-service";
 import type { RequestAccess } from "../access";
 import { reachableSessionRoot } from "../sessions";
 import type { V1Context, V1Handler } from "./context";
@@ -53,6 +76,7 @@ import {
   executionLineEnds,
   executionLineEvent,
   runRowEvent,
+  timeOf,
   traceLineEvent,
 } from "./event-map";
 import { harnessOf, liveDirOf } from "./resolve";
@@ -64,6 +88,7 @@ import {
   supervisorLedgerOf,
 } from "./runs";
 import { type StreamBatch, type StreamFrame, type StreamPlan, streamEnvelope } from "./stream";
+import { type CursorSealer, cursorSealer, harnessStreamAad, runStreamAad } from "./stream-cursor";
 
 /** What one batch of a stream reads per source. */
 export const STREAM_CAPS: ResumeCaps = { maxLines: 256, maxBytes: 1024 * 1024 };
@@ -72,23 +97,108 @@ function cursorRefused(message: string): V1Error {
   return new V1Error({ status: 400, code: "invalid", reason: "cursor", message });
 }
 
-/**
- * The cursor a stream resumes from: `Last-Event-ID`, else `?after=`. Both, and different,
- * is refused; so is one that does not decode or is of another kind than this stream's.
- */
-export function resumeCursor(ctx: V1Context, kind: "vector" | "fleet"): Cursor | undefined {
+/** The cursor text a stream resumes from: `Last-Event-ID`, else `?after=`; both and different is refused. */
+function cursorTextOf(ctx: V1Context): string | undefined {
   const header = ctx.req.headers.get("last-event-id") ?? undefined;
   const after = ctx.query["after"];
   if (header !== undefined && after !== undefined && header !== after) {
     throw cursorRefused("Last-Event-ID and ?after= name different places; send one.");
   }
-  const text = header ?? after;
+  return header ?? after;
+}
+
+/**
+ * The cursor Home's stream resumes from: a plain fleet cursor. One that does not decode,
+ * or is of another kind, is refused.
+ */
+export function resumeCursor(ctx: V1Context, kind: "fleet"): Cursor | undefined {
+  const text = cursorTextOf(ctx);
   if (text === undefined) return undefined;
   const decoded = decodeCursor(text);
   if (!decoded.ok || decoded.cursor.kind !== kind) {
     throw cursorRefused("That cursor does not belong to this stream. Open it without one.");
   }
   return decoded.cursor;
+}
+
+/**
+ * The sealer of a vector stream, under Home's stream cursor key. A Home whose key is absent
+ * or cannot be read refuses the stream: it never sends a plain cursor.
+ */
+async function sealerOf(ctx: V1Context, aad: string): Promise<CursorSealer> {
+  const key = await ctx.deps.streamCursorKey?.();
+  if (key === undefined) {
+    throw new V1Error({
+      status: 503,
+      code: "unavailable",
+      reason: "stream_cursor_key",
+      message: "This Home cannot seal stream cursors: its stream cursor key cannot be read.",
+      remedy: "Check the access/keys folder under Home's root, then restart Home.",
+    });
+  }
+  return cursorSealer(key, aad);
+}
+
+/**
+ * The place a vector stream resumes from: a sealed cursor of this stream, opened before
+ * any record is read. A plain cursor, or one that is forged, altered, of another stream
+ * or cannot be opened, is refused.
+ */
+function resumeSealed(ctx: V1Context, sealer: CursorSealer): CursorSources | undefined {
+  const text = cursorTextOf(ctx);
+  if (text === undefined) return undefined;
+  const opened = sealer.open(text);
+  if (opened === undefined) {
+    throw cursorRefused("That cursor does not belong to this stream. Open it without one.");
+  }
+  return opened;
+}
+
+/** The view a run stream is opened with: `?view=`, else `trace` for a content reader. */
+function viewOf(ctx: V1Context, harness: string): RunStreamViewDecl {
+  const asked = ctx.query["view"];
+  const content = ctx.access.canReadContent(harness);
+  const name = asked ?? (content ? "trace" : "lifecycle");
+  const view = RUN_STREAM_VIEWS.find((row) => row.name === name);
+  if (view === undefined) {
+    throw new V1Error({
+      status: 400,
+      code: "invalid",
+      reason: "view",
+      message: `A run stream's view is one of: ${RUN_STREAM_VIEWS.map((v) => v.name).join(", ")}.`,
+    });
+  }
+  // The stream's own permission is `h.read`, decided before the handler.
+  const held =
+    view.permission === "h.read"
+      ? true
+      : view.permission === "h.read.content"
+        ? content
+        : ctx.access.authorize(view.permission, { harness }).allow;
+  if (!held) {
+    throw new V1Error({
+      status: 403,
+      code: "forbidden",
+      reason: "permission",
+      needs: view.permission,
+      message: `The ${view.name} view of a run's stream needs ${view.permission} on this harness.`,
+    });
+  }
+  return view;
+}
+
+/**
+ * Whether a frame of this class is read past on this view, for this caller now: a class
+ * the view hides, and a restricted frame for a caller who may no longer read content.
+ */
+function hiddenBy(
+  view: RunStreamViewDecl,
+  sensitivity: EventSensitivity,
+  access: RequestAccess,
+  harness: string,
+): boolean {
+  if (view.hides.includes(sensitivity)) return true;
+  return sensitivity === "restricted" && !access.canReadContent(harness);
 }
 
 /** The stream's own abort signal, end and per-batch check, from Home, or the client's alone. */
@@ -101,14 +211,13 @@ function signalOf(ctx: V1Context): {
 }
 
 /** A run stream's place before its first frame: the start of its rows. */
-const OPENING = encodeCursor({
-  v: 1,
-  kind: "vector",
-  sources: { rows: [{ seg: 0, off: 0, tail: "" }] },
-});
+const OPENING: CursorSources = { rows: [{ seg: 0, off: 0, tail: "" }] };
 
-const encodeVector = (sources: CursorSources): string | undefined =>
-  Object.keys(sources).length === 0 ? undefined : encodeCursor({ v: 1, kind: "vector", sources });
+/** A vector as this stream's sealed cursor, or `undefined` for an empty one. */
+const sealedOf =
+  (sealer: CursorSealer) =>
+  (sources: CursorSources): string | undefined =>
+    Object.keys(sources).length === 0 ? undefined : sealer.seal(sources);
 
 // ---------------------------------------------------------------------------
 // Vector streams: a run's and a harness's
@@ -137,31 +246,57 @@ type VectorRead = {
   readonly reset: boolean;
 };
 
+/** What a vector stream's ids are: sealed vectors, and each line's event id in its scope. */
+type ReaderScope = {
+  readonly encode: (sources: CursorSources) => string | undefined;
+  /** The harness id the stream's event ids are scoped to. */
+  readonly scope: string;
+  /** The folder its sources' paths are relative to: the harness's. */
+  readonly scopeRoot: string;
+};
+
 /**
  * A reader over several sources from one vector. Each item moves the vector past it, and
- * each frame's id is the vector just past its item. A gap that does not move the vector
- * (a file that cannot be opened) is sent once per stream, not once per poll.
+ * each frame's id is the vector just past its item, sealed. Each frame read from a line
+ * carries that line's event id, made once, for a frame that is sent. A gap that does not
+ * move the vector (a file that cannot be opened) is sent once per stream, not once per poll.
  *
  * `holdAt` can hold a source at one of its lines: that line and every later line of the
  * same source are neither sent nor read past, so the next batch meets that line again,
  * while the other sources go on.
  */
-function vectorReader(sources: readonly LineSource[], start: CursorSources | undefined) {
+function vectorReader(
+  sources: readonly LineSource[],
+  start: CursorSources | undefined,
+  ids: ReaderScope,
+) {
   const map: Record<string, RecordSource> = {};
   for (const s of sources) map[s.name] = s.source;
   const byName = new Map(sources.map((s) => [s.name, s] as const));
+  const paths = new Map(sources.map((s) => [s.name, sourcePathOf(s.source, ids.scopeRoot)]));
+  const encodeVector = ids.encode;
   let vector: CursorSources = start ?? {};
   let given: CursorSources | undefined = start;
   const stuck = new Set<string>();
 
-  const frameOf = (fields: EnvelopeFields, id: string): StreamFrame => ({
-    id,
-    event: fields.type,
-    data: { v: 1, id, ...fields } as EventEnvelope,
-  });
+  const frameOf = (
+    fields: EnvelopeFields,
+    id: string,
+    item: ResumeItem & { kind: "line" },
+  ): StreamFrame => {
+    const eid = eventIdOf({
+      scope: ids.scope,
+      source: paths.get(item.source) ?? item.source,
+      seg: item.seg,
+      off: item.off,
+      digest: item.digest,
+    });
+    return { id, event: fields.type, data: { v: 1, id, eid, ...fields } as EventEnvelope };
+  };
 
   return {
     vector: () => vector,
+    encode: encodeVector,
     /** The frame a line sends with `id`, or `undefined` when it sends none. */
     frameAt(
       item: ResumeItem & { kind: "line" },
@@ -169,7 +304,7 @@ function vectorReader(sources: readonly LineSource[], start: CursorSources | und
       id: string,
     ): StreamFrame | undefined {
       const fields = byName.get(item.source)?.eventOf(item.record, access);
-      return fields === undefined ? undefined : frameOf(fields, id);
+      return fields === undefined ? undefined : frameOf(fields, id, item);
     },
     read(
       access: RequestAccess,
@@ -191,24 +326,28 @@ function vectorReader(sources: readonly LineSource[], start: CursorSources | und
         }
         const before = vector;
         vector = advanceVector(vector, item);
-        const id = encodeVector(vector) ?? encodeVector(answer.next);
         const moved = JSON.stringify(before[item.source]) !== JSON.stringify(vector[item.source]);
         // A gap that does not move the vector is not progress: it never counts as read.
         if (item.kind !== "gap" || moved) {
           yielded.set(item.source, (yielded.get(item.source) ?? 0) + 1);
         }
-        if (id === undefined) continue;
         if (item.kind === "line") {
           const fields = byName.get(item.source)?.eventOf(item.record, access);
-          if (fields !== undefined) frames.push(frameOf(fields, id));
+          if (fields === undefined) continue;
+          const id = encodeVector(vector) ?? encodeVector(answer.next);
+          if (id !== undefined) frames.push(frameOf(fields, id, item));
         } else if (item.kind === "gap") {
           const key = `${item.source}:${item.after.seg}:${item.after.off}:${item.reason}`;
           if (!moved && stuck.has(key)) continue;
+          const id = encodeVector(vector) ?? encodeVector(answer.next);
+          if (id === undefined) continue;
           stuck.add(key);
           frames.push(
             streamEnvelope("stream.gap", id, at, { reason: item.reason, source: item.source }),
           );
         } else {
+          const id = encodeVector(vector) ?? encodeVector(answer.next);
+          if (id === undefined) continue;
           reset = true;
           const earliest =
             item.earliest === undefined
@@ -358,8 +497,32 @@ function captureHeldElsewhere(dir: string, execution: string): boolean {
   return false;
 }
 
+/** A run's newest row with a state: a stateless mark row moves no run. */
+function newestStateful(rows: readonly LedgerRecord[]): LedgerRecord | undefined {
+  return rows.find((row) => typeof row["state"] === "string");
+}
+
+/** A frame's fields with the run's own marks raised into their sensitivity. */
+function raised(
+  fields: EnvelopeFields | undefined,
+  by: EventSensitivity,
+): EnvelopeFields | undefined {
+  if (fields === undefined) return undefined;
+  const sensitivity = moreSensitive(fields.sensitivity, by);
+  return sensitivity === fields.sensitivity ? fields : { ...fields, sensitivity };
+}
+
+/** The opening frame of a view that reads a class past: said once, with no count. */
+function hiddenOpening(view: RunStreamViewDecl, start: string): StreamFrame | undefined {
+  if (view.hides.length === 0) return undefined;
+  return streamEnvelope("stream.gap", start, new Date().toISOString(), {
+    reason: "withheld",
+    hidden: [...view.hides],
+  });
+}
+
 /**
- * A canonical run's stream: its rows, and its trace for a caller who may read content.
+ * A canonical run's stream: its rows, and its trace through the view it was opened with.
  *
  * The trace read is one execution's. A fresh stream reads the newest one its rows name;
  * a resumed one reads the execution its cursor's trace was read from, when the rows still
@@ -367,15 +530,20 @@ function captureHeldElsewhere(dir: string, execution: string): boolean {
  * execution, that row is held back while the current trace is read to its end; then the
  * row is sent and the stream pauses, and the reconnect reads the later execution's trace.
  */
-function canonicalRunStream(ctx: V1Context, runId: string): StreamPlan & { scrubDir: string } {
+async function canonicalRunStream(
+  ctx: V1Context,
+  runId: string,
+): Promise<StreamPlan & { scrubDir: string }> {
   const found = findRun(ctx.deps, runId, ctx.query["harness"]);
   if (found === undefined) throw runUnknown();
-  const cursor = resumeCursor(ctx, "vector");
   const harness = found.entry.id;
+  const view = viewOf(ctx, harness);
+  const sealer = await sealerOf(ctx, runStreamAad(harness, runId));
+  const resumed0 = resumeSealed(ctx, sealer);
+  const encodeVector = sealedOf(sealer);
   const order = executionsInOrder(found.rows);
   const newest = newestExecution(found.rows);
-  const content = ctx.access.canReadContent(harness);
-  const followed = cursor?.kind === "vector" ? followedFiles(found.dir, runId, cursor.sources) : {};
+  const followed = resumed0 !== undefined ? followedFiles(found.dir, runId, resumed0) : {};
   // The execution this connection reads: on a resume, the one its cursor was reading.
   const execution =
     followed.execution !== undefined && order.includes(followed.execution)
@@ -383,53 +551,63 @@ function canonicalRunStream(ctx: V1Context, runId: string): StreamPlan & { scrub
       : newest;
   const session = execution === undefined ? newestSession(found.rows) : undefined;
   const noTrace = execution === undefined && session === undefined;
+  // The run's marks, sticky: what its rows say now, raised by each mark row read later.
+  let marked: EventSensitivity = runSensitivityOf(found.rows);
+  const sent = (fields: EnvelopeFields | undefined, access: RequestAccess) => {
+    const out = raised(fields, marked);
+    if (out === undefined || hiddenBy(view, out.sensitivity, access, harness)) return undefined;
+    return out;
+  };
   const traceOf = (record: Readonly<Record<string, unknown>>, access: RequestAccess) => {
-    if (!access.canReadContent(harness)) return undefined;
     const owner = record["runId"];
     if (typeof owner === "string" && owner !== runId) return undefined;
-    return traceLineEvent(record, harness, runId);
+    return sent(traceLineEvent(record, harness, runId), access);
   };
   let unreachableSession = false;
   // Another process holds the execution's trace capture: said once, before any trace frame.
-  let captureHeld =
-    content && execution !== undefined && captureHeldElsewhere(found.dir, execution);
+  let captureHeld = execution !== undefined && captureHeldElsewhere(found.dir, execution);
   const sources: LineSource[] = [
     {
       name: "rows",
       source: runsLedger(found.dir),
-      eventOf: (record) =>
-        record["id"] === runId
-          ? runRowEvent(record, harness, noTrace ? { trace: false } : {})
-          : undefined,
+      eventOf: (record, access) => {
+        if (record["id"] !== runId) return undefined;
+        marked = moreSensitive(marked, runSensitivityOf([record]));
+        return sent(runRowEvent(record, harness, noTrace ? { trace: false } : {}), access);
+      },
     },
   ];
-  // Without the content permission the trace is not opened at all.
-  if (content && execution !== undefined) {
+  if (execution !== undefined) {
     sources.push({ name: "trace", source: traceSource(found.dir, execution), eventOf: traceOf });
-  } else if (content && session !== undefined) {
+  } else if (session !== undefined) {
     const source = sessionSource(found.dir, session);
     if (source !== undefined) sources.push({ name: "session", source, eventOf: traceOf });
     // An unreachable sessions folder is never opened; a fresh stream says so once.
-    else if (cursor === undefined) unreachableSession = true;
+    else if (resumed0 === undefined) unreachableSession = true;
   }
   // A trace or session position read from another file than the one opened now is not
   // applied to this one: this one is read from its start, and the stream says first that
   // what the other file held past the cursor is not sent.
   let resumed: CursorSources | undefined;
   const missed: CursorSource[] = [];
-  if (cursor?.kind === "vector") {
+  if (resumed0 !== undefined) {
     const foreign = (name: string): boolean =>
       (name === "trace" && followed.execution !== execution) ||
       (name === "session" && followed.session !== session);
     for (const name of ["trace", "session"] as const) {
-      if (content && cursor.sources[name] !== undefined && foreign(name)) missed.push(name);
+      if (resumed0[name] !== undefined && foreign(name)) missed.push(name);
     }
     resumed = Object.fromEntries(
-      Object.entries(cursor.sources).filter(([name]) => !foreign(name)),
+      Object.entries(resumed0).filter(([name]) => !foreign(name)),
     ) as CursorSources;
   }
-  const reader = vectorReader(sources, resumed);
-  const start = encodeVector(reader.vector()) ?? OPENING;
+  const reader = vectorReader(sources, resumed, {
+    encode: encodeVector,
+    scope: harness,
+    scopeRoot: found.dir,
+  });
+  const start = encodeVector(reader.vector()) ?? sealer.seal(OPENING);
+  let opening = hiddenOpening(view, start);
   // A row naming an execution later than the one read is a move to it.
   const at = order.indexOf(execution ?? "");
   const later = (named: string): boolean => {
@@ -439,13 +617,13 @@ function canonicalRunStream(ctx: V1Context, runId: string): StreamPlan & { scrub
   };
   // What the run's rows already record: a run that has ended ends its stream once its
   // trace is read, whichever frame the stream resumed from.
-  let ended = TERMINAL_RUN_STATES.has(String(found.rows[0]?.["state"]));
+  let ended = TERMINAL_RUN_STATES.has(String(newestStateful(found.rows)?.["state"]));
   const plan = planOf(ctx, start, (access) => {
     const batch = reader.read(access, (item) => {
       if (item.source !== "rows" || item.record["id"] !== runId) return false;
       const named = item.record["execution"];
       // Held back until the current trace is read: the reconnect reads the later one.
-      if (content && typeof named === "string" && EXECUTION_RUN_ID_RE.test(named) && later(named)) {
+      if (typeof named === "string" && EXECUTION_RUN_ID_RE.test(named) && later(named)) {
         return true;
       }
       const state = item.record["state"];
@@ -483,6 +661,10 @@ function canonicalRunStream(ctx: V1Context, runId: string): StreamPlan & { scrub
         );
       }
     }
+    if (opening !== undefined) {
+      frames.unshift(opening);
+      opening = undefined;
+    }
     const traced = (batch.yielded.get("trace") ?? 0) + (batch.yielded.get("session") ?? 0);
     const moving = batch.heldAt;
     if (moving !== undefined) {
@@ -509,31 +691,44 @@ function canonicalRunStream(ctx: V1Context, runId: string): StreamPlan & { scrub
   return { ...plan, scrubDir: found.dir };
 }
 
-/** A supervisor execution's stream: its own ledger lines, then its trace. */
-function executionStream(ctx: V1Context, execution: string): StreamPlan & { scrubDir: string } {
+/** A supervisor execution's stream: its own ledger lines, then its trace, through a view. */
+async function executionStream(
+  ctx: V1Context,
+  execution: string,
+): Promise<StreamPlan & { scrubDir: string }> {
   const found = findExecution(ctx.deps, execution, ctx.query["harness"]);
   if (found === undefined) throw runUnknown();
-  const cursor = resumeCursor(ctx, "vector");
   const harness = found.entry.id;
-  const content = ctx.access.canReadContent(harness);
+  const view = viewOf(ctx, harness);
+  const sealer = await sealerOf(ctx, runStreamAad(harness, execution));
+  const cursor = resumeSealed(ctx, sealer);
+  const encodeVector = sealedOf(sealer);
+  const sent = (fields: EnvelopeFields | undefined, access: RequestAccess) =>
+    fields === undefined || hiddenBy(view, fields.sensitivity, access, harness)
+      ? undefined
+      : fields;
   const sources: LineSource[] = [
     {
       name: "rows",
       source: supervisorLedgerOf(found.dir),
-      eventOf: (record) =>
-        record["runId"] === execution ? executionLineEvent(record, harness) : undefined,
+      eventOf: (record, access) =>
+        record["runId"] === execution
+          ? sent(executionLineEvent(record, harness), access)
+          : undefined,
     },
-  ];
-  if (content) {
-    sources.push({
+    {
       name: "trace",
       source: traceSource(found.dir, execution),
-      eventOf: (record, access) =>
-        access.canReadContent(harness) ? traceLineEvent(record, harness, execution) : undefined,
-    });
-  }
-  const reader = vectorReader(sources, cursor?.kind === "vector" ? cursor.sources : undefined);
-  const start = encodeVector(reader.vector()) ?? OPENING;
+      eventOf: (record, access) => sent(traceLineEvent(record, harness, execution), access),
+    },
+  ];
+  const reader = vectorReader(sources, cursor, {
+    encode: encodeVector,
+    scope: harness,
+    scopeRoot: found.dir,
+  });
+  const start = encodeVector(reader.vector()) ?? sealer.seal(OPENING);
+  let opening = hiddenOpening(view, start);
   // Retention removed what this execution wrote: said once, before its rows.
   let evicted = cursor === undefined && found.pruned;
   // What the ledger already records: an execution that has ended (or whose every line
@@ -553,6 +748,10 @@ function executionStream(ctx: V1Context, execution: string): StreamPlan & { scru
         streamEnvelope("stream.gap", start, new Date().toISOString(), { reason: "evicted" }),
       );
     }
+    if (opening !== undefined) {
+      frames.unshift(opening);
+      opening = undefined;
+    }
     const traced = batch.yielded.get("trace") ?? 0;
     return {
       frames,
@@ -567,8 +766,8 @@ function executionStream(ctx: V1Context, execution: string): StreamPlan & { scru
 const runEvents: V1Handler = async (ctx) => {
   const runId = String(ctx.params["run"]);
   const plan = EXECUTION_RUN_ID_RE.test(runId)
-    ? executionStream(ctx, runId)
-    : canonicalRunStream(ctx, runId);
+    ? await executionStream(ctx, runId)
+    : await canonicalRunStream(ctx, runId);
   const { scrubDir, ...stream } = plan;
   return { status: 200, stream, scrubDir };
 };
@@ -589,22 +788,55 @@ const harnessEvents: V1Handler = async (ctx) => {
       remedy: "Run `crewhaus harness list` to see where Home last saw it.",
     });
   }
-  const cursor = resumeCursor(ctx, "vector");
+  const sealer = await sealerOf(ctx, harnessStreamAad(entry.id));
+  const cursor = resumeSealed(ctx, sealer);
+  const encodeVector = sealedOf(sealer);
+  // The runs' marks, read once per batch, the first time a frame about a run needs them.
+  let marks: Readonly<Record<string, { readonly marked?: EventSensitivity }>> | undefined;
+  const markOf = (run: string): EventSensitivity => {
+    if (marks === undefined) {
+      try {
+        marks = readModel<RunsState>(
+          ctx.deps.hangarRoot,
+          entry.id,
+          dir,
+          RUNS_PROJECTION,
+          ctx.deps.now(),
+        ).state.runs;
+      } catch {
+        marks = {};
+      }
+    }
+    return ownOf(marks, run)?.marked ?? "internal";
+  };
   const sources: LineSource[] = ctx.streamSources.map((decl: StreamSourceDecl) => {
     const source = decl.source(dir);
     return {
       name: decl.name,
       source,
-      eventOf: (record) => decl.eventOf(record, entry.id, dir, source),
+      eventOf: (record, access) => {
+        const fields = decl.eventOf(record, entry.id, dir, source);
+        const out = fields?.run !== undefined ? raised(fields, markOf(fields.run)) : fields;
+        // A restricted frame reaches only a caller who may read the harness's content.
+        if (out?.sensitivity === "restricted" && !access.canReadContent(entry.id)) {
+          return undefined;
+        }
+        return out;
+      },
     };
   });
   const map: Record<string, RecordSource> = {};
   for (const s of sources) map[s.name] = s.source;
   // From now, unless the client says where it was.
-  const opening = cursor?.kind === "vector" ? cursor.sources : snapshotAt(map as ResumeSources);
-  const reader = vectorReader(sources, opening);
-  const start = encodeVector(opening) as string;
+  const opening = cursor ?? snapshotAt(map as ResumeSources);
+  const reader = vectorReader(sources, opening, {
+    encode: encodeVector,
+    scope: entry.id,
+    scopeRoot: dir,
+  });
+  const start = encodeVector(opening) ?? sealer.seal(OPENING);
   const plan = planOf(ctx, start, (access) => {
+    marks = undefined;
     const batch = reader.read(access);
     return { frames: batch.frames, next: encodeVector(batch.vector) ?? start, more: batch.more };
   });
@@ -653,10 +885,118 @@ function seekFleet(hangarRoot: string, epoch: number, seq: number): FleetPositio
   return { vector: newer, evicted: oldest !== undefined && oldest > seq + 1 };
 }
 
+/** Whether a value is a count: a safe integer, zero or more. */
+const isCount = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && (value as number) >= 0;
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** The envelope's string fields a fleet line may carry beside its type and times. */
+const FLEET_TEXT_FIELDS = [
+  "run",
+  "work",
+  "attention",
+  "decision",
+  "command",
+  "deployment",
+  "parent",
+  "actor",
+] as const;
+
+const SENSITIVITIES: ReadonlySet<string> = new Set(["internal", "restricted", "people"]);
+
+/**
+ * A fleet log line as an envelope's fields, or `undefined` when it is not one: its type is
+ * a known event type that is not a stream's own, its harness is absent or a harness id, it
+ * has a time, and only the envelope's own fields are kept, each of its type (a payload only
+ * as a plain object). Its `eid` is kept only when it is an event id. Pure.
+ *
+ * First consumer: Home's stream, which reads past (and counts) every line it refuses.
+ */
+export function fleetEnvelopeOf(
+  record: Readonly<Record<string, unknown>>,
+): (EnvelopeFields & { readonly eid?: string }) | undefined {
+  const type = record["type"];
+  if (!isEventType(type) || type.startsWith("stream.") || type.startsWith("auth.")) {
+    return undefined;
+  }
+  const harness = record["harness"];
+  if (harness !== undefined && (typeof harness !== "string" || !HARNESS_ID_RE.test(harness))) {
+    return undefined;
+  }
+  const at = typeof record["at"] === "string" ? timeOf(record["at"]) : undefined;
+  if (at === undefined) return undefined;
+  const ingested =
+    typeof record["ingestedAt"] === "string" ? timeOf(record["ingestedAt"]) : undefined;
+  const out: Record<string, unknown> = { type, at, ingestedAt: ingested ?? at };
+  if (harness !== undefined) out["harness"] = harness;
+  for (const field of FLEET_TEXT_FIELDS) {
+    const value = record[field];
+    if (typeof value === "string" && value !== "") out[field] = value;
+  }
+  const revision = record["revision"];
+  if (
+    isPlainObject(revision) &&
+    typeof revision["object"] === "string" &&
+    isCount(revision["rev"])
+  ) {
+    out["revision"] = { object: revision["object"], rev: revision["rev"] };
+  }
+  const sensitivity = record["sensitivity"];
+  out["sensitivity"] =
+    typeof sensitivity === "string" && SENSITIVITIES.has(sensitivity)
+      ? moreSensitive(sensitivity as EventSensitivity, EVENT_TAXONOMY[type].sensitivity)
+      : EVENT_TAXONOMY[type].sensitivity;
+  if (isPlainObject(record["payload"])) out["payload"] = record["payload"];
+  const ref = record["payloadRef"];
+  if (
+    isPlainObject(ref) &&
+    typeof ref["href"] === "string" &&
+    isCount(ref["bytes"]) &&
+    typeof ref["truncated"] === "boolean"
+  ) {
+    out["payloadRef"] = { href: ref["href"], bytes: ref["bytes"], truncated: ref["truncated"] };
+  }
+  const eid = record["eid"];
+  if (typeof eid === "string" && EVENT_ID_RE.test(eid)) out["eid"] = eid;
+  return out as EnvelopeFields & { readonly eid?: string };
+}
+
+/**
+ * A payload's `stillLoadedBy` (the harnesses that load a plugin beyond what Home serves
+ * it), folded to the harnesses this caller may read now. Any other payload is as it is.
+ */
+function payloadFor(
+  payload: Readonly<Record<string, unknown>> | undefined,
+  access: RequestAccess,
+): Readonly<Record<string, unknown>> | undefined {
+  if (payload === undefined || !Array.isArray(payload["stillLoadedBy"])) return payload;
+  const visible = (payload["stillLoadedBy"] as unknown[]).filter(
+    (row) =>
+      isPlainObject(row) &&
+      typeof row["id"] === "string" &&
+      HARNESS_ID_RE.test(row["id"]) &&
+      access.canRead(row["id"]),
+  );
+  return { ...payload, stillLoadedBy: visible };
+}
+
+/** Lines Home's stream read past because they were not envelopes; for a test to count. */
+let skipped = 0;
+
+/** Test seam: how many fleet log lines the streams have read past, since the last call. */
+export function _takeFleetSkipsForTest(): number {
+  const out = skipped;
+  skipped = 0;
+  return out;
+}
+
 const fleetEvents: V1Handler = async (ctx) => {
   const cursor = resumeCursor(ctx, "fleet");
   const hangarRoot = ctx.deps.hangarRoot;
   const ledger = fleetChangesLedger(hangarRoot);
+  const fleetSource = sourcePathOf(ledger, hangarRoot);
   const fleetCursor = (epoch: number, seq: number): string =>
     encodeCursor({ v: 1, kind: "fleet", epoch, seq });
   // Where the stream stands: the epoch and the last seq delivered (or skipped), and where
@@ -728,6 +1068,16 @@ const fleetEvents: V1Handler = async (ctx) => {
     pending = [];
     const answer = resume({ rows: ledger }, vector, STREAM_CAPS);
     let lines = 0;
+    // The audiences this caller holds now, each asked once per batch.
+    const audiences = new Map<string, boolean>();
+    const holds = (permission: string): boolean => {
+      let held = audiences.get(permission);
+      if (held === undefined) {
+        held = access.authorize(permission).allow;
+        audiences.set(permission, held);
+      }
+      return held;
+    };
     for (const item of answer.items) {
       if (item.kind === "reset") {
         seq = 0;
@@ -743,17 +1093,48 @@ const fleetEvents: V1Handler = async (ctx) => {
         );
         continue;
       }
-      const { seq: lineSeq, epoch: lineEpoch, ...fields } = item.record;
+      const { seq: lineSeq, epoch: lineEpoch } = item.record;
       if (lineEpoch !== epoch || typeof lineSeq !== "number" || lineSeq <= seq) continue;
       seq = lineSeq;
-      const harness = fields["harness"];
+      const fields = fleetEnvelopeOf(item.record);
+      if (fields === undefined) {
+        skipped += 1;
+        continue;
+      }
+      const harness = fields.harness;
       // A frame about a harness reaches only a caller who may read it now.
-      if (typeof harness === "string" && !access.canRead(harness)) continue;
+      if (harness !== undefined && !access.canRead(harness)) continue;
+      // A family with an audience reaches only a caller who holds it now.
+      const audience = audienceOf(fields.type);
+      if (audience !== undefined && !holds(audience)) continue;
+      // A restricted frame about a harness reaches only a caller who may read its content.
+      if (
+        fields.sensitivity === "restricted" &&
+        (harness === undefined || !access.canReadContent(harness))
+      ) {
+        continue;
+      }
       const id = fleetCursor(epoch, seq);
+      const eid =
+        fields.eid ??
+        eventIdOf({
+          scope: "home",
+          source: fleetSource,
+          seg: item.seg,
+          off: item.off,
+          digest: item.digest,
+        });
+      const payload = payloadFor(fields.payload, access);
       frames.push({
         id,
-        event: fields["type"] as StreamFrame["event"],
-        data: { ...(fields as unknown as EnvelopeFields), v: 1, id } as EventEnvelope,
+        event: fields.type,
+        data: {
+          ...fields,
+          ...(payload !== undefined ? { payload } : {}),
+          v: 1,
+          id,
+          eid,
+        } as EventEnvelope,
       });
     }
     vector = answer.next;

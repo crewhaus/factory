@@ -946,6 +946,8 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/decisions.ts decisionCommand",
         "v1/decisions.ts idsShownTo",
         "v1/delegations.ts list",
+        "v1/events.ts fleetEvents",
+        "v1/events.ts viewOf",
         "v1/harnesses.ts get",
         "v1/home.ts seesHostPaths",
         "v1/meta.ts me",

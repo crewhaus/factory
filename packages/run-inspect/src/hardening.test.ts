@@ -36,6 +36,7 @@ import {
 } from "./__fixtures__/build";
 import {
   type LoadedRun,
+  TOO_DEEP_MARKER,
   type TimelinePage,
   beforeMask,
   foldSummary,
@@ -535,6 +536,48 @@ describe("beforeMask", () => {
       options,
     );
     expect(out).toEqual({ a: "abcd", b: "xy", c: "one\ntwo\tthree", key: 1 });
+  });
+  const pw = ["pw", "7q1"].join("-");
+  const kab = ["k", "ab9"].join("");
+
+  test("a __proto__ key stays a field of its own, in a view and inside a JSON text", () => {
+    const input = JSON.parse('{"__proto__":{"cmd":"x"},"note":"hi"}');
+    const out = beforeMask(
+      { input, text: '{"__proto__":{"password":"x1"},"note":"hi"}' },
+      options,
+    ) as {
+      input: Record<string, unknown>;
+      text: string;
+    };
+    expect(Object.hasOwn(out.input, "__proto__")).toBe(true);
+    expect(Object.getPrototypeOf(out.input)).toBe(Object.prototype);
+    expect(JSON.stringify(out.input)).toBe('{"__proto__":{"cmd":"x"},"note":"hi"}');
+    expect(JSON.parse(out.text)).toEqual(
+      JSON.parse(`{"__proto__":{"password":"${REDACTED_VALUE}"},"note":"hi"}`),
+    );
+  });
+
+  test("a quoted value after a quoted credential name is replaced in any text, whatever its length", () => {
+    const http = beforeMask(`HTTP/1.1 200 OK\n\n{"password":"${pw}"}`, options);
+    expect(http).toBe(`HTTP/1.1 200 OK\n\n{"password":"${REDACTED_VALUE}"}`);
+    const cut = beforeMask(`{"api_key":"${kab}","body":"cut`, options);
+    expect(cut).toBe(`{"api_key":"${REDACTED_VALUE}","body":"cut`);
+    const escaped = beforeMask(`log: {\\"token\\":\\"${kab}\\"} end`, options);
+    expect(String(escaped)).not.toContain(kab);
+    // A name that is not a credential's keeps its value.
+    expect(beforeMask('say {"note":"kept"}', options)).toBe('say {"note":"kept"}');
+  });
+
+  test("past the depth caps a value is replaced, never returned as it is", () => {
+    let deep = `{"password":"${pw}"}`;
+    for (let i = 0; i < 70; i += 1) deep = `{"a":${deep}}`;
+    const out = beforeMask({ result: JSON.stringify({ wrapped: deep }) }, options);
+    expect(JSON.stringify(out)).not.toContain(pw);
+    let tree: unknown = { password: pw };
+    for (let i = 0; i < 300; i += 1) tree = { a: tree };
+    const walked = JSON.stringify(beforeMask(tree, options));
+    expect(walked).not.toContain(pw);
+    expect(walked).toContain(TOO_DEEP_MARKER);
   });
 });
 

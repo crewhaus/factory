@@ -26,6 +26,7 @@
  * applied ONCE at the M3 dispatch site (plus the M1/M2 payload seams), rather
  * than remembered per handler. A handler that forgets it inherits it anyway.
  */
+import { beforeMask } from "@crewhaus/run-inspect";
 import { REDACTED_VALUE, isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
 import { hasLineBreak, replaceQueryPairs } from "./linear-mask";
 
@@ -80,13 +81,29 @@ function maskTree(value: unknown, underCredentialKey: boolean, scrub?: TextScrub
     );
   }
   if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = maskTree(v, underCredentialKey || isCredentialKey(k), scrub);
-    }
-    return out;
+    // Each key is the output's own property: a key named `__proto__` stays a field.
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+        k,
+        maskTree(v, underCredentialKey || isCredentialKey(k), scrub),
+      ]),
+    );
   }
   return value;
+}
+
+/**
+ * A payload made ready for {@link maskDeep}: run-inspect's `beforeMask`, with this
+ * masker's own credential names and marker. Controls and format characters are taken out
+ * of every string and key (so a value split by one is whole when the masker sees it), and
+ * a value under a credential's name inside a string that holds JSON, or after a quoted
+ * credential name in any text, is replaced. A payload with neither comes back equal.
+ *
+ * First consumers: the dispatch sites, the v1 router's exits and the legacy transcript
+ * exits, each once, before `maskDeep`.
+ */
+export function readyForMask(value: unknown): unknown {
+  return beforeMask(value, { isSecretName: isCredentialKey, redacted: REDACTED_VALUE });
 }
 
 /** Mask one free-text document (a transcript chunk, a memory fact, a wiki

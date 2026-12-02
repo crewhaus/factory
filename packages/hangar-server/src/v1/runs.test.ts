@@ -21,8 +21,9 @@ import {
 import { join } from "node:path";
 import { openAccess } from "@crewhaus/access-control";
 import { IDEMPOTENT_REPLAYED_HEADER, mintId, mintRunId } from "@crewhaus/control-contract";
+import { makeSeal } from "@crewhaus/control-contract/http";
 import { append, controlPaths, foldStates, readPage, runsLedger } from "@crewhaus/control-records";
-import { projectOnce, reconcileRunCreate } from "@crewhaus/control-service";
+import { projectOnce, reconcileRunCreate, recordRunSensitivity } from "@crewhaus/control-service";
 import {
   createPendingApprovalStore,
   foldReadOnly,
@@ -30,7 +31,7 @@ import {
   hashApprovalInput,
 } from "@crewhaus/session-store";
 import { type V1Home, v1Home } from "../__test__/v1-home";
-import { NEWEST_FOLD_LINES } from "./runs";
+import { NEWEST_FOLD_LINES, servedRun } from "./runs";
 
 let home: V1Home;
 
@@ -984,5 +985,176 @@ describe("Home holds a bounded number of API runs at once", () => {
       .map((answer) => (answer.body["receipt"] as Record<string, unknown> | undefined)?.["state"])
       .sort();
     expect(states).toEqual(["failed", "succeeded"]);
+  });
+});
+
+describe("a run as it is served", () => {
+  function plant(dir: string, row: Record<string, unknown>): void {
+    const written = append(runsLedger(dir), {
+      at: new Date().toISOString(),
+      trigger: { kind: "api" },
+      ...row,
+    });
+    if (!written.ok) throw new Error(written.reason);
+  }
+  const person = () => `home/person/${mintId("psn")}`;
+  const listOf = async (h: string) =>
+    ((await home.call("GET", `/api/v1/harnesses/${h}/runs`)).body["items"] ?? []) as Array<
+      Record<string, unknown>
+    >;
+
+  test("a run marked after it ended hides its result, and still reads as succeeded", async () => {
+    const h = await home.harness("marked-after-end");
+    const runId = mintRunId();
+    plant(h.dir, { id: runId, state: "running", session: "sess_00000000000000cc" });
+    plant(h.dir, { id: runId, state: "succeeded" });
+    expect(await recordRunSensitivity(h.dir, runId, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    const result = await home.call("GET", `/api/v1/runs/${runId}/result`);
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({
+      state: "succeeded",
+      sensitivity: "people",
+      hidden: ["people"],
+    });
+    expect("outputRef" in result.body).toBe(false);
+    const got = await home.call("GET", `/api/v1/runs/${runId}`);
+    expect(got.body["state"]).toBe("succeeded");
+    expect("session" in got.body).toBe(false);
+    for (const pass of [false, true]) {
+      if (pass)
+        await projectOnce({ hangarRoot: home.t.hangarRoot, harnesses: [h], now: Date.now() });
+      const item = (await listOf(h.id)).find((row) => row["id"] === runId);
+      expect([pass, item?.["state"], item !== undefined && "session" in item]).toEqual([
+        pass,
+        "succeeded",
+        false,
+      ]);
+    }
+  });
+
+  test("marks, bookkeeping and undeclared keys are never served, and a people run drops its session", async () => {
+    const h = await home.harness("served-fields");
+    const runId = mintRunId();
+    const trigger = {
+      kind: "api",
+      extra: "not declared",
+      source: { platform: "slack", conversationRef: "c", messageRef: "m", other: 1 },
+    };
+    plant(h.dir, {
+      id: runId,
+      state: "running",
+      session: "sess_00000000000000dd",
+      resumeScope: "session",
+      note: "a free-text field no schema declares",
+      byCredential: mintId("crd"),
+      claim: "c",
+      peopleProjection: [person()],
+      trigger,
+    });
+    plant(h.dir, {
+      id: runId,
+      state: "succeeded",
+      trigger,
+      restrictedEvidence: [`${h.id}/run/${runId}`],
+    });
+    for (const pass of [false, true]) {
+      if (pass)
+        await projectOnce({ hangarRoot: home.t.hangarRoot, harnesses: [h], now: Date.now() });
+      const got = (await home.call("GET", `/api/v1/runs/${runId}`)).body;
+      const item = (await listOf(h.id)).find((row) => row["id"] === runId) ?? {};
+      for (const served of [got, item]) {
+        for (const key of [
+          "peopleProjection",
+          "restrictedEvidence",
+          "note",
+          "byCredential",
+          "claim",
+          "session",
+          "resumeScope",
+        ]) {
+          expect([pass, key, key in served]).toEqual([pass, key, false]);
+        }
+        expect(served["state"]).toBe("succeeded");
+        expect(served["trigger"]).toEqual({
+          kind: "api",
+          source: { platform: "slack", conversationRef: "c", messageRef: "m" },
+        });
+      }
+    }
+    // With people access, the session and resume scope are served; the marks never are.
+    const released = servedRun(
+      {
+        row: { id: runId, state: "running", session: "sess_1", peopleProjection: ["x"] },
+        marked: "people",
+      },
+      h.id,
+      true,
+    );
+    expect(released["session"]).toBe("sess_1");
+    expect("peopleProjection" in released).toBe(false);
+  });
+
+  test("a start field is served from the running row when the newest row leaves it out", async () => {
+    const h = await home.harness("start-fields");
+    const parent = mintRunId();
+    const runId = mintRunId();
+    plant(h.dir, { id: parent, state: "running" });
+    plant(h.dir, { id: runId, state: "running", parent, session: "sess_00000000000000ee" });
+    plant(h.dir, { id: runId, state: "waiting-for-approval", decision: "appr_00000000000000ab" });
+    const got = await home.call("GET", `/api/v1/runs/${runId}`);
+    expect(got.body).toMatchObject({ state: "waiting-for-approval", parent });
+    const item = (await listOf(h.id)).find((row) => row["id"] === runId);
+    expect(item?.["parent"]).toBe(parent);
+    const odd = mintRunId();
+    plant(h.dir, { id: odd, state: "running", parent: "x\u001b]0;y" });
+    expect("parent" in (await home.call("GET", `/api/v1/runs/${odd}`)).body).toBe(false);
+  });
+
+  test("ledger rows with ids constructor and __proto__ leave the runs list as it was", async () => {
+    const h = await home.harness("proto-ids");
+    const runId = mintRunId();
+    plant(h.dir, { id: runId, state: "running" });
+    await projectOnce({ hangarRoot: home.t.hangarRoot, harnesses: [h], now: Date.now() });
+    const before = await listOf(h.id);
+    for (const bad of ["constructor", "__proto__"]) plant(h.dir, { id: bad, state: "running" });
+    const report = await projectOnce({
+      hangarRoot: home.t.hangarRoot,
+      harnesses: [h],
+      now: Date.now(),
+    });
+    expect(report.failed).toEqual([]);
+    expect(await listOf(h.id)).toEqual(before);
+    expect(before.map((row) => row["id"])).toEqual([runId]);
+  });
+
+  test("a token scoped to a run reads that run's result, not another's, and a people run hidden", async () => {
+    const h = await home.harness("scoped-result");
+    const runR = mintRunId();
+    const other = mintRunId();
+    plant(h.dir, { id: runR, state: "running", session: "sess_00000000000000f1" });
+    plant(h.dir, { id: runR, state: "succeeded" });
+    plant(h.dir, { id: other, state: "succeeded" });
+    const svc = await home.service("result-portal", [h.id], { contentRead: true });
+    const pair = await makeSeal();
+    const minted = await home.call("POST", "/api/v1/access/scoped-tokens", {
+      body: { refs: [`${h.id}/run/${runR}`], acts: ["run.result.read"], seal: pair.seal },
+      secret: svc.secret,
+    });
+    expect(minted.status).toBe(200);
+    const token = await pair.open(minted.body["issued"], "access.scopedTokens.mint");
+    const mine = await home.call("GET", `/api/v1/runs/${runR}/result`, { secret: token });
+    expect(mine.status).toBe(200);
+    expect(mine.body).toMatchObject({ run: runR, state: "succeeded" });
+    const theirs = await home.call("GET", `/api/v1/runs/${other}/result`, { secret: token });
+    expect(theirs.status).toBe(403);
+    expect(await recordRunSensitivity(h.dir, runR, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    const hidden = await home.call("GET", `/api/v1/runs/${runR}/result`, { secret: token });
+    expect(hidden.status).toBe(200);
+    expect(hidden.body).toMatchObject({ sensitivity: "people", hidden: ["people"] });
+    expect("outputRef" in hidden.body).toBe(false);
   });
 });

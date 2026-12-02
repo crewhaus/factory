@@ -523,45 +523,110 @@ export type InspectFileBody = {
 type OpenedRead = {
   readonly text: string;
   readonly truncated: boolean;
-  /** The open file's device and inode, when it is a regular file; null otherwise. */
+  /**
+   * The open file's identity, when it is a regular file; null otherwise: its device and
+   * inode, and its size, modification and change times, so a file that reuses a freed inode
+   * number, or one rewritten in place, is not taken for it.
+   */
   readonly dev: bigint | null;
   readonly ino: bigint | null;
+  readonly size: bigint | null;
+  readonly mtimeNs: bigint | null;
+  readonly ctimeNs: bigint | null;
 };
 
-const NOTHING_READ: OpenedRead = { text: "", truncated: false, dev: null, ino: null };
+const NOTHING_READ: OpenedRead = {
+  text: "",
+  truncated: false,
+  dev: null,
+  ino: null,
+  size: null,
+  mtimeNs: null,
+  ctimeNs: null,
+};
+
+/** A file's identity, as a bigint stat gives it. */
+type FileIdentity = {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+};
 
 /**
- * Open `path` once and read at most {@link MAX_INSPECT_BYTES} from that open file.
+ * Whether two stats are of the same file as it was: device, inode, size, modification and
+ * change time all equal. A freed inode number taken by another file, or the same file
+ * rewritten in between, is not the same.
+ */
+function sameFile(
+  a: Partial<Record<keyof FileIdentity, bigint | null>>,
+  b: Partial<Record<keyof FileIdentity, bigint | null>>,
+): boolean {
+  for (const key of ["dev", "ino", "size", "mtimeNs", "ctimeNs"] as const) {
+    const x = a[key];
+    if (x === null || x === undefined || x !== b[key]) return false;
+  }
+  return true;
+}
+
+/** An open read: its bytes and identity, and its descriptor, held until the caller closes it. */
+type OpenedHandle = { readonly read: OpenedRead; close(): void };
+
+const NOTHING_OPEN: OpenedHandle = { read: NOTHING_READ, close: () => undefined };
+
+/**
+ * Open `path` once and read at most {@link MAX_INSPECT_BYTES} from that open file. The
+ * descriptor stays open until the caller's `close`, so while the read is approved the file
+ * cannot be freed and its inode taken by another.
  *
  * The open is non-blocking, and bytes are read only when the open file is a regular file:
  * a named pipe, a directory or a device reads as empty and never waits. An open or read
- * that fails reads as empty too. The device and inode come from the same open, so whatever
+ * that fails reads as empty too. The identity comes from the same open, so whatever
  * decides how the bytes are answered is deciding about these bytes.
  */
-function readOpened(path: string): OpenedRead {
+function readOpened(path: string): OpenedHandle {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch {
-    return NOTHING_READ;
+    return NOTHING_OPEN;
   }
+  let closed = false;
+  const close = (): void => {
+    if (closed) return;
+    closed = true;
+    try {
+      closeSync(fd);
+    } catch {
+      // Already closed.
+    }
+  };
   try {
     const stat = fstatSync(fd, { bigint: true });
-    if (!stat.isFile()) return NOTHING_READ;
+    if (!stat.isFile()) {
+      close();
+      return NOTHING_OPEN;
+    }
     const cap = BigInt(MAX_INSPECT_BYTES);
     const take = stat.size > cap ? MAX_INSPECT_BYTES : Number(stat.size);
     const buf = Buffer.alloc(take);
     const read = take === 0 ? 0 : readSync(fd, buf, 0, take, 0);
     return {
-      text: buf.subarray(0, read).toString("utf8"),
-      truncated: stat.size > cap,
-      dev: stat.dev,
-      ino: stat.ino,
+      read: {
+        text: buf.subarray(0, read).toString("utf8"),
+        truncated: stat.size > cap,
+        dev: stat.dev,
+        ino: stat.ino,
+        size: stat.size,
+        mtimeNs: stat.mtimeNs,
+        ctimeNs: stat.ctimeNs,
+      },
+      close,
     };
   } catch {
-    return NOTHING_READ;
-  } finally {
-    closeSync(fd);
+    close();
+    return NOTHING_OPEN;
   }
 }
 
@@ -1053,9 +1118,9 @@ export function _setInspectOpenHookForTest(
 
 /**
  * Whether the open file `opened` is the file `resolved` leads to now, checked after the
- * open: `resolved` is taken through every link once, that one place passes the exclusion
- * and nested-harness checks (the same 403 as before the open), and its device and inode
- * equal the open file's. Whatever the path leads to by the time this runs, the bytes
+ * open and while its descriptor is still held: `resolved` is taken through every link
+ * once, that one place passes the exclusion and nested-harness checks (the same 403 as
+ * before the open), and its device, inode, size and times equal the open file's. Whatever the path leads to by the time this runs, the bytes
  * answered are those of a file that passed the checks. With `place`, the file must also
  * really be that one place in the harness.
  */
@@ -1075,9 +1140,7 @@ function approvedRead(
   refuseReal(ctx, segments, real);
   try {
     const stat = statSync(real, { bigint: true, throwIfNoEntry: false });
-    return stat !== undefined && stat.dev === opened.dev && stat.ino === opened.ino
-      ? opened
-      : NOTHING_READ;
+    return stat !== undefined && sameFile(opened, stat) ? opened : NOTHING_READ;
   } catch {
     return NOTHING_READ;
   }
@@ -1099,8 +1162,13 @@ function readInspected(
 ): { readonly body: InspectFileBody; readonly identity: boolean } {
   openHook?.(resolved, "before-open");
   const opened = readOpened(resolved);
-  openHook?.(resolved, "before-approval");
-  const read = approvedRead(ctx, segments, resolved, opened);
+  let read: OpenedRead;
+  try {
+    openHook?.(resolved, "before-approval");
+    read = approvedRead(ctx, segments, resolved, opened.read);
+  } finally {
+    opened.close();
+  }
   const identity = identityAnswer(ctx, segments, resolved, read);
   if (identity !== undefined) return { body: identity, identity: true };
   return { body: readBody(resolved, read, scrubberFor(ctx)), identity: false };
@@ -1739,16 +1807,33 @@ function writeSettingsFile(
   } catch (err) {
     throw failed(err);
   }
-  let created: { readonly dev: number; readonly ino: number } | undefined;
+  let created: FileIdentity | undefined;
+  const identityOf = (): FileIdentity | undefined => {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile()) return undefined;
+    return {
+      dev: stat.dev,
+      ino: stat.ino,
+      size: stat.size,
+      mtimeNs: stat.mtimeNs,
+      ctimeNs: stat.ctimeNs,
+    };
+  };
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) throw new Error("the new file is not a regular file");
-    created = { dev: stat.dev, ino: stat.ino };
+    created = identityOf();
+    if (created === undefined) throw new Error("the new file is not a regular file");
     const bytes = Buffer.from(text, "utf8");
     let at = 0;
     while (at < bytes.length) at += writeSync(fd, bytes, at, bytes.length - at);
     fsyncSync(fd);
+    // The file as written: what a later removal checks it is still.
+    created = identityOf() ?? created;
   } catch (err) {
+    try {
+      created = identityOf() ?? created;
+    } catch {
+      // The identity taken before stands.
+    }
     closeSync(fd);
     removeCreated(tmp, created);
     throw failed(err);
@@ -1764,15 +1849,15 @@ function writeSettingsFile(
   }
 }
 
-/** Remove `tmp` only when it is still the regular file this write created. */
-function removeCreated(
-  tmp: string,
-  created: { readonly dev: number; readonly ino: number } | undefined,
-): void {
+/**
+ * Remove `tmp` only when it is still the regular file this write created, as it was
+ * written: the same device, inode, size and times.
+ */
+function removeCreated(tmp: string, created: FileIdentity | undefined): void {
   if (created === undefined) return;
   try {
-    const now = lstatSync(tmp);
-    if (now.isFile() && now.dev === created.dev && now.ino === created.ino) {
+    const now = lstatSync(tmp, { bigint: true });
+    if (now.isFile() && sameFile(created, now)) {
       rmSync(tmp, { force: true });
     }
   } catch {
@@ -1814,10 +1899,16 @@ export const settingsWrite: M3Handler = (ctx) => {
   if (existed) {
     openHook?.(path, "before-open");
     const opened = readOpened(path);
-    openHook?.(path, "before-approval");
-    // Approved after the open, as every inspect read is: only the bytes of this harness's
-    // own settings file, as it is now, are shown in the diff or compared below.
-    const read = approvedRead(ctx, def.segments, path, opened, def.segments);
+    let read: OpenedRead;
+    try {
+      openHook?.(path, "before-approval");
+      // Approved after the open, with it still held, as every inspect read is: only the
+      // bytes of this harness's own settings file, as it is now, are shown in the diff or
+      // compared below.
+      read = approvedRead(ctx, def.segments, path, opened.read, def.segments);
+    } finally {
+      opened.close();
+    }
     if (read.dev === null || identityAnswer(ctx, def.segments, path, read) !== undefined) {
       notOwnSettingsFile(def.segments);
     }

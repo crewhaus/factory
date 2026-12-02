@@ -120,6 +120,12 @@ export type V1Deps = {
    * its handler returned, so each batch decides on this, never on the request's own.
    */
   readonly accessNow?: (caller: Caller) => RequestAccess;
+  /**
+   * The key a run's, an execution's and a harness's stream seal their cursors with, made
+   * once where Home starts; `undefined` when it cannot be read. Absent, or `undefined`: those
+   * streams refuse to open (503), never sending a plain cursor.
+   */
+  readonly streamCursorKey?: () => Promise<Uint8Array | undefined>;
   /** A stream's pacing, shortened by tests. */
   readonly streamTimings?: StreamTimings;
   /**

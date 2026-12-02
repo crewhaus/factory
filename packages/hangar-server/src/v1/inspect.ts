@@ -12,10 +12,11 @@
  *   an operator wake's words, every timeline entry's detail and the request's input are
  *   left out, and the answer says so (`hidden: ["content"]` and a `no-access` gap), never
  *   an empty string in their place.
- * - **One masker.** Before an answer leaves, `beforeMask` takes control and format
- *   characters out of every string and replaces a JSON text's credential-named values;
- *   the router's one exit then scrubs the harness's env values and masks by key name and
- *   token shape. Nothing here masks on its own.
+ * - **One masker.** Nothing here masks on its own: the router's one exit makes every
+ *   answer ready for the masker (`beforeMask` takes control and format characters out of
+ *   every string and replaces credential-named values in JSON text and after a quoted
+ *   credential name), then scrubs the harness's env values and masks by key name and
+ *   token shape.
  * - **The read model.** `inspect` keeps, per harness, the content-free skeleton of each
  *   run (its session, execution, parent, work item and state); a summary takes a run's
  *   children from it and, when it is caught up, the rows it would read the ledger for. A
@@ -28,6 +29,7 @@ import {
   type ErrorCode,
   INSPECTION_CAPABILITY_KEYS,
   WHY_ACTION_RE,
+  isId,
 } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import {
@@ -50,7 +52,6 @@ import {
   type SessionLine,
   type TimelineEntry,
   type TimelinePage,
-  beforeMask,
   childrenFromModel,
   emptyInspectModel,
   foldContext,
@@ -64,7 +65,6 @@ import {
   runsOfWork,
   timelineAll,
 } from "@crewhaus/run-inspect";
-import { REDACTED_VALUE, isCredentialKey } from "@crewhaus/spec-patch";
 import { readHarnessEnvFiles } from "../env-file";
 import type { HomeAreaRuntime } from "./areas";
 import { readCompiledWith } from "./compiler";
@@ -118,11 +118,11 @@ function refusalError(refusal: InspectRefusal): V1Error {
   });
 }
 
-/** An answer as it leaves: made ready for the router's one masker, with the harness to scrub. */
+/** An answer as it leaves, for the router's one masker, with the harness to scrub. */
 function answer(dir: string, view: unknown, headers?: Readonly<Record<string, string>>) {
   return {
     status: 200,
-    body: beforeMask(view, { isSecretName: isCredentialKey, redacted: REDACTED_VALUE }),
+    body: view,
     scrubDir: dir,
     ...(headers !== undefined ? { headers } : {}),
   };
@@ -322,7 +322,8 @@ const request: V1Handler = async (ctx) => {
   // The row it entered with: a queued row names the receipt that queued it.
   const queued = found.rows.find((row) => row["state"] === "queued");
   const cmd = queued?.["cmd"];
-  if (typeof cmd !== "string") {
+  // Only a command id is looked up or named: anything else in the row is not one.
+  if (typeof cmd !== "string" || !isId("cmd", cmd)) {
     return answer(dir, {
       present: false,
       note: "This run was not started through the API, so there is no request to show.",
@@ -491,6 +492,7 @@ function workRunsScanned(dir: string, wi: string): { runs: WorkRun[]; truncated:
       seg: 0,
       off: i,
       record,
+      digest: "",
       after: { seg: 0, off: i + 1, tail: "" },
     }))
     .reduce(foldInspectModel, emptyInspectModel());

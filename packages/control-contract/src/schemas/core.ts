@@ -20,6 +20,7 @@ import {
   EMPTY_REASONS,
   ENVIRONMENT_NAME_RE,
   ERROR_CODES,
+  EVENT_ID_RE,
   type EventType,
   HARNESS_DISPLAY_STATES,
   HARNESS_ID_RE,
@@ -35,6 +36,7 @@ import {
   REF_MAX_LENGTH,
   ROLES,
   RUN_CAUSE_KINDS,
+  RUN_STREAM_VIEWS,
   type RunState,
   SCOPED_ACTS,
   SESSION_ID_RE,
@@ -54,6 +56,7 @@ import {
   isPermission,
   isRef,
   isStoredActor,
+  isStreamCursor,
   parseLinkSubject,
   parseResumeScope,
 } from "../index.js";
@@ -103,6 +106,12 @@ export const refString = z.string().refine(isRef, "expected a ref");
 export const storedActor = z.string().refine(isStoredActor, "expected a stored actor");
 
 export const cursorString = z.string().refine(isCursor, "expected a cursor");
+
+/**
+ * A stream frame's id and a stream's resume point: a sealed cursor (a run's, an
+ * execution's or a harness's stream) or a plain one (Home's stream).
+ */
+export const streamCursorString = z.string().refine(isStreamCursor, "expected a stream cursor");
 
 const timestamp = z
   .string()
@@ -217,7 +226,21 @@ export const listQuery = z
   })
   .strict();
 
-export const streamQuery = z.object({ after: cursorString.optional() }).strict();
+export const streamQuery = z.object({ after: streamCursorString.optional() }).strict();
+
+/** A run stream's query: where to resume, and which of `RUN_STREAM_VIEWS` to read. */
+export const runStreamQuery = z
+  .object({
+    after: streamCursorString.optional(),
+    view: z
+      .string()
+      .refine(
+        (name) => RUN_STREAM_VIEWS.some((view) => view.name === name),
+        "expected a run stream view",
+      )
+      .optional(),
+  })
+  .strict();
 
 // ---------------------------------------------------------------------------
 // Runs and receipts
@@ -272,6 +295,9 @@ export const run = z
     cause: runCause.optional(),
     by: storedActor.optional(),
     tenant: z.string().min(1).optional(),
+    // What the run read, as sensitivity marks: never served (`RUN_SENSITIVITY_FIELDS`).
+    peopleProjection: z.array(refString).optional(),
+    restrictedEvidence: z.array(refString).optional(),
   })
   .passthrough();
 
@@ -1026,7 +1052,8 @@ export const deviceDecideRequest = z
 export const eventEnvelope = z
   .object({
     v: z.literal(1),
-    id: cursorString,
+    id: streamCursorString,
+    eid: z.string().regex(EVENT_ID_RE).optional(),
     type: z.custom<EventType>(isEventType, "unknown event type"),
     at: timestamp,
     ingestedAt: timestamp,
@@ -1051,7 +1078,7 @@ export const eventEnvelope = z
 
 export const eventFrame = z
   .object({
-    id: cursorString,
+    id: streamCursorString,
     event: z.custom<EventType>(isEventType, "unknown event type"),
     data: eventEnvelope,
   })
@@ -1144,6 +1171,7 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   commandId,
   credentialId,
   cursorString,
+  streamCursorString,
   decisionId,
   deploymentId,
   deviceId,
@@ -1239,6 +1267,7 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   signedOut,
   standingRule,
   streamQuery,
+  runStreamQuery,
   tokenIssued,
   tokenList,
   tokenMintRequest,

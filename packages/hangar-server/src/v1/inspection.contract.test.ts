@@ -479,6 +479,65 @@ describe("the inspection area", () => {
   });
 });
 
+describe("what every inspect answer is made ready with, at the router's one exit", () => {
+  test("a quoted credential value in any text, a cut-off one, a deep one, and a __proto__ key", async () => {
+    const own = await home.harness("inspect-before-mask");
+    const session = "sess_00000000000000d2";
+    const run = mintRunId();
+    const pw = ["pw", "7q1"].join("-");
+    const kab = ["k", "ab9"].join("");
+    let deep = `{"password":"${pw}"}`;
+    for (let i = 0; i < 70; i += 1) deep = `{"a":${deep}}`;
+    const b = new Log();
+    const on = { run, span: ROOT };
+    b.add("run_stamp", { v: 1, run, trigger: { kind: "api" } }, on);
+    b.add("user_message", { content: "go" }, on);
+    const results = [
+      `HTTP/1.1 200 OK\n\n{"password":"${pw}"}`,
+      `{"api_key":"${kab}","body":"cut`,
+      JSON.stringify({ result: deep }),
+    ];
+    for (const [i, content] of results.entries()) {
+      b.add(
+        "tool_use",
+        {
+          id: `tu_${i}`,
+          name: "Fetch",
+          input: JSON.parse('{"__proto__":{"cmd":"x"},"note":"hi"}'),
+        },
+        on,
+      );
+      b.add("tool_result", { toolUseId: `tu_${i}`, content, isError: false }, on);
+    }
+    b.add("span_closed", { v: 1, run, span: ROOT, kind: "run", status: "ok" }, on);
+    writeFileSync(join(own.dir, ".crewhaus", "sessions", `${session}.jsonl`), b.text());
+    const at = new Date(AT).toISOString();
+    for (const row of [
+      { id: run, state: "queued", at, trigger: { kind: "api" }, cmd: "x; rm -rf ~" },
+      { id: run, state: "running", at, trigger: { kind: "api" }, session, sessionAt: 0 },
+      { id: run, state: "succeeded", at },
+    ]) {
+      const written = append(runsLedger(own.dir), row);
+      if (!written.ok) throw new Error("row not written");
+    }
+    const raw = await home.call("GET", `/api/v1/runs/${run}/raw`);
+    expect(raw.status).toBe(200);
+    const text = JSON.stringify(raw.body);
+    // The raw lines are there: the test reads what it planted.
+    expect(text).toContain("HTTP/1.1 200 OK");
+    expect(text).toContain("cut");
+    expect(text).not.toContain(pw);
+    expect(text).not.toContain(kab);
+    expect(text).toContain("__proto__");
+    expect(text).toContain('"note":"hi"');
+    // A queued row's command that is not a command id is never looked up or shown.
+    const request = await home.call("GET", `/api/v1/runs/${run}/request`);
+    expect(request.status).toBe(200);
+    expect(request.body).toMatchObject({ present: false, verb: null });
+    expect(JSON.stringify(request.body)).not.toContain("rm -rf");
+  });
+});
+
 describe("runs.create with from", () => {
   test("starts a run again with the recorded input, and says which run it repeats", async () => {
     const c = await cliHarness("rerun-cli");

@@ -136,6 +136,8 @@ export type SchemaTypeChecks = [
   Expect<Same<z.infer<typeof S.signedOut>, T.SignedOut>>,
   Expect<Same<z.infer<typeof S.standingRule>, T.StandingRule>>,
   Expect<Same<z.infer<typeof S.streamQuery>, T.StreamQuery>>,
+  Expect<Same<z.infer<typeof S.runStreamQuery>, T.RunStreamQuery>>,
+  Expect<Same<z.infer<typeof S.streamCursorString>, string>>,
   Expect<Same<z.infer<typeof S.tokenIssued>, T.TokenIssued>>,
   Expect<Same<z.infer<typeof S.tokenList>, T.TokenList>>,
   Expect<Same<z.infer<typeof S.tokenMintRequest>, T.TokenMintRequest>>,

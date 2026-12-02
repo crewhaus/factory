@@ -9,6 +9,13 @@
  * reading the whole harness (`creating-service`); no other credential of the service may.
  * A run whose records name a person's records answers its result with `hidden: ["people"]`
  * and no content unless the people domain releases it.
+ *
+ * A run is served with the fields control-contract's `run` schema declares and nothing
+ * else (`RUN_SERVED_FIELDS`): never a sensitivity mark, never the ledger's bookkeeping,
+ * never a field the schema does not name, and its open objects with their declared keys
+ * only. Its state is its newest row's that has one; the fields its start set come from the
+ * newest row that carries each. A run marked `people` is served without its `session` and
+ * `resumeScope` unless the people domain releases it.
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -19,10 +26,14 @@ import {
   ERROR_CODES,
   EXECUTION_RUN_ID_RE,
   type ErrorCode,
+  RUN_SERVED_FIELDS,
+  RUN_SERVED_SUBFIELDS,
+  RUN_START_FIELDS,
   type WorkCreateSpec,
   isId,
   mintRunId,
   parseRef,
+  runSensitivityOf,
 } from "@crewhaus/control-contract";
 import {
   type LedgerRecord,
@@ -32,11 +43,14 @@ import {
 } from "@crewhaus/control-records";
 import {
   RUNS_PROJECTION,
+  type RunEntry,
   type RunHome,
   type RunPlan,
   type RunRefusal,
   caughtUpModel,
   harnessesOfRun,
+  isRunLedgerId,
+  ownOf,
   rerunInputOf,
   runAdapterFor,
   runRefOf,
@@ -50,21 +64,116 @@ import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
 import { entryOf, harnessOf, liveDirOf, liveDirOr409 } from "./resolve";
 import { type Submitted, acceptedAnswer, replayedCommand, submitCommand } from "./submit";
 
-/** A ledger's own fields, never part of a run as served. */
-const BOOKKEEPING = new Set(["claim", "gen", "repaired", "byCredential"]);
-
 const TERMINAL = new Set(["interrupted", "succeeded", "failed", "cancelled"]);
 
 /** How many of a harness's newest run ledger lines a run's harness is looked for in. */
 export const RUN_LOOKUP_LINES = 1000;
 
-/** A run as the API serves it: its newest row, the ledger's own fields left out. */
-function servedRun(record: LedgerRecord, harness: string): Record<string, unknown> {
+/** What a run is served from: its newest stateful row, its start's fields, its marks. */
+export type ServedFrom = {
+  readonly row: LedgerRecord;
+  readonly start?: Readonly<Record<string, unknown>>;
+  readonly marked?: "people" | "restricted";
+};
+
+/** An object's own value under `key`, never an inherited one. */
+const own = (value: Readonly<Record<string, unknown>>, key: string): unknown =>
+  Object.hasOwn(value, key) ? value[key] : undefined;
+
+const isPlain = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** An open object with its declared keys only; `undefined` when it is not an object. */
+function declared(
+  value: unknown,
+  keys: readonly string[],
+  nested?: Readonly<Record<string, readonly string[]>>,
+): Record<string, unknown> | undefined {
+  if (!isPlain(value)) return undefined;
   const out: Record<string, unknown> = {};
-  for (const [name, value] of Object.entries(record)) {
-    if (!BOOKKEEPING.has(name)) out[name] = value;
+  for (const key of keys) {
+    const item = own(value, key);
+    if (item === undefined) continue;
+    const inner = nested?.[key];
+    if (inner !== undefined) {
+      const kept = declared(item, inner);
+      if (kept !== undefined) out[key] = kept;
+    } else out[key] = item;
+  }
+  return out;
+}
+
+/** A run's rows (newest first) as what it is served from. */
+export function servedFromRows(rows: readonly LedgerRecord[]): ServedFrom | undefined {
+  const row = rows.find((r) => typeof r["state"] === "string");
+  if (row === undefined) return undefined;
+  const start: Record<string, unknown> = {};
+  for (const field of RUN_START_FIELDS) {
+    const holder = rows.find((r) => typeof r["state"] === "string" && own(r, field) !== undefined);
+    if (holder !== undefined) start[field] = own(holder, field);
+  }
+  const marked = runSensitivityOf(rows);
+  return { row, start, ...(marked !== "internal" ? { marked } : {}) };
+}
+
+/**
+ * A run as the API serves it: the `run` schema's declared fields of its newest stateful
+ * row, each start field from the newest row that set it when that row leaves it out, its
+ * open objects with their declared keys, a `parent` only when it is a run id, and the
+ * harness it was found in. A run marked `people` drops `session` and `resumeScope` unless
+ * `peopleReleased`.
+ */
+export function servedRun(
+  from: ServedFrom,
+  harness: string,
+  peopleReleased: boolean,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const startOf = from.start ?? {};
+  for (const field of RUN_SERVED_FIELDS) {
+    let value = own(from.row, field);
+    if (value === undefined && (RUN_START_FIELDS as readonly string[]).includes(field)) {
+      value = own(startOf, field);
+    }
+    if (value === undefined) continue;
+    switch (field) {
+      case "trigger": {
+        const kept = declared(value, RUN_SERVED_SUBFIELDS.trigger, {
+          source: RUN_SERVED_SUBFIELDS["trigger.source"],
+        });
+        if (kept !== undefined) out[field] = kept;
+        break;
+      }
+      case "cost":
+      case "cause": {
+        const kept = declared(value, RUN_SERVED_SUBFIELDS[field]);
+        if (kept !== undefined) out[field] = kept;
+        break;
+      }
+      case "parent":
+        if (typeof value === "string" && CANONICAL_RUN_ID_RE.test(value)) out[field] = value;
+        break;
+      default:
+        out[field] = value;
+    }
+  }
+  if (from.marked === "people" && !peopleReleased) {
+    Reflect.deleteProperty(out, "session");
+    Reflect.deleteProperty(out, "resumeScope");
   }
   return { ...out, harness };
+}
+
+/** Whether the people domain releases a people-marked run's own fields to this caller. */
+function peopleReleasedFor(ctx: V1Context, harness: string, run: string): boolean {
+  return ctx.access.peopleAllowed({ ref: runRefOf(harness, run), sensitivity: "people" });
+}
+
+/** A run served to this caller, people rule applied. */
+function servedFor(ctx: V1Context, from: ServedFrom, harness: string): Record<string, unknown> {
+  const id = String(own(from.row, "id"));
+  const released = from.marked === "people" ? peopleReleasedFor(ctx, harness, id) : true;
+  return servedRun(from, harness, released);
 }
 
 /** One run's rows among a harness's newest lines, newest first, and who started it. */
@@ -342,7 +451,8 @@ const list: V1Handler = async (ctx) => {
     gaps += page.gaps.length;
     for (const item of page.items) {
       const id = item.record["id"];
-      if (typeof id !== "string") continue;
+      // Only an id a run ledger records is a run: any other line is read past.
+      if (!isRunLedgerId(id)) continue;
       const state = String(item.record["state"]);
       if (seen.has(id) || (state !== "queued" && state !== "running")) continue;
       if (own !== undefined && (own === "" || item.record["byCredential"] !== own)) continue;
@@ -359,7 +469,13 @@ const list: V1Handler = async (ctx) => {
   // Each listed run as it stands now, from the run read model or the whole ledger: never
   // from this page's lines alone.
   const newest = newestRowsOf(ctx, entry.id, dir, entries);
-  const items = entries.map((e) => servedRun(newest.rows.get(e.id) ?? e.record, entry.id));
+  const items = entries.map((e) =>
+    servedFor(
+      ctx,
+      newest.rows.get(e.id) ?? servedFromRows([e.record]) ?? { row: e.record },
+      entry.id,
+    ),
+  );
   const verb = `crewhaus runs list --harness ${entry.id}`;
   return {
     status: 200,
@@ -406,53 +522,67 @@ function newestRowsOf(
   dir: string,
   entries: ReadonlyArray<{ readonly id: string; readonly at: CursorPosition }>,
 ): {
-  readonly rows: ReadonlyMap<string, LedgerRecord>;
+  readonly rows: ReadonlyMap<string, ServedFrom>;
   readonly capped: boolean;
   readonly freshness: "projection" | "direct-fold";
   /** The read model's own catch-up stopped at its caps. */
   readonly stale: boolean;
 } {
-  const rows = new Map<string, LedgerRecord>();
+  const rows = new Map<string, ServedFrom>();
   const model = caughtUpModel(ctx.deps.hangarRoot, hrn, dir, RUNS_PROJECTION, ctx.deps.now());
   const wanted = new Set<string>();
   for (const { id } of entries) {
-    const row = model?.state.rows[id];
-    if (row !== undefined) rows.set(id, row);
+    const kept: RunEntry | undefined =
+      model === undefined ? undefined : ownOf(model.state.runs ?? {}, id);
+    if (kept !== undefined) rows.set(id, kept as ServedFrom);
     else wanted.add(id);
   }
   const freshness = model === undefined ? ("direct-fold" as const) : ("projection" as const);
   const stale = model?.stale ?? false;
   const oldest = entries.at(-1)?.at;
-  if (wanted.size === 0 || oldest === undefined) return { rows, capped: false, freshness, stale };
+  // The rows the walk saw of each wanted run, newest first.
+  const seen = new Map<string, LedgerRecord[]>();
+  const settle = (capped: boolean) => {
+    for (const [id, list] of seen) {
+      const from = servedFromRows(list);
+      if (from !== undefined) rows.set(id, from);
+    }
+    return { rows, capped, freshness, stale };
+  };
+  if (wanted.size === 0 || oldest === undefined) return settle(false);
   const ledger = runsLedger(dir);
   let before: CursorPosition | undefined;
   let walked = 0;
   for (;;) {
     const page = readPage(ledger, { limit: 512, ...(before !== undefined ? { before } : {}) });
     for (const item of page.items) {
-      if (atOrBefore(item.at, oldest)) return { rows, capped: false, freshness, stale };
+      // The oldest listed entry's own line is read too: its start fields are on it.
+      if (
+        atOrBefore(item.at, oldest) &&
+        !(item.at.seg === oldest.seg && item.at.off === oldest.off)
+      ) {
+        return settle(false);
+      }
       walked += 1;
       const id = item.record["id"];
-      if (typeof id === "string" && wanted.has(id) && !rows.has(id)) rows.set(id, item.record);
-      if (walked >= NEWEST_FOLD_LINES) return { rows, capped: true, freshness, stale };
+      if (typeof id === "string" && wanted.has(id)) {
+        const list = seen.get(id) ?? [];
+        list.push(item.record);
+        seen.set(id, list);
+      }
+      if (walked >= NEWEST_FOLD_LINES) return settle(true);
     }
-    if (page.next === undefined) return { rows, capped: false, freshness, stale };
+    if (page.next === undefined) return settle(false);
     before = page.next;
   }
 }
 
 const get: V1Handler = async (ctx) => {
   const found = runOf(ctx);
-  const newest = found.rows[0] as LedgerRecord;
-  return { status: 200, body: servedRun(newest, found.entry.id), scrubDir: found.dir };
+  const from = servedFromRows(found.rows);
+  if (from === undefined) throw notFound();
+  return { status: 200, body: servedFor(ctx, from, found.entry.id), scrubDir: found.dir };
 };
-
-/** The most sensitive content a run's rows name. */
-export function sensitivityOf(rows: readonly LedgerRecord[]): "internal" | "restricted" | "people" {
-  if (rows.some((row) => row["peopleProjection"] !== undefined)) return "people";
-  if (rows.some((row) => row["restrictedEvidence"] !== undefined)) return "restricted";
-  return "internal";
-}
 
 /** Where a run opens in Home, absolute: the owner's address, else the request's own origin. */
 function inspectionUrlOf(ctx: V1Context, ref: string): string {
@@ -462,10 +592,11 @@ function inspectionUrlOf(ctx: V1Context, ref: string): string {
 
 const result: V1Handler = async (ctx) => {
   const found = runOf(ctx);
-  const newest = found.rows[0] as LedgerRecord;
+  const newest = found.rows.find((row) => typeof row["state"] === "string");
+  if (newest === undefined) throw notFound();
   const state = String(newest["state"]);
   const ref = runRefOf(found.entry.id, found.runId);
-  const sensitivity = sensitivityOf(found.rows);
+  const sensitivity = runSensitivityOf(found.rows);
   const base = { run: found.runId, state, sensitivity, inspectionUrl: inspectionUrlOf(ctx, ref) };
   if (!TERMINAL.has(state)) return { status: 200, body: base, scrubDir: found.dir };
   if (sensitivity === "people" && !ctx.access.peopleAllowed({ ref, sensitivity })) {
@@ -586,7 +717,7 @@ const create: V1Handler = async (ctx) => {
   return {
     status: 202,
     body: {
-      run: servedRun(value.run as LedgerRecord, entry.id),
+      run: servedFor(ctx, { row: value.run as LedgerRecord }, entry.id),
       receipt: submitted.receipt,
       ...(value.warnings.length > 0 ? { warnings: value.warnings } : {}),
     },
@@ -629,7 +760,11 @@ function createdReplay(
   // Newest first: the row it was queued with, as the first answer served it.
   const run = rows.at(-1);
   return {
-    ...acceptedAnswer(submitted, run !== undefined ? { run: servedRun(run, entry.id) } : {}, dir),
+    ...acceptedAnswer(
+      submitted,
+      run !== undefined ? { run: servedRun({ row: run }, entry.id, false) } : {},
+      dir,
+    ),
     status: 202,
   };
 }

@@ -6,6 +6,7 @@
  */
 import { closeSync } from "node:fs";
 import type { CursorPosition, CursorSource, CursorSources } from "@crewhaus/control-contract";
+import { lineDigestOf } from "./event-id";
 import { openRecordFd, requireCap } from "./io";
 import { classifyLine, offsetFits, scanForward, tailAt } from "./lines";
 import type { RecordSource } from "./paths";
@@ -25,6 +26,11 @@ export type ResumeItem =
       readonly seg: number;
       readonly off: number;
       readonly record: Record<string, unknown>;
+      /**
+       * The first 8 bytes of sha256 over the line's bytes without its newline, as 16 hex:
+       * with the source's path and the line's place, what its event id is made from.
+       */
+      readonly digest: string;
       /** The position just past this line: resuming from it reads the next item. */
       readonly after: CursorPosition;
     }
@@ -139,7 +145,15 @@ function readSegment(
       budget.bytes += line.bytes;
       const after = past(line.off + line.bytes);
       if (value.kind === "record") {
-        items.push({ kind: "line", source: name, seg, off: line.off, record: value.record, after });
+        items.push({
+          kind: "line",
+          source: name,
+          seg,
+          off: line.off,
+          record: value.record,
+          digest: lineDigestOf(line.data as Buffer),
+          after,
+        });
       } else {
         // A malformed line, or one past the cap: reported and read past, so none can wedge a reader.
         items.push({
@@ -386,6 +400,35 @@ export function positionsAtEnd(sources: ResumeSources, vector: CursorSources): b
     for (const position of held ?? []) {
       const size = segmentSize(source, position.seg);
       if (size === undefined || size !== position.off) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * {@link positionsAtEnd}, and each held position's tail still fits its file: the 64 bytes
+ * before its offset hash as they did when it was saved. A file rewritten in place at the
+ * same length inside that window is not at its end: the next `resume` answers its reset.
+ * It opens each held segment once. A rewrite before the window is not seen here either.
+ *
+ * First consumer: the projector, which writes the read models and their event ids.
+ */
+export function positionsAtEndChecked(sources: ResumeSources, vector: CursorSources): boolean {
+  if (!positionsAtEnd(sources, vector)) return false;
+  for (const name of Object.keys(sources) as CursorSource[]) {
+    const source = sources[name];
+    if (source === undefined) continue;
+    for (const position of vector[name] ?? []) {
+      if (position.off === 0) continue;
+      const opened = openRecordFd(source.root, segmentRel(source.records, position.seg));
+      if (!opened.ok) return false;
+      try {
+        if (!offsetFits(opened.fd, opened.stats.size, position.off, position.tail)) return false;
+      } catch {
+        return false;
+      } finally {
+        closeSync(opened.fd);
+      }
     }
   }
   return true;
