@@ -27,6 +27,7 @@ import {
   generateApprovalId,
   hashApprovalInput,
 } from "@crewhaus/session-store";
+import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { RUNS_SCHEMA } from "./arg-schemas";
 import { directControl } from "./daemon-cmd";
 import { readRunInputRecord, resolveRunsResumeTarget } from "./runs";
@@ -385,5 +386,68 @@ describe("crewhaus run --input-file: the input record", () => {
     const unqueued = mintRunId();
     const stray = record(unqueued);
     expect(() => readRunInputRecord(stray, dir, envFor(unqueued))).toThrow("do not hand");
+  });
+});
+
+describe("a planted run row's controls print as escapes", () => {
+  test("runs list and runs show, as text and as --json", async () => {
+    const runId = mintRunId();
+    const first = {
+      id: runId,
+      state: `queued${PLANTED[0]}`,
+      trigger: { kind: `api${PLANTED[2]}` },
+      at: `2026-12-01${PLANTED[1]}`,
+      session: `sess${PLANTED[3]}${PLANTED[4]}`,
+    };
+    const last = {
+      id: runId,
+      state: `failed${PLANTED[5]}${PLANTED[6]}`,
+      trigger: { kind: `api${PLANTED[1]}${PLANTED[3]}` },
+      at: `2026-12-02${PLANTED[2]}`,
+      failureClass: `crash${PLANTED[0]}${PLANTED[4]}`,
+    };
+    plant(first);
+    plant(last);
+    const odd = `run_${PLANTED[0]}`;
+    plant({ id: odd, state: "queued" });
+
+    const listed = await runRunsCommand(["list", "--harness", dir], { env, cwd: dir });
+    const listText = listed.lines.join("\n");
+    expect(rawMarks(listText)).toEqual([...noneRaw]);
+    expect(listText).toContain("run_\\u001b]52;c;Y2xpcA==\\u0007");
+    expect(listText).toContain("failed\\u034f\\u{e0041}");
+    expect(listText).toContain("api\\u001b]0;pwned\\u0007\\u202e");
+
+    const shown = await runRunsCommand(["show", runId, "--harness", dir], { env, cwd: dir });
+    const showText = shown.lines.join("\n");
+    expect(rawMarks(showText)).toEqual([...noneRaw]);
+    expect(showText).toContain("session sess\\u202e\\u200b");
+    expect(showText).toContain("failed: crash\\u001b]52;c;Y2xpcA==\\u0007\\u200b");
+    expect(showText).toContain("first recorded 2026-12-01\\u001b]0;pwned\\u0007");
+
+    const listedJson = await runRunsCommand(["list", "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    const listJson = listedJson.lines.join("\n");
+    expect(rawMarks(listJson)).toEqual([...noneRaw]);
+    const views = JSON.parse(listJson) as Array<Record<string, unknown>>;
+    expect(views.map((v) => v["id"]).sort()).toEqual([odd, runId].sort());
+
+    const shownJson = await runRunsCommand(["show", runId, "--harness", dir, "--json"], {
+      env,
+      cwd: dir,
+    });
+    const showJson = shownJson.lines.join("\n");
+    expect(rawMarks(showJson)).toEqual([...noneRaw]);
+    expect(JSON.parse(showJson)).toEqual({
+      id: runId,
+      state: last.state,
+      trigger: last.trigger.kind,
+      firstAt: first.at,
+      lastAt: last.at,
+      session: first.session,
+      failureClass: last.failureClass,
+    });
   });
 });

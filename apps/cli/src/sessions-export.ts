@@ -44,6 +44,7 @@
  */
 import { type ModelRole, isAuxiliaryModelRole } from "@crewhaus/trace-event-bus";
 import { extractFeedbackRecords, mergeFeedback, normalizeRating } from "./feedback";
+import { jsonSafe } from "./printable";
 
 /** A parsed event-log line, duck-typed (see session-store's parseSessionLog). */
 export type LoggedEvent = { kind?: string; payload?: unknown };
@@ -403,10 +404,14 @@ export function assembleTrajectory(
   );
 }
 
-/** Serialize steps as JSONL (one line per step; trailing newline when any). */
+/**
+ * Serialize steps as JSONL (one line per step; trailing newline when any). Each line
+ * writes its display controls as `\uXXXX` escapes ({@link jsonSafe}), so it shows what
+ * a step holds on a terminal and parses back to the same value.
+ */
 export function trajectoryStepsToJsonl(steps: ReadonlyArray<TrajectoryStep>): string {
   if (steps.length === 0) return "";
-  return `${steps.map((s) => JSON.stringify(s)).join("\n")}\n`;
+  return `${steps.map((s) => jsonSafe(JSON.stringify(s))).join("\n")}\n`;
 }
 
 /** Tolerant JSONL parse for the sibling trace-events file. */

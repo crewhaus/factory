@@ -39,6 +39,7 @@ import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { Clock, ProcessOps, SpawnRequest, SpawnedProcess } from "@crewhaus/harness-supervisor";
 import { hashSpecSource } from "@crewhaus/harness-supervisor";
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
+import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { registryPinFreshness, runDaemonCommand, supervisorFor } from "./daemon-cmd";
 
 // --- seams -----------------------------------------------------------------
@@ -844,6 +845,54 @@ describe("crewhaus daemon", () => {
     }
   });
 
+  test("status prints a planted hook record, run row and runfile with their controls as escapes, in text and --json", async () => {
+    const f = fixture();
+    try {
+      await runDaemonCommand(["start", "--no-preflight"], f.opts);
+      const run = join(f.dir, ".crewhaus", "run");
+      writeFileSync(
+        join(f.dir, ".crewhaus", "settings.json"),
+        JSON.stringify({ manager: { hooks: { postCompile: `./patch.ts${PLANTED_TEXT}` } } }),
+      );
+      writeFileSync(
+        join(run, "hooks.json"),
+        JSON.stringify({
+          postCompile: { at: `2026${PLANTED_TEXT}`, declaredAs: PLANTED_TEXT, exitCode: 0 },
+        }),
+      );
+      const runfile = JSON.parse(readFileSync(join(run, "daemon.json"), "utf8")) as Record<
+        string,
+        unknown
+      >;
+      writeFileSync(
+        join(run, "daemon.json"),
+        JSON.stringify({ ...runfile, runId: `run${PLANTED_TEXT}`, startedAt: PLANTED_TEXT }),
+      );
+      writeFileSync(
+        join(run, "runs.jsonl"),
+        `${JSON.stringify({ runId: `r${PLANTED[0]}`, kind: PLANTED_TEXT, startedAt: "\u009b31m" })}\n`,
+      );
+
+      const text = (await runDaemonCommand(["status"], f.opts)).lines.join("\n");
+      expect(rawMarks(text)).toEqual([...noneRaw]);
+      expect(text).toContain("run runstart\\u001b]52;c;Y2xpcA==\\u0007");
+      expect(text).toContain("r\\u001b]52;c;Y2xpcA==\\u0007");
+
+      const json = (await runDaemonCommand(["status", "--json"], f.opts)).lines.join("\n");
+      expect(rawMarks(json)).toEqual([...noneRaw]);
+      const parsed = JSON.parse(json) as {
+        runfile: { runId: string };
+        recentRuns: Array<{ kind: string }>;
+        prep: { hooks: { postCompile: { lastRun: { at: string } } } };
+      };
+      expect(parsed.runfile.runId).toBe(`run${PLANTED_TEXT}`);
+      expect(parsed.recentRuns.map((r) => r.kind)).toContain(PLANTED_TEXT);
+      expect(parsed.prep.hooks.postCompile.lastRun.at).toBe(`2026${PLANTED_TEXT}`);
+    } finally {
+      f.cleanup();
+    }
+  });
+
   test("a harness with no prep configured grows no prep section", async () => {
     const f = fixture();
     try {
@@ -939,6 +988,33 @@ describe("crewhaus daemon", () => {
       const expected: string[] = [];
       for (let i = 8; i <= 20; i++) expected.push(`line-${i}`);
       expect(seen.filter((l) => l.startsWith("line-"))).toEqual(expected);
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      f.cleanup();
+    }
+  });
+
+  test("a captured line's controls print as escapes, in tail and in follow", async () => {
+    const f = fixture();
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    try {
+      await runDaemonCommand(["start", "--no-preflight"], f.opts);
+      const child = f.ops.last();
+      for (const planted of PLANTED) child?.writeLog(`said ${planted} here\n`);
+
+      const tail = (await runDaemonCommand(["logs", "--tail", "20"], f.opts)).lines.join("\n");
+      expect(rawMarks(tail)).toEqual([...noneRaw]);
+      expect(tail).toContain("said \\u001b]52;c;Y2xpcA==\\u0007 here");
+
+      timers.push(setTimeout(() => child?.exit(0), 20));
+      const seen: string[] = [];
+      await runDaemonCommand(["logs", "--follow", "--tail", "20"], {
+        ...f.opts,
+        followPollMs: 5,
+        write: (line) => seen.push(line),
+      });
+      expect(seen.filter((l) => l.startsWith("said "))).toHaveLength(PLANTED.length);
+      expect(rawMarks(seen.join("\n"))).toEqual([...noneRaw]);
     } finally {
       for (const t of timers) clearTimeout(t);
       f.cleanup();

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
   type SessionLogEvent,
   advanceSessionTail,
@@ -734,5 +735,28 @@ describe("formatSessionEvent — 0.6.0 routing lines", () => {
     );
     expect(hidden.lines).toEqual(["user> one"]);
     expect(hidden.cursor.lineCount).toBe(2);
+  });
+});
+
+describe("what a session recorded prints with its controls escaped", () => {
+  test("an assistant text block, a tool call and a tool result", () => {
+    const events: SessionLogEvent[] = [
+      {
+        ts: TS,
+        kind: "assistant_message",
+        payload: { content: [{ type: "text", text: PLANTED_TEXT }] },
+      },
+      { ts: TS, kind: "tool_use", payload: { name: `Bash${PLANTED_TEXT}`, input: {} } },
+      { ts: TS, kind: "tool_result", payload: { content: PLANTED_TEXT } },
+    ];
+    for (const ev of events) {
+      const line = formatSessionEvent(ev, { maxChars: 1000 }) ?? "";
+      expect(rawMarks(line)).toEqual([...noneRaw]);
+      expect(line).toContain("start\\u001b]52;c;Y2xpcA==\\u0007mid");
+    }
+    const text = events.map((ev) => JSON.stringify(ev)).join("\n");
+    const followed = advanceSessionTail(`${text}\n`, { lineCount: 0 }, { maxChars: 1000 });
+    expect(followed.lines).toHaveLength(3);
+    expect(rawMarks(followed.lines.join("\n"))).toEqual([...noneRaw]);
   });
 });

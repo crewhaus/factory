@@ -116,6 +116,7 @@ import { hashSpecSource, readBundleSpecStamp } from "./bundle-manifest";
 import { cliAuthorizeActor } from "./control-authority";
 import { envChainLines } from "./env-chain-view";
 import { IGNORE_PAUSE_NOTICE, entryRefusalLine } from "./operator-gate";
+import { exitLines, jsonOut, printable } from "./printable";
 import type { CliFamily } from "./verbs";
 import { cliVersion } from "./version";
 
@@ -1603,39 +1604,33 @@ async function daemonStatus(
 
   if (args.flags.get("json") === true) {
     return {
-      lines: JSON.stringify(
-        {
-          specName: harness.specName,
-          dir: harness.dir,
-          target: harness.target,
-          runClass,
-          running: alive,
-          runfile: runfile ?? null,
-          controlPort: controlPort ?? null,
-          recentRuns: runs,
-          envFiles: envChain.refs,
-          bundle: freshness,
-          pins: pins ?? null,
-          prep: {
-            autoCompile: settings.autoCompile,
-            hooks: Object.fromEntries(
-              MANAGER_HOOK_NAMES.filter((name) => settings.hooks[name] !== undefined).map(
-                (name) => [
-                  name,
-                  {
-                    declaredAs: settings.hooks[name]?.declaredAs ?? "",
-                    lastRun: hookRuns[name] ?? null,
-                  },
-                ],
-              ),
-            ),
-          },
-          plan: plan ?? null,
-          planError: planError ?? null,
+      lines: jsonOut({
+        specName: harness.specName,
+        dir: harness.dir,
+        target: harness.target,
+        runClass,
+        running: alive,
+        runfile: runfile ?? null,
+        controlPort: controlPort ?? null,
+        recentRuns: runs,
+        envFiles: envChain.refs,
+        bundle: freshness,
+        pins: pins ?? null,
+        prep: {
+          autoCompile: settings.autoCompile,
+          hooks: Object.fromEntries(
+            MANAGER_HOOK_NAMES.filter((name) => settings.hooks[name] !== undefined).map((name) => [
+              name,
+              {
+                declaredAs: settings.hooks[name]?.declaredAs ?? "",
+                lastRun: hookRuns[name] ?? null,
+              },
+            ]),
+          ),
         },
-        null,
-        2,
-      ).split("\n"),
+        plan: plan ?? null,
+        planError: planError ?? null,
+      }).split("\n"),
       exitCode: 0,
     };
   }
@@ -1961,11 +1956,11 @@ async function daemonLogs(
       ? runFlag
       : (readRunfile(harness.dir)?.runId ?? latestRun(harness.dir));
   if (runId === undefined) {
-    return { lines: [`${harness.specName}: no runs recorded yet`], exitCode: 0 };
+    return { lines: [printable(`${harness.specName}: no runs recorded yet`)], exitCode: 0 };
   }
   const detail = runDetail(harness.dir, runId, { maxEvents: tail });
   if (detail === undefined) {
-    return { lines: [`${harness.specName}: no such run "${runId}"`], exitCode: 1 };
+    return { lines: [printable(`${harness.specName}: no such run "${runId}"`)], exitCode: 1 };
   }
   const logFile = runLogFile(harness.dir, runId);
   // NEVER the raw file: `logs/<runId>.log` is unscrubbed by construction,
@@ -1978,13 +1973,15 @@ async function daemonLogs(
     // bounds how far back we may reach to find those lines.
     const lines =
       logFile === undefined ? [] : readLogTail(logFile, scrub, LOG_TAIL_BUDGET_BYTES, tail);
-    return { lines: [`— ${runId} —`, ...lines.slice(-tail)], exitCode: 0 };
+    // Each scrubbed line prints with its display controls escaped.
+    return { lines: [`— ${runId} —`, ...lines.slice(-tail)].map(printable), exitCode: 0 };
   }
 
   // Follow: open at the tail, then emit every line written after it, until
   // the run closes or the operator interrupts. The cursor is a BYTE offset,
   // not an index into a sliding window — see `createLogFollower`.
-  const write = opts.write ?? ((line: string) => process.stdout.write(`${line}\n`));
+  const writeRaw = opts.write ?? ((line: string) => process.stdout.write(`${line}\n`));
+  const write = (line: string): void => writeRaw(printable(line));
   const ops = opts.ops ?? createProcessOps();
   const pollMs = opts.followPollMs ?? FOLLOW_POLL_MS;
   write(`— ${runId} (following; Ctrl-C to stop) —`);
@@ -2045,6 +2042,16 @@ export const DAEMON_VERBS: readonly string[] = Object.keys(CLI_FAMILY.sub);
 export async function runDaemonCommand(
   argv: readonly string[],
   opts: DaemonCommandOptions = {},
+): Promise<DaemonCommandResult> {
+  const out = await dispatchDaemonCommand(argv, opts);
+  // Every line a daemon verb returns prints with its display controls escaped:
+  // a run id, a hook's record or a captured log line shows what it holds.
+  return { ...out, lines: exitLines(out.lines, argv.slice(1).includes("--json")) };
+}
+
+async function dispatchDaemonCommand(
+  argv: readonly string[],
+  opts: DaemonCommandOptions,
 ): Promise<DaemonCommandResult> {
   const verb = argv[0] ?? "";
   const rest = argv.slice(1);

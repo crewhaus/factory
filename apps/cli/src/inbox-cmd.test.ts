@@ -30,6 +30,7 @@ import {
   generateApprovalId,
   hashApprovalInput,
 } from "@crewhaus/session-store";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { SHOW_NEEDS_ONE, runInboxCommand, whoOf } from "./inbox-cmd";
 
 type Schema = { safeParse(value: unknown): { success: boolean; error?: unknown } };
@@ -261,6 +262,37 @@ describe("crewhaus inbox", () => {
     // biome-ignore lint/suspicious/noControlCharactersInRegex: finding control characters is the point
     expect(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(json)).toBe(false);
     expect(json).not.toContain("curl");
+  });
+
+  test("a planted tool name and request print their display controls as escapes", async () => {
+    const a = harness("alpha");
+    await park(a.dir, { channel: "ops", text: PLANTED_TEXT });
+    const file = join(a.dir, ".crewhaus", "sessions", "approvals.jsonl");
+    const lines = readFileSync(file, "utf8").trim().split("\n");
+    const last = JSON.parse(lines[lines.length - 1] as string) as Record<string, unknown>;
+    writeFileSync(
+      file,
+      `${readFileSync(file, "utf8")}${JSON.stringify({ ...last, toolName: "Send\u202eMess\u200bage" })}\n`,
+    );
+    const listed = await run(["list"]);
+    expect(rawMarks(listed.lines.join("\n"))).toEqual([...noneRaw]);
+    const ref = JSON.parse((await run(["--json"])).lines.join("\n")).items[0].ref as string;
+    const shown = (await run(["show", ref])).lines.join("\n");
+    expect(rawMarks(shown)).toEqual([...noneRaw]);
+    // The request's text is shown: its controls read as their escapes.
+    expect(shown).toContain("\\u202e");
+    expect(shown).toContain("\\u200b");
+    expect(shown).toContain("\\u{e0041}");
+    expect(rawMarks((await run(["stats"])).lines.join("\n"))).toEqual([...noneRaw]);
+    for (const argv of [
+      ["list", "--json"],
+      ["show", ref, "--json"],
+      ["stats", "--json"],
+    ]) {
+      const json = (await run(argv)).lines.join("\n");
+      expect(rawMarks(json)).toEqual([...noneRaw]);
+      expect(JSON.parse(json)).toBeDefined();
+    }
   });
 
   test("an empty inbox exits 0 and says so", async () => {

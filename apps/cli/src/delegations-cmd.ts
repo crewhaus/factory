@@ -45,6 +45,7 @@ import { HARNESS_ID_RE, openHangarRegistry, slugOf } from "@crewhaus/harness-reg
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { exitLines, jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
 const TERMS = { days: "value", uses: "value" } as const;
@@ -276,16 +277,12 @@ function refusedOut(sub: Sub, refusal: DelegationRefusal, json: boolean): Delega
   return {
     lines: json
       ? [
-          JSON.stringify(
-            {
-              ok: false,
-              code: refusal.code,
-              reason: refusal.reason,
-              ...(refusal.page !== undefined ? { page: refusal.page } : {}),
-            },
-            null,
-            2,
-          ),
+          jsonOut({
+            ok: false,
+            code: refusal.code,
+            reason: refusal.reason,
+            ...(refusal.page !== undefined ? { page: refusal.page } : {}),
+          }),
         ]
       : [`delegations ${sub}: ${refusal.reason}`],
     exitCode: EXIT[refusal.code],
@@ -301,7 +298,7 @@ function toConfirm(sub: Sub, page: DelegationPage, json: boolean): DelegationsOu
     "Nothing changed yet. Read the page, then run the command on its CLI line to confirm.";
   return json
     ? {
-        lines: [JSON.stringify({ ok: false, code: "precondition-failed", reason, page }, null, 2)],
+        lines: [jsonOut({ ok: false, code: "precondition-failed", reason, page })],
         exitCode: EXIT["precondition-failed"],
       }
     : {
@@ -368,9 +365,21 @@ async function receipted(
   return answer.value;
 }
 
+/**
+ * `crewhaus delegations <verb>`. Every line leaves through one pass ({@link exitLines}):
+ * what a rule, a page or a harness holds prints with its display controls escaped.
+ */
 export async function runDelegationsCommand(
   argv: readonly string[],
   deps: DelegationsDeps = {},
+): Promise<DelegationsOut> {
+  const out = await delegationsCommand(argv, deps);
+  return { lines: exitLines(out.lines, argv.includes("--json")), exitCode: out.exitCode };
+}
+
+async function delegationsCommand(
+  argv: readonly string[],
+  deps: DelegationsDeps,
 ): Promise<DelegationsOut> {
   const sub = argv[0];
   if (
@@ -418,13 +427,7 @@ export async function runDelegationsCommand(
         const service = control().delegations;
         const listings = harnesses.map((h) => ({ harness: h, listing: service.list(h) }));
         if (json)
-          return out([
-            JSON.stringify(
-              listings.map((l) => ({ harness: l.harness.id, ...l.listing })),
-              null,
-              2,
-            ),
-          ]);
+          return out([jsonOut(listings.map((l) => ({ harness: l.harness.id, ...l.listing })))]);
         const lines: string[] = [];
         for (const { harness, listing } of listings) {
           if (listings.length > 1) lines.push(`${harness.name} (${harness.id})`);
@@ -458,7 +461,7 @@ export async function runDelegationsCommand(
         const rule = ruleIdOf(verb, args);
         const answer = control().delegations.get(harness, rule);
         if (!answer.ok) return refusedOut(verb, answer, json);
-        if (json) return out([JSON.stringify(answer.detail, null, 2)]);
+        if (json) return out([jsonOut(answer.detail)]);
         const { detail } = answer;
         return out([
           `${detail.rule.id}  ${detail.rule.state}  ${detail.rule.label}`,
@@ -484,15 +487,11 @@ export async function runDelegationsCommand(
         if (!answer.ok) return refusedOut(verb, answer, json);
         return json
           ? out([
-              JSON.stringify(
-                {
-                  text: answer.page.text,
-                  consequencesDigest: answer.page.consequencesDigest ?? null,
-                  page: answer.page,
-                },
-                null,
-                2,
-              ),
+              jsonOut({
+                text: answer.page.text,
+                consequencesDigest: answer.page.consequencesDigest ?? null,
+                page: answer.page,
+              }),
             ])
           : out(pageLines(answer.page));
       }
@@ -594,7 +593,7 @@ export async function runDelegationsCommand(
           const page = answer.page !== undefined && !json ? [...pageLines(answer.page), ""] : [];
           return { lines: [...page, ...refused.lines], exitCode: refused.exitCode };
         }
-        if (json) return out([JSON.stringify(answer, null, 2)]);
+        if (json) return out([jsonOut(answer)]);
         return out([
           `${verb === "enable" ? "Turned on" : verb === "change" ? "Changed" : "Resumed"}: ${answer.rule?.id ?? ""}`,
         ]);
@@ -619,9 +618,7 @@ export async function runDelegationsCommand(
             }),
         );
         if (!answer.ok) return refusedOut(verb, answer, json);
-        return json
-          ? out([JSON.stringify(answer, null, 2)])
-          : out([`Asked the owner: ${answer.proposal ?? ""}`]);
+        return json ? out([jsonOut(answer)]) : out([`Asked the owner: ${answer.proposal ?? ""}`]);
       }
       case "pause": {
         const harness = requireHarness(verb, args, deps);
@@ -645,7 +642,7 @@ export async function runDelegationsCommand(
         );
         if (!answer.ok) return refusedOut(verb, answer, json);
         return json
-          ? out([JSON.stringify(answer, null, 2)])
+          ? out([jsonOut(answer)])
           : out([`Paused: ${rule}. Only an owner can resume it.`]);
       }
       case "revoke": {
@@ -679,7 +676,7 @@ export async function runDelegationsCommand(
         if (!answer.ok) return refusedOut(verb, answer, json);
         const ended = answer.rules ?? (answer.rule !== undefined ? [answer.rule] : []);
         return json
-          ? out([JSON.stringify(answer, null, 2)])
+          ? out([jsonOut(answer)])
           : out([
               `Turned off: ${ended.length === 0 ? "nothing was on" : ended.map((r) => r.id).join(", ")}`,
             ]);

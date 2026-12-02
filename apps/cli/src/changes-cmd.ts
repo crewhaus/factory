@@ -62,6 +62,7 @@ import { parseSpec } from "@crewhaus/spec";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { holdCliMutatingLease, holdsCliMutatingLease } from "./mutating-lease";
 import { OPTIMIZE_RUN_ID, readOptimizeCandidate } from "./optimize-proposal";
+import { exitLines, jsonOut } from "./printable";
 import { localStoredActor, qualityControl, withQualityReceipt } from "./quality-receipts";
 import { currentCheckInstrument, hasExternalWriteTools, qualityRunners } from "./quality-runners";
 import type { CliFamily } from "./verbs";
@@ -345,18 +346,14 @@ function listVerb(session: Session, argv: readonly string[]): ChangesCommandResu
   const rows = read.state === "present" ? read.rows : [];
   if (args.booleans.has("json")) {
     return done([
-      JSON.stringify(
-        {
-          changes: rows.map((row) => ({
-            ...row,
-            effective: effective.find((e) => e.chg === row.id),
-          })),
-          legacy,
-          anomalies: read.state === "present" ? read.anomalies : [],
-        },
-        null,
-        2,
-      ),
+      jsonOut({
+        changes: rows.map((row) => ({
+          ...row,
+          effective: effective.find((e) => e.chg === row.id),
+        })),
+        legacy,
+        anomalies: read.state === "present" ? read.anomalies : [],
+      }),
     ]);
   }
   if (rows.length === 0 && legacy.length === 0) {
@@ -425,7 +422,7 @@ function showVerb(session: Session, argv: readonly string[]): ChangesCommandResu
   }
   const next = nextCommands(row, e?.decision);
   if (args.booleans.has("json")) {
-    return done([JSON.stringify({ change: row, effective: e, patch, next }, null, 2)]);
+    return done([jsonOut({ change: row, effective: e, patch, next })]);
   }
   const lines = [
     `${row.id}  ${e?.display ?? row.state}`,
@@ -905,10 +902,21 @@ async function rollbackVerb(
   return receiptLines(answer);
 }
 
-/** Run `crewhaus changes <verb> …`. */
+/**
+ * Run `crewhaus changes <verb> …`. Every line leaves through one pass ({@link exitLines}):
+ * what a change record holds prints with its display controls escaped.
+ */
 export async function runChangesCommand(
   argv: readonly string[],
   options: ChangesCommandOptions = {},
+): Promise<ChangesCommandResult> {
+  const out = await changesCommand(argv, options);
+  return { lines: exitLines(out.lines, argv.includes("--json")), exitCode: out.exitCode };
+}
+
+async function changesCommand(
+  argv: readonly string[],
+  options: ChangesCommandOptions,
 ): Promise<ChangesCommandResult> {
   const [verb, ...rest] = argv;
   if (verb === undefined || verb === "--help" || verb === "-h" || verb === "help") {

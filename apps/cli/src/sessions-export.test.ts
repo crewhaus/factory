@@ -7,6 +7,7 @@
  * the API-shape tool_result round logged as a user_message).
  */
 import { describe, expect, test } from "bun:test";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
   type LoggedEvent,
   assembleTrajectory,
@@ -230,6 +231,34 @@ describe("serialization helpers", () => {
       "step",
     ]);
     expect(trajectoryStepsToJsonl([])).toBe("");
+  });
+
+  test("trajectoryStepsToJsonl: planted assistant text and a tool result print as escapes and parse back", () => {
+    const events: LoggedEvent[] = [
+      { kind: "user_message", payload: { content: "go" } },
+      {
+        kind: "assistant_message",
+        payload: {
+          content: [
+            { type: "text", text: `said ${PLANTED_TEXT}` },
+            { type: "tool_use", id: "tu_1", name: "bash", input: { command: "ls" } },
+          ],
+        },
+      },
+      { kind: "tool_use", payload: { id: "tu_1", name: "bash", input: { command: "ls" } } },
+      {
+        kind: "tool_result",
+        payload: { toolUseId: "tu_1", content: `got ${PLANTED_TEXT}`, isError: false },
+      },
+    ];
+    const jsonl = trajectoryStepsToJsonl(assembleTrajectory(SESSION, events));
+    expect(rawMarks(jsonl)).toEqual([...noneRaw]);
+    expect(jsonl).toContain("said start\\u001b]52;c;Y2xpcA==\\u0007mid");
+    const lines = jsonl.split("\n").filter((l) => l !== "");
+    expect(lines.length).toBeGreaterThan(0);
+    const back = lines.map((l) => JSON.stringify(JSON.parse(l))).join("\n");
+    expect(back).toContain(JSON.stringify(`said ${PLANTED_TEXT}`).slice(1, -1));
+    expect(back).toContain(JSON.stringify(`got ${PLANTED_TEXT}`).slice(1, -1));
   });
 
   test("parseJsonlLoose drops malformed lines", () => {

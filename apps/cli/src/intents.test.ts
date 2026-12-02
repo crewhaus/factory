@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import type { FeedbackRecord } from "./feedback";
 import {
   type OrderedTurn,
@@ -138,5 +139,17 @@ describe("renderers (#67)", () => {
     expect(html).toContain("<!doctype html>");
     expect(html).toContain("&lt;script&gt;");
     expect(html).not.toContain("<script> tags");
+  });
+});
+
+describe("what a session's turns hold prints with its controls escaped", () => {
+  test("the text and JSON renders", () => {
+    const digest = clusterIntents([turn("s1", 1, `deploy ${PLANTED_TEXT}`, 0)], [], []);
+    const text = renderIntentsText(digest);
+    expect(text).toContain("deploy start\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(text)).toEqual([...noneRaw]);
+    const json = renderIntentsJson(digest);
+    expect(rawMarks(json)).toEqual([...noneRaw]);
+    expect(JSON.parse(json).intents[0].representative).toBe(digest.intents[0]?.representative);
   });
 });

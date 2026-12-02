@@ -7,6 +7,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 
 const SRC_DIR = import.meta.dir.replace(/([/\\])dist$/, "$1src");
 const CLI_PATH = join(SRC_DIR, "index.ts");
@@ -236,5 +237,56 @@ describe("crewhaus lessons update shows what it writes, and asks for --yes", () 
       "releases come from the main branch",
     );
     expect(existsSync(join(root, ".crewhaus", "preferences", "ops.md"))).toBe(true);
+  }, 20_000);
+});
+
+describe("lessons update shows mined text with its controls escaped", () => {
+  test("a correction holding controls prints as escapes", async () => {
+    const root = newTempRoot();
+    writeMinimalSpec(root);
+    const sessionsDir = join(root, ".crewhaus", "sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    const correction = `use crewhaus deploy ${PLANTED[2]}${PLANTED[3]}${PLANTED[4]}${PLANTED[5]}`;
+    const lines = [
+      { kind: "user_message", payload: { content: "how do I deploy?" } },
+      { kind: "assistant_message", payload: { content: [{ type: "text", text: "wrong" }] } },
+      {
+        kind: "user_feedback",
+        payload: {
+          schemaVersion: 1,
+          id: "fb_1",
+          sessionId: S1,
+          turnNumber: 1,
+          modality: "comment",
+          rating: {},
+          correction,
+          rater: "max",
+          source: "cli",
+          ts: "2026-07-01T00:00:01.000Z",
+        },
+      },
+    ];
+    writeFileSync(
+      join(sessionsDir, `${S1}.jsonl`),
+      `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`,
+    );
+    const run = await runCli(["lessons", "update", "--sessions", "all", "--yes"], root);
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout).toContain("use crewhaus deploy \\u009b31m\\u202e\\u200b\\u034f");
+    expect(rawMarks(run.stdout)).toEqual([...noneRaw]);
+
+    // Retiring lists the lessons it knows, then names the one it retired.
+    const unknown = await runCli(["lessons", "retire", `l${"0".repeat(16)}`], root);
+    expect(unknown.exitCode).not.toBe(0);
+    expect(rawMarks(unknown.stderr)).toEqual([...noneRaw]);
+    const id =
+      [...unknown.stderr.matchAll(/\b(l[0-9a-f]{16})\b/g)]
+        .map((m) => m[1] ?? "")
+        .find((found) => found !== `l${"0".repeat(16)}`) ?? "";
+    expect(id).not.toBe("");
+    const retired = await runCli(["lessons", "retire", id], root);
+    expect(retired.exitCode).toBe(0);
+    expect(retired.stdout).toContain(`[lessons] retired ${id}: For`);
+    expect(rawMarks(retired.stdout)).toEqual([...noneRaw]);
   }, 20_000);
 });

@@ -24,6 +24,7 @@ import {
   bench,
   plainGit,
 } from "../../../packages/tool-work/src/workspace/test-helpers";
+import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { runWorkCommand } from "./work-cmd";
 
 const HRN = "hrn_00000000000000e1";
@@ -338,5 +339,48 @@ describe("the Work page's twins, run", () => {
     expect(store.get(proposed.item.id)).toMatchObject({
       item: { state: "closed", outcome: "declined" },
     });
+  });
+});
+
+describe("what a harness proposed prints with its controls escaped", () => {
+  test("work list and work show, as text and as --json", async () => {
+    const w = world();
+    const title = `Tidy \u001b]52;c;Y2xpcA==\u0007 the ${PLANTED.slice(1).join(" ")} notes`;
+    const goal = "Hide \u001b[8mthis\u001b[0m\nsecond line \u202e";
+    const proposed = await openWorkStore(w.harness).propose(
+      {
+        title,
+        goal,
+        acceptance: [`passes \u009b31m ${PLANTED[6]}`],
+        kind: "fix",
+        basis: "speculative",
+      },
+      { by: "sys:runtime", via: "tool", role: "harness" },
+    );
+    if (!proposed.ok) throw new Error(proposed.message);
+    const wi = proposed.item.id;
+
+    const listed = (await w.run(["list", "--state", "all"])).lines.join("\n");
+    expect(rawMarks(listed)).toEqual([...noneRaw]);
+    expect(listed).toContain("Tidy \\u001b]52;c;Y2xpcA==\\u0007 the");
+
+    const shown = await w.run(["show", wi]);
+    const text = shown.lines.join("\n");
+    expect(rawMarks(text)).toEqual([...noneRaw]);
+    expect(text).toContain("Tidy \\u001b]52;c;Y2xpcA==\\u0007 the");
+    expect(text).toContain("Hide \\u001b[8mthis\\u001b[0m");
+    // The goal's own line break still starts its next line.
+    expect(shown.lines).toContain("    second line \\u202e");
+    expect(text).toContain("passes \\u009b31m \\u{e0041}");
+
+    for (const argv of [
+      ["list", "--state", "all", "--json"],
+      ["show", wi, "--json"],
+    ]) {
+      const json = (await w.run(argv)).lines.join("\n");
+      expect(rawMarks(json)).toEqual([...noneRaw]);
+      expect(json).toContain(JSON.stringify(title).slice(1, 6));
+      expect(JSON.stringify(JSON.parse(json))).toContain(JSON.stringify(title).slice(1, -1));
+    }
   });
 });
