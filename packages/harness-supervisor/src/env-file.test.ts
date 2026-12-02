@@ -42,11 +42,13 @@ describe("mergedSpawnEnv", () => {
     expect(merged.envFiles).toEqual([".env"]);
   });
 
-  test("equals the plan's own env, key for key", () => {
+  test("given the harness's shape, equals the plan's own env, key for key", () => {
     const dir = harness(["SHARED=from-env-file", "ONLY_FILE=file-value"]);
     const processEnv = { SHARED: "from-process", ONLY_PROCESS: "process-value" };
-    const plan = buildSpawnPlan({ harnessDir: dir, target: "channel", processEnv });
-    expect(mergedSpawnEnv(processEnv, dir).env).toEqual(plan.env);
+    for (const target of ["channel", "managed"]) {
+      const plan = buildSpawnPlan({ harnessDir: dir, target, processEnv });
+      expect([target, mergedSpawnEnv(processEnv, dir, target).env]).toEqual([target, plan.env]);
+    }
   });
 });
 

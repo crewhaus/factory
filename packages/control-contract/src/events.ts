@@ -1,9 +1,9 @@
 /** The control-plane event envelope and its versioned taxonomy, closed per build. */
 import { MODULES, type ModuleField } from "./areas/index.js";
-import type { EventFamilyDecl, EventSensitivity } from "./areas/types.js";
+import type { EventFamilyDecl, EventSensitivity, RunStreamViewDecl } from "./areas/types.js";
 import { deepFreeze } from "./util.js";
 
-export type { EventSensitivity } from "./areas/types.js";
+export type { EventSensitivity, RunStreamViewDecl } from "./areas/types.js";
 
 export const EVENT_TAXONOMY_VERSION = 1;
 
@@ -43,6 +43,11 @@ export type EventEnvelope = {
   readonly v: 1;
   /** The cursor this event can be resumed after. */
   readonly id: string;
+  /**
+   * The event's own id (`evt_…`), the same in every stream that sends it and after the read
+   * models are rebuilt. A frame a stream makes about itself carries none.
+   */
+  readonly eid?: string;
   readonly type: EventType;
   readonly at: string;
   readonly ingestedAt: string;
@@ -82,9 +87,13 @@ export type EventFrame = {
  * that frame's payload:
  *
  * - `stream.gap`: lines were `evicted` (retention dropped them), a line or a file was
- *   `unreadable` (reported and read past), or a frame was `withheld` (it is about people
- *   and the caller may not see it; the payload adds `hidden: ["people"]`). A gap's `id` is
- *   a cursor past what it stands for.
+ *   `unreadable` (reported and read past), or frames were `withheld`. A withheld frame is
+ *   about people and the caller may not see it: it is replaced by the gap, whose payload
+ *   adds `hidden: ["people"]`. A run stream opened with a view that reads a class past
+ *   says so once, as its first frame: `hidden` names the classes (`["restricted"]` for
+ *   the `lifecycle` view), with no count, the stream's start cursor as its `id`, and no
+ *   `eid`; a client that knows only the gap marker reads it as frames it was not sent. A
+ *   gap's `id` is a cursor past what it stands for.
  * - `stream.reset`: the cursor no longer fits its records (`diverged`: a replaced or
  *   compacted file, a restored copy; the payload names `earliest` when there is one), or
  *   the fleet's change log was started again (`epoch`). The stream goes on from the start
@@ -110,3 +119,103 @@ export function isStreamReason(type: string, reason: unknown): boolean {
   if (!Object.hasOwn(STREAM_REASONS, type)) return false;
   return (STREAM_REASONS[type as StreamFrameType] as readonly unknown[]).includes(reason);
 }
+
+// ---------------------------------------------------------------------------
+// Sensitivity per event type, and per trace kind
+// ---------------------------------------------------------------------------
+
+/**
+ * Every trace event kind, by its sensitivity on a `run.trace` frame. `restricted`: a kind
+ * with any free-text field (a message, a reason, a rationale, a detail, a comment, a
+ * summary, a path); `internal`: a kind whose fields are ids, names, counts, sizes,
+ * durations, usage and codes. A `run.trace` frame names only its kind either way; the
+ * class decides which readers are sent it at all.
+ */
+export const TRACE_KIND_SENSITIVITY: Readonly<Record<string, "internal" | "restricted">> =
+  deepFreeze({
+    turn_start: "internal",
+    turn_end: "internal",
+    model_request: "internal",
+    model_response: "internal",
+    model_stream_token: "internal",
+    tool_call_start: "internal",
+    tool_call_end: "internal",
+    tool_stream_chunk: "internal",
+    mcp_call_start: "internal",
+    mcp_call_end: "internal",
+    hook_fired: "restricted",
+    compaction_fired: "internal",
+    curate: "internal",
+    cache_rotation: "internal",
+    permission_decision: "restricted",
+    error_recovered: "internal",
+    run_failed: "restricted",
+    sub_agent_start: "internal",
+    sub_agent_end: "internal",
+    role_start: "internal",
+    role_end: "internal",
+    handoff: "restricted",
+    a2a_message: "internal",
+    crew_done: "internal",
+    cost_accrual: "internal",
+    circuit_state_changed: "restricted",
+    model_failover: "internal",
+    model_tier_route: "restricted",
+    model_route: "restricted",
+    model_stage: "restricted",
+    model_directive: "restricted",
+    janitor_action: "restricted",
+    response_rated: "restricted",
+    approval_requested: "internal",
+    approval_resolved: "restricted",
+    test_verdict: "restricted",
+    program_output: "internal",
+    coverage_report: "internal",
+    sanitizer_report: "restricted",
+    alert_raised: "restricted",
+    eval_graded: "internal",
+    eval_unmeasured: "internal",
+    judge_verdict: "restricted",
+    provability_graded: "restricted",
+    proof_checked: "restricted",
+    context_assembled: "internal",
+    budget_unpriced: "internal",
+  });
+
+/** The closed grammar of a token an envelope carries (a trace kind, a failure class, a kind). */
+export const EVENT_TOKEN_RE = /^[a-z][a-z0-9_.-]{0,63}$/;
+
+/**
+ * An event's sensitivity: its type's, and for `run.trace` its trace kind's row, so a kind
+ * not listed, or one that is not a token, is `restricted`. Pure.
+ */
+export function sensitivityOf(type: EventType, traceKind?: unknown): EventSensitivity {
+  if (type === "run.trace") {
+    if (typeof traceKind !== "string" || !EVENT_TOKEN_RE.test(traceKind)) return "restricted";
+    return Object.hasOwn(TRACE_KIND_SENSITIVITY, traceKind)
+      ? (TRACE_KIND_SENSITIVITY[traceKind] as "internal" | "restricted")
+      : "restricted";
+  }
+  return EVENT_TAXONOMY[type].sensitivity;
+}
+
+const RANK: Readonly<Record<EventSensitivity, number>> = { internal: 0, restricted: 1, people: 2 };
+
+/** The more sensitive of two classes. Pure. */
+export function moreSensitive(a: EventSensitivity, b: EventSensitivity): EventSensitivity {
+  return RANK[b] > RANK[a] ? b : a;
+}
+
+/**
+ * The home permission a subscriber of Home's stream holds to be sent an event type's
+ * frames, from its family's `audience`; `undefined` when the stream's own is enough.
+ */
+export function audienceOf(type: EventType): string | undefined {
+  const family = EVENT_TAXONOMY[type].family;
+  return FAMILIES.find((row) => row.family === family)?.audience;
+}
+
+/** The views a run's stream can be opened with, from every area. */
+export const RUN_STREAM_VIEWS: readonly RunStreamViewDecl[] = deepFreeze(
+  MODULES.flatMap((module) => module.runStreamViews ?? []),
+);

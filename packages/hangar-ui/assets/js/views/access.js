@@ -2,11 +2,13 @@
  * Access (`#/settings/access`, the owner's), Setup › Access (one harness) and Connections
  * › Hosts, over the versioned API's `access.*` and Home's own reads.
  *
- * - Members: who can sign in to this Home and what they can do, in words. [Remove] revokes
- *   every live grant, device, token and link they hold, one receipted request each, and
- *   shows each receipt in words. It is offered only when every list it revokes from was
- *   read whole; otherwise the page shows the command that removes them. It says someone
- *   is signed out everywhere only once the lists, read again, hold nothing live of theirs.
+ * - Members: who can sign in to this Home and what they can do, in words. [Remove] first
+ *   shows what removing them would settle (queued work cancelled, approvals asked again,
+ *   runs still running), then removes them on the server in one receipted request: every
+ *   grant, token, link and invite, and every way they are signed in. It is offered only
+ *   when every list was read whole; otherwise the page shows the command that removes
+ *   them. What it says afterwards is worded from that one receipt: "signed out everywhere"
+ *   only when the receipt shows it.
  * - Invite someone: a role (each with one line of what it allows), where, and how long the
  *   link works. The link arrives sealed to this tab and is opened here, in a secure
  *   context only; outside one, the page says where to open Home instead.
@@ -22,7 +24,6 @@ import { canSeal, makeSeal } from "../sealed.js";
 import { shellQuote } from "../supervision.js";
 import { emptyFor } from "../ui/empty.js";
 import { call, createAction } from "../v1.js";
-import { RECEIPT_WORDS } from "./harness-controls.js";
 
 /** A value as one argument of a command a person may paste: bare when plainly safe, else quoted. Pure. */
 export function shellArg(value) {
@@ -320,53 +321,74 @@ function membersSection(rows, self, status, blocked, redraw) {
   ]);
 }
 
-/** Every revoke [Remove] sends for one member, one action each. Pure. */
-export function removalActions(row) {
-  return [
-    ...row.grants.map((id) => ({ id: "access.grants.revoke", params: { grt: id } })),
-    ...row.devices.map((id) => ({ id: "access.devices.revoke", params: { dev: id } })),
-    ...row.tokens.map((id) => ({ id: "access.tokens.revoke", params: { crd: id } })),
-    ...row.linkIds.map((id) => ({ id: "access.links.revoke", params: { lnk: id } })),
-  ];
+/** What removing someone would settle, in words, from the preview's answer. Pure. */
+export function previewLines(preview) {
+  if (preview === null || typeof preview !== "object") return [];
+  const count = (n) => (Number.isFinite(n) ? n : 0);
+  const lines = [];
+  const queued = count(preview.queuedRuns);
+  const commands = count(preview.acceptedCommands);
+  const grants = count(preview.unusedGrants);
+  const running = Array.isArray(preview.runningRuns) ? preview.runningRuns.length : 0;
+  const rules = Array.isArray(preview.standingRules) ? preview.standingRules.length : 0;
+  const unknown = Array.isArray(preview.unknown) ? preview.unknown.length : 0;
+  if (queued > 0) lines.push(`${queued} queued ${queued === 1 ? "run is" : "runs are"} cancelled.`);
+  if (commands > 0) {
+    lines.push(`${commands} waiting ${commands === 1 ? "command is" : "commands are"} refused.`);
+  }
+  if (grants > 0) {
+    lines.push(`${grants} ${grants === 1 ? "approval is" : "approvals are"} asked again.`);
+  }
+  if (running > 0) {
+    lines.push(`${running} ${running === 1 ? "run is" : "runs are"} still running.`);
+  }
+  if (rules > 0) {
+    lines.push(
+      `${rules} standing ${rules === 1 ? "rule they made stays" : "rules they made stay"}, for you to review.`,
+    );
+  }
+  if (unknown > 0) {
+    lines.push(`${unknown} ${unknown === 1 ? "harness" : "harnesses"} couldn't be checked.`);
+  }
+  return lines;
 }
 
-/** What each revoke [Remove] sends is, in words. */
-const STEP_WORDS = Object.freeze({
-  "access.grants.revoke": "Grant removed",
-  "access.devices.revoke": "Signed out of a device",
-  "access.tokens.revoke": "Token revoked",
-  "access.links.revoke": "Account unlinked",
-});
-
-/** One revoke's line: what it did and its receipt's state, in words. Pure. */
-export function removalStepLine(step, answer) {
-  const what = STEP_WORDS[step.id] ?? "Revoked";
+/**
+ * What [Remove] says when it is done, worded from the remove answer's one receipt alone:
+ * "signed out everywhere" only when the receipt succeeded and shows nothing of theirs that
+ * could not be ended. Otherwise the command that removes them. Pure.
+ */
+export function removalSummary(row, answer) {
+  const twin = memberTwin(row);
   if (answer?.ok !== true) {
     const why = typeof answer?.error?.message === "string" ? answer.error.message : "Not done.";
-    return `${what}: Refused. ${why}`;
+    return `${row.name} was not removed. ${why} In a terminal: ${twin}`;
   }
-  return `${what}: ${RECEIPT_WORDS[answer.body?.receipt?.state] ?? "Sent"}.`;
+  const receipt = answer.body?.receipt;
+  const effects = Array.isArray(receipt?.effects) ? receipt.effects : [];
+  const unfinished = effects.some((e) => e?.status === "failed" || e?.status === "unknown");
+  if (receipt?.state !== "succeeded" || unfinished) {
+    return `Couldn't confirm that ${row.name} holds nothing more. In a terminal: ${twin}`;
+  }
+  const settled = answer.body?.settled ?? {};
+  const after = [];
+  if (settled.queuedRuns > 0) {
+    after.push(
+      `${settled.queuedRuns} queued ${settled.queuedRuns === 1 ? "run" : "runs"} cancelled.`,
+    );
+  }
+  if (settled.runningRuns > 0) {
+    after.push(
+      `${settled.runningRuns} ${settled.runningRuns === 1 ? "run is" : "runs are"} still running.`,
+    );
+  }
+  return [`${row.name} is signed out everywhere and has no access now.`, ...after].join(" ");
 }
 
 /**
- * What [Remove] says when it is done, from the lists read again: "signed out everywhere"
- * only when they were read whole and hold nothing live of that member's. Pure.
- */
-export function removalSummary(row, answers) {
-  const twin = memberTwin(row);
-  if (answers === undefined || removalBlocked(answers) !== null) {
-    return `Couldn't check that ${row.name} holds nothing more. In a terminal: ${twin}`;
-  }
-  const after = rowsOf(answers, undefined).find((r) => r.id === row.id);
-  const left = after === undefined ? 0 : removalActions(after).length;
-  return left === 0
-    ? `${row.name} is signed out everywhere and has no access now.`
-    : `${row.name} still holds ${left === 1 ? "one grant, device, token or link" : `${left} grants, devices, tokens or links`}. In a terminal: ${twin}`;
-}
-
-/**
- * [Remove], then its confirmation in place: the sentence, and Remove or Cancel. When the
- * lists were not read whole, the command that removes them instead, and why.
+ * [Remove], then its confirmation in place: what removing them would settle, the choice to
+ * stop their running runs too, and Remove or Cancel. When the lists were not read whole,
+ * the command that removes them instead, and why.
  */
 function removeControl(row, status, blocked, redraw) {
   const holder = el("div", { class: "remove-control" });
@@ -381,7 +403,11 @@ function removeControl(row, status, blocked, redraw) {
     type: "button",
     text: "Remove",
     "aria-label": `Remove ${row.name}`,
-    onClick: () => {
+    onClick: async () => {
+      const preview = await call("access.revocations.preview", { body: { target: row.id } });
+      const lines = preview.ok ? previewLines(preview.body) : [];
+      const stopId = `stop-running-${row.id}`;
+      const stop = el("input", { type: "checkbox", id: stopId });
       const cancel = el("button", {
         class: "btn btn-ghost",
         type: "button",
@@ -395,10 +421,14 @@ function removeControl(row, status, blocked, redraw) {
         class: "btn btn-danger",
         type: "button",
         text: `Remove ${row.name}`,
-        onClick: () => void removeMember(row, status, redraw),
+        onClick: () => void removeMember(row, stop.checked === true, status, redraw),
       });
       holder.replaceChildren(
         el("p", { text: `Remove ${row.name}? They're signed out everywhere and lose access now.` }),
+        ...(preview.ok
+          ? lines.map((line) => el("p", { class: "muted", text: line }))
+          : [el("p", { class: "muted", text: "What else this settles couldn't be read." })]),
+        el("label", { class: "check", for: stopId }, [stop, " Also stop their running runs"]),
         yes,
         cancel,
         el("code", { class: "twin-cmd mono", tabindex: "0", text: memberTwin(row) }),
@@ -410,16 +440,14 @@ function removeControl(row, status, blocked, redraw) {
   return holder;
 }
 
-/** Every revoke, one receipt each, then the lists read again to say what is left. */
-async function removeMember(row, status, redraw) {
-  const lines = [];
-  for (const step of removalActions(row)) {
-    const answer = await createAction(step.id, { params: step.params, body: {} }).run();
-    lines.push(removalStepLine(step, answer));
-    status.textContent = lines.join(" ");
-  }
-  const again = await redraw();
-  status.textContent = [...lines, removalSummary(row, again)].join(" ");
+/** One request removes them on the server; the status is worded from its receipt. */
+async function removeMember(row, stopRunning, status, redraw) {
+  const answer = await createAction("access.members.remove", {
+    params: { prn: row.id },
+    body: stopRunning ? { stopRunning: true } : {},
+  }).run();
+  status.textContent = removalSummary(row, answer);
+  await redraw();
 }
 
 function inviteSection(harness) {
@@ -682,6 +710,25 @@ export async function renderHosts(root, ctx = {}) {
   );
 }
 
+/** What Your account says for a list that was not read: the failure, never "None.". */
+const YOUR_LIST_UNREAD = Object.freeze({
+  Devices: "Your devices couldn't be read.",
+  "Command-line tokens": "Your command-line tokens couldn't be read.",
+  "Linked accounts": "Your linked accounts couldn't be read.",
+});
+
+/**
+ * The sentence Your account shows for one of its lists in place of the rows: for an answer
+ * that is not `ok`, that the list couldn't be read, with the server's message; `null` for
+ * an answer that was read, whose rows are shown (and "None." only when it holds none). Pure.
+ */
+export function yourListWords(title, answer) {
+  if (answer?.ok === true && Array.isArray(answer.body?.items)) return null;
+  const head = YOUR_LIST_UNREAD[title] ?? `Your ${String(title).toLowerCase()} couldn't be read.`;
+  const message = typeof answer?.error?.message === "string" ? answer.error.message : "";
+  return message === "" ? head : `${head} ${message}`;
+}
+
 /**
  * Your account's access part: the caller's own grants from `me.get`, and for the owner
  * this Home's devices, tokens and links that are theirs, each with Revoke. Anyone else
@@ -706,56 +753,57 @@ export async function renderYourAccess(root) {
       (Array.isArray(answer.body?.items) ? answer.body.items : []).filter(
         (row) => row?.principal === self && isLive(row),
       );
-    const list = (title, rows, label, op, param) =>
-      el("div", null, [
+    const list = (title, answer, label, op, param) => {
+      const said = yourListWords(title, answer);
+      const rows = said === null ? mine(answer) : [];
+      return el("div", null, [
         el("h3", { text: title }),
-        rows.length === 0
-          ? el("p", { class: "muted", text: "None." })
-          : el(
-              "ul",
-              { class: "home-list" },
-              rows.map((row) =>
-                el("li", null, [
-                  el("span", { text: label(row) }),
-                  el("button", {
-                    class: "btn btn-ghost",
-                    type: "button",
-                    text: "Revoke",
-                    onClick: async (event) => {
-                      const answer = await createAction(op, {
-                        params: { [param]: row.id },
-                        body: {},
-                      }).run();
-                      event.target.replaceWith(
-                        el("span", {
-                          class: "muted",
-                          text: answer.ok ? "Revoked." : (answer.error?.message ?? "Not revoked."),
-                        }),
-                      );
-                    },
-                  }),
-                ]),
+        said !== null
+          ? el("p", { class: "muted", text: said })
+          : rows.length === 0
+            ? el("p", { class: "muted", text: "None." })
+            : el(
+                "ul",
+                { class: "home-list" },
+                rows.map((row) =>
+                  el("li", null, [
+                    el("span", { text: label(row) }),
+                    el("button", {
+                      class: "btn btn-ghost",
+                      type: "button",
+                      text: "Revoke",
+                      onClick: async (event) => {
+                        const answer = await createAction(op, {
+                          params: { [param]: row.id },
+                          body: {},
+                        }).run();
+                        event.target.replaceWith(
+                          el("span", {
+                            class: "muted",
+                            text: answer.ok
+                              ? "Revoked."
+                              : (answer.error?.message ?? "Not revoked."),
+                          }),
+                        );
+                      },
+                    }),
+                  ]),
+                ),
               ),
-            ),
       ]);
+    };
     children.push(
-      list(
-        "Devices",
-        mine(devices),
-        (d) => String(d.label ?? d.id),
-        "access.devices.revoke",
-        "dev",
-      ),
+      list("Devices", devices, (d) => String(d.label ?? d.id), "access.devices.revoke", "dev"),
       list(
         "Command-line tokens",
-        mine(tokens),
+        tokens,
         (t) => String(t.prefixHint ?? t.id),
         "access.tokens.revoke",
         "crd",
       ),
       list(
         "Linked accounts",
-        mine(links),
+        links,
         (l) => String(l.provider ?? l.id),
         "access.links.revoke",
         "lnk",

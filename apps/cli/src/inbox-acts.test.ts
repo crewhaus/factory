@@ -33,6 +33,7 @@ import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { append, attentionActionsLedger, readPage, runsLedger } from "@crewhaus/control-records";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { ApiRunInput } from "@crewhaus/harness-supervisor";
+import { systemClock } from "@crewhaus/harness-supervisor";
 import {
   createPendingApprovalStore,
   foldReadOnly,
@@ -40,6 +41,7 @@ import {
   hashApprovalInput,
 } from "@crewhaus/session-store";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { directControl } from "./daemon-cmd";
 import { INBOX_ACTS, INBOX_AGENT_REFUSAL, readSmallFile } from "./inbox-acts";
 import { CLI_FAMILY, runInboxCommand } from "./inbox-cmd";
 
@@ -395,6 +397,76 @@ describe("inbox decide", () => {
     expect(actions(a).map((l) => [l["event"], l["state"], l["choice"]])).toEqual([
       ["resolved", "open", "approve"],
     ]);
+  });
+
+  test("a verdict on one pause never resumes the run at a later pause", async () => {
+    const a = harness("gail", "graph");
+    mkdirSync(join(a.dir, "dist"), { recursive: true });
+    writeFileSync(join(a.dir, "dist", "agent.ts"), "// bundle\n");
+    writeFileSync(
+      join(a.dir, "dist", "package.json"),
+      JSON.stringify({
+        name: "crewhaus-compiled-bundle",
+        crewhaus: { specHash: "x", compiledWith: "0.9.0" },
+      }),
+    );
+    const grun = "grun_0123456789abcdee";
+    const store = createCheckpointStore({ rootDir: join(a.dir, ".crewhaus", "graphs") });
+    const first = await store.save({ graphRunId: grun, nodeName: "review", state: {} });
+    await store.markWaiting(grun, {
+      checkpointId: first.id,
+      nodeName: "review",
+      prompt: "Ship it?",
+    });
+    const id = await one();
+    // After the item is read and before its verdict reaches the run, someone else answers
+    // that pause and the run waits again at the next one.
+    let moved = false;
+    const control = () => {
+      const inner = directControl({
+        env,
+        identity: SAM,
+        clock: { ...systemClock, now: () => NOW },
+      });
+      return {
+        ...inner,
+        commands: {
+          ...inner.commands,
+          submit: (async (request: { kind: string }, effect: unknown) => {
+            if (request.kind === "attention.resolve" && !moved) {
+              moved = true;
+              expect(await store.claimResume(grun, first.id)).toBe("claimed");
+              const next = await store.save({ graphRunId: grun, nodeName: "ship", state: {} });
+              await store.markWaiting(grun, {
+                checkpointId: next.id,
+                nodeName: "ship",
+                prompt: "Really ship it?",
+              });
+            }
+            return (inner.commands.submit as (r: unknown, e: unknown) => unknown)(request, effect);
+          }) as typeof inner.commands.submit,
+        },
+      };
+    };
+    const out = await runInboxCommand(["decide", id, "approve"], {
+      env,
+      now: () => NOW,
+      cwd: base,
+      identity: SAM,
+      control,
+      home: () => ({
+        startRunJob: async (_dir, apiRun) => {
+          starts.push(apiRun);
+          return { ok: true, runId: "run_0000000000000001", pid: 1 };
+        },
+      }),
+    });
+    expect(moved).toBe(true);
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.already_decided);
+    expect(out.lines.join("\n")).toContain(
+      `the pause at ${first.id} in ${grun} was already decided`,
+    );
+    expect(starts).toEqual([]);
   });
 
   test("a review is settled by its claimed writer, with a note from a file", async () => {

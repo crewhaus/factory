@@ -523,7 +523,20 @@ export type SpawnEnvInput = {
   readonly extra?: Readonly<Record<string, string>>;
   /** The platform whose name rules apply; `process.platform` when omitted. */
   readonly platform?: NodeJS.Platform;
+  /**
+   * The harness's compiler shape. A `channel` daemon a manager starts keeps its webhook
+   * dedupe on disk ({@link DEDUP_STORE_ENV}) unless the env chain or the process set it.
+   */
+  readonly target?: string;
 };
+
+/** The variable a channel daemon reads its webhook dedupe store from. */
+export const DEDUP_STORE_ENV = "CREWHAUS_DEDUP_STORE";
+
+/** Where a supervised channel daemon keeps the webhook ids it has seen, in its harness. */
+export function supervisedDedupStore(harnessRoot: string): string {
+  return `sqlite:${join(harnessRoot, ".crewhaus", "run", "dedup.sqlite")}`;
+}
 
 export type SpawnEnv = {
   readonly env: Record<string, string>;
@@ -713,6 +726,11 @@ export function buildSpawnEnv(input: SpawnEnvInput): SpawnEnv {
   }
   set("CREWHAUS_TRACE", "json");
   set("CREWHAUS_COST_TRACKING", "1");
+  // A supervised channel daemon answers a platform's retry after a restart once: its
+  // dedupe lives on disk in the harness. A value the chain or the process set wins.
+  if (input.target === "channel" && env[DEDUP_STORE_ENV] === undefined) {
+    set(DEDUP_STORE_ENV, supervisedDedupStore(input.harnessRoot));
+  }
   for (const [k, v] of Object.entries(input.extra ?? {})) set(k, v);
 
   const overrides: EnvOverride[] = [];
@@ -999,6 +1017,7 @@ export function buildSpawnPlan(input: SpawnPlanInput): SpawnPlan {
     harnessRoot,
     processEnv: input.processEnv,
     ...(input.envChain !== undefined ? { envChain: input.envChain } : {}),
+    target: input.target,
     extra,
   });
 

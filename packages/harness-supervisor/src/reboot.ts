@@ -14,6 +14,9 @@
  * | the newest run ended with an exit no restart fixes | `terminal-exit` |
  * | none of these | restart |
  *
+ * One more reason is Home's, not this function's: `same-boot`, for a harness this would
+ * restart when the installed service already booted once since the machine started.
+ *
  * A pure read: it writes nothing, clears no runfile and spawns nothing.
  */
 import { readDeployments, readOperatorRecord } from "@crewhaus/control-records";
@@ -30,7 +33,8 @@ export type RebootReason =
   | "disabled"
   | "crash-loop"
   | "terminal-exit"
-  | "unreadable";
+  | "unreadable"
+  | "same-boot";
 
 export type RebootVerdict =
   | { readonly restart: true }

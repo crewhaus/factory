@@ -438,6 +438,11 @@ export const FEATURE_PROBES: ReadonlyArray<FeatureProbe> = [
     at: ["steps.*.judge.protected", "nodes.*.judge.protected"],
   },
   setting("schedule", { schedule: { kind: "interval", every: "6h" } }),
+  setting(
+    "schedule.catch_up",
+    { schedule: { catch_up: "once" } },
+    { base: { schedule: { kind: "interval", every: "6h" } } },
+  ),
   // Every other optional top-level key, in alphabetical order.
   setting("branchingFactor", { branchingFactor: 3 }),
   // Read only by a Cloudflare Worker build (`--emit-as cf-worker`).

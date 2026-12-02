@@ -43,7 +43,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan reads the sources", () => {
-    expect(SOURCES.length).toBe(25);
+    expect(SOURCES.length).toBe(27);
     expect(imports.some((i) => i.path === "@crewhaus/control-records")).toBe(true);
   });
 
@@ -155,6 +155,11 @@ describe("what the package exports", () => {
         "decideClassOf",
         // Who may decide on a harness these records govern, as Home's decision service reads it.
         "approverReadFromRecords",
+        // Revoking access settles what it left, and Home hears changes made elsewhere.
+        "diffAccess",
+        "openAccessWatch",
+        "planRevocation",
+        "settleRevocation",
       ].sort(),
     );
   });

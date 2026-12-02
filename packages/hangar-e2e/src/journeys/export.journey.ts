@@ -42,6 +42,15 @@ export const exportJourney: Journey = {
 
     await session.visit(HARNESSES_ROUTE);
     const spec = await downloaded(page, () => choose(page, label, "Export spec"));
+    // The item opens no dialog: focus is back on the More it was chosen from, not lost.
+    const focus = await page.evaluate((name) => {
+      const active = document.activeElement;
+      return {
+        more: active?.matches(`summary[aria-label="More for ${name}"]`) === true,
+        tag: active?.tagName ?? "none",
+      };
+    }, label);
+    if (!focus.more) out.push(`after Export spec, focus is on ${focus.tag}, not its More`);
     const firstLine = spec.split("\n")[0] ?? "";
     if (!firstLine.startsWith("# Exported from Home.")) out.push(`the spec starts "${firstLine}"`);
     if (!spec.includes(`name: ${harness.specName}`)) out.push("the spec download holds no spec");

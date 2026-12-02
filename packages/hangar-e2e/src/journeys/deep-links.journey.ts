@@ -13,7 +13,7 @@ import { waitFor } from "./a11y-states";
 import type { Journey } from "./journey";
 import { plantEvalResults } from "./planted-evals";
 
-const INSPECTOR = "aside.inspector h2, dialog.inspector[open] h2";
+const INSPECTOR = "aside.inspector h2, dialog.inspector-full[open] h2";
 
 /** Follow a link and wait for the inspector it opens; the address it lands on. */
 async function open(page: Page, hash: string): Promise<string> {

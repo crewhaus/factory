@@ -39,19 +39,49 @@ function messageOf(error) {
   return DEVICE_MESSAGES[error?.reason] ?? error?.message ?? "Something went wrong.";
 }
 
+/** Said beside a request from this computer: anything here could have asked. */
+export const SAME_COMPUTER_CAVEAT =
+  "Any program on this computer can ask from here, agents included.";
+
+/**
+ * Whether an address Home observed is this computer's own: `127.0.0.0/8`, `::1`, or an
+ * IPv4-mapped `::ffff:127.x.y.z`. Its own small check: a page with no build step reads no
+ * module of the server's. Pure.
+ */
+export function isLoopbackAddressText(address) {
+  const text = typeof address === "string" ? address.trim().toLowerCase() : "";
+  const v4 = (value) => {
+    const octets = value.split(".");
+    return (
+      octets.length === 4 &&
+      octets.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255) &&
+      octets[0] === "127"
+    );
+  };
+  if (v4(text)) return true;
+  if (text === "::1" || text === "0:0:0:0:0:0:0:1") return true;
+  const mapped = /^(?:0:0:0:0:0|):ffff:(.+)$/.exec(text.startsWith("::") ? text.slice(1) : text);
+  return mapped !== null && v4(mapped[1]);
+}
+
 /**
  * What Home itself observed about a request: where it came from, and how long ago. Never
- * what the request says about itself.
+ * what the request says about itself. A request from this computer (Home's own socket, or
+ * a loopback address) says on the same line that any program here could have made it.
  */
 export function observedLine(request, nowMs) {
   const ago = fmtRelativeTime(request?.createdAt, nowMs);
   const from = request?.requestedFrom ?? {};
   const address = typeof from.address === "string" && from.address !== "" ? from.address : "";
-  if (from.via === "home") return `Asked on this Home's own computer, ${ago}.`;
+  if (from.via === "home")
+    return `Asked on this Home's own computer, ${ago}. ${SAME_COMPUTER_CAVEAT}`;
   if (from.via === "proxy") {
     return address !== ""
       ? `Asked through your proxy, which reports ${address}, ${ago}.`
       : `Asked through your proxy, ${ago}.`;
+  }
+  if (address !== "" && isLoopbackAddressText(address)) {
+    return `Asked from ${address}, ${ago}. ${SAME_COMPUTER_CAVEAT}`;
   }
   return address !== "" ? `Asked from ${address}, ${ago}.` : `Asked over the network, ${ago}.`;
 }
@@ -85,7 +115,8 @@ export function renderDevice(root, _ctx) {
     id: "device-code",
     class: "input mono",
     type: "text",
-    autocomplete: "one-time-code",
+    // A code from another computer, typed by hand: never a one-time code this browser fills.
+    autocomplete: "off",
     autocapitalize: "characters",
     spellcheck: "false",
     inputmode: "text",

@@ -112,11 +112,20 @@ export const liveFeed: Journey = {
 
     // Resumed after the last event drawn: no repeat, no loss.
     if (resumes[1] !== `c${FIRST}`) out.push(`the stream resumed from ${resumes[1]}`);
-    await page.locator(".rv-jump").click();
+    // By keyboard: the button goes once used, and focus moves to the list first, never lost.
+    await page.locator(".rv-jump").focus();
+    await page.keyboard.press("Enter");
+    const after = await page.evaluate(() => ({
+      list: document.activeElement?.matches(".rv-scroll") === true,
+      tag: document.activeElement?.tagName ?? "none",
+    }));
+    if (!after.list || after.tag === "BODY") {
+      out.push(`after Jump to latest, focus is on ${after.tag}, not the list`);
+    }
     await waitFor(page, `.rv-list li[data-cursor="c${FIRST + 11}"]`, "the resumed stream's end");
-    const after = await cursors(page);
-    if (new Set(after).size !== after.length) out.push("an event was drawn twice");
-    const numbers = after.map((c) => Number(c.slice(1)));
+    const drawn = await cursors(page);
+    if (new Set(drawn).size !== drawn.length) out.push("an event was drawn twice");
+    const numbers = drawn.map((c) => Number(c.slice(1)));
     for (let i = 1; i < numbers.length; i += 1) {
       if (numbers[i] !== (numbers[i - 1] as number) + 1) {
         out.push(`events ${numbers[i - 1]} and ${numbers[i]} are not consecutive`);

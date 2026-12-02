@@ -99,9 +99,9 @@ describe("writeHeartbeat", () => {
 describe("readHeartbeat", () => {
   test("reads back what was written, and nothing when there is no beat", () => {
     const root = tempDir();
-    expect(readHeartbeat(root)).toBeUndefined();
+    expect(readHeartbeat(root)).toEqual({ state: "absent" });
     expect(writeHeartbeat(root, BEAT)).toEqual({ ok: true });
-    expect(readHeartbeat(root)).toEqual(BEAT);
+    expect(readHeartbeat(root)).toEqual({ state: "present", beat: BEAT });
   });
 
   test("an older beat reads as far as it goes; a field of the wrong type is left out", () => {
@@ -109,19 +109,27 @@ describe("readHeartbeat", () => {
     mkdirSync(join(root, RUN_DIR), { recursive: true });
     const file = join(root, controlPaths(root).heartbeatFile);
     writeFileSync(file, JSON.stringify({ at: BEAT.at, paused: "yes", activeRuns: null }));
-    expect(readHeartbeat(root)).toEqual({ at: BEAT.at, activeRuns: null });
+    expect(readHeartbeat(root)).toEqual({
+      state: "present",
+      beat: { at: BEAT.at, activeRuns: null },
+    });
     writeFileSync(file, "[1]");
-    expect(readHeartbeat(root)).toBeUndefined();
-    writeFileSync(file, JSON.stringify({ at: "x".repeat(20 * 1024) }));
-    expect(readHeartbeat(root)).toBeUndefined();
+    expect(readHeartbeat(root)).toEqual({ state: "unreadable" });
+    writeFileSync(file, "not json at all");
+    expect(readHeartbeat(root)).toEqual({ state: "unreadable" });
+    // 17 KiB: past the cap, so not a beat.
+    writeFileSync(file, JSON.stringify({ at: "x".repeat(17 * 1024) }));
+    expect(readHeartbeat(root)).toEqual({ state: "unreadable" });
+    writeFileSync(file, Buffer.from([0x7b, 0xff, 0x7d]));
+    expect(readHeartbeat(root)).toEqual({ state: "unreadable" });
   });
 
-  test("a beat that is a link is not read", () => {
+  test("a beat that is a link is unreadable, never absent", () => {
     const root = tempDir();
     const outside = tempDir();
     writeFileSync(join(outside, "beat.json"), JSON.stringify(BEAT));
     mkdirSync(join(root, RUN_DIR), { recursive: true });
     symlinkSync(join(outside, "beat.json"), join(root, controlPaths(root).heartbeatFile));
-    expect(readHeartbeat(root)).toBeUndefined();
+    expect(readHeartbeat(root)).toEqual({ state: "unreadable" });
   });
 });

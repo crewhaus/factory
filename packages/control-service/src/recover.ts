@@ -18,11 +18,12 @@
  * A receipt in Home's workspace ledger whose target is no harness is run only by a kind
  * its area declares `workspace`, whose executor is handed Home's root as its directory.
  *
- * A head that cannot check a receipt's credential (one wired with no `authorizeActor`)
- * leaves a receipt that names one as it is, for a head that can.
- * A command is run again only while the credential that submitted it, or for a receipt
- * without one its actor, may still do it: an `accepted` one that may not settles `rejected`
- * (forbidden), a `running` one `failed` (forbidden).
+ * A head that cannot check a receipt's credential or session (one wired with no
+ * `authorizeActor`) leaves a receipt that names one as it is, for a head that can, and so
+ * does a head whose check of it cannot be decided now.
+ * A command is run again only while the credential or session that submitted it, or for a
+ * receipt with neither its actor, may still do it: an `accepted` one that may not settles
+ * `rejected` (forbidden), a `running` one `failed` (forbidden).
  *
  * An inline effect never writes `running`, so an `accepted` receipt does not prove its
  * effect never started: that is why a kind that is not safe to repeat is reconciled first.
@@ -72,6 +73,7 @@ import type { ControlCore } from "./context";
 import { type RunSweep, executorDead } from "./executor";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import { NEEDS_DECISION, NOT_STARTED_REBOOT, type Outcome, SUPERSEDED, outcomeOf } from "./refusal";
+import { isCredentialed } from "./verdict";
 
 export type RecoverScope = { readonly harness: string } | "all";
 
@@ -235,8 +237,15 @@ export function createRecover(
           continue;
         }
 
-        if (receipt.credentialRef !== undefined && !core.checksActors) {
-          // Only a head that can check the credential it names may run it again or settle it.
+        if (isCredentialed(receipt) && !core.checksActors) {
+          // Only a head that can check the credential or session it names may run it again
+          // or settle it.
+          continue;
+        }
+
+        if (isCredentialed(receipt) && core.actorVerdict(receipt) === "undecided") {
+          // Whether its credential or session still holds cannot be decided now: it is left
+          // exactly as it is, for a later recovery that can decide.
           continue;
         }
 
@@ -279,7 +288,7 @@ export function createRecover(
 
         if (receipt.state === "accepted") {
           if (idempotent) {
-            await commands.dispatch(ledger, receipt, harnessDir);
+            await commands.dispatch(ledger, receipt, harnessDir, { at: "recovery" });
             counts.redispatched += 1;
             continue;
           }
@@ -288,7 +297,7 @@ export function createRecover(
             await settle(ledger, receipt, "succeeded");
             counts.reconciled += 1;
           } else if (seen === "not-done") {
-            await commands.dispatch(ledger, receipt, harnessDir);
+            await commands.dispatch(ledger, receipt, harnessDir, { at: "recovery" });
             counts.redispatched += 1;
           } else {
             await settle(ledger, receipt, "unknown", NEEDS_DECISION);
@@ -306,12 +315,12 @@ export function createRecover(
           });
           if (won.ok) {
             // Run again only while its submitter may still do it.
-            if (core.actorRefused(receipt)) {
+            if (core.actorVerdict(receipt) === "refused") {
               await settle(ledger, receipt, "failed", outcomeOf("forbidden"));
               counts.redispatched += 1;
               continue;
             }
-            await commands.dispatch(ledger, receipt, harnessDir);
+            await commands.dispatch(ledger, receipt, harnessDir, { at: "recovery" });
             counts.redispatched += 1;
             continue;
           }

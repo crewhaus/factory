@@ -7,6 +7,7 @@ import { createContinuityStore } from "@crewhaus/continuity-store";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { append, runsLedger } from "@crewhaus/control-records";
 import { type ThredzTasksAnswer, workFeed } from "./feed";
+import { foldMissedTicks } from "./missed-ticks";
 import type { WorkActor } from "./records";
 import { openWorkStore } from "./store";
 
@@ -183,5 +184,55 @@ describe("the Work feed", () => {
       id: "t1",
       label: "Triage the March reports",
     });
+  });
+});
+
+describe("the scheduled section", () => {
+  test("lists each lane's missed ticks by why, with the verb that runs it now, and each catch-up", async () => {
+    const dir = harness();
+    const missed = foldMissedTicks({
+      schedules: [{ lane: "schedule", kind: "cron", cron: "0 14 * * *" }],
+      runs: [
+        { lane: "schedule", at: Date.parse("2026-11-18T09:00:00.000Z"), catchUp: { missed: 1 } },
+      ],
+      now: NOW(),
+      since: Date.parse("2026-11-15T00:00:00.000Z"),
+    });
+    const feed = await workFeed(dir, {
+      now: NOW,
+      tools: false,
+      content: true,
+      schedules: true,
+      missed: () => missed,
+      harness: "hrn_1",
+    });
+    const rows = feed.sections.scheduled?.items ?? [];
+    expect(rows[0]).toMatchObject({ kind: "schedule", id: "schedule", label: "Scheduled work" });
+    expect(rows[1]).toMatchObject({
+      kind: "schedule",
+      label: "Didn't run Sun 14:00 UTC and Mon 14:00 UTC: the harness wasn't running.",
+      verb: "crewhaus daemon wake hrn_1 --lane schedule",
+      statusWord: "Didn't run",
+    });
+    expect(rows[2]).toMatchObject({
+      label: "Missed while this computer slept; ran once when it woke.",
+      statusWord: "Caught up",
+    });
+    expect(feed.sections.scheduled?.note).toBeUndefined();
+    // A capped read says so, and from when it judged.
+    const capped = await workFeed(dir, {
+      now: NOW,
+      tools: false,
+      content: true,
+      schedules: true,
+      missed: () => ({ ...missed, readCapped: { from: "2026-11-17T14:00:00.000Z" } }),
+    });
+    expect(capped.sections.scheduled?.note).toEqual({
+      reason: "Only runs since Tue 14:00 UTC were read, so earlier ticks aren't checked.",
+      verb: null,
+    });
+    // Without a schedule there is no section to fill.
+    const none = await workFeed(dir, { now: NOW, tools: false, content: true });
+    expect(none.sections.scheduled?.empty?.remedy).toBe("No scheduled work.");
   });
 });

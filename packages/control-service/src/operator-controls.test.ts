@@ -6,13 +6,15 @@ import { readOperatorRecord } from "@crewhaus/control-records";
 import { settleStart, settleStop } from "./core-runtime";
 import { commandsLedgerOf } from "./ledgers";
 import {
+  OPERATOR_EXECUTORS,
   type OperatorControlKind,
   type OperatorReload,
   applyOperatorControl,
   operatorControlLine,
   reconcileOperatorControl,
 } from "./operator-controls";
-import { outcomeOf } from "./refusal";
+import { SUPERSEDED, outcomeOf } from "./refusal";
+import { retireSteps } from "./retire";
 import {
   BOOTED,
   HOST,
@@ -461,5 +463,62 @@ describe("settling a start and a stop", () => {
       { kind: "operator", status: "done", observed: "desired stopped" },
     ]);
     expect(settleStart({ ok: true, runId: "run_x", pid: 1 }).effects).toHaveLength(1);
+  });
+});
+
+describe("a recovered deployment write lands only when no later disable was recorded", () => {
+  test("an enable accepted before a retire disabled the harness is superseded, and the harness stays disabled", async () => {
+    const r = rig();
+    const ledger = commandsLedgerOf(r.harness);
+    // The enable was accepted, and its executor is held between dispatch and its write.
+    const enable: CommandReceipt = {
+      id: "cmd_01jc00000000000000000000e1",
+      v: 1,
+      kind: "controls.enable",
+      target: "home/harness/hrn_0123456789abcdef",
+      actor: `local:#${"a".repeat(64)}`,
+      via: "cli",
+      fingerprint: "f",
+      state: "running",
+      acceptedAt: iso(NOW - 60_000),
+      startedAt: iso(NOW - 59_000),
+      effects: [],
+      retry: { retryable: true, safety: "idempotent" },
+    };
+    plantReceipt(ledger, enable);
+    // Meanwhile a retire disables it and keeps it disabled.
+    const retire: CommandReceipt = {
+      ...enable,
+      id: "cmd_01jc00000000000000000000e2",
+      kind: "controls.retire",
+      state: "running",
+      acceptedAt: iso(NOW - 30_000),
+    };
+    const steps = retireSteps({
+      harnessDir: r.harness,
+      hangarRoot: r.hangarRoot,
+      receipt: retire,
+      stop: false,
+      now: () => r.clock.now,
+    });
+    expect((await steps.stopAndDisable()).ok).toBe(true);
+    expect((await steps.keepDisabled()).ok).toBe(true);
+    const before = readOperatorRecord.refresh(r.harness);
+    // Now the held executor writes.
+    const settle = await OPERATOR_EXECUTORS["controls.enable"]({
+      receipt: enable,
+      harnessDir: r.harness,
+      now: () => r.clock.now,
+      drainRequest: () => async () => undefined,
+    });
+    expect([settle.state, settle.outcome]).toEqual(["unknown", SUPERSEDED]);
+    const after = readOperatorRecord.refresh(r.harness);
+    expect(after.state === "present" && after.record.deployment).toMatchObject({
+      disabled: true,
+      cmd: retire.id,
+    });
+    expect(after.state === "present" && before.state === "present" && after.record.rev).toBe(
+      before.state === "present" ? before.record.rev : -1,
+    );
   });
 });

@@ -179,7 +179,10 @@ export type DecideAnswer = {
 export type SupersedeRequest = {
   readonly actor: ApprovalActor;
   readonly via?: ReceiptVia;
-  /** One of `OPERATOR_SUPERSEDE_REASONS`. */
+  /**
+   * One of `OPERATOR_SUPERSEDE_REASONS`; or `decider-revoked`, from a system writer only
+   * (an actor with no principal and no local user).
+   */
   readonly reason: string;
 };
 
@@ -870,7 +873,16 @@ export function createApprovalWriter(ctx: ApprovalWriterContext): ApprovalWriter
 
     async supersede(id, request, { authorize }) {
       validateId(id);
-      if (!(OPERATOR_SUPERSEDE_REASONS as readonly unknown[]).includes(request.reason)) {
+      // `decider-revoked` is Home's own: recorded only by a system writer (no principal and
+      // no local user), when whoever decided has since lost the right to.
+      const systemReason =
+        request.reason === "decider-revoked" &&
+        request.actor?.principal === undefined &&
+        request.actor?.local === undefined;
+      if (
+        !systemReason &&
+        !(OPERATOR_SUPERSEDE_REASONS as readonly unknown[]).includes(request.reason)
+      ) {
         throw new RuntimeError(
           `session-store: "${String(request.reason)}" is not a reason to supersede (one of: ${OPERATOR_SUPERSEDE_REASONS.join(", ")})`,
         );
