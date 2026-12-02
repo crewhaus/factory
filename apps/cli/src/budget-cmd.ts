@@ -14,8 +14,13 @@
  * directory by default. A raise applies to the current period only, and refuses when the
  * command was started by an agent's tool. Side-effect-free on import.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import {
+  type LocalIdentity,
+  approverReadFromRecords,
+  loadAccessSnapshot,
+} from "@crewhaus/access-control";
 import { BUDGET_EXTEND_REASONS, EXIT_FOR_ERROR, type ErrorCode } from "@crewhaus/control-contract";
 import {
   type BudgetFold,
@@ -29,10 +34,20 @@ import {
   renewalDay,
 } from "@crewhaus/control-records/budget";
 import type { BudgetExtendAnswer, ControlService } from "@crewhaus/control-service";
-import { applyBudgetExtend } from "@crewhaus/control-service";
-import { HARNESS_ID_RE, openHangarRegistry, slugOf } from "@crewhaus/harness-registry";
+import {
+  applyBudgetExtend,
+  currentLocalIdentity,
+  principalOfActor,
+} from "@crewhaus/control-service";
+import {
+  HARNESS_ID_RE,
+  openHangarRegistry,
+  resolveHangarRoot,
+  slugOf,
+} from "@crewhaus/harness-registry";
 import { parseSpec } from "@crewhaus/spec";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { cliAuthorizeActor } from "./control-authority";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
 import { runSpecDirOf } from "./surface-disclosure";
@@ -65,6 +80,8 @@ export type BudgetDeps = {
   readonly cwd?: string;
   readonly now?: () => number;
   readonly control?: () => ControlService;
+  /** The OS user acting; this process's by default. */
+  readonly identity?: LocalIdentity;
 };
 
 const USAGE = [
@@ -83,6 +100,82 @@ class Refused extends Error {
 }
 
 const exitFor = (code: ErrorCode): number => EXIT_FOR_ERROR[code];
+
+/** A directory's real path, or `undefined` when it cannot be resolved. */
+function realOf(dir: string): string | undefined {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Who raises a governed harness's limit, decided from Home's own records and never from a
+ * file inside the harness. The harness is the registry's entry for `dir` (by its real
+ * path); when Home's access records govern it, the raise is the member the local user is
+ * linked to in those records, and only while they hold `h.budget.extend` (maintainer or
+ * above) on that entry. A harness the records do not govern is this user's own. Records or
+ * a registry that cannot be read refuse.
+ */
+function governingActor(
+  dir: string,
+  deps: BudgetDeps,
+  now: () => number,
+):
+  | { readonly ok: true; readonly principal?: string }
+  | { readonly ok: false; readonly reason: string } {
+  const env = (deps.env ?? process.env) as Record<string, string | undefined>;
+  const hangarRoot = resolveHangarRoot(env);
+  const snapshot = loadAccessSnapshot(hangarRoot);
+  if (snapshot.state === "unreadable") {
+    return {
+      ok: false,
+      reason: `Home's access records cannot be read (${snapshot.reason}); run \`crewhaus access members\` to see why`,
+    };
+  }
+  if (snapshot.state !== "present" || snapshot.snapshot.owner === undefined) return { ok: true };
+  let entry: { readonly id: string; readonly dir: string; readonly groups: readonly string[] };
+  try {
+    const real = realOf(dir);
+    const found = openHangarRegistry({ env })
+      .list()
+      .find((e) => e.dir === dir || (real !== undefined && realOf(e.dir) === real));
+    if (found === undefined) return { ok: true };
+    entry = { id: found.id, dir: found.dir, groups: found.groups ?? [] };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `the list of registered harnesses cannot be read (${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
+  const at = now();
+  const read = approverReadFromRecords({ root: hangarRoot, snapshot, harness: entry, now: at });
+  if (read === undefined) return { ok: true };
+  if (read.state !== "present") {
+    return {
+      ok: false,
+      reason: `who may act on this harness cannot be read from Home's access records${read.state === "unreadable" ? ` (${read.reason})` : ""}`,
+    };
+  }
+  const identity = deps.identity ?? currentLocalIdentity();
+  const { principal } = principalOfActor({ kind: "local", identity }, hangarRoot);
+  const holds =
+    principal !== undefined &&
+    cliAuthorizeActor({ hangarRoot, env, now })(
+      principal,
+      "h.budget.extend",
+      `home/harness/${entry.id}`,
+    ) === true;
+  if (!holds) {
+    return {
+      ok: false,
+      reason:
+        "raising this harness's limit needs h.budget.extend (maintainer or above), which you don't hold here; ask its owner",
+    };
+  }
+  return { ok: true, principal };
+}
 
 /** The harness `--harness` names: a registered id or name, else a directory; the cwd by default. */
 function harnessDirOf(raw: string | undefined, deps: BudgetDeps): string {
@@ -325,9 +418,13 @@ export async function runBudgetCommand(
     const expect = args.values.get("expect")?.[0] ?? current.periodId;
     const control =
       deps.control?.() ?? directControl({ ...(deps.env !== undefined ? { env: deps.env } : {}) });
+    const governed = governingActor(dir, deps, now);
+    if (!governed.ok)
+      return { lines: [`budget extend: ${governed.reason}`], exitCode: exitFor("forbidden") };
     const answer = await control.commands.submit<BudgetExtendAnswer>(
       {
         kind: "budget.extend",
+        ...(governed.principal !== undefined ? { actor: governed.principal } : {}),
         ledger: { harness: dir },
         via: "cli",
         body: { usd, reasonCode, expect },

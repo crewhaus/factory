@@ -43,6 +43,7 @@ export const PATH_PARAMS = deepFreeze({
   crd: prefixed("crd"),
   lnk: prefixed("lnk"),
   dev: prefixed("dev"),
+  prn: prefixed("prn"),
   // A canonical run, or a supervisor's execution (`run_<16 hex>`): a run stream follows
   // either. Every other `{run}` operation reads the canonical ledger, so an execution is
   // a run it does not know.

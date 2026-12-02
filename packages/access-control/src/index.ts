@@ -26,6 +26,7 @@ export {
   type MintInput,
   type MintResult,
   type OpenAccessOptions,
+  type PlannedRevocation,
   type RedeemAnswer,
   type RedeemOptions,
   type RedeemRefusalCode,
@@ -33,19 +34,32 @@ export {
   type RefreshInput,
   type Refusal,
   type RemoveResult,
+  type RevocationResult,
+  type RevocationTarget,
   type RevokeResult,
   SERVICE_TOKEN_TTL_MS,
   type ScopedEpochResult,
   type SetUpInput,
   type SetUpResult,
+  type Settled,
   type SyncResult,
   ensureAccessSetUp,
   openAccess,
+  planRevocation,
   redeemInvite,
   refreshApproverProjections,
   registerDomainIn,
   scopedEpochBumpRow,
+  settleRevocation,
 } from "./access";
+export {
+  type AccessChange,
+  type AccessChangeKind,
+  type AccessChangeListener,
+  type AccessWatch,
+  diffAccess,
+  openAccessWatch,
+} from "./changes";
 export { cidrContains, isLoopbackAddress, parseCidr, type Cidr } from "./addresses";
 export {
   type AccessActor,
@@ -103,7 +117,7 @@ export {
   readOwnerSettings,
   writeOwnerBlock,
 } from "./owner-settings";
-export type { PlannedRow, Planning, RefusalCode } from "./mutate";
+export type { AccessContext, PlannedRow, Planning, RefusalCode } from "./mutate";
 export {
   type AccessHarness,
   type ProjectionFailure,
@@ -146,7 +160,7 @@ export {
   type TabOnlyIssue,
   openSignIn,
 } from "./sign-in";
-export type { DeviceJwk, DeviceRow, SessionRow } from "./sign-in-records";
+export type { DeviceJwk, DeviceRow, SessionEndReason, SessionRow } from "./sign-in-records";
 export {
   type AccessSnapshot,
   type AccessSnapshotRead,

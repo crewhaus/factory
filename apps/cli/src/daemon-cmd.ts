@@ -80,6 +80,7 @@ import {
 } from "@crewhaus/gateway-protocol/control-client";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import {
+  type HangarHarnessEntry,
   type HangarRegistry,
   isAdopted,
   openHangarRegistry,
@@ -634,6 +635,24 @@ export function directControl(opts: DaemonCommandOptions): ControlService {
         env,
         now: (opts.clock ?? systemClock).now,
       }),
+      // A revocation settles what it left on every registered harness whose directory is
+      // there. `get` and `list` of a read-only registry persist nothing.
+      registeredHarnesses: () => {
+        let entries: readonly HangarHarnessEntry[] = [];
+        try {
+          entries = openHangarRegistry({ env: { ...env, CREWHAUS_NO_REGISTRY: "1" } }).list();
+        } catch {
+          entries = [];
+        }
+        return entries
+          .filter((entry) => entry.missingSince === null && existsSync(entry.dir))
+          .map((entry) => ({
+            id: entry.id,
+            dir: entry.dir,
+            groups: entry.groups,
+            target: entry.target,
+          }));
+      },
     },
     { mode: "direct" },
   );

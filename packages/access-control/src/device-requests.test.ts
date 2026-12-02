@@ -626,3 +626,72 @@ describe("the access lock", () => {
     expect(locks).toHaveBeenCalledTimes(0);
   });
 });
+
+describe("an address the proxy reports with a port", () => {
+  const proxied = (reported: string) =>
+    new Request("http://home.example.test/api/v1/auth/device", {
+      method: "POST",
+      headers: { "crewhaus-proxy-secret": PROXY_SECRET, "x-forwarded-for": reported },
+    });
+  const peer = { address: "10.1.2.3", listener: "tcp" as const };
+
+  test("a port is dropped from a dotted IPv4 entry and from a bracketed IPv6 one", async () => {
+    const proxy = await trustedProxy();
+    expect(await requesterOf(proxied("203.0.113.5:4711"), peer, { trustedProxy: proxy })).toEqual({
+      via: "proxy",
+      address: "203.0.113.5",
+    });
+    expect(await requesterOf(proxied("[2001:db8::1]:443"), peer, { trustedProxy: proxy })).toEqual({
+      via: "proxy",
+      address: "2001:db8::1",
+    });
+    expect(await requesterOf(proxied("[2001:db8::1]"), peer, { trustedProxy: proxy })).toEqual({
+      via: "proxy",
+      address: "2001:db8::1",
+    });
+    // A bare IPv6 address is never cut at a colon.
+    expect(await requesterOf(proxied("2001:db8::443"), peer, { trustedProxy: proxy })).toEqual({
+      via: "proxy",
+      address: "2001:db8::443",
+    });
+  });
+
+  test("starts from one reported address on different ports count as one address", async () => {
+    const h = await home();
+    const proxy = await trustedProxy();
+    for (let i = 0; i < DEVICE_LIMITS.maxPendingPerPeer; i++) {
+      const requestedFrom = await requesterOf(proxied(`203.0.113.5:${4700 + i}`), peer, {
+        trustedProxy: proxy,
+      });
+      started(await h.devices.start({ requestedFrom }));
+    }
+    const fifth = await h.devices.start({
+      requestedFrom: await requesterOf(proxied("203.0.113.5:4799"), peer, { trustedProxy: proxy }),
+    });
+    expect(fifth.ok === false && fifth.reason).toBe("too_many_pending_here");
+    started(
+      await h.devices.start({
+        requestedFrom: await requesterOf(proxied("203.0.113.6:4700"), peer, {
+          trustedProxy: proxy,
+        }),
+      }),
+    );
+  });
+});
+
+describe("a request allowed by someone who has since lost access", () => {
+  test("answers denied at the poll, and nothing is minted", async () => {
+    const h = await home();
+    const start = started(await h.devices.start({ clientName: "laptop", requestedFrom: HERE }));
+    expect(
+      await h.devices.decide({ caller: h.member, code: start.userCode, choice: "allow" }),
+    ).toEqual({ ok: true, state: "allowed" });
+    ok(await h.access.removeMember(h.actor, h.member));
+    const tokens = h.snapshot().tokens.length;
+    h.clock.advance(DEVICE_LIMITS.intervalMs);
+    expect(await h.devices.poll(start.pollRef)).toEqual({ ok: true, state: "denied" });
+    expect(h.snapshot().tokens.length).toBe(tokens);
+    h.clock.advance(DEVICE_LIMITS.intervalMs);
+    expect(await h.devices.poll(start.pollRef)).toEqual({ ok: true, state: "denied" });
+  });
+});

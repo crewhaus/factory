@@ -381,16 +381,90 @@ describe("a job that carries a command starts only while its submitter may still
     expect(stateOf(next, second.receipt.id)?.outcome?.code).toBe("forbidden");
   });
 
-  test("an answer that could not be determined runs the job, with one warning", async () => {
+  test("an answer that could not be determined runs a job that names no credential, with one warning", async () => {
     const s = setup();
     s.authority.answer = undefined;
-    const { receipt, job } = await submitJob(s, s.queue, { actor: MEMBER, credentialRef: CRD });
+    const { receipt, job } = await submitJob(s, s.queue, { actor: MEMBER });
     await settled(s);
     expect(s.runner.started).toEqual([job.jobId]);
     expect(stateOf(s, receipt.id)?.state).toBe("running");
     const undetermined = s.rig.warnings.filter((w) => w.includes("could not be determined"));
     expect(undetermined).toHaveLength(1);
     s.runner.finish(job.jobId);
+    await s.queue.idle();
+  });
+
+  test("an answer that could not be determined starts no job whose receipt names a credential", async () => {
+    const s = setup();
+    s.authority.answer = undefined;
+    const { receipt, job } = await submitJob(s, s.queue, { actor: MEMBER, credentialRef: CRD });
+    await s.queue.idle();
+    await settled(s);
+    expect(s.runner.started).toEqual([]);
+    expect(jobRowsOf(s, job.jobId).at(-1)?.["state"]).toBe("cancelled");
+    expect([stateOf(s, receipt.id)?.state, stateOf(s, receipt.id)?.outcome?.code]).toEqual([
+      "rejected",
+      "forbidden",
+    ]);
+  });
+
+  test("a credentialed receipt of a kind no permission resolves for is refused; one with no credential runs", async () => {
+    const s = setup();
+    const submitLegacy = async (by: { readonly credentialRef?: string }) => {
+      const answer = await s.service.commands.submit(
+        {
+          kind: "legacy.x",
+          target: HRN,
+          ledger: { harness: s.harness },
+          via: "home",
+          queued: true,
+          actor: MEMBER,
+          ...by,
+        },
+        async (receipt) => ({
+          value: s.queue.submit({
+            harnessDir: s.harness,
+            kind: "eval",
+            argv: ["eval"],
+            commandId: receipt.id,
+            by: receipt.actor,
+          }),
+        }),
+      );
+      if (!answer.ok || answer.replayed || answer.value === undefined) throw new Error("refused");
+      return { receipt: answer.receipt, job: answer.value };
+    };
+    const credentialed = await submitLegacy({ credentialRef: CRD });
+    await s.queue.idle();
+    await settled(s);
+    expect(s.runner.started).toEqual([]);
+    expect(stateOf(s, credentialed.receipt.id)?.state).toBe("rejected");
+    const plain = await submitLegacy({});
+    await settled(s);
+    expect(s.runner.started).toEqual([plain.job.jobId]);
+    s.runner.finish(plain.job.jobId);
+    await s.queue.idle();
+  });
+
+  test("a job that names a command no ledger holds never runs; one with no command does", async () => {
+    const s = setup();
+    const missing = mintId("cmd");
+    const orphan = s.queue.submit({
+      harnessDir: s.harness,
+      kind: "eval",
+      argv: ["eval"],
+      commandId: missing,
+    });
+    await s.queue.idle();
+    await settled(s);
+    expect(s.runner.started).toEqual([]);
+    expect(jobRowsOf(s, orphan.jobId).at(-1)?.["state"]).toBe("cancelled");
+    const named = s.rig.warnings.filter((w) => w.includes(orphan.jobId) && w.includes(missing));
+    expect(named).toHaveLength(1);
+    const plain = s.queue.submit({ harnessDir: s.harness, kind: "eval", argv: ["eval"] });
+    await settled(s);
+    expect(s.runner.started).toEqual([plain.jobId]);
+    s.runner.finish(plain.jobId);
     await s.queue.idle();
   });
 

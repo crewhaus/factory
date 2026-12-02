@@ -23,6 +23,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { ensureAccessSetUp, loadAccessSnapshot, openAccess } from "@crewhaus/access-control";
 import {
   type HangarServer,
@@ -42,6 +43,7 @@ import {
   LAN_QR_CAPTION,
   RESIDENT_TAKEOVER_POLL_MS,
   acquireHangarLock,
+  confirmAtTerminal,
   defaultIsPidAlive,
   heldSupervisors,
   lanInviteUrl,
@@ -1729,5 +1731,25 @@ describe("hangar and the installed service", () => {
     });
     expect(out.exitCode).toBe(54);
     expect(existsSync(join(ws.hangarRoot, "control"))).toBe(false);
+  });
+});
+
+describe("the service's question at a terminal", () => {
+  test("input that ends, and Ctrl-C, answer no; a typed yes is a yes", async () => {
+    const ended = new PassThrough();
+    const first = confirmAtTerminal("Install it?", { input: ended, output: new PassThrough() });
+    ended.end();
+    expect(await first).toBe(false);
+
+    const interrupted = new PassThrough();
+    const tty = Object.assign(new PassThrough(), { isTTY: true, columns: 80 });
+    const second = confirmAtTerminal("Install it?", { input: interrupted, output: tty });
+    interrupted.write("\u0003");
+    expect(await second).toBe(false);
+
+    const typed = new PassThrough();
+    const third = confirmAtTerminal("Install it?", { input: typed, output: new PassThrough() });
+    typed.write("y\n");
+    expect(await third).toBe(true);
   });
 });

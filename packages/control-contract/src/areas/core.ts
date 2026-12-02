@@ -542,6 +542,13 @@ export const CORE_MODULE = {
       cliTwin: null,
     },
     {
+      id: "access.members.remove",
+      permission: "home.access.manage",
+      idempotent: true,
+      effect: "local",
+      cliTwin: TWINS.accessRemoveMember,
+    },
+    {
       id: "auth.acceptInvite",
       permission: "public",
       idempotent: false,

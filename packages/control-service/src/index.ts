@@ -286,6 +286,7 @@ export {
   retireSteps,
 } from "./retire";
 export {
+  AUTHORITY_REVOKED,
   CANCELLED,
   type ControlRefusal,
   JOB_INTERRUPTED,
@@ -328,6 +329,8 @@ export {
   runRowOf,
   versionAtLeast,
   withdrawQueued,
+  type QueuedCancel,
+  cancelQueuedRun,
 } from "./runs";
 export {
   type PlannedRerun,
@@ -359,6 +362,25 @@ export {
   type WireOptions,
   wireControl,
 } from "./wire";
+export {
+  type ActorVerdict,
+  type VerdictDeps,
+  isCredentialed,
+  receiptVerdict,
+} from "./verdict";
+export {
+  type CatchUpAnswer,
+  type RevocationHarness,
+  type RevocationPreview,
+  type RevocationSettledCounts,
+  type Revocations,
+  SWEEP_WINDOW_MS,
+  SWEPT_FILE,
+  type SweepAnswer,
+  type SweepOptions,
+  type SweepSelection,
+  settledCounts,
+} from "./revocation";
 export {
   APPROVAL_LOG_EVENTS,
   COMMAND_STATE_EVENTS,

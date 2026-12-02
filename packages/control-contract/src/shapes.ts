@@ -5,7 +5,7 @@ import type { WorkCreateSpec } from "./areas/runtime-work.js";
  * build when the two disagree on a field.
  *
  * Field names survive Hangar's masker, which redacts by key name: `environment`,
- * `dedupeRef`, `credentialRef`, `prefixHint`, `signIn` and `deviceJwk`, never `env`,
+ * `dedupeRef`, `credentialRef`, `sessionRef`, `prefixHint`, `signIn` and `deviceJwk`, never `env`,
  * `…Key`, `…Token`, `auth` or `publicKey`.
  *
  * Actor fields hold bare stored actors: a `prn_`, `local:#<digest>` or `sys:` id,
@@ -505,6 +505,61 @@ export type InviteAccepted =
       readonly expiresAt: string;
       readonly principal?: string;
     };
+
+/** Revoking a grant, a token or a device: also stop runs the revoked access started. */
+export type RevokeRequest = { readonly stopRunning?: boolean };
+
+/** Removing a member or service: also stop runs they started. */
+export type MemberRemoveRequest = { readonly stopRunning?: boolean };
+
+/** A grant, invite or token id, or a member or service's `prn_`. */
+export type RevocationPreviewRequest = { readonly target: string };
+
+/** What revoking would settle, read without a write. */
+export type RevocationPreview = {
+  /** Queued runs that would be cancelled. */
+  readonly queuedRuns: number;
+  /** Accepted commands that would be refused. */
+  readonly acceptedCommands: number;
+  /** Approvals given and not yet used that would be asked again. */
+  readonly unusedGrants: number;
+  /** Device sign-ins allowed and not yet collected that would be denied. */
+  readonly deviceRequests: number;
+  readonly runningRuns: readonly { readonly harness: string; readonly run: string }[];
+  readonly standingRules: readonly { readonly harness: string; readonly rule: string }[];
+  /** Harnesses whose records could not be read. */
+  readonly unknown: readonly string[];
+};
+
+/** What a revocation settled, counted from its receipt's effects. */
+export type RevocationSettled = {
+  readonly queuedRuns: number;
+  readonly acceptedCommands: number;
+  readonly unusedGrants: number;
+  /** Runs still running, left as they are. */
+  readonly runningRuns: number;
+  /** Runs asked to stop. */
+  readonly stoppedRuns: number;
+  /** Standing rules the member made, kept for review. */
+  readonly standingRules: number;
+  /** Harnesses whose records could not be read. */
+  readonly unknown: number;
+};
+
+/** A member or service removed: every count is read from the one receipt. */
+export type MemberRemoved = {
+  readonly principal: string;
+  readonly revoked: {
+    readonly grants: number;
+    readonly tokens: number;
+    readonly links: number;
+    readonly invites: number;
+    readonly devices: number;
+    readonly sessions: number;
+  };
+  readonly settled: RevocationSettled;
+  readonly receipt: CommandReceipt;
+};
 
 // ---------------------------------------------------------------------------
 // Signing in a device with a short code

@@ -145,6 +145,9 @@ export const CLI_VERBS = deepFreeze({
  * harness's name for a bound repository, `{scope}` what the harness may do with it,
  * `{repoSlug}` a hosted repository as `owner/name` and `{week}` a weekly report's ISO week.
  *
+ * `{revocationTarget}` is what a revocation names: a grant's, an invite's or a token's id, or a
+ * member's or service's `prn_` id.
+ *
  * `{action}` is a step of a run to explain (`tool:`, `answer:`, `model:` or `turn:` and its
  * 16-hex span id), `{call}` a model call's number or `all`, and `{sess}` a session's id.
  */
@@ -181,6 +184,7 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{att}": ATTENTION_ID_RE,
   "{attChoice}": new RegExp(`^(?:${ATTENTION_ACT_CHOICES.join("|")})$`),
   "{prn}": /^prn_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{revocationTarget}": /^(?:grt|inv|crd|prn)_[0-9a-hjkmnp-tv-z]{26}$/,
   "{dismissReason}": new RegExp(`^(?:${DISMISS_REASONS.join("|")})$`),
   "{grun}": GRAPH_RUN_ID_RE,
   "{ckpt}": GRAPH_CHECKPOINT_ID_RE,

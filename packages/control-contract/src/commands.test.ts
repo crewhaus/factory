@@ -79,6 +79,16 @@ describe("the credential a receipt names", () => {
   });
 });
 
+describe("the sign-in session a receipt names", () => {
+  test("a receipt names a session by its crd_ id, and nothing else", () => {
+    const sessionRef = "crd_0123456789abcdefghjkmnpqrs";
+    expect(parse({ ...RECEIPT, sessionRef })).toBe(true);
+    expect(parse({ ...RECEIPT, sessionRef: "dev_0123456789abcdefghjkmnpqrs" })).toBe(false);
+    expect(parse({ ...RECEIPT, sessionRef: "cha_secret" })).toBe(false);
+    expect(parse({ ...RECEIPT, sessionRef: "" })).toBe(false);
+  });
+});
+
 describe("exits", () => {
   test("every error code has an exit, and nothing else does", () => {
     expect(Object.keys(EXIT_FOR_ERROR).sort()).toEqual(Object.keys(ERROR_CODES).sort());

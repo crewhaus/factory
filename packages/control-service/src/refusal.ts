@@ -91,3 +91,9 @@ export const CANCELLED: Outcome = Object.freeze({
   code: "cancelled",
   message: "cancelled",
 });
+
+/** An accepted command whose submitter's access was removed before it ran: never run. */
+export const AUTHORITY_REVOKED: Outcome = Object.freeze({
+  code: "forbidden",
+  message: "refused: the access it was submitted with was removed",
+});

@@ -761,6 +761,7 @@
         "@crewhaus/spec-patch": "workspace:*",
         "@crewhaus/tool-executor": "workspace:*",
         "@crewhaus/tool-registry-manifest": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
         "@crewhaus/tool-work": "workspace:*",
       },
       "devDependencies": {

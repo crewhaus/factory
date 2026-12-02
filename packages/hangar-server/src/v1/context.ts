@@ -157,6 +157,8 @@ export type V1Context = {
   readonly actor?: string;
   /** The credential (`crd_…`) the caller authenticated with, when it used one. */
   readonly credentialRef?: string;
+  /** The sign-in session (`crd_…`) the caller came through, when it came through one. */
+  readonly sessionRef?: string;
   /** Every area's ref resolvers, by kind. */
   readonly refResolvers: ReadonlyMap<string, RefResolver>;
   /** Every area's capability providers. */

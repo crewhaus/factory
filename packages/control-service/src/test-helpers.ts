@@ -23,7 +23,7 @@ import {
   hashApprovalInput,
 } from "@crewhaus/session-store";
 import type { AreaRuntime } from "./executor";
-import { type ControlService, wireControl } from "./wire";
+import { type ControlDeps, type ControlService, wireControl } from "./wire";
 
 const roots: string[] = [];
 
@@ -127,9 +127,11 @@ export function rig(
       permission: string,
       target: string,
       credentialRef?: string,
+      sessionRef?: string,
     ) => boolean | undefined;
     readonly permissionOf?: (kind: string) => string | undefined;
     readonly approvers?: (harnessDir: string) => ApproverRead;
+    readonly registeredHarnesses?: ControlDeps["registeredHarnesses"];
   } = {},
 ): Rig {
   const hangarRoot = options.hangarRoot ?? tempDir("control-service-home-");
@@ -156,6 +158,9 @@ export function rig(
       ...(options.authorizeActor !== undefined ? { authorizeActor: options.authorizeActor } : {}),
       ...(options.permissionOf !== undefined ? { permissionOf: options.permissionOf } : {}),
       ...(options.approvers !== undefined ? { approvers: options.approvers } : {}),
+      ...(options.registeredHarnesses !== undefined
+        ? { registeredHarnesses: options.registeredHarnesses }
+        : {}),
     },
     {
       mode: options.mode ?? "direct",
