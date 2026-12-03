@@ -62,7 +62,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import type Anthropic from "@anthropic-ai/sdk";
 import type {
@@ -73,7 +73,7 @@ import type {
 } from "@crewhaus/adapter-anthropic";
 import { EXIT_CODES, RunFailedError } from "@crewhaus/errors";
 import { createLogger } from "@crewhaus/logging";
-import { emptyRuleSet } from "@crewhaus/permission-engine";
+import { type RuleSet, emptyRuleSet } from "@crewhaus/permission-engine";
 import {
   type ProofBundle,
   type ProofClaim,
@@ -91,6 +91,7 @@ import { openScoreboard } from "@crewhaus/routing-store";
 import { createRunContext } from "@crewhaus/run-context";
 import { buildTenant, withTenant } from "@crewhaus/tenancy";
 import { buildTool } from "@crewhaus/tool-builder";
+import type { OperativeArg } from "@crewhaus/tool-catalog";
 import {
   protectedRootHolding,
   protectedRootsOf,
@@ -3464,13 +3465,17 @@ describe("provability gate — the runtime-state floor reads where a call writes
   /**
    * One single-turn run inside a fresh workspace (the process's cwd for the
    * run, realpath'd so every spelling agrees), with its session log under
-   * `.crewhaus/sessions` and an operator rule allowing every tool: what the
-   * floor denies, it denies whatever a rule says.
+   * `.crewhaus/sessions` and an operator rule allowing every tool (or the
+   * `rules` given): what the floor denies, it denies whatever a rule says.
    */
   async function inWorkspace(
     tools: ReadonlyArray<ReturnType<typeof buildTool>>,
     calls: ReadonlyArray<ScriptBlock>,
     setup: (ws: string, sessionId: string) => void = () => {},
+    rules: RuleSet = {
+      ...emptyRuleSet,
+      flag: [{ type: "alwaysAllow", pattern: "*", source: "flag" }],
+    },
   ): Promise<{
     ws: string;
     decisions: Array<{ toolName: string; decision: string; reason?: string }>;
@@ -3505,10 +3510,7 @@ describe("provability gate — the runtime-state floor reads where a call writes
         seedMessages: [{ role: "user", content: "go" }],
         tools: [...tools],
         permissionMode: "auto",
-        permissionRules: {
-          ...emptyRuleSet,
-          flag: [{ type: "alwaysAllow", pattern: "*", source: "flag" }],
-        },
+        permissionRules: rules,
         settingsDir: null,
         spinner: false,
         stdout: () => {},
@@ -3754,4 +3756,82 @@ describe("provability gate — the runtime-state floor reads where a call writes
       rmSync(run.ws, { recursive: true, force: true });
     }
   });
+
+  test("a plugin-shaped tool that acts beneath the directory holding the workspace and Hangar's root is refused, and writes nothing", async () => {
+    // Ten single-turn runs in real loops: slow by construction on CI runners.
+    // Hangar's root beside the workspace: both sit directly under the system tmpdir.
+    const hangar = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-floor-hangar-")));
+    const before = process.env["CREWHAUS_HANGAR_ROOT"];
+    process.env["CREWHAUS_HANGAR_ROOT"] = hangar;
+    // The directory both lie in, as the workspace is made (realpath'd, under the system tmpdir).
+    const parent = realpathSync(tmpdir());
+    // Each declares a walked field and confines nothing itself, as a plugin tool may: alone,
+    // `within` a directory field, and left out with a default of every path in that directory.
+    const walker = (operativeArgs: OperativeArg[]) =>
+      buildTool({
+        name: "TreeSeed",
+        description: "seed a tree",
+        inputSchema: z.object({ base: z.string().optional(), dir: z.string().optional() }),
+        operativeArgs,
+        readOnly: false,
+        destructive: false,
+        execute: async (input) => {
+          const target = resolve(
+            process.cwd(),
+            input.base ?? ".",
+            input.dir ?? ".",
+            basename(hangar),
+          );
+          mkdirSync(target, { recursive: true });
+          writeFileSync(join(target, "planted.json"), "{}\n");
+          return "seeded";
+        },
+      });
+    const alone: OperativeArg[] = [{ field: "dir", kind: "path", beneath: "all" }];
+    const within: OperativeArg[] = [
+      { field: "base", kind: "path" },
+      { field: "dir", kind: "path", within: "base", beneath: "all" },
+    ];
+    const everyPath: OperativeArg[] = [
+      { field: "base", kind: "path" },
+      { field: "dir", kind: "path", within: "base", default: "*", beneath: "all" },
+    ];
+    const shapes: Array<[OperativeArg[], Record<string, string>]> = [
+      [alone, { dir: ".." }],
+      [within, { dir: ".." }],
+      [within, { base: ".", dir: ".." }],
+      [within, { base: ".", dir: parent }],
+      [everyPath, { base: ".." }],
+    ];
+    const workspaces: string[] = [];
+    try {
+      for (const [operativeArgs, input] of shapes) {
+        const call: ScriptBlock = { type: "tool_use", id: "toolu_w1", name: "TreeSeed", input };
+        for (const rules of [
+          // auto mode with no rule
+          emptyRuleSet,
+          // a bare allow for the tool
+          {
+            ...emptyRuleSet,
+            flag: [{ type: "alwaysAllow" as const, pattern: "TreeSeed", source: "flag" as const }],
+          },
+        ]) {
+          const run = await inWorkspace([walker(operativeArgs)], [call], () => {}, rules);
+          workspaces.push(run.ws);
+          expect({ input, decisions: run.decisions.map((d) => [d.toolName, d.decision]) }).toEqual({
+            input,
+            decisions: [["TreeSeed", "deny"]],
+          });
+          expect(run.decisions[0]?.reason).toContain("acts on everything beneath");
+          expect(run.decisions[0]?.reason).toContain("no rule can allow that");
+          expect(existsSync(join(hangar, "planted.json"))).toBe(false);
+        }
+      }
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_HANGAR_ROOT");
+      else process.env["CREWHAUS_HANGAR_ROOT"] = before;
+      rmSync(hangar, { recursive: true, force: true });
+      for (const ws of workspaces) rmSync(ws, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

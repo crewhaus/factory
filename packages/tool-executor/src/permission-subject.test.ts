@@ -815,6 +815,76 @@ describe("url, command and id values", () => {
     ).toEqual(["src/app.ts", "./src/app.ts"]);
   });
 
+  test("a walked path that leaves its directory is read beneath each absolute place it lands", () => {
+    // A filesystem in miniature, workspace at /w/ws: `link` leads to /w/inner, and a path
+    // climbing out of /w/ws lands outside, spelled absolute where it lands.
+    const at = (raw: string): string => {
+      const abs = normalizePathLexically(raw.startsWith("/") ? raw : `/w/ws/${raw}`).path;
+      return abs === "/w/ws/link" ? "/w/inner" : abs;
+    };
+    const canonicalizePath: PathCanonicalizer = (raw) => {
+      const place = at(raw);
+      if (place === "/w/ws" || place.startsWith("/w/ws/")) {
+        const rel = place === "/w/ws" ? "." : place.slice("/w/ws/".length);
+        return [{ kind: "path", canonical: [rel, place], spellings: [raw] }];
+      }
+      return [{ kind: "path", canonical: [], spellings: [raw, place], outsideWorkspace: true }];
+    };
+    const walker = (args: OperativeArg[]) =>
+      buildTool({
+        name: "Walk",
+        description: "d",
+        inputSchema: z.object({
+          base: z.string().optional(),
+          dir: z.string().optional(),
+          deep: z.boolean().optional(),
+        }),
+        operativeArgs: args,
+        execute: async () => "ok",
+      });
+    const within = walker([{ field: "dir", kind: "path", within: "base", beneath: "all" }]);
+    const read = (tool: ReturnType<typeof walker>, input: unknown) =>
+      (operativeValuesFor(tool, input, { canonicalizePath }) ?? []).map((v) => ({
+        canonical: v.canonical,
+        spellings: v.spellings,
+        outsideWorkspace: v.outsideWorkspace,
+        beneath: v.beneath,
+      }));
+    // As written, joined to the directory, and from where the directory's link leads (the
+    // OS follows `link` before the `..` after it). Nothing an allow names, spellings as written.
+    expect(read(within, { dir: ".." })).toEqual([
+      { canonical: [], spellings: [".."], outsideWorkspace: true, beneath: ["/w/"] },
+    ]);
+    expect(read(within, { base: "link", dir: ".." })).toEqual([
+      {
+        canonical: [],
+        spellings: ["..", "link/.."],
+        outsideWorkspace: true,
+        beneath: ["/w/ws/", "/w/"],
+      },
+    ]);
+    expect(read(within, { base: "src", dir: "/w" })).toEqual([
+      { canonical: [], spellings: ["/w"], outsideWorkspace: true, beneath: ["/w/"] },
+    ]);
+    // A field the tool does not walk, or walks only on a switch the call leaves off, is
+    // flagged outside alone.
+    const notWalked = walker([{ field: "dir", kind: "path", within: "base" }]);
+    const onSwitch = walker([
+      { field: "dir", kind: "path", within: "base", beneath: "all", beneathWhen: "deep" },
+    ]);
+    for (const tool of [notWalked, onSwitch]) {
+      expect(read(tool, { dir: ".." })).toEqual([
+        { canonical: [], spellings: [".."], outsideWorkspace: true, beneath: undefined },
+      ]);
+    }
+    expect(read(onSwitch, { dir: "..", deep: true })[0]?.beneath).toEqual(["/w/"]);
+    // Left out with a default of every path in a directory outside: read beneath it too.
+    const every = walker([
+      { field: "dir", kind: "path", within: "base", default: "*", beneath: "all" },
+    ]);
+    expect(read(every, { base: ".." })[0]?.beneath).toEqual(["/w/"]);
+  });
+
   // C033 — the same argv is another program in another directory
   // (`./build.sh` in `src/` runs `src/build.sh`), and the directory was
   // invisible to every rule: `RunCommand(./build.sh)` granted it.

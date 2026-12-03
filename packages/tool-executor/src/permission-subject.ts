@@ -188,6 +188,13 @@
  *      directory: a git command given no path acts on the whole repository.
  *      Each relative prefix is also read with a leading `./`, as a direct
  *      path is, so `alwaysDeny Tree(./secrets/**)` fires on `Tree .`.
+ *      A walked path declared `within` a directory that leaves it (`..`, or
+ *      absolute) is flagged outside, and also carries as `beneath` each
+ *      absolute place it lands: joined to the directory, as written, and from
+ *      where a link in the directory leads (see {@link leavingWalk}). So does
+ *      a left-out walked field whose default `*` is every path under a
+ *      directory outside the workspace. The runtime-state floor reads those
+ *      places as it reads any walk outside the workspace.
  *    - a `path` declaring `opens` (the fixed files a tool opens inside the
  *      directory it names: ApprovalStatus's ledger) also carries each of
  *      them, joined to the directory and canonicalised, as a value only a
@@ -469,24 +476,7 @@ function valuesOf(
       }
       switch (arg.kind) {
         case "path": {
-          if (every === true) {
-            values.push(...everyPathValues(dir ?? ".", canonicalizePath));
-            break;
-          }
-          if (leavesDir !== undefined) {
-            values.push(leavingValue(raw, leavesDir.written));
-            break;
-          }
-          const read = canonicalizePath(raw);
           const { beneath } = arg;
-          if (arg.glob === true) {
-            // A pattern the tool lists the paths of: the matcher reads it as
-            // every path it can list.
-            values.push(
-              ...read.map((v) => (v.outsideWorkspace === true ? v : { ...v, globPattern: true })),
-            );
-            break;
-          }
           // A walk that skips hidden names opens them too when the call sets
           // the switch its declaration names (Tree's `includeHidden`). A tool
           // that acts beneath the path only when the call sets a switch
@@ -499,6 +489,35 @@ function valuesOf(
                   switchedOn(parsedInput, arg.hiddenWhen)
                 ? "all"
                 : beneath;
+          if (every === true) {
+            // Every path under a directory outside the workspace, for a tool that
+            // walks: read beneath where the directory lands, as a walk of it is.
+            const all = everyPathValues(dir ?? ".", canonicalizePath);
+            values.push(
+              ...(walk !== undefined
+                ? all.map((v) => (v.outsideWorkspace === true ? withBeneath(v, walk) : v))
+                : all),
+            );
+            break;
+          }
+          if (leavesDir !== undefined) {
+            const leaving = leavingValue(raw, leavesDir.written);
+            values.push(
+              walk !== undefined
+                ? leavingWalk(leaving, raw, leavesDir, walk, canonicalizePath)
+                : leaving,
+            );
+            break;
+          }
+          const read = canonicalizePath(raw);
+          if (arg.glob === true) {
+            // A pattern the tool lists the paths of: the matcher reads it as
+            // every path it can list.
+            values.push(
+              ...read.map((v) => (v.outsideWorkspace === true ? v : { ...v, globPattern: true })),
+            );
+            break;
+          }
           values.push(...(walk !== undefined ? read.map((v) => withBeneath(v, walk)) : read));
           values.push(...openedValues(raw, arg, canonicalizePath));
           break;
@@ -1436,7 +1455,11 @@ type FieldReading = {
    * directory, as for any other path, so a row shows where the `..` climbs
    * from. See {@link leavesItsDirectory}.
    */
-  readonly leavesDir?: { readonly written: string };
+  readonly leavesDir?: {
+    readonly written: string;
+    /** The directory the call named, when it named one. */
+    readonly dir?: string;
+  };
   readonly unqualified?: ReadonlyArray<string>;
   /** The field was left out and its default `*` stands for every value. */
   readonly every?: true;
@@ -1796,10 +1819,11 @@ function readValues(input: unknown, arg: OperativeArg): FieldReading[] {
       // it runs: its default is the workspace root, not the directory.
       if (r.defaulted === true && arg.defaultAtRoot === true) return r;
       // One that leaves it is still shown joined to it — an approver needs to
-      // see what `..` climbs from — but not read that way (`leavingValue`).
+      // see what `..` climbs from — but not read that way (`leavingValue`);
+      // a walk of it is read where it lands (`leavingWalk`).
       if (leavesItsDirectory(r.value)) {
         const value = isAbsolutePath(r.value) ? r.value : `${qualifier}/${r.value}`;
-        return { ...r, value, leavesDir: { written: r.value } };
+        return { ...r, value, leavesDir: { written: r.value, dir: qualifier } };
       }
       return { ...r, value: `${qualifier}/${r.value}` };
     }
@@ -1858,7 +1882,8 @@ function prefixReadings(
  * as prefixes (`sub/`, `./sub/`, `/abs/ws/sub/`; the workspace root is the
  * empty prefix and `./`) and `<prefix>*` as the canonical spelling an allow
  * must cover whole. A directory outside the workspace stays outside: every
- * deny or ask fires on it, and no allow does.
+ * deny or ask fires on it, and no allow does; for a tool that walks, valuesOf
+ * reads it beneath where it lands ({@link withBeneath}).
  */
 function everyPathValues(dir: string, canonicalizePath: PathCanonicalizer): OperativeValue[] {
   const under = (p: string): string => (p === "." ? "" : p.endsWith("/") ? p : `${p}/`);
@@ -1904,11 +1929,49 @@ function leavesItsDirectory(value: string): boolean {
  * this keeps a rule about another place from granting it to a tool that does
  * not. The spellings are the path as written, and joined to the directory as
  * written (`joined`, the reading's value; the same string when the call gave
- * no directory or the path is absolute).
+ * no directory or the path is absolute). For a tool that walks the path,
+ * {@link leavingWalk} adds where it lands as `beneath`.
  */
 function leavingValue(joined: string, written: string): OperativeValue {
   const spellings = joined === written ? [written] : [written, joined];
   return { kind: "path", canonical: [], spellings, outsideWorkspace: true };
+}
+
+/**
+ * A path that leaves its directory ({@link leavingValue}) for a tool that walks
+ * it (`beneath`): also read beneath each absolute place it lands, so the
+ * runtime-state floor finds a protected root that lies beneath it. Those places
+ * are where the path lands joined to the directory as written (as written
+ * alone, when absolute), and where it lands from each place the directory
+ * itself leads to, since the OS follows a link in the directory before the
+ * `..` after it. The value's `canonical` and `spellings` stay as they are: no
+ * allow rule names it.
+ */
+function leavingWalk(
+  value: OperativeValue,
+  joined: string,
+  leaves: { readonly written: string; readonly dir?: string },
+  mode: "all" | "visible",
+  canonicalizePath: PathCanonicalizer,
+): OperativeValue {
+  const places = new Set<string>();
+  const absoluteOf = (read: ReadonlyArray<OperativeValue>): string[] =>
+    read.flatMap((v) => [...v.canonical, ...(v.spellings ?? [])].filter(isAbsolutePath));
+  // The reading's value: joined to the directory, or as written when absolute.
+  for (const p of absoluteOf(canonicalizePath(joined))) places.add(p);
+  if (leaves.dir !== undefined && !isAbsolutePath(leaves.written)) {
+    for (const from of new Set(absoluteOf(canonicalizePath(leaves.dir)))) {
+      const at = `${from}/${leaves.written}`;
+      const folded = from.startsWith("/") ? normalizePathLexically(at).path : at;
+      for (const p of absoluteOf(canonicalizePath(folded))) places.add(p);
+    }
+  }
+  if (places.size === 0) return value;
+  return {
+    ...value,
+    beneath: underPrefixes([...places]),
+    ...(mode === "visible" ? { beneathSkipsHidden: true } : {}),
+  };
 }
 
 /**
