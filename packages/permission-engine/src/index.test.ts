@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   BUILTIN_BOOKKEEPING_RULES,
   BUILTIN_DEFAULT_RULES,
+  type EvaluateOptions,
   type JustificationJudge,
   PermissionConfigError,
   type PermissionRule,
@@ -2205,6 +2206,31 @@ describe("credential files (credentialRoots)", () => {
     expect(decide(read(`${"a/".repeat(1 << 19)}notes.md`)).decision).toBe("allow");
     expect(decide(undeclared(`${".env ".repeat(1 << 18)}and more`)).decision).toBe("allow");
   });
+  test("from a tool that declares nothing, a path that leads out of the working directory is compared where it lands", () => {
+    const roots = [...ROOTS, "/srv/harness.env"];
+    const at = (text: string, workspaceRoots?: string[]) =>
+      evaluateWithReason(undeclared(text), "auto", emptyRuleSet, {
+        credentialRoots: roots,
+        ...(workspaceRoots !== undefined ? { workspaceRoots } : {}),
+      });
+    const kept = at("../harness.env", ["/srv/ws"]);
+    expect(kept.decision).toBe("deny");
+    expect(kept.reason).toContain("`SomeTool` names a credential file");
+    // Each spelling of the working directory reads it, a link's target included.
+    expect(at("../harness.env", ["/home/me/ws", "/srv/ws"]).decision).toBe("deny");
+    expect(at("../../srv/harness.env", ["/srv/ws"]).decision).toBe("deny");
+    expect(at("../other/harness.env", ["/srv/ws"]).decision).toBe("allow");
+    expect(at("../harness.env", ["/home/me/ws"]).decision).toBe("allow");
+    // Without the working directory's spellings, a relative path is read as written alone.
+    expect(at("../harness.env").decision).toBe("allow");
+    // The absolute spelling, and a name the credential check knows, are refused either way.
+    for (const workspaceRoots of [undefined, ["/srv/ws"]]) {
+      expect(at("/srv/harness.env", workspaceRoots).decision).toBe("deny");
+      expect(at("../.env", workspaceRoots).decision).toBe("deny");
+    }
+    // The text is read as written: a link along it is not followed.
+    expect(at("up/harness.env", ["/srv/ws"]).decision).toBe("allow");
+  });
 });
 
 /** A decision without its reason, for a table that names the input it checks. */
@@ -2343,5 +2369,149 @@ describe("a store's own files (protectedFiles)", () => {
         protectedFiles: FILES,
       }).decision,
     ).toBe("allow");
+  });
+});
+
+describe("the floor: a directory outside the workspace that a call acts beneath", () => {
+  const allowAll: RuleSet = {
+    ...emptyRuleSet,
+    flag: [{ type: "alwaysAllow", pattern: "*", source: "flag" }],
+  };
+  /** `..` from the workspace `/w/ws`, as the runtime's canonicaliser reads it for a walked field. */
+  const parent = {
+    kind: "path" as const,
+    canonical: [],
+    spellings: ["..", "/w"],
+    outsideWorkspace: true,
+    beneath: ["/w/"],
+  };
+  const typecheckUp = (readOnly = false): ToolCallContext => ({
+    toolName: "Typecheck",
+    input: { cwd: ".." },
+    operativeValues: [parent],
+    readOnly,
+    destructive: false,
+  });
+
+  test("an ancestor that holds the workspace meets the roots outside it, and only those", () => {
+    const opts = { workspaceRoots: ["/w/ws"] };
+    const hangar = evaluateWithReason(typecheckUp(), "auto", allowAll, {
+      ...opts,
+      protectedRoots: ["/w/hangar", "/w/ws/.crewhaus/run", ".crewhaus/run"],
+    });
+    expect(hangar.decision).toBe("deny");
+    expect(hangar.reason).toContain("acts on everything beneath `/w`");
+    // The workspace's own roots, spelled absolute, are the workspace-relative reading's.
+    expect(
+      evaluateWithReason(typecheckUp(), "auto", allowAll, {
+        ...opts,
+        protectedRoots: ["/w/ws/.crewhaus/run", ".crewhaus/run"],
+      }).decision,
+    ).toBe("allow");
+    // A credential file beside the workspace, on a read-only walk of the parent.
+    expect(
+      evaluateWithReason(typecheckUp(true), "auto", allowAll, {
+        ...opts,
+        credentialRoots: ["/w/.env", "/w/ws/.env", ".env"],
+      }).decision,
+    ).toBe("deny");
+    // A store's own file beside the workspace.
+    const store = evaluateWithReason(typecheckUp(), "auto", allowAll, {
+      ...opts,
+      protectedFiles: ["/w/hangar/focus.md"],
+    });
+    expect(store.decision).toBe("deny");
+    expect(store.reason).toContain(
+      "acts on everything beneath `/w`, which holds a file a store keeps",
+    );
+    // A walk that skips hidden names never opens `.env`.
+    expect(
+      evaluateWithReason(
+        { ...typecheckUp(true), operativeValues: [{ ...parent, beneathSkipsHidden: true }] },
+        "auto",
+        allowAll,
+        { ...opts, credentialRoots: ["/w/.env"] },
+      ).decision,
+    ).toBe("allow");
+  });
+
+  test("without the workspace root's spellings, every absolute root is compared (fail closed)", () => {
+    for (const protectedRoots of [["/w/hangar"], ["/w/ws/.crewhaus/run"]]) {
+      expect(evaluateWithReason(typecheckUp(), "auto", allowAll, { protectedRoots }).decision).toBe(
+        "deny",
+      );
+    }
+    expect(
+      evaluateWithReason(typecheckUp(true), "auto", allowAll, { credentialRoots: ["/w/.env"] })
+        .decision,
+    ).toBe("deny");
+  });
+
+  /** A tool that declares no paths: its strings are read as written. */
+  const undeclared = (text: string, readOnly: boolean): ToolCallContext => ({
+    toolName: "SomeTool",
+    input: { text },
+    readOnly,
+    destructive: false,
+  });
+
+  test("ordinary text from a tool that declares no paths decides the same with the workspace root's spellings", () => {
+    const floor = {
+      protectedRoots: ["dist", "/srv/ws/dist", "/srv/hangar"],
+    };
+    const credentials = { credentialRoots: [".env", "/srv/ws/.env", "/srv/harness.env"] };
+    const ws = { workspaceRoots: ["/srv/ws"] };
+    for (const text of [
+      "hello world",
+      "https://example.com/a",
+      "src/x.ts",
+      "**/*.ts",
+      "dist/app.js",
+      "../notes.txt",
+    ]) {
+      const written = (opts: EvaluateOptions) =>
+        evaluateWithReason(undeclared(text, false), "auto", allowAll, opts).decision;
+      const read = (opts: EvaluateOptions) =>
+        evaluateWithReason(undeclared(text, true), "auto", emptyRuleSet, opts).decision;
+      expect({
+        text,
+        floor: written({ ...floor, ...ws }),
+        credential: read({ ...credentials, ...ws }),
+      }).toEqual({
+        text,
+        floor: written(floor),
+        credential: read(credentials),
+      });
+      expect({
+        text,
+        floor: written({ ...floor, ...ws }),
+        credential: read({ ...credentials, ...ws }),
+      }).toEqual({
+        text,
+        floor: "allow",
+        credential: "allow",
+      });
+    }
+  });
+
+  test("a relative path from a tool that declares no paths meets a root outside the workspace where it lands", () => {
+    const call = undeclared("../hangar/harnesses.json", false);
+    const outside = evaluateWithReason(call, "auto", allowAll, {
+      protectedRoots: ["/srv/hangar"],
+      workspaceRoots: ["/srv/ws"],
+    });
+    expect(outside.decision).toBe("deny");
+    expect(outside.reason).toContain("`SomeTool` is not read-only and names a path where");
+    // Read as written alone, the rules decide.
+    expect(
+      evaluateWithReason(call, "auto", allowAll, { protectedRoots: ["/srv/hangar"] }).decision,
+    ).toBe("allow");
+    // A path that leads out and back in meets the workspace's own roots, spelled absolute.
+    expect(
+      evaluateWithReason(undeclared("../ws/.crewhaus/run/x", false), "auto", allowAll, {
+        protectedRoots: [".crewhaus/run", "/srv/ws/.crewhaus/run"],
+        workspaceRoots: ["/srv/ws"],
+      }).decision,
+    ).toBe("deny");
   });
 });

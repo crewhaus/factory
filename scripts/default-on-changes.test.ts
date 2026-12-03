@@ -7563,8 +7563,8 @@ describe("the release notes name the agreement's default-on changes", () => {
           floor: true,
         });
       }
-      // A tool that acts on everything beneath a workspace link to the directory above a
-      // root (one that does not hold the workspace) is refused by the floor too.
+      // A tool that acts on everything beneath a workspace link to a directory that holds a
+      // root outside the workspace is refused by the floor too.
       const { operativeValuesOf } = await import("../packages/tool-executor/src/index");
       const { workspacePathCanonicalizer } = await import(
         "../packages/runtime-core/src/path-canonical"
@@ -7601,12 +7601,53 @@ describe("the release notes name the agreement's default-on changes", () => {
         decision: "deny",
         floor: true,
       });
+      // So is one that acts on everything beneath `..`, which holds the workspace and a
+      // root beside it.
+      const typecheck = TOOL_FLAGS["typecheck"];
+      expect(typecheck).toBeDefined();
+      expect({ readOnly: typecheck?.readOnly, destructive: typecheck?.destructive }).toEqual({
+        readOnly: false,
+        destructive: false,
+      });
+      const parent = evaluateWithReason(
+        {
+          toolName: "Typecheck",
+          input: { cwd: ".." },
+          operativeValues: operativeValuesOf(
+            typecheck?.operativeArgs as never,
+            { cwd: ".." },
+            {
+              canonicalizePath: workspacePathCanonicalizer(ws),
+            },
+          ),
+          readOnly: false,
+          destructive: false,
+        },
+        "auto",
+        {
+          ...emptyRuleSet,
+          yaml: [{ type: "alwaysAllow", pattern: "Typecheck", source: "yaml" }],
+        },
+        { protectedRoots: roots, workspaceRoots: [ws] },
+      );
+      expect({
+        decision: parent.decision,
+        above: parent.reason?.includes("acts on everything beneath"),
+        floor: parent.reason?.includes("no rule can allow that"),
+      }).toEqual({
+        decision: "deny",
+        above: true,
+        floor: true,
+      });
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
     const floor = bulletFor("The runtime-state floor also covers the staged proposals");
     expect(floor).toContain(
       "An agent tool call through a workspace link that leads to a runtime-state floor root outside the workspace (the user-level hooks file, Hangar's directory, the idempotency store, the tenants root) is refused by the floor",
+    );
+    expect(floor).toContain(
+      "A tool that acts on everything beneath a directory outside the workspace, such as `..`, an ancestor like the home directory, or a workspace link to one, is refused by the floor when one of these roots lies beneath it",
     );
   });
 

@@ -19,7 +19,8 @@
  *                   evidence, and the files that control the run: the
  *                   harness's run files, settings, gate records, environment
  *                   files, compiled bundle and dependencies, Hangar's directory),
- *                   nor acts beneath a workspace directory that holds one
+ *                   nor acts beneath a directory that holds one, the workspace
+ *                   root aside, which the rules decide
  *   credentials   — on a run that sets `EvaluateOptions.credentialRoots`, a call
  *                   that names one of those files, or a file
  *                   `isCredentialFileName` matches, is denied, read-only or
@@ -177,12 +178,14 @@ export type EvaluateOptions = {
    * names where it writes (Write, Edit, MultiEdit, the fsx writers' paths).
    * A writer that acts BENEATH a directory it names (`beneath`) — a tree
    * removed, emptied, imported into, migrated, copied, moved or extracted
-   * onto it — is denied when a root lies under that directory and the
-   * directory is inside the workspace (`.crewhaus` holds `.crewhaus/run` and
-   * `.crewhaus/settings.json`: StateImport's `stateDir`, StoreMigrate's
-   * `to`). The workspace root itself is left to the rules, since a git
-   * pathspec, a patch's `cwd` or a harness directory defaults to `.` and
-   * every such call would otherwise be refused;
+   * onto it — is denied when a root lies under that directory: one inside the
+   * workspace (`.crewhaus` holds `.crewhaus/run` and `.crewhaus/settings.json`:
+   * StateImport's `stateDir`, StoreMigrate's `to`), and one outside it,
+   * ancestors of the workspace included, compared where it lands against the
+   * roots outside the workspace (see {@link workspaceRoots}). The workspace
+   * root itself is left to the rules, since a git pathspec, a patch's `cwd` or
+   * a harness directory defaults to `.` and every such call would otherwise be
+   * refused;
    * a writer that acts beneath it checks its own targets against the same
    * roots, which the runtime hands it on the bridge
    * (`RuntimeBridge.protectedRoots`; CopyPath, MovePath, RemovePath,
@@ -237,11 +240,18 @@ export type EvaluateOptions = {
   readonly credentialRoots?: ReadonlyArray<string>;
   /**
    * The workspace root's absolute spellings (as the run names it, and with its links
-   * followed). With them, a directory outside the workspace that a call acts beneath (a
-   * workspace link that leads out included) is compared, where it lands, against the
-   * {@link protectedRoots} and {@link credentialRoots} that lie outside the workspace, and
-   * one that holds the workspace root is left to the rules, as the workspace root is.
-   * Absent ⇒ such a directory is not compared.
+   * followed). A directory outside the workspace that a call acts beneath (`..`, an
+   * ancestor such as the home directory, a workspace link that leads out) is compared,
+   * where it lands, against the {@link protectedRoots}, {@link protectedFiles} and
+   * {@link credentialRoots} that lie outside the workspace, whether or not it also holds
+   * the workspace; a root inside the workspace is compared by its workspace-relative
+   * spellings alone, so an ancestor is not refused for the workspace's own roots.
+   * Absent ⇒ every absolute root is compared with such a directory.
+   *
+   * With them, a string from a tool that declares no paths that leads out of the
+   * working directory (`../x`) is also read joined to each of them, so it meets
+   * an absolute root where it lands. That reading is of the text as written: a
+   * link along it is not followed. Absent ⇒ no string is joined.
    */
   readonly workspaceRoots?: ReadonlyArray<string>;
 };
@@ -526,17 +536,20 @@ const NAMES_IN_TEXT: ReadonlySet<string> = new Set([
  * value's `beneath` prefixes: a tree removed, emptied, imported into or
  * migrated onto) when a root lies under it (`above`) — `.crewhaus` for the
  * session logs at `.crewhaus/sessions`, which StateImport and StoreMigrate
- * could otherwise fill with a forged fetch. The workspace root and what lies
- * above it are not read that way: a git pathspec, a patch or a harness
- * directory defaults to `.`, and every such call would be refused; a writer
- * that acts beneath the workspace root checks its own targets against the
- * roots on the bridge, and a shell command stays a residual. The `above`
- * reading compares a directory inside the workspace by its workspace-relative
- * spellings against the roots inside it, and, given the workspace root
- * (`EvaluateOptions.workspaceRoots`), a directory outside it that does not hold
- * the workspace root (a workspace link that leads out included) where it lands,
- * absolute, against the absolute roots outside the workspace: a link to the
- * directory that holds a Hangar root is caught. A
+ * could otherwise fill with a forged fetch. The workspace root itself is left
+ * to the rules: a git pathspec, a patch or a harness directory defaults to `.`,
+ * and every such call would be refused; a writer that acts beneath the
+ * workspace root checks its own targets against the roots on the bridge, and a
+ * shell command stays a residual. The `above` reading compares a directory
+ * inside the workspace by its workspace-relative spellings against the roots
+ * inside it, and a directory outside it (an ancestor that holds the workspace,
+ * and a workspace link that leads out, included) where it lands, absolute,
+ * against the absolute roots outside the workspace
+ * (`EvaluateOptions.workspaceRoots`; without it, every absolute root): `..` with a
+ * Hangar root beside the workspace, and a link to the directory that holds one,
+ * are caught, and an ancestor is never refused for the workspace's own roots. A
+ * string from a tool that declares none that leads out of the working directory
+ * is also read where it lands from there, as written, with no link followed. A
  * path with a name git treats as its own directory is reported as
  * {@link GIT_DIRECTORY}, before any root is compared.
  */
@@ -592,7 +605,9 @@ function protectedFileHit(
  * declares `[]` has no such values (`floorValues` is empty for it), and what it
  * carries is text. A string from a tool that declares nothing counts as a path
  * unless it reads as text ({@link readsAsText}): that tool may be a chat post,
- * where the deny would have no rule to lift it.
+ * where the deny would have no rule to lift it. One that leads out of the
+ * working directory is also compared where it lands from there
+ * (`EvaluateOptions.workspaceRoots`), as written, with no link followed.
  */
 function credentialHit(
   call: ToolCallContext,
@@ -638,7 +653,11 @@ function readsAsText(written: string): boolean {
  * spellings of it are caught. When `names` is given, a string that reads as text
  * is compared to the roots whole, its case aside, and its last name goes unread.
  * The git-directory name check is the floor's alone: it runs when `names` is not
- * given, so the credential check never answers {@link GIT_DIRECTORY}.
+ * given, so the credential check never answers {@link GIT_DIRECTORY}. Given
+ * `workspaceRoots`, a string that leads out of the working directory (`..`, or a
+ * spelling starting `../`) is also read joined to each of them, absolute, and
+ * meets the absolute roots where it lands; the text is not followed through a
+ * link, and a string that stays inside is read as written alone.
  */
 function rootHit(
   values: ReadonlyArray<OperativeValue> | undefined,
@@ -652,8 +671,6 @@ function rootHit(
   const workspaceKeys = (workspaceRoots ?? [])
     .flatMap((root) => (root.trim() === "" ? [] : [floorKey(root, false), floorKey(root, true)]))
     .filter((key) => key.startsWith("/"));
-  const holdsWorkspace = (key: string): boolean =>
-    workspaceKeys.some((root) => liesUnder(root, key));
   const inWorkspace = (key: string): boolean => workspaceKeys.some((root) => liesUnder(key, root));
   const candidates: Array<{
     readonly path: string;
@@ -680,16 +697,10 @@ function rootHit(
       }
       for (const prefix of value.beneath ?? []) {
         const key = floorKey(prefix, fold);
-        // A directory outside the workspace (a workspace link that leads out included) is
-        // compared where it lands, absolute, against the roots outside the workspace; one
-        // that holds the workspace root is left to the rules, as the root is.
-        if (
-          insideWorkspace(key) ||
-          (value.outsideWorkspace === true &&
-            key.startsWith("/") &&
-            workspaceKeys.length > 0 &&
-            !holdsWorkspace(key))
-        ) {
+        // A directory outside the workspace (an ancestor of it, and a workspace link that
+        // leads out, included) is compared where it lands, absolute, against the roots
+        // outside the workspace.
+        if (insideWorkspace(key) || (value.outsideWorkspace === true && key.startsWith("/"))) {
           walked.push({ key, fold, opensHidden: value.beneathSkipsHidden !== true });
         }
       }
@@ -726,6 +737,14 @@ function rootHit(
     }
     keys.push({ key, fold, named: true });
     if (DRIVE_PATH.test(path)) keys.push({ key: floorKey(path, fold, false), fold, named: true });
+    // Text that leads out of the working directory is also read where it lands from
+    // there, absolute, as written: no link along it is followed.
+    if (text === true && (key === ".." || key.startsWith("../"))) {
+      for (const workspace of workspaceRoots ?? []) {
+        if (workspace.trim() === "") continue;
+        keys.push({ key: floorKey(`${workspace}/${path}`, true), fold: true, named: true });
+      }
+    }
   }
   if (names !== undefined) {
     for (const { key, named } of keys) {
@@ -740,8 +759,9 @@ function rootHit(
     for (const { key, fold } of keys) {
       if (liesUnder(key, fold ? folded : plain)) return { root };
     }
-    // A root outside the workspace, spelled absolute: an absolute walk meets it.
-    const outsideRoot = plain.startsWith("/") && workspaceKeys.length > 0 && !inWorkspace(plain);
+    // A root outside the workspace, spelled absolute: an absolute walk meets it. Without the
+    // workspace root's spellings, every absolute root is one.
+    const outsideRoot = plain.startsWith("/") && !inWorkspace(plain);
     if (insideOnly || (!insideWorkspace(plain) && !outsideRoot)) continue;
     for (const { key, fold, opensHidden } of walked) {
       // A workspace-relative walk meets the roots inside the workspace; an absolute one,

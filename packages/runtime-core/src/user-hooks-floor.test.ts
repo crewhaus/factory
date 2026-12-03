@@ -35,7 +35,7 @@ import {
   workspacePathCanonicalizer,
   workspaceRootSpellings,
 } from "./path-canonical";
-import { runtimeStateRoots, storeFileRoots } from "./state-roots";
+import { credentialFileRoots, runtimeStateRoots, storeFileRoots } from "./state-roots";
 
 const TMP: string[] = [];
 afterAll(() => {
@@ -240,48 +240,157 @@ describe("the user-level hooks file on the runtime-state floor", () => {
     }
   });
 
-  test("a tool that acts beneath a directory holding the workspace is left to the rules", () => {
+  /** A builtin's call, read as the runtime reads it, decided under an allow for that tool. */
+  const decideAt = (
+    ws: string,
+    key: string,
+    input: Record<string, unknown>,
+    opts: Parameters<typeof evaluateWithReason>[3],
+  ) => {
+    const flags = flagsOf(key);
+    if (flags === undefined) throw new Error(`no flags for ${key}`);
+    const operativeValues = operativeValuesOf(flags.operativeArgs as never, input, {
+      canonicalizePath: workspacePathCanonicalizer(ws),
+    });
+    return evaluateWithReason(
+      {
+        toolName: flags.name,
+        input,
+        ...(operativeValues !== undefined ? { operativeValues } : {}),
+        readOnly: flags.readOnly,
+        destructive: flags.destructive,
+      },
+      "auto",
+      { ...emptyRuleSet, yaml: [{ type: "alwaysAllow", pattern: flags.name, source: "yaml" }] },
+      { ...opts, workspaceRoots: workspaceRootSpellings(ws) },
+    );
+  };
+
+  test("a tool that acts beneath a directory holding the workspace and a root beside it is refused by the floor", () => {
     const base = tempDir("user-hooks-parent-");
     const ws = join(base, "ws");
     mkdirSync(join(ws, ".crewhaus"), { recursive: true });
     const hangar = join(base, "hangar");
     mkdirSync(hangar);
+    symlinkSync(base, join(ws, "up"));
     const roots = runtimeStateRoots(undefined, undefined, ws, { CREWHAUS_HANGAR_ROOT: hangar });
-    const canonicalizePath = workspacePathCanonicalizer(ws);
-    const decide = (
-      key: string,
-      input: Record<string, unknown>,
-      readOnly: boolean,
-      opts: Parameters<typeof evaluateWithReason>[3],
-    ) => {
-      const flags = flagsOf(key);
-      if (flags === undefined) throw new Error(`no flags for ${key}`);
-      const operativeValues = operativeValuesOf(flags.operativeArgs as never, input, {
-        canonicalizePath,
-      });
-      return evaluateWithReason(
-        {
-          toolName: flags.name,
-          input,
-          ...(operativeValues !== undefined ? { operativeValues } : {}),
-          readOnly,
-          destructive: false,
-        },
-        "auto",
-        { ...emptyRuleSet, yaml: [{ type: "alwaysAllow", pattern: flags.name, source: "yaml" }] },
-        { ...opts, workspaceRoots: workspaceRootSpellings(ws) },
+    // `..`, the parent named absolute, and a workspace link to it: each holds Hangar's root.
+    for (const [key, input] of [
+      ["typecheck", { cwd: ".." }],
+      ["typecheck", { cwd: base }],
+      ["removePath", { path: ".." }],
+      ["storeMigrate", { to: "up" }],
+      ["knowledgeSync", { direction: "push", sharedDir: "up" }],
+    ] as const) {
+      const verdict = decideAt(ws, key, input, { protectedRoots: roots });
+      expect({ key, input, decision: verdict.decision }).toEqual({ key, input, decision: "deny" });
+      expect({ key, input, above: verdict.reason?.includes("acts on everything beneath") }).toEqual(
+        { key, input, above: true },
       );
-    };
-    // The parent holds the workspace (and a Hangar root beside it): the rules decide.
-    expect(decide("typecheck", { cwd: ".." }, false, { protectedRoots: roots }).decision).toBe(
-      "allow",
-    );
+      expect({ key, input, floor: verdict.reason?.includes("no rule can allow that") }).toEqual({
+        key,
+        input,
+        floor: true,
+      });
+    }
+    // On a run that keeps a credential file beside the workspace, a read beneath the parent.
     writeFileSync(join(base, ".env"), "X=1\n");
-    expect(
-      decide("diskUsage", { path: ".." }, true, {
+    const credential = decideAt(
+      ws,
+      "diskUsage",
+      { path: ".." },
+      {
         protectedRoots: roots,
         credentialRoots: [join(base, ".env")],
-      }).decision,
+      },
+    );
+    expect(credential.decision).toBe("deny");
+    expect(credential.reason).toContain("credential file");
+  });
+
+  test("an ancestor holding the workspace and Hangar's root is refused at every depth", () => {
+    // The home directory's layout: the workspace two levels down, Hangar's root beside them.
+    const home = tempDir("user-hooks-home-");
+    const ws = join(home, "projects", "ws");
+    mkdirSync(join(ws, ".crewhaus"), { recursive: true });
+    const hangar = join(home, ".crewhaus", "hangar");
+    mkdirSync(hangar, { recursive: true });
+    const roots = runtimeStateRoots(undefined, undefined, ws, { CREWHAUS_HANGAR_ROOT: hangar });
+    for (const cwd of ["../..", home]) {
+      expect(decideAt(ws, "typecheck", { cwd }, { protectedRoots: roots }).decision).toBe("deny");
+    }
+    // `projects` holds the workspace and no root outside it: the rules decide.
+    expect(decideAt(ws, "typecheck", { cwd: ".." }, { protectedRoots: roots }).decision).toBe(
+      "allow",
+    );
+  });
+
+  test("a tool that acts beneath a directory holding the workspace and no root outside it is left to the rules", () => {
+    const base = tempDir("user-hooks-parent-");
+    const ws = join(base, "ws");
+    mkdirSync(join(ws, ".crewhaus"), { recursive: true });
+    writeFileSync(join(ws, ".env"), "X=1\n");
+    // Hangar's root is elsewhere; the workspace's own roots are spelled absolute under `..`.
+    const hangar = tempDir("user-hooks-hangar-");
+    const roots = runtimeStateRoots(undefined, undefined, ws, { CREWHAUS_HANGAR_ROOT: hangar });
+    expect(roots.some((root) => root.startsWith(`${base}${sep}`))).toBe(true);
+    expect(decideAt(ws, "typecheck", { cwd: ".." }, { protectedRoots: roots }).decision).toBe(
+      "allow",
+    );
+    expect(
+      decideAt(
+        ws,
+        "diskUsage",
+        { path: ".." },
+        {
+          protectedRoots: roots,
+          credentialRoots: [join(ws, ".env"), ".env"],
+        },
+      ).decision,
+    ).toBe("allow");
+  });
+
+  test("a walked field is read where it lands, through a link: a checksum run over a link to the directory holding a kept file is refused", () => {
+    const base = tempDir("user-hooks-parent-");
+    const ws = join(base, "ws");
+    mkdirSync(join(ws, ".crewhaus"), { recursive: true });
+    writeFileSync(
+      join(ws, ".crewhaus", "settings.json"),
+      JSON.stringify({ manager: { envFiles: ["../.env"] } }),
+    );
+    writeFileSync(join(base, ".env"), "X=1\n");
+    symlinkSync(base, join(ws, "up"));
+    const credentialRoots = credentialFileRoots(ws);
+    expect(credentialRoots).toContain(join(base, ".env"));
+    const verdict = decideAt(ws, "checksumVerify", { files: ["up"] }, { credentialRoots });
+    expect(verdict.decision).toBe("deny");
+    expect(verdict.reason).toContain("names a credential file");
+    // The same directory reached by a path that leaves its `directory`: `..`, the parent
+    // named absolute, `..` from the workspace root named as the directory, and `..` from a
+    // directory link (the OS follows the link before the `..` after it).
+    mkdirSync(join(base, "inner"));
+    symlinkSync(join(base, "inner"), join(ws, "deep"));
+    for (const input of [
+      { files: [".."] },
+      { files: [base] },
+      { directory: ".", files: [".."] },
+      { directory: ".", files: [base] },
+      { directory: "deep", files: [".."] },
+    ]) {
+      const leaving = decideAt(ws, "checksumVerify", input, { credentialRoots });
+      expect({ input, decision: leaving.decision }).toEqual({ input, decision: "deny" });
+      expect(leaving.reason).toContain("names a credential file");
+    }
+    // The workspace itself, reached by `..`, and the directory the link leads to hold no kept file.
+    for (const input of [{ files: ["../ws"] }, { directory: "deep", files: ["."] }]) {
+      expect({
+        input,
+        d: decideAt(ws, "checksumVerify", input, { credentialRoots }).decision,
+      }).toEqual({ input, d: "allow" });
+    }
+    // Named one by one, the files beside it are the rules' to decide.
+    expect(
+      decideAt(ws, "checksumVerify", { files: ["up/notes.txt"] }, { credentialRoots }).decision,
     ).toBe("allow");
   });
 

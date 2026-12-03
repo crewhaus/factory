@@ -203,7 +203,13 @@ these on: they reach every harness that uses what each one names.
   leads to a runtime-state floor root outside the workspace (the user-level hooks
   file, Hangar's directory, the idempotency store, the tenants root) is refused by
   the floor, whether the link is the file itself or a directory above it, and a
-  deny or an ask on the place the link leads to fires too. `Bash` and
+  deny or an ask on the place the link leads to fires too. A tool that acts on
+  everything beneath a directory outside the workspace, such as `..`, an ancestor
+  like the home directory, or a workspace link to one, is refused by the floor
+  when one of these roots lies beneath it, and on a `channel` or `managed` run
+  when a credential file the run keeps lies beneath it. Read from a tool that
+  declares no paths, a relative path that leads out of the working directory is
+  compared where it lands from there, without following links. `Bash` and
   `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
   this up.
 
