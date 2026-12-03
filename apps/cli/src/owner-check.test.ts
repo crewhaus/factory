@@ -1,10 +1,22 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LocalIdentity } from "@crewhaus/access-control";
 import type { ApproverRead } from "@crewhaus/control-records";
 import type { ControlService } from "@crewhaus/control-service";
 import { BASELINES_FILENAME, type RunIndexEntry, pinRun } from "@crewhaus/eval-report";
+import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
+import { INTAKE_PAUSE_IGNORED_ENV } from "@crewhaus/runtime-core";
+import { upsertEnvVar as upsertServiceEnvVar } from "@crewhaus/service-setup";
 import {
   governedHome,
   governedTmp,
@@ -13,6 +25,8 @@ import {
   project,
   removeGovernedDirs,
 } from "./__test__/governed";
+import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { LEASE_REF_ENV } from "./mutating-lease";
 import { NOT_THE_OWNER, UNNAMED_HOME, ownerCheck } from "./owner-check";
 
 afterAll(removeGovernedDirs);
@@ -155,6 +169,46 @@ describe("ownerCheck", () => {
       ),
     ).toEqual({ ok: true });
     expect(counted.uses).toBe(0);
+  });
+
+  test("a job Home did not decide for the owner is refused, its owner name set to empty", () => {
+    const counted = countingControl();
+    expect(
+      ownerCheck(
+        "/h",
+        reader({ state: "absent" }),
+        { CREWHAUS_HOME_JOB: "1", CREWHAUS_HOME_JOB_OWNER: "" },
+        { control: counted.control, identity: OWNER_USER },
+      ),
+    ).toEqual({
+      ok: false,
+      reason:
+        "this command was run by Home for someone it did not decide is the owner; the owner makes this change",
+    });
+    expect(counted.uses).toBe(0);
+  });
+});
+
+describe("the names CrewHaus sets for the commands it starts are one set", () => {
+  test("every owner's constant is in the set the env writers refuse", () => {
+    for (const name of [AGENT_TOOL_ENV, LEASE_REF_ENV, INTAKE_PAUSE_IGNORED_ENV]) {
+      expect(RESERVED_ENV_NAMES.has(name)).toBe(true);
+    }
+  });
+
+  test("crewhaus services setup's writer refuses every name in the set, in any letter case", () => {
+    const dir = mkdtempSync(join(tmpdir(), "owner-check-reserved-"));
+    try {
+      const path = join(dir, ".env");
+      for (const name of RESERVED_ENV_NAMES) {
+        for (const spelling of [name, name.toLowerCase()]) {
+          expect(() => upsertServiceEnvVar(path, spelling, "1")).toThrow(spelling);
+        }
+      }
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

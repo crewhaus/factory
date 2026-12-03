@@ -15,6 +15,7 @@
  */
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
+import { RESERVED_ENV_NAMES } from "./job-kinds";
 
 /** A syntactically valid environment variable name. Checked before any name
  *  becomes an `.env` line or a grid column. */
@@ -27,9 +28,10 @@ export const ENV_STUB_RE = /^[ \t]*#[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=/;
 const ENV_EXPORT_PREFIX_RE = /^[ \t]*export[ \t]+/;
 
 /**
- * The writer refused: the name is not a variable name, or the value holds a
- * character one `.env` line cannot represent. The message names the variable
- * and never the value.
+ * The writer refused: the name is not a variable name, the name is one CrewHaus
+ * sets for the commands it starts (`RESERVED_ENV_NAMES`, in any letter case), or
+ * the value holds a character one `.env` line cannot represent. The message
+ * names the variable and never the value.
  */
 export class EnvWriteError extends Error {
   override readonly name = "EnvWriteError";
@@ -70,11 +72,20 @@ export type EnvWriteResult = {
  * 0600 afterwards — `writeFileSync`'s `mode` only applies at CREATION, so an
  * already-loose `.env` would otherwise stay loose.
  *
+ * A name CrewHaus sets for the commands it starts (`RESERVED_ENV_NAMES`) is
+ * refused in any letter case, before the file is read, so an env file never
+ * speaks for those names; {@link unsetEnvVar} still comments such a line out.
+ *
  * The value is a parameter and a local. It is never returned, never logged,
  * and never stored.
  */
 export function upsertEnvVar(path: string, key: string, value: string): EnvWriteResult {
   if (!ENV_KEY_RE.test(key)) throw new EnvWriteError(`"${key}" is not a valid variable name`);
+  if (RESERVED_ENV_NAMES.has(key.toUpperCase())) {
+    throw new EnvWriteError(
+      `${key} is set by CrewHaus for the commands it starts, never written to an env file`,
+    );
+  }
   if (value.includes("\n") || value.includes("\0")) {
     throw new EnvWriteError(`the value for ${key} contains a newline — .env cannot represent that`);
   }
@@ -108,7 +119,8 @@ export function upsertEnvVar(path: string, key: string, value: string): EnvWrite
  *
  * There is no delete. A removed line takes the requirement's NAME with it,
  * and the next doctor run has to rediscover it; a stub keeps the checklist
- * honest and is exactly what `doctor --fix` appends.
+ * honest and is exactly what `doctor --fix` appends. Every valid name may be
+ * unset, the ones {@link upsertEnvVar} refuses included.
  */
 export function unsetEnvVar(path: string, key: string): EnvWriteResult {
   if (!ENV_KEY_RE.test(key)) throw new EnvWriteError(`"${key}" is not a valid variable name`);

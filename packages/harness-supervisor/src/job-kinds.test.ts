@@ -7,16 +7,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   EXPORT_JOB_KIND,
+  HOME_JOB_ENV,
+  HOME_JOB_OWNER_ENV,
   JOB_KINDS,
   JobArgumentError,
+  LEASE_REF_ENV,
   QUALITY_CHANGE_JOB_KIND,
+  RESERVED_ENV_NAMES,
   RUNS_RESUME_JOB_KIND,
   exportHarnessArgv,
+  homeJobEnv,
   isJobKind,
+  isReservedEnvName,
   jobArgv,
   qualityChangeArgv,
   runsResumeArgv,
 } from "./job-kinds";
+import { INTAKE_PAUSE_IGNORED_ENV } from "./supervisor";
 
 describe("job kinds", () => {
   test("the four kinds, and nothing else, are jobs", () => {
@@ -189,5 +196,52 @@ describe("the quality change job", () => {
     }
     const verb = "decline" as unknown as "check";
     expect(() => qualityChangeArgv({ verb, chg: CHG })).toThrow("check, adopt or rollback");
+  });
+});
+
+describe("the names CrewHaus sets for the commands it starts", () => {
+  test("exactly five names, each the constant its owner reads", () => {
+    expect([...RESERVED_ENV_NAMES].sort()).toEqual([
+      "CREWHAUS_AGENT_TOOL",
+      "CREWHAUS_HOME_JOB",
+      "CREWHAUS_HOME_JOB_OWNER",
+      "CREWHAUS_INTAKE_PAUSE_IGNORED",
+      "CREWHAUS_LEASE_REF",
+    ]);
+    for (const name of [
+      HOME_JOB_ENV,
+      HOME_JOB_OWNER_ENV,
+      LEASE_REF_ENV,
+      INTAKE_PAUSE_IGNORED_ENV,
+    ]) {
+      expect(RESERVED_ENV_NAMES.has(name)).toBe(true);
+    }
+  });
+
+  test("a spawn matches every spelling on Windows and the written one elsewhere", () => {
+    expect(isReservedEnvName("CREWHAUS_HOME_JOB_OWNER", "linux")).toBe(true);
+    expect(isReservedEnvName("crewhaus_home_job_owner", "linux")).toBe(false);
+    expect(isReservedEnvName("Crewhaus_Home_Job_Owner", "win32")).toBe(true);
+    expect(isReservedEnvName("CREWHAUS_HOME_JOBS", "win32")).toBe(false);
+  });
+
+  test("a job is told by Home whether it acts for the owner and which lease it holds, every name present", () => {
+    const shapes: ReadonlyArray<
+      readonly [{ needs?: readonly string[] }, string | undefined, string, string]
+    > = [
+      [{}, undefined, "", ""],
+      [{ needs: ["h.eval.run"] }, "ref-1", "", "ref-1"],
+      [{ needs: ["h.spec.edit.security"] }, "ref-2", "1", "ref-2"],
+      [{ needs: ["h.spec.edit.security"] }, undefined, "1", ""],
+    ];
+    for (const [job, lease, owner, ref] of shapes) {
+      const env = homeJobEnv(job, lease);
+      expect(Object.keys(env).sort()).toEqual(
+        [HOME_JOB_ENV, HOME_JOB_OWNER_ENV, LEASE_REF_ENV].sort(),
+      );
+      expect(env[HOME_JOB_ENV]).toBe("1");
+      expect(env[HOME_JOB_OWNER_ENV]).toBe(owner);
+      expect(env[LEASE_REF_ENV]).toBe(ref);
+    }
   });
 });
