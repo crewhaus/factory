@@ -158,10 +158,10 @@ describe("lifecycles", () => {
 describe("operations", () => {
   const rows = OPERATIONS.filter((op) => op.id.startsWith("people."));
 
-  test("seventeen rows, each receipt in the workspace ledger, each kind beside its row", () => {
-    expect(rows).toHaveLength(17);
+  test("twenty rows, each receipt in the workspace ledger, each kind beside its row", () => {
+    expect(rows).toHaveLength(20);
     const receipted = rows.filter((op) => op.receipt !== "none");
-    expect(receipted.map((op) => op.receipt)).toEqual(Array(9).fill("workspace"));
+    expect(receipted.map((op) => op.receipt)).toEqual(Array(11).fill("workspace"));
     for (const op of receipted) {
       const kind = (COMMAND_KINDS as Readonly<Record<string, { permission: string }>>)[op.id];
       expect(kind?.permission).toBe(op.permission);
@@ -171,10 +171,15 @@ describe("operations", () => {
       .filter((kind) => kind.id.startsWith("people.") && !kind.idempotent)
       .map((kind) => kind.id)
       .sort();
-    expect(replays).toEqual(["people.erasure.run", "people.persons.create", "people.vault.rotate"]);
+    expect(replays).toEqual([
+      "people.erasure.run",
+      "people.grants.create",
+      "people.persons.create",
+      "people.vault.rotate",
+    ]);
   });
 
-  test("every field that carries a person's words is secret and kept from models", () => {
+  test("every field that carries a person's words is secret; a note's reaches a model only as people", () => {
     const words: Readonly<Record<string, readonly string[]>> = {
       "people.persons.create": ["label", "who"],
       "people.persons.update": ["label", "offLimits", "allow"],
@@ -189,11 +194,16 @@ describe("operations", () => {
       expect(`${op.id}: ${[...(op.secretFields ?? [])].join(",")}`).toBe(
         `${op.id}: ${expected.join(",")}`,
       );
+      const notes = op.id === "people.claims.create" || op.id === "people.claims.revise";
       for (const field of expected) {
-        expect(op.modelBound?.[field]).toEqual({
-          none: true,
-          reason: "Stored sealed in the vault; no model reads it in this release.",
-        });
+        expect(op.modelBound?.[field]).toEqual(
+          notes
+            ? { origin: "people", at: "write" }
+            : {
+                none: true,
+                reason: "Stored sealed in the vault; no model reads it in this release.",
+              },
+        );
       }
     }
   });

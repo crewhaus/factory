@@ -10,6 +10,7 @@
     { "path": "../ir" },
     { "path": "../ir-passes" },
     { "path": "../migration-engine" },
+    { "path": "../model-router" },
     { "path": "../permission-engine" },
     { "path": "../preflight" },
     { "path": "../smoke-harness" },

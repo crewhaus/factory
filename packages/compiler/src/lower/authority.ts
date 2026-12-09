@@ -9,7 +9,9 @@ import {
   type AuthorityBlock,
   expandAuthority,
   mcpServerFiles,
+  setupFilePath,
 } from "@crewhaus/permission-engine/authority";
+import { escapeGlobLiteral } from "@crewhaus/tool-permission-matcher";
 import { parseDurationToMs } from "./schedule";
 
 /** `permissions.decisions` as the spec holds it. */
@@ -94,6 +96,35 @@ function stdioServerFiles(mcp: Readonly<Record<string, unknown>> | undefined): s
   return [...out].sort();
 }
 
+/** The spec file names the setup globs already name. */
+const DEFAULT_SPEC_NAMES: ReadonlySet<string> = new Set(["crewhaus.yaml", "crewhaus.yml"]);
+
+/**
+ * The other files the spec names for itself, as permission globs relative to the spec's
+ * directory, sorted: the IR's `learning.exam` dataset and graders, and the spec's own file
+ * when its basename is not `crewhaus.yaml` or `crewhaus.yml`. A path that leaves the spec's
+ * directory carries nothing: every ask already fires outside the workspace.
+ */
+function specSetupFiles(ir: IrNode, specFile: string | undefined): string[] {
+  const out = new Set<string>();
+  const add = (path: unknown): void => {
+    if (typeof path !== "string") return;
+    const file = setupFilePath(path);
+    if (file !== undefined) out.add(escapeGlobLiteral(file));
+  };
+  const exam = (ir as { readonly learning?: { readonly exam?: Record<string, unknown> } }).learning
+    ?.exam;
+  if (exam !== undefined && exam !== null && typeof exam === "object") {
+    add(exam["dataset"]);
+    add(exam["graders"]);
+  }
+  if (specFile !== undefined) {
+    const base = specFile.replace(/\\/g, "/").split("/").pop() ?? "";
+    if (base !== "" && !DEFAULT_SPEC_NAMES.has(base)) add(base);
+  }
+  return [...out].sort();
+}
+
 type SpecPermissions = {
   readonly authority?: AuthorityBlock;
   readonly decisions?: DecisionsBlock;
@@ -103,12 +134,14 @@ type SpecPermissions = {
  * The IR with the agreement applied (#514, #517): `permissions.authority`'s generated rules
  * after the spec's own, and `permissions.decisionPolicy`. The same IR, untouched, when the
  * spec declares neither key, so a spec without them lowers to the same bytes. `sites` are
- * the IR's tool sites (`toolSitesOf`).
+ * the IR's tool sites (`toolSitesOf`); `specFile` is the path the spec was read from, when
+ * it was read from a file.
  */
 export function withAuthority(
   ir: IrNode,
   spec: object,
   sites: ReadonlyArray<{ readonly tools: readonly string[] }>,
+  specFile?: string,
 ): IrNode {
   const p = (spec as { readonly permissions?: SpecPermissions }).permissions;
   if (p?.authority === undefined && p?.decisions === undefined) return ir;
@@ -121,6 +154,7 @@ export function withAuthority(
         ).repositories ?? [])
       : [];
   const mcp = (ir as { readonly mcp_servers?: Readonly<Record<string, unknown>> }).mcp_servers;
+  const setupFiles = specSetupFiles(ir, specFile);
   const expanded =
     p.authority === undefined
       ? undefined
@@ -128,6 +162,7 @@ export function withAuthority(
           tools: carriedKeys(sites),
           mcpServers: Object.keys(mcp ?? {}),
           mcpServerFiles: stdioServerFiles(mcp),
+          ...(setupFiles.length > 0 ? { setupFiles } : {}),
           githubRepositories: repositories
             .filter((r) => r.server.api === "https://api.github.com")
             .map((r) => r.repo),
@@ -145,6 +180,9 @@ export function withAuthority(
     ...(expanded?.policy.limits !== undefined ? { limits: expanded.policy.limits } : {}),
     ...lowerDecisions(p.decisions),
     ...(expanded?.policy.localChecks === true ? { localChecks: true as const } : {}),
+    ...(expanded?.policy.setupFiles !== undefined
+      ? { setupFiles: expanded.policy.setupFiles }
+      : {}),
   };
   return {
     ...ir,

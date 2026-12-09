@@ -60,6 +60,9 @@ export const CLI_VERBS = deepFreeze({
     "export",
     "activity",
     "erase",
+    "grant",
+    "grants",
+    "revoke",
   ],
   changes: ["check", "adopt", "decline", "withdraw", "rollback", "list", "show"],
   datasets: ["holdout", "list", "uses"],
@@ -111,7 +114,8 @@ export const CLI_VERBS = deepFreeze({
  * `{hrn}` is a harness id, never a slug. `{dir}` is a directory D whose
  * `D/.crewhaus/sessions` holds the decision, so a moved session root shows no twin.
  * It is non-empty, has no control character and no leading `-`, so it can never
- * read as a flag. `{psn}` and `{pcl}` are a profile's and a note's ids, `{kind}` a
+ * read as a flag. `{psn}`, `{pcl}` and `{pgr}` are a profile's, a note's and a profile
+ * grant's ids, `{kind}` a
  * profile kind, `{area}` a note's area and `{verdict}` a review that needs no
  * further argument. `{supersedeReason}` is one of the reasons a person may give to
  * supersede a decision, and `{rule}` a standing rule's id. `{chg}` is a change
@@ -163,6 +167,7 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{dep}": DEPLOYMENT_ID_RE,
   "{psn}": /^psn_[0-9a-hjkmnp-tv-z]{26}$/,
   "{pcl}": /^pcl_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{pgr}": /^pgr_[0-9a-hjkmnp-tv-z]{26}$/,
   "{kind}": /^(?:personal|audience|synthetic)$/,
   "{area}": /^[a-z][a-z0-9-]{0,39}$/,
   "{verdict}": /^(?:keep|reject|reopen)$/,

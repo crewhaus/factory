@@ -231,6 +231,24 @@ describe("crewhaus compile", () => {
     expect(result.exitCode).toBe(0);
   }, 20_000);
 
+  test("under an agreement, a spec compiled under another name asks before a writer changes its own file", async () => {
+    const spec =
+      "name: hello\ntarget: cli\nagent:\n  model: claude-sonnet-4-6\n  instructions: Help.\ntools: [write]\npermissions:\n  authority:\n    preset: prepare\n";
+    const rulesOf = async (name: string): Promise<string[]> => {
+      const dir = mkdtempSync(join(tmp, "spec-"));
+      writeFileSync(join(dir, name), spec);
+      const out = join(dir, "out");
+      const result = await runCli(["compile", join(dir, name), "--emit-ir", "-o", out]);
+      expect(result.exitCode).toBe(0);
+      const ir = JSON.parse(readFileSync(join(out, "ir.json"), "utf-8"));
+      return ir.permissions.rules.map(
+        (r: { type: string; pattern: string }) => `${r.type} ${r.pattern}`,
+      );
+    };
+    expect(await rulesOf("agent.yaml")).toContain("alwaysAsk Write(agent.yaml)");
+    expect(await rulesOf("crewhaus.yaml")).not.toContain("alwaysAsk Write(agent.yaml)");
+  }, 20_000); // Two CLI compiles.
+
   // Loop contract 0.4 (Batch B, G42) — `--emit-loop`: projectLoop() of the
   // lowered IR, the wire contract shared with the studio /builder and the
   // compiler-worker's POST /loop.

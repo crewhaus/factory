@@ -71,12 +71,13 @@ import {
   timelineAll,
 } from "@crewhaus/run-inspect";
 import { readHarnessEnvFiles } from "../env-file";
+import { runShownOf, sessionWithheld } from "../people-marks";
 import type { HomeAreaRuntime } from "./areas";
 import { readCompiledWith } from "./compiler";
 import type { CapabilityProvider, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { harnessOf, liveDirOr409 } from "./resolve";
-import { type RunFound, modelMarksOf, peopleWithheld, runOf } from "./runs";
+import { type RunFound, peopleRefused, peopleWithheld, runOf } from "./runs";
 import { locate as locateWorkItem } from "./work-shared";
 
 /** The most entries an export holds. */
@@ -179,17 +180,6 @@ function located(ctx: V1Context): {
   return { found, dir, content: ctx.access.canReadContent(found.entry.id) };
 }
 
-/** The refusal for a run whose records name a person's, to a caller they are not released to. */
-function peopleRefused(): V1Error {
-  return new V1Error({
-    status: 403,
-    code: "forbidden",
-    reason: "people_withheld",
-    message: "This run read a person's records, and they are not released to you.",
-    details: { hidden: ["people"] },
-  });
-}
-
 /**
  * Which of a harness's runs this caller may see the sessions of: a run marked `people` (or
  * one whose marks cannot be read) only when the people domain releases it.
@@ -199,10 +189,7 @@ function sessionShownOf(
   entry: HangarHarnessEntry,
   dir: string,
 ): (run: string) => boolean {
-  const marks = modelMarksOf(ctx.deps, entry.id, dir);
-  return (run) =>
-    (marks(run) ?? "people") !== "people" ||
-    ctx.access.peopleAllowed({ ref: runRefOf(entry.id, run), sensitivity: "people" });
+  return runShownOf(ctx.deps, ctx.access, entry.id, dir);
 }
 
 const NO_ACCESS: InspectGap = { reason: "no-access" };
@@ -497,10 +484,12 @@ const session: V1Handler = async (ctx) => {
   const entry = harnessOf(ctx);
   const dir = liveDirOr409(entry);
   const content = ctx.access.canReadContent(entry.id);
-  const loaded = load(dir, String(ctx.params["sess"]), ctx);
+  const sess = String(ctx.params["sess"]);
+  const loaded = load(dir, sess, ctx);
   // A session one of whose runs is marked `people` is explained only to whom it is released.
-  const shown = sessionShownOf(ctx, entry, dir);
-  if (!loaded.sessionRuns.every(shown)) throw peopleRefused();
+  if (sessionWithheld(ctx.deps, ctx.access, entry.id, dir, sess, loaded)) {
+    throw peopleRefused();
+  }
   return answer(dir, {
     summary: summaryShown(foldSummary(loaded), content),
     sessionRuns: loaded.sessionRuns,

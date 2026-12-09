@@ -528,3 +528,28 @@ describe("synthetic marker + directive strip", () => {
     ).toEqual({ role: "user", content: "" });
   });
 });
+
+describe("preRoute — a conversation limited to this computer", () => {
+  const LOCAL: PreRouteArm = {
+    armId: "local",
+    modelString: "local/qwen3@http://localhost:11434/v1",
+    tags: ["local"],
+    capabilities: { features: FULL, contextWindow: 32_000 },
+    blendedPer1M: 0,
+  };
+
+  test("every remote arm sits out with reason locality; the local arm serves, a pin included", async () => {
+    const { runWithScope } = await import("@crewhaus/run-context");
+    const r = await runWithScope({ locality: { mode: "this-computer" } }, () =>
+      preRoute(ctx({ roster: [STRONG, LOCAL], pin: "strong" })),
+    );
+    expect(r.eligible).toEqual(["local"]);
+    expect(r.excluded).toEqual([{ armId: "strong", reason: "locality" }]);
+    expect(r.notes.join(" ")).toContain('pin "strong" ineligible this turn (locality)');
+  });
+
+  test("with no fence the roster is checked as given", async () => {
+    const r = await preRoute(ctx({ roster: [STRONG, LOCAL] }));
+    expect(r.eligible).toEqual(["strong", "local"]);
+  });
+});
