@@ -300,6 +300,10 @@ export type RunStreamOptions = {
   /** Called once when the stream finishes, for every reason: what the caller set up for
    *  this stream (its re-check, its session listener) ends with it. */
   readonly dispose?: () => void;
+  /** What this caller may read of the live run's output: each trace event, and the prose.
+   *  A live `output` frame carries only what it allows, and says `hidden: ["people"]`
+   *  when it left something out. Absent, every frame is sent whole. */
+  readonly shown?: { event(event: unknown): boolean; prose(): boolean };
 };
 
 export const MAX_SSE_FRAMES = 5_000;
@@ -392,8 +396,13 @@ export function runEventStream(options: RunStreamOptions): Response {
               finish("state-terminal");
             }
             break;
-          case "output":
+          case "output": {
             if (event.runId !== options.runId) return;
+            const shown = options.shown;
+            const prose = shown === undefined || shown.prose();
+            const events =
+              shown === undefined ? event.events : event.events.filter((e) => shown.event(e));
+            const hidden = !prose || events.length < event.events.length;
             send("output", {
               runId: event.runId,
               // The pump's env scrubber already ran; re-running ours is free
@@ -401,10 +410,12 @@ export function runEventStream(options: RunStreamOptions): Response {
               // and then the SHAPE layer, so a credential in no env file
               // cannot ride the live feed out while history (maskDeep'd)
               // hides it.
-              prose: maskText(scrub(event.prose)),
-              events: event.events.map((e) => maskDeep(e, scrub)),
+              prose: prose ? maskText(scrub(event.prose)) : "",
+              events: events.map((e) => maskDeep(e, scrub)),
+              ...(hidden ? { hidden: ["people"] } : {}),
             });
             break;
+          }
           case "exit":
             if (event.runId !== options.runId) return;
             send("exit", {

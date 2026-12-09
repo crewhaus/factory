@@ -175,6 +175,7 @@ describe("what the package exports", () => {
         "readDelegationLog",
         "readDelegations",
         "ruleUses",
+        "runMarkFieldsOf",
         "withDelegationLog",
         "CHANNEL_CONVERSATION_LABEL",
         "CHANNEL_MESSAGE_LABEL",

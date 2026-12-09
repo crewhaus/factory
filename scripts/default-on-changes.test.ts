@@ -7847,3 +7847,125 @@ describe("the release notes name the recovery and host changes that reach every 
     expect(bullet).toContain("`queueFor`");
   });
 });
+
+describe("the release notes name where a run's people mark decides what Home serves", () => {
+  const bulletFor = (needle: string): string =>
+    defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "";
+  const person = "home/person/psn_01jd0000000000000000000001";
+
+  test("a marked run's session is withheld from a caller it is not released to, and a bullet names the routes", async () => {
+    const { append, runsLedger } = await import("../packages/control-records/src/index");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const { systemAccess } = await import("../packages/hangar-server/src/access");
+    const { sessionWithheld } = await import("../packages/hangar-server/src/people-marks");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-people-mark-")));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-people-root-")));
+    try {
+      const at = "2026-11-20T00:00:00.000Z";
+      const [marked, plain] = [mintRunId(), mintRunId()];
+      const [one, two] = ["sess_00000000000000a1", "sess_00000000000000a2"];
+      mkdirSync(join(dir, ".crewhaus", "sessions"), { recursive: true });
+      for (const [id, session, more] of [
+        [marked, one, { peopleProjection: [person] }],
+        [plain, two, {}],
+      ] as const) {
+        const written = append(runsLedger(dir), {
+          id,
+          state: "running",
+          at,
+          trigger: { kind: "api" },
+          session,
+          ...more,
+        });
+        expect(written.ok).toBe(true);
+        writeFileSync(join(dir, ".crewhaus", "sessions", `${session}.jsonl`), '{"ts":1}\n');
+      }
+      const deps = { hangarRoot: root, now: () => Date.parse(at) };
+      const access = systemAccess("default-on");
+      expect(sessionWithheld(deps, access, "hrn_0000000000000001", dir, one)).toBe(true);
+      expect(sessionWithheld(deps, access, "hrn_0000000000000001", dir, two)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("is served by its people mark on Home's").replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const word of [
+      "`GET /api/h/:id/sessions/:sess`",
+      "`inspect/raw`",
+      "`GET /api/h/:id/runs/:runId`",
+      "`people_withheld`",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
+  test("a re-run carries its source's marks, and a bullet names runs.create and runs.retry", async () => {
+    const { inheritedMarksOf } = await import("../packages/hangar-server/src/v1/runs");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const source = mintRunId();
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-rerun-")));
+    try {
+      const deps = { hangarRoot: root, now: () => Date.now() };
+      const rows = [
+        { id: source, state: "interrupted" },
+        { id: source, mark: "sensitivity", peopleProjection: [person] },
+        { id: source, state: "queued" },
+      ];
+      expect(
+        inheritedMarksOf(deps, "hrn_0000000000000001", root, source, { rows, whole: true }),
+      ).toEqual({
+        peopleProjection: [person],
+      });
+      expect(
+        inheritedMarksOf(deps, "hrn_0000000000000001", root, source, {
+          rows: [{ id: source, state: "queued" }],
+          whole: true,
+        }),
+      ).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("Run again and retry of a run that read a person's").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("`runs.create` with `from`");
+    expect(bullet).toContain("`runs.retry`");
+    expect(bullet).toContain("`people_withheld`");
+  });
+
+  test("past its cap, the run index keeps each run's mark and vouches for an unmarked one, and a bullet says so", async () => {
+    const { runMarksOf, RUN_MODEL_MAX } = await import("../packages/control-service/src/projector");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const t0 = Date.parse("2026-11-01T00:00:00.000Z");
+    const [letGo, pushedPlain, pushedMarked] = [
+      mintRunId({ now: t0 }),
+      mintRunId({ now: t0 + 1000 }),
+      mintRunId({ now: t0 + 2000 }),
+    ];
+    const fresh = mintRunId({ now: t0 + 3000 });
+    const marks = runMarksOf({
+      state: {
+        runs: { [fresh]: { row: { id: fresh } } },
+        executions: {},
+        goneMarks: { [pushedMarked]: { marked: "people" } },
+        goneMarksMax: letGo,
+      },
+      freshness: "projection",
+      stale: false,
+    });
+    expect([marks(fresh), marks(pushedPlain), marks(pushedMarked), marks(letGo)]).toEqual([
+      "internal",
+      "internal",
+      "people",
+      undefined,
+    ]);
+    const bullet = bulletFor("On a harness past 20,000 runs").replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain(`${RUN_MODEL_MAX.toLocaleString("en-US")} runs`);
+    expect(bullet).toContain("stays `internal`");
+    expect(bullet).toContain("treated as people-marked");
+  });
+});

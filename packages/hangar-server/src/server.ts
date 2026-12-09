@@ -271,6 +271,13 @@ import {
   installStarter,
   suggestScanRoots,
 } from "./onboarding";
+import {
+  detailShown,
+  executionShown,
+  liveExecutionShown,
+  sessionWithheld,
+  sessionsWithheldOf,
+} from "./people-marks";
 import { pluginEventsProjection } from "./plugin-events";
 import { readPluginGrants, servedPlugins, standingFrom, waitingOn } from "./plugin-grants";
 import {
@@ -355,6 +362,7 @@ import {
 } from "./v1/areas";
 import { scopedNamer } from "./v1/decided-by";
 import { createV1Router, daemonStateOf } from "./v1/router";
+import { marksToInherit } from "./v1/runs";
 import type { StreamTimings } from "./v1/stream";
 import { ensureStreamCursorKey } from "./v1/stream-cursor";
 
@@ -2608,8 +2616,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       // take ~30 s, and "watch the live run" is what the operator clicks the
       // moment they start one.
       const live = snapshot.runId === runId && isLiveFeedState(snapshot.state);
-      const detail = runDetail(dir, runId, { live, env });
-      if (detail === undefined) throw new HttpError(404, "no such run");
+      const found = runDetail(dir, runId, { live, env });
+      if (found === undefined) throw new HttpError(404, "no such run");
+      // What a run that read a person's records wrote reaches only whom it is released to.
+      const access = currentRequestAccess();
+      const detail = detailShown(
+        found,
+        executionShown({ hangarRoot, now }, access, entry.id, dir, runId),
+      );
       // maskDeep: `proseTail` is built from the RAW capture file, so the env
       // scrubber is only half the story — a credential with no env entry at
       // all is caught by shape or not at all.
@@ -2629,7 +2643,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         // handed to the stream explicitly — the `replay` frame is the same
         // object `GET /runs/:runId` serves, and the two must not disagree.
         scrub: harnessScrub(dir),
-        ...(live ? { subscribe: handle.supervisor.subscribe } : {}),
+        ...(live
+          ? {
+              subscribe: handle.supervisor.subscribe,
+              shown: liveExecutionShown({ hangarRoot, now }, access, entry.id, dir, runId),
+            }
+          : {}),
         ...(opts.sseHeartbeatMs !== undefined ? { heartbeatMs: opts.sseHeartbeatMs } : {}),
         ...(stream.signal !== undefined ? { signal: stream.signal } : {}),
         dispose: stream.dispose,
@@ -2672,7 +2691,21 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       const dir = liveDirOr404(entry);
       // `pins` rides along so the list can badge protected transcripts and
       // the pin action face has a visible effect on re-read.
-      return jsonMasked({ ...listSessions(dir, now()), pins: readPins(dir) });
+      const listing = listSessions(dir, now());
+      // A summary of a session a run that read a person's records wrote is left out for a
+      // caller it is not released to.
+      const withheld = sessionsWithheldOf(
+        { hangarRoot, now },
+        currentRequestAccess(),
+        entry.id,
+        dir,
+      );
+      const sessions = listing.sessions.map((row) => {
+        if (!row.evicted || !withheld(row.id, true)) return row;
+        const { summary: _summary, ...rest } = row;
+        return { ...rest, hidden: ["people"] };
+      });
+      return jsonMasked({ ...listing, sessions, pins: readPins(dir) });
     }
     if (head === "sessions" && tail.length === 1) {
       const sess = tail[0] as string;
@@ -2681,6 +2714,15 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       const reach = reachableSessionRoot(dir);
       if (!reach.reachable) throw new HttpError(409, reach.note);
       const rootInfo = reach.info;
+      // A session a run that read a person's records wrote is read only by whom it is
+      // released to: its view, its raw lines and its summary alike.
+      if (sessionWithheld({ hangarRoot, now }, currentRequestAccess(), entry.id, dir, sess)) {
+        throw new HttpError(
+          403,
+          "This conversation read a person's records, and they are not released to you.",
+          { code: "forbidden", reason: "people_withheld", hidden: ["people"] },
+        );
+      }
       if (url.searchParams.get("raw") !== null) {
         // The raw lines are the run's record as written: its owner's to read.
         if (!requestAllows("h.files.raw", entry.id)) throw forbiddenOn("h.files.raw", entry.id);
@@ -3898,6 +3940,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           return "refused";
         }
       }
+      const marks = marksToInherit({ hangarRoot, now }, harness.id, harness.dir, run.runId);
       const plan = await planRetry({
         harnessDir: harness.dir,
         harness: harness.id,
@@ -3908,6 +3951,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         now: now(),
         home: await recoveryRunHome(entry),
         automatic: true,
+        ...(marks !== undefined ? { marks } : {}),
       });
       if (!plan.ok) {
         // Nothing a later pass would change: the run's one retry is spent, as skipped.
