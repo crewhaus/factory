@@ -1,9 +1,14 @@
 /**
  * Proof evidence, claim by claim: a run's Why opens its proof, where each claim shows its
  * rung's word and the fixed line saying what that rung does not show, and an assumed
- * claim says what it assumes. A crew harness says proof checks aren't wired for it, on
- * its Quality header and on a run's proof alike; a managed harness whose tenants root
+ * claim says what it assumes. A built crew harness says proof checks aren't wired for it,
+ * on its Quality header and on a run's proof alike; a managed harness whose tenants root
  * lies outside its folder says Home can't read its proof records.
+ *
+ * Not covered here: a crew harness with no build yet. Home cannot tell what its shape runs
+ * without a stamped build, and today it reads "Proof checks run on this harness's answers."
+ * for it. That copy is a product fix of its own; this journey gains an unbuilt-crew leg
+ * once it lands.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -28,7 +33,7 @@ export const qualityProofEvidence: Journey = {
   id: "quality-proof-evidence",
   shard: "smoke",
   proves:
-    "Open proof on a run's Why lands on that run's proof evidence, where every claim shows its text, its rung's word and what that rung does not show, and an assumed claim says what it assumes; a crew harness says proof checks aren't wired, on its header and its run's proof; a managed harness whose proof records are kept outside its folder says so.",
+    "Open proof on a run's Why lands on that run's proof evidence, where every claim shows its text, its rung's word and what that rung does not show, and an assumed claim says what it assumes; a built crew harness says proof checks aren't wired, on its header and its run's proof; a managed harness whose proof records are kept outside its folder says so.",
   run: async (scope) => {
     const seed = "quality-proof-evidence";
     const fleet = await scope.fleet({
