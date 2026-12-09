@@ -195,11 +195,19 @@ export function qualityChangeArgv(job: QualityChangeJob): string[] {
 export const LEASE_REF_ENV = "CREWHAUS_LEASE_REF";
 
 /**
+ * The name that sends a twinned `crewhaus` command to a remote Home (the CLI's
+ * `SERVER_ENV`). Only a person's own shell names it: a harness's env files never do, and
+ * an agent's tool leaves it out of the commands it runs.
+ */
+export const REMOTE_SERVER_ENV = "CREWHAUS_SERVER";
+
+/**
  * Names CrewHaus sets for the commands it starts and never reads from a harness's env
- * files: Home's job markers, the lease a job runs under, the agent-tool marker and the
- * intake-pause marker. The `.env` writers refuse each of them in any letter case, and a
- * supervised start takes them only from the manager's own environment (see
- * {@link isReservedEnvName}). Upper case, as the commands read them.
+ * files: Home's job markers, the lease a job runs under, the agent-tool marker, the
+ * intake-pause marker, and the remote Home a command is sent to. The `.env` writers refuse
+ * each of them in any letter case, and a supervised start takes them only from the
+ * manager's own environment (see {@link isReservedEnvName}). Upper case, as the commands
+ * read them.
  */
 export const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   HOME_JOB_ENV,
@@ -207,6 +215,7 @@ export const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   "CREWHAUS_AGENT_TOOL",
   LEASE_REF_ENV,
   "CREWHAUS_INTAKE_PAUSE_IGNORED",
+  REMOTE_SERVER_ENV,
 ]);
 
 /**

@@ -13,6 +13,7 @@ import {
   JobArgumentError,
   LEASE_REF_ENV,
   QUALITY_CHANGE_JOB_KIND,
+  REMOTE_SERVER_ENV,
   RESERVED_ENV_NAMES,
   RUNS_RESUME_JOB_KIND,
   exportHarnessArgv,
@@ -200,19 +201,21 @@ describe("the quality change job", () => {
 });
 
 describe("the names CrewHaus sets for the commands it starts", () => {
-  test("exactly five names, each the constant its owner reads", () => {
+  test("exactly six names, each the constant its owner reads", () => {
     expect([...RESERVED_ENV_NAMES].sort()).toEqual([
       "CREWHAUS_AGENT_TOOL",
       "CREWHAUS_HOME_JOB",
       "CREWHAUS_HOME_JOB_OWNER",
       "CREWHAUS_INTAKE_PAUSE_IGNORED",
       "CREWHAUS_LEASE_REF",
+      "CREWHAUS_SERVER",
     ]);
     for (const name of [
       HOME_JOB_ENV,
       HOME_JOB_OWNER_ENV,
       LEASE_REF_ENV,
       INTAKE_PAUSE_IGNORED_ENV,
+      REMOTE_SERVER_ENV,
     ]) {
       expect(RESERVED_ENV_NAMES.has(name)).toBe(true);
     }

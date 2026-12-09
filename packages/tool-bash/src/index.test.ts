@@ -38,6 +38,18 @@ describe("Bash tool execution", () => {
     }
   });
 
+  test("a command it runs is not given the remote Home this process's environment names", async () => {
+    process.env["CREWHAUS_SERVER"] = "https://home.example";
+    try {
+      const out = await bash.execute({
+        command: 'echo "server=[${CREWHAUS_SERVER-unset}] tool=$CREWHAUS_AGENT_TOOL"',
+      });
+      expect(out).toContain("server=[unset] tool=Bash");
+    } finally {
+      Reflect.deleteProperty(process.env, "CREWHAUS_SERVER");
+    }
+  });
+
   test("captures stdout and exit code 0 on success", async () => {
     const out = await bash.execute({ command: "echo hello" });
     expect(out).toContain("hello");

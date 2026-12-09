@@ -1,0 +1,698 @@
+/**
+ * Every twinned verb against a remote Home with `--server` (or `CREWHAUS_SERVER`): one
+ * request per command with the kept personal token, the refusals that send nothing, the
+ * table that maps each twin to its request, a cancel Home carries out, and everything Home
+ * sends printed with its display controls escaped.
+ */
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type CliTwin,
+  OPERATIONS,
+  PROTOCOL_ID,
+  attIdFromDigest,
+  mintId,
+  mintRunId,
+  parseTwin,
+  renderTwin,
+} from "@crewhaus/control-contract";
+import { buildPath } from "@crewhaus/control-contract/http";
+import { SCHEMAS } from "@crewhaus/control-contract/schemas";
+import { commandsLedgerOf } from "@crewhaus/control-service";
+import {
+  HOME_JOB_ENV,
+  HOME_JOB_OWNER_ENV,
+  qualityChangeArgv,
+  runsResumeArgv,
+} from "@crewhaus/harness-supervisor/job-kinds";
+import { type V1Home, v1Home } from "../../../packages/hangar-server/src/__test__/v1-home";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { runApiCommand } from "./api-cmd";
+import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { type SecretsStore, remoteStore } from "./remote-homes";
+import {
+  REMOTE_UNSUPPORTED,
+  SHARED_TWINS,
+  matchingRows,
+  remoteGuard,
+  requestFor,
+  runRemoteTwin,
+} from "./remote-twin";
+
+function memorySecrets(): SecretsStore {
+  const kept = new Map<string, string>();
+  return {
+    get: async (name) => kept.get(name) ?? null,
+    set: async (name, value) => {
+      kept.set(name, value);
+    },
+    delete: async (name) => kept.delete(name),
+  };
+}
+
+const scratch: string[] = [];
+afterAll(() => {
+  for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
+});
+
+/** A Hangar root on this computer holding one kept sign-in for `origin`. */
+async function signedIn(origin: string, token: string) {
+  const root = mkdtempSync(join(tmpdir(), "crewhaus-remote-twin-"));
+  scratch.push(root);
+  const secrets = memorySecrets();
+  await remoteStore(root, secrets).write({ origin, token });
+  return { hangarRoot: root, secrets, env: { CREWHAUS_HANGAR_ROOT: root } };
+}
+
+type Seen = {
+  readonly method: string;
+  readonly url: string;
+  readonly headers: Headers;
+  readonly body: string | undefined;
+};
+
+/** A remote Home as a fetch stub: every request recorded, each answered by `answer`. */
+function fakeHome(answer: (req: Seen) => Response) {
+  const seen: Seen[] = [];
+  const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const req: Seen = {
+      method: String(init?.method ?? "GET"),
+      url: String(input),
+      headers: new Headers(init?.headers),
+      body: typeof init?.body === "string" ? init.body : undefined,
+    };
+    seen.push(req);
+    return answer(req);
+  }) as unknown as typeof globalThis.fetch;
+  return { seen, fetch };
+}
+
+const FAKE = "https://home.example";
+// A token-shaped value built from parts: never a real credential.
+const TOKEN = ["chp", "_", "k".repeat(32)].join("");
+const HRN = "hrn_0123456789abcdef";
+const CMD = mintId("cmd");
+
+const receiptBody = (state = "succeeded", extra: Record<string, unknown> = {}) => ({
+  line: "Paused new work; the daemon confirmed",
+  ...extra,
+  receipt: { id: CMD, kind: "controls.pause", state, effects: [] },
+});
+
+describe("a twinned verb with --server", () => {
+  test("daemon pause sends one request with the kept token and a key, and prints Home's receipt", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json(receiptBody()));
+    const out = await runRemoteTwin(["daemon", "pause", HRN, "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(out?.exitCode).toBe(0);
+    expect(out?.lines).toEqual(["Paused new work; the daemon confirmed", `Done (${CMD})`]);
+    expect(fake.seen.map((r) => `${r.method} ${r.url}`)).toEqual([
+      `POST ${FAKE}/api/v1/harnesses/${HRN}/controls/pause`,
+    ]);
+    const [req] = fake.seen;
+    expect(req?.headers.get("authorization")).toBe(`Bearer ${TOKEN}`);
+    expect(req?.headers.get("idempotency-key")).toMatch(/^cli:[0-9a-z]{26}$/);
+    expect(JSON.parse(req?.body ?? "null")).toEqual({});
+
+    const json = await runRemoteTwin(["daemon", "pause", HRN, "--server", FAKE, "--json"], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(json?.exitCode).toBe(0);
+    expect(JSON.parse(json?.lines.join("\n") ?? "")).toEqual(receiptBody());
+  });
+
+  test("under --json a receipt Home did not carry out exits as it does in text, and still parses", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const cases = [
+      [receiptBody("rejected", {}), { code: "disabled", message: "It is turned off." }, 38],
+      [receiptBody("failed", {}), { code: "unavailable", message: "The daemon is gone." }, 52],
+    ] as const;
+    for (const [base, outcome, exit] of cases) {
+      const answer = { ...base, receipt: { ...base.receipt, outcome } };
+      const fake = fakeHome(() => Response.json(answer));
+      const argv = ["daemon", "pause", HRN, "--server", FAKE];
+      const text = await runRemoteTwin(argv, { ...home, fetch: fake.fetch });
+      const json = await runRemoteTwin([...argv, "--json"], { ...home, fetch: fake.fetch });
+      expect(`${outcome.code} ${text?.exitCode} ${json?.exitCode}`).toBe(
+        `${outcome.code} ${exit} ${exit}`,
+      );
+      expect(JSON.parse(json?.lines.join("\n") ?? "")).toEqual(answer);
+    }
+  });
+
+  test("the guard prints and exits, and the local verb never runs", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json(receiptBody()));
+    const written: string[] = [];
+    let exited: number | undefined;
+    await remoteGuard(["daemon", "pause", HRN, "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+      write: (stream, text) => written.push(`${stream}:${text}`),
+      exit: ((code: number) => {
+        exited = code;
+      }) as (code: number) => never,
+    });
+    expect(exited).toBe(0);
+    expect(written).toEqual([
+      "stdout:Paused new work; the daemon confirmed\n",
+      `stdout:Done (${CMD})\n`,
+    ]);
+  });
+
+  test("a passed idempotency key is sent as it is; without one, each run sends a fresh key", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json(receiptBody()));
+    for (const extra of [["--idempotency-key", "retry:pause-1"], [], []]) {
+      await runRemoteTwin(["daemon", "pause", HRN, "--server", FAKE, ...extra], {
+        ...home,
+        fetch: fake.fetch,
+      });
+    }
+    const keys = fake.seen.map((r) => r.headers.get("idempotency-key"));
+    expect(keys[0]).toBe("retry:pause-1");
+    expect(keys[1]).toMatch(/^cli:/);
+    expect(keys[2]).toMatch(/^cli:/);
+    expect(keys[1]).not.toBe(keys[2]);
+  });
+
+  test("a read sends no idempotency key and prints the body", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const run = mintRunId();
+    const fake = fakeHome(() => Response.json({ id: run, state: "running" }));
+    const out = await runRemoteTwin(["runs", "show", run, "--harness", HRN, "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(out?.exitCode).toBe(0);
+    expect(fake.seen.map((r) => `${r.method} ${r.url}`)).toEqual([
+      `GET ${FAKE}/api/v1/runs/${run}?harness=${HRN}`,
+    ]);
+    expect(fake.seen[0]?.headers.get("idempotency-key")).toBeNull();
+    expect(JSON.parse(out?.lines.join("\n") ?? "")).toEqual({ id: run, state: "running" });
+  });
+
+  test("daemon wake sends its lane, and a work acceptance sends the revision it was read at", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json(receiptBody()));
+    const wi = mintId("wi");
+    await runRemoteTwin(["daemon", "wake", HRN, "--lane", "schedule:discovery", "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    await runRemoteTwin(
+      ["work", "accept", wi, "--expect", "4", "--harness", HRN, "--server", FAKE],
+      { ...home, fetch: fake.fetch },
+    );
+    expect(fake.seen.map((r) => `${r.method} ${r.url} ${r.body}`)).toEqual([
+      `POST ${FAKE}/api/v1/harnesses/${HRN}/controls/wake {"lane":"schedule:discovery"}`,
+      `POST ${FAKE}/api/v1/work/${HRN}/work/${wi}/accept {"expect":4}`,
+    ]);
+  });
+
+  test("a client head carries nothing out here: the local harness's ledger stays absent", async () => {
+    const local = await v1Home();
+    try {
+      const h = await local.harness("local-only", { target: "channel" });
+      const home = await signedIn(FAKE, TOKEN);
+      const fake = fakeHome(() =>
+        Response.json({ receipt: { id: CMD, kind: "controls.stop", state: "succeeded" } }),
+      );
+      const out = await runRemoteTwin(["daemon", "stop", h.id, "--server", FAKE], {
+        ...home,
+        env: {
+          ...home.env,
+          CREWHAUS_REGISTRY_ROOT: local.t.registryRoot,
+        },
+        fetch: fake.fetch,
+      });
+      expect(out?.exitCode).toBe(0);
+      expect(fake.seen.map((r) => `${r.method} ${r.url}`)).toEqual([
+        `POST ${FAKE}/api/v1/harnesses/${h.id}/controls/stop`,
+      ]);
+      expect(existsSync(commandsLedgerOf(h.dir).dir)).toBe(false);
+      expect(existsSync(join(h.dir, ".crewhaus", "run", "runfile.json"))).toBe(false);
+    } finally {
+      await local.t.stop();
+    }
+  }, 30_000); // a Home of its own
+});
+
+describe("what is refused before anything is sent", () => {
+  test("no kept sign-in, --dir, plain http, a malformed key, and a verb with no remote form", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json({}));
+    const run = (argv: string[], deps: Partial<typeof home> = home) =>
+      runRemoteTwin(argv, { ...deps, fetch: fake.fetch });
+    const empty = await signedIn("https://other.example", TOKEN);
+    const none = await run(["daemon", "pause", HRN, "--server", FAKE], empty);
+    expect(none?.exitCode).toBe(50);
+    expect(none?.lines.join("\n")).toContain(`crewhaus login --server ${FAKE}`);
+    const dir = await run(["approvals", "rules", "--dir", "/srv/x", "--server", FAKE]);
+    expect(dir?.exitCode).toBe(55);
+    expect(dir?.lines.join("\n")).toContain("name the harness by id");
+    const http = await run(["daemon", "pause", HRN, "--server", "http://home.example"]);
+    expect(http?.exitCode).toBe(55);
+    expect(http?.lines.join("\n")).toContain("--allow-http");
+    const key = await run(["daemon", "pause", HRN, "--server", FAKE, "--idempotency-key", "a b"]);
+    expect(key?.exitCode).toBe(55);
+    const logs = await run(["daemon", "logs", HRN, "--server", FAKE]);
+    expect(logs?.exitCode).toBe(54);
+    expect(logs?.lines.join("\n")).toContain("crewhaus api ");
+    expect(logs?.lines.join("\n")).toContain(`On Home's computer: crewhaus daemon logs ${HRN}`);
+    const usage = await run(["daemon", "wake", HRN, "--server", FAKE]);
+    expect(usage?.exitCode).toBe(55);
+    expect(usage?.lines.join("\n")).toContain("crewhaus daemon wake <harness> --lane <lane>");
+    const unsupported = await run(["work", "add", "--harness", HRN, "--server", FAKE]);
+    expect(unsupported?.exitCode).toBe(54);
+    expect(unsupported?.lines.join("\n")).toContain(`crewhaus api work.create --server ${FAKE}`);
+    expect(fake.seen).toEqual([]);
+  });
+
+  test("plain http with --allow-http, and loopback without it, are sent", async () => {
+    for (const [origin, extra] of [
+      ["http://home.example", ["--allow-http"]],
+      ["http://127.0.0.1:4200", []],
+    ] as const) {
+      const home = await signedIn(origin, TOKEN);
+      const fake = fakeHome(() => Response.json(receiptBody()));
+      const out = await runRemoteTwin(["daemon", "pause", HRN, "--server", origin, ...extra], {
+        ...home,
+        fetch: fake.fetch,
+      });
+      expect(`${origin} ${out?.exitCode} ${fake.seen.length}`).toBe(`${origin} 0 1`);
+    }
+  });
+
+  test("with CREWHAUS_SERVER only, twinned verbs go remote with a note, and nothing else does", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json(receiptBody()));
+    const env = { ...home.env, CREWHAUS_SERVER: FAKE };
+    const pause = await runRemoteTwin(["daemon", "pause", HRN], {
+      ...home,
+      env,
+      fetch: fake.fetch,
+    });
+    expect(pause?.note).toBe(`using Home at ${FAKE} (CREWHAUS_SERVER)`);
+    expect(pause?.exitCode).toBe(0);
+    expect(fake.seen).toHaveLength(1);
+    for (const argv of [["compile", "x.yaml"], ["hangar"], ["hangar", "open"], ["login"]]) {
+      expect(await runRemoteTwin(argv, { ...home, env, fetch: fake.fetch })).toBeUndefined();
+    }
+    expect(fake.seen).toHaveLength(1);
+    const status = await runRemoteTwin(["hangar", "status"], { ...home, env, fetch: fake.fetch });
+    expect(status?.exitCode).toBe(0);
+    expect(fake.seen.map((r) => r.url).at(-1)).toBe(`${FAKE}/api/v1/home/status`);
+    // An explicit --server wins over the environment, and says nothing about it.
+    const other = await signedIn("https://other.example", TOKEN);
+    const explicit = await runRemoteTwin(
+      ["daemon", "pause", HRN, "--server", "https://other.example"],
+      { ...other, env: { ...other.env, CREWHAUS_SERVER: FAKE }, fetch: fake.fetch },
+    );
+    expect(explicit?.note).toBeUndefined();
+    expect(fake.seen.at(-1)?.url).toStartWith("https://other.example/");
+  });
+
+  test("a command Home runs as a job stays on this computer, whatever CREWHAUS_SERVER names", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json(receiptBody()));
+    const hex = "0123456789abcdef";
+    const chg = mintId("chg");
+    const rev = `sha256:${"a".repeat(64)}`;
+    const jobs = [
+      runsResumeArgv(`grun_${hex}`, `ckpt_${hex}`, "approve"),
+      qualityChangeArgv({ verb: "check", chg }),
+      qualityChangeArgv({ verb: "rollback", chg, expect: rev }),
+      ["deploy", "activate", mintId("dep"), "--environment", "production"],
+    ];
+    const env = { ...home.env, CREWHAUS_SERVER: FAKE };
+    for (const argv of jobs) {
+      // The same command line outside a job is one the remote twin answers.
+      expect(await runRemoteTwin(argv, { ...home, env, fetch: fake.fetch })).toBeDefined();
+      const inJob = { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_OWNER_ENV]: "" };
+      expect(await runRemoteTwin(argv, { ...home, env: inJob, fetch: fake.fetch })).toBeUndefined();
+      const owner = { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_OWNER_ENV]: "1" };
+      expect(await runRemoteTwin(argv, { ...home, env: owner, fetch: fake.fetch })).toBeUndefined();
+    }
+  });
+
+  test("a write an agent's tool started is refused before anything is sent; a read is not", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json(receiptBody()));
+    const wi = mintId("wi");
+    const accept = ["work", "accept", wi, "--expect", "4", "--harness", HRN];
+    const agent = { ...home.env, [AGENT_TOOL_ENV]: "Bash" };
+    const explicit = await runRemoteTwin([...accept, "--server", FAKE], {
+      ...home,
+      env: agent,
+      fetch: fake.fetch,
+    });
+    expect(explicit?.exitCode).toBe(51);
+    expect(explicit?.lines).toEqual([
+      `crewhaus ${accept.join(" ")}: this command was started by an agent's tool; a person does this`,
+    ]);
+    const fromEnv = await runRemoteTwin(accept, {
+      ...home,
+      env: { ...agent, CREWHAUS_SERVER: FAKE },
+      fetch: fake.fetch,
+    });
+    expect(fromEnv?.exitCode).toBe(51);
+    // A job Home runs for someone it did not decide is the owner is refused the same way.
+    const job = await runRemoteTwin([...accept, "--server", FAKE], {
+      ...home,
+      env: { ...home.env, [HOME_JOB_ENV]: "1", [HOME_JOB_OWNER_ENV]: "" },
+      fetch: fake.fetch,
+    });
+    expect(job?.exitCode).toBe(51);
+    expect(fake.seen).toEqual([]);
+
+    const run = mintRunId();
+    const read = await runRemoteTwin(["runs", "show", run, "--harness", HRN, "--server", FAKE], {
+      ...home,
+      env: agent,
+      fetch: fake.fetch,
+    });
+    expect(read?.exitCode).toBe(0);
+    expect(fake.seen).toHaveLength(1);
+    // Without the marker the same write is sent.
+    const person = await runRemoteTwin([...accept, "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(person?.exitCode).toBe(0);
+    expect(fake.seen).toHaveLength(2);
+  });
+
+  test("crewhaus api refuses a write an agent's tool started, on either way to Home", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome((req) =>
+      req.url === `${FAKE}/api/v1`
+        ? Response.json({
+            protocol: PROTOCOL_ID,
+            signIn: { methods: ["device"] },
+            operations: OPERATIONS,
+          })
+        : Response.json(receiptBody()),
+    );
+    const agent = { ...home.env, [AGENT_TOOL_ENV]: "Bash" };
+    const pause = ["controls.pause", "--param", `h=${HRN}`];
+    const remote = await runApiCommand([...pause, "--server", FAKE], {
+      ...home,
+      env: agent,
+      fetch: fake.fetch,
+    });
+    expect(remote.exitCode).toBe(51);
+    expect(remote.lines.join("\n")).toContain("started by an agent's tool");
+    // On this computer it is refused before Home's own key is looked for.
+    const local = await runApiCommand(pause, { ...home, env: agent, fetch: fake.fetch });
+    expect(local.exitCode).toBe(51);
+    expect(fake.seen).toEqual([]);
+    const read = await runApiCommand(["home.status", "--server", FAKE], {
+      ...home,
+      env: agent,
+      fetch: fake.fetch,
+    });
+    expect(read.exitCode).toBe(0);
+    const person = await runApiCommand([...pause, "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(person.exitCode).toBe(0);
+    expect(fake.seen.filter((r) => r.method === "POST")).toHaveLength(1);
+  });
+
+  test("a Home that cannot be reached is named, with the command for Home's computer", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fetch = (async () => {
+      throw new Error("connect ECONNREFUSED");
+    }) as unknown as typeof globalThis.fetch;
+    const out = await runRemoteTwin(["daemon", "pause", HRN, "--server", FAKE], {
+      ...home,
+      fetch,
+    });
+    expect(out?.exitCode).toBe(52);
+    expect(out?.lines).toEqual([
+      `Home at ${FAKE} could not be reached.`,
+      `  On Home's computer: crewhaus daemon pause ${HRN}`,
+    ]);
+  });
+});
+
+describe("every twin maps to exactly one request", () => {
+  const ATT = attIdFromDigest(new Uint8Array(32).map((_, i) => (i * 37 + 11) % 256));
+  const BASE = {
+    hrn: HRN,
+    appr: "appr_0123456789abcdef",
+    dir: "/srv/poly",
+    dep: "dep_01m76e6f05hp514w9j4v3qymka",
+    psn: mintId("psn"),
+    pcl: mintId("pcl"),
+    kind: "personal",
+    area: "communication",
+    rule: mintId("rule"),
+    chg: mintId("chg"),
+    rev: `sha256:${"ab".repeat(32)}`,
+    dataset: "support-cases",
+    evalRun: "run_0123456789abcdef",
+    criterion: "dates-local",
+    grt: mintId("grt"),
+    inv: mintId("inv"),
+    crd: mintId("crd"),
+    lnk: mintId("lnk"),
+    cmd: mintId("cmd"),
+    run: mintRunId(),
+    revocationTarget: mintId("prn"),
+    plugin: "notes-pane",
+    att: ATT,
+    prn: mintId("prn"),
+    grun: "grun_0123456789abcdef",
+    ckpt: "ckpt_0123456789abcdef",
+    specName: "support-bot",
+    env: "prod",
+    version: "v1.2.0",
+    wi: mintId("wi"),
+    belowWi: mintId("wi"),
+    workSource: "continuity-goal:goal-0001",
+    con: mintId("con"),
+    src: mintId("src"),
+    binding: "app",
+    repoSlug: "acme/widgets",
+    week: "2026-W48",
+    sess: "sess_00000000000000a1",
+  };
+  const SAMPLES = [
+    {
+      ...BASE,
+      choice: "grant",
+      verdict: "keep",
+      supersedeReason: "decided-in-error",
+      changeReason: "not-worth-it",
+      fraction: "0.2",
+      until: "2026-12-01T09:00:00Z",
+      deferReason: "scheduled",
+      delegationAction: "merge",
+      attChoice: "grant",
+      dismissReason: "known",
+      graphDecision: "approve",
+      scope: "read",
+      declineReason: "not-now",
+      correctionScope: "item",
+      usd: "50",
+      budgetReason: "planned-work",
+      action: "tool:0000000000000104",
+      call: "2",
+      lane: "heartbeat",
+      wiRev: "4",
+    },
+    {
+      ...BASE,
+      choice: "deny",
+      verdict: "reopen",
+      supersedeReason: "policy-changed",
+      changeReason: "other",
+      fraction: ".5",
+      until: "2026-12-01T09:00:00+01:00",
+      deferReason: "other",
+      delegationAction: "rollout",
+      attChoice: "wait-for-renewal",
+      dismissReason: "not-a-problem",
+      graphDecision: "reject",
+      scope: "propose",
+      declineReason: "needs-evidence",
+      correctionScope: "all",
+      usd: "12.5",
+      budgetReason: "other",
+      action: "answer:00000000000001ff",
+      call: "all",
+      lane: "schedule:discovery",
+      wiRev: "12",
+    },
+  ];
+
+  test("each twin matches one row, and its request parses, or the row says why it has no remote form", () => {
+    const failing = new Set<string>();
+    let mapped = 0;
+    for (const row of OPERATIONS) {
+      if (row.cliTwin === null) continue;
+      for (const sample of SAMPLES) {
+        const rendered = renderTwin(row.cliTwin as CliTwin, sample);
+        if (!("argv" in rendered)) throw new Error(`${row.id}: ${JSON.stringify(rendered)}`);
+        const rows = matchingRows(rendered.argv).map((r) => r.id);
+        expect(`${row.id}: ${rows.join(",")}`).toBe(`${row.id}: ${SHARED_TWINS[row.id] ?? row.id}`);
+        if (Object.hasOwn(SHARED_TWINS, row.id)) continue;
+        const parsed = parseTwin(row.cliTwin as CliTwin, rendered.argv);
+        if (parsed === null) throw new Error(`${row.id}: its own twin does not parse`);
+        const request = requestFor(row, parsed.params);
+        if ("problem" in request) {
+          failing.add(row.id);
+          continue;
+        }
+        const schema = SCHEMAS[row.request];
+        const input =
+          row.method === "GET"
+            ? row.request === "noBody"
+              ? undefined
+              : request.query
+            : request.body;
+        const built = buildPath(row.path, request.params);
+        if (schema?.safeParse(input).success !== true || built === undefined) {
+          failing.add(row.id);
+          continue;
+        }
+        mapped++;
+      }
+    }
+    expect([...failing].sort()).toEqual(Object.keys(REMOTE_UNSUPPORTED).sort());
+    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(40);
+    expect(mapped).toBeGreaterThanOrEqual(2 * 80);
+  });
+
+  test("an acceptance's revision is the one given, as a number", () => {
+    const accept = OPERATIONS.find((row) => row.id === "work.accept");
+    if (accept === undefined) throw new Error("no work.accept");
+    const request = requestFor(accept, { hrn: HRN, wi: BASE.wi, wiRev: "12" });
+    expect("problem" in request ? request.problem : request.body).toEqual({ expect: 12 });
+  });
+});
+
+describe("against a test Home", () => {
+  let home: V1Home;
+  let origin: string;
+  beforeAll(async () => {
+    home = await v1Home({
+      apiRunLimits: { perHome: Number.MAX_SAFE_INTEGER, perHarness: Number.MAX_SAFE_INTEGER },
+    });
+    origin = new URL(home.t.server.url).origin;
+  }, 60_000);
+  afterAll(async () => {
+    await home?.t.stop();
+  });
+
+  test("a viewer's daemon pause is refused 51 with Home's words", async () => {
+    const h = await home.harness("viewer-pause", { target: "channel" });
+    const viewer = await home.member("Viv", "viewer");
+    const local = await signedIn(origin, viewer.secret);
+    const out = await runRemoteTwin(["daemon", "pause", h.id, "--server", origin], local);
+    expect(out?.exitCode).toBe(51);
+    expect(out?.lines.join("\n").length).toBeGreaterThan(0);
+  });
+
+  test("a remote cancel of a run Home holds a job for: Home stops it and the receipt succeeds", async () => {
+    const h = await home.harness("remote-cancel");
+    const bin = join(h.dir, "node_modules", ".bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "crewhaus"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(bin, "crewhaus"), 0o755);
+    const created = await home.call("POST", `/api/v1/harnesses/${h.id}/runs`, {
+      body: { input: "Summarise." },
+    });
+    expect(created.status).toBe(202);
+    const runId = String((created.body["run"] as Record<string, unknown>)["id"]);
+    const child = home.t.ops?.last();
+    expect(child?.signals).toEqual([]);
+    const operator = await home.member("Opal", "operator");
+    const local = await signedIn(origin, operator.secret);
+    const out = await runRemoteTwin(
+      ["runs", "cancel", runId, "--harness", h.id, "--server", origin, "--json"],
+      local,
+    );
+    expect(out?.exitCode).toBe(0);
+    const receipt = (JSON.parse(out?.lines.join("\n") ?? "{}") as Record<string, unknown>)[
+      "receipt"
+    ] as { state: string; effects: { status: string; observed?: string }[] };
+    expect(receipt.state).toBe("succeeded");
+    expect(receipt.effects.map((e) => e.observed)).toContain("stopped");
+    expect(child?.signals.length).toBeGreaterThan(0);
+  }, 30_000);
+});
+
+describe("what a remote Home sends is printed with its display controls escaped", () => {
+  const run = mintRunId();
+  const body = { id: run, state: "running", title: PLANTED_TEXT };
+  const refusal = {
+    error: {
+      code: "not_found",
+      message: PLANTED_TEXT,
+      retryable: false,
+      verb: `crewhaus runs show ${PLANTED_TEXT}`,
+    },
+  };
+  /** A fake Home: discovery (for `crewhaus api`), and the run or a refusal. */
+  const homeAnswering = (refuse: boolean) =>
+    fakeHome((req) => {
+      if (req.url === `${FAKE}/api/v1`) {
+        return Response.json({
+          protocol: PROTOCOL_ID,
+          signIn: { methods: ["device"] },
+          operations: OPERATIONS,
+        });
+      }
+      return refuse ? Response.json(refusal, { status: 404 }) : Response.json(body);
+    });
+
+  for (const refuse of [false, true]) {
+    for (const json of [false, true]) {
+      const label = `${refuse ? "a refusal" : "a run"}${json ? " under --json" : ""}`;
+      test(`runs show and crewhaus api runs.get: ${label}`, async () => {
+        const home = await signedIn(FAKE, TOKEN);
+        const extra = json ? ["--json"] : [];
+        const twin = homeAnswering(refuse);
+        const shown = await runRemoteTwin(
+          ["runs", "show", run, "--harness", HRN, "--server", FAKE, ...extra],
+          { ...home, fetch: twin.fetch },
+        );
+        const api = homeAnswering(refuse);
+        const called = await runApiCommand(
+          [
+            "runs.get",
+            "--param",
+            `run=${run}`,
+            "--query",
+            `harness=${HRN}`,
+            "--server",
+            FAKE,
+            ...extra,
+          ],
+          { ...home, fetch: api.fetch },
+        );
+        for (const [name, lines] of [
+          ["runs show", shown?.lines ?? []],
+          ["api", called.lines],
+        ] as const) {
+          expect(`${name} ${rawMarks(lines.join("\n"))}`).toBe(`${name} ${[...noneRaw]}`);
+          if (json) {
+            expect(JSON.parse(lines.join("\n"))).toEqual(refuse ? refusal : body);
+          }
+        }
+        expect(shown?.exitCode).toBe(refuse ? 56 : 0);
+        expect(called.exitCode).toBe(refuse ? 56 : 0);
+      });
+    }
+  }
+});

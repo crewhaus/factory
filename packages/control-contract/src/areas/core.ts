@@ -381,6 +381,14 @@ export const CORE_MODULE = {
       cliTwin: TWINS.daemonDrain,
     },
     {
+      // A second wake is a second tick.
+      id: "controls.wake",
+      permission: "h.control",
+      idempotent: false,
+      effect: "local",
+      cliTwin: TWINS.daemonWake,
+    },
+    {
       id: "controls.stop",
       permission: "h.control",
       idempotent: true,

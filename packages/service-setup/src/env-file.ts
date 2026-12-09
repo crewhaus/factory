@@ -50,6 +50,7 @@ const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   "CREWHAUS_AGENT_TOOL",
   "CREWHAUS_LEASE_REF",
   "CREWHAUS_INTAKE_PAUSE_IGNORED",
+  "CREWHAUS_SERVER",
 ]);
 
 const ENV_ASSIGN_RE = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=/;
