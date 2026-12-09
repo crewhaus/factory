@@ -1,0 +1,15 @@
+name: bot
+target: cli
+agent:
+  model: claude-opus-5
+  instructions: |
+    You are a helpful assistant. Replace these instructions with your
+    agent's actual behavior, persona, and constraints.
+
+# checked needs a tool whose results the gate can re-run: evaluate is on its default allowlist.
+tools:
+  - evaluate
+
+# The proof gate: off | cited | grounded | checked | proven.
+# checked — figures come from a tool result the gate can re-run.
+provability: checked
