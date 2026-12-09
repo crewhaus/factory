@@ -19,8 +19,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { lower } from "@crewhaus/compiler";
 import { readDeployments } from "@crewhaus/control-records";
 import { buildDigest, buildLinkMessage, collectBuildFiles } from "@crewhaus/harness-supervisor";
+import { policyRevision } from "@crewhaus/ir/policy";
+import { decisionPolicyLiteral } from "@crewhaus/permission-engine/authority";
+import { parseSpec } from "@crewhaus/spec";
 import { BundleWriteError, probeBundleFile, writeBundleFile } from "./bundle-writer";
 import { harnessBundleOf, recordCompiledBundle } from "./compile-record";
 
@@ -191,6 +195,59 @@ describe("compile records the delegation ceiling", () => {
     const harness = harnessWith(base);
     expect(await record(harness, base)).toMatchObject({ recorded: true });
     expect(prepared(harness)).not.toHaveProperty("delegation");
+  });
+});
+
+describe("compile records the agreement the bundle beside it enforces", () => {
+  const yamlText = [
+    "name: named-spec",
+    "target: cli",
+    "agent:",
+    "  model: claude-sonnet-4-6",
+    "  instructions: Answer briefly.",
+    "tools: [write]",
+    "permissions:",
+    "  authority: {preset: prepare}",
+    "",
+  ].join("\n");
+  async function recorded(file: string): Promise<{ row: Record<string, unknown>; spec: string }> {
+    const harness = tmp("compile-record-agreement-");
+    const spec = join(harness, file);
+    writeFileSync(spec, yamlText);
+    mkdirSync(join(harness, "dist"));
+    writeFileSync(join(harness, "dist", "agent.ts"), "// bundle\n");
+    const answer = await recordCompiledBundle({
+      specPath: spec,
+      outDir: join(harness, "dist"),
+      yamlText,
+      written: [],
+      registryIdOf: () => undefined,
+    });
+    expect(answer).toMatchObject({ recorded: true });
+    const read = readDeployments(harness);
+    if (read.state !== "present") throw new Error(read.state);
+    return { row: read.records[0] as Record<string, unknown>, spec };
+  }
+
+  test("a spec under another name: its own file is in the recorded policy, at the bundle's revision", async () => {
+    const { row, spec } = await recorded("agent.yaml");
+    const policy = row["decisionPolicy"] as { ask: string[]; setupFiles?: string[] };
+    expect(policy.ask).toContain("Write(agent.yaml)");
+    expect(policy.setupFiles).toEqual(["agent.yaml"]);
+    const lowered = lower(parseSpec(yamlText), { specFile: spec });
+    expect(row["policyRevision"]).toBe(policyRevision(lowered));
+    expect(row["policyRevision"]).toBe(decisionPolicyLiteral(lowered)?.revision);
+  });
+
+  test("crewhaus.yaml: the record is the one lowered without a file name", async () => {
+    const { row } = await recorded("crewhaus.yaml");
+    const lowered = lower(parseSpec(yamlText));
+    expect(row["policyRevision"]).toBe(policyRevision(lowered));
+    expect(row["decisionPolicy"]).toEqual(
+      (lowered as unknown as { permissions: { decisionPolicy: unknown } }).permissions
+        .decisionPolicy as Record<string, unknown>,
+    );
+    expect(row["decisionPolicy"]).not.toHaveProperty("setupFiles");
   });
 });
 
