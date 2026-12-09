@@ -582,6 +582,138 @@ export const PROJECT_EVENT_FAMILIES = [
 /** The stored excerpts: never served by the raw file browser. */
 export const PROJECT_RAW_EXCLUSIONS = [".crewhaus/run/project/bodies/"] as const;
 
+/**
+ * Creation sessions (#515, module brief 337): a person's way from "what would you like help
+ * with?" to a generated harness, durable under Home's root. A session, its steps and the
+ * resources it made are control-plane records: ids, states, codes and times.
+ */
+export const CREATION_OUTCOMES = deepFreeze([
+  "maintain-project",
+  "research-topic",
+  "help-customers",
+  "recurring-work",
+  "something-else",
+] as const);
+export type CreationOutcome = (typeof CREATION_OUTCOMES)[number];
+
+/** A session's steps. `build`, `rehearse` and `activate` stay `pending` until they ship. */
+export const CREATION_STEPS = deepFreeze([
+  "context",
+  "discover",
+  "reflect",
+  "agreement",
+  "generate",
+  "build",
+  "rehearse",
+  "activate",
+] as const);
+export type CreationStep = (typeof CREATION_STEPS)[number];
+
+/** A step's states. */
+export const CREATION_STEP_STATES = deepFreeze([
+  "pending",
+  "working",
+  "succeeded",
+  "failed",
+  "needs-user-action",
+  "cancelled",
+  "skipped",
+  "unknown",
+] as const);
+export type CreationStepState = (typeof CREATION_STEP_STATES)[number];
+
+/** A session's states. */
+export const CREATION_SESSION_STATES = deepFreeze([
+  "open",
+  "generated",
+  "ready",
+  "activated",
+  "cancelled",
+] as const);
+export type CreationSessionState = (typeof CREATION_SESSION_STATES)[number];
+
+/** What a step waiting for a person needs. Closed: a client words each one. */
+export const CREATION_REMEDIES = deepFreeze([
+  "connect-github",
+  "await-org-approval",
+  "install-app-on-repo",
+  "set-model-credential",
+  "allow-code-execution",
+  "answer-question",
+  "fix-spec",
+  "rate-limited",
+  "rediscover-sources",
+  "install-runtime-packages",
+  "owner-acknowledgement",
+  "resolve-conflict",
+] as const);
+export type CreationRemedy = (typeof CREATION_REMEDIES)[number];
+
+/** What a session made, so a resume reuses it and a cleanup removes only it. */
+export const CREATION_RESOURCE_KINDS = deepFreeze([
+  "harness-dir",
+  "spec-file",
+  "registry-entry",
+  "clone",
+  "upload",
+  "connection",
+] as const);
+export type CreationResourceKind = (typeof CREATION_RESOURCE_KINDS)[number];
+
+/** Why a session left a link out, beyond discovery's own reasons. */
+export const CREATION_LINK_OMISSIONS = deepFreeze(["private-address", "redirect-refused"] as const);
+
+/**
+ * A step's lifecycle. A step that succeeded may run again (sources changed); a cancelled or
+ * skipped one is done.
+ */
+export const CREATION_STEP_MACHINE = {
+  states: [...CREATION_STEP_STATES],
+  entry: ["pending"],
+  terminal: ["cancelled", "skipped"],
+  transitions: {
+    pending: ["working", "skipped", "cancelled"],
+    working: ["succeeded", "failed", "needs-user-action", "cancelled", "unknown"],
+    succeeded: ["working", "cancelled"],
+    failed: ["working", "skipped", "cancelled"],
+    "needs-user-action": ["working", "skipped", "cancelled"],
+    unknown: ["working", "succeeded", "failed", "cancelled"],
+    cancelled: [],
+    skipped: [],
+  },
+  recoveryOwner: {
+    ...ALL_OPERATOR([
+      "pending",
+      "working",
+      "succeeded",
+      "failed",
+      "needs-user-action",
+      "unknown",
+    ] as const),
+    cancelled: "none",
+    skipped: "none",
+  },
+} as const;
+
+/** A session's lifecycle. `ready` and `activated` arrive with build and rehearse. */
+export const CREATION_SESSION_MACHINE = {
+  states: [...CREATION_SESSION_STATES],
+  entry: ["open"],
+  terminal: ["activated", "cancelled"],
+  transitions: {
+    open: ["generated", "cancelled"],
+    generated: ["ready", "cancelled"],
+    ready: ["activated", "cancelled"],
+    activated: [],
+    cancelled: [],
+  },
+  recoveryOwner: {
+    ...ALL_OPERATOR(["open", "generated", "ready"] as const),
+    activated: "none",
+    cancelled: "none",
+  },
+} as const;
+
 export const CREATION_MODULE = {
   area: "creation",
   operations: [
@@ -604,7 +736,11 @@ export const CREATION_MODULE = {
   grammars: [{ prefix: "src", grammar: "ulid" }],
   refKinds: [{ kind: "source", scope: "harness", ids: [{ prefix: "src", grammar: "ulid" }] }],
   eventFamilies: [...PROJECT_EVENT_FAMILIES],
-  machines: { connection: CONNECTION_MACHINE },
+  machines: {
+    connection: CONNECTION_MACHINE,
+    creationStep: CREATION_STEP_MACHINE,
+    creationSession: CREATION_SESSION_MACHINE,
+  },
   commandKinds: [...PROJECT_COMMAND_KINDS],
   permissions: [],
   rawExclusions: [...PROJECT_RAW_EXCLUSIONS],
