@@ -177,6 +177,7 @@ import {
   refusedDecisionMessage,
   resolveApproval,
 } from "./approvals";
+import { mayMoveBars } from "./bars";
 import { budgetUsedRatio } from "./budget";
 import { bundleFreshness } from "./bundle-freshness";
 import {
@@ -263,6 +264,13 @@ import {
   installStarter,
   suggestScanRoots,
 } from "./onboarding";
+import {
+  detailShown,
+  executionShown,
+  liveExecutionShown,
+  sessionWithheld,
+  sessionsWithheldOf,
+} from "./people-marks";
 import { pluginEventsProjection } from "./plugin-events";
 import { readPluginGrants, servedPlugins, standingFrom, waitingOn } from "./plugin-grants";
 import {
@@ -311,9 +319,13 @@ import { buildSchedulersView, declaredCadences, dreamStates, readSpecYaml } from
 import {
   isSessionId,
   listSessions,
+  peopleTouchedIn,
+  peopleWithheld,
+  peopleWithheldMessage,
   reachableSessionRoot,
   readTranscript,
   readTranscriptRaw,
+  withPeopleWithheld,
 } from "./sessions";
 import {
   type SettingsStore,
@@ -349,6 +361,7 @@ import { harnessAttentionOf } from "./v1/attention";
 import { scopedNamer } from "./v1/decided-by";
 import { decisionView } from "./v1/decisions";
 import { createV1Router, daemonStateOf } from "./v1/router";
+import { marksToInherit } from "./v1/runs";
 import type { StreamTimings } from "./v1/stream";
 import { ensureStreamCursorKey } from "./v1/stream-cursor";
 
@@ -2570,10 +2583,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           runId,
           nowIso: new Date(now()).toISOString(),
           ...(typeof confirmName === "string" ? { confirmName } : {}),
-          // A pin that changes a protected criterion needs the security edit permission
-          // on this harness; outside a request nothing is allowed.
+          // A pin that changes a protected criterion is the owner's move: a person holding
+          // the security edit permission on this harness, never a token; outside a request
+          // nothing is allowed.
           authorize: () =>
-            requestAllows(SPEC_SECURITY_PERMISSION, entry.id)
+            mayMoveBars(currentRequestAccess(), entry.id)
               ? { allow: true, principal: requestCaller().principal }
               : { allow: false },
         });
@@ -2620,8 +2634,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       // take ~30 s, and "watch the live run" is what the operator clicks the
       // moment they start one.
       const live = snapshot.runId === runId && isLiveFeedState(snapshot.state);
-      const detail = runDetail(dir, runId, { live, env });
-      if (detail === undefined) throw new HttpError(404, "no such run");
+      const found = runDetail(dir, runId, { live, env });
+      if (found === undefined) throw new HttpError(404, "no such run");
+      // What a run that read a person's records wrote reaches only whom it is released to.
+      const access = currentRequestAccess();
+      const detail = detailShown(
+        found,
+        executionShown({ hangarRoot, now }, access, entry.id, dir, runId),
+      );
       // maskDeep: `proseTail` is built from the RAW capture file, so the env
       // scrubber is only half the story — a credential with no env entry at
       // all is caught by shape or not at all.
@@ -2641,7 +2661,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         // handed to the stream explicitly — the `replay` frame is the same
         // object `GET /runs/:runId` serves, and the two must not disagree.
         scrub: harnessScrub(dir),
-        ...(live ? { subscribe: handle.supervisor.subscribe } : {}),
+        ...(live
+          ? {
+              subscribe: handle.supervisor.subscribe,
+              shown: liveExecutionShown({ hangarRoot, now }, access, entry.id, dir, runId),
+            }
+          : {}),
         ...(opts.sseHeartbeatMs !== undefined ? { heartbeatMs: opts.sseHeartbeatMs } : {}),
         ...(stream.signal !== undefined ? { signal: stream.signal } : {}),
         dispose: stream.dispose,
@@ -2683,8 +2708,25 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     if (head === "sessions" && tail.length === 0) {
       const dir = liveDirOr404(entry);
       // `pins` rides along so the list can badge protected transcripts and
-      // the pin action face has a visible effect on re-read.
-      return jsonMasked({ ...listSessions(dir, now()), pins: readPins(dir) });
+      // the pin action face has a visible effect on re-read. A conversation
+      // that used private profile notes is listed by id, times and counts only.
+      const listing = listSessions(dir, now());
+      const touched = peopleTouchedIn(dir, listing.sessionRoot.root);
+      const shaped = withPeopleWithheld(listing, touched);
+      // A summary of a session a run that read a person's records wrote is left out for a
+      // caller it is not released to.
+      const withheld = sessionsWithheldOf(
+        { hangarRoot, now },
+        currentRequestAccess(),
+        entry.id,
+        dir,
+      );
+      const sessions = shaped.sessions.map((row) => {
+        if (!row.evicted || !withheld(row.id, true)) return row;
+        const { summary: _summary, ...rest } = row;
+        return { ...rest, hidden: ["people"] };
+      });
+      return jsonMasked({ ...shaped, sessions, pins: readPins(dir) });
     }
     if (head === "sessions" && tail.length === 1) {
       const sess = tail[0] as string;
@@ -2693,6 +2735,20 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       const reach = reachableSessionRoot(dir);
       if (!reach.reachable) throw new HttpError(409, reach.note);
       const rootInfo = reach.info;
+      // A session a run that read a person's records wrote is read only by whom it is
+      // released to: its view, its raw lines and its summary alike.
+      if (sessionWithheld({ hangarRoot, now }, currentRequestAccess(), entry.id, dir, sess)) {
+        throw new HttpError(
+          403,
+          "This conversation read a person's records, and they are not released to you.",
+          { code: "forbidden", reason: "people_withheld", hidden: ["people"] },
+        );
+      }
+      // A conversation that used private profile notes is not shown on this route.
+      const touched = peopleTouchedIn(dir, rootInfo.root);
+      if (peopleWithheld(touched, sess)) {
+        throw new HttpError(403, peopleWithheldMessage(touched), { reason: "people_withheld" });
+      }
       if (url.searchParams.get("raw") !== null) {
         // The raw lines are the run's record as written: its owner's to read.
         if (!requestAllows("h.files.raw", entry.id)) throw forbiddenOn("h.files.raw", entry.id);
@@ -3561,6 +3617,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         commandId: command.commandId,
         by: command.by,
         ...(job.needs.length > 0 ? { needs: [...job.needs] } : {}),
+        ...(job.decider !== undefined ? { decider: job.decider } : {}),
       }),
     ...(processes.apiRunCapacity !== undefined
       ? { apiRunCapacity: processes.apiRunCapacity.bind(processes) }
@@ -3936,6 +3993,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           return "refused";
         }
       }
+      const marks = marksToInherit({ hangarRoot, now }, harness.id, harness.dir, run.runId);
       const plan = await planRetry({
         harnessDir: harness.dir,
         harness: harness.id,
@@ -3946,6 +4004,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         now: now(),
         home: await recoveryRunHome(entry),
         automatic: true,
+        ...(marks !== undefined ? { marks } : {}),
       });
       if (!plan.ok) {
         // Nothing a later pass would change: the run's one retry is spent, as skipped.

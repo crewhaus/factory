@@ -33,6 +33,7 @@ import {
   type ErrorCode,
   type EventSensitivity,
   QUEUE_FOR_DEFAULT,
+  RUN_SENSITIVITY_FIELDS,
   RUN_SERVED_FIELDS,
   RUN_SERVED_SUBFIELDS,
   RUN_START_FIELDS,
@@ -46,7 +47,9 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type LedgerRecord,
+  RUN_MARK_REFS_MAX,
   type RecordSource,
+  type RunSensitivityMarks,
   readPage,
   runsLedger,
 } from "@crewhaus/control-records";
@@ -241,7 +244,7 @@ export function rowsIn(dir: string, runId: string): LedgerRecord[] {
  * `undefined` when the model cannot say (read as `people` by every caller).
  */
 export function modelMarksOf(
-  deps: V1Context["deps"],
+  deps: Pick<V1Context["deps"], "hangarRoot" | "now">,
   hrn: string,
   dir: string,
   read?: ModelRead<RunsState>,
@@ -273,6 +276,84 @@ export function runMarkOf(
 export function peopleWithheld(ctx: V1Context, found: RunFound, runId: string): boolean {
   if (runMarkOf(ctx.deps, found, runId) !== "people") return false;
   return !peopleReleasedFor(ctx, found.entry.id, runId);
+}
+
+/** The refusal for a run whose records name a person's, to a caller they are not released to. */
+export function peopleRefused(): V1Error {
+  return new V1Error({
+    status: 403,
+    code: "forbidden",
+    reason: "people_withheld",
+    message: "This run read a person's records, and they are not released to you.",
+    details: { hidden: ["people"] },
+  });
+}
+
+/**
+ * The marks a run started again from `source` carries from its first row on: the refs of
+ * every mark the source's rows carry when they are read whole. When they are not, and the
+ * runs read model says the source is marked, or cannot vouch for it, the new run is marked
+ * `people` with the source run's own ref beside the refs that were read (a ref that names
+ * the run it was inherited from). `undefined` when the source carries no mark.
+ *
+ * First consumers: `runs.create` with `from`, `runs.retry`, and Home's automatic retry.
+ */
+export function inheritedMarksOf(
+  deps: Pick<V1Context["deps"], "hangarRoot" | "now">,
+  harness: string,
+  dir: string,
+  source: string,
+  read: { readonly rows: readonly LedgerRecord[]; readonly whole: boolean },
+): RunSensitivityMarks | undefined {
+  const refs: Record<string, Set<string>> = {};
+  for (const row of read.rows) {
+    for (const field of Object.keys(RUN_SENSITIVITY_FIELDS)) {
+      const value = row[field];
+      if (!Array.isArray(value)) continue;
+      const set = refs[field] ?? new Set<string>();
+      for (const ref of value) if (typeof ref === "string") set.add(ref);
+      refs[field] = set;
+    }
+  }
+  if (!read.whole) {
+    const mark = modelMarksOf(deps, harness, dir)(source);
+    // The field that carries a class, as the contract's table names it.
+    const fieldOf = (sensitivity: string): string | undefined =>
+      Object.entries(RUN_SENSITIVITY_FIELDS).find(([, of]) => of === sensitivity)?.[0];
+    const carried = mark === undefined || mark === "people" ? "people" : mark;
+    const field = fieldOf(carried);
+    if (field !== undefined && (carried === "people" || refs[field] === undefined)) {
+      const set = refs[field] ?? new Set<string>();
+      set.add(runRefOf(harness, source));
+      refs[field] = set;
+    }
+  }
+  const out: Record<string, string[]> = {};
+  for (const [field, set] of Object.entries(refs)) {
+    const sorted = [...set].sort();
+    // More refs than a row holds: the run's own ref stands for the rest.
+    out[field] =
+      sorted.length <= RUN_MARK_REFS_MAX
+        ? sorted
+        : [...sorted.slice(0, RUN_MARK_REFS_MAX - 1), runRefOf(harness, source)];
+  }
+  return Object.keys(out).length > 0 ? (out as RunSensitivityMarks) : undefined;
+}
+
+/**
+ * {@link inheritedMarksOf} for a run about to be started again, from the rows a rerun plan
+ * read when they reach the start of the ledger, else from the run's rows among the
+ * ledger's newest lines.
+ */
+export function marksToInherit(
+  deps: Pick<V1Context["deps"], "hangarRoot" | "now">,
+  harness: string,
+  dir: string,
+  source: string,
+  planned?: { readonly rows: readonly LedgerRecord[]; readonly whole: boolean },
+): RunSensitivityMarks | undefined {
+  const read = planned?.whole === true ? planned : rowsWindow(dir, source);
+  return inheritedMarksOf(deps, harness, dir, source, read);
 }
 
 /** Who asked for a run, and with which credential: both from the row it entered with. */
@@ -744,10 +825,17 @@ function createInputOf(
   ctx: V1Context,
   entry: HangarHarnessEntry,
   dir: string,
-): { readonly input: string; readonly attemptOf?: string } {
+): {
+  readonly input: string;
+  readonly attemptOf?: string;
+  readonly marks?: RunSensitivityMarks;
+} {
   const from = ctx.body["from"];
   if (typeof from !== "string") return { input: String(ctx.body["input"]) };
   requireContentForFrom(ctx, entry);
+  // A run that read a person's records is started again only by whom it is released to.
+  const source = findRun(ctx.deps, from, entry.id);
+  if (source !== undefined && peopleWithheld(ctx, source, from)) throw peopleRefused();
   const rerun = planRerun(dir, from, {
     mode: "create-from",
     harness: entry.id,
@@ -756,7 +844,12 @@ function createInputOf(
   });
   if (!rerun.ok)
     throw rerun.refusal.code === "not_found" ? notFound() : refusalError(rerun.refusal);
-  return { input: rerun.input, attemptOf: from };
+  // Decided again from the rows the plan read, which reach further back: nothing is
+  // written yet.
+  const planned = { entry, dir, rows: rerun.rows, whole: rerun.whole };
+  if (source === undefined && peopleWithheld(ctx, planned, from)) throw peopleRefused();
+  const marks = marksToInherit(ctx.deps, entry.id, dir, from, rerun);
+  return { input: rerun.input, attemptOf: from, ...(marks !== undefined ? { marks } : {}) };
 }
 
 /** The queued row's `queuedUntil` for a queued run: `queueFor` (24h by default) from now. */
@@ -793,7 +886,7 @@ const create: V1Handler = async (ctx) => {
   // A retry is answered with the run it started, whatever would be refused now.
   const replay = await replayedCommand(ctx, command);
   if (replay !== undefined) return createdReplay(replay, entry, dir);
-  const { input, attemptOf } = createInputOf(ctx, entry, dir);
+  const { input, attemptOf, marks } = createInputOf(ctx, entry, dir);
   const runId = mintRunId();
   const onInterrupt = ctx.body["onInterrupt"] === "retry-once" ? "retry-once" : undefined;
   const queuedUntil = queuedUntilOf(ctx, admission);
@@ -809,6 +902,7 @@ const create: V1Handler = async (ctx) => {
     ...(attemptOf !== undefined ? { attemptOf } : {}),
     ...(onInterrupt !== undefined ? { onInterrupt } : {}),
     ...(queuedUntil !== undefined ? { queuedUntil } : {}),
+    ...(marks !== undefined ? { marks } : {}),
     home: await homeFor(ctx, entry),
   });
   if (!plan.ok) throw refusalError(plan.refusal);
@@ -937,6 +1031,9 @@ export const retryHandler: V1Handler = async (ctx) => {
   } as const;
   const replay = await replayedCommand(ctx, command);
   if (replay !== undefined) return createdReplay(replay, found.entry, dir);
+  // A run that read a person's records is retried only by whom it is released to.
+  if (peopleWithheld(ctx, found, found.runId)) throw peopleRefused();
+  const marks = marksToInherit(ctx.deps, found.entry.id, dir, found.runId, found);
   const expect = typeof ctx.body["expect"] === "string" ? ctx.body["expect"] : undefined;
   const runId = mintRunId();
   const plan = await planRetry({
@@ -949,6 +1046,7 @@ export const retryHandler: V1Handler = async (ctx) => {
     now: ctx.deps.now(),
     home: await homeFor(ctx, found.entry),
     ...(expect !== undefined ? { expect } : {}),
+    ...(marks !== undefined ? { marks } : {}),
   });
   if (!plan.ok) {
     throw plan.refusal.code === "not_found" ? notFound() : refusalError(plan.refusal);

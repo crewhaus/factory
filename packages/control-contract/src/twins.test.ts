@@ -23,7 +23,13 @@ const CHOICE: CliTwin = { argv: ["approvals", "{choice}", "{appr}", "--dir", "{d
 const HARNESS: CliTwin = { argv: ["harness", "show", "{hrn}"] };
 
 const DEP = "dep_01m76e6f05hp514w9j4v3qymka";
-const PEOPLE = { psn: mintId("psn"), pcl: mintId("pcl"), kind: "personal", area: "communication" };
+const PEOPLE = {
+  psn: mintId("psn"),
+  pcl: mintId("pcl"),
+  pgr: mintId("pgr"),
+  kind: "personal",
+  area: "communication",
+};
 
 const RULE_ID = mintId("rule");
 const QUALITY = {
@@ -262,6 +268,7 @@ test("the placeholders, pinned, with empty flags", () => {
     "{dep}",
     "{psn}",
     "{pcl}",
+    "{pgr}",
     "{kind}",
     "{area}",
     "{verdict}",

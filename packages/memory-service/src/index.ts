@@ -111,7 +111,7 @@ import {
   dreamJanitorStep,
 } from "@crewhaus/dream-engine";
 import { createEmbedder } from "@crewhaus/embedder";
-import { CrewhausError } from "@crewhaus/errors";
+import { CrewhausError, LocalityRefusedError } from "@crewhaus/errors";
 import { isPeopleTouched } from "@crewhaus/event-log";
 import {
   type MemoryStore,
@@ -535,6 +535,8 @@ export type ToolRegistrar = {
 /** Structural embedder (memory-store's and wiki-store's shape). */
 export type EmbedderLike = {
   embed(texts: ReadonlyArray<string>): Promise<number[][]>;
+  /** `@crewhaus/embedder`'s provider id, when the embedder says. */
+  readonly provider?: string;
 };
 
 export type WireMemoryDeps = {
@@ -917,13 +919,44 @@ function recordThredzFallback(fragment: MemoryWiringFragment, deps: WireMemoryDe
 const THREDZ_DEGRADE_NOTE =
   "[thredz] unavailable — memory degraded to the local backend for this run (local stores under .crewhaus/ stay authoritative; nothing was lost)\n";
 
+/** The one line a refused embedding prints, once per wiring. */
+export const EMBEDDER_FENCED_NOTE =
+  "[memory] semantic recall is off in this conversation: its profile notes must stay on the services the person approved, and the embedder is not one of them. Recall uses keyword search.\n";
+
+/**
+ * `embedder`, answering no vectors (so recall ranks by keyword alone) when a
+ * conversation's locality fence refuses the embedding service, with one
+ * warning. Every other error, and every call the fence allows, is unchanged.
+ */
+export function fenceFallbackEmbedder(
+  embedder: EmbedderLike,
+  log: ((line: string) => void) | undefined,
+): EmbedderLike {
+  let warned = false;
+  return {
+    ...(embedder.provider !== undefined ? { provider: embedder.provider } : {}),
+    async embed(texts) {
+      try {
+        return await embedder.embed(texts);
+      } catch (err) {
+        if (!(err instanceof LocalityRefusedError)) throw err;
+        if (!warned) {
+          warned = true;
+          log?.(EMBEDDER_FENCED_NOTE);
+        }
+        return [];
+      }
+    },
+  };
+}
+
 function resolveEmbedder(
   fragment: MemoryWiringFragment,
-  deps: { readonly embedder?: EmbedderLike },
+  deps: { readonly embedder?: EmbedderLike; readonly log?: (line: string) => void },
 ): EmbedderLike | undefined {
-  if (deps.embedder !== undefined) return deps.embedder;
+  if (deps.embedder !== undefined) return fenceFallbackEmbedder(deps.embedder, deps.log);
   const spec = fragment.memory?.wiki?.embedder;
-  if (spec !== undefined) return createEmbedder({ model: spec });
+  if (spec !== undefined) return fenceFallbackEmbedder(createEmbedder({ model: spec }), deps.log);
   return undefined;
 }
 

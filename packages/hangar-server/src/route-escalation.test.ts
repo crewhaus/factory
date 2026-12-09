@@ -99,6 +99,8 @@ type Home = {
   readonly ownerId: string;
   readonly owner: Record<string, string>;
   member(role: string, scope?: string): Promise<{ headers: Record<string, string>; id: string }>;
+  /** A service token over this harness, with these permissions. */
+  service(permissions: readonly string[]): Promise<{ headers: Record<string, string> }>;
 };
 
 async function home(options: { readonly lanHost?: string } = {}): Promise<Home> {
@@ -130,7 +132,31 @@ async function home(options: { readonly lanHost?: string } = {}): Promise<Home> 
       const joined = await acceptInvite(t.fetchRaw, invite.result.code, `Member ${n}`);
       return { headers: bearer(joined.session), id: joined.answer["principal"] as string };
     },
+    service: async (permissions) => {
+      n += 1;
+      const minted = await access.mintServiceToken(
+        { principal: ownerId },
+        { service: `service-${n}`, permissions: [...permissions], harnesses: [id] },
+      );
+      if (!minted.ok) throw new Error(minted.reason);
+      return { headers: bearer(minted.result.secret) };
+    },
   };
+}
+
+/** Every permission the owner's moves on a harness's bars ask, as a token can be granted them. */
+const BAR_PERMISSIONS = ["h.read", "h.quality.edit", "h.spec.edit.security"] as const;
+
+/** Each receipt of `kind` in the harness's ledger, as `state/outcome`, in order. */
+function receiptsOf(dir: string, kind: string): string[] {
+  const fold = foldStates(commandsLedgerOf(dir));
+  if (!fold.ok) throw new Error(fold.reason);
+  return [...fold.objects.values()]
+    .map((object) => object.record as Record<string, unknown>)
+    .filter((row) => row["kind"] === kind)
+    .map(
+      (row) => `${row["state"]}/${(row["outcome"] as { code?: string } | undefined)?.code ?? "-"}`,
+    );
 }
 
 async function call(
@@ -1010,6 +1036,54 @@ describe("handlers that escalate by what is asked", () => {
     expect(readFileSync(gradersPath, "utf8")).toContain("mode: observe");
   });
 
+  test("a service credential holding the security edit permission never loosens a protected criterion, in either form, even with the typed name", async () => {
+    const h = await home();
+    const service = await h.service(BAR_PERMISSIONS);
+    const gradersPath = join(h.dir, "eval", "graders.yaml");
+    mkdirSync(dirname(gradersPath), { recursive: true });
+    const stored = [
+      "graders:",
+      "  - name: judge",
+      "    type: llm_judge",
+      "    rubric:",
+      "      criteria:",
+      "        - name: correct",
+      "          description: the answer is correct",
+      '          anchors: { "1": a, "2": b, "3": c, "4": d, "5": e }',
+      "      passing_score: 4",
+      "criteria:",
+      "  - id: correct-answers",
+      "    protected: true",
+      "    measured_by: [judge]",
+      "",
+    ].join("\n");
+    writeFileSync(gradersPath, stored);
+    const route = `/api/h/${h.id}/builders/graders`;
+    const rev = String((await call(h, h.owner, "GET", route)).body["hash"]);
+    const loosen = [{ op: "setMode", id: "correct-answers", value: "observe" }];
+    const unprotected = stored.replace("    protected: true\n", "");
+    const bodies = [
+      { edits: loosen },
+      { edits: loosen, confirmName: "escalation-fixture" },
+      { yaml: unprotected },
+      { yaml: unprotected, confirmName: "escalation-fixture" },
+    ];
+    for (const body of bodies) {
+      const refused = await call(h, service.headers, "POST", route, { ...body, expectedRev: rev });
+      expect(refused.status).toBe(403);
+      expect([refused.body["code"], refused.body["reason"], refused.body["needs"]]).toEqual([
+        "forbidden",
+        "permission",
+        "h.spec.edit.security",
+      ]);
+      expect(refused.body["error"]).toBe("This token cannot do that.");
+      expect(refused.body["paths"]).toEqual(["criteria.correct-answers"]);
+      expect(readFileSync(gradersPath, "utf8")).toBe(stored);
+    }
+    // Each refused request's receipt, written before its handler ran, settles rejected.
+    expect(receiptsOf(h.dir, "legacy.graderWrite")).toEqual(bodies.map(() => "rejected/forbidden"));
+  });
+
   test("a stored graders file that does not parse keeps its protected criteria the owner's", async () => {
     const h = await home();
     const maintainer = await h.member("maintainer");
@@ -1374,6 +1448,35 @@ describe("a baseline pin that changes a protected criterion", () => {
       protectedChange: true,
       by: h.ownerId,
     });
+  });
+
+  test("a service credential holding the security edit permission never pins over a protected criterion, even with the typed name", async () => {
+    const h = await home();
+    const service = await h.service(BAR_PERMISSIONS);
+    const evalsDir = seedIndex(h, [
+      [OLD, "d1"],
+      [NEW, "d2"],
+    ]);
+    const route = `/api/h/${h.id}/evals/baseline`;
+    expect((await call(h, h.owner, "POST", route, { runId: OLD })).status).toBe(200);
+    const pins = pinsOf(evalsDir);
+    for (const body of [{ runId: NEW }, { runId: NEW, confirmName: "escalation-fixture" }]) {
+      const refused = await call(h, service.headers, "POST", route, body);
+      expect(refused.status).toBe(403);
+      expect([refused.body["code"], refused.body["reason"], refused.body["needs"]]).toEqual([
+        "forbidden",
+        "permission",
+        "h.spec.edit.security",
+      ]);
+      expect(refused.body["error"]).toBe("This token cannot do that.");
+      expect(pinsOf(evalsDir)).toBe(pins);
+    }
+    // The owner's pin, then each refused request's receipt, written before its handler ran.
+    expect(receiptsOf(h.dir, "legacy.pinBaseline")).toEqual([
+      "succeeded/-",
+      "rejected/forbidden",
+      "rejected/forbidden",
+    ]);
   });
 
   test("a pin that changes no protected criterion needs only the quality permission", async () => {

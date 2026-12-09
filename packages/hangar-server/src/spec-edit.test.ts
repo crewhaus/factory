@@ -1992,6 +1992,55 @@ describe("builders", () => {
     }
   });
 
+  test("graders: a value the env scrubber hid is never written back as its placeholder, in either form", async () => {
+    const t = boot();
+    try {
+      const dir = specHarness(t, "graders-scrubbed");
+      const gradersPath = join(dir, "eval", "graders.yaml");
+      mkdirSync(join(dir, "eval"), { recursive: true });
+      writeFileSync(join(dir, ".env"), "SUPPORT_LINE=AcmeSupportLine42\n");
+      const stored =
+        "graders:\n  - name: cites\n    type: contains\n    substring: http\ncriteria:\n  - id: cites-sources\n    description: Mentions AcmeSupportLine42 in every reply\n    measured_by: [cites]\n";
+      writeFileSync(gradersPath, stored);
+      const id = await register(t, dir);
+
+      // The editor pane is served scrubbed: the value shows as its variable's name.
+      const read = await t.api(`/api/h/${id}/builders/graders`);
+      const pane = String(read.body["yaml"]);
+      expect(pane).not.toContain("AcmeSupportLine42");
+      expect(pane).toContain("Mentions «SUPPORT_LINE» in every reply");
+
+      const structured = await t.api(
+        `/api/h/${id}/builders/graders`,
+        post({
+          edits: [
+            {
+              op: "setText",
+              id: "cites-sources",
+              field: "description",
+              value: "Mentions «SUPPORT_LINE» in every reply, politely",
+            },
+          ],
+          expectedRev: read.body["hash"],
+        }),
+      );
+      expect(structured.status).toBe(409);
+      expect(String(structured.body["error"])).toContain("masked span («SUPPORT_LINE»)");
+      expect(String(structured.body["error"])).toContain(CRITERIA_APPLY_VERB);
+      expect(readFileSync(gradersPath, "utf8")).toBe(stored);
+
+      const whole = await t.api(
+        `/api/h/${id}/builders/graders`,
+        post({ yaml: pane, expectedRev: read.body["hash"] }),
+      );
+      expect(whole.status).toBe(409);
+      expect(String(whole.body["error"])).toContain("masked span («SUPPORT_LINE»)");
+      expect(readFileSync(gradersPath, "utf8")).toBe(stored);
+    } finally {
+      await t.stop();
+    }
+  });
+
   test("graders: a structured edit to a file larger than Home reads names the command that can make it", async () => {
     const t = boot();
     try {

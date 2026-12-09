@@ -335,6 +335,7 @@ describe("the server's twins, by import", () => {
     const PEOPLE = {
       psn: mintId("psn"),
       pcl: mintId("pcl"),
+      pgr: mintId("pgr"),
       kind: "audience",
       area: "communication",
     };

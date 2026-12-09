@@ -20,11 +20,14 @@
  * response says so instead of silently reading the default.
  */
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { SESSION_ID_PATTERN } from "@crewhaus/control-contract";
+import { readTouchedSessions, touchedUndetermined } from "@crewhaus/control-records";
 import { containedSessionRoot, resolveHarnessSessionRoot } from "@crewhaus/session-store";
 import { maskCredentialTokens } from "@crewhaus/spec-patch";
 import { MAX_RAW_LINES, SESSION_ID_RE, SESSION_JSON_RE } from "./constants";
 import { readHarnessEnvFiles } from "./env-file";
+import { realOr } from "./harness-paths";
 import { readJsonCapped, readJsonlCapped } from "./jsonl";
 import { maskDeep } from "./mask";
 import { resolveContained } from "./safety";
@@ -96,11 +99,15 @@ export type SessionRow = {
   readonly lastTurnIndex: number;
   readonly ageDays: number;
   readonly evicted: false;
+  /** Set on a conversation that used private profile notes: its name and model are left out. */
+  readonly withheld?: "people";
 };
 
 export type EvictedSessionRow = {
   readonly id: string;
   readonly evicted: true;
+  /** Set on a conversation that used private profile notes: its summary is left out. */
+  readonly withheld?: "people";
   /** The durable sessions-index summary, passed through tolerantly. */
   readonly summary: Record<string, unknown>;
   readonly summarizedAt: string;
@@ -112,6 +119,106 @@ export type SessionListing = {
   /** Why the list is empty when the sessions folder is unreachable; null otherwise. */
   readonly note: string | null;
 };
+
+/** What a legacy route answers for a conversation that used private profile notes. */
+export const PEOPLE_WITHHELD_MESSAGE =
+  "This conversation used private profile notes. It can't be shown here yet.";
+
+/** What a legacy route answers when which conversations used profile notes can't be told. */
+export const PEOPLE_UNDETERMINED_MESSAGE =
+  "This conversation may have used private profile notes, and that couldn't be checked. It can't be shown here yet.";
+
+/** The listing's note when which conversations used profile notes can't be told. */
+export const PEOPLE_UNDETERMINED_NOTE =
+  "Which conversations used private profile notes couldn't be checked, so each is shown by id, times and counts only.";
+
+/**
+ * Which of a harness's conversations used private profile notes. `undetermined` when the
+ * records could not all be read: then every conversation counts as one that did.
+ */
+export type PeopleTouchedRead = {
+  readonly touched: ReadonlySet<string>;
+  readonly undetermined: boolean;
+};
+
+/** Read the one touched rule for a harness whose sessions live at `sessionRoot`. Never writes. */
+export function peopleTouchedIn(harnessDir: string, sessionRoot: string): PeopleTouchedRead {
+  const read = readTouchedSessions(harnessDir, { sessionRoot });
+  return { touched: new Set(read.sessions), undetermined: touchedUndetermined(read) };
+}
+
+/** Whether a conversation is kept from the legacy routes. Could not tell is withheld. */
+export function peopleWithheld(read: PeopleTouchedRead, id: string): boolean {
+  return read.undetermined || read.touched.has(id);
+}
+
+/** The 403 message for a withheld conversation. */
+export function peopleWithheldMessage(read: PeopleTouchedRead): string {
+  return read.undetermined ? PEOPLE_UNDETERMINED_MESSAGE : PEOPLE_WITHHELD_MESSAGE;
+}
+
+const SESSION_FILE_RE = new RegExp(`^(${SESSION_ID_PATTERN})(?:\\.|$)`);
+
+/**
+ * The conversation a harness file belongs to, when it is one of its session files (a log,
+ * or anything else named for it, in the session root or the sessions index), else
+ * undefined. `real` is the file's real path.
+ */
+export function sessionOfFile(harnessDir: string, real: string): string | undefined {
+  const reach = reachableSessionRoot(harnessDir);
+  const roots = [
+    ...(reach.reachable ? [reach.root] : []),
+    join(harnessDir, ".crewhaus", "sessions-index"),
+  ];
+  for (const root of roots) {
+    const rel = relative(realOr(root), real);
+    if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) continue;
+    const first = rel.split(sep)[0] ?? "";
+    const match = SESSION_FILE_RE.exec(first);
+    if (match !== null) return match[1];
+  }
+  return undefined;
+}
+
+/**
+ * The listing with every withheld conversation kept to fields no conversation's content
+ * shaped: its id, times and counts. Its name, model and summary are left out, and it
+ * carries `withheld: "people"`. When the records can't be read, every conversation is
+ * withheld and the note says why.
+ */
+export function withPeopleWithheld(
+  listing: SessionListing,
+  read: PeopleTouchedRead,
+): SessionListing {
+  if (!read.undetermined && read.touched.size === 0) return listing;
+  return {
+    ...listing,
+    ...(read.undetermined ? { note: PEOPLE_UNDETERMINED_NOTE } : {}),
+    sessions: listing.sessions.map((row) => {
+      if (!peopleWithheld(read, row.id)) return row;
+      if (row.evicted) {
+        return {
+          id: row.id,
+          evicted: true,
+          summary: {},
+          summarizedAt: row.summarizedAt,
+          withheld: "people",
+        };
+      }
+      return {
+        id: row.id,
+        name: "",
+        model: "",
+        target: row.target,
+        updatedAt: row.updatedAt,
+        lastTurnIndex: row.lastTurnIndex,
+        ageDays: row.ageDays,
+        evicted: false,
+        withheld: "people",
+      };
+    }),
+  };
+}
 
 function listDirSafe(dir: string): string[] {
   try {

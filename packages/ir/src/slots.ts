@@ -20,8 +20,10 @@
  *
  * Two kinds need care from a consumer:
  *   - `federation` names a remote peer (`sub_agents.<name>.federation.url`),
- *     not a model: its `model` is the peer's URL. A consumer that prices,
- *     resolves or keys a slot's model string skips it.
+ *     not a model: its `model` is the peer's address in display form (origin
+ *     and path, never credentials, query or fragment). A consumer that prices,
+ *     resolves or keys a slot's model string skips it; one that needs the
+ *     peer's real host reads {@link dataPathManifest}.
  *   - a consumer-defaulted model (the justification judge's, when
  *     `security.justification.judge: claude` names no model) is listed with
  *     the model the consumer runs, so the list is what the harness calls.
@@ -29,6 +31,7 @@
  * Pure and IR-only: no `node:` import, no filesystem, no pricing table, no
  * clock.
  */
+import { type FenceEndpoint, hostOfUrl, isLoopbackHost } from "@crewhaus/run-context/hosts";
 import type {
   IrModelPool,
   IrModelProfile,
@@ -68,7 +71,7 @@ export type EnumeratedModelSlot = {
   readonly label: string;
   /**
    * The resolved model string sitting in the slot; for a `federation` slot,
-   * the peer's URL.
+   * the peer's address in display form ({@link federationDisplayForm}).
    */
   readonly model: string;
   readonly kind: ModelSlotKind;
@@ -295,9 +298,10 @@ export function enumerateModelSlots(ir: IrNode): EnumeratedModelSlot[] {
       });
     });
     if (sa.federation !== undefined) {
+      const label = `${base}.federation.url`;
       push({
-        label: `${base}.federation.url`,
-        model: sa.federation.url,
+        label,
+        model: federationDisplayForm(sa.federation.url) ?? label,
         kind: "federation",
         swappable: false,
       });
@@ -476,7 +480,7 @@ export function enumerateModelSlots(ir: IrNode): EnumeratedModelSlot[] {
  * The `doctor --models` / `model-scan` view of the walk: the primary agent
  * model (when the shape has one) plus every OTHER model slot as an aux
  * entry, matching `buildModelChecks`'s `{slot, model}` contract. A
- * `federation` slot is left out: its value is a peer's URL.
+ * `federation` slot is left out: its value is a peer's address.
  */
 export function auxModelsFor(
   slots: ReadonlyArray<EnumeratedModelSlot>,
@@ -493,4 +497,223 @@ export function primarySlot(
   slots: ReadonlyArray<EnumeratedModelSlot>,
 ): EnumeratedModelSlot | undefined {
   return slots.find((s) => s.kind === "primary");
+}
+
+/**
+ * A federated peer's address as surfaces show it: origin and path, with no
+ * user name, password, query or fragment. `undefined` when it does not parse
+ * as a URL (the slot then shows its label).
+ */
+export function federationDisplayForm(url: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+  parsed.username = "";
+  parsed.password = "";
+  parsed.search = "";
+  parsed.hash = "";
+  // A bare origin shows as itself; an opaque URL (`mailto:`) has no origin to show.
+  if (parsed.origin === "null") return undefined;
+  return parsed.pathname === "/" ? parsed.origin : `${parsed.origin}${parsed.pathname}`;
+}
+
+/** What one data-path entry carries out of the harness. */
+export type DataPathKind =
+  /** A model the conversation's context is sent to. */
+  | "model"
+  /** An embedding service recall sends text to. */
+  | "embedder"
+  /** A federated peer a sub-agent's turns go to. */
+  | "federation"
+  /** The OpenTelemetry endpoint traces are exported to. */
+  | "otel"
+  /** An MCP server or the Thredz service: reached only through a tool call. */
+  | "tool";
+
+/** One place a harness sends data, as a locality fence reads it. */
+export type DataPathEntry = FenceEndpoint & {
+  readonly kind: DataPathKind;
+  /** Where in the spec it comes from (`agent.model`, `mcp_servers.search`, …). */
+  readonly label: string;
+  /** `loopback` only when the host is known to be this computer. */
+  readonly locality: "loopback" | "remote";
+};
+
+/** Every place a harness sends data, from its IR alone. */
+export type DataPathManifest = {
+  readonly entries: readonly DataPathEntry[];
+};
+
+/** A provider's own fixed host, for the providers that have one. */
+const FIXED_MODEL_HOSTS: Readonly<Record<string, string>> = {
+  anthropic: "api.anthropic.com",
+  openai: "api.openai.com",
+  gemini: "generativelanguage.googleapis.com",
+  vertex: "aiplatform.googleapis.com",
+};
+
+/** The default `local/<model>` server (model-router `LOCAL_DEFAULT_BASE_URL`). */
+const LOCAL_DEFAULT_HOST = "localhost";
+
+function entryOf(
+  kind: DataPathKind,
+  label: string,
+  provider: string,
+  host: string | undefined,
+  fixed: boolean,
+): DataPathEntry {
+  return {
+    kind,
+    label,
+    provider,
+    ...(host !== undefined ? { host } : {}),
+    ...(fixed ? { fixed: true } : {}),
+    locality: host !== undefined && isLoopbackHost(host) ? "loopback" : "remote",
+  };
+}
+
+/**
+ * Where a model string's requests go, read from its prefix grammar alone (the
+ * router's `parseModelString`; a test pins the two together). An environment
+ * override of a provider's base URL is the run-time check's to read.
+ */
+export function modelDataPath(model: string, label: string): DataPathEntry {
+  if (model.startsWith("local/")) {
+    const rest = model.slice("local/".length);
+    const at = rest.indexOf("@");
+    const host = at === -1 ? LOCAL_DEFAULT_HOST : hostOfUrl(rest.slice(at + 1));
+    return entryOf("model", label, "local", host, false);
+  }
+  if (model.startsWith("azure/")) return entryOf("model", label, "azure", undefined, false);
+  if (model.startsWith("vertex/")) {
+    return entryOf("model", label, "vertex", FIXED_MODEL_HOSTS["vertex"], true);
+  }
+  // Bedrock's endpoint can come from the AWS shared config as well as the
+  // environment, so no host is known from the spec alone.
+  if (model.startsWith("bedrock/")) return entryOf("model", label, "bedrock", undefined, false);
+  if (model.startsWith("claude-")) {
+    return entryOf("model", label, "anthropic", FIXED_MODEL_HOSTS["anthropic"], true);
+  }
+  const slash = model.indexOf("/");
+  const provider = slash > 0 ? model.slice(0, slash) : model;
+  // A named provider with its own endpoint (`openai/`, `gemini/`, or a named
+  // compatible host such as `groq/`): its name is what a fence lists.
+  return entryOf("model", label, provider, FIXED_MODEL_HOSTS[provider], true);
+}
+
+/** The fixed hosts of the embedding providers (`@crewhaus/embedder`). */
+const FIXED_EMBEDDER_HOSTS: Readonly<Record<string, string>> = {
+  openai: "api.openai.com",
+  voyage: "api.voyageai.com",
+  cohere: "api.cohere.ai",
+  gemini: "generativelanguage.googleapis.com",
+};
+
+function embedderDataPath(spec: string, label: string): DataPathEntry {
+  if (spec.startsWith("mock/")) return entryOf("embedder", label, "mock", "localhost", false);
+  if (spec.startsWith("local/")) {
+    const rest = spec.slice("local/".length);
+    const at = rest.lastIndexOf("@");
+    return entryOf(
+      "embedder",
+      label,
+      "local",
+      at === -1 ? undefined : hostOfUrl(rest.slice(at + 1)),
+      false,
+    );
+  }
+  const slash = spec.indexOf("/");
+  const provider = slash > 0 ? spec.slice(0, slash) : spec;
+  const host = FIXED_EMBEDDER_HOSTS[provider];
+  return entryOf("embedder", label, provider, host, host !== undefined);
+}
+
+/**
+ * Every place a harness sends data, read from its IR: each model slot (from
+ * {@link enumerateModelSlots}) with its provider and locality, every embedder,
+ * each federated peer (its host read from `sub_agents.<name>.federation.url`
+ * in the IR, never from the walk's display form), the OpenTelemetry endpoint,
+ * and every MCP server and the Thredz service. Pure: no environment, no name
+ * resolution. A model string or URL that cannot be read leaves no host, so it
+ * counts as remote.
+ */
+export function dataPathManifest(ir: IrNode): DataPathManifest {
+  const entries: DataPathEntry[] = [];
+  for (const slot of enumerateModelSlots(ir)) {
+    if (slot.kind === "federation") continue;
+    entries.push(modelDataPath(slot.model, slot.label));
+  }
+  const peers = (sa: IrSubAgentDefinition, prefix: string): void => {
+    if (sa.federation === undefined) return;
+    entries.push(
+      entryOf(
+        "federation",
+        `${prefix}sub_agents.${sa.name}.federation.url`,
+        "federation",
+        hostOfUrl(sa.federation.url),
+        false,
+      ),
+    );
+  };
+  const aux = ir as {
+    readonly subAgents?: ReadonlyArray<IrSubAgentDefinition>;
+    readonly roles?: ReadonlyArray<{ readonly subAgents: ReadonlyArray<IrSubAgentDefinition> }>;
+    readonly memory?: {
+      readonly embedder?: string;
+      readonly wiki?: { readonly embedder?: string };
+    };
+    readonly knowledge?: { readonly embedder?: string };
+    readonly observability?: { readonly otel?: { readonly endpoint?: string } };
+    readonly mcp_servers?: Readonly<
+      Record<string, { readonly transport?: string; readonly url?: string }>
+    >;
+    readonly thredz?: { readonly baseUrl?: string };
+  };
+  for (const sa of aux.subAgents ?? []) peers(sa, "");
+  (aux.roles ?? []).forEach((role, i) => {
+    for (const sa of role.subAgents) peers(sa, `roles[${i}].`);
+  });
+  if (aux.memory?.embedder !== undefined) {
+    entries.push(embedderDataPath(aux.memory.embedder, "memory.embedder"));
+  }
+  if (aux.memory?.wiki?.embedder !== undefined) {
+    entries.push(embedderDataPath(aux.memory.wiki.embedder, "memory.wiki.embedder"));
+  }
+  if (aux.knowledge?.embedder !== undefined) {
+    entries.push(embedderDataPath(aux.knowledge.embedder, "knowledge.embedder"));
+  }
+  const otel = aux.observability?.otel;
+  if (otel !== undefined) {
+    const endpoint = otel.endpoint;
+    entries.push(
+      entryOf(
+        "otel",
+        "observability.otel.endpoint",
+        "otel",
+        endpoint !== undefined ? hostOfUrl(endpoint) : undefined,
+        false,
+      ),
+    );
+  }
+  for (const [name, server] of Object.entries(aux.mcp_servers ?? {})) {
+    const host =
+      server.transport === "sse" && server.url !== undefined ? hostOfUrl(server.url) : undefined;
+    entries.push(entryOf("tool", `mcp_servers.${name}`, `mcp:${name}`, host, false));
+  }
+  if (aux.thredz !== undefined) {
+    const base = aux.thredz.baseUrl;
+    entries.push(
+      entryOf(
+        "tool",
+        "thredz",
+        "thredz",
+        base !== undefined ? hostOfUrl(base) : undefined,
+        base === undefined,
+      ),
+    );
+  }
+  return { entries };
 }
