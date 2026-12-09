@@ -180,3 +180,10 @@ spec file named other than `crewhaus.yaml` also carries those files in `decision
 approvals literal prints them. Moved: the cli spec's `agent.ts` in `authority.present.digests.json` and its
 lowered rules and `ask` list in `authority.present.ir.json`. The corpus declares no exam, MCP server or spec
 name, so `setupFiles` moves no pin; the nine shapes' agreement pins and every other digest stay as they were.
+
+**What judges a delegated merge is protected.** A ceiling's `merge.protectedPaths` lists, after the built-in
+paths, the files that define how each check runs (by its program, and the runner configuration whenever
+`held_out_checks` is set), then every path a check's words select, each with its `/**` form and the two
+forms that match any path holding the word, and a make target's own name, then the spec's own.
+`delegation-merge.present.ir.json` moves with them. No emitter reads the ceiling, so no emitted byte or digest
+moves.

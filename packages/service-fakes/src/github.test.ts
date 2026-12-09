@@ -438,6 +438,29 @@ describe("a merge through the API, as a delegated merge makes it", () => {
     return { head };
   }
 
+  test("a pull request's files are listed by their names as written, in UTF-8", async () => {
+    const fake = start({ repos: ["acme/widgets"] });
+    fake.writeOnBranch("acme/widgets", "main", { "a.txt": "a\n" }, "base");
+    fake.writeOnBranch(
+      "acme/widgets",
+      "b",
+      { "crewhauſ.yaml": "x\n", "tab\tname.txt": "t\n" },
+      "change",
+      "main",
+    );
+    const created = await api(fake, "POST", "/repos/acme/widgets/pulls", {
+      title: "Add names",
+      head: "b",
+      base: "main",
+    });
+    expect(created.status).toBe(201);
+    const files = await api(fake, "GET", "/repos/acme/widgets/pulls/1/files");
+    expect(await files.json()).toEqual([
+      { filename: "crewhauſ.yaml", additions: 1, deletions: 0 },
+      { filename: "tab\tname.txt", additions: 1, deletions: 0 },
+    ]);
+  }, 20_000); // several real git children
+
   test("a squash writes one real commit on the base, with the head's tree, and records it", async () => {
     const fake = start({ repos: ["acme/widgets"] });
     const { head } = await opened(fake);

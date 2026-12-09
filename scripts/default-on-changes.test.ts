@@ -7970,3 +7970,28 @@ describe("the release notes name where a run's people mark decides what Home ser
     expect(bullet).toContain("treated as people-marked");
   });
 });
+
+describe("the release notes name what a delegated merge protects", () => {
+  const bulletFor = (needle: string): string =>
+    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+
+  test("a merge ceiling protects what judges a merge, in every spelling, and a bullet says so", async () => {
+    const { protectedPathMatches } = await import("../packages/ir/src/index");
+    const yaml = `${ABSENT_CORPUS.cli}tools: [workspaceOpen]\nrepositories:\n  app:\n    host: github\n    repo: acme/app\n    pull_requests:\n      draft: false\npermissions:\n  delegation:\n    merge:\n      repositories: [app]\n      held_out_checks: [[bun, test, tests/holdout]]\n`;
+    const ir = lower(parseSpec(yaml)) as unknown as {
+      permissions: { delegation: { merge: { protectedPaths: string[] } } };
+    };
+    const paths = ir.permissions.delegation.merge.protectedPaths;
+    expect(paths).toContain("tests/holdout/**");
+    expect(paths).toContain("package.json");
+    expect(paths).toContain("bunfig.toml");
+    expect(protectedPathMatches(".crewhaus/**", ".crewhauſ/settings.json")).toBe(true);
+    const bullet = bulletFor("A delegated merge never changes what judges it");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("`package.json`");
+    expect(bullet).toContain("case-insensitive");
+  });
+});

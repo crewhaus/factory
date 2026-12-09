@@ -1,3 +1,4 @@
+import { BUILTIN_PROTECTED_PATHS, judgePathsOf } from "@crewhaus/ir/delegation";
 import { z } from "zod";
 import type { Spec } from "../index";
 import type { SpecAddIssue } from "./delta-090";
@@ -149,7 +150,9 @@ function mergeOf(data: Spec): MergeMember | undefined {
  * The cross-field checks of `permissions.delegation.merge`: each repository it names is a
  * declared binding on a code host, whose pull requests open ready for review, and its
  * limits are within that binding's. Held-out checks run under each binding's own
- * `check_timeout`, so they have no timeout of their own.
+ * `check_timeout`, so they have no timeout of their own. A held-out check whose program Home
+ * cannot tell the definition files of (`judgePathsOf`) needs `protected_paths` to name
+ * them: the owner names them, and this check only sees that a glob of their own is there.
  */
 export function delegationIssues(data: Spec, custom: SpecAddIssue): void {
   const merge = mergeOf(data);
@@ -210,4 +213,16 @@ export function delegationIssues(data: Spec, custom: SpecAddIssue): void {
       );
     }
   });
+  const heldOut = merge.held_out_checks ?? [];
+  const ownPaths = (merge.protected_paths ?? []).some(
+    (glob) => !BUILTIN_PROTECTED_PATHS.includes(glob),
+  );
+  if (!ownPaths) {
+    for (const i of judgePathsOf({ checks: [], heldOut }).unknown) {
+      custom(
+        [...at, "held_out_checks", i],
+        `permissions.delegation.merge.held_out_checks[${i}] runs ${heldOut[i]?.[0] ?? ""}, and Home cannot tell which files define it. List them in permissions.delegation.merge.protected_paths, or run the check through make, just, a package script, pytest, cargo or go.`,
+      );
+    }
+  }
 }
