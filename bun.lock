@@ -825,6 +825,7 @@
         "@crewhaus/tool-fetch": "workspace:*",
         "@crewhaus/tool-project": "workspace:*",
         "@crewhaus/tool-safety": "workspace:*",
+        "@crewhaus/tool-work": "workspace:*",
         "yaml": "^2.6.0",
         "zod": "^3.23.8",
       },

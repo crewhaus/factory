@@ -13,8 +13,10 @@
  * Nothing here is imported by an emitter or a compiled harness bundle.
  */
 export * from "./agreement";
+export * from "./agreement-revisions";
 export * from "./catalog";
 export * from "./claims";
+export * from "./generation";
 export * from "./model";
 export * from "./reflect";
 export * from "./release";

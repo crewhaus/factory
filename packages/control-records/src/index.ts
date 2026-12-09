@@ -219,6 +219,11 @@ export {
 } from "./process-start";
 export { type RunnableMode, type RunnableVerdict, assertRunnable } from "./runnable";
 export {
+  type AgreementRevisionRow,
+  agreementRevisionsFileOf,
+  appendAgreementRevision,
+} from "./agreement-revisions";
+export {
   type DeploymentsRead,
   type HarnessIdentity,
   type HarnessIdentityRead,

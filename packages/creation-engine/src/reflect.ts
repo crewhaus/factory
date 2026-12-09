@@ -182,7 +182,10 @@ export function questionMapping(outcome: OutcomeId): Readonly<Record<string, rea
 }
 
 /** The fixed questionnaire, ranked, and the deterministic claims: what a session uses with reflection off. */
-function deterministic(inputs: ReflectInputs, reason: string): ReflectResult {
+export function questionnaireResult(
+  inputs: ReflectInputs,
+  reason: string,
+): Extract<ReflectResult, { kind: "questionnaire" }> {
   const excluded = new Set(inputs.excluded ?? []);
   const excerpts = inputs.excerpts.filter((e) => !excluded.has(e.ref));
   const outcome = outcomeOf(inputs.outcome);
@@ -222,7 +225,7 @@ export function costText(costUsdMicros: number | null): string {
 export async function reflect(inputs: ReflectInputs, opts: ReflectOptions): Promise<ReflectResult> {
   const released = opts.released ?? REFLECTION_RELEASED;
   if (!released) {
-    return deterministic(inputs, "Reflection is not turned on in this release.");
+    return questionnaireResult(inputs, "Reflection is not turned on in this release.");
   }
   const classify = opts.classify ?? ((text, o) => classifyBoundary(text, o));
   for (const [field, value] of Object.entries(inputs.answers)) {
@@ -265,7 +268,7 @@ export async function reflect(inputs: ReflectInputs, opts: ReflectOptions): Prom
   const checked = REFLECTION_REPLY.safeParse(parsed);
   if (!checked.success) {
     // The call was made and paid for; its answer is not used.
-    return deterministic(
+    return questionnaireResult(
       inputs,
       "The model's answer was not in the expected form, so it was not used.",
     );

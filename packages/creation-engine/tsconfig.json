@@ -82,6 +82,9 @@
     },
     {
       "path": "../tool-safety"
+    },
+    {
+      "path": "../tool-work"
     }
   ],
   "include": ["src/**/*"]

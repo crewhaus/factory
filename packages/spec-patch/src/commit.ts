@@ -69,6 +69,7 @@ export const WRITER_IDS = Object.freeze([
   "home.watchme",
   "home.builder",
   "home.wizard",
+  "home.creation",
   "cli.lint",
   "cli.optimize",
   "cli.flywheel",
@@ -77,6 +78,7 @@ export const WRITER_IDS = Object.freeze([
   "cli.upgrade",
   "cli.doctor",
   "cli.init",
+  "cli.spec",
   "optimizer",
   "tool.SpecPatchApply",
   "tool.DoctorFix",
@@ -198,6 +200,12 @@ export type PostCommitEvent = {
   readonly fromRev: string;
   readonly toRev: string;
   readonly paths: ReadonlyArray<string>;
+  /**
+   * The settings that changed, one level deeper than `paths` where both sides hold a
+   * mapping there (`agent.tools`, `agent.instructions`), else the top-level key. Names only,
+   * never a value; handed to hooks, never written.
+   */
+  readonly fields?: ReadonlyArray<string>;
   readonly writer: WriterId;
   readonly actor: ActorRef;
 };
@@ -462,6 +470,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /** The top-level keys whose values differ between two texts. */
+function touchedFields(before: string | undefined, after: string): string[] {
+  const a = rawParse(before);
+  const b = rawParse(after);
+  const left = isPlainObject(a) ? a : {};
+  const right = isPlainObject(b) ? b : {};
+  const out: string[] = [];
+  for (const key of touchedTopLevel(before, after)) {
+    const l = left[key];
+    const r = right[key];
+    if (!isPlainObject(l) || !isPlainObject(r)) {
+      out.push(key);
+      continue;
+    }
+    const subs = new Set([...Object.keys(l), ...Object.keys(r)]);
+    for (const sub of subs) {
+      if (!Bun.deepEquals(l[sub], r[sub], true)) out.push(`${key}.${sub}`);
+    }
+  }
+  return out.sort();
+}
+
 function touchedTopLevel(before: string | undefined, after: string): string[] {
   const a = rawParse(before);
   const b = rawParse(after);
@@ -807,6 +836,7 @@ export async function commitSpec(
           fromRev: currentRev,
           toRev,
           paths,
+          fields: touchedFields(currentText, ready.yaml),
           writer: opts.writer,
           actor,
         },

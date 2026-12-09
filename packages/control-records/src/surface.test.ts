@@ -52,7 +52,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan really reads the sources", () => {
-    expect(SOURCES.length).toBe(31);
+    expect(SOURCES.length).toBe(32);
     expect(imports.length).toBeGreaterThan(40);
     expect(imports.some((i) => i.path === "node:fs")).toBe(true);
     expect(imports.some((i) => i.path === "@crewhaus/tool-safety/fs")).toBe(true);
@@ -121,6 +121,8 @@ describe("what the package exports", () => {
       [
         "ACTION_DECISION_TTL_MS",
         "CACHE_INDEX_DIR",
+        "agreementRevisionsFileOf",
+        "appendAgreementRevision",
         "CHUNK_BYTES",
         "DEPLOY_QUORUM_TTL_MS",
         "attentionActionsLedger",
