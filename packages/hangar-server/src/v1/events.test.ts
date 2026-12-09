@@ -71,7 +71,15 @@ afterAll(async () => {
   await home?.t.stop();
 });
 
-afterEach(() => _setRollBytesForTest(undefined));
+/** Every event stream a test opened: each is closed after its test, passed or failed. */
+const openFeeds = new Set<Feed>();
+
+afterEach(async () => {
+  _setRollBytesForTest(undefined);
+  const feeds = [...openFeeds];
+  openFeeds.clear();
+  await Promise.all(feeds.map((feed) => feed.close()));
+});
 
 /** The sealer of one stream, under the test Home's key: what a test opens a frame id with. */
 async function sealerOf(aad: string): Promise<CursorSealer> {
@@ -136,7 +144,7 @@ async function open(
   const reader = (res.body as ReadableStream<Uint8Array>).getReader();
   const decoder = new TextDecoder();
   let pending: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
-  return {
+  const feed: Feed = {
     status: res.status,
     frames: () => parse(text),
     ended: () => ended,
@@ -165,6 +173,8 @@ async function open(
       await reader.cancel().catch(() => undefined);
     },
   };
+  openFeeds.add(feed);
+  return feed;
 }
 
 const events = (frames: Frame[]) => frames.map((f) => f.event);
