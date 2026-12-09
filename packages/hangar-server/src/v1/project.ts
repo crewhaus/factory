@@ -55,13 +55,17 @@ import { refusalError } from "./work-shared";
 
 const LIST_CAP = 200;
 
-/** The head's ports: discovery, syncing and exclusion over this harness's own records. */
-function portsFor(dir: string): ProjectPorts {
+/**
+ * The head's ports: discovery, syncing and exclusion over this harness's own records. Home's
+ * own root decides whether a binding's connection still stands, never the harness's files.
+ */
+function portsFor(dir: string, hangarRoot: string): ProjectPorts {
   const env = () => loadEnvChain(dir).vars;
   return {
     sync: async (head, name, cmd) => {
       const answer = await syncBinding(head.harnessDir, name, {
         env: env(),
+        hangarRoot,
         actor: { by: "sys:home", via: "home", role: "system" },
         cmd,
       });
@@ -70,6 +74,7 @@ function portsFor(dir: string): ProjectPorts {
     discover: async (head, opts) => {
       const answer = await discoverProject(head.harnessDir, {
         env: env(),
+        hangarRoot,
         actor: { by: opts.by, cmd: opts.cmd },
         issues: opts.issues,
       });
@@ -259,7 +264,11 @@ const connectionsBind: V1Handler = async (ctx) => {
 const connectionsUnbind: V1Handler = async (ctx) => {
   const h = onHarness(ctx);
   return receipted(ctx, h, () =>
-    projectCommands(portsFor(h.dir)).unbind(headFor(ctx, h.entry, h.dir), ctx.params["name"] ?? ""),
+    projectCommands(portsFor(h.dir, ctx.deps.hangarRoot)).unbind(
+      headFor(ctx, h.entry, h.dir),
+      ctx.params["name"] ?? "",
+      ctx.deps.hangarRoot,
+    ),
   );
 };
 
@@ -283,7 +292,7 @@ function connectionsGrantOf(granted: boolean): V1Handler {
 const connectionsSync: V1Handler = async (ctx) => {
   const h = onHarness(ctx);
   return receipted(ctx, h, () =>
-    projectCommands(portsFor(h.dir)).sync(
+    projectCommands(portsFor(h.dir, ctx.deps.hangarRoot)).sync(
       homeOf(ctx),
       headFor(ctx, h.entry, h.dir),
       ctx.params["name"] ?? "",
@@ -299,7 +308,10 @@ const projectDiscover: V1Handler = async (ctx) => {
   const h = onHarness(ctx);
   const issues = (ctx.body as { issues?: readonly string[] }).issues;
   return receipted(ctx, h, () =>
-    projectCommands(portsFor(h.dir)).discover(headFor(ctx, h.entry, h.dir), issues),
+    projectCommands(portsFor(h.dir, ctx.deps.hangarRoot)).discover(
+      headFor(ctx, h.entry, h.dir),
+      issues,
+    ),
   );
 };
 
@@ -307,7 +319,7 @@ const projectExclude: V1Handler = async (ctx) => {
   const h = onHarness(ctx);
   const excluded = (ctx.body as { excluded?: boolean }).excluded === true;
   return receipted(ctx, h, () =>
-    projectCommands(portsFor(h.dir)).exclude(
+    projectCommands(portsFor(h.dir, ctx.deps.hangarRoot)).exclude(
       headFor(ctx, h.entry, h.dir),
       ctx.params["src"] ?? "",
       excluded,

@@ -1,3 +1,8 @@
+/**
+ * What a versioned-API handler is handed: the operation it serves, its parsed params,
+ * query and body, the caller's authority (`RequestAccess`), and Home's own parts. A
+ * handler answers a body and a status; the router masks every answer at its one exit.
+ */
 import type { DeviceRequests } from "@crewhaus/access-control";
 import type { OperationRow, ReceiptVia } from "@crewhaus/control-contract";
 import type { LeaseProbe } from "@crewhaus/control-records";
@@ -9,11 +14,6 @@ import type { Caller, HomeAccess, RequestAccess } from "../access";
 import type { TextScrubber } from "../mask";
 import type { ThredzTasksRead } from "../thredz";
 import type { StreamSourceDecl } from "./event-map";
-/**
- * What a versioned-API handler is handed: the operation it serves, its parsed params,
- * query and body, the caller's authority (`RequestAccess`), and Home's own parts. A
- * handler answers a body and a status; the router masks every answer at its one exit.
- */
 import type { GithubDeps } from "./github";
 import type { StreamPlan, StreamTimings } from "./stream";
 

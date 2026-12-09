@@ -382,6 +382,7 @@ export {
   WHY_ACTION_RE,
 } from "./areas/inspection.js";
 export {
+  CONNECTION_API_ORIGIN_RE,
   CONNECTION_BINDING_RE,
   ISO_WEEK_RE,
   REPO_SLUG_RE,

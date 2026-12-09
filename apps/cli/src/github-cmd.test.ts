@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runGithubCommand } from "./github-cmd";
 
@@ -17,20 +18,37 @@ function env(extra: Record<string, string> = {}) {
 }
 
 describe("crewhaus github", () => {
-  test("status on a Home with no app says how to connect one", async () => {
+  test("status on a Home with no app says why, and names no verb that cannot connect it", async () => {
     const out = await runGithubCommand(["status"], { env: env() });
     expect(out.exitCode).toBe(0);
-    expect(out.lines.join("\n")).toContain("crewhaus github connect");
+    expect(out.lines.join("\n")).toContain("GitHub is not connected");
+    expect(out.lines.join("\n")).not.toContain("crewhaus github connect");
     const json = await runGithubCommand(["status", "--json"], { env: env() });
     expect(JSON.parse(json.lines[0] ?? "{}")).toEqual({ apps: [] });
   });
 
-  test("connect and install point to Home's own pages", async () => {
+  test("connect and install say this version has no page for them, and exit unsupported", async () => {
     for (const verb of ["connect", "install"]) {
       const out = await runGithubCommand([verb], { env: env() });
-      expect(out.exitCode).toBe(0);
-      expect(out.lines.join("\n")).toContain("crewhaus hangar");
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
+      expect(out.lines.join("\n")).toContain("this version of Home does not have");
     }
+  });
+
+  test("a connection verb without a connection points to status", async () => {
+    await expect(runGithubCommand(["sync"], { env: env() })).rejects.toThrow(
+      "see crewhaus github status",
+    );
+  });
+
+  test("refresh for a folder Home does not list mints nothing", async () => {
+    const e = env();
+    const dir = mkdtempSync(join(tmpdir(), "github-cmd-unlisted-"));
+    made.push(dir);
+    writeFileSync(join(dir, "crewhaus.yaml"), "name: unlisted\n");
+    const out = await runGithubCommand(["refresh", "--harness", dir], { env: e });
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
+    expect(out.lines.join("\n")).toContain("Home does not list this harness here");
   });
 
   test("an agent's tool cannot run the writes", async () => {

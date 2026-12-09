@@ -274,9 +274,11 @@ describe("what the package exports", () => {
         "projectSourcesLedger",
         "readConnectionBindings",
         "readConnectionGrants",
+        "readHomeInstallationBindings",
         "readSubjects",
         "writeConnectionBindings",
         "writeConnectionGrants",
+        "writeHomeInstallationBinding",
         "writeSubjects",
       ].sort(),
     );

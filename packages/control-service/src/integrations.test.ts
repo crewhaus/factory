@@ -77,10 +77,18 @@ describe("the GitHub commands, refused before a receipt", () => {
     expect(!plan.ok && plan.refusal.reason).toBe("not_served");
   });
 
-  test("a refresh needs an installation binding; a key that is not an RSA key is refused", async () => {
-    const { h, con } = await home();
+  test("a refresh needs a harness Home lists there, and an installation binding; a key that is not an RSA key is refused", async () => {
     const harness = temp("github-harness-");
-    const refresh = githubCommands().refresh(h, { id: "hrn_0123456789abcdef", dir: harness });
+    const id = "hrn_0123456789abcdef";
+    const unlisted = await home();
+    const refused = githubCommands().refresh(unlisted.h, { id, dir: harness });
+    expect(!refused.ok && refused.refusal.reason).toBe("harness_unregistered");
+    // Listed under that id, but at another folder: still refused.
+    const elsewhere = await home({ harnesses: () => [{ id, dir: temp("github-other-") }] });
+    const moved = githubCommands().refresh(elsewhere.h, { id, dir: harness });
+    expect(!moved.ok && moved.refusal.reason).toBe("harness_unregistered");
+    const { h, con } = await home({ harnesses: () => [{ id, dir: harness }] });
+    const refresh = githubCommands().refresh(h, { id, dir: harness });
     expect(!refresh.ok && refresh.refusal.reason).toBe("needs_connection");
     const key = await githubCommands().replaceKey(h, con, ["-----BEGIN", "NOTHING-----"].join(" "));
     expect(!key.ok && key.refusal.field).toBe("privateKey");

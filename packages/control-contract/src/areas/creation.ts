@@ -83,6 +83,14 @@ export const CONNECTION_BINDING_RE = /^[a-z][a-z0-9-]{0,39}$/;
 /** `owner/name`, as a code host names a repository. */
 export const REPO_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._][A-Za-z0-9._-]{0,99}$/;
 
+/**
+ * The API origin of the GitHub server a connection's credential is for: an `https:` origin
+ * (a lowercase host, an optional port, no path), or an `http:` loopback one for a server on
+ * this computer. Absent means GitHub's own, `https://api.github.com`.
+ */
+export const CONNECTION_API_ORIGIN_RE =
+  /^(?:https:\/\/[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]))(?::[1-9][0-9]{0,4})?$/;
+
 /** An ISO week, `2026-W48`: a weekly report's name. */
 export const ISO_WEEK_RE = /^\d{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])$/;
 
@@ -202,6 +210,11 @@ export type ConnectionAddRequest = {
   readonly repo?: string;
   readonly path?: string;
   readonly credentialRef?: ConnectionEnvCredentialRef;
+  /**
+   * The API origin of the server the credential is for, when it is not GitHub's own
+   * (`CONNECTION_API_ORIGIN_RE`). The credential is lent to that server only.
+   */
+  readonly apiOrigin?: string;
 };
 
 /** `connections.bind`: a connection, bound to the harness under a name. */

@@ -334,6 +334,7 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
       if (revokers.length === 0) return noConnections();
       const ctx = {
         harnessDir,
+        hangarRoot: options.hangarRoot,
         ...(options.harnessId !== undefined ? { harnessId: options.harnessId } : {}),
         actor: receipt.actor,
         now: options.now(),

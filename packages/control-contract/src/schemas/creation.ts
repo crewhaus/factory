@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import {
+  CONNECTION_API_ORIGIN_RE,
   CONNECTION_BINDING_RE,
   CONNECTION_KINDS,
   CONNECTION_PROVIDERS,
@@ -132,6 +133,7 @@ export const connectionAddRequest = z
     repo: repoSlug.optional(),
     path: folderPath.optional(),
     credentialRef: credentialRef.optional(),
+    apiOrigin: z.string().regex(CONNECTION_API_ORIGIN_RE).optional(),
   })
   .strict()
   .superRefine((body, ctx) => {
@@ -142,7 +144,10 @@ export const connectionAddRequest = z
         message: "A hosted repository names repo (owner/name); a local folder names path.",
       });
     }
-    if (!hosted && (body.repo !== undefined || body.credentialRef !== undefined)) {
+    if (
+      !hosted &&
+      (body.repo !== undefined || body.credentialRef !== undefined || body.apiOrigin !== undefined)
+    ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "A local folder takes no repo and no credential.",

@@ -11,6 +11,7 @@ import {
   appendConnection,
   connectionSubjectDigest,
   writeConnectionBindings,
+  writeHomeInstallationBinding,
   writeSubjects,
 } from "@crewhaus/control-records";
 import { type Secrets, createHomeSecrets } from "@crewhaus/secrets-manager";
@@ -20,6 +21,8 @@ import { type GithubServer, PRESETS } from "./manifest";
 import { storeAppSecrets } from "./secrets";
 
 export const OWNER = mintId("prn");
+/** The seeded harness's id, as Home's registry would list it. */
+export const HARNESS_ID = "hrn_0123456789abcdef";
 const AT = "2026-12-09T12:00:00.000Z";
 
 const made: string[] = [];
@@ -43,6 +46,11 @@ export type TestHome = {
   readonly app: { readonly con: string; readonly appId: number; readonly webhookSecret: string };
   readonly installation: { readonly con: string; readonly id: number };
   readonly repo: { readonly con: string; readonly id: number; readonly fullName: string };
+  readonly extraRepos: readonly {
+    readonly con: string;
+    readonly id: number;
+    readonly fullName: string;
+  }[];
 };
 
 async function line(
@@ -67,6 +75,8 @@ export async function seedHome(
     readonly access?: "read" | "propose";
     readonly scope?: "read" | "propose";
     readonly now?: () => number;
+    /** More repositories the installation covers, each with its own connection, unbound. */
+    readonly extraRepos?: readonly string[];
   } = {},
 ): Promise<TestHome> {
   const hangarRoot = tempRoot("github-home-");
@@ -124,7 +134,10 @@ export async function seedHome(
     0,
   );
   const fullName = "acme/widgets";
-  const installationId = fake.install(converted.id, { account: "acme", repos: [fullName] });
+  const installationId = fake.install(converted.id, {
+    account: "acme",
+    repos: [fullName, ...(opts.extraRepos ?? [])],
+  });
   const instCon = mintId("con");
   const instLine = await line(hangarRoot, {
     id: instCon,
@@ -155,6 +168,36 @@ export async function seedHome(
     { con: repoCon, subject: { label: fullName, repo: fullName, host: "github.com" } },
     1,
   );
+  let subjectsRev = 2;
+  const extra: { con: string; id: number; fullName: string }[] = [];
+  for (const other of opts.extraRepos ?? []) {
+    const id = fake.repoId(other);
+    const con = mintId("con");
+    await appendConnection(
+      hangarRoot,
+      await line(hangarRoot, {
+        id: con,
+        kind: "repository",
+        state: "pending",
+        installation: instCon,
+        repoId: id,
+        credentialRef: { kind: "installation", connection: instCon, repoId: id },
+      }),
+    );
+    await writeSubjects(
+      hangarRoot,
+      { con, subject: { label: other, repo: other, host: "github.com" } },
+      subjectsRev,
+    );
+    subjectsRev += 1;
+    extra.push({ con, id, fullName: other });
+  }
+  // What a person's bind records on Home's side.
+  await writeHomeInstallationBinding(hangarRoot, {
+    harness: HARNESS_ID,
+    name: "app",
+    binding: { connection: repoCon, repoId, repo: fullName, scope: opts.scope ?? "propose" },
+  });
   await writeConnectionBindings(
     harnessDir,
     {
@@ -180,5 +223,6 @@ export async function seedHome(
     app: { con: appCon, appId: converted.id, webhookSecret: converted.webhookSecret ?? "" },
     installation: { con: instCon, id: installationId },
     repo: { con: repoCon, id: repoId, fullName },
+    extraRepos: extra,
   };
 }

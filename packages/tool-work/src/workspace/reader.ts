@@ -25,6 +25,7 @@ import {
 } from "@crewhaus/harness-registry";
 import {
   type CredentialProvider,
+  GITHUB_SERVER,
   leaseCredentialProvider,
   tokenEnvProvider,
 } from "@crewhaus/tool-codehost/credentials";
@@ -402,6 +403,17 @@ export function harnessHangarRoot(
   }
 }
 
+const GITHUB_API_ORIGIN = new URL(GITHUB_SERVER.api).origin;
+
+/** The origin of `url` (a discovery query passes an API base whole), or `undefined`. */
+function originOf(url: string): string | undefined {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+}
+
 /** What a step bound to a removed connection is told. */
 export function removedConnectionMessage(binding: string): string {
   return `This repository's connection was removed. Bind another: crewhaus repo bind ${binding} <connection>`;
@@ -431,8 +443,10 @@ export function bindingConnectionRemoved(
  * discovery, an issue, an outcome), `propose` for a `propose` (the fetch before a change,
  * the push and the pull request).
  *
- * - An `env` credential is the variable's value. Binding checked that the connection's
- *   server is the one the harness's code host tools reach.
+ * - An `env` credential is the variable's value, lent only to the server the connection was
+ *   added for: GitHub's own (`GITHUB_SERVER`), or the binding's `apiOrigin`. The choice is
+ *   made per query, by the query's origin; a step on any other server is answered with
+ *   `tokenEnv` instead.
  * - An `installation` credential is the binding's lease, which answers only for its own
  *   repository and API origin.
  * - Otherwise it is `tokenEnv`, the variable the build's bindings name; when that gives none,
@@ -492,8 +506,11 @@ export function connectionCredential(
     };
   }
   if (envName !== undefined) {
+    const own = tokenEnvProvider({ tokenEnv: envName, env: opts.env });
+    const server = bound?.apiOrigin ?? GITHUB_API_ORIGIN;
     return {
-      provider: tokenEnvProvider({ tokenEnv: envName, env: opts.env }),
+      // The connection's credential goes only to its own server; any other is the build's.
+      provider: async (query) => (originOf(query.origin) === server ? own(query) : fallback(query)),
       credentialEnv: envName,
     };
   }

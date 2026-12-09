@@ -20,6 +20,7 @@
 import { basename, dirname, join } from "node:path";
 import {
   CONNECTION_BINDING_RE as BINDING_NAME_RE,
+  CONNECTION_API_ORIGIN_RE,
   CONNECTION_KINDS,
   CONNECTION_KIND_ENTRY,
   CONNECTION_MACHINE,
@@ -56,6 +57,8 @@ export const CONNECTION_BINDING_RE = BINDING_NAME_RE;
 const CONNECTIONS_DIR = "connections";
 const SUBJECTS_FILE = join(CONNECTIONS_DIR, "subjects.json");
 const GRANTS_FILE = join(CONNECTIONS_DIR, "grants.json");
+const HOME_BINDINGS_FILE = join(CONNECTIONS_DIR, "installation-bindings.json");
+const HOME_BINDINGS_MAX_BYTES = 1024 * 1024;
 const GRANTS_MAX_BYTES = 256 * 1024;
 const SUBJECT_KEY_FILE = join(CONNECTIONS_DIR, "keys", "subject.key");
 const SUBJECTS_MAX_BYTES = 512 * 1024;
@@ -545,6 +548,11 @@ export type ConnectionSubject = {
   readonly slug?: string;
   /** The account's login on GitHub. */
   readonly login?: string;
+  /**
+   * The API origin of the server an env credential is for, when it is not GitHub's own:
+   * the one server that credential is lent to.
+   */
+  readonly apiOrigin?: string;
 };
 
 export type SubjectsRead =
@@ -558,9 +566,9 @@ export type SubjectsRead =
 
 function subjectOf(raw: unknown): ConnectionSubject | undefined {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-  const { label, repo, path, host, slug, login } = raw as Record<string, unknown>;
+  const { label, repo, path, host, slug, login, apiOrigin } = raw as Record<string, unknown>;
   if (typeof label !== "string") return undefined;
-  for (const value of [repo, path, host, slug, login]) {
+  for (const value of [repo, path, host, slug, login, apiOrigin]) {
     if (value !== undefined && typeof value !== "string") return undefined;
   }
   return {
@@ -570,6 +578,7 @@ function subjectOf(raw: unknown): ConnectionSubject | undefined {
     ...(typeof host === "string" ? { host } : {}),
     ...(typeof slug === "string" ? { slug } : {}),
     ...(typeof login === "string" ? { login } : {}),
+    ...(typeof apiOrigin === "string" ? { apiOrigin } : {}),
   };
 }
 
@@ -806,6 +815,167 @@ export async function writeConnectionGrants(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Home's own record of installation bindings
+// ---------------------------------------------------------------------------
+
+/**
+ * What Home recorded when a person bound a repository reached through a GitHub App
+ * installation: the connection, the repository's id and name, and the scope. Home mints a
+ * lease only for a binding it holds here; the harness's own file is the harness's copy.
+ */
+export type HomeInstallationBinding = {
+  readonly connection: string;
+  readonly repoId: number;
+  readonly repo: string;
+  readonly scope: ConnectionScope;
+};
+
+export type HomeInstallationBindingsRead =
+  | { readonly state: "absent" }
+  | {
+      readonly state: "present";
+      readonly rev: number;
+      /** By harness id, then binding name. */
+      readonly bindings: Readonly<
+        Record<string, Readonly<Record<string, HomeInstallationBinding>>>
+      >;
+    }
+  | { readonly state: "unreadable"; readonly reason: string };
+
+function homeBindingOf(raw: unknown): HomeInstallationBinding | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const { connection, repoId, repo, scope } = raw as Record<string, unknown>;
+  if (
+    typeof connection !== "string" ||
+    !isId("con", connection) ||
+    typeof repoId !== "number" ||
+    !Number.isSafeInteger(repoId) ||
+    repoId < 1 ||
+    typeof repo !== "string" ||
+    !(CONNECTION_SCOPES as readonly unknown[]).includes(scope)
+  ) {
+    return undefined;
+  }
+  return { connection, repoId, repo, scope: scope as ConnectionScope };
+}
+
+/**
+ * Home's record of installation bindings, read whole. Creates nothing.
+ *
+ * First consumers: `@crewhaus/github-app`'s lease minting, and control-service's bind,
+ * unbind and retire.
+ */
+export function readHomeInstallationBindings(hangarRoot: string): HomeInstallationBindingsRead {
+  const read = readWholeRecord(hangarRoot, HOME_BINDINGS_FILE, HOME_BINDINGS_MAX_BYTES);
+  if (read.state !== "body") return read;
+  const { v, rev, bindings } = read.body;
+  if (
+    v !== 1 ||
+    !Number.isSafeInteger(rev) ||
+    (rev as number) < 1 ||
+    typeof bindings !== "object" ||
+    bindings === null ||
+    Array.isArray(bindings)
+  ) {
+    return { state: "unreadable", reason: `${HOME_BINDINGS_FILE} is not a bindings record` };
+  }
+  const out: Record<string, Record<string, HomeInstallationBinding>> = {};
+  for (const [harness, named] of Object.entries(bindings as Record<string, unknown>)) {
+    if (typeof named !== "object" || named === null || Array.isArray(named)) {
+      return { state: "unreadable", reason: `${HOME_BINDINGS_FILE} holds an entry it cannot read` };
+    }
+    const own: Record<string, HomeInstallationBinding> = {};
+    for (const [name, raw] of Object.entries(named as Record<string, unknown>)) {
+      const binding = homeBindingOf(raw);
+      if (!BINDING_NAME_RE.test(name) || binding === undefined) {
+        return {
+          state: "unreadable",
+          reason: `${HOME_BINDINGS_FILE} holds an entry it cannot read`,
+        };
+      }
+      own[name] = binding;
+    }
+    out[harness] = own;
+  }
+  return { state: "present", rev: rev as number, bindings: out };
+}
+
+/**
+ * Record, replace or drop Home's copy of one installation binding (`binding: null` drops
+ * it), or every binding of a harness (`name` omitted, `binding: null`), under the
+ * connection log's lock. An unreadable file is never written. Ids, names and scopes only,
+ * `0600`.
+ *
+ * First consumers: control-service's bind, unbind and retire.
+ */
+export async function writeHomeInstallationBinding(
+  hangarRoot: string,
+  change: {
+    readonly harness: string;
+    readonly name?: string;
+    readonly binding: HomeInstallationBinding | null;
+  },
+): Promise<SubjectsWrite> {
+  if (change.harness === "" || (change.name !== undefined && !BINDING_NAME_RE.test(change.name))) {
+    return { ok: false, code: "unavailable", reason: "a binding names its harness and its name" };
+  }
+  if (
+    change.binding !== null &&
+    (change.name === undefined || homeBindingOf(change.binding) === undefined)
+  ) {
+    return { ok: false, code: "unavailable", reason: "a binding record is not well formed" };
+  }
+  try {
+    const answer = await withLedgerLock(
+      connectionsLedger(hangarRoot),
+      (): { readonly done: SubjectsWrite } => {
+        const read = readHomeInstallationBindings(hangarRoot);
+        if (read.state === "unreadable") {
+          return {
+            done: {
+              ok: false,
+              code: "unavailable",
+              reason: `${read.reason}; it was left as it is: repair or remove it by hand`,
+            },
+          };
+        }
+        const rev = read.state === "present" ? read.rev : 0;
+        const bindings: Record<string, Record<string, HomeInstallationBinding>> = {};
+        if (read.state === "present") {
+          for (const [h, named] of Object.entries(read.bindings)) bindings[h] = { ...named };
+        }
+        const own = bindings[change.harness] ?? {};
+        if (change.name === undefined) {
+          Reflect.deleteProperty(bindings, change.harness);
+        } else {
+          if (change.binding === null) Reflect.deleteProperty(own, change.name);
+          else own[change.name] = change.binding;
+          if (Object.keys(own).length === 0) Reflect.deleteProperty(bindings, change.harness);
+          else bindings[change.harness] = own;
+        }
+        const next = rev + 1;
+        const written = writeFileSafe(
+          hangarRoot,
+          HOME_BINDINGS_FILE,
+          `${JSON.stringify({ v: 1, rev: next, bindings }, null, 2)}\n`,
+          { overwrite: true, createParents: true, mode: 0o600 },
+        );
+        return {
+          done: written.ok
+            ? { ok: true, rev: next }
+            : { ok: false, code: "unavailable", reason: written.reason },
+        };
+      },
+    );
+    return "done" in answer
+      ? answer.done
+      : { ok: false, code: "unavailable", reason: answer.reason };
+  } catch (err) {
+    return { ok: false, code: "unavailable", reason: (err as Error).message };
+  }
+}
+
 /**
  * Where a connection stands in Home's log: `live` (any state but removed), `removed`,
  * `unknown` (the log never held it) or `unreadable` (the log cannot be folded). Reads only.
@@ -860,6 +1030,11 @@ export type ConnectionBinding = {
   /** The folder, for a local one. */
   readonly path?: string;
   readonly credentialRef?: ConnectionCredentialRef;
+  /**
+   * The API origin of the server an env credential is for, when it is not GitHub's own: its
+   * variable is lent to that server only. Binding copies it from the connection.
+   */
+  readonly apiOrigin?: string;
   /** The managed clone, relative to the harness: `.crewhaus/workspaces/<name>`. */
   readonly clone?: string;
   readonly base?: string;
@@ -924,6 +1099,12 @@ function bindingProblem(name: string, raw: unknown): string | undefined {
   }
   if (b["sync"] !== undefined && b["sync"] !== "ok" && b["sync"] !== "failed") {
     return `binding ${name}: sync`;
+  }
+  if (
+    b["apiOrigin"] !== undefined &&
+    (typeof b["apiOrigin"] !== "string" || !CONNECTION_API_ORIGIN_RE.test(b["apiOrigin"]))
+  ) {
+    return `binding ${name}: apiOrigin`;
   }
   if (b["provider"] === "github" && typeof b["repo"] !== "string")
     return `binding ${name} names no repository`;

@@ -282,6 +282,8 @@ function isRetargeted(value: unknown): value is Retargeted {
 
 /** The ports a test replaces: the clock, the probe, and the engine's own deps. */
 export type MergeDeps = {
+  /** Home's root: its connection log decides whether a binding's connection still stands. */
+  readonly hangarRoot?: string;
   readonly now?: () => number;
   readonly engine?: Partial<EngineDeps>;
   /** How long to wait between reads of a revert's mergeability. */
@@ -315,6 +317,7 @@ export function homeMergeEngine(harnessDir: string, deps: MergeDeps = {}): Works
     bindings: () => readBindings(harnessDir),
     env: loadEnvChain(harnessDir).vars,
     homeLink: homeLinkOf(harnessDir),
+    ...(deps.hangarRoot !== undefined ? { hangarRoot: deps.hangarRoot } : {}),
     localChecks: () => {
       const active = activeAgreement(harnessDir);
       return active.state === "present" && active.policy.localChecks === true;
@@ -454,7 +457,11 @@ export function createMergeAction(deps: MergeDeps = {}): {
   readonly executors: Readonly<Record<string, Executor>>;
   readonly reconcilers: Readonly<Record<string, Reconciler>>;
 } {
-  const engineFor = (harnessDir: string) => homeMergeEngine(harnessDir, deps);
+  const engineFor = (harnessDir: string, hangarRoot?: string) =>
+    homeMergeEngine(harnessDir, {
+      ...(hangarRoot !== undefined ? { hangarRoot } : {}),
+      ...deps,
+    });
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 
   const verdict = (
@@ -482,7 +489,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
   > => {
     const item = mergeItemOf(ctx.harnessDir, subject.ref);
     if (item === undefined) return { fail: "no_evidence" };
-    const engine = engineFor(ctx.harnessDir);
+    const engine = engineFor(ctx.harnessDir, ctx.hangarRoot);
     const facts = await hostFactsOf(engine, item);
     if (isRetargeted(facts)) return { fail: "stale" };
     if (isProblem(facts)) return { fail: "no_evidence" };
@@ -814,7 +821,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
     async currentRevision(subject, ctx) {
       const item = mergeItemOf(ctx.harnessDir, subject.ref);
       if (item === undefined) return undefined;
-      const facts = await hostFactsOf(engineFor(ctx.harnessDir), item);
+      const facts = await hostFactsOf(engineFor(ctx.harnessDir, ctx.hangarRoot), item);
       return isProblem(facts) ? undefined : facts.revision;
     },
     async signals(watch: Watch, ctx): Promise<SignalReading> {
@@ -822,7 +829,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
       if (wi === undefined) return "unknown";
       const mergeSha = mergeShaOf(ctx.harnessDir, watch.cmd, wi);
       if (mergeSha === undefined) return "unknown";
-      const checks = await checksOf(engineFor(ctx.harnessDir), wi, mergeSha);
+      const checks = await checksOf(engineFor(ctx.harnessDir, ctx.hangarRoot), wi, mergeSha);
       if (checks === undefined) return "unknown";
       const rollup = rollupConclusion(checks);
       // A success keeps watching for a later failure; no checks at all is never healthy.
@@ -840,7 +847,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
       const bindings = bindingsOf(ctx.harnessDir);
       const lines: ConsequenceLine[] = [];
       if (ceiling === undefined || bindings === undefined) return lines;
-      const engine = engineFor(ctx.harnessDir);
+      const engine = engineFor(ctx.harnessDir, ctx.hangarRoot);
       for (const name of ceiling.repositories) {
         const binding = bindings.repositories.find((r) => r.name === name);
         if (binding === undefined) continue;
@@ -888,7 +895,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
   ): Promise<Settlement> => {
     const item = mergeItemOf(ctx.harnessDir, row.subject.ref);
     if (item === undefined) return { state: "rejected", outcome: outcomeOf("not_found") };
-    const engine = engineFor(ctx.harnessDir);
+    const engine = engineFor(ctx.harnessDir, ctx.hangarRoot);
     const facts = await hostFactsOf(engine, item);
     // On another branch, or the base or the head moved since the decision: nothing merges.
     if (isRetargeted(facts)) return { state: "rejected", outcome: outcomeOf("conflict") };
@@ -960,7 +967,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
     // (a review required, checks not done) leaves the grant for when it can.
     const item = mergeItemOf(harnessDir, row.subject.ref);
     if (item === undefined) return { state: "rejected", outcome: outcomeOf("not_found") };
-    const facts = await hostFactsOf(engineFor(harnessDir), item);
+    const facts = await hostFactsOf(engineFor(harnessDir, ctx.hangarRoot), item);
     if (isRetargeted(facts)) return { state: "rejected", outcome: outcomeOf("conflict") };
     if (isProblem(facts)) return { state: "rejected", outcome: outcomeOf("unavailable") };
     if (facts.revision !== row.subject.revision) {
@@ -986,7 +993,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
     item: MergeItem,
     mergeSha: string,
   ): Promise<Settlement> => {
-    const engine = engineFor(ctx.harnessDir);
+    const engine = engineFor(ctx.harnessDir, ctx.hangarRoot);
     const ref = `${item.harnessId}/work/${item.wi}`;
     const checks = (await checksOf(engine, item.wi, mergeSha)) ?? [];
     const opened = await engine.openRevert(item.wi, {
@@ -1093,7 +1100,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
     let mergeSha =
       outcome?.pr === item.pr && outcome.state === "merged" ? outcome.mergeSha : undefined;
     if (mergeSha === undefined) {
-      const facts = await hostFactsOf(engineFor(ctx.harnessDir), item);
+      const facts = await hostFactsOf(engineFor(ctx.harnessDir, ctx.hangarRoot), item);
       if (!isProblem(facts) && facts.pull.merged) mergeSha = facts.pull.mergeSha;
     }
     if (mergeSha === undefined) return { state: "rejected", outcome: outcomeOf("conflict") };
@@ -1111,13 +1118,13 @@ export function createMergeAction(deps: MergeDeps = {}): {
    * After a crash: the pull request merged at the head this harness published is done; one
    * still open is not done; anything the host does not say is unknown. Nothing is merged.
    */
-  const reconcileMerge: Reconciler = async (receipt, { harnessDir }) => {
+  const reconcileMerge: Reconciler = async (receipt, { harnessDir, hangarRoot }) => {
     if (harnessDir === undefined) return "unknown";
     const row = decisionOfTarget(harnessDir, receipt.target);
     const ref = row?.subject.ref ?? receipt.target;
     const item = mergeItemOf(harnessDir, ref);
     if (item === undefined) return "unknown";
-    const facts = await hostFactsOf(engineFor(harnessDir), item);
+    const facts = await hostFactsOf(engineFor(harnessDir, hangarRoot), item);
     if (isProblem(facts)) return "unknown";
     if (facts.pull.merged && facts.pull.mergeSha !== undefined) {
       return facts.pull.headSha === item.published ? "done" : "unknown";

@@ -12,7 +12,13 @@ import {
   type ProjectPlan,
   githubCommands,
 } from "@crewhaus/control-service";
-import { appSettingsUrl, configuredOf, connectionsById, subjectOfCon } from "@crewhaus/github-app";
+import {
+  appSettingsUrl,
+  configuredOf,
+  connectionsById,
+  flowCookie,
+  subjectOfCon,
+} from "@crewhaus/github-app";
 import { readLease } from "@crewhaus/tool-codehost/credentials";
 import type { GithubServing } from "../github";
 import type { V1Context, V1Handler } from "./context";
@@ -94,7 +100,16 @@ async function receipted(
   for (const key of ["connection", "problem", "formUrl", "url", "next"]) {
     if (typeof value[key] === "string") extra[key] = value[key];
   }
-  return acceptedAnswer(submitted, extra);
+  const answer = acceptedAnswer(submitted, extra);
+  // A flow GitHub sends the person back from is tied to this browser by a cookie, never
+  // by anything in the body.
+  const browser = value["browserBinding"];
+  if (typeof browser !== "string") return answer;
+  const secure = new URL(ctx.deps.baseUrl ?? ctx.url.origin).protocol === "https:";
+  return {
+    ...answer,
+    headers: { ...(answer.headers ?? {}), "set-cookie": flowCookie(browser, secure) },
+  };
 }
 
 const conParam = (ctx: V1Context) => {
@@ -114,8 +129,10 @@ const status: V1Handler = async (ctx) => {
   const github = ctx.deps.github;
   const empty = {
     present: false,
-    note: "GitHub is not connected.",
-    verb: "crewhaus github connect",
+    // Connecting needs a browser sign-in on a page this version of Home does not have, and
+    // no command does it, so the empty state names no verb.
+    note: "GitHub is not connected. Connecting it needs Home's GitHub page, which this version of Home does not have.",
+    verb: null,
     store: null,
     apps: [],
     bound: [],

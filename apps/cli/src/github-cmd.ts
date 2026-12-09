@@ -1,10 +1,11 @@
 /**
  * `crewhaus github` — Home's own GitHub App (#522): see it, keep it in step with GitHub,
  * mint a harness's one-hour repository tokens, and disconnect it. Creating the app and
- * picking its repositories happen in a browser, on Home's own pages; `connect` and
- * `install` say where. The verbs run through the same control service Home uses, so they
+ * picking its repositories need a browser sign-in on Home's GitHub page, which this
+ * version of Home does not have: `connect` and `install` say so and exit `unsupported`. The verbs run through the same control service Home uses, so they
  * work with Home stopped, and they are a person's: an agent's tool cannot run the writes.
  */
+import { existsSync } from "node:fs";
 import { EXIT_FOR_ERROR, type ErrorCode } from "@crewhaus/control-contract";
 import {
   type ControlService,
@@ -62,9 +63,10 @@ const USAGE = [
   "       crewhaus github sync <con>",
   "       crewhaus github refresh [--harness <h>]",
   "       crewhaus github disconnect <con> --confirm <app name>",
-  "  Home's own GitHub App. Create it and pick its repositories in Home's console",
-  "  (crewhaus hangar, then Connections). <h> is a harness id or its directory; without it,",
-  "  the current directory.",
+  "  Home's own GitHub App. Creating it and picking its repositories need a browser",
+  "  sign-in on Home's GitHub page, which this version of Home does not have, so connect",
+  "  and install say so and exit non-zero. <h> is a harness id or its directory; without",
+  "  it, the current directory.",
 ];
 
 const WRITES: ReadonlySet<Sub> = new Set(["sync", "refresh", "disconnect"]);
@@ -107,7 +109,9 @@ function statusLines(hangarRoot: string, json: boolean): GithubOutput {
   if (json) return { lines: [jsonOut({ apps: rows })], exitCode: 0 };
   if (rows.length === 0) {
     return {
-      lines: ["GitHub is not connected. Connect it with: crewhaus github connect"],
+      lines: [
+        "GitHub is not connected. Connecting it needs Home's GitHub page, which this version of Home does not have.",
+      ],
       exitCode: 0,
     };
   }
@@ -148,25 +152,29 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
     return {
       lines: [
         verb === "connect"
-          ? "GitHub asks you to confirm the app in a browser. Run crewhaus hangar, then open Connections and choose Connect GitHub."
-          : "Pick the repositories on GitHub. Run crewhaus hangar, then open Connections and choose Install on GitHub.",
+          ? `${label}: creating Home's GitHub App needs a browser sign-in on Home's GitHub page, which this version of Home does not have.`
+          : `${label}: picking the app's repositories needs a browser sign-in on Home's GitHub page, which this version of Home does not have.`,
       ],
-      exitCode: 0,
+      exitCode: EXIT_FOR_ERROR.unsupported,
     };
   }
   const opts: DaemonCommandOptions = {
     ...(deps.env !== undefined ? { env: deps.env } : {}),
     ...(deps.cwd !== undefined ? { cwd: deps.cwd } : {}),
   };
-  const registered = () => {
+  const entries = () => {
     try {
-      return openHangarRegistry({ env })
-        .list()
-        .map((e) => ({ id: e.id, dir: e.dir }));
+      return openHangarRegistry({ env }).list();
     } catch {
       return [];
     }
   };
+  const registered = () => entries().map((e) => ({ id: e.id, dir: e.dir }));
+  // Live: registered, not retired, and still on disk.
+  const live = () =>
+    entries()
+      .filter((e) => e.archived === undefined && existsSync(e.dir))
+      .map((e) => ({ id: e.id, dir: e.dir }));
   const home: GithubCommandHome = {
     hangarRoot,
     secrets: await createHomeSecrets(
@@ -175,7 +183,7 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
     ),
     ports: {},
     ...(deps.now !== undefined ? { now: deps.now } : {}),
-    harnesses: registered,
+    harnesses: live,
     registered,
     homeOrigin: "http://127.0.0.1",
   };
@@ -191,7 +199,7 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
   } else {
     const con = args.positional[0];
     if (con === undefined || args.positional.length > 1) {
-      throw new Error(`${label}: name the connection, con_…`);
+      throw new Error(`${label}: name the connection, con_… (see crewhaus github status)`);
     }
     target = `home/connection/${con}`;
     if (verb === "sync") plan = githubCommands().sync(home, con);

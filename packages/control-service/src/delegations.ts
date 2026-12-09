@@ -505,8 +505,8 @@ function gateLine(verdict: GateVerdict): NonNullable<DelegationLogLine["gates"]>
 }
 
 /** What the effect, the sweep and a gate are shown about a harness. */
-function ctxOf(harnessDir: string, now: number) {
-  return { harnessDir, now };
+function ctxOf(harnessDir: string, now: number, hangarRoot: string | undefined) {
+  return { harnessDir, now, ...(hangarRoot !== undefined ? { hangarRoot } : {}) };
 }
 
 /** What a refusal at the effect supersedes the grant with, and what its line says. */
@@ -766,7 +766,10 @@ export function delegatedExecutor(
     // check reads every record again under the log's lock.
     let subjectRevision: string | undefined;
     try {
-      subjectRevision = await action.currentRevision(first.row.subject, ctxOf(harnessDir, now));
+      subjectRevision = await action.currentRevision(
+        first.row.subject,
+        ctxOf(harnessDir, now, ctx.hangarRoot),
+      );
     } catch {
       subjectRevision = undefined;
     }
@@ -1174,7 +1177,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
     const now = deps.now();
     let host: readonly ConsequenceLine[];
     try {
-      host = await served.previewTerms(scope, ctxOf(harness.dir, now));
+      host = await served.previewTerms(scope, ctxOf(harness.dir, now, deps.hangarRoot));
     } catch {
       return refusal("unavailable", "What the host says about this could not be read.");
     }
@@ -1583,7 +1586,12 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       const holds = (rule: DelegationRuleRow): boolean => {
         if (scope === undefined) return false;
         try {
-          return served.inScope(rule.terms, scope, decision.subject, ctxOf(dir, now));
+          return served.inScope(
+            rule.terms,
+            scope,
+            decision.subject,
+            ctxOf(dir, now, deps.hangarRoot),
+          );
         } catch {
           return false;
         }
@@ -1668,6 +1676,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
             bindTo: decision.subject.revision,
             harnessDir: dir,
             now,
+            hangarRoot: deps.hangarRoot,
             terms: rule.terms,
           });
           verdicts.push(
@@ -1703,7 +1712,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       }
       let rollback: Awaited<ReturnType<DelegatedAction["planRollback"]>>;
       try {
-        rollback = await served.planRollback(decision.subject, ctxOf(dir, now));
+        rollback = await served.planRollback(decision.subject, ctxOf(dir, now, deps.hangarRoot));
       } catch {
         rollback = undefined;
       }
@@ -1769,7 +1778,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       if (row === undefined || served === undefined || acted.cmd === undefined) continue;
       let span = 0;
       try {
-        span = served.watchMs(row.terms, row.scope, ctxOf(dir, now));
+        span = served.watchMs(row.terms, row.scope, ctxOf(dir, now, deps.hangarRoot));
       } catch {
         span = 0;
       }
@@ -1798,7 +1807,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       try {
         reading = await served.signals(
           { ...open.watch, action: row.action },
-          ctxOf(dir, deps.now()),
+          ctxOf(dir, deps.now(), deps.hangarRoot),
         );
       } catch {
         reading = "unknown";

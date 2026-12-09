@@ -183,6 +183,26 @@ function homeOf(
       const here = existsSync(join(cwd, "crewhaus.yaml")) ? [resolve(cwd)] : [];
       return [...new Set([...registered, ...here])];
     },
+    // Every registry entry, archived ones included, and the harness in this folder: removing
+    // a connection sees every binding of it, and refuses on a folder it cannot read.
+    registeredDirs: () => {
+      let entries: { readonly id: string; readonly dir: string | undefined }[];
+      try {
+        entries = openHangarRegistry({ env })
+          .list()
+          .map((e) => ({ id: e.id, dir: existsSync(e.dir) ? e.dir : undefined }));
+      } catch (err) {
+        throw new RepoCmdError(
+          `repo: Home's harness registry cannot be read: ${(err as Error).message}`,
+          "unavailable",
+        );
+      }
+      const here = resolve(cwd);
+      const listed = entries.some((e) => e.dir !== undefined && resolve(e.dir) === here);
+      return existsSync(join(cwd, "crewhaus.yaml")) && !listed
+        ? [...entries, { id: here, dir: here }]
+        : entries;
+    },
     ...(now !== undefined ? { now } : {}),
   };
 }
@@ -319,13 +339,15 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
     } else if (verb === "unbind") {
       plan = projectCommands({
         releaseLease: (h, n) => releaseLease(h.harnessDir, n, {}),
-      }).unbind(head, name);
+      }).unbind(head, name, home.hangarRoot);
     } else {
       const harnessEnv = loadEnvChain(dir).vars;
       plan = projectCommands({
         sync: async (h, n, cmd) => {
           const answer = await syncBinding(h.harnessDir, n, {
             env: harnessEnv,
+            // Home's own root decides whether the connection still stands.
+            hangarRoot: home.hangarRoot,
             actor: { by: "sys:cli", via: "cli", role: "system" },
             cmd,
           });

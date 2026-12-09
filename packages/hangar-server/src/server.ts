@@ -214,6 +214,7 @@ import {
   type GithubServing,
   githubCallback,
   githubForms,
+  githubInstallationsSweep,
   githubLeaseSweep,
   githubReceiver,
 } from "./github";
@@ -4017,7 +4018,10 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     ...(opts.schedulerTimers !== undefined ? { timers: opts.schedulerTimers } : {}),
   });
   for (const sweep of sweepsOf(areas)) scheduler.register(sweep);
-  if (opts.areas === undefined) scheduler.register(githubLeaseSweep(githubServing));
+  if (opts.areas === undefined) {
+    scheduler.register(githubLeaseSweep(githubServing));
+    scheduler.register(githubInstallationsSweep(githubServing));
+  }
 
   const tcpPeer = (
     req: Request,

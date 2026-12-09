@@ -5,10 +5,15 @@
  * the receipt is written. Text owners type (an organization's name, the confirm name) is
  * checked against a closed grammar and never reaches a model.
  */
-import { readdirSync } from "node:fs";
+import { readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { GithubAppStartRequest, ReceiptEffect } from "@crewhaus/control-contract";
-import { connectionsLedger, readConnectionBindings } from "@crewhaus/control-records";
+import {
+  connectionsLedger,
+  readConnectionBindings,
+  readHomeInstallationBindings,
+  writeHomeInstallationBinding,
+} from "@crewhaus/control-records";
 import {
   type GithubHome,
   type LeaseHarness,
@@ -51,6 +56,14 @@ export type GithubCommandHome = GithubHome & {
     readonly state: string;
   }) => string;
 };
+
+function sameFolder(a: string, b: string): boolean {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return false;
+  }
+}
 
 function refused(
   code: ProjectCommandRefusal["code"],
@@ -120,14 +133,13 @@ export function githubCommands() {
             cmd: receipt.id,
           });
           if (!created.ok) return failed(created.reason);
-          const state = startFlow(
+          const { state, browser } = startFlow(
             home.hangarRoot,
             {
               purpose: "manifest",
               principal: by,
               host: new URL(home.homeOrigin).host,
               connection: created.con,
-              returnTo: "#/connections/github",
             },
             home.now,
           );
@@ -149,7 +161,7 @@ export function githubCommands() {
               state: "succeeded",
               effects: [{ kind: "connection", ref: ref(created.con), status: "done" }],
             },
-            value: { connection: created.con, formUrl },
+            value: { connection: created.con, formUrl, browserBinding: browser },
           };
         },
       };
@@ -171,14 +183,13 @@ export function githubCommands() {
       return {
         ok: true,
         effect: async () => {
-          const state = startFlow(
+          const { state, browser } = startFlow(
             home.hangarRoot,
             {
               purpose: "setup",
               principal: by,
               host: new URL(home.homeOrigin).host,
               connection: con,
-              returnTo: "#/connections/github",
             },
             home.now,
           );
@@ -187,6 +198,7 @@ export function githubCommands() {
             value: {
               connection: con,
               url: `${installUrl({ host: subject.host ?? "github.com", slug })}?state=${state}`,
+              browserBinding: browser,
             },
           };
         },
@@ -229,6 +241,18 @@ export function githubCommands() {
 
     /** `github.leases.refresh`: every installation binding of one harness, minted now. */
     refresh(home: GithubCommandHome, harness: LeaseHarness): ProjectPlan {
+      // Leases are minted only for a live harness Home lists under that id, at that folder.
+      const listed = home
+        .harnesses()
+        .some((h) => h.id === harness.id && sameFolder(h.dir, harness.dir));
+      if (!listed) {
+        return refused(
+          "precondition_failed",
+          "harness_unregistered",
+          "Home does not list this harness here, so it mints nothing for it.",
+          { verb: "crewhaus harness add" },
+        );
+      }
       const read = readConnectionBindings(harness.dir);
       if (read.state === "unreadable")
         return refused("unavailable", "bindings_unreadable", read.reason);
@@ -363,9 +387,11 @@ export function githubCommands() {
         app.state !== "connected" ||
         app.appId === undefined
       ) {
-        return refused("precondition_failed", "needs_connection", "Connect GitHub first.", {
-          verb: "crewhaus github connect",
-        });
+        return refused(
+          "precondition_failed",
+          "needs_connection",
+          "No GitHub App is connected to this Home, so there is nothing to link to.",
+        );
       }
       const client = await readClient(home.secrets, app.appId);
       if (client === undefined) {
@@ -380,14 +406,13 @@ export function githubCommands() {
         ok: true,
         effect: async () => {
           const host = subjectOfCon(home.hangarRoot, appId)?.host ?? "github.com";
-          const state = startFlow(
+          const { state, browser } = startFlow(
             home.hangarRoot,
             {
               purpose: "user",
               principal: by,
               host: new URL(home.homeOrigin).host,
               connection: appId,
-              returnTo: "#/me/links",
             },
             home.now,
           );
@@ -399,7 +424,10 @@ export function githubCommands() {
           });
           return {
             settle: { state: "succeeded", effects: [] },
-            value: { url: `${web}/login/oauth/authorize?${query.toString()}` },
+            value: {
+              url: `${web}/login/oauth/authorize?${query.toString()}`,
+              browserBinding: browser,
+            },
           };
         },
       };
@@ -430,9 +458,10 @@ function leasedBindings(harnessDir: string): readonly string[] {
 }
 
 /**
- * Ends a retired harness's GitHub access: every lease it holds is revoked on GitHub and
- * deleted. It reads the lease files, not the bindings, so it does not depend on which
- * revoker runs first. The connections stay Home's.
+ * Ends a retired harness's GitHub access: Home's record of its installation bindings is
+ * dropped, and every lease it holds is revoked on GitHub and deleted. It reads the lease
+ * files, not the bindings, so it does not depend on which revoker runs first. The
+ * connections stay Home's.
  */
 export const GITHUB_LEASES_REVOKER: RetireRevoker = {
   name: "github-leases",
@@ -444,8 +473,30 @@ export const GITHUB_LEASES_REVOKER: RetireRevoker = {
       note: name,
     }));
   },
-  async revoke({ harnessDir }) {
+  async revoke({ harnessDir, harnessId, hangarRoot }) {
     const out: ReceiptEffect[] = [];
+    // Home's own record of the harness's installation bindings goes first: nothing is
+    // minted for a retired harness from here on.
+    const recorded =
+      hangarRoot !== undefined && harnessId !== undefined
+        ? readHomeInstallationBindings(hangarRoot)
+        : undefined;
+    if (
+      hangarRoot !== undefined &&
+      harnessId !== undefined &&
+      (recorded?.state === "unreadable" ||
+        (recorded?.state === "present" && recorded.bindings[harnessId] !== undefined))
+    ) {
+      const dropped = await writeHomeInstallationBinding(hangarRoot, {
+        harness: harnessId,
+        binding: null,
+      });
+      out.push({
+        kind: "retire.github-bindings",
+        status: dropped.ok ? "done" : "failed",
+        observed: harnessId,
+      });
+    }
     for (const name of leasedBindings(harnessDir)) {
       const got = await releaseLease(harnessDir, name, {});
       out.push({

@@ -102,7 +102,7 @@ export const CLI_VERBS = deepFreeze({
   budget: ["show", "history", "extend"],
   hangar: ["status"],
   repo: ["list", "show", "add", "remove", "bind", "unbind", "sync", "grant", "ungrant"],
-  github: ["status", "connect", "install", "sync", "refresh", "disconnect"],
+  github: ["status", "sync", "refresh", "disconnect"],
   project: ["discover", "sources", "exclude", "outcomes", "reports", "report"],
 } as const);
 
@@ -144,6 +144,9 @@ export const CLI_VERBS = deepFreeze({
  * correction reaches. `{workSource}` is a source the CLI can adopt: a continuity goal
  * (`continuity-goal:goal-NNNN`) or an issue (`github-issue:<owner>/<repo>#<n>`). A Thredz
  * task is adopted from Home, which holds the Thredz session, so it renders no twin.
+ *
+ * `{appName}` is the name Home gives its GitHub App: `CrewHaus Home`, or `CrewHaus for` and
+ * an account or organization's login.
  *
  * `{con}` is a repository connection's id and `{src}` a project source's. `{binding}` is a
  * harness's name for a bound repository, `{scope}` what the harness may do with it,
@@ -210,6 +213,7 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{call}": CONTEXT_CALL_RE,
   "{sess}": SESSION_ID_RE,
   "{con}": /^con_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{appName}": /^CrewHaus (?:Home|for [A-Za-z0-9][A-Za-z0-9-]{0,38})$/,
   "{src}": /^src_[0-9a-hjkmnp-tv-z]{26}$/,
   "{binding}": CONNECTION_BINDING_RE,
   "{scope}": new RegExp(`^(?:${CONNECTION_SCOPES.join("|")})$`),

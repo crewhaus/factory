@@ -19,13 +19,18 @@ export const GITHUB_KEY_NO_TWIN = "Upload the key in Home; a key never goes in a
 /** Why linking has no twin: GitHub signs the person in, in a browser. */
 export const GITHUB_LINK_NO_TWIN = "Linking needs a browser sign-in to GitHub.";
 
+/** Why creating the app has no twin: GitHub asks a person to confirm it, in a browser. */
+export const GITHUB_CREATE_NO_TWIN = "Creating the app needs a browser sign-in to GitHub.";
+
+/** Why installing has no twin: a person picks the repositories on GitHub, in a browser. */
+export const GITHUB_INSTALL_NO_TWIN =
+  "Picking the app's repositories needs a browser sign-in to GitHub.";
+
 export const GITHUB_TWINS = {
   status: { argv: ["github", "status"] },
-  connect: { argv: ["github", "connect"] },
-  install: { argv: ["github", "install"] },
-  sync: { argv: ["github", "sync"] },
+  sync: { argv: ["github", "sync", "{con}"] },
   refresh: { argv: ["github", "refresh", "--harness", "{hrn}"] },
-  disconnect: { argv: ["github", "disconnect"] },
+  disconnect: { argv: ["github", "disconnect", "{con}", "--confirm", "{appName}"] },
 } as const;
 
 export const GITHUB_OPERATIONS = [
@@ -48,7 +53,8 @@ export const GITHUB_OPERATIONS = [
     permission: "home.settings.manage",
     request: "githubAppStartRequest",
     response: "githubAppStartAnswer",
-    cliTwin: GITHUB_TWINS.connect,
+    cliTwin: null,
+    noTwinReason: GITHUB_CREATE_NO_TWIN,
     qualifiers: ["human-only"],
     modelBound: { org: OWNER_TEXT, host: OWNER_TEXT },
   },
@@ -60,7 +66,8 @@ export const GITHUB_OPERATIONS = [
     permission: "home.settings.manage",
     request: "emptyRequest",
     response: "githubUrlAnswer",
-    cliTwin: GITHUB_TWINS.install,
+    cliTwin: null,
+    noTwinReason: GITHUB_INSTALL_NO_TWIN,
     qualifiers: ["human-only"],
   },
   {
@@ -142,14 +149,14 @@ export const GITHUB_COMMAND_KINDS = [
     permission: "home.settings.manage",
     idempotent: true,
     effect: "local",
-    cliTwin: GITHUB_TWINS.connect,
+    cliTwin: null,
   },
   {
     id: "github.installations.start",
     permission: "home.settings.manage",
     idempotent: true,
     effect: "local",
-    cliTwin: GITHUB_TWINS.install,
+    cliTwin: null,
   },
   {
     id: "github.installations.sync",

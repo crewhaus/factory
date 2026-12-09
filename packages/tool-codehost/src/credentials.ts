@@ -48,8 +48,9 @@ export type CredentialAnswer =
 
 /**
  * GitHub's own API and git origins: what a binding the build does not declare is reached
- * at, and the only servers a GitHub connection's own credential is lent to. The spec's
- * `repositories:` defaults are the same two (a test holds them equal).
+ * at, and the server a GitHub connection's env credential is lent to unless the connection
+ * was added for another. The spec's `repositories:` defaults are the same two (a test holds
+ * them equal).
  */
 export const GITHUB_SERVER = Object.freeze({
   api: "https://api.github.com",

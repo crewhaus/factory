@@ -370,6 +370,7 @@ describe("the server's twins, by import", () => {
     };
     const PROJECT = {
       con: mintId("con"),
+      appName: "CrewHaus for acme",
       src: mintId("src"),
       binding: "app",
       scope: "read",

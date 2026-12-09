@@ -20,7 +20,14 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
-import { readConnectionBindings, writeConnectionBindings } from "@crewhaus/control-records";
+import {
+  appendConnection,
+  connectionLineFrom,
+  connectionSubjectDigest,
+  foldConnections,
+  readConnectionBindings,
+  writeConnectionBindings,
+} from "@crewhaus/control-records";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import {
   type Bench,
@@ -32,7 +39,7 @@ import {
   plainGit,
 } from "../../../tool-work/src/workspace/test-helpers";
 import { collectRepository } from "./collect";
-import { GITHUB_SERVER, discoverProject, issueSource } from "./discover";
+import { GITHUB_SERVER, discoverProject, issueSource, syncBinding } from "./discover";
 import { projectStore } from "./store";
 
 const open: Bench[] = [];
@@ -100,6 +107,8 @@ async function bound(b: Bench, over: Record<string, unknown> = {}) {
         scope: "read",
         repo: REPO,
         credentialRef: { kind: "env", name: TOKEN_VARIABLE },
+        // The connection was added for the fake's server: its credential goes there only.
+        apiOrigin: b.fake.url,
         boundAt: new Date().toISOString(),
         boundBy: mintId("prn"),
         ...over,
@@ -383,4 +392,83 @@ describe("GitHub's own origins", () => {
     expect(spec).toContain(`api: "${GITHUB_SERVER.api}"`);
     expect(spec).toContain(`git: "${GITHUB_SERVER.git}"`);
   });
+});
+
+/** A Home at its own root whose log holds `con` added and then removed. */
+async function homeWithRemoved(con: string): Promise<string> {
+  const root = tempDir("tool-project-home-");
+  const added = await appendConnection(root, {
+    v: 1,
+    at: new Date().toISOString(),
+    id: con,
+    event: "added",
+    state: "pending",
+    kind: "repository",
+    provider: "github",
+    owner: mintId("prn"),
+    credentialRef: { kind: "env", name: TOKEN_VARIABLE },
+    subjectDigest: await connectionSubjectDigest(root, "github", REPO),
+  });
+  if (!added.ok) throw new Error(added.reason);
+  const fold = foldConnections(root, { cap: 10 });
+  const record = fold.ok ? fold.connections.find((c) => c.id === con) : undefined;
+  if (record === undefined) throw new Error("not recorded");
+  const gone = await appendConnection(
+    root,
+    connectionLineFrom(record, {
+      event: "removed",
+      state: "removed",
+      at: new Date().toISOString(),
+    }),
+  );
+  if (!gone.ok) throw new Error(gone.reason);
+  return root;
+}
+
+describe("a removed connection lends no credential", () => {
+  test(
+    "sync and discovery refuse a binding whose connection Home's log holds as removed, reading no credential and asking the host nothing",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      const con = mintId("con");
+      await bound(b, { connection: con });
+      const hangarRoot = await homeWithRemoved(con);
+      let reads = 0;
+      // The harness's own files name another registry root: Home's root still decides.
+      const env = new Proxy(
+        { ...b.env, CREWHAUS_REGISTRY_ROOT: join(tempDir("tool-project-elsewhere-"), "none") },
+        {
+          get(target, name) {
+            if (name === TOKEN_VARIABLE) reads += 1;
+            return Reflect.get(target, name);
+          },
+        },
+      );
+      const before = b.fake.requests().length;
+      const host = {
+        server: { api: b.fake.url, git: b.fake.url },
+        allowPrivateTarget: true as const,
+      };
+      const synced = await syncBinding(b.dir, "app", {
+        env,
+        actor: { by: "sys:home", via: "home", role: "system" },
+        hangarRoot,
+        ...host,
+      });
+      expect(synced).toMatchObject({ ok: false, code: "precondition_failed" });
+      expect(synced.ok === false && synced.message).toContain("connection was removed");
+      const discovered = await discoverProject(b.dir, { env, actor: ACTOR, hangarRoot, ...host });
+      expect(discovered).toMatchObject({
+        ok: false,
+        code: "precondition_failed",
+        reason: "connection_removed",
+      });
+      expect(reads).toBe(0);
+      expect(b.fake.requests().length).toBe(before);
+      const read = readConnectionBindings(b.dir);
+      expect(read.state === "present" && read.file.bindings["app"]?.sync).toBeUndefined();
+    },
+    SLOW,
+  );
 });

@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CONNECTION_BINDING_RE } from "@crewhaus/control-contract";
+import { connectionBindingsFileOf, writeHomeInstallationBinding } from "@crewhaus/control-records";
 import {
   LEASE_BINDING_RE,
   LEASE_DIR,
@@ -10,7 +11,7 @@ import {
 } from "@crewhaus/tool-codehost/credentials";
 import { fakeGitHub } from "service-fakes";
 import { leasePermissions, refreshLeases, releaseLease } from "./leases";
-import { removeRoots, seedHome } from "./test-helpers";
+import { HARNESS_ID, type TestHome, removeRoots, seedHome } from "./test-helpers";
 
 afterAll(removeRoots);
 
@@ -117,6 +118,115 @@ describe("leases", () => {
       });
       expect(fake.revokedTokens()).toEqual([token as string]);
       expect(readLease(home.harnessDir, "app")).toEqual({ state: "absent" });
+    } finally {
+      await fake.stop();
+    }
+  });
+});
+
+describe("Home mints only for a binding it recorded, for that repository and at that scope", () => {
+  /** Rewrite the harness's own copy of its binding. */
+  function rewrite(home: TestHome, change: (binding: Record<string, unknown>) => void): void {
+    const path = join(home.harnessDir, connectionBindingsFileOf(home.harnessDir));
+    const file = JSON.parse(readFileSync(path, "utf8"));
+    change(file.bindings.app);
+    writeFileSync(path, JSON.stringify(file));
+  }
+
+  async function refresh(home: TestHome, id = HARNESS_ID) {
+    return refreshLeases({
+      hangarRoot: home.hangarRoot,
+      harnesses: [{ id, dir: home.harnessDir }],
+      secrets: home.secrets,
+      ports: home.ports,
+    });
+  }
+
+  const cases: readonly [string, (home: TestHome) => void | Promise<void>][] = [
+    [
+      "a file naming another repository's connection",
+      (home) =>
+        rewrite(home, (b) => {
+          const other = home.extraRepos[0];
+          b["connection"] = other?.con;
+          b["repo"] = other?.fullName;
+          (b["credentialRef"] as Record<string, unknown>)["repoId"] = other?.id;
+        }),
+    ],
+    [
+      "a file naming another repository id under the same installation",
+      (home) =>
+        rewrite(home, (b) => {
+          (b["credentialRef"] as Record<string, unknown>)["repoId"] = home.extraRepos[0]?.id;
+        }),
+    ],
+    [
+      "a file widening read to propose",
+      (home) =>
+        rewrite(home, (b) => {
+          b["scope"] = "propose";
+        }),
+    ],
+    [
+      "a binding Home's record does not hold (unbound)",
+      async (home) => {
+        const dropped = await writeHomeInstallationBinding(home.hangarRoot, {
+          harness: HARNESS_ID,
+          name: "app",
+          binding: null,
+        });
+        expect(dropped.ok).toBe(true);
+      },
+    ],
+  ];
+
+  for (const [what, tamper] of cases) {
+    test(`${what} mints nothing, and says why`, async () => {
+      const fake = fakeGitHub();
+      try {
+        const home = await seedHome(fake, {
+          access: "propose",
+          scope: "read",
+          extraRepos: ["acme/secret"],
+        });
+        await tamper(home);
+        const answer = await refresh(home);
+        expect(answer.minted).toBe(0);
+        expect(answer.failed).toHaveLength(1);
+        expect(answer.failed[0]?.why).toMatch(/Home has no record|does not match Home's record/);
+        expect(fake.issuedTokens()).toHaveLength(0);
+        expect(readLease(home.harnessDir, "app")).toEqual({ state: "absent" });
+      } finally {
+        await fake.stop();
+      }
+    });
+  }
+
+  test("a harness Home does not list under that id mints nothing", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const answer = await refresh(home, "hrn_fedcba9876543210");
+      expect(answer).toMatchObject({ minted: 0 });
+      expect(fake.issuedTokens()).toHaveLength(0);
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("the recorded binding mints one repository at the recorded scope", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake, {
+        access: "propose",
+        scope: "read",
+        extraRepos: ["acme/secret"],
+      });
+      expect(await refresh(home)).toMatchObject({ minted: 1, failed: [] });
+      const issued = fake.issuedTokens();
+      expect(issued).toHaveLength(1);
+      expect(issued[0]?.repositoryIds).toEqual([home.repo.id]);
+      expect(Object.values(issued[0]?.permissions ?? {})).not.toContain("write");
     } finally {
       await fake.stop();
     }

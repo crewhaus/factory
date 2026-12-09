@@ -12,6 +12,7 @@ import {
   type ConnectionSubject,
   foldConnections,
   readConnectionBindings,
+  readHomeInstallationBindings,
   readSubjects,
 } from "@crewhaus/control-records";
 import type { Secrets } from "@crewhaus/secrets-manager";
@@ -154,10 +155,15 @@ export function installationChain(hangarRoot: string, con: string): Installation
 
 /**
  * Mint `binding`'s lease now: an App JWT from the app's key, a token for the one repository
- * with the binding's permissions, written as the lease. Answers the lease or why not.
+ * with the binding's permissions, written as the lease. Home's records decide: the binding
+ * must be one Home recorded for this harness (`harness`, its `hrn_` id) when a person bound
+ * it, the repository and its id come from the repository connection's own record, and the
+ * scope from Home's record. The harness's own file is its copy: when it says anything else,
+ * nothing is minted. Answers the lease or why not.
  */
 export async function mintLease(opts: {
   readonly hangarRoot: string;
+  readonly harness: string;
   readonly harnessDir: string;
   readonly binding: string;
   readonly secrets: Secrets;
@@ -175,27 +181,62 @@ export async function mintLease(opts: {
   ) {
     return { ok: false, why: "This binding is not through a GitHub App installation." };
   }
-  const chain = installationChain(opts.hangarRoot, bound.connection);
+  const rebind = `Bind it again: crewhaus repo bind ${opts.binding} <connection>`;
+  const homeRead = readHomeInstallationBindings(opts.hangarRoot);
+  if (homeRead.state === "unreadable") return { ok: false, why: homeRead.reason };
+  const recorded =
+    homeRead.state === "present" ? homeRead.bindings[opts.harness]?.[opts.binding] : undefined;
+  if (recorded === undefined) {
+    return { ok: false, why: `Home has no record of this binding for this harness. ${rebind}` };
+  }
+  if (
+    bound.connection !== recorded.connection ||
+    bound.credentialRef.repoId !== recorded.repoId ||
+    bound.repo !== recorded.repo ||
+    bound.scope !== recorded.scope
+  ) {
+    return {
+      ok: false,
+      why: `This harness's copy of the binding does not match Home's record, so nothing is minted. ${rebind}`,
+    };
+  }
+  const chain = installationChain(opts.hangarRoot, recorded.connection);
   if (typeof chain === "string") return { ok: false, why: chain };
-  const { app, installation, host } = chain;
+  const { repository, app, installation, host } = chain;
+  const subjects = readSubjects(opts.hangarRoot);
+  const repoName =
+    subjects.state === "present" ? subjects.subjects[repository.id]?.repo : undefined;
+  if (
+    repository.state === "unreachable" ||
+    repository.repoId === undefined ||
+    repository.repoId !== recorded.repoId ||
+    repoName !== recorded.repo ||
+    repository.credentialRef?.kind !== "installation" ||
+    repository.credentialRef.connection !== installation.id
+  ) {
+    return {
+      ok: false,
+      why: `This repository's connection does not match what was bound. ${rebind}`,
+    };
+  }
   const pem = await readAppSecret(opts.secrets, app.appId as number, "pem");
   if (pem === undefined) return { ok: false, why: "The app's key is not in Home's secret store." };
   const now = opts.ports.now ?? Date.now;
   const server = opts.ports.server ?? serverOf(host);
   try {
     const jwt = await appJwt({ iss: app.appId as number, pkcs1Pem: pem, now });
-    const permissions = leasePermissions(bound.scope, installation.permissions ?? {});
+    const permissions = leasePermissions(recorded.scope, installation.permissions ?? {});
     const minted = await mintInstallationToken(opts.ports, server, jwt, {
       installationId: installation.installationId as number,
-      repositoryIds: [bound.credentialRef.repoId],
+      repositoryIds: [repository.repoId],
       permissions,
     });
     const lease: CodehostLease = {
       v: 1,
       binding: opts.binding,
-      connection: bound.connection,
-      repo: bound.repo,
-      repoId: bound.credentialRef.repoId,
+      connection: recorded.connection,
+      repo: recorded.repo,
+      repoId: repository.repoId,
       installation: installation.id,
       host,
       apiBase: server.api,
@@ -214,7 +255,8 @@ export async function mintLease(opts: {
 
 /**
  * For every installation binding of every harness, mint a lease when it is absent or has
- * under twenty minutes left. A failed mint keeps the old lease. Answers counts and failures.
+ * under twenty minutes left, each through {@link mintLease}'s checks against Home's records.
+ * A failed mint keeps the old lease. Answers counts and failures.
  */
 export async function refreshLeases(opts: {
   readonly hangarRoot: string;
@@ -246,6 +288,7 @@ export async function refreshLeases(opts: {
       }
       const got = await mintLease({
         hangarRoot: opts.hangarRoot,
+        harness: harness.id,
         harnessDir: harness.dir,
         binding,
         secrets: opts.secrets,

@@ -5,8 +5,9 @@
  * - **Connections** are Home's own records (`<hangarRoot>/connections/`): adding one makes no
  *   network call and starts it `pending`; removing one is refused while a harness binds it.
  * - **Bindings** are the harness's (`.crewhaus/run/control/connections.json`). A binding the
- *   build also declares in `repositories:` must name the same repository, and the same base
- *   when one is given, or it is refused `connection_mismatch`. A local folder is read only.
+ *   build also declares in `repositories:` must name the same repository, on the server the
+ *   connection's credential is for, and the same base when one is given, or it is refused
+ *   `connection_mismatch`. A local folder is read only.
  * - **Syncing, discovery and exclusion** reach the code host or the project store through
  *   ports the head lends (`ProjectPorts`), so this package imports no collector: the head's
  *   own code calls `@crewhaus/tool-project`.
@@ -19,6 +20,7 @@
 import { realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
 import {
+  CONNECTION_API_ORIGIN_RE,
   CONNECTION_BINDING_RE,
   type CommandReceipt,
   type ConnectionAddRequest,
@@ -44,9 +46,10 @@ import {
   readSubjects,
   writeConnectionBindings,
   writeConnectionGrants,
+  writeHomeInstallationBinding,
   writeSubjects,
 } from "@crewhaus/control-records";
-import { githubApiBaseOf } from "@crewhaus/tool-codehost/credentials";
+import { GITHUB_SERVER, githubApiBaseOf } from "@crewhaus/tool-codehost/credentials";
 import {
   WorkspaceConfigError,
   ensureBindingDir,
@@ -63,13 +66,13 @@ export type RegisteredHarness = { readonly id: string; readonly dir: string | un
 /** Home, for the commands that act on its connection records. */
 export type ConnectionHome = {
   readonly hangarRoot: string;
-  /** The harness directories Home knows, to tell whether a connection is still bound. */
+  /** The live harness directories Home knows. */
   readonly harnessDirs: () => readonly string[];
   /**
    * Every registry entry, archived ones included, so removing a connection sees every
-   * binding of it. Without it, `harnessDirs` is read.
+   * binding of it, and refuses when a folder cannot be read. Every head supplies it.
    */
-  readonly registeredDirs?: () => readonly RegisteredHarness[];
+  readonly registeredDirs: () => readonly RegisteredHarness[];
   readonly now?: () => number;
 };
 
@@ -201,7 +204,6 @@ function registeredBinders(
   home: ConnectionHome,
   con: string,
 ): { readonly binders: readonly string[] } | { readonly unreadable: string } {
-  if (home.registeredDirs === undefined) return { binders: bindersOf(home, con) };
   const binders: string[] = [];
   for (const entry of home.registeredDirs()) {
     let isDir = false;
@@ -223,15 +225,20 @@ function registeredBinders(
   return { binders };
 }
 
-/** The API origin a connection's own credential is for, when it carries one. */
+/**
+ * The API origin a GitHub connection's own credential is for: an installation's app's
+ * server, or the server an env credential was added for (GitHub's own unless it names
+ * another). `undefined` when the connection carries no credential.
+ */
 function connectionApiOrigin(
   found: ConnectionRecord,
-  subjectHost: string | undefined,
+  subject: { readonly host?: string; readonly apiOrigin?: string },
 ): string | undefined {
-  // An installation's server is its app's host; an env credential names no server, so the
-  // build's own server is the one it is lent to.
-  if (found.provider !== "github" || found.credentialRef?.kind !== "installation") return undefined;
-  return new URL(githubApiBaseOf(subjectHost ?? "github.com")).origin;
+  if (found.provider !== "github" || found.credentialRef === undefined) return undefined;
+  if (found.credentialRef.kind === "installation") {
+    return new URL(githubApiBaseOf(subject.host ?? "github.com")).origin;
+  }
+  return subject.apiOrigin ?? new URL(GITHUB_SERVER.api).origin;
 }
 
 function originOrUndefined(raw: string): string | undefined {
@@ -240,17 +247,6 @@ function originOrUndefined(raw: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-/** The harnesses that bind `con`, by directory. */
-function bindersOf(home: ConnectionHome, con: string): string[] {
-  const out: string[] = [];
-  for (const dir of home.harnessDirs()) {
-    const read = readConnectionBindings(dir);
-    if (read.state !== "present") continue;
-    if (Object.values(read.file.bindings).some((b) => b.connection === con)) out.push(dir);
-  }
-  return out;
 }
 
 function failedSettle(code: ErrorCode, problem: string) {
@@ -284,7 +280,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
           "Adding a connection needs permission to manage Home's registry.",
         );
       }
-      let subject: { label: string; repo?: string; path?: string };
+      let subject: { label: string; repo?: string; path?: string; apiOrigin?: string };
       if (body.provider === "github") {
         if (
           typeof body.repo !== "string" ||
@@ -295,13 +291,27 @@ export function projectCommands(ports: ProjectPorts = {}) {
             field: "repo",
           });
         }
-        subject = { label: body.repo, repo: body.repo };
+        if (body.apiOrigin !== undefined && !CONNECTION_API_ORIGIN_RE.test(body.apiOrigin)) {
+          return refused(
+            "invalid",
+            "invalid_field",
+            "A server is an https origin, such as https://ghe.example.com.",
+            { field: "apiOrigin" },
+          );
+        }
+        // GitHub's own server is the default, so only another one is recorded.
+        const other =
+          body.apiOrigin !== undefined && body.apiOrigin !== new URL(GITHUB_SERVER.api).origin
+            ? { apiOrigin: body.apiOrigin }
+            : {};
+        subject = { label: body.repo, repo: body.repo, ...other };
       } else if (body.provider === "local") {
         if (
           typeof body.path !== "string" ||
           !isAbsolute(body.path) ||
           body.repo !== undefined ||
-          body.credentialRef !== undefined
+          body.credentialRef !== undefined ||
+          body.apiOrigin !== undefined
         ) {
           return refused(
             "invalid",
@@ -507,7 +517,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
         return refused("unavailable", "bindings_unreadable", err.message);
       }
       const built = declared?.repositories.find((r) => r.name === body.name);
-      const ownServer = connectionApiOrigin(found, subject.host);
+      const ownServer = connectionApiOrigin(found, subject);
       if (
         built !== undefined &&
         ownServer !== undefined &&
@@ -553,9 +563,35 @@ export function projectCommands(ports: ProjectPorts = {}) {
           },
         );
       }
+      const installed =
+        found.credentialRef?.kind === "installation" && subject.repo !== undefined
+          ? { repoId: found.credentialRef.repoId, repo: subject.repo }
+          : undefined;
+      if (found.credentialRef?.kind === "installation" && installed === undefined) {
+        return refused(
+          "unavailable",
+          "subject_unreadable",
+          "What this connection names could not be read.",
+        );
+      }
       return {
         ok: true,
         effect: async (receipt) => {
+          // Home keeps its own record of an installation binding first: a lease is minted
+          // only for a binding Home recorded, for that repository and at that scope.
+          if (installed !== undefined) {
+            const recorded = await writeHomeInstallationBinding(home.hangarRoot, {
+              harness: head.harness,
+              name: body.name,
+              binding: {
+                connection: found.id,
+                repoId: installed.repoId,
+                repo: installed.repo,
+                scope: body.scope,
+              },
+            });
+            if (!recorded.ok) return failedSettle("unavailable", recorded.reason);
+          }
           const at = new Date((head.now ?? Date.now)()).toISOString();
           const binding: ConnectionBinding = {
             connection: found.id,
@@ -565,6 +601,9 @@ export function projectCommands(ports: ProjectPorts = {}) {
             ...(subject.repo !== undefined ? { repo: subject.repo } : {}),
             ...(subject.path !== undefined ? { path: subject.path } : {}),
             ...(found.credentialRef !== undefined ? { credentialRef: found.credentialRef } : {}),
+            ...(found.credentialRef?.kind === "env" && subject.apiOrigin !== undefined
+              ? { apiOrigin: subject.apiOrigin }
+              : {}),
             ...((body.base ?? built?.base) !== undefined
               ? { base: (body.base ?? built?.base) as string }
               : {}),
@@ -578,6 +617,13 @@ export function projectCommands(ports: ProjectPorts = {}) {
             { expectedRev: rev },
           );
           if (!wrote.ok) {
+            if (installed !== undefined && existing === undefined) {
+              await writeHomeInstallationBinding(home.hangarRoot, {
+                harness: head.harness,
+                name: body.name,
+                binding: null,
+              });
+            }
             return wrote.code === "conflict"
               ? {
                   settle: { state: "rejected", outcome: outcomeOf("conflict") },
@@ -603,7 +649,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
      * `connections.unbind`: the binding goes; the managed clone stays. An installation
      * binding's lease is revoked on GitHub and deleted.
      */
-    unbind(head: ProjectHead, name: string): ProjectPlan {
+    unbind(head: ProjectHead, name: string, hangarRoot: string): ProjectPlan {
       if (!CONNECTION_BINDING_RE.test(name)) {
         return refused("invalid", "invalid_field", "A binding's name is a-z, 0-9 and -.", {
           field: "name",
@@ -620,6 +666,13 @@ export function projectCommands(ports: ProjectPorts = {}) {
       return {
         ok: true,
         effect: async () => {
+          // Home's own record goes first, so no lease is minted for it from here on.
+          const dropped = await writeHomeInstallationBinding(hangarRoot, {
+            harness: head.harness,
+            name,
+            binding: null,
+          });
+          if (!dropped.ok) return failedSettle("unavailable", dropped.reason);
           const wrote = await writeConnectionBindings(
             head.harnessDir,
             { remove: name },

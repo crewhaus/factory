@@ -9,8 +9,14 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
-import { append, readConnectionBindings, writeHarnessIdentity } from "@crewhaus/control-records";
+import {
+  append,
+  readConnectionBindings,
+  writeConnectionBindings,
+  writeHarnessIdentity,
+} from "@crewhaus/control-records";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
+import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { outcomesLedger } from "@crewhaus/tool-work/work-items";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
@@ -58,6 +64,7 @@ function world() {
   return {
     harness,
     hangarRoot,
+    env,
     repo: (argv: readonly string[], extra: Record<string, string> = {}) =>
       runRepoCommand(argv, deps(extra)),
     project: (argv: readonly string[], extra: Record<string, string> = {}) =>
@@ -100,6 +107,48 @@ describe("crewhaus repo", () => {
     expect(removed.lines.join("\n")).toContain("try: crewhaus repo unbind");
     expect((await w.repo(["unbind", "widgets", "--harness", w.harness])).exitCode).toBe(0);
     expect((await w.repo(["remove", con])).exitCode).toBe(0);
+  });
+
+  test("remove sees every registry entry: an archived harness that binds the connection refuses it, and a missing folder refuses too", async () => {
+    const w = world();
+    const con = conOf(
+      (await w.repo(["add", "acme/widgets", "--credential-env", "WIDGETS_HOST"])).lines,
+    );
+    const archived = tmp("repo-cmd-archived-");
+    const wrote = await writeConnectionBindings(
+      archived,
+      {
+        set: "widgets",
+        binding: {
+          connection: con,
+          kind: "repository",
+          provider: "github",
+          scope: "read",
+          repo: "acme/widgets",
+          credentialRef: { kind: "env", name: "WIDGETS_HOST" },
+          boundAt: new Date().toISOString(),
+          boundBy: mintId("prn"),
+        },
+      },
+      { expectedRev: 0 },
+    );
+    expect(wrote.ok).toBe(true);
+    const registry = openHangarRegistry({ env: w.env });
+    const entry = registry.upsert({ dir: archived });
+    registry.archive(entry.id, {
+      at: new Date().toISOString(),
+      by: mintId("prn"),
+      cmd: mintId("cmd"),
+    });
+    const refused = await w.repo(["remove", con]);
+    expect(refused.exitCode).toBe(EXIT_FOR_ERROR.conflict);
+    expect(refused.lines.join("\n")).toContain(entry.id);
+    expect(refused.lines.join("\n")).toContain("try: crewhaus repo unbind");
+    // A registered folder Home cannot read: it cannot tell, so it refuses.
+    rmSync(archived, { recursive: true, force: true });
+    const unreadable = await w.repo(["remove", con]);
+    expect(unreadable.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
+    expect(unreadable.lines.join("\n")).toContain("crewhaus harness relocate|remove");
   });
 
   test("every change refuses under an agent's tool, and writes nothing", async () => {
