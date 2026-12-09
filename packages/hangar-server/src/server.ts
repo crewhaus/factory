@@ -176,6 +176,7 @@ import {
   refusedDecisionMessage,
   resolveApproval,
 } from "./approvals";
+import { mayMoveBars } from "./bars";
 import { budgetUsedRatio } from "./budget";
 import { bundleFreshness } from "./bundle-freshness";
 import {
@@ -2558,10 +2559,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           runId,
           nowIso: new Date(now()).toISOString(),
           ...(typeof confirmName === "string" ? { confirmName } : {}),
-          // A pin that changes a protected criterion needs the security edit permission
-          // on this harness; outside a request nothing is allowed.
+          // A pin that changes a protected criterion is the owner's move: a person holding
+          // the security edit permission on this harness, never a token; outside a request
+          // nothing is allowed.
           authorize: () =>
-            requestAllows(SPEC_SECURITY_PERMISSION, entry.id)
+            mayMoveBars(currentRequestAccess(), entry.id)
               ? { allow: true, principal: requestCaller().principal }
               : { allow: false },
         });
@@ -3523,6 +3525,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         commandId: command.commandId,
         by: command.by,
         ...(job.needs.length > 0 ? { needs: [...job.needs] } : {}),
+        ...(job.decider !== undefined ? { decider: job.decider } : {}),
       }),
     ...(processes.apiRunCapacity !== undefined
       ? { apiRunCapacity: processes.apiRunCapacity.bind(processes) }

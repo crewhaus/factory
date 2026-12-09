@@ -54,10 +54,12 @@ import {
 } from "@crewhaus/eval-grader";
 import { applySpecEdits, isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
 import { createSpecFile, parseYamlOnly } from "@crewhaus/spec-patch/commit";
+import { currentRequestAccess } from "./access";
+import { barsRefusal, mayMoveBars } from "./bars";
 import { MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
 import { HttpError } from "./http";
 import { readTextCapped } from "./jsonl";
-import { type M3Context, type M3Handler, requirePermission, requireTypedConfirm } from "./m3";
+import { type M3Context, type M3Handler, requireTypedConfirm } from "./m3";
 import { maskSpecYaml, maskText } from "./mask";
 import {
   SPEC_SECURITY_PERMISSION,
@@ -468,9 +470,18 @@ function gradersHashOf(text: string): string | null {
   }
 }
 
-/** The two spans this server's maskers leave behind: `[redacted]` from the
+/** The fixed spans this server's maskers leave behind: `[redacted]` from the
  *  key-name redactor, `***` from the token-shape one. */
 const MASK_MARKS = ["[redacted]", "***"] as const;
+
+/**
+ * The span the env scrubber leaves behind: `«NAME»`, where NAME is the variable
+ * (or spec key) whose value it hid. Every harness answer passes that scrubber at
+ * the server's exit, so a criterion's text can be served holding one. A name is
+ * any run without whitespace or guillemets: env names and spec keys differ in
+ * which punctuation they allow.
+ */
+const SCRUB_PLACEHOLDER_RE = /«[^«»\s]+»/g;
 
 function countOf(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1;
@@ -478,16 +489,22 @@ function countOf(haystack: string, needle: string): number {
 
 /**
  * The mark an incoming document INTRODUCES relative to the stored one, or
- * null when it introduces none.
+ * null when it introduces none. The marks are the three maskers' spans:
+ * `[redacted]` (key-name redactor), `***` (token-shape masker) and each
+ * distinct `«NAME»` (the env scrubber, counted per name).
  *
- * A count, not a substring test: an operator's own `***` already in the file
- * is theirs to keep, and only an increase means a masked span is arriving
- * where real content used to be. A document with nothing stored behind it
- * cannot be a masked view of anything, so that case never asks.
+ * A count, not a substring test: an operator's own `***` (or `«NAME»`)
+ * already in the file is theirs to keep, and only an increase means a masked
+ * span is arriving where real content used to be. A document with nothing
+ * stored behind it cannot be a masked view of anything, so that case never
+ * asks.
  */
 export function newlyMaskedSpan(stored: string, incoming: string): string | null {
   if (stored === "") return null;
   for (const mark of MASK_MARKS) {
+    if (countOf(incoming, mark) > countOf(stored, mark)) return mark;
+  }
+  for (const mark of new Set(incoming.match(SCRUB_PLACEHOLDER_RE) ?? [])) {
     if (countOf(incoming, mark) > countOf(stored, mark)) return mark;
   }
   return null;
@@ -505,10 +522,11 @@ export function newlyMaskedSpan(stored: string, incoming: string): string | null
  * Either way the result must parse (`parseGradersConfig`, 400 with the reason
  * and nothing written); when the file exists the write names the revision it
  * was computed from (`expectedRev`, 428 without one) and a stale one answers
- * 412 with `current.rev`. An edit that loosens a protected criterion needs the
- * security edit permission first (403 naming it, nothing written, whatever the
- * body carries), then the spec's name typed (409 with `needs` until it
- * matches): the typed name is a confirmation, never the authority. A stored
+ * 412 with `current.rev`. An edit that loosens a protected criterion needs a
+ * person holding the security edit permission first, never a token (`mayMoveBars`:
+ * 403 naming it, nothing written, whatever the body carries), then the spec's name
+ * typed (409 with `needs` until it matches): the typed name is a confirmation,
+ * never the authority. A stored
  * file that does not parse cannot be compared, so any criterion it marks
  * protected (or, when it is not readable YAML, the whole file) is treated as
  * loosened. The response is what is on disk, with its revision (`hash`) and
@@ -606,10 +624,16 @@ export const graderWrite: M3Handler = (ctx) => {
     after,
   );
   if (owed.length > 0) {
-    requirePermission(ctx, SPEC_SECURITY_PERMISSION, {
-      paths: loosenedPaths,
-      message: "Only an owner of this harness can loosen a protected criterion.",
-    });
+    // The owner's move, in either form: a person holding the security edit permission on
+    // this harness, never a token, decided before the typed name is asked for.
+    const access = currentRequestAccess();
+    const harness = ctx.entry?.id;
+    if (harness === undefined || !mayMoveBars(access, harness)) {
+      throw barsRefusal(access, harness ?? "", {
+        paths: loosenedPaths,
+        message: "Only an owner of this harness can loosen a protected criterion.",
+      });
+    }
   }
   if (owed.length > 0 && ctx.body["confirmName"] !== file.specName) {
     const warning = owed.map((o) => o.why).join("; ");

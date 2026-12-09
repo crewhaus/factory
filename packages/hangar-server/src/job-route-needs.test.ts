@@ -886,17 +886,14 @@ describe("every job route carries what it checked into the job's start-time chec
       "creds-ops.ts credentialsSetAcross",
     ]);
     // The calls with options the guard reads and clears: spec paths and a message only.
+    // (The graders route's loosening asks `mayMoveBars`, which names its harness itself.)
     expect(
       hits(
         /\brequirePermission\s*\(/g,
         (src, masked, open) =>
           argSpans(src, masked, open)[2] !== undefined && !namesOrHidesATarget(src, masked, open),
       ),
-    ).toEqual([
-      "builders.ts graderWrite",
-      "inspect.ts settingsWrite",
-      "spec-edit.ts requireSpecEditAuthority",
-    ]);
+    ).toEqual(["inspect.ts settingsWrite", "spec-edit.ts requireSpecEditAuthority"]);
     // `requirePermission` used any way but a direct call (an alias, a value passed on):
     // none outside its own import lines.
     expect(
@@ -932,13 +929,17 @@ describe("every job route carries what it checked into the job's start-time chec
       "v1/quality.ts pin",
     ]);
     // The server's own access plumbing (the choke point, the request context and the
-    // per-harness visibility probe) and the v1 operations, which are not job rows, authorize
-    // by other names, outside any M3 handler.
+    // per-harness visibility probe), the one rule for the owner's moves on a harness's bars
+    // and its refusal (`bars.ts`, asked with the request's own authority for the harness it
+    // names), and the v1 operations, which are not job rows, authorize by other names,
+    // outside any M3 handler.
     expect(
       [...new Set(hits(/\b(?:access\??|context)\.authorize\s*(?:\?\.\s*)?\(/g, () => true))].sort(),
     ).toEqual(
       [
         "access.ts requestAllows",
+        "bars.ts barsRefusal",
+        "bars.ts mayMoveBars",
         "server.ts startHangarServer",
         "v1/access-ops.ts manages",
         "v1/attention-acts.ts requireOn",
@@ -957,9 +958,6 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/project.ts callerOf",
         "v1/project.ts connectionViews",
         "v1/quality.ts create",
-        "v1/quality.ts criteriaSave",
-        "v1/quality.ts mayMoveBars",
-        "v1/quality.ts pin",
         "v1/quality.ts proofGet",
         "v1/runs.ts create",
         "v1/runs.ts requireContentForFrom",
