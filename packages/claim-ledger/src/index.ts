@@ -105,4 +105,5 @@ export {
   normalizeNumber,
 } from "./numbers";
 export { type QuotedSpan, containsQuote, quotedSpans } from "./quotes";
+export { foldText } from "./fold";
 export { messageText } from "./messages";

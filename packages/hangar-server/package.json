@@ -26,6 +26,7 @@
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/control-service": "workspace:*",
     "@crewhaus/cost-tracker": "workspace:*",
+    "@crewhaus/creation-engine": "workspace:*",
     "@crewhaus/data-retention-engine": "workspace:*",
     "@crewhaus/dataset-registry": "workspace:*",
     "@crewhaus/eval-grader": "workspace:*",

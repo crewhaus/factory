@@ -1088,6 +1088,7 @@ import {
   runConversationalInterview,
 } from "./init-conversation";
 import {
+  DEFAULT_NEW_HARNESS_MODEL,
   HYBRID_INTERVIEW_QUESTION,
   type HybridPair,
   InitProvabilityError,
@@ -2855,7 +2856,7 @@ function chooseHybridPair(seedModel: string): HybridPair {
       return { fast: cheapest.modelString, strong: seedModel };
     }
   }
-  return { fast: "claude-haiku-4-5", strong: "claude-opus-5" };
+  return { fast: "claude-haiku-4-5", strong: DEFAULT_NEW_HARNESS_MODEL };
 }
 
 /**
@@ -3025,7 +3026,7 @@ function runInit(args: ParsedArgs): void {
       "You are a helpful assistant. Replace these instructions with your\nagent's actual behavior, persona, and constraints.";
     let yamlText: string;
     if (hybrid) {
-      const pair = chooseHybridPair("claude-opus-5");
+      const pair = chooseHybridPair(DEFAULT_NEW_HARNESS_MODEL);
       try {
         yamlText = buildHybridSpec({
           name: specName,
@@ -3051,7 +3052,7 @@ function runInit(args: ParsedArgs): void {
       yamlText = `name: ${specName}
 target: cli
 agent:
-  model: claude-opus-5
+  model: ${DEFAULT_NEW_HARNESS_MODEL}
   instructions: |
     You are a helpful assistant. Replace these instructions with your
     agent's actual behavior, persona, and constraints.
@@ -3666,7 +3667,7 @@ async function runInitInteractive(args: ParsedArgs): Promise<void> {
   // Item 39 ↔ #40 — compose with --detect to prefill a default model. When a
   // local endpoint is reachable, offer its first model as `local/<m>@<url>`;
   // otherwise fall back to the standard claude default.
-  let defaultModel = "claude-opus-5";
+  let defaultModel = DEFAULT_NEW_HARNESS_MODEL;
   if (args.flags["detect"] === true) {
     const prefill = await detectDefaultModel();
     if (prefill !== undefined) defaultModel = prefill;

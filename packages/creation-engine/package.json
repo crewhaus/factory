@@ -1,0 +1,68 @@
+{
+  "name": "@crewhaus/creation-engine",
+  "version": "0.8.3",
+  "type": "module",
+  "description": "One way to create a harness: init's scaffolds, the catalog of outcomes, claims, the agreement, and durable creation sessions",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./session": "./src/session/index.ts",
+    "./interview": "./src/interview.ts"
+  },
+  "scripts": {
+    "test": "bun test src"
+  },
+  "dependencies": {
+    "@crewhaus/adapter-anthropic": "workspace:*",
+    "@crewhaus/boundary-classifier": "workspace:*",
+    "@crewhaus/claim-ledger": "workspace:*",
+    "@crewhaus/compiler": "workspace:*",
+    "@crewhaus/control-contract": "workspace:*",
+    "@crewhaus/control-records": "workspace:*",
+    "@crewhaus/cost-tracker": "workspace:*",
+    "@crewhaus/errors": "workspace:*",
+    "@crewhaus/eval-dataset": "workspace:*",
+    "@crewhaus/feedback-distill": "workspace:*",
+    "@crewhaus/harness-registry": "workspace:*",
+    "@crewhaus/ir": "workspace:*",
+    "@crewhaus/memory-service": "workspace:*",
+    "@crewhaus/permission-engine": "workspace:*",
+    "@crewhaus/run-context": "workspace:*",
+    "@crewhaus/runtime-core": "workspace:*",
+    "@crewhaus/session-store": "workspace:*",
+    "@crewhaus/skills-registry": "workspace:*",
+    "@crewhaus/spec": "workspace:*",
+    "@crewhaus/spec-patch": "workspace:*",
+    "@crewhaus/tool-builder": "workspace:*",
+    "@crewhaus/tool-catalog": "workspace:*",
+    "@crewhaus/tool-categories": "workspace:*",
+    "@crewhaus/tool-fetch": "workspace:*",
+    "@crewhaus/tool-project": "workspace:*",
+    "@crewhaus/tool-safety": "workspace:*",
+    "yaml": "^2.6.0",
+    "zod": "^3.23.8"
+  },
+  "license": "Apache-2.0",
+  "author": {
+    "name": "Max Meier",
+    "email": "max@crewhaus.ai",
+    "url": "https://crewhaus.ai"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/crewhaus/factory.git",
+    "directory": "packages/creation-engine"
+  },
+  "homepage": "https://github.com/crewhaus/factory/tree/main/packages/creation-engine#readme",
+  "bugs": {
+    "url": "https://github.com/crewhaus/factory/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": ["src", "README.md", "LICENSE", "NOTICE"],
+  "engines": {
+    "bun": ">=1.3.14"
+  }
+}

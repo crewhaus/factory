@@ -60,6 +60,7 @@
     "@crewhaus/context-bundle": "workspace:*",
     "@crewhaus/continuity-store": "workspace:*",
     "@crewhaus/cost-tracker": "workspace:*",
+    "@crewhaus/creation-engine": "workspace:*",
     "@crewhaus/data-retention-engine": "workspace:*",
     "@crewhaus/dataset-registry": "workspace:*",
     "@crewhaus/deployment-controller": "workspace:*",
