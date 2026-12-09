@@ -255,7 +255,11 @@ describe("the notifications operations", () => {
     // The secrets are kept in Home's secrets folder, owner-only, and nowhere else Home writes.
     const secrets = join(home.t.hangarRoot, "secrets");
     expect(readFileSync(join(secrets, WEBHOOK_SIGNING_SECRET), "utf8")).toBe(signing);
-    expect(statSync(join(secrets, SMTP_PASSWORD_SECRET)).mode & 0o077).toBe(0);
+    // Windows has no POSIX mode bits (ACLs carry the permission): owner read+write is what
+    // is assertable there.
+    const mode = statSync(join(secrets, SMTP_PASSWORD_SECRET)).mode;
+    if (process.platform === "win32") expect(mode & 0o600).toBe(0o600);
+    else expect(mode & 0o077).toBe(0);
     for (const [path, bytes] of tree()) {
       if (path.startsWith(secrets)) continue;
       expect(`${path}: ${bytes.includes(signing) || bytes.includes(password)}`).toBe(

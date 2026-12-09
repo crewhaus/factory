@@ -57,7 +57,10 @@ describe("Home's notification secrets", () => {
     expect(secrets.has(WEBHOOK_SIGNING_SECRET)).toBe(true);
     expect(await secrets.get(WEBHOOK_SIGNING_SECRET)).toBe(value);
     const file = join(root, "secrets", WEBHOOK_SIGNING_SECRET);
-    expect(statSync(file).mode & 0o077).toBe(0);
+    // Windows has no POSIX mode bits (ACLs carry the permission): owner read+write is what
+    // is assertable there.
+    if (process.platform === "win32") expect(statSync(file).mode & 0o600).toBe(0o600);
+    else expect(statSync(file).mode & 0o077).toBe(0);
 
     expect(await secrets.set(WEBHOOK_SIGNING_SECRET, null)).toEqual({ ok: true });
     expect(secrets.has(WEBHOOK_SIGNING_SECRET)).toBe(false);
