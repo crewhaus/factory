@@ -560,8 +560,14 @@ export function createIngress(deps: {
       }
     }
     ingressTestHooks.beforeStamp?.(path);
-    // O_NOFOLLOW is undefined on Windows, where the lstat above is the check.
-    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    // O_NOFOLLOW is undefined on Windows, where the lstat above is the check. Windows sets
+    // a descriptor's times only when it was opened for writing; nothing is written to it.
+    const fd = openSync(
+      path,
+      process.platform === "win32"
+        ? constants.O_RDWR
+        : constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    );
     try {
       if (!fstatSync(fd).isFile()) {
         throw new Error("the inbound record's place holds something else");
