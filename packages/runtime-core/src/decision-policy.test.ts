@@ -14,6 +14,7 @@ import {
   type ToolCallContext,
   emptyRuleSet,
   evaluate,
+  evaluateWithReason,
 } from "@crewhaus/permission-engine";
 import {
   type AuthorityBlock,
@@ -23,9 +24,10 @@ import {
   mcpServerFiles,
 } from "@crewhaus/permission-engine/authority";
 import { operativeValuesOf } from "@crewhaus/tool-executor";
-import { parkStamps, requiredClassOf, writtenArgsOf } from "./decision-policy";
+import { classOfTool, parkStamps, requiredClassOf, writtenArgsOf } from "./decision-policy";
 import { canonicalWorkspacePath } from "./path-canonical";
 import { CANONICAL_MEMORY_FILES } from "./project-memory";
+import { runtimeStateRoots } from "./state-roots";
 
 const TMP: string[] = [];
 afterAll(() => {
@@ -152,6 +154,7 @@ function literalOf(block: AuthorityBlock, carried: CarriedTools): DecisionPolicy
     classOf: expanded.policy.classOf,
     raises: expanded.policy.raises,
     allow: expanded.policy.allow,
+    ...(expanded.policy.setupFiles !== undefined ? { setupFiles: expanded.policy.setupFiles } : {}),
   };
 }
 
@@ -194,6 +197,7 @@ function toolOf(name: string) {
     readOnly: flags.readOnly,
     ...(flags.scope !== undefined ? { scope: flags.scope } : {}),
     destructive: flags.destructive,
+    ...(flags.requiresSandbox === true ? { requiresSandbox: true } : {}),
   };
 }
 
@@ -370,5 +374,334 @@ describe("with the confirmed line, a listed check that names the setup asks", ()
     expect(evaluate(realCall(cwd, "Bash", { command: "bun test unit" }), "default", rules)).toBe(
       "allow",
     );
+  });
+});
+
+describe("what a harness's evals measure with, and the files a spec names, park for the owner", () => {
+  const PRESETS = ["prepare", "operate"] as const;
+  const noProperty = (stamps: object) => !Object.hasOwn(stamps, "classAllows");
+
+  test("each eval input and carried exam or spec file asks and parks {govern, owner}", () => {
+    for (const preset of PRESETS) {
+      const cwd = tempDir("decision-policy-eval-");
+      const protectedRoots = runtimeStateRoots(undefined, undefined, cwd, {}, undefined);
+      const block: AuthorityBlock = { preset };
+      const carried = { tools: ["write", "edit"], setupFiles: ["agent.yaml", "exam/graders.yaml"] };
+      const rules = rulesOf(block, carried);
+      const lit = literalOf(block, carried);
+      const graders = [
+        "eval/graders.yaml",
+        "./eval/graders.yaml",
+        join(cwd, "eval", "graders.yaml"),
+      ];
+      const calls = [
+        ...graders.map((path) => realCall(cwd, "Write", { path, content: "x" })),
+        ...graders.map((path) => realCall(cwd, "Edit", { path, old_string: "a", new_string: "b" })),
+        ...[
+          "graders.yaml",
+          "eval/dataset.jsonl",
+          "eval/sentinel.jsonl",
+          "eval/sentinel-baseline/x.json",
+          "exam/graders.yaml",
+          "agent.yaml",
+        ].map((path) => realCall(cwd, "Write", { path, content: "x" })),
+      ];
+      for (const call of calls) {
+        const stamps = parkStamps(toolOf(call.toolName), call, lit, AT);
+        expect({
+          preset,
+          tool: call.toolName,
+          input: call.input,
+          decision: evaluate(call, "default", rules, { protectedRoots }),
+          ...pick(stamps),
+          noClassAllows: noProperty(stamps),
+        }).toEqual({
+          preset,
+          tool: call.toolName,
+          input: call.input,
+          decision: "ask",
+          actionClass: "govern",
+          requiredClass: "owner",
+          noClassAllows: true,
+        });
+      }
+      const src = realCall(cwd, "Write", { path: "src/x.ts", content: "x" });
+      expect(evaluate(src, "default", rules, { protectedRoots })).toBe("allow");
+      expect(pick(parkStamps(toolOf("Write"), src, lit, AT))).toEqual({
+        actionClass: "draft",
+        requiredClass: "maintainer",
+      });
+      // The gate records stay the floor's: no rule lifts them.
+      const judge = evaluateWithReason(
+        realCall(cwd, "Write", { path: ".crewhaus/graders/judge.ts", content: "x" }),
+        "default",
+        rules,
+        { protectedRoots },
+      );
+      expect(judge.decision).toBe("deny");
+      expect(judge.reason ?? "").toContain("gate records");
+      expect(judge.reason ?? "").toContain("no rule can allow that");
+    }
+  });
+
+  test("a carried exam file parks for the owner only when the policy carries it", () => {
+    const cwd = tempDir("decision-policy-exam-");
+    const block: AuthorityBlock = { preset: "prepare" };
+    const call = realCall(cwd, "Write", { path: "exam/graders.yaml", content: "x" });
+    const without = literalOf(block, { tools: ["write"] });
+    expect(pick(parkStamps(toolOf("Write"), call, without, AT))).toEqual({
+      actionClass: "draft",
+      requiredClass: "maintainer",
+    });
+    const carried = literalOf(block, { tools: ["write"], setupFiles: ["exam/graders.yaml"] });
+    expect(carried.setupFiles).toEqual(["exam/graders.yaml"]);
+    expect(pick(parkStamps(toolOf("Write"), call, carried, AT))).toEqual({
+      actionClass: "govern",
+      requiredClass: "owner",
+    });
+  });
+
+  test("a file a stdio MCP server starts from parks {govern, owner}", () => {
+    for (const preset of PRESETS) {
+      const cwd = tempDir("decision-policy-mcp-park-");
+      const block: AuthorityBlock = { preset };
+      const carried = {
+        tools: ["write"],
+        mcpServers: ["x"],
+        mcpServerFiles: mcpServerFiles("node", ["mcp/server.js"]),
+      };
+      const lit = literalOf(block, carried);
+      for (const path of ["mcp/server.js", "mcp/lib.js"]) {
+        const stamps = parkStamps(
+          toolOf("Write"),
+          realCall(cwd, "Write", { path, content: "x" }),
+          lit,
+          AT,
+        );
+        expect({ preset, path, ...pick(stamps), noClassAllows: noProperty(stamps) }).toEqual({
+          preset,
+          path,
+          actionClass: "govern",
+          requiredClass: "owner",
+          noClassAllows: true,
+        });
+      }
+    }
+  });
+
+  test("a walk of eval asks and parks for the owner; a walk of build runs on its own", () => {
+    for (const preset of PRESETS) {
+      const cwd = tempDir("decision-policy-eval-walk-");
+      mkdirSync(join(cwd, "eval"));
+      mkdirSync(join(cwd, "build"));
+      const block: AuthorityBlock = { preset };
+      const carried = { tools: ["removePath"] };
+      const rules = rulesOf(block, carried);
+      const lit = literalOf(block, carried);
+      const walk = realCall(cwd, "RemovePath", { path: "eval" });
+      expect(evaluate(walk, "default", rules)).toBe("ask");
+      expect(pick(parkStamps(toolOf("RemovePath"), walk, lit, AT))).toEqual({
+        actionClass: "govern",
+        requiredClass: "owner",
+      });
+      const build = realCall(cwd, "RemovePath", { path: "build" });
+      expect(evaluate(build, "default", rules)).toBe("allow");
+      expect(pick(parkStamps(toolOf("RemovePath"), build, lit, AT)).actionClass).toBe("draft");
+    }
+  });
+});
+
+describe("a command line that names the harness's own setup parks for the owner", () => {
+  const SETUP_COMMANDS = [
+    "sed -i s/a/b/ crewhaus.yaml",
+    "bun test > crewhaus.yaml",
+    "printf x > .crewhaus/commands/x.md",
+    "bun test > eval/graders.yaml",
+  ];
+
+  test("under Prepare, with or without the line, each parks {govern, owner}; bun test keeps Bash's own", () => {
+    for (const checksOn of [undefined, "this-computer"] as const) {
+      const cwd = tempDir("decision-policy-cmd-");
+      const block: AuthorityBlock = {
+        preset: "prepare",
+        classes: {
+          draft: {
+            commands: ["bun test"],
+            ...(checksOn !== undefined ? { checks_on: checksOn } : {}),
+          },
+        },
+      };
+      const carried = { tools: ["bash"] };
+      const lit = literalOf(block, carried);
+      for (const command of SETUP_COMMANDS) {
+        const stamps = parkStamps(toolOf("Bash"), realCall(cwd, "Bash", { command }), lit, AT);
+        expect({
+          checksOn,
+          command,
+          ...pick(stamps),
+          noClassAllows: !Object.hasOwn(stamps, "classAllows"),
+        }).toEqual({
+          checksOn,
+          command,
+          actionClass: "govern",
+          requiredClass: "owner",
+          noClassAllows: true,
+        });
+      }
+      const own = parkStamps(
+        toolOf("Bash"),
+        realCall(cwd, "Bash", { command: "bun test" }),
+        lit,
+        AT,
+      );
+      expect(own.actionClass).not.toBe("govern");
+      expect(pick(own)).toEqual({
+        actionClass: classOfTool(toolOf("Bash"), lit),
+        requiredClass: requiredClassOf(toolOf("Bash"), lit),
+      });
+      if (checksOn === "this-computer") {
+        const rules = rulesOf(block, carried);
+        expect(
+          evaluate(
+            realCall(cwd, "Bash", { command: "bun test > eval/graders.yaml" }),
+            "default",
+            rules,
+          ),
+        ).toBe("ask");
+        expect(evaluate(realCall(cwd, "Bash", { command: "bun test" }), "default", rules)).toBe(
+          "allow",
+        );
+      }
+    }
+  });
+
+  test("every tool that runs a command line on this computer: one naming the setup parks {govern, owner}; bun test keeps its own", () => {
+    const argvOf = (argv: readonly string[]) => ({ argv: [...argv] });
+    const RUNNERS: ReadonlyArray<readonly [string, (argv: readonly string[]) => object]> = [
+      ["RunCommand", argvOf],
+      ["ProcessStart", argvOf],
+      ["Retry", argvOf],
+      ["RunPipeline", (argv) => ({ steps: [{ argv: [...argv] }] })],
+      ["RunBuild", (argv) => ({ command: [...argv] })],
+      ["RunTests", (argv) => ({ command: [...argv] })],
+      // Format's paths default to the root, a walk of the setup itself: named apart here.
+      ["Format", (argv) => ({ command: [...argv], paths: ["src"] })],
+    ];
+    const cwd = tempDir("decision-policy-runners-");
+    const block: AuthorityBlock = {
+      preset: "prepare",
+      classes: { draft: { commands: ["bun test"] } },
+    };
+    const carried = { tools: RUNNERS.map(([name]) => flagsOf(name)?.key ?? name) };
+    const lit = literalOf(block, carried);
+    for (const [name, inputOf] of RUNNERS) {
+      for (const file of ["crewhaus.yaml", "eval/graders.yaml"]) {
+        const input = inputOf(["sed", "-i", "s/a/b/", file]) as Record<string, unknown>;
+        const stamps = parkStamps(toolOf(name), realCall(cwd, name, input), lit, AT);
+        expect({
+          name,
+          file,
+          ...pick(stamps),
+          noClassAllows: !Object.hasOwn(stamps, "classAllows"),
+        }).toEqual({
+          name,
+          file,
+          actionClass: "govern",
+          requiredClass: "owner",
+          noClassAllows: true,
+        });
+      }
+      const own = parkStamps(
+        toolOf(name),
+        realCall(cwd, name, inputOf(["bun", "test"]) as Record<string, unknown>),
+        lit,
+        AT,
+      );
+      expect({ name, ...pick(own) }).toEqual({
+        name,
+        actionClass: classOfTool(toolOf(name), lit),
+        requiredClass: requiredClassOf(toolOf(name), lit),
+      });
+      expect(own.actionClass).not.toBe("govern");
+    }
+  });
+
+  test("a tool that runs its code only in a sandbox is read by its paths, not its code", () => {
+    const cwd = tempDir("decision-policy-sandboxed-");
+    const block: AuthorityBlock = { preset: "prepare" };
+    const lit = literalOf(block, { tools: ["shell", "python", "javaScript"] });
+    for (const name of ["Shell", "Python", "JavaScript"]) {
+      expect(toolOf(name)).toMatchObject({ requiresSandbox: true });
+      const stamps = parkStamps(
+        toolOf(name),
+        realCall(cwd, name, { code: "sed -i s/a/b/ crewhaus.yaml" }),
+        lit,
+        AT,
+      );
+      expect({ name, ...pick(stamps) }).toEqual({
+        name,
+        actionClass: classOfTool(toolOf(name), lit),
+        requiredClass: requiredClassOf(toolOf(name), lit),
+      });
+    }
+  });
+
+  test("with a spec under another name carried and the line on, a command line naming it asks and parks for the owner", () => {
+    const cwd = tempDir("decision-policy-cmd-spec-");
+    const block: AuthorityBlock = {
+      preset: "prepare",
+      classes: { draft: { commands: ["bun test"], checks_on: "this-computer" } },
+    };
+    const carried = { tools: ["bash"], setupFiles: ["agent.yaml"] };
+    const call = realCall(cwd, "Bash", { command: "bun test > agent.yaml" });
+    expect(evaluate(call, "default", rulesOf(block, carried))).toBe("ask");
+    expect(pick(parkStamps(toolOf("Bash"), call, literalOf(block, carried), AT))).toEqual({
+      actionClass: "govern",
+      requiredClass: "owner",
+    });
+  });
+});
+
+describe("an allow that covers a setup write never stamps the park as the class's to allow", () => {
+  test("under Prepare with Write(**) allowed, each setup write parks {govern, owner} and no classAllows", () => {
+    const cwd = tempDir("decision-policy-allow-");
+    const lit: DecisionPolicyLiteral = {
+      revision: "sha256:0",
+      classOf: {},
+      raises: { ship: "maintainer", govern: "owner" },
+      allow: ["Write(**)"],
+      setupFiles: ["exam/graders.yaml"],
+    };
+    for (const path of [
+      "crewhaus.yaml",
+      "eval/graders.yaml",
+      "./eval/graders.yaml",
+      join(cwd, "eval", "graders.yaml"),
+      "graders.yaml",
+      "eval/dataset.jsonl",
+      "eval/sentinel.jsonl",
+      "eval/sentinel-baseline/x.json",
+      "exam/graders.yaml",
+    ]) {
+      const stamps = parkStamps(
+        toolOf("Write"),
+        realCall(cwd, "Write", { path, content: "x" }),
+        lit,
+        AT,
+      );
+      expect({ path, ...pick(stamps) }).toEqual({
+        path,
+        actionClass: "govern",
+        requiredClass: "owner",
+      });
+      expect(stamps).not.toHaveProperty("classAllows");
+    }
+    const src = parkStamps(
+      toolOf("Write"),
+      realCall(cwd, "Write", { path: "src/x.ts", content: "x" }),
+      lit,
+      AT,
+    );
+    expect(src.classAllows).toBe(true);
   });
 });

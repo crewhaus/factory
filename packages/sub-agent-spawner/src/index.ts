@@ -74,6 +74,7 @@ import { classifyBoundary } from "@crewhaus/boundary-classifier";
 import { createCostTracker } from "@crewhaus/cost-tracker";
 import {
   type FailureReport,
+  LocalityRefusedError,
   RunFailedError,
   isRunFailedError,
   toFailureReport,
@@ -81,7 +82,7 @@ import {
 import { type EventLog, type SpanStatus, openEventLog } from "@crewhaus/event-log";
 import { type FederationRouter, classifyRouterError } from "@crewhaus/federation-router";
 import { buildFailureReport, classify } from "@crewhaus/recovery-engine";
-import { tagContent } from "@crewhaus/run-context";
+import { currentLocality, fenceRefusal, hostOfUrl, tagContent } from "@crewhaus/run-context";
 import { type RunChatLoopOptions, runChatLoop } from "@crewhaus/runtime-core";
 import type {
   CostAccrualEvent,
@@ -875,7 +876,23 @@ async function spawnFederatedSubAgent(
   let childFailure: SubAgentFailure | undefined;
 
   const router = opts.federationRouter;
-  if (router === undefined) {
+  // A conversation whose locality fence does not list the peer's host sends
+  // the peer nothing: the call is refused before it is made. The router checks
+  // the endpoint discovery names again, right before it calls it.
+  const fence = currentLocality();
+  const fenced =
+    fence === undefined
+      ? undefined
+      : fenceRefusal(fence, { provider: "federation", host: hostOfUrl(federation.url) });
+  if (fenced !== undefined) {
+    isError = true;
+    const report = toFailureReport(
+      new LocalityRefusedError(`federation:${hostOfUrl(federation.url) ?? "unknown"}`, fenced),
+    );
+    childFailure = { failureClass: "locality_refused", report };
+    errorMessage = report.detail;
+    finalMessage = JSON.stringify({ isError: true, failureClass: "locality_refused", report });
+  } else if (router === undefined) {
     // A declared federated sub-agent with no injected router is a deploy
     // misconfiguration. Fail it as a non-fatal classified error (the parent
     // model sees an honest is_error and continues) rather than silently
@@ -911,7 +928,13 @@ async function spawnFederatedSubAgent(
       // or mis-pinned peer is a delegation the parent can route around.
       const hint = classifyRouterError(err as Error);
       const failureClass =
-        hint.kind === "retry" ? "network" : hint.kind === "tombstone" ? "auth" : "unknown";
+        err instanceof LocalityRefusedError
+          ? "locality_refused"
+          : hint.kind === "retry"
+            ? "network"
+            : hint.kind === "tombstone"
+              ? "auth"
+              : "unknown";
       const report = toFailureReport(err);
       childFailure = { failureClass, report };
       finalMessage = JSON.stringify({ isError: true, failureClass, report });

@@ -80,6 +80,10 @@ export type JobRecord = {
   /** The permissions the command's submit needed, checked again before the job
    *  starts. Only the first, `pending` row holds it. */
   readonly needs?: readonly string[];
+  /** The class (`maintainer` or `owner`) the command's submit required of the person
+   *  who asked, decided again for them before the job starts. Only the first, `pending`
+   *  row holds it. */
+  readonly decider?: "maintainer" | "owner";
 };
 
 export type JobStore = {
@@ -232,6 +236,8 @@ export type SubmitInput = {
   readonly by?: string;
   /** The permissions the command's submit needed; kept on the job when any. */
   readonly needs?: readonly string[];
+  /** The class the command's submit required of the person who asked; kept when given. */
+  readonly decider?: "maintainer" | "owner";
 };
 
 export type JobQueue = {
@@ -479,6 +485,7 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
         ...(input.commandId !== undefined ? { commandId: input.commandId } : {}),
         ...(input.by !== undefined ? { by: input.by } : {}),
         ...(input.needs !== undefined && input.needs.length > 0 ? { needs: [...input.needs] } : {}),
+        ...(input.decider !== undefined ? { decider: input.decider } : {}),
       };
       options.store.append(record);
       queued.push(record);

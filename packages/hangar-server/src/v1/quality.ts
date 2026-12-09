@@ -104,7 +104,8 @@ import { escalationFor } from "@crewhaus/spec-patch";
 import { parseYamlOnly } from "@crewhaus/spec-patch/commit";
 import { openForReadSync, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { pinBaseline } from "../actions";
-import { criteriaLoosenings } from "../builders";
+import { mayMoveBars } from "../bars";
+import { criteriaLoosenings, newlyMaskedSpan } from "../builders";
 import { MAX_TEXT_BYTES } from "../constants";
 import { readEvalIndex, readPinnedBaselines } from "../eval-files";
 import { evalArgv, launchOffers } from "../eval-inputs";
@@ -120,7 +121,7 @@ import type { HomeAreaRuntime } from "./areas";
 import { readCompiledWith } from "./compiler";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
-import { requireDecider } from "./quality-decide";
+import { type QualityDecideClass, requireDecider } from "./quality-decide";
 import { harnessOf, liveDirOr409 } from "./resolve";
 import { runOf } from "./runs";
 import { acceptedAnswer, submitCommand } from "./submit";
@@ -1204,10 +1205,22 @@ const criteriaSave: V1Handler = async (ctx) => {
       message: `The edits do not apply: ${err instanceof Error ? err.message : String(err)}`,
     });
   }
+  // The criteria a person sees are served masked: a save never writes a masked span back
+  // over the value it hid. Counted, so a span the file already holds stays the author's.
+  const mark = newlyMaskedSpan(graders.value, edited.yaml);
+  if (mark !== null) {
+    throw new V1Error({
+      status: 409,
+      code: "conflict",
+      reason: "masked_span",
+      message: `These edits carry ${mark}, a hidden value from a masked view, which would replace what it hid. Make this edit from the command line.`,
+      verb: CRITERIA_APPLY_CMD,
+    });
+  }
   const { owed, paths } = criteriaLoosenings(graders.value, edited.config);
   if (owed.length > 0) {
-    const verdict = ctx.access.authorize(SPEC_SECURITY_PERMISSION, { harness: entry.id });
-    if (!verdict.allow) {
+    // The owner's move: a person holding the security edit permission, never a token.
+    if (!mayMoveBars(ctx.access, entry.id)) {
       throw new V1Error({
         status: 403,
         code: "forbidden",
@@ -1344,8 +1357,8 @@ const pin: V1Handler = async (ctx) => {
   const planned = protectedMovesOf(dir, runId);
   const owner = planned !== undefined && planned.moves.length > 0;
   if (owner) {
-    const verdict = ctx.access.authorize(SPEC_SECURITY_PERMISSION, { harness: entry.id });
-    if (!verdict.allow) {
+    // The owner's move: a person holding the security edit permission, never a token.
+    if (!mayMoveBars(ctx.access, entry.id)) {
       throw new V1Error({
         status: 403,
         code: "forbidden",
@@ -1379,12 +1392,10 @@ const pin: V1Handler = async (ctx) => {
         ...(typeof ctx.body["confirmName"] === "string"
           ? { confirmName: ctx.body["confirmName"] }
           : {}),
-        authorize: () => {
-          const verdict = ctx.access.authorize(SPEC_SECURITY_PERMISSION, { harness: entry.id });
-          return verdict.allow
+        authorize: () =>
+          mayMoveBars(ctx.access, entry.id)
             ? { allow: true, principal: ctx.access.caller.principal }
-            : { allow: false };
-        },
+            : { allow: false },
       });
       return outcome.outcome === "ok"
         ? { settle: { state: "succeeded" }, value: outcome }
@@ -1617,6 +1628,9 @@ const holdoutCreate: V1Handler = async (ctx) => {
  * it starts; a job that carries the security edit permission is one whose handler decided
  * the owner's part, and only such a job's command may make an owner-only move (Home tells
  * the command so through its environment; every other Home job's command refuses one).
+ * `decider` is the class `requireDecider` required of the caller: Home decides it again
+ * for the receipt's actor before the job starts, and tells the command that class only
+ * when it still holds.
  */
 async function queueJob(
   ctx: V1Context,
@@ -1626,6 +1640,7 @@ async function queueJob(
     readonly kind: string;
     readonly argv: readonly string[];
     readonly needs?: readonly string[];
+    readonly decider?: QualityDecideClass;
   },
 ) {
   const submit = ctx.deps.submitItemJob;
@@ -1650,7 +1665,12 @@ async function queueJob(
       try {
         const record = submit(
           entry,
-          { kind: job.kind, argv: job.argv, needs: [...(job.needs ?? [])] },
+          {
+            kind: job.kind,
+            argv: job.argv,
+            needs: [...(job.needs ?? [])],
+            ...(job.decider !== undefined ? { decider: job.decider } : {}),
+          },
           {
             commandId: receipt.id,
             by: receipt.actor,
@@ -1714,6 +1734,7 @@ const check: V1Handler = async (ctx) => {
   return queueJob(ctx, entry, dir, {
     kind: QUALITY_CHANGE_JOB_KIND,
     argv: argvOr400({ verb: "check", chg, live }),
+    ...(live ? { decider: "maintainer" as const } : {}),
   });
 };
 
@@ -1721,12 +1742,8 @@ const adopt: V1Handler = async (ctx) => {
   const { entry, dir } = harnessDir(ctx);
   const chg = String(ctx.params["chg"]);
   const row = changeOr404(dir, chg);
-  requireDecider(
-    ctx,
-    entry,
-    dir,
-    requiredClassFor(row.touches) === "owner" ? "owner" : "maintainer",
-  );
+  const decider = requiredClassFor(row.touches);
+  requireDecider(ctx, entry, dir, decider);
   return queueJob(ctx, entry, dir, {
     kind: QUALITY_CHANGE_JOB_KIND,
     argv: argvOr400({
@@ -1735,6 +1752,7 @@ const adopt: V1Handler = async (ctx) => {
       expect: String(ctx.body["expect"]),
       withoutHoldout: ctx.body["withoutHoldout"] === true,
     }),
+    decider,
   });
 };
 
@@ -1742,12 +1760,12 @@ const rollback: V1Handler = async (ctx) => {
   const { entry, dir } = harnessDir(ctx);
   const chg = String(ctx.params["chg"]);
   const row = changeOr404(dir, chg);
-  const touches = row.touches;
-  const owner = touches.protected === true || touches.intent === true || touches.security === true;
-  requireDecider(ctx, entry, dir, owner ? "owner" : "maintainer");
+  const decider = requiredClassFor(row.touches);
+  requireDecider(ctx, entry, dir, decider);
   return queueJob(ctx, entry, dir, {
     kind: QUALITY_CHANGE_JOB_KIND,
     argv: argvOr400({ verb: "rollback", chg, expect: String(ctx.body["expect"]) }),
+    decider,
   });
 };
 
@@ -1759,17 +1777,6 @@ function evalPlan(dir: string, entry: HangarHarnessEntry, body: Readonly<Record<
   }
 }
 
-/**
- * Whether the caller may make the owner's moves on a harness's bars (a re-anchor, or a
- * pin over a protected criterion): a person, never a service credential or a scoped
- * token, holding the security edit permission there.
- */
-function mayMoveBars(ctx: V1Context, entry: HangarHarnessEntry): boolean {
-  const via = ctx.access.caller.via;
-  if (via === "service" || via === "scoped") return false;
-  return ctx.access.authorize(SPEC_SECURITY_PERMISSION, { harness: entry.id }).allow;
-}
-
 const evalsRun: V1Handler = async (ctx) => {
   const { entry, dir } = harnessDir(ctx);
   const argv = evalPlan(dir, entry, ctx.body);
@@ -1778,7 +1785,7 @@ const evalsRun: V1Handler = async (ctx) => {
   return queueJob(ctx, entry, dir, {
     kind: "quality-eval",
     argv,
-    ...(mayMoveBars(ctx, entry) ? { needs: [SPEC_SECURITY_PERMISSION] } : {}),
+    ...(mayMoveBars(ctx.access, entry.id) ? { needs: [SPEC_SECURITY_PERMISSION] } : {}),
   });
 };
 
@@ -1786,7 +1793,7 @@ const rebaseline: V1Handler = async (ctx) => {
   const { entry, dir } = harnessDir(ctx);
   // A re-anchor moves the bar every later run is held to: the owner's, decided here,
   // before anything is recorded or queued.
-  if (!mayMoveBars(ctx, entry)) {
+  if (!mayMoveBars(ctx.access, entry.id)) {
     throw new V1Error({
       status: 403,
       code: "forbidden",

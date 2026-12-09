@@ -46,6 +46,26 @@
     },
     {
       "type": "alwaysAsk",
+      "pattern": "Write(eval/graders.yaml)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(graders.yaml)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(eval/dataset.jsonl)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(eval/sentinel.jsonl)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Write(eval/sentinel-baseline/**)"
+    },
+    {
+      "type": "alwaysAsk",
       "pattern": "Bash(gh pr merge)"
     },
     {
@@ -218,6 +238,18 @@
     },
     {
       "type": "alwaysAsk",
+      "pattern": "Bash(**graders.yaml**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**eval/dataset.jsonl**)"
+    },
+    {
+      "type": "alwaysAsk",
+      "pattern": "Bash(**eval/sentinel**)"
+    },
+    {
+      "type": "alwaysAsk",
       "pattern": "DeployRollback"
     },
     {
@@ -288,6 +320,11 @@
       "Write(CODE-COMPANION.md)",
       "Write(AGENT.md)",
       "Write(LESSONS.md)",
+      "Write(eval/graders.yaml)",
+      "Write(graders.yaml)",
+      "Write(eval/dataset.jsonl)",
+      "Write(eval/sentinel.jsonl)",
+      "Write(eval/sentinel-baseline/**)",
       "Bash(gh pr merge)",
       "Bash(gh pr merge *)",
       "Bash(git push --force)",
@@ -331,6 +368,9 @@
       "Bash(**CODE-COMPANION.md**)",
       "Bash(**AGENT.md**)",
       "Bash(**LESSONS.md**)",
+      "Bash(**graders.yaml**)",
+      "Bash(**eval/dataset.jsonl**)",
+      "Bash(**eval/sentinel**)",
       "DeployRollback",
       "SpecPatchApply",
       "Bash",

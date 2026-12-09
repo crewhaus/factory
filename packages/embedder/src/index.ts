@@ -22,7 +22,14 @@
  */
 
 import { createHash } from "node:crypto";
-import { CrewhausError } from "@crewhaus/errors";
+import { CrewhausError, LocalityRefusedError } from "@crewhaus/errors";
+import {
+  type FenceEndpoint,
+  currentLocality,
+  fenceRefusal,
+  hostOfUrl,
+  isLoopbackHost,
+} from "@crewhaus/run-context";
 
 export type EmbedderProviderId = "openai" | "voyage" | "cohere" | "gemini" | "local" | "mock";
 
@@ -96,6 +103,55 @@ export interface Embedder {
 
 const DEFAULT_BATCH = 100;
 
+/** Where an embedder's requests go, as a locality fence reads it. */
+export type EmbedderEndpoint = FenceEndpoint & { readonly locality: "loopback" | "remote" };
+
+const EMBEDDER_FIXED_HOSTS: Readonly<Record<string, string>> = {
+  openai: "api.openai.com",
+  voyage: "api.voyageai.com",
+  cohere: "api.cohere.ai",
+  gemini: "generativelanguage.googleapis.com",
+};
+
+/**
+ * Where `model` (an embedder string) sends its requests. `mock/` runs in
+ * this process and counts as loopback; a provider's own endpoint is fixed;
+ * a `local/` URL or a base URL override is read for its host, and one that
+ * cannot be read leaves no host, which no fence allows. Pure.
+ */
+export function embedderEndpointOf(model: string, baseUrl?: string): EmbedderEndpoint {
+  const parsed = parseEmbedderModel(model);
+  if (parsed.providerId === "mock") {
+    return { provider: "mock", host: "localhost", locality: "loopback" };
+  }
+  const url = baseUrl ?? parsed.baseUrl;
+  const fixedHost = EMBEDDER_FIXED_HOSTS[parsed.providerId];
+  const host = url !== undefined ? hostOfUrl(url) : fixedHost;
+  const fixed = url === undefined && fixedHost !== undefined;
+  return {
+    provider: parsed.providerId,
+    ...(host !== undefined ? { host } : {}),
+    ...(fixed ? { fixed: true } : {}),
+    locality: host !== undefined && isLoopbackHost(host) ? "loopback" : "remote",
+  };
+}
+
+/**
+ * Refuse a request the ambient locality fence does not allow, before it is
+ * sent (`LocalityRefusedError`). With no fence, nothing is checked.
+ */
+function checkFence(at: EmbedderEndpoint): void {
+  const fence = currentLocality();
+  if (fence === undefined) return;
+  const reason = fenceRefusal(fence, at);
+  if (reason !== undefined) {
+    throw new LocalityRefusedError(
+      at.host !== undefined ? `${at.provider}:${at.host}` : at.provider,
+      reason,
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Mock backend — deterministic hashed bag-of-words.
 // ---------------------------------------------------------------------------
@@ -159,16 +215,23 @@ class OpenAILikeEmbedder implements Embedder {
     public readonly model: string,
     baseUrl: string,
     private readonly apiKey: string | undefined,
+    /** A base URL the caller gave in place of the provider's own, for the fence. */
+    private readonly customBase?: string,
   ) {
     this.provider = provider;
     this.baseUrl = normaliseEmbeddingsBaseUrl(baseUrl);
   }
   async embed(texts: ReadonlyArray<string>, opts: EmbedOptions = {}): Promise<number[][]> {
     if (texts.length === 0) return [];
+    const at: EmbedderEndpoint =
+      this.provider === "local"
+        ? embedderEndpointOf(`local/${this.model}@${this.baseUrl}`)
+        : embedderEndpointOf(`${this.provider}/${this.model}`, this.customBase);
     const batchSize = opts.batchSize ?? DEFAULT_BATCH;
     const out: number[][] = [];
     for (let i = 0; i < texts.length; i += batchSize) {
       const batch = texts.slice(i, i + batchSize);
+      checkFence(at);
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (this.apiKey !== undefined && this.apiKey.length > 0) {
         headers["authorization"] = `Bearer ${this.apiKey}`;
@@ -212,7 +275,12 @@ class GeminiEmbedder implements Embedder {
   async embed(texts: ReadonlyArray<string>, opts: EmbedOptions = {}): Promise<number[][]> {
     if (texts.length === 0) return [];
     const out: number[][] = [];
+    const at = embedderEndpointOf(
+      `gemini/${this.model}`,
+      this.baseUrl === GEMINI_EMBED_BASE ? undefined : this.baseUrl,
+    );
     for (const text of texts) {
+      checkFence(at);
       const url = `${this.baseUrl}/models/${this.model}:embedContent?key=${encodeURIComponent(this.apiKey)}`;
       const res = await fetch(url, {
         method: "POST",
@@ -266,6 +334,7 @@ export function createEmbedder(opts: CreateEmbedderOptions): Embedder {
         parsed.modelId,
         opts.baseUrl ?? "https://api.openai.com",
         apiKey,
+        opts.baseUrl,
       );
     }
     case "voyage": {
@@ -278,6 +347,7 @@ export function createEmbedder(opts: CreateEmbedderOptions): Embedder {
         parsed.modelId,
         opts.baseUrl ?? "https://api.voyageai.com",
         apiKey,
+        opts.baseUrl,
       );
     }
     case "cohere": {
@@ -292,6 +362,7 @@ export function createEmbedder(opts: CreateEmbedderOptions): Embedder {
         parsed.modelId,
         opts.baseUrl ?? "https://api.cohere.ai/compatibility",
         apiKey,
+        opts.baseUrl,
       );
     }
     case "gemini": {

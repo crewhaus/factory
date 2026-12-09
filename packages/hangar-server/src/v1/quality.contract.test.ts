@@ -8,12 +8,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { mintScopedToken } from "@crewhaus/access-control";
 import { OPERATIONS, mintRunId } from "@crewhaus/control-contract";
 import { append, foldStates, runsLedger } from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import { appendBaselineMove } from "@crewhaus/eval-report";
 import type { JobRecord } from "@crewhaus/harness-supervisor";
-import { createChange, gradersRevision } from "@crewhaus/quality-service";
+import { CRITERIA_APPLY_CMD, createChange, gradersRevision } from "@crewhaus/quality-service";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { defaultJobRunner } from "../process";
 import { createTestProcessOps } from "../testkit";
@@ -91,6 +92,13 @@ function plantProjection(
 }
 
 const Q = (id: string) => `/api/v1/harnesses/${id}/quality`;
+
+/** Every permission the owner's moves on a harness's bars ask, as a token can be granted them. */
+const BAR_PERMISSIONS = ["h.read", "h.quality.edit", "h.spec.edit.security"] as const;
+
+/** A refusal's `error` body. */
+const errorOf = (res: { body: Record<string, unknown> }) =>
+  (res.body["error"] ?? {}) as Record<string, unknown>;
 
 /** A queued job's record, as Home's job store keeps it (the runner may not have started it). */
 function queued(res: { body: Record<string, unknown> }): Record<string, unknown> {
@@ -305,6 +313,27 @@ describe("criteria saves", () => {
     expect(readFileSync(join(dir, "eval", "graders.yaml"), "utf8")).toBe(GRADERS);
   });
 
+  test("a service credential holding the security edit permission never loosens a protected criterion, even with the typed name", async () => {
+    const service = await home.service("loosener", [id], { permissions: [...BAR_PERMISSIONS] });
+    const body = {
+      edits: [{ op: "setProtected", id: "dates-local", value: false }],
+      expect: gradersRevision(GRADERS),
+    };
+    for (const sent of [body, { ...body, confirmName: "criteria-saves" }]) {
+      const res = await home.call("POST", `${Q(id)}/criteria`, {
+        secret: service.secret,
+        body: sent,
+      });
+      expect(res.status).toBe(403);
+      expect([errorOf(res)["reason"], errorOf(res)["needs"]]).toEqual([
+        "permission",
+        "h.spec.edit.security",
+      ]);
+      expect(receipts(dir, "quality.criteria.save")).toEqual([]);
+      expect(readFileSync(join(dir, "eval", "graders.yaml"), "utf8")).toBe(GRADERS);
+    }
+  });
+
   test("the owner is asked for the typed name, then saves with one receipt", async () => {
     const body = {
       edits: [{ op: "setProtected", id: "dates-local", value: false }],
@@ -347,6 +376,126 @@ describe("criteria saves", () => {
       { criterion: "dates-local", added: false, removed: false },
     ]);
     expect(readFileSync(join(dir, "eval", "graders.yaml"), "utf8")).toBe(before);
+  });
+});
+
+describe("a criteria save never writes a masked span back", () => {
+  const JUDGED = `graders:
+  - name: exact
+    type: exact_match
+  - name: judge
+    type: llm_judge
+    rubric:
+      criteria:
+        - name: correct
+          description: the answer is correct
+          anchors: { "1": a, "2": b, "3": c, "4": d, "5": e }
+      passing_score: 4
+criteria:
+  - id: tone
+    title: Polite tone, never *** in a reply
+    measured_by: [exact]
+`;
+  let dir: string;
+  let id: string;
+  beforeAll(async () => {
+    const g = await home.harness("criteria-masked");
+    dir = g.dir;
+    id = g.id;
+    mkdirSync(join(dir, "eval"), { recursive: true });
+    writeFileSync(join(dir, "eval", "graders.yaml"), JUDGED);
+  });
+
+  const cases = [
+    [
+      "an example carrying [redacted]",
+      {
+        op: "addExample",
+        id: "tone",
+        kind: "unacceptable",
+        example: { text: "sends the key [redacted] back" },
+      },
+    ],
+    [
+      "a rubric criterion carrying ***",
+      {
+        op: "editRubricCriterion",
+        grader: "judge",
+        criterion: "correct",
+        description: "the answer is correct and names ***",
+      },
+    ],
+  ] as const;
+  for (const [name, edit] of cases) {
+    test(`${name} is refused with the command that makes it, and nothing is written`, async () => {
+      const res = await home.call("POST", `${Q(id)}/criteria`, {
+        body: { edits: [edit], expect: gradersRevision(JUDGED) },
+      });
+      expect(res.status).toBe(409);
+      expect([errorOf(res)["code"], errorOf(res)["reason"], errorOf(res)["verb"]]).toEqual([
+        "conflict",
+        "masked_span",
+        CRITERIA_APPLY_CMD,
+      ]);
+      expect(receipts(dir, "quality.criteria.save")).toEqual([]);
+      expect(readFileSync(join(dir, "eval", "graders.yaml"), "utf8")).toBe(JUDGED);
+    });
+  }
+
+  test("a value the env scrubber hid is never written back as its placeholder", async () => {
+    const g = await home.harness("criteria-scrubbed");
+    const stored = `graders:
+  - name: exact
+    type: exact_match
+criteria:
+  - id: support
+    title: Mentions AcmeSupportLine42 in every reply
+    measured_by: [exact]
+`;
+    mkdirSync(join(g.dir, "eval"), { recursive: true });
+    writeFileSync(join(g.dir, ".env"), "SUPPORT_LINE=AcmeSupportLine42\n");
+    writeFileSync(join(g.dir, "eval", "graders.yaml"), stored);
+    // The criteria are served scrubbed: the value shows as its variable's name.
+    const read = await home.call("GET", `${Q(g.id)}/criteria`);
+    expect(read.status).toBe(200);
+    const served = (read.body["criteria"] as Array<Record<string, unknown>>)[0]?.["title"];
+    expect(served).toBe("Mentions «SUPPORT_LINE» in every reply");
+    const edits = [
+      { op: "setText", id: "support", field: "title", value: `${served}, politely` },
+      {
+        op: "addExample",
+        id: "support",
+        kind: "acceptable",
+        example: { text: "Call «SUPPORT_LINE» any time." },
+      },
+    ];
+    for (const edit of edits) {
+      const res = await home.call("POST", `${Q(g.id)}/criteria`, {
+        body: { edits: [edit], expect: gradersRevision(stored) },
+      });
+      expect(res.status).toBe(409);
+      expect([errorOf(res)["code"], errorOf(res)["reason"], errorOf(res)["verb"]]).toEqual([
+        "conflict",
+        "masked_span",
+        CRITERIA_APPLY_CMD,
+      ]);
+    }
+    expect(receipts(g.dir, "quality.criteria.save")).toEqual([]);
+    expect(readFileSync(join(g.dir, "eval", "graders.yaml"), "utf8")).toBe(stored);
+  });
+
+  test("a span the file already holds is the author's: an edit that adds none saves", async () => {
+    const res = await home.call("POST", `${Q(id)}/criteria`, {
+      body: {
+        edits: [{ op: "addExample", id: "tone", kind: "acceptable", example: { text: "Thanks!" } }],
+        expect: gradersRevision(JUDGED),
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(receipts(dir, "quality.criteria.save")).toHaveLength(1);
+    const saved = readFileSync(join(dir, "eval", "graders.yaml"), "utf8");
+    expect(saved).toContain("never *** in a reply");
+    expect(saved).toContain("Thanks!");
   });
 });
 
@@ -452,6 +601,33 @@ describe("who may act on a change over the API", () => {
     expect(rows.map((r) => r["state"])).toEqual(["succeeded"]);
   });
 
+  test("each act that needs a class carries it on its queued job; a check without live confirmation carries none", async () => {
+    const g = await home.harness("deciders");
+    const prompt = await plantChange(g.dir);
+    const intent = await plantChange(g.dir, { intent: true });
+    await home.sync();
+    const live = await home.call("POST", `${Q(g.id)}/changes/${prompt}/check`, {
+      secret: mia.secret,
+      body: { live: true },
+    });
+    expect(live.status).toBe(202);
+    expect(queued(live)["decider"]).toBe("maintainer");
+    const plain = await home.call("POST", `${Q(g.id)}/changes/${prompt}/check`, { body: {} });
+    expect(plain.status).toBe(202);
+    expect("decider" in queued(plain)).toBe(false);
+    const adopt = await home.call("POST", `${Q(g.id)}/changes/${intent}/adopt`, {
+      body: { expect: REV, withoutHoldout: true },
+    });
+    expect(adopt.status).toBe(202);
+    expect(queued(adopt)["decider"]).toBe("owner");
+    const rollback = await home.call("POST", `${Q(g.id)}/changes/${prompt}/rollback`, {
+      secret: mia.secret,
+      body: { expect: REV },
+    });
+    expect(rollback.status).toBe(202);
+    expect(queued(rollback)["decider"]).toBe("maintainer");
+  });
+
   test("a decline of a change that cannot be declined from where it is writes no receipt", async () => {
     const g = await home.harness("decline-early");
     const chg = await plantChange(g.dir);
@@ -534,6 +710,62 @@ describe("a pin over v1 that changes a protected criterion", () => {
     expect(unread.status).toBe(403);
     expect(pinsOf(evals)).toBe(pins);
     expect(receipts(g.dir, "quality.baselines.pin")).toHaveLength(1);
+  });
+
+  test("a service credential holding the security edit permission never pins over a protected criterion, even with the typed name", async () => {
+    const g = await home.harness("pin-service");
+    const evals = seedIndex(g.dir, "pin-service", [OLD, SAME]);
+    seedResults(evals, OLD, ["a", "b"]);
+    seedResults(evals, SAME, ["a"]);
+    expect(
+      (await home.call("POST", `${Q(g.id)}/baselines`, { body: { evalrun: OLD } })).status,
+    ).toBe(200);
+    const pins = pinsOf(evals);
+    const service = await home.service("pinner", [g.id], { permissions: [...BAR_PERMISSIONS] });
+    for (const body of [{ evalrun: SAME }, { evalrun: SAME, confirmName: "pin-service" }]) {
+      const res = await home.call("POST", `${Q(g.id)}/baselines`, {
+        secret: service.secret,
+        body,
+      });
+      expect(res.status).toBe(403);
+      expect([errorOf(res)["reason"], errorOf(res)["needs"]]).toEqual([
+        "permission",
+        "h.spec.edit.security",
+      ]);
+      expect(pinsOf(evals)).toBe(pins);
+      expect(receipts(g.dir, "quality.baselines.pin")).toHaveLength(1);
+    }
+  });
+
+  test("a scoped token never pins over a protected criterion, even with the typed name", async () => {
+    const g = await home.harness("pin-scoped");
+    const evals = seedIndex(g.dir, "pin-scoped", [OLD, SAME]);
+    seedResults(evals, OLD, ["a", "b"]);
+    seedResults(evals, SAME, ["a"]);
+    expect(
+      (await home.call("POST", `${Q(g.id)}/baselines`, { body: { evalrun: OLD } })).status,
+    ).toBe(200);
+    const pins = pinsOf(evals);
+    const service = await home.service("pin-portal", [g.id], { permissions: [...BAR_PERMISSIONS] });
+    const scoped = await mintScopedToken(
+      home.t.hangarRoot,
+      {
+        credential: service.credential,
+        refs: [`${g.id}/run/${mintRunId()}`],
+        acts: ["run.result.read"],
+      },
+      { now: Date.now },
+    );
+    if (!scoped.ok) throw new Error(scoped.message);
+    for (const body of [{ evalrun: SAME }, { evalrun: SAME, confirmName: "pin-scoped" }]) {
+      const res = await home.call("POST", `${Q(g.id)}/baselines`, {
+        secret: scoped.token,
+        body,
+      });
+      expect(res.status).toBe(403);
+      expect(pinsOf(evals)).toBe(pins);
+      expect(receipts(g.dir, "quality.baselines.pin")).toHaveLength(1);
+    }
   });
 
   test("the owner is asked for the typed name first, then pins with one receipt", async () => {

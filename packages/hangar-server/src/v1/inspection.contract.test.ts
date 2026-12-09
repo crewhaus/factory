@@ -529,6 +529,75 @@ describe("a run whose records name a person's", () => {
   }, 20_000); // nine reads of one run
 });
 
+describe("a run marked people is named without its session wherever another read lists it", () => {
+  const person = () => `home/person/${mintId("psn")}`;
+
+  test("an unmarked parent's summary names its marked child, without the child's session", async () => {
+    const own = await home.harness("inspect-people-child");
+    const at = new Date(AT).toISOString();
+    const [parent, child] = [mintRunId(), mintRunId()];
+    const [parentSession, childSession] = ["sess_00000000000000e1", "sess_00000000000000e2"];
+    const write = (row: Record<string, unknown>) => {
+      const written = append(runsLedger(own.dir), row);
+      if (!written.ok) throw new Error("row not written");
+    };
+    write({ id: parent, state: "running", at, trigger: { kind: "api" }, session: parentSession });
+    write({
+      id: child,
+      state: "running",
+      at,
+      trigger: { kind: "api" },
+      parent,
+      session: childSession,
+    });
+    expect(await recordRunSensitivity(own.dir, child, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    // The child is listed from the inspection read model, which a projector pass writes.
+    await projectOnce({
+      hangarRoot: home.t.hangarRoot,
+      harnesses: [own],
+      projections: projectionsOf(HOME_AREAS).map((row) => row.projection),
+      now: Date.now(),
+    });
+    const res = await home.call("GET", `/api/v1/runs/${parent}/inspect`);
+    expect(res.status).toBe(200);
+    const children = res.body["children"] as Array<Record<string, unknown>>;
+    expect(children.map((c) => c["run"])).toContain(child);
+    for (const each of children) expect(each["session"]).toBeUndefined();
+    expect(JSON.stringify(res.body)).not.toContain(childSession);
+  }, 20_000); // a projector pass and a read
+
+  test("a work item's list names its marked run, without the run's session", async () => {
+    const w = await home.harness("inspect-people-work");
+    const added = await home.call("POST", `/api/v1/harnesses/${w.id}/work`, {
+      body: { title: "Look into the report", kind: "fix" },
+    });
+    expect(added.status).toBe(200);
+    const wi = String((added.body["item"] as Record<string, unknown>)["id"]);
+    const run = mintRunId();
+    const session = "sess_00000000000000e3";
+    const at = new Date(AT).toISOString();
+    append(runsLedger(w.dir), {
+      id: run,
+      state: "running",
+      at,
+      trigger: { kind: "api" },
+      workItem: wi,
+      session,
+    });
+    expect(await recordRunSensitivity(w.dir, run, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    const res = await home.call("GET", `/api/v1/work/${w.id}/work/${wi}/inspect`);
+    expect(res.status).toBe(200);
+    const runs = res.body["runs"] as Array<Record<string, unknown>>;
+    expect(runs.map((r) => r["run"])).toEqual([run]);
+    expect(runs[0]?.["session"]).toBeUndefined();
+    expect(JSON.stringify(res.body)).not.toContain(session);
+  });
+});
+
 describe("what every inspect answer is made ready with, at the router's one exit", () => {
   test("a quoted credential value in any text, a cut-off one, a deep one, and a __proto__ key", async () => {
     const own = await home.harness("inspect-before-mask");

@@ -23,6 +23,7 @@ export {
   type RunRow,
   loadRun,
   loadedRunFromText,
+  stampParentsOf,
 } from "./load";
 export {
   type ExecutionRead,

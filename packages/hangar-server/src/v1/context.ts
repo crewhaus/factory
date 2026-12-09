@@ -77,7 +77,8 @@ export type V1Deps = {
   /**
    * Queue a closed command an inbox item's choice starts (a graph run's resume, an approved
    * version's move, an Advisor finding's job), carrying out the command named and checked
-   * again for `needs` when it starts. Absent: Home starts no jobs, and the choice is refused.
+   * again for `needs`, and for the class `decider` names, when it starts. Absent: Home
+   * starts no jobs, and the choice is refused.
    */
   readonly submitItemJob?: (
     entry: HangarHarnessEntry,
@@ -85,6 +86,8 @@ export type V1Deps = {
       readonly kind: string;
       readonly argv: readonly string[];
       readonly needs: readonly string[];
+      /** The class the command's submit required of the person who asked. */
+      readonly decider?: "maintainer" | "owner";
     },
     command: { readonly commandId: string; readonly by: string },
   ) => JobRecord;
