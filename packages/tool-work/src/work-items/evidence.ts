@@ -11,15 +11,16 @@
  * - the proposer is known: its top run has a row in the runs ledger, and the ledger reads
  *   whole. A ledger that cannot be read whole counts nothing;
  * - the proposer's session root is known: the directory the runtime writes the proposing
- *   run's session logs to and keeps every agent tool from writing (`Proposer.sessionRoot`).
- *   Without one, nothing counts;
+ *   run's session logs to and keeps that run's file tools from writing
+ *   (`Proposer.sessionRoot`). Without one, nothing counts;
  * - that line, read from `<session root>/<id>.jsonl` (contained, a regular file, never
  *   through a link, within {@link EVIDENCE_LOG_MAX_BYTES}), is a person's message: a
  *   `user_message` the runtime wrote, at the top level of the conversation (outside every
  *   sub-agent and crew turn), with text content only, no synthetic or toolset mark, and the
- *   `source` a door that takes a person's input writes (`api` or `channel`). A line with no
- *   `source`, or any other, never counts. Every line before it is a log line, so nothing is
- *   skipped to reach it;
+ *   `source` the runtime writes only on the message a person sent through a door (`api` or
+ *   `channel`). A line with no `source`, or any other, never counts, and neither does text
+ *   that starts as the boundary classifier's redaction notice does. Every line before it is a
+ *   log line, so nothing is skipped to reach it;
  * - the line names its run, and that run is in the ledger with a row naming this session;
  * - a person started that run through a door that knows who they are: one of its rows came
  *   through Home or Slack (a linked member, `prn_…`), none came through any other door, and
@@ -30,9 +31,11 @@
  * - the run and the session are outside the proposer's family (below);
  * - the quote is found, character for character, in the message's text.
  *
- * So a harness turn, a loop's own seed, a tool result, a sub-agent's conversation (it has no
- * ledger row), a service- or system-started run, and a quote that differs by a single
- * character never count. This proves a person said those words; it does not prove they justify the proposal.
+ * Only the message a person sent through a door counts: a Home run's input as the runtime
+ * took it, or a linked member's channel message. A harness turn, a runtime notice, a judge's
+ * feedback, another loop's seed, a tool result, a sub-agent's conversation (it has no ledger
+ * row), a service- or system-started run, and a quote that differs by a single character
+ * never count. It shows the words came from that person, not that they justify the proposal.
  *
  * The proposer's family is never evidence, a run citing itself being the label again:
  *
@@ -47,6 +50,7 @@
  * Reads only, and nothing read leaves this module: it answers a boolean.
  */
 import { closeSync, readSync } from "node:fs";
+import { buildRedactionNotice } from "@crewhaus/boundary-classifier";
 import {
   CANONICAL_RUN_ID_RE,
   type CursorPosition,
@@ -79,11 +83,17 @@ const CHUNK = 64 * 1024;
 /** The payload keys a person's message carries; any other key means the runtime wrote it. */
 const PERSON_PAYLOAD_KEYS: ReadonlySet<string> = new Set(["content", "source", "directive"]);
 /**
- * The `source` a door that takes a person's input writes on their message: `api` (a run Home
- * started) or `channel` (a channel's inbound message). A message with no `source` is a loop's
- * own seed or a direct chat, and never counts.
+ * The `source` the runtime writes on the message a person sent through a door: `api` (a Home
+ * run's input, as the runtime took it) or `channel` (a channel message the classifier did not
+ * replace). A message with no `source` is a loop's own seed or a direct chat, and never counts.
  */
 const PERSON_SOURCES: ReadonlySet<unknown> = new Set(["api", "channel"]);
+/**
+ * The start of the notice the boundary classifier puts in place of a message it redacts: the
+ * notice for no rules, without its closing `]`. A message that starts with it is the
+ * classifier's text, never a person's.
+ */
+export const REDACTION_NOTICE_PREFIX = buildRedactionNotice([]).slice(0, -1);
 /** Kinds that open and close a nested transcript (a sub-agent's or a crew turn's). */
 const NEST_OPEN: ReadonlySet<string> = new Set(["sub_agent_start", "a2a_turn_start"]);
 const NEST_CLOSE: ReadonlySet<string> = new Set(["sub_agent_end", "a2a_turn_end"]);
@@ -318,8 +328,9 @@ function readLogLine(
 
 /**
  * The text of a person's message, when `line` is one: a `user_message` at version 1, with
- * a payload of only `content`, `source` and `directive`, a person's `source`, and content
- * that is a string or text blocks only. Else `undefined`.
+ * a payload of only `content`, `source` and `directive`, a person's `source`, content that
+ * is a string or text blocks only, and no text that starts with
+ * {@link REDACTION_NOTICE_PREFIX}. Else `undefined`.
  */
 function personText(line: Readonly<Record<string, unknown>>): readonly string[] | undefined {
   if (line["kind"] !== "user_message" || line["version"] !== 1) return undefined;
@@ -330,7 +341,7 @@ function personText(line: Readonly<Record<string, unknown>>): readonly string[] 
   const directive = payload["directive"];
   if (directive !== undefined && typeof directive !== "boolean") return undefined;
   const content = payload["content"];
-  if (typeof content === "string") return [content];
+  if (typeof content === "string") return withoutNotice([content]);
   if (!Array.isArray(content) || content.length === 0) return undefined;
   const texts: string[] = [];
   for (const block of content) {
@@ -340,7 +351,12 @@ function personText(line: Readonly<Record<string, unknown>>): readonly string[] 
     if (Object.keys(block).some((k) => k !== "type" && k !== "text")) return undefined;
     texts.push(block["text"]);
   }
-  return texts;
+  return withoutNotice(texts);
+}
+
+/** `texts`, or `undefined` when any of them starts as the classifier's redaction notice. */
+function withoutNotice(texts: string[]): string[] | undefined {
+  return texts.some((text) => text.startsWith(REDACTION_NOTICE_PREFIX)) ? undefined : texts;
 }
 
 /** Who proposes: a run, as its context names it. */
@@ -352,9 +368,9 @@ export type Proposer = {
   /** The parked run the top run continues. */
   readonly continues?: string;
   /**
-   * The directory the runtime writes the proposing run's session logs to, and keeps every
-   * agent tool of that run from writing: the only place a cited message is read. Absent,
-   * nothing counts.
+   * The directory the runtime writes the proposing run's session logs to, and keeps that
+   * run's file tools from writing (a shell is not stopped): the only place a cited message is
+   * read. Absent, nothing counts.
    */
   readonly sessionRoot?: string;
 };

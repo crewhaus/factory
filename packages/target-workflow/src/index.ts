@@ -382,7 +382,8 @@ ${deadlineGuard}${stdinReadLine}  process.stdout.write(${escapeJsonString(`\n[st
         role: "user",
         content: __nudge === "" ? __step${stepNum}Input : __step${stepNum}Input + "\\n\\n" + __nudge,
       },
-    ],${toolsField}${stepTuningFields}${modelFailoverFields}${hybridFields}${forceField}${shared.limitsFields}${shared.budgetField}${shared.permFields}${shared.approvalFields}${shared.failureTaxonomyField}${shared.sandboxField}
+    ],
+    ...(__nudge === "" ? {} : { seedSource: "workflow" as const }),${toolsField}${stepTuningFields}${modelFailoverFields}${hybridFields}${forceField}${shared.limitsFields}${shared.budgetField}${shared.permFields}${shared.approvalFields}${shared.failureTaxonomyField}${shared.sandboxField}
     hooks: ${shared.hooksExpr},
     skills: __skills,
     slashCommands: __slashCommands,${shared.runContextLine}${shared.evalFields}
