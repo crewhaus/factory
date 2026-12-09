@@ -5,11 +5,16 @@
  *   id, or `owner` when Home has no access records. Rewritten whole (temp, then rename),
  *   0600, read contained to the Hangar root with no link followed, at most 16 KiB, unknown
  *   keys dropped. A person without a file has Home's rules as they are.
- * - **What was sent**, a segmented ledger under `notifications/delivered`: one line per send
- *   attempt with ids, codes and times only (never a title, a label, an input, a question or
- *   an address), and the claims that keep a notice from going out twice: `try/<notice>-<n>`
- *   before attempt `n`, `sent/<notice>` after a send that worked, and `state/<key>` for a
- *   condition while it holds, so it is not told again until it clears.
+ * - **What was sent**, one segmented ledger per person under `notifications/delivered/<id>`
+ *   (`home` for Home's webhook), so one person's notices never crowd out another's: one
+ *   line per send attempt with ids, codes and times only (never a title, a label, an input,
+ *   a question or an address), and the claims, shared by all, that keep a notice from going
+ *   out twice: `try/<notice>-<n>` before attempt `n`, `sent/<notice>` after a send that
+ *   worked, `state/<key>` for a condition while it holds, so it is not told again until it
+ *   clears, and `quota/…` for each test notice a person sends in a day.
+ * - **An email address is used only once confirmed**: Home mails a code to a new address
+ *   (as that person's test notice, so the test limits hold), keeps only the code's hash,
+ *   and uses the address only after its person enters the code.
  *
  * A notice's id is the first 32 hex digits of SHA-256 over
  * `v1|<reason>|<reason key>|<member>|<sink>`, so the same notice for the same person on the
@@ -65,6 +70,24 @@ export const HOME_MEMBER = "home";
 
 /** The record name for the one recipient of a Home with no access records. */
 export const OWNER_MEMBER = "owner";
+
+/** The longest harness name a notice carries. */
+export const NOTICE_SLUG_MAX = 64;
+
+/**
+ * A harness's name as a notice carries it: lower-kebab letters and digits only, at most
+ * {@link NOTICE_SLUG_MAX} characters, never starting with a dash. Whatever a spec's
+ * `name:` says, a notice shows only this. Pure.
+ */
+export function closedSlug(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+/, "")
+    .slice(0, NOTICE_SLUG_MAX)
+    .replace(/-+$/, "");
+  return slug === "" ? "harness" : slug;
+}
 
 /** How a person hears about one harness. */
 export const HARNESS_CHOICES = ["all", "digest", "off"] as const;
@@ -164,18 +187,112 @@ export type MemberRecord = {
   /** A daily summary at `at` (`HH:MM`) in `timezone`; `null` or absent sends none. */
   readonly digest?: { readonly at: string; readonly timezone: string } | null;
   readonly sinks?: {
-    /** This computer: the owner only. */
+    /** This computer: the owner only. `false` turns it off even where Home's rule names it. */
     readonly os?: boolean;
-    /** One address, shown only to its owner. */
+    /** One address, shown only to its owner, used only once confirmed. */
     readonly email?: string | null;
     readonly slack?: boolean;
   };
   /** The person cleared their in-app list at this time. */
   readonly inAppClearedAt?: string;
+  /** The address its person confirmed with a code Home mailed to it. */
+  readonly emailConfirmed?: string;
+  /** The code Home last mailed to `sinks.email`, kept only as its hash, until it is entered. */
+  readonly emailCheck?: EmailCheck;
 };
 
-/** What a write to a person's record may set: every field but `v` and `updatedAt`. */
-export type MemberPatch = Partial<Omit<MemberRecord, "v" | "updatedAt">>;
+/** A confirmation code in flight: the address it went to, its hash, when, and wrong tries. */
+export type EmailCheck = {
+  readonly address: string;
+  readonly hash: string;
+  readonly at: string;
+  readonly tries: number;
+};
+
+/** What a write to a person's record may set: their preferences, never Home's bookkeeping. */
+export type MemberPatch = Partial<
+  Omit<MemberRecord, "v" | "updatedAt" | "emailConfirmed" | "emailCheck">
+>;
+
+/** How long a mailed code can be entered. */
+export const EMAIL_CODE_TTL_MS = 60 * 60_000;
+/** Wrong codes allowed before a new one has to be sent. */
+export const EMAIL_CODE_TRIES = 5;
+
+/** A person's email address when they confirmed it, else `undefined`. Pure. */
+export function confirmedEmailOf(record: MemberRecord | undefined): string | undefined {
+  const address = record?.sinks?.email;
+  return typeof address === "string" && record?.emailConfirmed === address ? address : undefined;
+}
+
+/** A code's hash, bound to the person and the address it was mailed to. Pure. */
+export function emailCodeHash(member: string, address: string, code: string): string {
+  return createHash("sha256")
+    .update(`v1|email|${member}|${address.toLowerCase()}|${code}`, "utf8")
+    .digest("hex");
+}
+
+/** A record holding a newly mailed code for its address. Pure. */
+export function withEmailCheck(
+  record: MemberRecord,
+  member: string,
+  address: string,
+  code: string,
+  now: number,
+): MemberRecord {
+  return {
+    ...record,
+    emailCheck: {
+      address,
+      hash: emailCodeHash(member, address, code),
+      at: new Date(now).toISOString(),
+      tries: 0,
+    },
+  };
+}
+
+export type EmailConfirmation =
+  | { readonly ok: true; readonly record: MemberRecord }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      /** The record with this wrong try counted, to keep; absent when nothing changes. */
+      readonly record?: MemberRecord;
+    };
+
+/** Confirm a person's address with the code they entered. Pure. */
+export function confirmEmail(
+  record: MemberRecord | undefined,
+  member: string,
+  code: string,
+  now: number,
+): EmailConfirmation {
+  const address = record?.sinks?.email;
+  const check = record?.emailCheck;
+  if (record === undefined || typeof address !== "string") {
+    return { ok: false, reason: "Add your email address first." };
+  }
+  if (record.emailConfirmed === address) return { ok: true, record };
+  if (check === undefined || check.address !== address) {
+    return { ok: false, reason: "Send a test to your email first: it carries your code." };
+  }
+  const age = now - Date.parse(check.at);
+  if (!(age >= 0 && age <= EMAIL_CODE_TTL_MS) || check.tries >= EMAIL_CODE_TRIES) {
+    return {
+      ok: false,
+      reason: "That code has expired. Send another test to your email for a new one.",
+    };
+  }
+  if (emailCodeHash(member, address, code) !== check.hash) {
+    return {
+      ok: false,
+      reason: "That code does not match the last one Home sent.",
+      record: { ...record, emailCheck: { ...check, tries: check.tries + 1 } },
+    };
+  }
+  const { emailCheck: _done, ...rest } = record;
+  return { ok: true, record: { ...rest, emailConfirmed: address } };
+}
 
 /** The largest record kept. */
 export const MEMBER_RECORD_MAX_BYTES = 16 * 1024;
@@ -185,6 +302,7 @@ export const MEMBERS_REL = join("notifications", "members");
 
 const MAX_LIST = 200;
 const CLOCK_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
+const EMAIL_CODE_RE = /^[0-9]{6}$/;
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -271,6 +389,22 @@ function sinksOf(raw: unknown): MemberRecord["sinks"] | undefined {
   };
 }
 
+function emailCheckOf(raw: unknown): EmailCheck | undefined {
+  if (!isRecord(raw)) return undefined;
+  const { address, hash, at, tries } = raw;
+  return typeof address === "string" &&
+    address.length <= 254 &&
+    typeof hash === "string" &&
+    /^[0-9a-f]{64}$/.test(hash) &&
+    typeof at === "string" &&
+    Number.isFinite(Date.parse(at)) &&
+    typeof tries === "number" &&
+    Number.isInteger(tries) &&
+    tries >= 0
+    ? { address, hash, at, tries }
+    : undefined;
+}
+
 function harnessesOf(raw: unknown): Record<string, HarnessChoice> | undefined {
   if (!isRecord(raw)) return undefined;
   const out: Record<string, HarnessChoice> = {};
@@ -302,6 +436,25 @@ function rulesOf(raw: unknown): MemberRecord["rules"] | undefined {
  * and malformed values are dropped. Pure.
  */
 export function cleanMemberFields(raw: Readonly<Record<string, unknown>>): MemberPatch {
+  return cleanFields(raw);
+}
+
+/** A stored record's fields: a person's own, and Home's bookkeeping beside them. Pure. */
+function cleanRecordFields(
+  raw: Readonly<Record<string, unknown>>,
+): Omit<MemberRecord, "v" | "updatedAt"> {
+  const confirmed = raw["emailConfirmed"];
+  const check = emailCheckOf(raw["emailCheck"]);
+  return {
+    ...cleanFields(raw),
+    ...(typeof confirmed === "string" && confirmed.length <= 254
+      ? { emailConfirmed: confirmed }
+      : {}),
+    ...(check !== undefined ? { emailCheck: check } : {}),
+  };
+}
+
+function cleanFields(raw: Readonly<Record<string, unknown>>): MemberPatch {
   const rules = rulesOf(raw["rules"]);
   const mutedGroups = groupList(raw["mutedGroups"]);
   const harnesses = harnessesOf(raw["harnesses"]);
@@ -343,9 +496,14 @@ export function memberPatchProblem(
     "letUrgentThrough",
     "digest",
     "sinks",
+    "emailCode",
   ]);
   for (const key of Object.keys(raw)) {
     if (!known.has(key)) return `mine.${key} is not a preference.`;
+  }
+  const code = raw["emailCode"];
+  if (code !== undefined && (typeof code !== "string" || !EMAIL_CODE_RE.test(code))) {
+    return "mine.emailCode is the six digits Home mailed to you.";
   }
   const cleaned = cleanMemberFields(raw);
   const check = (field: keyof MemberPatch, sentence: string): string | undefined =>
@@ -375,21 +533,33 @@ export function memberPatchProblem(
   return undefined;
 }
 
-/** A record with `patch` on top: each field given replaces, `null` clears. Pure. */
+/**
+ * A record with `patch` on top: each preference given replaces, `null` clears. Home's
+ * bookkeeping is never taken from a patch; a code in flight for an address the patch
+ * changes is dropped. Pure.
+ */
 export function patchedRecord(
   current: MemberRecord | undefined,
   patch: MemberPatch,
   now: number,
 ): MemberRecord {
   const merged: Record<string, unknown> = { ...(current ?? {}) };
-  for (const [key, value] of Object.entries(patch)) {
+  for (const [key, value] of Object.entries(cleanFields(patch as Record<string, unknown>))) {
     if (key === "sinks" && isRecord(value)) {
       merged["sinks"] = { ...(isRecord(merged["sinks"]) ? merged["sinks"] : {}), ...value };
     } else {
       merged[key] = value;
     }
   }
-  return { ...cleanMemberFields(merged), v: 1, updatedAt: new Date(now).toISOString() };
+  const cleaned = cleanRecordFields(merged);
+  const { emailCheck, ...rest } = cleaned;
+  const keepCheck = emailCheck !== undefined && emailCheck.address === cleaned.sinks?.email;
+  return {
+    ...rest,
+    ...(keepCheck ? { emailCheck } : {}),
+    v: 1,
+    updatedAt: new Date(now).toISOString(),
+  };
 }
 
 export type MemberRecordRead =
@@ -428,7 +598,7 @@ export function readMemberRecord(hangarRoot: string, id: string): MemberRecordRe
   return {
     state: "present",
     record: {
-      ...cleanMemberFields(parsed),
+      ...cleanRecordFields(parsed),
       v: 1,
       updatedAt:
         typeof updatedAt === "string" && Number.isFinite(Date.parse(updatedAt))
@@ -481,11 +651,18 @@ export function writeMemberRecord(
 // The delivery ledger
 // ---------------------------------------------------------------------------
 
-/** What was sent, under the Hangar root. */
-export function notificationsLedger(hangarRoot: string): Ledger {
+const LEDGER_MEMBER_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * What was sent to one person (`member`; Home's webhook by default), under the Hangar
+ * root. Every person's ledger shares one set of claims.
+ */
+export function notificationsLedger(hangarRoot: string, member: string = HOME_MEMBER): Ledger {
   return {
     root: hangarRoot,
-    records: { dir: join("notifications", "delivered") },
+    records: {
+      dir: join("notifications", "delivered", LEDGER_MEMBER_RE.test(member) ? member : "unknown"),
+    },
     lock: join("notifications", "lock"),
     claims: join("notifications", "claims"),
   };
@@ -530,4 +707,13 @@ export function stateClaimOf(key: string): string {
 export const MAX_ATTEMPTS = 3;
 
 export const tryClaimOf = (notice: string, attempt: number): string => `try/${notice}-${attempt}`;
+
+/** The claim for a person's `n`th test notice on a sink on one UTC date. */
+export function quotaClaimOf(member: string, sink: NoticeSink, date: string, n: number): string {
+  const hash = createHash("sha256")
+    .update(`v1|quota|${member}|${sink}|${date}`, "utf8")
+    .digest("hex")
+    .slice(0, 32);
+  return `quota/${hash}-${n}`;
+}
 export const sentClaimOf = (notice: string): string => `sent/${notice}`;

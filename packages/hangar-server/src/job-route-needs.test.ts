@@ -918,8 +918,9 @@ describe("every job route carries what it checked into the job's start-time chec
     // for the code it calls (the server's request context, the advisor sweep's deny-all
     // context, Home's access views, the Quality section's baseline pin, a v1 operation,
     // handing the pin its owner check, and Home's notifications, which ask whether each
-    // person may read a harness before telling them about it). The walk fails any job route
-    // that reaches one.
+    // person may read a harness before telling them about it, and whether a person manages
+    // Home's settings before they may test Home's shared webhook). The walk fails any job
+    // route that reaches one.
     expect(places(authorizeOutsideMemberCalls)).toEqual([
       "access.ts (top level)",
       "access.ts (top level)",
@@ -930,6 +931,7 @@ describe("every job route carries what it checked into the job's start-time chec
       "advisor.ts advisorSweepItems",
       "m3.ts (top level)",
       "notification-ports.ts (top level)",
+      "notification-ports.ts createHomeNotifications",
       "notification-ports.ts createHomeNotifications",
       "server.ts startHangarServer",
       "server.ts startHangarServer",

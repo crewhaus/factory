@@ -119,7 +119,7 @@ export const EXAMPLES = {
     updatedAt: null,
     owner: false,
     sinks: [{ sink: "in-app", available: true, reason: null }],
-    last24h: { sent: 0, failed: 0 },
+    last24h: { sent: 0, failed: 0, truncated: false },
   },
   notificationTestRequest: { sink: "in-app" },
   notificationDigest: {

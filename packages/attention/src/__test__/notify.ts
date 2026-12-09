@@ -75,8 +75,15 @@ export const allOff: readonly NotificationRule[] = DEFAULT_RULES.map((r) => ({
   enabled: false,
 }));
 
+/** A person's record. An email address in it counts as confirmed unless `over` says otherwise. */
 export function record(over: Partial<MemberRecord> = {}): MemberRecord {
-  return { v: 1, updatedAt: iso(NOW - MIN), ...over };
+  const email = over.sinks?.email;
+  return {
+    v: 1,
+    updatedAt: iso(NOW - MIN),
+    ...(typeof email === "string" ? { emailConfirmed: email } : {}),
+    ...over,
+  };
 }
 
 export const NO_REACH: SinkReach = { os: false, webhook: false, email: false, slack: false };

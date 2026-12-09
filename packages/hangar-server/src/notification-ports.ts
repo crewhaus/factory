@@ -7,17 +7,24 @@
  *   and who they are in each harness's own records (read once per tick, and only for the
  *   harnesses where someone assigned or snoozed an item). With no access records, the one
  *   person told is Home's owner.
- * - **What each sees.** A person's in-app list is their own lines of the delivery ledger,
- *   read with their preferences as they stand now, so muting a group hides what was already
- *   delivered. Home's own block (rules, quiet hours, muted groups, the webhook and the mail
- *   server) is shared; the webhook's URL and the mail server's details are shown only to
- *   whoever manages Home's settings, and no secret is ever answered.
+ * - **What each sees.** A person's in-app list is their own delivery ledger, read with their
+ *   preferences as they stand now, so muting a group hides what was already delivered.
+ *   Home's own block (rules, quiet hours, muted groups, the webhook and the mail server) is
+ *   shared; the webhook's URL and the mail server's details are shown only to whoever
+ *   manages Home's settings, and no secret is ever answered.
+ * - **What each may send.** A test notice goes to the person who asks; Home's webhook is
+ *   Home's, so only whoever manages Home's settings tests it. Tests are limited per person
+ *   and sink. An email address is used only after its person enters the code Home mailed
+ *   to it. A read-only personal token changes no preferences and sends nothing.
+ * - **What leaves Home.** A harness is named by its registry slug, lower-kebab letters and
+ *   digits, never by its spec's free-text name.
  * - **Secrets.** The webhook's signing secret and the mail server's password are kept under
  *   `<hangarRoot>/secrets/`, each read only after its path is found inside Home's folder and
  *   is no link.
  *
  * The CLI builds the same ports with Home stopped (`crewhaus notify`).
  */
+import { randomInt } from "node:crypto";
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { type AccessSnapshotRead, type DomainChecker, authorize } from "@crewhaus/access-control";
@@ -42,6 +49,9 @@ import {
   type SendOutcome,
   type TickInput,
   type TickState,
+  closedSlug,
+  confirmEmail,
+  confirmedEmailOf,
   createTickState,
   deliveredTo,
   deliveryCounts,
@@ -55,6 +65,8 @@ import {
   patchedRecord,
   readMemberRecord,
   sendTestNotice,
+  testLimit,
+  withEmailCheck,
   writeMemberRecord,
 } from "@crewhaus/attention/notifications";
 import { type DecisionClass, isId, memberMayDecide } from "@crewhaus/control-contract";
@@ -70,6 +82,8 @@ export type NotifiedHarness = {
   readonly dir: string;
   readonly specName: string;
   readonly groups: readonly string[];
+  /** The registry's slug; a notice carries it made lower-kebab, else the spec name's. */
+  readonly slug?: string;
 };
 
 /** Whether Home keeps telling people with its window closed. */
@@ -116,6 +130,8 @@ export type NotifiedPerson = {
   /** A `prn_` id, or `owner` while Home has no access records. */
   readonly member: string;
   readonly owner: boolean;
+  /** Whether they manage Home's settings, and so Home's webhook. */
+  readonly manages: boolean;
 };
 
 /** One sink, whether it can carry a notice to a person now, and why not. */
@@ -144,7 +160,15 @@ export type ShownSuppressed = {
   readonly kind: string;
   readonly harnessId: string;
   readonly reason: string;
+  /** Held by quiet hours, to go when they end; absent for a notice that is not sent. */
+  readonly held?: true;
   readonly nextAllowed?: string;
+};
+
+/** A person's in-app list, and whether older entries were left out. */
+export type ShownList = {
+  readonly entries: ShownDelivery[];
+  readonly truncated: boolean;
 };
 
 /** A refusal a route answers: its status and the sentence. */
@@ -158,6 +182,15 @@ const SECRETS_REL = "secrets";
 
 /** What a person who is not Home's owner hears about this computer's notifications. */
 export const OS_OWNER_ONLY = "This computer: only the owner of the machine running Home";
+/** What a person who does not manage Home's settings hears about Home's webhook. */
+export const WEBHOOK_MANAGERS_ONLY =
+  "Home's webhook is shared: only whoever manages Home's settings can test it";
+/** What a read-only personal token hears when it asks to change or send anything here. */
+export const READ_ONLY_TOKEN =
+  "A read-only token cannot change notification preferences or send notices; sign in to Home instead";
+/** Why an address that is not confirmed yet carries nothing. */
+export const EMAIL_UNCONFIRMED =
+  "confirm your address first: send a test to it, then enter the code it carries";
 const NO_OS_NOTIFIER =
   "no OS notifier on this platform — macOS uses osascript and Linux notify-send; there is none this manager drives here";
 
@@ -252,8 +285,10 @@ export type HomeNotificationsService = {
   readonly ports: NotificationPorts;
   readonly state: TickState;
   readonly secrets: NotificationSecrets;
-  /** The person a caller is. */
-  personOf(caller: Caller): NotifiedPerson;
+  /** The person a caller is; `manages` is whether they hold `home.settings.manage`. */
+  personOf(caller: Caller, manages: boolean): NotifiedPerson;
+  /** Why a caller may change no preferences and send nothing (a read-only token), or `undefined`. */
+  readOnlyRefusal(caller: Caller): NotifyRefusal | undefined;
   /** The person the access records name `principal`, for the CLI. */
   personNamed(principal: string | undefined): NotifiedPerson;
   /** A person's own preferences: theirs, or for Home's owner the record kept before access records. */
@@ -261,7 +296,7 @@ export type HomeNotificationsService = {
   /** Where a notice can reach a person now, and why not. */
   sinkRows(person: NotifiedPerson): SinkRow[];
   /** A person's in-app list, with their preferences as they stand now. Reads only. */
-  inApp(person: NotifiedPerson, canRead: (harness: string) => boolean): ShownDelivery[];
+  inApp(person: NotifiedPerson, canRead: (harness: string) => boolean): ShownList;
   /** What reached a person (and, for a settings manager, Home's webhook) in the last minute. */
   recent(
     person: NotifiedPerson,
@@ -276,25 +311,34 @@ export type HomeNotificationsService = {
   ): ShownSuppressed[];
   /** Why a write to a person's own preferences is refused, or `undefined`. Pure. */
   mineProblem(person: NotifiedPerson, raw: unknown): string | undefined;
-  /** Write a person's own preferences: the fields given replace, `null` clears. */
+  /**
+   * Write a person's own preferences: the fields given replace, `null` clears. An
+   * `emailCode` confirms their address; a wrong one is refused, and counted.
+   */
   writeMine(
     person: NotifiedPerson,
     raw: Readonly<Record<string, unknown>>,
   ):
     | { readonly ok: true; readonly record: MemberRecord }
-    | { readonly ok: false; readonly reason: string };
+    | { readonly ok: false; readonly reason: string; readonly status?: number };
   /** Empty a person's in-app list. */
   clear(
     person: NotifiedPerson,
   ): { readonly ok: true } | { readonly ok: false; readonly reason: string };
-  /** Why a test notice cannot go to a person on a sink now, or `undefined`. */
+  /** Why a test notice cannot go to a person on a sink now, or `undefined`. Reads only. */
   testRefusal(person: NotifiedPerson, sink: NoticeSink): NotifyRefusal | undefined;
-  /** Send a person one test notice on a sink. */
+  /**
+   * Send a person one test notice on a sink. On email to an address not confirmed yet, the
+   * notice carries a new code for it, and only the code's hash is kept.
+   */
   sendTest(person: NotifiedPerson, sink: NoticeSink): Promise<SendOutcome>;
   /** A person's daily summary as it would go now. Writes nothing. */
   digest(person: NotifiedPerson): Promise<DigestContent | undefined>;
-  /** Sent and failed counts for a person since `since`. Reads only. */
-  counts(person: NotifiedPerson, since: number): { readonly sent: number; readonly failed: number };
+  /** Sent and failed counts for a person since `since`; `truncated` when they are a floor. */
+  counts(
+    person: NotifiedPerson,
+    since: number,
+  ): { readonly sent: number; readonly failed: number; readonly truncated: boolean };
   /** How many people have set their own preferences. Reads only. */
   recordCount(): number;
   /** How many people the tick tells. */
@@ -329,18 +373,37 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
 
   const personNamed = (principal: string | undefined): NotifiedPerson => {
     const read = deps.access();
-    if (unclaimed(read)) return { member: OWNER_MEMBER, owner: true };
-    if (read.state !== "present") return { member: OWNER_MEMBER, owner: false };
+    if (unclaimed(read)) return { member: OWNER_MEMBER, owner: true, manages: true };
+    if (read.state !== "present") return { member: OWNER_MEMBER, owner: false, manages: false };
     if (principal === undefined || !isId("prn", principal)) {
-      return { member: OWNER_MEMBER, owner: false };
+      return { member: OWNER_MEMBER, owner: false, manages: false };
     }
-    return { member: principal, owner: ownerOfRead(read) === principal };
+    const manages = authorize(
+      read.snapshot,
+      { principal },
+      "home.settings.manage",
+      { scope: "home" },
+      { now: deps.now(), ...(deps.domains !== undefined ? { domains: deps.domains } : {}) },
+    ).allow;
+    return { member: principal, owner: ownerOfRead(read) === principal, manages };
   };
 
-  const personOf = (caller: Caller): NotifiedPerson => {
+  const personOf = (caller: Caller, manages: boolean): NotifiedPerson => {
     const member = isId("prn", caller.principal) ? caller.principal : OWNER_MEMBER;
-    if (caller.actor === null) return { member, owner: true };
-    return { member, owner: ownerOfRead(deps.access()) === caller.principal };
+    if (caller.actor === null) return { member, owner: true, manages };
+    return { member, owner: ownerOfRead(deps.access()) === caller.principal, manages };
+  };
+
+  const readOnlyRefusal = (caller: Caller): NotifyRefusal | undefined => {
+    const credential =
+      caller.actor !== null && "credential" in caller.actor ? caller.actor.credential : undefined;
+    if (credential === undefined) return undefined;
+    const read = deps.access();
+    const row =
+      read.state === "present"
+        ? read.snapshot.tokens.find((token) => token.id === credential)
+        : undefined;
+    return row?.readOnly === true ? { status: 403, message: READ_ONLY_TOKEN } : undefined;
   };
 
   const recordOf = (person: NotifiedPerson): MemberRecord | undefined =>
@@ -447,8 +510,11 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
     return out;
   };
 
+  /** The one name a notice carries for a harness: never its spec's free text. */
+  const noticeSlugOf = (h: NotifiedHarness): string => closedSlug(h.slug ?? h.specName);
+
   const planHarnesses = (harnesses: readonly NotifiedHarness[]): PlanHarness[] =>
-    harnesses.map((h) => ({ id: h.id, slug: h.specName, groups: h.groups }));
+    harnesses.map((h) => ({ id: h.id, slug: noticeSlugOf(h), groups: h.groups }));
 
   const foldAll = (harnesses: readonly NotifiedHarness[], now: number): HarnessAttention[] =>
     harnesses.flatMap((h) => {
@@ -531,8 +597,9 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
       : osCan()
         ? { sink: "os", available: true, reason: null }
         : { sink: "os", available: false, reason: NO_OS_NOTIFIER };
-    const webhook: SinkRow =
-      deps.senders.webhook === undefined
+    const webhook: SinkRow = !person.manages
+      ? { sink: "webhook", available: false, reason: WEBHOOK_MANAGERS_ONLY }
+      : deps.senders.webhook === undefined
         ? {
             sink: "webhook",
             available: false,
@@ -559,7 +626,9 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
             }
           : typeof record?.sinks?.email !== "string"
             ? { sink: "email", available: false, reason: "add your email address first" }
-            : { sink: "email", available: true, reason: null };
+            : confirmedEmailOf(record) === undefined
+              ? { sink: "email", available: false, reason: EMAIL_UNCONFIRMED }
+              : { sink: "email", available: true, reason: null };
     const slack: SinkRow =
       deps.senders.slack === undefined
         ? { sink: "slack", available: false, reason: "Connect Slack in Home first" }
@@ -571,7 +640,10 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
   const registryOf = () => {
     const byId = new Map(deps.harnesses().map((h) => [h.id, h]));
     const slugOf = (ids: readonly string[]): string | null => {
-      const names = ids.map((id) => byId.get(id)?.specName ?? id);
+      const names = ids.map((id) => {
+        const h = byId.get(id);
+        return h !== undefined ? noticeSlugOf(h) : id;
+      });
       if (names.length === 0) return null;
       return names.length === 1 ? (names[0] as string) : `${names[0]} and ${names.length - 1} more`;
     };
@@ -631,20 +703,21 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
     return !groupsOf(harnesses).some((g) => muted.has(g));
   };
 
-  const inApp = (
-    person: NotifiedPerson,
-    canRead: (harness: string) => boolean,
-  ): ShownDelivery[] => {
+  const inApp = (person: NotifiedPerson, canRead: (harness: string) => boolean): ShownList => {
     const record = recordOf(person);
     const current = deps.settings();
     const { slugOf, groupsOf } = registryOf();
     const cleared = Date.parse(record?.inAppClearedAt ?? "");
-    return deliveredTo(deps.hangarRoot, person.member, {
+    const read = deliveredTo(deps.hangarRoot, person.member, {
       limit: MAX_INAPP_DELIVERIES,
       ...(Number.isFinite(cleared) ? { after: cleared } : {}),
-    })
-      .filter((line) => visible(line, canRead) && stillWanted(line, record, current, groupsOf))
-      .map((line) => shown(line, ["in-app"], slugOf));
+    });
+    return {
+      entries: read.lines
+        .filter((line) => visible(line, canRead) && stillWanted(line, record, current, groupsOf))
+        .map((line) => shown(line, ["in-app"], slugOf)),
+      truncated: read.truncated,
+    };
   };
 
   const recent = (
@@ -655,8 +728,10 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
     const after = deps.now() - DELIVERED_KEPT_MS;
     const { slugOf } = registryOf();
     const lines = [
-      ...deliveredTo(deps.hangarRoot, person.member, { after, sinks: NOTICE_SINKS }),
-      ...(withHome ? deliveredTo(deps.hangarRoot, HOME_MEMBER, { after, sinks: ["webhook"] }) : []),
+      ...deliveredTo(deps.hangarRoot, person.member, { after, sinks: NOTICE_SINKS }).lines,
+      ...(withHome
+        ? deliveredTo(deps.hangarRoot, HOME_MEMBER, { after, sinks: ["webhook"] }).lines
+        : []),
     ].filter((line) => visible(line, canRead));
     // One delivery per notice and tick, with every sink that carried it.
     const grouped = new Map<string, { line: DeliveryLine; sinks: Set<NoticeSink> }>();
@@ -703,6 +778,7 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
           kind: legacyKindOf(h.reason, h.kind),
           harnessId: h.harness ?? h.harnesses?.[0] ?? "",
           reason: "quiet-hours",
+          held: true as const,
           ...(h.nextAllowed !== undefined ? { nextAllowed: h.nextAllowed } : {}),
         })),
     ];
@@ -716,12 +792,21 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
     raw: Readonly<Record<string, unknown>>,
   ):
     | { readonly ok: true; readonly record: MemberRecord }
-    | { readonly ok: false; readonly reason: string } => {
-    const next = patchedRecord(
-      recordOf(person),
-      raw as Parameters<typeof patchedRecord>[1],
-      deps.now(),
-    );
+    | { readonly ok: false; readonly reason: string; readonly status?: number } => {
+    const now = deps.now();
+    const { emailCode, ...fields } = raw;
+    let next = patchedRecord(recordOf(person), fields as Parameters<typeof patchedRecord>[1], now);
+    if (typeof emailCode === "string") {
+      const confirmed = confirmEmail(next, person.member, emailCode, now);
+      if (!confirmed.ok) {
+        // A wrong code is counted, so guessing ends; the rest of the write is not kept.
+        if (confirmed.record !== undefined) {
+          writeMemberRecord(deps.hangarRoot, person.member, confirmed.record);
+        }
+        return { ok: false, reason: confirmed.reason, status: 400 };
+      }
+      next = confirmed.record;
+    }
     return writeMemberRecord(deps.hangarRoot, person.member, next);
   };
 
@@ -732,17 +817,25 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
 
   const testRefusal = (person: NotifiedPerson, sink: NoticeSink): NotifyRefusal | undefined => {
     if (sink === "os" && !person.owner) return { status: 403, message: OS_OWNER_ONLY };
+    if (sink === "webhook" && !person.manages) {
+      return { status: 403, message: WEBHOOK_MANAGERS_ONLY };
+    }
     const row = sinkRows(person).find((r) => r.sink === sink);
     if (row === undefined) return { status: 400, message: `There is no ${sink} sink.` };
-    if (!row.available) return { status: 409, message: row.reason ?? `${sink} is not available.` };
-    return undefined;
+    // An address waiting for its code: the test is what carries the code to it.
+    const confirming = sink === "email" && row.reason === EMAIL_UNCONFIRMED;
+    if (!row.available && !confirming) {
+      return { status: 409, message: row.reason ?? `${sink} is not available.` };
+    }
+    const limit = testLimit(deps.hangarRoot, person.member, sink, deps.now());
+    return limit !== undefined ? { status: 429, message: limit } : undefined;
   };
 
   const sendTest = async (person: NotifiedPerson, sink: NoticeSink): Promise<SendOutcome> => {
     const now = deps.now();
     const current = deps.settings();
-    const record = recordOf(person);
-    const input: TickInput = {
+    let record = recordOf(person);
+    const input = (): TickInput => ({
       home: current,
       recipients: [],
       records: new Map(record !== undefined ? [[person.member, record]] : []),
@@ -751,9 +844,31 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
       signals: [],
       reach: reachOf(current),
       link: deps.link(),
-      ...(await outsideOf(current)),
-    };
-    return await sendTestNotice(ports, input, person.member, sink, now);
+    });
+    const outside = await outsideOf(current);
+    const address = record?.sinks?.email;
+    if (
+      sink === "email" &&
+      record !== undefined &&
+      typeof address === "string" &&
+      confirmedEmailOf(record) === undefined
+    ) {
+      const limit = testLimit(deps.hangarRoot, person.member, sink, now);
+      if (limit !== undefined) return { state: "limited", error: limit };
+      const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
+      const kept = writeMemberRecord(
+        deps.hangarRoot,
+        person.member,
+        withEmailCheck(record, person.member, address, code, now),
+      );
+      if (!kept.ok) return { state: "failed", attempt: 0, error: kept.reason };
+      record = kept.record;
+      return await sendTestNotice(ports, { ...input(), ...outside }, person.member, sink, now, {
+        label: `Your code to confirm this address for Home's notifications: ${code}`,
+        confirmTo: address,
+      });
+    }
+    return await sendTestNotice(ports, { ...input(), ...outside }, person.member, sink, now);
   };
 
   const digest = async (person: NotifiedPerson): Promise<DigestContent | undefined> => {
@@ -795,6 +910,7 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
     state,
     secrets,
     personOf,
+    readOnlyRefusal,
     personNamed,
     recordOf,
     sinkRows,
@@ -827,11 +943,23 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
   };
 }
 
-/** A person's own preferences as they read them back: no bookkeeping fields. */
+/**
+ * A person's own preferences as they read them back: no bookkeeping fields, and, beside an
+ * email address, whether it is confirmed.
+ */
 export function mineOf(record: MemberRecord | undefined): Record<string, unknown> {
   if (record === undefined) return {};
-  const { v: _v, updatedAt: _at, inAppClearedAt: _cleared, ...mine } = record;
-  return mine;
+  const {
+    v: _v,
+    updatedAt: _at,
+    inAppClearedAt: _cleared,
+    emailConfirmed: _confirmed,
+    emailCheck: _check,
+    ...mine
+  } = record;
+  return typeof mine.sinks?.email === "string"
+    ? { ...mine, emailConfirmed: confirmedEmailOf(record) !== undefined }
+    : mine;
 }
 
 /** Sent and failed counts for the last day. */

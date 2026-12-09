@@ -847,18 +847,22 @@ export type NotificationMine = {
   };
 };
 
-/** `notifications.preferences.put`: the fields given replace, `null` clears. */
-export type NotificationPreferencesPut = NotificationMine;
+/**
+ * `notifications.preferences.put`: the fields given replace, `null` clears. `emailCode` is
+ * the six digits a test mailed to the person's address, which confirms it.
+ */
+export type NotificationPreferencesPut = NotificationMine & { readonly emailCode?: string };
 
 /** `notifications.preferences.get`: the caller's own preferences and where they can be told. */
 export type NotificationPreferences = {
-  readonly mine: NotificationMine;
+  /** With an email address, whether its person confirmed it; it carries nothing until then. */
+  readonly mine: NotificationMine & { readonly emailConfirmed?: boolean };
   /** When the caller last saved them; `null` while Home's rules alone apply. */
   readonly updatedAt: string | null;
   readonly owner: boolean;
   readonly sinks: readonly NotificationSinkRow[];
-  /** What was sent to the caller in the last 24 hours, by outcome. */
-  readonly last24h: { readonly sent: number; readonly failed: number };
+  /** What was sent to the caller in the last 24 hours, by outcome; `truncated`: at least that. */
+  readonly last24h: { readonly sent: number; readonly failed: number; readonly truncated: boolean };
 };
 
 /** `notifications.test`: one test notice to the caller, on this sink. */

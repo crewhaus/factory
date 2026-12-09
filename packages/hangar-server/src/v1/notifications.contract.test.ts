@@ -3,24 +3,41 @@
  * a person's preferences are theirs alone and an email address is shown only to the
  * person it belongs to; this computer's notifications are its owner's; Home's shared block
  * is changed only by whoever manages Home's settings, shows where its webhook posts only
- * to them, and never answers or writes a secret anywhere but Home's secrets folder; and
- * every refusal writes nothing.
+ * to them, is tested only by them, and never answers or writes a secret anywhere but Home's
+ * secrets folder; a test notice goes at most once a minute on each sink; a read-only
+ * personal token changes no preferences and sends nothing; and every refusal writes nothing.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { IDEMPOTENCY_HEADER, OPERATIONS, mintId } from "@crewhaus/control-contract";
 import { type V1Home, v1Home } from "../__test__/v1-home";
-import { OS_OWNER_ONLY, SMTP_PASSWORD_SECRET, WEBHOOK_SIGNING_SECRET } from "../notification-ports";
+import {
+  OS_OWNER_ONLY,
+  READ_ONLY_TOKEN,
+  SMTP_PASSWORD_SECRET,
+  WEBHOOK_MANAGERS_ONLY,
+  WEBHOOK_SIGNING_SECRET,
+} from "../notification-ports";
 import { HOME_AREAS, handlersOf, sweepsOf } from "./areas";
 
 let home: V1Home;
 let viewer: { principal: string; secret: string };
+let reader: { principal: string; secret: string };
+/** Every post Home's webhook sink was handed: the URL it went to. */
+const posted: string[] = [];
 
 beforeAll(async () => {
-  home = await v1Home();
+  home = await v1Home({
+    notificationSinks: {
+      webhook: (_delivery, url) => {
+        posted.push(url);
+      },
+    },
+  });
   await home.harness("told");
   viewer = await home.member("Vic", "viewer");
+  reader = await home.member("Rex", "viewer", { readOnly: true });
 });
 afterAll(async () => {
   await home?.t.stop();
@@ -106,7 +123,8 @@ describe("the notifications operations", () => {
     expect([200, 202]).toContain(put.status);
     const theirs = await home.call("GET", "/api/v1/me/notifications", { secret: viewer.secret });
     expect(theirs.status).toBe(200);
-    expect(theirs.body["mine"]).toEqual(mine);
+    // An address is shown back to its person with whether it is confirmed: not yet.
+    expect(theirs.body["mine"]).toEqual({ ...mine, emailConfirmed: false });
     expect(theirs.body["owner"]).toBe(false);
     expect(typeof theirs.body["updatedAt"]).toBe("string");
     const owners = await home.call("GET", "/api/v1/me/notifications");
@@ -157,7 +175,10 @@ describe("the notifications operations", () => {
       body: { sink: "webhook" },
       headers: once(),
     });
-    expect(webhook.status).toBe(409);
+    expect([webhook.status, (webhook.body["error"] as { message?: string })?.message]).toEqual([
+      403,
+      WEBHOOK_MANAGERS_ONLY,
+    ]);
     const settings = await home.call("PUT", "/api/v1/notifications/settings", {
       secret: viewer.secret,
       body: { mutedGroups: ["ops"] },
@@ -255,6 +276,85 @@ describe("the notifications operations", () => {
       null,
     ]);
     expect(after.body["webhookUrl"]).toBe(url);
+  });
+});
+
+describe("what a person may send", () => {
+  test("with Home's webhook set, a viewer's test is refused and posts nothing; a manager's posts once a minute", async () => {
+    const url = "https://hooks.example.test/tested";
+    const put = await home.call("PUT", "/api/v1/notifications/settings", {
+      body: { webhookUrl: url },
+      headers: once(),
+    });
+    expect([200, 202]).toContain(put.status);
+    const sinks = await home.call("GET", "/api/v1/me/notifications", { secret: viewer.secret });
+    expect(
+      (sinks.body["sinks"] as Array<{ sink: string; available: boolean; reason: string }>).find(
+        (row) => row.sink === "webhook",
+      ),
+    ).toMatchObject({ available: false, reason: WEBHOOK_MANAGERS_ONLY });
+
+    const before = tree();
+    const postsBefore = posted.length;
+    for (let i = 0; i < 3; i++) {
+      const refused = await home.call("POST", "/api/v1/me/notifications/test", {
+        secret: viewer.secret,
+        body: { sink: "webhook" },
+        headers: once(),
+      });
+      expect([refused.status, (refused.body["error"] as { message?: string })?.message]).toEqual([
+        403,
+        WEBHOOK_MANAGERS_ONLY,
+      ]);
+    }
+    expect(posted.length).toBe(postsBefore);
+    expect(tree()).toEqual(before);
+
+    const sent = await home.call("POST", "/api/v1/me/notifications/test", {
+      body: { sink: "webhook" },
+      headers: once(),
+    });
+    expect([sent.status, sent.body["sent"]]).toEqual([200, true]);
+    expect(posted.slice(postsBefore)).toEqual([url]);
+    const again = await home.call("POST", "/api/v1/me/notifications/test", {
+      body: { sink: "webhook" },
+      headers: once(),
+    });
+    expect([again.status, (again.body["error"] as { code?: string })?.code]).toEqual([
+      429,
+      "rate_limited",
+    ]);
+    expect(posted.slice(postsBefore)).toEqual([url]);
+  });
+
+  test("a read-only personal token changes no preferences and sends nothing", async () => {
+    const before = tree();
+    const address = ["someone", "example.test"].join("@");
+    const put = await home.call("PUT", "/api/v1/me/notifications", {
+      secret: reader.secret,
+      body: { sinks: { email: address }, mutedGroups: ["everything"] },
+      headers: once(),
+    });
+    const legacy = await home.call("PUT", "/api/notifications", {
+      secret: reader.secret,
+      body: { mine: { mutedGroups: ["everything"] } },
+    });
+    const cleared = await home.call("POST", "/api/notifications/clear", {
+      secret: reader.secret,
+      body: {},
+    });
+    const test = await home.call("POST", "/api/v1/me/notifications/test", {
+      secret: reader.secret,
+      body: { sink: "in-app" },
+      headers: once(),
+    });
+    expect([put.status, legacy.status, cleared.status, test.status]).toEqual([403, 403, 403, 403]);
+    expect((put.body["error"] as { message?: string })?.message).toBe(READ_ONLY_TOKEN);
+    expect(JSON.stringify(legacy.body)).toContain(READ_ONLY_TOKEN);
+    expect(tree()).toEqual(before);
+    // It still reads.
+    const read = await home.call("GET", "/api/v1/me/notifications", { secret: reader.secret });
+    expect(read.status).toBe(200);
   });
 });
 

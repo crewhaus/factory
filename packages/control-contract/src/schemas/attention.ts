@@ -391,15 +391,24 @@ const mineFields = {
     .optional(),
 };
 
-export const notificationPreferencesPut = z.object(mineFields).strict();
+/** A person's write: their preferences, and the code Home mailed to confirm their address. */
+export const notificationPreferencesPut = z
+  .object({
+    ...mineFields,
+    emailCode: z
+      .string()
+      .regex(/^[0-9]{6}$/)
+      .optional(),
+  })
+  .strict();
 
 export const notificationPreferences = z
   .object({
-    mine: z.object(mineFields).passthrough(),
+    mine: z.object({ ...mineFields, emailConfirmed: z.boolean().optional() }).passthrough(),
     updatedAt: timestamp.nullable(),
     owner: z.boolean(),
     sinks: z.array(sinkRow),
-    last24h: z.object({ sent: count, failed: count }).passthrough(),
+    last24h: z.object({ sent: count, failed: count, truncated: z.boolean() }).passthrough(),
   })
   .passthrough();
 

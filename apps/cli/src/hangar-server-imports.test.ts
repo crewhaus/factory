@@ -66,6 +66,7 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
   // the delivery ledger, and claims a test notice on it, through the same code Home's
   // tick uses, so a notice sent from either is deduplicated against the other.
   "@crewhaus/hangar-server/notifications": [
+    "EMAIL_UNCONFIRMED",
     "HomeNotificationsService",
     "NotificationService",
     "NotifiedHarness",

@@ -117,19 +117,24 @@ function treeOf(root: string): Record<string, string> {
   return out;
 }
 
-/** Every line of Home's delivery ledger. */
+/** Every line of Home's delivery ledgers, one per person. */
 function ledger(): Array<Record<string, unknown>> {
-  const dir = join(hangarRoot(), "notifications", "delivered");
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((name) => name.endsWith(".jsonl"))
+  const base = join(hangarRoot(), "notifications", "delivered");
+  if (!existsSync(base)) return [];
+  return readdirSync(base)
     .sort()
-    .flatMap((name) =>
-      readFileSync(join(dir, name), "utf8")
-        .split("\n")
-        .filter((line) => line !== "")
-        .map((line) => JSON.parse(line) as Record<string, unknown>),
-    );
+    .flatMap((member) => {
+      const dir = join(base, member);
+      return readdirSync(dir)
+        .filter((name) => name.endsWith(".jsonl"))
+        .sort()
+        .flatMap((name) =>
+          readFileSync(join(dir, name), "utf8")
+            .split("\n")
+            .filter((line) => line !== "")
+            .map((line) => JSON.parse(line) as Record<string, unknown>),
+        );
+    });
 }
 
 describe("crewhaus notify", () => {
@@ -165,7 +170,15 @@ describe("crewhaus notify", () => {
     expect(JSON.parse((await notify(["status", "--json"])).lines.join("\n")).you.last24h).toEqual({
       sent: 1,
       failed: 0,
+      truncated: false,
     });
+    // A second test inside the minute is refused, and sends nothing.
+    const again = await notify(["test", "--sink", "os"]);
+    expect([again.exitCode, again.lines[0]]).toEqual([
+      EXIT_FOR_ERROR.rate_limited,
+      "One test a minute on each sink: try again in a minute.",
+    ]);
+    expect(osCalls).toBe(1);
   });
 
   test("a sink that cannot carry a notice, or one that is not a sink, is refused and writes nothing", async () => {

@@ -2,7 +2,8 @@
  * Home's notifications read from Home's folder by a process that is not Home: what
  * `crewhaus notify` uses, with Home stopped or running. It reads the same files the
  * running Home does (its settings, its access records, each person's preferences and the
- * delivery ledger) and writes nothing, except the one ledger line a test notice adds.
+ * delivery ledger) and writes nothing, except what a test notice keeps: its ledger line,
+ * its claims and, for an email address not confirmed yet, the hash of the code it carries.
  *
  * Published as `@crewhaus/hangar-server/notifications`.
  */
@@ -24,7 +25,9 @@ export {
   type NotifiedHarness,
   type NotifiedPerson,
   type SinkRow,
+  EMAIL_UNCONFIRMED,
   OS_OWNER_ONLY,
+  WEBHOOK_MANAGERS_ONLY,
   lastDay,
   mineOf,
 } from "./notification-ports";

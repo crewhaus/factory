@@ -2,12 +2,16 @@
  * Settings › Notifications: both cards render from the one poll payload; a reader who
  * cannot change Home's rules sees Home's card with every control disabled and no Save; a
  * sink that cannot reach the person is disabled with its reason in words; and Save sends
- * the person's own preferences under `mine`, never Home's block. Built by `createElement`
- * only.
+ * the person's own preferences under `mine`, never Home's block. This computer's box shows
+ * what applies now; a test is offered and reported in words; what quiet hours hold is
+ * listed apart from what was not sent; and clearing your list keeps focus, the status line
+ * and every unsaved choice. Built by `createElement` only.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+// @ts-expect-error — hand-written browser JS
+import { resetDiscovery } from "../assets/js/v1.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { notificationCards } from "../assets/js/views/settings.js";
 
@@ -29,6 +33,7 @@ class FakeNode {
   value = "";
   placeholder = "";
   id = "";
+  hidden = false;
   constructor(tag: string) {
     this.tag = tag;
   }
@@ -69,6 +74,9 @@ class FakeNode {
     this.ownText = "";
     for (const node of nodes) this.appendChild(node);
   }
+  focus(): void {
+    focused = this;
+  }
   all(): FakeNode[] {
     return this.children.flatMap((child) => [child, ...child.all()]);
   }
@@ -77,6 +85,8 @@ class FakeNode {
     await Promise.all((this.listeners[name] ?? []).map((fn) => fn(event)));
   }
 }
+
+let focused: FakeNode | null = null;
 
 const fakeDocument = {
   createElement: (tag: string) => new FakeNode(tag),
@@ -133,10 +143,28 @@ describe("Settings › Notifications, rendered", () => {
         method: String(init.method ?? "GET"),
         body: typeof init.body === "string" ? JSON.parse(init.body) : undefined,
       });
-      return Response.json(String(url).includes("twin-notes") ? { notes: {} } : payload());
+      const at = String(url);
+      if (at.includes("twin-notes")) return Response.json({ notes: {} });
+      if (at === "/api/v1") {
+        return Response.json({
+          operations: [
+            {
+              id: "notifications.test",
+              method: "POST",
+              path: "/api/v1/me/notifications/test",
+              idempotency: "required",
+            },
+          ],
+        });
+      }
+      if (at.includes("/api/v1/me/notifications/test")) {
+        return Response.json({ sink: "in-app", sent: true });
+      }
+      return Response.json(at.includes("/clear") ? { ok: true, badge: 0 } : payload());
     };
   });
   afterAll(() => {
+    resetDiscovery();
     g["document"] = saved.document;
     g["Node"] = saved.Node;
     g["fetch"] = saved.fetch;
@@ -202,7 +230,11 @@ describe("Settings › Notifications, rendered", () => {
     const where = withTag(yours, "select").find(
       (n) => n.attrs["aria-label"] === "Where to send a test notice",
     );
-    expect(where?.children.map((o) => o.textContent)).toEqual(["in-app", "webhook"]);
+    expect(where?.children.map((o) => o.textContent)).toEqual([
+      "In Home",
+      "Home's webhook (shared)",
+    ]);
+    expect(where?.children.map((o) => o.attrs["value"])).toEqual(["in-app", "webhook"]);
   });
 
   test("Save sends your own preferences under mine, and nothing of Home's", async () => {
@@ -223,6 +255,126 @@ describe("Settings › Notifications, rendered", () => {
     expect(body.mine["harnesses"]).toEqual({});
     // Not the owner: this computer is not asked about at all.
     expect(Object.keys(body.mine["sinks"] as object)).toEqual(["email", "slack"]);
+  });
+
+  test("this computer's box shows what applies now: your choice, else Home's rules", async () => {
+    const osRules = [
+      { kind: "approval-parked", enabled: true, sinks: ["in-app", "os"], mutedGroups: [] },
+    ];
+    const asOwner = (mine: Record<string, unknown>) =>
+      render(
+        payload({
+          rules: osRules,
+          you: { manage: true, owner: true },
+          mine,
+          sinkAvailability: [
+            { sink: "in-app", available: true, reason: null },
+            { sink: "os", available: true, reason: null },
+          ],
+        }),
+      ).yours;
+    const boxOf = (card: FakeNode) =>
+      withTag(card, "label")
+        .find((n) => n.textContent.includes("This computer"))
+        ?.children.find((n) => n.tag === "input") as FakeNode;
+    expect(boxOf(asOwner({})).checked).toBe(true);
+    expect(boxOf(asOwner({ sinks: { os: false } })).checked).toBe(false);
+    // Unticking it says no, for you, even where Home's rule names it.
+    const card = asOwner({});
+    boxOf(card).checked = false;
+    sent.length = 0;
+    await button(card, "Save my notifications")?.fire("click");
+    const body = sent.find((s) => s.method === "PUT")?.body as {
+      mine: { sinks: Record<string, unknown> };
+    };
+    expect(body.mine.sinks["os"]).toBe(false);
+    // Left as Home has it, nothing is said, so Home's later changes still reach you.
+    const unchanged = asOwner({});
+    sent.length = 0;
+    await button(unchanged, "Save my notifications")?.fire("click");
+    const kept = sent.find((s) => s.method === "PUT")?.body as {
+      mine: { sinks: Record<string, unknown> };
+    };
+    expect(Object.hasOwn(kept.mine.sinks, "os")).toBe(false);
+  });
+
+  test("a test is reported in words, naming where it went", async () => {
+    // Another file may have left an operations table read: this one reads the mock's.
+    resetDiscovery();
+    const { yours } = render(payload());
+    const where = withTag(yours, "select").find(
+      (n) => n.attrs["aria-label"] === "Where to send a test notice",
+    ) as FakeNode;
+    where.value = "in-app";
+    await button(yours, "Send a test")?.fire("click");
+    expect(yours.textContent).toContain("Sent a test to your list in Home.");
+    expect(yours.textContent).not.toContain("on in-app");
+  });
+
+  test("what quiet hours hold is listed apart, with when it goes", () => {
+    const nextAllowed = "2026-11-10T07:00:00.000Z";
+    const { yours } = render(
+      payload({
+        suppressed: [
+          {
+            key: "k1",
+            kind: "approval-parked",
+            harnessId: "hrn_00000000000000a1",
+            reason: "quiet-hours",
+            held: true,
+            nextAllowed,
+          },
+          { key: "k2", kind: "crash-looping", harnessId: "", reason: "rule-off" },
+        ],
+      }),
+    );
+    const held = yours.all().find((n) => n.className === "notif-held");
+    const time = new Date(Date.parse(nextAllowed)).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    expect(held?.textContent).toContain("Held for quiet hours");
+    expect(held?.textContent).toContain(`held until ${time}, then sent`);
+    const unsent = yours.all().find((n) => n.className === "notif-suppressed");
+    expect(unsent?.textContent).toContain("rule-off");
+    expect(unsent?.textContent).not.toContain("quiet-hours");
+    expect(yours.textContent).not.toContain("silenced");
+  });
+
+  test("clearing your list keeps focus, its confirmation and your unsaved choices", async () => {
+    const { yours } = render(
+      payload({
+        inApp: [
+          {
+            key: "k",
+            kind: "approval-parked",
+            harnessId: "hrn_00000000000000a1",
+            specName: "alpha",
+            label: "alpha: a decision is waiting for you",
+            ref: null,
+            sinks: ["in-app"],
+            at: new Date().toISOString(),
+          },
+        ],
+        badge: 1,
+      }),
+    );
+    const muted = withTag(yours, "input").find(
+      (n) => n.attrs["aria-label"] === "Groups you hear nothing from",
+    ) as FakeNode;
+    muted.value = "draft-group";
+    const clearButton = button(yours, "Clear my list") as FakeNode;
+    const before = yours.all().length;
+    await clearButton.fire("click");
+    expect(
+      sent.some((s) => s.method === "POST" && s.url.includes("/api/notifications/clear")),
+    ).toBe(true);
+    // The same card, the same controls: only the lists were swapped.
+    expect(yours.all()).toContain(muted);
+    expect(muted.value).toBe("draft-group");
+    expect(focused).toBe(clearButton);
+    expect(yours.textContent).toContain("Your list is cleared.");
+    expect(yours.all().length).toBeGreaterThan(before / 2);
   });
 
   test("a suppressed notice already sent says so, and the source sets no markup", () => {

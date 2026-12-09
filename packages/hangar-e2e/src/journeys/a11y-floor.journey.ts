@@ -32,6 +32,8 @@ const NEEDS_YOU = "#/home/needs-you";
 
 /** The requests waiting, where a verdict is heard; and where a write is refused and taken. */
 const REQUESTS = "#/home/needs-you?kind=permission";
+/** Settings › Notifications, where a summary preview opens inside the card. */
+const NOTIFICATION_SETTINGS = "#/settings/notifications";
 const RESULTS = "#/h/:id/quality/results";
 
 const note = (out: string[], where: string, findings: readonly (A11yFinding | undefined)[]) => {
@@ -292,7 +294,7 @@ export const a11yFloor: Journey = {
   id: "a11y-floor",
   shard: "axe",
   proves:
-    "Every toured screen, the shell's open Menu and Needs you with each request's input open reflow at 320 px and lose nothing under the text-spacing overrides; the header, a harness's section nav and sub-view list, the command menu and each overlay name every control and carry their roles; nothing animates under reduced motion from the system or from Readability; and information is announced politely, an error assertively.",
+    "Every toured screen, the shell's open Menu, Needs you with each request's input open and Settings › Notifications with its summary preview open reflow at 320 px and lose nothing under the text-spacing overrides; the header, a harness's section nav and sub-view list, the command menu and each overlay name every control and carry their roles; nothing animates under reduced motion from the system or from Readability; and information is announced politely, an error assertively.",
   run: async (scope) => {
     const world = await a11yFleet(scope, "a11y-floor");
     const id = world.harness.id;
@@ -327,6 +329,18 @@ export const a11yFloor: Journey = {
       out.push("Needs you at 320: no request's input opened");
     }
     note(out, "Needs you at 320 with each input open", [await reflowFinding(narrow.page)]);
+    // Settings › Notifications with the summary preview open: its lines wrap in the card.
+    await freshVisit(narrow, NOTIFICATION_SETTINGS);
+    await waitFor(narrow.page, "#your-notifications-title", "your notifications at 320");
+    await narrow.page.getByRole("button", { name: "Preview", exact: true }).click();
+    await waitFor(
+      narrow.page,
+      ".notif-preview pre, .notif-preview p",
+      "the summary preview at 320",
+    );
+    note(out, "Settings › Notifications at 320 with the summary preview open", [
+      await reflowFinding(narrow.page),
+    ]);
     narrow.assertClean();
     await narrow.close();
 

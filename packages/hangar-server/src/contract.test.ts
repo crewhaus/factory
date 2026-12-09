@@ -555,6 +555,7 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     ["suppressed", "array"],
     ["inApp", "array"],
     ["badge", "number"],
+    ["inAppTruncated", "boolean"],
     ["mine", "object"],
     ["you.manage", "boolean"],
     ["you.owner", "boolean"],

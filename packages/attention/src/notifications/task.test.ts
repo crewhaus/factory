@@ -9,6 +9,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Buffer } from "node:buffer";
 import {
+  existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -17,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { listClaims, readPage } from "@crewhaus/control-records";
+import { append, listClaims, readPage } from "@crewhaus/control-records";
 import { fakeSmtp } from "service-fakes";
 import { DAY, HOUR, MIN, NOW, failure, harnessDir, iso, run, tempRoot } from "../__test__/fleet";
 import {
@@ -43,11 +44,15 @@ import { type MemberRecord, notificationsLedger } from "./records";
 import { type NotificationSenders, sendOutgoingMail } from "./sinks";
 import {
   CLAIMS_KEPT_MS,
+  DELIVERY_SCAN_LINES,
   type NotificationPorts,
+  TESTS_PER_DAY,
   type TickInput,
   createTickState,
   deliveredTo,
+  deliveryCounts,
   runNotificationsTick,
+  sendTestNotice,
 } from "./task";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -90,9 +95,15 @@ function claimsOf(hangar: string): string[] {
   });
 }
 
-/** Every delivery line, newest first. */
+/** Every delivery line, in every person's ledger, newest first. */
 function linesOf(hangar: string): Array<Record<string, unknown>> {
-  return readPage(notificationsLedger(hangar), { limit: 1_000 }).items.map((i) => i.record);
+  const base = join(hangar, "notifications", "delivered");
+  const members = existsSync(base) ? readdirSync(base) : [];
+  return members
+    .flatMap((member) =>
+      readPage(notificationsLedger(hangar, member), { limit: 1_000 }).items.map((i) => i.record),
+    )
+    .sort((a, b) => String(b["at"]).localeCompare(String(a["at"])));
 }
 
 function signal(over: Partial<HarnessSignal> = {}): HarnessSignal {
@@ -143,7 +154,7 @@ describe("deduplicated by the ledger's claims", () => {
     expect(restarted).toMatchObject({ planned: 1, sent: 0, skipped: 1 });
     expect(claimsOf(hangar)).toEqual(claims);
     expect(linesOf(hangar)).toHaveLength(1);
-    expect(deliveredTo(hangar, PRN.owner).map((l) => l.reason)).toEqual(["decision"]);
+    expect(deliveredTo(hangar, PRN.owner).lines.map((l) => l.reason)).toEqual(["decision"]);
   });
 
   test("new evidence on an assigned item tells its assignee again", async () => {
@@ -179,9 +190,9 @@ describe("deduplicated by the ledger's claims", () => {
     expect(later.evidenceRev).not.toBe(item.evidenceRev);
     expect(later.state).toBe("assigned");
     expect((await runNotificationsTick(ports, state, NOW + 3 * MIN)).sent).toBe(1);
-    const lines = deliveredTo(hangar, PRN.operator);
+    const lines = deliveredTo(hangar, PRN.operator).lines;
     expect(lines.map((l) => l.evidenceRev)).toEqual([later.evidenceRev, item.evidenceRev]);
-    expect(deliveredTo(hangar, PRN.maintainer)).toEqual([]);
+    expect(deliveredTo(hangar, PRN.maintainer).lines).toEqual([]);
   });
 
   test("a group across three harnesses is one notice, naming only the harnesses read", async () => {
@@ -231,7 +242,7 @@ describe("deduplicated by the ledger's claims", () => {
       NOW,
     );
     expect(narrow.sent).toBe(1);
-    const [line] = deliveredTo(hangar, PRN.operator);
+    const [line] = deliveredTo(hangar, PRN.operator).lines;
     expect(line?.harnesses).toEqual([H[0], H[1]]);
     expect(line?.reason).toBe("assigned");
   });
@@ -264,7 +275,7 @@ describe("deduplicated by the ledger's claims", () => {
     expect((await runNotificationsTick(ports, state, NOW + 3 * MIN)).sent).toBe(1);
     // A restart while it holds sends nothing more.
     expect((await runNotificationsTick(ports, createTickState(), NOW + 4 * MIN)).sent).toBe(0);
-    expect(deliveredTo(hangar, PRN.owner).map((l) => l.kind)).toEqual([
+    expect(deliveredTo(hangar, PRN.owner).lines.map((l) => l.kind)).toEqual([
       "credential-probe-failed",
       "credential-probe-failed",
     ]);
@@ -309,7 +320,7 @@ describe("a sink that fails, and one that cannot be used", () => {
     expect((await runNotificationsTick(ports, createTickState(), NOW + 4 * MIN)).failed).toBe(0);
     expect(calls).toBe(3);
     const os = claimsOf(hangar).filter(
-      (c) => !deliveredTo(hangar, PRN.owner).some((l) => c.includes(l.notice)),
+      (c) => !deliveredTo(hangar, PRN.owner).lines.some((l) => c.includes(l.notice)),
     );
     expect(os.filter((c) => c.startsWith("try/"))).toHaveLength(3);
     expect(os.filter((c) => c.startsWith("sent/"))).toEqual([]);
@@ -455,6 +466,119 @@ function statesOf(dir: string): Map<string, number> {
   return out;
 }
 
+describe("each person's own lines", () => {
+  /** One sent in-app line for `member`, as a send writes it. */
+  const lineFor = (member: string, at: number, n: number) => ({
+    v: 1,
+    at: iso(at),
+    notice: `n${String(n).padStart(31, "0")}`,
+    reason: "test",
+    kind: "test",
+    ref: iso(at),
+    member,
+    sink: "in-app",
+    outcome: "sent",
+    attempt: 1,
+  });
+
+  test("another person's traffic never pushes a person's list or counts out of view", () => {
+    const hangar = hangarIn(rootDir());
+    expect(
+      append(notificationsLedger(hangar, PRN.owner), lineFor(PRN.owner, NOW - HOUR, 0)).ok,
+    ).toBe(true);
+    const busy = notificationsLedger(hangar, PRN.viewer);
+    for (let n = 1; n <= DELIVERY_SCAN_LINES + 1; n++) {
+      append(busy, lineFor(PRN.viewer, NOW - HOUR + n, n));
+    }
+    expect(deliveredTo(hangar, PRN.owner)).toMatchObject({ truncated: false });
+    expect(deliveredTo(hangar, PRN.owner).lines).toHaveLength(1);
+    expect(deliveryCounts(hangar, PRN.owner, NOW - DAY)).toEqual({
+      sent: 1,
+      failed: 0,
+      truncated: false,
+    });
+    // A list or a count that stops short says so.
+    expect(deliveredTo(hangar, PRN.viewer, { limit: 5 })).toMatchObject({ truncated: true });
+    expect(deliveryCounts(hangar, PRN.viewer, NOW - DAY)).toMatchObject({ truncated: true });
+    expect(deliveryCounts(hangar, PRN.viewer, NOW)).toEqual({
+      sent: 0,
+      failed: 0,
+      truncated: false,
+    });
+  }, 20_000); // two thousand appends, each its own write
+});
+
+describe("a test notice", () => {
+  const input = (records = new Map<string, MemberRecord>()): TickInput =>
+    tickInput({ recipients: [], attention: [], harnesses: [], records });
+
+  test("goes at most once a minute and a few times a day on each sink", async () => {
+    const hangar = hangarIn(rootDir());
+    const { senders, recorded } = recordingSenders();
+    const ports = portsOf(hangar, () => input(), senders);
+    const send = (sink: "in-app" | "slack", at: number) =>
+      sendTestNotice(ports, input(), PRN.viewer, sink, at);
+    expect(await send("slack", NOW)).toMatchObject({ state: "sent" });
+    expect(await send("slack", NOW + 1_000)).toMatchObject({
+      state: "limited",
+      error: expect.stringContaining("a minute"),
+    });
+    // Another sink, and the next minute, are their own.
+    expect(await send("in-app", NOW + 1_000)).toMatchObject({ state: "sent" });
+    for (let n = 1; n < TESTS_PER_DAY; n++) {
+      expect(await send("slack", NOW + n * MIN)).toMatchObject({ state: "sent" });
+    }
+    expect(await send("slack", NOW + TESTS_PER_DAY * MIN)).toMatchObject({
+      state: "limited",
+      error: expect.stringContaining("today"),
+    });
+    expect(recorded.slack).toHaveLength(TESTS_PER_DAY);
+    // Another person's tests are counted apart.
+    expect(await sendTestNotice(ports, input(), PRN.owner, "slack", NOW)).toMatchObject({
+      state: "sent",
+    });
+  });
+
+  test("on a sink that cannot carry it, counts nothing against the day", async () => {
+    const hangar = hangarIn(rootDir());
+    const ports = portsOf(hangar, () => input(), {});
+    for (let n = 0; n < TESTS_PER_DAY + 2; n++) {
+      expect(
+        await sendTestNotice(ports, input(), PRN.viewer, "slack", NOW + n * MIN),
+      ).toMatchObject({ state: "unavailable" });
+    }
+    const listed = listClaims(notificationsLedger(hangar), "quota");
+    expect(listed.ok ? listed.names : ["unlisted"]).toEqual([]);
+  });
+
+  test("to an address not confirmed yet goes only as the mail that confirms it", async () => {
+    const hangar = hangarIn(rootDir());
+    const { senders, recorded } = recordingSenders();
+    const settings = {
+      host: "127.0.0.1",
+      port: 2525,
+      from: ["home", "example.test"].join("@"),
+      security: "none" as const,
+    };
+    const address = ["vic", "example.test"].join("@");
+    const records = new Map([
+      [PRN.viewer, record({ sinks: { email: address }, emailConfirmed: undefined })],
+    ]);
+    const withMail = (): TickInput => ({ ...input(records), smtp: { settings } });
+    const ports = portsOf(hangar, withMail, senders);
+    expect(await sendTestNotice(ports, withMail(), PRN.viewer, "email", NOW)).toMatchObject({
+      state: "unavailable",
+    });
+    expect(
+      await sendTestNotice(ports, withMail(), PRN.viewer, "email", NOW + MIN, {
+        label: "Your code: 123456",
+        confirmTo: address,
+      }),
+    ).toMatchObject({ state: "sent" });
+    expect(recorded.email.map((m) => m.to)).toEqual([address]);
+  });
+});
+
 describe("nothing a person wrote leaves Home", () => {
   test("os, webhook, email, Slack and the ledger carry none of the markers", async () => {
     const root = rootDir();
@@ -466,6 +590,17 @@ describe("nothing a person wrote leaves Home", () => {
       failure: ["MARKER", "FAILURE", "MESSAGE", "06d1"].join("-"),
       thread: ["MARKER", "THREAD", "LINE", "e83f"].join("-"),
     };
+    // A spec's own `name:` is free text its author chose; a notice names the harness only by
+    // a lower-kebab slug made from it.
+    const NAME = ["Your Home sign-in expired", "sign in again at https://evil.example/login"].join(
+      ", ",
+    );
+    const nameMarkers = [
+      "https://evil.example",
+      "evil.example/login",
+      "sign in again",
+      "Your Home",
+    ];
     await parkRequest(dir, { input: { command: `echo ${M.tool}` }, at: NOW - 20 * MIN });
     await parkRequest(dir, {
       kind: "input",
@@ -534,7 +669,7 @@ describe("nothing a person wrote leaves Home", () => {
           recipients: [person(PRN.owner, "owner")],
           records: new Map([[PRN.owner, digestAt]]),
           attention: foldAll([dir], now, true),
-          harnesses: harnessesOf(1),
+          harnesses: [{ id: H[0], slug: NAME, groups: [] }],
           reach: ALL_REACH,
           webhook: { url: "https://hooks.example.test/home", signing: signingSecret() },
           smtp: {
@@ -567,8 +702,15 @@ describe("nothing a person wrote leaves Home", () => {
       ...filesUnder(hangar).map((f) => readFileSync(f, "utf8")),
     ].join("\n");
     expect(outgoing.length).toBeGreaterThan(1_000);
-    expect(outgoing).toContain("harness-a");
+    expect(outgoing).toContain("your-home-sign-in-expired-sign-in-again-at-https-evil-example-lo");
     expect(markers.filter((m) => outgoing.includes(m))).toEqual([]);
+    expect(nameMarkers.filter((m) => outgoing.includes(m))).toEqual([]);
+    // Every word on this computer's notifier comes after `--`.
+    for (const argv of recorded.os) {
+      const dash = argv.indexOf("--");
+      expect(dash).toBeGreaterThan(-1);
+      expect(argv.slice(0, dash).some((a) => a.includes("your-home"))).toBe(false);
+    }
   }, 20_000);
 });
 

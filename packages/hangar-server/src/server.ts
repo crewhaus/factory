@@ -1454,7 +1454,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     now,
     onWarn,
     settings: () => settings.get().notifications,
-    harnesses: () => liveHarnesses().map((h) => ({ ...h, groups: h.groups ?? [] })),
+    harnesses: () => {
+      // A notice names a harness by its registry slug, never its spec's free-text name.
+      const slugs = new Map(visibleEntries().map((e) => [e.id, e.slug]));
+      return liveHarnesses().map((h) => {
+        const slug = slugs.get(h.id);
+        return { ...h, groups: h.groups ?? [], ...(slug !== undefined ? { slug } : {}) };
+      });
+    },
     signals: () => fleetSignals(),
     attentionOf: (harness, at) => harnessAttentionOf(hangarRoot, harness, harness.dir, at, false),
     access: () => signIn.snapshot(),
@@ -1515,10 +1522,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     const current = settings.get().notifications;
     const access = currentRequestAccess();
     const caller = access?.caller ?? requestCaller();
-    const person = notifications.personOf(caller);
-    const canRead = (harness: string): boolean => visibleToRequest(harness);
     const manages = requestAllows("home.settings.manage");
-    const inApp = notifications.inApp(person, canRead);
+    const person = notifications.personOf(caller, manages);
+    const canRead = (harness: string): boolean => visibleToRequest(harness);
+    const list = notifications.inApp(person, canRead);
+    const inApp = list.entries;
     return {
       rules: current.rules,
       quietHours: current.quietHours,
@@ -1535,6 +1543,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       /** The caller's own list, newest first, with their preferences as they stand now. */
       inApp,
       badge: inApp.length,
+      /** Older entries of the caller's list were left out. */
+      inAppTruncated: list.truncated,
       /** The caller's own preferences: shown to them alone. */
       mine: mineOf(notifications.recordOf(person)),
       /** What the caller may change here: Home's block, or only their own. */
@@ -3128,9 +3138,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         if (changes && !requestAllows("home.settings.manage")) {
           throw forbiddenOn("home.settings.manage");
         }
-        const person = notifications.personOf(requestCaller());
+        const person = notifications.personOf(
+          requestCaller(),
+          requestAllows("home.settings.manage"),
+        );
         const mine = body["mine"];
         if (mine !== undefined) {
+          const readOnly = notifications.readOnlyRefusal(requestCaller());
+          if (readOnly !== undefined) throw new HttpError(readOnly.status, readOnly.message);
           const problem = notifications.mineProblem(person, mine);
           if (problem !== undefined) throw new HttpError(400, problem);
         }
@@ -3145,7 +3160,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         }
         if (mine !== undefined) {
           const written = notifications.writeMine(person, mine as Record<string, unknown>);
-          if (!written.ok) throw new HttpError(500, written.reason);
+          if (!written.ok) throw new HttpError(written.status ?? 500, written.reason);
         }
         // A write to the rules: one notifications tick runs before the answer, so the
         // screen shows what the rules just saved deliver.
@@ -3158,7 +3173,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     if (head === "notifications" && rest[0] === "clear" && rest.length === 1) {
       if (method !== "POST") throw new HttpError(405, "method not allowed");
       // Each person's list is their own: a caller clears theirs, and nobody else's.
-      const cleared = notifications.clear(notifications.personOf(requestCaller()));
+      const readOnly = notifications.readOnlyRefusal(requestCaller());
+      if (readOnly !== undefined) throw new HttpError(readOnly.status, readOnly.message);
+      const cleared = notifications.clear(
+        notifications.personOf(requestCaller(), requestAllows("home.settings.manage")),
+      );
       if (!cleared.ok) throw new HttpError(500, cleared.reason);
       return json({ ok: true, badge: 0 });
     }

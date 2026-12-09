@@ -55,11 +55,29 @@ const KIND_LABELS = {
 
 const SINKS = ["in-app", "os", "webhook"];
 
+/** Each sink in the words a person reads. */
+const SINK_WORDS = {
+  "in-app": "In Home",
+  os: "This computer",
+  webhook: "Home's webhook (shared)",
+  email: "Email",
+  slack: "Slack",
+};
+
+/** Where a test went, as the end of a sentence. */
+const SENT_TO = {
+  "in-app": "your list in Home",
+  os: "this computer",
+  webhook: "Home's webhook",
+  email: "your email",
+  slack: "Slack",
+};
+
 /** Why an event did not notify — the sentence beside the reason slug. */
 const SUPPRESSED_REASONS = {
   "rule-off": "the rule is off",
   "group-muted": "the harness is in a muted group",
-  "quiet-hours": "quiet hours silenced every sink it had",
+  "quiet-hours": "held until quiet hours end",
   "already-delivered": "already sent to you",
   "harness-off": "you turned notices from this harness off",
   "sink-unavailable": "no sink this manager can deliver on was selected",
@@ -420,7 +438,7 @@ function plainBox(checked, disabled = false) {
  * only here, to the person it belongs to. Save sends `{mine}` on the same write the card
  * below uses; a preview and a test notice go through the versioned API by operation id.
  */
-function yourNotificationsCard(state, fleetPayload, reload) {
+function yourNotificationsCard(state, fleetPayload, _reload) {
   const mine = state?.mine !== null && typeof state?.mine === "object" ? state.mine : {};
   const homeRules = Array.isArray(state?.rules) ? state.rules : [];
   const sinkRows = Array.isArray(state?.sinkAvailability) ? state.sinkAvailability : [];
@@ -578,7 +596,12 @@ function yourNotificationsCard(state, fleetPayload, reload) {
       : null;
   };
   const osReason = reasonOf("os");
-  const osBox = plainBox(mine.sinks?.os === true && osReason === null, osReason !== null);
+  // What applies now: your own choice, else whether Home's rules send to this computer.
+  const homeNamesOs = homeRules.some(
+    (r) => r?.enabled === true && Array.isArray(r?.sinks) && r.sinks.includes("os"),
+  );
+  const osOwn = typeof mine.sinks?.os === "boolean" ? mine.sinks.os : null;
+  const osBox = plainBox((osOwn ?? homeNamesOs) && osReason === null, osReason !== null);
   const slackReason = reasonOf("slack");
   const slackBox = plainBox(mine.sinks?.slack === true, slackReason !== null);
   const emailField = el("input", {
@@ -591,6 +614,77 @@ function yourNotificationsCard(state, fleetPayload, reload) {
   const emailReason = reasonOf("email");
   const why = (reason) =>
     reason === null ? null : el("span", { class: "muted note", text: ` ${reason}` });
+  /** Whether the address is confirmed, and while it is not, the way to confirm it. */
+  const emailState = el("div", { class: "notif-email-state" });
+  const emailStatus = el("p", { class: "muted note", role: "status", "aria-live": "polite" });
+  const showEmailState = (current) => {
+    const address = typeof current?.sinks?.email === "string" ? current.sinks.email : null;
+    if (address === null) {
+      emailState.replaceChildren();
+      return;
+    }
+    if (current?.emailConfirmed === true) {
+      emailState.replaceChildren(el("p", { class: "muted note", text: "Address confirmed." }));
+      return;
+    }
+    const code = el("input", {
+      class: "input mono num-input",
+      type: "text",
+      inputmode: "numeric",
+      autocomplete: "one-time-code",
+      maxlength: "6",
+      "aria-label": "Code from the email",
+    });
+    emailState.replaceChildren(
+      el("p", {
+        class: "muted note",
+        text: "Not confirmed yet: Home sends nothing to this address until you enter the code it mails there.",
+      }),
+      el("div", { class: "add-form" }, [
+        el("button", {
+          class: "btn btn-ghost",
+          type: "button",
+          text: "Email me a code",
+          onClick: async (event) => {
+            const button = event.currentTarget;
+            button.disabled = true;
+            emailStatus.textContent = "Sending your code…";
+            const answer = await createAction("notifications.test", {
+              body: { sink: "email" },
+            }).run();
+            emailStatus.textContent =
+              answer.ok && answer.body?.sent === true
+                ? "Sent. Enter the code from the email below."
+                : (answer.error?.message ?? answer.body?.error ?? "The code was not sent.");
+            button.disabled = false;
+          },
+        }),
+        el("label", { class: "field-inline" }, [el("span", { text: "Code " }), code]),
+        el("button", {
+          class: "btn btn-ghost",
+          type: "button",
+          text: "Confirm address",
+          onClick: async (event) => {
+            const button = event.currentTarget;
+            button.disabled = true;
+            try {
+              const updated = await api.setNotifications({
+                mine: { emailCode: code.value.trim() },
+              });
+              notifications.accept(updated);
+              showEmailState(updated?.mine);
+              emailStatus.textContent = "Your address is confirmed.";
+              emailField.focus();
+            } catch (err) {
+              emailStatus.textContent = err instanceof Error ? err.message : String(err);
+              button.disabled = false;
+            }
+          },
+        }),
+      ]),
+    );
+  };
+  showEmailState(mine);
   card.appendChild(
     el("fieldset", { class: "notif-set" }, [
       el("legend", { text: "Where" }),
@@ -598,8 +692,10 @@ function yourNotificationsCard(state, fleetPayload, reload) {
       el("div", null, [labelled(osBox, "This computer"), why(osReason)]),
       el("div", { class: "add-form" }, [
         el("label", { class: "field-inline" }, [el("span", { text: "Email " }), emailField]),
-        why(emailReason),
+        mine.emailConfirmed === false ? null : why(emailReason),
       ]),
+      emailState,
+      emailStatus,
       el("div", null, [labelled(slackBox, "Slack"), why(slackReason)]),
       el("p", {
         class: "muted note",
@@ -679,7 +775,10 @@ function yourNotificationsCard(state, fleetPayload, reload) {
       letUrgentThrough: urgent.checked,
       digest: digestOn.checked ? { at: digestAt.value, timezone: digestZone.value.trim() } : null,
       sinks: {
-        ...(owner ? { os: osBox.checked } : {}),
+        // Saying nothing keeps Home's rules for this computer; a choice that differs is yours.
+        ...(owner && (osOwn !== null || osBox.checked !== homeNamesOs)
+          ? { os: osBox.checked }
+          : {}),
         email: email === "" ? null : email,
         slack: slackBox.checked,
       },
@@ -687,12 +786,24 @@ function yourNotificationsCard(state, fleetPayload, reload) {
   };
 
   const status = el("p", { class: "muted note", role: "status", "aria-live": "polite" });
+  /** The raw reason a send failed, kept out of the sentence above it. */
+  const detail = el("p", { class: "muted mono note", hidden: true });
+  const say = (sentence, raw = null) => {
+    status.textContent = sentence;
+    detail.textContent = raw ?? "";
+    detail.hidden = raw === null || raw === "";
+  };
   const testSink = el(
     "select",
     { class: "input", "aria-label": "Where to send a test notice" },
     sinkRows
       .filter((row) => row?.available === true)
-      .map((row) => el("option", { value: String(row.sink), text: String(row.sink) })),
+      .map((row) =>
+        el("option", {
+          value: String(row.sink),
+          text: SINK_WORDS[row.sink] ?? String(row.sink),
+        }),
+      ),
   );
   card.appendChild(
     el("div", { class: "add-form" }, [
@@ -706,9 +817,14 @@ function yourNotificationsCard(state, fleetPayload, reload) {
           try {
             const updated = await api.setNotifications({ mine: minePayload() });
             notifications.accept(updated);
-            status.textContent = "Your notifications are saved.";
+            showEmailState(updated?.mine);
+            say(
+              updated?.mine?.emailConfirmed === false
+                ? "Your notifications are saved. Confirm your email address below before Home sends to it."
+                : "Your notifications are saved.",
+            );
           } catch (err) {
-            status.textContent = err instanceof Error ? err.message : String(err);
+            say(err instanceof Error ? err.message : String(err));
           }
           button.disabled = false;
         },
@@ -720,46 +836,59 @@ function yourNotificationsCard(state, fleetPayload, reload) {
         text: "Send a test",
         onClick: async (event) => {
           const button = event.currentTarget;
+          const sink = testSink.value;
+          const where = SENT_TO[sink] ?? sink;
           button.disabled = true;
-          status.textContent = "Sending a test notice…";
-          const answer = await createAction("notifications.test", {
-            body: { sink: testSink.value },
-          }).run();
-          status.textContent = !answer.ok
-            ? (answer.error?.message ?? "The test notice was not sent.")
-            : answer.body?.sent === true
-              ? `A test notice went to you on ${testSink.value}.`
-              : `The test notice on ${testSink.value} did not go: ${answer.body?.error ?? "no reason given"}`;
+          say("Sending a test…");
+          const answer = await createAction("notifications.test", { body: { sink } }).run();
+          if (!answer.ok) say(answer.error?.message ?? "The test was not sent.");
+          else if (answer.body?.sent === true) say(`Sent a test to ${where}.`);
+          else say(`The test to ${where} did not go.`, answer.body?.error ?? null);
           button.disabled = false;
         },
       }),
     ]),
   );
   card.appendChild(status);
+  card.appendChild(detail);
 
-  // What reached you, and what did not.
-  card.appendChild(pendingList(state));
-  const unsent = suppressedList(state);
-  if (unsent !== null) card.appendChild(unsent);
+  // What reached you, what waits for quiet hours to end, and what did not go. Clearing
+  // swaps only these lists, so focus, the status line and unsaved choices above stay.
+  const lists = el("div", { class: "notif-lists" });
+  const fillLists = (snapshot) => {
+    lists.replaceChildren(
+      ...[pendingList(snapshot), heldList(snapshot), suppressedList(snapshot)].filter(
+        (node) => node !== null,
+      ),
+    );
+  };
+  fillLists(state);
+  card.appendChild(lists);
+  const clearStatus = el("p", { class: "muted note", role: "status", "aria-live": "polite" });
   card.appendChild(
     el("div", { class: "add-form" }, [
       el("button", {
         class: "btn btn-ghost",
         type: "button",
         text: "Clear my list",
-        onClick: async () => {
+        onClick: async (event) => {
+          const button = event.currentTarget;
+          button.disabled = true;
           try {
             await api.clearNotifications();
             await notifications.refresh();
-            status.textContent = "Your list is cleared.";
-            reload?.();
+            fillLists(notifications.snapshot() ?? { ...state, inApp: [], badge: 0 });
+            clearStatus.textContent = "Your list is cleared.";
           } catch (err) {
-            status.textContent = err instanceof Error ? err.message : String(err);
+            clearStatus.textContent = err instanceof Error ? err.message : String(err);
           }
+          button.disabled = false;
+          button.focus();
         },
       }),
     ]),
   );
+  card.appendChild(clearStatus);
   // Your list is your own: its Clear is not one of Home's writes.
   card.appendChild(writeTwin("clearNotifications", {}, "Clear"));
   return card;
@@ -891,7 +1020,7 @@ function notificationCard(state, groupsPayload, _reload) {
   card.appendChild(
     el("p", {
       class: "muted note",
-      text: "Quiet hours silence the OS toast and the webhook. The in-app badge stays — waking up to a console that says everything is fine would be worse than a number you can ignore.",
+      text: "Quiet hours hold notices to this computer, email, Slack and the webhook until they end. Your list in Home is never held.",
     }),
   );
 
@@ -988,6 +1117,9 @@ function pendingList(state) {
     box.appendChild(el("p", { class: "muted note", text: "Nothing pending." }));
     return box;
   }
+  if (state?.inAppTruncated === true) {
+    box.appendChild(el("p", { class: "muted note", text: "Older notices are not shown." }));
+  }
   const now = Date.now();
   box.appendChild(
     el(
@@ -1015,7 +1147,9 @@ function pendingList(state) {
  * is "it sometimes tells me things".
  */
 function suppressedList(state) {
-  const suppressed = Array.isArray(state?.suppressed) ? state.suppressed : [];
+  const suppressed = (Array.isArray(state?.suppressed) ? state.suppressed : []).filter(
+    (s) => s?.held !== true,
+  );
   if (suppressed.length === 0) return null;
   const counts = new Map();
   for (const s of suppressed) {
@@ -1031,6 +1165,36 @@ function suppressedList(state) {
         el("li", null, [
           dot("off", `${n} × ${reason}`),
           el("span", { class: "muted", text: ` — ${SUPPRESSED_REASONS[reason] ?? reason}` }),
+        ]),
+      ),
+    ),
+  ]);
+}
+
+/**
+ * What quiet hours hold: each goes when they end, unless it is settled first. Apart from
+ * what was not sent, because these will arrive.
+ */
+function heldList(state) {
+  const held = (Array.isArray(state?.suppressed) ? state.suppressed : []).filter(
+    (s) => s?.held === true,
+  );
+  if (held.length === 0) return null;
+  const until = (iso) => {
+    const at = Date.parse(String(iso ?? ""));
+    return Number.isFinite(at)
+      ? `held until ${new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, then sent`
+      : "held until quiet hours end, then sent";
+  };
+  return el("div", { class: "notif-held" }, [
+    el("h4", { class: "sheet-section", text: "Held for quiet hours" }),
+    el(
+      "ul",
+      { class: "check-list" },
+      held.map((h) =>
+        el("li", null, [
+          dot("warn", KIND_LABELS[String(h?.kind ?? "")] ?? String(h?.kind ?? "a notice")),
+          el("span", { class: "muted", text: ` — ${until(h?.nextAllowed)}` }),
         ]),
       ),
     ),

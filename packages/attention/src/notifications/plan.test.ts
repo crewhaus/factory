@@ -9,6 +9,7 @@ import type { AttentionItem } from "@crewhaus/control-contract";
 import { DAY, HOUR, MIN, NOW, harnessDir, iso, run, tempRoot } from "../__test__/fleet";
 import {
   ALL_REACH,
+  H,
   NO_REACH,
   PRN,
   act,
@@ -21,6 +22,7 @@ import {
   parkRequest,
   person,
   record,
+  ruleOn,
 } from "../__test__/notify";
 import { type PlanInput, type PlanRecipient, digestPreview, planNotices } from "./plan";
 import type { MemberRecord } from "./records";
@@ -74,6 +76,55 @@ const failuresOf = (dir: string, now: number): AttentionItem => {
   if (found === undefined) throw new Error("no failed-runs item");
   return found;
 };
+
+describe("a person's own sinks", () => {
+  const owner = person(PRN.owner, "owner");
+  const osRule = home({ rules: ruleOn("approval-parked", ["in-app", "os"]) });
+
+  test("the owner's no to this computer wins over Home's rule; saying nothing keeps it", async () => {
+    const dir = dirOf();
+    await parkRequest(dir);
+    const off = plan([dir], NOW, [owner], {
+      home: osRule,
+      records: new Map([[PRN.owner, record({ sinks: { os: false } })]]),
+      reach: ALL_REACH,
+    });
+    expect(told(off)).toEqual([`${PRN.owner} decision in-app`]);
+    const unsaid = plan([dir], NOW, [owner], { home: osRule, reach: ALL_REACH });
+    expect(told(unsaid)).toEqual([`${PRN.owner} decision in-app`, `${PRN.owner} decision os`]);
+  });
+
+  test("an email address carries nothing until its person confirms it", async () => {
+    const dir = dirOf();
+    await parkRequest(dir);
+    const address = ["ana", "example.test"].join("@");
+    const of = (over: Partial<MemberRecord>) =>
+      plan([dir], NOW, [owner], {
+        records: new Map([[PRN.owner, record({ sinks: { email: address }, ...over })]]),
+        reach: ALL_REACH,
+      });
+    expect(told(of({ emailConfirmed: undefined }))).toEqual([`${PRN.owner} decision in-app`]);
+    expect(told(of({ emailConfirmed: ["old", "example.test"].join("@") }))).toEqual([
+      `${PRN.owner} decision in-app`,
+    ]);
+    expect(told(of({}))).toEqual([`${PRN.owner} decision email`, `${PRN.owner} decision in-app`]);
+  });
+
+  test("a harness is named by its lower-kebab slug, never its spec's free text", async () => {
+    const dir = dirOf();
+    await parkRequest(dir);
+    const name = "Your Home sign-in expired, sign in again at https://evil.example/login";
+    const p = plan([dir], NOW, [owner], {
+      harnesses: [{ id: H[0], slug: name, groups: [] }],
+    });
+    expect(p.notices.map((n) => [n.slug, n.label])).toEqual([
+      [
+        "your-home-sign-in-expired-sign-in-again-at-https-evil-example-lo",
+        "your-home-sign-in-expired-sign-in-again-at-https-evil-example-lo: a decision is waiting for you",
+      ],
+    ]);
+  });
+});
 
 describe("a decision reaches the people whose class can decide it", () => {
   test("a request needing a maintainer tells the maintainer and not the operator", async () => {

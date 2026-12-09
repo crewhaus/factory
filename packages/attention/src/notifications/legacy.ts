@@ -327,7 +327,8 @@ export function toastBody(delivery: { readonly label: string }): string {
 /**
  * The argv vector that raises one OS notification, or `undefined` on a platform with no
  * notifier Home drives. Never a shell string: on macOS the body travels as an argv item
- * the script reads back, so nothing in it can become script source.
+ * the script reads back, so nothing in it can become script source. On both platforms the
+ * words come after `--`, so none of them is ever read as an option.
  */
 export function osNotifierArgv(
   platform: string,
@@ -343,11 +344,12 @@ export function osNotifierArgv(
       "display notification (item 1 of argv) with title (item 2 of argv)",
       "-e",
       "end run",
+      "--",
       body,
       title,
     ];
   }
-  if (platform === "linux") return ["notify-send", "--app-name=crewhaus", title, body];
+  if (platform === "linux") return ["notify-send", "--app-name=crewhaus", "--", title, body];
   return undefined;
 }
 

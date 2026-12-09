@@ -7,8 +7,10 @@ import { existsSync, mkdirSync } from "node:fs";
  *   own preferences, where a notice can reach you and what reached you in the last day.
  *   It writes nothing.
  * - `test --sink <sink>` sends you one test notice on one sink, through the same sinks and
- *   delivery ledger Home's tick uses, and adds one line to that ledger. This computer's
- *   notifications are its owner's.
+ *   delivery ledger Home's tick uses, and adds one line to that ledger: one a minute, and a
+ *   few a day, on each sink. This computer's notifications are its owner's, and Home's
+ *   webhook is tested only by whoever manages Home's settings. To an email address not
+ *   confirmed yet, the test carries the code that confirms it in Home.
  * - `digest --preview` shows your daily summary as it would go now. It writes nothing.
  *
  * "You" is the person this computer's user is in Home's access records, or Home's owner
@@ -33,6 +35,7 @@ import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
 import { type ControlService, currentLocalIdentity } from "@crewhaus/control-service";
 import { DEFAULT_HANGAR_PORT } from "@crewhaus/hangar-server";
 import {
+  EMAIL_UNCONFIRMED,
   type HomeNotificationsService,
   type NotificationService,
   type NotifiedHarness,
@@ -107,7 +110,13 @@ function harnessesOf(env: Readonly<Record<string, string | undefined>>): Notifie
         (e: HangarHarnessEntry) =>
           e.archived === undefined && e.missingSince === null && existsSync(e.dir),
       )
-      .map((e) => ({ id: e.id, dir: e.dir, specName: e.specName, groups: e.groups ?? [] }));
+      .map((e) => ({
+        id: e.id,
+        dir: e.dir,
+        specName: e.specName,
+        groups: e.groups ?? [],
+        ...(e.slug !== undefined ? { slug: e.slug } : {}),
+      }));
   } catch {
     return [];
   }
@@ -177,6 +186,24 @@ function personOf(
 }
 
 const onOff = (on: boolean): string => (on ? "on" : "off");
+
+/** Each sink in words. */
+const SINK_WORDS: Readonly<Record<NoticeSink, string>> = {
+  "in-app": "In Home",
+  os: "This computer",
+  webhook: "Home's webhook",
+  email: "Email",
+  slack: "Slack",
+};
+
+/** Where a test went, as a sentence. */
+const SENT_TO: Readonly<Record<NoticeSink, string>> = {
+  "in-app": "your list in Home",
+  os: "this computer",
+  webhook: "Home's webhook",
+  email: "your email",
+  slack: "Slack",
+};
 
 function quietLine(mine: Record<string, unknown>): string {
   const quiet = mine["quiet"] as
@@ -251,18 +278,26 @@ async function notifyCommand(argv: readonly string[], deps: NotifyDeps): Promise
       return fail("invalid", `notify test: --sink is one of: ${NOTICE_SINKS.join(", ")}`);
     }
     const sink = raw as NoticeSink;
+    const confirming =
+      sink === "email" &&
+      service
+        .sinkRows(person)
+        .some((row) => row.sink === "email" && row.reason === EMAIL_UNCONFIRMED);
     const refusal = service.testRefusal(person, sink);
     if (refusal === undefined) {
       // A Home that never ran has no folder yet; the test's one ledger line goes there.
       mkdirSync(hangarRoot, { recursive: true, mode: 0o700 });
     }
     if (refusal !== undefined) {
-      return fail(refusal.status === 403 ? "forbidden" : "conflict", refusal.message);
+      return fail(
+        refusal.status === 403 ? "forbidden" : refusal.status === 429 ? "rate_limited" : "conflict",
+        refusal.message,
+      );
     }
     const outcome = await service.sendTest(person, sink);
     const sent = outcome.state === "sent";
     const error =
-      outcome.state === "failed" || outcome.state === "unavailable"
+      outcome.state === "failed" || outcome.state === "unavailable" || outcome.state === "limited"
         ? outcome.error
         : sent
           ? undefined
@@ -285,9 +320,16 @@ async function notifyCommand(argv: readonly string[], deps: NotifyDeps): Promise
       };
     }
     return sent
-      ? { lines: [`Sent you a test notice on ${sink}.`], exitCode: 0 }
+      ? {
+          lines: [
+            confirming
+              ? "Sent a code to your email. Enter it in Home, under Settings, to confirm the address."
+              : `Sent a test to ${SENT_TO[sink]}.`,
+          ],
+          exitCode: 0,
+        }
       : {
-          lines: [`The test notice on ${sink} did not go: ${error}`, ...warnings],
+          lines: [`The test to ${SENT_TO[sink]} did not go.`, `  ${error}`, ...warnings],
           exitCode: EXIT_FOR_ERROR.unavailable,
         };
   }
@@ -428,10 +470,13 @@ function statusOut(
   lines.push("", "Where a notice can reach you:");
   for (const row of sinks) {
     lines.push(
-      `  ${row.sink.padEnd(8)}${row.available ? "yes" : `no: ${row.reason}`}${row.note !== undefined ? ` (${row.note})` : ""}`,
+      `  ${SINK_WORDS[row.sink].padEnd(15)}${row.available ? "yes" : `no: ${row.reason}`}${row.note !== undefined ? ` (${row.note})` : ""}`,
     );
   }
-  lines.push("", `Last 24 hours: ${day?.sent ?? 0} sent, ${day?.failed ?? 0} failed.`);
+  lines.push(
+    "",
+    `Last 24 hours: ${day?.truncated === true ? "at least " : ""}${day?.sent ?? 0} sent, ${day?.failed ?? 0} failed.`,
+  );
   return { lines, exitCode: 0 };
 }
 

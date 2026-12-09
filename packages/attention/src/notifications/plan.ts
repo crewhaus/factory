@@ -21,9 +21,9 @@
  * 5. Home's webhook is planned once, for member `home`, from Home's rules and Home's quiet
  *    hours and mutes alone.
  *
- * Every word a notice carries is a closed template: a kind, a harness name, counts, ids
- * and a reason. Never an item's title, a tool's input, a question, a thread, a person's
- * name or an address.
+ * Every word a notice carries is a closed template: a kind, a harness's lower-kebab slug
+ * (never its spec's free-text name), counts, ids and a reason. Never an item's title, a
+ * tool's input, a question, a thread, a person's name or an address.
  */
 import type { AttentionItem, DecisionClass } from "@crewhaus/control-contract";
 import { buildDigest, digestToText } from "@crewhaus/tool-notify/digest";
@@ -50,6 +50,8 @@ import {
   type NoticeReason,
   type NoticeSink,
   URGENT_REASONS,
+  closedSlug,
+  confirmedEmailOf,
   noticeIdOf,
 } from "./records";
 
@@ -69,7 +71,7 @@ export type PlanRecipient = {
 
 export type PlanHarness = {
   readonly id: string;
-  /** The name the words show: the harness's slug, or its spec's name. */
+  /** The name the words show: the registry's slug, made lower-kebab again here. */
   readonly slug: string;
   readonly groups: readonly string[];
 };
@@ -127,6 +129,11 @@ export type PlannedNotice = {
   /** A condition deduplicated while it holds: its key. */
   readonly stateKey?: string;
   readonly digest?: DigestContent;
+  /**
+   * A test notice that carries a confirmation code to an address its person has not
+   * confirmed yet: the address. Nothing else is ever sent there.
+   */
+  readonly confirmTo?: string;
 };
 
 export type HeldNotice = PlannedNotice & {
@@ -260,11 +267,11 @@ type Effective = {
   readonly muted: ReadonlySet<string>;
 };
 
-/** A person's own sinks, beside Home's list. */
+/** A person's own sinks, beside Home's list: an email address only once it is confirmed. */
 function personalSinks(r: PlanRecipient, record: MemberRecord | undefined): NoticeSink[] {
   const out: NoticeSink[] = [];
   if (r.owner && record?.sinks?.os === true) out.push("os");
-  if (typeof record?.sinks?.email === "string") out.push("email");
+  if (confirmedEmailOf(record) !== undefined) out.push("email");
   if (record?.sinks?.slack === true) out.push("slack");
   return out;
 }
@@ -282,7 +289,8 @@ function effectiveRule(
   const sinks = new Set<NoticeSink>();
   for (const sink of rule?.sinks ?? []) {
     if (sink === "in-app") sinks.add("in-app");
-    if (sink === "os" && r.owner) sinks.add("os");
+    // The owner's own "no" to this computer wins over Home's rule; saying nothing keeps it.
+    if (sink === "os" && r.owner && record?.sinks?.os !== false) sinks.add("os");
   }
   for (const sink of personalSinks(r, record)) sinks.add(sink);
   return {
@@ -331,7 +339,10 @@ export function planNotices(input: PlanInput): Plan {
   const suppressed: SuppressedNotice[] = [];
 
   const slugOf = (harnesses: readonly string[]): string | null => {
-    const names = harnesses.map((h) => harnessById.get(h)?.slug ?? h);
+    const names = harnesses.map((h) => {
+      const slug = harnessById.get(h)?.slug;
+      return slug !== undefined ? closedSlug(slug) : h;
+    });
     if (names.length === 0) return null;
     return names.length === 1 ? (names[0] as string) : `${names[0]} and ${names.length - 1} more`;
   };
@@ -546,7 +557,7 @@ export function planNotices(input: PlanInput): Plan {
         harnesses: [e.harnessId],
         ref: e.ref ?? e.harnessId,
         groups: e.groups,
-        slug: harnessById.get(e.harnessId)?.slug ?? e.specName,
+        slug: closedSlug(harnessById.get(e.harnessId)?.slug ?? e.specName),
         ...(STATE_KEYED_KINDS.has(e.kind) ? { stateKey: e.key } : {}),
         rule: e.kind,
       };
@@ -646,7 +657,7 @@ export function planNotices(input: PlanInput): Plan {
         harnesses: [e.harnessId],
         ref: e.ref ?? e.harnessId,
         groups: e.groups,
-        slug: harnessById.get(e.harnessId)?.slug ?? e.specName,
+        slug: closedSlug(harnessById.get(e.harnessId)?.slug ?? e.specName),
         ...(STATE_KEYED_KINDS.has(e.kind) ? { stateKey: e.key } : {}),
       },
       ["webhook"],
@@ -687,7 +698,7 @@ function digestFor(
   now: number,
   snoozedFor: (item: AttentionItem, r: PlanRecipient) => boolean,
 ): DigestContent {
-  const slugOf = new Map(input.harnesses.map((h) => [h.id, h.slug]));
+  const slugOf = new Map(input.harnesses.map((h) => [h.id, closedSlug(h.slug)]));
   const readable = drafted.filter(({ item }) => {
     const harnesses = harnessesOfItem(item);
     return (

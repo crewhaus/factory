@@ -5,15 +5,19 @@
  *   tick went, where a notice can reach the caller, and how many people are told and have
  *   set their own preferences. Never anyone else's preferences.
  * - `notifications.preferences.get|put`: the caller's own preferences, theirs alone; an
- *   email address is shown only to the person it belongs to. A write is a workspace command.
+ *   email address is shown only to the person it belongs to, and used only once they enter
+ *   the code a test mailed to it. A write is a workspace command.
  * - `notifications.test`: one test notice to the caller on one sink, through the same
- *   claims, sinks and ledger as the tick. This computer's notifications are its owner's.
+ *   claims, sinks and ledger as the tick, at most one a minute and a few a day on each
+ *   sink. This computer's notifications are its owner's; Home's webhook is tested only by
+ *   whoever manages Home's settings.
  * - `notifications.digest`: the caller's daily summary as it would go now. Writes nothing.
  * - `notifications.settings.get|put`: Home's shared block. The webhook's URL and the mail
  *   server's details are shown only to whoever manages Home's settings, the signing secret
  *   and the mail password never; a write is a workspace command.
  *
- * Every refusal writes nothing.
+ * A read-only personal token reads here, and neither writes nor sends. Every refusal writes
+ * nothing.
  */
 import {
   NOTICE_SINKS,
@@ -25,6 +29,7 @@ import type { HomeNotifications } from "@crewhaus/attention/notifications";
 import { outcomeOf } from "@crewhaus/control-service";
 import {
   type HomeNotificationsService,
+  type NotifiedPerson,
   OS_OWNER_ONLY,
   SMTP_PASSWORD_SECRET,
   WEBHOOK_SIGNING_SECRET,
@@ -76,9 +81,38 @@ const invalid = (message: string): V1Error =>
 const manages = (ctx: V1Context): boolean =>
   ctx.access.authorize("home.settings.manage").allow === true;
 
+const personOf = (ctx: V1Context, service: HomeNotificationsService): NotifiedPerson =>
+  service.personOf(ctx.access.caller, manages(ctx));
+
+/** A read-only personal token changes nothing here and sends nothing. */
+function refuseReadOnly(ctx: V1Context, service: HomeNotificationsService): void {
+  const refusal = service.readOnlyRefusal(ctx.access.caller);
+  if (refusal !== undefined) {
+    throw new V1Error({
+      status: 403,
+      code: "forbidden",
+      reason: "read_only_token",
+      message: refusal.message,
+    });
+  }
+}
+
+/** A refusal's code and reason in the v1 envelope. */
+function refusalError(status: number, message: string): V1Error {
+  const [code, reason] =
+    status === 403
+      ? ["forbidden", "owner_only"]
+      : status === 429
+        ? ["rate_limited", "test_limit"]
+        : status === 400
+          ? ["invalid", "invalid"]
+          : ["conflict", "sink_unavailable"];
+  return new V1Error({ status, code, reason, message });
+}
+
 const status: V1Handler = async (ctx) => {
   const service = serviceOf(ctx);
-  const person = service.personOf(ctx.access.caller);
+  const person = personOf(ctx, service);
   const last = service.state.last;
   const present = service.recordCount();
   return {
@@ -111,7 +145,7 @@ const status: V1Handler = async (ctx) => {
 
 const preferencesGet: V1Handler = async (ctx) => {
   const service = serviceOf(ctx);
-  const person = service.personOf(ctx.access.caller);
+  const person = personOf(ctx, service);
   const record = service.recordOf(person);
   return {
     status: 200,
@@ -127,7 +161,8 @@ const preferencesGet: V1Handler = async (ctx) => {
 
 const preferencesPut: V1Handler = async (ctx) => {
   const service = serviceOf(ctx);
-  const person = service.personOf(ctx.access.caller);
+  const person = personOf(ctx, service);
+  refuseReadOnly(ctx, service);
   const replay = await replayedCommand(ctx, { ledger: "workspace" });
   if (replay !== undefined) return acceptedAnswer(replay);
   const problem = service.mineProblem(person, ctx.body);
@@ -136,27 +171,35 @@ const preferencesPut: V1Handler = async (ctx) => {
       ? new V1Error({ status: 403, code: "forbidden", reason: "owner_only", message: problem })
       : invalid(problem);
   }
-  const submitted = await submitCommand<string | undefined>(ctx, {
+  const submitted = await submitCommand<
+    { readonly status: number; readonly reason: string } | undefined
+  >(ctx, {
     ledger: "workspace",
     effect: async () => {
       const written = service.writeMine(person, ctx.body);
-      return written.ok
-        ? { settle: SUCCEEDED, value: undefined }
-        : {
-            settle: { state: "failed" as const, outcome: outcomeOf("internal") },
-            value: written.reason,
-          };
+      if (written.ok) return { settle: SUCCEEDED, value: undefined };
+      const status = written.status ?? 500;
+      return {
+        settle:
+          status === 400
+            ? { state: "rejected" as const, outcome: outcomeOf("invalid") }
+            : { state: "failed" as const, outcome: outcomeOf("internal") },
+        value: { status, reason: written.reason },
+      };
     },
   });
-  if (typeof submitted.value === "string") {
-    throw new V1Error({ status: 500, code: "internal", message: submitted.value });
+  if (submitted.value !== undefined) {
+    throw submitted.value.status === 400
+      ? invalid(submitted.value.reason)
+      : new V1Error({ status: 500, code: "internal", message: submitted.value.reason });
   }
   return acceptedAnswer(submitted);
 };
 
 const test: V1Handler = async (ctx) => {
   const service = serviceOf(ctx);
-  const person = service.personOf(ctx.access.caller);
+  const person = personOf(ctx, service);
+  refuseReadOnly(ctx, service);
   const replay = await replayedCommand(ctx, { ledger: "workspace" });
   if (replay !== undefined) return acceptedAnswer(replay);
   const sink = ctx.body["sink"];
@@ -164,21 +207,14 @@ const test: V1Handler = async (ctx) => {
     throw invalid(`sink is one of: ${NOTICE_SINKS.join(", ")}.`);
   }
   const refusal = service.testRefusal(person, sink as NoticeSink);
-  if (refusal !== undefined) {
-    throw new V1Error({
-      status: refusal.status,
-      code: refusal.status === 403 ? "forbidden" : refusal.status === 400 ? "invalid" : "conflict",
-      reason: refusal.status === 403 ? "owner_only" : "sink_unavailable",
-      message: refusal.message,
-    });
-  }
+  if (refusal !== undefined) throw refusalError(refusal.status, refusal.message);
   const submitted = await submitCommand<{ readonly sent: boolean; readonly error?: string }>(ctx, {
     ledger: "workspace",
     effect: async () => {
       const outcome = await service.sendTest(person, sink as NoticeSink);
       if (outcome.state === "sent") return { settle: SUCCEEDED, value: { sent: true } };
       const error =
-        outcome.state === "failed" || outcome.state === "unavailable"
+        outcome.state === "failed" || outcome.state === "unavailable" || outcome.state === "limited"
           ? outcome.error
           : "it was not sent";
       return {
@@ -195,7 +231,7 @@ const test: V1Handler = async (ctx) => {
 
 const digest: V1Handler = async (ctx) => {
   const service = serviceOf(ctx);
-  const person = service.personOf(ctx.access.caller);
+  const person = personOf(ctx, service);
   const record = service.recordOf(person);
   const content = await service.digest(person);
   const set = record?.digest !== undefined && record.digest !== null;
