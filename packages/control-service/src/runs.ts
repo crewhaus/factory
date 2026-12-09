@@ -59,6 +59,7 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type LedgerRecord,
+  type RunSensitivityMarks,
   append,
   casAppendLocked,
   controlPaths,
@@ -66,6 +67,7 @@ import {
   intakeVerdict,
   publishClaim,
   readPage,
+  runMarkFieldsOf,
   runsLedger,
   withLedgerLock,
 } from "@crewhaus/control-records";
@@ -221,6 +223,11 @@ export type CreateRunRequest = {
   readonly onInterrupt?: "ask" | "retry-once";
   /** When a run still queued then is cancelled instead of started (ISO), on its `queued` row. */
   readonly queuedUntil?: string;
+  /**
+   * What the run is marked with from its first row on: on its `queued` row, so no reader
+   * ever sees it unmarked. A re-run carries its source run's marks here.
+   */
+  readonly marks?: RunSensitivityMarks;
   readonly home: RunHome;
 };
 
@@ -323,6 +330,22 @@ function planRunWork(
     };
   }
   return { work: { wi } };
+}
+
+/**
+ * The mark fields a new run's `queued` row carries, checked before anything is written:
+ * none when the request has no mark, a refusal when its marks are not refs.
+ */
+function queuedMarksOf(
+  req: CreateRunRequest,
+):
+  | { readonly fields: Readonly<Record<string, readonly string[]>> }
+  | { readonly refusal: RunRefusal } {
+  if (req.marks === undefined) return { fields: {} };
+  const checked = runMarkFieldsOf(req.marks);
+  if (checked.ok) return { fields: checked.fields };
+  if (checked.refused === "empty") return { fields: {} };
+  return { refusal: { code: "invalid", reason: "marks_invalid", message: checked.reason } };
 }
 
 /** The item a run serves, created now when the request carried one to create. */
@@ -627,6 +650,8 @@ const jobRunAdapter: RunAdapter = {
     }
     const planned = planRunWork(req);
     if ("refusal" in planned) return { ok: false, refusal: planned.refusal };
+    const marks = queuedMarksOf(req);
+    if ("refusal" in marks) return { ok: false, refusal: marks.refusal };
     if (req.subject !== undefined && STDIN_SHAPES.has(req.target)) {
       return refused(
         "unsupported",
@@ -685,6 +710,7 @@ const jobRunAdapter: RunAdapter = {
           ...(req.attemptOf !== undefined ? { attemptOf: req.attemptOf } : {}),
           ...(req.onInterrupt !== undefined ? { onInterrupt: req.onInterrupt } : {}),
           ...(req.queuedUntil !== undefined ? { queuedUntil: req.queuedUntil } : {}),
+          ...marks.fields,
         };
         const queued = append(runsLedger(req.harnessDir), row);
         if (!queued.ok) {
@@ -1201,6 +1227,8 @@ const managedRunAdapter: RunAdapter = {
     }
     const planned = planRunWork(req);
     if ("refusal" in planned) return { ok: false, refusal: planned.refusal };
+    const marks = queuedMarksOf(req);
+    if ("refusal" in marks) return { ok: false, refusal: marks.refusal };
     return {
       ok: true,
       async effect(receipt) {
@@ -1226,6 +1254,7 @@ const managedRunAdapter: RunAdapter = {
           ...(req.triggerKind !== undefined ? { triggerKind: req.triggerKind } : {}),
           ...(req.onInterrupt !== undefined ? { onInterrupt: req.onInterrupt } : {}),
           ...(req.queuedUntil !== undefined ? { queuedUntil: req.queuedUntil } : {}),
+          ...(Object.keys(marks.fields).length > 0 ? { marks: marks.fields } : {}),
           ...(req.home.now !== undefined ? { now: req.home.now } : {}),
         });
         if (!queued.ok) {

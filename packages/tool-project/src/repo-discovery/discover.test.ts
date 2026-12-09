@@ -170,6 +170,18 @@ describe("nothing in the repository runs", () => {
     SLOW,
   );
 
+  test("a fixture's own commit starts no background maintenance", () => {
+    // The snapshot above compares every file, so the fixture's git must leave nothing running.
+    const root = tempDir("tool-project-quiet-");
+    const trace = join(tempDir("tool-project-trace-"), "trace.log");
+    plainGit(root, ["init", "-q", "--initial-branch=main", "."]);
+    plainGit(root, ["commit", "-q", "--allow-empty", "-m", "Seed"], { GIT_TRACE: trace });
+    const traced = readFileSync(trace, "utf8");
+    expect(traced).toContain("built-in: git commit");
+    expect(traced).not.toContain("maintenance run");
+    expect(traced).not.toContain("gc --auto");
+  });
+
   test(
     "the same files through the managed clone, synced and read with no worktree",
     async () => {
