@@ -14,8 +14,16 @@ export type Journey = {
   readonly shard: Shard;
   /** What it holds true, and so what its failure means. */
   readonly proves: string;
+  /**
+   * How long it may take, when it is slow by construction (a sweep over many states);
+   * {@link JOURNEY_DEADLINE_MS} otherwise.
+   */
+  readonly deadlineMs?: number;
   run(scope: JourneyScope): Promise<void>;
 };
+
+/** How long a journey may take: a browser and a real boot. */
+export const JOURNEY_DEADLINE_MS = 300_000;
 
 /** What a journey opens, closed in reverse order whatever happened. */
 export type JourneyScope = {

@@ -7,13 +7,17 @@
  */
 import { afterAll, test } from "bun:test";
 import { closeSharedBrowser } from "../session";
-import { runJourney, selectJourneys } from "./journey";
+import { JOURNEY_DEADLINE_MS, runJourney, selectJourneys } from "./journey";
 import { JOURNEYS } from "./registry";
 
 for (const journey of selectJourneys(JOURNEYS, process.env["HANGAR_E2E_SHARD"])) {
-  test(`${journey.shard}: ${journey.id}`, async () => {
-    await runJourney(journey);
-  }, 300_000); // a browser and a real boot
+  test(
+    `${journey.shard}: ${journey.id}`,
+    async () => {
+      await runJourney(journey);
+    },
+    journey.deadlineMs ?? JOURNEY_DEADLINE_MS,
+  );
 }
 
 afterAll(async () => {

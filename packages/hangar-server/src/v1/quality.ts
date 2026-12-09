@@ -39,6 +39,7 @@ import {
   type QualityHoldoutVerdict,
   type QualityProofSummary,
   type QualityRunLine,
+  SESSION_ID_RE,
 } from "@crewhaus/control-contract";
 import {
   type ChangeAdoptionRow,
@@ -922,6 +923,19 @@ function claimsOf(
   return out;
 }
 
+/**
+ * The session a run recorded, from the first of its rows (newest first) that names one:
+ * a run records its session when it starts, so a finished run's newest row carries none.
+ * A value that is not a session id counts as none.
+ */
+function sessionOfRun(rows: ReadonlyArray<Record<string, unknown>>): string | null {
+  for (const row of rows) {
+    const session = row["session"];
+    if (typeof session === "string" && SESSION_ID_RE.test(session)) return session;
+  }
+  return null;
+}
+
 const proofGet: V1Handler = async (ctx) => {
   const found = runOf(ctx);
   const verdict = ctx.access.authorize("h.read.content", { harness: found.entry.id });
@@ -934,8 +948,7 @@ const proofGet: V1Handler = async (ctx) => {
       message: "You can see results but not answers. Ask an owner for content access.",
     });
   }
-  const newest = found.rows[0] as Record<string, unknown> | undefined;
-  const session = typeof newest?.["session"] === "string" ? (newest["session"] as string) : null;
+  const session = sessionOfRun(found.rows);
   const proof = proofSummaryOf(found.dir, found.entry.target, readCompiledWith(found.entry));
   if (session === null) {
     return read200(
