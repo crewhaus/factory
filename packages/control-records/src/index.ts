@@ -127,10 +127,12 @@ export {
   type UnstartedClose,
   RUN_MARK_REFS_MAX,
   type RunMarkAnswer,
+  type RunMarkFields,
   type RunSensitivityMarks,
   appendPreparingRun,
   newestRunRows,
   recordRunSensitivity,
+  runMarkFieldsOf,
   settleUnstartedRun,
 } from "./runs";
 export {

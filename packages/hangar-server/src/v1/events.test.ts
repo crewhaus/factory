@@ -33,6 +33,8 @@ import {
 } from "@crewhaus/control-records";
 import {
   READ_CAPS,
+  RUNS_PROJECTION,
+  RUN_MODEL_MAX,
   commandsLedgerOf,
   projectOnce,
   recordRunSensitivity,
@@ -69,7 +71,15 @@ afterAll(async () => {
   await home?.t.stop();
 });
 
-afterEach(() => _setRollBytesForTest(undefined));
+/** Every event stream a test opened: each is closed after its test, passed or failed. */
+const openFeeds = new Set<Feed>();
+
+afterEach(async () => {
+  _setRollBytesForTest(undefined);
+  const feeds = [...openFeeds];
+  openFeeds.clear();
+  await Promise.all(feeds.map((feed) => feed.close()));
+});
 
 /** The sealer of one stream, under the test Home's key: what a test opens a frame id with. */
 async function sealerOf(aad: string): Promise<CursorSealer> {
@@ -134,7 +144,7 @@ async function open(
   const reader = (res.body as ReadableStream<Uint8Array>).getReader();
   const decoder = new TextDecoder();
   let pending: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
-  return {
+  const feed: Feed = {
     status: res.status,
     frames: () => parse(text),
     ended: () => ended,
@@ -163,6 +173,8 @@ async function open(
       await reader.cancel().catch(() => undefined);
     },
   };
+  openFeeds.add(feed);
+  return feed;
 }
 
 const events = (frames: Frame[]) => frames.map((f) => f.event);
@@ -1582,6 +1594,110 @@ describe("a people mark holds a run's frames back on every stream", () => {
     await byRun.close();
     expect(byRun.frames().some((f) => f.event !== "stream.gap")).toBe(false);
   });
+
+  test("a trace line on a shared execution carries its own run's mark, in either order", async () => {
+    for (const order of ["marked-first", "marked-last"] as const) {
+      const h = await home.harness(`people-shared-${order}`);
+      const execution = order === "marked-first" ? "run_00000000000000e8" : "run_00000000000000e9";
+      const [marked, plain] = [mintRunId(), mintRunId()];
+      appendRunLedger(h.dir, {
+        runId: execution,
+        kind: "daemon",
+        argv: ["crewhaus"],
+        startedAt: AT,
+      });
+      const name = async (run: string) => {
+        row(h.dir, run, "running", { execution });
+        if (run === marked) {
+          expect(await recordRunSensitivity(h.dir, run, { peopleProjection: [person()] })).toEqual({
+            ok: true,
+          });
+        }
+        traceLine(h.dir, execution, { kind: "tool_call_start", runId: run, timestamp: AT });
+      };
+      for (const run of order === "marked-first" ? [marked, plain] : [plain, marked]) {
+        await name(run);
+      }
+      patchRunLedger(h.dir, { runId: execution, endedAt: AT, exitCode: 0 });
+      const byExecution = await open(`/api/v1/runs/${execution}/events`);
+      await byExecution.until(() => false, 2000);
+      await byExecution.close();
+      const traced = byExecution.frames().filter((f) => f.event === "run.trace");
+      expect([order, traced.map((f) => f.data["sensitivity"])]).toEqual([order, ["internal"]]);
+      // The execution's own lines, and the marked run's trace line, are the withheld gap.
+      expect([order, withheld(byExecution.frames()).length]).toEqual([order, 3]);
+      // The unmarked run's line is the same event on its own run's stream.
+      const byPlain = await open(`/api/v1/runs/${plain}/events`);
+      await byPlain.until((f) => f.some((x) => x.event === "run.trace"));
+      await byPlain.close();
+      const own = byPlain.frames().find((f) => f.event === "run.trace");
+      expect(EVENT_ID_RE.test(String(own?.data["eid"]))).toBe(true);
+      expect([order, traced[0]?.data["eid"]]).toEqual([order, own?.data["eid"]]);
+      // The marked run's line is withheld on its own run's stream too.
+      const byMarked = await open(`/api/v1/runs/${marked}/events`);
+      await byMarked.until(() => false, 1000);
+      await byMarked.close();
+      expect(byMarked.frames().some((f) => f.event === "run.trace")).toBe(false);
+    }
+  }, 20_000); // six streams read to their end
+
+  test("a trace line naming a run with no rows of its execution carries the execution's mark", async () => {
+    const h = await home.harness("people-shared-subagent");
+    const execution = "run_00000000000000ea";
+    const [marked, plain, subAgent] = [mintRunId(), mintRunId(), mintRunId()];
+    appendRunLedger(h.dir, { runId: execution, kind: "daemon", argv: ["crewhaus"], startedAt: AT });
+    row(h.dir, marked, "running", { execution });
+    row(h.dir, plain, "running", { execution });
+    expect(await recordRunSensitivity(h.dir, marked, { peopleProjection: [person()] })).toEqual({
+      ok: true,
+    });
+    // A sub-agent's tool call on its own bus: a fresh run id, with no rows.
+    traceLine(h.dir, execution, { kind: "tool_call_start", runId: subAgent, timestamp: AT });
+    traceLine(h.dir, execution, { kind: "tool_call_start", runId: plain, timestamp: AT });
+    patchRunLedger(h.dir, { runId: execution, endedAt: AT, exitCode: 0 });
+    const byExecution = await open(`/api/v1/runs/${execution}/events`);
+    await byExecution.until(() => false, 2000);
+    await byExecution.close();
+    const traced = byExecution.frames().filter((f) => f.event === "run.trace");
+    expect(traced.map((f) => f.data["sensitivity"])).toEqual(["internal"]);
+    // The execution's own lines and the sub-agent's line are the withheld gap.
+    expect(withheld(byExecution.frames()).length).toBe(3);
+  }, 20_000); // two streams read to their end
+
+  test("past twenty thousand runs, a new unmarked run is served as internal everywhere", async () => {
+    const h = await home.harness("people-vouched-past-cap");
+    const t0 = Date.parse("2026-11-01T00:00:00.000Z");
+    row(h.dir, mintRunId({ now: t0 }), "succeeded");
+    const lines = Array.from({ length: RUN_MODEL_MAX + 1 }, () =>
+      JSON.stringify({ id: mintRunId({ now: t0 + 1000 }), state: "succeeded", at: AT }),
+    ).join("\n");
+    appendFileSync(join(h.dir, controlPaths(h.dir).runsDir, "000001.jsonl"), `${lines}\n`);
+    // The saved projection is what vouches here: a read past it folds only what is new.
+    await projectOnce({
+      hangarRoot: home.t.hangarRoot,
+      harnesses: [h],
+      now: Date.now(),
+      projections: [RUNS_PROJECTION],
+      caps: { maxLines: 50_000, maxBytes: 64 * 1024 * 1024 },
+    });
+    const feed = await open(`/api/v1/harnesses/${h.id}/events`);
+    await feed.until(() => false, 100);
+    const run = mintRunId({ now: t0 + 2000 });
+    row(h.dir, run, "running", { session: "sess_00000000000000f1" });
+    expect(
+      await feed.until((f) => f.some((x) => x.event === "run.started" && x.data["run"] === run)),
+    ).toBe(true);
+    await feed.close();
+    row(h.dir, run, "succeeded");
+    const result = await home.call("GET", `/api/v1/runs/${run}/result?harness=${h.id}`);
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({
+      sensitivity: "internal",
+      outputRef: `${h.id}/session/sess_00000000000000f1`,
+    });
+    const inspected = await home.call("GET", `/api/v1/runs/${run}/inspect?harness=${h.id}`);
+    expect(inspected.status).toBe(200);
+  }, 20_000); // twenty thousand ledger lines folded
 
   test("on Home's stream, a mark written after the run ended still holds back its logged frames", async () => {
     const h = await home.harness("people-fleet-late");

@@ -15,7 +15,13 @@ import { dirname, join } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ProviderAdapter, ProviderRequest } from "@crewhaus/adapter-anthropic";
 import { type ApproverProjection, mintId, mintRunId } from "@crewhaus/control-contract";
-import { append, controlPaths, foldStates, readPage } from "@crewhaus/control-records";
+import {
+  append,
+  controlPaths,
+  foldStates,
+  readPage,
+  withLedgerLock,
+} from "@crewhaus/control-records";
 import { RunFailedError } from "@crewhaus/errors";
 import { type RuleSet, emptyRuleSet } from "@crewhaus/permission-engine";
 import {
@@ -28,9 +34,12 @@ import {
   tagPeopleContent,
 } from "@crewhaus/run-context";
 import {
+  type ConsumeAnswer,
+  type FilePendingApprovalStore,
   type PendingApproval,
   type PendingApprovalStore,
   allowSingleOwner,
+  approvalsLedger,
   createPendingApprovalStore,
   foldReadOnly,
 } from "@crewhaus/session-store";
@@ -383,6 +392,62 @@ describe("a grant is spent in the scope it was asked in", () => {
   });
 });
 
+/** A promise and the function that settles it, for ordering two loops without timing. */
+function gate<T = void>(): { readonly promise: Promise<T>; readonly open: (value: T) => void } {
+  let open!: (value: T) => void;
+  const promise = new Promise<T>((resolve) => {
+    open = resolve;
+  });
+  return { promise, open };
+}
+
+type Settled =
+  | { readonly ok: true; readonly answer: ConsumeAnswer }
+  | { readonly ok: false; readonly error: unknown };
+
+/**
+ * The real store with its lookup and its spend held at points the test opens. Each hook
+ * runs around the real method, so the order two loops meet the grant in is the test's.
+ */
+function gated(
+  real: FilePendingApprovalStore,
+  hooks: {
+    readonly beforeGet?: () => Promise<unknown>;
+    readonly afterGet?: (found: PendingApproval | null) => void;
+    readonly beforeConsume?: () => Promise<unknown>;
+    /** Runs when the spend settles, rejected or not. */
+    readonly afterConsume?: (settled: Settled) => void;
+  },
+): FilePendingApprovalStore {
+  return {
+    ...real,
+    async get(toolName, inputHash, opts) {
+      await hooks.beforeGet?.();
+      const found = await real.get(toolName, inputHash, opts);
+      hooks.afterGet?.(found);
+      return found;
+    },
+    async consume(id, request) {
+      await hooks.beforeConsume?.();
+      try {
+        const answer = await real.consume(id, request);
+        hooks.afterConsume?.({ ok: true, answer });
+        return answer;
+      } catch (error) {
+        hooks.afterConsume?.({ ok: false, error });
+        throw error;
+      }
+    },
+  };
+}
+
+const notUsedReasons = (result: LoopResult): string[] =>
+  result.events.flatMap((e) =>
+    e.kind === "permission_decision" && String(e.reason).includes("not used (")
+      ? [String(e.reason)]
+      : [],
+  );
+
 describe("a grant is spent once", () => {
   test("two identical calls in one turn under one grant: the call runs once", async () => {
     const ran: unknown[] = [];
@@ -417,14 +482,137 @@ describe("a grant is spent once", () => {
       }),
     ]);
     expect(ran).toEqual([{ x: 1 }]);
-    // One ran; the other's spend was refused, so it parked asking again.
+    // One ran and spent the grant; the other parked asking again.
     const parked = [a, b].filter((r) => r.caught instanceof RunFailedError);
     expect(parked).toHaveLength(1);
-    const notUsed = parked[0]?.events.find(
-      (e) => e.kind === "permission_decision" && String(e.reason).includes("not used (consumed)"),
-    );
-    expect(notUsed).toBeDefined();
+    const [loser] = parked;
+    const winner = loser === a ? b : a;
+    expect(winner.caught).toBeUndefined();
+    expect(recordOf(granted.id)?.consumedByRun).toBe(winner.ctx.runId);
+    // Whichever order the two met the grant in, a loser that held it was told it was spent.
+    for (const reason of loser ? notUsedReasons(loser) : []) {
+      expect(reason).toContain("not used (consumed)");
+    }
   });
+
+  test("spent before the second lookup: the second loop never holds the grant, and parks a request of its own", async () => {
+    const ran: unknown[] = [];
+    const tools = [askedTool(ran)];
+    const granted = await parkAndGrant(tools);
+    const spentByA = gate();
+    const consumedAnswers: string[] = [];
+    const [a, b] = await Promise.all([
+      loop({
+        tools,
+        sessionId: granted.sessionId,
+        approvalStore: gated(createPendingApprovalStore({ rootDir: approvalsRoot }), {
+          afterConsume: (settled) => {
+            consumedAnswers.push(settled.ok ? settled.answer.outcome : "rejected");
+            spentByA.open();
+          },
+        }),
+      }),
+      loop({
+        tools,
+        sessionId: granted.sessionId,
+        approvalStore: gated(createPendingApprovalStore({ rootDir: approvalsRoot }), {
+          beforeGet: () => spentByA.promise,
+        }),
+      }),
+    ]);
+    expect(consumedAnswers).toEqual(["consumed"]);
+    expect(a.caught).toBeUndefined();
+    expect(ran).toEqual([{ x: 1 }]);
+    expect(recordOf(granted.id)?.consumedByRun).toBe(a.ctx.runId);
+    // B found nothing to spend: it parks a new request and says nothing about the grant.
+    expect(parkedIdOf(b)).not.toBe(granted.id);
+    expect(
+      b.events.some(
+        (e) => e.kind === "permission_decision" && String(e.reason).includes(granted.id),
+      ),
+    ).toBe(false);
+  });
+
+  test("held by both, spent by one: the other is told the grant was used, and parks a request of its own", async () => {
+    const ran: unknown[] = [];
+    const tools = [askedTool(ran)];
+    const granted = await parkAndGrant(tools);
+    const heldByB = gate();
+    const spentByA = gate();
+    const answers: string[] = [];
+    const record = (who: string) => (settled: Settled) => {
+      answers.push(`${who}:${settled.ok ? settled.answer.outcome : "rejected"}`);
+    };
+    const [a, b] = await Promise.all([
+      loop({
+        tools,
+        sessionId: granted.sessionId,
+        approvalStore: gated(createPendingApprovalStore({ rootDir: approvalsRoot }), {
+          beforeConsume: () => heldByB.promise,
+          afterConsume: (settled) => {
+            record("a")(settled);
+            spentByA.open();
+          },
+        }),
+      }),
+      loop({
+        tools,
+        sessionId: granted.sessionId,
+        approvalStore: gated(createPendingApprovalStore({ rootDir: approvalsRoot }), {
+          afterGet: (found) => {
+            if (found?.id === granted.id) heldByB.open();
+          },
+          beforeConsume: () => spentByA.promise,
+          afterConsume: record("b"),
+        }),
+      }),
+    ]);
+    expect(answers).toEqual(["a:consumed", "b:refused"]);
+    expect(a.caught).toBeUndefined();
+    expect(ran).toEqual([{ x: 1 }]);
+    expect(recordOf(granted.id)?.consumedByRun).toBe(a.ctx.runId);
+    expect(notUsedReasons(b)).toEqual([`approval ${granted.id} not used (consumed): asked again`]);
+    expect(parkedIdOf(b)).not.toBe(granted.id);
+  });
+
+  // Slow by construction: the store's real lock wait (2 s) runs out before the spend settles.
+  test("a busy approvals log: the call does not run, and the grant stays unspent", async () => {
+    const ran: unknown[] = [];
+    const tools = [askedTool(ran)];
+    const granted = await parkAndGrant(tools);
+    const taken = gate();
+    const released = gate<Settled>();
+    let holding: Promise<unknown> = Promise.resolve();
+    let spendTried = false;
+    const busy = gated(createPendingApprovalStore({ rootDir: approvalsRoot }), {
+      // Once the loop holds the grant, another writer takes the log's lock and keeps it
+      // until this spend has settled.
+      beforeConsume: () => {
+        spendTried = true;
+        holding = withLedgerLock(approvalsLedger(approvalsRoot), async () => {
+          taken.open();
+          await released.promise;
+        });
+        return taken.promise;
+      },
+      afterConsume: (settled) => released.open(settled),
+    });
+    const result = await loop({ tools, sessionId: granted.sessionId, approvalStore: busy });
+    expect(spendTried).toBe(true);
+    const settled = await released.promise;
+    await holding;
+    expect(settled.ok).toBe(false);
+    expect(ran).toEqual([]);
+    expect(recordOf(granted.id)?.consumedAt).toBeUndefined();
+    // The run fails, naming the busy log; it parks nothing and spends nothing.
+    expect(String(settled.ok ? "" : settled.error)).toMatch(/approvals\.d[\\/]lock is held by pid/);
+    expect(result.caught).toBeInstanceOf(Error);
+    expect(String((result.caught as Error).message)).toMatch(
+      /approvals\.d[\\/]lock is held by pid/,
+    );
+    expect(result.events.some((e) => e.kind === "approval_requested")).toBe(false);
+    expect(notUsedReasons(result)).toEqual([]);
+  }, 20_000);
 });
 
 describe("a grant that cannot be used asks again", () => {
