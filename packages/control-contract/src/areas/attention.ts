@@ -20,7 +20,7 @@ import { encodeBase32 } from "../base32.js";
 import type { CommandReceipt } from "../commands.js";
 import type { DecisionClass, DeferReason } from "../decisions.js";
 import type { EmptyReason } from "../lists.js";
-import { HARNESS_COMMAND, NOT_MODEL_BOUND, READ } from "../operations/shared.js";
+import { HARNESS_COMMAND, NOT_MODEL_BOUND, READ, WORKSPACE_COMMAND } from "../operations/shared.js";
 import { deepFreeze } from "../util.js";
 import type { AreaModule } from "./types.js";
 
@@ -798,6 +798,172 @@ export function attentionRef(id: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------
+
+/** Where a notice can go: Home's list, this computer, Home's webhook, email and Slack. */
+export const NOTIFICATION_SINK_NAMES = ["in-app", "os", "webhook", "email", "slack"] as const;
+export type NotificationSinkName = (typeof NOTIFICATION_SINK_NAMES)[number];
+
+/** How a person hears about one harness: everything, only in the daily summary, or nothing. */
+export const NOTIFICATION_HARNESS_CHOICES = ["all", "digest", "off"] as const;
+
+/** How Home talks to its mail server; `none` only for one on Home's own computer. */
+export const NOTIFICATION_SMTP_SECURITY = ["tls", "starttls", "none"] as const;
+
+/** One sink, whether it can carry a notice to the caller now, and why not. */
+export type NotificationSinkRow = {
+  readonly sink: NotificationSinkName;
+  readonly available: boolean;
+  readonly reason: string | null;
+  /** Something true of it while it works, such as a webhook going unsigned. */
+  readonly note?: string;
+};
+
+/** Quiet hours in a person's own IANA time zone. */
+export type NotificationQuiet = {
+  readonly timezone: string;
+  readonly quietWindows: ReadonlyArray<{
+    readonly start: string;
+    readonly end: string;
+    readonly days?: readonly string[];
+  }>;
+  readonly blackoutDates?: readonly string[];
+};
+
+/** A person's own preferences, on top of Home's rules. */
+export type NotificationMine = {
+  readonly rules?: ReadonlyArray<{ readonly kind: string; readonly enabled: boolean }>;
+  readonly mutedGroups?: readonly string[];
+  /** By harness id: every notice, only in the daily summary, or none. */
+  readonly harnesses?: Readonly<Record<string, (typeof NOTIFICATION_HARNESS_CHOICES)[number]>>;
+  readonly quiet?: NotificationQuiet | null;
+  readonly letUrgentThrough?: boolean;
+  readonly digest?: { readonly at: string; readonly timezone: string } | null;
+  readonly sinks?: {
+    readonly os?: boolean;
+    readonly email?: string | null;
+    readonly slack?: boolean;
+  };
+};
+
+/** `notifications.preferences.put`: the fields given replace, `null` clears. */
+export type NotificationPreferencesPut = NotificationMine;
+
+/** `notifications.preferences.get`: the caller's own preferences and where they can be told. */
+export type NotificationPreferences = {
+  readonly mine: NotificationMine;
+  /** When the caller last saved them; `null` while Home's rules alone apply. */
+  readonly updatedAt: string | null;
+  readonly owner: boolean;
+  readonly sinks: readonly NotificationSinkRow[];
+  /** What was sent to the caller in the last 24 hours, by outcome. */
+  readonly last24h: { readonly sent: number; readonly failed: number };
+};
+
+/** `notifications.test`: one test notice to the caller, on this sink. */
+export type NotificationTestRequest = { readonly sink: NotificationSinkName };
+
+/** `notifications.digest`: the caller's daily summary as it would go now. Writes nothing. */
+export type NotificationDigest = {
+  readonly set: boolean;
+  readonly at: string | null;
+  readonly timezone: string | null;
+  readonly date: string | null;
+  readonly waiting: number;
+  readonly byBand: ReadonlyArray<{ readonly band: string; readonly count: number }>;
+  readonly oldest: ReadonlyArray<{ readonly band: string; readonly refs: readonly string[] }>;
+  readonly resolved: number;
+  readonly mergeReady: number;
+  readonly text: string;
+};
+
+/** `notifications.status`: whether Home is telling people, and how its last tick went. */
+export type NotificationsStatus = {
+  readonly service: {
+    readonly present: boolean;
+    readonly state: string;
+    readonly note: string;
+    readonly verb: string | null;
+  };
+  readonly tick: {
+    readonly at: string;
+    readonly planned: number;
+    readonly sent: number;
+    readonly held: number;
+    readonly failed: number;
+  } | null;
+  readonly sinks: readonly NotificationSinkRow[];
+  readonly recipients: number;
+  readonly records: {
+    readonly present: number;
+    readonly note: string;
+    readonly verb: string | null;
+  };
+};
+
+/** Home's mail server, as `notifications.settings.*` show and take it. */
+export type NotificationSmtp = {
+  readonly host: string;
+  readonly port: number;
+  readonly from: string;
+  readonly security: (typeof NOTIFICATION_SMTP_SECURITY)[number];
+  readonly username?: string;
+};
+
+/** One of Home's rules. */
+export type NotificationRuleRow = {
+  readonly kind: string;
+  readonly enabled: boolean;
+  readonly sinks: readonly string[];
+  readonly mutedGroups: readonly string[];
+};
+
+/** Home's quiet hours: one window at a fixed offset from UTC. */
+export type NotificationHomeQuiet = {
+  readonly enabled: boolean;
+  readonly startHour: number;
+  readonly endHour: number;
+  readonly utcOffsetMinutes: number;
+};
+
+/**
+ * `notifications.settings.get`: Home's shared block. The webhook's URL and the mail
+ * server's details go only to whoever manages Home's settings; everyone sees whether each
+ * is set, and no secret is ever answered.
+ */
+export type NotificationSettings = {
+  readonly rules: readonly NotificationRuleRow[];
+  readonly quietHours: NotificationHomeQuiet;
+  readonly mutedGroups: readonly string[];
+  readonly webhookUrl: string | null;
+  readonly webhookSet: boolean;
+  readonly webhookSigned: boolean;
+  readonly smtp: NotificationSmtp | null;
+  readonly smtpSet: boolean;
+  readonly smtpLogin: boolean;
+};
+
+/**
+ * `notifications.settings.put`: Home's shared block. `webhookSigning` and `smtpPass` (the
+ * mail server's password) are secrets: kept in Home's folder, never answered, never in a
+ * receipt's fingerprint. A secret of at least 16 bytes is kept as given; null removes it.
+ */
+export type NotificationSettingsPut = {
+  readonly rules?: readonly NotificationRuleRow[];
+  readonly quietHours?: NotificationHomeQuiet;
+  readonly mutedGroups?: readonly string[];
+  readonly webhookUrl?: string | null;
+  readonly webhookSigning?: string | null;
+  readonly smtp?: NotificationSmtp | null;
+  readonly smtpPass?: string | null;
+};
+
+const NOTIFY_PUT_TWIN_REASON =
+  "No command sets these: `crewhaus api notifications.preferences.put --body-file <file>` sends the same request.";
+const NOTIFY_SETTINGS_TWIN_REASON = "Secret values go in through Home, never on a command line.";
+
+// ---------------------------------------------------------------------------
 // The module
 // ---------------------------------------------------------------------------
 
@@ -817,6 +983,9 @@ const TWINS = {
   reopen: { argv: ["inbox", "reopen", "{att}"] },
   acknowledge: { argv: ["inbox", "acknowledge", "{att}"] },
   messages: { argv: ["inbox", "show", "{att}", "--messages"] },
+  notifyStatus: { argv: ["notify", "status"] },
+  notifyTest: { argv: ["notify", "test", "--sink", "{sink}"] },
+  notifyDigest: { argv: ["notify", "digest", "--preview"] },
   classes: { argv: ["permissions", "classes", "--harness", "{hrn}"] },
   preview: { argv: ["permissions", "preview", "--harness", "{hrn}"] },
   graphResume: {
@@ -1048,6 +1217,93 @@ export const ATTENTION_MODULE = {
       qualifiers: [],
       modelBound: { text: NOT_MODEL_BOUND.note },
     },
+    {
+      ...READ,
+      id: "notifications.status",
+      method: "GET",
+      path: "/api/v1/notifications/status",
+      permission: "home.read",
+      request: "noBody",
+      response: "notificationsStatus",
+      cliTwin: TWINS.notifyStatus,
+      qualifiers: [],
+    },
+    {
+      ...READ,
+      id: "notifications.preferences.get",
+      method: "GET",
+      path: "/api/v1/me/notifications",
+      permission: "self.preferences",
+      request: "noBody",
+      response: "notificationPreferences",
+      cliTwin: TWINS.notifyStatus,
+      qualifiers: ["self"],
+    },
+    {
+      ...WORKSPACE_COMMAND,
+      id: "notifications.preferences.put",
+      method: "PUT",
+      path: "/api/v1/me/notifications",
+      permission: "self.preferences",
+      request: "notificationPreferencesPut",
+      response: "commandAccepted",
+      cliTwin: null,
+      noTwinReason: NOTIFY_PUT_TWIN_REASON,
+      qualifiers: ["self"],
+    },
+    {
+      ...WORKSPACE_COMMAND,
+      id: "notifications.test",
+      // A test notice leaves Home: a retry names its key, so it is sent no second time.
+      idempotency: "required",
+      method: "POST",
+      path: "/api/v1/me/notifications/test",
+      permission: "self.preferences",
+      request: "notificationTestRequest",
+      response: "commandAccepted",
+      cliTwin: TWINS.notifyTest,
+      qualifiers: ["self"],
+    },
+    {
+      ...READ,
+      id: "notifications.digest",
+      method: "GET",
+      path: "/api/v1/me/notifications/digest",
+      permission: "self.preferences",
+      request: "noBody",
+      response: "notificationDigest",
+      cliTwin: TWINS.notifyDigest,
+      qualifiers: ["self"],
+    },
+    {
+      ...READ,
+      id: "notifications.settings.get",
+      method: "GET",
+      path: "/api/v1/notifications/settings",
+      permission: "home.read",
+      request: "noBody",
+      response: "notificationSettings",
+      cliTwin: TWINS.notifyStatus,
+      qualifiers: [],
+    },
+    {
+      ...WORKSPACE_COMMAND,
+      id: "notifications.settings.put",
+      method: "PUT",
+      path: "/api/v1/notifications/settings",
+      permission: "home.settings.manage",
+      request: "notificationSettingsPut",
+      response: "commandAccepted",
+      secretFields: ["webhookSigning", "smtpPass"],
+      modelBound: {
+        webhookUrl: { none: true, reason: "Where Home posts its notices; no model reads it." },
+        webhookSigning: { none: true, reason: "Signs Home's webhook posts; no model reads it." },
+        smtpPass: { none: true, reason: "Signs in to the mail server; no model reads it." },
+      },
+      cliTwin: null,
+      noTwinReason: NOTIFY_SETTINGS_TWIN_REASON,
+      qualifiers: [],
+    },
   ],
   refKinds: [],
   eventFamilies: [
@@ -1177,6 +1433,27 @@ export const ATTENTION_MODULE = {
       effect: "local",
       cliTwin: TWINS.deployApprove,
       noRowReason: "Home records a vote through attention.resolve; the CLI submits this itself.",
+    },
+    {
+      id: "notifications.preferences.put",
+      permission: "self.preferences",
+      idempotent: true,
+      effect: "local",
+      cliTwin: null,
+    },
+    {
+      id: "notifications.test",
+      permission: "self.preferences",
+      idempotent: false,
+      effect: "external",
+      cliTwin: TWINS.notifyTest,
+    },
+    {
+      id: "notifications.settings.put",
+      permission: "home.settings.manage",
+      idempotent: true,
+      effect: "local",
+      cliTwin: null,
     },
   ],
   permissions: [],

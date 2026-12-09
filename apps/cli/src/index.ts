@@ -24935,6 +24935,21 @@ switch (subcommand) {
     }
     break;
   }
+  case "notify": {
+    // Home's notifications (./notify-cmd), read from Home's folder; it works with Home
+    // stopped.
+    try {
+      const { runNotifyCommand } = await import("./notify-cmd");
+      const out = await runNotifyCommand(rest);
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      if (out.exitCode !== 0) process.exit(out.exitCode);
+    } catch (err) {
+      if (err instanceof Error) die(err.message);
+      throw err;
+    }
+    break;
+  }
   case "people": {
     // People profiles, kept in an encrypted vault under the Hangar root, outside every
     // harness. The verbs read and write the vault themselves, so they work with Home

@@ -82,13 +82,22 @@ export type SlackSender = {
   ): Promise<SendAnswer>;
 };
 
-/** The ways out, each absent where Home cannot use it. */
+/** The ways out, each absent where Home cannot use it; each is handed the notice it carries. */
 export type NotificationSenders = {
-  readonly os?: (argv: readonly string[]) => Promise<SendAnswer>;
-  readonly webhook?: (request: WebhookRequest) => Promise<SendAnswer>;
-  readonly email?: (mail: OutgoingMail) => Promise<SendAnswer>;
+  readonly os?: (argv: readonly string[], notice: OutgoingNotice) => Promise<SendAnswer>;
+  readonly webhook?: (request: WebhookRequest, notice: OutgoingNotice) => Promise<SendAnswer>;
+  readonly email?: (mail: OutgoingMail, notice: OutgoingNotice) => Promise<SendAnswer>;
   readonly slack?: SlackSender;
 };
+
+/**
+ * The kind a notice is shown and posted with: a waiting decision keeps the rule's own word
+ * (`approval-parked`), which receivers have filtered on since the first webhook; anything
+ * else is its item's or condition's kind.
+ */
+export function legacyKindOf(reason: NoticeReason, kind: string): string {
+  return reason === "decision" ? "approval-parked" : kind;
+}
 
 /** The argv that raises `notice` on this computer, or `undefined` on a platform with no notifier. */
 export function osArgvFor(notice: OutgoingNotice, platform: string): readonly string[] | undefined {
@@ -107,7 +116,7 @@ export function webhookRequestFor(
 ): WebhookRequest {
   const body = JSON.stringify({
     ...webhookPayload({
-      kind: notice.kind,
+      kind: legacyKindOf(notice.reason, notice.kind),
       label: notice.label,
       harnessId: notice.harness ?? notice.harnesses?.[0] ?? null,
       specName: notice.slug,
@@ -228,9 +237,10 @@ export async function sendOutgoingMail(mail: OutgoingMail, timeoutMs: number): P
 export function defaultSenders(deps: DefaultSendersDeps = {}): NotificationSenders {
   const platform = deps.platform ?? process.platform;
   const timeoutMs = deps.timeoutMs ?? WEBHOOK_TIMEOUT_MS;
+  const spawnArgv = deps.spawnArgv ?? spawnDetached;
   const os =
     osNotifierArgv(platform, OS_NOTIFICATION_TITLE, "probe") !== undefined
-      ? (deps.spawnArgv ?? spawnDetached)
+      ? (argv: readonly string[]) => spawnArgv(argv)
       : undefined;
   return {
     ...(os !== undefined ? { os } : {}),

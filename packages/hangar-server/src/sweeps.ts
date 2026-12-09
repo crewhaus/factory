@@ -1,5 +1,6 @@
 import type { AccessHarness } from "@crewhaus/access-control";
 import { refreshApproverProjections } from "@crewhaus/access-control";
+import type { NotificationPorts, TickState } from "@crewhaus/attention/notifications";
 import {
   CORE_PROJECTIONS,
   type ControlService,
@@ -20,13 +21,14 @@ import type { AdvisorItem } from "@crewhaus/harness-advice/advisor";
  * | Sweep | Every | What it keeps true |
  * |---|---|---|
  * | `reconcile` | 10 s | a daemon started from a terminal is attached (a stale runfile is cleared); commands whose process died are recovered; `unknown` receipts settle by what their reconciler observes; approver lists follow group moves and grant ends; access taken away elsewhere (the CLI with Home stopped among them) settles what it left |
- * | `notifications` | 10 s | the rules people turned on are delivered, on the sinks they chose |
  * | `standing-rules` | 10 s | a standing rule past its end is ended |
  * | `claims` | 1 h | an idempotency key older than seven days can be used again |
  * | `inbound` | 1 h | a delivery's raw body is kept only while its receipt is open |
  * | `projector` | 2 s | every harness's read models under `cache/index/` follow its records, nudged harnesses first; each change they show is one line of the fleet's change log, which keeps its newest segments |
  *
  * Each step of `reconcile` is isolated: one that throws is warned about and the next runs.
+ * The `notifications` sweep (every 10 s: each person is told what they asked to be told,
+ * on the sinks they chose) is the attention area's (`v1/attention.ts`).
  */
 import type { HostFacts } from "@crewhaus/harness-supervisor";
 import { sweepInboundRecords } from "./ingress";
@@ -63,8 +65,11 @@ export type HomePorts = {
    * Absent: a due pause-lane fallback is not applied, and waits for a head that can pause.
    */
   pauseForDeadline?(harness: { readonly id: string; readonly dir: string }): Promise<boolean>;
-  /** Evaluate the notification rules once and deliver what is due. */
-  notificationsTick(): void;
+  /**
+   * What Home's notifications tick runs on, and what it keeps between ticks. Absent: the
+   * notifications sweep tells no one.
+   */
+  readonly notifications?: { readonly ports: NotificationPorts; readonly state: TickState };
   /** The projections the projector keeps; the core's when absent. */
   readonly projections?: readonly Projection<unknown>[];
   /** Home's own projections the projector keeps (its plugin events); none when absent. */
@@ -135,12 +140,6 @@ const reconcile: Sweep<HomePorts> = {
   },
 };
 
-const notifications: Sweep<HomePorts> = {
-  name: "notifications",
-  everyMs: 10_000,
-  run: ({ home }) => home.notificationsTick(),
-};
-
 const standingRules: Sweep<HomePorts> = {
   name: "standing-rules",
   everyMs: 10_000,
@@ -200,7 +199,6 @@ const projector: Sweep<HomePorts> = {
 /** The core's sweeps, in the order they run on a tick. */
 export const CORE_SWEEPS: readonly Sweep<HomePorts>[] = [
   reconcile,
-  notifications,
   standingRules,
   claims,
   inbound,

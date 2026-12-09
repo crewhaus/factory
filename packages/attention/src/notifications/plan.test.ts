@@ -22,7 +22,7 @@ import {
   person,
   record,
 } from "../__test__/notify";
-import { type PlanInput, type PlanRecipient, planNotices } from "./plan";
+import { type PlanInput, type PlanRecipient, digestPreview, planNotices } from "./plan";
 import type { MemberRecord } from "./records";
 
 const cleanups: Array<() => void> = [];
@@ -35,13 +35,13 @@ function dirOf(name = "a"): string {
   return harnessDir(t.root, name);
 }
 
-function plan(
+function inputOf(
   dirs: readonly string[],
   now: number,
   recipients: readonly PlanRecipient[],
   over: Partial<Omit<PlanInput, "now" | "recipients" | "attention">> = {},
-) {
-  return planNotices({
+): PlanInput {
+  return {
     now,
     home: home(),
     recipients,
@@ -51,7 +51,16 @@ function plan(
     signals: [],
     reach: NO_REACH,
     ...over,
-  });
+  };
+}
+
+function plan(
+  dirs: readonly string[],
+  now: number,
+  recipients: readonly PlanRecipient[],
+  over: Partial<Omit<PlanInput, "now" | "recipients" | "attention">> = {},
+) {
+  return planNotices(inputOf(dirs, now, recipients, over));
 }
 
 const told = (p: ReturnType<typeof plan>, reason?: string) =>
@@ -298,5 +307,29 @@ describe("the daily summary", () => {
       [["email", "2026-11-10T15:00:00.000Z"]],
     );
     expect(digests(plan([dir], NINE, [op]))).toEqual([]);
+  });
+
+  test("a preview is the summary as it would go now, at any hour, and sends nothing", async () => {
+    const dir = dirOf();
+    await parkRequest(dir, { at: NINE - HOUR });
+    // Before 09:00, and with no summary set at all: the preview still says what waits.
+    const early = plan([dir], NINE - 3 * HOUR, [op]);
+    expect(digests(early)).toEqual([]);
+    const input = inputOf([dir], NINE - 3 * HOUR, [op]);
+    const preview = digestPreview(input, PRN.operator);
+    expect([preview?.waiting, preview?.byBand, preview?.date]).toEqual([
+      1,
+      { decide: 1 },
+      "2026-11-10",
+    ]);
+    // In the person's own time zone once they set one.
+    // 11:00Z is already 01:00 the next day at UTC+14.
+    const kiritimati = record({ digest: { at: "09:00", timezone: "Pacific/Kiritimati" } });
+    const there = digestPreview(
+      { ...input, records: new Map([[PRN.operator, kiritimati]]) },
+      PRN.operator,
+    );
+    expect(there?.date).toBe("2026-11-11");
+    expect(digestPreview(input, PRN.viewer)).toBeUndefined();
   });
 });

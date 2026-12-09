@@ -102,6 +102,52 @@ describe("normalizeWebhookUrl", () => {
     expect(normalizeWebhookUrl("not a url").error).toContain("valid URL");
     expect(normalizeWebhookUrl(42).error).toContain("string");
   });
+
+  test("refuses a host that is this computer or its network", () => {
+    const refused = [
+      "http://localhost:8080/hook",
+      "http://127.0.0.1/hook",
+      "http://10.0.0.1/hook",
+      "http://169.254.169.254/latest",
+      "http://[::1]/hook",
+    ];
+    for (const url of refused) {
+      expect([url, normalizeWebhookUrl(url).url]).toEqual([url, null]);
+      expect(normalizeWebhookUrl(url).error).toContain("not this computer or its network");
+    }
+    expect(normalizeWebhookUrl("https://hooks.example.test/x").error).toBeUndefined();
+  });
+});
+
+describe("Home's mail server", () => {
+  test("is checked on the way in, kept without a password, and cleared with null", () => {
+    const dir = root();
+    try {
+      const store = openSettingsStore(dir);
+      const smtp = {
+        host: "mail.example.test",
+        port: 587,
+        from: "home@example.test",
+        security: "starttls",
+      };
+      store.update({ notifications: { smtp } });
+      expect(openSettingsStore(dir).get().notifications.smtp).toEqual(smtp);
+      // No encryption is for a mail server on this computer only.
+      expect(() =>
+        store.update({ notifications: { smtp: { ...smtp, security: "none" } } }),
+      ).toThrow("only for a mail server on this computer");
+      expect(store.get().notifications.smtp).toEqual(smtp);
+      store.update({
+        notifications: { smtp: { ...smtp, host: "127.0.0.1", port: 25, security: "none" } },
+      });
+      expect(store.get().notifications.smtp?.security).toBe("none");
+      store.update({ notifications: { smtp: null } });
+      expect(openSettingsStore(dir).get().notifications.smtp).toBeNull();
+      expect(readFileSync(join(dir, SETTINGS_FILENAME), "utf8")).not.toContain("password");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("the owner's blocks: access and links", () => {

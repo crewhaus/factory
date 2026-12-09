@@ -9,6 +9,7 @@ import {
   ATTENTION_ID_RE,
   DISMISS_REASONS,
   ENVIRONMENT_NAME_RE,
+  NOTIFICATION_SINK_NAMES,
   SPEC_NAME_RE,
   SPEC_VERSION_RE,
 } from "./areas/attention.js";
@@ -82,6 +83,7 @@ export const CLI_VERBS = deepFreeze({
     "reopen",
     "acknowledge",
   ],
+  notify: ["status", "test", "digest"],
   work: [
     "list",
     "show",
@@ -151,6 +153,9 @@ export const CLI_VERBS = deepFreeze({
  * `{revocationTarget}` is what a revocation names: a grant's, an invite's or a token's id, or a
  * member's or service's `prn_` id.
  *
+ * `{sink}` is where a notice goes: one of the closed sink names (`in-app`, `os`, `webhook`,
+ * `email`, `slack`).
+ *
  * `{action}` is a step of a run to explain (`tool:`, `answer:`, `model:` or `turn:` and its
  * 16-hex span id), `{call}` a model call's number or `all`, and `{sess}` a session's id.
  */
@@ -214,6 +219,7 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{scope}": new RegExp(`^(?:${CONNECTION_SCOPES.join("|")})$`),
   "{repoSlug}": REPO_SLUG_RE,
   "{week}": ISO_WEEK_RE,
+  "{sink}": new RegExp(`^(?:${NOTIFICATION_SINK_NAMES.join("|")})$`),
 });
 
 export type TwinParams = Readonly<Record<string, string>>;

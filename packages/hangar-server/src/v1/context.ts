@@ -12,6 +12,7 @@ import type { HangarHarnessEntry, HangarRegistry } from "@crewhaus/harness-regis
 import type { ApiRunInput, JobRecord, StartResult } from "@crewhaus/harness-supervisor";
 import type { Caller, HomeAccess, RequestAccess } from "../access";
 import type { TextScrubber } from "../mask";
+import type { HomeNotificationsService } from "../notification-ports";
 import type { ThredzTasksRead } from "../thredz";
 import type { StreamSourceDecl } from "./event-map";
 import type { StreamPlan, StreamTimings } from "./stream";
@@ -26,6 +27,8 @@ export type DaemonStatus =
 
 export type V1Deps = {
   readonly hangarRoot: string;
+  /** Home's notifications. Absent: the `notifications.*` operations answer that Home has none. */
+  readonly notifications?: HomeNotificationsService;
   /** Home's installed service: absent, installed, or this Home running as it. */
   readonly residentState?: () => "absent" | "installed" | "running";
   /** The OS user Home runs as, for a command line it shows (never a host name). */

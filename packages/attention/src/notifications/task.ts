@@ -206,12 +206,13 @@ async function carry(
       case "os": {
         const argv = osArgvFor(out, ports.platform ?? process.platform);
         if (argv === undefined || ports.senders.os === undefined) return gone;
-        return await ports.senders.os(argv);
+        return await ports.senders.os(argv, out);
       }
       case "webhook": {
         if (input.webhook === undefined || ports.senders.webhook === undefined) return gone;
         return await ports.senders.webhook(
           webhookRequestFor(out, input.webhook.url, input.webhook.signing),
+          out,
         );
       }
       case "email": {
@@ -225,12 +226,15 @@ async function carry(
         }
         const composed = emailFor(out, input.smtp.settings.from, to);
         if (!composed.ok) return { ok: false, error: composed.error };
-        return await ports.senders.email({
-          smtp: input.smtp.settings,
-          ...(input.smtp.login !== undefined ? { login: input.smtp.login } : {}),
-          to,
-          message: composed.message,
-        });
+        return await ports.senders.email(
+          {
+            smtp: input.smtp.settings,
+            ...(input.smtp.login !== undefined ? { login: input.smtp.login } : {}),
+            to,
+            message: composed.message,
+          },
+          out,
+        );
       }
       case "slack": {
         if (ports.senders.slack === undefined) return gone;

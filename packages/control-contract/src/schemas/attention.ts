@@ -24,6 +24,9 @@ import {
   DEFER_REASONS,
   DISMISS_REASONS,
   EMPTY_REASONS,
+  NOTIFICATION_HARNESS_CHOICES,
+  NOTIFICATION_SINK_NAMES,
+  NOTIFICATION_SMTP_SECURITY,
   PAGE_LIMIT_MAX,
   RECEIPT_VIA,
   isPermission,
@@ -334,6 +337,165 @@ export const authorityPreview = z
   })
   .passthrough();
 
+// ---------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------
+
+const clock = z.string().regex(/^([01][0-9]|2[0-3]):[0-5][0-9]$/);
+const groupName = z.string().min(1).max(64);
+const sinkName = oneOf(NOTIFICATION_SINK_NAMES);
+
+const sinkRow = z
+  .object({
+    sink: sinkName,
+    available: z.boolean(),
+    reason: z.string().nullable(),
+    note: z.string().optional(),
+  })
+  .passthrough();
+
+const quietSchedule = z
+  .object({
+    timezone: z.string().min(1).max(64),
+    quietWindows: z
+      .array(z.object({ start: clock, end: clock, days: z.array(z.string()).optional() }).strict())
+      .max(14),
+    blackoutDates: z
+      .array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/))
+      .max(60)
+      .optional(),
+  })
+  .strict();
+
+const mineFields = {
+  rules: z.array(z.object({ kind: z.string().min(1), enabled: z.boolean() }).strict()).optional(),
+  mutedGroups: z.array(groupName).max(200).optional(),
+  harnesses: z
+    .record(harnessId, oneOf(NOTIFICATION_HARNESS_CHOICES))
+    .refine((map) => Object.keys(map).length <= 200, "at most 200 harnesses")
+    .optional(),
+  quiet: quietSchedule.nullable().optional(),
+  letUrgentThrough: z.boolean().optional(),
+  digest: z
+    .object({ at: clock, timezone: z.string().min(1).max(64) })
+    .strict()
+    .nullable()
+    .optional(),
+  sinks: z
+    .object({
+      os: z.boolean().optional(),
+      email: z.string().max(254).nullable().optional(),
+      slack: z.boolean().optional(),
+    })
+    .strict()
+    .optional(),
+};
+
+export const notificationPreferencesPut = z.object(mineFields).strict();
+
+export const notificationPreferences = z
+  .object({
+    mine: z.object(mineFields).passthrough(),
+    updatedAt: timestamp.nullable(),
+    owner: z.boolean(),
+    sinks: z.array(sinkRow),
+    last24h: z.object({ sent: count, failed: count }).passthrough(),
+  })
+  .passthrough();
+
+export const notificationTestRequest = z.object({ sink: sinkName }).strict();
+
+export const notificationDigest = z
+  .object({
+    set: z.boolean(),
+    at: clock.nullable(),
+    timezone: z.string().nullable(),
+    date: z.string().nullable(),
+    waiting: count,
+    byBand: z.array(z.object({ band: z.string(), count }).passthrough()),
+    oldest: z.array(z.object({ band: z.string(), refs: z.array(z.string()) }).passthrough()),
+    resolved: count,
+    mergeReady: count,
+    text: z.string(),
+  })
+  .passthrough();
+
+export const notificationsStatus = z
+  .object({
+    service: z
+      .object({
+        present: z.boolean(),
+        state: z.string(),
+        note: z.string(),
+        verb: z.string().nullable(),
+      })
+      .passthrough(),
+    tick: z
+      .object({ at: timestamp, planned: count, sent: count, held: count, failed: count })
+      .passthrough()
+      .nullable(),
+    sinks: z.array(sinkRow),
+    recipients: count,
+    records: z
+      .object({ present: count, note: z.string(), verb: z.string().nullable() })
+      .passthrough(),
+  })
+  .passthrough();
+
+const smtp = z
+  .object({
+    host: z.string().min(1).max(253),
+    port: z.number().int().min(1).max(65_535),
+    from: z.string().min(3).max(254),
+    security: oneOf(NOTIFICATION_SMTP_SECURITY),
+    username: z.string().max(254).optional(),
+  })
+  .strict();
+
+const ruleRow = z
+  .object({
+    kind: z.string().min(1),
+    enabled: z.boolean(),
+    sinks: z.array(z.string()),
+    mutedGroups: z.array(groupName),
+  })
+  .strict();
+
+const homeQuiet = z
+  .object({
+    enabled: z.boolean(),
+    startHour: z.number().int().min(0).max(23),
+    endHour: z.number().int().min(0).max(23),
+    utcOffsetMinutes: z.number().int().min(-840).max(840),
+  })
+  .strict();
+
+export const notificationSettings = z
+  .object({
+    rules: z.array(ruleRow.passthrough()),
+    quietHours: homeQuiet.passthrough(),
+    mutedGroups: z.array(z.string()),
+    webhookUrl: z.string().nullable(),
+    webhookSet: z.boolean(),
+    webhookSigned: z.boolean(),
+    smtp: smtp.passthrough().nullable(),
+    smtpSet: z.boolean(),
+    smtpLogin: z.boolean(),
+  })
+  .passthrough();
+
+export const notificationSettingsPut = z
+  .object({
+    rules: z.array(ruleRow).optional(),
+    quietHours: homeQuiet.optional(),
+    mutedGroups: z.array(groupName).max(200).optional(),
+    webhookUrl: z.string().max(2048).nullable().optional(),
+    webhookSigning: z.string().min(1).max(512).nullable().optional(),
+    smtp: smtp.nullable().optional(),
+    smtpPass: z.string().min(1).max(512).nullable().optional(),
+  })
+  .strict();
+
 export const ATTENTION_SCHEMAS = {
   authorityPreview,
   authorityPreviewRequest,
@@ -352,4 +514,11 @@ export const ATTENTION_SCHEMAS = {
   attentionNoteRequest,
   attentionResolveRequest,
   attentionSnoozeRequest,
+  notificationDigest,
+  notificationPreferences,
+  notificationPreferencesPut,
+  notificationSettings,
+  notificationSettingsPut,
+  notificationTestRequest,
+  notificationsStatus,
 } as const;

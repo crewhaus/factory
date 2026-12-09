@@ -19,7 +19,10 @@
  *   - from `./scaffolded-workflows`: the workflow file names the flywheel
  *     and CI scaffolds share with the server's flywheel route;
  *   - from `./plugin-grants`: Home's plugin grants ledger, which
- *     `crewhaus plugins grants|grant|revoke` reads and writes as Home does.
+ *     `crewhaus plugins grants|grant|revoke` reads and writes as Home does;
+ *   - from `./notifications`: Home's notification service, which
+ *     `crewhaus notify status|test|digest` opens over the same records, with
+ *     the same people and the same delivery ledger, as Home's tick does.
  * `daemon-cmd.ts` may not import the server at all. A namespace, default,
  * side-effect or dynamic import of the server is a violation wherever it is,
  * because none of them can be held to a list of names.
@@ -58,6 +61,18 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     "readPluginInventory",
     "revokePlugin",
     "standingFrom",
+  ],
+  // Home's notification service: `crewhaus notify` reads each person's preferences and
+  // the delivery ledger, and claims a test notice on it, through the same code Home's
+  // tick uses, so a notice sent from either is deduplicated against the other.
+  "@crewhaus/hangar-server/notifications": [
+    "HomeNotificationsService",
+    "NotificationService",
+    "NotifiedHarness",
+    "NotifiedPerson",
+    "lastDay",
+    "mineOf",
+    "openLocalNotifications",
   ],
 };
 
@@ -203,13 +218,15 @@ describe("what the CLI takes from @crewhaus/hangar-server", () => {
     expect(scanned.some((name) => name.endsWith(".test.ts"))).toBe(false);
   });
 
-  test("it finds exactly the four statements that may import the server", () => {
+  test("it finds exactly the six statements that may import the server", () => {
     // Its own hit count: a grammar that silently stopped matching would
     // otherwise pass every test below by finding nothing.
     expect(hits.map((hit) => `${hit.file} ← ${hit.specifier}`).sort()).toEqual([
       "ci-scaffold.ts ← @crewhaus/hangar-server/scaffolded-workflows",
       "flywheel.ts ← @crewhaus/hangar-server/scaffolded-workflows",
       "hangar-cmd.ts ← @crewhaus/hangar-server",
+      "notify-cmd.ts ← @crewhaus/hangar-server",
+      "notify-cmd.ts ← @crewhaus/hangar-server/notifications",
       "plugins-grant-cmd.ts ← @crewhaus/hangar-server/plugin-grants",
     ]);
   });

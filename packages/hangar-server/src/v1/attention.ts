@@ -63,6 +63,7 @@ import { actorOf } from "./decisions";
 import { V1Error } from "./errors";
 import type { EnvelopeFields, StreamSourceDecl } from "./event-map";
 import { fleetSnapshot } from "./lists";
+import { NOTIFICATION_HANDLERS, notificationsSweep } from "./notifications";
 import { entryOf, liveDirOf, visibleHarnesses } from "./resolve";
 
 /** The env chain as the attention fold asks of it: names, where they are set, the session root. */
@@ -548,8 +549,8 @@ export const ATTENTION_STREAM_SOURCE: StreamSourceDecl = {
 /** The attention area's entry. */
 export const HOME_ATTENTION: HomeAreaRuntime = {
   area: "attention",
-  sweeps: [advisorSnapshotSweep(), authoritySnapshotSweep()],
-  handlers: ATTENTION_HANDLERS,
+  sweeps: [advisorSnapshotSweep(), authoritySnapshotSweep(), notificationsSweep()],
+  handlers: { ...ATTENTION_HANDLERS, ...NOTIFICATION_HANDLERS },
   refResolvers: { attention: resolveAttention },
   projections: [ATTENTION_PROJECTION as unknown as Projection<unknown>],
   streamSources: [ATTENTION_STREAM_SOURCE],

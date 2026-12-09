@@ -109,7 +109,8 @@ describe("Home's webhook", () => {
     expect(body).toMatchObject({
       type: "hangar.notification",
       reason: "decision",
-      kind: "permission",
+      // A waiting decision keeps the rule's own word, which receivers already filter on.
+      kind: "approval-parked",
       harnessId: "hrn_00000000000000a1",
       specName: "harness-a",
       label: "harness-a: a decision is waiting",

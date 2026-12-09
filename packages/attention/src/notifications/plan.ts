@@ -193,7 +193,9 @@ export function noticeLabel(input: {
     case "signal":
       return `${on}${isNotificationKind(input.kind) ? KIND_LABELS[input.kind] : "something changed"}`;
     case "digest":
-      return `Your daily summary: ${input.waiting ?? 0} waiting`;
+      return input.waiting === undefined
+        ? "Your daily summary"
+        : `Your daily summary: ${input.waiting} waiting`;
     case "test":
       return "A test notification from Home";
   }
@@ -283,7 +285,6 @@ function effectiveRule(
     if (sink === "os" && r.owner) sinks.add("os");
   }
   for (const sink of personalSinks(r, record)) sinks.add(sink);
-  if (sinks.size === 0 || !sinks.has("in-app")) sinks.add("in-app");
   return {
     enabled,
     sinks: [...sinks],
@@ -655,6 +656,25 @@ export function planNotices(input: PlanInput): Plan {
   }
 
   return { notices, held, suppressed, stateKeys };
+}
+
+/**
+ * A person's daily summary as it would go now, whatever the time it is set for (in their
+ * own time zone, or UTC while they set none); `undefined` when nothing waits for them and
+ * nothing closed. Pure.
+ */
+export function digestPreview(input: PlanInput, member: string): DigestContent | undefined {
+  const r = input.recipients.find((x) => x.id === member);
+  if (r === undefined) return undefined;
+  const record = input.records.get(member);
+  const timezone = record?.digest?.timezone ?? "UTC";
+  const records = new Map(input.records);
+  records.set(member, {
+    ...(record ?? { v: 1 as const, updatedAt: new Date(input.now).toISOString() }),
+    digest: { at: "00:00", timezone },
+  });
+  const plan = planNotices({ ...input, recipients: [r], records, signals: [] });
+  return [...plan.notices, ...plan.held].find((n) => n.reason === "digest")?.digest;
 }
 
 /** A person's daily summary: what waits for them, by band and harness, and what closed. */
