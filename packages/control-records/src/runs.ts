@@ -151,6 +151,43 @@ export type RunMarkAnswer =
     }
   | SafeFsFailure;
 
+/** A run's marks as the fields a row carries them in, or why they are not marks. */
+export type RunMarkFields =
+  | {
+      readonly ok: true;
+      /** Each field with its refs sorted and once each; a field with no ref is left out. */
+      readonly fields: Readonly<Partial<Record<RunSensitivityField, readonly string[]>>>;
+    }
+  | { readonly ok: false; readonly refused: "empty" | "ref"; readonly reason: string };
+
+/**
+ * `marks` as the fields of control-contract's `RUN_SENSITIVITY_FIELDS` a run row carries:
+ * each a list of at most {@link RUN_MARK_REFS_MAX} refs, sorted, each ref once. Refused:
+ * a value that is not such a list (`ref`), and marks with no ref at all (`empty`). Pure.
+ *
+ * First consumers: {@link recordRunSensitivity}, and the writers of a new run's `queued`
+ * row, which carry the marks a re-run inherits from its first row on.
+ */
+export function runMarkFieldsOf(marks: RunSensitivityMarks): RunMarkFields {
+  const fields: Partial<Record<RunSensitivityField, string[]>> = {};
+  for (const field of Object.keys(RUN_SENSITIVITY_FIELDS) as RunSensitivityField[]) {
+    const refs = (marks as Readonly<Record<string, unknown>>)[field];
+    if (refs === undefined) continue;
+    if (
+      !Array.isArray(refs) ||
+      refs.length > RUN_MARK_REFS_MAX ||
+      !refs.every((ref) => typeof ref === "string" && isRef(ref))
+    ) {
+      return { ok: false, refused: "ref", reason: `${field} is not a list of refs` };
+    }
+    if (refs.length > 0) fields[field] = [...new Set(refs as string[])].sort();
+  }
+  if (Object.keys(fields).length === 0) {
+    return { ok: false, refused: "empty", reason: "no ref to mark the run with" };
+  }
+  return { ok: true, fields };
+}
+
 /**
  * Mark run `runId` with what it read: one stateless row `{id, at, mark: "sensitivity",
  * peopleProjection?, restrictedEvidence?}` appended to the harness's run ledger, under its
@@ -176,22 +213,9 @@ export async function recordRunSensitivity(
   if (!CANONICAL_RUN_ID_RE.test(runId)) {
     return { ok: false, refused: "run-id", reason: "not a canonical run id" };
   }
-  const fields: Partial<Record<RunSensitivityField, string[]>> = {};
-  for (const field of Object.keys(RUN_SENSITIVITY_FIELDS) as RunSensitivityField[]) {
-    const refs = (marks as Readonly<Record<string, unknown>>)[field];
-    if (refs === undefined) continue;
-    if (
-      !Array.isArray(refs) ||
-      refs.length > RUN_MARK_REFS_MAX ||
-      !refs.every((ref) => typeof ref === "string" && isRef(ref))
-    ) {
-      return { ok: false, refused: "ref", reason: `${field} is not a list of refs` };
-    }
-    if (refs.length > 0) fields[field] = [...new Set(refs as string[])].sort();
-  }
-  if (Object.keys(fields).length === 0) {
-    return { ok: false, refused: "empty", reason: "no ref to mark the run with" };
-  }
+  const checked = runMarkFieldsOf(marks);
+  if (!checked.ok) return checked;
+  const fields = checked.fields;
   const ledger = runsLedger(harnessDir);
   const at = new Date(options.now?.() ?? Date.now()).toISOString();
   const answer = await withLedgerLock<RunMarkAnswer>(ledger, (lockedAppend) => {
