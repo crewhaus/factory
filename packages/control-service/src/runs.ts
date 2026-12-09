@@ -1030,10 +1030,12 @@ async function cancelPlan(
   }
   const stop = req.home.stopRunJob;
   if (stop === undefined) {
+    // Home holds the job, and cancels it from its own API: the remote twin reaches it.
     return refused(
       "unavailable",
       "executor_offline",
       "This run's process is held by another head; cancel it where it was started.",
+      { remedy: `crewhaus runs cancel ${req.runId} --harness ${req.harness} --server <home>` },
     );
   }
   return {

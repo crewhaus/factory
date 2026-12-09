@@ -9,7 +9,16 @@
  * token. The keychain is injected in tests, so no test touches a real one.
  */
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  type Stats,
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
   HOME_SOCKET,
@@ -17,7 +26,8 @@ import {
   isLoopbackAddress,
   socketsSupported,
 } from "@crewhaus/access-control";
-import { defaultIsPidAlive, readHangarLock } from "./hangar-cmd";
+import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { type RunningLockOptions, runningLock } from "./hangar-cmd";
 
 /** One kept sign-in: the token, the credential it is recorded as, and when it ends. */
 export type RemoteToken = {
@@ -205,6 +215,81 @@ export function isLoopbackOrigin(origin: string): boolean {
   return host === "localhost" || host === "::1" || /^127\./.test(host);
 }
 
+/** The environment variable that names a remote Home for every twinned verb and `crewhaus api`. */
+export const SERVER_ENV = "CREWHAUS_SERVER";
+
+/** Where a command goes when it names a remote Home: the origin and the kept token. */
+export type RemoteHome = {
+  readonly origin: string;
+  readonly token: string;
+  /** The line said first when the address came from {@link SERVER_ENV}. */
+  readonly note?: string;
+};
+
+/** Why a remote Home was not used: the line to print and the control band's code for it. */
+export type RemoteHomeRefusal = { readonly line: string; readonly exitCode: number };
+
+/**
+ * The remote Home's address a command names, from `--server` or else {@link SERVER_ENV}.
+ * An address that is not one, and plain http to another computer without `--allow-http`,
+ * are refused with the line to print.
+ */
+export function remoteOriginOf(input: {
+  readonly server: string | undefined;
+  readonly allowHttp: boolean;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}): { readonly origin: string; readonly note?: string } | RemoteHomeRefusal {
+  const fromEnv = input.server === undefined;
+  const server = input.server ?? input.env[SERVER_ENV];
+  if (server === undefined || server === "") {
+    return { line: "name the Home with --server <url>", exitCode: EXIT_FOR_ERROR.invalid };
+  }
+  const parsed = originOf(server);
+  if ("reason" in parsed) return { line: parsed.reason, exitCode: EXIT_FOR_ERROR.invalid };
+  const { origin } = parsed;
+  if (origin.startsWith("http:") && !isLoopbackOrigin(origin) && !input.allowHttp) {
+    return {
+      line: `${origin} is not encrypted, so the token would cross the network in the clear. Use https, or pass --allow-http if this network is yours.`,
+      exitCode: EXIT_FOR_ERROR.invalid,
+    };
+  }
+  return { origin, ...(fromEnv ? { note: `using Home at ${origin} (${SERVER_ENV})` } : {}) };
+}
+
+/** The token `crewhaus login` kept for a Home, or the line that says to sign in first. */
+export async function keptTokenFor(
+  origin: string,
+  hangarRoot: string,
+  secrets?: SecretsStore,
+): Promise<{ readonly token: string } | RemoteHomeRefusal> {
+  const kept = await remoteStore(hangarRoot, secrets).read(origin);
+  if (kept === undefined) {
+    return {
+      line: `not signed in to ${origin}. Run \`crewhaus login --server ${origin}\` first.`,
+      exitCode: EXIT_FOR_ERROR.unauthenticated,
+    };
+  }
+  return { token: kept.token };
+}
+
+/**
+ * The remote Home a command names ({@link remoteOriginOf}) with the token kept for it
+ * ({@link keptTokenFor}). Nothing is sent.
+ */
+export async function remoteHomeOf(input: {
+  readonly server: string | undefined;
+  readonly allowHttp: boolean;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly hangarRoot: string;
+  readonly secrets?: SecretsStore;
+}): Promise<RemoteHome | RemoteHomeRefusal> {
+  const home = remoteOriginOf(input);
+  if ("line" in home) return home;
+  const kept = await keptTokenFor(home.origin, input.hangarRoot, input.secrets);
+  if ("line" in kept) return kept;
+  return { ...home, token: kept.token };
+}
+
 export type Transport = {
   readonly baseUrl: string;
   readonly fetch: (input: string, init?: RequestInit) => Promise<Response>;
@@ -212,11 +297,13 @@ export type Transport = {
 };
 
 /** What `localTransport` takes from the computer it runs on: injected in tests. */
-export type LocalTransportOptions = {
-  /** Whether the process holding Home's lock is running (default: signal 0). */
-  readonly isPidAlive?: (pid: number) => boolean;
+export type LocalTransportOptions = RunningLockOptions & {
   /** The operating system, which decides whether Home has its own socket. */
   readonly platform?: NodeJS.Platform;
+  /** What is at a path, not following a link (default: `lstatSync`). */
+  readonly lstat?: (path: string) => Pick<Stats, "isSocket" | "isSymbolicLink" | "uid">;
+  /** This OS user's id (default: `process.getuid()`). */
+  readonly uid?: number;
 };
 
 /** Why `localTransport` sent nothing, and the control band's code for it. */
@@ -243,18 +330,19 @@ function loopbackLiteralBase(url: string): string | undefined {
 
 /**
  * This computer's Home, or why nothing was sent. With no running Home (no lock, its
- * process gone, or no address in it) nothing is sent. On macOS and Linux, Home's own key
- * travels only over Home's own socket (`0600`, inside Home's `0700` directory), and a
- * running Home without its socket is refused here, with nothing sent. On Windows, where
- * Home has no socket, the key goes over loopback only to a running Home whose address is
- * a loopback IP: the address Home binds first, and holds for as long as it runs.
+ * process gone, no address in it, or a lock from before this boot or older than the
+ * process that holds its pid) nothing is sent. On macOS and Linux, Home's own key travels
+ * only over Home's own socket (`0600`, inside Home's `0700` directory), and only when what
+ * is at that path is a socket, not a link, owned by this user; otherwise nothing is sent.
+ * On Windows, where Home has no socket, the key goes over loopback only to a running Home
+ * whose address is a loopback IP: the address Home binds first, and holds for as long as
+ * it runs.
  */
 export function localTransport(
   hangarRoot: string,
   fetchImpl: typeof fetch = fetch,
   opts: LocalTransportOptions = {},
 ): Transport | LocalRefusal {
-  const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive;
   const platform = opts.platform ?? process.platform;
   let token: string;
   try {
@@ -265,24 +353,35 @@ export function localTransport(
       code: "unavailable",
     };
   }
-  const sock = join(hangarRoot, HOME_SOCKET);
-  if (existsSync(sock)) {
+  const lock = runningLock(hangarRoot, opts);
+  if (lock === undefined) return { reason: NOT_RUNNING, code: "unavailable" };
+  // Where Home makes its own socket, its key is for that socket only.
+  if (socketsSupported(platform)) {
+    const sock = join(hangarRoot, HOME_SOCKET);
+    let found: Pick<Stats, "isSocket" | "isSymbolicLink" | "uid"> | undefined;
+    try {
+      found = (opts.lstat ?? lstatSync)(sock);
+    } catch {
+      found = undefined;
+    }
+    if (found === undefined) {
+      return {
+        reason: "Home is running without its own socket, so this computer's key was not sent.",
+        code: "unauthenticated",
+        hint: "Home makes no socket when it is started with --no-auth, or when the path to its directory is too long for one; its start-up warnings say which.",
+      };
+    }
+    const uid = opts.uid ?? process.getuid?.();
+    if (found.isSymbolicLink() || !found.isSocket() || uid === undefined || found.uid !== uid) {
+      return {
+        reason: "Home's socket is not one this user owns, so this computer's key was not sent.",
+        code: "unauthenticated",
+      };
+    }
     return {
       baseUrl: "http://localhost",
       token,
       fetch: (input, init) => fetchImpl(input, { ...init, unix: sock } as RequestInit),
-    };
-  }
-  const lock = readHangarLock(hangarRoot);
-  if (lock === undefined || !isPidAlive(lock.pid) || lock.url === "") {
-    return { reason: NOT_RUNNING, code: "unavailable" };
-  }
-  // Where Home makes its own socket, its key is for that socket only.
-  if (socketsSupported(platform)) {
-    return {
-      reason: "Home is running without its own socket, so this computer's key was not sent.",
-      code: "unauthenticated",
-      hint: "Home makes no socket when it is started with --no-auth, or when the path to its directory is too long for one; its start-up warnings say which.",
     };
   }
   const baseUrl = loopbackLiteralBase(lock.url);

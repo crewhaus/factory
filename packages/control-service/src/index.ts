@@ -201,6 +201,7 @@ export {
   receiptOf,
 } from "./commands";
 export type { ControlMode } from "./context";
+export { type ClientControl, type RemoteSubmit, wireClientControl } from "./client";
 export { CORE_RUNTIME, reconcileDaemonStart, settleStart, settleStop } from "./core-runtime";
 /**
  * Marking a run with what it read (person refs, restricted evidence): control-records'

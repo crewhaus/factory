@@ -4,10 +4,12 @@
  * On this computer it reaches the running Home: on macOS and Linux Home's own key goes
  * only over Home's own socket, and on Windows over loopback only to a running Home at a
  * loopback IP address. Otherwise it sends nothing and says why. With
- * `--server <url>` it uses the personal token `crewhaus login` kept for that Home. Paths
- * are built from the operation table Home publishes, so the CLI keeps no route map. It
- * prints the answer as Home sent it (a masked field stays masked) and exits 0 on success,
- * or with the control band's code for the error Home named.
+ * `--server <url>`, or `CREWHAUS_SERVER` when no `--server` is given, it uses the personal
+ * token `crewhaus login` kept for that Home; plain http to another computer needs
+ * `--allow-http`. Paths are built from the operation table Home publishes, so the CLI keeps
+ * no route map. It prints the answer as Home sent it (a masked field stays masked), with
+ * every display control escaped (`./printable`), and exits 0 on success, or with the
+ * control band's code for the error Home named.
  *
  * Side-effect free on import; every I/O comes through `ApiDeps`, so a test drives it.
  */
@@ -16,7 +18,8 @@ import { EXIT_FOR_ERROR, OPERATIONS } from "@crewhaus/control-contract";
 import { createClient } from "@crewhaus/control-contract/http";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { parseFamilyArgs as parseArgs } from "./family-args";
-import { type SecretsStore, localTransport, originOf, remoteStore } from "./remote-homes";
+import { exitLines, jsonOut, jsonSafe, printable } from "./printable";
+import { type SecretsStore, localTransport, remoteHomeOf } from "./remote-homes";
 import type { CliFamily } from "./verbs";
 
 /**
@@ -34,6 +37,7 @@ export const CLI_FAMILY = {
         "body-file": "value",
         query: "values",
         server: "value",
+        "allow-http": "boolean",
         json: "boolean",
       },
     },
@@ -49,6 +53,12 @@ export type ApiDeps = {
   readonly isPidAlive?: (pid: number) => boolean;
   /** The operating system, which decides whether Home has its own socket. */
   readonly platform?: NodeJS.Platform;
+  /** When a process started (epoch ms), or `undefined` when that cannot be told. */
+  readonly processStartMs?: (pid: number) => number | undefined;
+  /** When this computer booted (epoch ms). */
+  readonly bootTimeMs?: () => number;
+  /** Where the line naming a Home taken from `CREWHAUS_SERVER` goes (default: stderr). */
+  readonly note?: (line: string) => void;
 };
 
 /** What to print, and the exit: lines go to stdout on success and stderr otherwise. */
@@ -56,9 +66,10 @@ export type ApiResult = { readonly lines: readonly string[]; readonly exitCode: 
 
 const USAGE = [
   "usage: crewhaus api <operation> [--param k=v]... [--body-file <file>|-] [--query k=v]...",
-  "                    [--server <url>] [--json]",
+  "                    [--server <url>] [--allow-http] [--json]",
   "  Calls one operation of Home's API by its id, e.g. `crewhaus api harnesses.list`.",
-  "  On this computer it uses Home's own key; --server uses the token `crewhaus login` kept.",
+  "  On this computer it uses Home's own key; --server (or CREWHAUS_SERVER) uses the token",
+  "  `crewhaus login` kept. --allow-http allows plain http to another computer.",
 ];
 
 type Parsed = {
@@ -67,6 +78,7 @@ type Parsed = {
   readonly query: Record<string, string>;
   readonly bodyFile?: string;
   readonly server?: string;
+  readonly allowHttp: boolean;
   readonly json: boolean;
 };
 
@@ -93,6 +105,7 @@ function parse(argv: readonly string[]): Parsed {
     query: pairs(args.values.get("query") ?? [], "query"),
     ...(bodyFile !== undefined ? { bodyFile } : {}),
     ...(server !== undefined ? { server } : {}),
+    allowHttp: args.booleans.has("allow-http"),
     json: args.booleans.has("json"),
   };
 }
@@ -176,32 +189,39 @@ export async function runApiCommand(
     token?: string;
     fetch: (input: string, init?: RequestInit) => Promise<Response>;
   };
-  if (parsed.server !== undefined) {
-    const origin = originOf(parsed.server);
-    if ("reason" in origin)
-      return { lines: [`api: ${origin.reason}`], exitCode: EXIT_FOR_ERROR.invalid };
-    const kept = await remoteStore(hangarRoot, deps.secrets).read(origin.origin);
-    if (kept === undefined) {
-      return {
-        lines: [
-          `api: not signed in to ${origin.origin}. Run \`crewhaus login --server ${origin.origin}\` first.`,
-        ],
-        exitCode: EXIT_FOR_ERROR.unauthenticated,
-      };
+  const server = parsed.server ?? (env["CREWHAUS_SERVER"] || undefined);
+  if (server !== undefined) {
+    const remote = await remoteHomeOf({
+      server: parsed.server,
+      allowHttp: parsed.allowHttp,
+      env,
+      hangarRoot,
+      ...(deps.secrets !== undefined ? { secrets: deps.secrets } : {}),
+    });
+    if ("line" in remote) {
+      return { lines: exitLines([`api: ${remote.line}`], false), exitCode: remote.exitCode };
+    }
+    if (remote.note !== undefined) {
+      (deps.note ?? ((line) => process.stderr.write(`${line}\n`)))(printable(remote.note));
     }
     transport = {
-      baseUrl: origin.origin,
-      token: kept.token,
+      baseUrl: remote.origin,
+      token: remote.token,
       fetch: (i, init) => fetchImpl(i, init),
     };
   } else {
     const local = localTransport(hangarRoot, fetchImpl, {
       ...(deps.isPidAlive !== undefined ? { isPidAlive: deps.isPidAlive } : {}),
       ...(deps.platform !== undefined ? { platform: deps.platform } : {}),
+      ...(deps.processStartMs !== undefined ? { processStartMs: deps.processStartMs } : {}),
+      ...(deps.bootTimeMs !== undefined ? { bootTimeMs: deps.bootTimeMs } : {}),
     });
     if ("reason" in local) {
       return {
-        lines: [`api: ${local.reason}`, ...(local.hint !== undefined ? [`  ${local.hint}`] : [])],
+        lines: exitLines(
+          [`api: ${local.reason}`, ...(local.hint !== undefined ? [`  ${local.hint}`] : [])],
+          false,
+        ),
         exitCode: EXIT_FOR_ERROR[local.code],
       };
     }
@@ -217,20 +237,25 @@ export async function runApiCommand(
     query: parsed.query,
     ...(body !== undefined ? { body } : {}),
   });
+  // What Home sent is printed with its display controls escaped: as indented JSON, or one
+  // compact line under --json; a refusal's words line by line.
   if (answer.ok) {
     return {
-      lines: [parsed.json ? JSON.stringify(answer.body) : JSON.stringify(answer.body, null, 2)],
+      lines: [parsed.json ? jsonSafe(JSON.stringify(answer.body)) : jsonOut(answer.body)],
       exitCode: 0,
     };
   }
   const error = answer.error;
   return {
     lines: parsed.json
-      ? [JSON.stringify({ error })]
-      : [
-          error.message,
-          ...(error.verb !== undefined ? [`  The same from the CLI: ${error.verb}`] : []),
-        ],
+      ? [jsonSafe(JSON.stringify({ error }))]
+      : exitLines(
+          [
+            error.message,
+            ...(error.verb !== undefined ? [`  The same from the CLI: ${error.verb}`] : []),
+          ],
+          false,
+        ),
     exitCode: EXIT_FOR_ERROR[error.code] ?? 1,
   };
 }

@@ -188,6 +188,11 @@ export type WireOptions = {
 };
 
 export function wireControl(deps: ControlDeps, options: WireOptions): ControlService {
+  if (options.mode === "client") {
+    throw new Error(
+      "control-service: a client head acts through a remote Home; build it with wireClientControl",
+    );
+  }
   const areas = options.areas ?? AREA_RUNTIMES;
   const problems = compositionProblems(areas);
   if (problems.length > 0) {

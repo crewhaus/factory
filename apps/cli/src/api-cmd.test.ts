@@ -5,7 +5,7 @@
  * personal token kept for that Home. Each refusal ends with the control band's exit for its code.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOKEN_FILENAME, openAccess, openDeviceRequests } from "@crewhaus/access-control";
@@ -15,7 +15,7 @@ import { makeFixtureHarness } from "../../../packages/hangar-server/src/fixture"
 import { type TestServer, bootTestServer } from "../../../packages/hangar-server/src/testkit";
 import { closestOperations, runApiCommand } from "./api-cmd";
 import { type HangarLock, writeHangarLock } from "./hangar-cmd";
-import { type SecretsStore, remoteStore } from "./remote-homes";
+import { type SecretsStore, localTransport, remoteStore } from "./remote-homes";
 
 function memorySecrets(): SecretsStore & { readonly kept: Map<string, string> } {
   const kept = new Map<string, string>();
@@ -56,6 +56,14 @@ beforeAll(async () => {
   const res = await t.api("/api/harnesses", { method: "POST", body: JSON.stringify({ dir }) });
   harness = (res.body["entry"] as { id: string }).id;
   env = { CREWHAUS_HANGAR_ROOT: t.hangarRoot, CREWHAUS_REGISTRY_ROOT: t.registryRoot };
+  // Home's lock as a Home in this process writes it: this pid, started now.
+  const url = new URL(t.server.url);
+  writeHangarLock(t.hangarRoot, {
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    port: Number(url.port),
+    url: url.origin,
+  });
 }, 60_000);
 
 afterAll(async () => {
@@ -98,7 +106,13 @@ describe("crewhaus api on this computer sends Home's key only to the running Hom
   // A key-shaped value built from parts: never a real credential.
   const key = ["hk", "_", "q".repeat(40)].join("");
   const LOOPBACK = "http://127.0.0.1:47999";
-  const LIVE: HangarLock = { pid: 4242, startedAt: "", port: 47999, url: LOOPBACK };
+  const STARTED = "2026-12-01T10:00:00.000Z";
+  const LIVE: HangarLock = { pid: 4242, startedAt: STARTED, port: 47999, url: LOOPBACK };
+  /** A computer booted an hour before the lock, whose pid 4242 started a second before it. */
+  const CURRENT = {
+    bootTimeMs: () => Date.parse("2026-12-01T09:00:00.000Z"),
+    processStartMs: () => Date.parse("2026-12-01T09:59:59.000Z"),
+  };
   const scratch: string[] = [];
   afterAll(() => {
     for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
@@ -142,6 +156,7 @@ describe("crewhaus api on this computer sends Home's key only to the running Hom
         fetch: wire.fetch,
         isPidAlive: () => false,
         platform,
+        ...CURRENT,
       });
       expect(out.exitCode).toBe(52);
       expect(out.lines.join("\n")).toContain("Home is not running on this computer");
@@ -158,6 +173,7 @@ describe("crewhaus api on this computer sends Home's key only to the running Hom
           fetch: wire.fetch,
           isPidAlive: () => true,
           platform,
+          ...CURRENT,
         });
         expect(out.exitCode).toBe(52);
         expect(out.lines.join("\n")).toContain("Home is not running on this computer");
@@ -176,6 +192,7 @@ describe("crewhaus api on this computer sends Home's key only to the running Hom
           fetch: wire.fetch,
           isPidAlive: () => true,
           platform,
+          ...CURRENT,
         });
         expect(out.exitCode).toBe(50);
         expect(wire.seen).toHaveLength(0);
@@ -197,6 +214,7 @@ describe("crewhaus api on this computer sends Home's key only to the running Hom
         fetch: wire.fetch,
         isPidAlive: () => true,
         platform: "win32",
+        ...CURRENT,
       });
       expect(out.exitCode).toBe(50);
       expect(wire.seen).toHaveLength(1);
@@ -213,11 +231,173 @@ describe("crewhaus api on this computer sends Home's key only to the running Hom
         fetch: wire.fetch,
         isPidAlive: () => true,
         platform: "win32",
+        ...CURRENT,
       });
       expect(out.exitCode).toBe(50);
       expect(wire.seen).toHaveLength(0);
       expect(out.lines.join("\n")).toContain("not a loopback address");
     }
+  });
+});
+
+describe("crewhaus api on this computer: which lock and which socket count", () => {
+  const key = ["hk", "_", "z".repeat(40)].join("");
+  const STARTED = "2026-12-01T10:00:00.000Z";
+  const CURRENT = {
+    isPidAlive: () => true,
+    bootTimeMs: () => Date.parse("2026-12-01T09:00:00.000Z"),
+    processStartMs: () => Date.parse("2026-12-01T09:59:59.000Z"),
+  };
+  const scratch: string[] = [];
+  afterAll(() => {
+    for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
+  });
+  /** A short Home directory (a unix socket's path is capped near 104 bytes on macOS). */
+  const shortHome = (lock?: HangarLock): string => {
+    const root = mkdtempSync(join(tmpdir(), "cha-"));
+    scratch.push(root);
+    writeFileSync(join(root, TOKEN_FILENAME), `${key}\n`, { mode: 0o600 });
+    if (lock !== undefined) writeHangarLock(root, lock);
+    return root;
+  };
+  const counting = () => {
+    const seen: string[] = [];
+    const fake = async (input: string | URL | Request, init?: RequestInit) => {
+      if (new Headers(init?.headers).get("authorization") === `Bearer ${key}`) {
+        seen.push(String(input));
+      }
+      return Response.json({ items: [] });
+    };
+    return { seen, fetch: fake as unknown as typeof fetch };
+  };
+  const LIVE: HangarLock = {
+    pid: 4242,
+    startedAt: STARTED,
+    port: 47999,
+    url: "http://127.0.0.1:47999",
+  };
+
+  test("on Windows, a lock from before this boot, from a later process, or with no start time is not running", async () => {
+    const cases: { lock: HangarLock; probes: Partial<typeof CURRENT> }[] = [
+      { lock: LIVE, probes: { bootTimeMs: () => Date.parse("2026-12-01T10:00:05.000Z") } },
+      { lock: LIVE, probes: { processStartMs: () => Date.parse("2026-12-01T10:00:02.001Z") } },
+      { lock: { ...LIVE, startedAt: "yesterday" }, probes: {} },
+    ];
+    for (const { lock, probes } of cases) {
+      const wire = counting();
+      const out = await runApiCommand(["harnesses.list"], {
+        env: { CREWHAUS_HANGAR_ROOT: shortHome(lock) },
+        fetch: wire.fetch,
+        platform: "win32",
+        ...CURRENT,
+        ...probes,
+      });
+      expect(out.exitCode).toBe(52);
+      expect(out.lines.join("\n")).toContain("Home is not running on this computer");
+      expect(wire.seen).toEqual([]);
+    }
+  });
+
+  test("on Windows, a pid whose start cannot be told, with a lock from this boot, is running", async () => {
+    const wire = counting();
+    const out = await runApiCommand(["harnesses.list"], {
+      env: { CREWHAUS_HANGAR_ROOT: shortHome(LIVE) },
+      fetch: wire.fetch,
+      platform: "win32",
+      ...CURRENT,
+      processStartMs: () => undefined,
+    });
+    // Sent: the fake answers Home's discovery with no operations, so the call stops there.
+    expect(out.exitCode).not.toBe(52);
+    expect(wire.seen).toEqual(["http://127.0.0.1:47999/api/v1"]);
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "a home.sock that is a link to a socket, or a regular file, gets no key; a socket with no lock gets nothing",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "chs-"));
+      scratch.push(dir);
+      let connections = 0;
+      const listener = Bun.listen({
+        unix: join(dir, "real.sock"),
+        socket: {
+          open: (socket) => {
+            connections++;
+            socket.end();
+          },
+          data: () => {},
+        },
+      });
+      try {
+        for (const plant of ["link", "file"] as const) {
+          const root = shortHome(LIVE);
+          const sock = join(root, "home.sock");
+          if (plant === "link") symlinkSync(join(dir, "real.sock"), sock);
+          else writeFileSync(sock, "");
+          // The real fetch: a key sent over the linked socket would reach the listener.
+          const out = await runApiCommand(["harnesses.list"], {
+            env: { CREWHAUS_HANGAR_ROOT: root },
+            ...CURRENT,
+          });
+          expect(`${plant} ${out.exitCode}`).toBe(`${plant} 50`);
+          expect(out.lines.join("\n")).toContain("not one this user owns");
+        }
+        expect(connections).toBe(0);
+        // A real socket, and no lock: nothing is sent.
+        const root = shortHome();
+        const own = Bun.listen({
+          unix: join(root, "home.sock"),
+          socket: {
+            open: (socket) => {
+              connections++;
+              socket.end();
+            },
+            data: () => {},
+          },
+        });
+        try {
+          const wire = counting();
+          const out = await runApiCommand(["harnesses.list"], {
+            env: { CREWHAUS_HANGAR_ROOT: root },
+            fetch: wire.fetch,
+            ...CURRENT,
+          });
+          expect(out.exitCode).toBe(52);
+          expect(wire.seen).toEqual([]);
+          expect(connections).toBe(0);
+        } finally {
+          own.stop(true);
+        }
+      } finally {
+        listener.stop(true);
+      }
+    },
+  );
+
+  test("a socket another user owns gets no key", () => {
+    const root = shortHome(LIVE);
+    const wire = counting();
+    const uid = 501;
+    const socketOf = (owner: number) => () => ({
+      isSocket: () => true,
+      isSymbolicLink: () => false,
+      uid: owner,
+    });
+    const refused = localTransport(root, wire.fetch, {
+      ...CURRENT,
+      platform: "linux",
+      uid,
+      lstat: socketOf(uid + 1),
+    });
+    expect("reason" in refused ? refused.code : "sent").toBe("unauthenticated");
+    // The same socket owned by this user is used.
+    const used = localTransport(root, wire.fetch, {
+      ...CURRENT,
+      platform: "linux",
+      uid,
+      lstat: socketOf(uid),
+    });
+    expect("baseUrl" in used ? used.baseUrl : used.reason).toBe("http://localhost");
   });
 });
 

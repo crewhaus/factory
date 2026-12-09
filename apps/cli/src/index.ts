@@ -24415,6 +24415,11 @@ const argv = process.argv.slice(2);
 const subcommand = argv[0] ?? "";
 const rest = argv.slice(1);
 
+// A verb run against a remote Home (`--server`, or `CREWHAUS_SERVER` set) goes there and
+// exits before this computer's gate or verb (./remote-twin).
+if (argv.some((a) => a.startsWith("--server")) || (process.env["CREWHAUS_SERVER"] ?? "") !== "")
+  await (await import("./remote-twin")).remoteGuard(argv);
+
 // The run stamp's pause override comes from this gate alone: an inherited value is
 // cleared first, so a shell export never records one.
 Reflect.deleteProperty(process.env, INTAKE_PAUSE_IGNORED_ENV);

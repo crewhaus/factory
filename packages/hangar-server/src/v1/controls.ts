@@ -12,10 +12,13 @@ import { randomBytes } from "node:crypto";
 import {
   AREA_RUNTIMES,
   type OperatorControlKind,
+  type Settlement,
   applyOperatorControl,
+  outcomeOf,
   retireRevokers,
   retireSteps,
 } from "@crewhaus/control-service";
+import { isControlLane } from "@crewhaus/gateway-protocol/control-client";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { containedSessionRoot } from "@crewhaus/session-store";
 import { systemAccess, withRequestAccess } from "../access";
@@ -85,6 +88,78 @@ function daemonControl(): V1Handler {
     });
     return acceptedAnswer(submitted, {}, dir);
   };
+}
+
+/**
+ * Wake one of a daemon's timer lanes now: `heartbeat`, `schedule` or `schedule:<name>`.
+ * The lane is checked against the one lane grammar here as well as by the request schema,
+ * so a lane outside it is refused `invalid` before a receipt is written or the daemon's
+ * control port is asked. The receipt settles on what the daemon answered: `succeeded`
+ * once the tick is started, `rejected` when the daemon armed no such lane or its operator
+ * paused or disabled it, `failed` otherwise. Nothing else carries a wake out, so recovery
+ * settles one that was interrupted `unknown`.
+ */
+const wake: V1Handler = async (ctx) => {
+  const lane = ctx.body["lane"];
+  if (typeof lane !== "string" || !isControlLane(lane)) {
+    throw new V1Error({
+      status: 422,
+      code: "invalid",
+      reason: "lane",
+      message: "Name a lane: heartbeat, schedule or schedule:<name>.",
+    });
+  }
+  const entry = harnessOf(ctx);
+  const dir = liveDirOr409(entry);
+  const client = ctx.deps.controlClient;
+  const targetOf = ctx.deps.controlTarget;
+  if (client === undefined || targetOf === undefined) {
+    throw new V1Error({
+      status: 503,
+      code: "unavailable",
+      reason: "no_control_client",
+      message: "This Home cannot reach a harness's daemon.",
+    });
+  }
+  const by = ctx.access.caller.principal;
+  const submitted = await submitCommand<undefined>(ctx, {
+    target: `home/harness/${entry.id}`,
+    ledger: { harness: dir },
+    effect: async () => {
+      // Adopt before acting: Home asks the port it holds.
+      let answer: Parameters<typeof wakeSettlement>[0];
+      try {
+        answer = await client.wake(await targetOf(entry), { lane, by });
+      } catch {
+        answer = { ok: false, code: "unreachable" };
+      }
+      return { settle: wakeSettlement(answer, lane), value: undefined };
+    },
+  });
+  return acceptedAnswer(submitted, {}, dir);
+};
+
+/** How a wake ends, by what the daemon answered. */
+function wakeSettlement(
+  answer: { readonly ok: true } | { readonly ok: false; readonly code: string },
+  lane: string,
+): Settlement {
+  if (answer.ok) {
+    return {
+      state: "succeeded",
+      effects: [{ kind: "run", status: "done", observed: "started", note: `lane ${lane}` }],
+    };
+  }
+  switch (answer.code) {
+    case "lane_not_armed":
+      return { state: "rejected", outcome: outcomeOf("precondition_failed") };
+    case "paused":
+      return { state: "rejected", outcome: outcomeOf("paused") };
+    case "disabled":
+      return { state: "rejected", outcome: outcomeOf("disabled") };
+    default:
+      return { state: "failed", outcome: outcomeOf("unavailable") };
+  }
 }
 
 /**
@@ -262,5 +337,6 @@ export const CONTROL_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "controls.stop": daemonControl(),
   "controls.restart": daemonControl(),
   "controls.drain": daemonControl(),
+  "controls.wake": wake,
   "controls.retire": retire,
 };

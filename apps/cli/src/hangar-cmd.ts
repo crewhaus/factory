@@ -26,8 +26,10 @@
  * line, QR code or argument list carries it. A browser on this computer signs
  * in through a single-use boot link (`/boot/<nonce>`), which redirects to a
  * one-time code the browser trades, with a key of its own, for a session.
- * The CLI mints that link with Home's own key over `<hangarRoot>/home.sock`
- * (TCP loopback where there is no socket).
+ * The CLI mints that link with Home's own key, sent only where `crewhaus api`
+ * sends it (`localTransport`): to a Home whose lock is current, over its own
+ * `<hangarRoot>/home.sock` owned by this user on macOS and Linux, and on Windows
+ * only to a loopback IP address.
  *
  * Factored out of the entry file `index.ts` (which runs a top-level argv
  * switch and so cannot be imported by a test without executing the CLI).
@@ -78,15 +80,11 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, networkInterfaces, userInfo } from "node:os";
+import { homedir, networkInterfaces, uptime, userInfo } from "node:os";
 import { join } from "node:path";
-import {
-  HOME_SOCKET,
-  type LocalIdentity,
-  loadAccessSnapshot,
-  noAuthRefusal,
-} from "@crewhaus/access-control";
+import { type LocalIdentity, loadAccessSnapshot, noAuthRefusal } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { systemLeaseProbe } from "@crewhaus/control-records";
 import {
   currentLocalIdentity,
   outcomeOf,
@@ -206,6 +204,14 @@ export type HangarCommandOptions = {
    * tests so no real time passes.
    */
   readonly sleep?: (ms: number) => Promise<void>;
+  /** The fetch a sign-in link is minted with (`open`); the global one by default. */
+  readonly fetch?: typeof fetch;
+  /** The operating system, which decides whether Home has its own socket. */
+  readonly platform?: NodeJS.Platform;
+  /** When a process started (epoch ms), or `undefined` when that cannot be told. */
+  readonly processStartMs?: (pid: number) => number | undefined;
+  /** When this computer booted (epoch ms). */
+  readonly bootTimeMs?: () => number;
 };
 
 /** How often `serve --resident` looks again at an open Home window's lock. */
@@ -332,6 +338,57 @@ export function readHangarLock(hangarRoot: string): HangarLock | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * How much later than its lock's `startedAt` a process may have started and still be the
+ * one that wrote it, and how much earlier than this boot a lock may say it started: the
+ * same 2 s control-records' lease allows a recorded start time (`START_TOLERANCE_MS`).
+ */
+const LOCK_START_TOLERANCE_MS = 2_000;
+
+/** What {@link runningLock} reads from the computer it runs on: injected in tests. */
+export type RunningLockOptions = {
+  /** Whether the lock's pid is running (default: signal 0). */
+  readonly isPidAlive?: (pid: number) => boolean;
+  /**
+   * When a process started (epoch ms), or `undefined` when that cannot be told, which
+   * never counts as "started later". Default: control-records' `systemLeaseProbe`.
+   */
+  readonly processStartMs?: (pid: number) => number | undefined;
+  /** When this computer booted (epoch ms). Default: now less the uptime. */
+  readonly bootTimeMs?: () => number;
+};
+
+function defaultBootTimeMs(): number {
+  return Date.now() - uptime() * 1000;
+}
+
+/**
+ * Home's lock, when the Home that wrote it is running now: its pid is alive, it names an
+ * address, its `startedAt` is a time from this boot, and its process did not start after
+ * it (a process that did holds a recycled pid). `undefined` otherwise. A Home writes its
+ * lock after its process starts, so the one that wrote it always passes.
+ */
+export function runningLock(
+  hangarRoot: string,
+  opts: RunningLockOptions = {},
+): HangarLock | undefined {
+  const lock = readHangarLock(hangarRoot);
+  if (lock === undefined || lock.url === "") return undefined;
+  if (!(opts.isPidAlive ?? defaultIsPidAlive)(lock.pid)) return undefined;
+  const startedAt = Date.parse(lock.startedAt);
+  if (!Number.isFinite(startedAt)) return undefined;
+  if (startedAt < (opts.bootTimeMs ?? defaultBootTimeMs)() - LOCK_START_TOLERANCE_MS) {
+    return undefined;
+  }
+  const processStart = (opts.processStartMs ?? ((pid) => systemLeaseProbe.startTimeMs(pid)))(
+    lock.pid,
+  );
+  if (processStart !== undefined && processStart > startedAt + LOCK_START_TOLERANCE_MS) {
+    return undefined;
+  }
+  return lock;
 }
 
 /** Write the lock atomically (tmp + rename in the same directory). */
@@ -582,29 +639,33 @@ type BootPathAnswer =
   | { readonly kind: "unavailable" };
 
 /**
- * Mint a single-use boot link on the running console with Home's own key,
- * over `<hangarRoot>/home.sock` when it is there (TCP loopback otherwise).
+ * Mint a single-use boot link on the running console with Home's own key. The key goes
+ * only where `localTransport` sends it; anywhere else nothing is sent and the answer is
+ * `unavailable`.
  */
-async function mintBootPath(hangarRoot: string, lock: HangarLock): Promise<BootPathAnswer> {
+async function mintBootPath(
+  hangarRoot: string,
+  opts: HangarCommandOptions,
+): Promise<BootPathAnswer> {
   const unavailable = { kind: "unavailable" } as const;
-  let token: string;
-  try {
-    token = readFileSync(join(hangarRoot, TOKEN_FILENAME), "utf8").trim();
-  } catch {
+  // Lazily: remote-homes imports this module.
+  const { localTransport } = await import("./remote-homes");
+  const transport = localTransport(hangarRoot, opts.fetch ?? fetch, {
+    ...(opts.isPidAlive !== undefined ? { isPidAlive: opts.isPidAlive } : {}),
+    ...(opts.platform !== undefined ? { platform: opts.platform } : {}),
+    ...(opts.processStartMs !== undefined ? { processStartMs: opts.processStartMs } : {}),
+    ...(opts.bootTimeMs !== undefined ? { bootTimeMs: opts.bootTimeMs } : {}),
+  });
+  if ("reason" in transport || transport.token === undefined || transport.token === "") {
     return unavailable;
   }
-  if (token === "") return unavailable;
-  const sock = join(hangarRoot, HOME_SOCKET);
-  const init = {
-    method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: "{}",
-    signal: AbortSignal.timeout(BOOT_TICKET_TIMEOUT_MS),
-  };
   try {
-    const res = existsSync(sock)
-      ? await fetch("http://localhost/api/boot-ticket", { ...init, unix: sock } as RequestInit)
-      : await fetch(`${loopbackBase(lock.url, lock.port)}/api/boot-ticket`, init);
+    const res = await transport.fetch(`${transport.baseUrl}/api/boot-ticket`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${transport.token}`, "content-type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(BOOT_TICKET_TIMEOUT_MS),
+    });
     if (res.status === 401) {
       const body = (await res.json().catch(() => ({}))) as { reason?: unknown };
       return body.reason === "credential_unknown" ? { kind: "key-refused" } : unavailable;
@@ -1563,10 +1624,9 @@ async function hangarOpen(
   const args = parseVerbArgs("open", argv, CLI_FAMILY.sub.open.flags);
   refuseDotenvRoots(opts);
   const env = opts.env ?? process.env;
-  const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive;
   const hangarRoot = resolveHangarRoot(env);
-  const lock = readHangarLock(hangarRoot);
-  if (lock === undefined || !isPidAlive(lock.pid) || lock.url === "") {
+  const lock = runningLock(hangarRoot, opts);
+  if (lock === undefined) {
     return {
       lines: ["hangar is not running — start it with `crewhaus hangar`"],
       exitCode: 1,
@@ -1576,7 +1636,7 @@ async function hangarOpen(
   const base = loopbackBase(lock.url, lock.port);
   // Trade Home's own key (which this OS user can read from disk) for a
   // single-use link, so the browser's command line carries nothing secret.
-  const answer = await mintBootPath(hangarRoot, lock);
+  const answer = await mintBootPath(hangarRoot, opts);
   if (answer.kind === "key-refused") {
     return {
       lines: [

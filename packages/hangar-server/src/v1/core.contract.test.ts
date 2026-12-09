@@ -250,6 +250,10 @@ describe("every served operation answers its row's shape", () => {
       "controls.disable": { path: `/api/v1/harnesses/${a.id}/controls/disable`, body: {} },
       "controls.enable": { path: `/api/v1/harnesses/${a.id}/controls/enable`, body: {} },
       "controls.drain": { path: `/api/v1/harnesses/${a.id}/controls/drain`, body: {} },
+      "controls.wake": {
+        path: `/api/v1/harnesses/${a.id}/controls/wake`,
+        body: { lane: "heartbeat" },
+      },
       "controls.stop": { path: `/api/v1/harnesses/${a.id}/controls/stop`, body: {} },
       "controls.start": { path: `/api/v1/harnesses/${a.id}/controls/start`, body: {} },
       "controls.restart": { path: `/api/v1/harnesses/${a.id}/controls/restart`, body: {} },

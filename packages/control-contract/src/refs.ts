@@ -149,12 +149,12 @@ export function isStoredActor(actor: unknown): boolean {
 // Lanes and resume scopes
 // ---------------------------------------------------------------------------
 
-const NAMED_LANE_RE = /^schedule:[a-z][a-z0-9-]{0,31}$/;
+/** A lane id: `heartbeat`, `schedule` or `schedule:<name>`. The one grammar for lanes. */
+export const LANE_ID_RE = /^(?:heartbeat|schedule|schedule:[a-z][a-z0-9-]{0,31})$/;
 
 /** `heartbeat`, `schedule` or `schedule:<name>`. */
 export function isLaneId(lane: unknown): boolean {
-  if (typeof lane !== "string") return false;
-  return lane === "heartbeat" || lane === "schedule" || NAMED_LANE_RE.test(lane);
+  return typeof lane === "string" && LANE_ID_RE.test(lane);
 }
 
 export type ResumeScope =

@@ -33,6 +33,16 @@ export const CONTROL_OPERATIONS = [
   },
   {
     ...HARNESS_COMMAND,
+    id: "controls.wake",
+    method: "POST",
+    path: "/api/v1/harnesses/{h}/controls/wake",
+    permission: "h.control",
+    request: "wakeRequest",
+    cliTwin: TWINS.daemonWake,
+    qualifiers: [],
+  },
+  {
+    ...HARNESS_COMMAND,
     id: "controls.stop",
     method: "POST",
     path: "/api/v1/harnesses/{h}/controls/stop",

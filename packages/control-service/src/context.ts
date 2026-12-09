@@ -8,9 +8,12 @@ import type { ActorVerdict } from "./verdict";
 
 /**
  * Where the control plane runs: Home in a window (`server`), Home as the installed
- * service (`resident`), or the CLI acting on one harness (`direct`).
+ * service (`resident`), the CLI acting on one harness (`direct`), or the CLI acting
+ * through a remote Home's API (`client`). A `client` head is built by
+ * `wireClientControl`: it holds no executor, reconciler, recovery, job or ledger, and
+ * acts on no harness on its own computer, so the Home it names is the one that decides.
  */
-export type ControlMode = "server" | "resident" | "direct";
+export type ControlMode = "server" | "resident" | "direct" | "client";
 
 export type ControlCore = {
   readonly mode: ControlMode;
