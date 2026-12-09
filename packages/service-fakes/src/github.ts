@@ -76,6 +76,10 @@ export type FakeGitHub = FakeService & {
   ): string;
   /** What a pull request's `mergeable_state` reads as; `clean` for an open one by default. */
   setMergeableState(fullName: string, number: number, state: string): void;
+  /** The head SHA a pull request reports from now on, whatever its branch holds. */
+  setPullHead(fullName: string, number: number, sha: string): void;
+  /** Point a branch at a commit, as a force-push would. */
+  moveBranch(fullName: string, branch: string, sha: string): void;
   /** Add a check run on a commit, as an app would report it. */
   addCheckRun(
     fullName: string,
@@ -127,6 +131,15 @@ type Repo = {
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const notFound = (): Response =>
   jsonResponse(404, { message: "Not Found", documentation_url: "https://docs.github.com/rest" });
+
+/** One page of a list, as GitHub pages one: `per_page` rows (30 unless asked, at most 100). */
+function pageOf<T>(url: URL, rows: readonly T[]): T[] {
+  const asked = Number(url.searchParams.get("per_page") ?? "30");
+  const perPage = Number.isSafeInteger(asked) && asked > 0 ? Math.min(100, asked) : 30;
+  const at = Number(url.searchParams.get("page") ?? "1");
+  const page = Number.isSafeInteger(at) && at > 0 ? at : 1;
+  return rows.slice((page - 1) * perPage, page * perPage);
+}
 
 /** Split a CGI response into its headers and its body. */
 function parseCgi(bytes: Uint8Array): {
@@ -669,9 +682,16 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     }
     if (head === "commits" && second !== undefined && third === "status" && method === "GET") {
       const contexts = repo.statuses.get(second) ?? [];
+      const states = contexts.map((c) => String(c["state"]));
+      const state = states.some((s) => s === "failure" || s === "error")
+        ? "failure"
+        : states.length === 0 || states.some((s) => s === "pending")
+          ? "pending"
+          : "success";
       return jsonResponse(200, {
-        state: contexts.length === 0 ? "pending" : "success",
-        statuses: contexts,
+        state,
+        total_count: contexts.length,
+        statuses: pageOf(url, contexts),
       });
     }
     if (head === "branches" && second !== undefined && method === "GET") {
@@ -685,7 +705,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     }
     if (head === "commits" && second !== undefined && third === "check-runs" && method === "GET") {
       const rows = repo.checks.filter((check) => check["head_sha"] === second);
-      return jsonResponse(200, { total_count: rows.length, check_runs: rows });
+      return jsonResponse(200, { total_count: rows.length, check_runs: pageOf(url, rows) });
     }
     return notFound();
   };
@@ -823,6 +843,18 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       const pull = repos.get(fullName)?.pulls.get(number);
       if (pull === undefined) throw new Error(`no pull ${fullName}#${number}`);
       pull["mergeable_state"] = state;
+    },
+    setPullHead: (fullName, number, sha) => {
+      const pull = repos.get(fullName)?.pulls.get(number);
+      if (pull === undefined) throw new Error(`no pull ${fullName}#${number}`);
+      pull["head"] = { ...(pull["head"] as Json), sha };
+    },
+    moveBranch: (fullName, branch, sha) => {
+      const repo = repos.get(fullName);
+      if (repo === undefined) throw new Error(`no repository ${fullName}`);
+      if (bareGit(repo, ["update-ref", `refs/heads/${branch}`, sha]) === undefined) {
+        throw new Error(`${branch} could not be moved`);
+      }
     },
     addCheckRun: (fullName, sha, run) => {
       const repo = repos.get(fullName);

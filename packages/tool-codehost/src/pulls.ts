@@ -408,6 +408,9 @@ export type PullFile = {
 /** The most files read from one pull request; past it the list is not complete. */
 export const PULL_FILES_MAX = 3000;
 
+/** The most pages read from one list of a commit's checks; past it the read is not complete. */
+export const COMMIT_CHECKS_PAGES_MAX = 10;
+
 /**
  * The files a pull request changes, page by page, at most {@link PULL_FILES_MAX}.
  * `complete: false` when there were more, so a caller that needs every path treats the
@@ -467,45 +470,97 @@ const named = (name: string | undefined): { readonly name?: string } =>
 
 /**
  * Every check on a commit: its check runs (a finished one by its conclusion, uppercased;
- * a queued or running one as `PENDING`) and its combined status's contexts (by state,
- * uppercased). A rollup reads them fail-closed.
+ * a queued or running one as `PENDING`), its combined status's contexts (by state,
+ * uppercased) and, when the commit has any status, the combined state itself, so a
+ * failure there fails the rollup. Both lists are read page by page until their
+ * `total_count` is reached. A read that does not reach it (a short page, a missing or
+ * malformed `total_count`, or more than {@link COMMIT_CHECKS_PAGES_MAX} pages) answers
+ * `complete: false` and carries one more `PENDING` check, so a rollup of the list is
+ * pending at best and never a success. A rollup reads them fail-closed.
  */
 export async function commitChecks(
   c: CallCtx,
   repo: RepoName,
   sha: string,
-): Promise<{ readonly ok: true; readonly checks: readonly CommitCheck[] } | PullFailure> {
+): Promise<
+  | { readonly ok: true; readonly checks: readonly CommitCheck[]; readonly complete: boolean }
+  | PullFailure
+> {
   if (!SHA_TEXT_RE.test(sha)) {
     return { ok: false, status: 0, message: "reading checks: the commit is not a full SHA" };
   }
   const checks: CommitCheck[] = [];
-  const runs = await apiRequest(c, {
-    method: "GET",
-    path: `${repoPathOf(repo)}/commits/${sha}/check-runs`,
-    query: { per_page: 100 },
-  });
-  if (!runs.ok) return failure(runs, "reading the check runs");
-  const list = rec(runs.json)?.["check_runs"];
-  for (const raw of Array.isArray(list) ? list : []) {
-    const r = rec(raw);
-    const status = str(r, "status");
-    const conclusion = str(r, "conclusion");
-    const name = named(str(r, "name"));
-    if (status === "completed" && conclusion !== undefined) {
-      checks.push({ conclusion: conclusion.toUpperCase(), ...name });
-    } else checks.push({ state: "PENDING", ...name });
+  /** One list, every page of it: whether it reached its `total_count`, and its first page. */
+  const readAll = async (
+    path: string,
+    key: string,
+    what: string,
+    each: (raw: unknown) => void,
+    absentIsEmpty: boolean,
+  ): Promise<{ readonly complete: boolean; readonly first?: Rec } | PullFailure> => {
+    let read = 0;
+    let first: Rec | undefined;
+    for (let page = 1; page <= COMMIT_CHECKS_PAGES_MAX; page += 1) {
+      const res = await apiRequest(c, { method: "GET", path, query: { per_page: 100, page } });
+      if (!res.ok) {
+        if (absentIsEmpty && page === 1 && res.status === 404) return { complete: true };
+        return failure(res, what);
+      }
+      const body = rec(res.json);
+      if (page === 1) first = body;
+      const raw = body?.["total_count"];
+      const total =
+        typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : undefined;
+      const list = body?.[key];
+      const rows = Array.isArray(list) ? list : [];
+      for (const row of rows) each(row);
+      read += rows.length;
+      if (total === undefined) return { complete: false, ...(first ? { first } : {}) };
+      if (read >= total) return { complete: true, ...(first ? { first } : {}) };
+      if (rows.length < 100) return { complete: false, ...(first ? { first } : {}) };
+    }
+    return { complete: false, ...(first ? { first } : {}) };
+  };
+  const base = `${repoPathOf(repo)}/commits/${sha}`;
+  const runs = await readAll(
+    `${base}/check-runs`,
+    "check_runs",
+    "reading the check runs",
+    (raw) => {
+      const r = rec(raw);
+      const status = str(r, "status");
+      const conclusion = str(r, "conclusion");
+      const name = named(str(r, "name"));
+      if (status === "completed" && conclusion !== undefined) {
+        checks.push({ conclusion: conclusion.toUpperCase(), ...name });
+      } else checks.push({ state: "PENDING", ...name });
+    },
+    false,
+  );
+  if ("ok" in runs) return runs;
+  const statuses = await readAll(
+    `${base}/status`,
+    "statuses",
+    "reading the statuses",
+    (raw) => {
+      const state = str(rec(raw), "state");
+      checks.push({
+        state: (state ?? "PENDING").toUpperCase(),
+        ...named(str(rec(raw), "context")),
+      });
+    },
+    true,
+  );
+  if ("ok" in statuses) return statuses;
+  // The combined state holds for every context, read or not. A commit with no status at
+  // all reads `pending` there, so it counts only when the commit has one.
+  const count = statuses.first?.["total_count"];
+  if (typeof count === "number" && count > 0) {
+    checks.push({ state: (str(statuses.first, "state") ?? "PENDING").toUpperCase() });
   }
-  const statuses = await apiRequest(c, {
-    method: "GET",
-    path: `${repoPathOf(repo)}/commits/${sha}/status`,
-  });
-  if (!statuses.ok && statuses.status !== 404) return failure(statuses, "reading the statuses");
-  const contexts = statuses.ok ? rec(statuses.json)?.["statuses"] : undefined;
-  for (const raw of Array.isArray(contexts) ? contexts : []) {
-    const state = str(rec(raw), "state");
-    checks.push({ state: (state ?? "PENDING").toUpperCase(), ...named(str(rec(raw), "context")) });
-  }
-  return { ok: true, checks };
+  const complete = runs.complete && statuses.complete;
+  if (!complete) checks.push({ state: "PENDING" });
+  return { ok: true, checks, complete };
 }
 
 /** The SHA a branch points at now: `GET <repo>/branches/<branch>`. */

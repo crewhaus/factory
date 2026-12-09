@@ -21,8 +21,9 @@ import {
 } from "@crewhaus/control-records";
 import type { ApproverRead } from "@crewhaus/control-records";
 import { foldReadOnly } from "@crewhaus/session-store";
-import { readWorkspaces } from "@crewhaus/tool-work/work-items";
+import { readOutcomes, readWorkspaces } from "@crewhaus/tool-work/work-items";
 import { writeBindings } from "../../tool-work/src/workspace/bindings";
+import { appendOutcome } from "../../tool-work/src/workspace/records";
 // The tool-work package's own test set-up: a harness and a fake host with a real git half.
 import {
   type Bench,
@@ -30,6 +31,7 @@ import {
   REPO,
   TOKEN_VARIABLE,
   bench,
+  fetchIntoClone,
   hostRunner,
 } from "../../tool-work/src/workspace/test-helpers";
 import { AREA_RUNTIMES } from "./areas";
@@ -779,6 +781,130 @@ describe("a regression rolls the merge back", () => {
     },
     SLOW,
   );
+
+  const posts = (t: Steward) =>
+    t.b.fake.requests().filter((r) => r.startsWith("POST ") && r.endsWith("/pulls"));
+  const runs = (n: number, conclusion: string) =>
+    Array.from({ length: n }, (_, i) => ({ status: "completed", conclusion, name: `run ${i}` }));
+
+  test(
+    "a watch reverts only the commit the host merged the pull request at",
+    async () => {
+      const t = await steward();
+      const rule = ruleOf(await enable(t));
+      await t.raise();
+      const [row] = mergeRows(t.b.dir);
+      if (row === undefined) throw new Error("no decision");
+      const resolved = await t.r.service.decisions.resolveDelegated({
+        harnessDir: t.b.dir,
+        ref: row.id,
+        delegation: { rule, revision: 1 },
+        appliedBy: "sys:scheduler",
+      });
+      expect(resolved.outcome).toBe("decided");
+      // A finished merge whose receipt names the pull request's head as the merge commit.
+      const cmd = mintId("cmd");
+      plantReceipt(commandsLedgerOf(t.b.dir), {
+        id: cmd,
+        kind: "work.merge",
+        target: `${HRN}/decision/${row.id}`,
+        actor: "sys:executor",
+        via: "system",
+        state: "succeeded",
+        startedAt: new Date(Date.now() - 60_000).toISOString(),
+        authority: { kind: "delegation", rule, revision: 1 },
+        retry: { retryable: true, safety: "reconcile-first" },
+        effects: [
+          { kind: "work.merge", ref: `${HRN}/work/${t.wi}`, status: "done", observed: t.head },
+        ],
+      } as never);
+      const plan = { kind: "revert", binding: "app", pr: t.pr, base: "main", method: "squash" };
+      for (const event of ["planned", "decided"] as const) {
+        await appendDelegationLog(t.b.dir, {
+          v: 1,
+          at: new Date().toISOString(),
+          event,
+          rule,
+          revision: 1,
+          decision: row.id,
+          subject: row.subject,
+          ...(event === "planned" ? { plan } : { cmd }),
+          appliedBy: "sys:scheduler",
+        });
+      }
+      const merged = await fetch(`${t.b.fake.url}/repos/${REPO}/pulls/${t.pr}/merge`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${t.b.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ sha: t.head, merge_method: "squash" }),
+      });
+      expect(merged.status).toBe(200);
+      await apply(t);
+      const lines = readDelegationLog(t.b.dir);
+      const evs = lines.state === "present" ? lines.lines.map((l) => [l.event, l.cmd]) : [];
+      expect(evs.filter(([e]) => e === "watch-started")).toEqual([["watch-started", cmd]]);
+      const opened = posts(t).length;
+      expect(merges(t)).toHaveLength(1);
+      t.b.fake.addCheckRun(REPO, t.head, { status: "completed", conclusion: "failure" });
+      expect(await apply(t)).toMatchObject({ rollbackFailed: 1 });
+      expect(posts(t)).toHaveLength(opened);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a rollback uses a revert branch only when it holds exactly the revert on the base's tip",
+    async () => {
+      const t = await steward();
+      const { mergeSha } = await mergedUnderRule(t);
+      const branch = `crewhaus/revert-${mergeSha.slice(0, 10)}`;
+      t.b.fake.writeOnBranch(REPO, branch, { "README.md": "# Another\n" }, "Extra", "main");
+      t.b.fake.writeOnBranch(REPO, branch, { "src/dates.ts": "export const parse = 1;\n" }, "Undo");
+      await fetchIntoClone(t.b, branch);
+      const opened = posts(t).length;
+      t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+      expect(await apply(t)).toMatchObject({ rollbackFailed: 1 });
+      expect(posts(t)).toHaveLength(opened);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert merges only once every check on its head is read: the 101st fails it",
+    async () => {
+      const t = await steward();
+      const { mergeSha } = await mergedUnderRule(t);
+      t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+      let fired = false;
+      t.hooks.onSleep = () => {
+        if (fired) return;
+        fired = true;
+        const head = (t.b.fake.pullOf(REPO, t.pr + 1)?.["head"] as { sha: string }).sha;
+        for (const run of [...runs(100, "success"), ...runs(1, "failure")]) {
+          t.b.fake.addCheckRun(REPO, head, run);
+        }
+      };
+      expect(await apply(t)).toMatchObject({ rollbackFailed: 1 });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "the watch reads every check on the merge commit: the 101st failing is a regression",
+    async () => {
+      const t = await steward();
+      const { mergeSha } = await mergedUnderRule(t);
+      for (const run of [...runs(100, "success"), ...runs(1, "failure")]) {
+        t.b.fake.addCheckRun(REPO, mergeSha, run);
+      }
+      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ title: `Revert #${t.pr}` });
+    },
+    SLOW,
+  );
 });
 
 describe("no agent tool merges", () => {
@@ -1068,6 +1194,133 @@ describe("a person's revert", () => {
       expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
       expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
       // Only the person's own merge on the host: the revert was never merged.
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a person's revert reverts the commit the host merged the pull request at",
+    async () => {
+      const t = await steward();
+      await mergedOnHost(t);
+      const mergeSha = t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string;
+      // A record that names the pull request's head as its merge commit.
+      await appendOutcome(
+        t.b.dir,
+        {
+          v: 1,
+          at: new Date().toISOString(),
+          id: t.wi,
+          pr: t.pr,
+          state: "merged",
+          mergeSha: t.head,
+          by: "sys:runtime",
+        },
+        () => false,
+        () => undefined,
+      );
+      expect(readOutcomes(t.b.dir).get(t.wi)).toMatchObject({ state: "merged", mergeSha: t.head });
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      const pull = t.b.fake.pullOf(REPO, t.pr + 1) as { head: { ref: string } };
+      expect(pull.head.ref).toBe(`crewhaus/revert-${mergeSha.slice(0, 10)}`);
+      expect(t.b.fake.branchSha(REPO, `crewhaus/revert-${t.head.slice(0, 10)}`)).toBeUndefined();
+    },
+    SLOW,
+  );
+
+  test(
+    "a person's revert is opened only for a merge commit on the base's tip",
+    async () => {
+      const t = await steward();
+      // The same change, made on the base apart from the pull request.
+      const same = t.b.fake.writeOnBranch(
+        REPO,
+        "rewrite",
+        { "src/dates.ts": "export const parse = 2;\n" },
+        "Same change",
+        "main",
+      );
+      await mergedOnHost(t);
+      await fetchIntoClone(t.b, "main");
+      t.b.fake.moveBranch(REPO, "main", same);
+      const opened = posts(t).length;
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(posts(t)).toHaveLength(opened);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is merged only at the head it was opened at",
+    async () => {
+      const t = await steward();
+      await mergedOnHost(t);
+      let fired = false;
+      t.hooks.onSleep = () => {
+        if (fired) return;
+        fired = true;
+        const branch = (t.b.fake.pullOf(REPO, t.pr + 1)?.["head"] as { ref: string }).ref;
+        const moved = t.b.fake.writeOnBranch(REPO, branch, { "NOTES.md": "later\n" }, "Later");
+        t.b.fake.addCheckRun(REPO, moved, { status: "completed", conclusion: "success" });
+      };
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
+      // Only the person's own merge on the host: no merge was asked for the revert.
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is merged only while its pull request targets the binding's base",
+    async () => {
+      const t = await steward();
+      await mergedOnHost(t);
+      const green = t.hooks.onSleep;
+      let fired = false;
+      t.hooks.onSleep = () => {
+        green?.();
+        if (fired) return;
+        fired = true;
+        // Someone points the revert's pull request at another branch.
+        const pull = t.b.fake.pullOf(REPO, t.pr + 1) as { base: { ref: string } };
+        pull.base.ref = "release";
+        expect((t.b.fake.pullOf(REPO, t.pr + 1) as { base: { ref: string } }).base.ref).toBe(
+          "release",
+        );
+      };
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
+      // Only the person's own merge on the host: no merge was asked for the revert.
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is merged only while its pull request is open",
+    async () => {
+      const t = await steward();
+      await mergedOnHost(t);
+      const green = t.hooks.onSleep;
+      let fired = false;
+      t.hooks.onSleep = () => {
+        green?.();
+        if (fired) return;
+        fired = true;
+        // Closed on the host, though the host still calls it clean.
+        t.b.fake.closePull(REPO, t.pr + 1);
+        t.b.fake.setMergeableState(REPO, t.pr + 1, "clean");
+      };
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false, state: "closed" });
       expect(merges(t)).toHaveLength(1);
     },
     SLOW,
