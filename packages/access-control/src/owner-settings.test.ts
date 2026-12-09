@@ -134,3 +134,31 @@ describe("writeOwnerBlock", () => {
     expect(() => writeOwnerBlock(dir, "access", {})).toThrow(/not a JSON object/);
   });
 });
+
+describe("the ingress block", () => {
+  test("an https public address and a port are read; anything else is refused with a warning", () => {
+    const good = tempDir();
+    writeFileSync(
+      join(good, SETTINGS_FILENAME),
+      JSON.stringify({ ingress: { publicUrl: "https://home.example.com/x", port: 8788 } }),
+    );
+    const read = readOwnerSettings(good);
+    expect(read.ok && read.settings.ingress).toEqual({
+      publicUrl: "https://home.example.com",
+      port: 8788,
+    });
+    for (const ingress of [
+      { publicUrl: "http://home.example.com", port: 8788 },
+      { publicUrl: "https://home.example.com", port: 0 },
+      { publicUrl: "https://home.example.com", port: 70000 },
+      { publicUrl: "https://u:p@home.example.com", port: 8788 },
+      { port: 8788 },
+    ]) {
+      const dir = tempDir();
+      writeFileSync(join(dir, SETTINGS_FILENAME), JSON.stringify({ ingress }));
+      const bad = readOwnerSettings(dir);
+      expect(bad.ok && bad.settings.ingress).toBeUndefined();
+      expect(bad.ok && bad.warnings.join("\n")).toContain("ingress");
+    }
+  });
+});

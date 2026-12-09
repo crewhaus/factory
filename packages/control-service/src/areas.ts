@@ -24,7 +24,7 @@ import { DELEGATION_RUNTIME } from "./areas/delegation";
 
 // import { INSPECTION_RUNTIME } from "./areas/inspection";
 
-// import { INTEGRATIONS_RUNTIME } from "./areas/integrations";
+import { INTEGRATIONS_RUNTIME } from "./areas/integrations";
 
 // import { KNOWLEDGE_RUNTIME } from "./areas/knowledge";
 
@@ -51,7 +51,7 @@ export const AREA_RUNTIMES: readonly AreaRuntime[] = [
 
   // INSPECTION_RUNTIME,
 
-  // INTEGRATIONS_RUNTIME,
+  INTEGRATIONS_RUNTIME,
 
   // KNOWLEDGE_RUNTIME,
 

@@ -20,12 +20,22 @@
 import { basename, dirname, join } from "node:path";
 import {
   CONNECTION_BINDING_RE as BINDING_NAME_RE,
+  CONNECTION_KINDS,
+  CONNECTION_KIND_ENTRY,
+  CONNECTION_MACHINE,
   CONNECTION_PROVIDERS,
   CONNECTION_SCOPES,
+  CONNECTION_STATES,
   type ConnectionCredentialRef,
+  type ConnectionKind,
   type ConnectionProvider,
   type ConnectionScope,
   type ConnectionState,
+  GITHUB_ACCESS,
+  GITHUB_ACCOUNTS,
+  GITHUB_PERMISSION_KEYS,
+  type GithubAccess,
+  type GithubAccount,
   isId,
   isStoredActor,
 } from "@crewhaus/control-contract";
@@ -45,6 +55,8 @@ export const CONNECTION_BINDING_RE = BINDING_NAME_RE;
 
 const CONNECTIONS_DIR = "connections";
 const SUBJECTS_FILE = join(CONNECTIONS_DIR, "subjects.json");
+const GRANTS_FILE = join(CONNECTIONS_DIR, "grants.json");
+const GRANTS_MAX_BYTES = 256 * 1024;
 const SUBJECT_KEY_FILE = join(CONNECTIONS_DIR, "keys", "subject.key");
 const SUBJECTS_MAX_BYTES = 512 * 1024;
 const BINDINGS_MAX_BYTES = 256 * 1024;
@@ -70,14 +82,45 @@ export function connectionsLedger(hangarRoot: string): Ledger {
   };
 }
 
-/** One connection log line. Every value is an id, a digest, a code or a time. */
+/** A GitHub permission an installation holds, or a binding's lease is narrowed to. */
+export type GithubPermissionLevel = "read" | "write";
+
+/** What a GitHub App line carries: GitHub's numbers and the owner's choices. Never a secret. */
+export type GithubAppFields = {
+  readonly appId?: number;
+  readonly accountId?: number;
+  readonly accountType?: GithubAccount;
+  readonly access?: GithubAccess;
+  readonly issuesWrite?: boolean;
+  /** Whether GitHub sends this app's events to Home's public address. */
+  readonly webhooks?: boolean;
+};
+
+/** What an installation line carries. */
+export type GithubInstallationFields = {
+  /** The app it is an installation of (`con_…`, a `github-app`). */
+  readonly app?: string;
+  readonly installationId?: number;
+  readonly selection?: "all" | "selected";
+  readonly permissions?: Readonly<Partial<Record<string, GithubPermissionLevel>>>;
+};
+
+/** What a repository line an installation backs carries. */
+export type InstalledRepositoryFields = {
+  /** The installation (`con_…`) that reaches it. */
+  readonly installation?: string;
+  /** GitHub's numeric id of the repository. */
+  readonly repoId?: number;
+};
+
+/** One connection log line. Every value is an id, a digest, a number, a code or a time. */
 export type ConnectionLine = {
   readonly v: 1;
   readonly at: string;
   readonly id: string;
   readonly event: "added" | "state" | "removed";
   readonly state: ConnectionState;
-  readonly kind: "repository";
+  readonly kind: ConnectionKind;
   readonly provider: ConnectionProvider;
   /** The stored actor that added it: `prn_…` or `local:#<digest>`. */
   readonly owner: string;
@@ -85,9 +128,11 @@ export type ConnectionLine = {
   readonly credentialRef?: ConnectionCredentialRef;
   /** A keyed digest of what it names, so two connections to one repository are found. */
   readonly subjectDigest: string;
-};
+} & GithubAppFields &
+  GithubInstallationFields &
+  InstalledRepositoryFields;
 
-const LINE_KEYS: ReadonlySet<string> = new Set([
+const COMMON_KEYS = [
   "v",
   "at",
   "id",
@@ -97,9 +142,33 @@ const LINE_KEYS: ReadonlySet<string> = new Set([
   "provider",
   "owner",
   "cmd",
-  "credentialRef",
   "subjectDigest",
-]);
+] as const;
+
+/** The keys a line of each kind may hold: no other key is written or read. */
+const LINE_KEYS: Readonly<Record<ConnectionKind, ReadonlySet<string>>> = {
+  repository: new Set([...COMMON_KEYS, "credentialRef", "installation", "repoId"]),
+  "github-app": new Set([
+    ...COMMON_KEYS,
+    "appId",
+    "accountId",
+    "accountType",
+    "access",
+    "issuesWrite",
+    "webhooks",
+  ]),
+  "github-installation": new Set([
+    ...COMMON_KEYS,
+    "app",
+    "installationId",
+    "accountId",
+    "selection",
+    "permissions",
+  ]),
+};
+
+const POSITIVE_ID = (value: unknown): boolean =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
 export type ConnectionWrite =
   | { readonly ok: true }
@@ -111,11 +180,23 @@ export type ConnectionWrite =
 
 function credentialRefProblem(ref: unknown): string | undefined {
   if (ref === undefined) return undefined;
-  const r = ref as Partial<ConnectionCredentialRef>;
-  if (typeof ref !== "object" || ref === null || r.kind !== "env") {
+  if (typeof ref !== "object" || ref === null) {
     return "a credential is named by the variable that holds it: {kind: env, name}";
   }
-  if (typeof r.name !== "string" || !ENV_NAME_RE.test(r.name)) {
+  const r = ref as Record<string, unknown>;
+  if (r["kind"] === "installation") {
+    if (typeof r["connection"] !== "string" || !isId("con", r["connection"])) {
+      return "an installation credential names its installation, con_…";
+    }
+    if (!POSITIVE_ID(r["repoId"])) return "an installation credential names its repository's id";
+    return Object.keys(ref).every((k) => k === "kind" || k === "connection" || k === "repoId")
+      ? undefined
+      : "an installation credential holds its kind, connection and repoId only";
+  }
+  if (r["kind"] !== "env") {
+    return "a credential is named by the variable that holds it: {kind: env, name}";
+  }
+  if (typeof r["name"] !== "string" || !ENV_NAME_RE.test(r["name"])) {
     return "a credential's variable is a name, written without a $";
   }
   return Object.keys(ref).every((k) => k === "kind" || k === "name")
@@ -123,23 +204,129 @@ function credentialRefProblem(ref: unknown): string | undefined {
     : "a credential reference holds its kind and name only";
 }
 
+/** Why a line's own fields are not its kind's, or `undefined`. */
+function kindFieldsProblem(line: ConnectionLine): string | undefined {
+  if (line.kind === "github-app") {
+    if (line.provider !== "github") return "a GitHub App is on github";
+    if (line.appId !== undefined && !POSITIVE_ID(line.appId))
+      return "an app's id is GitHub's number";
+    if (line.accountId !== undefined && !POSITIVE_ID(line.accountId))
+      return "an account's id is GitHub's number";
+    if (
+      line.accountType !== undefined &&
+      !(GITHUB_ACCOUNTS as readonly string[]).includes(line.accountType)
+    ) {
+      return "an app is a personal account's or an organization's";
+    }
+    if (!(GITHUB_ACCESS as readonly unknown[]).includes(line.access))
+      return "an app says what harnesses may do";
+    if (typeof line.issuesWrite !== "boolean")
+      return "an app says whether harnesses comment on issues";
+    if (typeof line.webhooks !== "boolean") return "an app says whether GitHub sends it events";
+    // A created app knows its number.
+    if (
+      line.state !== "creating" &&
+      line.state !== "failed" &&
+      line.state !== "removed" &&
+      line.appId === undefined
+    ) {
+      return "a created app names GitHub's number for it";
+    }
+    return undefined;
+  }
+  if (line.kind === "github-installation") {
+    if (line.provider !== "github") return "an installation is on github";
+    if (typeof line.app !== "string" || !isId("con", line.app))
+      return "an installation names its app, con_…";
+    // A requested installation waits for an owner's approval before GitHub numbers it.
+    const unnumbered =
+      line.state === "pending" || line.state === "waiting" || line.state === "removed";
+    if (!(unnumbered && line.installationId === undefined) && !POSITIVE_ID(line.installationId)) {
+      return "an installation's id is GitHub's number";
+    }
+    if (line.accountId !== undefined && !POSITIVE_ID(line.accountId))
+      return "an account's id is GitHub's number";
+    if (line.selection !== "all" && line.selection !== "selected") {
+      return "an installation reaches all of an account's repositories or selected ones";
+    }
+    const permissions = line.permissions;
+    if (typeof permissions !== "object" || permissions === null || Array.isArray(permissions)) {
+      return "an installation lists its permissions";
+    }
+    for (const [key, level] of Object.entries(permissions)) {
+      if (
+        !(GITHUB_PERMISSION_KEYS as readonly string[]).includes(key) ||
+        (level !== "read" && level !== "write")
+      ) {
+        return "an installation's permissions are GitHub's keys, read or write";
+      }
+    }
+    return undefined;
+  }
+  if (line.installation !== undefined || line.repoId !== undefined) {
+    if (line.provider !== "github")
+      return "only a hosted repository is reached through an installation";
+    if (typeof line.installation !== "string" || !isId("con", line.installation)) {
+      return "a repository an installation reaches names it, con_…";
+    }
+    if (!POSITIVE_ID(line.repoId))
+      return "a repository an installation reaches names GitHub's id for it";
+    const ref = line.credentialRef;
+    if (
+      ref !== undefined &&
+      (ref.kind !== "installation" ||
+        ref.connection !== line.installation ||
+        ref.repoId !== line.repoId)
+    ) {
+      return "a repository an installation reaches is credentialed by that installation";
+    }
+  }
+  return undefined;
+}
+
 /** Why a line is not one the log takes, or `undefined`.  *
  * First consumer: {@link appendConnection}.
  */
 export function connectionLineProblem(line: ConnectionLine): string | undefined {
-  const stray = Object.keys(line).filter((key) => !LINE_KEYS.has(key));
+  if (!(CONNECTION_KINDS as readonly string[]).includes(line.kind)) {
+    return "a connection is a repository's, a GitHub App's or an installation's";
+  }
+  const keys = LINE_KEYS[line.kind];
+  const stray = Object.keys(line).filter((key) => !keys.has(key));
   if (stray.length > 0) return `a connection line has keys outside the set: ${stray.join(", ")}`;
   if (line.v !== 1 || Number.isNaN(Date.parse(line.at))) return "a connection line is v1, timed";
   if (!isId("con", line.id)) return "a connection is named con_ and a ULID";
   if (!["added", "state", "removed"].includes(line.event)) return "unknown connection event";
-  if (line.kind !== "repository") return "a connection is a repository's";
+  if (!(CONNECTION_STATES as readonly string[]).includes(line.state))
+    return "unknown connection state";
   if (!(CONNECTION_PROVIDERS as readonly string[]).includes(line.provider)) {
     return "a repository is on github or a local folder";
   }
   if (!isStoredActor(line.owner)) return "a connection's owner is a stored actor";
   if (line.cmd !== undefined && !isId("cmd", line.cmd)) return "a receipt is named cmd_…";
   if (!/^[0-9a-f]{64}$/.test(line.subjectDigest)) return "a subject is kept as its digest";
-  return credentialRefProblem(line.credentialRef);
+  return credentialRefProblem(line.credentialRef) ?? kindFieldsProblem(line);
+}
+
+/**
+ * Whether the machine takes `to` after `from` for a connection of `kind`: a first line is
+ * `added` in its kind's entry state, and a later one a listed move of the same kind.
+ */
+function allowedLine(
+  current: { readonly state: string; readonly kind: unknown } | undefined,
+  line: ConnectionLine,
+): boolean {
+  if (current === undefined) {
+    return line.event === "added" && line.state === CONNECTION_KIND_ENTRY[line.kind];
+  }
+  if (line.event === "added") return false;
+  // A record with no kind is a repository's: the log held only those before kinds existed.
+  const kind = typeof current.kind === "string" ? current.kind : "repository";
+  if (kind !== line.kind) return false;
+  const moves = (CONNECTION_MACHINE.transitions as Readonly<Record<string, readonly string[]>>)[
+    current.state
+  ];
+  return moves?.includes(line.state) ?? false;
 }
 
 /**
@@ -161,17 +348,17 @@ export async function appendConnection(
       (lockedAppend): { readonly done: ConnectionWrite } => {
         const fold = foldStates(ledger);
         if (!fold.ok) return { done: { ok: false, code: "unavailable", reason: fold.reason } };
-        const current = fold.objects.get(line.id)?.state;
-        const allowed =
-          current === undefined
-            ? line.event === "added" && line.state === "pending"
-            : line.event !== "added" && legalMove(current, line.state);
-        if (!allowed) {
+        const object = fold.objects.get(line.id);
+        const current =
+          object === undefined
+            ? undefined
+            : { state: object.state ?? "", kind: object.record["kind"] };
+        if (!allowedLine(current, line)) {
           return {
             done: {
               ok: false,
               code: "conflict",
-              reason: `A connection that is ${current ?? "not there"} cannot be ${line.state}.`,
+              reason: `A connection that is ${current?.state ?? "not there"} cannot be ${line.state}.`,
             },
           };
         }
@@ -191,19 +378,10 @@ export async function appendConnection(
   }
 }
 
-function legalMove(from: string, to: string): boolean {
-  const moves: Readonly<Record<string, readonly string[]>> = {
-    pending: ["connected", "unreachable", "removed"],
-    connected: ["connected", "unreachable", "removed"],
-    unreachable: ["connected", "unreachable", "removed"],
-    removed: [],
-  };
-  return moves[from]?.includes(to) ?? false;
-}
-
 /** A connection as the log says it is. */
 export type ConnectionRecord = {
   readonly id: string;
+  readonly kind: ConnectionKind;
   readonly state: ConnectionState;
   readonly provider: ConnectionProvider;
   readonly owner: string;
@@ -211,7 +389,53 @@ export type ConnectionRecord = {
   readonly subjectDigest: string;
   /** The newest applied line's time. */
   readonly at: string;
+} & GithubAppFields &
+  GithubInstallationFields &
+  InstalledRepositoryFields;
+
+/** The fields a kind's line repeats, from the record, for a move written whole. */
+const KIND_FIELDS: Readonly<Record<ConnectionKind, readonly string[]>> = {
+  repository: ["credentialRef", "installation", "repoId"],
+  "github-app": ["appId", "accountId", "accountType", "access", "issuesWrite", "webhooks"],
+  "github-installation": ["app", "installationId", "accountId", "selection", "permissions"],
 };
+
+/**
+ * The line that moves `record` to `state`: every field the record holds, repeated, with
+ * `patch` over it (a field the move learns, an app's number say).
+ *
+ * First consumers: control-service's connection commands and `@crewhaus/github-app`.
+ */
+export function connectionLineFrom(
+  record: ConnectionRecord,
+  move: {
+    readonly event: "state" | "removed";
+    readonly state: ConnectionState;
+    readonly at: string;
+    readonly cmd?: string;
+    readonly patch?: GithubAppFields & GithubInstallationFields & InstalledRepositoryFields;
+  },
+): ConnectionLine {
+  const kept: Record<string, unknown> = {};
+  for (const field of KIND_FIELDS[record.kind]) {
+    const value = (record as Record<string, unknown>)[field];
+    if (value !== undefined) kept[field] = value;
+  }
+  return {
+    v: 1,
+    at: move.at,
+    id: record.id,
+    event: move.event,
+    state: move.state,
+    kind: record.kind,
+    provider: record.provider,
+    owner: record.owner,
+    ...(move.cmd !== undefined ? { cmd: move.cmd } : {}),
+    subjectDigest: record.subjectDigest,
+    ...kept,
+    ...(move.patch ?? {}),
+  } as ConnectionLine;
+}
 
 export type ConnectionsFold =
   | {
@@ -231,8 +455,12 @@ function recordOf(
   row: Readonly<Record<string, unknown>>,
 ): ConnectionRecord | undefined {
   const { state, provider, owner, credentialRef, subjectDigest, at } = row;
+  // A line written before kinds existed is a repository's.
+  const kind = row["kind"] === undefined ? "repository" : row["kind"];
   if (
     typeof state !== "string" ||
+    typeof kind !== "string" ||
+    !(CONNECTION_KINDS as readonly string[]).includes(kind) ||
     typeof provider !== "string" ||
     !(CONNECTION_PROVIDERS as readonly string[]).includes(provider) ||
     typeof owner !== "string" ||
@@ -242,8 +470,14 @@ function recordOf(
   ) {
     return undefined;
   }
+  const kept: Record<string, unknown> = {};
+  for (const field of KIND_FIELDS[kind as ConnectionKind]) {
+    if (field === "credentialRef") continue;
+    if (row[field] !== undefined) kept[field] = row[field];
+  }
   return {
     id,
+    kind: kind as ConnectionKind,
     state: state as ConnectionState,
     provider: provider as ConnectionProvider,
     owner,
@@ -252,7 +486,8 @@ function recordOf(
       : {}),
     subjectDigest,
     at,
-  };
+    ...kept,
+  } as ConnectionRecord;
 }
 
 /**
@@ -264,8 +499,14 @@ function recordOf(
  */
 export function foldConnections(
   hangarRoot: string,
-  options: { readonly cap?: number; readonly withRemoved?: boolean } = {},
+  options: {
+    readonly cap?: number;
+    readonly withRemoved?: boolean;
+    /** The kinds answered; repositories only by default. */
+    readonly kinds?: readonly ConnectionKind[];
+  } = {},
 ): ConnectionsFold {
+  const kinds = options.kinds ?? ["repository"];
   const fold: FoldAnswer = foldStates(connectionsLedger(hangarRoot));
   if (!fold.ok) return { ok: false, reason: fold.reason };
   const all: ConnectionRecord[] = [];
@@ -276,6 +517,7 @@ export function foldConnections(
       anomalies += 1;
       continue;
     }
+    if (!kinds.includes(record.kind)) continue;
     if (record.state === "removed" && options.withRemoved !== true) continue;
     all.push(record);
   }
@@ -293,10 +535,16 @@ export function foldConnections(
 
 /** One connection's subject: what it names. */
 export type ConnectionSubject = {
-  /** `owner/name`, or the folder's own name. */
+  /** `owner/name`, or the folder's own name; an app's name; an installation's account. */
   readonly label: string;
   readonly repo?: string;
   readonly path?: string;
+  /** The GitHub server it is on (`github.com`, or an Enterprise Server's host). */
+  readonly host?: string;
+  /** An app's slug on GitHub. */
+  readonly slug?: string;
+  /** The account's login on GitHub. */
+  readonly login?: string;
 };
 
 export type SubjectsRead =
@@ -310,14 +558,18 @@ export type SubjectsRead =
 
 function subjectOf(raw: unknown): ConnectionSubject | undefined {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-  const { label, repo, path } = raw as Record<string, unknown>;
+  const { label, repo, path, host, slug, login } = raw as Record<string, unknown>;
   if (typeof label !== "string") return undefined;
-  if (repo !== undefined && typeof repo !== "string") return undefined;
-  if (path !== undefined && typeof path !== "string") return undefined;
+  for (const value of [repo, path, host, slug, login]) {
+    if (value !== undefined && typeof value !== "string") return undefined;
+  }
   return {
     label,
     ...(typeof repo === "string" ? { repo } : {}),
     ...(typeof path === "string" ? { path } : {}),
+    ...(typeof host === "string" ? { host } : {}),
+    ...(typeof slug === "string" ? { slug } : {}),
+    ...(typeof login === "string" ? { login } : {}),
   };
 }
 
@@ -424,6 +676,157 @@ export async function writeSubjects(
   } catch (err) {
     return { ok: false, code: "unavailable", reason: (err as Error).message };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Use-grants
+// ---------------------------------------------------------------------------
+
+/** `connections/grants.json`: who, besides its owner, may bind each connection. Ids only. */
+export type ConnectionGrantsRead =
+  | { readonly state: "absent" }
+  | {
+      readonly state: "present";
+      readonly rev: number;
+      readonly grants: Readonly<Record<string, readonly string[]>>;
+    }
+  | { readonly state: "unreadable"; readonly reason: string };
+
+/**
+ * The use-grants, read whole. Creates nothing.
+ *
+ * First consumer: control-service's `connections.bind`, `connections.grant` and
+ * `connections.ungrant`.
+ */
+export function readConnectionGrants(hangarRoot: string): ConnectionGrantsRead {
+  const read = readWholeRecord(hangarRoot, GRANTS_FILE, GRANTS_MAX_BYTES);
+  if (read.state !== "body") return read;
+  const { v, rev, grants } = read.body;
+  if (
+    v !== 1 ||
+    !Number.isSafeInteger(rev) ||
+    (rev as number) < 1 ||
+    typeof grants !== "object" ||
+    grants === null ||
+    Array.isArray(grants)
+  ) {
+    return { state: "unreadable", reason: `${GRANTS_FILE} is not a grants record` };
+  }
+  const out: Record<string, readonly string[]> = {};
+  for (const [con, members] of Object.entries(grants as Record<string, unknown>)) {
+    if (
+      !isId("con", con) ||
+      !Array.isArray(members) ||
+      !members.every((m) => typeof m === "string" && isId("prn", m))
+    ) {
+      return { state: "unreadable", reason: `${GRANTS_FILE} holds an entry it cannot read` };
+    }
+    out[con] = members as string[];
+  }
+  return { state: "present", rev: rev as number, grants: out };
+}
+
+/**
+ * Whether `member` holds a use-grant on `con`. An unreadable file grants nothing.
+ *
+ * First consumer: control-service's bind, which accepts a grant holder.
+ */
+export function holdsConnectionGrant(hangarRoot: string, con: string, member: string): boolean {
+  const read = readConnectionGrants(hangarRoot);
+  return read.state === "present" && (read.grants[con] ?? []).includes(member);
+}
+
+/**
+ * Grant or take back one member's use of one connection, under the log's lock, when the
+ * file is still at `expectedRev` (0 for none yet). A stale `expectedRev` answers the
+ * current one and writes nothing; an unreadable file is never written. Ids only, `0600`.
+ *
+ * First consumers: control-service's `connections.grant` and `connections.ungrant`.
+ */
+export async function writeConnectionGrants(
+  hangarRoot: string,
+  change: { readonly con: string; readonly member: string; readonly granted: boolean },
+  expectedRev: number,
+): Promise<SubjectsWrite> {
+  if (!isId("con", change.con) || !isId("prn", change.member)) {
+    return { ok: false, code: "unavailable", reason: "a grant names con_… and prn_…" };
+  }
+  try {
+    const answer = await withLedgerLock(
+      connectionsLedger(hangarRoot),
+      (): { readonly done: SubjectsWrite } => {
+        const read = readConnectionGrants(hangarRoot);
+        if (read.state === "unreadable") {
+          return {
+            done: {
+              ok: false,
+              code: "unavailable",
+              reason: `${read.reason}; it was left as it is: repair or remove it by hand`,
+            },
+          };
+        }
+        const rev = read.state === "present" ? read.rev : 0;
+        if (rev !== expectedRev) {
+          return {
+            done: {
+              ok: false,
+              code: "conflict",
+              current: rev,
+              reason: "The grants changed since they were read.",
+            },
+          };
+        }
+        const grants: Record<string, readonly string[]> = {
+          ...(read.state === "present" ? read.grants : {}),
+        };
+        const members = new Set(grants[change.con] ?? []);
+        if (change.granted) members.add(change.member);
+        else members.delete(change.member);
+        if (members.size === 0) Reflect.deleteProperty(grants, change.con);
+        else grants[change.con] = [...members].sort();
+        const next = rev + 1;
+        const written = writeFileSafe(
+          hangarRoot,
+          GRANTS_FILE,
+          `${JSON.stringify({ v: 1, rev: next, grants }, null, 2)}\n`,
+          { overwrite: true, mode: 0o600 },
+        );
+        return {
+          done: written.ok
+            ? { ok: true, rev: next }
+            : { ok: false, code: "unavailable", reason: written.reason },
+        };
+      },
+    );
+    return "done" in answer
+      ? answer.done
+      : { ok: false, code: "unavailable", reason: answer.reason };
+  } catch (err) {
+    return { ok: false, code: "unavailable", reason: (err as Error).message };
+  }
+}
+
+/**
+ * Where a connection stands in Home's log: `live` (any state but removed), `removed`,
+ * `unknown` (the log never held it) or `unreadable` (the log cannot be folded). Reads only.
+ *
+ * First consumers: tool-work's credential choice, tool-project's sync and discovery, and
+ * control-service's connection commands.
+ */
+export function connectionStanding(
+  hangarRoot: string,
+  con: string,
+): "live" | "removed" | "unknown" | "unreadable" {
+  if (!isId("con", con)) return "unknown";
+  const fold = foldConnections(hangarRoot, {
+    cap: Number.MAX_SAFE_INTEGER,
+    withRemoved: true,
+    kinds: CONNECTION_KINDS,
+  });
+  if (!fold.ok) return "unreadable";
+  const found = fold.connections.find((c) => c.id === con);
+  if (found === undefined) return "unknown";
+  return found.state === "removed" ? "removed" : "live";
 }
 
 /**

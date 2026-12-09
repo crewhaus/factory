@@ -1299,8 +1299,12 @@ async function linkSubject(
   ctx: AccessContext,
   actor: AccessActor,
   input: LinkInput,
+  self?: { readonly verifiedVia: "github" },
 ): Promise<Done<LinkResult> | Refusal> {
   const provider = parseLinkSubject(input.subject);
+  if (self !== undefined && provider !== "github") {
+    return refusal("invalid", "A self-link GitHub verified is github:<numeric id>.");
+  }
   if (provider === null || provider === "local") {
     return refusal(
       "invalid",
@@ -1323,14 +1327,19 @@ async function linkSubject(
         return refusal("conflict", `${input.subject} is already linked to ${name}.`);
       }
       const subjects = withNamesOf(snapshot.subjects);
-      const member = memberFor(state, input.member, input.create === true, subjects);
+      const member = memberFor(
+        state,
+        self !== undefined ? actor.principal : input.member,
+        self === undefined && input.create === true,
+        subjects,
+      );
       if (isRefusal(member)) return member;
       const row: LinkRow = {
         id: mintId("lnk"),
         principal: member.row.id,
         provider,
         subjectRef,
-        verifiedVia: "owner",
+        verifiedVia: self?.verifiedVia ?? "owner",
         state: "active",
         at: state.at,
         by: state.by,
@@ -1351,7 +1360,7 @@ async function linkSubject(
         },
       };
     },
-    { projections: true },
+    { projections: true, ...(self !== undefined ? { own: true as const } : {}) },
   );
 }
 
@@ -1796,6 +1805,15 @@ export type AccessHandle = {
     target: RevocationTarget,
   ): Promise<Settled<RevocationResult> | Refusal>;
   link(actor: AccessActor, input: LinkInput): Promise<Done<LinkResult> | Refusal>;
+  /**
+   * Link `subject` to the actor's own membership, as GitHub verified it: the person signed in
+   * to GitHub in this flow. Only `github:<numeric id>`; never another member.
+   */
+  linkSelf(
+    actor: AccessActor,
+    subject: string,
+    verified: { readonly verifiedVia: "github" },
+  ): Promise<Done<LinkResult> | Refusal>;
   unlink(actor: AccessActor, ref: string): Promise<Done<{ readonly link: LinkView }> | Refusal>;
   mintServiceToken(actor: AccessActor, input: MintInput): Promise<Done<MintResult> | Refusal>;
   /** End every scoped token a service minted; its own tokens stay live. */
@@ -1826,6 +1844,8 @@ export function openAccess(hangarRoot: string, options: OpenAccessOptions = {}):
     removeMember: (actor, member) => removeMember(ctx, actor, member),
     settleRevocation: (actor, target) => settleRevocation(ctx, actor, target),
     link: (actor, input) => linkSubject(ctx, actor, input),
+    linkSelf: (actor, subject, verified) =>
+      linkSubject(ctx, actor, { subject, member: actor.principal }, verified),
     unlink: (actor, ref) => unlinkSubject(ctx, actor, ref),
     mintServiceToken: (actor, input) => mintServiceToken(ctx, actor, input),
     bumpScopedEpoch: (actor, service) => bumpScopedEpoch(ctx, actor, service),

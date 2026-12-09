@@ -12,7 +12,7 @@
  */
 import type { ConnectionBinding } from "@crewhaus/control-records";
 import { readConnectionBindings, writeConnectionBindings } from "@crewhaus/control-records";
-import type { CredentialProvider } from "@crewhaus/tool-codehost/credentials";
+import { type CredentialProvider, GITHUB_SERVER } from "@crewhaus/tool-codehost/credentials";
 import { getIssue } from "@crewhaus/tool-codehost/issues";
 import { parseRepoName, withPullsCall } from "@crewhaus/tool-codehost/pulls";
 import { type AdoptRead, type AdoptedText, openWorkStore } from "@crewhaus/tool-work/work-items";
@@ -22,11 +22,14 @@ import {
   type GitPort,
   type RepositoryBinding,
   type SyncBinding,
+  bindingConnectionRemoved,
   cloneReader,
   connectionCredential,
   createWorkspaceEngine,
   credentialValues,
+  harnessHangarRoot,
   readBindings,
+  removedConnectionMessage,
 } from "@crewhaus/tool-work/workspace";
 import {
   type Classify,
@@ -41,13 +44,11 @@ import type { RepositoryCaps } from "./rules";
 import { type ProjectActor, projectStore } from "./store";
 
 /**
- * GitHub's own API and git origins: what a binding the build does not declare is reached
- * at. The spec's `repositories:` defaults are the same two (a test holds them equal).
+ * GitHub's own API and git origins, `@crewhaus/tool-codehost/credentials`'s: what a binding
+ * the build does not declare is reached at. The spec's `repositories:` defaults are the
+ * same two (a test holds them equal).
  */
-export const GITHUB_SERVER = Object.freeze({
-  api: "https://api.github.com",
-  git: "https://github.com",
-});
+export { GITHUB_SERVER };
 
 /** The longest one issue read may take. */
 const ISSUE_TIMEOUT_MS = 30_000;
@@ -62,7 +63,17 @@ export type HostDeps = {
   /** Admit a loopback host, as a binding that declares its host private does. */
   readonly allowPrivateTarget?: true;
   readonly signal?: AbortSignal;
+  /**
+   * Home's root, whose connection log decides whether a binding still stands. Home and the
+   * CLI pass theirs; by default it is the Home that `env` names and that lists this harness.
+   */
+  readonly hangarRoot?: string;
 };
+
+/** The Home whose log governs `harnessDir`, as {@link HostDeps.hangarRoot} says. */
+function homeRootOf(harnessDir: string, deps: HostDeps): string | undefined {
+  return deps.hangarRoot ?? harnessHangarRoot(harnessDir, deps.env);
+}
 
 export type DiscoverDeps = HostDeps & {
   readonly actor: ProjectActor;
@@ -74,7 +85,7 @@ export type DiscoverDeps = HostDeps & {
 
 export type DiscoverRefusal = {
   readonly ok: false;
-  readonly code: "unsupported" | "unavailable" | "invalid" | "not_found";
+  readonly code: "unsupported" | "unavailable" | "invalid" | "not_found" | "precondition_failed";
   readonly reason: string;
   readonly message: string;
   readonly verb?: string;
@@ -198,12 +209,17 @@ export async function syncBinding(
       message: "A local folder is read in place; it has nothing to sync.",
     };
   }
+  const hangarRoot = homeRootOf(harnessDir, deps);
+  if (bindingConnectionRemoved(harnessDir, name, hangarRoot)) {
+    return { ok: false, code: "precondition_failed", message: removedConnectionMessage(name) };
+  }
   const now = deps.now ?? Date.now;
   const declared = declaredBindings(harnessDir);
   const engine = createWorkspaceEngine({
     harnessDir,
     bindings: () => declared,
     env: deps.env,
+    ...(hangarRoot !== undefined ? { hangarRoot } : {}),
     ...(deps.git !== undefined ? { git: deps.git } : {}),
     ...(deps.provider !== undefined ? { provider: deps.provider } : {}),
     now,
@@ -246,6 +262,11 @@ export async function syncBinding(
   return answer;
 }
 
+function hangarRootField(harnessDir: string, deps: HostDeps): { readonly hangarRoot?: string } {
+  const root = homeRootOf(harnessDir, deps);
+  return root !== undefined ? { hangarRoot: root } : {};
+}
+
 /** A reader of one binding's issues on its code host, through tool-codehost's `./issues`. */
 function issueReader(
   harnessDir: string,
@@ -265,6 +286,7 @@ function issueReader(
         env: deps.env,
         repo,
         purpose: "read",
+        ...hangarRootField(harnessDir, deps),
       }).provider;
     const server = declared?.server ?? deps.server ?? GITHUB_SERVER;
     const credential = await provider({ origin: server.api, repo });
@@ -423,6 +445,16 @@ export async function discoverProject(
   const names = Object.keys(read.file.bindings)
     .filter((n) => deps.only === undefined || n === deps.only)
     .sort();
+  const hangarRoot = homeRootOf(harnessDir, deps);
+  const gone = names.find((n) => bindingConnectionRemoved(harnessDir, n, hangarRoot));
+  if (gone !== undefined) {
+    return {
+      ok: false,
+      code: "precondition_failed",
+      reason: "connection_removed",
+      message: removedConnectionMessage(gone),
+    };
+  }
   if (names.length === 0) {
     return {
       ok: false,

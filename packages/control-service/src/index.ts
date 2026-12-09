@@ -127,6 +127,7 @@ export {
   type ProjectPorts,
   REPOSITORY_BINDINGS_REVOKER,
   projectCommands,
+  type RegisteredHarness,
 } from "./areas/creation";
 export { DELEGATION_RUNTIME } from "./areas/delegation";
 export {
@@ -453,3 +454,10 @@ export {
   servedOverview,
   servedRunRow,
 } from "./projector";
+export {
+  GITHUB_LEASES_REVOKER,
+  type GithubCommandHome,
+  type GithubCommands,
+  INTEGRATIONS_RUNTIME,
+  githubCommands,
+} from "./areas/integrations";

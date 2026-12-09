@@ -72,6 +72,7 @@ import {
   loadAccessSnapshot,
   localActorOf,
   noAuthRefusal,
+  openAccess,
   openDeviceRequests,
   openSignIn,
   readOwnerSettings,
@@ -96,6 +97,7 @@ import {
   withOwnStartTime,
 } from "@crewhaus/control-service";
 import { readRunIndex } from "@crewhaus/eval-report";
+import type { GithubPorts, GithubServer } from "@crewhaus/github-app";
 import {
   type BuildInventoryDeps,
   buildHarnessHealth,
@@ -133,6 +135,7 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { EXPORT_JOB_KIND } from "@crewhaus/harness-supervisor/job-kinds";
 import { type PortChecker, runPreflight } from "@crewhaus/preflight";
+import { type KeychainPort, type Secrets, createHomeSecrets } from "@crewhaus/secrets-manager";
 import {
   type AccessView,
   type Caller,
@@ -207,6 +210,13 @@ import {
   evalsView,
   isRunId,
 } from "./evals";
+import {
+  type GithubServing,
+  githubCallback,
+  githubForms,
+  githubLeaseSweep,
+  githubReceiver,
+} from "./github";
 import {
   GROUP_VERBS,
   type GroupPlan,
@@ -450,6 +460,15 @@ export type HangarServerOptions = {
    * binds only when this is set and at least one receiver is composed.
    */
   readonly ingress?: { readonly port: number };
+  /**
+   * This computer's keychain, for Home's own secrets (a GitHub App's key). Absent, they are
+   * kept in 0600 files under Home's directory.
+   */
+  readonly keychain?: KeychainPort;
+  /** How Home reaches GitHub; injected in tests, which point it at a fake. */
+  readonly github?: {
+    readonly ports?: GithubPorts & { readonly serverFor?: (host: string) => GithubServer };
+  };
   /** The areas Home composes: its sweeps and receivers. Defaults to the shipped ones. */
   readonly areas?: readonly HomeAreaRuntime[];
   /** The timers Home's tick arms; injected in tests, which drive `scheduler.tick()`. */
@@ -632,6 +651,28 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   if (!ownerRead.ok) throw new Error(`hangar-server: ${ownerRead.reason}`);
   for (const warning of ownerRead.warnings) onWarn(`hangar-server: ${warning}`);
   const ownerSettings = ownerRead.settings;
+  // ---- GitHub: Home's own app, its browser pages and its leases ----------------------
+  let homeSecrets: Promise<Secrets> | undefined;
+  const githubFormDocs = githubForms(now);
+  const githubServing: GithubServing = {
+    hangarRoot,
+    secrets: () => {
+      homeSecrets ??= createHomeSecrets(
+        hangarRoot,
+        opts.keychain !== undefined ? { keychain: opts.keychain } : {},
+      );
+      return homeSecrets;
+    },
+    ports: opts.github?.ports ?? {},
+    now,
+    ...(ownerSettings.ingress !== undefined ? { publicUrl: ownerSettings.ingress.publicUrl } : {}),
+    linkSelf: async (principal, subject) => {
+      const done = await openAccess(hangarRoot, { now }).linkSelf({ principal }, subject, {
+        verifiedVia: "github",
+      });
+      return done.ok ? { ok: true } : { ok: false, reason: done.reason };
+    },
+  };
   const trustedProxy = ownerSettings.trustedProxy;
   if (trustedProxy !== undefined) {
     if (!isLoopbackHostname(hostname)) {
@@ -3472,6 +3513,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     onWarn,
     version,
     ...(ownerSettings.baseUrl !== undefined ? { baseUrl: ownerSettings.baseUrl } : {}),
+    github: { ...githubServing, issueForm: (form) => githubFormDocs.issue(form) },
     harnessScrub,
     fleetScrub,
     daemonState: async (entry) => daemonStateOf((await processFor(entry)).snapshot().state),
@@ -3692,6 +3734,20 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           "referrer-policy": "no-referrer",
         },
       });
+    }
+
+    // GitHub's pages: the single-use manifest page, and a browser coming back from GitHub.
+    // Unauthenticated by necessity; each acts only on a single-use flow Home started.
+    if (pathname.startsWith("/oauth/github/form/")) {
+      if (req.method !== "GET") return errResponse(405, "method not allowed");
+      return (
+        githubFormDocs.take(pathname.slice("/oauth/github/form/".length)) ??
+        errResponse(404, "not found")
+      );
+    }
+    if (pathname.startsWith("/oauth/github/")) {
+      const answered = await githubCallback(req, githubServing);
+      if (answered !== undefined) return answered;
     }
 
     // An invite link (`/invite#c=…`) opens the console, which reads the code itself.
@@ -3961,6 +4017,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     ...(opts.schedulerTimers !== undefined ? { timers: opts.schedulerTimers } : {}),
   });
   for (const sweep of sweepsOf(areas)) scheduler.register(sweep);
+  if (opts.areas === undefined) scheduler.register(githubLeaseSweep(githubServing));
 
   const tcpPeer = (
     req: Request,
@@ -4041,8 +4098,15 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     );
   }
   // ---- receivers: a loopback listener of their own, never the console's -----
-  const receivers = receiversOf(areas);
-  const ingressPort = opts.ingress?.port;
+  // GitHub delivers only to a public address, so its receiver is composed once the owner
+  // set one (`ingress` in the owner's settings), and only in the shipped composition.
+  const receivers = [
+    ...receiversOf(areas),
+    ...(opts.areas === undefined && ownerSettings.ingress !== undefined
+      ? [githubReceiver(githubServing)]
+      : []),
+  ];
+  const ingressPort = opts.ingress?.port ?? ownerSettings.ingress?.port;
   const ingress =
     ingressPort !== undefined && receivers.length > 0
       ? createIngress({ hangarRoot, receivers, control: controlService, now, onWarn })

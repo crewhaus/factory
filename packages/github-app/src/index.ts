@@ -1,0 +1,100 @@
+/**
+ * `@crewhaus/github-app` (#522, module brief 338): each Home's own GitHub App. See the README.
+ * Every export is pure or takes its ports (`fetch`, `now`, the secret store).
+ */
+export {
+  type ConvertedApp,
+  GithubApiError,
+  type GithubPorts,
+  type InstallationInfo,
+  type InstalledRepository,
+  type MintedToken,
+  convertManifest,
+  exchangeUserCode,
+  getInstallation,
+  getUser,
+  githubRequest,
+  listInstallationRepositories,
+  listInstallations,
+  mintInstallationToken,
+  revokeInstallationToken,
+  revokeUserToken,
+} from "./api";
+export {
+  FLOW_PURPOSES,
+  FLOW_RETURNS,
+  FLOW_TTL_MS,
+  type Flow,
+  type FlowPurpose,
+  type FlowReturn,
+  type TakenFlow,
+  finishFlow,
+  noteFlow,
+  pendingConversions,
+  startFlow,
+  sweepFlows,
+  takeFlow,
+} from "./flows";
+export {
+  type GithubHome,
+  type SyncAnswer,
+  appNameFor,
+  completeConversion,
+  connectionsById,
+  createAppRecord,
+  disconnectApp,
+  recordWaiting,
+  removeInstallation,
+  serverFor,
+  storeConverted,
+  subjectOfCon,
+  syncApp,
+} from "./home";
+export { GithubKeyError, appJwt, importAppKey, pkcs1ToPkcs8 } from "./jwt";
+export {
+  type InstallationChain,
+  LEASE_REFRESH_MS,
+  type LeaseHarness,
+  type RefreshAnswer,
+  deleteLease,
+  installationChain,
+  leasePermissions,
+  mintLease,
+  refreshLeases,
+  releaseLease,
+  writeLease,
+} from "./leases";
+export {
+  type AppManifest,
+  DEFAULT_EVENTS,
+  type GithubServer,
+  PRESETS,
+  type PermissionLevel,
+  type Permissions,
+  apiBaseOf,
+  appSettingsUrl,
+  buildManifest,
+  formTarget,
+  installUrl,
+  presetPermissions,
+  serverOf,
+} from "./manifest";
+export {
+  type AppSecretKind,
+  appSecretName,
+  configuredOf,
+  deleteAppSecrets,
+  readAppSecret,
+  readClient,
+  storeAppSecrets,
+} from "./secrets";
+export {
+  type ConsumerOutcome,
+  GITHUB_EVENTS,
+  type GithubConsumer,
+  type GithubDelivery,
+  type GithubEvent,
+  githubConsumers,
+  parseDelivery,
+  verifyGithubSignature,
+} from "./webhooks";

@@ -35,6 +35,7 @@ import {
   type ProjectPorts,
   projectCommands,
 } from "@crewhaus/control-service";
+import { releaseLease } from "@crewhaus/github-app";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import {
@@ -83,6 +84,7 @@ function portsFor(dir: string): ProjectPorts {
       const answer = await projectStore(head.harnessDir).exclude(src, excluded, actor);
       return answer.ok ? { ok: true } : { ok: false, code: answer.code, message: answer.reason };
     },
+    releaseLease: (head, name) => releaseLease(head.harnessDir, name, {}),
   };
 }
 
@@ -95,6 +97,7 @@ function homeOf(ctx: V1Context): ConnectionHome {
         .filter((e) => e.archived === undefined)
         .map((e) => liveDirOf(e))
         .filter((d): d is string => d !== undefined),
+    registeredDirs: () => ctx.deps.registry.list().map((e) => ({ id: e.id, dir: liveDirOf(e) })),
     now: ctx.deps.now,
   };
 }
@@ -256,9 +259,26 @@ const connectionsBind: V1Handler = async (ctx) => {
 const connectionsUnbind: V1Handler = async (ctx) => {
   const h = onHarness(ctx);
   return receipted(ctx, h, () =>
-    projectCommands().unbind(headFor(ctx, h.entry, h.dir), ctx.params["name"] ?? ""),
+    projectCommands(portsFor(h.dir)).unbind(headFor(ctx, h.entry, h.dir), ctx.params["name"] ?? ""),
   );
 };
+
+/** `connections.grant` and `connections.ungrant`: who else may bind a connection. */
+function connectionsGrantOf(granted: boolean): V1Handler {
+  return async (ctx) =>
+    receipted(
+      ctx,
+      { target: `home/connection/${ctx.params["con"] ?? ""}`, ledger: "workspace" },
+      () =>
+        projectCommands().grant(
+          homeOf(ctx),
+          callerOf(ctx),
+          ctx.params["con"] ?? "",
+          ctx.params["prn"] ?? "",
+          granted,
+        ),
+    );
+}
 
 const connectionsSync: V1Handler = async (ctx) => {
   const h = onHarness(ctx);
@@ -573,6 +593,8 @@ export const PROJECT_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "connections.remove": connectionsRemove,
   "connections.bind": connectionsBind,
   "connections.unbind": connectionsUnbind,
+  "connections.grant": connectionsGrantOf(true),
+  "connections.ungrant": connectionsGrantOf(false),
   "connections.sync": connectionsSync,
   "project.discover": projectDiscover,
   "project.sources.list": sourcesList,

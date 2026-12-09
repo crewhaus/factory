@@ -22,6 +22,7 @@
     "@crewhaus/egress-classifier": "workspace:*",
     "@crewhaus/errors": "workspace:*",
     "@crewhaus/eval-judge": "workspace:*",
+    "@crewhaus/harness-registry": "workspace:*",
     "@crewhaus/ir": "workspace:*",
     "@crewhaus/run-context": "workspace:*",
     "@crewhaus/sandbox": "workspace:*",

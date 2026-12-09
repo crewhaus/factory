@@ -56,6 +56,7 @@ import {
   baseUrlProblem,
   normalizeBaseUrl,
 } from "./api";
+import { OPERATION_NEEDS, leaseCredentialProvider } from "./credentials";
 import { fetchIssue } from "./issues";
 import { excerptLog } from "./lib/logs";
 import { rateHeadersFrom } from "./lib/page";
@@ -100,6 +101,7 @@ import {
   DEFAULT_MAX_BYTES,
   DEFAULT_TIMEOUT_MS,
   type HostKind,
+  INSTALLATION_KEY,
   MAX_MAX_BYTES,
   MAX_TIMEOUT_MS,
   assertOriginAllowed,
@@ -229,7 +231,8 @@ type BaseInput = {
  * twenty-sixth tool from being the one that forgets either.
  */
 async function withCall(
-  input: BaseInput,
+  tool: string,
+  input: BaseInput & { readonly owner?: unknown; readonly repo?: unknown },
   ctx: ToolExecuteContext | undefined,
   run: (c: CallCtx) => Promise<string>,
 ): Promise<string> {
@@ -249,7 +252,10 @@ async function withCall(
     return describeFailure(err);
   }
   const tokenOrigin = originOfBase(baseUrl);
-  const token = resolveCallToken(input.tokenEnv, cfg, tokenOrigin);
+  const token =
+    cfg.installation === undefined
+      ? resolveCallToken(input.tokenEnv, cfg, tokenOrigin)
+      : await installationToken(tool, input, cfg.installation.binding, tokenOrigin);
   if (!token.ok) return token.message;
   const redact = redactorFor(token.token);
   const deadline = startDeadline(input.timeoutMs ?? DEFAULT_TIMEOUT_MS, ctx?.signal);
@@ -270,6 +276,43 @@ async function withCall(
   } finally {
     deadline.cancel();
   }
+}
+
+/**
+ * In installation mode, the binding's lease for the call's own repository and what the
+ * tool needs. A call that names no repository, or names a variable, is refused: the lease
+ * is the only credential, and it is for one repository.
+ */
+async function installationToken(
+  tool: string,
+  input: { readonly tokenEnv?: string; readonly owner?: unknown; readonly repo?: unknown },
+  binding: string,
+  origin: string,
+): Promise<{ ok: true; token: string } | { ok: false; message: string }> {
+  if (input.tokenEnv !== undefined) {
+    return {
+      ok: false,
+      message: `In installation mode (${INSTALLATION_KEY}) a call names no tokenEnv: the binding's lease is its credential.`,
+    };
+  }
+  const row = OPERATION_NEEDS[tool];
+  if (
+    row === undefined ||
+    !row.repoScoped ||
+    typeof input.owner !== "string" ||
+    typeof input.repo !== "string"
+  ) {
+    return {
+      ok: false,
+      message: `In installation mode (${INSTALLATION_KEY}) every call names its owner and repo; a call across repositories needs tool_config.codehost.token_env instead.`,
+    };
+  }
+  const answer = await leaseCredentialProvider({
+    harnessDir: process.cwd(),
+    binding,
+    needs: row.needs,
+  })({ origin, repo: `${input.owner}/${input.repo}` });
+  return answer.ok ? { ok: true, token: answer.token } : { ok: false, message: answer.message };
 }
 
 /**
@@ -494,7 +537,7 @@ export const prList: RegisteredTool = readTool({
     maxPages: maxPagesSchema,
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("PrList", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       for (const [field, value] of [
@@ -562,7 +605,7 @@ export const prGet: RegisteredTool = readTool({
       .describe("also summarise the checks on the head commit (default true, one extra request)"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("PrGet", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("number", input.number);
@@ -644,7 +687,7 @@ export const prFiles: RegisteredTool = readTool({
       .describe("characters kept per file patch (default 4000)"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("PrFiles", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("number", input.number);
@@ -704,7 +747,7 @@ export const prComments: RegisteredTool = readTool({
     maxPages: maxPagesSchema,
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("PrComments", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("number", input.number);
@@ -759,7 +802,7 @@ export const prReviews: RegisteredTool = readTool({
     maxPages: maxPagesSchema,
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("PrReviews", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("number", input.number);
@@ -930,7 +973,7 @@ export const issueList: RegisteredTool = readTool({
     maxPages: maxPagesSchema,
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("IssueList", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const state = input.state ?? "open";
@@ -988,7 +1031,7 @@ export const issueGet: RegisteredTool = readTool({
     maxBodyChars: z.number().int().min(0).max(40_000).optional().describe("default 4000"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("IssueGet", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("number", input.number);
@@ -1050,7 +1093,7 @@ export const checkRuns: RegisteredTool = readTool({
     maxStepLookups: z.number().int().min(0).max(10).optional().describe("default 5"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("CheckRuns", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const refRefusal = checkRef("ref", input.ref);
@@ -1154,7 +1197,7 @@ export const workflowRuns: RegisteredTool = readTool({
     maxPages: maxPagesSchema,
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("WorkflowRuns", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       if (input.branch !== undefined) {
@@ -1231,7 +1274,7 @@ export const workflowRunLogs: RegisteredTool = readTool({
     maxAnnotations: z.number().int().min(0).max(200).optional().describe("default 20"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("WorkflowRunLogs", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("runId", input.runId);
@@ -1318,7 +1361,7 @@ export const releaseList: RegisteredTool = readTool({
     maxPages: maxPagesSchema,
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("ReleaseList", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const listing = await apiList(
@@ -1356,7 +1399,7 @@ export const releaseGet: RegisteredTool = readTool({
     maxBodyChars: z.number().int().min(0).max(40_000).optional().describe("default 4000"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("ReleaseGet", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       if (input.tag !== undefined) {
@@ -1424,7 +1467,7 @@ export const repoGet: RegisteredTool = readTool({
     maxBytes: maxBytesSchema,
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("RepoGet", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const res = await apiRequest(c, {
@@ -1455,7 +1498,7 @@ export const compareRefs: RegisteredTool = readTool({
     maxPatchChars: z.number().int().min(0).max(40_000).optional().describe("default 2000"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("CompareRefs", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       for (const [field, value] of [
@@ -1533,7 +1576,7 @@ export const searchCode: RegisteredTool = readTool({
     maxPages: maxPagesSchema,
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("SearchCode", input, ctx, async (c) => {
       const pages = { perPage: input.perPage ?? 30, maxPages: input.maxPages ?? 1 };
       if (c.host === "gitlab") {
         if (input.owner === undefined || input.repo === undefined) {
@@ -1625,7 +1668,7 @@ export const searchIssues: RegisteredTool = readTool({
     maxPages: maxPagesSchema,
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("SearchIssues", input, ctx, async (c) => {
       const pages = { perPage: input.perPage ?? 30, maxPages: input.maxPages ?? 1 };
       if (c.host === "gitlab") {
         if ((input.owner === undefined) !== (input.repo === undefined)) {
@@ -1698,7 +1741,7 @@ export const rateLimitStatus: RegisteredTool = readTool({
     maxBytes: maxBytesSchema,
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("RateLimitStatus", input, ctx, async (c) => {
       if (c.host === "gitlab") {
         const res = await apiRequest(c, { method: "GET", path: "/version" });
         if (!res.ok) return apiErrorMessage(res.status, res.text);
@@ -1754,7 +1797,7 @@ export const prCreate: RegisteredTool = writeTool({
     draft: z.boolean().optional().describe("default false"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("PrCreate", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       for (const [field, value] of [
@@ -1817,7 +1860,7 @@ export const prUpdate: RegisteredTool = writeTool({
       .describe("GitHub only; handles to request"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("PrUpdate", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("number", input.number);
@@ -1923,7 +1966,7 @@ export const prComment: RegisteredTool = writeTool({
     body: z.string().min(1).max(60_000),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("PrComment", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("number", input.number);
@@ -1955,7 +1998,7 @@ export const prReviewSubmit: RegisteredTool = writeTool({
     body: z.string().max(60_000).optional().describe("required for request-changes and comment"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("PrReviewSubmit", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("number", input.number);
@@ -2020,7 +2063,7 @@ export const issueCreate: RegisteredTool = writeTool({
     assignees: z.array(z.string().min(1)).max(20).optional().describe("GitHub only"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("IssueCreate", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       if (input.assignees !== undefined && c.host === "gitlab") {
@@ -2068,7 +2111,7 @@ export const issueUpdate: RegisteredTool = writeTool({
     assignees: z.array(z.string().min(1)).max(20).optional().describe("GitHub only; REPLACES"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("IssueUpdate", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("number", input.number);
@@ -2130,7 +2173,7 @@ export const issueComment: RegisteredTool = writeTool({
     body: z.string().min(1).max(60_000),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("IssueComment", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("number", input.number);
@@ -2164,7 +2207,7 @@ export const releaseCreate: RegisteredTool = writeTool({
     prerelease: z.boolean().optional().describe("GitHub only; default false"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("ReleaseCreate", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const refusal = checkRef("tag", input.tag);
@@ -2205,7 +2248,7 @@ export const workflowRunRerun: RegisteredTool = writeTool({
     failedOnly: z.boolean().optional().describe("GitHub only; default false"),
   }),
   execute: (input, ctx) =>
-    withCall(input, ctx, async (c) => {
+    withCall("WorkflowRunRerun", input, ctx, async (c) => {
       const target = repoPath(c.host, input.owner, input.repo);
       if (!target.ok) return target.message;
       const idRefusal = checkId("runId", input.runId);

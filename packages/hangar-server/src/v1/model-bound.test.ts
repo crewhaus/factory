@@ -105,9 +105,9 @@ describe("every free-text request field says whether it reaches a model", () => 
     const walked = undeclared(OPERATIONS);
     expect(walked.missing).toEqual([]);
     // The core's rows, three work rows whose text a person or a caller writes, the five
-    // inbox rows that take a person's note or message, and the two quality rows that take
-    // a typed harness name.
-    expect(walked.checked).toBe(28);
+    // inbox rows that take a person's note or message, the two quality rows that take a
+    // typed harness name, and the two GitHub rows that take an app's typed name and its key.
+    expect(walked.checked).toBe(30);
   });
 
   test("a planted undeclared field is caught", () => {

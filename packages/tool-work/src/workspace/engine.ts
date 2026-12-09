@@ -113,6 +113,7 @@ import {
   type CredentialPurpose,
   connectionCredential,
   connectionCredentialEnvs,
+  harnessHangarRoot,
   managedCloneProblem,
 } from "./reader";
 import {
@@ -238,6 +239,11 @@ export type EngineDeps = {
   readonly provider?: CredentialProvider;
   /** The harness's own environment. Home passes the files the harness is started with. */
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /**
+   * Home's root, whose connection log decides whether a binding still stands. Home and the
+   * CLI pass theirs; by default it is the Home that `env` names and that lists this harness.
+   */
+  readonly hangarRoot?: string;
   /** What runs a check; the configured sandbox by default, `null` for none. */
   readonly checkRunner?: CheckRunner | null;
   readonly classify?: Classify;
@@ -704,7 +710,14 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   ): CredentialProvider {
     const b = deps.bindings();
     const tokenEnv = b !== undefined && "repositories" in b ? b.tokenEnv : undefined;
-    const chosen = connectionCredential(harnessDir, name, { tokenEnv, env, repo, purpose });
+    const hangarRoot = deps.hangarRoot ?? harnessHangarRoot(harnessDir, env);
+    const chosen = connectionCredential(harnessDir, name, {
+      tokenEnv,
+      env,
+      repo,
+      purpose,
+      ...(hangarRoot !== undefined ? { hangarRoot } : {}),
+    });
     if (chosen.credentialEnv !== undefined && chosen.credentialEnv !== tokenEnv) {
       credentialEnvs.add(chosen.credentialEnv);
     }

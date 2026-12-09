@@ -1,0 +1,249 @@
+/**
+ * `crewhaus github` — Home's own GitHub App (#522): see it, keep it in step with GitHub,
+ * mint a harness's one-hour repository tokens, and disconnect it. Creating the app and
+ * picking its repositories happen in a browser, on Home's own pages; `connect` and
+ * `install` say where. The verbs run through the same control service Home uses, so they
+ * work with Home stopped, and they are a person's: an agent's tool cannot run the writes.
+ */
+import { EXIT_FOR_ERROR, type ErrorCode } from "@crewhaus/control-contract";
+import {
+  type ControlService,
+  type GithubCommandHome,
+  type ProjectPlan,
+  githubCommands,
+} from "@crewhaus/control-service";
+import { connectionsById, subjectOfCon } from "@crewhaus/github-app";
+import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
+import { terminalSafe } from "@crewhaus/run-inspect";
+import { type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
+import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import {
+  type DaemonCommandOptions,
+  directControl,
+  harnessIdOf,
+  resolveHarness,
+} from "./daemon-cmd";
+import { parseFamilyArgs as parseArgs } from "./family-args";
+import { jsonOut } from "./printable";
+import type { CliFamily } from "./verbs";
+
+const COMMON = { json: "boolean" } as const;
+
+export const CLI_FAMILY = {
+  verb: "github",
+  since: "0.9.0",
+  sub: {
+    status: { flags: COMMON },
+    connect: { flags: COMMON },
+    install: { flags: COMMON },
+    sync: { flags: COMMON },
+    refresh: { flags: { ...COMMON, harness: "value" } },
+    disconnect: { flags: { ...COMMON, confirm: "value" } },
+  },
+} as const satisfies CliFamily;
+
+type Sub = keyof typeof CLI_FAMILY.sub;
+
+export type GithubCmdDeps = {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly cwd?: string;
+  readonly control?: () => ControlService;
+  readonly now?: () => number;
+  /** This computer's keychain; absent, Home's 0600 secret files are used. */
+  readonly keychain?: KeychainPort;
+};
+
+export type GithubOutput = { readonly lines: readonly string[]; readonly exitCode: number };
+
+const USAGE = [
+  "usage: crewhaus github status [--json]",
+  "       crewhaus github connect",
+  "       crewhaus github install",
+  "       crewhaus github sync <con>",
+  "       crewhaus github refresh [--harness <h>]",
+  "       crewhaus github disconnect <con> --confirm <app name>",
+  "  Home's own GitHub App. Create it and pick its repositories in Home's console",
+  "  (crewhaus hangar, then Connections). <h> is a harness id or its directory; without it,",
+  "  the current directory.",
+];
+
+const WRITES: ReadonlySet<Sub> = new Set(["sync", "refresh", "disconnect"]);
+
+const KIND: Readonly<Record<"sync" | "refresh" | "disconnect", string>> = {
+  sync: "github.installations.sync",
+  refresh: "github.leases.refresh",
+  disconnect: "github.disconnect",
+};
+
+const exitFor = (code: ErrorCode): number =>
+  (EXIT_FOR_ERROR as Readonly<Record<string, number>>)[code] ?? 1;
+
+export async function runGithubCommand(
+  argv: readonly string[],
+  deps: GithubCmdDeps = {},
+): Promise<GithubOutput> {
+  const out = await githubLines(argv, deps);
+  return { ...out, lines: out.lines.map(terminalSafe) };
+}
+
+function statusLines(hangarRoot: string, json: boolean): GithubOutput {
+  const byId = connectionsById(hangarRoot);
+  if (typeof byId === "string")
+    return { lines: [`github status: ${byId}`], exitCode: exitFor("unavailable") };
+  const all = [...byId.values()].filter((c) => c.state !== "removed");
+  const apps = all.filter((c) => c.kind === "github-app");
+  const rows = apps.map((app) => ({
+    connection: app.id,
+    state: app.state,
+    name: subjectOfCon(hangarRoot, app.id)?.label ?? app.id,
+    installations: all
+      .filter((i) => i.kind === "github-installation" && i.app === app.id)
+      .map((i) => ({
+        connection: i.id,
+        state: i.state,
+        account: subjectOfCon(hangarRoot, i.id)?.login ?? "",
+      })),
+  }));
+  if (json) return { lines: [jsonOut({ apps: rows })], exitCode: 0 };
+  if (rows.length === 0) {
+    return {
+      lines: ["GitHub is not connected. Connect it with: crewhaus github connect"],
+      exitCode: 0,
+    };
+  }
+  return {
+    lines: rows.flatMap((app) => [
+      `${app.connection}  ${app.state.padEnd(10)}  ${app.name}`,
+      ...app.installations.map((i) => `  ${i.connection}  ${i.state.padEnd(10)}  ${i.account}`),
+    ]),
+    exitCode: 0,
+  };
+}
+
+async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promise<GithubOutput> {
+  const sub = argv[0];
+  if (sub === undefined || argv.includes("--help") || argv.includes("-h")) {
+    return { lines: USAGE, exitCode: 0 };
+  }
+  if (!Object.hasOwn(CLI_FAMILY.sub, sub)) {
+    throw new Error(
+      `unknown github verb "${sub}" (expected: ${Object.keys(CLI_FAMILY.sub).join(" | ")})`,
+    );
+  }
+  const verb = sub as Sub;
+  const label = `github ${verb}`;
+  const env = deps.env ?? process.env;
+  const agentTool = env[AGENT_TOOL_ENV];
+  if (WRITES.has(verb) && agentTool !== undefined && agentTool !== "") {
+    return {
+      lines: [`${label}: this command was started by an agent's tool; a person does this`],
+      exitCode: EXIT_FOR_ERROR.forbidden,
+    };
+  }
+  const args = parseArgs(label, argv.slice(1), CLI_FAMILY.sub[verb].flags);
+  const json = args.booleans.has("json");
+  const hangarRoot = resolveHangarRoot(env);
+  if (verb === "status") return statusLines(hangarRoot, json);
+  if (verb === "connect" || verb === "install") {
+    return {
+      lines: [
+        verb === "connect"
+          ? "GitHub asks you to confirm the app in a browser. Run crewhaus hangar, then open Connections and choose Connect GitHub."
+          : "Pick the repositories on GitHub. Run crewhaus hangar, then open Connections and choose Install on GitHub.",
+      ],
+      exitCode: 0,
+    };
+  }
+  const opts: DaemonCommandOptions = {
+    ...(deps.env !== undefined ? { env: deps.env } : {}),
+    ...(deps.cwd !== undefined ? { cwd: deps.cwd } : {}),
+  };
+  const registered = () => {
+    try {
+      return openHangarRegistry({ env })
+        .list()
+        .map((e) => ({ id: e.id, dir: e.dir }));
+    } catch {
+      return [];
+    }
+  };
+  const home: GithubCommandHome = {
+    hangarRoot,
+    secrets: await createHomeSecrets(
+      hangarRoot,
+      deps.keychain !== undefined ? { keychain: deps.keychain } : {},
+    ),
+    ports: {},
+    ...(deps.now !== undefined ? { now: deps.now } : {}),
+    harnesses: registered,
+    registered,
+    homeOrigin: "http://127.0.0.1",
+  };
+  let plan: ProjectPlan;
+  let target: string | undefined;
+  let ledger: "workspace" | { readonly harness: string } = "workspace";
+  if (verb === "refresh") {
+    const harness = resolveHarness(args.values.get("harness")?.[0], opts);
+    const id = harnessIdOf(harness.dir, opts) ?? harness.dir;
+    target = `home/harness/${id}`;
+    ledger = { harness: harness.dir };
+    plan = githubCommands().refresh(home, { id, dir: harness.dir });
+  } else {
+    const con = args.positional[0];
+    if (con === undefined || args.positional.length > 1) {
+      throw new Error(`${label}: name the connection, con_…`);
+    }
+    target = `home/connection/${con}`;
+    if (verb === "sync") plan = githubCommands().sync(home, con);
+    else {
+      const confirm = args.values.get("confirm")?.[0] ?? "";
+      plan = githubCommands().disconnect(home, con, confirm);
+    }
+  }
+  if (!plan.ok) {
+    const r = plan.refusal;
+    return {
+      lines: [
+        `${label}: ${r.message}`,
+        ...(r.verb !== undefined && r.verb !== null ? [`  try: ${r.verb}`] : []),
+      ],
+      exitCode: exitFor(r.code),
+    };
+  }
+  const control = deps.control?.() ?? directControl(opts);
+  const answer = await control.commands.submit<Record<string, unknown>>(
+    {
+      kind: KIND[verb as "sync" | "refresh" | "disconnect"],
+      ...(target !== undefined ? { target } : {}),
+      ledger,
+      via: "cli",
+      ...(verb === "disconnect"
+        ? { body: { confirmName: args.values.get("confirm")?.[0] ?? "" } }
+        : {}),
+    },
+    plan.effect,
+  );
+  if (!answer.ok) {
+    return {
+      lines: [`${label}: ${answer.refusal.message}`],
+      exitCode: exitFor(answer.refusal.code),
+    };
+  }
+  const receipt = answer.receipt;
+  const value = answer.replayed ? undefined : answer.value;
+  if (json) {
+    return {
+      lines: [jsonOut({ receipt, ...(value ?? {}) })],
+      exitCode: receipt.state === "succeeded" ? 0 : EXIT_FOR_ERROR.unavailable,
+    };
+  }
+  if (receipt.state !== "succeeded") {
+    const problem = typeof value?.["problem"] === "string" ? `: ${value["problem"]}` : "";
+    return {
+      lines: [`${label}: not done${problem}`, `  receipt ${receipt.id}`],
+      exitCode: EXIT_FOR_ERROR.unavailable,
+    };
+  }
+  const next = typeof value?.["next"] === "string" ? [value["next"] as string] : [];
+  return { lines: [`${label}: done`, ...next, `  receipt ${receipt.id}`], exitCode: 0 };
+}

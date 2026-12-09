@@ -42,7 +42,10 @@
     { "path": "../spec-patch" },
     { "path": "../tool-project" },
     { "path": "../tool-safety" },
-    { "path": "../tool-work" }
+    { "path": "../tool-work" },
+    { "path": "../secrets-manager" },
+    { "path": "../github-app" },
+    { "path": "../tool-codehost" }
   ],
   "include": ["src/**/*"]
 }

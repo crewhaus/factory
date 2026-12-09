@@ -32,7 +32,7 @@ export type RotationHandler = (event: {
 }) => void | Promise<void>;
 
 export interface SecretsBackend {
-  readonly id: "env-var" | "file" | "vault";
+  readonly id: "env-var" | "file" | "vault" | "keychain";
   /** Returns the current value, or throws SecretsError if missing. */
   get(name: string): Promise<SecretValue>;
   /**
@@ -43,6 +43,8 @@ export interface SecretsBackend {
   rotate(name: string, opts?: { readonly newValue?: SecretValue }): Promise<SecretValue>;
   /** Optional health check. Returns the names this backend can resolve. */
   list?(): Promise<ReadonlyArray<string>>;
+  /** Remove the named secret: `true` when it was there. Backends that cannot omit it. */
+  delete?(name: string): Promise<boolean>;
 }
 
 export interface Secrets {
@@ -53,6 +55,11 @@ export interface Secrets {
    * the rotation when tenantId is set. Returns the new value.
    */
   rotate(name: string, opts?: { readonly newValue?: SecretValue }): Promise<SecretValue>;
+  /**
+   * Remove the named secret: `true` when it was there, `false` when it was not. Throws
+   * `SecretsError` when the backend cannot remove a secret (env-var, vault).
+   */
+  delete(name: string): Promise<boolean>;
   /** Subscribe to rotation events. Returns an unsubscribe function. */
   onRotation(handler: RotationHandler): () => void;
   /** Switch to a fresh backend. Used by tests + the doctor command. */
@@ -128,6 +135,21 @@ export function createSecrets(opts: CreateSecretsOptions): Secrets {
       return newValue;
     },
 
+    async delete(name): Promise<boolean> {
+      const remove = opts.backend.delete;
+      if (remove === undefined) {
+        throw new SecretsError(`the ${opts.backend.id} backend cannot delete a secret`);
+      }
+      const removed = await remove.call(opts.backend, name);
+      if (opts.auditLog && opts.tenantId !== undefined) {
+        await opts.auditLog.append({
+          kind: "secrets_access",
+          payload: { tenantId: opts.tenantId, name, backend: opts.backend.id, deleted: removed },
+        });
+      }
+      return removed;
+    },
+
     onRotation(h): () => void {
       handlers.add(h);
       return () => {
@@ -159,3 +181,9 @@ export function createSecrets(opts: CreateSecretsOptions): Secrets {
 
 // Re-export backends so callers can construct directly.
 export { createEnvVarBackend, createFileBackend, createVaultBackend };
+export {
+  HOME_KEYCHAIN_SERVICE,
+  type KeychainPort,
+  createHomeSecrets,
+  createKeychainBackend,
+} from "./backends/keychain";

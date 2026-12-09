@@ -4,6 +4,10 @@
  */
 import { z } from "zod";
 import {
+  GITHUB_ACCESS,
+  GITHUB_ACCOUNTS,
+  GITHUB_HOST_RE,
+  GITHUB_LOGIN_RE,
   PLUGIN_EVENT_FAMILIES,
   PLUGIN_GRANT_LIST_MAX,
   PLUGIN_NAME_RE,
@@ -11,6 +15,7 @@ import {
   PLUGIN_REVIEW_STATES,
 } from "../areas/integrations.js";
 import { HARNESS_ID_RE } from "../index.js";
+import { commandReceipt } from "./core.js";
 
 function oneOf<const T extends readonly [string, ...string[]]>(list: T) {
   return z.enum(list as unknown as [T[number], ...T[number][]]);
@@ -74,7 +79,105 @@ export const pluginReview = z
   })
   .passthrough();
 
+const conId = z.string().regex(/^con_[0-9a-hjkmnp-tv-z]{26}$/);
+
+export const githubAppStartRequest = z
+  .object({
+    account: oneOf(GITHUB_ACCOUNTS),
+    org: z.string().regex(GITHUB_LOGIN_RE).optional(),
+    host: z.string().max(253).regex(GITHUB_HOST_RE).optional(),
+    access: oneOf(GITHUB_ACCESS),
+    issuesWrite: z.boolean(),
+  })
+  .strict()
+  .superRefine((body, ctx) => {
+    if ((body.account === "organization") !== (body.org !== undefined)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "An organization's app names the organization (org); a personal one names none.",
+      });
+    }
+  });
+
+export const githubAppStartAnswer = z
+  .object({ receipt: commandReceipt, connection: z.string(), formUrl: z.string() })
+  .passthrough();
+
+export const githubUrlAnswer = z.object({ receipt: commandReceipt, url: z.string() }).passthrough();
+
+export const githubReplaceKeyRequest = z
+  .object({ privateKey: z.string().min(1).max(16_384) })
+  .strict();
+
+export const githubDisconnectRequest = z
+  .object({ confirmName: z.string().min(1).max(200) })
+  .strict();
+
+export const githubLinkStartRequest = z.object({ app: conId.optional() }).strict();
+
+const githubConfigured = z
+  .object({ pem: z.boolean(), webhook: z.boolean(), client: z.boolean() })
+  .passthrough();
+
+const githubInstallationView = z
+  .object({
+    connection: z.string(),
+    state: z.string(),
+    account: z.string(),
+    selection: z.enum(["all", "selected"]),
+    repositories: z.number().int().nonnegative(),
+    permissions: z.record(z.string()),
+  })
+  .passthrough();
+
+const githubAppView = z
+  .object({
+    connection: z.string(),
+    state: z.string(),
+    name: z.string(),
+    host: z.string(),
+    account: z.string(),
+    accountType: oneOf(GITHUB_ACCOUNTS),
+    access: oneOf(GITHUB_ACCESS),
+    issuesWrite: z.boolean(),
+    updates: z.enum(["webhooks", "polling"]),
+    configured: githubConfigured,
+    settingsUrl: z.string().nullable(),
+    installations: z.array(githubInstallationView),
+  })
+  .passthrough();
+
+const githubBoundView = z
+  .object({
+    harness: z.string(),
+    binding: z.string(),
+    repo: z.string(),
+    leaseUntil: z.string().nullable(),
+    why: z.string().nullable(),
+    verb: z.string().nullable(),
+  })
+  .passthrough();
+
+export const githubStatus = z
+  .object({
+    present: z.boolean(),
+    note: z.string().nullable(),
+    verb: z.string().nullable(),
+    store: z.enum(["keychain", "file"]).nullable(),
+    apps: z.array(githubAppView),
+    bound: z.array(githubBoundView),
+    truncated: z.boolean(),
+  })
+  .passthrough();
+
 export const INTEGRATIONS_SCHEMAS = Object.freeze({
   pluginGrantRequest,
   pluginReview,
+  githubAppStartRequest,
+  githubAppStartAnswer,
+  githubUrlAnswer,
+  githubReplaceKeyRequest,
+  githubDisconnectRequest,
+  githubLinkStartRequest,
+  githubStatus,
 });

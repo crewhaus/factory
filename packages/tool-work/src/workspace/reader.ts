@@ -15,10 +15,19 @@
  *   build's bindings name, read from the harness's own environment. Only the variable's NAME
  *   is ever stored.
  */
-import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
-import { readConnectionBindings } from "@crewhaus/control-records";
-import { type CredentialProvider, tokenEnvProvider } from "@crewhaus/tool-codehost/credentials";
+import { connectionStanding, readConnectionBindings } from "@crewhaus/control-records";
+import {
+  REGISTRY_FILENAME,
+  resolveHangarRoot,
+  resolveRegistryRoot,
+} from "@crewhaus/harness-registry";
+import {
+  type CredentialProvider,
+  leaseCredentialProvider,
+  tokenEnvProvider,
+} from "@crewhaus/tool-codehost/credentials";
 import { alternateLeadingOut, linkLeadingOut, runGit } from "@crewhaus/tool-git/run";
 import { bindingDirOf } from "./bindings";
 import { type GitPort, SHA_RE, git } from "./git";
@@ -351,16 +360,89 @@ export function connectionCredentialEnvs(harnessDir: string): string[] {
 /** What a network step does with the credential: reads the repository, or proposes to it. */
 export type CredentialPurpose = "read" | "propose";
 
+const REGISTRY_MAX_BYTES = 4 * 1024 * 1024;
+
+function realOrUndefined(path: string): string | undefined {
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * The credential a binding is reached with, when nobody passes a provider. The variable the
- * harness's binding file names for it (`credentialRef`, kind `env`) is used only when that
- * binding names the same repository, `repo`, and its scope allows the step: any scope for a
- * `read` (a sync, discovery, an issue, an outcome), `propose` for a `propose` (the fetch
- * before a change, the push and the pull request). Otherwise it is `tokenEnv`, the variable
- * the build's bindings name; when that gives none, a propose step on a read-scoped connection
- * is refused naming the command that binds it for proposals. Each is read from `env`, the harness's own
- * environment. `credentialEnv` is the variable used, so the git context drops it from every
- * child's environment too.
+ * The Home whose connection log governs the harness in `harnessDir`, seen from the harness
+ * itself: the Hangar root `env` names, when it keeps connection records and its registry
+ * lists this harness's directory. Otherwise `undefined`, and nothing is checked against a
+ * Home. Reads only.
+ */
+export function harnessHangarRoot(
+  harnessDir: string,
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  try {
+    const root = resolveHangarRoot(env);
+    if (!existsSync(join(root, "connections"))) return undefined;
+    const registry = join(resolveRegistryRoot(env), REGISTRY_FILENAME);
+    const st = lstatSync(registry);
+    if (!st.isFile() || st.size > REGISTRY_MAX_BYTES) return undefined;
+    const doc = JSON.parse(readFileSync(registry, "utf8")) as { harnesses?: unknown };
+    const own = realOrUndefined(harnessDir);
+    if (own === undefined || !Array.isArray(doc.harnesses)) return undefined;
+    const listed = doc.harnesses.some(
+      (entry) =>
+        typeof entry === "object" &&
+        entry !== null &&
+        typeof (entry as { dir?: unknown }).dir === "string" &&
+        realOrUndefined((entry as { dir: string }).dir) === own,
+    );
+    return listed ? root : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** What a step bound to a removed connection is told. */
+export function removedConnectionMessage(binding: string): string {
+  return `This repository's connection was removed. Bind another: crewhaus repo bind ${binding} <connection>`;
+}
+
+/**
+ * Whether `binding`'s connection is gone from Home's log (`removed`, or never there), when a
+ * Home is named. A log Home cannot read decides nothing here; Home's own commands refuse it.
+ */
+export function bindingConnectionRemoved(
+  harnessDir: string,
+  binding: string,
+  hangarRoot: string | undefined,
+): boolean {
+  if (hangarRoot === undefined) return false;
+  const read = readConnectionBindings(harnessDir);
+  const bound = read.state === "present" ? read.file.bindings[binding] : undefined;
+  if (bound === undefined) return false;
+  const standing = connectionStanding(hangarRoot, bound.connection);
+  return standing === "removed" || standing === "unknown";
+}
+
+/**
+ * The credential a binding is reached with, when nobody passes a provider. The binding
+ * file's credential (`credentialRef`) is used only when that binding names the same
+ * repository, `repo`, and its scope allows the step: any scope for a `read` (a sync,
+ * discovery, an issue, an outcome), `propose` for a `propose` (the fetch before a change,
+ * the push and the pull request).
+ *
+ * - An `env` credential is the variable's value. Binding checked that the connection's
+ *   server is the one the harness's code host tools reach.
+ * - An `installation` credential is the binding's lease, which answers only for its own
+ *   repository and API origin.
+ * - Otherwise it is `tokenEnv`, the variable the build's bindings name; when that gives none,
+ *   a propose step on a read-scoped connection is refused naming the command that binds it
+ *   for proposals.
+ *
+ * With `hangarRoot`, a binding whose connection Home's log holds as removed, or never held,
+ * is refused before any variable is read. Each variable is read from `env`, the harness's
+ * own environment. `credentialEnv` is the binding's variable, so the git context drops it
+ * from every child's environment too.
  */
 export function connectionCredential(
   harnessDir: string,
@@ -371,24 +453,25 @@ export function connectionCredential(
     /** The repository the step reaches, `owner/name`. */
     readonly repo: string;
     readonly purpose: CredentialPurpose;
+    /** Home's root, when its connection log decides whether the binding still stands. */
+    readonly hangarRoot?: string;
   },
 ): { readonly provider: CredentialProvider; readonly credentialEnv: string | undefined } {
   const read = readConnectionBindings(harnessDir);
   const bound = read.state === "present" ? read.file.bindings[binding] : undefined;
-  const named =
-    bound !== undefined && bound.repo === opts.repo && bound.credentialRef?.kind === "env"
-      ? bound.credentialRef
-      : undefined;
-  const allowed = named !== undefined && (opts.purpose === "read" || bound?.scope === "propose");
-  if (named !== undefined && allowed) {
+  const ref = bound !== undefined && bound.repo === opts.repo ? bound.credentialRef : undefined;
+  const envName = ref?.kind === "env" ? ref.name : undefined;
+  if (bindingConnectionRemoved(harnessDir, binding, opts.hangarRoot)) {
+    const message = removedConnectionMessage(binding);
     return {
-      provider: tokenEnvProvider({ tokenEnv: named.name, env: opts.env }),
-      credentialEnv: named.name,
+      provider: async () => ({ ok: false, code: "credential_unavailable", message }),
+      credentialEnv: envName ?? opts.tokenEnv,
     };
   }
-  if (named !== undefined && bound !== undefined) {
+  const fallback = tokenEnvProvider({ tokenEnv: opts.tokenEnv, env: opts.env });
+  const allowed = ref !== undefined && (opts.purpose === "read" || bound?.scope === "propose");
+  if (ref !== undefined && bound !== undefined && !allowed) {
     // Bound for reading only: a proposal goes out only with the build's own credential.
-    const fallback = tokenEnvProvider({ tokenEnv: opts.tokenEnv, env: opts.env });
     return {
       provider: async (target) => {
         const got = await fallback(target);
@@ -399,11 +482,20 @@ export function connectionCredential(
           message: `The repository bound as ${binding} is bound for reading only, so nothing is proposed to it with its connection. A person binds it for proposals: crewhaus repo bind ${binding} ${bound.connection} --scope propose`,
         };
       },
+      credentialEnv: envName ?? opts.tokenEnv,
+    };
+  }
+  if (ref?.kind === "installation") {
+    return {
+      provider: leaseCredentialProvider({ harnessDir, binding }),
       credentialEnv: opts.tokenEnv,
     };
   }
-  return {
-    provider: tokenEnvProvider({ tokenEnv: opts.tokenEnv, env: opts.env }),
-    credentialEnv: opts.tokenEnv,
-  };
+  if (envName !== undefined) {
+    return {
+      provider: tokenEnvProvider({ tokenEnv: envName, env: opts.env }),
+      credentialEnv: envName,
+    };
+  }
+  return { provider: fallback, credentialEnv: opts.tokenEnv };
 }

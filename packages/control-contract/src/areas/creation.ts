@@ -86,14 +86,41 @@ export const REPO_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._][A-Za-
 /** An ISO week, `2026-W48`: a weekly report's name. */
 export const ISO_WEEK_RE = /^\d{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])$/;
 
-/** A connection's states. Adding one makes no network call: it starts `pending`. */
+/**
+ * A connection's states. Adding a repository makes no network call: it starts `pending`. A
+ * GitHub App starts `creating` while its owner is on GitHub; an installation starts
+ * `pending`, and waits (`waiting`) when an organization's owners must approve it.
+ */
 export const CONNECTION_STATES = deepFreeze([
   "pending",
   "connected",
   "unreachable",
   "removed",
+  "creating",
+  "waiting",
+  "needs-permissions",
+  "suspended",
+  "failed",
 ] as const);
 export type ConnectionState = (typeof CONNECTION_STATES)[number];
+
+/**
+ * What a connection is: a repository, a GitHub App Home registered, or one installation of
+ * such an app on an account. The kinds share one machine; each starts at its own entry.
+ */
+export const CONNECTION_KINDS = deepFreeze([
+  "repository",
+  "github-app",
+  "github-installation",
+] as const);
+export type ConnectionKind = (typeof CONNECTION_KINDS)[number];
+
+/** The state a new connection of each kind starts in: one of the machine's entries. */
+export const CONNECTION_KIND_ENTRY = deepFreeze({
+  repository: "pending",
+  "github-app": "creating",
+  "github-installation": "pending",
+} as const satisfies Record<ConnectionKind, ConnectionState>);
 
 /** Where a repository lives: a code host, or a folder on Home's computer (read in place). */
 export const CONNECTION_PROVIDERS = deepFreeze(["github", "local"] as const);
@@ -138,13 +165,22 @@ export const PROJECT_OUTCOMES = deepFreeze([
 ] as const);
 export type ProjectOutcome = (typeof PROJECT_OUTCOMES)[number];
 
-/** Where a connection's credential comes from: the NAME of a variable in the harness's env. */
-export type ConnectionCredentialRef = { readonly kind: "env"; readonly name: string };
+/**
+ * Where a connection's credential comes from: the NAME of a variable in the harness's env,
+ * or a GitHub App installation (`connection`, a `github-installation`) that Home mints a
+ * short-lived token from for one repository (`repoId`, GitHub's numeric id).
+ */
+export type ConnectionCredentialRef =
+  | ConnectionEnvCredentialRef
+  | { readonly kind: "installation"; readonly connection: string; readonly repoId: number };
+
+/** A credential named by the variable that holds it: what a person adds by hand. */
+export type ConnectionEnvCredentialRef = { readonly kind: "env"; readonly name: string };
 
 /** One connection, as a reader sees it. `path` reaches only a reader who manages the registry. */
 export type ConnectionView = {
   readonly id: string;
-  readonly kind: "repository";
+  readonly kind: ConnectionKind;
   readonly provider: ConnectionProvider;
   readonly state: ConnectionState;
   /** `owner/name` for a hosted repository, the folder's name for a local one. */
@@ -165,7 +201,7 @@ export type ConnectionAddRequest = {
   readonly provider: ConnectionProvider;
   readonly repo?: string;
   readonly path?: string;
-  readonly credentialRef?: ConnectionCredentialRef;
+  readonly credentialRef?: ConnectionEnvCredentialRef;
 };
 
 /** `connections.bind`: a connection, bound to the harness under a name. */
@@ -294,6 +330,8 @@ const TWINS = {
     argv: ["repo", "bind", "{binding}", "{con}", "--scope", "{scope}", "--harness", "{hrn}"],
   },
   repoUnbind: { argv: ["repo", "unbind", "{binding}", "--harness", "{hrn}"] },
+  repoGrant: { argv: ["repo", "grant", "{con}", "{prn}"] },
+  repoUngrant: { argv: ["repo", "ungrant", "{con}", "{prn}"] },
   repoSync: { argv: ["repo", "sync", "{binding}", "--harness", "{hrn}"] },
   discover: { argv: ["project", "discover", "--harness", "{hrn}"] },
   sources: { argv: ["project", "sources", "--harness", "{hrn}"] },
@@ -383,6 +421,29 @@ export const PROJECT_OPERATIONS = [
     request: "emptyRequest",
     response: "projectCommandAnswer",
     cliTwin: TWINS.repoUnbind,
+    qualifiers: [],
+  },
+  {
+    ...WORKSPACE_COMMAND,
+    id: "connections.grant",
+    method: "PUT",
+    path: `${CONNECTION}/users/{prn}`,
+    // The planner requires the connection's owner or home.registry.manage.
+    permission: "home.read",
+    request: "emptyRequest",
+    response: "projectCommandAnswer",
+    cliTwin: TWINS.repoGrant,
+    qualifiers: [],
+  },
+  {
+    ...WORKSPACE_COMMAND,
+    id: "connections.ungrant",
+    method: "DELETE",
+    path: `${CONNECTION}/users/{prn}`,
+    permission: "home.read",
+    request: "emptyRequest",
+    response: "projectCommandAnswer",
+    cliTwin: TWINS.repoUngrant,
     qualifiers: [],
   },
   {
@@ -483,22 +544,40 @@ const ALL_OPERATOR = <const S extends readonly string[]>(states: S) =>
   Object.fromEntries(states.map((s) => [s, "operator"])) as Record<S[number], "operator">;
 
 /**
- * A connection's lifecycle. A sync that reached the host moves it to `connected`, one that
- * did not to `unreachable`; each state lists its own move so a repeated sync is a legal row.
- * Later connection kinds add their states to this one entry.
+ * A connection's lifecycle, one machine for every kind. A sync that reached the host moves a
+ * repository to `connected`, one that did not to `unreachable`; each state lists its own
+ * move so a repeated sync is a legal row. A GitHub App is `creating` until its owner comes
+ * back from GitHub, then `connected` (or `failed`); an installation an organization's owners
+ * must approve is `waiting`; an installation GitHub suspends, or whose app asks for
+ * permissions its owner has not accepted, is `suspended` or `needs-permissions` until it is
+ * `connected` again. Each kind's first line is its own entry (`CONNECTION_KIND_ENTRY`).
  */
 export const CONNECTION_MACHINE = {
   states: [...CONNECTION_STATES],
-  entry: ["pending"],
+  entry: ["pending", "creating"],
   terminal: ["removed"],
   transitions: {
-    pending: ["connected", "unreachable", "removed"],
-    connected: ["connected", "unreachable", "removed"],
+    pending: ["connected", "unreachable", "removed", "waiting"],
+    connected: ["connected", "unreachable", "removed", "suspended", "needs-permissions"],
     unreachable: ["connected", "unreachable", "removed"],
     removed: [],
+    creating: ["connected", "failed", "removed"],
+    waiting: ["waiting", "connected", "removed"],
+    "needs-permissions": ["needs-permissions", "connected", "removed"],
+    suspended: ["suspended", "connected", "removed"],
+    failed: ["removed"],
   },
   recoveryOwner: {
-    ...ALL_OPERATOR(["pending", "connected", "unreachable"] as const),
+    ...ALL_OPERATOR([
+      "pending",
+      "connected",
+      "unreachable",
+      "creating",
+      "waiting",
+      "needs-permissions",
+      "suspended",
+      "failed",
+    ] as const),
     removed: "none",
   },
 } as const;
@@ -531,6 +610,20 @@ export const PROJECT_COMMAND_KINDS = [
     idempotent: true,
     effect: "local",
     cliTwin: TWINS.repoUnbind,
+  },
+  {
+    id: "connections.grant",
+    permission: "home.read",
+    idempotent: true,
+    effect: "local",
+    cliTwin: TWINS.repoGrant,
+  },
+  {
+    id: "connections.ungrant",
+    permission: "home.read",
+    idempotent: true,
+    effect: "local",
+    cliTwin: TWINS.repoUngrant,
   },
   {
     id: "connections.sync",

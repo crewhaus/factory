@@ -33,23 +33,40 @@
  * The record keeps the raw body until the receipt settles, when it is removed. A crash
  * after the 200 leaves the receipt `accepted`: recovery settles an interrupted delivery
  * `unknown`, and the `inbound` sweep then drops its body ({@link sweepInboundRecords}).
- * `handle` is handed the delivery's `origin`, and the area that
- * owns the receiver classifies the text where it reaches a model: verifying a signature
- * says who sent it, never what it says.
+ *
+ * The seam classifies: after the acknowledgement, and before `handle` runs, the body is
+ * classified once at the receiver's origin (`classifyBoundary`), and `handle` is given the
+ * answer as `classified`. The text a model may see is `classified.redacted` when
+ * `classified.action` is `redact`, and `classified.original` otherwise; `body` is the raw
+ * bytes, for the signature and for parsing structure only. Verifying a signature says who
+ * sent it, never what it says. A classification that throws settles the receipt `failed`.
+ *
+ * The same listener answers `GET /hooks/health?n=<nonce>` with the nonce (an owner's
+ * public address is checked by it, and nothing is written), and the browser callbacks an
+ * area serves on this door, `GET /hooks/<provider>/callback/<purpose>`.
  */
 import { createHash } from "node:crypto";
 import {
+  constants,
   type Stats,
+  closeSync,
+  fstatSync,
+  futimesSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   rmSync,
   unlinkSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { TRUST_ORIGINS, type TrustOrigin } from "@crewhaus/boundary-classifier";
+import {
+  type BoundaryResult,
+  TRUST_ORIGINS,
+  type TrustOrigin,
+  classifyBoundary,
+} from "@crewhaus/boundary-classifier";
 import {
   type CommandReceipt,
   RECEIPT_VIA,
@@ -74,6 +91,7 @@ import {
   DEFAULT_WEBHOOK_MAX_BYTES,
   readRequestBodyCapped,
 } from "@crewhaus/gateway-protocol/body-limit";
+import type { Secrets } from "@crewhaus/secrets-manager";
 import { json } from "./http";
 import { resolveInside } from "./safety";
 
@@ -100,21 +118,42 @@ const neverRecordedSettlement: Settlement = {
 /** A receiver's provider name: it names a claim and a directory. */
 export const RECEIVER_PROVIDER_RE = /^[a-z][a-z0-9-]{0,31}$/;
 
+/** Provider names the ingress answers itself: no receiver may take one. */
+export const RESERVED_PROVIDERS: readonly string[] = ["health"];
+
+/** The nonce `GET /hooks/health?n=` echoes. */
+export const HEALTH_NONCE_RE = /^[A-Za-z0-9]{16,64}$/;
+
 /** One verified delivery, as a receiver's `handle` is given it. */
 export type IngressDelivery = {
   readonly provider: string;
-  /** Where its text comes from: classify it as this before it reaches a model. */
+  /** Where its text comes from: `classified` was classified as this. */
   readonly origin: TrustOrigin;
   readonly receivedAt: string;
   /** The first 32 hex of the delivery id's sha256: what was claimed. */
   readonly deliveryDigest: string;
   readonly headers: Headers;
-  /** The raw body, exactly as it was signed. */
+  /**
+   * The raw body, exactly as it was signed: for checking the signature and parsing the
+   * delivery's structure only. Text that may reach a model comes from `classified`.
+   */
   readonly body: string;
+  /**
+   * The body, classified once at `origin` before `handle` ran. A model may see
+   * `classified.redacted` when `classified.action` is `redact`, and `classified.original`
+   * otherwise (`warn` keeps the text and flags it).
+   */
+  readonly classified: BoundaryResult;
   readonly receipt: CommandReceipt;
 };
 
-export type ReceiverContext = { readonly now: () => number };
+export type ReceiverContext = {
+  readonly now: () => number;
+  /** Home's root: the records a receiver reads and writes live under it. */
+  readonly hangarRoot: string;
+  /** Home's secret store, when Home has one: a receiver's signing secret is kept there. */
+  readonly secrets: Secrets | undefined;
+};
 
 export type Receiver = {
   readonly provider: string;
@@ -122,16 +161,26 @@ export type Receiver = {
   /** The receipt kind a delivery writes: a command kind, or `legacy.<key>`. */
   readonly kind: string;
   readonly origin: TrustOrigin;
-  verify(req: Request, raw: string): boolean | Promise<boolean>;
+  verify(req: Request, raw: string, ctx: ReceiverContext): boolean | Promise<boolean>;
   /** The provider's delivery id; `undefined` refuses the delivery. */
   dedupeRef(req: Request, raw: string): string | undefined;
   handle(delivery: IngressDelivery, ctx: ReceiverContext): Promise<Settlement>;
 };
 
 /**
- * What is wrong with a set of receivers, one line per problem: a provider named twice or
- * not of the provider grammar, an origin that is not a `TrustOrigin`, a `via` that is not
- * a receipt door, a kind that is not a receipt kind.
+ * A browser callback an area serves on the ingress door, at
+ * `GET /hooks/<provider>/callback/<purpose>`: it carries no text to a model.
+ */
+export type IngressCallback = {
+  readonly provider: string;
+  readonly purpose: string;
+  handle(req: Request, ctx: ReceiverContext): Promise<Response>;
+};
+
+/**
+ * What is wrong with a set of receivers, one line per problem: a provider named twice,
+ * reserved or not of the provider grammar, an origin that is not a `TrustOrigin`, a `via`
+ * that is not a receipt door, a kind that is not a receipt kind.
  */
 export function receiverProblems(
   receivers: ReadonlyArray<{ readonly area: string; readonly receiver: Receiver }>,
@@ -142,6 +191,8 @@ export function receiverProblems(
     const name = JSON.stringify(receiver.provider);
     if (typeof receiver.provider !== "string" || !RECEIVER_PROVIDER_RE.test(receiver.provider)) {
       problems.push(`receiver provider ${name} is not a provider name (area "${area}")`);
+    } else if (RESERVED_PROVIDERS.includes(receiver.provider)) {
+      problems.push(`receiver provider ${name} is reserved by the ingress (area "${area}")`);
     }
     const first = seen.get(receiver.provider);
     if (first !== undefined) {
@@ -245,6 +296,22 @@ function lstatOrUndefined(path: string): Stats | undefined {
   }
 }
 
+/**
+ * Test hooks, internal to this module (the package index does not export them): a test
+ * changes the disk between two steps through them. Production never sets either.
+ */
+export const ingressTestHooks: {
+  /** Runs once the sweep has collected its records, before it decides on any. */
+  afterCollect?: () => void;
+  /** Runs between the record's existence check and the stamp of its mtime. */
+  beforeStamp?: (path: string) => void;
+} = {};
+
+/** The same entry: the device and inode an earlier look saw. */
+function sameEntry(st: Stats, dev: number, ino: number): boolean {
+  return st.dev === dev && st.ino === ino;
+}
+
 export type InboundSweep = {
   /** Inbound records looked at. */
   readonly checked: number;
@@ -262,9 +329,15 @@ export type InboundSweep = {
  * its file still read the same: an attempt about to claim it keeps it. A record whose
  * claim or receipt cannot be read is kept, with one warning per sweep.
  *
+ * A claim held by a receipt the fold does not hold is decided by the age rule, as one
+ * held by a receipt that never recorded its delivery.
+ *
  * Only real directories named by the provider grammar, and only regular files named by a
- * delivery digest, are looked at; a link is never followed. The sweep never writes the
- * ledger and never removes or expires a claim.
+ * delivery digest, are looked at; a link is never followed. The sweep removes only what it
+ * collected: immediately before each removal, with nothing awaited between the check and
+ * the unlink, the provider directory is still a directory and the record still a regular
+ * file, each the same device and inode it collected. The sweep never writes the ledger and
+ * never removes or expires a claim.
  *
  * First consumer: Home's `inbound` sweep.
  */
@@ -278,12 +351,24 @@ export async function sweepInboundRecords(
   if (dir === undefined) return none;
   const top = lstatOrUndefined(dir);
   if (top === undefined || !top.isDirectory()) return none;
-  const records: { provider: string; digest: string; path: string; mtimeMs: number }[] = [];
+  type Collected = {
+    readonly provider: string;
+    readonly digest: string;
+    readonly providerDir: string;
+    readonly dirDev: number;
+    readonly dirIno: number;
+    readonly path: string;
+    readonly dev: number;
+    readonly ino: number;
+    readonly mtimeMs: number;
+  };
+  const records: Collected[] = [];
   let truncated = false;
   outer: for (const provider of readdirSync(dir).sort()) {
     if (!RECEIVER_PROVIDER_RE.test(provider)) continue;
     const providerDir = join(dir, provider);
-    if (lstatOrUndefined(providerDir)?.isDirectory() !== true) continue;
+    const dirSt = lstatOrUndefined(providerDir);
+    if (dirSt?.isDirectory() !== true) continue;
     for (const name of readdirSync(providerDir).sort()) {
       if (!INBOUND_FILE_RE.test(name)) continue;
       const path = join(providerDir, name);
@@ -293,10 +378,34 @@ export async function sweepInboundRecords(
         truncated = true;
         break outer;
       }
-      records.push({ provider, digest: name.slice(0, 32), path, mtimeMs: st.mtimeMs });
+      records.push({
+        provider,
+        digest: name.slice(0, 32),
+        providerDir,
+        dirDev: dirSt.dev,
+        dirIno: dirSt.ino,
+        path,
+        dev: st.dev,
+        ino: st.ino,
+        mtimeMs: st.mtimeMs,
+      });
     }
   }
   if (records.length === 0) return { ...none, truncated };
+  ingressTestHooks.afterCollect?.();
+  /**
+   * Whether the record is still what was collected: its provider directory a directory
+   * and the record a regular file, each the same device and inode (and, for the age rule,
+   * the same mtime). Synchronous, so the caller unlinks with nothing awaited in between.
+   */
+  const stillCollected = (record: Collected, sameMtime: boolean): boolean => {
+    const dirNow = lstatOrUndefined(record.providerDir);
+    if (dirNow === undefined || !dirNow.isDirectory()) return false;
+    if (!sameEntry(dirNow, record.dirDev, record.dirIno)) return false;
+    const now = lstatOrUndefined(record.path);
+    if (now === undefined || !now.isFile() || !sameEntry(now, record.dev, record.ino)) return false;
+    return !sameMtime || now.mtimeMs === record.mtimeMs;
+  };
   let warned = false;
   const warnOnce = (message: string): void => {
     if (warned) return;
@@ -317,25 +426,35 @@ export async function sweepInboundRecords(
     let heldBy: string | undefined;
     if (read.ok) {
       const id = read.content.record["id"];
-      const folded = typeof id === "string" ? fold.objects.get(id) : undefined;
-      // A receipt not in the fold yet is one being written: its record stays.
-      if (folded === undefined) continue;
-      const receipt = receiptOf(folded.record);
-      if (!neverRecorded(receipt)) {
-        if (receipt.state === "accepted" || receipt.state === "running") continue;
-        try {
-          rmSync(record.path, { force: true });
-          removed += 1;
-        } catch (err) {
-          warnOnce(
-            `hangar-server: an inbound record was not removed: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
+      if (typeof id !== "string") {
+        warnOnce("hangar-server: an inbound record was kept: its claim names no receipt");
         continue;
       }
-      // Held by a receipt that never recorded its delivery: the record may be a later
-      // attempt's, so the age rule decides.
-      heldBy = id as string;
+      const folded = fold.objects.get(id);
+      // Held by a receipt the fold does not hold (one being written, or one whose row was
+      // never appended): the age rule decides under the lock, as for a never-recorded one.
+      if (folded !== undefined) {
+        const receipt = receiptOf(folded.record);
+        if (!neverRecorded(receipt)) {
+          if (receipt.state === "accepted" || receipt.state === "running") continue;
+          try {
+            if (stillCollected(record, false)) {
+              unlinkSync(record.path);
+              removed += 1;
+            }
+          } catch (err) {
+            if (errorCode(err) !== "ENOENT") {
+              warnOnce(
+                `hangar-server: an inbound record was not removed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+          continue;
+        }
+      }
+      // Held by a receipt that never recorded its delivery, or that the fold does not hold:
+      // the record may be a later attempt's, so the age rule decides.
+      heldBy = id;
     } else if (read.code !== "not-found") {
       warnOnce(`hangar-server: an inbound record was kept: ${read.reason}`);
       continue;
@@ -347,8 +466,7 @@ export async function sweepInboundRecords(
         ? heldBy !== undefined && again.content.record["id"] === heldBy
         : heldBy === undefined && again.code === "not-found";
       if (!same) return false;
-      const st = lstatOrUndefined(record.path);
-      if (st === undefined || !st.isFile() || st.mtimeMs !== record.mtimeMs) return false;
+      if (!stillCollected(record, true)) return false;
       unlinkSync(record.path);
       return true;
     }).catch((err: unknown) => ({
@@ -363,15 +481,33 @@ export async function sweepInboundRecords(
   return { checked: records.length, removed, truncated };
 }
 
+/** A delivery before the seam has classified it. */
+type Unclassified = Omit<IngressDelivery, "classified">;
+
 export function createIngress(deps: {
   readonly hangarRoot: string;
   readonly receivers: readonly Receiver[];
+  /** The browser callbacks served on this door. */
+  readonly callbacks?: readonly IngressCallback[];
   readonly control: ControlService;
   readonly now: () => number;
   readonly onWarn: (message: string) => void;
   readonly maxBytes?: number;
+  /** Home's secret store, handed to every receiver and callback. */
+  readonly secrets?: Secrets;
 }): Ingress {
   const byProvider = new Map(deps.receivers.map((receiver) => [receiver.provider, receiver]));
+  const callbacks = new Map(
+    (deps.callbacks ?? []).map((callback) => [
+      `${callback.provider}/${callback.purpose}`,
+      callback,
+    ]),
+  );
+  const context: ReceiverContext = {
+    now: deps.now,
+    hangarRoot: deps.hangarRoot,
+    secrets: deps.secrets,
+  };
   const pending = new Set<Promise<void>>();
   /**
    * The deliveries this ingress is recording, claiming or working on, by claim: an open
@@ -403,8 +539,9 @@ export function createIngress(deps: {
   /**
    * Make sure the delivery's inbound record is on disk: written whole (0600, exclusive),
    * or the one an earlier attempt of the same delivery left. Its mtime is set to this
-   * ingress's clock, so the sweep's age rule reads the clock it was given. Throws when it
-   * cannot.
+   * ingress's clock, so the sweep's age rule reads the clock it was given, through a
+   * descriptor opened without following a link, and only when that descriptor is a
+   * regular file. Throws when it cannot.
    */
   const ensureRecord = (provider: string, digest: string, text: string): void => {
     mkdirSync(deps.hangarRoot, { recursive: true, mode: 0o700 });
@@ -422,14 +559,26 @@ export function createIngress(deps: {
         throw new Error("the inbound record's place holds something else");
       }
     }
-    const at = deps.now() / 1000;
-    utimesSync(path, at, at);
+    ingressTestHooks.beforeStamp?.(path);
+    // O_NOFOLLOW is undefined on Windows, where the lstat above is the check.
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      if (!fstatSync(fd).isFile()) {
+        throw new Error("the inbound record's place holds something else");
+      }
+      const at = deps.now() / 1000;
+      futimesSync(fd, at, at);
+    } finally {
+      closeSync(fd);
+    }
   };
 
-  const work = async (receiver: Receiver, delivery: IngressDelivery): Promise<void> => {
+  const work = async (receiver: Receiver, unclassified: Unclassified): Promise<void> => {
     let settlement: Settlement;
     try {
-      settlement = await receiver.handle(delivery, { now: deps.now });
+      // Classified once, at the receiver's origin, before any of it reaches `handle`.
+      const classified = await classifyBoundary(unclassified.body, { origin: receiver.origin });
+      settlement = await receiver.handle({ ...unclassified, classified }, context);
     } catch (err) {
       deps.onWarn(
         `hangar-server: the ${receiver.provider} receiver failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -438,7 +587,7 @@ export function createIngress(deps: {
     }
     const settled = await deps.control.commands.settle(
       "workspace",
-      delivery.receipt.id,
+      unclassified.receipt.id,
       settlement,
     );
     if (!settled.ok) {
@@ -448,7 +597,7 @@ export function createIngress(deps: {
       );
       return;
     }
-    dropRecord(receiver.provider, delivery.deliveryDigest);
+    dropRecord(receiver.provider, unclassified.deliveryDigest);
   };
 
   /**
@@ -475,6 +624,20 @@ export function createIngress(deps: {
       if (segments[0] !== "hooks" || segments[1] === undefined) {
         return json({ error: "not found" }, 404);
       }
+      // The ingress's own answer: an owner's public address reaches this listener.
+      if (segments[1] === "health" && segments.length === 2) {
+        if (req.method !== "GET") return json({ error: "method not allowed" }, 405);
+        const nonce = url.searchParams.get("n") ?? "";
+        if (!HEALTH_NONCE_RE.test(nonce)) return json({ error: "bad nonce" }, 400);
+        return json({ health: "ok", n: nonce }, 200);
+      }
+      if (segments[2] === "callback" && segments.length === 4) {
+        const callback = callbacks.get(`${segments[1]}/${segments[3]}`);
+        if (callback !== undefined) {
+          if (req.method !== "GET") return json({ error: "method not allowed" }, 405);
+          return callback.handle(req, context);
+        }
+      }
       const receiver = byProvider.get(segments[1]);
       if (receiver === undefined) return json({ error: "not found" }, 404);
       if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
@@ -483,7 +646,7 @@ export function createIngress(deps: {
       const raw = read.text;
       let verified = false;
       try {
-        verified = (await receiver.verify(req, raw)) === true;
+        verified = (await receiver.verify(req, raw, context)) === true;
       } catch {
         verified = false;
       }
@@ -590,7 +753,7 @@ export function createIngress(deps: {
           return notRecorded();
         }
         const receipt = answer.value;
-        const delivery: IngressDelivery = {
+        const delivery: Unclassified = {
           provider: receiver.provider,
           origin: receiver.origin,
           receivedAt,

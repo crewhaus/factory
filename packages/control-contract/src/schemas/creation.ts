@@ -5,6 +5,7 @@
 import { z } from "zod";
 import {
   CONNECTION_BINDING_RE,
+  CONNECTION_KINDS,
   CONNECTION_PROVIDERS,
   CONNECTION_SCOPES,
   CONNECTION_STATES,
@@ -97,15 +98,23 @@ const nullableText = z.string().nullable();
 export const connectionView = z
   .object({
     id: ulidOf("con"),
-    kind: z.literal("repository"),
+    kind: oneOf(CONNECTION_KINDS),
     provider: oneOf(CONNECTION_PROVIDERS),
     state: oneOf(CONNECTION_STATES),
     label: z.string(),
     repo: repoSlug.optional(),
     path: z.string().optional(),
     credentialRef: z
-      .object({ kind: z.literal("env"), name: z.string() })
-      .passthrough()
+      .union([
+        z.object({ kind: z.literal("env"), name: z.string() }).passthrough(),
+        z
+          .object({
+            kind: z.literal("installation"),
+            connection: z.string(),
+            repoId: z.number().int().positive(),
+          })
+          .passthrough(),
+      ])
       .optional(),
     owner: storedActor,
     at: timestamp,

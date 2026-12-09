@@ -1,0 +1,205 @@
+/**
+ * Installation mode: a binding's lease is the only credential, lent for its own
+ * repository, its own API origin and the permissions it holds, and refused before any
+ * request otherwise.
+ */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type CodehostLease,
+  GITHUB_SERVER,
+  LEASE_DIR,
+  OPERATION_NEEDS,
+  githubApiBaseOf,
+  leaseCredentialProvider,
+  leasePathOf,
+  readLease,
+} from "./credentials";
+import {
+  CODEHOST_TOOLS,
+  __setPrivateHostsAllowedForTest,
+  _resetCodehostConfig,
+  prCreate,
+  prList,
+  rateLimitStatus,
+} from "./index";
+import { CodehostPermissionError, buildCodehostConfig } from "./net";
+
+// A token shape built from parts, so no scanner reads it as a real one.
+const TOKEN = ["ghs", "lease", "4e2a91b0c7d3"].join("_");
+const NOW = Date.parse("2026-12-09T12:00:00.000Z");
+
+let server: ReturnType<typeof Bun.serve>;
+let origin = "";
+let requests: { path: string; auth: string | null }[] = [];
+let dir = "";
+let cwd = "";
+const made: string[] = [];
+
+beforeAll(() => {
+  server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (req) => {
+      requests.push({ path: new URL(req.url).pathname, auth: req.headers.get("authorization") });
+      return Response.json([]);
+    },
+  });
+  origin = `http://127.0.0.1:${server.port}`;
+});
+
+afterAll(() => {
+  server.stop(true);
+  for (const d of made) rmSync(d, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  requests = [];
+  dir = realpathSync(mkdtempSync(join(tmpdir(), "codehost-lease-")));
+  made.push(dir);
+  cwd = process.cwd();
+  process.chdir(dir);
+  __setPrivateHostsAllowedForTest(true);
+});
+
+afterEach(() => {
+  process.chdir(cwd);
+  __setPrivateHostsAllowedForTest(false);
+  _resetCodehostConfig();
+});
+
+function lease(over: Partial<CodehostLease> = {}): CodehostLease {
+  return {
+    v: 1,
+    binding: "app",
+    connection: "con_01hzx3k8m2v7q9w4r6t1y5z0ab",
+    repo: "acme/widget",
+    repoId: 77,
+    installation: "con_01hzx3k8m2v7q9w4r6t1y5z0ac",
+    host: "127.0.0.1",
+    apiBase: origin,
+    permissions: { metadata: "read", contents: "read", pull_requests: "read" },
+    issuedAt: new Date(NOW).toISOString(),
+    expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    token: TOKEN,
+    ...over,
+  };
+}
+
+function plant(value: unknown, binding = "app"): void {
+  mkdirSync(join(dir, LEASE_DIR), { recursive: true });
+  writeFileSync(join(dir, leasePathOf(binding)), JSON.stringify(value));
+}
+
+const toolConfig = () => ({
+  allowed_origins: [origin],
+  base_url: origin,
+  installation: { binding: "app" },
+});
+const run = async (tool: typeof prList, input: Record<string, unknown>): Promise<string> =>
+  String(await tool.execute(input, { toolConfig: toolConfig() } as never));
+
+describe("installation mode", () => {
+  test("a fresh lease is sent for its own repository", async () => {
+    plant(lease());
+    await run(prList, { owner: "acme", repo: "widget" });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.auth).toBe(`Bearer ${TOKEN}`);
+  });
+
+  test("an expired or absent lease names the refresh command, and nothing is sent", async () => {
+    const absent = await run(prList, { owner: "acme", repo: "widget" });
+    expect(absent).toContain("crewhaus github refresh --harness");
+    plant(lease({ expiresAt: new Date(Date.now() - 1000).toISOString() }));
+    const expired = await run(prList, { owner: "acme", repo: "widget" });
+    expect(expired).toContain("expired");
+    expect(expired).toContain("crewhaus github refresh");
+    expect(requests).toEqual([]);
+  });
+
+  test("an unmet need names the permission, and nothing is sent", async () => {
+    plant(lease());
+    const out = await run(prCreate, {
+      owner: "acme",
+      repo: "widget",
+      title: "t",
+      head: "crewhaus/x",
+      base: "main",
+    });
+    expect(out).toContain("pull_requests: write");
+    expect(requests).toEqual([]);
+  });
+
+  test("another repository, or a call naming none, is refused before any request", async () => {
+    plant(lease());
+    expect(await run(prList, { owner: "acme", repo: "other" })).toContain("acme/widget only");
+    expect(await run(rateLimitStatus, {})).toContain("token_env");
+    expect(await run(prList, { owner: "acme", repo: "widget", tokenEnv: "X" })).toContain(
+      "names no tokenEnv",
+    );
+    expect(requests).toEqual([]);
+  });
+
+  test("a lease answers only for its own API origin", async () => {
+    plant(lease({ apiBase: "https://ghe.example.com/api/v3", host: "ghe.example.com" }));
+    expect(await run(prList, { owner: "acme", repo: "widget" })).toContain("ghe.example.com only");
+    expect(requests).toEqual([]);
+    const provider = leaseCredentialProvider({ harnessDir: dir, binding: "app" });
+    // An Enterprise Server's API base carries a path; the origin is what is compared.
+    expect(
+      await provider({ origin: "https://ghe.example.com", repo: "acme/widget" }),
+    ).toMatchObject({ ok: true });
+    expect(await provider({ origin: GITHUB_SERVER.api, repo: "acme/widget" })).toMatchObject({
+      ok: false,
+      why: "other_server",
+    });
+  });
+
+  test("a link at the lease's name is never read", async () => {
+    const outside = join(dir, "outside.json");
+    writeFileSync(outside, JSON.stringify(lease()));
+    mkdirSync(join(dir, LEASE_DIR), { recursive: true });
+    symlinkSync(outside, join(dir, leasePathOf("app")));
+    expect(readLease(dir, "app").state).toBe("unreadable");
+    expect(await run(prList, { owner: "acme", repo: "widget" })).toContain("expired");
+    expect(requests).toEqual([]);
+  });
+
+  test("the provider's refusals say why, on a fake clock", async () => {
+    plant(lease({ expiresAt: new Date(NOW + 30 * 60 * 1000).toISOString() }));
+    const at = (ms: number) =>
+      leaseCredentialProvider({
+        harnessDir: dir,
+        binding: "app",
+        needs: ["contents:write"],
+        now: () => ms,
+      })({ origin, repo: "acme/widget" });
+    expect(await at(NOW + 31 * 60 * 1000)).toMatchObject({ ok: false, why: "expired" });
+    expect(await at(NOW)).toMatchObject({ ok: false, why: "permission_missing" });
+  });
+});
+
+describe("installation mode's configuration", () => {
+  test("it stands alone: a variable, a variable list or GitLab beside it fails at boot", () => {
+    expect(buildCodehostConfig(toolConfig()).installation).toEqual({ binding: "app" });
+    for (const extra of [{ token_env: "T" }, { token_envs: ["T"] }, { host: "gitlab" }]) {
+      expect(() => buildCodehostConfig({ ...toolConfig(), ...extra })).toThrow(
+        CodehostPermissionError,
+      );
+    }
+    expect(() =>
+      buildCodehostConfig({ ...toolConfig(), installation: { binding: "Not A Name" } }),
+    ).toThrow("tool_config.codehost.installation");
+  });
+
+  test("every codehost tool has its row of needs", () => {
+    expect(Object.keys(OPERATION_NEEDS).sort()).toEqual(CODEHOST_TOOLS.map((t) => t.name).sort());
+  });
+
+  test("an Enterprise Server's API base carries its path", () => {
+    expect(githubApiBaseOf("github.com")).toBe(GITHUB_SERVER.api);
+    expect(githubApiBaseOf("ghe.example.com")).toBe("https://ghe.example.com/api/v3");
+  });
+});

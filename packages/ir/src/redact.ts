@@ -84,6 +84,11 @@ export const OPAQUE_TOKEN_RE = /^[A-Za-z0-9_-]{32,}$/;
 
 /** Well-known credential token shapes, masked wherever they appear. */
 const TOKEN_SHAPE_RES: ReadonlyArray<RegExp> = [
+  // A PEM private-key block, from its BEGIN line through its END line, or through the end
+  // of its base64 run when the END line is missing (a truncated paste). The body is one
+  // character class that cannot hold a dash, so it stops at the END line; a JSON-escaped
+  // newline (a backslash and an n) stays inside it. First, so no other shape splits it.
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[A-Za-z0-9+/=\\\s]*(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----)?/g,
   /\bsk-[A-Za-z0-9_-]{8,}/g, // OpenAI/Anthropic/Stripe-style secret keys
   /\bgh[oprsu]_[A-Za-z0-9]{16,}/g, // GitHub tokens (ghp_/gho_/ghu_/ghs_/ghr_)
   /\bxox[abprs]-[A-Za-z0-9-]{10,}/g, // Slack tokens

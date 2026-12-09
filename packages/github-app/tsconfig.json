@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "references": [
+    { "path": "../access-control" },
+    { "path": "../boundary-classifier" },
+    { "path": "../control-contract" },
+    { "path": "../control-records" },
+    { "path": "../secrets-manager" },
+    { "path": "../service-fakes" },
+    { "path": "../tool-codehost" },
+    { "path": "../tool-safety" }
+  ],
+  "include": ["src/**/*"]
+}

@@ -9,11 +9,16 @@ import {
   type ConnectionLine,
   appendConnection,
   connectionBindingsFileOf,
+  connectionLineFrom,
+  connectionStanding,
   connectionSubjectDigest,
   foldConnections,
+  holdsConnectionGrant,
   readConnectionBindings,
+  readConnectionGrants,
   readSubjects,
   writeConnectionBindings,
+  writeConnectionGrants,
   writeSubjects,
 } from "./connections";
 import { removeTempDirs, tempDir } from "./test-helpers";
@@ -214,7 +219,7 @@ describe("the binding file", () => {
 
 describe("the connection machine and its fields", () => {
   test("the machine is the creation area's, with removed terminal", () => {
-    expect(MACHINES.connection.entry).toEqual(["pending"]);
+    expect(MACHINES.connection.entry).toEqual(["pending", "creating"]);
     expect(MACHINES.connection.terminal).toEqual(["removed"]);
     expect(MACHINES.connection.transitions.removed).toEqual([]);
   });
@@ -235,7 +240,237 @@ describe("the connection machine and its fields", () => {
       "label",
       "subjects",
       "bindings",
+      "appId",
+      "accountId",
+      "accountType",
+      "access",
+      "issuesWrite",
+      "webhooks",
+      "app",
+      "installationId",
+      "selection",
+      "permissions",
+      "installation",
+      "repoId",
+      "connection",
+      "host",
+      "slug",
+      "login",
+      "grants",
     ];
     expect(names.filter((n) => isCredentialKey(n))).toEqual([]);
+  });
+});
+
+describe("connection kinds", () => {
+  const app = (root: string, over: Partial<ConnectionLine> & Pick<ConnectionLine, "id">) =>
+    line(root, {
+      kind: "github-app",
+      state: "creating",
+      access: "propose",
+      issuesWrite: false,
+      webhooks: false,
+      ...over,
+    });
+
+  test("an app's first line is creating, and a repository's may not be", async () => {
+    const root = tempDir();
+    const id = mintId("con");
+    expect((await appendConnection(root, await line(root, { id, state: "creating" }))).ok).toBe(
+      false,
+    );
+    const appId = mintId("con");
+    expect(
+      (await appendConnection(root, await app(root, { id: appId, state: "pending" }))).ok,
+    ).toBe(false);
+    expect((await appendConnection(root, await app(root, { id: appId }))).ok).toBe(true);
+    const fold = foldConnections(root, { kinds: ["github-app"] });
+    if (!fold.ok) throw new Error(fold.reason);
+    const record = fold.connections[0];
+    if (record === undefined) throw new Error("no app");
+    expect(record.kind).toBe("github-app");
+    const connected = connectionLineFrom(record, {
+      event: "state",
+      state: "connected",
+      at: AT,
+      patch: { appId: 41, accountId: 7, accountType: "organization" },
+    });
+    expect(await appendConnection(root, connected)).toEqual({ ok: true });
+    const after = foldConnections(root, { kinds: ["github-app"] });
+    if (!after.ok) throw new Error(after.reason);
+    expect(after.connections[0]).toMatchObject({
+      state: "connected",
+      appId: 41,
+      access: "propose",
+    });
+  });
+
+  test("a created app names its number, and an installation its app", async () => {
+    const root = tempDir();
+    const appId = mintId("con");
+    expect(
+      (
+        await appendConnection(
+          root,
+          await app(root, { id: appId, event: "added", state: "creating" }),
+        )
+      ).ok,
+    ).toBe(true);
+    const bare = await appendConnection(
+      root,
+      await app(root, { id: appId, event: "state", state: "connected" }),
+    );
+    expect(bare).toMatchObject({ ok: false });
+    const inst = mintId("con");
+    const noApp = await line(root, {
+      id: inst,
+      kind: "github-installation",
+      installationId: 9,
+      selection: "all",
+      permissions: {},
+    });
+    expect((await appendConnection(root, noApp)).ok).toBe(false);
+    const ok = {
+      ...noApp,
+      app: appId,
+      permissions: { contents: "write" as const, metadata: "read" as const },
+    };
+    expect((await appendConnection(root, ok)).ok).toBe(true);
+    const wide = { ...ok, id: mintId("con"), permissions: { administration: "write" as const } };
+    expect((await appendConnection(root, wide)).ok).toBe(false);
+  });
+
+  test("a waiting installation cannot be suspended, and a kind never changes", async () => {
+    const root = tempDir();
+    const inst = mintId("con");
+    const first = await line(root, {
+      id: inst,
+      kind: "github-installation",
+      app: mintId("con"),
+      installationId: 9,
+      selection: "selected",
+      permissions: { metadata: "read" },
+    });
+    expect((await appendConnection(root, first)).ok).toBe(true);
+    expect((await appendConnection(root, { ...first, event: "state", state: "waiting" })).ok).toBe(
+      true,
+    );
+    const refused = await appendConnection(root, { ...first, event: "state", state: "suspended" });
+    expect(refused).toMatchObject({ ok: false, code: "conflict" });
+    const asRepo = await line(root, { id: inst, event: "state", state: "connected" });
+    expect((await appendConnection(root, asRepo)).ok).toBe(false);
+  });
+
+  test("a repository an installation reaches is credentialed by it, and only by it", async () => {
+    const root = tempDir();
+    const inst = mintId("con");
+    const ok = await line(root, {
+      id: mintId("con"),
+      installation: inst,
+      repoId: 77,
+      credentialRef: { kind: "installation", connection: inst, repoId: 77 },
+    });
+    expect((await appendConnection(root, ok)).ok).toBe(true);
+    const other = await line(root, {
+      id: mintId("con"),
+      installation: inst,
+      repoId: 77,
+      credentialRef: { kind: "installation", connection: mintId("con"), repoId: 77 },
+    });
+    expect((await appendConnection(root, other)).ok).toBe(false);
+  });
+
+  test("the list answers repositories unless asked for more", async () => {
+    const root = tempDir();
+    await appendConnection(root, await line(root, { id: mintId("con") }));
+    await appendConnection(root, await app(root, { id: mintId("con") }));
+    const fold = foldConnections(root);
+    if (!fold.ok) throw new Error(fold.reason);
+    expect(fold.connections.map((c) => c.kind)).toEqual(["repository"]);
+    const all = foldConnections(root, { kinds: ["repository", "github-app"] });
+    if (!all.ok) throw new Error(all.reason);
+    expect(all.connections.map((c) => c.kind).sort()).toEqual(["github-app", "repository"]);
+  });
+
+  test("a subject's server, slug and login survive a write and a read", async () => {
+    const root = tempDir();
+    const id = mintId("con");
+    const written = await writeSubjects(
+      root,
+      {
+        con: id,
+        subject: {
+          label: "CrewHaus for acme",
+          host: "ghe.example.com",
+          slug: "crewhaus-for-acme",
+          login: "acme",
+        },
+      },
+      0,
+    );
+    expect(written.ok).toBe(true);
+    const read = readSubjects(root);
+    if (read.state !== "present") throw new Error(read.state);
+    expect(read.subjects[id]).toEqual({
+      label: "CrewHaus for acme",
+      host: "ghe.example.com",
+      slug: "crewhaus-for-acme",
+      login: "acme",
+    });
+  });
+
+  test("where a connection stands: live, removed, unknown, unreadable", async () => {
+    const root = tempDir();
+    const id = mintId("con");
+    expect(connectionStanding(root, id)).toBe("unknown");
+    const first = await line(root, { id });
+    await appendConnection(root, first);
+    expect(connectionStanding(root, id)).toBe("live");
+    await appendConnection(root, { ...first, event: "removed", state: "removed" });
+    expect(connectionStanding(root, id)).toBe("removed");
+    // A segment the log names that cannot be opened as a file.
+    const segment = readdirSync(join(root, "connections")).find((name) => name.endsWith(".jsonl"));
+    if (segment === undefined) throw new Error("no segment");
+    const broken = tempDir();
+    mkdirSync(join(broken, "connections", segment), { recursive: true });
+    expect(connectionStanding(broken, id)).toBe("unreadable");
+  });
+});
+
+describe("use-grants", () => {
+  test("a grant is kept by id, rev-guarded, 0600, and taken back", async () => {
+    const root = tempDir();
+    const con = mintId("con");
+    const member = mintId("prn");
+    expect(readConnectionGrants(root)).toEqual({ state: "absent" });
+    expect(holdsConnectionGrant(root, con, member)).toBe(false);
+    expect(await writeConnectionGrants(root, { con, member, granted: true }, 0)).toEqual({
+      ok: true,
+      rev: 1,
+    });
+    expect(holdsConnectionGrant(root, con, member)).toBe(true);
+    const file = join(root, "connections", "grants.json");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const stale = await writeConnectionGrants(root, { con, member, granted: false }, 0);
+    expect(stale).toMatchObject({ ok: false, code: "conflict", current: 1 });
+    expect(await writeConnectionGrants(root, { con, member, granted: false }, 1)).toEqual({
+      ok: true,
+      rev: 2,
+    });
+    expect(holdsConnectionGrant(root, con, member)).toBe(false);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ v: 1, rev: 2, grants: {} });
+  });
+
+  test("an unreadable grants file grants nothing and is never written", async () => {
+    const root = tempDir();
+    mkdirSync(join(root, "connections"), { recursive: true });
+    const file = join(root, "connections", "grants.json");
+    writeFileSync(file, "{broken");
+    const con = mintId("con");
+    const member = mintId("prn");
+    expect(holdsConnectionGrant(root, con, member)).toBe(false);
+    const write = await writeConnectionGrants(root, { con, member, granted: true }, 0);
+    expect(write.ok).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe("{broken");
   });
 });
