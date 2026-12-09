@@ -84,14 +84,15 @@ export function requiredClassOf(
 
 /**
  * The stamps for a fresh park of `call` on `tool`, made at `createdAt`. Under an
- * agreement, a call that changes the harness's own setup (its spec, `.crewhaus/`, skills
- * or memory files, or a path outside the workspace, which may be any of them) is
+ * agreement, a call that changes the harness's own setup (its spec, `.crewhaus/`, skills,
+ * memory files or eval inputs, a file the policy's `setupFiles` carries, or a path outside
+ * the workspace, which may be any of them), and a command line that names that setup, is
  * `govern`, and the owner decides it.
  */
 export function parkStamps(
   tool: Pick<
     RegisteredTool,
-    "name" | "readOnly" | "scope" | "destructive" | "requireJustification"
+    "name" | "readOnly" | "scope" | "destructive" | "requireJustification" | "requiresSandbox"
   >,
   call: ToolCallContext & { readonly writtenValues?: ToolCallContext["operativeValues"] },
   policy: DecisionPolicyLiteral | undefined,
@@ -100,7 +101,12 @@ export function parkStamps(
   if (policy === undefined) {
     return { actionClass: classOfTool(tool, policy), requiredClass: requiredClassOf(tool, policy) };
   }
-  const setup = tool.readOnly !== true && touchesHarnessSetup(call);
+  const setup =
+    tool.readOnly !== true &&
+    touchesHarnessSetup(
+      { ...call, ...(tool.requiresSandbox === true ? { requiresSandbox: true } : {}) },
+      policy.setupFiles,
+    );
   const actionClass: ActionClass = setup ? "govern" : classOfTool(tool, policy);
   const requiredClass: DecisionClass = setup
     ? higher("owner", requiredClassOf(tool, policy))
