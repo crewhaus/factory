@@ -10,6 +10,8 @@
  * Later integrations append their own rows to each list below, after the plugin
  * rows, and leave these alone.
  */
+import type { CommandReceipt } from "../commands.js";
+import { GITHUB_COMMAND_KINDS, GITHUB_OPERATIONS } from "../operations/github.js";
 import { PLUGIN_OPERATIONS } from "../operations/plugins.js";
 import { deepFreeze } from "../util.js";
 import type { AreaModule } from "./types.js";
@@ -95,6 +97,132 @@ export type PluginReview = {
   readonly verb: string;
 };
 
+// ---------------------------------------------------------------------------
+// GitHub, through a GitHub App each Home registers (#522, #515, #514, #513; module
+// brief 338). Apps, installations and the repositories they back are connections
+// (creation's `connection` machine); a harness reaches a repository with a token Home
+// mints for it, which lasts at most an hour.
+// ---------------------------------------------------------------------------
+
+/** What harnesses may do through an app: read, or also open pull requests. */
+export const GITHUB_ACCESS = deepFreeze(["read", "propose"] as const);
+export type GithubAccess = (typeof GITHUB_ACCESS)[number];
+
+/** Whose repositories an app reaches: the owner's own account, or an organization's. */
+export const GITHUB_ACCOUNTS = deepFreeze(["personal", "organization"] as const);
+export type GithubAccount = (typeof GITHUB_ACCOUNTS)[number];
+
+/** The GitHub permission keys an app may ask for. Closed: nothing else is ever asked. */
+export const GITHUB_PERMISSION_KEYS = deepFreeze([
+  "metadata",
+  "contents",
+  "issues",
+  "pull_requests",
+  "checks",
+  "actions",
+] as const);
+export type GithubPermissionKey = (typeof GITHUB_PERMISSION_KEYS)[number];
+
+/** A GitHub login or organization name. */
+export const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+
+/** A GitHub Enterprise Server host name, with an optional port. */
+export const GITHUB_HOST_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::[0-9]{1,5})?$/;
+
+/** `github.apps.start`: the app's owner, where it lives, and what harnesses may do. */
+export type GithubAppStartRequest = {
+  readonly account: GithubAccount;
+  /** The organization, when `account` is `organization`. */
+  readonly org?: string;
+  /** A GitHub Enterprise Server host; absent for github.com. */
+  readonly host?: string;
+  readonly access: GithubAccess;
+  readonly issuesWrite: boolean;
+};
+
+/** `github.apps.start`: the app's connection, and the single-use page that posts it to GitHub. */
+export type GithubAppStartAnswer = {
+  readonly receipt: CommandReceipt;
+  readonly connection: string;
+  readonly formUrl: string;
+};
+
+/** An answer that sends a browser to GitHub: `github.installations.start`, `me.links.github.start`. */
+export type GithubUrlAnswer = {
+  readonly receipt: CommandReceipt;
+  readonly url: string;
+};
+
+/** `github.apps.replaceKey`: a new private key for the app, written to Home's secret store only. */
+export type GithubReplaceKeyRequest = { readonly privateKey: string };
+
+/** `github.disconnect`: the app's name, typed again. */
+export type GithubDisconnectRequest = { readonly confirmName: string };
+
+/** `me.links.github.start`: which app's sign-in links the account; the only one when absent. */
+export type GithubLinkStartRequest = { readonly app?: string };
+
+/** Which of an app's secrets Home holds. Booleans only: a value is never read back. */
+export type GithubConfigured = {
+  readonly pem: boolean;
+  readonly webhook: boolean;
+  readonly client: boolean;
+};
+
+/** One installation of an app, as `github.status` reads it. */
+export type GithubInstallationView = {
+  readonly connection: string;
+  readonly state: string;
+  /** The account it is installed on. */
+  readonly account: string;
+  readonly selection: "all" | "selected";
+  readonly repositories: number;
+  readonly permissions: Readonly<Record<string, string>>;
+};
+
+/** One app, as `github.status` reads it. */
+export type GithubAppView = {
+  readonly connection: string;
+  readonly state: string;
+  readonly name: string;
+  readonly host: string;
+  readonly account: string;
+  readonly accountType: GithubAccount;
+  readonly access: GithubAccess;
+  readonly issuesWrite: boolean;
+  /** How Home hears of changes: GitHub's webhooks, or a check every ten minutes. */
+  readonly updates: "webhooks" | "polling";
+  readonly configured: GithubConfigured;
+  /** Where its owner manages the app on GitHub. */
+  readonly settingsUrl: string | null;
+  readonly installations: readonly GithubInstallationView[];
+};
+
+/** One harness binding a repository an installation backs, and how long its access lasts. */
+export type GithubBoundView = {
+  readonly harness: string;
+  readonly binding: string;
+  readonly repo: string;
+  /** When its current access ends; null when it has none. */
+  readonly leaseUntil: string | null;
+  /** Why it has no access now, in words; null when it has. */
+  readonly why: string | null;
+  readonly verb: string | null;
+};
+
+/** `github.status`: apps, installations and the harnesses they reach. Reads only. */
+export type GithubStatus = {
+  readonly present: boolean;
+  readonly note: string | null;
+  readonly verb: string | null;
+  /** Where the apps' keys are kept on this computer; null before any app. */
+  readonly store: "keychain" | "file" | null;
+  readonly apps: readonly GithubAppView[];
+  readonly bound: readonly GithubBoundView[];
+  readonly truncated: boolean;
+};
+
 const ULID = "ulid";
 
 export const INTEGRATIONS_MODULE = {
@@ -102,6 +230,8 @@ export const INTEGRATIONS_MODULE = {
   operations: [
     // Plugins (#522).
     ...PLUGIN_OPERATIONS,
+    // GitHub (#522, module brief 338).
+    ...GITHUB_OPERATIONS,
   ],
   grammars: [
     // A plugin grant.
@@ -147,6 +277,9 @@ export const INTEGRATIONS_MODULE = {
       effect: "local",
       cliTwin: { argv: ["plugins", "revoke", "{plugin}"] },
     },
+    ...GITHUB_COMMAND_KINDS,
   ],
   permissions: [],
+  // Whether a harness's build reaches GitHub through its installation's short-lived access.
+  capabilityKeys: ["codehost.installation"],
 } as const satisfies AreaModule;

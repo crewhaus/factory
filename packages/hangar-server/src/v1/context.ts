@@ -15,6 +15,7 @@ import type { TextScrubber } from "../mask";
 import type { HomeNotificationsService } from "../notification-ports";
 import type { ThredzTasksRead } from "../thredz";
 import type { StreamSourceDecl } from "./event-map";
+import type { GithubDeps } from "./github";
 import type { StreamPlan, StreamTimings } from "./stream";
 
 /** The daemon's state as Home's supervisor sees it. */
@@ -44,6 +45,8 @@ export type V1Deps = {
   readonly version: string;
   /** The owner's public address for Home, when set. */
   readonly baseUrl?: string;
+  /** Home's GitHub App pieces; absent, the GitHub operations answer 501. */
+  readonly github?: GithubDeps;
   readonly harnessScrub: (dir: string) => TextScrubber;
   readonly fleetScrub: () => TextScrubber;
   /**

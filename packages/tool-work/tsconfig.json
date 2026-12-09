@@ -28,7 +28,8 @@
     { "path": "../tool-categories" },
     { "path": "../tool-codehost" },
     { "path": "../tool-git" },
-    { "path": "../tool-safety" }
+    { "path": "../tool-safety" },
+    { "path": "../harness-registry" }
   ],
   "include": ["src/**/*"]
 }

@@ -8,10 +8,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
 import {
+  appendConnection,
   connectionBindingsFileOf,
+  connectionSubjectDigest,
   foldConnections,
   readConnectionBindings,
+  readHomeInstallationBindings,
   readSubjects,
+  writeSubjects,
 } from "@crewhaus/control-records";
 import { writeBindings } from "@crewhaus/tool-work/workspace";
 import { AREA_RUNTIMES, compositionProblems } from "./areas";
@@ -32,7 +36,12 @@ const OWNER = mintId("prn");
 const MANAGER: ConnectionCaller = { by: OWNER, managesRegistry: true };
 
 function homeOf(r: Rig): ConnectionHome {
-  return { hangarRoot: r.hangarRoot, harnessDirs: () => [r.harness], now: () => NOW };
+  return {
+    hangarRoot: r.hangarRoot,
+    harnessDirs: () => [r.harness],
+    registeredDirs: () => [{ id: HRN, dir: r.harness }],
+    now: () => NOW,
+  };
 }
 
 async function submit(
@@ -149,8 +158,8 @@ describe("connections", () => {
     expect(busy.verb).toBe("crewhaus repo unbind");
 
     expect(
-      (await submit(r, "connections.unbind", work.unbind(head, "widgets"), "harness")).receipt
-        ?.state,
+      (await submit(r, "connections.unbind", work.unbind(head, "widgets", r.hangarRoot), "harness"))
+        .receipt?.state,
     ).toBe("succeeded");
     const removed = await submit(
       r,
@@ -265,6 +274,309 @@ describe("connections", () => {
     });
     const exclude = projectCommands().exclude(head, mintId("src"), true);
     expect(!exclude.ok && exclude.refusal.reason).toBe("not_served");
+  });
+});
+
+describe("use-grants, removal everywhere, and each credential's own server", () => {
+  async function addRepo(r: Rig, repo: string, by = MANAGER): Promise<string> {
+    const added = await submit(
+      r,
+      "connections.repositories.add",
+      projectCommands().add(homeOf(r), by, {
+        provider: "github",
+        repo,
+        credentialRef: { kind: "env", name: "ACME_TOKEN" },
+      }),
+      "workspace",
+    );
+    return added.value?.["connection"] as string;
+  }
+
+  test("a member with no grant is refused bind; granted, they bind; ungranted, refused again, the binding kept", async () => {
+    const r = rig();
+    const work = projectCommands();
+    const con = await addRepo(r, "acme/widgets");
+    const member = mintId("prn");
+    const caller = { by: member, managesRegistry: false };
+    const head = { harnessDir: r.harness, harness: HRN };
+    const bind = (name: string) =>
+      work.bind(homeOf(r), head, caller, { name, connection: con, scope: "read" });
+    expect(
+      !bind("widgets").ok && (bind("widgets") as { refusal: { code: string } }).refusal.code,
+    ).toBe("forbidden");
+    const stranger = work.grant(homeOf(r), caller, con, member, true);
+    expect(!stranger.ok && stranger.refusal.code).toBe("forbidden");
+    const granted = await submit(
+      r,
+      "connections.grant",
+      work.grant(homeOf(r), MANAGER, con, member, true),
+      "workspace",
+    );
+    expect(granted.receipt?.state).toBe("succeeded");
+    const bound = await submit(r, "connections.bind", bind("widgets"), "harness");
+    expect(bound.receipt?.state).toBe("succeeded");
+    await submit(
+      r,
+      "connections.ungrant",
+      work.grant(homeOf(r), MANAGER, con, member, false),
+      "workspace",
+    );
+    const again = bind("widgets-two");
+    expect(!again.ok && again.refusal.code).toBe("forbidden");
+    const read = readConnectionBindings(r.harness);
+    expect(read.state === "present" && read.file.bindings["widgets"]?.connection).toBe(con);
+  });
+
+  test("removal is refused while an archived harness binds it, and when a folder cannot be read", async () => {
+    const r = rig();
+    const work = projectCommands();
+    const con = await addRepo(r, "acme/widgets");
+    const head = { harnessDir: r.harness, harness: HRN };
+    await submit(
+      r,
+      "connections.bind",
+      work.bind(homeOf(r), head, MANAGER, { name: "widgets", connection: con, scope: "read" }),
+      "harness",
+    );
+    // The live list leaves the archived harness out; every registry entry does not.
+    const archivedOnly: ConnectionHome = {
+      ...homeOf(r),
+      harnessDirs: () => [],
+      registeredDirs: () => [{ id: HRN, dir: r.harness }],
+    };
+    const bound = work.remove(archivedOnly, MANAGER, con);
+    expect(!bound.ok && bound.refusal.reason).toBe("connection_bound");
+    const missing: ConnectionHome = {
+      ...homeOf(r),
+      registeredDirs: () => [{ id: "hrn_fedcba9876543210", dir: join(r.harness, "gone") }],
+    };
+    const unreadable = work.remove(missing, MANAGER, con);
+    expect(!unreadable.ok && unreadable.refusal).toMatchObject({
+      code: "unavailable",
+      verb: "crewhaus harness relocate|remove",
+    });
+    expect(!unreadable.ok && unreadable.refusal.message).toContain("hrn_fedcba9876543210");
+  });
+
+  test("a removal line keeps the connection's own kind", async () => {
+    const r = rig();
+    const work = projectCommands();
+    const con = await addRepo(r, "acme/widgets");
+    const home: ConnectionHome = { ...homeOf(r), registeredDirs: () => [] };
+    await submit(r, "connections.remove", work.remove(home, MANAGER, con), "workspace");
+    const fold = foldConnections(r.hangarRoot, { withRemoved: true });
+    expect(fold.ok && fold.connections.find((c) => c.id === con)).toMatchObject({
+      kind: "repository",
+      state: "removed",
+    });
+  });
+
+  test("an env connection is bound only where the build names its own server, and the binding records that server", async () => {
+    const r = rig();
+    const work = projectCommands();
+    const head = { harnessDir: r.harness, harness: HRN };
+    const ghe = { api: "https://ghe.example.com/api/v3", git: "https://ghe.example.com" };
+    writeBindings(r.harness, {
+      v: 1,
+      repositories: [{ ...BUILD_BINDING, repo: "acme/widgets", server: ghe }],
+    });
+    // Added for GitHub's own server: the build's other server is refused.
+    const github = await addRepo(r, "acme/widgets");
+    const refused = work.bind(homeOf(r), head, MANAGER, {
+      name: "app",
+      connection: github,
+      scope: "propose",
+    });
+    expect(!refused.ok && refused.refusal).toMatchObject({
+      code: "conflict",
+      reason: "connection_mismatch",
+      field: "name",
+    });
+    expect(readConnectionBindings(r.harness).state).toBe("absent");
+    // A server that is not an origin is refused before anything is written.
+    const bad = await projectCommands().add(homeOf(r), MANAGER, {
+      provider: "github",
+      repo: "acme/other",
+      credentialRef: { kind: "env", name: "ACME_TOKEN" },
+      apiOrigin: "https://ghe.example.com/api/v3",
+    });
+    expect(!bad.ok && bad.refusal).toMatchObject({ reason: "invalid_field", field: "apiOrigin" });
+    // Added for that server, it binds, and the binding names the server.
+    const added = await submit(
+      r,
+      "connections.repositories.add",
+      projectCommands().add(homeOf(r), MANAGER, {
+        provider: "github",
+        repo: "acme/gadgets",
+        credentialRef: { kind: "env", name: "GHE_TOKEN" },
+        apiOrigin: "https://ghe.example.com",
+      }),
+      "workspace",
+    );
+    const ghCon = added.value?.["connection"] as string;
+    writeBindings(r.harness, {
+      v: 1,
+      repositories: [{ ...BUILD_BINDING, repo: "acme/gadgets", server: ghe }],
+    });
+    const bound = await submit(
+      r,
+      "connections.bind",
+      work.bind(homeOf(r), head, MANAGER, { name: "app", connection: ghCon, scope: "propose" }),
+      "harness",
+    );
+    expect(bound.receipt?.state).toBe("succeeded");
+    const read = readConnectionBindings(r.harness);
+    expect(read.state === "present" && read.file.bindings["app"]).toMatchObject({
+      credentialRef: { kind: "env", name: "GHE_TOKEN" },
+      apiOrigin: "https://ghe.example.com",
+    });
+  });
+
+  test("an installation's repository bound where the build names another server is refused connection_mismatch", async () => {
+    const r = rig();
+    writeBindings(r.harness, {
+      v: 1,
+      repositories: [
+        {
+          ...BUILD_BINDING,
+          repo: "acme/widgets",
+          server: { api: "https://ghe.example.com/api/v3", git: "https://ghe.example.com" },
+        },
+      ],
+    });
+    const work = projectCommands();
+    // A repository reached through a GitHub App installation on github.com.
+    const con = mintId("con");
+    const installation = mintId("con");
+    const wrote = await appendConnection(r.hangarRoot, {
+      v: 1,
+      at: new Date(NOW).toISOString(),
+      id: con,
+      event: "added",
+      state: "pending",
+      kind: "repository",
+      provider: "github",
+      owner: OWNER,
+      installation,
+      repoId: 7,
+      credentialRef: { kind: "installation", connection: installation, repoId: 7 },
+      subjectDigest: await connectionSubjectDigest(r.hangarRoot, "github", "acme/widgets"),
+    });
+    expect(wrote).toMatchObject({ ok: true });
+    const subjects = readSubjects(r.hangarRoot);
+    await writeSubjects(
+      r.hangarRoot,
+      { con, subject: { label: "acme/widgets", repo: "acme/widgets", host: "github.com" } },
+      subjects.state === "present" ? subjects.rev : 0,
+    );
+    const head = { harnessDir: r.harness, harness: HRN };
+    const plan = work.bind(homeOf(r), head, MANAGER, {
+      name: "app",
+      connection: con,
+      scope: "read",
+    });
+    expect(!plan.ok && plan.refusal).toMatchObject({
+      reason: "connection_mismatch",
+      field: "name",
+    });
+    expect(readConnectionBindings(r.harness).state).toBe("absent");
+  });
+
+  test("binding an installation's repository records it on Home's side, at its scope; unbinding drops the record", async () => {
+    const r = rig();
+    const con = mintId("con");
+    const installation = mintId("con");
+    const wrote = await appendConnection(r.hangarRoot, {
+      v: 1,
+      at: new Date(NOW).toISOString(),
+      id: con,
+      event: "added",
+      state: "pending",
+      kind: "repository",
+      provider: "github",
+      owner: OWNER,
+      installation,
+      repoId: 7,
+      credentialRef: { kind: "installation", connection: installation, repoId: 7 },
+      subjectDigest: await connectionSubjectDigest(r.hangarRoot, "github", "acme/widgets"),
+    });
+    expect(wrote).toMatchObject({ ok: true });
+    await writeSubjects(
+      r.hangarRoot,
+      { con, subject: { label: "acme/widgets", repo: "acme/widgets", host: "github.com" } },
+      0,
+    );
+    const head = { harnessDir: r.harness, harness: HRN };
+    const record = () => {
+      const read = readHomeInstallationBindings(r.hangarRoot);
+      return read.state === "present" ? read.bindings[HRN]?.["app"] : undefined;
+    };
+    for (const scope of ["read", "propose"] as const) {
+      const bound = await submit(
+        r,
+        "connections.bind",
+        projectCommands().bind(homeOf(r), head, MANAGER, { name: "app", connection: con, scope }),
+        "harness",
+      );
+      expect(bound.receipt?.state).toBe("succeeded");
+      expect(record()).toEqual({ connection: con, repoId: 7, repo: "acme/widgets", scope });
+    }
+    const unbound = await submit(
+      r,
+      "connections.unbind",
+      projectCommands().unbind(head, "app", r.hangarRoot),
+      "harness",
+    );
+    expect(unbound.receipt?.state).toBe("succeeded");
+    expect(record()).toBeUndefined();
+  });
+
+  test("unbinding an installation binding releases its lease", async () => {
+    const r = rig();
+    const con = await addRepo(r, "acme/widgets");
+    const head = { harnessDir: r.harness, harness: HRN };
+    await submit(
+      r,
+      "connections.bind",
+      projectCommands().bind(homeOf(r), head, MANAGER, {
+        name: "widgets",
+        connection: con,
+        scope: "read",
+      }),
+      "harness",
+    );
+    // Rewrite the binding as an installation's, as a GitHub App connection binds.
+    const read = readConnectionBindings(r.harness);
+    if (read.state !== "present") throw new Error("no binding");
+    const { writeConnectionBindings } = await import("@crewhaus/control-records");
+    await writeConnectionBindings(
+      r.harness,
+      {
+        set: "widgets",
+        binding: {
+          ...(read.file.bindings["widgets"] as NonNullable<(typeof read.file.bindings)["widgets"]>),
+          credentialRef: { kind: "installation", connection: mintId("con"), repoId: 7 },
+        },
+      },
+      { expectedRev: read.file.rev },
+    );
+    const released: string[] = [];
+    const work = projectCommands({
+      releaseLease: async (_head, name) => {
+        released.push(name);
+        return { revoked: false, deleted: true };
+      },
+    });
+    const done = await submit(
+      r,
+      "connections.unbind",
+      work.unbind(head, "widgets", r.hangarRoot),
+      "harness",
+    );
+    expect(released).toEqual(["widgets"]);
+    expect(done.receipt?.effects).toContainEqual(
+      expect.objectContaining({ kind: "lease", status: "failed" }),
+    );
   });
 });
 

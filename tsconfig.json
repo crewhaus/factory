@@ -258,6 +258,7 @@
     { "path": "./packages/queue-protocol" },
     { "path": "./packages/report-writer" },
     { "path": "./packages/routing-store" },
+    { "path": "./packages/github-app" },
     { "path": "./packages/run-context" },
     { "path": "./packages/run-inspect" },
     { "path": "./packages/session-store" },

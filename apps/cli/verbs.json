@@ -5655,6 +5655,71 @@
       ]
     },
     {
+      "verb": "github",
+      "kind": "family",
+      "since": "0.9.0",
+      "status": "stable",
+      "sub": {
+        "status": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "connect": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "install": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "sync": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "refresh": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "harness",
+              "takesValue": true
+            }
+          ]
+        },
+        "disconnect": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "confirm",
+              "takesValue": true
+            }
+          ]
+        }
+      },
+      "flags": null
+    },
+    {
       "verb": "graders",
       "kind": "legacy",
       "since": "0.8.0",
@@ -10176,6 +10241,22 @@
             {
               "name": "harness",
               "takesValue": true
+            }
+          ]
+        },
+        "grant": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "ungrant": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
             }
           ]
         }

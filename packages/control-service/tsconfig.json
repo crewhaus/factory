@@ -26,7 +26,10 @@
     { "path": "../tool-executor" },
     { "path": "../tool-safety" },
     { "path": "../tool-registry-manifest" },
-    { "path": "../tool-work" }
+    { "path": "../tool-work" },
+    { "path": "../tool-codehost" },
+    { "path": "../github-app" },
+    { "path": "../secrets-manager" }
   ],
   "include": ["src/**/*"]
 }

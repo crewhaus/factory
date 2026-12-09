@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createHmac } from "node:crypto";
+import { createHmac, createSign, generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +32,53 @@ const api = (fake: FakeGitHub, method: string, path: string, body?: unknown) =>
     headers: { "content-type": "application/json" },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
+
+const authed = (fake: FakeGitHub, method: string, path: string, auth: string, body?: unknown) =>
+  fetch(`${fake.url}${path}`, {
+    method,
+    headers: { "content-type": "application/json", authorization: auth },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+
+/** An App JWT, as `@crewhaus/github-app` signs one, with claims a test may bend. */
+function jwt(
+  app: number,
+  pem: string,
+  claims: { iss?: string; exp?: number; iat?: number } = {},
+): string {
+  const seconds = Math.floor(Date.now() / 1000);
+  const part = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  const signed = `${part({ alg: "RS256", typ: "JWT" })}.${part({
+    iat: claims.iat ?? seconds - 60,
+    exp: claims.exp ?? seconds + 540,
+    iss: claims.iss ?? String(app),
+  })}`;
+  const sig = createSign("RSA-SHA256").update(signed).sign(pem).toString("base64url");
+  return `Bearer ${signed}.${sig}`;
+}
+
+/** Convert a manifest asking for `permissions`; answers the app's id and key. */
+async function convert(
+  fake: FakeGitHub,
+  permissions: Record<string, "read" | "write">,
+): Promise<{
+  app: number;
+  pem: string;
+  webhookSecret: string;
+  clientId: string;
+  clientSecret: string;
+}> {
+  const code = fake.submitManifest({ name: "CrewHaus for acme", default_permissions: permissions });
+  const res = await api(fake, "POST", `/app-manifests/${code}/conversions`);
+  const b = (await res.json()) as Record<string, unknown>;
+  return {
+    app: b["id"] as number,
+    pem: b["pem"] as string,
+    webhookSecret: b["webhook_secret"] as string,
+    clientId: b["client_id"] as string,
+    clientSecret: b["client_secret"] as string,
+  };
+}
 
 /**
  * The real git, with nothing from this machine's configuration. Async, always:
@@ -146,13 +193,20 @@ describe("the REST subset", () => {
     expect(parsed.check_runs[0]?.conclusion).toBe("success");
   });
 
-  test("an installation token is issued, a different one each time", async () => {
+  test("an installation token is issued to its app, a different one each time", async () => {
     const fake = start();
+    const { app, pem } = await convert(fake, { contents: "write", metadata: "read" });
+    const installation = fake.install(app, { account: "acme", repos: ["acme/widgets"] });
     const ask = async () =>
-      (await (await api(fake, "POST", "/app/installations/1/access_tokens", {})).json()) as {
-        token: string;
-        expires_at: string;
-      };
+      (await (
+        await authed(
+          fake,
+          "POST",
+          `/app/installations/${installation}/access_tokens`,
+          jwt(app, pem),
+          {},
+        )
+      ).json()) as { token: string; expires_at: string };
     const [a, b] = [await ask(), await ask()];
     expect(a.token).not.toBe(b.token);
     expect(a.expires_at).toBeTruthy();
@@ -499,5 +553,143 @@ describe("a merge through the API, as a delegated merge makes it", () => {
     });
     expect(comment.status).toBe(201);
     expect(fake.commentsOn("acme/widgets", 1)).toEqual(["Merged."]);
+  });
+});
+
+describe("the GitHub App endpoints", () => {
+  test("a manifest code converts once, into a 2048-bit PKCS#1 key and secrets", async () => {
+    const fake = start();
+    const code = fake.submitManifest({ name: "CrewHaus for acme" });
+    const first = await api(fake, "POST", `/app-manifests/${code}/conversions`);
+    expect(first.status).toBe(201);
+    const b = (await first.json()) as Record<string, string>;
+    // Built from parts: no key-shaped literal is committed.
+    expect(b["pem"]).toContain(["-----BEGIN RSA", "PRIVATE KEY-----"].join(" "));
+    expect(typeof b["webhook_secret"]).toBe("string");
+    expect(typeof b["client_secret"]).toBe("string");
+    expect((await api(fake, "POST", `/app-manifests/${code}/conversions`)).status).toBe(404);
+  });
+
+  test("App endpoints take only a JWT the app's own key signed, for it, ending within 10 minutes", async () => {
+    const fake = start();
+    const { app, pem } = await convert(fake, { metadata: "read" });
+    fake.install(app, { account: "acme", repos: ["acme/widgets"] });
+    const other = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: "pkcs1", format: "pem" },
+      publicKeyEncoding: { type: "spki", format: "pem" },
+    }).privateKey;
+    const list = (auth: string) => authed(fake, "GET", "/app/installations", auth);
+    expect((await list(jwt(app, pem))).status).toBe(200);
+    expect((await list(jwt(app, other))).status).toBe(401);
+    expect(
+      (await list(jwt(app, pem, { exp: Math.floor(Date.now() / 1000) + 11 * 60 }))).status,
+    ).toBe(401);
+    expect((await list(jwt(app, pem, { iss: String(app + 1) }))).status).toBe(401);
+  });
+
+  test("a token is narrowed to the installation's repositories and permissions, else 422", async () => {
+    const fake = start();
+    const { app, pem } = await convert(fake, { metadata: "read", contents: "read" });
+    const id = fake.install(app, { account: "acme", repos: ["acme/widgets"] });
+    const mint = (body: unknown) =>
+      authed(fake, "POST", `/app/installations/${id}/access_tokens`, jwt(app, pem), body);
+    const widgets = fake.repoId("acme/widgets");
+    const ok = await mint({ repository_ids: [widgets], permissions: { contents: "read" } });
+    expect(ok.status).toBe(201);
+    expect(await ok.json()).toMatchObject({
+      permissions: { contents: "read" },
+      repository_selection: "selected",
+    });
+    expect((await mint({ permissions: { contents: "write" } })).status).toBe(422);
+    expect((await mint({ repository_ids: [fake.repoId("acme/other")] })).status).toBe(422);
+    const token = fake.issuedTokens()[0]?.token as string;
+    const repos = await authed(fake, "GET", "/installation/repositories", `Bearer ${token}`);
+    expect(await repos.json()).toMatchObject({
+      repositories: [{ id: widgets, full_name: "acme/widgets" }],
+    });
+    expect((await authed(fake, "DELETE", "/installation/token", `Bearer ${token}`)).status).toBe(
+      204,
+    );
+    expect(fake.revokedTokens()).toEqual([token]);
+    expect(
+      (await authed(fake, "GET", "/installation/repositories", `Bearer ${token}`)).status,
+    ).toBe(401);
+  });
+
+  test("a token expires by the fake's clock", async () => {
+    let now = Date.parse("2026-12-09T12:00:00.000Z");
+    const fake = start({ now: () => now });
+    const { app, pem } = await convert(fake, { metadata: "read" });
+    const id = fake.install(app, { account: "acme", repos: ["acme/widgets"] });
+    const seconds = Math.floor(now / 1000);
+    const res = await authed(
+      fake,
+      "POST",
+      `/app/installations/${id}/access_tokens`,
+      jwt(app, pem, { iat: seconds - 60, exp: seconds + 540 }),
+      {},
+    );
+    const { expires_at } = (await res.json()) as { expires_at: string };
+    expect(expires_at).toBe("2026-12-09T13:00:00.000Z");
+    now += 61 * 60 * 1000;
+    const token = fake.issuedTokens()[0]?.token as string;
+    expect(
+      (await authed(fake, "GET", "/installation/repositories", `Bearer ${token}`)).status,
+    ).toBe(401);
+  });
+
+  test("a person signs in once; the user token is revoked with the client secret", async () => {
+    const fake = start();
+    const { clientId, clientSecret } = await convert(fake, { metadata: "read" });
+    const code = fake.authorizeUser(clientId, { id: 42, login: "octo" });
+    const exchange = async () =>
+      (await (
+        await api(fake, "POST", "/login/oauth/access_token", {
+          client_id: clientId,
+          client_secret: clientSecret,
+          code,
+        })
+      ).json()) as { access_token?: string };
+    const { access_token } = await exchange();
+    expect(typeof access_token).toBe("string");
+    expect((await exchange()).access_token).toBeUndefined();
+    const me = await authed(fake, "GET", "/user", `Bearer ${access_token}`);
+    expect(await me.json()).toEqual({ id: 42, login: "octo" });
+    const basic = `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}`;
+    const wrong = `Basic ${Buffer.from(`${clientId}:nope`).toString("base64")}`;
+    const path = `/applications/${clientId}/token`;
+    expect((await authed(fake, "DELETE", path, wrong, { access_token })).status).toBe(401);
+    expect((await authed(fake, "DELETE", path, basic, { access_token })).status).toBe(204);
+    expect(fake.revokedUserTokens()).toEqual([access_token]);
+  });
+
+  test("a webhook is signed with the secret it is given", async () => {
+    const fake = start();
+    const secret = ["hook", "secret", "from", "parts"].join("-");
+    let seen = "";
+    const receiver = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        seen = req.headers.get("x-hub-signature-256") ?? "";
+        await req.text();
+        return new Response("ok");
+      },
+    });
+    try {
+      await fake.deliverWebhook(
+        `http://127.0.0.1:${receiver.port}/hooks`,
+        "ping",
+        { a: 1 },
+        secret,
+      );
+      const want = createHmac("sha256", secret)
+        .update(JSON.stringify({ a: 1 }))
+        .digest("hex");
+      expect(seen).toBe(`sha256=${want}`);
+    } finally {
+      receiver.stop(true);
+    }
   });
 });

@@ -50,7 +50,15 @@ import {
 import { type BindingsFile, type RepositoryBinding, readBindings } from "./bindings";
 import { API_TIMEOUT_MS } from "./engine";
 import { SHA_RE } from "./git";
-import { connectionCredential } from "./reader";
+import { connectionCredential, harnessHangarRoot } from "./reader";
+
+function hangarRootOf(
+  harnessDir: string,
+  deps: Pick<SyncDeps, "hangarRoot" | "env">,
+): { readonly hangarRoot?: string } {
+  const root = deps.hangarRoot ?? harnessHangarRoot(harnessDir, deps.env ?? process.env);
+  return root !== undefined ? { hangarRoot: root } : {};
+}
 import { appendOutcome } from "./records";
 
 const TRACKER: WorkActor = { by: OUTCOME_ACTOR, via: "system", role: "system" };
@@ -235,6 +243,8 @@ export type SyncDeps = {
   /** The harness's own environment: the files its daemon is started with. */
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly bindings?: BindingsFile;
+  /** Home's root, whose connection log decides whether a binding still stands. */
+  readonly hangarRoot?: string;
   readonly signal?: AbortSignal;
   readonly apiTimeoutMs?: number;
 };
@@ -414,6 +424,7 @@ async function hostOf(
         env: deps.env ?? process.env,
         repo: binding.repo,
         purpose: "read",
+        ...hangarRootOf(harnessDir, deps),
       }).provider;
     const credential = await provider({ origin: origin.origin, repo: binding.repo });
     if (!credential.ok) return { problem: credential.message };

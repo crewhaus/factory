@@ -31,6 +31,7 @@ import {
   ensureHarnessIdentity,
   projectCommands,
 } from "@crewhaus/control-service";
+import { releaseLease } from "@crewhaus/github-app";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { terminalSafe } from "@crewhaus/run-inspect";
@@ -60,6 +61,8 @@ export const CLI_FAMILY = {
     bind: { flags: { ...ON_HARNESS, scope: "value", base: "value" } },
     unbind: { flags: ON_HARNESS },
     sync: { flags: ON_HARNESS },
+    grant: { flags: COMMON },
+    ungrant: { flags: COMMON },
   },
 } as const satisfies CliFamily;
 
@@ -82,12 +85,21 @@ const USAGE = [
   "       crewhaus repo bind <name> <con> [--scope read|propose] [--base <branch>] [--harness <h>]",
   "       crewhaus repo unbind <name> [--harness <h>]",
   "       crewhaus repo sync <name> [--harness <h>]",
+  "       crewhaus repo grant|ungrant <con> <prn>",
   "  Repositories Home is connected to, and the harnesses they are bound to. A hosted",
   "  repository is owner/name; a local folder is read in place. <h> is a harness id or its",
   "  directory; without it, the current directory.",
 ];
 
-const WRITES: ReadonlySet<Sub> = new Set(["add", "remove", "bind", "unbind", "sync"]);
+const WRITES: ReadonlySet<Sub> = new Set([
+  "add",
+  "remove",
+  "bind",
+  "unbind",
+  "sync",
+  "grant",
+  "ungrant",
+]);
 
 const KIND: Readonly<Record<Exclude<Sub, "list" | "show">, string>> = {
   add: "connections.repositories.add",
@@ -95,6 +107,8 @@ const KIND: Readonly<Record<Exclude<Sub, "list" | "show">, string>> = {
   bind: "connections.bind",
   unbind: "connections.unbind",
   sync: "connections.sync",
+  grant: "connections.grant",
+  ungrant: "connections.ungrant",
 };
 
 class RepoCmdError extends Error {
@@ -169,6 +183,26 @@ function homeOf(
       const here = existsSync(join(cwd, "crewhaus.yaml")) ? [resolve(cwd)] : [];
       return [...new Set([...registered, ...here])];
     },
+    // Every registry entry, archived ones included, and the harness in this folder: removing
+    // a connection sees every binding of it, and refuses on a folder it cannot read.
+    registeredDirs: () => {
+      let entries: { readonly id: string; readonly dir: string | undefined }[];
+      try {
+        entries = openHangarRegistry({ env })
+          .list()
+          .map((e) => ({ id: e.id, dir: existsSync(e.dir) ? e.dir : undefined }));
+      } catch (err) {
+        throw new RepoCmdError(
+          `repo: Home's harness registry cannot be read: ${(err as Error).message}`,
+          "unavailable",
+        );
+      }
+      const here = resolve(cwd);
+      const listed = entries.some((e) => e.dir !== undefined && resolve(e.dir) === here);
+      return existsSync(join(cwd, "crewhaus.yaml")) && !listed
+        ? [...entries, { id: here, dir: here }]
+        : entries;
+    },
     ...(now !== undefined ? { now } : {}),
   };
 }
@@ -203,9 +237,11 @@ function connectionLines(home: ConnectionHome, json: boolean, only?: string): Re
         c.state.padEnd(11),
         terminalSafe(c.subject?.label ?? "(unnamed)"),
         ...(c.subject?.path !== undefined ? [terminalSafe(c.subject.path)] : []),
-        ...(c.credentialRef !== undefined
+        ...(c.credentialRef?.kind === "env"
           ? [`credential from ${terminalSafe(c.credentialRef.name)}`]
-          : []),
+          : c.credentialRef?.kind === "installation"
+            ? ["credential from its GitHub App installation"]
+            : []),
       ].join("  "),
     ),
     exitCode: 0,
@@ -236,7 +272,14 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
   let ledger: "workspace" | { readonly harness: string } = "workspace";
   let target: string | undefined;
   let body: Record<string, unknown> = {};
-  if (verb === "add" || verb === "remove") {
+  if (verb === "grant" || verb === "ungrant") {
+    const [con, member] = args.positional;
+    if (con === undefined || member === undefined || args.positional.length > 2) {
+      throw new RepoCmdError(`repo ${verb}: name the connection, con_…, and the member, prn_…`);
+    }
+    target = `home/connection/${con}`;
+    plan = projectCommands().grant(home, caller, con, member, verb === "grant");
+  } else if (verb === "add" || verb === "remove") {
     const arg = args.positional[0];
     if (arg === undefined || args.positional.length > 1) {
       throw new RepoCmdError(
@@ -294,13 +337,17 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
       };
       plan = projectCommands().bind(home, head, caller, body as never);
     } else if (verb === "unbind") {
-      plan = projectCommands().unbind(head, name);
+      plan = projectCommands({
+        releaseLease: (h, n) => releaseLease(h.harnessDir, n, {}),
+      }).unbind(head, name, home.hangarRoot);
     } else {
       const harnessEnv = loadEnvChain(dir).vars;
       plan = projectCommands({
         sync: async (h, n, cmd) => {
           const answer = await syncBinding(h.harnessDir, n, {
             env: harnessEnv,
+            // Home's own root decides whether the connection still stands.
+            hangarRoot: home.hangarRoot,
             actor: { by: "sys:cli", via: "cli", role: "system" },
             cmd,
           });
@@ -353,6 +400,8 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
     bind: `Bound ${terminalSafe(args.positional[0] ?? "")} to ${value?.connection ?? ""}`,
     unbind: `Unbound ${terminalSafe(args.positional[0] ?? "")}`,
     sync: `Synced ${terminalSafe(args.positional[0] ?? "")}`,
+    grant: `${terminalSafe(args.positional[1] ?? "")} may bind ${terminalSafe(args.positional[0] ?? "")}`,
+    ungrant: `${terminalSafe(args.positional[1] ?? "")} lost its use-grant on ${terminalSafe(args.positional[0] ?? "")}`,
   };
   return { lines: [done[verb], `  receipt ${receipt.id}`], exitCode: 0 };
 }

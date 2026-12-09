@@ -23,7 +23,7 @@ export const SETTINGS_FILENAME = "settings.json";
  *
  * First consumer: Home's settings store, which carries them through its writes.
  */
-export const OWNER_BLOCKS = ["access", "links"] as const;
+export const OWNER_BLOCKS = ["access", "links", "ingress"] as const;
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -33,6 +33,11 @@ export type OwnerSettings = {
   readonly allowedHosts: readonly string[];
   /** `links.baseUrl`: https, or http on a loopback host. */
   readonly baseUrl?: string;
+  /**
+   * `ingress`: Home's public address for webhooks (https only) and the loopback port its
+   * ingress listener binds, set by `crewhaus hangar expose`.
+   */
+  readonly ingress?: { readonly publicUrl: string; readonly port: number };
 };
 
 export type OwnerSettingsRead =
@@ -206,12 +211,42 @@ export function readOwnerSettings(hangarRoot: string): OwnerSettingsRead {
       }
     }
   }
+  let ingress: { publicUrl: string; port: number } | undefined;
+  const ingressRaw = raw["ingress"];
+  if (ingressRaw !== undefined) {
+    let parsed: URL | undefined;
+    try {
+      parsed =
+        isRecord(ingressRaw) && typeof ingressRaw["publicUrl"] === "string"
+          ? new URL(ingressRaw["publicUrl"])
+          : undefined;
+    } catch {
+      parsed = undefined;
+    }
+    const port = isRecord(ingressRaw) ? ingressRaw["port"] : undefined;
+    const ok =
+      parsed !== undefined &&
+      parsed.protocol === "https:" &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      typeof port === "number" &&
+      Number.isInteger(port) &&
+      port >= 1 &&
+      port <= 65535;
+    if (ok && parsed !== undefined) ingress = { publicUrl: parsed.origin, port: port as number };
+    else {
+      warnings.push(
+        `${path}: ingress must name an https publicUrl and a port from 1 to 65535; it is ignored`,
+      );
+    }
+  }
   return {
     ok: true,
     settings: {
       ...(trustedProxy !== undefined ? { trustedProxy } : {}),
       allowedHosts: allowed,
       ...(baseUrl !== undefined ? { baseUrl } : {}),
+      ...(ingress !== undefined ? { ingress } : {}),
     },
     warnings,
   };

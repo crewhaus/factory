@@ -1,0 +1,68 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { runGithubCommand } from "./github-cmd";
+
+const made: string[] = [];
+afterAll(() => {
+  for (const d of made) rmSync(d, { recursive: true, force: true });
+});
+
+function env(extra: Record<string, string> = {}) {
+  const root = mkdtempSync(join(tmpdir(), "github-cmd-"));
+  made.push(root);
+  return { CREWHAUS_HANGAR_ROOT: join(root, "hangar"), HOME: root, ...extra };
+}
+
+describe("crewhaus github", () => {
+  test("status on a Home with no app says why, and names no verb that cannot connect it", async () => {
+    const out = await runGithubCommand(["status"], { env: env() });
+    expect(out.exitCode).toBe(0);
+    expect(out.lines.join("\n")).toContain("GitHub is not connected");
+    expect(out.lines.join("\n")).not.toContain("crewhaus github connect");
+    const json = await runGithubCommand(["status", "--json"], { env: env() });
+    expect(JSON.parse(json.lines[0] ?? "{}")).toEqual({ apps: [] });
+  });
+
+  test("connect and install say this version has no page for them, and exit unsupported", async () => {
+    for (const verb of ["connect", "install"]) {
+      const out = await runGithubCommand([verb], { env: env() });
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
+      expect(out.lines.join("\n")).toContain("this version of Home does not have");
+    }
+  });
+
+  test("a connection verb without a connection points to status", async () => {
+    await expect(runGithubCommand(["sync"], { env: env() })).rejects.toThrow(
+      "see crewhaus github status",
+    );
+  });
+
+  test("refresh for a folder Home does not list mints nothing", async () => {
+    const e = env();
+    const dir = mkdtempSync(join(tmpdir(), "github-cmd-unlisted-"));
+    made.push(dir);
+    writeFileSync(join(dir, "crewhaus.yaml"), "name: unlisted\n");
+    const out = await runGithubCommand(["refresh", "--harness", dir], { env: e });
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
+    expect(out.lines.join("\n")).toContain("Home does not list this harness here");
+  });
+
+  test("an agent's tool cannot run the writes", async () => {
+    for (const argv of [["sync", "con_x"], ["refresh"], ["disconnect", "con_x"]]) {
+      const out = await runGithubCommand(argv, { env: env({ [AGENT_TOOL_ENV]: "1" }) });
+      expect(out.exitCode).not.toBe(0);
+      expect(out.lines.join("\n")).toContain("a person does this");
+    }
+  });
+
+  test("disconnect without the app's name typed is refused before anything is written", async () => {
+    const out = await runGithubCommand(["disconnect", "con_01hzx3k8m2v7q9w4r6t1y5z0ab"], {
+      env: env(),
+    });
+    expect(out.exitCode).not.toBe(0);
+  });
+});

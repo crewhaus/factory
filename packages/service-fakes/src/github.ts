@@ -17,7 +17,15 @@
  * `closePull`, `reopenPull` and `commitOnBranch` move the repository the way a
  * maintainer would.
  */
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import {
+  type KeyObject,
+  createHmac,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  randomUUID,
+  verify as verifySignature,
+} from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,6 +39,25 @@ export type FakeGitHubOptions = {
   readonly webhookSecret?: string;
   /** The token every REST and git request must carry; absent, nothing is checked. */
   readonly requireToken?: string;
+  /** The clock tokens expire by and App JWTs are checked against; `Date.now` by default. */
+  readonly now?: () => number;
+};
+
+/** A GitHub App the fake converted from a manifest. */
+export type FakeApp = {
+  readonly id: number;
+  readonly slug: string;
+  readonly clientId: string;
+  readonly permissions: Readonly<Record<string, "read" | "write">>;
+};
+
+/** An installation token the fake issued. */
+export type FakeInstallationToken = {
+  readonly token: string;
+  readonly installationId: number;
+  readonly repositoryIds: readonly number[] | undefined;
+  readonly permissions: Readonly<Record<string, "read" | "write">>;
+  readonly expiresAt: number;
 };
 
 export type FakeGitHub = FakeService & {
@@ -100,11 +127,45 @@ export type FakeGitHub = FakeService & {
     number: number,
     reviews: readonly { readonly login: string; readonly state: string }[],
   ): void;
+  /** Deliver a signed webhook; `secret` signs it (a converted app's), the fake's own by default. */
   deliverWebhook(
     receiverUrl: string,
     event: string,
     payload: unknown,
+    secret?: string,
   ): Promise<{ readonly status: number; readonly body: string; readonly delivery: string }>;
+  /**
+   * A person submits a manifest on GitHub: answers the single-use code GitHub sends back to
+   * the manifest's redirect URL.
+   */
+  submitManifest(
+    manifest: Record<string, unknown>,
+    owner?: { readonly login: string; readonly type?: string },
+  ): string;
+  /** The apps converted so far. */
+  apps(): readonly FakeApp[];
+  /** Install `appId` on `account` for `repos` (`owner/name`); answers the installation id. */
+  install(
+    appId: number,
+    opts: {
+      readonly account: string;
+      readonly repos: readonly string[];
+      readonly selection?: "all" | "selected";
+      readonly permissions?: Readonly<Record<string, "read" | "write">>;
+    },
+  ): number;
+  /** Remove an installation, as uninstalling on GitHub does. */
+  uninstall(installationId: number): void;
+  /** GitHub's numeric id of a repository. */
+  repoId(fullName: string): number;
+  /** Every installation token issued, in order. */
+  issuedTokens(): readonly FakeInstallationToken[];
+  /** Installation tokens revoked through `DELETE /installation/token`, in order. */
+  revokedTokens(): readonly string[];
+  /** A person signs in to app `clientId` on GitHub: answers the code sent to its callback. */
+  authorizeUser(clientId: string, user: { readonly id: number; readonly login: string }): string;
+  /** User tokens revoked through `DELETE /applications/{client_id}/token`, in order. */
+  revokedUserTokens(): readonly string[];
 };
 
 type Json = Record<string, unknown>;
@@ -155,6 +216,8 @@ function parseCgi(bytes: Uint8Array): {
 /** Start a fake GitHub. */
 export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
   const webhookSecret = opts.webhookSecret ?? randomBytes(16).toString("hex");
+  const clock = opts.now ?? Date.now;
+  const app = createAppState(clock);
   const gitRoot = mkdtempSync(join(tmpdir(), "fake-github-"));
   const repos = new Map<string, Repo>();
   const writes: RecordedRequest[] = [];
@@ -341,6 +404,15 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     return false;
   };
   const allRequests: string[] = [];
+  const repoIds = new Map<string, number>();
+  const repoIdOf = (fullName: string): number => {
+    let id = repoIds.get(fullName);
+    if (id === undefined) {
+      id = 100_000 + repoIds.size + 1;
+      repoIds.set(fullName, id);
+    }
+    return id;
+  };
 
   const ensureBare = (repo: Repo): void => {
     if (repo.bareReady) return;
@@ -693,7 +765,9 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
   const server = serveLoopback(async (req) => {
     const url = new URL(req.url);
     allRequests.push(`${req.method} ${url.pathname}`);
-    if (!authorized(req)) {
+    const appAnswer = await app.route(req, url, (fullName) => repoIdOf(fullName));
+    if (appAnswer !== undefined) return appAnswer;
+    if (!authorized(req) && !app.acceptsToken(req)) {
       return new Response(JSON.stringify({ message: "Bad credentials" }), {
         status: 401,
         headers: {
@@ -731,16 +805,6 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     const body = (parsed !== null && typeof parsed === "object" ? parsed : {}) as Json;
     const parts = url.pathname.split("/").filter((part) => part !== "");
 
-    if (parts[0] === "app" && parts[1] === "installations" && parts[3] === "access_tokens") {
-      if (req.method !== "POST") return notFound();
-      return jsonResponse(201, {
-        // Built from parts, at runtime: nothing token-shaped is committed.
-        token: ["ghs", randomBytes(18).toString("hex")].join("_"),
-        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-        permissions: {},
-        repository_selection: "all",
-      });
-    }
     if (parts[0] === "user" && parts[1] === "repos" && req.method === "POST") {
       const name = String(body["name"] ?? "");
       if (name === "") return jsonResponse(422, { message: "Repository name is required" });
@@ -871,11 +935,28 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     refuseNext: (pathEnd, status) => {
       refused = { pathEnd, status };
     },
-    deliverWebhook: async (receiverUrl, event, payload) => {
+    submitManifest: (manifest, owner) => app.submitManifest(manifest, owner),
+    apps: () => app.apps(),
+    install: (appId, installOpts) => {
+      for (const fullName of installOpts.repos) {
+        addRepo(fullName);
+        repoIdOf(fullName);
+      }
+      return app.install(appId, installOpts);
+    },
+    uninstall: (id) => app.uninstall(id),
+    repoId: (fullName) => repoIdOf(fullName),
+    issuedTokens: () => app.issued(),
+    revokedTokens: () => app.revoked(),
+    authorizeUser: (clientId, user) => app.authorizeUser(clientId, user),
+    revokedUserTokens: () => app.revokedUser(),
+    deliverWebhook: async (receiverUrl, event, payload, secret) => {
       assertLoopbackUrl(receiverUrl);
       const body = JSON.stringify(payload);
       const delivery = randomUUID();
-      const signature = createHmac("sha256", webhookSecret).update(body).digest("hex");
+      const signature = createHmac("sha256", secret ?? webhookSecret)
+        .update(body)
+        .digest("hex");
       const res = await fetch(receiverUrl, {
         method: "POST",
         headers: {
@@ -898,6 +979,352 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       }
       await server.stop(true);
       rmSync(gitRoot, { recursive: true, force: true });
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// GitHub App endpoints
+// ---------------------------------------------------------------------------
+
+type AppRecord = FakeApp & {
+  readonly publicKey: KeyObject;
+  readonly clientSecret: string;
+  readonly owner: { readonly login: string; readonly id: number; readonly type: string };
+};
+
+type InstallationRecord = {
+  readonly id: number;
+  readonly appId: number;
+  readonly account: { readonly login: string; readonly id: number; readonly type: string };
+  readonly repos: readonly string[];
+  readonly selection: "all" | "selected";
+  readonly permissions: Readonly<Record<string, "read" | "write">>;
+};
+
+const rank = (level: unknown): number => (level === "write" ? 2 : level === "read" ? 1 : 0);
+
+function b64urlJson(part: string): Record<string, unknown> | undefined {
+  try {
+    const value = JSON.parse(Buffer.from(part, "base64url").toString("utf8")) as unknown;
+    return typeof value === "object" && value !== null
+      ? (value as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The fake's App state: manifests, apps, installations and the tokens they issue. */
+function createAppState(now: () => number) {
+  const codes = new Map<
+    string,
+    { manifest: Record<string, unknown>; owner: { login: string; type: string } }
+  >();
+  const apps = new Map<number, AppRecord>();
+  const installations = new Map<number, InstallationRecord>();
+  const tokens = new Map<string, FakeInstallationToken>();
+  const issued: FakeInstallationToken[] = [];
+  const revoked: string[] = [];
+  const userCodes = new Map<string, { clientId: string; user: { id: number; login: string } }>();
+  const userTokens = new Map<string, { clientId: string; user: { id: number; login: string } }>();
+  const revokedUser: string[] = [];
+  let nextApp = 1000;
+  let nextInstallation = 5000;
+
+  const bearer = (req: Request): string | undefined => {
+    const [scheme, value] = (req.headers.get("authorization") ?? "").split(/\s+/, 2);
+    return scheme?.toLowerCase() === "bearer" && value !== undefined ? value : undefined;
+  };
+
+  /** The app an App JWT proves: signature by its key, `iss` its id, `exp` at most 10 minutes on. */
+  const appOfJwt = (req: Request): AppRecord | undefined => {
+    const jwt = bearer(req);
+    const parts = jwt?.split(".") ?? [];
+    if (parts.length !== 3) return undefined;
+    const [head, body, sig] = parts as [string, string, string];
+    const claims = b64urlJson(body);
+    if (b64urlJson(head)?.["alg"] !== "RS256" || claims === undefined) return undefined;
+    const found = apps.get(Number(claims["iss"]));
+    if (found === undefined || String(claims["iss"]) !== String(found.id)) return undefined;
+    const seconds = Math.floor(now() / 1000);
+    const exp = Number(claims["exp"]);
+    const iat = Number(claims["iat"]);
+    if (!(exp > seconds && exp <= seconds + 600 && iat <= seconds + 60)) return undefined;
+    const ok = verifySignature(
+      "RSA-SHA256",
+      Buffer.from(`${head}.${body}`),
+      found.publicKey,
+      Buffer.from(sig, "base64url"),
+    );
+    return ok ? found : undefined;
+  };
+
+  const liveToken = (req: Request): FakeInstallationToken | undefined => {
+    const value = bearer(req);
+    const found = value === undefined ? undefined : tokens.get(value);
+    return found !== undefined && found.expiresAt > now() ? found : undefined;
+  };
+
+  const installationJson = (i: InstallationRecord) => ({
+    id: i.id,
+    app_id: i.appId,
+    account: i.account,
+    permissions: i.permissions,
+    repository_selection: i.selection,
+    suspended_at: null,
+  });
+
+  const unauthorized = () =>
+    jsonResponse(401, { message: "A JSON web token could not be decoded" });
+
+  return {
+    submitManifest(
+      manifest: Record<string, unknown>,
+      owner?: { login: string; type?: string },
+    ): string {
+      const code = randomBytes(10).toString("hex");
+      codes.set(code, {
+        manifest,
+        owner: { login: owner?.login ?? "fake", type: owner?.type ?? "Organization" },
+      });
+      return code;
+    },
+    apps: (): readonly FakeApp[] =>
+      [...apps.values()].map(({ id, slug, clientId, permissions }) => ({
+        id,
+        slug,
+        clientId,
+        permissions,
+      })),
+    install(
+      appId: number,
+      opts: {
+        readonly account: string;
+        readonly repos: readonly string[];
+        readonly selection?: "all" | "selected";
+        readonly permissions?: Readonly<Record<string, "read" | "write">>;
+      },
+    ): number {
+      const found = apps.get(appId);
+      if (found === undefined) throw new Error(`No app ${appId}`);
+      const id = ++nextInstallation;
+      installations.set(id, {
+        id,
+        appId,
+        account: { login: opts.account, id: 7000 + id, type: found.owner.type },
+        repos: [...opts.repos],
+        selection: opts.selection ?? "selected",
+        permissions: opts.permissions ?? found.permissions,
+      });
+      return id;
+    },
+    uninstall(id: number): void {
+      installations.delete(id);
+    },
+    issued: (): readonly FakeInstallationToken[] => [...issued],
+    revoked: (): readonly string[] => [...revoked],
+    revokedUser: (): readonly string[] => [...revokedUser],
+    authorizeUser(clientId: string, user: { id: number; login: string }): string {
+      const code = randomBytes(10).toString("hex");
+      userCodes.set(code, { clientId, user });
+      return code;
+    },
+    /** An unexpired installation token, for REST and git requests. */
+    acceptsToken(req: Request): boolean {
+      if (liveToken(req) !== undefined) return true;
+      const [scheme, value = ""] = (req.headers.get("authorization") ?? "").split(/\s+/, 2);
+      if (scheme?.toLowerCase() !== "basic") return false;
+      const decoded = Buffer.from(value, "base64").toString("utf8");
+      const found = tokens.get(decoded.slice(decoded.indexOf(":") + 1));
+      return found !== undefined && found.expiresAt > now();
+    },
+    async route(
+      req: Request,
+      url: URL,
+      repoIdOf: (fullName: string) => number,
+    ): Promise<Response | undefined> {
+      const parts = url.pathname.split("/").filter((p) => p !== "");
+      const method = req.method;
+      const body = async (): Promise<Record<string, unknown>> => {
+        try {
+          const parsed = (await req.json()) as unknown;
+          return typeof parsed === "object" && parsed !== null
+            ? (parsed as Record<string, unknown>)
+            : {};
+        } catch {
+          return {};
+        }
+      };
+      if (parts[0] === "app-manifests" && parts[2] === "conversions" && method === "POST") {
+        const pending = codes.get(parts[1] ?? "");
+        if (pending === undefined) return jsonResponse(404, { message: "Not Found" });
+        codes.delete(parts[1] ?? "");
+        const pair = generateKeyPairSync("rsa", {
+          modulusLength: 2048,
+          publicKeyEncoding: { type: "spki", format: "pem" },
+          privateKeyEncoding: { type: "pkcs1", format: "pem" },
+        });
+        const id = ++nextApp;
+        const name = String(pending.manifest["name"] ?? `app-${id}`);
+        const slug =
+          name
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-|-$/g, "") || `app-${id}`;
+        const permissions = (pending.manifest["default_permissions"] ?? {}) as Record<
+          string,
+          "read" | "write"
+        >;
+        const clientId = `Iv1.${randomBytes(8).toString("hex")}`;
+        // Built at run time: nothing secret-shaped is committed.
+        const clientSecret = randomBytes(20).toString("hex");
+        const hookSecret = randomBytes(16).toString("hex");
+        const owner = { login: pending.owner.login, id: 9000 + id, type: pending.owner.type };
+        apps.set(id, {
+          id,
+          slug,
+          clientId,
+          permissions,
+          publicKey: createPublicKey(pair.publicKey),
+          clientSecret,
+          owner,
+        });
+        return jsonResponse(201, {
+          id,
+          slug,
+          name,
+          owner,
+          client_id: clientId,
+          client_secret: clientSecret,
+          webhook_secret: hookSecret,
+          pem: pair.privateKey,
+          permissions,
+        });
+      }
+      if (parts[0] === "app" && parts[1] === "installations") {
+        const owner = appOfJwt(req);
+        if (owner === undefined) return unauthorized();
+        if (parts.length === 2 && method === "GET") {
+          return jsonResponse(
+            200,
+            [...installations.values()].filter((i) => i.appId === owner.id).map(installationJson),
+          );
+        }
+        const one = installations.get(Number(parts[2]));
+        if (one === undefined || one.appId !== owner.id)
+          return jsonResponse(404, { message: "Not Found" });
+        if (parts.length === 3 && method === "GET") return jsonResponse(200, installationJson(one));
+        if (parts[3] === "access_tokens" && method === "POST") {
+          const asked = await body();
+          const ids = asked["repository_ids"];
+          const allowedIds = one.repos.map(repoIdOf);
+          if (
+            ids !== undefined &&
+            (!Array.isArray(ids) || ids.some((x) => !allowedIds.includes(Number(x))))
+          ) {
+            return jsonResponse(422, {
+              message:
+                "There is at least one repository that does not exist or is not accessible to the parent installation.",
+            });
+          }
+          const wanted = (asked["permissions"] ?? undefined) as Record<string, unknown> | undefined;
+          if (wanted !== undefined) {
+            for (const [key, level] of Object.entries(wanted)) {
+              if (rank(level) === 0 || rank(level) > rank(one.permissions[key])) {
+                return jsonResponse(422, {
+                  message: `The permissions requested are not granted to this installation: ${key}`,
+                });
+              }
+            }
+          }
+          const permissions = (wanted ?? one.permissions) as Record<string, "read" | "write">;
+          const record: FakeInstallationToken = {
+            // Built from parts, at runtime: nothing token-shaped is committed.
+            token: ["ghs", randomBytes(18).toString("hex")].join("_"),
+            installationId: one.id,
+            repositoryIds: Array.isArray(ids) ? ids.map(Number) : undefined,
+            permissions,
+            expiresAt: now() + 3_600_000,
+          };
+          tokens.set(record.token, record);
+          issued.push(record);
+          return jsonResponse(201, {
+            token: record.token,
+            expires_at: new Date(record.expiresAt).toISOString(),
+            permissions,
+            repository_selection: Array.isArray(ids) ? "selected" : one.selection,
+          });
+        }
+        return jsonResponse(404, { message: "Not Found" });
+      }
+      if (parts[0] === "installation") {
+        const token = liveToken(req);
+        if (token === undefined) return jsonResponse(401, { message: "Bad credentials" });
+        if (parts[1] === "token" && method === "DELETE") {
+          tokens.delete(token.token);
+          revoked.push(token.token);
+          return new Response(null, { status: 204 });
+        }
+        if (parts[1] === "repositories" && method === "GET") {
+          const one = installations.get(token.installationId);
+          const rows = (one?.repos ?? [])
+            .filter(
+              (name) =>
+                token.repositoryIds === undefined || token.repositoryIds.includes(repoIdOf(name)),
+            )
+            .map((name) => ({
+              id: repoIdOf(name),
+              full_name: name,
+              name: name.split("/")[1],
+              private: true,
+            }));
+          return jsonResponse(200, { total_count: rows.length, repositories: rows });
+        }
+        return jsonResponse(404, { message: "Not Found" });
+      }
+      if (
+        parts[0] === "login" &&
+        parts[1] === "oauth" &&
+        parts[2] === "access_token" &&
+        method === "POST"
+      ) {
+        const asked = await body();
+        const pending = userCodes.get(String(asked["code"] ?? ""));
+        const owner = [...apps.values()].find((a) => a.clientId === asked["client_id"]);
+        if (
+          pending === undefined ||
+          owner === undefined ||
+          owner.clientSecret !== asked["client_secret"] ||
+          pending.clientId !== owner.clientId
+        ) {
+          return jsonResponse(200, { error: "bad_verification_code" });
+        }
+        userCodes.delete(String(asked["code"]));
+        const access = ["ghu", randomBytes(18).toString("hex")].join("_");
+        userTokens.set(access, pending);
+        return jsonResponse(200, { access_token: access, token_type: "bearer", scope: "" });
+      }
+      if (parts.length === 1 && parts[0] === "user" && method === "GET") {
+        const value = bearer(req);
+        const found = value === undefined ? undefined : userTokens.get(value);
+        return found === undefined ? undefined : jsonResponse(200, found.user);
+      }
+      if (parts[0] === "applications" && parts[2] === "token" && method === "DELETE") {
+        const [scheme, value = ""] = (req.headers.get("authorization") ?? "").split(/\s+/, 2);
+        const decoded =
+          scheme?.toLowerCase() === "basic" ? Buffer.from(value, "base64").toString("utf8") : "";
+        const owner = [...apps.values()].find((a) => a.clientId === parts[1]);
+        if (owner === undefined || decoded !== `${owner.clientId}:${owner.clientSecret}`) {
+          return jsonResponse(401, { message: "Bad credentials" });
+        }
+        const asked = await body();
+        const access = String(asked["access_token"] ?? "");
+        if (!userTokens.delete(access)) return jsonResponse(404, { message: "Not Found" });
+        revokedUser.push(access);
+        return new Response(null, { status: 204 });
+      }
+      return undefined;
     },
   };
 }

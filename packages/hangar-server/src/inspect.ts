@@ -492,12 +492,13 @@ export function isExcludedPath(segments: readonly string[]): boolean {
  * LINE, so a document that never became a tree still gets the key-based
  * redaction `maskDeep` gives a parsed one — which is what makes the raw
  * browser and the spec view agree about `signingSecret: <inline literal>`
- * instead of one redacting it and the other serving it verbatim. Then the PEM
- * redactor, because a private-key block carries no key-ish context word and
- * the generic shape masker walks straight past it.
+ * instead of one redacting it and the other serving it verbatim. The PEM
+ * redactor runs before it, on whole blocks: a private-key block carries no
+ * key-ish context word, and the line masker sees only one line of it.
  */
 export function maskRawText(text: string): string {
-  return replacePrivateKeyBlocks(maskKeyedText(text), "[redacted private key block]");
+  // Whole blocks first: the keyed masker sees a block's lines one at a time.
+  return maskKeyedText(replacePrivateKeyBlocks(text, "[redacted private key block]"));
 }
 
 /**

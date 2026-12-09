@@ -228,6 +228,14 @@ describe("every served operation answers its row's shape", () => {
         body: { name: "app", connection: mintId("con"), scope: "read" },
       },
       "connections.unbind": { path: `/api/v1/harnesses/${a.id}/connections/app`, body: {} },
+      "connections.grant": {
+        path: `/api/v1/connections/${mintId("con")}/users/${mintId("prn")}`,
+        body: {},
+      },
+      "connections.ungrant": {
+        path: `/api/v1/connections/${mintId("con")}/users/${mintId("prn")}`,
+        body: {},
+      },
       "connections.sync": { path: `/api/v1/harnesses/${a.id}/connections/app/sync`, body: {} },
       "project.discover": { path: `/api/v1/harnesses/${a.id}/project/discover`, body: {} },
       "project.sources.list": { path: `/api/v1/harnesses/${a.id}/project/sources` },

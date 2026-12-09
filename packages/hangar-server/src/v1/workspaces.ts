@@ -127,7 +127,7 @@ const publish: V1Handler = async (ctx) => {
   } as const;
   const replay = await replayedCommand(ctx, command);
   if (replay !== undefined) return acceptedAnswer(replay, {}, found.dir);
-  const planned = workspaceCommands().publish(
+  const planned = workspaceCommands({ hangarRoot: ctx.deps.hangarRoot }).publish(
     headOf(ctx, found.entry, found.dir),
     callerOf(ctx),
     found.wi,
@@ -270,6 +270,7 @@ export function workspaceSweeps(
         each(ctx, "the pull requests", (dir, id) =>
           trackHarnessOutcomes(dir, {
             harnessId: id,
+            hangarRoot: ctx.home.hangarRoot,
             now: () => ctx.now,
             // A person's granted merge reaches its executor through Home's own commands.
             ...(ctx.home.submitMerge !== undefined ? { submit: ctx.home.submitMerge } : {}),
@@ -282,7 +283,11 @@ export function workspaceSweeps(
       everyMs: CLEANUP_EVERY_MS,
       run: (ctx) =>
         each(ctx, "the workspaces", (dir) =>
-          closeFinishedWorkspaces(dir, { now: () => ctx.now, ...deps }),
+          closeFinishedWorkspaces(dir, {
+            hangarRoot: ctx.home.hangarRoot,
+            now: () => ctx.now,
+            ...deps,
+          }),
         ),
     },
   ];

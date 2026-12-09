@@ -43,6 +43,8 @@ export type Settlement = {
 export type ExecutorContext = {
   readonly receipt: CommandReceipt;
   readonly harnessDir: string;
+  /** Home's root, where the head keeps its records (the connection log among them). */
+  readonly hangarRoot?: string;
   /**
    * The supervisor the head lends for this harness. Absent only for a kind its area
    * declares `unsupervised`: those act on records alone.
@@ -130,6 +132,8 @@ export type RetireRevokerContext = {
   readonly harnessDir: string;
   /** The harness's `hrn_` id, when it has one. */
   readonly harnessId?: string;
+  /** Home's root, where Home keeps its own records of the harness's bindings. */
+  readonly hangarRoot?: string;
   /** The stored actor ref that retires it. */
   readonly actor: string;
   readonly now: number;
@@ -179,6 +183,8 @@ export type RunSweep = (harnessDir: string, ctx: RunSweepContext) => Promise<num
 export type DelegatedActionContext = {
   readonly harnessDir: string;
   readonly now: number;
+  /** Home's root, when the head lends it: its connection log decides whose bindings stand. */
+  readonly hangarRoot?: string;
 };
 
 /** What a gate is asked to check: the exact revision a verdict binds to. */

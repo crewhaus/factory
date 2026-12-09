@@ -18,7 +18,7 @@ const realFs = require("node:fs") as typeof import("node:fs");
 type FsState = {
   files: Map<string, { content: string; mode?: number }>;
   dirs: Set<string>;
-  writes: Array<{ path: string; content: string; mode?: number }>;
+  writes: Array<{ path: string; content: string; mode?: number; flag?: string }>;
   renames: Array<{ from: string; to: string }>;
 };
 
@@ -42,9 +42,16 @@ mock.module("node:fs", () => ({
     }
     return f.content;
   },
-  writeFileSync: (p: string, data: string, opts?: { mode?: number }) => {
+  writeFileSync: (p: string, data: string, opts?: { mode?: number; flag?: string }) => {
     fsState.files.set(p, { content: data, mode: opts?.mode });
-    fsState.writes.push({ path: p, content: data, mode: opts?.mode });
+    fsState.writes.push({ path: p, content: data, mode: opts?.mode, flag: opts?.flag });
+  },
+  unlinkSync: (p: string) => {
+    if (!fsState.files.delete(p)) {
+      const err = new Error(`ENOENT: no such file ${p}`) as NodeJS.ErrnoException;
+      err.code = "ENOENT";
+      throw err;
+    }
   },
   renameSync: (from: string, to: string) => {
     const f = fsState.files.get(from);
@@ -124,23 +131,30 @@ describe("file backend — get()", () => {
 });
 
 describe("file backend — rotate()", () => {
-  test("writes to a .tmp file (mode 0o600) then renames atomically", async () => {
+  test("writes to a fresh, exclusive .tmp file (mode 0o600) then renames atomically", async () => {
     const backend = createFileBackend({ rootDir: ROOT });
 
     const v = await backend.rotate("TOKEN", { newValue: "fresh-token" });
+    await backend.rotate("TOKEN", { newValue: "fresher-token" });
 
     expect(v).toBe("fresh-token");
-    // The committed file holds the new value...
-    expect(fsState.files.get(`${ROOT}/TOKEN`)?.content).toBe("fresh-token");
-    // ...written first to the tmp path with restrictive mode...
-    const tmpWrite = fsState.writes.find((w) => w.path === `${ROOT}/TOKEN.tmp`);
-    expect(tmpWrite).toBeDefined();
-    expect(tmpWrite?.mode).toBe(0o600);
+    // The committed file holds the newest value...
+    expect(fsState.files.get(`${ROOT}/TOKEN`)?.content).toBe("fresher-token");
+    // ...each written first to a temp name of its own, created exclusively, owner-only...
+    const tmpWrites = fsState.writes.filter((w) =>
+      /^\/fake\/secrets\/\.TOKEN\.[0-9a-f]{32}\.tmp$/.test(w.path),
+    );
+    expect(tmpWrites).toHaveLength(2);
+    expect(tmpWrites[0]?.path).not.toBe(tmpWrites[1]?.path);
+    for (const write of tmpWrites) {
+      expect(write.mode).toBe(0o600);
+      expect(write.flag).toBe("wx");
+    }
     // ...and committed via rename(tmp -> final).
-    expect(fsState.renames).toContainEqual({
-      from: `${ROOT}/TOKEN.tmp`,
-      to: `${ROOT}/TOKEN`,
-    });
+    expect(fsState.renames).toEqual(
+      tmpWrites.map((write) => ({ from: write.path, to: `${ROOT}/TOKEN` })),
+    );
+    expect(fsState.writes.some((w) => w.path === `${ROOT}/TOKEN.tmp`)).toBe(false);
   });
 
   test("auto-generates a 64-char hex secret when newValue is omitted", async () => {
@@ -166,6 +180,17 @@ describe("file backend — rotate()", () => {
     expect(v).toBe("fresh");
     expect(fsState.dirs.has(freshRoot)).toBe(true);
     expect(fsState.files.get(`${freshRoot}/TOKEN`)?.content).toBe("fresh");
+  });
+});
+
+describe("file backend — delete()", () => {
+  test("removes the file and says whether it was there", async () => {
+    fsState.files.set(`${ROOT}/GONE`, { content: "1" });
+    const backend = createFileBackend({ rootDir: ROOT });
+    expect(await backend.delete?.("GONE")).toBe(true);
+    expect(fsState.files.has(`${ROOT}/GONE`)).toBe(false);
+    expect(await backend.delete?.("GONE")).toBe(false);
+    expect(backend.delete?.("../x")).rejects.toBeInstanceOf(SecretsError);
   });
 });
 

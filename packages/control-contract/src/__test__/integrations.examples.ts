@@ -1,5 +1,8 @@
 /** One minimal valid value per integrations schema. */
+import { RECEIPT } from "./schema-examples.js";
+
 const HRN = "hrn_0123456789abcdef";
+const CON = "con_01hzx3k8m2v7q9w4r6t1y5z0ab";
 
 const SET = {
   harnesses: [HRN],
@@ -26,5 +29,65 @@ export const EXAMPLES = {
     gen: 1,
     envNames: ["NOTES_API_KEY"],
     verb: "crewhaus plugins grants notes-pane",
+  },
+  githubAppStartRequest: {
+    account: "organization",
+    org: "acme",
+    access: "propose",
+    issuesWrite: false,
+  },
+  githubAppStartAnswer: {
+    receipt: RECEIPT,
+    connection: CON,
+    formUrl: "/oauth/github/form/abcdefghijklmnopqrstuvwxyz012345",
+  },
+  githubUrlAnswer: {
+    receipt: RECEIPT,
+    url: "https://github.com/apps/crewhaus-for-acme/installations/new",
+  },
+  githubReplaceKeyRequest: { privateKey: "pem text" },
+  githubDisconnectRequest: { confirmName: "CrewHaus for acme" },
+  githubLinkStartRequest: { app: CON },
+  githubStatus: {
+    present: true,
+    note: null,
+    verb: null,
+    store: "keychain",
+    apps: [
+      {
+        connection: CON,
+        state: "connected",
+        name: "CrewHaus for acme",
+        host: "github.com",
+        account: "acme",
+        accountType: "organization",
+        access: "propose",
+        issuesWrite: false,
+        updates: "polling",
+        configured: { pem: true, webhook: true, client: true },
+        settingsUrl: "https://github.com/organizations/acme/settings/apps/crewhaus-for-acme",
+        installations: [
+          {
+            connection: CON,
+            state: "connected",
+            account: "acme",
+            selection: "selected",
+            repositories: 3,
+            permissions: { contents: "write", metadata: "read" },
+          },
+        ],
+      },
+    ],
+    bound: [
+      {
+        harness: HRN,
+        binding: "app",
+        repo: "acme/app",
+        leaseUntil: "2026-12-09T14:32:00.000Z",
+        why: null,
+        verb: null,
+      },
+    ],
+    truncated: false,
   },
 };

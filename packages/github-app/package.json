@@ -1,0 +1,48 @@
+{
+  "name": "@crewhaus/github-app",
+  "version": "0.8.3",
+  "type": "module",
+  "description": "Each Home's own GitHub App: the manifest flow, installations, one-hour installation leases, signed webhook deliveries and GitHub sign-in links",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test src"
+  },
+  "dependencies": {
+    "@crewhaus/access-control": "workspace:*",
+    "@crewhaus/boundary-classifier": "workspace:*",
+    "@crewhaus/control-contract": "workspace:*",
+    "@crewhaus/control-records": "workspace:*",
+    "@crewhaus/secrets-manager": "workspace:*",
+    "@crewhaus/tool-codehost": "workspace:*",
+    "@crewhaus/tool-safety": "workspace:*"
+  },
+  "devDependencies": {
+    "service-fakes": "workspace:*"
+  },
+  "license": "Apache-2.0",
+  "author": {
+    "name": "Max Meier",
+    "email": "max@crewhaus.ai",
+    "url": "https://crewhaus.ai"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/crewhaus/factory.git",
+    "directory": "packages/github-app"
+  },
+  "homepage": "https://github.com/crewhaus/factory/tree/main/packages/github-app#readme",
+  "bugs": {
+    "url": "https://github.com/crewhaus/factory/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": ["src", "README.md", "LICENSE", "NOTICE"],
+  "engines": {
+    "bun": ">=1.3.14"
+  }
+}

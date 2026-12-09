@@ -1,0 +1,123 @@
+/**
+ * The app Home registers: private, with a preset's permissions and no other, its callbacks
+ * under Home's own address, and a webhook only when Home has a public address for GitHub.
+ */
+import type { GithubAccess } from "@crewhaus/control-contract";
+import { githubApiBaseOf } from "@crewhaus/tool-codehost/credentials";
+
+export type PermissionLevel = "read" | "write";
+export type Permissions = Readonly<Record<string, PermissionLevel>>;
+
+const READ: Permissions = Object.freeze({
+  metadata: "read",
+  contents: "read",
+  issues: "read",
+  pull_requests: "read",
+  checks: "read",
+  actions: "read",
+});
+
+/** What each access asks GitHub for. Nothing else is ever asked: no administration, workflows or secrets. */
+export const PRESETS: Readonly<Record<GithubAccess, Permissions>> = Object.freeze({
+  read: READ,
+  propose: Object.freeze({ ...READ, contents: "write", pull_requests: "write" }),
+});
+
+/** A preset's permissions, with `issues: write` when harnesses may comment on issues. */
+export function presetPermissions(access: GithubAccess, issuesWrite: boolean): Permissions {
+  return issuesWrite ? { ...PRESETS[access], issues: "write" } : PRESETS[access];
+}
+
+/** The events an app with a public address subscribes to. */
+export const DEFAULT_EVENTS = Object.freeze([
+  "issues",
+  "issue_comment",
+  "pull_request",
+  "check_suite",
+  "installation_target",
+]);
+
+/** A GitHub server's web and API bases. */
+export type GithubServer = { readonly web: string; readonly api: string };
+
+/** `https://api.github.com`, or an Enterprise Server's `https://<host>/api/v3`. */
+export function apiBaseOf(host: string): string {
+  return githubApiBaseOf(host);
+}
+
+/** The web and API bases of `host`. */
+export function serverOf(host: string): GithubServer {
+  return { web: `https://${host}`, api: apiBaseOf(host) };
+}
+
+/** Where the manifest form posts: the account's or the organization's new-app page. */
+export function formTarget(opts: { readonly org?: string; readonly host: string }): string {
+  const web = `https://${opts.host}`;
+  return opts.org === undefined
+    ? `${web}/settings/apps/new`
+    : `${web}/organizations/${encodeURIComponent(opts.org)}/settings/apps/new`;
+}
+
+export type AppManifest = {
+  readonly name: string;
+  readonly url: string;
+  readonly public: false;
+  readonly redirect_url: string;
+  readonly setup_url: string;
+  readonly setup_on_update: true;
+  readonly callback_urls: readonly string[];
+  readonly request_oauth_on_install: false;
+  readonly default_permissions: Permissions;
+  readonly hook_attributes?: { readonly url: string; readonly active: true };
+  readonly default_events?: readonly string[];
+};
+
+/** GitHub's limit on an app's name. */
+const NAME_MAX = 34;
+
+/** The manifest for one app. `homeOrigin` is Home's own address, where GitHub sends people back. */
+export function buildManifest(opts: {
+  readonly name: string;
+  readonly access: GithubAccess;
+  readonly issuesWrite: boolean;
+  readonly homeOrigin: string;
+  readonly publicUrl?: string;
+  readonly con: string;
+}): AppManifest {
+  const home = new URL(opts.homeOrigin).origin;
+  const base = {
+    name: opts.name.slice(0, NAME_MAX),
+    url: home,
+    public: false as const,
+    redirect_url: `${home}/oauth/github/manifest`,
+    setup_url: `${home}/oauth/github/setup`,
+    setup_on_update: true as const,
+    callback_urls: [`${home}/oauth/github/user`],
+    request_oauth_on_install: false as const,
+    default_permissions: presetPermissions(opts.access, opts.issuesWrite),
+  };
+  if (opts.publicUrl === undefined) return base;
+  const pub = new URL(opts.publicUrl).origin;
+  return {
+    ...base,
+    hook_attributes: { url: `${pub}/hooks/github/${opts.con}`, active: true },
+    default_events: DEFAULT_EVENTS,
+  };
+}
+
+/** The app's settings page on GitHub, for "Remove the app on GitHub too". */
+export function appSettingsUrl(opts: {
+  readonly host: string;
+  readonly slug: string;
+  readonly org?: string;
+}): string {
+  const web = `https://${opts.host}`;
+  return opts.org === undefined
+    ? `${web}/settings/apps/${opts.slug}`
+    : `${web}/organizations/${encodeURIComponent(opts.org)}/settings/apps/${opts.slug}`;
+}
+
+/** Where a person picks the repositories an app may reach. */
+export function installUrl(opts: { readonly host: string; readonly slug: string }): string {
+  return `https://${opts.host}/apps/${opts.slug}/installations/new`;
+}

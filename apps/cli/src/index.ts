@@ -24863,6 +24863,20 @@ switch (subcommand) {
     }
     break;
   }
+  case "github": {
+    // Home's own GitHub App (./github-cmd); the writes work with Home stopped.
+    try {
+      const { runGithubCommand } = await import("./github-cmd");
+      const out = await runGithubCommand(rest, { keychain: Bun.secrets });
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      if (out.exitCode !== 0) process.exit(out.exitCode);
+    } catch (err) {
+      if (err instanceof Error) die(err.message);
+      throw err;
+    }
+    break;
+  }
   case "repo":
   case "project": {
     // Repository connections (./repo-cmd) and the project record (./project-cmd), through the

@@ -5,8 +5,9 @@
  * - **Connections** are Home's own records (`<hangarRoot>/connections/`): adding one makes no
  *   network call and starts it `pending`; removing one is refused while a harness binds it.
  * - **Bindings** are the harness's (`.crewhaus/run/control/connections.json`). A binding the
- *   build also declares in `repositories:` must name the same repository, and the same base
- *   when one is given, or it is refused `connection_mismatch`. A local folder is read only.
+ *   build also declares in `repositories:` must name the same repository, on the server the
+ *   connection's credential is for, and the same base when one is given, or it is refused
+ *   `connection_mismatch`. A local folder is read only.
  * - **Syncing, discovery and exclusion** reach the code host or the project store through
  *   ports the head lends (`ProjectPorts`), so this package imports no collector: the head's
  *   own code calls `@crewhaus/tool-project`.
@@ -19,6 +20,7 @@
 import { realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
 import {
+  CONNECTION_API_ORIGIN_RE,
   CONNECTION_BINDING_RE,
   type CommandReceipt,
   type ConnectionAddRequest,
@@ -33,15 +35,21 @@ import {
   type ConnectionBinding,
   type ConnectionRecord,
   appendConnection,
+  connectionLineFrom,
   connectionSubjectDigest,
   connectionsLedger,
   foldConnections,
+  holdsConnectionGrant,
   projectSourcesLedger,
   readConnectionBindings,
+  readConnectionGrants,
   readSubjects,
   writeConnectionBindings,
+  writeConnectionGrants,
+  writeHomeInstallationBinding,
   writeSubjects,
 } from "@crewhaus/control-records";
+import { GITHUB_SERVER, githubApiBaseOf } from "@crewhaus/tool-codehost/credentials";
 import {
   WorkspaceConfigError,
   ensureBindingDir,
@@ -52,11 +60,19 @@ import type { AreaRuntime, Executor, Reconciler, RetireRevoker, Settlement } fro
 import { NEEDS_DECISION, outcomeOf } from "../refusal";
 import { ledgerNames } from "./delegation";
 
+/** One registry entry, archived included: its id and its folder, when it has one. */
+export type RegisteredHarness = { readonly id: string; readonly dir: string | undefined };
+
 /** Home, for the commands that act on its connection records. */
 export type ConnectionHome = {
   readonly hangarRoot: string;
-  /** The harness directories Home knows, to tell whether a connection is still bound. */
+  /** The live harness directories Home knows. */
   readonly harnessDirs: () => readonly string[];
+  /**
+   * Every registry entry, archived ones included, so removing a connection sees every
+   * binding of it, and refuses when a folder cannot be read. Every head supplies it.
+   */
+  readonly registeredDirs: () => readonly RegisteredHarness[];
   readonly now?: () => number;
 };
 
@@ -86,6 +102,11 @@ export type ProjectCommandRefusal = {
 export type ProjectCommandValue = {
   readonly connection?: string;
   readonly problem?: string;
+  /** Where a person continues on GitHub: the form document, or GitHub's own page. */
+  readonly formUrl?: string;
+  readonly url?: string;
+  /** What a person does next, in words. */
+  readonly next?: string;
   readonly counts?: {
     readonly included: number;
     readonly omitted: number;
@@ -120,6 +141,14 @@ export type ProjectPorts = {
     excluded: boolean,
     actor: { readonly by: string; readonly cmd: string },
   ) => Promise<PortAnswer>;
+  /**
+   * Revoke and delete a binding's installation lease when it is unbound. `revoked` is
+   * GitHub's confirmation (`undefined` when there was no lease).
+   */
+  readonly releaseLease?: (
+    head: ProjectHead,
+    name: string,
+  ) => Promise<{ readonly revoked: boolean | undefined; readonly deleted: boolean }>;
 };
 
 /** Why a project command answers 501 when the head lends no port for it. */
@@ -164,15 +193,60 @@ function connectionOf(hangarRoot: string, con: string): ConnectionRecord | Proje
   return found;
 }
 
-/** The harnesses that bind `con`, by directory. */
-function bindersOf(home: ConnectionHome, con: string): string[] {
-  const out: string[] = [];
-  for (const dir of home.harnessDirs()) {
-    const read = readConnectionBindings(dir);
-    if (read.state !== "present") continue;
-    if (Object.values(read.file.bindings).some((b) => b.connection === con)) out.push(dir);
+/** The command that repairs or drops a registry entry Home cannot read. */
+const HARNESS_REPAIR_VERB = "crewhaus harness relocate|remove";
+
+/**
+ * Who binds `con` among every registry entry, archived included: the binders' ids, or the
+ * first entry whose folder or binding file cannot be read.
+ */
+function registeredBinders(
+  home: ConnectionHome,
+  con: string,
+): { readonly binders: readonly string[] } | { readonly unreadable: string } {
+  const binders: string[] = [];
+  for (const entry of home.registeredDirs()) {
+    let isDir = false;
+    try {
+      isDir = entry.dir !== undefined && statSync(entry.dir).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir || entry.dir === undefined) return { unreadable: entry.id };
+    const read = readConnectionBindings(entry.dir);
+    if (read.state === "unreadable") return { unreadable: entry.id };
+    if (
+      read.state === "present" &&
+      Object.values(read.file.bindings).some((b) => b.connection === con)
+    ) {
+      binders.push(entry.id);
+    }
   }
-  return out;
+  return { binders };
+}
+
+/**
+ * The API origin a GitHub connection's own credential is for: an installation's app's
+ * server, or the server an env credential was added for (GitHub's own unless it names
+ * another). `undefined` when the connection carries no credential.
+ */
+function connectionApiOrigin(
+  found: ConnectionRecord,
+  subject: { readonly host?: string; readonly apiOrigin?: string },
+): string | undefined {
+  if (found.provider !== "github" || found.credentialRef === undefined) return undefined;
+  if (found.credentialRef.kind === "installation") {
+    return new URL(githubApiBaseOf(subject.host ?? "github.com")).origin;
+  }
+  return subject.apiOrigin ?? new URL(GITHUB_SERVER.api).origin;
+}
+
+function originOrUndefined(raw: string): string | undefined {
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return undefined;
+  }
 }
 
 function failedSettle(code: ErrorCode, problem: string) {
@@ -206,7 +280,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
           "Adding a connection needs permission to manage Home's registry.",
         );
       }
-      let subject: { label: string; repo?: string; path?: string };
+      let subject: { label: string; repo?: string; path?: string; apiOrigin?: string };
       if (body.provider === "github") {
         if (
           typeof body.repo !== "string" ||
@@ -217,13 +291,27 @@ export function projectCommands(ports: ProjectPorts = {}) {
             field: "repo",
           });
         }
-        subject = { label: body.repo, repo: body.repo };
+        if (body.apiOrigin !== undefined && !CONNECTION_API_ORIGIN_RE.test(body.apiOrigin)) {
+          return refused(
+            "invalid",
+            "invalid_field",
+            "A server is an https origin, such as https://ghe.example.com.",
+            { field: "apiOrigin" },
+          );
+        }
+        // GitHub's own server is the default, so only another one is recorded.
+        const other =
+          body.apiOrigin !== undefined && body.apiOrigin !== new URL(GITHUB_SERVER.api).origin
+            ? { apiOrigin: body.apiOrigin }
+            : {};
+        subject = { label: body.repo, repo: body.repo, ...other };
       } else if (body.provider === "local") {
         if (
           typeof body.path !== "string" ||
           !isAbsolute(body.path) ||
           body.repo !== undefined ||
-          body.credentialRef !== undefined
+          body.credentialRef !== undefined ||
+          body.apiOrigin !== undefined
         ) {
           return refused(
             "invalid",
@@ -318,11 +406,20 @@ export function projectCommands(ports: ProjectPorts = {}) {
       }
       const found = connectionOf(home.hangarRoot, con);
       if ("code" in found) return { ok: false, refusal: found };
-      if (bindersOf(home, con).length > 0) {
+      const binders = registeredBinders(home, con);
+      if ("unreadable" in binders) {
+        return refused(
+          "unavailable",
+          "harness_unreadable",
+          `Home cannot read harness ${binders.unreadable}'s folder or bindings, so it cannot tell whether it binds this connection. Repair or drop it first.`,
+          { verb: HARNESS_REPAIR_VERB },
+        );
+      }
+      if (binders.binders.length > 0) {
         return refused(
           "conflict",
           "connection_bound",
-          "A harness still binds this connection. Unbind it first.",
+          `A harness still binds this connection (${binders.binders.join(", ")}). Unbind it first.`,
           {
             verb: "crewhaus repo unbind",
           },
@@ -331,19 +428,15 @@ export function projectCommands(ports: ProjectPorts = {}) {
       return {
         ok: true,
         effect: async (receipt) => {
-          const wrote = await appendConnection(home.hangarRoot, {
-            v: 1,
-            at: new Date((home.now ?? Date.now)()).toISOString(),
-            id: con,
-            event: "removed",
-            state: "removed",
-            kind: "repository",
-            provider: found.provider,
-            owner: found.owner,
-            cmd: receipt.id,
-            ...(found.credentialRef !== undefined ? { credentialRef: found.credentialRef } : {}),
-            subjectDigest: found.subjectDigest,
-          });
+          const wrote = await appendConnection(
+            home.hangarRoot,
+            connectionLineFrom(found, {
+              event: "removed",
+              state: "removed",
+              at: new Date((home.now ?? Date.now)()).toISOString(),
+              cmd: receipt.id,
+            }),
+          );
           if (!wrote.ok) {
             return wrote.code === "conflict"
               ? {
@@ -391,11 +484,15 @@ export function projectCommands(ports: ProjectPorts = {}) {
       }
       const found = connectionOf(home.hangarRoot, body.connection);
       if ("code" in found) return { ok: false, refusal: found };
-      if (found.owner !== caller.by && !caller.managesRegistry) {
+      if (
+        found.owner !== caller.by &&
+        !caller.managesRegistry &&
+        !holdsConnectionGrant(home.hangarRoot, found.id, caller.by)
+      ) {
         return refused(
           "forbidden",
           "not_allowed",
-          "Binding a connection needs its owner, or permission to manage Home's registry.",
+          "Binding a connection needs its owner, permission to manage Home's registry, or a use-grant from its owner.",
         );
       }
       if (found.provider === "local" && body.scope !== "read") {
@@ -420,6 +517,19 @@ export function projectCommands(ports: ProjectPorts = {}) {
         return refused("unavailable", "bindings_unreadable", err.message);
       }
       const built = declared?.repositories.find((r) => r.name === body.name);
+      const ownServer = connectionApiOrigin(found, subject);
+      if (
+        built !== undefined &&
+        ownServer !== undefined &&
+        originOrUndefined(built.server.api) !== ownServer
+      ) {
+        return refused(
+          "conflict",
+          "connection_mismatch",
+          `The build declares ${body.name} on another server than this connection's, and a connection's credential goes only to its own server. Bind it under another name, or change the build's repositories block.`,
+          { field: "name" },
+        );
+      }
       if (built !== undefined) {
         if (found.provider !== "github" || built.repo !== subject.repo) {
           return refused(
@@ -453,9 +563,35 @@ export function projectCommands(ports: ProjectPorts = {}) {
           },
         );
       }
+      const installed =
+        found.credentialRef?.kind === "installation" && subject.repo !== undefined
+          ? { repoId: found.credentialRef.repoId, repo: subject.repo }
+          : undefined;
+      if (found.credentialRef?.kind === "installation" && installed === undefined) {
+        return refused(
+          "unavailable",
+          "subject_unreadable",
+          "What this connection names could not be read.",
+        );
+      }
       return {
         ok: true,
         effect: async (receipt) => {
+          // Home keeps its own record of an installation binding first: a lease is minted
+          // only for a binding Home recorded, for that repository and at that scope.
+          if (installed !== undefined) {
+            const recorded = await writeHomeInstallationBinding(home.hangarRoot, {
+              harness: head.harness,
+              name: body.name,
+              binding: {
+                connection: found.id,
+                repoId: installed.repoId,
+                repo: installed.repo,
+                scope: body.scope,
+              },
+            });
+            if (!recorded.ok) return failedSettle("unavailable", recorded.reason);
+          }
           const at = new Date((head.now ?? Date.now)()).toISOString();
           const binding: ConnectionBinding = {
             connection: found.id,
@@ -465,6 +601,9 @@ export function projectCommands(ports: ProjectPorts = {}) {
             ...(subject.repo !== undefined ? { repo: subject.repo } : {}),
             ...(subject.path !== undefined ? { path: subject.path } : {}),
             ...(found.credentialRef !== undefined ? { credentialRef: found.credentialRef } : {}),
+            ...(found.credentialRef?.kind === "env" && subject.apiOrigin !== undefined
+              ? { apiOrigin: subject.apiOrigin }
+              : {}),
             ...((body.base ?? built?.base) !== undefined
               ? { base: (body.base ?? built?.base) as string }
               : {}),
@@ -478,6 +617,13 @@ export function projectCommands(ports: ProjectPorts = {}) {
             { expectedRev: rev },
           );
           if (!wrote.ok) {
+            if (installed !== undefined && existing === undefined) {
+              await writeHomeInstallationBinding(home.hangarRoot, {
+                harness: head.harness,
+                name: body.name,
+                binding: null,
+              });
+            }
             return wrote.code === "conflict"
               ? {
                   settle: { state: "rejected", outcome: outcomeOf("conflict") },
@@ -499,8 +645,11 @@ export function projectCommands(ports: ProjectPorts = {}) {
       };
     },
 
-    /** `connections.unbind`: the binding goes; the managed clone stays. */
-    unbind(head: ProjectHead, name: string): ProjectPlan {
+    /**
+     * `connections.unbind`: the binding goes; the managed clone stays. An installation
+     * binding's lease is revoked on GitHub and deleted.
+     */
+    unbind(head: ProjectHead, name: string, hangarRoot: string): ProjectPlan {
       if (!CONNECTION_BINDING_RE.test(name)) {
         return refused("invalid", "invalid_field", "A binding's name is a-z, 0-9 and -.", {
           field: "name",
@@ -517,6 +666,13 @@ export function projectCommands(ports: ProjectPorts = {}) {
       return {
         ok: true,
         effect: async () => {
+          // Home's own record goes first, so no lease is minted for it from here on.
+          const dropped = await writeHomeInstallationBinding(hangarRoot, {
+            harness: head.harness,
+            name,
+            binding: null,
+          });
+          if (!dropped.ok) return failedSettle("unavailable", dropped.reason);
           const wrote = await writeConnectionBindings(
             head.harnessDir,
             { remove: name },
@@ -530,14 +686,73 @@ export function projectCommands(ports: ProjectPorts = {}) {
                 }
               : failedSettle("unavailable", wrote.reason);
           }
+          const effects: ReceiptEffect[] = [
+            { kind: "binding", ref: connectionRef(binding.connection), status: "done" },
+          ];
+          if (binding.credentialRef?.kind === "installation" && ports.releaseLease !== undefined) {
+            const released = await ports.releaseLease(head, name);
+            if (released.revoked !== undefined || released.deleted) {
+              effects.push({
+                kind: "lease",
+                ref: connectionRef(binding.connection),
+                status: released.revoked === false || !released.deleted ? "failed" : "done",
+              });
+            }
+          }
+          return {
+            settle: { state: "succeeded", effects },
+            value: { connection: binding.connection },
+          };
+        },
+      };
+    },
+
+    /**
+     * `connections.grant` / `connections.ungrant`: let one member bind a connection, or take
+     * that back. Only its owner, or someone who manages Home's registry, decides. Taking a
+     * grant back stops new binds; a binding made with it stays until it is unbound.
+     */
+    grant(
+      home: ConnectionHome,
+      caller: ConnectionCaller,
+      con: string,
+      member: string,
+      granted: boolean,
+    ): ProjectPlan {
+      if (!isId("prn", member)) {
+        return refused("invalid", "invalid_field", "A member is named prn_….", { field: "prn" });
+      }
+      const found = connectionOf(home.hangarRoot, con);
+      if ("code" in found) return { ok: false, refusal: found };
+      if (found.owner !== caller.by && !caller.managesRegistry) {
+        return refused(
+          "forbidden",
+          "not_allowed",
+          "Sharing a connection needs its owner, or permission to manage Home's registry.",
+        );
+      }
+      const read = readConnectionGrants(home.hangarRoot);
+      if (read.state === "unreadable")
+        return refused("unavailable", "grants_unreadable", read.reason);
+      const rev = read.state === "present" ? read.rev : 0;
+      return {
+        ok: true,
+        effect: async () => {
+          const wrote = await writeConnectionGrants(home.hangarRoot, { con, member, granted }, rev);
+          if (!wrote.ok) {
+            return wrote.code === "conflict"
+              ? {
+                  settle: { state: "rejected", outcome: outcomeOf("conflict") },
+                  value: { problem: wrote.reason },
+                }
+              : failedSettle("unavailable", wrote.reason);
+          }
           return {
             settle: {
               state: "succeeded",
-              effects: [
-                { kind: "binding", ref: connectionRef(binding.connection), status: "done" },
-              ],
+              effects: [{ kind: "grant", ref: connectionRef(con), status: "done" }],
             },
-            value: { connection: binding.connection },
+            value: { connection: con },
           };
         },
       };
@@ -678,19 +893,15 @@ async function moveConnection(
   const fold = foldConnections(home.hangarRoot, { cap: Number.MAX_SAFE_INTEGER });
   const found = fold.ok ? fold.connections.find((c) => c.id === con) : undefined;
   if (found === undefined) return;
-  await appendConnection(home.hangarRoot, {
-    v: 1,
-    at: new Date((home.now ?? Date.now)()).toISOString(),
-    id: con,
-    event: "state",
-    state,
-    kind: "repository",
-    provider: found.provider,
-    owner: found.owner,
-    cmd,
-    ...(found.credentialRef !== undefined ? { credentialRef: found.credentialRef } : {}),
-    subjectDigest: found.subjectDigest,
-  });
+  await appendConnection(
+    home.hangarRoot,
+    connectionLineFrom(found, {
+      event: "state",
+      state,
+      at: new Date((home.now ?? Date.now)()).toISOString(),
+      cmd,
+    }),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -783,6 +994,8 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.remove",
     "connections.bind",
     "connections.unbind",
+    "connections.grant",
+    "connections.ungrant",
     "connections.sync",
     "project.discover",
     "project.sources.exclude",
