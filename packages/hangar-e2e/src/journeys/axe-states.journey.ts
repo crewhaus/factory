@@ -3,9 +3,10 @@
  * states — every overlay, the header's lists, a section's sub-view list, an
  * inbox verdict to confirm, an item put off, given to someone or discussed, a
  * filtered digest, an open disclosure, each panel of the memory fabric and of
- * the Thredz screen, and the harness list under each Readability choice — with
- * the same matrix and the same verdict as the first-paint sweep: any violation
- * fails.
+ * the Thredz screen, the harness list under each Readability choice, and every
+ * Quality view empty, populated, refused and, where it draws one, not
+ * comparable — with the same matrix and the same verdict as the first-paint
+ * sweep: any violation fails.
  *
  * Its rows are `<template>><state>`, written to their own artifact
  * (`axe-states-report.json`).
@@ -21,8 +22,10 @@ import type { Journey } from "./journey";
 export const axeStates: Journey = {
   id: "axe-states",
   shard: "axe",
+  // Every state in two themes at two widths, the Quality views' mocked ones reloading.
+  deadlineMs: 600_000,
   proves:
-    "Every overlay and state of the screens — the dialogs, the command menu, the header's Help, Settings and Menu lists, a section's sub-view list, the tooltip, an inbox verdict to confirm, an item put off, given to someone or discussed, a filtered digest, every memory and Thredz panel, and each Readability choice — has no axe violation in either theme at either width.",
+    "Every overlay and state of the screens — the dialogs, the command menu, the header's Help, Settings and Menu lists, a section's sub-view list, the tooltip, an inbox verdict to confirm, an item put off, given to someone or discussed, a filtered digest, every memory and Thredz panel, each Readability choice, and every Quality view empty, populated, refused and not comparable — has no axe violation in either theme at either width.",
   run: async (scope) => {
     const world = await a11yFleet(scope, "axe-states");
     const states = screenStates(world.harness);
@@ -50,6 +53,7 @@ export const axeStates: Journey = {
             strays.push(`${state.template}>${state.state} ${theme} ${width}: "${stray[0]}"`);
           }
           const result = await runAxe(session.page);
+          await state.leave?.(session.page);
           version = result.version;
           const template = `${state.template}>${state.state}`;
           if (result.passes === 0) notRun.push(`${template} ${theme} ${width}`);

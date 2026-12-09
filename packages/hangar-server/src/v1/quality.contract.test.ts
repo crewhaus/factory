@@ -10,7 +10,7 @@ import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "no
 import { join } from "node:path";
 import { mintScopedToken } from "@crewhaus/access-control";
 import { OPERATIONS, mintRunId } from "@crewhaus/control-contract";
-import { foldStates } from "@crewhaus/control-records";
+import { append, foldStates, runsLedger } from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import { appendBaselineMove } from "@crewhaus/eval-report";
 import type { JobRecord } from "@crewhaus/harness-supervisor";
@@ -180,6 +180,80 @@ describe("reads on a harness with no quality records", () => {
   test("a viewer reads the overview, but not a run's proof evidence", async () => {
     const res = await home.call("GET", Q(h.id), { secret: vic.secret });
     expect(res.status).toBe(200);
+  });
+});
+
+describe("a run's proof evidence", () => {
+  /** A finished run's rows as the runtime writes them: the session on its start only. */
+  function plantRun(dir: string, rows: ReadonlyArray<Record<string, unknown>>): string {
+    const run = mintRunId({ now: Date.now() });
+    for (const row of rows) {
+      const written = append(runsLedger(dir), { id: run, ...row });
+      if (!written.ok) throw new Error(written.reason);
+    }
+    return run;
+  }
+  const CLAIM = "Exports hold up to ten thousand rows.";
+
+  test("a finished run's proof is read from the session it recorded when it started", async () => {
+    const g = await home.harness("proof-finished", {
+      specExtra: "provability:\n  level: cited",
+    });
+    const session = "sess_0123456789abcdef";
+    const run = plantRun(g.dir, [
+      { state: "running", at: new Date(Date.now() - 60_000).toISOString(), session },
+      { state: "succeeded", at: new Date(Date.now() - 30_000).toISOString() },
+    ]);
+    const turns = join(g.dir, ".crewhaus", "proofs", "proof-finished", session);
+    mkdirSync(turns, { recursive: true });
+    writeFileSync(
+      join(turns, "turn-1.json"),
+      JSON.stringify({
+        version: 1,
+        level: "cited",
+        verdict: "pass",
+        bundleHash: `sha256:${"ab".repeat(32)}`,
+        claims: [
+          {
+            text: CLAIM,
+            status: "met",
+            best: "cited",
+            bindings: [{ kind: "source", ref: "docs/limits.md", excerpt: "ten thousand rows" }],
+          },
+        ],
+      }),
+    );
+    const res = await home.call("GET", `/api/v1/runs/${run}/proof?harness=${g.id}`);
+    expect(res.status).toBe(200);
+    expect(res.body["session"]).toBe(session);
+    expect(res.body["present"]).toBe(true);
+    const claims = res.body["claims"] as Array<Record<string, unknown>>;
+    expect(claims.map((c) => [c["text"], c["rung"]])).toEqual([[CLAIM, "cited"]]);
+  });
+
+  test("a run with no session on any row, or none that is a session id, has no proof evidence yet", async () => {
+    const g = await home.harness("proof-sessionless", {
+      specExtra: "provability:\n  level: cited",
+    });
+    for (const rows of [
+      [
+        { state: "running", at: new Date(Date.now() - 60_000).toISOString() },
+        { state: "succeeded", at: new Date(Date.now() - 30_000).toISOString() },
+      ],
+      [
+        { state: "running", at: new Date(Date.now() - 60_000).toISOString(), session: "../x" },
+        { state: "succeeded", at: new Date(Date.now() - 30_000).toISOString() },
+      ],
+    ]) {
+      const run = plantRun(g.dir, rows);
+      const res = await home.call("GET", `/api/v1/runs/${run}/proof?harness=${g.id}`);
+      expect(res.status).toBe(200);
+      expect(res.body["session"]).toBeNull();
+      expect(res.body["present"]).toBe(false);
+      expect(res.body["note"]).toBe(
+        "This run has no session yet, so it has no proof evidence yet.",
+      );
+    }
   });
 });
 
