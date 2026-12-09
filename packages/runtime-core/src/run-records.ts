@@ -32,11 +32,12 @@
  *
  * This module also decides where a seed came from (`seedSourcesOf`), so the
  * requirements ledger names a crew message, a workflow step's output, a
- * channel message or API input as what it is, and only the run's own user as
- * `(user)`.
+ * channel message or a job's API input as what it is, and every other message
+ * as `(user)`.
  */
 import type Anthropic from "@anthropic-ai/sdk";
 import type { EffectiveParams, ProviderRequest } from "@crewhaus/adapter-anthropic";
+import { buildRedactionNotice } from "@crewhaus/boundary-classifier";
 import { SESSION_ID_PATTERN, type Trigger } from "@crewhaus/control-contract";
 import { ensureDigestKey, keyedDigest, readDigestKey } from "@crewhaus/control-records";
 import {
@@ -60,7 +61,7 @@ import { currentTenantContext } from "@crewhaus/tenancy";
 import type { TraceEventBus } from "@crewhaus/trace-event-bus";
 import pkg from "../package.json" with { type: "json" };
 import { runRevisions } from "./decision-binding";
-import { isApiInputContext } from "./input-origin";
+import { isDoorSeed } from "./input-origin";
 import { messageText } from "./pre-route";
 import type { LoadedMemoryFile } from "./project-memory";
 import type { RunFacts } from "./run-ledger";
@@ -924,22 +925,35 @@ export type SeedSourceOf = {
 };
 
 /**
- * Where each user-role message of a loop came from, decided at loop start:
- *  - a seed message is what the caller said (`seedSource`); else `workflow`
- *    when the loop is a graph node's (`sessionTarget: "graph-node"`), whose
- *    seed the emitted graph builds from the run's state and earlier nodes'
- *    outputs; else `workflow`
- *    when its text starts with {@link WORKFLOW_STEP_PREFIX}, or carries that
- *    prefix followed by the reply the previous top-level loop in this
- *    process returned; a message replayed from the session log is what its
- *    line recorded. A `crew` or `workflow` source found this way stands
- *    whatever the loop is, so another agent's text never takes a channel's or
- *    the API's label;
- *  - every other message of a loop on a channel session is `channel`; of a
- *    managed session, or of a run whose context carries a job's API input
- *    (its `originStack` starts at `api`, or a kept API seed was adopted into
- *    it), `api`;
- *  - else what a replayed line recorded, else `user`.
+ * The start of the notice the boundary classifier puts in place of a message it
+ * redacts: the notice for no rules, without its closing `]`. A channel seed that
+ * starts with it is the classifier's text, not the sender's.
+ */
+export const REDACTION_NOTICE_PREFIX = buildRedactionNotice([]).slice(0, -1);
+
+/**
+ * Where each user-role message of a loop came from, decided at loop start,
+ * message by message. A seed message of the loop takes the first that holds:
+ *  - what the caller said (`seedSource`);
+ *  - `workflow` when the loop is a graph node's (`sessionTarget:
+ *    "graph-node"`), whose seed the emitted graph builds from the run's state
+ *    and earlier nodes' outputs;
+ *  - `workflow` when its text starts with {@link WORKFLOW_STEP_PREFIX}, or
+ *    carries that prefix followed by the reply the previous top-level loop in
+ *    this process returned;
+ *  - `api` when it is one of the job's door seeds (`isDoorSeed`: the seed
+ *    the input check took and kept, by object identity);
+ *  - `channel` on a channel session, unless its text starts with
+ *    {@link REDACTION_NOTICE_PREFIX} (then no source);
+ *  - `api` on a managed session.
+ *
+ * Any other message is what a replayed line recorded, else `user`. So the
+ * door's labels sit only on the messages that came through it: a later loop's
+ * seed on the job's context, a message the loop adds itself, and a channel's
+ * redaction notice are never `api` or `channel`. `carry(from, to)` gives a
+ * message that replaces another in the loop's history (a seed with its
+ * directive stripped) the source of the one it replaces. The context argument
+ * is kept for the call site and not read.
  */
 export function seedSourcesOf(
   opts: {
@@ -947,45 +961,44 @@ export function seedSourcesOf(
     readonly seedMessages?: ReadonlyArray<Anthropic.MessageParam>;
     readonly seedSource?: "crew" | "workflow";
   },
-  runContext: Pick<RunContext, "originStack">,
+  _runContext: Pick<RunContext, "originStack">,
 ): SeedSourceOf {
-  const loopWide: SeedSource | undefined =
-    opts.sessionTarget === "channel"
-      ? "channel"
-      : opts.sessionTarget === "managed" ||
-          runContext.originStack?.[0] === "api" ||
-          isApiInputContext(runContext)
-        ? "api"
-        : undefined;
   const seeds = new WeakMap<object, SeedSource>();
   const previous = lastTopLevelReply;
   const marker = previous !== undefined ? `${WORKFLOW_STEP_PREFIX}${previous}` : undefined;
   for (const message of opts.seedMessages ?? []) {
     if (message.role !== "user") continue;
-    if (opts.seedSource !== undefined) {
-      seeds.set(message, opts.seedSource);
-      continue;
-    }
-    if (opts.sessionTarget === "graph-node") {
-      seeds.set(message, "workflow");
-      continue;
-    }
-    const text = messageText(message);
-    if (text.startsWith(WORKFLOW_STEP_PREFIX) || (marker !== undefined && text.includes(marker))) {
-      seeds.set(message, "workflow");
-    }
+    const source = seedSourceFor(message, opts, marker);
+    if (source !== undefined) seeds.set(message, source);
   }
-  const of = (message: Anthropic.MessageParam): SeedSource => {
-    const own = seeds.get(message) ?? replayedSources.get(message);
-    if (own !== undefined && DELEGATED_SOURCES.has(own)) return own;
-    return loopWide ?? own ?? "user";
-  };
+  const of = (message: Anthropic.MessageParam): SeedSource =>
+    seeds.get(message) ?? replayedSources.get(message) ?? "user";
   return Object.assign(of, {
     carry(from: Anthropic.MessageParam, to: Anthropic.MessageParam): void {
       const source = seeds.get(from) ?? replayedSources.get(from);
       if (source !== undefined) seeds.set(to, source);
     },
   });
+}
+
+/** The source of one user-role seed message, in `seedSourcesOf`'s order; `undefined` for none. */
+function seedSourceFor(
+  message: Anthropic.MessageParam,
+  opts: { readonly sessionTarget?: string; readonly seedSource?: "crew" | "workflow" },
+  marker: string | undefined,
+): SeedSource | undefined {
+  if (opts.seedSource !== undefined) return opts.seedSource;
+  if (opts.sessionTarget === "graph-node") return "workflow";
+  const text = messageText(message);
+  if (text.startsWith(WORKFLOW_STEP_PREFIX) || (marker !== undefined && text.includes(marker))) {
+    return "workflow";
+  }
+  if (isDoorSeed(message)) return "api";
+  if (opts.sessionTarget === "channel") {
+    return text.startsWith(REDACTION_NOTICE_PREFIX) ? undefined : "channel";
+  }
+  if (opts.sessionTarget === "managed") return "api";
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
