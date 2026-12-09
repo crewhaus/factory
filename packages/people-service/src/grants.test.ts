@@ -115,7 +115,9 @@ describe("packs", () => {
       }),
     );
     const file = join(f.vaultRoot, "keys", `harness-${hrn}.key`);
-    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(existsSync(file)).toBe(true);
+    // Windows has no POSIX file modes.
+    if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(existsSync(join(f.vaultRoot, "harnesses", hrn, "index.sealed"))).toBe(true);
   });
 
