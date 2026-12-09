@@ -1046,6 +1046,15 @@ these on: they reach every harness that uses what each one names.
   every new parked request, which a 0.8.x reader reads as before. Recompile a
   daemon to pick this up.
 
+- **Under an agreement, changing what a harness's evals measure with asks the
+  owner.** A tool the agreement lets write on its own asks the owner before it
+  changes `eval/graders.yaml`, `graders.yaml`, `eval/dataset.jsonl`,
+  `eval/sentinel.jsonl`, `eval/sentinel-baseline/`, the files `learning.exam`
+  names, a spec compiled under a name other than `crewhaus.yaml`, or a file a
+  stdio MCP server starts from. Such a request, and a command line that names
+  the harness's own setup, waits for the owner. Recompile a daemon to pick this
+  up.
+
 - **A managed daemon's `schedule:` object honours its time zone and waits any
   length.** It arms with the same schedule runtime as channel and batch: a cron
   is read in its declared `timezone`, in UTC when none is declared, and a wake
