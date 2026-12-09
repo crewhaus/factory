@@ -26,9 +26,11 @@ import {
   type CallCtx,
   type MergeMethod,
   type RepoName,
+  branchTip,
   commentOnPull,
   createPull,
   findPullByHead,
+  getPull,
   mergePull,
   withPullsCall,
 } from "@crewhaus/tool-codehost/pulls";
@@ -594,7 +596,54 @@ export function createMergeOps(port: MergePort): MergeOps {
     if (isRefusal(host)) return refused(host);
     const tip = await port.fetchBase(binding, repoDir, host, signal);
     if (isRefusal(tip)) return refused(tip);
-    if (!(await present(repoDir, mergeSha))) {
+    const call = {
+      apiBase: host.api,
+      token: host.token,
+      timeoutMs: port.apiTimeoutMs,
+      allowLoopback: host.apiLoopback,
+      ...(signal !== undefined ? { signal } : {}),
+    };
+    // The commit reverted is the one the host says this item's own pull request merged at,
+    // into the binding's base, and it is on the base's tip.
+    let read: Awaited<ReturnType<typeof getPull>>;
+    try {
+      read = await withPullsCall(call, (c) => getPull(c, host.repo, input.pr));
+    } catch {
+      return { state: "unknown", message: "The pull request could not be read." };
+    }
+    if (!read.ok || !("pull" in read)) {
+      return { state: "unknown", message: "The pull request could not be read." };
+    }
+    const merged = read.pull;
+    if (merged.baseRef !== binding.base || merged.headRef !== found.ws.branch) {
+      return refused({
+        ok: false,
+        code: "unsupported_host",
+        message: "The pull request is not this item's on the base.",
+      });
+    }
+    if (!merged.merged || merged.mergeSha !== mergeSha) {
+      return refused({
+        ok: false,
+        code: "unsupported_host",
+        message: "The pull request did not merge at this commit.",
+      });
+    }
+    // The base's tip is the one the host reports: every step below uses that commit.
+    let hostTip: Awaited<ReturnType<typeof branchTip>>;
+    try {
+      hostTip = await withPullsCall(call, (c) => branchTip(c, host.repo, binding.base));
+    } catch {
+      return { state: "unknown", message: "The base could not be read." };
+    }
+    if (!hostTip.ok || hostTip.sha !== tip) {
+      return { state: "unknown", message: "The base could not be read." };
+    }
+    const onBase = await port.step({
+      repoDir,
+      args: ["merge-base", "--is-ancestor", mergeSha, tip],
+    });
+    if (onBase.code !== 0) {
       return refused({
         ok: false,
         code: "unsupported_host",
@@ -705,12 +754,35 @@ export function createMergeOps(port: MergePort): MergeOps {
       return { state: "unknown", message: "The code host could not be read before the push." };
     }
     const remoteSha = remote.stdout.trim().split(/\s+/)[0] ?? "";
-    if (remoteSha !== "" && remoteSha !== revertSha) {
-      const same = await present(repoDir, remoteSha);
-      const theirs = same ? await patchOf(`${remoteSha}^`, remoteSha) : undefined;
-      if (theirs !== made) {
-        return { state: "conflict", message: `${branch} already holds another change.` };
-      }
+    const treeOf = async (sha: string): Promise<string | undefined> => {
+      const tree = await port.step({
+        repoDir,
+        args: ["rev-parse", "--verify", "--quiet", `${sha}^{tree}`],
+      });
+      const out = tree.stdout.trim();
+      return tree.code === 0 && SHA_RE.test(out) ? out : undefined;
+    };
+    /**
+     * The branch already holds exactly this revert: one commit whose only parent is the
+     * base's tip and whose tree is the revert's.
+     */
+    const holdsThisRevert = async (sha: string, ours: string): Promise<boolean> => {
+      if (!SHA_RE.test(sha) || !(await present(repoDir, sha))) return false;
+      const line = (
+        await port.step({ repoDir, args: ["rev-list", "--parents", "-n", "1", sha] })
+      ).stdout
+        .trim()
+        .split(/\s+/);
+      if (line.length !== 2 || line[0] !== sha || line[1] !== tip) return false;
+      const theirs = await treeOf(sha);
+      return theirs !== undefined && theirs === (await treeOf(ours));
+    };
+    if (
+      remoteSha !== "" &&
+      remoteSha !== revertSha &&
+      !(await holdsThisRevert(remoteSha, revertSha))
+    ) {
+      return { state: "conflict", message: `${branch} already holds another change.` };
     }
     if (remoteSha === "") {
       const pushed = await port.step({
@@ -729,13 +801,12 @@ export function createMergeOps(port: MergePort): MergeOps {
       if (pushed.code !== 0)
         return { state: "unknown", message: "The revert's push did not finish." };
     }
-    const head = remoteSha !== "" ? remoteSha : revertSha;
-    const call = {
-      apiBase: host.api,
-      token: host.token,
-      timeoutMs: port.apiTimeoutMs,
-      allowLoopback: host.apiLoopback,
-      ...(signal !== undefined ? { signal } : {}),
+    // The only head a revert is opened at: the revert made here, or the branch's own copy
+    // of exactly it.
+    const verified = remoteSha !== "" ? remoteSha : revertSha;
+    const moved: RevertAnswer = {
+      state: "conflict",
+      message: `${branch}'s pull request is at another commit.`,
     };
     try {
       return await withPullsCall(call, async (c): Promise<RevertAnswer> => {
@@ -748,12 +819,8 @@ export function createMergeOps(port: MergePort): MergeOps {
               message: `${branch} already has a pull request elsewhere.`,
             };
           }
-          return {
-            state: "opened",
-            pr: existing.pull.number,
-            headSha: existing.pull.headSha,
-            branch,
-          };
+          if (existing.pull.headSha !== verified) return moved;
+          return { state: "opened", pr: existing.pull.number, headSha: verified, branch };
         }
         const made2 = await createPull(c, host.repo, {
           title: revertTitle(input.pr),
@@ -762,7 +829,10 @@ export function createMergeOps(port: MergePort): MergeOps {
           body,
           draft: false,
         });
-        if (made2.ok) return { state: "opened", pr: made2.pull.number, headSha: head, branch };
+        if (made2.ok) {
+          if (made2.pull.headSha !== verified) return moved;
+          return { state: "opened", pr: made2.pull.number, headSha: verified, branch };
+        }
         return { state: "unknown", message: "The revert's pull request could not be opened." };
       });
     } catch {

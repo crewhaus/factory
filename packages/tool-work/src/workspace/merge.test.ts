@@ -8,7 +8,16 @@
  * that were needed and did not run.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { writeConnectionBindings } from "@crewhaus/control-records";
@@ -20,7 +29,17 @@ import { publicHomeLink, publicHomeOrigin } from "./home-link";
 import { overLimitsPort } from "./limits";
 import { mergeComment, revertBody } from "./pr-body";
 import { cloneReader, rewritesHistory } from "./reader";
-import { type Bench, HARNESS, PERSON, REPO, bench, hostRunner, plainGit } from "./test-helpers";
+import {
+  type Bench,
+  HARNESS,
+  PERSON,
+  REPO,
+  bench,
+  fetchIntoClone,
+  hostRunner,
+  plainGit,
+  pushFromClone,
+} from "./test-helpers";
 
 const open: Bench[] = [];
 async function fresh(): Promise<Bench> {
@@ -325,6 +344,373 @@ describe("the merge and the revert", () => {
       expect(b.fake.writes().filter((w) => w.path.endsWith("git-receive-pack")).length).toBe(
         pushes,
       );
+    },
+    SLOW,
+  );
+});
+
+describe("a revert reverts only what the pull request merged", () => {
+  const ACTOR = { by: "sys:executor", via: "system" } as const;
+  const IDENT = {
+    GIT_AUTHOR_NAME: "Other",
+    GIT_AUTHOR_EMAIL: "other@example.invalid",
+    GIT_COMMITTER_NAME: "Other",
+    GIT_COMMITTER_EMAIL: "other@example.invalid",
+  };
+  /** What the host was asked to write: pushes and pull requests opened. */
+  const sent = (b: Bench) => ({
+    pushes: b.fake.writes().filter((w) => w.path.endsWith("git-receive-pack")).length,
+    opened: b.fake.writes().filter((w) => w.method === "POST" && w.path.endsWith("/pulls")).length,
+  });
+  /** Published and merged with a merge commit. */
+  async function mergedPull(b: Bench, engine = b.engine()) {
+    const p = await published(b, engine);
+    const merged = await p.engine.mergePullRequest(p.wi, {
+      pr: p.pr,
+      headSha: p.head,
+      method: "merge",
+      by: "rule",
+    });
+    if (merged.state !== "merged") throw new Error(JSON.stringify(merged));
+    return { ...p, mergeSha: merged.mergeSha };
+  }
+
+  test(
+    "a revert is opened only for the pull request's own merge commit",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const before = sent(b);
+      // The head is a commit of the clone, and its inverse applies to the base's tip.
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.head,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "refused",
+        refusal: {
+          ok: false,
+          code: "unsupported_host",
+          message: "The pull request did not merge at this commit.",
+        },
+      });
+      expect(sent(b)).toEqual(before);
+      expect(b.fake.branchSha(REPO, `crewhaus/revert-${p.head.slice(0, 10)}`)).toBeUndefined();
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is opened only for a merge commit on the base's tip",
+    async () => {
+      const b = await fresh();
+      // The same change, made on the base apart from the pull request.
+      const same = b.fake.writeOnBranch(
+        REPO,
+        "rewrite",
+        { "src/dates.ts": "export const parse = 2;\n" },
+        "Same change",
+        "main",
+      );
+      const p = await mergedPull(b);
+      await fetchIntoClone(b, "main");
+      b.fake.moveBranch(REPO, "main", same);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "refused",
+        refusal: {
+          ok: false,
+          code: "unsupported_host",
+          message: "The merge commit is not on the base.",
+        },
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert branch is used only when it holds exactly the revert on the base's tip",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const branch = `crewhaus/revert-${p.mergeSha.slice(0, 10)}`;
+      b.fake.writeOnBranch(REPO, branch, { "README.md": "# Another\n" }, "Extra", "main");
+      b.fake.writeOnBranch(REPO, branch, { "src/dates.ts": "export const parse = 1;\n" }, "Undo");
+      await fetchIntoClone(b, branch);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "conflict",
+        message: `${branch} already holds another change.`,
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert branch that holds exactly the revert on the base's tip is used as it is",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const branch = `crewhaus/revert-${p.mergeSha.slice(0, 10)}`;
+      const theirs = b.fake.writeOnBranch(
+        REPO,
+        branch,
+        { "src/dates.ts": "export const parse = 1;\n" },
+        "Undo",
+        "main",
+      );
+      await fetchIntoClone(b, branch);
+      const pushes = sent(b).pushes;
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toMatchObject({ state: "opened", headSha: theirs, branch });
+      expect(sent(b).pushes).toBe(pushes);
+    },
+    SLOW,
+  );
+
+  test(
+    "an open revert pull request is answered only at the head that was verified",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const first = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      if (first.state !== "opened") throw new Error(JSON.stringify(first));
+      // The branch still holds the revert; the pull request reports another head.
+      b.fake.setPullHead(REPO, first.pr, p.head);
+      expect(b.fake.branchSha(REPO, first.branch)).toBe(first.headSha);
+      const before = sent(b);
+      const again = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(again).toEqual({
+        state: "conflict",
+        message: `${first.branch}'s pull request is at another commit.`,
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert branch is used only when its one commit sits directly on the base's tip",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const branch = `crewhaus/revert-${p.mergeSha.slice(0, 10)}`;
+      // A commit that changes nothing, then the revert's own tree on top of it.
+      b.fake.writeOnBranch(REPO, branch, { "README.md": "# App\n" }, "Empty", "main");
+      b.fake.writeOnBranch(REPO, branch, { "src/dates.ts": "export const parse = 1;\n" }, "Undo");
+      await fetchIntoClone(b, branch);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "conflict",
+        message: `${branch} already holds another change.`,
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert branch is used only when its tree is the revert's",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const branch = `crewhaus/revert-${p.mergeSha.slice(0, 10)}`;
+      // One commit on the tip: the revert's change and one more file.
+      b.fake.writeOnBranch(
+        REPO,
+        branch,
+        { "src/dates.ts": "export const parse = 1;\n", "NOTES.md": "more\n" },
+        "Undo",
+        "main",
+      );
+      await fetchIntoClone(b, branch);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "conflict",
+        message: `${branch} already holds another change.`,
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert branch is used only when its commit has the base's tip as its only parent",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const branch = `crewhaus/revert-${p.mergeSha.slice(0, 10)}`;
+      const side = b.fake.writeOnBranch(REPO, "side", { "NOTES.md": "side\n" }, "Side", "main");
+      await fetchIntoClone(b, "side");
+      // The revert's tree, with the tip as its first parent and another commit as its second.
+      const clone = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+      const g = (args: string[], env: Record<string, string> = {}) =>
+        plainGit(b.dir, ["--git-dir", clone, ...args], env);
+      const two = g(
+        ["commit-tree", `${p.mergeSha}^1^{tree}`, "-p", p.mergeSha, "-p", side, "-m", "Undo"],
+        IDENT,
+      );
+      await pushFromClone(b, two, branch);
+      expect(b.fake.branchSha(REPO, branch)).toBe(two);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "conflict",
+        message: `${branch} already holds another change.`,
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is opened only for this item's own pull request",
+    async () => {
+      const b = await fresh();
+      const mine = await published(b);
+      const theirs = await published(b, b.engine(), "export const parse = 3;\n");
+      const merged = await theirs.engine.mergePullRequest(theirs.wi, {
+        pr: theirs.pr,
+        headSha: theirs.head,
+        method: "merge",
+        by: "rule",
+      });
+      if (merged.state !== "merged") throw new Error(JSON.stringify(merged));
+      const before = sent(b);
+      const reverted = await mine.engine.openRevert(mine.wi, {
+        pr: theirs.pr,
+        mergeSha: merged.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "refused",
+        refusal: {
+          ok: false,
+          code: "unsupported_host",
+          message: "The pull request is not this item's on the base.",
+        },
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a pull request the host does not answer for opens no revert",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      b.fake.refuseNext(`/pulls/${p.pr}`, 404);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "unknown",
+        message: "The pull request could not be read.",
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is made only on the base tip the host reports",
+    async () => {
+      const b = await fresh();
+      const clone = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+      const g = (args: string[], env: Record<string, string> = {}) =>
+        plainGit(b.dir, ["--git-dir", clone, ...args], env);
+      let planted = "";
+      // Another process that shares the clone's refs points its base at another commit
+      // while the base is read.
+      const run: GitPort = (args, opts) => {
+        if (planted !== "" && args.includes("refs/remotes/origin/main^{commit}")) {
+          g(["update-ref", "refs/remotes/origin/main", planted]);
+          planted = "";
+        }
+        return runGit(args, opts);
+      };
+      const p = await mergedPull(b, b.engine({ git: run }));
+      await fetchIntoClone(b, "main");
+      // A commit on the merged base that the host does not hold.
+      const scratch = mkdtempSync(join(tmpdir(), "tool-work-extra-"));
+      let extra: string;
+      try {
+        writeFileSync(join(scratch, "extra.ts"), "export const extra = true;\n");
+        const blob = g(["hash-object", "-w", join(scratch, "extra.ts")]);
+        const index = { GIT_INDEX_FILE: join(scratch, "index") };
+        g(["read-tree", p.mergeSha], index);
+        g(["update-index", "--add", "--cacheinfo", `100644,${blob},src/extra.ts`], index);
+        const tree = g(["write-tree"], index);
+        extra = g(["commit-tree", tree, "-p", p.mergeSha, "-m", "Extra"], IDENT);
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+      const before = sent(b);
+      planted = extra;
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      // The base was read while it was being moved.
+      expect(planted).toBe("");
+      expect(reverted).toEqual({ state: "unknown", message: "The base could not be read." });
+      expect(sent(b)).toEqual(before);
     },
     SLOW,
   );
