@@ -1060,6 +1060,37 @@ these on: they reach every harness that uses what each one names.
   daemon's follower. `queueFor` (or `--queue-for`, up to `7d`) sets another
   limit.
 
+- **A run that read a person's records is served by its people mark on Home's
+  session, transcript, raw file and run-detail routes.** `GET
+  /api/h/:id/sessions/:sess` (its view, `?raw=1` and the saved summary), a file
+  in `inspect/raw` named for such a session or run, and the run detail and feed
+  at `GET /api/h/:id/runs/:runId` refuse with `people_withheld`, or leave out,
+  what such a run wrote, unless the people domain releases it to the caller; the
+  sessions list leaves out such a session's summary. A sub-agent's conversation
+  goes by the run that started it. A run Home's run index cannot vouch for is
+  treated the same way: one the index is still catching up on, and those the
+  last bullet below names. With no people domain configured, that refusal
+  reaches every caller, the owner included. The same check decides the `api/v1`
+  reads.
+
+- **Run again and retry of a run that read a person's records need its
+  release, and the new run carries its marks.** `runs.create` with `from` and
+  `runs.retry` refuse such a run with `people_withheld` to a caller the people
+  domain does not release it to. The run a released caller, or Home's automatic
+  retry, starts is marked as its source was from its first row on.
+
+- **On a harness past 20,000 runs, a run reads as people-marked only when its
+  records mark it or Home's run index has let go of a mark that may be its.**
+  The index remembers the mark of every run it pushes out, and the executions
+  each one named, for up to 20,000 runs each, so an unmarked run stays
+  `internal` however old it is. Beyond that memory, these are treated as
+  people-marked: an older run the index has pushed out, once it has let go of
+  more than 20,000 marked runs; every new supervisor execution, once it has let
+  go of more than 20,000 marked executions; and every execution, once a mark
+  lands on a run whose executions it has let go of. Once the index has let go of
+  a mark, or a mark lands on a run it has pushed out, the saved summary of a
+  session with no transcript left is withheld too.
+
 ## [0.8.3] - 2026-11-15
 
 A Cloudflare Worker built with `crewhaus compile --emit-as cf-worker` answers
