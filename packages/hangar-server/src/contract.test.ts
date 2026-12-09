@@ -398,7 +398,7 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     ["approvals[].surface", "string"],
     ["approvals[].createdAt", "string"],
     ["approvals[].status", "string"],
-    ["approvals[].decidedBy", "string|null"],
+    ["approvals[].decidedBy", "string|null"], // the scoped label, or "a person"
     ["approvals[].parkedRun.harnessId", "string"],
     ["approvals[].parkedRun.runId", "string"],
     ["approvals[].parkedRun.sessionId", "string"],

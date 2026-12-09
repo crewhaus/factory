@@ -275,9 +275,16 @@ const list: V1Handler = async (ctx) => {
     nameOf: (id) => names.get(id),
     snapshotAt: snapshotAtOf(ctx),
   });
+  // An assignee is named on the item's harness, and a group item's on every harness it lists.
+  const groupsOf = new Map(scope.harnesses.map(({ entry }) => [entry.id, entry.groups]));
   const people = peopleOf(
     ctx,
-    body.items.map((item) => item.assignee),
+    body.items.map((item) => ({
+      id: item.assignee,
+      on: [...(item.harness !== undefined ? [item.harness] : []), ...(item.harnesses ?? [])].map(
+        (id) => ({ id, groups: groupsOf.get(id) ?? [] }),
+      ),
+    })),
   );
   return {
     status: 200,

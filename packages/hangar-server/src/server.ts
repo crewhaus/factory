@@ -354,6 +354,7 @@ import {
   sweepsOf,
 } from "./v1/areas";
 import { scopedNamer } from "./v1/decided-by";
+import { decisionView } from "./v1/decisions";
 import { createV1Router, daemonStateOf } from "./v1/router";
 import type { StreamTimings } from "./v1/stream";
 import { ensureStreamCursorKey } from "./v1/stream-cursor";
@@ -1578,7 +1579,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const liveHarnesses = (): Array<ApprovalHarness & ReviewHarness & ActivityHarness> =>
     visibleEntries()
       .filter((e) => e.missingSince === null && existsSync(e.dir))
-      .map((e) => ({ id: e.id, dir: e.dir, specName: e.specName }));
+      .map((e) => ({ id: e.id, dir: e.dir, specName: e.specName, groups: e.groups }));
 
   /**
    * The supervision handle for a harness, RE-ATTACHED to a daemon this
@@ -2441,7 +2442,18 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           // The first decision stands: say what state it left, never who made it.
           throw new HttpError(409, refusedDecisionMessage(result.outcome, result.approval));
         }
-        return jsonMasked({ ok: true, approval: result.approval });
+        // The decision as the v1 API serves it: who decided is never free text, and a
+        // principal id only for a caller who may look people up.
+        return jsonMasked({
+          ok: true,
+          approval: decisionView(
+            result.approval,
+            entry.id,
+            contentVisibleToRequest(entry.id),
+            now(),
+            requestAllows("home.access.manage"),
+          ),
+        });
       }
 
       if (head === "review" && tail.length === 1) {
@@ -3228,6 +3240,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           approvalsInbox(liveHarnesses(), {
             includeSettled: url.searchParams.get("all") !== null,
             showsContent: contentVisibleToRequest,
+            labelOf: scopedNamer(signIn.snapshot(), now()),
           }),
           fleetScrub(),
         ),

@@ -15,6 +15,7 @@ import { mintId } from "@crewhaus/control-contract";
 import { append, foldStates } from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import { mergedSpawnEnv } from "@crewhaus/harness-supervisor";
+import { foldReadOnly } from "@crewhaus/session-store";
 import { parseSpec } from "@crewhaus/spec";
 import type { SpecEdit } from "@crewhaus/spec-patch";
 import { specRev } from "@crewhaus/spec-patch/commit";
@@ -1134,8 +1135,13 @@ describe("who a record names as its actor", () => {
       body: JSON.stringify({ by: "x@example.invalid" }),
     });
     expect(granted.status).toBe(200);
-    const body = (await granted.json()) as { approval: { decidedBy: string } };
-    expect(body.approval.decidedBy).toBe(operator.answer["principal"] as string);
+    const body = (await granted.json()) as { approval: Record<string, unknown> };
+    // The answer names no one by free text, and no id to a caller who cannot look people up.
+    expect(body.approval["decidedBy"]).toBeUndefined();
+    expect(JSON.stringify(body.approval)).not.toContain("prn_");
+    expect(JSON.stringify(body.approval)).not.toContain("x@example.invalid");
+    const record = foldReadOnly(join(dir, ".crewhaus", "sessions")).records[0];
+    expect(record?.decidedByPrincipal).toBe(operator.answer["principal"] as string);
     const receiptActor = (body as unknown as { receipt: { actor: string } }).receipt.actor;
     expect(receiptActor).toBe(operator.answer["principal"] as string);
   });
