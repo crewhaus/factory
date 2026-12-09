@@ -15,7 +15,9 @@
     { "path": "../harness-advice" },
     { "path": "../permission-engine" },
     { "path": "../preflight" },
+    { "path": "../service-fakes" },
     { "path": "../session-store" },
+    { "path": "../tool-notify" },
     { "path": "../tool-safety" }
   ],
   "include": ["src/**/*"]

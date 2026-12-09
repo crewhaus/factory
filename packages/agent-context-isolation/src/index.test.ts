@@ -7,7 +7,7 @@ import { DEFAULT_PRICING } from "@crewhaus/cost-tracker";
 import { createSpendMeter } from "@crewhaus/cost-tracker/spend";
 import { type EventLog, openEventLog } from "@crewhaus/event-log";
 import { type RuleSet, emptyRuleSet } from "@crewhaus/permission-engine";
-import { createRunContext } from "@crewhaus/run-context";
+import { createRunContext, tagPeopleContent } from "@crewhaus/run-context";
 import { createStore } from "@crewhaus/state-store";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import { Glob } from "bun";
@@ -53,6 +53,25 @@ async function makeParent(rootDir: string): Promise<{
 }
 
 describe("createIsolatedContext", () => {
+  test("a child's sinks are bound by the profile notes its parent was given, before and after it starts", async () => {
+    const root = newTempRoot();
+    try {
+      const { parent } = await makeParent(root);
+      tagPeopleContent(parent.runContext, ["vegan"]);
+      const child = await createIsolatedContext(parent, {
+        name: "test-child",
+        instructions: "child instructions",
+        tools: [],
+      });
+      expect(child.runContext.peopleLineage?.get("vegan")).toBe("people");
+      tagPeopleContent(parent.runContext, ["allergic to tree nuts"]);
+      expect(child.runContext.peopleLineage?.get("allergic to tree nuts")).toBe("people");
+      await child.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("mints a fresh runId and sessionId distinct from parent", async () => {
     const root = newTempRoot();
     try {

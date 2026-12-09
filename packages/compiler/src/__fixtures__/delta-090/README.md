@@ -169,6 +169,18 @@ in `authority.present.digests.json` and its lowered rules and `ask` list in `aut
 (it carries `write` and `bash` and lists `bun test` with `checks_on: this-computer`). The nine shapes'
 agreement pins and every other digest stay as they were.
 
+**What a harness's evals measure with is the owner's to change.** The agreement's protected setup also
+names the eval inputs at the workspace root: `eval/graders.yaml`, `graders.yaml`, `eval/dataset.jsonl`,
+`eval/sentinel.jsonl` and `eval/sentinel-baseline/**`, so a writer whose class runs on its own gets
+`alwaysAsk <Tool>(<path>)` for each after the memory files (a tool that acts beneath a directory gets the
+same paths), and, where listed commands run on this computer, a command line that names `graders.yaml`,
+`eval/dataset.jsonl` or `eval/sentinel` asks too (`Bash(**graders.yaml**)` and the rest, after
+`Bash(**LESSONS.md**)`). A spec under an agreement that declares `learning.exam`, a stdio MCP server or a
+spec file named other than `crewhaus.yaml` also carries those files in `decisionPolicy.setupFiles`, and its
+approvals literal prints them. Moved: the cli spec's `agent.ts` in `authority.present.digests.json` and its
+lowered rules and `ask` list in `authority.present.ir.json`. The corpus declares no exam, MCP server or spec
+name, so `setupFiles` moves no pin; the nine shapes' agreement pins and every other digest stay as they were.
+
 **What judges a delegated merge is protected.** A ceiling's `merge.protectedPaths` lists, after the built-in
 paths, the files that define how each check runs (by its program, and the runner configuration whenever
 `held_out_checks` is set), then every path a check's words select, each with its `/**` form and the two

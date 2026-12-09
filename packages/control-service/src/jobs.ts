@@ -6,7 +6,7 @@
  *
  * | Job | Receipt |
  * |---|---|
- * | `running` | `accepted → running`, stamped with this process, while the submitter may still do it; otherwise `rejected` (`forbidden`) and the job ends `cancelled` without running |
+ * | `running` | `accepted → running`, stamped with this process, while the submitter may still do it (every permission, and the class the job carries); otherwise `rejected` (`forbidden`) and the job ends `cancelled` without running |
  * | `done` | `succeeded` |
  * | `failed` | `failed` |
  * | `cancelled` while pending | `cancelled` |
@@ -20,15 +20,20 @@
  *
  * A job that carries a command starts only after its receipt is checked again
  * (`actorVerdict`), whatever state the receipt is in: for its kind's permission and for
- * every permission the command's submit needed (the job's `needs`). A receipt that names a
- * credential or a session starts its job only when every check answers yes. Whoever wraps
- * the store and the runner of one queue gets that check when a job is submitted and when
- * the queue's restore puts it back after a restart. A refused job never reaches the inner
- * runner, even when its receipt's move does not land; its receipt's `forbidden` outcome
- * names the permission the actor no longer holds, when it is the kind's own or a `needs`
- * entry. A job that names a command neither ledger holds does not run either: it ends
- * `cancelled`, with one warning naming it.
+ * every permission the command's submit needed (the job's `needs`). A job that carries a
+ * class (`decider`: the `maintainer` or `owner` class its submit required of the person
+ * who asked) starts only while the receipt's actor still holds that class, decided by
+ * {@link mayDecideAtClass} over Home's approver reader as it answers now. A receipt that
+ * names a credential or a session starts its job only when every check answers yes.
+ * Whoever wraps the store and the runner of one queue gets that check when a job is
+ * submitted and when the queue's restore puts it back after a restart. A refused job never
+ * reaches the inner runner, even when its receipt's move does not land; its receipt's
+ * `forbidden` outcome names the permission the actor no longer holds, when it is the kind's
+ * own or a `needs` entry, or the class the actor does not hold at the start. A job that
+ * names a command neither ledger holds does not run either: it ends `cancelled`, with one
+ * warning naming it, and so does a job that carries a class but names no command.
  */
+import { loadAccessSnapshot } from "@crewhaus/access-control";
 import { COMMAND_KINDS, type CommandReceipt, type ReceiptEffect } from "@crewhaus/control-contract";
 import type { Ledger } from "@crewhaus/control-records";
 import {
@@ -39,6 +44,8 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { type CommandsInternals, settledRow } from "./commands";
 import type { ControlCore } from "./context";
+import { homeRootOf, isChangeDecideClass, mayDecideAtClass } from "./decide-class";
+import { principalOfActor } from "./decisions";
 import type { Settlement } from "./executor";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import { CANCELLED, JOB_INTERRUPTED, NEEDS_DECISION, outcomeOf } from "./refusal";
@@ -112,8 +119,29 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
     );
 
   /**
-   * Why a job's command is refused, or `null` while it may run: its kind's permission, and
-   * every permission its submit needed (the job's `needs`, named when lost), must still hold.
+   * Whether the receipt's actor still holds the class the job carries, decided now by the
+   * rule Home's quality operations decided it by at submit.
+   */
+  const holdsClass = (job: JobRecord, receipt: CommandReceipt): boolean => {
+    const requiredClass = job.decider;
+    if (!isChangeDecideClass(requiredClass)) return false;
+    return mayDecideAtClass({
+      read: core.approvers(job.harnessDir),
+      who: principalOfActor({ kind: "principal", principal: receipt.actor }, core.hangarRoot),
+      requiredClass,
+      now: core.now(),
+      homeRoot: homeRootOf(core.hangarRoot),
+      homeOwner: () => {
+        const read = loadAccessSnapshot(core.hangarRoot);
+        return read.state === "present" ? read.snapshot.owner : undefined;
+      },
+    });
+  };
+
+  /**
+   * Why a job's command is refused, or `null` while it may run: its kind's permission,
+   * every permission its submit needed (the job's `needs`, named when lost), and the class
+   * it carries (`decider`, named when lost) must still hold.
    */
   const refusedNow = (job: JobRecord, receipt: CommandReceipt): Refused | null => {
     const credentialed = isCredentialed(receipt);
@@ -125,7 +153,11 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
       return own !== undefined ? { needs: own } : {};
     }
     const lost = (job.needs ?? []).find((need) => refused(core.actorVerdict(receipt, need)));
-    return lost !== undefined ? { needs: lost } : null;
+    if (lost !== undefined) return { needs: lost };
+    if (job.decider !== undefined && !holdsClass(job, receipt)) {
+      return isChangeDecideClass(job.decider) ? { needs: job.decider } : {};
+    }
+    return null;
   };
 
   /** Jobs already warned about for naming a command no ledger holds. */
@@ -277,8 +309,11 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
       runners += 1;
       return (job, ctx) => {
         const commandId = job.commandId;
-        if (commandId === undefined) return run(job, ctx);
         const cancelled = { cancelled: true } as const;
+        if (commandId === undefined) {
+          // A class is decided for the person a command names: with no command, nobody holds it.
+          return job.decider !== undefined ? Promise.resolve(cancelled) : run(job, ctx);
+        }
         const known = verdicts.get(job.jobId);
         if (known !== undefined) return known !== null ? Promise.resolve(cancelled) : run(job, ctx);
         const found = receiptFor(job, commandId);

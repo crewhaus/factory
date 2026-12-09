@@ -6,6 +6,10 @@
  * mutes, the quiet-hours split (the in-app badge survives; the OS toast does
  * not), the dedupe, and the normalization that stops a partial PUT from
  * silently disabling a rule it never mentioned.
+ *
+ * The evaluator and the in-memory centre below are kept for callers; Home's tick plans
+ * through `@crewhaus/attention/notifications` and deduplicates on a ledger a restart keeps,
+ * so the server cases further down pin that on purpose.
  */
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -90,9 +94,11 @@ describe("default posture", () => {
 });
 
 describe("deriveEvents", () => {
-  test("every §5 kind is derivable from the snapshot", () => {
+  test("every condition kind is derivable from the snapshot; a waiting request is not a count", () => {
     const events = deriveEvents([
       signal({
+        // Changed on purpose: each waiting request is told as its own inbox item, one
+        // notice per request, so a count of them raises nothing here.
         pendingApprovals: 2,
         procState: "crash-looping",
         evalHealthy: false,
@@ -108,7 +114,9 @@ describe("deriveEvents", () => {
         ],
       }),
     ]);
-    expect([...new Set(events.map((e) => e.kind))].sort()).toEqual([...NOTIFICATION_KINDS].sort());
+    expect([...new Set(events.map((e) => e.kind))].sort()).toEqual(
+      NOTIFICATION_KINDS.filter((kind) => kind !== "approval-parked").sort(),
+    );
     // Exit 0 is not an event.
     expect(events.filter((e) => e.ref === "run_4")).toEqual([]);
   });
@@ -144,13 +152,13 @@ describe("deriveEvents", () => {
 
 describe("evaluateNotifications", () => {
   test("a muted group suppresses with the reason, globally or per rule", () => {
-    const events = deriveEvents([signal({ groups: ["demo"], pendingApprovals: 1 })]);
+    const events = deriveEvents([signal({ groups: ["demo"], procState: "crash-looping" })]);
     const global = evaluate(events, { mutedGroups: ["demo"] });
     expect(global.deliveries).toEqual([]);
     expect(global.suppressed[0]?.reason).toBe("group-muted");
 
     const perRule = evaluate(events, {
-      rules: allOn.map((r) => (r.kind === "approval-parked" ? { ...r, mutedGroups: ["demo"] } : r)),
+      rules: allOn.map((r) => (r.kind === "crash-looping" ? { ...r, mutedGroups: ["demo"] } : r)),
     });
     expect(perRule.deliveries).toEqual([]);
 
@@ -159,7 +167,7 @@ describe("evaluateNotifications", () => {
   });
 
   test("quiet hours drop the OS toast but keep the in-app badge", () => {
-    const events = deriveEvents([signal({ pendingApprovals: 1 })]);
+    const events = deriveEvents([signal({ procState: "crash-looping" })]);
     const quiet = evaluate(events, {
       // 12:00Z with a +0 offset falls inside 09:00–17:00.
       quietHours: { enabled: true, startHour: 9, endHour: 17, utcOffsetMinutes: 0 },
@@ -173,7 +181,7 @@ describe("evaluateNotifications", () => {
   });
 
   test("a rule whose only sink is silenced by quiet hours is suppressed with that reason", () => {
-    const events = deriveEvents([signal({ pendingApprovals: 1 })]);
+    const events = deriveEvents([signal({ procState: "crash-looping" })]);
     const result = evaluate(events, {
       rules: allOn.map((r) => ({ ...r, sinks: ["os"] as const })),
       quietHours: { enabled: true, startHour: 9, endHour: 17, utcOffsetMinutes: 0 },
@@ -183,7 +191,7 @@ describe("evaluateNotifications", () => {
   });
 
   test("an already-delivered key is suppressed, not re-fired", () => {
-    const events = deriveEvents([signal({ pendingApprovals: 1 })]);
+    const events = deriveEvents([signal({ procState: "crash-looping" })]);
     const key = events[0]?.key as string;
     const result = evaluate(events, { delivered: new Set([key]) });
     expect(result.deliveries).toEqual([]);
@@ -254,7 +262,7 @@ describe("createNotificationCentre", () => {
       os: (d) => os.push(d),
       webhook: (d, url) => hooks.push({ delivery: d, url }),
     });
-    const events = deriveEvents([signal({ pendingApprovals: 1 })]);
+    const events = deriveEvents([signal({ procState: "crash-looping" })]);
     const input = {
       rules: allOn.map((r) => ({ ...r, sinks: ["in-app", "os", "webhook"] as const })),
       quietHours: DEFAULT_QUIET_HOURS,
@@ -289,7 +297,7 @@ describe("createNotificationCentre", () => {
         rules: allOn.map((r) => ({ ...r, sinks: ["webhook"] as const })),
         quietHours: DEFAULT_QUIET_HOURS,
         mutedGroups: [],
-        events: deriveEvents([signal({ pendingApprovals: 1 })]),
+        events: deriveEvents([signal({ procState: "crash-looping" })]),
         nowMs: NOW,
       },
       null,
@@ -306,7 +314,7 @@ describe("createNotificationCentre", () => {
       rules: allOn.map((r) => ({ ...r, sinks: ["os", "webhook"] as const })),
       quietHours: DEFAULT_QUIET_HOURS,
       mutedGroups: [],
-      events: deriveEvents([signal({ pendingApprovals: 1 })]),
+      events: deriveEvents([signal({ procState: "crash-looping" })]),
       nowMs: NOW,
     };
     const first = centre.poll(input, "https://hooks.example.test/hangar");
@@ -331,7 +339,7 @@ describe("createNotificationCentre", () => {
         rules: allOn.map((r) => ({ ...r, sinks: ["in-app", "os", "webhook"] as const })),
         quietHours: DEFAULT_QUIET_HOURS,
         mutedGroups: [],
-        events: deriveEvents([signal({ pendingApprovals: 1 })]),
+        events: deriveEvents([signal({ procState: "crash-looping" })]),
         nowMs: NOW,
       },
       null,

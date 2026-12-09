@@ -18,6 +18,7 @@ import {
   type AttentionKind,
   CANONICAL_RUN_ID_RE,
   DECISION_ACTION_CLASSES,
+  DECISION_CLASSES,
   type DecisionClass,
   type DecisionRecordView,
   EXECUTION_RUN_ID_RE,
@@ -137,7 +138,17 @@ export function approvalFactOf(record: PendingApproval): ApprovalFact {
     ...(typeof r["agreementRevision"] === "string" && REVISION_RE.test(r["agreementRevision"])
       ? { agreementRevision: r["agreementRevision"] }
       : {}),
+    ...escalationOf(r["escalation"]),
   } as ApprovalFact;
+}
+
+/** A park's escalation, when its time is a time and its class a class. */
+function escalationOf(raw: unknown): { escalation?: { at: string; toClass: DecisionClass } } {
+  if (typeof raw !== "object" || raw === null) return {};
+  const { at, toClass } = raw as { readonly at?: unknown; readonly toClass?: unknown };
+  return timeOf(at) !== undefined && (DECISION_CLASSES as readonly unknown[]).includes(toClass)
+    ? { escalation: { at: at as string, toClass: toClass as DecisionClass } }
+    : {};
 }
 
 /** A kept fact held to the grammars a fresh read holds it to, or `undefined`. */
@@ -346,75 +357,80 @@ export function approvalItems(
           ? { input: bodies.get(first.id) ?? null }
           : { requests: shown.map((fact) => ({ id: fact.id, input: bodies.get(fact.id) ?? null })) }
         : undefined;
-    items.push(
-      draftItem({
-        scope: harness,
-        kind,
-        key: approvalKeyOf(first),
-        harness,
-        source: { kind: "approval", id: shown.length === 1 ? first.id : (askDigest ?? first.id) },
-        title: {
-          template: kind === "question" ? "question.ask" : "permission.ask",
-          params: first.toolName !== undefined ? { tool: first.toolName } : {},
-        },
-        whyNow:
-          asked > 1 || refused !== undefined
-            ? { template: "why.asked-again", params: { runs: runs.length, asks: asked } }
-            : { template: "why.waiting", params: { runs: runs.length } },
-        runs,
-        count: runs.length,
-        evidence: shown.map((fact) => ({
-          kind: "decision",
-          ref: `${harness}/decision/${fact.id}`,
-          label: fact.toolName ?? "tool",
-        })),
-        revision: sorted.map((fact) => ({
-          id: fact.id,
-          state: stateOf(fact, now).state,
-        })),
-        choices: open
-          ? choicesOf(kind, attIdOf(harness, kind, approvalKeyOf(first)), shown.length, needs)
-          : [],
-        ...(open && kind === "permission" && refused !== undefined && needs !== "owner"
-          ? {
-              recommendation: {
-                choiceId: "deny",
-                reason: { template: "recommend.refused-before", params: {} },
-              },
-            }
-          : {}),
-        ...(deadline !== undefined ? { deadline } : {}),
-        ...(fallback !== undefined
-          ? { ifUnanswered: { template: `if-unanswered.${fallback}` } }
-          : {}),
-        requiredClass: needs,
-        // Put off: its own deadline moved with it, so it stays in the list.
-        ...(deferredUntil !== undefined
-          ? { deferral: { until: deferredUntil, deadlineMoved: true } }
-          : {}),
-        state: open
-          ? deferredUntil !== undefined
-            ? "deferred"
-            : "open"
-          : (settled?.state ?? "expired"),
-        ...(settled?.resolution !== undefined ? { resolution: settled.resolution } : {}),
-        ...(binding !== undefined ? { binding: { digestPrefix: binding.slice(0, 12) } } : {}),
-        ...(people ? { sensitivity: "people" as const } : {}),
-        ...(asked > 1 || refused !== undefined
-          ? {
-              asks: {
-                count: asked,
-                ...(refused !== undefined ? { refusedAt: isoOf(refused) } : {}),
-              },
-            }
-          : {}),
-        ...(body !== undefined ? { body } : {}),
-        ...(ctx.content || !open ? {} : { bodyWithheld: true as const }),
-        since,
-        latestAt,
-        freshness: ctx.freshness,
-      }),
-    );
+    // A waiting request escalates at the earliest time any of its asks names.
+    const escalation = open
+      ? shown
+          .flatMap((fact) => (fact.escalation === undefined ? [] : [fact.escalation]))
+          .sort((a, b) => (msOf(a.at) ?? 0) - (msOf(b.at) ?? 0))[0]
+      : undefined;
+    const drafted = draftItem({
+      scope: harness,
+      kind,
+      key: approvalKeyOf(first),
+      harness,
+      source: { kind: "approval", id: shown.length === 1 ? first.id : (askDigest ?? first.id) },
+      title: {
+        template: kind === "question" ? "question.ask" : "permission.ask",
+        params: first.toolName !== undefined ? { tool: first.toolName } : {},
+      },
+      whyNow:
+        asked > 1 || refused !== undefined
+          ? { template: "why.asked-again", params: { runs: runs.length, asks: asked } }
+          : { template: "why.waiting", params: { runs: runs.length } },
+      runs,
+      count: runs.length,
+      evidence: shown.map((fact) => ({
+        kind: "decision",
+        ref: `${harness}/decision/${fact.id}`,
+        label: fact.toolName ?? "tool",
+      })),
+      revision: sorted.map((fact) => ({
+        id: fact.id,
+        state: stateOf(fact, now).state,
+      })),
+      choices: open
+        ? choicesOf(kind, attIdOf(harness, kind, approvalKeyOf(first)), shown.length, needs)
+        : [],
+      ...(open && kind === "permission" && refused !== undefined && needs !== "owner"
+        ? {
+            recommendation: {
+              choiceId: "deny",
+              reason: { template: "recommend.refused-before", params: {} },
+            },
+          }
+        : {}),
+      ...(deadline !== undefined ? { deadline } : {}),
+      ...(fallback !== undefined
+        ? { ifUnanswered: { template: `if-unanswered.${fallback}` } }
+        : {}),
+      requiredClass: needs,
+      // Put off: its own deadline moved with it, so it stays in the list.
+      ...(deferredUntil !== undefined
+        ? { deferral: { until: deferredUntil, deadlineMoved: true } }
+        : {}),
+      state: open
+        ? deferredUntil !== undefined
+          ? "deferred"
+          : "open"
+        : (settled?.state ?? "expired"),
+      ...(settled?.resolution !== undefined ? { resolution: settled.resolution } : {}),
+      ...(binding !== undefined ? { binding: { digestPrefix: binding.slice(0, 12) } } : {}),
+      ...(people ? { sensitivity: "people" as const } : {}),
+      ...(asked > 1 || refused !== undefined
+        ? {
+            asks: {
+              count: asked,
+              ...(refused !== undefined ? { refusedAt: isoOf(refused) } : {}),
+            },
+          }
+        : {}),
+      ...(body !== undefined ? { body } : {}),
+      ...(ctx.content || !open ? {} : { bodyWithheld: true as const }),
+      since,
+      latestAt,
+      freshness: ctx.freshness,
+    });
+    items.push(escalation !== undefined ? { ...drafted, escalation } : drafted);
   }
   return { items, decisions };
 }

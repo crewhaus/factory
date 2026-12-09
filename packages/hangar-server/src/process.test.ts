@@ -1131,19 +1131,21 @@ describe("a mutating job holds the harness's mutating lease", () => {
       specName: "marked",
       envLines: [
         "CREWHAUS_HOME_JOB_OWNER=1",
+        "CREWHAUS_HOME_JOB_DECIDER=owner",
         "CREWHAUS_HOME_JOB=",
         "CREWHAUS_LEASE_REF=from-the-file",
       ],
     });
 
-  test("a job is told by Home alone whether it runs for Home, acts for the owner, and which lease it holds", async () => {
+  test("a job is told by Home alone whether it runs for Home, acts for the owner, at which class, and which lease it holds", async () => {
     const cases = [
-      [undefined, ""],
-      [["h.eval.run"], ""],
-      [["h.spec.edit.security"], "1"],
+      [undefined, undefined, "", ""],
+      [["h.eval.run"], undefined, "", ""],
+      [["h.spec.edit.security"], undefined, "1", ""],
+      [undefined, "maintainer", "", "maintainer"],
     ] as const;
     const runAll = async (): Promise<void> => {
-      for (const [needs, owner] of cases) {
+      for (const [needs, decider, owner, decided] of cases) {
         const clock = createTestClock(NOW);
         const ops = createTestProcessOps(() => clock.now());
         const dir = markedHarness("hangar-marked-");
@@ -1151,6 +1153,7 @@ describe("a mutating job holds the harness's mutating lease", () => {
         const job = {
           ...jobFor(dir, "job_00000000000000c4"),
           ...(needs !== undefined ? { needs } : {}),
+          ...(decider !== undefined ? { decider } : {}),
         };
         const finished = runner(job, ctx);
         for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
@@ -1159,6 +1162,8 @@ describe("a mutating job holds the harness's mutating lease", () => {
         expect(env["CREWHAUS_HOME_JOB"]).toBe("1");
         expect("CREWHAUS_HOME_JOB_OWNER" in env).toBe(true);
         expect(env["CREWHAUS_HOME_JOB_OWNER"]).toBe(owner);
+        expect("CREWHAUS_HOME_JOB_DECIDER" in env).toBe(true);
+        expect(env["CREWHAUS_HOME_JOB_DECIDER"]).toBe(decided);
         expect(env["CREWHAUS_LEASE_REF"]).toBe(lease["leaseRef"] as string);
         ops.last()?.exit(0);
         expect(await finished).toEqual({ exitCode: 0 });
@@ -1166,14 +1171,17 @@ describe("a mutating job holds the harness's mutating lease", () => {
     };
     await runAll();
     // Home's own environment does not speak for a job either.
-    const had = Object.hasOwn(process.env, "CREWHAUS_HOME_JOB_OWNER");
-    const was = process.env["CREWHAUS_HOME_JOB_OWNER"];
+    const names = ["CREWHAUS_HOME_JOB_OWNER", "CREWHAUS_HOME_JOB_DECIDER"] as const;
+    const saved = names.map((name) => ({ name, was: process.env[name] }));
     process.env["CREWHAUS_HOME_JOB_OWNER"] = "1";
+    process.env["CREWHAUS_HOME_JOB_DECIDER"] = "owner";
     try {
       await runAll();
     } finally {
-      if (had) process.env["CREWHAUS_HOME_JOB_OWNER"] = was;
-      else Reflect.deleteProperty(process.env, "CREWHAUS_HOME_JOB_OWNER");
+      for (const { name, was } of saved) {
+        if (was !== undefined) process.env[name] = was;
+        else Reflect.deleteProperty(process.env, name);
+      }
     }
   });
 

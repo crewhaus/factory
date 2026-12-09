@@ -1483,17 +1483,20 @@ function lockedOrder(touch: Touch): string[] {
 }
 
 /**
- * Withdraw these open requests because the person they were about is being erased: each
- * one still pending, or granted and unspent, is superseded `people-erased` with a
- * content-free decision-log line, and nothing is asked in its place. Idempotent: a request
- * already ended, or gone, is left as it is. Answers the ids it withdrew.
+ * Withdraw these open requests because of what happened to the profile they were about:
+ * each one still pending, or granted and unspent, is superseded `people-erased` (the
+ * person is being erased) or `people-grant-revoked` (the grant their conversation used
+ * was revoked) with a content-free decision-log line, and nothing is asked in its place.
+ * Idempotent: a request already ended, or gone, is left as it is. Answers the ids it
+ * withdrew.
  *
- * First consumer: the person erasure, through its supersede port.
+ * Consumers: the person erasure and a grant's revocation, through their supersede ports.
  */
 export async function supersedeErasedApprovals(
   rootDir: string,
   ids: readonly string[],
   now: () => Date,
+  reason: "people-erased" | "people-grant-revoked" = "people-erased",
 ): Promise<{ readonly superseded: readonly string[] }> {
   if (readApprovalsFile(rootDir).state === "absent") return { superseded: [] };
   const wanted = new Set(ids);
@@ -1507,7 +1510,7 @@ export async function supersedeErasedApprovals(
       if (record === undefined || !wanted.has(id) || !isOpen(record, nowMs)) continue;
       const claim: SupersedeClaim = {
         supersededBy: generateApprovalId(),
-        reason: "people-erased",
+        reason,
         parkedAt: at,
       };
       const published = publishClaim(touch.ledger, `supersede/${id}`, claim);
@@ -1522,7 +1525,7 @@ export async function supersedeErasedApprovals(
         event: "supersede",
         at,
         surface: "system",
-        reason: "people-erased",
+        reason,
       });
       touch.rendezvous(withdrawn);
       touch.records.set(id, withdrawn);

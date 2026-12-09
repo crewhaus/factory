@@ -206,28 +206,127 @@ export type RunEntry = {
   start?: Record<string, unknown>;
   /** The most sensitive class any of the run's rows marks it with; absent: none. */
   marked?: "people" | "restricted";
+  /**
+   * The model may be missing one of this run's marks: its entry was made again for an id
+   * pushed out past {@link RUN_MODEL_MAX} whose marks the model no longer remembers.
+   */
+  partial?: true;
+  /** The supervisor executions this run's rows name, at most {@link RUN_EXECUTIONS_MAX}. */
+  executions?: string[];
+  /** This run's rows named more executions than {@link RUN_EXECUTIONS_MAX}. */
+  executionsOver?: true;
+};
+
+/** One supervisor execution as the runs read model keeps it. */
+export type ExecutionEntry = {
+  /** The most sensitive mark of every canonical run whose rows name it; absent: none. */
+  marked?: "people" | "restricted";
+  /** The `people`-marked runs naming it, at most {@link EXECUTION_PEOPLE_MAX}. */
+  people?: string[];
+  /**
+   * The model may not hold every run naming it, or every mark of those runs: what it says
+   * of a class other than `people` is not vouched for.
+   */
+  partial?: true;
+};
+
+/** What the model remembers of a run it pushed out: its mark. */
+export type GoneRun = {
+  marked?: "people" | "restricted";
+  /** The model could not vouch for the run's marks when it was pushed out. */
+  lost?: true;
+  /** The session its rows named. */
+  session?: string;
+};
+
+/** What the model remembers of a run it pushed out: the executions its rows named. */
+export type GoneExecutions = {
+  executions: string[];
+  /** Its rows named more than it kept. */
+  over?: true;
 };
 
 export type RunsState = {
   /** Each run, by id, oldest-seen first. */
   runs: Record<string, RunEntry>;
-  /** Each supervisor execution a canonical run's rows name, to that run's id. */
-  executions?: Record<string, string>;
-  /** Some run ids were dropped past {@link RUN_MODEL_MAX}. */
+  /**
+   * Each supervisor execution a canonical run's rows name, oldest-seen first. A string
+   * value is a saved model of an earlier shape, which says nothing of an execution's marks.
+   */
+  executions?: Record<string, ExecutionEntry | string>;
+  /**
+   * Runs pushed out past {@link RUN_MODEL_MAX} that carry a mark, or whose marks the model
+   * could not vouch for, oldest first, at most {@link RUN_MODEL_MAX}. A run pushed out
+   * unmarked has no mark to lose and is not kept; a mark row written for it later is.
+   */
+  goneMarks?: Record<string, GoneRun>;
+  /** The greatest canonical run id {@link RunsState.goneMarks} let go of. */
+  goneMarksMax?: string;
+  /** {@link RunsState.goneMarks} let go of an id of another shape. */
+  goneMarksOver?: true;
+  /** A run in {@link RunsState.goneMarks} came from a mark row, so its session is not known. */
+  goneMarksSessionless?: true;
+  /**
+   * For each canonical run pushed out whose rows named executions: those executions, oldest
+   * first, at most {@link RUN_MODEL_MAX} runs.
+   */
+  goneExecutions?: Record<string, GoneExecutions>;
+  /** The greatest run id {@link RunsState.goneExecutions} let go of. */
+  goneExecutionsMax?: string;
+  /**
+   * Executions pushed out of {@link RunsState.executions} that carry a mark or that the
+   * model could not vouch for, oldest first, at most {@link RUN_MODEL_MAX}.
+   */
+  executionsGone?: Record<string, ExecutionEntry>;
+  /** {@link RunsState.executionsGone} let go of an execution. */
+  executionsGoneOver?: true;
+  /**
+   * A run's mark rose when the model no longer knew every execution its rows named: some
+   * execution's mark may be missing.
+   */
+  executionMarksLost?: true;
+  /**
+   * A saved model of an earlier shape that dropped runs past {@link RUN_MODEL_MAX}: it
+   * vouches only for a `people` mark it holds. Never written by this fold.
+   */
   truncated?: true;
 };
 
-/** Keep `id` in a capped map: an id past the cap pushes the oldest-seen one out. */
-function capped<T>(map: Record<string, T>, id: string, value: T): boolean {
-  let dropped = false;
+/** At most this many executions are kept per run. */
+export const RUN_EXECUTIONS_MAX = 16;
+
+/** At most this many `people`-marked runs are kept per execution. */
+export const EXECUTION_PEOPLE_MAX = 64;
+
+/** A map entry set in place, as an own property, keeping its place when it is held. */
+function setOwn<T>(map: Record<string, T>, id: string, value: T): void {
+  Object.defineProperty(map, id, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/** A map with no prototype: the one given when it is one, else a copy. */
+function ownMap<T>(held: Record<string, T> | undefined): Record<string, T> {
+  return held !== undefined && Object.getPrototypeOf(held) === null ? held : idMap(held ?? {});
+}
+
+/**
+ * Keep `id` in a capped map: an id past {@link RUN_MODEL_MAX} pushes the oldest-seen one
+ * out, and that one is answered.
+ */
+function capped<T>(
+  map: Record<string, T>,
+  id: string,
+  value: T,
+): { readonly id: string; readonly value: T } | undefined {
+  let dropped: { id: string; value: T } | undefined;
   if (!Object.hasOwn(map, id)) {
     const keys = Object.keys(map);
     if (keys.length >= RUN_MODEL_MAX) {
-      delete map[keys[0] as string];
-      dropped = true;
+      const oldest = keys[0] as string;
+      dropped = { id: oldest, value: map[oldest] as T };
+      delete map[oldest];
     }
   }
-  Object.defineProperty(map, id, { value, enumerable: true, writable: true, configurable: true });
+  setOwn(map, id, value);
   return dropped;
 }
 
@@ -237,16 +336,203 @@ function stickyMark(
   record: Readonly<Record<string, unknown>>,
 ): RunEntry["marked"] {
   const now = runSensitivityOf([record]);
-  if (kept === "people" || now === "people") return "people";
-  if (kept === "restricted" || now === "restricted") return "restricted";
+  return moreMarked(kept, now === "internal" ? undefined : now);
+}
+
+/** The more sensitive of two kept marks. */
+function moreMarked(a: RunEntry["marked"], b: RunEntry["marked"]): RunEntry["marked"] {
+  if (a === "people" || b === "people") return "people";
+  if (a === "restricted" || b === "restricted") return "restricted";
   return undefined;
+}
+
+/** The greater of two canonical run ids. */
+function laterId(held: string | undefined, id: string): string {
+  return held === undefined || id > held ? id : held;
+}
+
+/**
+ * Whether {@link RunsState.goneMarks} may have let go of `id`'s mark. Canonical run ids sort
+ * by the time they were minted, so every one it let go of sorts at or below
+ * {@link RunsState.goneMarksMax}; an id of another shape is decided by one flag.
+ */
+function goneMarkLost(state: RunsState, id: string): boolean {
+  if (CANONICAL_RUN_ID_RE.test(id)) {
+    return state.goneMarksMax !== undefined && id <= state.goneMarksMax;
+  }
+  return state.goneMarksOver === true;
+}
+
+/** Remember a pushed-out run's mark. */
+function rememberMark(state: RunsState, id: string, gone: GoneRun): void {
+  const map = ownMap(state.goneMarks);
+  state.goneMarks = map;
+  const dropped = capped(map, id, gone);
+  if (dropped === undefined) return;
+  if (CANONICAL_RUN_ID_RE.test(dropped.id)) {
+    state.goneMarksMax = laterId(state.goneMarksMax, dropped.id);
+  } else state.goneMarksOver = true;
+}
+
+/** Remember the executions a pushed-out run named. */
+function rememberExecutions(state: RunsState, id: string, gone: GoneExecutions): void {
+  const map = ownMap(state.goneExecutions);
+  state.goneExecutions = map;
+  const dropped = capped(map, id, gone);
+  if (dropped !== undefined) {
+    state.goneExecutionsMax = laterId(state.goneExecutionsMax, dropped.id);
+  }
+}
+
+/** A run pushed out of `runs`: what it marks, and what it named, is remembered. */
+function letGoRun(state: RunsState, id: string, entry: RunEntry): void {
+  if (entry.marked !== undefined || entry.partial === true) {
+    const session = entry.start?.["session"];
+    rememberMark(state, id, {
+      ...(entry.marked !== undefined ? { marked: entry.marked } : {}),
+      ...(entry.partial === true ? { lost: true as const } : {}),
+      ...(typeof session === "string" ? { session } : {}),
+    });
+  }
+  if ((entry.executions ?? []).length > 0 || entry.executionsOver === true) {
+    rememberExecutions(state, id, {
+      executions: entry.executions ?? [],
+      ...(entry.executionsOver === true ? { over: true as const } : {}),
+    });
+  }
+}
+
+/** What the model remembers of a run it pushed out and now sees again, taken back. */
+function takeBack(
+  state: RunsState,
+  id: string,
+): Pick<RunEntry, "marked" | "partial" | "executions" | "executionsOver"> {
+  let gone: GoneRun | undefined;
+  if (state.goneMarks !== undefined) {
+    state.goneMarks = ownMap(state.goneMarks);
+    gone = ownOf(state.goneMarks, id);
+    if (gone !== undefined) delete state.goneMarks[id];
+  }
+  const partial = gone !== undefined ? gone.lost === true : goneMarkLost(state, id);
+  let named: GoneExecutions | undefined;
+  if (state.goneExecutions !== undefined) {
+    state.goneExecutions = ownMap(state.goneExecutions);
+    named = ownOf(state.goneExecutions, id);
+    if (named !== undefined) delete state.goneExecutions[id];
+  }
+  const over =
+    named !== undefined
+      ? named.over === true
+      : CANONICAL_RUN_ID_RE.test(id) &&
+        state.goneExecutionsMax !== undefined &&
+        id <= state.goneExecutionsMax;
+  return {
+    ...(gone?.marked !== undefined ? { marked: gone.marked } : {}),
+    ...(partial ? { partial: true as const } : {}),
+    ...(named !== undefined && named.executions.length > 0
+      ? { executions: [...named.executions] }
+      : {}),
+    ...(over ? { executionsOver: true as const } : {}),
+  };
+}
+
+/**
+ * A mark row for a run the model does not hold: its mark is remembered, and every
+ * execution the run named carries it.
+ */
+function markGone(state: RunsState, id: string, record: Readonly<Record<string, unknown>>): void {
+  const marked = stickyMark(undefined, record);
+  if (marked === undefined) return;
+  const prior = state.goneMarks === undefined ? undefined : ownOf(state.goneMarks, id);
+  const next = moreMarked(prior?.marked, marked);
+  if (prior !== undefined && next === prior.marked) return;
+  const lost = prior !== undefined ? prior.lost === true : goneMarkLost(state, id);
+  if (prior === undefined) state.goneMarksSessionless = true;
+  rememberMark(state, id, {
+    ...prior,
+    ...(next !== undefined ? { marked: next } : {}),
+    ...(lost ? { lost: true as const } : {}),
+  });
+  if (!CANONICAL_RUN_ID_RE.test(id)) return;
+  const named = state.goneExecutions === undefined ? undefined : ownOf(state.goneExecutions, id);
+  if (named === undefined) {
+    if (state.goneExecutionsMax !== undefined && id <= state.goneExecutionsMax) {
+      state.executionMarksLost = true;
+    }
+    return;
+  }
+  for (const each of named.executions) raiseExecution(state, each, id, next, false);
+  if (named.over === true) state.executionMarksLost = true;
+}
+
+/** The executions map, as a map with no prototype. */
+function executionsOf(state: RunsState): Record<string, ExecutionEntry | string> {
+  state.executions = ownMap(state.executions);
+  return state.executions;
+}
+
+/** An execution pushed out of `executions`: one with a mark, or unvouched, is remembered. */
+function letGoExecution(state: RunsState, id: string, held: ExecutionEntry | string): void {
+  const entry: ExecutionEntry = typeof held === "string" ? { partial: true } : held;
+  if (entry.marked === undefined && entry.partial !== true) return;
+  const map = ownMap(state.executionsGone);
+  state.executionsGone = map;
+  if (capped(map, id, entry) !== undefined) state.executionsGoneOver = true;
+}
+
+/** An execution's entry raised by one canonical run's mark; created when not held. */
+function raiseExecution(
+  state: RunsState,
+  execution: string,
+  run: string,
+  marked: RunEntry["marked"],
+  partialRun: boolean,
+): void {
+  const map = executionsOf(state);
+  const held = ownOf(map, execution);
+  let kept: ExecutionEntry;
+  if (held === undefined) {
+    let gone: ExecutionEntry | undefined;
+    if (state.executionsGone !== undefined) {
+      state.executionsGone = ownMap(state.executionsGone);
+      gone = ownOf(state.executionsGone, execution);
+      if (gone !== undefined) delete state.executionsGone[execution];
+    }
+    kept = gone ?? (state.executionsGoneOver === true ? { partial: true } : {});
+  } else kept = typeof held === "string" ? { partial: true } : held;
+  const raised = moreMarked(kept.marked, marked);
+  let people = kept.people;
+  let partial = kept.partial === true || partialRun;
+  if (marked === "people" && !(people ?? []).includes(run)) {
+    if ((people ?? []).length >= EXECUTION_PEOPLE_MAX) partial = true;
+    else people = [...(people ?? []), run];
+  }
+  const next: ExecutionEntry = {
+    ...(raised !== undefined ? { marked: raised } : {}),
+    ...(people !== undefined ? { people } : {}),
+    ...(partial ? { partial: true as const } : {}),
+  };
+  if (held !== undefined) {
+    setOwn(map, execution, next);
+    return;
+  }
+  const dropped = capped(map, execution, next);
+  if (dropped !== undefined) letGoExecution(state, dropped.id, dropped.value);
 }
 
 /**
  * `runs`: per run, its newest stateful row (as `runs.get` serves it), the fields its start
- * set, and the sensitivity its rows mark it with. A stateless mark row moves no run. A
+ * set, and the sensitivity its rows mark it with; per supervisor execution, the most
+ * sensitive mark of every canonical run naming it. A stateless mark row moves no run. A
  * retry's link (`attemptOf`), written on its queued row only, is carried onto every later
  * row of that run.
+ *
+ * Past {@link RUN_MODEL_MAX} runs the oldest-seen one is pushed out. The model remembers
+ * the mark of each run it pushed out that carries one, every mark row written for a run it
+ * does not hold, and the executions each pushed-out run named, so a run seen again, and an
+ * execution a later mark raises, keep their marks. Each memory holds
+ * {@link RUN_MODEL_MAX} ids; what one lets go of is unvouched from then on. The run ledger
+ * keeps every segment, so pushing an entry out is the only way the model loses a run's rows.
  */
 export const RUNS_PROJECTION: Projection<RunsState> = {
   name: "runs",
@@ -257,51 +543,103 @@ export const RUNS_PROJECTION: Projection<RunsState> = {
     const id = item.record["id"];
     if (!isRunLedgerId(id)) return state;
     if (!(Object.getPrototypeOf(state.runs) === null)) state.runs = idMap(state.runs);
-    const execution = item.record["execution"];
-    if (
-      CANONICAL_RUN_ID_RE.test(id) &&
-      typeof execution === "string" &&
-      EXECUTION_RUN_ID_RE.test(execution)
-    ) {
-      if (!(state.executions !== undefined && Object.getPrototypeOf(state.executions) === null)) {
-        state.executions = idMap(state.executions ?? {});
-      }
-      if (capped(state.executions, execution, id)) state.truncated = true;
-    }
+    const named = item.record["execution"];
+    const execution =
+      CANONICAL_RUN_ID_RE.test(id) && typeof named === "string" && EXECUTION_RUN_ID_RE.test(named)
+        ? named
+        : undefined;
     const kept = ownOf(state.runs, id);
-    const marked = stickyMark(kept?.marked, item.record);
+    let entry: RunEntry;
+    let before: RunEntry["marked"];
     if (typeof item.record["state"] !== "string") {
       // A mark row: it changes the run's sensitivity, never its row.
-      if (kept !== undefined && marked !== kept.marked) {
-        state.runs[id] = { ...kept, ...(marked !== undefined ? { marked } : {}) };
+      if (kept === undefined) {
+        markGone(state, id, item.record);
+        return state;
       }
-      return state;
+      before = kept.marked;
+      entry = kept;
+      const marked = stickyMark(kept.marked, item.record);
+      if (marked !== kept.marked) {
+        entry = { ...kept, ...(marked !== undefined ? { marked } : {}) };
+        setOwn(state.runs, id, entry);
+      }
+    } else {
+      const back = kept === undefined ? takeBack(state, id) : kept;
+      before = back.marked;
+      const marked = stickyMark(back.marked, item.record);
+      const start: Record<string, unknown> = { ...(kept?.start ?? {}) };
+      for (const field of RUN_START_FIELDS) {
+        if (item.record[field] !== undefined) start[field] = item.record[field];
+      }
+      const row = servedRunRow(item.record);
+      const link = kept?.row["attemptOf"];
+      if (typeof link === "string" && row["attemptOf"] === undefined) row["attemptOf"] = link;
+      entry = {
+        row,
+        ...(Object.keys(start).length > 0 ? { start } : {}),
+        ...(marked !== undefined ? { marked } : {}),
+        ...(back.partial === true ? { partial: true as const } : {}),
+        ...(back.executions !== undefined ? { executions: back.executions } : {}),
+        ...(back.executionsOver === true ? { executionsOver: true as const } : {}),
+      };
+      if (kept !== undefined) setOwn(state.runs, id, entry);
+      else {
+        const dropped = capped(state.runs, id, entry);
+        if (dropped !== undefined) letGoRun(state, dropped.id, dropped.value);
+      }
     }
-    const start: Record<string, unknown> = { ...(kept?.start ?? {}) };
-    for (const field of RUN_START_FIELDS) {
-      if (item.record[field] !== undefined) start[field] = item.record[field];
+    // A mark that rose on a run whose executions are not all known may be missing from one.
+    if (entry.marked !== before && entry.executionsOver === true) state.executionMarksLost = true;
+    if (execution !== undefined && !(entry.executions ?? []).includes(execution)) {
+      if ((entry.executions ?? []).length >= RUN_EXECUTIONS_MAX) {
+        if (entry.executionsOver !== true) {
+          entry = { ...entry, executionsOver: true };
+          setOwn(state.runs, id, entry);
+        }
+      } else {
+        entry = { ...entry, executions: [...(entry.executions ?? []), execution] };
+        setOwn(state.runs, id, entry);
+      }
     }
-    const row = servedRunRow(item.record);
-    const link = kept?.row["attemptOf"];
-    if (typeof link === "string" && row["attemptOf"] === undefined) row["attemptOf"] = link;
-    const entry: RunEntry = {
-      row,
-      ...(Object.keys(start).length > 0 ? { start } : {}),
-      ...(marked !== undefined ? { marked } : {}),
-    };
-    if (capped(state.runs, id, entry)) state.truncated = true;
+    // Every execution the run names carries its mark as it is now.
+    const raise = new Set(entry.executions ?? []);
+    if (execution !== undefined) raise.add(execution);
+    if (CANONICAL_RUN_ID_RE.test(id)) {
+      for (const each of raise) {
+        raiseExecution(state, each, id, entry.marked, entry.partial === true);
+      }
+    }
     return state;
   },
 };
 
+/** Whether a runs read model vouches for what it does not say is `people`. */
+function modelVouches(read: ModelRead<RunsState>): boolean {
+  // A saved model of an earlier shape that pushed runs out vouches for no unmarked run.
+  return !read.stale && read.state.truncated !== true && read.state.runs !== undefined;
+}
+
+/** An execution's entry: held, or remembered after it was pushed out. */
+function executionEntryOf(
+  state: RunsState,
+  execution: string,
+): ExecutionEntry | string | undefined {
+  const held = state.executions === undefined ? undefined : ownOf(state.executions, execution);
+  if (held !== undefined) return held;
+  return state.executionsGone === undefined ? undefined : ownOf(state.executionsGone, execution);
+}
+
 /**
  * What a runs read model can say of a run's sensitivity marks: the class its rows mark it
  * with, or `undefined` when the model cannot vouch for every one of its rows. A model that
- * stopped at its caps vouches only for a `people` mark it holds; one that dropped runs past
- * {@link RUN_MODEL_MAX} cannot vouch for a run it holds without one (its earlier rows may
- * have been dropped with it) or for one it does not hold. Otherwise a run it does not hold
- * has no row, and so no mark. A supervisor execution reads as the canonical run whose rows
- * name it. Callers treat `undefined` as `people`: what cannot be read is never released.
+ * stopped at its caps vouches only for a `people` mark it holds. Otherwise it vouches for
+ * every run it holds, and for every run it pushed out past {@link RUN_MODEL_MAX} by the
+ * mark it remembers; it cannot for a run whose mark it let go of (its memory is
+ * {@link RUN_MODEL_MAX} marked runs). A run it never held has no row, and so no mark. A
+ * supervisor execution reads as the most sensitive mark of every canonical run whose rows
+ * name it, and `undefined` when one of those may have lost a mark. Callers treat
+ * `undefined` as `people`: what cannot be read is never released.
  *
  * First consumers: hangar-server's run reads and its run, harness and Home streams.
  */
@@ -309,21 +647,94 @@ export function runMarksOf(
   read: ModelRead<RunsState> | undefined,
 ): (id: string) => EventSensitivity | undefined {
   if (read === undefined) return () => undefined;
-  const { runs, executions, truncated } = read.state;
-  const vouches = !read.stale && truncated !== true;
+  const state = read.state;
+  const { runs, executions } = state;
+  const vouches = modelVouches(read);
   const markOf = (id: string): EventSensitivity | undefined => {
     const kept = runs === undefined ? undefined : ownOf(runs, id);
-    if (kept?.marked === "people") return "people";
-    if (!vouches || runs === undefined) return undefined;
-    return kept?.marked ?? "internal";
+    if (kept !== undefined) {
+      if (kept.marked === "people") return "people";
+      if (!vouches || kept.partial === true) return undefined;
+      return kept.marked ?? "internal";
+    }
+    const gone = state.goneMarks === undefined ? undefined : ownOf(state.goneMarks, id);
+    if (gone?.marked === "people") return "people";
+    if (!vouches) return undefined;
+    if (gone !== undefined) return gone.lost === true ? undefined : (gone.marked ?? "internal");
+    return goneMarkLost(state, id) ? undefined : "internal";
   };
   return (id) => {
     if (EXECUTION_RUN_ID_RE.test(id)) {
       if (executions === undefined) return undefined;
-      const run = ownOf(executions, id);
-      if (run !== undefined) return markOf(run);
+      const held = executionEntryOf(state, id);
+      if (typeof held === "string") return undefined;
+      if (held !== undefined) {
+        if (held.marked === "people") return "people";
+        if (!vouches || held.partial === true || state.executionMarksLost === true) {
+          return undefined;
+        }
+        return held.marked ?? "internal";
+      }
+      // One no run names now may be one whose mark was let go of, or never raised.
+      if (state.executionsGoneOver === true || state.executionMarksLost === true) {
+        return undefined;
+      }
     }
     return markOf(id);
+  };
+}
+
+/**
+ * The `people`-marked runs a runs read model says name a supervisor execution: `[]` when
+ * it vouches that none does, `undefined` when it cannot list them all. A reader released
+ * for every run listed may read what the execution itself wrote.
+ *
+ * First consumer: hangar-server's run detail and its live feed.
+ */
+export function executionPeopleOf(
+  read: ModelRead<RunsState> | undefined,
+): (execution: string) => readonly string[] | undefined {
+  if (read === undefined) return () => undefined;
+  const marks = runMarksOf(read);
+  return (execution) => {
+    const mark = marks(execution);
+    if (mark === undefined) return undefined;
+    if (mark !== "people") return [];
+    const held = executionEntryOf(read.state, execution);
+    if (held === undefined || typeof held === "string" || held.partial === true) return undefined;
+    return held.people;
+  };
+}
+
+/**
+ * Whether a runs read model holds a run, or remembers its mark after pushing it out: its
+ * mark is then that run's own, not one inherited from a run that started it.
+ *
+ * First consumer: hangar-server's people checks, which decide a run with no rows (a
+ * sub-agent's) by the run that started it.
+ */
+export function runKnownOf(read: ModelRead<RunsState> | undefined): (run: string) => boolean {
+  if (read === undefined) return () => false;
+  const { runs, goneMarks } = read.state;
+  return (run) =>
+    (runs !== undefined && ownOf(runs, run) !== undefined) ||
+    (goneMarks !== undefined && ownOf(goneMarks, run) !== undefined);
+}
+
+/**
+ * Whether a runs read model holds a run whose rows name a supervisor execution: a trace
+ * line of that execution naming the run is then that run's own.
+ *
+ * First consumer: hangar-server's people checks on an execution's trace.
+ */
+export function runNamesExecutionOf(
+  read: ModelRead<RunsState> | undefined,
+): (run: string, execution: string) => boolean {
+  if (read === undefined) return () => false;
+  const { runs } = read.state;
+  return (run, execution) => {
+    const held = runs === undefined ? undefined : ownOf(runs, run);
+    return held !== undefined && (held.executions ?? []).includes(execution);
   };
 }
 

@@ -696,6 +696,12 @@ these on: they reach every harness that uses what each one names.
   skip; a conversation with a `people_projected` line is one that used a
   profile. A harness that has never used a profile sees no change.
 
+- **A run's trace can carry a content-free `people_context` event.** A
+  conversation a person let a harness use their profile notes in publishes one
+  for each model call that carries the notes: the slot, the grant and its
+  revision, and counts, never a note. On a `run.trace` frame it is a restricted
+  kind. A harness that has never used a profile sees no change.
+
 - **A Slack click decides an approval only for a linked member whose role can
   decide it.** An Approve, Always allow or Deny click on a channel daemon's card
   counts once the clicker's Slack account is linked (`crewhaus access link
@@ -1040,6 +1046,15 @@ these on: they reach every harness that uses what each one names.
   every new parked request, which a 0.8.x reader reads as before. Recompile a
   daemon to pick this up.
 
+- **Under an agreement, changing what a harness's evals measure with asks the
+  owner.** A tool the agreement lets write on its own asks the owner before it
+  changes `eval/graders.yaml`, `graders.yaml`, `eval/dataset.jsonl`,
+  `eval/sentinel.jsonl`, `eval/sentinel-baseline/`, the files `learning.exam`
+  names, a spec compiled under a name other than `crewhaus.yaml`, or a file a
+  stdio MCP server starts from. Such a request, and a command line that names
+  the harness's own setup, waits for the owner. Recompile a daemon to pick this
+  up.
+
 - **A managed daemon's `schedule:` object honours its time zone and waits any
   length.** It arms with the same schedule runtime as channel and batch: a cron
   is read in its declared `timezone`, in UTC when none is declared, and a wake
@@ -1059,6 +1074,37 @@ these on: they reach every harness that uses what each one names.
   hours is cancelled with reason `queue_expired`, by Home and by a managed
   daemon's follower. `queueFor` (or `--queue-for`, up to `7d`) sets another
   limit.
+
+- **A run that read a person's records is served by its people mark on Home's
+  session, transcript, raw file and run-detail routes.** `GET
+  /api/h/:id/sessions/:sess` (its view, `?raw=1` and the saved summary), a file
+  in `inspect/raw` named for such a session or run, and the run detail and feed
+  at `GET /api/h/:id/runs/:runId` refuse with `people_withheld`, or leave out,
+  what such a run wrote, unless the people domain releases it to the caller; the
+  sessions list leaves out such a session's summary. A sub-agent's conversation
+  goes by the run that started it. A run Home's run index cannot vouch for is
+  treated the same way: one the index is still catching up on, and those the
+  last bullet below names. With no people domain configured, that refusal
+  reaches every caller, the owner included. The same check decides the `api/v1`
+  reads.
+
+- **Run again and retry of a run that read a person's records need its
+  release, and the new run carries its marks.** `runs.create` with `from` and
+  `runs.retry` refuse such a run with `people_withheld` to a caller the people
+  domain does not release it to. The run a released caller, or Home's automatic
+  retry, starts is marked as its source was from its first row on.
+
+- **On a harness past 20,000 runs, a run reads as people-marked only when its
+  records mark it or Home's run index has let go of a mark that may be its.**
+  The index remembers the mark of every run it pushes out, and the executions
+  each one named, for up to 20,000 runs each, so an unmarked run stays
+  `internal` however old it is. Beyond that memory, these are treated as
+  people-marked: an older run the index has pushed out, once it has let go of
+  more than 20,000 marked runs; every new supervisor execution, once it has let
+  go of more than 20,000 marked executions; and every execution, once a mark
+  lands on a run whose executions it has let go of. Once the index has let go of
+  a mark, or a mark lands on a run it has pushed out, the saved summary of a
+  session with no transcript left is withheld too.
 
 - **A delegated merge never changes what judges it.** With
   `permissions.delegation.merge` set, a pull request waits for a person when it

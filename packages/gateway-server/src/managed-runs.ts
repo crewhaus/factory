@@ -87,6 +87,7 @@ import {
 import {
   type LeaseProbe,
   type LedgerRecord,
+  type RunSensitivityMarks,
   append,
   controlPaths,
   defaultLeaseProbe,
@@ -98,6 +99,7 @@ import {
   keyedDigest,
   publishClaim,
   readClaim,
+  runMarkFieldsOf,
   runsLedger,
   subjectRefOf,
 } from "@crewhaus/control-records";
@@ -493,6 +495,11 @@ export type QueueManagedRunOptions = {
   readonly onInterrupt?: "ask" | "retry-once";
   /** When a run still queued then is cancelled instead of started (ISO), on its `queued` row. */
   readonly queuedUntil?: string;
+  /**
+   * What the run is marked with from its first row on (person refs, restricted evidence):
+   * on its `queued` row, so no reader ever sees it unmarked.
+   */
+  readonly marks?: RunSensitivityMarks;
   /** The door the command that queued it came through, on its trigger. */
   readonly via?: ReceiptVia;
   readonly now?: () => number;
@@ -551,6 +558,10 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
   if (opts.queuedUntil !== undefined && !Number.isFinite(Date.parse(opts.queuedUntil))) {
     return { ok: false, reason: "queuedUntil must be a time" };
   }
+  const marks = opts.marks === undefined ? undefined : runMarkFieldsOf(opts.marks);
+  if (marks !== undefined && !marks.ok && marks.refused !== "empty") {
+    return { ok: false, reason: `marks: ${marks.reason}` };
+  }
   const now = opts.now ?? Date.now;
   const record: QueuedInput = {
     v: 1,
@@ -594,6 +605,7 @@ export function queueManagedRun(opts: QueueManagedRunOptions): QueueManagedRunAn
     ...(opts.attemptOf !== undefined ? { attemptOf: opts.attemptOf } : {}),
     ...(opts.onInterrupt !== undefined ? { onInterrupt: opts.onInterrupt } : {}),
     ...(opts.queuedUntil !== undefined ? { queuedUntil: opts.queuedUntil } : {}),
+    ...(marks?.ok === true ? marks.fields : {}),
   });
   if (!queued.ok) {
     rmSync(file, { force: true });

@@ -5113,6 +5113,7 @@ describe("run records, structured recall, context_assembled, ledger labels, comp
     const added = kinds.filter((k) => !(SHIPPED_TRACE_KINDS as readonly string[]).includes(k));
     expect(added).toContain("context_assembled");
     expect(added).toContain("eval_unmeasured");
+    expect(added).toContain("people_context");
     for (const kind of added) {
       expect({ kind, listed: laterLists.includes(`\`${kind}\``) }).toEqual({ kind, listed: true });
     }
@@ -7515,6 +7516,70 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(bullet).toContain("No agreement lets a tool in either class run on its own");
   });
 
+  test("under an agreement, the eval inputs and the files a spec names ask and park for the owner, and the bullet names them", async () => {
+    const { expandAuthority } = await import("../packages/permission-engine/src/authority/index");
+    const { parkStamps } = await import("../packages/runtime-core/src/decision-policy");
+    const bullet = bulletFor("changing what a harness's evals measure with asks the owner");
+    expect(bullet).not.toBe("");
+    const EVAL_INPUTS = [
+      "eval/graders.yaml",
+      "graders.yaml",
+      "eval/dataset.jsonl",
+      "eval/sentinel.jsonl",
+      "eval/sentinel-baseline/**",
+    ];
+    for (const path of EVAL_INPUTS) {
+      const named = path.endsWith("/**") ? path.slice(0, -2) : path;
+      expect({ path, named: bullet.includes(`\`${named}\``) }).toEqual({ path, named: true });
+    }
+    expect(bullet).toContain("`learning.exam`");
+    expect(bullet).toContain("a spec compiled under a name other than `crewhaus.yaml`");
+    expect(bullet).toContain("a file a stdio MCP server starts from");
+    expect(bullet).toContain("a command line that names the harness's own setup");
+    const expanded = expandAuthority({ preset: "prepare" }, { tools: ["write"] });
+    for (const path of EVAL_INPUTS) {
+      expect({ path, rule: expanded.rules.find((r) => r.pattern === `Write(${path})`) }).toEqual({
+        path,
+        rule: expect.objectContaining({ type: "alwaysAsk", class: "govern" }),
+      });
+    }
+    const exam = expandAuthority(
+      { preset: "prepare" },
+      { tools: ["write"], setupFiles: ["exam/graders.yaml"] },
+    );
+    expect(exam.rules).toContainEqual(
+      expect.objectContaining({ type: "alwaysAsk", pattern: "Write(exam/graders.yaml)" }),
+    );
+    expect(exam.policy.setupFiles).toEqual(["exam/graders.yaml"]);
+    const write = { name: "Write", readOnly: false, scope: "internal", destructive: true };
+    const callOf = (path: string) => ({
+      toolName: "Write",
+      input: { path, content: "x" },
+      operativeValues: [{ kind: "path" as const, canonical: [path] }],
+      readOnly: false,
+      destructive: true,
+    });
+    const literal = (setupFiles?: readonly string[]) => ({
+      revision: "sha256:0",
+      classOf: exam.policy.classOf,
+      raises: exam.policy.raises,
+      allow: exam.policy.allow,
+      ...(setupFiles !== undefined ? { setupFiles } : {}),
+    });
+    for (const [path, lit] of [
+      ["eval/graders.yaml", literal()],
+      ["exam/graders.yaml", literal(exam.policy.setupFiles)],
+    ] as const) {
+      const stamps = parkStamps(write, callOf(path), lit, "2026-12-01T00:00:00.000Z");
+      expect({
+        path,
+        actionClass: stamps.actionClass,
+        requiredClass: stamps.requiredClass,
+        classAllows: Object.hasOwn(stamps, "classAllows"),
+      }).toEqual({ path, actionClass: "govern", requiredClass: "owner", classAllows: false });
+    }
+  });
+
   test("the floor follows a workspace link to a root outside, and the floor bullet says so", async () => {
     const { canonicalWorkspacePath } = await import("../packages/runtime-core/src/path-canonical");
     const { userSettingsFile } = await import("../packages/hooks-engine/src/index");
@@ -7781,6 +7846,128 @@ describe("the release notes name the recovery and host changes that reach every 
     expect(bullet).not.toBe("");
     expect(bullet).toContain("`queue_expired`");
     expect(bullet).toContain("`queueFor`");
+  });
+});
+
+describe("the release notes name where a run's people mark decides what Home serves", () => {
+  const bulletFor = (needle: string): string =>
+    defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "";
+  const person = "home/person/psn_01jd0000000000000000000001";
+
+  test("a marked run's session is withheld from a caller it is not released to, and a bullet names the routes", async () => {
+    const { append, runsLedger } = await import("../packages/control-records/src/index");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const { systemAccess } = await import("../packages/hangar-server/src/access");
+    const { sessionWithheld } = await import("../packages/hangar-server/src/people-marks");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-people-mark-")));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-people-root-")));
+    try {
+      const at = "2026-11-20T00:00:00.000Z";
+      const [marked, plain] = [mintRunId(), mintRunId()];
+      const [one, two] = ["sess_00000000000000a1", "sess_00000000000000a2"];
+      mkdirSync(join(dir, ".crewhaus", "sessions"), { recursive: true });
+      for (const [id, session, more] of [
+        [marked, one, { peopleProjection: [person] }],
+        [plain, two, {}],
+      ] as const) {
+        const written = append(runsLedger(dir), {
+          id,
+          state: "running",
+          at,
+          trigger: { kind: "api" },
+          session,
+          ...more,
+        });
+        expect(written.ok).toBe(true);
+        writeFileSync(join(dir, ".crewhaus", "sessions", `${session}.jsonl`), '{"ts":1}\n');
+      }
+      const deps = { hangarRoot: root, now: () => Date.parse(at) };
+      const access = systemAccess("default-on");
+      expect(sessionWithheld(deps, access, "hrn_0000000000000001", dir, one)).toBe(true);
+      expect(sessionWithheld(deps, access, "hrn_0000000000000001", dir, two)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("is served by its people mark on Home's").replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const word of [
+      "`GET /api/h/:id/sessions/:sess`",
+      "`inspect/raw`",
+      "`GET /api/h/:id/runs/:runId`",
+      "`people_withheld`",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
+  test("a re-run carries its source's marks, and a bullet names runs.create and runs.retry", async () => {
+    const { inheritedMarksOf } = await import("../packages/hangar-server/src/v1/runs");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const source = mintRunId();
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-rerun-")));
+    try {
+      const deps = { hangarRoot: root, now: () => Date.now() };
+      const rows = [
+        { id: source, state: "interrupted" },
+        { id: source, mark: "sensitivity", peopleProjection: [person] },
+        { id: source, state: "queued" },
+      ];
+      expect(
+        inheritedMarksOf(deps, "hrn_0000000000000001", root, source, { rows, whole: true }),
+      ).toEqual({
+        peopleProjection: [person],
+      });
+      expect(
+        inheritedMarksOf(deps, "hrn_0000000000000001", root, source, {
+          rows: [{ id: source, state: "queued" }],
+          whole: true,
+        }),
+      ).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("Run again and retry of a run that read a person's").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("`runs.create` with `from`");
+    expect(bullet).toContain("`runs.retry`");
+    expect(bullet).toContain("`people_withheld`");
+  });
+
+  test("past its cap, the run index keeps each run's mark and vouches for an unmarked one, and a bullet says so", async () => {
+    const { runMarksOf, RUN_MODEL_MAX } = await import("../packages/control-service/src/projector");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const t0 = Date.parse("2026-11-01T00:00:00.000Z");
+    const [letGo, pushedPlain, pushedMarked] = [
+      mintRunId({ now: t0 }),
+      mintRunId({ now: t0 + 1000 }),
+      mintRunId({ now: t0 + 2000 }),
+    ];
+    const fresh = mintRunId({ now: t0 + 3000 });
+    const marks = runMarksOf({
+      state: {
+        runs: { [fresh]: { row: { id: fresh } } },
+        executions: {},
+        goneMarks: { [pushedMarked]: { marked: "people" } },
+        goneMarksMax: letGo,
+      },
+      freshness: "projection",
+      stale: false,
+    });
+    expect([marks(fresh), marks(pushedPlain), marks(pushedMarked), marks(letGo)]).toEqual([
+      "internal",
+      "internal",
+      "people",
+      undefined,
+    ]);
+    const bullet = bulletFor("On a harness past 20,000 runs").replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain(`${RUN_MODEL_MAX.toLocaleString("en-US")} runs`);
+    expect(bullet).toContain("stays `internal`");
+    expect(bullet).toContain("treated as people-marked");
   });
 });
 

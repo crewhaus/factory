@@ -10,11 +10,16 @@ import { lower } from "@crewhaus/compiler";
 import {
   JUSTIFICATION_JUDGE_DEFAULT_MODEL,
   auxModelsFor,
+  dataPathManifest,
   enumerateModelSlots,
+  federationDisplayForm,
+  modelDataPath,
   primarySlot,
 } from "@crewhaus/ir/slots";
+import { modelEndpointOf } from "@crewhaus/model-router";
 import { parseSpec } from "@crewhaus/spec";
 import { humanOwnedReason } from "@crewhaus/spec-patch";
+import { auditModelSlots, formatModelsExplain } from "./models-cli";
 
 function walk(yaml: string) {
   return enumerateModelSlots(lower(parseSpec(yaml)));
@@ -429,4 +434,126 @@ security:
 `);
     expect(ruled.some((s) => s.label === "security.justification.model")).toBe(false);
   });
+});
+
+describe("a federated peer's address and the data path", () => {
+  const PEER = ["https://", "u", ":", "p", "@peer.example/a2a?t=x#h"].join("");
+  const SPEC = `
+name: federated
+target: cli
+agent:
+  model: claude-sonnet-4-6
+  instructions: hi
+  sub_agents:
+    peer:
+      description: a remote peer
+      instructions: delegate
+      federation:
+        url: ${PEER}
+`;
+
+  test("a peer's address is shown without credentials, query or fragment", () => {
+    const slots = walk(SPEC);
+    expect(slots.find((s) => s.kind === "federation")?.model).toBe("https://peer.example/a2a");
+    const explain = formatModelsExplain(lower(parseSpec(SPEC)), slots);
+    expect(explain).not.toContain("u:p@");
+    expect(explain).not.toContain("t=x");
+    const audit = JSON.stringify(auditModelSlots(slots));
+    expect(audit).not.toContain("u:p@");
+    expect(audit).not.toContain("peer.example");
+  });
+
+  test("an address that does not parse shows the slot's label", () => {
+    expect(federationDisplayForm("not a url")).toBeUndefined();
+    expect(federationDisplayForm("mailto:someone")).toBeUndefined();
+    expect(federationDisplayForm("https://x.example/")).toBe("https://x.example");
+  });
+
+  test("the data path reads the peer's real host from the IR", () => {
+    const manifest = dataPathManifest(lower(parseSpec(SPEC)));
+    expect(manifest.entries).toContainEqual({
+      kind: "federation",
+      label: "sub_agents.peer.federation.url",
+      provider: "federation",
+      host: "peer.example",
+      locality: "remote",
+    });
+    expect(manifest.entries).toContainEqual({
+      kind: "model",
+      label: "agent.model",
+      provider: "anthropic",
+      host: "api.anthropic.com",
+      fixed: true,
+      locality: "remote",
+    });
+  });
+
+  test("every model slot, embedder, trace exporter and MCP server is on the data path", () => {
+    const ir = lower(
+      parseSpec(`
+name: local
+target: cli
+agent:
+  model: local/qwen3@http://localhost:11434/v1
+  instructions: hi
+  model_fallbacks:
+    - "local/llama3@http://[::1]:8080/v1"
+compaction:
+  model: local/qwen3@http://192.0.2.7:11434/v1
+memory:
+  embedder: mock/deterministic
+observability:
+  otel:
+    endpoint: http://127.0.0.1:4318
+mcp_servers:
+  search:
+    transport: sse
+    url: https://mcp.example.com/sse
+`),
+    );
+    const entries = dataPathManifest(ir).entries;
+    const where = (label: string) => entries.find((e) => e.label === label);
+    expect(where("agent.model")?.locality).toBe("loopback");
+    expect(where("agent.model_fallbacks[0]")?.locality).toBe("loopback");
+    expect(where("compaction.model")).toMatchObject({ host: "192.0.2.7", locality: "remote" });
+    expect(where("memory.embedder")?.locality).toBe("loopback");
+    expect(where("observability.otel.endpoint")?.locality).toBe("loopback");
+    expect(where("mcp_servers.search")).toMatchObject({ kind: "tool", host: "mcp.example.com" });
+    // Every slot the walk lists (but the peers, read separately) is on the path.
+    for (const slot of enumerateModelSlots(ir)) {
+      if (slot.kind === "federation") continue;
+      expect(where(slot.label)).toBeDefined();
+    }
+  });
+});
+
+test("the IR's data path and the router agree on where each model string goes", () => {
+  for (const model of [
+    "claude-sonnet-4-6",
+    "openai/gpt-4o",
+    "gemini/gemini-2.5-flash",
+    "bedrock/anthropic.claude-sonnet-4-v1:0",
+    "vertex/claude-sonnet-4-5",
+    "vertex/gemini-2.5-pro",
+    "azure/my-deployment",
+    "groq/llama-3.3-70b",
+    "together/qwen3-coder",
+    "local/qwen3",
+    "local/qwen3@http://localhost:11434/v1",
+    "local/qwen3@http://[::1]:8080/v1",
+    "local/qwen3@http://0.0.0.0:11434/v1",
+    "local/qwen3@http://192.0.2.7:8000/v1",
+  ]) {
+    const ir = modelDataPath(model, "x");
+    const router = modelEndpointOf(model, {});
+    expect([model, ir.provider, ir.locality, ir.fixed === true]).toEqual([
+      model,
+      router.provider,
+      router.locality,
+      router.fixed === true,
+    ]);
+    if (router.locality === "loopback" || ir.host !== undefined) {
+      expect([model, ir.host]).toEqual([model, router.host]);
+    }
+  }
 });

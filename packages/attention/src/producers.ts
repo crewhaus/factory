@@ -225,7 +225,13 @@ export function producedItems(facts: HarnessFacts, ctx: ItemContext): Drafted[] 
   for (const producer of producers()) {
     for (const produced of producer.fold(ctx.dir, facts, ctx)) {
       const item = producedItem(producer, produced, ctx);
-      if (item !== undefined) out.push({ item, latestAt: msOf(item.since) ?? 0 });
+      if (item === undefined) continue;
+      const urgency = producer.urgency?.(produced);
+      out.push({
+        item,
+        latestAt: msOf(item.since) ?? 0,
+        ...(urgency === "immediate" || urgency === "digest" ? { urgency } : {}),
+      });
     }
   }
   return out;

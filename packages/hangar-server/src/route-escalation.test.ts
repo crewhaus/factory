@@ -15,6 +15,7 @@ import { mintId } from "@crewhaus/control-contract";
 import { append, foldStates } from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import { mergedSpawnEnv } from "@crewhaus/harness-supervisor";
+import { foldReadOnly } from "@crewhaus/session-store";
 import { parseSpec } from "@crewhaus/spec";
 import type { SpecEdit } from "@crewhaus/spec-patch";
 import { specRev } from "@crewhaus/spec-patch/commit";
@@ -98,6 +99,8 @@ type Home = {
   readonly ownerId: string;
   readonly owner: Record<string, string>;
   member(role: string, scope?: string): Promise<{ headers: Record<string, string>; id: string }>;
+  /** A service token over this harness, with these permissions. */
+  service(permissions: readonly string[]): Promise<{ headers: Record<string, string> }>;
 };
 
 async function home(options: { readonly lanHost?: string } = {}): Promise<Home> {
@@ -129,7 +132,31 @@ async function home(options: { readonly lanHost?: string } = {}): Promise<Home> 
       const joined = await acceptInvite(t.fetchRaw, invite.result.code, `Member ${n}`);
       return { headers: bearer(joined.session), id: joined.answer["principal"] as string };
     },
+    service: async (permissions) => {
+      n += 1;
+      const minted = await access.mintServiceToken(
+        { principal: ownerId },
+        { service: `service-${n}`, permissions: [...permissions], harnesses: [id] },
+      );
+      if (!minted.ok) throw new Error(minted.reason);
+      return { headers: bearer(minted.result.secret) };
+    },
   };
+}
+
+/** Every permission the owner's moves on a harness's bars ask, as a token can be granted them. */
+const BAR_PERMISSIONS = ["h.read", "h.quality.edit", "h.spec.edit.security"] as const;
+
+/** Each receipt of `kind` in the harness's ledger, as `state/outcome`, in order. */
+function receiptsOf(dir: string, kind: string): string[] {
+  const fold = foldStates(commandsLedgerOf(dir));
+  if (!fold.ok) throw new Error(fold.reason);
+  return [...fold.objects.values()]
+    .map((object) => object.record as Record<string, unknown>)
+    .filter((row) => row["kind"] === kind)
+    .map(
+      (row) => `${row["state"]}/${(row["outcome"] as { code?: string } | undefined)?.code ?? "-"}`,
+    );
 }
 
 async function call(
@@ -600,16 +627,89 @@ describe("handlers that escalate by what is asked", () => {
     expect((await call(h, h.owner, "GET", `${path}?raw=1`)).status).not.toBe(403);
   });
 
-  test("Home's notification settings are Home's: a member changes none of them", async () => {
+  /**
+   * Two harnesses in the group `everything`, each naming a variable that is not set, so
+   * each raises a missing-credential condition; the owner turns that rule on, in Home's
+   * list. Answers the two harness ids.
+   */
+  async function probeFailing(h: Home): Promise<{ a: string; b: string }> {
+    const register = async (name: string): Promise<string> => {
+      const dir = makeFixtureHarness(join(h.t.harnessesRoot, name), {
+        specName: name,
+        specExtra: "# its key is $NOTIFY_FIXTURE_NEVER_SET",
+      });
+      return (
+        (await h.t.api("/api/harnesses", { method: "POST", body: JSON.stringify({ dir }) })).body[
+          "entry"
+        ] as { id: string }
+      ).id;
+    };
+    const a = await register("alpha");
+    const b = await register("bravo");
+    await h.t.api("/api/registry/groups", {
+      method: "POST",
+      body: JSON.stringify({ name: "everything" }),
+    });
+    for (const hid of [a, b]) {
+      await h.t.api(`/api/h/${hid}/groups`, {
+        method: "PUT",
+        body: JSON.stringify({ groups: ["everything"] }),
+      });
+    }
+    const on = await call(h, h.owner, "PUT", "/api/notifications", {
+      rules: [{ kind: "credential-probe-failed", enabled: true, sinks: ["in-app"] }],
+    });
+    expect(on.status).toBe(200);
+    return { a, b };
+  }
+
+  /** Run Home's notifications tick now: a write to the rules runs one before it answers. */
+  async function tellNow(h: Home): Promise<void> {
+    expect((await call(h, h.owner, "PUT", "/api/notifications", {})).status).toBe(200);
+  }
+
+  const probesIn = (body: Record<string, unknown>, ids: readonly string[]): string[] =>
+    (body["inApp"] as Array<{ harnessId: string; kind: string }>)
+      .filter((d) => d.kind === "credential-probe-failed" && ids.includes(d.harnessId))
+      .map((d) => d.harnessId)
+      .sort();
+
+  test("Home's notification settings are Home's; a member's own are theirs", async () => {
     const h = await home();
+    const { a, b } = await probeFailing(h);
     const viewer = await h.member("viewer", "home");
+    await tellNow(h);
+    const both = [a, b].sort();
+    expect(probesIn((await call(h, h.owner, "GET", "/api/notifications")).body, both)).toEqual(
+      both,
+    );
+    expect(
+      probesIn((await call(h, viewer.headers, "GET", "/api/notifications")).body, both),
+    ).toEqual(both);
+
+    // The viewer mutes the group for themselves: their own list hides what was delivered.
+    const settingsFile = join(h.t.hangarRoot, "settings.json");
+    const homeBlock = readFileSync(settingsFile, "utf8");
+    const muted = await call(h, viewer.headers, "PUT", "/api/notifications", {
+      mine: { mutedGroups: ["everything"] },
+    });
+    expect(muted.status).toBe(200);
+    const theirs = (await call(h, viewer.headers, "GET", "/api/notifications")).body;
+    expect([probesIn(theirs, both), theirs["badge"]]).toEqual([[], 0]);
+    expect((theirs["mine"] as { mutedGroups?: string[] }).mutedGroups).toEqual(["everything"]);
+    const owners = (await call(h, h.owner, "GET", "/api/notifications")).body;
+    expect(probesIn(owners, both)).toEqual(both);
+    expect(owners["mutedGroups"]).toEqual([]);
+    expect(owners["mine"]).toEqual({});
+    expect(readFileSync(settingsFile, "utf8")).toBe(homeBlock);
+
+    // Home's block is Home's: a member changes none of it, and nothing is written.
     const asks: Array<Record<string, unknown>> = [
       { webhookUrl: "https://hooks.example.test/x" },
       { mutedGroups: ["everything"] },
       { rules: [{ kind: "approval-parked", enabled: false, sinks: ["in-app"] }] },
       { quietHours: { enabled: true, startHour: 0, endHour: 23, utcOffsetMinutes: 0 } },
     ];
-    const before = (await call(h, h.owner, "GET", "/api/notifications")).body;
     for (const ask of asks) {
       const answer = await call(h, viewer.headers, "PUT", "/api/notifications", ask);
       expect([Object.keys(ask)[0], answer.status, answer.body["needs"]]).toEqual([
@@ -618,13 +718,31 @@ describe("handlers that escalate by what is asked", () => {
         "home.settings.manage",
       ]);
     }
-    const after = (await call(h, h.owner, "GET", "/api/notifications")).body;
-    for (const field of ["webhookUrl", "mutedGroups", "rules", "quietHours"]) {
-      expect(after[field]).toEqual(before[field]);
-    }
+    // A body with both is checked for both: the member's part is not written either.
+    const mixed = await call(h, viewer.headers, "PUT", "/api/notifications", {
+      mutedGroups: ["prod"],
+      mine: { mutedGroups: [] },
+    });
+    expect(mixed.status).toBe(403);
+    expect(readFileSync(settingsFile, "utf8")).toBe(homeBlock);
+    expect(
+      (
+        (await call(h, viewer.headers, "GET", "/api/notifications")).body["mine"] as {
+          mutedGroups?: string[];
+        }
+      ).mutedGroups,
+    ).toEqual(["everything"]);
+    // This computer's notifications are its owner's.
+    const os = await call(h, viewer.headers, "PUT", "/api/notifications", {
+      mine: { sinks: { os: true } },
+    });
+    expect([os.status, os.body["error"]]).toEqual([
+      400,
+      "This computer: only the owner of the machine running Home",
+    ]);
     // Asking for what is already set changes nothing, and is answered.
     const same = await call(h, viewer.headers, "PUT", "/api/notifications", {
-      mutedGroups: before["mutedGroups"],
+      mutedGroups: owners["mutedGroups"],
     });
     expect(same.status).toBe(200);
     const owned = await call(h, h.owner, "PUT", "/api/notifications", {
@@ -633,54 +751,39 @@ describe("handlers that escalate by what is asked", () => {
     });
     expect(owned.status).toBe(200);
     expect(owned.body["mutedGroups"]).toEqual(["prod"]);
+    // Where the webhook posts is shown only to whoever manages Home's settings.
+    expect(owned.body["webhookUrl"]).toBe("https://hooks.example.test/x");
+    const seen = (await call(h, viewer.headers, "GET", "/api/notifications")).body;
+    expect([seen["webhookUrl"], seen["webhookSet"]]).toEqual([null, true]);
   });
 
   test("a member of B cannot clear or mute A's notifications", async () => {
     const h = await home();
-    const parked = (id: string) => ({
-      id,
-      toolName: "SendMessage",
-      inputHash: `hash-${id}`,
-      input: { text: "go" },
-      runId: "run_00000000000000b0",
-      sessionId: "sess_00000000000000bb",
-      surface: "daemon" as const,
-      createdAt: new Date(Date.now() - 60_000).toISOString(),
-    });
-    const aDir = makeFixtureHarness(join(h.t.harnessesRoot, "alpha"), {
-      specName: "alpha",
-      approvals: [parked("appr_00000000000000a1")],
-    });
-    const bDir = makeFixtureHarness(join(h.t.harnessesRoot, "bravo"), {
-      specName: "bravo",
-      approvals: [parked("appr_00000000000000b1")],
-    });
-    const register = async (dir: string): Promise<string> =>
-      (
-        (await h.t.api("/api/harnesses", { method: "POST", body: JSON.stringify({ dir }) })).body[
-          "entry"
-        ] as { id: string }
-      ).id;
-    const a = await register(aDir);
-    const b = await register(bDir);
-    // Home's tick delivers both parked approvals into its queue.
-    await h.t.server.scheduler.tick();
-    const harnessesIn = (body: Record<string, unknown>): string[] =>
-      (body["inApp"] as Array<{ harnessId: string }>).map((d) => d.harnessId).sort();
-    const first = await call(h, h.owner, "GET", "/api/notifications");
-    expect(harnessesIn(first.body)).toEqual([a, b].sort());
+    const { a, b } = await probeFailing(h);
     const memberB = await h.member("viewer", `harness:${b}`);
+    await tellNow(h);
+    const both = [a, b].sort();
+    expect(probesIn((await call(h, h.owner, "GET", "/api/notifications")).body, both)).toEqual(
+      both,
+    );
+    // B's member is told about B, the one harness it reads.
+    expect(
+      probesIn((await call(h, memberB.headers, "GET", "/api/notifications")).body, both),
+    ).toEqual([b]);
     const mute = await call(h, memberB.headers, "PUT", "/api/notifications", {
       mutedGroups: ["everything"],
     });
     expect([mute.status, mute.body["needs"]]).toEqual([403, "home.settings.manage"]);
     const cleared = await call(h, memberB.headers, "POST", "/api/notifications/clear", {});
     expect(cleared.status).toBe(200);
-    expect(harnessesIn((await call(h, memberB.headers, "GET", "/api/notifications")).body)).toEqual(
-      [],
+    expect(
+      probesIn((await call(h, memberB.headers, "GET", "/api/notifications")).body, both),
+    ).toEqual([]);
+    // Each person's list is their own now, so B's member's clear leaves the owner's whole:
+    // both entries stay, where a shared queue once kept only what B's member could not read.
+    expect(probesIn((await call(h, h.owner, "GET", "/api/notifications")).body, both)).toEqual(
+      both,
     );
-    // A's entry stays in Home's queue: B's member cleared only what it may read.
-    expect(harnessesIn((await call(h, h.owner, "GET", "/api/notifications")).body)).toEqual([a]);
   });
 
   test("a tab-only session never changes Home's settings, whatever its role", async () => {
@@ -933,6 +1036,54 @@ describe("handlers that escalate by what is asked", () => {
     expect(readFileSync(gradersPath, "utf8")).toContain("mode: observe");
   });
 
+  test("a service credential holding the security edit permission never loosens a protected criterion, in either form, even with the typed name", async () => {
+    const h = await home();
+    const service = await h.service(BAR_PERMISSIONS);
+    const gradersPath = join(h.dir, "eval", "graders.yaml");
+    mkdirSync(dirname(gradersPath), { recursive: true });
+    const stored = [
+      "graders:",
+      "  - name: judge",
+      "    type: llm_judge",
+      "    rubric:",
+      "      criteria:",
+      "        - name: correct",
+      "          description: the answer is correct",
+      '          anchors: { "1": a, "2": b, "3": c, "4": d, "5": e }',
+      "      passing_score: 4",
+      "criteria:",
+      "  - id: correct-answers",
+      "    protected: true",
+      "    measured_by: [judge]",
+      "",
+    ].join("\n");
+    writeFileSync(gradersPath, stored);
+    const route = `/api/h/${h.id}/builders/graders`;
+    const rev = String((await call(h, h.owner, "GET", route)).body["hash"]);
+    const loosen = [{ op: "setMode", id: "correct-answers", value: "observe" }];
+    const unprotected = stored.replace("    protected: true\n", "");
+    const bodies = [
+      { edits: loosen },
+      { edits: loosen, confirmName: "escalation-fixture" },
+      { yaml: unprotected },
+      { yaml: unprotected, confirmName: "escalation-fixture" },
+    ];
+    for (const body of bodies) {
+      const refused = await call(h, service.headers, "POST", route, { ...body, expectedRev: rev });
+      expect(refused.status).toBe(403);
+      expect([refused.body["code"], refused.body["reason"], refused.body["needs"]]).toEqual([
+        "forbidden",
+        "permission",
+        "h.spec.edit.security",
+      ]);
+      expect(refused.body["error"]).toBe("This token cannot do that.");
+      expect(refused.body["paths"]).toEqual(["criteria.correct-answers"]);
+      expect(readFileSync(gradersPath, "utf8")).toBe(stored);
+    }
+    // Each refused request's receipt, written before its handler ran, settles rejected.
+    expect(receiptsOf(h.dir, "legacy.graderWrite")).toEqual(bodies.map(() => "rejected/forbidden"));
+  });
+
   test("a stored graders file that does not parse keeps its protected criteria the owner's", async () => {
     const h = await home();
     const maintainer = await h.member("maintainer");
@@ -1134,8 +1285,13 @@ describe("who a record names as its actor", () => {
       body: JSON.stringify({ by: "x@example.invalid" }),
     });
     expect(granted.status).toBe(200);
-    const body = (await granted.json()) as { approval: { decidedBy: string } };
-    expect(body.approval.decidedBy).toBe(operator.answer["principal"] as string);
+    const body = (await granted.json()) as { approval: Record<string, unknown> };
+    // The answer names no one by free text, and no id to a caller who cannot look people up.
+    expect(body.approval["decidedBy"]).toBeUndefined();
+    expect(JSON.stringify(body.approval)).not.toContain("prn_");
+    expect(JSON.stringify(body.approval)).not.toContain("x@example.invalid");
+    const record = foldReadOnly(join(dir, ".crewhaus", "sessions")).records[0];
+    expect(record?.decidedByPrincipal).toBe(operator.answer["principal"] as string);
     const receiptActor = (body as unknown as { receipt: { actor: string } }).receipt.actor;
     expect(receiptActor).toBe(operator.answer["principal"] as string);
   });
@@ -1292,6 +1448,35 @@ describe("a baseline pin that changes a protected criterion", () => {
       protectedChange: true,
       by: h.ownerId,
     });
+  });
+
+  test("a service credential holding the security edit permission never pins over a protected criterion, even with the typed name", async () => {
+    const h = await home();
+    const service = await h.service(BAR_PERMISSIONS);
+    const evalsDir = seedIndex(h, [
+      [OLD, "d1"],
+      [NEW, "d2"],
+    ]);
+    const route = `/api/h/${h.id}/evals/baseline`;
+    expect((await call(h, h.owner, "POST", route, { runId: OLD })).status).toBe(200);
+    const pins = pinsOf(evalsDir);
+    for (const body of [{ runId: NEW }, { runId: NEW, confirmName: "escalation-fixture" }]) {
+      const refused = await call(h, service.headers, "POST", route, body);
+      expect(refused.status).toBe(403);
+      expect([refused.body["code"], refused.body["reason"], refused.body["needs"]]).toEqual([
+        "forbidden",
+        "permission",
+        "h.spec.edit.security",
+      ]);
+      expect(refused.body["error"]).toBe("This token cannot do that.");
+      expect(pinsOf(evalsDir)).toBe(pins);
+    }
+    // The owner's pin, then each refused request's receipt, written before its handler ran.
+    expect(receiptsOf(h.dir, "legacy.pinBaseline")).toEqual([
+      "succeeded/-",
+      "rejected/forbidden",
+      "rejected/forbidden",
+    ]);
   });
 
   test("a pin that changes no protected criterion needs only the quality permission", async () => {

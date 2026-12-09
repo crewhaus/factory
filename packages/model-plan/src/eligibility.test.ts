@@ -165,3 +165,17 @@ describe("strongestArm", () => {
     expect(strongestArm([{ armId: "a", tags: ["big"] }, { armId: "b" }], "big")?.armId).toBe("a");
   });
 });
+
+describe("locality", () => {
+  test("an arm the conversation's fence refuses sits out with reason locality", () => {
+    const result = eligibleCandidates(
+      [
+        { armId: "remote", localityRefused: true },
+        { armId: "local", blendedPer1M: 0 },
+      ],
+      {},
+    );
+    expect(result.eligible).toEqual(["local"]);
+    expect(result.excluded).toEqual([{ armId: "remote", reason: "locality" }]);
+  });
+});

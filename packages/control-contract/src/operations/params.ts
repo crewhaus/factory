@@ -54,6 +54,7 @@ export const PATH_PARAMS = deepFreeze({
   ref: refParam,
   psn: prefixed("psn"),
   pcl: prefixed("pcl"),
+  pgr: prefixed("pgr"),
   plugin: (segments: readonly string[]): boolean =>
     segments.length === 1 && PLUGIN_NAME_RE.test(segments[0] ?? ""),
   // A step to explain (`tool:` and its span id), a model call's number or `all`, and a

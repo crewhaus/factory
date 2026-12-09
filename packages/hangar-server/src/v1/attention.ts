@@ -63,6 +63,7 @@ import { actorOf } from "./decisions";
 import { V1Error } from "./errors";
 import type { EnvelopeFields, StreamSourceDecl } from "./event-map";
 import { fleetSnapshot } from "./lists";
+import { NOTIFICATION_HANDLERS, notificationsSweep } from "./notifications";
 import { entryOf, liveDirOf, visibleHarnesses } from "./resolve";
 
 /** The env chain as the attention fold asks of it: names, where they are set, the session root. */
@@ -275,9 +276,16 @@ const list: V1Handler = async (ctx) => {
     nameOf: (id) => names.get(id),
     snapshotAt: snapshotAtOf(ctx),
   });
+  // An assignee is named on the item's harness, and a group item's on every harness it lists.
+  const groupsOf = new Map(scope.harnesses.map(({ entry }) => [entry.id, entry.groups]));
   const people = peopleOf(
     ctx,
-    body.items.map((item) => item.assignee),
+    body.items.map((item) => ({
+      id: item.assignee,
+      on: [...(item.harness !== undefined ? [item.harness] : []), ...(item.harnesses ?? [])].map(
+        (id) => ({ id, groups: groupsOf.get(id) ?? [] }),
+      ),
+    })),
   );
   return {
     status: 200,
@@ -541,8 +549,8 @@ export const ATTENTION_STREAM_SOURCE: StreamSourceDecl = {
 /** The attention area's entry. */
 export const HOME_ATTENTION: HomeAreaRuntime = {
   area: "attention",
-  sweeps: [advisorSnapshotSweep(), authoritySnapshotSweep()],
-  handlers: ATTENTION_HANDLERS,
+  sweeps: [advisorSnapshotSweep(), authoritySnapshotSweep(), notificationsSweep()],
+  handlers: { ...ATTENTION_HANDLERS, ...NOTIFICATION_HANDLERS },
   refResolvers: { attention: resolveAttention },
   projections: [ATTENTION_PROJECTION as unknown as Projection<unknown>],
   streamSources: [ATTENTION_STREAM_SOURCE],

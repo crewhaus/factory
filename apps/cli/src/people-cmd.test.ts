@@ -60,6 +60,7 @@ beforeEach(() => {
     CREWHAUS_WATCHME_ROOT: join(base, "watchme"),
   };
   clock = T0;
+  registered = [];
   secrets = memorySecrets();
   prompts = [];
 });
@@ -91,8 +92,22 @@ function run(
     ...(stdin.hideInput !== undefined ? { hideInput: stdin.hideInput } : {}),
     stdin: async () => lines.shift(),
     prompt: (text) => prompts.push(text),
-    openRegistry: () => ({ list: () => [] }) as never,
+    openRegistry: () => ({ list: () => registered }) as never,
   });
+}
+
+/** The harnesses the registry lists to a run; empty unless a test registers one. */
+let registered: { id: string; dir: string; kind: "local"; specName: string }[] = [];
+
+/** Register a harness whose spec sends text to `model`, under id `hrn`. */
+function registerHarness(hrn: string, model: string): void {
+  const dir = join(base, `harness-${hrn}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "crewhaus.yaml"),
+    `name: notes\ntarget: cli\nagent:\n  model: ${model}\n  instructions: hi\n`,
+  );
+  registered.push({ id: hrn, dir, kind: "local", specName: "notes" });
 }
 
 async function setUp(): Promise<void> {
@@ -120,8 +135,8 @@ describe("help and unknown verbs", () => {
   });
 
   test("an unknown verb lists the family's verbs, in order", async () => {
-    await expect(run(["grant"])).rejects.toThrow(
-      "(expected: init | keys | list | add | show | set | note | edit | review | export | activity | erase)",
+    await expect(run(["share"])).rejects.toThrow(
+      "(expected: init | keys | list | add | show | set | note | edit | review | export | activity | erase | grant | grants | revoke | manifest)",
     );
   });
 });
@@ -474,5 +489,103 @@ describe("where stdin comes from", () => {
 
   test("a descriptor that cannot be read says so, not no", () => {
     expect(isRegularFileFd(987_654)).toBeUndefined();
+  });
+});
+
+describe("grants", () => {
+  test("grant, grants, manifest and revoke, each by id and closed values only", async () => {
+    await setUp();
+    const psn = await addMe();
+    expect(
+      (await run(["note", psn, "--area", "tone"], ["Prefers short replies.", ""])).exitCode,
+    ).toBe(0);
+    const hrn = "hrn_00000000000000e1";
+    registerHarness(hrn, "claude-sonnet-4-5");
+    await expect(run(["grant", psn, "--harness", hrn, "--slot", "asker"])).rejects.toThrow(
+      "--purpose",
+    );
+    await expect(
+      run([
+        "grant",
+        psn,
+        "--harness",
+        hrn,
+        "--slot",
+        "asker",
+        "--purpose",
+        "communication",
+        "--processing",
+        "this-computer",
+        "--service",
+        "anthropic",
+      ]),
+    ).rejects.toThrow("--service and --host go with --processing listed");
+    const granted = await run([
+      "grant",
+      psn,
+      "--harness",
+      hrn,
+      "--slot",
+      "asker",
+      "--purpose",
+      "communication",
+      "--processing",
+      "listed",
+      "--service",
+      "anthropic",
+    ]);
+    expect(granted.exitCode).toBe(0);
+    expect(granted.lines[1]).toBe("The harness picks this up when it next starts.");
+    const pgr = /pgr_[0-9a-z]{26}/.exec(granted.lines[0] ?? "")?.[0] as string;
+    expect(pgr).toBeDefined();
+    const listed = await run(["grants", psn]);
+    expect(listed.lines).toEqual([
+      `${hrn} · asker · communication · may go to anthropic · active · ${pgr}`,
+    ]);
+    const manifest = JSON.parse((await run(["manifest", hrn, "--json"])).lines.join("\n"));
+    expect(manifest.items).toEqual([
+      expect.objectContaining({ grant: pgr, person: psn, slot: "asker", state: "active" }),
+    ]);
+    expect(JSON.stringify(manifest)).not.toContain("Prefers short replies");
+    expect((await run(["revoke", pgr])).lines[0]).toBe(
+      "Revoked. The harness can't read these notes any more.",
+    );
+    expect((await run(["grants", psn])).lines[0]).toContain("· revoked ·");
+    await expect(run(["revoke", "psn_x"])).rejects.toThrow("is not a grant");
+  });
+
+  test("a grant must fit where the harness sends text, and one that can't be read gets none", async () => {
+    await setUp();
+    const psn = await addMe();
+    const remote = "hrn_00000000000000e2";
+    registerHarness(remote, "claude-sonnet-4-5");
+    const grant = (hrn: string, ...processing: string[]) =>
+      run([
+        "grant",
+        psn,
+        "--harness",
+        hrn,
+        "--slot",
+        "asker",
+        "--purpose",
+        "communication",
+        "--processing",
+        ...processing,
+      ]);
+    const kept = await grant(remote, "this-computer");
+    expect(kept.exitCode).not.toBe(0);
+    expect(kept.lines.join("\n")).toContain("agent.model");
+    const unlisted = await grant(remote, "listed", "--service", "openai");
+    expect(unlisted.exitCode).not.toBe(0);
+    expect(unlisted.lines.join("\n")).toContain("not one of the services listed");
+    // A harness the registry doesn't list can't be checked, so it gets nothing.
+    const unknown = await grant("hrn_00000000000000e3", "listed", "--service", "anthropic");
+    expect(unknown.exitCode).not.toBe(0);
+    expect(unknown.lines.join("\n")).toContain("can't be read");
+    expect((await run(["grants", psn])).lines.join("\n")).not.toContain("pgr_");
+    // A harness kept on this computer takes a this-computer grant.
+    const local = "hrn_00000000000000e4";
+    registerHarness(local, "local/qwen3@http://127.0.0.1:11434/v1");
+    expect((await grant(local, "this-computer")).exitCode).toBe(0);
   });
 });

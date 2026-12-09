@@ -146,6 +146,9 @@ export const TRACE_KIND_SENSITIVITY: Readonly<Record<string, "internal" | "restr
     hook_fired: "restricted",
     compaction_fired: "internal",
     curate: "internal",
+    // Ids and counts only, but the grant id ties a person to the run: kept from the
+    // readers of internal kinds.
+    people_context: "restricted",
     cache_rotation: "internal",
     permission_decision: "restricted",
     error_recovered: "internal",

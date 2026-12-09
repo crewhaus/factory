@@ -55,7 +55,8 @@ export const ROUTE_TWIN_NOTES: Readonly<Record<string, string>> = Object.freeze(
   pinBaseline: same("crewhaus eval-report baseline set <run>"),
   // Home itself.
   demoInstall: "Same as `cp -R <starter-dir> <dir> && crewhaus harness add <dir>`.",
-  setNotifications: NONE,
+  setNotifications:
+    "`crewhaus notify status` shows what this sets; no command changes Home's rules or your own preferences.",
   clearNotifications: NONE,
   setReadOnly: NONE,
   // The spec.
