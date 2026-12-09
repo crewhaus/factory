@@ -450,7 +450,7 @@ describe("use-grants", () => {
     });
     expect(holdsConnectionGrant(root, con, member)).toBe(true);
     const file = join(root, "connections", "grants.json");
-    expect(statSync(file).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
     const stale = await writeConnectionGrants(root, { con, member, granted: false }, 0);
     expect(stale).toMatchObject({ ok: false, code: "conflict", current: 1 });
     expect(await writeConnectionGrants(root, { con, member, granted: false }, 1)).toEqual({
