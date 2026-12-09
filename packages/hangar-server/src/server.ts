@@ -326,9 +326,13 @@ import { buildSchedulersView, declaredCadences, dreamStates, readSpecYaml } from
 import {
   isSessionId,
   listSessions,
+  peopleTouchedIn,
+  peopleWithheld,
+  peopleWithheldMessage,
   reachableSessionRoot,
   readTranscript,
   readTranscriptRaw,
+  withPeopleWithheld,
 } from "./sessions";
 import {
   type SettingsStore,
@@ -2690,8 +2694,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     if (head === "sessions" && tail.length === 0) {
       const dir = liveDirOr404(entry);
       // `pins` rides along so the list can badge protected transcripts and
-      // the pin action face has a visible effect on re-read.
+      // the pin action face has a visible effect on re-read. A conversation
+      // that used private profile notes is listed by id, times and counts only.
       const listing = listSessions(dir, now());
+      const touched = peopleTouchedIn(dir, listing.sessionRoot.root);
+      const shaped = withPeopleWithheld(listing, touched);
       // A summary of a session a run that read a person's records wrote is left out for a
       // caller it is not released to.
       const withheld = sessionsWithheldOf(
@@ -2700,12 +2707,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         entry.id,
         dir,
       );
-      const sessions = listing.sessions.map((row) => {
+      const sessions = shaped.sessions.map((row) => {
         if (!row.evicted || !withheld(row.id, true)) return row;
         const { summary: _summary, ...rest } = row;
         return { ...rest, hidden: ["people"] };
       });
-      return jsonMasked({ ...listing, sessions, pins: readPins(dir) });
+      return jsonMasked({ ...shaped, sessions, pins: readPins(dir) });
     }
     if (head === "sessions" && tail.length === 1) {
       const sess = tail[0] as string;
@@ -2722,6 +2729,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           "This conversation read a person's records, and they are not released to you.",
           { code: "forbidden", reason: "people_withheld", hidden: ["people"] },
         );
+      }
+      // A conversation that used private profile notes is not shown on this route.
+      const touched = peopleTouchedIn(dir, rootInfo.root);
+      if (peopleWithheld(touched, sess)) {
+        throw new HttpError(403, peopleWithheldMessage(touched), { reason: "people_withheld" });
       }
       if (url.searchParams.get("raw") !== null) {
         // The raw lines are the run's record as written: its owner's to read.

@@ -100,22 +100,26 @@ describe("post-match (await) return paths with forced cache miss", () => {
 
 describe("policy matrix — every TrustOrigin × SinkScope cell", () => {
   // Every non-user origin: warn on configured, block on dynamic, except `api`,
-  // which warns on both. Derived from the classifier's declared origin list
-  // (0.6.0 §10.1) so a new origin is covered the moment it exists — this array
-  // used to be hand-written and had silently missed "memory".
+  // which warns on both, and `people`, which blocks on both (a note leaves
+  // only through a sink its grant names, passed as an override). Derived from
+  // the classifier's declared origin list (0.6.0 §10.1) so a new origin is
+  // covered the moment it exists.
   const nonUser: TrustOrigin[] = TRUST_ORIGINS.filter((o) => o !== "user");
   const dynamicVerdict = (origin: TrustOrigin): "warn" | "block" =>
     origin === "api" ? "warn" : "block";
+  const configuredVerdict = (origin: TrustOrigin): "warn" | "block" =>
+    origin === "people" ? "block" : "warn";
   test("the derived list covers every origin the matrix declares", () => {
     expect(nonUser).toContain("memory");
     expect(nonUser).toContain("consult");
     expect(nonUser).toContain("api");
     expect(nonUser).toContain("source");
+    expect(nonUser).toContain("people");
     expect(nonUser.length).toBe(TRUST_ORIGINS.length - 1);
   });
 
   for (const origin of nonUser) {
-    test(`${origin}: configured → warn, dynamic → ${dynamicVerdict(origin)}`, async () => {
+    test(`${origin}: configured → ${configuredVerdict(origin)}, dynamic → ${dynamicVerdict(origin)}`, async () => {
       const ctx = createRunContext();
       ctx.dataLineage = new Map<string, TrustOrigin>([["anything-tagged", origin]]);
       const m = fixedMatcher(`fixed-${origin}`, [origin], 1);
@@ -131,7 +135,7 @@ describe("policy matrix — every TrustOrigin × SinkScope cell", () => {
         matcher: m,
         bypassCache: true,
       });
-      expect(configured.verdict).toBe("warn");
+      expect(configured.verdict).toBe(configuredVerdict(origin));
       expect(dynamic.verdict).toBe(dynamicVerdict(origin));
     });
   }

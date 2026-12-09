@@ -91,7 +91,8 @@ export type TrustOrigin =
   | "memory"
   | "consult"
   | "api"
-  | "source";
+  | "source"
+  | "people";
 
 export type BoundarySeverity = "block" | "warn" | "pass";
 
@@ -149,6 +150,12 @@ const ORIGIN_DEFAULT_POLICY: Record<TrustOrigin, BoundarySeverity> = {
   // its contributors wrote in it: a README or an issue body is anyone's
   // words. Block by default, the channel tier.
   source: "block",
+  // A person's profile notes, projected into a conversation that the person
+  // let the harness use them in. The owner typed them, but they re-enter a
+  // model in another context later and may have been written to steer it:
+  // they are notes about a person, never instructions. Block by default, the
+  // "memory" tier.
+  people: "block",
 };
 
 /**

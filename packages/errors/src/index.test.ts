@@ -6,6 +6,8 @@ import {
   CrewhausError,
   EXIT_CODES,
   type FailureReport,
+  LOCALITY_REFUSED_NOTICE,
+  LocalityRefusedError,
   McpConnectionError,
   McpError,
   McpProtocolError,
@@ -167,6 +169,7 @@ describe("EXIT_CODES", () => {
       paused: 39,
       tool: 40,
       input_blocked: 41,
+      locality_refused: 42,
       not_signed_in: 50,
       forbidden: 51,
       unavailable: 52,
@@ -347,5 +350,14 @@ describe("ProviderAuthError", () => {
       message: "invalid credentials",
       cause: undefined,
     });
+  });
+});
+
+describe("LocalityRefusedError", () => {
+  test("classifies as locality_refused with the fixed notice and exit 42", () => {
+    const report = toFailureReport(new LocalityRefusedError("openai:api.openai.com", "not here"));
+    expect(report.class).toBe("locality_refused");
+    expect(report.title).toBe(LOCALITY_REFUSED_NOTICE);
+    expect(report.exitCode).toBe(42);
   });
 });

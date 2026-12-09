@@ -5113,6 +5113,7 @@ describe("run records, structured recall, context_assembled, ledger labels, comp
     const added = kinds.filter((k) => !(SHIPPED_TRACE_KINDS as readonly string[]).includes(k));
     expect(added).toContain("context_assembled");
     expect(added).toContain("eval_unmeasured");
+    expect(added).toContain("people_context");
     for (const kind of added) {
       expect({ kind, listed: laterLists.includes(`\`${kind}\``) }).toEqual({ kind, listed: true });
     }
