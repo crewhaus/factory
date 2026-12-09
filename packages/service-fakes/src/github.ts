@@ -261,9 +261,10 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
         : shaOf(repo, String((pull["base"] as Json)["ref"]));
     if (typeof head !== "string" || base === undefined) return [];
     const from = bareGit(repo, ["merge-base", base, head]) ?? base;
-    const out = bareGit(repo, ["diff", "--numstat", "--no-renames", from, head]) ?? "";
+    // NUL-separated, so a name is listed as it is (UTF-8, unquoted), as the API lists it.
+    const out = bareGit(repo, ["diff", "--numstat", "-z", "--no-renames", from, head]) ?? "";
     return out
-      .split("\n")
+      .split("\0")
       .filter((line) => line !== "")
       .map((line) => {
         const [added, deleted, ...name] = line.split("\t");

@@ -168,3 +168,10 @@ listed commands run on this computer, for a line that names the setup. Moved: th
 in `authority.present.digests.json` and its lowered rules and `ask` list in `authority.present.ir.json`
 (it carries `write` and `bash` and lists `bun test` with `checks_on: this-computer`). The nine shapes'
 agreement pins and every other digest stay as they were.
+
+**What judges a delegated merge is protected.** A ceiling's `merge.protectedPaths` lists, after the built-in
+paths, the files that define how each check runs (by its program, and the runner configuration whenever
+`held_out_checks` is set), then every path a check's words select, each with its `/**` form and the two
+forms that match any path holding the word, and a make target's own name, then the spec's own.
+`delegation-merge.present.ir.json` moves with them. No emitter reads the ceiling, so no emitted byte or digest
+moves.

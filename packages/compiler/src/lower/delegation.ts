@@ -2,6 +2,7 @@ import {
   BUILTIN_PROTECTED_PATHS,
   type IrDelegationCeiling,
   type IrDelegationMerge,
+  judgePathsOf,
 } from "@crewhaus/ir";
 
 /** The ceiling's `max_days` when the spec names none. */
@@ -16,23 +17,8 @@ const DEFAULT_MAX_LINES = 800;
 /** The paths a delegated merge never touches: one list, shared with the control plane. */
 export { BUILTIN_PROTECTED_PATHS };
 
-/** A path glob as a protected path holds it: relative, plain, never climbing out. */
-const PATH_GLOB_RE = /^[A-Za-z0-9._*?{}[\],!@+=-][A-Za-z0-9._*?/{}[\],!@+=-]{0,199}$/;
-
-/**
- * The repository path an argv word names, or `undefined`: a word that is not an option and
- * holds a `/` or ends in a file extension (`scripts/ci.sh`, `test/unit.test.ts`, `Makefile`
- * is not one). A leading `./` is dropped. A check that names a file makes that file part of
- * how a change is judged, so a change to it waits for a person.
- */
-export function checkPathOf(word: string): string | undefined {
-  if (word.startsWith("-") || word.includes("=") || word.includes(":")) return undefined;
-  const plain = word.replace(/^(?:\.\/)+/, "");
-  if (plain === "" || plain.startsWith("/")) return undefined;
-  if (!plain.includes("/") && !/\.[A-Za-z0-9]{1,8}$/.test(plain)) return undefined;
-  if (plain.split("/").includes("..") || !PATH_GLOB_RE.test(plain)) return undefined;
-  return plain;
-}
+/** The repository path an argv word names: one definition, shared with the control plane. */
+export { checkPathOf } from "@crewhaus/ir";
 
 type RepositoryBlock = Readonly<
   Record<
@@ -76,11 +62,14 @@ function lowerMerge(
     ...bindings.map((b) => b?.pull_requests?.max_lines ?? DEFAULT_MAX_LINES),
   );
   const heldOutChecks = (merge.held_out_checks ?? []).map((argv) => [...argv]);
-  const named = [...bindings.flatMap((b) => b?.checks ?? []), ...heldOutChecks].flatMap((argv) =>
-    argv.map(checkPathOf).filter((p): p is string => p !== undefined),
-  );
+  // What judges a merge is protected: the files that define how each check runs, and every
+  // path a check names with everything below it. The control plane derives them again.
+  const judged = judgePathsOf({
+    checks: bindings.flatMap((b) => b?.checks ?? []),
+    heldOut: heldOutChecks,
+  }).paths;
   const protectedPaths = [
-    ...new Set([...BUILTIN_PROTECTED_PATHS, ...named, ...(merge.protected_paths ?? [])]),
+    ...new Set([...BUILTIN_PROTECTED_PATHS, ...judged, ...(merge.protected_paths ?? [])]),
   ];
   return {
     heldOutChecks,
@@ -96,9 +85,10 @@ function lowerMerge(
 /**
  * Lower `permissions.delegation` (#514): `{}` when the spec does not declare it, so a
  * spec without it lowers to the same IR, else `{delegation: {maxDays, merge?}}`. The merge
- * member reads the spec's `repositories` for its default limits and for the paths its
- * bindings' checks name. It lowers in the one place every shape's permissions lower; no
- * emitter reads it.
+ * member reads the spec's `repositories` for its default limits and for its bindings'
+ * checks: their protected paths are the built-ins, then every path that decides how a check
+ * judges a change (`judgePathsOf`), then the spec's own. It lowers in the one place every
+ * shape's permissions lower; no emitter reads it.
  */
 export function lowerDelegation(
   permissions:

@@ -246,6 +246,73 @@ describe("the merge member", () => {
     });
   });
 
+  const protectedOf = (yaml: string): readonly string[] =>
+    (permissionsOf(yaml)?.["delegation"] as { merge: { protectedPaths: string[] } }).merge
+      .protectedPaths;
+
+  test("a directory a held-out check names is protected in whole", () => {
+    const paths = protectedOf(
+      `${cli}${REPO(false)}${MERGE("      repositories: [app]\n      held_out_checks: [[bun, test, tests/holdout]]\n")}`,
+    );
+    expect(paths).toContain("tests/holdout");
+    expect(paths).toContain("tests/holdout/**");
+    // With a held-out check set, the runner configuration is protected too.
+    expect(paths).toContain("**/pyproject.toml");
+    expect(paths).toContain("Makefile");
+  });
+
+  test("binding checks alone protect the files that define how their program runs", () => {
+    // The binding runs `bun test test/unit.test.ts`; no held-out check is set.
+    const paths = protectedOf(`${cli}${REPO(false)}${MERGE("      repositories: [app]\n")}`);
+    expect(paths).toContain("package.json");
+    expect(paths).toContain("bunfig.toml");
+    expect(paths).toContain("test/unit.test.ts");
+    expect(paths).toContain("test/unit.test.ts/**");
+    expect(paths).not.toContain("**/pyproject.toml");
+  });
+
+  test("a held-out check run by a program Home does not know needs its definition files listed", () => {
+    const unknown = parses(
+      `${cli}${REPO(false)}${MERGE("      repositories: [app]\n      held_out_checks: [[mytool, check]]\n")}`,
+    );
+    expect(unknown).toContain("Home cannot tell which files define it");
+    expect(unknown).toContain("held_out_checks[0] runs mytool");
+    // The built-in paths alone name none of its files.
+    expect(
+      parses(
+        `${cli}${REPO(false)}${MERGE('      repositories: [app]\n      protected_paths: [".github/**"]\n      held_out_checks: [[mytool, check]]\n')}`,
+      ),
+    ).toContain("Home cannot tell which files define it");
+    expect(
+      parses(
+        `${cli}${REPO(false)}${MERGE("      repositories: [app]\n      protected_paths: [tools/mytool.toml]\n      held_out_checks: [[mytool, check]]\n")}`,
+      ),
+    ).toBe("");
+    const make = `${cli}${REPO(false)}${MERGE("      repositories: [app]\n      held_out_checks: [[make, test]]\n")}`;
+    expect(parses(make)).toBe("");
+    expect(protectedOf(make)).toContain("Makefile");
+  });
+
+  test("every spelling of a held-out check's program and words is protected", () => {
+    const python = protectedOf(
+      `${cli}${REPO(false)}${MERGE("      repositories: [app]\n      held_out_checks: [[python3.11, -m, pytest]]\n")}`,
+    );
+    expect(python).toContain("pytest.py");
+    expect(python).toContain("pytest/**");
+    expect(python).toContain("*.py");
+    const filter = protectedOf(
+      `${cli}${REPO(false)}${MERGE("      repositories: [app]\n      held_out_checks: [[bun, test, tests/holdout/]]\n")}`,
+    );
+    expect(filter).toContain("tests/holdout/**");
+    expect(filter).toContain("**/*tests/holdout*/**");
+    // A program named without a path is looked up on the search path: Home cannot tell it.
+    expect(
+      parses(
+        `${cli}${REPO(false)}${MERGE("      repositories: [app]\n      held_out_checks: [[holdout.sh]]\n")}`,
+      ),
+    ).toContain("Home cannot tell which files define it");
+  });
+
   test("a merge member moves no emitted byte", () => {
     const base = `${cli}${REPO(false)}permissions:\n  rules: []\n  delegation:\n    max_days: 20\n`;
     const withMerge = `${cli}${REPO(false)}permissions:\n  rules: []\n  delegation:\n    max_days: 20\n    merge:\n      repositories: [app]\n      held_out_checks: [[bun, test]]\n`;

@@ -1060,6 +1060,18 @@ these on: they reach every harness that uses what each one names.
   daemon's follower. `queueFor` (or `--queue-for`, up to `7d`) sets another
   limit.
 
+- **A delegated merge never changes what judges it.** With
+  `permissions.delegation.merge` set, a pull request waits for a person when it
+  changes a file or directory a check's words select (in any spelling its
+  runner accepts, including a filter such as `bun test tests/holdout`), the
+  files that define how a check runs (such as `package.json`, a lockfile,
+  `bunfig.toml`, `tsconfig.json`, `pyproject.toml` or a `Makefile`) and the
+  scripts and files they name, a top-level module Python would import ahead
+  of its own, a symbolic link, or a protected path in any spelling a
+  case-insensitive file system opens as the same file. Held-out checks run in a fresh copy of the
+  merge result of their own. A held-out check run by a program Home does not
+  know needs the files that define it listed in `protected_paths`.
+
 ## [0.8.3] - 2026-11-15
 
 A Cloudflare Worker built with `crewhaus compile --emit-as cf-worker` answers
