@@ -96,6 +96,8 @@ export type ApprovalFact = {
   readonly classAllows?: true;
   /** The agreement's policy revision, stamped at park only under an agreement. */
   readonly agreementRevision?: string;
+  /** When, and to whom, it is escalated if it still waits; stamped at park under an agreement. */
+  readonly escalation?: { readonly at: string; readonly toClass: DecisionClass };
 };
 
 /** One `dec_` decision, its newest row. */
@@ -245,8 +247,18 @@ export type GroupDraft = {
   readonly note?: string;
 };
 
-/** An item with the time its newest evidence was seen, for ordering. */
-export type Drafted = { readonly item: AttentionItem; readonly latestAt: number };
+/**
+ * An item with the time its newest evidence was seen, for ordering, and what the delivery
+ * planner reads beside it: how soon a person hears of it (`urgency`, from its producer) and
+ * when, and to whom, a waiting request is escalated (`escalation`, from its record). Neither
+ * is served on the item.
+ */
+export type Drafted = {
+  readonly item: AttentionItem;
+  readonly latestAt: number;
+  readonly urgency?: "immediate" | "digest";
+  readonly escalation?: { readonly at: string; readonly toClass: DecisionClass };
+};
 
 /** A decision as metrics count it. */
 export type MetricDecision = {

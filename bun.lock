@@ -364,10 +364,12 @@
         "@crewhaus/permission-engine": "workspace:*",
         "@crewhaus/preflight": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
+        "@crewhaus/tool-notify": "workspace:*",
         "@crewhaus/tool-safety": "workspace:*",
       },
       "devDependencies": {
         "@crewhaus/checkpoint-store": "workspace:*",
+        "service-fakes": "workspace:*",
       },
     },
     "packages/audit-encryption": {

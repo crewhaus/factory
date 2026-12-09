@@ -1,0 +1,723 @@
+/**
+ * Who is told what, and where, now: the delivery planner. Pure: no clock (`now` is an
+ * argument), no reads, no writes. It is handed the people who may be told, Home's rules,
+ * each person's own record, each harness's items folded once with no viewer, the legacy
+ * signals and which sinks can carry anything this tick; it answers the notices due, the
+ * ones quiet hours hold, and why the rest are not sent.
+ *
+ * In order, per person and item:
+ * 1. Only a person who may read every harness an item is about hears of it.
+ * 2. Why: `decision` (a request their class can decide, under the `approval-parked` rule),
+ *    `assigned` (they are its assignee), `escalated` (a request waiting past its
+ *    escalation time, to a person who holds the class it escalates to), `urgent` (a
+ *    producer's immediate item, to a person who may decide in that harness), `signal` (a
+ *    rule kind, under its rule) and the daily `digest`. One notice per item per person: the
+ *    strongest reason. `assigned`, `escalated` and `urgent` always go (in Home, and to the
+ *    person's own sinks), whatever a rule or a group mute says.
+ * 3. A closed item, one put off, and one the person hid from themselves until a later time,
+ *    are not told.
+ * 4. Quiet hours (Home's window, and the person's own) hold this computer, email and Slack,
+ *    never Home's own list, unless the person lets urgent items through.
+ * 5. Home's webhook is planned once, for member `home`, from Home's rules and Home's quiet
+ *    hours and mutes alone.
+ *
+ * Every word a notice carries is a closed template: a kind, a harness name, counts, ids
+ * and a reason. Never an item's title, a tool's input, a question, a thread, a person's
+ * name or an address.
+ */
+import type { AttentionItem, DecisionClass } from "@crewhaus/control-contract";
+import { buildDigest, digestToText } from "@crewhaus/tool-notify/digest";
+import { quietDecision } from "@crewhaus/tool-notify/quiet";
+import { groupAcross } from "../groups";
+import { msOf } from "../items";
+import { currentFor, hiddenNow, idOfItem, overlaidGroup } from "../overlays";
+import type { Drafted, HarnessAttention } from "../types";
+import {
+  type HarnessSignal,
+  KIND_LABELS,
+  type NotificationKind,
+  STATE_KEYED_KINDS,
+  deriveEvents,
+  inQuietHours,
+  isNotificationKind,
+  quietHoursEnd,
+} from "./legacy";
+import {
+  ALWAYS_TOLD,
+  HOME_MEMBER,
+  type HomeNotifications,
+  type MemberRecord,
+  type NoticeReason,
+  type NoticeSink,
+  URGENT_REASONS,
+  noticeIdOf,
+} from "./records";
+
+/** A person who may be told, with what Home's access records say they may do. */
+export type PlanRecipient = {
+  /** A `prn_` id, or `owner` when Home has no access records. */
+  readonly id: string;
+  /** Home's owner: the one person this computer's notifications reach. */
+  readonly owner: boolean;
+  /** Whether they hold `permission` on `harness`. */
+  may(permission: string, harness: string): boolean;
+  /** Whether they may decide at `requiredClass` on `harness`. */
+  decides(harness: string, requiredClass: DecisionClass): boolean;
+  /** Who they are in `harness`'s own records, as its overlays name them. */
+  actorOn(harness: string): string | undefined;
+};
+
+export type PlanHarness = {
+  readonly id: string;
+  /** The name the words show: the harness's slug, or its spec's name. */
+  readonly slug: string;
+  readonly groups: readonly string[];
+};
+
+/** Which sinks can carry a notice this tick. In Home's own list always can. */
+export type SinkReach = {
+  readonly os: boolean;
+  readonly webhook: boolean;
+  readonly email: boolean;
+  readonly slack: boolean;
+};
+
+export type PlanInput = {
+  readonly now: number;
+  readonly home: HomeNotifications;
+  readonly recipients: readonly PlanRecipient[];
+  /** Each recipient's own record, by id; absent means Home's rules as they are. */
+  readonly records: ReadonlyMap<string, MemberRecord>;
+  readonly harnesses: readonly PlanHarness[];
+  /** Each harness's items, folded with no viewer. */
+  readonly attention: readonly HarnessAttention[];
+  readonly signals: readonly HarnessSignal[];
+  readonly reach: SinkReach;
+};
+
+/** The daily summary's content: counts, refs and words, no item text. */
+export type DigestContent = {
+  readonly date: string;
+  readonly waiting: number;
+  readonly byBand: Readonly<Record<string, number>>;
+  readonly oldest: Readonly<Record<string, readonly string[]>>;
+  readonly resolved: number;
+  readonly mergeReady: number;
+  readonly text: string;
+};
+
+export type PlannedNotice = {
+  readonly notice: string;
+  readonly reason: NoticeReason;
+  /** What the notice is deduplicated on, beside its reason, member and sink. */
+  readonly key: string;
+  readonly member: string;
+  readonly sink: NoticeSink;
+  /** An item's kind, a rule kind, `digest` or `test`. */
+  readonly kind: string;
+  readonly harness?: string;
+  readonly harnesses?: readonly string[];
+  /** An `att_` id, a `run_` id, a legacy ref, or a date. */
+  readonly ref: string;
+  readonly evidenceRev?: string;
+  /** The harness name the words show, when it is about one. */
+  readonly slug: string | null;
+  /** The closed words: kind, harness name and counts. */
+  readonly label: string;
+  /** A condition deduplicated while it holds: its key. */
+  readonly stateKey?: string;
+  readonly digest?: DigestContent;
+};
+
+export type HeldNotice = PlannedNotice & {
+  /** When quiet hours end, if they can say. */
+  readonly nextAllowed?: string;
+};
+
+export type SuppressedReason = "rule-off" | "group-muted" | "harness-off" | "sink-unavailable";
+
+export type SuppressedNotice = {
+  readonly member: string;
+  readonly kind: string;
+  readonly key: string;
+  readonly harness: string | null;
+  readonly reason: SuppressedReason;
+};
+
+export type Plan = {
+  readonly notices: readonly PlannedNotice[];
+  readonly held: readonly HeldNotice[];
+  readonly suppressed: readonly SuppressedNotice[];
+  /** The keys of every condition that holds this tick. */
+  readonly stateKeys: readonly string[];
+};
+
+const OPEN_STATES: ReadonlySet<string> = new Set(["open", "assigned", "deferred"]);
+const REASON_RANK: Readonly<Record<string, number>> = {
+  escalated: 0,
+  assigned: 1,
+  urgent: 2,
+  decision: 3,
+};
+const DAY_MS = 86_400_000;
+
+/** The harnesses an item is about. */
+export function harnessesOfItem(item: Pick<AttentionItem, "harness" | "harnesses">): string[] {
+  return item.harnesses !== undefined
+    ? [...item.harnesses]
+    : item.harness !== undefined
+      ? [item.harness]
+      : [];
+}
+
+/** The closed words a notice is shown with. Pure. */
+export function noticeLabel(input: {
+  readonly reason: NoticeReason;
+  readonly kind: string;
+  readonly slug: string | null;
+  readonly member?: string;
+  readonly waiting?: number;
+}): string {
+  const on = input.slug !== null ? `${input.slug}: ` : "";
+  switch (input.reason) {
+    case "decision":
+      return input.member === HOME_MEMBER
+        ? `${on}a decision is waiting`
+        : `${on}a decision is waiting for you`;
+    case "assigned":
+      return `${on}an item was assigned to you`;
+    case "escalated":
+      return `${on}a waiting decision was escalated to you`;
+    case "urgent":
+      return `${on}an item needs you now`;
+    case "signal":
+      return `${on}${isNotificationKind(input.kind) ? KIND_LABELS[input.kind] : "something changed"}`;
+    case "digest":
+      return `Your daily summary: ${input.waiting ?? 0} waiting`;
+    case "test":
+      return "A test notification from Home";
+  }
+}
+
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+/** The local date (`YYYY-MM-DD`) and time (`HH:MM`) of `now` in `timezone`. */
+export function localDateTime(
+  now: number,
+  timezone: string,
+): { readonly date: string; readonly time: string } {
+  let format = formatters.get(timezone);
+  if (format === undefined) {
+    format = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    formatters.set(timezone, format);
+  }
+  const parts = Object.fromEntries(
+    format.formatToParts(new Date(now)).map((p) => [p.type, p.value]),
+  );
+  return {
+    date: `${parts["year"]}-${parts["month"]}-${parts["day"]}`,
+    time: `${parts["hour"]}:${parts["minute"]}`,
+  };
+}
+
+type Quiet = { readonly quiet: boolean; readonly nextAllowed?: number };
+
+/** Whether a person's outside sinks are held now: Home's window, or their own. */
+function quietFor(home: HomeNotifications, record: MemberRecord | undefined, now: number): Quiet {
+  const ends: number[] = [];
+  let quiet = false;
+  if (inQuietHours(home.quietHours, now)) {
+    quiet = true;
+    const end = quietHoursEnd(home.quietHours, now);
+    if (end !== undefined) ends.push(end);
+  }
+  if (record?.quiet !== undefined && record.quiet !== null) {
+    const decision = quietDecision(record.quiet, now);
+    if (!("error" in decision) && !decision.allowed) {
+      quiet = true;
+      const next = msOf(decision.nextAllowed);
+      if (next !== undefined) ends.push(next);
+    }
+  }
+  return quiet
+    ? { quiet, ...(ends.length > 0 ? { nextAllowed: Math.max(...ends) } : {}) }
+    : { quiet };
+}
+
+type Effective = {
+  readonly enabled: boolean;
+  readonly sinks: readonly NoticeSink[];
+  readonly muted: ReadonlySet<string>;
+};
+
+/** A person's own sinks, beside Home's list. */
+function personalSinks(r: PlanRecipient, record: MemberRecord | undefined): NoticeSink[] {
+  const out: NoticeSink[] = [];
+  if (r.owner && record?.sinks?.os === true) out.push("os");
+  if (typeof record?.sinks?.email === "string") out.push("email");
+  if (record?.sinks?.slack === true) out.push("slack");
+  return out;
+}
+
+/** Home's rule for a kind with the person's record on top. */
+function effectiveRule(
+  home: HomeNotifications,
+  kind: NotificationKind,
+  r: PlanRecipient,
+  record: MemberRecord | undefined,
+): Effective {
+  const rule = home.rules.find((x) => x.kind === kind);
+  const override = record?.rules?.find((x) => x.kind === kind)?.enabled;
+  const enabled = override ?? rule?.enabled ?? false;
+  const sinks = new Set<NoticeSink>();
+  for (const sink of rule?.sinks ?? []) {
+    if (sink === "in-app") sinks.add("in-app");
+    if (sink === "os" && r.owner) sinks.add("os");
+  }
+  for (const sink of personalSinks(r, record)) sinks.add(sink);
+  if (sinks.size === 0 || !sinks.has("in-app")) sinks.add("in-app");
+  return {
+    enabled,
+    sinks: [...sinks],
+    muted: new Set([
+      ...home.mutedGroups,
+      ...(rule?.mutedGroups ?? []),
+      ...(record?.mutedGroups ?? []),
+    ]),
+  };
+}
+
+/** How a person hears about these harnesses: the most they asked to hear of any of them. */
+function choiceFor(
+  record: MemberRecord | undefined,
+  harnesses: readonly string[],
+): "all" | "digest" | "off" {
+  if (record?.harnesses === undefined || harnesses.length === 0) return "all";
+  const choices = harnesses.map((h) => record.harnesses?.[h] ?? "all");
+  return choices.includes("all") ? "all" : choices.includes("digest") ? "digest" : "off";
+}
+
+type Candidate = {
+  readonly reason: NoticeReason;
+  readonly key: string;
+  readonly kind: string;
+  readonly harnesses: readonly string[];
+  readonly ref: string;
+  readonly evidenceRev?: string;
+  readonly groups: readonly string[];
+  readonly slug: string | null;
+  readonly stateKey?: string;
+  /** The rule it is under, for a reason a rule governs. */
+  readonly rule?: NotificationKind;
+  readonly digest?: DigestContent;
+};
+
+/** Plan this tick. Pure. */
+export function planNotices(input: PlanInput): Plan {
+  const { now, home } = input;
+  const harnessById = new Map(input.harnesses.map((h) => [h.id, h]));
+  const attentionById = new Map(input.attention.map((a) => [a.harness, a]));
+  const notices: PlannedNotice[] = [];
+  const held: HeldNotice[] = [];
+  const suppressed: SuppressedNotice[] = [];
+
+  const slugOf = (harnesses: readonly string[]): string | null => {
+    const names = harnesses.map((h) => harnessById.get(h)?.slug ?? h);
+    if (names.length === 0) return null;
+    return names.length === 1 ? (names[0] as string) : `${names[0]} and ${names.length - 1} more`;
+  };
+  const groupsOf = (harnesses: readonly string[]): string[] => [
+    ...new Set(harnesses.flatMap((h) => harnessById.get(h)?.groups ?? [])),
+  ];
+
+  // A group is folded over the harnesses a person may read, so it names and counts only
+  // those: one fold per set of harnesses, shared by everyone who reads that set.
+  const folds = new Map<string, Drafted[]>();
+  const draftedOver = (ids: readonly string[]): Drafted[] => {
+    const key = ids.join(",");
+    const known = folds.get(key);
+    if (known !== undefined) return known;
+    const set = new Set(ids);
+    const part = input.attention.filter((a) => set.has(a.harness));
+    const drafted = [
+      ...part.flatMap((a) => a.items),
+      ...groupAcross(part, now).map((d) => overlaidGroup(d, part, now)),
+    ];
+    folds.set(key, drafted);
+    return drafted;
+  };
+  const openOf = (drafted: readonly Drafted[]): Drafted[] =>
+    drafted.filter(({ item }) => OPEN_STATES.has(item.state) && !hiddenNow(item));
+
+  /** Until when `r` hid this item from themselves in every harness it is about. */
+  const snoozedFor = (item: AttentionItem, r: PlanRecipient): boolean => {
+    const id = idOfItem(item);
+    const harnesses = harnessesOfItem(item);
+    return (
+      harnesses.length > 0 &&
+      harnesses.every((h) => {
+        const overlay = attentionById.get(h)?.overlays[id];
+        if (!currentFor(item, overlay)) return false;
+        const actor = r.actorOn(h);
+        const until = actor === undefined ? undefined : overlay.snoozes?.[actor];
+        return (msOf(until) ?? 0) > now;
+      })
+    );
+  };
+
+  const emit = (
+    r: { readonly id: string },
+    candidate: Candidate,
+    sinks: readonly NoticeSink[],
+    quiet: Quiet,
+    letThrough: boolean,
+  ): void => {
+    for (const sink of sinks) {
+      const reachable = sink === "in-app" || input.reach[sink];
+      if (!reachable) {
+        suppressed.push({
+          member: r.id,
+          kind: candidate.kind,
+          key: candidate.key,
+          harness: candidate.harnesses[0] ?? null,
+          reason: "sink-unavailable",
+        });
+        continue;
+      }
+      const notice: PlannedNotice = {
+        notice: noticeIdOf(candidate.reason, candidate.key, r.id, sink),
+        reason: candidate.reason,
+        key: candidate.key,
+        member: r.id,
+        sink,
+        kind: candidate.kind,
+        ...(candidate.harnesses.length === 1
+          ? { harness: candidate.harnesses[0] as string }
+          : candidate.harnesses.length > 1
+            ? { harnesses: [...candidate.harnesses] }
+            : {}),
+        ref: candidate.ref,
+        ...(candidate.evidenceRev !== undefined ? { evidenceRev: candidate.evidenceRev } : {}),
+        slug: candidate.slug,
+        label: noticeLabel({
+          reason: candidate.reason,
+          kind: candidate.kind,
+          slug: candidate.slug,
+          member: r.id,
+          ...(candidate.digest !== undefined ? { waiting: candidate.digest.waiting } : {}),
+        }),
+        ...(candidate.stateKey !== undefined ? { stateKey: candidate.stateKey } : {}),
+        ...(candidate.digest !== undefined ? { digest: candidate.digest } : {}),
+      };
+      const holdable = sink !== "in-app";
+      if (holdable && quiet.quiet && !letThrough) {
+        held.push({
+          ...notice,
+          ...(quiet.nextAllowed !== undefined
+            ? { nextAllowed: new Date(quiet.nextAllowed).toISOString() }
+            : {}),
+        });
+        continue;
+      }
+      notices.push(notice);
+    }
+  };
+
+  const itemCandidate = (d: Drafted, reason: NoticeReason): Candidate => {
+    const { item } = d;
+    const harnesses = harnessesOfItem(item);
+    const escalated = reason === "escalated" && d.escalation !== undefined;
+    return {
+      reason,
+      key: `${idOfItem(item)}|${item.evidenceRev}${escalated ? `|${d.escalation?.at}` : ""}`,
+      kind: item.kind,
+      harnesses,
+      ref: idOfItem(item),
+      evidenceRev: item.evidenceRev,
+      groups: groupsOf(harnesses),
+      slug: slugOf(harnesses),
+      ...(reason === "decision" ? { rule: "approval-parked" as const } : {}),
+    };
+  };
+
+  const events = deriveEvents(input.signals);
+  const stateKeys = events.filter((e) => STATE_KEYED_KINDS.has(e.kind)).map((e) => e.key);
+
+  // ---- each person ----
+  for (const r of input.recipients) {
+    const record = input.records.get(r.id);
+    const quiet = quietFor(home, record, now);
+    const letUrgent = record?.letUrgentThrough === true;
+    const drafted = draftedOver(
+      input.attention.map((a) => a.harness).filter((h) => r.may("h.read", h)),
+    );
+
+    for (const d of openOf(drafted)) {
+      const { item } = d;
+      const harnesses = harnessesOfItem(item);
+      if (harnesses.length === 0 || !harnesses.every((h) => r.may("h.read", h))) continue;
+      if (snoozedFor(item, r)) continue;
+      const first = harnesses[0] as string;
+      const reasons: NoticeReason[] = [];
+      const assignee = item.assignee;
+      if (
+        assignee !== undefined &&
+        (assignee === r.id || harnesses.some((h) => r.actorOn(h) === assignee))
+      ) {
+        reasons.push("assigned");
+      }
+      if (
+        d.escalation !== undefined &&
+        item.band === "decide" &&
+        now >= (msOf(d.escalation.at) ?? Number.POSITIVE_INFINITY) &&
+        r.decides(first, d.escalation.toClass)
+      ) {
+        reasons.push("escalated");
+      }
+      if (d.urgency === "immediate" && harnesses.every((h) => r.may("h.decision.resolve", h))) {
+        reasons.push("urgent");
+      }
+      if (
+        item.band === "decide" &&
+        r.may("h.decision.resolve", first) &&
+        r.decides(first, item.requiredClass)
+      ) {
+        reasons.push("decision");
+      }
+      const reason = reasons.sort((a, b) => (REASON_RANK[a] ?? 9) - (REASON_RANK[b] ?? 9))[0];
+      if (reason === undefined) continue;
+      const candidate = itemCandidate(d, reason);
+      const choice = choiceFor(record, harnesses);
+      // A harness turned off is off for every reason; one kept for the summary still
+      // tells what is always told.
+      if (choice !== "off" && ALWAYS_TOLD.has(reason)) {
+        emit(r, candidate, ["in-app", ...personalSinks(r, record)], quiet, letUrgent);
+        continue;
+      }
+      if (choice !== "all") {
+        suppressed.push({
+          member: r.id,
+          kind: item.kind,
+          key: candidate.key,
+          harness: first,
+          reason: "harness-off",
+        });
+        continue;
+      }
+      const rule = effectiveRule(home, "approval-parked", r, record);
+      if (!rule.enabled) {
+        suppressed.push({
+          member: r.id,
+          kind: item.kind,
+          key: candidate.key,
+          harness: first,
+          reason: "rule-off",
+        });
+        continue;
+      }
+      if (candidate.groups.some((g) => rule.muted.has(g))) {
+        suppressed.push({
+          member: r.id,
+          kind: item.kind,
+          key: candidate.key,
+          harness: first,
+          reason: "group-muted",
+        });
+        continue;
+      }
+      emit(r, candidate, rule.sinks, quiet, letUrgent && URGENT_REASONS.has(reason));
+    }
+
+    for (const e of events) {
+      if (!r.may("h.read", e.harnessId)) continue;
+      const candidate: Candidate = {
+        reason: "signal",
+        key: e.key,
+        kind: e.kind,
+        harnesses: [e.harnessId],
+        ref: e.ref ?? e.harnessId,
+        groups: e.groups,
+        slug: harnessById.get(e.harnessId)?.slug ?? e.specName,
+        ...(STATE_KEYED_KINDS.has(e.kind) ? { stateKey: e.key } : {}),
+        rule: e.kind,
+      };
+      if (choiceFor(record, [e.harnessId]) !== "all") {
+        suppressed.push({
+          member: r.id,
+          kind: e.kind,
+          key: e.key,
+          harness: e.harnessId,
+          reason: "harness-off",
+        });
+        continue;
+      }
+      const rule = effectiveRule(home, e.kind, r, record);
+      if (!rule.enabled) {
+        suppressed.push({
+          member: r.id,
+          kind: e.kind,
+          key: e.key,
+          harness: e.harnessId,
+          reason: "rule-off",
+        });
+        continue;
+      }
+      if (e.groups.some((g) => rule.muted.has(g))) {
+        suppressed.push({
+          member: r.id,
+          kind: e.kind,
+          key: e.key,
+          harness: e.harnessId,
+          reason: "group-muted",
+        });
+        continue;
+      }
+      emit(r, candidate, rule.sinks, quiet, false);
+    }
+
+    const digest = record?.digest;
+    if (digest !== undefined && digest !== null) {
+      const local = localDateTime(now, digest.timezone);
+      if (local.time >= digest.at) {
+        const content = digestFor(r, record, drafted, input, local.date, now, snoozedFor);
+        if (content.waiting > 0 || content.resolved > 0) {
+          const candidate: Candidate = {
+            reason: "digest",
+            key: local.date,
+            kind: "digest",
+            harnesses: [],
+            ref: local.date,
+            groups: [],
+            slug: null,
+            digest: content,
+          };
+          emit(
+            r,
+            candidate,
+            ["in-app", ...personalSinks(r, record).filter((s) => s !== "os")],
+            quiet,
+            false,
+          );
+        }
+      }
+    }
+  }
+
+  // ---- Home's webhook ----
+  const homeQuiet: Quiet = inQuietHours(home.quietHours, now)
+    ? (() => {
+        const end = quietHoursEnd(home.quietHours, now);
+        return { quiet: true, ...(end !== undefined ? { nextAllowed: end } : {}) };
+      })()
+    : { quiet: false };
+  const homeRule = (kind: NotificationKind) => home.rules.find((x) => x.kind === kind);
+  const homeMuted = (kind: NotificationKind, groups: readonly string[]) =>
+    groups.some(
+      (g) => home.mutedGroups.includes(g) || (homeRule(kind)?.mutedGroups ?? []).includes(g),
+    );
+  const webhookOn = (kind: NotificationKind) =>
+    homeRule(kind)?.enabled === true && (homeRule(kind)?.sinks ?? []).includes("webhook");
+  const homeMember = { id: HOME_MEMBER };
+  if (webhookOn("approval-parked")) {
+    for (const d of openOf(draftedOver(input.attention.map((a) => a.harness)))) {
+      if (d.item.band !== "decide") continue;
+      const candidate = itemCandidate(d, "decision");
+      if (homeMuted("approval-parked", candidate.groups)) continue;
+      emit(homeMember, candidate, ["webhook"], homeQuiet, false);
+    }
+  }
+  for (const e of events) {
+    if (!webhookOn(e.kind) || homeMuted(e.kind, e.groups)) continue;
+    emit(
+      homeMember,
+      {
+        reason: "signal",
+        key: e.key,
+        kind: e.kind,
+        harnesses: [e.harnessId],
+        ref: e.ref ?? e.harnessId,
+        groups: e.groups,
+        slug: harnessById.get(e.harnessId)?.slug ?? e.specName,
+        ...(STATE_KEYED_KINDS.has(e.kind) ? { stateKey: e.key } : {}),
+      },
+      ["webhook"],
+      homeQuiet,
+      false,
+    );
+  }
+
+  return { notices, held, suppressed, stateKeys };
+}
+
+/** A person's daily summary: what waits for them, by band and harness, and what closed. */
+function digestFor(
+  r: PlanRecipient,
+  record: MemberRecord | undefined,
+  drafted: readonly Drafted[],
+  input: PlanInput,
+  date: string,
+  now: number,
+  snoozedFor: (item: AttentionItem, r: PlanRecipient) => boolean,
+): DigestContent {
+  const slugOf = new Map(input.harnesses.map((h) => [h.id, h.slug]));
+  const readable = drafted.filter(({ item }) => {
+    const harnesses = harnessesOfItem(item);
+    return (
+      harnesses.length > 0 &&
+      harnesses.every((h) => r.may("h.read", h)) &&
+      choiceFor(record, harnesses) !== "off"
+    );
+  });
+  const waiting = readable.filter(
+    ({ item }) => OPEN_STATES.has(item.state) && !hiddenNow(item) && !snoozedFor(item, r),
+  );
+  const since = now - DAY_MS;
+  const resolved = readable.filter(
+    ({ item }) => item.state === "resolved" && (msOf(item.resolution?.at) ?? 0) >= since,
+  ).length;
+  const byBand: Record<string, number> = {};
+  const oldest: Record<string, string[]> = {};
+  for (const { item } of [...waiting].sort(
+    (a, b) => (msOf(a.item.since) ?? 0) - (msOf(b.item.since) ?? 0),
+  )) {
+    byBand[item.band] = (byBand[item.band] ?? 0) + 1;
+    const refs = oldest[item.band] ?? [];
+    if (refs.length < 3) refs.push(idOfItem(item));
+    oldest[item.band] = refs;
+  }
+  const mergeReady = waiting.filter(({ item }) => item.kind === "merge-ready").length;
+  const digest = buildDigest(
+    waiting.map(({ item }) => {
+      const first = harnessesOfItem(item)[0] ?? "";
+      return { key: `${item.band} in ${slugOf.get(first) ?? first}` };
+    }),
+    { maxGroups: 12, sort: "key" },
+  );
+  const lines = [
+    digestToText(digest, `Your CrewHaus summary for ${date}`),
+    ...Object.entries(oldest).map(
+      ([band, refs]) => `Oldest waiting to ${band}: ${refs.join(", ")}`,
+    ),
+    `Resolved since your last summary: ${resolved}`,
+    ...(mergeReady > 0
+      ? [`${mergeReady} pull request${mergeReady === 1 ? "" : "s"} ready for review`]
+      : []),
+  ];
+  return {
+    date,
+    waiting: waiting.length,
+    byBand,
+    oldest,
+    resolved,
+    mergeReady,
+    text: lines.join("\n"),
+  };
+}
