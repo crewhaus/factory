@@ -98,9 +98,15 @@ import {
   statSync,
   writeSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { AREA_MODULES } from "@crewhaus/control-contract";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import {
+  AREA_MODULES,
+  CANONICAL_RUN_ID_RE,
+  EXECUTION_RUN_ID_RE,
+  SESSION_ID_PATTERN,
+} from "@crewhaus/control-contract";
 import { SECURITY_SETTINGS_PATHS } from "@crewhaus/control-service";
+import { currentRequestAccess } from "./access";
 import { MAX_TEXT_BYTES } from "./constants";
 import { realOr, realThroughLinks } from "./harness-paths";
 import { HttpError } from "./http";
@@ -108,7 +114,15 @@ import { replacePrivateKeyBlocks } from "./linear-mask";
 import type { M3Context, M3Handler } from "./m3";
 import { requirePermission, requireTypedConfirm } from "./m3";
 import { type TextScrubber, maskDeep, maskKeyedText } from "./mask";
+import { executionShown, runShownOf, sessionWithheld } from "./people-marks";
 import { spawnEnvScrubber } from "./runs";
+import {
+  peopleTouchedIn,
+  peopleWithheld,
+  peopleWithheldMessage,
+  reachableSessionRoot,
+  sessionOfFile,
+} from "./sessions";
 
 /** The closed set of named stores the inspector browses. Anything outside it
  *  falls to the generic raw browser (which applies the same exclusions). */
@@ -1477,6 +1491,80 @@ function modelledStoreFor(segments: readonly string[]): InspectStore | null {
   return null;
 }
 
+/** A name that is an id of `pattern`'s shape, or begins with one and a dot, in any case. */
+function namedFor(pattern: string): RegExp {
+  return new RegExp(`^(${pattern})(?:\\.|$)`, "i");
+}
+
+/** A name that is a session's, or begins with a session's id and a dot (any case). */
+const SESSION_NAME_RE = namedFor(SESSION_ID_PATTERN);
+
+/** A name that is a canonical run's, or begins with its id and a dot (any case). */
+const RUN_NAME_RE = namedFor(CANONICAL_RUN_ID_RE.source.slice(1, -1));
+
+/** A name that is a supervisor execution's, or begins with its id and a dot (any case). */
+const EXECUTION_NAME_RE = namedFor(EXECUTION_RUN_ID_RE.source.slice(1, -1));
+
+/** The ids one kind of name carries among the segments, lower-cased. */
+function idsNamed(re: RegExp, segments: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (const segment of segments) {
+    const match = re.exec(segment);
+    if (match?.[1] !== undefined) out.add(match[1].toLowerCase());
+  }
+  return out;
+}
+
+/**
+ * Refuse a file named for a session, a run or a supervisor execution (its own name or a
+ * folder it sits in, as asked for and as it really is once every link is followed, in any
+ * case) when that session, run or execution read a person's records and they are not
+ * released to this caller: the same check the session and run routes make.
+ */
+function refuseWithheldRecords(ctx: M3Context, segments: readonly string[], path: string): void {
+  if (ctx.entry === null || ctx.harnessDir === null) return;
+  const real = realThroughLinks(path);
+  const names = [...segments, ...(segmentsUnder(ctx.harnessDir, real) ?? [basename(real)])];
+  const deps = { hangarRoot: ctx.hangarRoot ?? "", now: ctx.now };
+  const access = currentRequestAccess();
+  const harness = ctx.entry.id;
+  const dir = ctx.harnessDir;
+  const refused = (what: string): HttpError =>
+    new HttpError(403, `This ${what} read a person's records, and they are not released to you.`, {
+      code: "forbidden",
+      reason: "people_withheld",
+      hidden: ["people"],
+    });
+  for (const session of idsNamed(SESSION_NAME_RE, names)) {
+    if (sessionWithheld(deps, access, harness, dir, session)) throw refused("conversation");
+  }
+  const runs = idsNamed(RUN_NAME_RE, names);
+  if (runs.size > 0) {
+    const shown = runShownOf(deps, access, harness, dir);
+    for (const run of runs) if (!shown(run)) throw refused("run");
+  }
+  for (const execution of idsNamed(EXECUTION_NAME_RE, names)) {
+    if (!executionShown(deps, access, harness, dir, execution).prose) throw refused("run");
+  }
+}
+
+/**
+ * Refuse a session file of a conversation that used private profile notes (or of any
+ * conversation, when that can't be told) with 403 `people_withheld`, as the sessions
+ * routes do.
+ */
+function refusePeopleWithheld(ctx: M3Context, path: string): void {
+  if (ctx.harnessDir === null) return;
+  const session = sessionOfFile(ctx.harnessDir, realOr(path));
+  if (session === undefined) return;
+  const reach = reachableSessionRoot(ctx.harnessDir);
+  if (!reach.reachable) return;
+  const touched = peopleTouchedIn(ctx.harnessDir, reach.root);
+  if (peopleWithheld(touched, session)) {
+    throw new HttpError(403, peopleWithheldMessage(touched), { reason: "people_withheld" });
+  }
+}
+
 /**
  * `GET /api/h/:id/inspect/raw` — the generic raw browser.
  *
@@ -1537,6 +1625,7 @@ export const inspectRaw: M3Handler = (ctx) => {
   }
   // The place it resolves to is checked too: a link to an excluded file is that file.
   refuseExcluded(ctx, segments, path);
+  refusePeopleWithheld(ctx, path);
   const stat = statOr(path);
   if (stat === undefined) {
     return {
@@ -1579,6 +1668,7 @@ export const inspectRaw: M3Handler = (ctx) => {
       truncated,
     };
   }
+  refuseWithheldRecords(ctx, segments, path);
   const { body, identity } = readInspected(ctx, segments, path);
   return {
     present: true,

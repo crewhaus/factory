@@ -398,7 +398,7 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     ["approvals[].surface", "string"],
     ["approvals[].createdAt", "string"],
     ["approvals[].status", "string"],
-    ["approvals[].decidedBy", "string|null"],
+    ["approvals[].decidedBy", "string|null"], // the scoped label, or "a person"
     ["approvals[].parkedRun.harnessId", "string"],
     ["approvals[].parkedRun.runId", "string"],
     ["approvals[].parkedRun.sessionId", "string"],
@@ -546,14 +546,24 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     ["quietHours.utcOffsetMinutes", "number"],
     ["mutedGroups", "array"],
     ["webhookUrl", "string|null"],
+    ["webhookSet", "boolean"],
+    ["sinkAvailability", "array"],
+    ["sinkAvailability[].sink", "string"],
+    ["sinkAvailability[].available", "boolean"],
+    ["sinkAvailability[].reason", "string|null"],
     ["delivered", "array"],
     ["suppressed", "array"],
     ["inApp", "array"],
     ["badge", "number"],
+    ["inAppTruncated", "boolean"],
+    ["mine", "object"],
+    ["you.manage", "boolean"],
+    ["you.owner", "boolean"],
     ["service.present", "boolean"],
     ["service.state", "string"],
     ["service.note", "string"],
     ["service.verb", "string|null"],
+    ["cliTwin", "string"],
   ],
   // views/settings.js readOnlyCard + app.js banner
   readOnly: [
@@ -2589,6 +2599,19 @@ describe("UI route contract", () => {
       expect((notifications["rules"] as Array<{ kind: string }>).length).toBeGreaterThan(5);
       await drive("setNotifications", {}, { body: { mutedGroups: ["prod"] } });
       expect((await drive("notifications", {}))["mutedGroups"]).toEqual(["prod"]);
+      // A person's own preferences go in under `mine`, and come back as they were set.
+      const mine = {
+        mutedGroups: ["staging"],
+        harnesses: { [id]: "digest" },
+        quiet: { timezone: "Europe/Berlin", quietWindows: [{ start: "22:00", end: "07:00" }] },
+        letUrgentThrough: true,
+        digest: { at: "09:00", timezone: "Europe/Berlin" },
+        sinks: { os: true },
+      };
+      await drive("setNotifications", {}, { body: { mine } });
+      const theirs = await drive("notifications", {}, { readsKey: "notifications" });
+      expect(theirs["mine"]).toEqual(mine);
+      expect(theirs["mutedGroups"]).toEqual(["prod"]);
       await drive("clearNotifications", {}, { body: {} });
       expect((await drive("notifications", {}))["badge"]).toBe(0);
 

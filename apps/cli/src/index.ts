@@ -2239,7 +2239,7 @@ async function runCompile(args: ParsedArgs): Promise<void> {
   if (emitIr) {
     let ir: ReturnType<typeof lower>;
     try {
-      ir = lower(parseSpec(yamlText));
+      ir = lower(parseSpec(yamlText), { specFile: absSpec });
     } catch (err) {
       // parseSpec throws SpecParseError; lower() can throw CompilerError (e.g. a
       // malformed credential env-ref). Both extend CrewhausError — route the
@@ -2280,7 +2280,7 @@ async function runCompile(args: ParsedArgs): Promise<void> {
       // `provability: { level: off, … }` block (provability-inert-block) or
       // any other lowering notice is said here too, and --strict fails on it
       // on the edge path exactly as on the local one.
-      const cfLowered = lowerWithWarnings(cfSpec);
+      const cfLowered = lowerWithWarnings(cfSpec, { specFile: absSpec });
       const emitted = emitCfWorkerBundle(cfSpec, cfLowered.ir, { readme });
       // Warnings ride along like compile()'s: printed below, and escalated by
       // --strict before any file is written.
@@ -2303,7 +2303,11 @@ async function runCompile(args: ParsedArgs): Promise<void> {
       // re-emitting it here from a second, bare `lower(parseSpec(...))`: the
       // artifact written under the flag must come out of the same pipeline
       // as the one written without it.
-      bundle = compile(yamlText, { readme, ...(withEvalHarness ? { evalEntry: true } : {}) });
+      bundle = compile(yamlText, {
+        readme,
+        specFile: absSpec,
+        ...(withEvalHarness ? { evalEntry: true } : {}),
+      });
     } catch (err) {
       // compile() runs parse → lower → emit. parseSpec throws SpecParseError;
       // each target emitter throws its own TargetEmitError (e.g. an unresolvable
@@ -2417,7 +2421,7 @@ async function runCompile(args: ParsedArgs): Promise<void> {
   if (args.flags["with-eval-harness"] === true) {
     const { emitEval } = await import("@crewhaus/target-eval-bundle");
     // compile() already succeeded, so re-lowering for projection cannot throw.
-    const sourceIr = lower(parseSpec(yamlText));
+    const sourceIr = lower(parseSpec(yamlText), { specFile: absSpec });
     const evalDatasetFlag = strFlag(args, "eval-dataset");
     let projected: ReturnType<typeof projectEvalIr>;
     try {
@@ -4219,7 +4223,7 @@ async function runRun(args: ParsedArgs): Promise<void> {
 
   let ir: ReturnType<typeof lower>;
   try {
-    ir = lower(parseSpec(yamlText));
+    ir = lower(parseSpec(yamlText), { specFile: absSpec });
   } catch (err) {
     if (err instanceof SpecParseError) die(err.message);
     throw err;
@@ -4390,7 +4394,7 @@ async function runRunsResume(args: ParsedArgs): Promise<void> {
   }
   let ir: ReturnType<typeof lower>;
   try {
-    ir = lower(parseSpec(yamlText));
+    ir = lower(parseSpec(yamlText), { specFile: specPath });
   } catch (err) {
     if (err instanceof CrewhausError) die(err.message);
     throw err;
@@ -5588,8 +5592,8 @@ function devCompileAndEmit(
   let target: string;
   let specName: string;
   try {
-    bundle = compile(yamlText, { readme: false });
-    const devIr = lower(parseSpec(yamlText));
+    bundle = compile(yamlText, { readme: false, specFile: absSpec });
+    const devIr = lower(parseSpec(yamlText), { specFile: absSpec });
     target = devIr.target;
     specName = devIr.name;
   } catch (err) {
@@ -5964,7 +5968,7 @@ async function runServeMcp(args: ParsedArgs): Promise<void> {
   }
   let ir: ReturnType<typeof lower>;
   try {
-    ir = lower(parseSpec(yamlText));
+    ir = lower(parseSpec(yamlText), { specFile: absSpec });
   } catch (err) {
     if (err instanceof SpecParseError) die(err.message);
     throw err;
@@ -8006,7 +8010,7 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
       });
       let ir: ReturnType<typeof lower>;
       try {
-        ir = lower(parseSpec(patchedYaml));
+        ir = lower(parseSpec(patchedYaml), { specFile: absSpec });
       } catch (err) {
         if (err instanceof SpecParseError) {
           process.stderr.write("[optimize] candidate compiled invalid spec, skipping\n");
@@ -8029,6 +8033,7 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
         try {
           bridged = await prepareBridgedCandidate({
             patchedYaml,
+            specFile: absSpec,
             candidateDir: join(outDir, "candidates", String(evalCallSeq).padStart(3, "0")),
           });
         } catch (err) {
@@ -8566,10 +8571,10 @@ async function runOptimizeFromAdvice(opts: {
   // offline parse→lower gate and per-candidate eval pass the search path's
   // fitness fn uses, persisted under <out>/advice/<label>/.
   const compileCheck = (yaml: string, _label: string): void => {
-    lower(parseSpec(yaml));
+    lower(parseSpec(yaml), { specFile: opts.absSpec });
   };
   const evalRun = async (label: string, yaml: string) => {
-    const evalIr = lower(parseSpec(yaml));
+    const evalIr = lower(parseSpec(yaml), { specFile: opts.absSpec });
     if (evalIr.target !== "cli") {
       die(`crewhaus optimize --from-advice only supports target: cli (got "${evalIr.target}")`);
     }
@@ -8957,7 +8962,7 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
   const sourceYaml = readFileSync(absSpec, "utf-8");
   let ir: ReturnType<typeof lower>;
   try {
-    ir = lower(parseSpec(sourceYaml));
+    ir = lower(parseSpec(sourceYaml), { specFile: absSpec });
   } catch (err) {
     if (err instanceof CrewhausError) die(err.message);
     throw err;
@@ -9195,11 +9200,11 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
   const compileCheck = (yaml: string): void => {
     // Offline parse → lower. Throws SpecParseError / CompilerError (both
     // CrewhausError) on a spec the compiler rejects.
-    lower(parseSpec(yaml));
+    lower(parseSpec(yaml), { specFile: absSpec });
   };
 
   const evalRun = async (label: "before" | "after", yaml: string) => {
-    const evalIr = lower(parseSpec(yaml));
+    const evalIr = lower(parseSpec(yaml), { specFile: absSpec });
     if (evalIr.target !== "cli") {
       throw new Error(`flywheel eval requires target: cli (got "${evalIr.target}")`);
     }
@@ -9251,7 +9256,7 @@ async function runFlywheelRun(args: ParsedArgs): Promise<void> {
     });
     let candidateIr: ReturnType<typeof lower>;
     try {
-      candidateIr = lower(parseSpec(patchedYaml));
+      candidateIr = lower(parseSpec(patchedYaml), { specFile: absSpec });
     } catch (err) {
       if (err instanceof SpecParseError) {
         process.stderr.write("[flywheel] candidate compiled invalid spec, skipping\n");
@@ -10364,7 +10369,7 @@ async function runEvalSubcommand(args: ParsedArgs, hooks: EvalRunHooks = {}): Pr
   let evalSpec: ReturnType<typeof parseSpec>;
   try {
     evalSpec = parseSpec(yamlText);
-    ir = lower(evalSpec);
+    ir = lower(evalSpec, { specFile: absSpec });
   } catch (err) {
     if (err instanceof SpecParseError) die(err.message);
     throw err;
@@ -11600,7 +11605,7 @@ async function runModelScan(args: ParsedArgs): Promise<void> {
   const yamlText = readFileSync(specPath, "utf-8");
   let ir: ReturnType<typeof lower>;
   try {
-    ir = lower(parseSpec(yamlText));
+    ir = lower(parseSpec(yamlText), { specFile: specPath });
   } catch (err) {
     if (err instanceof SpecParseError) die(err.message);
     throw err;
@@ -12176,7 +12181,7 @@ async function runModelRightSize(args: ParsedArgs): Promise<void> {
   const yamlText = readFileSync(specPath, "utf-8");
   let ir: ReturnType<typeof lower>;
   try {
-    ir = lower(parseSpec(yamlText));
+    ir = lower(parseSpec(yamlText), { specFile: specPath });
   } catch (err) {
     if (err instanceof SpecParseError) die(err.message);
     throw err;
@@ -20131,7 +20136,7 @@ async function runDeployCanary(args: ParsedArgs): Promise<void> {
   }
   let candidateIr: ReturnType<typeof lower>;
   try {
-    candidateIr = lower(parseSpec(candidateYaml));
+    candidateIr = lower(parseSpec(candidateYaml), { specFile: absSpec });
   } catch (err) {
     if (err instanceof SpecParseError) die(err.message);
     throw err;
@@ -20275,7 +20280,7 @@ async function runDeployCanary(args: ParsedArgs): Promise<void> {
   // baseline and candidate at every ramp step.
   const evalVersion = async (version: string): Promise<EvalRunSummary> => {
     const yaml = await specReg.get(specName, version);
-    const ir = lower(parseSpec(yaml));
+    const ir = lower(parseSpec(yaml), { specFile: absSpec });
     if (ir.target !== "cli") {
       throw new CrewhausError(
         "config",
@@ -24940,6 +24945,21 @@ switch (subcommand) {
     try {
       const { runInboxCommand } = await import("./inbox-cmd");
       const out = await runInboxCommand(rest);
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      if (out.exitCode !== 0) process.exit(out.exitCode);
+    } catch (err) {
+      if (err instanceof Error) die(err.message);
+      throw err;
+    }
+    break;
+  }
+  case "notify": {
+    // Home's notifications (./notify-cmd), read from Home's folder; it works with Home
+    // stopped.
+    try {
+      const { runNotifyCommand } = await import("./notify-cmd");
+      const out = await runNotifyCommand(rest);
       const sink = out.exitCode === 0 ? process.stdout : process.stderr;
       for (const line of out.lines) sink.write(`${line}\n`);
       if (out.exitCode !== 0) process.exit(out.exitCode);

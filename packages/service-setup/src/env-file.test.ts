@@ -354,6 +354,7 @@ describe("a name CrewHaus sets for the commands it starts is never written", () 
   const names = [
     "CREWHAUS_HOME_JOB",
     "CREWHAUS_HOME_JOB_OWNER",
+    "CREWHAUS_HOME_JOB_DECIDER",
     "CREWHAUS_AGENT_TOOL",
     "CREWHAUS_LEASE_REF",
     "CREWHAUS_INTAKE_PAUSE_IGNORED",

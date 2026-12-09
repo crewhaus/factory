@@ -347,6 +347,8 @@ export function defaultRecoveryFor(cls: string): string {
     case "mcp_boot":
     // A retry meets the same prompt-injection verdict.
     case "input_blocked":
+    // A retry reaches the same service the person's grant does not allow.
+    case "locality_refused":
       return "fail";
     default:
       return "retry";

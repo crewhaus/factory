@@ -88,6 +88,7 @@ const FAILURE_CLASSES: Readonly<Record<FailureClass, true>> = {
   paused: true,
   disabled: true,
   input_blocked: true,
+  locality_refused: true,
   mcp_boot: true,
   context_overflow: true,
   spec: true,

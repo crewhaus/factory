@@ -661,6 +661,7 @@ export type ContextBlockKind =
   | "recalled-memory"
   | "skills"
   | "volatile-recall"
+  | "people"
   | "plan"
   | "ledger"
   | "guide"

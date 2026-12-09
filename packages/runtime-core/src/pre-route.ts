@@ -59,6 +59,8 @@ import {
   resolveDirectiveTarget,
   strongestArm,
 } from "@crewhaus/model-plan";
+import { localityRefusal } from "@crewhaus/model-router";
+import { currentLocality } from "@crewhaus/run-context";
 
 // ---------------------------------------------------------------------------
 // Synthetic-message marker
@@ -220,7 +222,28 @@ export type PreRouteResult = {
   readonly notes: readonly string[];
 };
 
-export async function preRoute(ctx: PreRouteContext): Promise<PreRouteResult> {
+/**
+ * The roster as the conversation's locality fence sees it: an arm whose
+ * service the fence refuses is marked `localityRefused`, so it sits out with
+ * reason `locality` and a local arm serves. With no fence, the roster as given.
+ */
+function fencedRoster(roster: readonly PreRouteArm[]): readonly PreRouteArm[] {
+  const fence = currentLocality();
+  if (fence === undefined) return roster;
+  return roster.map((arm) => {
+    let refused: boolean;
+    try {
+      refused = localityRefusal(arm.modelString, fence) !== undefined;
+    } catch {
+      // A model string the router cannot read cannot be told local: refused.
+      refused = true;
+    }
+    return refused ? { ...arm, localityRefused: true } : arm;
+  });
+}
+
+export async function preRoute(given: PreRouteContext): Promise<PreRouteResult> {
+  const ctx: PreRouteContext = { ...given, roster: fencedRoster(given.roster) };
   const base = eligibleCandidates(ctx.roster, ctx.turn);
   let eligible: readonly string[] = base.eligible;
   const excluded = [...base.excluded];

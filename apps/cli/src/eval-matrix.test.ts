@@ -267,6 +267,13 @@ describe("defaultMatrixPricing", () => {
     // The table's own rows are untouched.
     expect(declared("claude-sonnet-4-5", { input: 1000, output: 0 })).toBe(3000);
   });
+
+  test("a declared price never prices a matrix model it does not name", () => {
+    const local = "local/qwen3-coder@http://127.0.0.1:11434/v1";
+    const declared = defaultMatrixPricing({ [local]: { inputPer1M: 0, outputPer1M: 0 } });
+    expect(declared("together/qwen3-coder", { input: 1000, output: 1000 })).toBeUndefined();
+    expect(declared(local, { input: 5, output: 5 })).toBe(0);
+  });
 });
 
 describe("classifyCellError", () => {

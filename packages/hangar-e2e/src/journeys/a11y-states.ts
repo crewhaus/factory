@@ -7,14 +7,23 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Page } from "playwright";
+import type {
+  ErrorEnvelope,
+  QualityCriteria,
+  QualityOverview,
+  QualityTrends,
+  RunList,
+} from "@crewhaus/control-contract";
+import type { Page, Route } from "playwright";
 import { type FakeThredz, fakeThredz } from "service-fakes";
 import type { Home } from "../boot";
 import { HARNESSES_ROUTE, HOME_ROUTE, type RouteHarness, routeFor } from "../console-routes";
 import type { Fleet, SeededHarness } from "../seed/fleet";
+import type { InspectSeed } from "../seed/inspect";
 import type { ExpectedStatus, Session } from "../session";
 import { settle } from "../settle";
 import type { JourneyScope } from "./journey";
+import { plantQuality } from "./planted-evals";
 
 /** Every list a Thredz panel reads, answered empty, so each panel renders. */
 const THREDZ_PANEL_ROUTES = {
@@ -61,13 +70,22 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
     budget: "exhausted",
     // A canonical run with records, so the run inspector's views are swept.
     inspect: true,
-    specExtra: ["thredz:", "  api_key: $THREDZ_API_KEY", `  base_url: ${thredz.baseUrl}`].join(
-      "\n",
-    ),
+    specExtra: [
+      "thredz:",
+      "  api_key: $THREDZ_API_KEY",
+      `  base_url: ${thredz.baseUrl}`,
+      "provability:\n  level: cited",
+    ].join("\n"),
     envLines: [`THREDZ_API_KEY=${key}`],
   });
   const [harness] = fleet.harnesses;
   if (harness === undefined) throw new Error("the accessibility fleet has no harness");
+  // Criteria, runs with a break between them, and a proof bundle, so the Quality views
+  // draw everything they can.
+  await plantQuality(harness, {
+    seed,
+    ...(harness.inspect !== undefined ? { proof: { sessionId: harness.inspect.evalSession } } : {}),
+  });
   const home = scope.home(fleet);
   // One installed plugin, waiting for the owner's OK, so the plugin review is swept.
   mkdirSync(join(home.pluginsDir, "notes-pane"), { recursive: true });
@@ -92,6 +110,7 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
       // The sign-in screen first asks whether Home answers this tab with no
       // credential at all (a trusted proxy, or --no-auth); this one does not.
       { pathname: "/api/version", status: 401 },
+      ...qualityExpectedStatuses(harness),
     ],
   };
 }
@@ -248,10 +267,14 @@ export type ScreenState = {
   readonly route: string;
   /** Bring the screen to the state. */
   open(page: Page): Promise<void>;
+  /** Undo what `open` installed (a mocked answer), so it reaches no later state. */
+  leave?(page: Page): Promise<void>;
 };
 
 /** Every state the sweep covers, for one harness. */
-export function screenStates(harness: RouteHarness): readonly ScreenState[] {
+export function screenStates(
+  harness: RouteHarness & { readonly inspect?: InspectSeed },
+): readonly ScreenState[] {
   const h = (template: string): string => routeFor(template, harness);
   const panel = (nav: string, label: string) => async (page: Page) => {
     await page.locator(`nav[aria-label="${nav}"] button`, { hasText: label }).first().click();
@@ -472,6 +495,20 @@ export function screenStates(harness: RouteHarness): readonly ScreenState[] {
       },
     },
     {
+      template: "#/settings/notifications",
+      state: "both cards, a sink disabled with its reason, and a summary preview",
+      route: "#/settings/notifications",
+      open: async (page) => {
+        await waitFor(page, "#your-notifications-title", "your notifications");
+        await waitFor(page, "#home-notifications-title", "Home's notifications");
+        // Slack is not connected in this fleet: its box is disabled, its reason in words.
+        await waitFor(page, "text=Connect Slack in Home first", "the Slack sink's reason");
+        await page.getByRole("button", { name: "Preview", exact: true }).click();
+        await waitFor(page, ".notif-preview pre, .notif-preview p", "the summary preview");
+        await settle(page, "the notification settings");
+      },
+    },
+    {
       template: "#/settings/plugins",
       state: "plugin review",
       route: "#/settings/plugins",
@@ -604,6 +641,7 @@ export function screenStates(harness: RouteHarness): readonly ScreenState[] {
       await waitFor(page, "details.budget-raise-wrap[open] form.budget-raise", "the raise form");
     },
   });
+  states.push(...qualityStates(harness));
   // Last: they leave the tab signed out.
   states.push({
     template: SIGN_IN_TEMPLATE,
@@ -713,4 +751,339 @@ export async function enterState(session: Session, state: ScreenState): Promise<
   await freshVisit(session, state.route);
   await state.open(session.page);
   await settle(session.page, `${state.template} ${state.state}`);
+}
+
+// ---------------------------------------------------------------------------
+// The Quality section's states
+// ---------------------------------------------------------------------------
+
+/** One mocked answer: a JSON body at a status, for exactly this path. */
+type MockAnswer = { readonly pathname: string; readonly status: number; readonly body: unknown };
+
+const enc = encodeURIComponent;
+/** The v1 quality reads, by the paths the contract gives them. */
+const qualityPath = (id: string, tail = ""): string =>
+  `/api/v1/harnesses/${enc(id)}/quality${tail}`;
+const runsListPath = (id: string): string => `/api/v1/harnesses/${enc(id)}/runs`;
+const proofPath = (run: string): string => `/api/v1/runs/${enc(run)}/proof`;
+/** The legacy reads Results, Cases and Feedback make (hangar-ui's route table). */
+const evalsPath = (id: string): string => `/api/h/${enc(id)}/evals`;
+const DATASET_TAILS = ["data/datasets", "data/status", "data/quarantine"] as const;
+const FEEDBACK_TAILS = [
+  "feedback",
+  "feedback/fewshot",
+  "feedback/faq",
+  "feedback/lessons",
+  "feedback/advice",
+  "feedback/reactions",
+] as const;
+const legacyPath = (id: string, tail: string): string => `/api/h/${enc(id)}/${tail}`;
+
+/** The status every mocked failure answers: a refusal, which the session excuses by path. */
+const REFUSED = 403;
+const refusedV1 = {
+  error: {
+    code: "forbidden",
+    message: "You can't read this. Ask an owner for access.",
+    retryable: false,
+    needs: "h.read",
+  },
+} satisfies ErrorEnvelope;
+/** A legacy route's refusal, in its own `{error}` shape. */
+const refusedLegacy = { error: "forbidden" };
+const absent = (note: string) => ({ present: false, note, verb: null });
+
+/** Every path a Quality state answers with a failure, for `openSession`. */
+export function qualityExpectedStatuses(
+  harness: RouteHarness & { readonly inspect?: InspectSeed },
+): ExpectedStatus[] {
+  return [
+    qualityPath(harness.id),
+    evalsPath(harness.id),
+    ...DATASET_TAILS.map((tail) => legacyPath(harness.id, tail)),
+    ...FEEDBACK_TAILS.map((tail) => legacyPath(harness.id, tail)),
+    qualityPath(harness.id, "/criteria"),
+    ...(harness.inspect !== undefined ? [proofPath(harness.inspect.eval)] : []),
+  ].map((pathname) => ({ pathname, status: REFUSED }));
+}
+
+/**
+ * A state drawn from mocked answers: `open` installs them, reloads (the route was
+ * already drawn unmocked) and waits for `ready`; `leave` removes exactly them.
+ */
+function mockedState(
+  answers: readonly MockAnswer[],
+  ready: string,
+  what: string,
+): Pick<ScreenState, "open" | "leave"> {
+  const byPath = new Map(answers.map((answer) => [answer.pathname, answer]));
+  const matcher = (url: URL): boolean => byPath.has(url.pathname);
+  const handler = (route: Route): Promise<void> => {
+    const answer = byPath.get(new URL(route.request().url()).pathname);
+    if (answer === undefined) return route.continue();
+    return route.fulfill({
+      status: answer.status,
+      contentType: "application/json",
+      body: JSON.stringify(answer.body),
+    });
+  };
+  return {
+    open: async (page) => {
+      await page.route(matcher, handler);
+      await page.reload();
+      await settle(page, "a reload");
+      await waitFor(page, ready, what);
+    },
+    leave: async (page) => {
+      await page.unroute(matcher, handler);
+    },
+  };
+}
+
+/** A state of the route as the fixture draws it: wait for `ready`. */
+const drawn =
+  (ready: string, what: string) =>
+  async (page: Page): Promise<void> => {
+    await waitFor(page, ready, what);
+  };
+
+/**
+ * Every Quality view in each state it can draw: empty, populated, error, and, where
+ * the view draws one, not comparable (a labelled break in a trend). Empty and error
+ * states are mocked; populated ones are the planted fixture. Results, Cases, Feedback,
+ * Criteria, Graders and Proof evidence draw no comparability state, so they have none.
+ */
+export function qualityStates(
+  harness: RouteHarness & { readonly inspect?: InspectSeed },
+): ScreenState[] {
+  const id = harness.id;
+  const row = (
+    template: string,
+    state: string,
+    parts: Pick<ScreenState, "open" | "leave">,
+    route = routeFor(template, harness),
+  ): ScreenState => ({ template, state, route, ...parts });
+  const INDEX = "#/h/:id/quality";
+  const RESULTS = "#/h/:id/quality/results";
+  const DATASETS = "#/h/:id/quality/datasets";
+  const FEEDBACK = "#/h/:id/quality/feedback";
+  const CRITERIA = "#/h/:id/quality/criteria";
+  const GRADERS = "#/h/:id/quality/graders";
+  const PROOF = "#/h/:id/quality/proof";
+  const noCriteria = "No criteria yet. Criteria say what a good answer looks like.";
+  const emptyCriteria = {
+    status: 200,
+    pathname: qualityPath(id, "/criteria"),
+    body: { ...absent(noCriteria), criteria: [], revision: null } satisfies QualityCriteria,
+  };
+  const refusedCriteria = {
+    status: REFUSED,
+    pathname: qualityPath(id, "/criteria"),
+    body: refusedV1,
+  };
+  const states: ScreenState[] = [
+    row(
+      INDEX,
+      "empty",
+      mockedState(
+        [
+          {
+            status: 200,
+            pathname: qualityPath(id),
+            body: {
+              ...absent("Not measured yet."),
+              verb: "crewhaus eval",
+              harness: id,
+              health: "not_measured",
+              criteria: null,
+              latest: [],
+              changes: [],
+              proof: { state: "not-declared", note: "Proof checks are off for this harness." },
+              freshness: "direct-fold",
+              asOf: new Date(0).toISOString(),
+            } satisfies QualityOverview,
+          },
+          {
+            status: 200,
+            pathname: qualityPath(id, "/trends"),
+            body: { ...absent("Not measured yet."), series: [], moves: [] } satisfies QualityTrends,
+          },
+        ],
+        ".quality-header .empty-msg",
+        "the Quality header's empty state",
+      ),
+    ),
+    row(INDEX, "populated", {
+      open: drawn('section[aria-label="Trends"] table', "the Quality header and its trends"),
+    }),
+    row(
+      INDEX,
+      "error",
+      mockedState(
+        [{ status: REFUSED, pathname: qualityPath(id), body: refusedV1 }],
+        '.quality-header p[role="status"]',
+        "the Quality header's refusal",
+      ),
+    ),
+    row(INDEX, "not comparable", {
+      open: async (page) => {
+        await waitFor(page, "tr.trend-break", "a labelled break in a trend");
+        await page.locator("tr.trend-break").first().scrollIntoViewIfNeeded();
+      },
+    }),
+    row(
+      RESULTS,
+      "empty",
+      mockedState(
+        [{ status: 200, pathname: evalsPath(id), body: { runs: [], baselines: {} } }],
+        "#view .empty-msg",
+        "Results with no runs",
+      ),
+    ),
+    row(RESULTS, "populated", {
+      // The history lists the newest run first: the planted run with its cases.
+      open: async (page) => {
+        await waitFor(page, "table.fleet tbody a.name-link", "a run in the history");
+        await page.locator("table.fleet tbody a.name-link").first().click();
+        await settle(page, "a run's page");
+        await waitFor(page, ".filter-bar", "the newest run's cases");
+      },
+    }),
+    row(
+      RESULTS,
+      "error",
+      mockedState(
+        [{ status: REFUSED, pathname: evalsPath(id), body: refusedLegacy }],
+        ".card.error-card",
+        "Results' refusal",
+      ),
+    ),
+    row(
+      DATASETS,
+      "empty",
+      mockedState(
+        DATASET_TAILS.map((tail) => ({
+          status: 200,
+          pathname: legacyPath(id, tail),
+          body: absent("No datasets yet."),
+        })),
+        "#view .card .empty-msg",
+        "Cases with nothing recorded",
+      ),
+    ),
+    row(DATASETS, "populated", { open: drawn("#view .tab-body form.row-editor", "Cases") }),
+    row(
+      DATASETS,
+      "error",
+      mockedState(
+        DATASET_TAILS.map((tail) => ({
+          status: REFUSED,
+          pathname: legacyPath(id, tail),
+          body: refusedLegacy,
+        })),
+        `#view .card p:text-is("unavailable (HTTP ${REFUSED})")`,
+        "Cases' refusals",
+      ),
+    ),
+    row(
+      FEEDBACK,
+      "empty",
+      mockedState(
+        FEEDBACK_TAILS.map((tail) => ({
+          status: 200,
+          pathname: legacyPath(id, tail),
+          body: absent("Nothing recorded yet."),
+        })),
+        "#view .card .empty-msg",
+        "Feedback with nothing recorded",
+      ),
+    ),
+    row(FEEDBACK, "populated", {
+      open: drawn("#view .tab-body .card .card-title + *", "Feedback"),
+    }),
+    row(
+      FEEDBACK,
+      "error",
+      mockedState(
+        FEEDBACK_TAILS.map((tail) => ({
+          status: REFUSED,
+          pathname: legacyPath(id, tail),
+          body: refusedLegacy,
+        })),
+        `#view .card p:text-is("unavailable (HTTP ${REFUSED})")`,
+        "Feedback's refusals",
+      ),
+    ),
+    row(
+      CRITERIA,
+      "empty",
+      mockedState(
+        [emptyCriteria],
+        'section[aria-label="Criteria"] .empty-msg',
+        "Criteria with none",
+      ),
+    ),
+    row(CRITERIA, "populated", {
+      open: drawn('section[aria-label="Criteria"] table tbody tr', "the planted criteria"),
+    }),
+    row(
+      CRITERIA,
+      "error",
+      mockedState(
+        [refusedCriteria],
+        'section[aria-label="Criteria"] p[role="status"]',
+        "Criteria's refusal",
+      ),
+    ),
+    row(
+      GRADERS,
+      "empty",
+      mockedState([emptyCriteria], 'section[aria-label="Graders"] .empty-msg', "no graders"),
+    ),
+    row(GRADERS, "populated", {
+      open: drawn('section[aria-label="Graders"] table tbody tr', "the planted graders"),
+    }),
+    row(
+      GRADERS,
+      "error",
+      mockedState(
+        [refusedCriteria],
+        'section[aria-label="Graders"] p[role="status"]',
+        "Graders' refusal",
+      ),
+    ),
+    row(
+      PROOF,
+      "empty",
+      mockedState(
+        [
+          {
+            status: 200,
+            pathname: runsListPath(id),
+            body: { items: [], snapshotAt: new Date(0).toISOString() } satisfies RunList,
+          },
+        ],
+        'section[aria-label="Proof evidence"] .empty-msg',
+        "the run picker with no run",
+      ),
+    ),
+  ];
+  const run = harness.inspect?.eval;
+  if (run !== undefined) {
+    const route = `${routeFor(PROOF, harness)}/${run}`;
+    states.push(
+      row(PROOF, "populated", { open: drawn("ol.proof-claims > li", "the run's claims") }, route),
+      row(
+        PROOF,
+        "error",
+        mockedState(
+          [{ status: REFUSED, pathname: proofPath(run), body: refusedV1 }],
+          'section[aria-label="Proof evidence"] p[role="status"]',
+          "the proof read's refusal",
+        ),
+        route,
+      ),
+    );
+  }
+  return states;
 }

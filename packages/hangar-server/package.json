@@ -10,7 +10,8 @@
     "./eval-inputs": "./src/eval-inputs.ts",
     "./twin-sources": "./src/twin-sources.ts",
     "./scaffolded-workflows": "./src/scaffolded-workflows.ts",
-    "./plugin-grants": "./src/plugin-grants.ts"
+    "./plugin-grants": "./src/plugin-grants.ts",
+    "./notifications": "./src/notify-local.ts"
   },
   "scripts": {
     "test": "bun test src"
@@ -54,6 +55,7 @@
     "@crewhaus/spec-patch": "workspace:*",
     "@crewhaus/spec-registry": "workspace:*",
     "@crewhaus/tool-codehost": "workspace:*",
+    "@crewhaus/tool-notify": "workspace:*",
     "@crewhaus/tool-project": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*",
     "@crewhaus/tool-work": "workspace:*",

@@ -7713,6 +7713,48 @@
       "flags": null
     },
     {
+      "verb": "notify",
+      "kind": "family",
+      "since": "0.9.0",
+      "status": "stable",
+      "bare": "status",
+      "sub": {
+        "status": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "test": {
+          "flags": [
+            {
+              "name": "sink",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "digest": {
+          "flags": [
+            {
+              "name": "preview",
+              "takesValue": false
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        }
+      },
+      "flags": null
+    },
+    {
       "verb": "onchain",
       "kind": "legacy",
       "since": "0.8.0",
@@ -8150,6 +8192,74 @@
             {
               "name": "expect",
               "takesValue": true
+            }
+          ]
+        },
+        "grant": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "slot",
+              "takesValue": true
+            },
+            {
+              "name": "purpose",
+              "takesValue": true,
+              "repeatable": true
+            },
+            {
+              "name": "area",
+              "takesValue": true,
+              "repeatable": true
+            },
+            {
+              "name": "include",
+              "takesValue": true,
+              "repeatable": true
+            },
+            {
+              "name": "processing",
+              "takesValue": true
+            },
+            {
+              "name": "service",
+              "takesValue": true,
+              "repeatable": true
+            },
+            {
+              "name": "host",
+              "takesValue": true,
+              "repeatable": true
+            },
+            {
+              "name": "replies",
+              "takesValue": true
+            },
+            {
+              "name": "until",
+              "takesValue": true
+            }
+          ]
+        },
+        "grants": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "revoke": {
+          "flags": []
+        },
+        "manifest": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
             }
           ]
         }

@@ -5,7 +5,15 @@
  * that proposes never writes the spec; a write-back records the change it made.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
@@ -416,100 +424,103 @@ describe("what a person decides is refused under an agent's tool", () => {
   }
 });
 
-describe("what changes show prints runs as printed", () => {
-  /** A spec change on a registry dataset with no holdout, checked and granted. */
-  async function granted(dir: string): Promise<string> {
-    const { createFileBackedRegistry } = await import("@crewhaus/dataset-registry");
-    const { gradersConfigHash, parseGradersConfig } = await import("@crewhaus/eval-grader");
-    const { checkChange, createChange, readAdoptionDecision } = await import(
-      "@crewhaus/quality-service"
-    );
-    const { casAppend, decisionsLedger } = await import("@crewhaus/control-records");
-    const registry = createFileBackedRegistry({ rootDir: join(dir, ".crewhaus", "datasets") });
-    await registry.put({
-      name: "cases",
-      version: "v1",
-      splits: { train: [{ id: "c0", input: "q", expected_output: "ok" }], dev: [] },
-    });
-    const now = () => Date.now();
-    const created = await createChange({
-      harnessDir: dir,
-      kind: "spec",
-      source: "manual",
-      spec: "crewhaus.yaml",
-      graders: "eval/graders.yaml",
-      dataset: "registry:cases",
-      baseText: SPEC,
-      candidateText: PROPOSED,
-      actor: "sys:reconcile",
-      now,
-    });
-    if (!created.ok) throw new Error(created.reason);
-    let seq = 0;
-    const evalSpec = async (args: {
-      readonly samples: ReadonlyArray<{ readonly id: string }>;
-      readonly gradersYaml: string;
-    }) => {
-      seq += 1;
-      return {
-        runId: `run_${String(seq).padStart(16, "0")}`,
+/**
+ * A spec change on a registry dataset with no holdout, checked and granted. Its candidate is
+ * `candidate`: a prompt change by default, a maintainer's to adopt.
+ */
+async function granted(dir: string, candidate: string = PROPOSED): Promise<string> {
+  const { createFileBackedRegistry } = await import("@crewhaus/dataset-registry");
+  const { gradersConfigHash, parseGradersConfig } = await import("@crewhaus/eval-grader");
+  const { checkChange, createChange, readAdoptionDecision } = await import(
+    "@crewhaus/quality-service"
+  );
+  const { casAppend, decisionsLedger } = await import("@crewhaus/control-records");
+  const registry = createFileBackedRegistry({ rootDir: join(dir, ".crewhaus", "datasets") });
+  await registry.put({
+    name: "cases",
+    version: "v1",
+    splits: { train: [{ id: "c0", input: "q", expected_output: "ok" }], dev: [] },
+  });
+  const now = () => Date.now();
+  const created = await createChange({
+    harnessDir: dir,
+    kind: "spec",
+    source: "manual",
+    spec: "crewhaus.yaml",
+    graders: "eval/graders.yaml",
+    dataset: "registry:cases",
+    baseText: SPEC,
+    candidateText: candidate,
+    actor: "sys:reconcile",
+    now,
+  });
+  if (!created.ok) throw new Error(created.reason);
+  let seq = 0;
+  const evalSpec = async (args: {
+    readonly samples: ReadonlyArray<{ readonly id: string }>;
+    readonly gradersYaml: string;
+  }) => {
+    seq += 1;
+    return {
+      runId: `run_${String(seq).padStart(16, "0")}`,
+      startedAt: "t",
+      endedAt: "t",
+      samples: args.samples.map((s) => ({
+        sampleId: s.id,
+        sessionId: "sess_0000000000000000",
         startedAt: "t",
         endedAt: "t",
-        samples: args.samples.map((s) => ({
-          sampleId: s.id,
-          sessionId: "sess_0000000000000000",
-          startedAt: "t",
-          endedAt: "t",
-          latencyMs: 1,
-          turns: 1,
-          tokens: { input: 0, output: 0 },
-          model: "m",
-          agentOutput: "ok",
-          grades: {
-            overall: { passed: true, score: 1, rationale: "" },
-            perGrader: [{ name: "exact", passed: true, score: 1, rationale: "" }],
-          },
-        })),
-        aggregates: { passRate: 1, meanScore: 1, measured: args.samples.length },
-        config: {
-          specHash: "s",
-          datasetName: "cases",
-          graderNames: ["exact"],
-          model: "m",
-          concurrency: 1,
-          gradersHash: gradersConfigHash(parseGradersConfig(args.gradersYaml).config),
+        latencyMs: 1,
+        turns: 1,
+        tokens: { input: 0, output: 0 },
+        model: "m",
+        agentOutput: "ok",
+        grades: {
+          overall: { passed: true, score: 1, rationale: "" },
+          perGrader: [{ name: "exact", passed: true, score: 1, rationale: "" }],
         },
-        outDir: "/x",
-      } as unknown as EvalRunSummary;
-    };
-    const checked = await checkChange({
-      harnessDir: dir,
-      chg: created.row.id,
-      runners: {
-        evalSpec,
-        regrade: evalSpec,
-        loadFileDataset: async () => {
-          throw new Error("no file datasets");
-        },
-        addedToolSurface: () => [],
+      })),
+      aggregates: { passRate: 1, meanScore: 1, measured: args.samples.length },
+      config: {
+        specHash: "s",
+        datasetName: "cases",
+        graderNames: ["exact"],
+        model: "m",
+        concurrency: 1,
+        gradersHash: gradersConfigHash(parseGradersConfig(args.gradersYaml).config),
       },
-      actor: "sys:reconcile",
-      now,
-    });
-    if (!checked.ok) throw new Error(checked.reason);
-    expect(checked.verdict.holdout).toBe("absent");
-    const decision = readAdoptionDecision(dir, checked.decision as string);
-    if (decision === undefined) throw new Error("no decision");
-    const cas = await casAppend(decisionsLedger(dir), decision.id, "pending", {
-      ...decision,
-      state: "granted",
-      decision: "grant",
-      decidedAt: new Date().toISOString(),
-    } as never);
-    expect(cas.ok).toBe(true);
-    return created.row.id;
-  }
+      outDir: "/x",
+    } as unknown as EvalRunSummary;
+  };
+  const checked = await checkChange({
+    harnessDir: dir,
+    chg: created.row.id,
+    runners: {
+      evalSpec,
+      regrade: evalSpec,
+      loadFileDataset: async () => {
+        throw new Error("no file datasets");
+      },
+      addedToolSurface: () => [],
+    },
+    actor: "sys:reconcile",
+    now,
+  });
+  if (!checked.ok) throw new Error(checked.reason);
+  expect(checked.verdict.holdout).toBe("absent");
+  const decision = readAdoptionDecision(dir, checked.decision as string);
+  if (decision === undefined) throw new Error("no decision");
+  const cas = await casAppend(decisionsLedger(dir), decision.id, "pending", {
+    ...decision,
+    state: "granted",
+    decision: "grant",
+    decidedAt: new Date().toISOString(),
+  } as never);
+  expect(cas.ok).toBe(true);
+  return created.row.id;
+}
 
+describe("what changes show prints runs as printed", () => {
   test("the adopt line of a change with no held-out check is not refused for it", async () => {
     const { dir, env } = harness();
     const chg = await granted(dir);
@@ -717,4 +728,133 @@ describe("what a change's files hold prints with its controls escaped", () => {
     expect(rawMarks(json)).toEqual([...noneRaw]);
     expect(JSON.parse(json).patch.diff[0].path).toBe(`agent.${PLANTED_TEXT}`);
   });
+});
+
+describe("inside a command Home runs as a job, a change is acted on only at the class Home decided", () => {
+  const homeJob = (decider: string) => ({
+    CREWHAUS_HOME_JOB: "1",
+    CREWHAUS_HOME_JOB_DECIDER: decider,
+  });
+  const INTENT = `${PROPOSED}intent:\n  purpose: Help the customer.\n`;
+  const REV = `sha256:${"a".repeat(64)}`;
+
+  /** Every file under the harness, path by path, with its bytes. */
+  function tree(dir: string, rel = ""): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const entry of readdirSync(join(dir, rel), { withFileTypes: true })) {
+      const path = join(rel, entry.name);
+      if (entry.isDirectory()) for (const [k, v] of tree(dir, path)) out.set(k, v);
+      else if (entry.isFile()) out.set(path, readFileSync(join(dir, path), "base64"));
+    }
+    return out;
+  }
+
+  /** A change filed straight into the records, unchecked. */
+  async function filed(dir: string, candidate: string): Promise<string> {
+    const { createChange } = await import("@crewhaus/quality-service");
+    const created = await createChange({
+      harnessDir: dir,
+      kind: "spec",
+      source: "manual",
+      spec: "crewhaus.yaml",
+      graders: "eval/graders.yaml",
+      dataset: "eval/dataset.jsonl",
+      baseText: SPEC,
+      candidateText: candidate,
+      actor: "sys:reconcile",
+      now: () => Date.now(),
+    });
+    if (!created.ok) throw new Error(created.reason);
+    return created.row.id;
+  }
+
+  /** Each verb exits forbidden, naming Home, and the harness is byte-identical. */
+  async function refusedAll(
+    dir: string,
+    env: Record<string, string>,
+    argvs: ReadonlyArray<readonly string[]>,
+  ): Promise<void> {
+    const before = tree(dir);
+    const ledger = receipts(dir).length;
+    for (const argv of argvs) {
+      const out = await runChangesCommand(argv, { cwd: dir, env });
+      expect(`${argv.join(" ")}: ${out.exitCode}`).toBe(
+        `${argv.join(" ")}: ${EXIT_FOR_ERROR.forbidden}`,
+      );
+      expect(out.lines.join("\n")).toContain("run by Home for someone it did not decide");
+    }
+    expect(receipts(dir)).toHaveLength(ledger);
+    expect(tree(dir)).toEqual(before);
+  }
+
+  test("with no class, adopt, rollback and a live check are refused, and nothing is written", async () => {
+    const { dir, env } = harness();
+    const chg = await filed(dir, PROPOSED);
+    await refusedAll(dir, { ...env, ...homeJob("") }, [
+      ["adopt", chg, "--expect", REV],
+      ["rollback", chg, "--expect", REV],
+      ["check", chg, "--live", "--yes"],
+    ]);
+    // Any value but a class is no class.
+    await refusedAll(dir, { ...env, ...homeJob("operator") }, [["adopt", chg, "--expect", REV]]);
+  });
+
+  test("with a maintainer's class, a change only the owner adopts or rolls back is refused, and nothing is written", async () => {
+    const { dir, env } = harness();
+    const chg = await filed(dir, INTENT);
+    await refusedAll(dir, { ...env, ...homeJob("maintainer") }, [
+      ["adopt", chg, "--expect", REV],
+      ["rollback", chg, "--expect", REV],
+    ]);
+  });
+
+  test("with the owner's class, an owner's change adopts, whatever the local user's place on the list", async () => {
+    const { dir, env } = harness();
+    const chg = await granted(dir, INTENT);
+    // A list on which the local user decides nothing.
+    put(
+      dir,
+      ".crewhaus/run/control/approvers.json",
+      `${JSON.stringify({
+        v: 1,
+        epoch: 1,
+        generatedAt: new Date().toISOString(),
+        harness: "hrn_00000000000000c1",
+        owner: "prn_0000000000000000000000000z",
+        governedSince: new Date(Date.now() - 86_400_000).toISOString(),
+        members: [],
+        links: [],
+      })}\n`,
+    );
+    const read = readChanges(dir);
+    if (read.state !== "present") throw new Error(read.state);
+    const rev = read.rows.find((row) => row.id === chg)?.base.revision as string;
+    const argv = ["adopt", chg, "--expect", rev, "--without-holdout"];
+    // The positive control: outside a Home job, the list decides, and it refuses.
+    const outside = await runChangesCommand(argv, { cwd: dir, env });
+    expect(outside.exitCode).not.toBe(0);
+    expect(outside.lines.join("\n")).toContain("needs the harness's owner");
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(SPEC);
+    const adopted = await runChangesCommand(argv, {
+      cwd: dir,
+      env: { ...env, ...homeJob("owner") },
+    });
+    expect(adopted.lines.join("\n")).not.toContain("did not decide");
+    expect(adopted.exitCode).toBe(0);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(INTENT);
+  }, 20_000); // compiles the spec to compute the instrument now
+
+  test("with a maintainer's class, a maintainer's change adopts", async () => {
+    const { dir, env } = harness();
+    const chg = await granted(dir);
+    const read = readChanges(dir);
+    if (read.state !== "present") throw new Error(read.state);
+    const rev = read.rows.find((row) => row.id === chg)?.base.revision as string;
+    const adopted = await runChangesCommand(["adopt", chg, "--expect", rev, "--without-holdout"], {
+      cwd: dir,
+      env: { ...env, ...homeJob("maintainer") },
+    });
+    expect(adopted.exitCode).toBe(0);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(PROPOSED);
+  }, 20_000); // compiles the spec to compute the instrument now
 });

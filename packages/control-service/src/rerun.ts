@@ -107,6 +107,8 @@ export type PlannedRerun =
       readonly source: "input-file" | "seed";
       /** The run's rows, newest first, as far as the ledger's newest lines reach. */
       readonly rows: readonly LedgerRecord[];
+      /** The lines read reach the start of the ledger: `rows` are every row the run has. */
+      readonly whole: boolean;
     }
   | { readonly ok: false; readonly refusal: RunRefusal };
 
@@ -115,8 +117,28 @@ export const RERUN_LEDGER_LINES = 4096;
 
 /** A run's rows among the run ledger's newest lines, newest first. A read. */
 export function runRowsOf(harnessDir: string, runId: string): LedgerRecord[] {
+  return runRowsWindow(harnessDir, runId).rows;
+}
+
+/** A run's rows among the run ledger's newest lines, newest first, and whether they are all. */
+function runRowsWindow(
+  harnessDir: string,
+  runId: string,
+): { readonly rows: LedgerRecord[]; readonly whole: boolean } {
   const page = readPage(runsLedger(harnessDir), { limit: RERUN_LEDGER_LINES });
-  return page.items.map((item) => item.record).filter((record) => record["id"] === runId);
+  return {
+    rows: page.items.map((item) => item.record).filter((record) => record["id"] === runId),
+    whole: page.next === undefined,
+  };
+}
+
+/**
+ * A run's newest state among its rows, newest first: the newest row that has one. A mark
+ * row (no `state`) written after the run ended moves no run.
+ */
+export function newestRunState(rows: readonly LedgerRecord[]): string {
+  const row = rows.find((each) => typeof each["state"] === "string");
+  return String(row?.["state"] ?? "");
 }
 
 /** The states a run may be retried from: it ended without finishing its work. */
@@ -134,7 +156,7 @@ export function planRerun(
   runId: string,
   opts: RerunOptions & { readonly mode: RerunMode; readonly harness?: string },
 ): PlannedRerun {
-  const rows = runRowsOf(harnessDir, runId);
+  const { rows, whole } = runRowsWindow(harnessDir, runId);
   const label = opts.harness ?? "<harness>";
   if (rows.length === 0) {
     return {
@@ -143,7 +165,7 @@ export function planRerun(
     };
   }
   if (opts.mode === "retry") {
-    const state = String(rows[0]?.["state"] ?? "");
+    const state = newestRunState(rows);
     if (!RETRYABLE_STATES.has(state)) {
       return {
         ok: false,
@@ -172,7 +194,7 @@ export function planRerun(
     }
     return input;
   }
-  return { ok: true, input: input.input, source: input.source, rows };
+  return { ok: true, input: input.input, source: input.source, rows, whole };
 }
 
 export type RetryClaim =

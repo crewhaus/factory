@@ -23,17 +23,23 @@ export type PersonPermission = (typeof PERSON_PERMISSIONS)[number];
 /**
  * What a custodian may not do, by the basis they keep the profile on. A guardian or carer
  * acts for the person. Someone keeping a profile with the person's agreement, or under an
- * agreement with them, keeps it, and makes no copy of it. Erasing is never withheld from
- * whoever keeps a profile: one nobody may remove is worse than one removed. A row with no
- * basis it can name withholds export and erasure both.
+ * agreement with them, keeps it: they make no copy of it, and they neither let a harness
+ * use it nor choose who may see it (`people.grant.manage`), since each of those sends the
+ * notes somewhere the agreement did not name. Erasing is never withheld from whoever keeps
+ * a profile: one nobody may remove is worse than one removed. A row with no basis it can
+ * name withholds export, grant management and erasure.
  */
 export const CUSTODIAN_WITHHELD: Readonly<Record<CustodialBasis, readonly PersonPermission[]>> = {
   custodian: [],
-  consent: ["people.export"],
-  contract: ["people.export"],
+  consent: ["people.export", "people.grant.manage"],
+  contract: ["people.export", "people.grant.manage"],
 };
 
-const UNKNOWN_BASIS: readonly PersonPermission[] = ["people.export", "people.erase"];
+const UNKNOWN_BASIS: readonly PersonPermission[] = [
+  "people.export",
+  "people.grant.manage",
+  "people.erase",
+];
 
 export type PersonVerdict =
   | { readonly allow: true; readonly as: "owner" | "custodian" | "viewer" }

@@ -23,7 +23,13 @@ const CHOICE: CliTwin = { argv: ["approvals", "{choice}", "{appr}", "--dir", "{d
 const HARNESS: CliTwin = { argv: ["harness", "show", "{hrn}"] };
 
 const DEP = "dep_01m76e6f05hp514w9j4v3qymka";
-const PEOPLE = { psn: mintId("psn"), pcl: mintId("pcl"), kind: "personal", area: "communication" };
+const PEOPLE = {
+  psn: mintId("psn"),
+  pcl: mintId("pcl"),
+  pgr: mintId("pgr"),
+  kind: "personal",
+  area: "communication",
+};
 
 const RULE_ID = mintId("rule");
 const QUALITY = {
@@ -69,6 +75,7 @@ const PROJECT = {
   scope: "read",
   repoSlug: "acme/widgets",
   week: "2026-W48",
+  sink: "email",
 };
 
 const SAMPLES = [
@@ -262,6 +269,7 @@ test("the placeholders, pinned, with empty flags", () => {
     "{dep}",
     "{psn}",
     "{pcl}",
+    "{pgr}",
     "{kind}",
     "{area}",
     "{verdict}",
@@ -312,8 +320,15 @@ test("the placeholders, pinned, with empty flags", () => {
     "{scope}",
     "{repoSlug}",
     "{week}",
+    "{sink}",
   ]);
   for (const grammar of Object.values(TWIN_PLACEHOLDERS)) expect(grammar.flags).toBe("");
+});
+
+test("{sink} takes the closed sink names and nothing else", () => {
+  const sink = (TWIN_PLACEHOLDERS as Readonly<Record<string, RegExp>>)["{sink}"] as RegExp;
+  expect(["in-app", "os", "webhook", "email", "slack"].filter((s) => sink.test(s))).toHaveLength(5);
+  expect(["", "sms", "--sink", "email;rm", "Email"].filter((s) => sink.test(s))).toEqual([]);
 });
 
 test("{run} takes a canonical run id, never an execution's", () => {

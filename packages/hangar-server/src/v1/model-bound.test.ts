@@ -106,8 +106,9 @@ describe("every free-text request field says whether it reaches a model", () => 
     expect(walked.missing).toEqual([]);
     // The core's rows, three work rows whose text a person or a caller writes, the five
     // inbox rows that take a person's note or message, the two quality rows that take a
-    // typed harness name, and the two GitHub rows that take an app's typed name and its key.
-    expect(walked.checked).toBe(30);
+    // typed harness name, the two GitHub rows that take an app's typed name and its key, and
+    // Home's notification settings (a URL and two secrets).
+    expect(walked.checked).toBe(31);
   });
 
   test("a planted undeclared field is caught", () => {
@@ -120,16 +121,19 @@ describe("every free-text request field says whether it reaches a model", () => 
     ]);
   });
 
-  test("the only fields that reach a model: the run input at its entry, and work text when a tool reads it, both at api", () => {
+  test("the only fields that reach a model: the run input at its entry and work text when a tool reads it, both at api, and a person's notes at people", () => {
     const bound = OPERATIONS.flatMap((op) =>
       Object.entries(op.modelBound ?? {})
         .filter(([, decl]) => "origin" in decl)
         .map(([field, decl]) => `${op.id}.${field} ${JSON.stringify(decl)}`),
     );
     const write = `{"origin":"api","at":"write"}`;
+    const people = `{"origin":"people","at":"write"}`;
     expect(bound).toEqual([
       `runs.create.input {"origin":"api","at":"run-entry"}`,
       `runs.create.work ${write}`,
+      ...["area", "value", "situation"].map((f) => `people.claims.create.${f} ${people}`),
+      ...["value", "situation"].map((f) => `people.claims.revise.${f} ${people}`),
       ...["title", "goal", "acceptance", "assessment"].map((f) => `work.create.${f} ${write}`),
       ...["title", "goal", "acceptance", "assessment", "note"].map(
         (f) => `work.update.${f} ${write}`,

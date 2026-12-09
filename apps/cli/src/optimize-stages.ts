@@ -76,6 +76,8 @@ export type PrepareBridgedCandidateOptions = {
   readonly patchedYaml: string;
   /** Directory this candidate's compiled bundle is written into. */
   readonly candidateDir: string;
+  /** The path the spec was read from (`LowerOptions.specFile`). */
+  readonly specFile?: string;
   /**
    * Test seam: resolve the compiled entry module. Defaults to a dynamic
    * `import()` of the freshly written file — the production path.
@@ -113,7 +115,8 @@ export type PreparedBridgedCandidate = {
 export async function prepareBridgedCandidate(
   opts: PrepareBridgedCandidateOptions,
 ): Promise<PreparedBridgedCandidate> {
-  const sourceIr = lower(parseSpec(opts.patchedYaml)) as IrNode;
+  const specFile = opts.specFile !== undefined ? { specFile: opts.specFile } : {};
+  const sourceIr = lower(parseSpec(opts.patchedYaml), specFile) as IrNode;
   const strategy = selectInvoker(sourceIr.target);
   if (strategy.entryImport === undefined) {
     throw new BridgedCandidateError(
@@ -131,7 +134,7 @@ export async function prepareBridgedCandidate(
   // 1 — the SAME emission `crewhaus compile --with-eval-harness` performs.
   // README emission is off: a candidate bundle is a measurement artifact, not
   // something a human reads, and the README is the slowest file to render.
-  const bundle = compile(opts.patchedYaml, { readme: false, evalEntry: true });
+  const bundle = compile(opts.patchedYaml, { readme: false, evalEntry: true, ...specFile });
   const absDir = resolve(opts.candidateDir);
   mkdirSync(absDir, { recursive: true });
   for (const file of bundle.files) {

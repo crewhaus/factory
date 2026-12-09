@@ -500,3 +500,46 @@ describe("mock embedder — zero vector edge case", () => {
     expect(vec?.every((x) => x === 0)).toBe(true);
   });
 });
+
+describe("the locality fence", () => {
+  test("an embedder outside a this-computer fence is refused before any request", async () => {
+    const { runWithScope } = await import("@crewhaus/run-context");
+    const { LocalityRefusedError } = await import("@crewhaus/errors");
+    const fetchSpy = spyOn(globalThis, "fetch");
+    try {
+      const remote = createEmbedder({ model: "local/nomic@http://192.0.2.9:11434" });
+      const err = await runWithScope({ locality: { mode: "this-computer" } }, async () => {
+        try {
+          await remote.embed(["a note"]);
+          return undefined;
+        } catch (e) {
+          return e;
+        }
+      });
+      expect(err).toBeInstanceOf(LocalityRefusedError);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      const mockEmbedder = createEmbedder({ model: "mock/deterministic" });
+      const vectors = await runWithScope({ locality: { mode: "this-computer" } }, () =>
+        mockEmbedder.embed(["a note"]),
+      );
+      expect(vectors).toHaveLength(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("an openai embedder is allowed only when its provider is listed", async () => {
+    const { embedderEndpointOf } = await import("./index");
+    const { fenceRefusal } = await import("@crewhaus/run-context");
+    const at = embedderEndpointOf("openai/text-embedding-3-small");
+    expect(at).toEqual({
+      provider: "openai",
+      host: "api.openai.com",
+      fixed: true,
+      locality: "remote",
+    });
+    expect(fenceRefusal({ mode: "listed", providers: ["openai"], hosts: [] }, at)).toBeUndefined();
+    expect(fenceRefusal({ mode: "this-computer" }, at)).toBeDefined();
+    expect(embedderEndpointOf("local/m@http://localhost:11434").locality).toBe("loopback");
+  });
+});

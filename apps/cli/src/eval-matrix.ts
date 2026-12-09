@@ -44,6 +44,7 @@ import {
 import type { IrV0 } from "@crewhaus/ir";
 import { PROFILE_NAME_RE } from "@crewhaus/model-plan";
 import { parseModelString } from "@crewhaus/model-router";
+import { withoutCollidingDeclaredPrices } from "@crewhaus/model-service";
 
 /** Thrown on a malformed `--models` value or an incompatible flag combo.
  *  The CLI entry file catches it and routes the message through `die()`;
@@ -288,9 +289,14 @@ export function assignCellSlugs(models: ReadonlyArray<string>): Map<string, stri
  * price, as every run of the harness prices it.
  */
 export function defaultMatrixPricing(declared?: DeclaredPricing): MatrixPricingFn {
-  const table = mergeDeclaredPricing(DEFAULT_PRICING, declared);
   return (model, tokens) => {
     try {
+      // A declared price under this model's pricing key that names another
+      // model is left out: the cell reads "n/a", never that model's price.
+      const table = mergeDeclaredPricing(
+        DEFAULT_PRICING,
+        withoutCollidingDeclaredPrices(declared, model, "--models"),
+      );
       const parsed = parseModelString(model);
       const row = resolvePricing(table, parsed.providerId, parsed.modelId);
       if (row === undefined) return undefined;

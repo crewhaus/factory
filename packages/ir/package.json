@@ -16,6 +16,9 @@
   "scripts": {
     "test": "bun test src"
   },
+  "dependencies": {
+    "@crewhaus/run-context": "workspace:*"
+  },
   "license": "Apache-2.0",
   "author": {
     "name": "Max Meier",
