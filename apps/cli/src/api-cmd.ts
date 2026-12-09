@@ -11,6 +11,10 @@
  * every display control escaped (`./printable`), and exits 0 on success, or with the
  * control band's code for the error Home named.
  *
+ * An operation that writes (any method but GET) is refused before anything is sent, on
+ * either way to Home, when an agent's tool started the command (`CREWHAUS_AGENT_TOOL`) or
+ * Home runs it as a job for someone it did not decide is the owner.
+ *
  * Side-effect free on import; every I/O comes through `ApiDeps`, so a test drives it.
  */
 import { readFileSync } from "node:fs";
@@ -19,7 +23,12 @@ import { createClient } from "@crewhaus/control-contract/http";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { parseFamilyArgs as parseArgs } from "./family-args";
 import { exitLines, jsonOut, jsonSafe, printable } from "./printable";
-import { type SecretsStore, localTransport, remoteHomeOf } from "./remote-homes";
+import {
+  type SecretsStore,
+  localTransport,
+  remoteHomeOf,
+  writeMarkerRefusal,
+} from "./remote-homes";
 import type { CliFamily } from "./verbs";
 
 /**
@@ -182,6 +191,15 @@ export async function runApiCommand(
     body = {};
   }
   const env = deps.env ?? process.env;
+  if (op.method !== "GET") {
+    const refused = writeMarkerRefusal(env);
+    if (refused !== undefined) {
+      return {
+        lines: exitLines([`api ${op.id}: ${refused}`], false),
+        exitCode: EXIT_FOR_ERROR.forbidden,
+      };
+    }
+  }
   const hangarRoot = resolveHangarRoot(env);
   const fetchImpl = deps.fetch ?? fetch;
   let transport: {

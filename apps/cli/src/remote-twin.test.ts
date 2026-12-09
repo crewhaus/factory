@@ -21,9 +21,16 @@ import {
 import { buildPath } from "@crewhaus/control-contract/http";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { commandsLedgerOf } from "@crewhaus/control-service";
+import {
+  HOME_JOB_ENV,
+  HOME_JOB_OWNER_ENV,
+  qualityChangeArgv,
+  runsResumeArgv,
+} from "@crewhaus/harness-supervisor/job-kinds";
 import { type V1Home, v1Home } from "../../../packages/hangar-server/src/__test__/v1-home";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { runApiCommand } from "./api-cmd";
+import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { type SecretsStore, remoteStore } from "./remote-homes";
 import {
   REMOTE_UNSUPPORTED,
@@ -118,6 +125,25 @@ describe("a twinned verb with --server", () => {
     });
     expect(json?.exitCode).toBe(0);
     expect(JSON.parse(json?.lines.join("\n") ?? "")).toEqual(receiptBody());
+  });
+
+  test("under --json a receipt Home did not carry out exits as it does in text, and still parses", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const cases = [
+      [receiptBody("rejected", {}), { code: "disabled", message: "It is turned off." }, 38],
+      [receiptBody("failed", {}), { code: "unavailable", message: "The daemon is gone." }, 52],
+    ] as const;
+    for (const [base, outcome, exit] of cases) {
+      const answer = { ...base, receipt: { ...base.receipt, outcome } };
+      const fake = fakeHome(() => Response.json(answer));
+      const argv = ["daemon", "pause", HRN, "--server", FAKE];
+      const text = await runRemoteTwin(argv, { ...home, fetch: fake.fetch });
+      const json = await runRemoteTwin([...argv, "--json"], { ...home, fetch: fake.fetch });
+      expect(`${outcome.code} ${text?.exitCode} ${json?.exitCode}`).toBe(
+        `${outcome.code} ${exit} ${exit}`,
+      );
+      expect(JSON.parse(json?.lines.join("\n") ?? "")).toEqual(answer);
+    }
   });
 
   test("the guard prints and exits, and the local verb never runs", async () => {
@@ -291,6 +317,114 @@ describe("what is refused before anything is sent", () => {
     );
     expect(explicit?.note).toBeUndefined();
     expect(fake.seen.at(-1)?.url).toStartWith("https://other.example/");
+  });
+
+  test("a command Home runs as a job stays on this computer, whatever CREWHAUS_SERVER names", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json(receiptBody()));
+    const hex = "0123456789abcdef";
+    const chg = mintId("chg");
+    const rev = `sha256:${"a".repeat(64)}`;
+    const jobs = [
+      runsResumeArgv(`grun_${hex}`, `ckpt_${hex}`, "approve"),
+      qualityChangeArgv({ verb: "check", chg }),
+      qualityChangeArgv({ verb: "rollback", chg, expect: rev }),
+      ["deploy", "activate", mintId("dep"), "--environment", "production"],
+    ];
+    const env = { ...home.env, CREWHAUS_SERVER: FAKE };
+    for (const argv of jobs) {
+      // The same command line outside a job is one the remote twin answers.
+      expect(await runRemoteTwin(argv, { ...home, env, fetch: fake.fetch })).toBeDefined();
+      const inJob = { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_OWNER_ENV]: "" };
+      expect(await runRemoteTwin(argv, { ...home, env: inJob, fetch: fake.fetch })).toBeUndefined();
+      const owner = { ...env, [HOME_JOB_ENV]: "1", [HOME_JOB_OWNER_ENV]: "1" };
+      expect(await runRemoteTwin(argv, { ...home, env: owner, fetch: fake.fetch })).toBeUndefined();
+    }
+  });
+
+  test("a write an agent's tool started is refused before anything is sent; a read is not", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json(receiptBody()));
+    const wi = mintId("wi");
+    const accept = ["work", "accept", wi, "--expect", "4", "--harness", HRN];
+    const agent = { ...home.env, [AGENT_TOOL_ENV]: "Bash" };
+    const explicit = await runRemoteTwin([...accept, "--server", FAKE], {
+      ...home,
+      env: agent,
+      fetch: fake.fetch,
+    });
+    expect(explicit?.exitCode).toBe(51);
+    expect(explicit?.lines).toEqual([
+      `crewhaus ${accept.join(" ")}: this command was started by an agent's tool; a person does this`,
+    ]);
+    const fromEnv = await runRemoteTwin(accept, {
+      ...home,
+      env: { ...agent, CREWHAUS_SERVER: FAKE },
+      fetch: fake.fetch,
+    });
+    expect(fromEnv?.exitCode).toBe(51);
+    // A job Home runs for someone it did not decide is the owner is refused the same way.
+    const job = await runRemoteTwin([...accept, "--server", FAKE], {
+      ...home,
+      env: { ...home.env, [HOME_JOB_ENV]: "1", [HOME_JOB_OWNER_ENV]: "" },
+      fetch: fake.fetch,
+    });
+    expect(job?.exitCode).toBe(51);
+    expect(fake.seen).toEqual([]);
+
+    const run = mintRunId();
+    const read = await runRemoteTwin(["runs", "show", run, "--harness", HRN, "--server", FAKE], {
+      ...home,
+      env: agent,
+      fetch: fake.fetch,
+    });
+    expect(read?.exitCode).toBe(0);
+    expect(fake.seen).toHaveLength(1);
+    // Without the marker the same write is sent.
+    const person = await runRemoteTwin([...accept, "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(person?.exitCode).toBe(0);
+    expect(fake.seen).toHaveLength(2);
+  });
+
+  test("crewhaus api refuses a write an agent's tool started, on either way to Home", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome((req) =>
+      req.url === `${FAKE}/api/v1`
+        ? Response.json({
+            protocol: PROTOCOL_ID,
+            signIn: { methods: ["device"] },
+            operations: OPERATIONS,
+          })
+        : Response.json(receiptBody()),
+    );
+    const agent = { ...home.env, [AGENT_TOOL_ENV]: "Bash" };
+    const pause = ["controls.pause", "--param", `h=${HRN}`];
+    const remote = await runApiCommand([...pause, "--server", FAKE], {
+      ...home,
+      env: agent,
+      fetch: fake.fetch,
+    });
+    expect(remote.exitCode).toBe(51);
+    expect(remote.lines.join("\n")).toContain("started by an agent's tool");
+    // On this computer it is refused before Home's own key is looked for.
+    const local = await runApiCommand(pause, { ...home, env: agent, fetch: fake.fetch });
+    expect(local.exitCode).toBe(51);
+    expect(fake.seen).toEqual([]);
+    const read = await runApiCommand(["home.status", "--server", FAKE], {
+      ...home,
+      env: agent,
+      fetch: fake.fetch,
+    });
+    expect(read.exitCode).toBe(0);
+    const person = await runApiCommand([...pause, "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(person.exitCode).toBe(0);
+    expect(fake.seen.filter((r) => r.method === "POST")).toHaveLength(1);
   });
 
   test("a Home that cannot be reached is named, with the command for Home's computer", async () => {

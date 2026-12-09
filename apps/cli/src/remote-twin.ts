@@ -20,8 +20,14 @@
  *   is named, with the same command to run on Home's computer.
  *
  * With only `CREWHAUS_SERVER` set, a verb runs remotely when its noun and verb are a
- * twin's; any other sub-verb (starting Home, opening it, a verb with no twin) runs here.
- * An explicit `--server` on a twinned noun always runs remotely, or says why it cannot.
+ * twin's; any other sub-verb (starting Home, opening it, a verb with no twin) runs here,
+ * and so does every command Home runs as a job (`CREWHAUS_HOME_JOB` set): a job acts on
+ * the Home that started it. An explicit `--server` on a twinned noun always runs
+ * remotely, or says why it cannot.
+ *
+ * A command that writes a receipt is refused before anything is sent when an agent's tool
+ * started it (`CREWHAUS_AGENT_TOOL`), or when Home runs it as a job for someone it did not
+ * decide is the owner: a person makes these changes, as the local verbs require.
  *
  * Side-effect free on import; every I/O comes through {@link RemoteTwinDeps}.
  */
@@ -47,9 +53,16 @@ import {
   wireClientControl,
 } from "@crewhaus/control-service";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
+import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { closestOperations } from "./api-cmd";
 import { exitLines } from "./printable";
-import { SERVER_ENV, type SecretsStore, keptTokenFor, remoteOriginOf } from "./remote-homes";
+import {
+  SERVER_ENV,
+  type SecretsStore,
+  keptTokenFor,
+  remoteOriginOf,
+  writeMarkerRefusal,
+} from "./remote-homes";
 
 export type RemoteTwinDeps = {
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -362,6 +375,8 @@ export function remoteApplies(
   const verbs = (CLI_VERBS as Readonly<Record<string, readonly string[]>>)[argv[0] ?? ""];
   if (verbs === undefined || !Object.hasOwn(CLI_VERBS, argv[0] ?? "")) return false;
   if (argv.some((token) => token === "--server" || token.startsWith("--server="))) return true;
+  // A command Home runs as a job acts on that Home, whatever its environment names.
+  if ((env[HOME_JOB_ENV] ?? "") !== "") return false;
   return (env[SERVER_ENV] ?? "") !== "" && verbs.includes(argv[1] ?? "");
 }
 
@@ -492,6 +507,10 @@ export async function runRemoteTwin(
       EXIT_FOR_ERROR.unsupported,
     );
   }
+  if (row.receipt !== "none") {
+    const refused = writeMarkerRefusal(env);
+    if (refused !== undefined) return done([`${local}: ${refused}`], EXIT_FOR_ERROR.forbidden);
+  }
 
   const kept = await keptTokenFor(origin, deps.hangarRoot ?? resolveHangarRoot(env), deps.secrets);
   if ("line" in kept) return done([kept.line], kept.exitCode);
@@ -551,15 +570,17 @@ export async function runRemoteTwin(
     );
   }
   const body = answer.body;
-  if (json) return done([JSON.stringify(body ?? null, null, 2)], 0);
   const receipt =
     typeof body === "object" && body !== null
       ? (body as Record<string, unknown>)["receipt"]
       : undefined;
-  if (row.receipt !== "none" && isReceiptState(receipt)) {
-    const printed = receiptLines(body as Record<string, unknown>, receipt, origin);
-    return done(printed.lines, printed.exitCode);
-  }
+  // The exit is the receipt's in either format: --json changes what is printed, not it.
+  const printed =
+    row.receipt !== "none" && isReceiptState(receipt)
+      ? receiptLines(body as Record<string, unknown>, receipt, origin)
+      : undefined;
+  if (json) return done([JSON.stringify(body ?? null, null, 2)], printed?.exitCode ?? 0);
+  if (printed !== undefined) return done(printed.lines, printed.exitCode);
   return done(JSON.stringify(body ?? null, null, 2).split("\n"), 0);
 }
 

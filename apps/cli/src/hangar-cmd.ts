@@ -84,7 +84,6 @@ import { homedir, networkInterfaces, uptime, userInfo } from "node:os";
 import { join } from "node:path";
 import { type LocalIdentity, loadAccessSnapshot, noAuthRefusal } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
-import { systemLeaseProbe } from "@crewhaus/control-records";
 import {
   currentLocalIdentity,
   outcomeOf,
@@ -352,12 +351,17 @@ export type RunningLockOptions = {
   /** Whether the lock's pid is running (default: signal 0). */
   readonly isPidAlive?: (pid: number) => boolean;
   /**
-   * When a process started (epoch ms), or `undefined` when that cannot be told, which
-   * never counts as "started later". Default: control-records' `systemLeaseProbe`.
+   * When a process started (epoch ms), or `undefined` when that cannot be told.
+   * Default: {@link defaultProcessStartMs}.
    */
   readonly processStartMs?: (pid: number) => number | undefined;
   /** When this computer booted (epoch ms). Default: now less the uptime. */
   readonly bootTimeMs?: () => number;
+  /**
+   * The operating system (default: this one's). On Windows, where Home's key goes over
+   * loopback TCP, a lock whose process start cannot be told is not taken as running.
+   */
+  readonly platform?: NodeJS.Platform;
 };
 
 function defaultBootTimeMs(): number {
@@ -365,10 +369,21 @@ function defaultBootTimeMs(): number {
 }
 
 /**
+ * When a process started (epoch ms), as the operating system says: this process's own
+ * start from its clock, any other pid from the supervisor's probe (`Get-Process` on
+ * Windows, `/proc` on Linux, `ps` elsewhere). `undefined` when that cannot be told.
+ */
+export function defaultProcessStartMs(pid: number): number | undefined {
+  return withOwnStartTime(createProcessOps()).startTimeMs(pid);
+}
+
+/**
  * Home's lock, when the Home that wrote it is running now: its pid is alive, it names an
- * address, its `startedAt` is a time from this boot, and its process did not start after
- * it (a process that did holds a recycled pid). `undefined` otherwise. A Home writes its
- * lock after its process starts, so the one that wrote it always passes.
+ * address, its `startedAt` is a time from this boot, and the process that holds its pid
+ * did not start after it (a process that did holds a recycled pid). On Windows the
+ * process's start must also be known; elsewhere a start that cannot be told is taken as
+ * not later. `undefined` otherwise. A Home writes its lock after its process starts, so
+ * the one that wrote it passes.
  */
 export function runningLock(
   hangarRoot: string,
@@ -382,12 +397,11 @@ export function runningLock(
   if (startedAt < (opts.bootTimeMs ?? defaultBootTimeMs)() - LOCK_START_TOLERANCE_MS) {
     return undefined;
   }
-  const processStart = (opts.processStartMs ?? ((pid) => systemLeaseProbe.startTimeMs(pid)))(
-    lock.pid,
-  );
-  if (processStart !== undefined && processStart > startedAt + LOCK_START_TOLERANCE_MS) {
-    return undefined;
+  const processStart = (opts.processStartMs ?? defaultProcessStartMs)(lock.pid);
+  if (processStart === undefined) {
+    return (opts.platform ?? process.platform) === "win32" ? undefined : lock;
   }
+  if (processStart > startedAt + LOCK_START_TOLERANCE_MS) return undefined;
   return lock;
 }
 

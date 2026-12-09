@@ -298,19 +298,81 @@ describe("crewhaus api on this computer: which lock and which socket count", () 
     }
   });
 
-  test("on Windows, a pid whose start cannot be told, with a lock from this boot, is running", async () => {
-    const wire = counting();
-    const out = await runApiCommand(["harnesses.list"], {
+  test("a pid whose start cannot be told is not running on Windows, and passes the lock check elsewhere", async () => {
+    const win = counting();
+    const onWindows = await runApiCommand(["harnesses.list"], {
       env: { CREWHAUS_HANGAR_ROOT: shortHome(LIVE) },
-      fetch: wire.fetch,
+      fetch: win.fetch,
       platform: "win32",
       ...CURRENT,
       processStartMs: () => undefined,
     });
-    // Sent: the fake answers Home's discovery with no operations, so the call stops there.
-    expect(out.exitCode).not.toBe(52);
-    expect(wire.seen).toEqual(["http://127.0.0.1:47999/api/v1"]);
+    expect(onWindows.exitCode).toBe(52);
+    expect(win.seen).toEqual([]);
+    const linux = counting();
+    const onLinux = await runApiCommand(["harnesses.list"], {
+      env: { CREWHAUS_HANGAR_ROOT: shortHome(LIVE) },
+      fetch: linux.fetch,
+      platform: "linux",
+      ...CURRENT,
+      processStartMs: () => undefined,
+    });
+    // Past the lock: refused for having no socket of its own, not as not running.
+    expect(onLinux.exitCode).toBe(50);
+    expect(onLinux.lines.join("\n")).toContain("without its own socket");
+    expect(linux.seen).toEqual([]);
   });
+
+  test("on Windows, the operating system's own start time decides whether the lock's pid is Home's", async () => {
+    // Nothing injected for the start time: the default probe asks the operating system.
+    const recorder = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) => {
+        if (req.headers.get("authorization") === `Bearer ${key}`) keyed.push(req.url);
+        return Response.json({ protocol: PROTOCOL_ID, signIn: { methods: ["device"] } });
+      },
+    });
+    const keyed: string[] = [];
+    const child = Bun.spawn([process.execPath, "-e", "await Bun.sleep(60_000)"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    try {
+      const url = `http://127.0.0.1:${recorder.port}`;
+      const lockAt = (startedAt: number): HangarLock => ({
+        pid: child.pid,
+        startedAt: new Date(startedAt).toISOString(),
+        port: recorder.port ?? 0,
+        url,
+      });
+      const day = 86_400_000;
+      const probes = {
+        platform: "win32" as const,
+        isPidAlive: () => true,
+        bootTimeMs: () => Date.now() - 3 * day,
+      };
+      // Each lock is a day or more from the child's start, so the probe's answer decides
+      // in any time zone (a process probe reads the zone the test runner's children get).
+      // A lock written two days before the process that now holds its pid started.
+      const recycled = await runApiCommand(["harnesses.list"], {
+        env: { CREWHAUS_HANGAR_ROOT: shortHome(lockAt(Date.now() - 2 * day)) },
+        ...probes,
+      });
+      expect(recycled.exitCode).toBe(52);
+      expect(keyed).toEqual([]);
+      // The same process holding a lock written after it started is running.
+      const current = await runApiCommand(["harnesses.list"], {
+        env: { CREWHAUS_HANGAR_ROOT: shortHome(lockAt(Date.now() + day)) },
+        ...probes,
+      });
+      expect(current.exitCode).not.toBe(52);
+      expect(keyed).toEqual([`${url}/api/v1`]);
+    } finally {
+      child.kill();
+      recorder.stop(true);
+    }
+  }, 20_000); // the operating system's process probe can be slow on a loaded runner
 
   test.skipIf(process.platform === "win32")(
     "a home.sock that is a link to a socket, or a regular file, gets no key; a socket with no lock gets nothing",

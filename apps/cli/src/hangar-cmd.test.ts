@@ -95,10 +95,10 @@ const LOCK: HangarLock = {
   url: "http://127.0.0.1:4200",
 };
 
-/** A computer booted a day before {@link LOCK}, whose pid's start cannot be told. */
+/** A computer booted a day before {@link LOCK}, whose pid started a second before it. */
 const BOOTED_BEFORE_LOCK = {
   bootTimeMs: () => Date.parse("2026-08-02T00:00:00.000Z"),
-  processStartMs: () => undefined,
+  processStartMs: () => Date.parse("2026-08-02T23:59:59.000Z"),
 };
 
 // ---------------------------------------------------------------------------

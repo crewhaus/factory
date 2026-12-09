@@ -27,6 +27,7 @@ import {
   socketsSupported,
 } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { HOME_JOB_ENV, HOME_JOB_OWNER_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { type RunningLockOptions, runningLock } from "./hangar-cmd";
 
 /** One kept sign-in: the token, the credential it is recorded as, and when it ends. */
@@ -218,6 +219,32 @@ export function isLoopbackOrigin(origin: string): boolean {
 /** The environment variable that names a remote Home for every twinned verb and `crewhaus api`. */
 export const SERVER_ENV = "CREWHAUS_SERVER";
 
+/**
+ * The marker `tool-bash` sets on every command an agent's tool runs (`AGENT_TOOL_ENV` in
+ * `./approvals-cmd`, named here so this module stays light to import).
+ */
+const AGENT_TOOL_MARKER = "CREWHAUS_AGENT_TOOL";
+
+/**
+ * Why a command that writes to a Home is refused before anything is sent, or `undefined`
+ * when a person may send it: a command started by an agent's tool is refused, because a
+ * person makes the change, and so is a command Home runs as a job for someone it did not
+ * decide is the owner. The same markers the local verbs refuse their writes under.
+ */
+export function writeMarkerRefusal(
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const agentTool = env[AGENT_TOOL_MARKER];
+  if (agentTool !== undefined && agentTool !== "") {
+    return "this command was started by an agent's tool; a person does this";
+  }
+  const homeJob = env[HOME_JOB_ENV];
+  if (homeJob !== undefined && homeJob !== "" && env[HOME_JOB_OWNER_ENV] !== "1") {
+    return "this command was run by Home for someone it did not decide is the owner; the owner does this";
+  }
+  return undefined;
+}
+
 /** Where a command goes when it names a remote Home: the origin and the kept token. */
 export type RemoteHome = {
   readonly origin: string;
@@ -298,8 +325,7 @@ export type Transport = {
 
 /** What `localTransport` takes from the computer it runs on: injected in tests. */
 export type LocalTransportOptions = RunningLockOptions & {
-  /** The operating system, which decides whether Home has its own socket. */
-  readonly platform?: NodeJS.Platform;
+  // `platform` (from RunningLockOptions) also decides whether Home has its own socket.
   /** What is at a path, not following a link (default: `lstatSync`). */
   readonly lstat?: (path: string) => Pick<Stats, "isSocket" | "isSymbolicLink" | "uid">;
   /** This OS user's id (default: `process.getuid()`). */
@@ -329,14 +355,15 @@ function loopbackLiteralBase(url: string): string | undefined {
 }
 
 /**
- * This computer's Home, or why nothing was sent. With no running Home (no lock, its
- * process gone, no address in it, or a lock from before this boot or older than the
- * process that holds its pid) nothing is sent. On macOS and Linux, Home's own key travels
- * only over Home's own socket (`0600`, inside Home's `0700` directory), and only when what
- * is at that path is a socket, not a link, owned by this user; otherwise nothing is sent.
- * On Windows, where Home has no socket, the key goes over loopback only to a running Home
- * whose address is a loopback IP: the address Home binds first, and holds for as long as
- * it runs.
+ * This computer's Home, or why nothing was sent. With no running Home (see
+ * `runningLock`: no lock, its process gone, no address in it, a lock from before this
+ * boot, or a pid held by a process that started after the lock was written) nothing is
+ * sent. On macOS and Linux, Home's own key travels only over Home's own socket (`0600`,
+ * inside Home's `0700` directory), and only when what is at that path is a socket, not a
+ * link, owned by this user; otherwise nothing is sent. On Windows, where Home has no
+ * socket, the key goes over loopback only to a lock whose process start Windows reports
+ * as no later than the lock, at an address that is a loopback IP: the address Home binds
+ * first, and holds for as long as it runs.
  */
 export function localTransport(
   hangarRoot: string,

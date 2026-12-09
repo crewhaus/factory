@@ -513,6 +513,19 @@ describe("a name CrewHaus sets for the commands it starts comes from the manager
     expect(spawn.dropped).toEqual(["CREWHAUS_HOME_JOB_OWNER", "CREWHAUS_LEASE_REF"]);
   });
 
+  test("an env file never names the remote Home a harness's commands are sent to", () => {
+    const dir = tempHarness({ env: "CREWHAUS_SERVER=https://home.example\nGREETING=hi\n" });
+    const spawn = buildSpawnEnv({
+      harnessRoot: dir,
+      managerCwd: emptyDir(),
+      processEnv: { PATH: "/usr/bin" },
+      platform: "linux",
+    });
+    expect("CREWHAUS_SERVER" in spawn.env).toBe(false);
+    expect(spawn.env["GREETING"]).toBe("hi");
+    expect(spawn.dropped).toEqual(["CREWHAUS_SERVER"]);
+  });
+
   test("on Windows every spelling an env file uses is left out and listed as written", () => {
     const dir = tempHarness({ env: "Crewhaus_Home_Job_Owner=1\ncrewhaus_agent_tool=x\n" });
     const spawn = buildSpawnEnv({
