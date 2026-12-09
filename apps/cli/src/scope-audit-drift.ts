@@ -390,6 +390,20 @@ export const BOUNDARY_SITES: ReadonlyArray<BoundarySite> = [
   // document is classified at "source" before it is stored. No run exists at
   // collection, so there is no lineage to tag here; the read tools tag.
   { name: "tool-project-collector", path: "packages/tool-project/src/repo-discovery/collect.ts" },
+  // A person's profile notes, projected into a conversation the person let the
+  // harness use them in: each note, then the admitted notes joined (an
+  // injection split across two of them), is classified at TrustOrigin "people"
+  // with the local layers only, and the notes still admitted are tagged into
+  // the run's people lineage right before the block is built.
+  {
+    name: "runtime-core-people-context",
+    path: "packages/runtime-core/src/people-seam.ts",
+    requireTag: true,
+    // The template literal that builds the block; the bare tag also appears in
+    // doc comments.
+    anchor: "`<people_context>\\n",
+    window: 4000,
+  },
 ];
 
 /**
@@ -450,7 +464,10 @@ export function auditBoundarySite(
     // §10.1 — a reply path that classifies but never tags leaves the egress
     // fabric blind to the content it admitted. Run input is tagged through
     // run-context's inbound scope, which tags the run's first context.
-    const tags = body.includes("tagContent") || body.includes("withInboundContent");
+    const tags =
+      body.includes("tagContent") ||
+      body.includes("withInboundContent") ||
+      body.includes("tagPeopleContent");
     findings.push({
       class: "boundary-site",
       file: site.path,
@@ -561,6 +578,14 @@ const DRIFT_SIGNALS: ReadonlyArray<DriftSignal> = [
     origin: "source",
     description: "stamps text it took in at the source origin",
     contentNeedle: 'origin: "source"',
+  },
+  // A person's profile notes: a package that builds the people block puts
+  // notes in front of a model, so it classifies them.
+  {
+    symbol: "people-context-ingress",
+    origin: "people",
+    description: "builds the block that puts a person's profile notes in front of a model",
+    contentNeedle: "<people_context>",
   },
 ];
 

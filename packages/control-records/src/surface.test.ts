@@ -161,6 +161,7 @@ describe("what the package exports", () => {
         "appendDelegationLog",
         "appendPreparingRun",
         "appendRecord",
+        "appendTouchedRow",
         "claimedLog",
         "clearWorkspaceBindings",
         "createDelegationReader",

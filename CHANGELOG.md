@@ -696,6 +696,12 @@ these on: they reach every harness that uses what each one names.
   skip; a conversation with a `people_projected` line is one that used a
   profile. A harness that has never used a profile sees no change.
 
+- **A run's trace can carry a content-free `people_context` event.** A
+  conversation a person let a harness use their profile notes in publishes one
+  for each model call that carries the notes: the slot, the grant and its
+  revision, and counts, never a note. On a `run.trace` frame it is a restricted
+  kind. A harness that has never used a profile sees no change.
+
 - **A Slack click decides an approval only for a linked member whose role can
   decide it.** An Approve, Always allow or Deny click on a channel daemon's card
   counts once the clicker's Slack account is linked (`crewhaus access link

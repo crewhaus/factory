@@ -14,7 +14,12 @@ import {
   type Vault,
   openVault,
 } from "@crewhaus/people/vault";
-import { type PeopleAdmin, type ReceiptsPort, createPeopleAdmin } from "./admin";
+import {
+  type HarnessDataPathEntry,
+  type PeopleAdmin,
+  type ReceiptsPort,
+  createPeopleAdmin,
+} from "./admin";
 
 const made: string[] = [];
 
@@ -66,6 +71,11 @@ export type Fixture = {
   receiptsNow(): CommandReceipt[];
 };
 
+/** A harness whose every slot is on this computer: any grant fits it. */
+const LOCAL_ONLY = (): readonly HarnessDataPathEntry[] => [
+  { label: "agent.model", local: true, provider: "local", host: "127.0.0.1" },
+];
+
 export async function fixture(
   options: {
     readonly custody?: "keychain" | "environment" | "file";
@@ -105,8 +115,20 @@ export async function fixture(
   };
   const vault = open();
   const as = (principal: string, extra: Partial<OpenVaultOptions> = {}): PeopleAdmin =>
-    createPeopleAdmin({ vault: open(extra), receipts, actor: principal, now: clock.now });
-  const admin = createPeopleAdmin({ vault, receipts, actor: owner, now: clock.now });
+    createPeopleAdmin({
+      vault: open(extra),
+      receipts,
+      actor: principal,
+      now: clock.now,
+      harnessDataPath: LOCAL_ONLY,
+    });
+  const admin = createPeopleAdmin({
+    vault,
+    receipts,
+    actor: owner,
+    now: clock.now,
+    harnessDataPath: LOCAL_ONLY,
+  });
   if (options.setUp !== false) {
     const done = await admin.setup({ custody: options.custody ?? "keychain" });
     if (!done.ok) throw new Error(done.message);

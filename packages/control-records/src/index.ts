@@ -46,7 +46,9 @@ export { type DropAnswer, dropSegmentsBefore } from "./retention";
 export { WORKSPACE_BINDINGS_FILE, clearWorkspaceBindings } from "./workspace-bindings";
 export {
   type TouchedLayout,
+  type TouchedRowInput,
   type TouchedSessions,
+  appendTouchedRow,
   readTouchedSessions,
   touchedUndetermined,
 } from "./people";
