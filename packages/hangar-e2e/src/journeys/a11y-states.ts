@@ -495,6 +495,20 @@ export function screenStates(
       },
     },
     {
+      template: "#/settings/notifications",
+      state: "both cards, a sink disabled with its reason, and a summary preview",
+      route: "#/settings/notifications",
+      open: async (page) => {
+        await waitFor(page, "#your-notifications-title", "your notifications");
+        await waitFor(page, "#home-notifications-title", "Home's notifications");
+        // Slack is not connected in this fleet: its box is disabled, its reason in words.
+        await waitFor(page, "text=Connect Slack in Home first", "the Slack sink's reason");
+        await page.getByRole("button", { name: "Preview", exact: true }).click();
+        await waitFor(page, ".notif-preview pre, .notif-preview p", "the summary preview");
+        await settle(page, "the notification settings");
+      },
+    },
+    {
       template: "#/settings/plugins",
       state: "plugin review",
       route: "#/settings/plugins",

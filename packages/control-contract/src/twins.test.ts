@@ -74,6 +74,7 @@ const PROJECT = {
   scope: "read",
   repoSlug: "acme/widgets",
   week: "2026-W48",
+  sink: "email",
 };
 
 const SAMPLES = [
@@ -317,8 +318,15 @@ test("the placeholders, pinned, with empty flags", () => {
     "{scope}",
     "{repoSlug}",
     "{week}",
+    "{sink}",
   ]);
   for (const grammar of Object.values(TWIN_PLACEHOLDERS)) expect(grammar.flags).toBe("");
+});
+
+test("{sink} takes the closed sink names and nothing else", () => {
+  const sink = (TWIN_PLACEHOLDERS as Readonly<Record<string, RegExp>>)["{sink}"] as RegExp;
+  expect(["in-app", "os", "webhook", "email", "slack"].filter((s) => sink.test(s))).toHaveLength(5);
+  expect(["", "sms", "--sink", "email;rm", "Email"].filter((s) => sink.test(s))).toEqual([]);
 });
 
 test("{run} takes a canonical run id, never an execution's", () => {

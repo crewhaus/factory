@@ -1833,6 +1833,16 @@ dialog.modal::backdrop {
   overflow-wrap: anywhere;
   margin: 0;
 }
+/* Settings › Notifications: a fieldset never grows to its widest child, and a summary
+   preview wraps inside the card, so the page reflows at 320 px. */
+.notif-set {
+  min-width: 0;
+}
+.notif-digest {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
 .attention-choices {
   list-style: none;
   margin: 4px 0 0;

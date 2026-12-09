@@ -76,6 +76,7 @@ import {
   openSignIn,
   readOwnerSettings,
 } from "@crewhaus/access-control";
+import { defaultSenders } from "@crewhaus/attention/notifications";
 import { DEPLOYMENT_ID_RE, PROTOCOL_ID, isId, mintRunId } from "@crewhaus/control-contract";
 import { refreshOperatorRecord } from "@crewhaus/control-records";
 import {
@@ -250,17 +251,8 @@ import {
   wikiArticle,
   wikiView,
 } from "./memory";
-import {
-  type Delivery,
-  type HarnessSignal,
-  MAX_INAPP_DELIVERIES,
-  type NotificationCentre,
-  type NotificationSinks,
-  type SuppressedEvent,
-  createNotificationCentre,
-  defaultNotificationSinks,
-  deriveEvents,
-} from "./notifications";
+import { createHomeNotifications, mineOf } from "./notification-ports";
+import { type HarnessSignal, type NotificationSinks, sendersFromSinks } from "./notifications";
 import { OMNI_LIMIT, type OmniIndex, createOmniIndex, harnessOwnerLookup } from "./omnibox";
 import {
   DEMOS_DIR_ENV,
@@ -365,7 +357,9 @@ import {
   receiversOf,
   sweepsOf,
 } from "./v1/areas";
+import { harnessAttentionOf } from "./v1/attention";
 import { scopedNamer } from "./v1/decided-by";
+import { decisionView } from "./v1/decisions";
 import { createV1Router, daemonStateOf } from "./v1/router";
 import { marksToInherit } from "./v1/runs";
 import type { StreamTimings } from "./v1/stream";
@@ -912,13 +906,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   let sessionReadOnly: boolean | undefined =
     opts.readOnly === true || readOnlyLocked ? true : undefined;
   const readOnlyNow = (): boolean => sessionReadOnly ?? settings.get().readOnly;
-  // The sinks the operator ticks in Settings have to be the sinks that
-  // actually fire: an `os`/`webhook` checkbox wired to `{}` is a persisted,
-  // validated alerting path that silently does nothing. Real by default,
-  // injectable for tests.
-  const notifications: NotificationCentre = createNotificationCentre(
-    opts.notificationSinks ?? defaultNotificationSinks({ onWarn }),
-  );
   // Allocated, not built: the first ⌘K query pays for the harnesses it
   // needs, so boot does no indexing work at all (HM-189).
   const omni: OmniIndex = createOmniIndex();
@@ -1468,35 +1455,44 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         } satisfies HarnessSignal;
       });
 
-  /** How long a delivery stays in `delivered`: two of the console's polls. */
-  const DELIVERED_KEPT_MS = 60_000;
-  /** The deliveries of recent ticks, newest first, and the last tick's suppressions. */
-  let recentDeliveries: Delivery[] = [];
-  let lastSuppressed: readonly SuppressedEvent[] = [];
-
+  /** Home's address, for the link a notice carries; known once Home listens. */
+  let notifyOrigin = "http://127.0.0.1";
   /**
-   * One notifications tick: evaluate the rules over the fleet and deliver what is due, on
-   * the sinks people turned on. Runs on Home's tick, under the `notifications` sweep's
-   * own system principal, and after a write to the rules; never on a read.
+   * Home's notifications: who is told what, where and when, deduplicated on a ledger a
+   * restart keeps. The sinks the operator ticks in Settings are the sinks that fire: real
+   * by default, and `opts.notificationSinks` for tests.
    */
-  const notificationsTick = (): void => {
-    const current = settings.get().notifications;
-    const result = notifications.poll(
-      {
-        rules: current.rules,
-        quietHours: current.quietHours,
-        mutedGroups: current.mutedGroups,
-        events: deriveEvents(fleetSignals()),
-        nowMs: now(),
-      },
-      current.webhookUrl,
-    );
-    const keptFrom = now() - DELIVERED_KEPT_MS;
-    recentDeliveries = [...result.deliveries, ...recentDeliveries]
-      .filter((d) => Date.parse(d.at) >= keptFrom)
-      .slice(0, MAX_INAPP_DELIVERIES);
-    lastSuppressed = result.suppressed;
-  };
+  const notifications = createHomeNotifications({
+    hangarRoot,
+    now,
+    onWarn,
+    settings: () => settings.get().notifications,
+    harnesses: () => {
+      // A notice names a harness by its registry slug, never its spec's free-text name.
+      const slugs = new Map(visibleEntries().map((e) => [e.id, e.slug]));
+      return liveHarnesses().map((h) => {
+        const slug = slugs.get(h.id);
+        return { ...h, groups: h.groups ?? [], ...(slug !== undefined ? { slug } : {}) };
+      });
+    },
+    signals: () => fleetSignals(),
+    attentionOf: (harness, at) => harnessAttentionOf(hangarRoot, harness, harness.dir, at, false),
+    access: () => signIn.snapshot(),
+    domains: homeAccess.domains,
+    approvers,
+    actorOf: (dir, principal) =>
+      controlService.decisions.readActorOf(dir, { kind: "principal", principal }),
+    ownerLabel: operator,
+    senders:
+      opts.notificationSinks !== undefined
+        ? sendersFromSinks(opts.notificationSinks)
+        : defaultSenders(),
+    link: () => `${ownerSettings.baseUrl ?? notifyOrigin}/#/home/needs-you`,
+    service: () => serviceView(),
+    updateSettings: (patch) => {
+      settings.update({ notifications: patch });
+    },
+  });
 
   /** Whether Home keeps delivering with this window closed: the installed service's state. */
   const serviceView = (): {
@@ -1534,36 +1530,41 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         };
   };
 
-  /** GET /api/notifications — the rules, the badge and what Home's tick delivered. A read. */
+  /** GET /api/notifications — the rules, the caller's own list and what reached them. A read. */
   const notificationsView = (): unknown => {
     const current = settings.get().notifications;
-    // The queue is Home's: each reader sees the entries about harnesses it may read.
-    const inApp = notifications.inApp().filter((d) => visibleToRequest(d.harnessId));
-    const keptFrom = now() - DELIVERED_KEPT_MS;
+    const access = currentRequestAccess();
+    const caller = access?.caller ?? requestCaller();
+    const manages = requestAllows("home.settings.manage");
+    const person = notifications.personOf(caller, manages);
+    const canRead = (harness: string): boolean => visibleToRequest(harness);
+    const list = notifications.inApp(person, canRead);
+    const inApp = list.entries;
     return {
       rules: current.rules,
       quietHours: current.quietHours,
       mutedGroups: current.mutedGroups,
-      webhookUrl: current.webhookUrl,
-      /** What this manager can actually deliver on, and why not — so a sink
-       *  that cannot fire here is visibly unusable rather than a checkbox
-       *  the operator ticks into silence. */
-      sinkAvailability: notifications.availability(current.webhookUrl),
-      /** What Home's recent ticks delivered, newest first, each with its tick's `at`: the
-       *  toast list. Each delivery's `sinks` names the sinks that actually carried it. */
-      delivered: recentDeliveries.filter(
-        (d) => Date.parse(d.at) >= keptFrom && visibleToRequest(d.harnessId),
-      ),
-      /** What the last tick did not deliver, with the reason — a silent rule is
-       *  always explainable from the screen. */
-      suppressed: lastSuppressed.filter((d) => visibleToRequest(d.harnessId)),
-      /** The badge queue, newest first. */
+      /** Only whoever manages Home's settings sees where the webhook posts. */
+      webhookUrl: manages ? current.webhookUrl : null,
+      webhookSet: current.webhookUrl !== null,
+      /** Where a notice can reach this caller now, and why not. */
+      sinkAvailability: notifications.sinkRows(person),
+      /** What reached the caller in the last minute, newest first: the toast list. */
+      delivered: notifications.recent(person, canRead, manages),
+      /** What the last tick held or did not send to the caller, with the reason. */
+      suppressed: notifications.suppressed(person, canRead, manages),
+      /** The caller's own list, newest first, with their preferences as they stand now. */
       inApp,
       badge: inApp.length,
+      /** Older entries of the caller's list were left out. */
+      inAppTruncated: list.truncated,
+      /** The caller's own preferences: shown to them alone. */
+      mine: mineOf(notifications.recordOf(person)),
+      /** What the caller may change here: Home's block, or only their own. */
+      you: { manage: manages, owner: person.owner },
       /** Whether delivery goes on with this window closed. */
       service: serviceView(),
-      /** No CLI verb shows the same thing yet; said as `null`, never a near-miss. */
-      cliTwin: null,
+      cliTwin: "crewhaus notify status",
     };
   };
 
@@ -1591,7 +1592,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const liveHarnesses = (): Array<ApprovalHarness & ReviewHarness & ActivityHarness> =>
     visibleEntries()
       .filter((e) => e.missingSince === null && existsSync(e.dir))
-      .map((e) => ({ id: e.id, dir: e.dir, specName: e.specName }));
+      .map((e) => ({ id: e.id, dir: e.dir, specName: e.specName, groups: e.groups }));
 
   /**
    * The supervision handle for a harness, RE-ATTACHED to a daemon this
@@ -2454,7 +2455,18 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           // The first decision stands: say what state it left, never who made it.
           throw new HttpError(409, refusedDecisionMessage(result.outcome, result.approval));
         }
-        return jsonMasked({ ok: true, approval: result.approval });
+        // The decision as the v1 API serves it: who decided is never free text, and a
+        // principal id only for a caller who may look people up.
+        return jsonMasked({
+          ok: true,
+          approval: decisionView(
+            result.approval,
+            entry.id,
+            contentVisibleToRequest(entry.id),
+            now(),
+            requestAllows("home.access.manage"),
+          ),
+        });
       }
 
       if (head === "review" && tail.length === 1) {
@@ -3171,21 +3183,40 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       if (method === "GET") return json(maskDeep(notificationsView(), fleetScrub()));
       if (method === "PUT") {
         const body = await readBody(req);
-        // Every field here is Home's, one block shared by everyone (the rules, quiet hours,
-        // muted groups and the webhook): changing any of them is managing Home's settings.
+        // The top-level fields are Home's, one block shared by everyone (the rules, quiet
+        // hours, muted groups and the webhook): changing any of them is managing Home's
+        // settings. `mine` is the caller's own preferences, and writes only their file.
         const current = settings.get().notifications as Readonly<Record<string, unknown>>;
-        const changes = HOME_NOTIFICATION_FIELDS.some(
-          (field) =>
-            Object.hasOwn(body, field) &&
-            JSON.stringify(body[field]) !== JSON.stringify(current[field]),
+        const homeFields = HOME_NOTIFICATION_FIELDS.filter((field) => Object.hasOwn(body, field));
+        const changes = homeFields.some(
+          (field) => JSON.stringify(body[field]) !== JSON.stringify(current[field]),
         );
         if (changes && !requestAllows("home.settings.manage")) {
           throw forbiddenOn("home.settings.manage");
         }
-        try {
-          settings.update({ notifications: body });
-        } catch (err) {
-          throw new HttpError(400, err instanceof Error ? err.message : String(err));
+        const person = notifications.personOf(
+          requestCaller(),
+          requestAllows("home.settings.manage"),
+        );
+        const mine = body["mine"];
+        if (mine !== undefined) {
+          const readOnly = notifications.readOnlyRefusal(requestCaller());
+          if (readOnly !== undefined) throw new HttpError(readOnly.status, readOnly.message);
+          const problem = notifications.mineProblem(person, mine);
+          if (problem !== undefined) throw new HttpError(400, problem);
+        }
+        if (homeFields.length > 0) {
+          try {
+            settings.update({
+              notifications: Object.fromEntries(homeFields.map((field) => [field, body[field]])),
+            });
+          } catch (err) {
+            throw new HttpError(400, err instanceof Error ? err.message : String(err));
+          }
+        }
+        if (mine !== undefined) {
+          const written = notifications.writeMine(person, mine as Record<string, unknown>);
+          if (!written.ok) throw new HttpError(written.status ?? 500, written.reason);
         }
         // A write to the rules: one notifications tick runs before the answer, so the
         // screen shows what the rules just saved deliver.
@@ -3197,8 +3228,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
 
     if (head === "notifications" && rest[0] === "clear" && rest.length === 1) {
       if (method !== "POST") throw new HttpError(405, "method not allowed");
-      // The queue is Home's: a caller clears the entries it may read, and the rest stay.
-      notifications.clearWhere((d) => visibleToRequest(d.harnessId));
+      // Each person's list is their own: a caller clears theirs, and nobody else's.
+      const readOnly = notifications.readOnlyRefusal(requestCaller());
+      if (readOnly !== undefined) throw new HttpError(readOnly.status, readOnly.message);
+      const cleared = notifications.clear(
+        notifications.personOf(requestCaller(), requestAllows("home.settings.manage")),
+      );
+      if (!cleared.ok) throw new HttpError(500, cleared.reason);
       return json({ ok: true, badge: 0 });
     }
 
@@ -3284,6 +3320,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           approvalsInbox(liveHarnesses(), {
             includeSettled: url.searchParams.get("all") !== null,
             showsContent: contentVisibleToRequest,
+            labelOf: scopedNamer(signIn.snapshot(), now()),
           }),
           fleetScrub(),
         ),
@@ -3517,6 +3554,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const streamCursorKey = ensureStreamCursorKey(hangarRoot);
   const v1Router = createV1Router({
     hangarRoot,
+    notifications,
     residentState: () => serviceView().state,
     hostUser: hostUserName(),
     pluginsDir,
@@ -3912,7 +3950,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       submit: (request, effect) => controlService.commands.submit(request, effect),
     },
     revocations: { catchUp: () => controlService.revocations.catchUp() },
-    notificationsTick,
+    notifications: { ports: notifications.ports, state: notifications.state },
     delegations: controlService.delegations,
     submitMerge: (request, effect) => controlService.commands.submit(request, effect),
     pauseForDeadline: async (harness) => {
@@ -4043,6 +4081,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   });
 
   const boundPort = server.port ?? 0;
+  const linkHost = isWildcardHostname(hostname) ? "127.0.0.1" : hostname;
+  notifyOrigin = `http://${linkHost.includes(":") ? `[${linkHost}]` : linkHost}:${boundPort}`;
 
   // A LAN or named-host bind also answers on loopback at the same port, so a browser
   // on this computer has a secure context to sign in from. A wildcard bind already does.
