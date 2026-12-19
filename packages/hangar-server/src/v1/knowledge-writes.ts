@@ -16,7 +16,7 @@
  * - Every receipt ends with the `index` effect: whether search shows the change yet.
  */
 import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import {
   ContinuityClearConflictError,
   type ContinuityStore,
@@ -359,18 +359,6 @@ const forget: V1Handler = async (ctx) => {
 const mark: V1Handler = async (ctx) => {
   const at = knowledgeAt(ctx);
   const personal = bodyOf<KnowledgeMarkRequest>(ctx).category === "person";
-  if (personal) {
-    // A row of personal data is listed under a handle keyed by the harness's digest key.
-    const key = await ensureDigestKey(at.dir);
-    if (key.state !== "present") {
-      throw new V1Error({
-        status: 503,
-        code: "unavailable",
-        reason: "no_digest_key",
-        message: "This harness's digest key can't be read, so nothing was marked.",
-      });
-    }
-  }
   return change(ctx, at, {
     target: factTarget(ctx, at),
     plan: async () => {
@@ -383,6 +371,16 @@ const mark: V1Handler = async (ctx) => {
           "from_a_profile",
           "This came from a conversation that used a person's profile. It is personal as long as that person's data is here.",
         );
+      }
+      // A row of personal data is listed under a handle keyed by the harness's digest key.
+      // Made last: a mark that is refused leaves no key behind.
+      if (personal && (await ensureDigestKey(at.dir)).state !== "present") {
+        throw new V1Error({
+          status: 503,
+          code: "unavailable",
+          reason: "no_digest_key",
+          message: "This harness's digest key can't be read, so nothing was marked.",
+        });
       }
       return () =>
         liveOnly(place, async () => {
@@ -664,6 +662,12 @@ const keepEvidence: V1Handler = async (ctx) => {
 // Working memory
 // ---------------------------------------------------------------------------
 
+const noTrash = (): V1Error =>
+  conflict(
+    "no_trash",
+    "This harness's trash or working memory is behind a link, so what is cleared could not be put back. Nothing was moved.",
+  );
+
 /** The working memory one request is about: the named spec's, or the only one there is. */
 function workingOf(ctx: V1Context, at: KnowledgeAt): ContinuityStore {
   const { spec, session } = bodyOf<KnowledgeWorkingPlanRequest>(ctx);
@@ -682,6 +686,10 @@ function workingOf(ctx: V1Context, at: KnowledgeAt): ContinuityStore {
         )
       : nothing();
   }
+  // Its trash is the folder beside it, so working memory kept behind a link has none a
+  // restore would find.
+  const root = resolveInside(at.dir, [".crewhaus"]);
+  if (root === undefined || realOf(place.rootDir) !== join(realOf(root), "state")) throw noTrash();
   // A plan's file is named after its title, so a conversation this caller may not read has none.
   if (session !== undefined && !shownTo(ctx, at).session(session, true)) throw nothing();
   return createContinuityStore({
@@ -740,13 +748,7 @@ const workingClear: V1Handler = async (ctx) => {
           if (err instanceof ContinuityClearConflictError) {
             throw changedSinceListed(await planOf(ctx, store));
           }
-          if (err instanceof TrashError) {
-            throw conflict(
-              "no_trash",
-              "This harness's trash can't take anything, so nothing was moved.",
-            );
-          }
-          throw err;
+          throw err instanceof TrashError ? noTrash() : err;
         }
       };
     },
@@ -794,9 +796,12 @@ const workingRestore: V1Handler = async (ctx) => {
       const root = resolveInside(at.dir, [".crewhaus"]);
       if (root === undefined) throw notRestored(new TrashError("no trash here", "unknown"));
       await fromTrash(() => planRestore(stamp, root));
-      return () =>
+      return (receipt) =>
         fromTrash(async () => {
-          const { restored } = await restoreFromTrash(stamp, root);
+          const { restored } = await restoreFromTrash(stamp, root, {
+            cmd: receipt.id,
+            now: clock(ctx),
+          });
           return {
             effects: [
               { kind: "working-memory", status: "done", note: `${restored.length} restored` },
@@ -933,7 +938,7 @@ const erase: V1Handler = async (ctx) => {
         const done = await executeErasure(authorized.grant, {
           actor: { principal: receipt.actor },
           cmd: receipt.id,
-          refreshIndex: async ({ dir, hrn }) => {
+          refreshIndex: async ({ dir, hrn }) =>
             await indexedNow({
               hangarRoot: ctx.deps.hangarRoot,
               harness: { id: hrn, dir },
@@ -943,8 +948,7 @@ const erase: V1Handler = async (ctx) => {
               ...(ctx.deps.knowledgeThredz !== undefined
                 ? { thredzOf: ctx.deps.knowledgeThredz }
                 : {}),
-            });
-          },
+            }),
         });
         if (!done.ok) {
           return {

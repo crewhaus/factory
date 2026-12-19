@@ -12,7 +12,13 @@ import { createMemoryStore } from "@crewhaus/memory-store";
 import { projectStore } from "@crewhaus/tool-project/repo-discovery";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { type V1Home, v1Home } from "../__test__/v1-home";
-import { CONFLICT_SWEEP_EVERY_MS, _resetConflictSweepForTest } from "./knowledge-conflict-sweep";
+import type { HomePorts } from "../sweeps";
+import {
+  CONFLICT_SWEEP_EVERY_MS,
+  CONFLICT_SWEEP_PER_TICK,
+  KNOWLEDGE_CONFLICTS_SWEEP,
+  _resetConflictSweepForTest,
+} from "./knowledge-conflict-sweep";
 
 type Answer = { status: number; body: Record<string, unknown> };
 type Harness = { id: string; dir: string; name: string };
@@ -230,6 +236,29 @@ describe("two facts", () => {
     await swept();
     expect(await listed()).toEqual([]);
   });
+
+  test("so does one marked outside Home, at the sweep's next time round, its turn or not", async () => {
+    const { nine } = await twoFacts();
+    const others: Harness[] = [];
+    for (let n = 0; n < CONFLICT_SWEEP_PER_TICK; n += 1) {
+      const name = `busy-${made}-${n}`;
+      others.push({ ...(await home.harness(name)), name });
+    }
+    await memory().annotate(nine.id, { category: "person" });
+    // As many harnesses as one tick looks at have never had a turn, so they go first.
+    const home_ = {
+      hangarRoot: home.t.hangarRoot,
+      liveHarnesses: () => [...others, h].map(({ id, dir }) => ({ id, dir })),
+    } as unknown as HomePorts;
+    const warned: string[] = [];
+    await KNOWLEDGE_CONFLICTS_SWEEP.run({
+      home: home_,
+      now: Date.now() + shift,
+      warn: (message: string) => warned.push(message),
+    } as Parameters<typeof KNOWLEDGE_CONFLICTS_SWEEP.run>[0]);
+    expect(warned).toEqual([]);
+    expect(JSON.stringify(readConflictSnapshot(home.t.hangarRoot, h.id))).not.toContain(nine.id);
+  }, 60_000); // five harnesses
 });
 
 describe("two articles", () => {

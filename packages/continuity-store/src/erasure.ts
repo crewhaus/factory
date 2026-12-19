@@ -14,6 +14,7 @@
  * under its own lock, and a re-run finds nothing.
  */
 import {
+  type Dirent,
   type Stats,
   existsSync,
   lstatSync,
@@ -34,7 +35,6 @@ import {
   HANDOFF_MARKER,
   STATE_FILE_MAX_BYTES,
   TRASH_DIR_NAME,
-  listTrash,
   parseTrashTimestamp,
   withLock,
 } from "./index";
@@ -117,23 +117,77 @@ export async function purgeTrashSnapshot(
   return removeDirectory(root, join(TRASH_DIR_NAME, stamp));
 }
 
-/** The trash snapshots that hold something from one of these conversations. Reads only. */
-export async function trashHolding(
-  crewhausDir: string,
-  sessions: readonly string[],
-): Promise<readonly string[]> {
-  if (sessions.length === 0) return [];
+export type TrashHolding = {
+  /** The snapshots that hold something from one of these conversations. */
+  readonly stamps: readonly string[];
+  /**
+   * How many places in the trash may hold something and could not be looked in, or are no
+   * snapshot this can remove. The trash itself counts as one when it is not a folder of its
+   * own: a link there, or at a snapshot, is never followed, and never taken for an empty one.
+   */
+  readonly unread: number;
+};
+
+/** What the trash holds of these conversations, and what of it could not be read. Reads only. */
+export function trashHolding(crewhausDir: string, sessions: readonly string[]): TrashHolding {
+  if (sessions.length === 0) return { stamps: [], unread: 0 };
   const root = resolve(crewhausDir);
-  const out: string[] = [];
-  for (const snapshot of await listTrash(root)) {
-    const holds = snapshot.files.some((file) => {
-      if (sessions.some((id) => file.includes(id))) return true;
-      const text = readText(root, join(TRASH_DIR_NAME, snapshot.ts, file));
-      return text !== undefined && sessions.some((id) => text.includes(id));
-    });
-    if (holds) out.push(snapshot.ts);
+  const stamps: string[] = [];
+  let unread = 0;
+  const trash = entriesOf(root, TRASH_DIR_NAME);
+  if (trash === "absent") return { stamps, unread };
+  if (trash === "unread") return { stamps, unread: 1 };
+  for (const entry of trash) {
+    const seen = lookIn(root, join(TRASH_DIR_NAME, entry.name), sessions);
+    unread += seen.unread;
+    if (!seen.holds) continue;
+    if (parseTrashTimestamp(entry.name) !== null) stamps.push(entry.name);
+    else unread += 1;
   }
-  return out;
+  return { stamps, unread };
+}
+
+/** What is in a folder of its own at `rel`, by name; a link there is not followed. */
+function entriesOf(root: string, rel: string): readonly Dirent[] | "absent" | "unread" {
+  try {
+    if (!lstatSync(join(root, rel)).isDirectory()) return "unread";
+    return readdirSync(join(root, rel), { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : 1,
+    );
+  } catch (err) {
+    const { code } = err as { code?: unknown };
+    return code === "ENOENT" || code === "ENOTDIR" ? "absent" : "unread";
+  }
+}
+
+/** Whether what is at `rel` names one of these conversations, and how much of it is unreadable. */
+function lookIn(
+  root: string,
+  rel: string,
+  sessions: readonly string[],
+): { readonly holds: boolean; readonly unread: number } {
+  let holds = sessions.some((id) => rel.includes(id));
+  let stats: Stats;
+  try {
+    stats = lstatSync(join(root, rel));
+  } catch (err) {
+    return { holds, unread: (err as { code?: unknown }).code === "ENOENT" ? 0 : 1 };
+  }
+  if (stats.isFile()) {
+    const text = readText(root, rel);
+    if (text === undefined) return { holds, unread: 1 };
+    return { holds: holds || sessions.some((id) => text.includes(id)), unread: 0 };
+  }
+  const entries = entriesOf(root, rel);
+  if (entries === "absent") return { holds, unread: 0 };
+  if (entries === "unread") return { holds, unread: 1 };
+  let unread = 0;
+  for (const entry of entries) {
+    const seen = lookIn(root, join(rel, entry.name), sessions);
+    holds ||= seen.holds;
+    unread += seen.unread;
+  }
+  return { holds, unread };
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +388,40 @@ export function stateFromSessions(
     proofs += edits.proofs;
   }
   return { sessions: scopes.sessions.filter((id) => wanted.has(id)).length, requirements, proofs };
+}
+
+/**
+ * How many parts of this spec's working memory are there and could not be looked in: a link,
+ * or a file that cannot be read whole. What {@link stateFromSessions} counts leaves them out.
+ * Reads only.
+ */
+export function stateUnread(at: ContinuityErasureAt, sessions: readonly string[]): number {
+  const specDir = specDirOf(at);
+  const top = existsSync(specDir) ? readdirSync(specDir, { withFileTypes: true }) : [];
+  let unread = top.some((entry) => entry.name === "sessions" && !entry.isDirectory()) ? 1 : 0;
+  const own = entriesOf(specDir, "sessions");
+  const conversations =
+    typeof own === "string" ? [] : own.filter((e) => SESSION_ID_RE.test(e.name));
+  unread += conversations.filter((entry) => !entry.isDirectory()).length;
+  const scopes = conversations
+    // One that is asked for goes whole, whatever is in it.
+    .filter((entry) => entry.isDirectory() && !sessions.includes(entry.name))
+    .map((entry) => join("sessions", entry.name));
+  for (const dir of ["", ...scopes]) {
+    const scope = join(specDir, dir);
+    const plans = entriesOf(scope, "plans");
+    if (plans === "unread") unread += 1;
+    const files = [
+      ...["focus.md", "goals.yaml", "handoff.md"].filter(
+        (name) => entriesOf(scope, name) !== "absent",
+      ),
+      ...(typeof plans === "string"
+        ? []
+        : plans.filter((e) => PLAN_FILE_RE.test(e.name)).map((e) => join("plans", e.name))),
+    ];
+    unread += files.filter((rel) => readText(scope, rel) === undefined).length;
+  }
+  return unread;
 }
 
 /** Remove what these conversations left in this spec's working memory. */

@@ -27,8 +27,10 @@
  * NAMES ONLY, FROM TWO PLACES. Conversations, articles and facts come from the
  * harness's search index (`@crewhaus/knowledge-index`), matched here by their
  * names, as everything in this box is; `search.query` matches what they say.
- * A harness whose index is not built yet is listed from its folders. The rest
- * (groups, tags, datasets, graders, eval runs, incidents, requests) is listed
+ * In a harness that has no index, not yet or because it is retired, conversations
+ * and fact files are listed from its folders, and articles are not: an article's
+ * name says what it is about, and only the index leaves out those that came from
+ * a conversation about a person. The rest (groups, tags, datasets, graders, eval runs, incidents, requests) is listed
  * from the registry and the folders always.
  *
  * WHO IS ASKING ({@link searchHome}). What the caller may not see is left out
@@ -51,7 +53,6 @@ import { resolveInside } from "./safety";
 import { searchGate } from "./search-gate";
 import { registerHomeSearchProviders } from "./search-providers";
 import { reachableSessionRoot } from "./sessions";
-import { liveWikiSegments } from "./store-layout";
 
 /** What an omnibox row IS — the kind drives its icon and its deep link. */
 export const OMNI_KINDS = [
@@ -340,14 +341,11 @@ const mtimeOf = (path: string | undefined): number => {
  */
 export function harnessIndexToken(dir: string): string {
   const crewhaus = join(dir, ".crewhaus");
-  const wikiStore = liveWikiSegments(dir);
   const reach = reachableSessionRoot(dir);
   const sessionRoot = reach.reachable ? reach.root : undefined;
   const parts = [
     mtimeOf(join(dir, "crewhaus.yaml")),
     sessionRoot === undefined ? -1 : mtimeOf(sessionRoot),
-    mtimeOf(join(crewhaus, "wiki", "articles")),
-    mtimeOf(wikiStore && resolveInside(dir, [...wikiStore, "articles"])),
     mtimeOf(join(crewhaus, "memories")),
     mtimeOf(join(crewhaus, "datasets")),
     mtimeOf(join(crewhaus, "evals")),
@@ -419,23 +417,6 @@ export function buildHarnessEntries(
       title: sessionId,
       subtitle: `session · ${specName}`,
       href: href(id, "work", "sessions", sessionId),
-      harnessId: id,
-    });
-  }
-
-  // Wiki article slugs (titles, not bodies — see the module docblock).
-  const wikiStore = liveWikiSegments(dir);
-  const wikiDir = wikiStore && resolveInside(dir, [...wikiStore, "articles"]);
-  for (const name of listSafe(wikiDir)) {
-    if (!name.endsWith(".md")) continue;
-    const slug = name.slice(0, -3);
-    if (!SAFE_SEGMENT_RE.test(slug)) continue;
-    push({
-      kind: "wiki",
-      id: slug,
-      title: slug.replace(/-/g, " "),
-      subtitle: `wiki · ${specName}`,
-      href: href(id, "knowledge", "wiki", slug),
       harnessId: id,
     });
   }

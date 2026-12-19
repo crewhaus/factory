@@ -33,6 +33,7 @@ import {
   TrashError,
   createContinuityStore,
   listTrash,
+  restoreBlockedBy,
   restoreFromTrash,
 } from "@crewhaus/continuity-store";
 import { ensureDigestKey } from "@crewhaus/control-records";
@@ -497,6 +498,7 @@ export async function runStateClear(
       io.stdout(`  Run crewhaus state clear --scope ${scope} --spec ${spec} again to see it now.`);
       return 1;
     }
+    if (err instanceof TrashError) throw new KnowledgeEditError(`state clear: ${err.message}`);
     throw err;
   }
 }
@@ -512,8 +514,11 @@ export async function runStateTrash(
     return 0;
   }
   for (const snap of snapshots) {
+    const blocked = await restoreBlockedBy(snap.ts, crewhausDir(io));
     io.stdout(
-      `${snap.ts}  ${snap.files.length} file(s)  restore: crewhaus state restore --trash ${snap.ts}`,
+      blocked === undefined
+        ? `${snap.ts}  ${snap.files.length} file(s)  restore: crewhaus state restore --trash ${snap.ts}`
+        : `${snap.ts}  ${snap.files.length} file(s)  can't be restored now: ${blocked.message}`,
     );
     for (const f of snap.files) io.stdout(`  ${f}`);
   }

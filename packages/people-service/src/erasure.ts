@@ -376,6 +376,8 @@ async function partOf(
       ...(ports.redact !== undefined ? { redact: ports.redact } : {}),
       ...(ports.now !== undefined ? { now: () => new Date((ports.now as () => number)()) } : {}),
     });
+    // A store of this harness that could not be looked in may still hold what they left.
+    if (plan.residue.some(({ code }) => code === "unread-here")) unread();
     residue.push(...doorResidue(plan, row.hrn));
     if (plan.scopes.length > 0) door = plan;
   }
@@ -711,6 +713,11 @@ export async function finishFromMark(
     // The knowledge erasure first: what the conversations left is found by their ids.
     if (reach.sessions.length > 0) {
       const planned = await partOf(ports, person, row, reach.grants ?? [], reach);
+      if (planned.unreadable) {
+        throw new Error(
+          `part of what the harness ${row.name} keeps could not be read, so it was not erased; fix it, then run the erasure again`,
+        );
+      }
       if (planned.part.door !== undefined) {
         const reached = new Set(
           (mark.reach ?? []).flatMap((r) => {

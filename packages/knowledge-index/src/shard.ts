@@ -183,6 +183,9 @@ export function itemDoc(folded: FoldedItem, hrn: string): IndexedDoc | undefined
       store: item.ref.store,
       backend: item.ref.backend,
       item: item.id,
+      ...(item.ref.store === "requirements" && item.origin.session !== undefined
+        ? { session: item.origin.session }
+        : {}),
       fleet: folded.fleet,
       contentOnly: folded.titleIsText,
       ...(item.expiresAt !== undefined ? { expiresAt: item.expiresAt } : {}),

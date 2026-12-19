@@ -6,15 +6,16 @@
  *
  * A conversation, a run and a decision are each kept by the rule of the list that serves them,
  * from one read of the harness's records each, made the first time it is needed. What a
- * conversation keeps of its own, its summary and its working memory, goes with it
- * ({@link conversationOf}). A fact, an article or a lesson is the harness's: it goes by its own
- * mark, whatever conversation it was learned in, so a person can find it to correct or mark it.
+ * conversation keeps of its own, its summary and its working memory, goes with it, and so does
+ * what a person asked for in it, wherever that is listed ({@link conversationOf}). A fact, an
+ * article or a lesson is the harness's: it goes by its own mark, whatever conversation it was
+ * learned in, so a person can find it to correct or mark it.
  *
  * First consumers: `search.query`, Home's earlier search route, and the `knowledge.*` reads.
  */
 import { parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import { readActionDecisions, readDeployQuorums } from "@crewhaus/control-records";
-import type { SearchDoc } from "@crewhaus/knowledge-index";
+import type { AskedItem, SearchDoc } from "@crewhaus/knowledge-index";
 import type { RequestAccess } from "./access";
 import { foldApprovals } from "./approvals";
 import { type PeopleMarkDeps, type PeopleMarks, peopleMarksOf } from "./people-marks";
@@ -27,7 +28,7 @@ import {
 import { peopleReleased } from "./v1/decisions";
 
 /** What a row is and which: all the rule below reads of it. */
-type SearchedRow = Pick<SearchDoc, "kind" | "ref" | "item">;
+type SearchedRow = Pick<SearchDoc, "kind" | "ref" | "item" | "session">;
 
 type DecisionAbout = {
   readonly sensitivity?: unknown;
@@ -35,11 +36,16 @@ type DecisionAbout = {
   readonly session?: string;
 };
 
-/** The conversation an item is kept for: its summary, or its own working memory. */
-export function conversationOf(item: string): string | undefined {
-  const parts = parseKnowledgeId(item);
+/**
+ * The conversation an item goes by: the one it is the summary or the working memory of, or the
+ * one a person asked for it in. `undefined` for what is the harness's own; `"unknown"` for a
+ * request that does not say which conversation it came from.
+ */
+export function conversationOf({ id, session }: AskedItem): string | undefined {
+  const parts = parseKnowledgeId(id);
   if (parts?.store === "sessions") return parts.localId;
-  return parts?.partition?.startsWith("s.") ? parts.partition.slice(2) : undefined;
+  if (parts?.partition?.startsWith("s.")) return parts.partition.slice(2);
+  return parts?.store === "requirements" ? (session ?? "unknown") : undefined;
 }
 
 /** One harness's records, as one caller may see them. */
@@ -79,10 +85,11 @@ export class HarnessGate {
     return this.runs.runsOfSession(id).every((run) => this.runs.shown(run));
   }
 
-  /** A thing the harness knows, by its item id. */
-  item(id: string): boolean {
-    const conversation = conversationOf(id);
-    return conversation === undefined || this.session(conversation, true);
+  /** A thing the harness knows. */
+  item(asked: AskedItem): boolean {
+    const conversation = conversationOf(asked);
+    if (conversation === undefined) return true;
+    return conversation !== "unknown" && this.session(conversation, true);
   }
 
   decision(id: string): boolean {
@@ -135,7 +142,13 @@ export function searchGate(
       case "decision":
         return gate.decision(idOf(doc));
       default:
-        return doc.item === undefined || gate.item(doc.item);
+        return (
+          doc.item === undefined ||
+          gate.item({
+            id: doc.item,
+            ...(doc.session !== undefined ? { session: doc.session } : {}),
+          })
+        );
     }
   };
 }

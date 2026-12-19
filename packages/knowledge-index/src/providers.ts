@@ -70,6 +70,8 @@ export type SearchDoc = {
   readonly store?: SearchHit["source"]["store"];
   readonly backend?: SearchHit["source"]["backend"];
   readonly item?: string;
+  /** For what a person asked for in a conversation: that conversation. */
+  readonly session?: string;
   /** False for what never enters a fleet-wide answer. */
   readonly fleet: boolean;
   /** True when a reader who may not read content does not get it at all. */

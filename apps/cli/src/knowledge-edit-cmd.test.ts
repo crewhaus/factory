@@ -3,7 +3,7 @@
  * injected clock and confirm: each verb's happy path, and every refusal.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
@@ -276,6 +276,25 @@ describe("state clear, trash and restore --trash", () => {
     expect(readFileSync(join(cwd, ".crewhaus", "state", "bot", "focus.md"), "utf8")).toContain(
       "changed since the listing",
     );
+  });
+
+  test("nothing is cleared into a trash behind a link, and what can't go back says why in the list", async () => {
+    await store().writeFocus("ship it");
+    const focus = join(cwd, ".crewhaus", "state", "bot", "focus.md");
+    const trash = join(cwd, ".crewhaus", "trash");
+    symlinkSync(cwd, trash);
+    const clear = () => runStateClear(stateArgs(["clear", "--scope", "focus", "--yes"]), io());
+    await expect(clear()).rejects.toThrow(KnowledgeEditError);
+    expect(existsSync(focus)).toBe(true);
+    rmSync(trash);
+    expect(await clear()).toBe(0);
+    out = [];
+    await runStateTrash(stateArgs(["trash"]), io());
+    expect(out.join("\n")).not.toContain("can't be restored");
+    await store().writeFocus("since");
+    out = [];
+    await runStateTrash(stateArgs(["trash"]), io());
+    expect(out.join("\n")).toContain("can't be restored now");
   });
 
   test("refusals: a bad scope, no working memory, a bad session, a bad stamp; an empty trash says why", async () => {

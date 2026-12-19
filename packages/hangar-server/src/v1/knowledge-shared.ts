@@ -76,7 +76,7 @@ export function readOptions(
     countsRun: runCounts(ctx.deps.hangarRoot, harness, ctx.deps.now()),
     ...(thredz !== undefined ? { thredz } : {}),
     canReadContent: at.content,
-    allowItem: (id) => shown.item(id),
+    allowItem: (item) => shown.item(item),
   };
 }
 

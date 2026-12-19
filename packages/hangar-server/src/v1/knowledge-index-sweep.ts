@@ -14,7 +14,8 @@
  * - A harness that is retired or no longer registered has no index. One whose folder is only
  *   missing keeps it.
  * - A pass builds at most {@link PASS_BUILDS} indexes. One harness that cannot be read is
- *   warned about, by its id, and stops nothing.
+ *   warned about, by its id, and stops nothing: a build that failed was its turn, so it waits
+ *   behind every harness that has not had one since.
  * - Runs, decisions and conversations change all the time, so a harness whose stores did not
  *   move is built again for them at most once a minute.
  *
@@ -39,6 +40,7 @@ import {
 import type { Sweep } from "../scheduler-host";
 import { registerHomeSearchProviders, runCounts } from "../search-providers";
 import { type HomePorts, knownHarnesses } from "../sweeps";
+import { recheckConflictsOf } from "./knowledge-conflict-sweep";
 
 /** How many indexes one pass builds. */
 export const PASS_BUILDS = 4;
@@ -91,6 +93,8 @@ const nudged = new Set<string>();
 const building = new Map<string, Promise<BuildAnswer>>();
 /** Harnesses owed an index, in the order they came to be owed one. */
 const owed = new Set<string>();
+/** Harnesses whose last build failed: they wait their turn, owed an index or not. */
+const failing = new Set<string>();
 /** When each harness last had its turn. */
 const turns = new Map<string, number>();
 let turn = 0;
@@ -107,6 +111,7 @@ export function _resetKnowledgePassesForTest(): void {
   nudged.clear();
   building.clear();
   owed.clear();
+  failing.clear();
   turns.clear();
   turn = 0;
 }
@@ -123,6 +128,7 @@ function orderOf(opts: KnowledgePassOptions): readonly IndexedHarness[] {
   for (const id of nudged) first.add(id);
   nudged.clear();
   for (const id of takeNudgeMarkers(opts.hangarRoot, [KNOWLEDGE_PROJECTION])) first.add(id);
+  for (const id of [...first]) if (failing.has(keyOf(opts.hangarRoot, id))) first.delete(id);
   const turnOf = ({ id }: IndexedHarness): number => turns.get(keyOf(opts.hangarRoot, id)) ?? -1;
   const rest = opts.harnesses
     .filter(({ id }) => !first.has(id))
@@ -193,6 +199,12 @@ export async function knowledgePass(given: KnowledgePassOptions): Promise<Knowle
   for (const harness of orderOf(opts)) {
     const key = keyOf(opts.hangarRoot, harness.id);
     let need: Need = { build: true, drop: true };
+    let rechecked = false;
+    const recheck = async (): Promise<void> => {
+      if (rechecked || !need.drop) return;
+      rechecked = true;
+      await recheckConflictsOf(opts.hangarRoot, harness, opts.now);
+    };
     try {
       // A build that began before this pass may not have seen what changed: it is waited
       // for, then looked at like any other index.
@@ -207,6 +219,7 @@ export async function knowledgePass(given: KnowledgePassOptions): Promise<Knowle
         ...(thredz !== undefined ? { thredz } : {}),
       };
       need = needOf(opts, new HarnessRead(options), harness.dir);
+      await recheck();
       if (opts.force === true) need = { ...need, build: true };
       if (need.build) {
         if (budget <= 0) {
@@ -219,13 +232,17 @@ export async function knowledgePass(given: KnowledgePassOptions): Promise<Knowle
         built.push(harness.id);
       }
       owed.delete(key);
+      failing.delete(key);
       turns.set(key, ++turn);
     } catch {
       // Its id and nothing else: a reason can hold a path.
       failed.push(harness.id);
+      failing.add(key);
+      turns.set(key, ++turn);
       opts.warn(`the search index of ${harness.id} could not be built`);
       try {
         if (need.drop) drop(harness);
+        await recheck();
       } catch {
         opts.warn(`the search index of ${harness.id} could not be removed`);
       }

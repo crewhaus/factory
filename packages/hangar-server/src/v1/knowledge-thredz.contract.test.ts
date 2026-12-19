@@ -9,10 +9,13 @@ import { dirname, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { appendTouchedRow, controlPaths } from "@crewhaus/control-records";
+import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { type FakeThredz, type FakeThredzCall, fakeThredz, keyDigest } from "service-fakes";
 import { type V1Home, v1Home } from "../__test__/v1-home";
+import { IDENTITIES_MAX } from "../thredz";
 import { _resetKnowledgePassesForTest, knowledgePass } from "./knowledge-index-sweep";
+import { PROBES_AT_ONCE, PROBE_MAX_BYTES } from "./knowledge-thredz";
 
 type Schema = { safeParse(value: unknown): { success: boolean; error?: unknown } };
 type Answer = { status: number; body: Record<string, unknown>; headers: Headers };
@@ -115,6 +118,11 @@ function stateOf(h: Harness, id: string): string | undefined {
 async function later(ms: number): Promise<void> {
   shift += ms;
   await home.t.server.scheduler.tick();
+}
+
+/** Wait for what Home does beside its tick. One that never comes is the test's own deadline. */
+async function until(so: () => boolean | Promise<boolean>): Promise<void> {
+  while (!(await so())) await Bun.sleep(5);
 }
 
 const wikiOf = (h: Harness, name: string) =>
@@ -616,8 +624,75 @@ describe("a key a harness does not hold itself", () => {
     // The same value, once it is the harness's own.
     writeFileSync(join(own.dir, ".env"), `HOME_ONLY_VALUE=${HOME_ONLY}\n`);
     await later(60_000);
-    for (let n = 0; n < 400 && fake.calls().length === 0; n += 1) await Bun.sleep(5);
+    await until(() => fake.calls().length > 0);
     expect(fake.calls()[0]).toMatchObject({ method: "GET", path: "/wiki/articles" });
+  }, 60_000);
+});
+
+describe("a harness with many keys", () => {
+  test("its first keys are asked about, a few at a time, and the rest are counted", async () => {
+    let now = 0;
+    let most = 0;
+    let asked = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: async () => {
+        asked += 1;
+        now += 1;
+        most = Math.max(most, now);
+        await Bun.sleep(5);
+        now -= 1;
+        // More than any count of articles needs.
+        return Response.json({ articles: 1, more: "x".repeat(PROBE_MAX_BYTES) });
+      },
+    });
+    try {
+      const roles = Array.from({ length: 40 }, (_, n) => n);
+      const h = await home.harness("many-keys", {
+        specExtra: [
+          "thredz:",
+          "  api_key: $KEY_CREW",
+          `  base_url: http://127.0.0.1:${server.port}/api`,
+          "  roles:",
+          ...roles.flatMap((n) => [`    r${n}:`, `      api_key: $KEY_${n}`]),
+        ].join("\n"),
+        envLines: [`KEY_CREW=${CREW}`, ...roles.map((n) => `KEY_${n}=${CREW}-${n}`)],
+      });
+      const { body } = await home.call("GET", `${K(h)}/thredz`);
+      const identities = body["identities"] as { identity: string; reachable: boolean }[];
+      expect(identities).toHaveLength(IDENTITIES_MAX);
+      expect(body["leftOut"]).toBe(41 - IDENTITIES_MAX);
+      expect(asked).toBe(IDENTITIES_MAX * 2);
+      // Two questions about each key.
+      expect(most).toBeLessThanOrEqual(PROBES_AT_ONCE * 2);
+      expect(identities.some((each) => each.reachable)).toBe(false);
+    } finally {
+      await server.stop(true);
+    }
+  }, 60_000);
+});
+
+describe("a retired harness", () => {
+  test("a change it makes in Thredz says it is not in search", async () => {
+    workspace({ workspace: { articles: [{ slug: "hours", space: "desk" }] } });
+    const h = await harness("retired-t", "  space: desk");
+    openHangarRegistry({
+      root: home.t.registryRoot,
+      env: { CREWHAUS_WATCHME_ROOT: join(home.t.workspace, "watchme") },
+      now: Date.now,
+      onWarn: () => {},
+    }).archive(h.id, { at: new Date().toISOString(), by: "sam", cmd: "cmd_x" });
+    const res = await send(item(h, "wiki~-~c.desk~hours", "revise"), {
+      body: "Open at nine.",
+      expectVersion: 1,
+    });
+    expect([res.status, receiptOf(res).state]).toEqual([200, "succeeded"]);
+    expect(receiptOf(res).effects?.at(-1)).toEqual({
+      kind: "index",
+      status: "skipped",
+      note: "A retired harness is not in Home's search.",
+    });
   }, 60_000);
 });
 
@@ -691,13 +766,9 @@ describe("what Home knows of a workspace", () => {
     expect(await countOf()).toBeNull();
     await later(60_000);
     // The names are asked for beside the tick, never in it.
-    for (let n = 0; n < 200 && (await status())["index"] === undefined; n += 1) await Bun.sleep(5);
-    let state = (await status())["index"] as { state: string; asOf?: string };
-    for (let n = 0; n < 400 && state.asOf === undefined; n += 1) {
-      await Bun.sleep(5);
-      state = (await status())["index"] as { state: string; asOf?: string };
-    }
-    expect(state.state).toBe("live");
+    const names = async () => (await status())["index"] as { state: string; asOf?: string };
+    await until(async () => (await names()).asOf !== undefined);
+    expect((await names()).state).toBe("live");
     const done = await send(`${K(h)}/reindex`, {});
     expect(receiptOf(done).effects?.at(-1)).toMatchObject({ kind: "index", status: "done" });
     // The crew's and the writer's: each key's own view of the space.

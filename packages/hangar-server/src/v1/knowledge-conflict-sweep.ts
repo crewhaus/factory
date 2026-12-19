@@ -5,6 +5,10 @@
  *
  * A harness is looked at when the files it is compared from changed since it last was, and
  * once an hour besides: a fact also stops counting by its own time, which changes no file.
+ *
+ * What is kept names nothing by an id it no longer has. A fact marked personal is named by its
+ * handle only, so whoever sees that its store moved ({@link recheckConflictsOf}) takes the
+ * conflicts that named it off the list, whether or not it is their turn to be compared again.
  */
 import {
   conflictSnapshotRecord,
@@ -12,6 +16,7 @@ import {
   readConflictSnapshot,
 } from "@crewhaus/attention";
 import { writeIndexRecord } from "@crewhaus/control-records";
+import { HarnessRead, currentItems } from "@crewhaus/knowledge-index";
 import { type ConflictHarness, conflictMarksOf, conflictsOf } from "../knowledge-conflicts";
 import type { Sweep } from "../scheduler-host";
 import { type HomePorts, knownHarnesses } from "../sweeps";
@@ -62,8 +67,43 @@ async function lookAt(hangarRoot: string, harness: ConflictHarness, now: number)
  * and personal data is named by its handle only. The next sweep looks at the harness again.
  */
 export function dropConflictsOf(hangarRoot: string, hrn: string, ref: string): void {
+  keepConflicts(hangarRoot, hrn, (each) => each !== ref);
+}
+
+/**
+ * Leave out of the kept list every conflict that names an item its store does not have under
+ * that id now: one that became personal, or was erased. Opens no store when nothing is kept.
+ * When the stores can't be read nobody can tell, so the whole list goes.
+ */
+export async function recheckConflictsOf(
+  hangarRoot: string,
+  harness: ConflictHarness,
+  now: number,
+): Promise<void> {
+  const kept = readConflictSnapshot(hangarRoot, harness.id);
+  if (kept === undefined || kept.conflicts.length === 0) return;
+  const before = `${harness.id}/knowledge/`;
+  const ids = kept.conflicts
+    .flatMap(({ a, b }) => [a.ref, b.ref])
+    .flatMap((ref) => (ref.startsWith(before) ? [ref.slice(before.length)] : []));
+  let there: ReadonlySet<string> = new Set();
+  try {
+    const read = new HarnessRead({
+      harnessDir: harness.dir,
+      hrn: harness.id,
+      now: () => new Date(now),
+    });
+    there = new Set((await currentItems(read, ids)).keys());
+  } catch {
+    // Nothing is known to be there.
+  }
+  keepConflicts(hangarRoot, harness.id, (ref) => there.has(ref.slice(before.length)));
+}
+
+/** Keep the conflicts whose two sides are both named by a ref this allows. */
+function keepConflicts(hangarRoot: string, hrn: string, named: (ref: string) => boolean): void {
   const kept = readConflictSnapshot(hangarRoot, hrn);
-  const conflicts = kept?.conflicts.filter(({ a, b }) => a.ref !== ref && b.ref !== ref);
+  const conflicts = kept?.conflicts.filter(({ a, b }) => named(a.ref) && named(b.ref));
   if (kept === undefined || conflicts?.length === kept.conflicts.length) return;
   looked.delete(keyOf(hangarRoot, hrn));
   const written = writeIndexRecord(
@@ -82,13 +122,16 @@ export const KNOWLEDGE_CONFLICTS_SWEEP: Sweep<HomePorts> = {
     const turnOf = ({ id }: ConflictHarness): number => turns.get(keyOf(hangarRoot, id)) ?? -1;
     let budget = CONFLICT_SWEEP_PER_TICK;
     for (const harness of [...knownHarnesses(home)].sort((a, b) => turnOf(a) - turnOf(b))) {
-      if (budget === 0) return;
       const key = keyOf(hangarRoot, harness.id);
       try {
         const marks = conflictMarksOf(harness, () => now);
         const before = looked.get(key);
         const age = before === undefined ? 0 : now - before.at;
         if (before?.marks === marks && age >= 0 && age < CONFLICT_LOOK_AGAIN_MS) continue;
+        if (budget === 0) {
+          await recheckConflictsOf(hangarRoot, harness, now);
+          continue;
+        }
         budget -= 1;
         turns.set(key, ++turn);
         await lookAt(hangarRoot, harness, now);
@@ -96,6 +139,7 @@ export const KNOWLEDGE_CONFLICTS_SWEEP: Sweep<HomePorts> = {
       } catch {
         // Its id and nothing else: a reason can hold a path.
         warn(`what ${harness.id} knows could not be compared`);
+        await recheckConflictsOf(hangarRoot, harness, now).catch(() => {});
       }
     }
   },

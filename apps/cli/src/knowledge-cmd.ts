@@ -764,6 +764,8 @@ const RESIDUE_WORDS: Readonly<Record<ErasureResidue["code"], string>> = {
     "Notes from earlier consolidations that quote it, until newer ones replace them.",
   "unread-stores":
     "A place a copy may be that could not be read: a harness's facts, or a shared store. Fix it, then run this again.",
+  "unread-here":
+    "Part of what this harness keeps could not be looked in: its trash, working memory, articles or facts are behind a link or can't be read. Fix it, then run this again.",
   "shared-elsewhere":
     "A shared store that knowledge sync was pointed at with --shared or CREWHAUS_SHARED_DIR is not known here. Name it with --shared <dir> to delete the copies there too.",
   "shared-unconfirmed":
@@ -880,7 +882,7 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
     },
     refreshIndex: async (harness) => {
       // Only where an index existed; a harness without one is not given one here.
-      if (!harness.hadIndex) return;
+      if (!harness.hadIndex) return undefined;
       await buildShard({
         harnessDir: harness.dir,
         hrn: harness.hrn,
@@ -888,6 +890,7 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
         hangarRoot: here.hangarRoot,
         now: io.now,
       });
+      return undefined;
     },
   });
   if (!done.ok) throw new KnowledgeCmdError(done.reason);
@@ -903,8 +906,11 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
     if (done.receipt.residue.length > 0) io.stdout("Still there:");
     for (const left of done.receipt.residue) io.stdout(residueWords(left));
     io.stdout("A record that something was deleted is kept, without the content.");
-    for (const store of done.failed) {
-      io.stdout(`Could not delete: ${STORE_WORDS[store]?.[1] ?? store}. Run the command again.`);
+    for (const { kind, status, note } of done.receipt.effects) {
+      if (status !== "failed") continue;
+      io.stdout(
+        `Not deleted: ${STORE_WORDS[kind]?.[1] ?? kind}${note !== undefined ? `, ${note}` : ""}.`,
+      );
     }
   }
   return done.failed.length > 0 ? 1 : 0;

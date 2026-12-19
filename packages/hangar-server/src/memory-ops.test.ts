@@ -21,6 +21,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -628,6 +629,39 @@ describe("continuity trash", () => {
     expect(readFileSync(join(dir, ".crewhaus", "state", "fabric", "focus.md"), "utf8")).toContain(
       "something worth not losing",
     );
+  });
+
+  test("a snapshot that can't go back says so and why, and one an operating system visited can", async () => {
+    const t = boot();
+    const dir = fabricHarness(t);
+    const store = createContinuityStore({
+      specName: "fabric",
+      rootDir: join(dir, ".crewhaus", "state"),
+      now: () => new Date(NOW),
+    });
+    await store.writeFocus("first");
+    const { ts } = await store.clear("focus");
+    const id = await register(t, dir);
+    const row = async () => {
+      const { body } = await t.api(`/api/h/${id}/memory/continuity/trash`);
+      const [one] = body["snapshots"] as Array<Record<string, unknown>>;
+      return [one?.["restorable"], one?.["blockedBy"], one?.["blockedReason"]];
+    };
+    writeFileSync(join(dir, ".crewhaus", "trash", ts, ".DS_Store"), "x");
+    expect(await row()).toEqual([true, [], undefined]);
+    writeFileSync(join(dir, ".crewhaus", "trash", ts, "notes.txt"), "x");
+    expect(await row()).toEqual([
+      false,
+      ["notes.txt"],
+      expect.stringContaining("something besides working memory"),
+    ]);
+    rmSync(join(dir, ".crewhaus", "trash", ts, "notes.txt"));
+    await store.writeFocus("second");
+    expect(await row()).toEqual([
+      false,
+      ["state/fabric/focus.md"],
+      expect.stringContaining("written in its place"),
+    ]);
   });
 
   test("restore needs a confirm and reports an unknown stamp as a state", async () => {

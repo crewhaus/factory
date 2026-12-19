@@ -7,7 +7,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type FakeThredz, type FakeThredzOptions, fakeThredz, keyDigest } from "service-fakes";
-import { type SessionContext, resolveThredzIdentity, thredzIdentities } from "./thredz";
+import {
+  IDENTITIES_MAX,
+  type SessionContext,
+  callThredz,
+  resolveThredzIdentity,
+  thredzIdentities,
+} from "./thredz";
 import { capabilitiesOf } from "./thredz-capabilities";
 import {
   NAMES_EVERY_MS,
@@ -31,7 +37,9 @@ const LABELS = {
 
 const roots: string[] = [];
 const fakes: FakeThredz[] = [];
+const servers: ReturnType<typeof Bun.serve>[] = [];
 afterEach(async () => {
+  while (servers.length > 0) await servers.pop()?.stop(true);
   while (fakes.length > 0) await (fakes.pop() as FakeThredz).stop();
   while (roots.length > 0) rmSync(roots.pop() as string, { recursive: true, force: true });
 });
@@ -303,6 +311,69 @@ describe("how much is kept of an answer", () => {
     return { fake, at, names };
   };
 
+  /** A workspace that answers everything with this, and what it was asked with. */
+  function answering(answer: () => Response): { baseUrl: string; asked: (string | null)[] } {
+    const asked: (string | null)[] = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req) => {
+        asked.push(req.headers.get("accept-encoding"));
+        return answer();
+      },
+    });
+    servers.push(server);
+    return { baseUrl: `http://127.0.0.1:${server.port}/api`, asked };
+  }
+  const from = (baseUrl: string) =>
+    harness("hrn_0000000000000001", [
+      "name: simple",
+      "target: cli",
+      "thredz:",
+      "  api_key: $CREW_VALUE",
+      `  base_url: ${baseUrl}`,
+    ]);
+
+  test("an answer is asked for as it is, and a compressed one is one that never came", async () => {
+    const body = Bun.gzipSync(JSON.stringify({ articles: [{ slug: "one" }], records: [] }));
+    const { baseUrl, asked } = answering(
+      () => new Response(body, { headers: { "content-encoding": "gzip" } }),
+    );
+    const at = from(baseUrl);
+    const names = createThredzNames({ enabled: () => true, contextOf, now: clock().now });
+    await names.refresh([at]);
+    expect(asked).toEqual(["identity"]);
+    expect(names.state(at)).toEqual({ state: "cached" });
+    await expect(names.of(at)?.list() as Promise<unknown>).rejects.toThrow("could not be reached");
+  });
+
+  test("nothing more of an answer is sent once it is refused", async () => {
+    for (const coded of [true, false]) {
+      let stopped = (): void => {};
+      const ended = new Promise<void>((done) => {
+        stopped = done;
+      });
+      const { baseUrl } = answering(
+        () =>
+          new Response(
+            new ReadableStream({
+              async pull(controller) {
+                await Bun.sleep(1);
+                controller.enqueue(new Uint8Array(256 * 1024));
+              },
+              cancel: () => stopped(),
+            }),
+            { headers: coded ? { "content-encoding": "gzip" } : {} },
+          ),
+      );
+      const session = resolveThredzIdentity(contextOf(from(baseUrl)))?.session;
+      if (session === null || session === undefined) throw new Error("no session");
+      const answer = await callThredz(session, "GET", "/wiki/articles", { maxBytes: 1024 * 1024 });
+      expect([coded, answer.ok, answer.status]).toEqual([coded, false, 0]);
+      await ended;
+    }
+  }, 20_000); // two streams that never end
+
   test("an answer past the bound is one that never came", async () => {
     const { fake, at, names } = await reading({
       articles: [{ slug: "one", title: "x".repeat(PAGE_MAX_BYTES) }],
@@ -331,6 +402,8 @@ describe("how much is kept of an answer", () => {
     const rows = await names.of(at)?.list();
     expect(rows?.wiki?.map((row) => row.id)).toEqual(["one"]);
     expect(rows?.records?.map((row) => row.id)).toEqual(["rec1"]);
+    // Counted, so whoever lists them is told.
+    expect(rows?.unaddressable).toBe(4);
     expect(rows?.wiki?.[0]?.title).toBe("y".repeat(TITLE_MAX));
     expect(JSON.stringify(rows).length).toBeLessThan(4000);
   });
@@ -355,6 +428,68 @@ describe("how much is kept of an answer", () => {
 });
 
 describe("how much is asked, and how often", () => {
+  test("a harness's env files are read once, and no more than its first keys are looked at", () => {
+    const at = harness("hrn_0000000000000001", [
+      "name: desk",
+      "target: crew",
+      "thredz:",
+      "  api_key: $CREW_VALUE",
+      "  base_url: http://127.0.0.1:9/api",
+      "  roles:",
+      ...Array.from({ length: 40 }, (_, n) => [`    r${n}:`, `      api_key: $ROLE_${n}`]).flat(),
+    ]);
+    const read: string[] = [];
+    const whole = contextOf(at);
+    const found = thredzIdentities({
+      ...whole,
+      contain: (segments) => {
+        read.push(segments.join("/"));
+        return whole.contain(segments);
+      },
+    });
+    if (!found.declared) throw new Error(found.note);
+    expect(found.identities.map(({ role }) => role ?? "crew")).toEqual([
+      "crew",
+      ...Array.from({ length: IDENTITIES_MAX - 1 }, (_, n) => `r${n}`),
+    ]);
+    expect(found.leftOut).toBe(41 - IDENTITIES_MAX);
+    expect(read.filter((path) => path.startsWith(".env"))).toEqual([".env", ".env.local"]);
+  });
+
+  test("a workspace that does not answer holds up no other, now or at the next reading", async () => {
+    const fake = start({ workspace: { articles: [{ slug: "one" }] } });
+    const time = clock();
+    const slow = harness("hrn_0000000000000001", SIMPLE(fake));
+    const quick = harness(
+      "hrn_0000000000000002",
+      SIMPLE(fake).map((line) => line.replace("$CREW_VALUE", "$WRITER_VALUE")),
+    );
+    const asked: string[] = [];
+    const names = createThredzNames({
+      enabled: () => true,
+      contextOf,
+      now: time.now,
+      call: (session, method, path, opts) => {
+        if (path === "/wiki/articles") asked.push(session.key === CREW ? "slow" : "quick");
+        return session.key === CREW
+          ? new Promise(() => {})
+          : callThredz(session, method, path, opts);
+      },
+    });
+    const read = async (times: number): Promise<void> => {
+      void names.refresh([slow, quick]);
+      const asOf = new Date(time.now()).toISOString();
+      while (names.state(quick).asOf !== asOf) await Bun.sleep(1);
+      expect(asked.filter((who) => who === "quick")).toHaveLength(times);
+    };
+    await read(1);
+    time.pass(NAMES_EVERY_MS);
+    await read(2);
+    // The one under way is not asked a second time.
+    expect(asked.filter((who) => who === "slow")).toHaveLength(1);
+    expect(names.state(slow)).toEqual({ state: "cached" });
+  });
+
   test(`one key is asked for at most ${NAMES_MAX} rows in a quarter of an hour, over every harness that uses it`, async () => {
     const fake = start({
       workspace: {
@@ -462,6 +597,7 @@ describe("how much is asked, and how often", () => {
     expect(await names.of(at)?.list()).toEqual({
       wiki: [{ id: "one", title: "One", version: 2 }],
       records: [],
+      unaddressable: 0,
     });
   });
 });

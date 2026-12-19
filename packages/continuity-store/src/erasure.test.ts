@@ -14,7 +14,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ErasureGrant } from "@crewhaus/control-contract/knowledge";
-import { purgeSessions, purgeTrashSnapshot, stateFromSessions, trashHolding } from "./erasure";
+import {
+  purgeSessions,
+  purgeTrashSnapshot,
+  stateFromSessions,
+  stateUnread,
+  trashHolding,
+} from "./erasure";
 import { createContinuityStore, moveToTrash } from "./index";
 
 let dir: string; // the .crewhaus directory
@@ -230,8 +236,8 @@ describe("purgeTrashSnapshot", () => {
     const first = await trashed(A);
     const second = await trashed(B);
     expect(second).not.toBe(first);
-    expect(await trashHolding(dir, [A])).toEqual([first]);
-    expect(await trashHolding(dir, [])).toEqual([]);
+    expect(trashHolding(dir, [A])).toEqual({ stamps: [first], unread: 0 });
+    expect(trashHolding(dir, [])).toEqual({ stamps: [], unread: 0 });
     expect(await purgeTrashSnapshot(dir, first, trashGrant([first]))).toBe(true);
     expect(readdirSync(join(dir, "trash"))).toEqual([second]);
     expect(await purgeTrashSnapshot(dir, first, trashGrant([first]))).toBe(false);
@@ -242,8 +248,57 @@ describe("purgeTrashSnapshot", () => {
     await spec.writeFocus("x");
     await spec.appendRequirement({ text: MARKER, source: { sessionId: A, turn: 1 } });
     const { ts } = await moveToTrash([join(stateRoot(), SPEC, "focus.md")], dir);
-    expect(await trashHolding(dir, [A])).toEqual([ts]);
-    expect(await trashHolding(dir, [B])).toEqual([]);
+    expect(trashHolding(dir, [A])).toEqual({ stamps: [ts], unread: 0 });
+    expect(trashHolding(dir, [B])).toEqual({ stamps: [], unread: 0 });
+  });
+
+  test("a part of the trash that can't be looked in is counted, never taken for an empty one", async () => {
+    const trash = join(dir, "trash");
+    const other = realpathSync(mkdtempSync(join(tmpdir(), "continuity-trash-linked-")));
+    const unread = () => trashHolding(dir, [A]);
+    try {
+      expect(unread()).toEqual({ stamps: [], unread: 0 });
+      mkdirSync(join(other, "2026-11-01T10-00-00", "state"), { recursive: true });
+      writeFileSync(join(other, "2026-11-01T10-00-00", "state", "x.md"), A);
+      symlinkSync(other, trash);
+      expect(unread()).toEqual({ stamps: [], unread: 1 });
+      rmSync(trash);
+      mkdirSync(trash);
+      symlinkSync(join(other, "2026-11-01T10-00-00"), join(trash, "2026-11-01T10-00-00"));
+      expect(unread()).toEqual({ stamps: [], unread: 1 });
+      rmSync(join(trash, "2026-11-01T10-00-00"));
+      // A link inside a snapshot, and a copy under a name no purge takes.
+      const stamp = await trashed(A);
+      symlinkSync(other, join(trash, stamp, "more"));
+      expect(unread()).toEqual({ stamps: [stamp], unread: 1 });
+      rmSync(join(trash, stamp, "more"));
+      mkdirSync(join(trash, "kept"));
+      writeFileSync(join(trash, "kept", "x.md"), A);
+      expect(unread()).toEqual({ stamps: [stamp], unread: 1 });
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  test("so is a part of working memory", async () => {
+    const at = { rootDir: stateRoot(), specName: SPEC };
+    const other = realpathSync(mkdtempSync(join(tmpdir(), "continuity-state-linked-")));
+    try {
+      await store().writeFocus("x");
+      await store(B).writeFocus("y");
+      expect(stateUnread(at, [A])).toBe(0);
+      const links = [
+        join(stateRoot(), SPEC, "goals.yaml"),
+        join(stateRoot(), SPEC, "sessions", A),
+        join(stateRoot(), SPEC, "sessions", B, "plans"),
+      ];
+      for (const [n, link] of links.entries()) {
+        symlinkSync(other, link);
+        expect(stateUnread(at, [A])).toBe(n + 1);
+      }
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
   });
 
   test("refuses another root, a stamp the grant does not name, what is not a stamp, and a link", async () => {

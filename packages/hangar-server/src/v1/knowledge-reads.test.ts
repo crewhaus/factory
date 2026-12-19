@@ -285,6 +285,8 @@ describe("what a conversation keeps of its own", () => {
   const WORDS = ["CANARY", "peoplewords", "6122"].join("");
   const SUMMARY = `sessions~-~-~${PEOPLE}`;
   const FOCUS = `focus~talks~s.${PEOPLE}~focus`;
+  // Kept for the whole spec, and asked for in that conversation: its id names no conversation.
+  const ASKED = "requirements~talks~-~REQ-001";
   let own: { id: string; dir: string };
   let base: string;
   let learned: string;
@@ -320,6 +322,16 @@ describe("what a conversation keeps of its own", () => {
         }),
       );
     }
+    const shared = createContinuityStore({
+      specName: "talks",
+      rootDir: join(own.dir, ".crewhaus", "state"),
+    });
+    for (const [id, text] of [
+      [PEOPLE, `Call ${WORDS} back`],
+      [SESSION, "Send the invoice"],
+    ] as const) {
+      await shared.appendRequirement({ text, source: { sessionId: id, turn: 1 } });
+    }
     const fact = await createMemoryStore({
       specName: "talks",
       rootDir: join(own.dir, ".crewhaus", "memories"),
@@ -340,8 +352,8 @@ describe("what a conversation keeps of its own", () => {
     });
   }, 60_000);
 
-  const list = async () => {
-    const res = await get("knowledge.items.list", `${base}/items?limit=100`);
+  const list = async (query = "limit=100") => {
+    const res = await get("knowledge.items.list", `${base}/items?${query}`);
     return { ...res.body, rows: res.body["items"] as Row[] } as Record<string, unknown> & {
       rows: Row[];
     };
@@ -349,10 +361,13 @@ describe("what a conversation keeps of its own", () => {
   const search = async () =>
     (await home.call("POST", "/api/v1/search", { body: { q: WORDS } })).body;
 
-  test("goes with it: marked as about a person, neither is in any list, count, answer or search", async () => {
+  test("goes with it: marked as about a person, none of it is in any list, count, answer or search", async () => {
     const before = await list();
-    const its = before.rows.filter((row) => row.id.includes(PEOPLE)).map((row) => row.id);
-    expect(its.sort()).toEqual([FOCUS, SUMMARY]);
+    const its = before.rows
+      .filter((row) => row.id.includes(PEOPLE) || row.id === ASKED)
+      .map((row) => row.id);
+    expect(its.sort()).toEqual([FOCUS, ASKED, SUMMARY]);
+    const paged = await list("limit=3");
     expect((await search())["total"]).toBeGreaterThan(0);
     for (const id of its) {
       expect([id, (await home.call("GET", `${base}/items/${id}`)).status]).toEqual([id, 200]);
@@ -364,19 +379,23 @@ describe("what a conversation keeps of its own", () => {
       }),
     ).toEqual({ ok: true });
 
-    // No pass since: the index still lists both.
+    // No pass since: the index still lists them all.
     const after = await list();
+    // A place in a longer list is none in this one: the list starts again.
+    const next = await list(`limit=3&cursor=${String(paged["next"])}`);
+    expect(next["total"]).toBe(after["total"] as number);
+    expect(next.rows).toEqual(after.rows.slice(0, 3));
     expect(after.rows.map((row) => row.id)).toEqual(
       before.rows.map((row) => row.id).filter((id) => !its.includes(id)),
     );
     expect(after["total"]).toBe((before["total"] as number) - its.length);
     const count = (answer: Record<string, unknown>, store: string) =>
       (answer["stores"] as Record<string, number>)[store] ?? 0;
-    for (const store of ["sessions", "focus"]) {
+    for (const store of ["sessions", "focus", "requirements"]) {
       expect([store, count(after, store)]).toEqual([store, count(before, store) - 1]);
     }
     for (const id of its) {
-      const nothing = id.replace(PEOPLE, "sess_00000000000000bf");
+      const nothing = id.replace(PEOPLE, "sess_00000000000000bf").replace("REQ-001", "REQ-099");
       for (const path of [
         (item: string) => `${base}/items/${item}`,
         (item: string) => `${base}/items/${item}/history`,
@@ -409,9 +428,13 @@ describe("what a conversation keeps of its own", () => {
         learned,
         `sessions~-~-~${SESSION}`,
         `focus~talks~s.${SESSION}~focus`,
+        "requirements~talks~-~REQ-002",
       ]),
     );
     expect((await home.call("GET", `${base}/items/${learned}`)).status).toBe(200);
+    // Search finds what was asked for in the other conversation too.
+    const found = await home.call("POST", "/api/v1/search", { body: { q: "send the invoice" } });
+    expect(JSON.stringify(found.body["items"])).toContain("requirements~talks~-~REQ-002");
   });
 });
 

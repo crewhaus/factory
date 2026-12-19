@@ -62,15 +62,27 @@ export type ItemsRead = {
   readonly epoch: string;
 };
 
+/** An item as a reader's own permissions are asked about it: its id, and where it came from. */
+export type AskedItem = { readonly id: string; readonly session?: string };
+
 /** Who reads: what of an item they may see, and which items are there for them at all. */
 export type ItemReader = {
   readonly canReadContent: boolean;
   /**
-   * Whether an item, by its id, may be known to this reader. One that may not is in no list
-   * and no count, and answers as one that is not there. Absent: every item may.
+   * Whether an item may be known to this reader. One that may not is in no list and no count,
+   * and answers as one that is not there. Absent: every item may.
    */
-  readonly allowItem?: (id: string) => boolean;
+  readonly allowItem?: (item: AskedItem) => boolean;
 };
+
+const allowed = (
+  reader: ItemReader,
+  { id, origin }: Pick<KnowledgeItem, "id" | "origin">,
+): boolean =>
+  reader.allowItem?.({
+    id,
+    ...(origin.session !== undefined ? { session: origin.session } : {}),
+  }) !== false;
 
 export type ReadItemsOptions = HarnessReadOptions &
   ItemReader & {
@@ -238,7 +250,7 @@ export async function readItems(opts: ReadItemsOptions): Promise<ItemsRead> {
     (row) =>
       (opts.canReadContent || !row.contentOnly) &&
       matches(row, filter, now) &&
-      opts.allowItem?.(row.item.id) !== false,
+      allowed(opts, row.item),
   );
   const stores: Partial<Record<KnowledgeStore, number>> = {};
   for (const { item } of kept) stores[item.ref.store] = (stores[item.ref.store] ?? 0) + 1;
@@ -300,10 +312,9 @@ export async function readItem(
   opts: HarnessReadOptions & ItemReader,
   id: string,
 ): Promise<ReadItem | undefined> {
-  if (opts.allowItem?.(id) === false) return undefined;
   const read = new HarnessRead(opts);
   const folded = (await currentItems(read, [id])).get(id);
-  if (folded === undefined) return undefined;
+  if (folded === undefined || !allowed(opts, folded.item)) return undefined;
   const now = read.now();
   const freshness = { asOf: now.toISOString(), stale: false };
   const { text, body, record, item, ...rest } = folded;
@@ -330,8 +341,10 @@ export async function readHistory(
   opts: HarnessReadOptions & ItemReader,
   id: string,
 ): Promise<readonly KnowledgeHistoryEntry[]> {
-  if (!opts.canReadContent || opts.allowItem?.(id) === false) return [];
-  return itemHistory(new HarnessRead(opts), id);
+  if (!opts.canReadContent) return [];
+  const read = new HarnessRead(opts);
+  const item = (await currentItems(read, [id])).get(id)?.item;
+  return item !== undefined && allowed(opts, item) ? itemHistory(read, id) : [];
 }
 
 /** An item a run used, as it is now. */

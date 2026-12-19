@@ -14,6 +14,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -575,6 +576,21 @@ describe("an erasure that cannot reach a harness", () => {
       expect.objectContaining({ ok: false, reason: "unreadable" }),
     );
     expect(tree([victim])).toBe(before);
+    expect(s.vault.row(s.sam)?.state).toBe("active");
+  }, 30_000);
+
+  test("a trash kept behind a link stops the run before anything is marked", async () => {
+    const s = await fleet();
+    const elsewhere = join(s.root, "elsewhere");
+    mkdirSync(elsewhere);
+    const trash = join(s.dirA, ".crewhaus", "trash");
+    rmSync(trash, { recursive: true, force: true });
+    symlinkSync(elsewhere, trash);
+    const plan = ok(await s.admin.planErasure(s.sam));
+    expect(plan.residue).toContainEqual({ code: "unread-harness", hrn: s.A });
+    expect(await s.admin.runErasure(s.sam, { nonce: plan.nonce, confirm: "Sam" })).toEqual(
+      expect.objectContaining({ ok: false, reason: "unreadable" }),
+    );
     expect(s.vault.row(s.sam)?.state).toBe("active");
   }, 30_000);
 

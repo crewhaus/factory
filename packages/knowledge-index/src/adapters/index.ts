@@ -199,7 +199,9 @@ export async function currentItems(
     const parts = parseKnowledgeId(id);
     const adapter = parts === undefined ? undefined : adapterOf(parts);
     if (parts === undefined || adapter === undefined) continue;
-    byAdapter.set(adapter, [...(byAdapter.get(adapter) ?? []), parts]);
+    const asked = byAdapter.get(adapter);
+    if (asked === undefined) byAdapter.set(adapter, [parts]);
+    else asked.push(parts);
   }
   const out = new Map<string, FoldedItem>();
   for (const [adapter, parts] of byAdapter) {

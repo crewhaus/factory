@@ -8,6 +8,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -766,6 +767,26 @@ describe("erase", () => {
     );
   });
 
+  test("a trash behind a link is said in the dry run, and the erasure says it did not look there", async () => {
+    for (const snapshot of [false, true]) {
+      const { person } = await seed();
+      const trash = join(dir, ".crewhaus", "trash");
+      const elsewhere = join(root, `elsewhere-${snapshot}`);
+      mkdirSync(elsewhere);
+      rmSync(trash, { recursive: true, force: true });
+      if (snapshot) mkdirSync(trash);
+      symlinkSync(elsewhere, snapshot ? join(trash, "2026-11-01T00-00-00") : trash);
+      const said = "could not be looked in";
+      expect(await run(`erase ${person}`)).not.toContain(said);
+      expect(await run(`erase ${person} --include-sources`)).toContain(said);
+      const told = await run(`erase ${person} --include-sources --yes --confirm bot`, 1);
+      expect(told).toContain("Not deleted:");
+      expect(told).toContain(said);
+      rmSync(dir, { recursive: true });
+      mkdirSync(dir);
+    }
+  });
+
   test("a harness without an index is given none", async () => {
     const { person } = await seed();
     identity();
@@ -949,7 +970,7 @@ describe("the entry file", () => {
     };
   };
 
-  // Five processes of the whole CLI.
+  // Six processes of the whole CLI, one after another.
   test("routes each verb here, prints a refusal and exits 1, and refuses what isn't a verb", async () => {
     const { person, refunds } = await seed();
     const status = cli(["knowledge", "status", "--json"]);
@@ -980,7 +1001,7 @@ describe("the entry file", () => {
         'knowledge action must be one of: sync, status, list, show, why, usage, search, reindex, erase (got "wish")',
       ) as unknown as string,
     ]);
-  }, 20_000);
+  }, 60_000);
 });
 
 describe("a confirmed erase is bound to its dry run", () => {

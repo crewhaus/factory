@@ -17,8 +17,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import {
+  conflictSnapshotRecord,
+  conflictSnapshotRel,
+  readConflictSnapshot,
+} from "@crewhaus/attention";
 import { mintRunId } from "@crewhaus/control-contract";
-import { append, runsLedger, writeNudgeMarker } from "@crewhaus/control-records";
+import { append, runsLedger, writeIndexRecord, writeNudgeMarker } from "@crewhaus/control-records";
 import {
   HarnessRead,
   INDEX_PENDING,
@@ -326,6 +331,90 @@ describe("a pass does only what is needed", () => {
     expect(answer.built).toEqual([b.id]);
     expect(answer.failed).toEqual([a.id]);
     expect(warned.join("\n")).not.toContain(a.dir);
+  });
+});
+
+describe("indexes that can't be built", () => {
+  test("wait their turn like the rest: however many there are, the others are built", async () => {
+    const bad = [1, 2, 3, 4, 5].map(harness);
+    const good = [6, 7].map(harness);
+    const cannot = new Set(bad.map(({ id }) => id));
+    const tried: string[] = [];
+    const build: KnowledgePassOptions["build"] = async (opts) => {
+      tried.push(opts.hrn);
+      if (cannot.has(opts.hrn)) throw new Error("no");
+      return buildShard(opts);
+    };
+    const built: string[] = [];
+    for (let n = 0; n < 4; n += 1) {
+      built.push(...(await pass([...bad, ...good], { budget: 2, build })).built);
+    }
+    expect(built.sort()).toEqual(good.map(({ id }) => id));
+    // Those that failed are tried again in turn, and nudged or not, never before the others.
+    for (const { id } of bad) nudgeKnowledge(id);
+    for (const h of good) await facts(h.dir).remember("New here", []);
+    tried.length = 0;
+    for (let n = 0; n < 4; n += 1) {
+      for (const { id } of bad) nudgeKnowledge(id);
+      await pass([...bad, ...good], { budget: 2, build });
+    }
+    expect(tried).toEqual(expect.arrayContaining([...bad, ...good].map(({ id }) => id)));
+    // One that can be built again is, and is first again when it is nudged.
+    cannot.clear();
+    for (let n = 0; n < 4; n += 1) await pass([...bad, ...good], { budget: 2, build });
+    expect(bad.every(({ id }) => existsSync(shardDir(id)))).toBe(true);
+  });
+});
+
+describe("the kept list of what disagrees", () => {
+  const HOUR = new Date(NOW - 3_600_000).toISOString();
+  const kept = (id: string): string => JSON.stringify(readConflictSnapshot(hangarRoot, id) ?? {});
+
+  test("names no fact by its own id once it is marked personal outside Home, whether or not the index is built", async () => {
+    const h = harness(1);
+    const store = facts(h.dir);
+    const made = [];
+    for (const text of ["Opens at eight", "Opens at nine", "Closes at five", "Closes at six"]) {
+      made.push((await store.remember(text, [])).id);
+    }
+    const refs = made.map((id) => `${h.id}/knowledge/facts~bot~-~${id}`);
+    const conflict = (a: number, b: number) => ({
+      kind: "fact" as const,
+      a: { ref: refs[a] as string, at: HOUR },
+      b: { ref: refs[b] as string, at: HOUR },
+      others: 0,
+      rev: String(a).repeat(16),
+    });
+    const keep = (...conflicts: ReturnType<typeof conflict>[]) =>
+      expect(
+        writeIndexRecord(
+          hangarRoot,
+          conflictSnapshotRel(h.id),
+          conflictSnapshotRecord(HOUR, { conflicts, truncated: false }),
+        ).ok,
+      ).toBe(true);
+    keep(conflict(0, 1), conflict(2, 3));
+    await pass([h]);
+    expect(readConflictSnapshot(hangarRoot, h.id)?.conflicts).toHaveLength(2);
+    // As the command line marks it: Home is told nothing.
+    await store.annotate(made[1] as string, { category: "person" });
+    await pass([h]);
+    expect(kept(h.id)).not.toContain(made[1] as string);
+    expect(readConflictSnapshot(hangarRoot, h.id)?.conflicts).toHaveLength(1);
+    // With no build left in the pass, and with one that fails.
+    await store.annotate(made[3] as string, { category: "person" });
+    expect(kept(h.id)).toContain(made[3] as string);
+    await pass([h], { budget: 0 });
+    expect(kept(h.id)).not.toContain(made[3] as string);
+    keep(conflict(0, 2));
+    await store.annotate(made[2] as string, { category: "person" });
+    const failed = await pass([h], {
+      build: async () => {
+        throw new Error("no");
+      },
+    });
+    expect(failed.failed).toEqual([h.id]);
+    expect(kept(h.id)).not.toContain(made[2] as string);
   });
 });
 

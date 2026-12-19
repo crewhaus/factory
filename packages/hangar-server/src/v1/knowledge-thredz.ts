@@ -74,8 +74,10 @@ import {
 } from "./knowledge-writes";
 import { acceptedAnswer, replayedCommand, submitCommand } from "./submit";
 
-/** How long a probe of a key waits. */
+/** How long a probe of a key waits, how much of an answer it reads, and how many run at once. */
 const PROBE_MS = 5_000;
+export const PROBE_MAX_BYTES = 256 * 1024;
+export const PROBES_AT_ONCE = 8;
 
 const DONE: ReceiptEffect = { kind: "thredz", status: "done" };
 const NOT_SEEN: ReceiptEffect = {
@@ -224,21 +226,33 @@ async function indexedAfter(
   now: unknown,
 ): Promise<ReceiptEffect> {
   const port = portOf(ctx);
-  if (!port.indexed()) return NOT_INDEXED;
   const { session, store, id, space } = place;
+  // Another harness may use the same key, so the names learn of it whoever made the change.
   const held = port.names.wrote(
     session,
     { store, id, ...(space !== undefined ? { space } : {}) },
     now,
   );
-  return held
-    ? await indexEffectOf(ctx, at)
-    : { kind: "index", status: "unknown", note: INDEX_PENDING };
+  return held ? await indexEffectOf(ctx, at) : await notYetIndexed(ctx, at);
 }
 
-const unseen = (effects: readonly ReceiptEffect[] = [NOT_SEEN]): Changed => ({
+/** What a receipt says of search while Home's names do not hold the change. */
+async function notYetIndexed(ctx: V1Context, at: KnowledgeAt): Promise<ReceiptEffect> {
+  // A retired harness is in no search, now or later.
+  if (at.entry.archived !== undefined) return await indexEffectOf(ctx, at);
+  return portOf(ctx).indexed()
+    ? { kind: "index", status: "unknown", note: INDEX_PENDING }
+    : NOT_INDEXED;
+}
+
+/** A write nobody saw land. */
+const unseen = async (
+  ctx: V1Context,
+  at: KnowledgeAt,
+  effects: readonly ReceiptEffect[] = [NOT_SEEN],
+): Promise<Changed> => ({
   unknown: true,
-  effects: [...effects, { kind: "index", status: "unknown", note: INDEX_PENDING }],
+  effects: [...effects, await notYetIndexed(ctx, at)],
 });
 
 // ---------------------------------------------------------------------------
@@ -278,7 +292,7 @@ async function write(
     const now = await readArticle(place);
     throw staleArticle("article" in now ? now.article?.version : undefined);
   }
-  if (!landed(result)) return unseen();
+  if (!landed(result)) return unseen(ctx, at);
   const article = articleIn(result.data);
   return {
     effects: [DONE, await indexedAfter(ctx, at, place, article?.raw)],
@@ -390,7 +404,7 @@ const signals: V1Handler = async (ctx) => {
             ...(confidence !== undefined ? { confidenceScore: confidence } : {}),
           },
         });
-        if (!landed(result)) return unseen();
+        if (!landed(result)) return unseen(ctx, at);
         // A checked mark is no part of a name, so there is nothing for search to learn.
         return {
           effects: [DONE, await indexedAfter(ctx, at, place, current.raw)],
@@ -425,7 +439,7 @@ const trashing =
             out ? `${place.path}/restore` : place.path,
             { query: place.query },
           );
-          if (!landed(result)) return unseen();
+          if (!landed(result)) return unseen(ctx, at);
           const back = out ? articleIn(result.data)?.raw : undefined;
           return {
             effects: [DONE, await indexedAfter(ctx, at, place, back)],
@@ -596,7 +610,9 @@ const reviseRecord: V1Handler = async (ctx) => {
               : {}),
           },
         });
-        if (!landed(result)) return unseen([NOT_SEEN, ...(await digestsOf(at.dir, named))]);
+        if (!landed(result)) {
+          return unseen(ctx, at, [NOT_SEEN, ...(await digestsOf(at.dir, named))]);
+        }
         const now = oneOf(result.data, "record");
         const stamp = stringField(now["updatedAt"]);
         return {
@@ -648,7 +664,8 @@ const KEY_FROM: Readonly<Record<string, string>> = {
 
 async function probe({ session }: ThredzIdentity): Promise<ThredzProbe | undefined> {
   if (session === null) return undefined;
-  const ask = (path: string) => callThredz(session, "GET", path, { timeoutMs: PROBE_MS });
+  const ask = (path: string) =>
+    callThredz(session, "GET", path, { timeoutMs: PROBE_MS, maxBytes: PROBE_MAX_BYTES });
   const [wiki, admin] = await Promise.all([ask("/wiki/stats"), ask("/keys")]);
   const { failureClass } = wiki.ok ? { failureClass: undefined } : classifyThredzFailure(wiki);
   return {
@@ -659,6 +676,26 @@ async function probe({ session }: ThredzIdentity): Promise<ThredzProbe | undefin
   };
 }
 
+/**
+ * What each of these keys can do, in order. Roles often share the crew's key: each key is
+ * asked about once, {@link PROBES_AT_ONCE} of them at a time.
+ */
+async function probesOf(
+  identities: readonly ThredzIdentity[],
+): Promise<readonly (ThredzProbe | undefined)[]> {
+  const keyOf = ({ session }: ThredzIdentity): string =>
+    session === null ? "" : `${session.baseUrl}\n${session.key}`;
+  const distinct = [...new Map(identities.map((each) => [keyOf(each), each]))];
+  const found = new Map<string, ThredzProbe | undefined>();
+  const next = async (): Promise<void> => {
+    for (let one = distinct.pop(); one !== undefined; one = distinct.pop()) {
+      found.set(one[0], await probe(one[1]));
+    }
+  };
+  await Promise.all(Array.from({ length: PROBES_AT_ONCE }, next));
+  return identities.map((each) => found.get(keyOf(each)));
+}
+
 const status: V1Handler = async (ctx) => {
   const at = knowledgeAt(ctx);
   const port = ctx.deps.thredz;
@@ -667,35 +704,26 @@ const status: V1Handler = async (ctx) => {
       ? ({ declared: false, note: "This Home can't reach Thredz." } as const)
       : thredzIdentities(port.contextOf(harnessOf(at)));
   const identities = found.declared ? found.identities : [];
-  // Roles often share the crew's key: each key is asked about once.
-  const probes = new Map<string, Promise<ThredzProbe | undefined>>();
-  const probeOf = (identity: ThredzIdentity) => {
-    const { session } = identity;
-    const by = session === null ? "" : `${session.baseUrl}\n${session.key}`;
-    const asked = probes.get(by) ?? probe(identity);
-    probes.set(by, asked);
-    return asked;
-  };
+  const leftOut = found.declared ? found.leftOut : 0;
+  const probes = await probesOf(identities);
   const names = port?.names.state(harnessOf(at));
   const body: KnowledgeThredzStatus = {
     harness: at.entry.id,
     declared: found.declared,
     ...(found.declared ? {} : { note: found.note }),
-    identities: await Promise.all(
-      identities.map(async (identity) => {
-        const { role, space, keySource, note } = identity;
-        const can = await probeOf(identity);
-        const from = keySource === null ? undefined : KEY_FROM[keySource];
-        return {
-          identity: role !== undefined ? `role:${role}` : "crew",
-          ...(space !== undefined ? { space } : {}),
-          ...(from !== undefined ? { source: from } : {}),
-          reachable: can?.reachable === true,
-          ...(note !== null ? { note } : {}),
-          objects: capabilitiesOf(can),
-        };
-      }),
-    ),
+    identities: identities.map(({ role, space, keySource, note }, i) => {
+      const can = probes[i];
+      const from = keySource === null ? undefined : KEY_FROM[keySource];
+      return {
+        identity: role !== undefined ? `role:${role}` : "crew",
+        ...(space !== undefined ? { space } : {}),
+        ...(from !== undefined ? { source: from } : {}),
+        reachable: can?.reachable === true,
+        ...(note !== null ? { note } : {}),
+        objects: capabilitiesOf(can),
+      };
+    }),
+    ...(leftOut > 0 ? { leftOut } : {}),
     index: { enabled: port?.indexed() ?? false, ...(names ?? { state: "off" }) },
   };
   return { status: 200, body, scrubDir: at.dir };

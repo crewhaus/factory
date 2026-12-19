@@ -205,6 +205,8 @@ export type KnowledgeThredzStatus = {
   readonly declared: boolean;
   readonly note?: string;
   readonly identities: readonly ThredzIdentityView[];
+  /** How many more keys the harness names than were looked at. Absent: none. */
+  readonly leftOut?: number;
   /** Home's own setting: whether article and record names are read for search. */
   readonly index: {
     readonly enabled: boolean;

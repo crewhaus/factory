@@ -506,6 +506,95 @@ describe("where the door looks for shared copies", () => {
   });
 });
 
+describe("a store of this harness that can't be looked in", () => {
+  const HERE = { code: "unread-here" } as const;
+  /** What the dry run says, and what the erasure's receipt does. */
+  async function told(link: (s: Awaited<ReturnType<typeof scene>>, elsewhere: string) => void) {
+    const s = await scene();
+    const elsewhere = tempDir();
+    writeFileSync(join(elsewhere, "copy.md"), `${PERSON} ${TALK}`);
+    link(s, elsewhere);
+    const kept = snapshot(elsewhere);
+    const before = snapshot(s.dir);
+    const { residue } = await planErasure(s.request);
+    expect(snapshot(s.dir)).toEqual(before);
+    const { receipt, failed } = await run(s.request);
+    expect(snapshot(elsewhere)).toEqual(kept);
+    return { residue, receipt, failed };
+  }
+  const at = (s: { dir: string }, ...rest: string[]) => join(s.dir, ".crewhaus", ...rest);
+  const swap = (path: string, target: string): void => {
+    rmSync(path, { recursive: true, force: true });
+    symlinkSync(target, path);
+  };
+
+  test("none: nothing is said, and the receipt is whole", async () => {
+    const { residue, failed } = await told(() => undefined);
+    expect(residue).not.toContainEqual(HERE);
+    expect(failed).toEqual([]);
+  });
+
+  const cases: Readonly<
+    Record<string, readonly [store: string, link: Parameters<typeof told>[0]]>
+  > = {
+    "the trash": ["trash", (s, to) => swap(at(s, "trash"), to)],
+    "a snapshot in it": ["trash", (s, to) => swap(at(s, "trash", "2026-11-01T00-00-00"), to)],
+    "a conversation's working memory": [
+      "working-memory",
+      (s, to) => swap(at(s, "state", "bot", "sessions", TALK), to),
+    ],
+    "all of working memory": ["working-memory", (s, to) => swap(at(s, "state"), to)],
+    "another spec's working memory": [
+      "working-memory",
+      (s, to) => swap(at(s, "state", "other"), to),
+    ],
+    "the articles of a spec": ["wiki-versions", (s, to) => swap(at(s, "wiki", "other"), to)],
+    "an article": [
+      "wiki-versions",
+      (s, to) => swap(at(s, "wiki", "bot", "articles", "linked.md"), join(to, "copy.md")),
+    ],
+    "another spec's facts": [
+      "facts",
+      (s, to) => swap(at(s, "memories", "linked.jsonl"), join(to, "copy.md")),
+    ],
+  };
+  for (const [name, [store, link]] of Object.entries(cases)) {
+    test(`${name} behind a link is named before anyone confirms, and the erasure did not succeed`, async () => {
+      const { residue, receipt, failed } = await told(link);
+      expect(residue).toContainEqual(HERE);
+      expect(receipt.residue).toContainEqual(HERE);
+      expect(failed).toEqual([store]);
+      expect(receipt.effects.find((effect) => effect.kind === store)).toMatchObject({
+        status: "failed",
+        note: expect.stringContaining("could not be looked in"),
+      });
+    });
+  }
+
+  test("without the conversations' own leavings asked for, nobody looks there", async () => {
+    const s = await scene();
+    swap(at(s, "trash"), tempDir());
+    const { residue } = await planErasure({ ...s.request, includeSources: false });
+    expect(residue).not.toContainEqual(HERE);
+  });
+
+  test("what the caller says of its index is what the receipt says", async () => {
+    const s = await scene();
+    const effect = { kind: "index", status: "skipped", note: "not in search" } as const;
+    const plan = await planErasure(s.request);
+    const allowed = authorizeErasure(plan, {
+      mayManage: () => true,
+      confirmName: "support",
+      harnessName: "support",
+    });
+    if (!allowed.ok) throw new Error(allowed.reason);
+    const done = await executeErasure(allowed.grant, {
+      refreshIndex: async ({ hrn }) => (hrn === HRN ? effect : undefined),
+    });
+    expect(done.ok && done.receipt.effects.at(-1)).toEqual(effect);
+  });
+});
+
 describe("a copy is matched by what it says", () => {
   const invoices = memoryContentHash("Invoices go out on Mondays", []);
 

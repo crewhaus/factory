@@ -456,6 +456,14 @@ export const thredzAdapter: KnowledgeAdapter = {
       read.note("unreadable", "thredz", "Thredz could not be reached.");
       return [];
     }
+    if (rows.unaddressable !== undefined && rows.unaddressable > 0) {
+      read.note(
+        "unaddressable",
+        "thredz",
+        "Something kept in Thredz has a name too long to address, so it is left out.",
+        rows.unaddressable,
+      );
+    }
     const out: FoldedItem[] = [];
     for (const [store, list] of [
       ["wiki", rows.wiki ?? []],

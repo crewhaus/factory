@@ -470,6 +470,31 @@ describe("a harness without an index", () => {
   });
 });
 
+describe("a mark newer than the index", () => {
+  test("is in no count, facet or page, the first page's included", async () => {
+    const { find, b, planted } = await fleet();
+    const before = await find(planted);
+    const marked = (await memories(b).list()).slice(0, 12).map(({ entry }) => entry.id);
+    for (const id of marked) await memories(b).annotate(id, { category: "person" });
+    const whole = await find(planted);
+    expect(whole.total).toBe(before.total - marked.length);
+    expect(whole.items).toHaveLength(whole.total);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await find(planted, { limit: 4, ...(cursor !== undefined ? { cursor } : {}) });
+      expect(page.total).toBe(whole.total);
+      expect(page.facets).toEqual(whole.facets);
+      // A page is full until the last: what was left out left no gap.
+      expect(page.items.length).toBe(Math.min(4, whole.total - seen.length));
+      seen.push(...page.items.map((hit) => hit.id));
+      cursor = page.next;
+    } while (cursor !== undefined);
+    expect(seen).toEqual(whole.items.map((hit) => hit.id));
+    for (const id of marked) expect(JSON.stringify(whole)).not.toContain(id);
+  }, 20_000); // thirty facts in an index, read page by page
+});
+
 describe("ranked by the caller's own rule", () => {
   test("each doc it may get is ranked by the title it sees, as it stands now; 0 leaves it out", async () => {
     const { find, b } = await fleet();

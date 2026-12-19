@@ -278,6 +278,7 @@ export const knowledgeThredzStatus = z
         })
         .passthrough(),
     ),
+    leftOut: count.optional(),
     index: z
       .object({ enabled: z.boolean(), state: reach, asOf: timestamp.optional() })
       .passthrough(),

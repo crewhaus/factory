@@ -404,6 +404,17 @@ function readContained(ctx: OwnContext, segments: readonly string[]): string | u
   return readSpecFile(path);
 }
 
+type EnvVars = Readonly<Record<string, string>>;
+
+/** A harness's own `.env` chain, read the first time it is asked for and then kept. */
+function envVarsOnce(ctx: OwnContext): () => EnvVars {
+  let vars: EnvVars | undefined;
+  return () => {
+    vars ??= harnessEnvVars(ctx);
+    return vars;
+  };
+}
+
 /** The harness's own `.env` chain, values included — read to answer "does
  *  this harness carry the key ITSELF", never to serialize anything. */
 function harnessEnvVars(ctx: OwnContext): Record<string, string> {
@@ -520,7 +531,7 @@ function mayCarryKey(baseUrl: string): boolean {
  * `.env` or `.env.local` gives the name in the spec, and no value from anywhere else.
  */
 function ownSession(
-  ctx: OwnContext,
+  envVars: () => EnvVars,
   ref: Pick<ThredzRoleConfig, "envName" | "inlineKey">,
   at: Omit<ThredzSession, "key">,
 ): Resolved {
@@ -531,7 +542,7 @@ function ownSession(
       keySource: "spec-literal",
     };
   }
-  const vars = harnessEnvVars(ctx);
+  const vars = envVars();
   const envName = ref.envName ?? "THREDZ_API_KEY";
   const value = Object.hasOwn(vars, envName) ? vars[envName] : undefined;
   if (value === undefined || value === "") {
@@ -556,7 +567,7 @@ function hasCrewKey(config: ThredzSpecConfig): boolean {
   return config.envName !== null || config.inlineKey || Object.keys(config.roles).length === 0;
 }
 
-function crewSession<C extends OwnContext>(
+function crewSession<C>(
   ctx: C,
   config: ThredzSpecConfig,
   resolve: (ctx: C, ref: ThredzSpecConfig, at: Omit<ThredzSession, "key">) => Resolved,
@@ -584,13 +595,16 @@ export type ThredzIdentity = Resolved & {
 export type ThredzWhich = { readonly role?: string; readonly space?: string | null };
 
 function identityOf(
-  ctx: OwnContext,
+  envVars: () => EnvVars,
   config: ThredzSpecConfig,
   which: ThredzWhich,
 ): ThredzIdentity | undefined {
   if (which.role === undefined) {
     const space = (which.space === undefined ? config.space : which.space) ?? undefined;
-    return { ...crewSession(ctx, config, ownSession), ...(space !== undefined ? { space } : {}) };
+    return {
+      ...crewSession(envVars, config, ownSession),
+      ...(space !== undefined ? { space } : {}),
+    };
   }
   if (!Object.hasOwn(config.roles, which.role)) return undefined;
   const own = config.roles[which.role] as ThredzRoleConfig;
@@ -599,7 +613,7 @@ function identityOf(
   const space =
     (which.space === undefined ? (own.space ?? config.space) : which.space) ?? undefined;
   return {
-    ...ownSession(ctx, ref, {
+    ...ownSession(envVars, ref, {
       baseUrl: own.baseUrl ?? config.baseUrl,
       defaultVisibility: own.visibility ?? config.defaultVisibility,
     }),
@@ -635,14 +649,23 @@ export function resolveThredzIdentity(
   which: ThredzWhich = {},
 ): ThredzIdentity | undefined {
   const block = thredzBlockOf(ctx);
-  return "config" in block ? identityOf(ctx, block.config, which) : undefined;
+  return "config" in block ? identityOf(envVarsOnce(ctx), block.config, which) : undefined;
 }
 
-/** Every key a harness uses with Thredz, the crew's first; or why it uses none. */
-export function thredzIdentities(
-  ctx: OwnContext,
-):
-  | { readonly declared: true; readonly identities: readonly ThredzIdentity[] }
+/** The most keys of one harness that are looked at: the crew's, then its roles' in order. */
+export const IDENTITIES_MAX = 32;
+
+/**
+ * The keys a harness uses with Thredz, the crew's first; or why it uses none. Only the first
+ * {@link IDENTITIES_MAX} are resolved, and `leftOut` says how many are not. The harness's env
+ * files are read once for all of them.
+ */
+export function thredzIdentities(ctx: OwnContext):
+  | {
+      readonly declared: true;
+      readonly identities: readonly ThredzIdentity[];
+      readonly leftOut: number;
+    }
   | { readonly declared: false; readonly note: string } {
   const block = thredzBlockOf(ctx);
   if ("note" in block) return { declared: false, note: block.note };
@@ -651,9 +674,13 @@ export function thredzIdentities(
     ...(hasCrewKey(config) ? [{}] : []),
     ...Object.keys(config.roles).map((role) => ({ role })),
   ];
+  const envVars = envVarsOnce(ctx);
   return {
     declared: true,
-    identities: which.flatMap((each) => identityOf(ctx, config, each) ?? []),
+    identities: which
+      .slice(0, IDENTITIES_MAX)
+      .flatMap((each) => identityOf(envVars, config, each) ?? []),
+    leftOut: Math.max(0, which.length - IDENTITIES_MAX),
   };
 }
 
@@ -713,19 +740,31 @@ type CallOptions = {
 /** The most bytes of one answer a bounded session reads. */
 export const ANSWER_MAX_BYTES = 8 * 1024 * 1024;
 
-/** A body's text, or `undefined` when it is longer than `max` bytes or did not arrive whole. */
+/**
+ * A body's text, or `undefined` when it is longer than `max` bytes, did not arrive whole, or
+ * came compressed: it was asked for as it is, and a few bytes of it could stand for any number.
+ * What is counted is what the network carried, so what is held is never more than `max`.
+ */
 async function textUpTo(res: Response, max: number): Promise<string | undefined> {
+  const coding = res.headers.get("content-encoding")?.trim().toLowerCase() ?? "";
+  if (coding !== "" && coding !== "identity") return undefined;
   const reader = res.body?.getReader();
   if (reader === undefined) return "";
-  const chunks: Uint8Array[] = [];
+  let held = Buffer.allocUnsafe(Math.min(max, 64 * 1024));
   let size = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks).toString("utf8");
-      size += value.byteLength;
-      if (size > max) return undefined;
-      chunks.push(value);
+      if (done) return held.toString("utf8", 0, size);
+      const next = size + value.byteLength;
+      if (next > max) return undefined;
+      if (next > held.byteLength) {
+        const larger = Buffer.allocUnsafe(Math.min(max, Math.max(next, held.byteLength * 2)));
+        held.copy(larger, 0, 0, size);
+        held = larger;
+      }
+      held.set(value, size);
+      size = next;
     }
   } catch {
     return undefined;
@@ -772,8 +811,9 @@ function displayBase(baseUrl: string): string {
  * published client sends) and NEVER the URL. Every call carries a timeout;
  * a transport failure becomes `status: 0` rather than a thrown 500, so the
  * screen degrades to "unreachable" instead of breaking. A bounded session's
- * call follows no redirect, and an answer past its bound is one that never
- * came: `status: 0`, or the refusal's own status.
+ * call follows no redirect and asks for an answer as it is, not compressed.
+ * One past its bound, or compressed anyway, is one that never came: the call is
+ * stopped, and the answer is `status: 0`, or the refusal's own status.
  */
 export async function callThredz(
   session: Session,
@@ -808,15 +848,18 @@ export async function callThredz(
     ...(opts.headers ?? {}),
   };
   if (opts.body !== undefined) headers["content-type"] = "application/json";
+  const bounded = session.bounded === true;
+  if (bounded) headers["accept-encoding"] = "identity";
   const timeoutMs = opts.timeoutMs ?? THREDZ_TIMEOUT_MS;
+  const stop = new AbortController();
   let res: Response;
   try {
     res = await fetch(url, {
       method,
       headers,
       ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-      ...(session.bounded === true ? { redirect: "manual" as const } : {}),
-      signal: AbortSignal.timeout(timeoutMs),
+      ...(bounded ? { redirect: "manual" as const, decompress: false } : {}),
+      signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), stop.signal]),
     });
   } catch (err) {
     // The message is built from the HOST and the error NAME only: a thrown
@@ -836,11 +879,12 @@ export async function callThredz(
     };
   }
   const retryAfter = res.headers.get("retry-after");
-  const text =
-    session.bounded === true
-      ? await textUpTo(res, opts.maxBytes ?? ANSWER_MAX_BYTES)
-      : await res.text().catch(() => "");
+  const text = bounded
+    ? await textUpTo(res, opts.maxBytes ?? ANSWER_MAX_BYTES)
+    : await res.text().catch(() => "");
   if (text === undefined) {
+    // Nothing more of it is wanted, so nothing more of it is sent.
+    stop.abort();
     const message = `${hostOf(session.baseUrl)} gave no answer that Home could read whole`;
     return { ok: false, status: res.ok ? 0 : res.status, data: { message }, retryAfter };
   }

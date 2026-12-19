@@ -4,7 +4,7 @@
  * Each command is submitted for real, stopped before it is settled, then reconciled.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createContinuityStore, restoreFromTrash } from "@crewhaus/continuity-store";
 import { KNOWLEDGE_MODULE } from "@crewhaus/control-contract";
@@ -318,14 +318,52 @@ describe("working memory", () => {
     expect(await settled(r, await interrupted(r, other))).toBe("unknown");
   });
 
-  test("a restore is done once its snapshot left the trash", async () => {
+  test("a clear whose snapshot is not to be seen is nobody's to call, unless what it named is still there", async () => {
     const r = server();
+    const root = join(r.harness, ".crewhaus");
     await working(r).writeFocus("Answer the hours question");
-    const { ts } = await working(r).clear("focus");
-    const restore: Asked = { kind: "knowledge.working.restore", body: { stamp: ts } };
-    expect(await settled(r, await interrupted(r, restore))).toBe("unknown");
-    const cmd = await interrupted(r, restore, () =>
-      restoreFromTrash(ts, join(r.harness, ".crewhaus")),
+    const clear: Asked = {
+      kind: "knowledge.working.clear",
+      body: {
+        scope: "focus",
+        fingerprint: (await working(r).planClear("focus")).fingerprint,
+      },
+    };
+    const cmd = await interrupted(r, clear, async () => {
+      await working(r).clear("focus");
+      rmSync(join(root, "trash"), { recursive: true });
+    });
+    expect(await settled(r, cmd)).toBe("unknown");
+  });
+
+  test("a restore is done when its own record says so, and by nothing else", async () => {
+    const r = server();
+    const root = join(r.harness, ".crewhaus");
+    const cleared = async () => {
+      await working(r).writeFocus("Answer the hours question");
+      return (await working(r).clear("focus")).ts;
+    };
+    const asked = (stamp: string): Asked => ({
+      kind: "knowledge.working.restore",
+      body: { stamp },
+    });
+    const ts = await cleared();
+    expect(await settled(r, await interrupted(r, asked(ts)))).toBe("unknown");
+    // Purged, or kept where nobody looks: the snapshot is not in the list, and was not put back.
+    const purged = await interrupted(r, asked(ts), () =>
+      rmSync(join(root, "trash", ts), { recursive: true }),
+    );
+    expect(await settled(r, purged)).toBe("unknown");
+    const linked = await interrupted(r, asked(await cleared()), () => {
+      renameSync(join(root, "trash"), join(root, "kept"));
+      symlinkSync(join(root, "kept"), join(root, "trash"));
+    });
+    expect(await settled(r, linked)).toBe("unknown");
+    rmSync(join(root, "trash"));
+    renameSync(join(root, "kept"), join(root, "trash"));
+    const again = (await working(r).listTrash())[0]?.ts as string;
+    const cmd = await interrupted(r, asked(again), (id) =>
+      restoreFromTrash(again, root, { cmd: id }),
     );
     expect(await settled(r, cmd)).toBe("succeeded");
   });

@@ -13,6 +13,7 @@ export {
   type KnowledgeAdapter,
   type KnowledgeHistoryEntry,
   adapterOf,
+  currentItems,
   foldItems,
 } from "./adapters";
 export { NOT_PERSONAL } from "./adapters/facts";
@@ -44,6 +45,7 @@ export {
 } from "./context";
 export { INDEX_PENDING, knowledgeIndexEffect } from "./effect";
 export {
+  type AskedItem,
   ITEMS_LIMIT_DEFAULT,
   type ItemFilter,
   type ItemsRead,

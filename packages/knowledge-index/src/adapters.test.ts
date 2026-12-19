@@ -33,7 +33,7 @@ import {
   sourceMarks,
 } from "./adapters";
 import { HarnessRead, type ThredzSource } from "./context";
-import { type ReadItem, readHistory, readItem } from "./items";
+import { type AskedItem, type ReadItem, readHistory, readItem } from "./items";
 import { whyOf } from "./why";
 
 afterAll(removeTempDirs);
@@ -124,6 +124,47 @@ describe("one golden per adapter", () => {
       tags: ["billing"],
       origin: { sources: ["https://example.com/policy"] },
     });
+  });
+
+  test("what was cleared and can't be put back is not offered, and the reason is said", async () => {
+    const restore = async (spoil: (dir: string, stamp: string) => Promise<unknown>) => {
+      const dir = tempDir();
+      const { trash } = await seedHarness(dir);
+      await spoil(dir, trash);
+      return (await foldItems(readOf(dir))).items.find(
+        ({ item }) => item.lifecycle === "deleted-restorable",
+      )?.item.operations;
+    };
+    expect(
+      await restore((dir) =>
+        state(dir, { session: SESS }).writeFocus("written in its place since"),
+      ),
+    ).toEqual([
+      {
+        op: "restore",
+        supported: false,
+        cliTwin: null,
+        reason: expect.stringContaining("Clear that first"),
+      },
+    ]);
+    expect(
+      await restore(async (dir, stamp) =>
+        write(dir, join(".crewhaus", "trash", stamp, "notes.txt"), "x"),
+      ),
+    ).toEqual([
+      {
+        op: "restore",
+        supported: false,
+        cliTwin: null,
+        reason: expect.stringContaining("something besides"),
+      },
+    ]);
+    // What an operating system leaves there is in nobody's way.
+    expect(
+      await restore(async (dir, stamp) =>
+        write(dir, join(".crewhaus", "trash", stamp, ".DS_Store"), "x"),
+      ),
+    ).toMatchObject([{ op: "restore", supported: true }]);
   });
 
   test("working memory: the spec's, a conversation's, and what can be put back from the trash", async () => {
@@ -293,6 +334,16 @@ describe("one golden per adapter", () => {
       "records~-~r.writer~665f1c2e9b1d4a0012abcde0 thredz upstream",
       "tasks~-~c~665f1c2e9b1d4a0012abcde1 thredz upstream",
       "wiki~-~c.sales~665f1c2e9b1d4a0012abcdef thredz upstream",
+    ]);
+    // What Thredz listed under a name no item can have is said, with how many.
+    const long: ThredzSource = {
+      state: "live",
+      list: async () => ({ wiki: [{ id: "one", title: "One" }], unaddressable: 2 }),
+    };
+    const some = await foldItems(readOf(dir, { thredz: long }));
+    expect(some.items).toHaveLength(1);
+    expect(some.notes).toEqual([
+      expect.objectContaining({ code: "unaddressable", count: 2, store: "thredz" }),
     ]);
     const broken: ThredzSource = {
       state: "live",
@@ -584,6 +635,33 @@ describe("a row of personal data answers by its handle only", () => {
       for (const said of [planted, id, SESS]) expect(text).not.toContain(said);
     }
     expect([...(await currentItems(readOf(dir), [raw, handle])).keys()]).toEqual([handle]);
+  });
+
+  test("what a caller may not read by its id or its conversation has no text, history or list entry", async () => {
+    const dir = tempDir();
+    await seedHarness(dir);
+    const asked: AskedItem[] = [];
+    const id = "requirements~bot~-~REQ-001";
+    const withheld = {
+      ...reader(dir),
+      allowItem: (item: AskedItem) => {
+        asked.push(item);
+        return item.session === undefined;
+      },
+    };
+    expect((await readItem(reader(dir), id))?.text).toContain("every Friday");
+    expect(await readItem(withheld, id)).toBeUndefined();
+    expect(await readHistory(withheld, id)).toEqual([]);
+    // The check is given the conversation that asked for it, which its id does not name.
+    expect(asked).toEqual([
+      { id, session: SESS },
+      { id, session: SESS },
+    ]);
+    const article = "wiki~bot~-~billing-faq";
+    expect((await readHistory(reader(dir), article)).length).toBeGreaterThan(0);
+    const none = { ...reader(dir), allowItem: () => false };
+    expect(await readHistory(none, article)).toEqual([]);
+    expect(await readItem(none, article)).toBeUndefined();
   });
 
   test("without content permission an item has its name and no text, and a fact is not there", async () => {

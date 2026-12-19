@@ -81,6 +81,7 @@ export const EXAMPLES = {
         objects: [{ object: "article", read: true, write: true }],
       },
     ],
+    leftOut: 2,
     index: { enabled: true, state: "live", asOf: AT },
   },
   searchQueryRequest: { q: "refunds" },

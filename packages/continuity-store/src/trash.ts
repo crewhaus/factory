@@ -12,7 +12,7 @@
  * story later without re-deriving the layout.
  */
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
+import { appendFile, lstat, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
 
@@ -25,15 +25,22 @@ export type TrashErrorReason = "unknown" | "occupied" | "unsafe";
 export class TrashError extends CrewhausError {
   override readonly name = "TrashError";
   readonly reason: TrashErrorReason;
-  constructor(message: string, reason: TrashErrorReason = "unsafe") {
+  /** What is in the way, relative to the `.crewhaus` dir; empty when no one path is. */
+  readonly paths: readonly string[];
+  constructor(message: string, reason: TrashErrorReason = "unsafe", paths: readonly string[] = []) {
     super("config", message);
     this.reason = reason;
+    this.paths = paths;
   }
 }
 
 export const TRASH_DIR_NAME = "trash";
 /** Where working memory is kept, beside the trash: the one thing a snapshot holds. */
 const STATE_DIR_NAME = "state";
+/** Beside the snapshots: which command put one back, and when. It holds nothing of what it held. */
+const RESTORED_FILE = "restored.jsonl";
+/** What an operating system leaves in a folder it was shown: no snapshot's own. */
+const DROPPING_REGEX = /^(?:\.DS_Store|Thumbs\.db|desktop\.ini|\._.*)$/i;
 
 /** `2026-07-13T19-04-12` (+ optional `-N` collision suffix) — filesystem-safe
  *  ISO seconds, matching the design's clearing transcript. */
@@ -114,8 +121,8 @@ async function walkFiles(dir: string, base: string): Promise<string[]> {
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
-      out.push(...(await walkFiles(full, base)));
-    } else {
+      for (const file of await walkFiles(full, base)) out.push(file);
+    } else if (!DROPPING_REGEX.test(entry.name)) {
       out.push(relative(base, full));
     }
   }
@@ -123,13 +130,35 @@ async function walkFiles(dir: string, base: string): Promise<string[]> {
 }
 
 /**
+ * Refuse to move what {@link restoreFromTrash} would not put back: something reached through
+ * a link, or that is, or holds, anything but folders and regular files.
+ */
+async function assertRestorable(abs: string, root: string): Promise<void> {
+  const refuse = (path: string, what: string): never => {
+    throw new TrashError(`"${path}" is not ${what} — nothing was cleared`, "unsafe", [
+      relative(root, path),
+    ]);
+  };
+  for (let at = dirname(abs); relative(root, at) !== ""; at = dirname(at)) {
+    if (!(await isOwnFolder(at))) refuse(at, "a folder of its own");
+  }
+  const files = (await isOwnFolder(abs))
+    ? (await walkFiles(abs, abs)).map((rel) => join(abs, rel))
+    : [abs];
+  for (const file of files) {
+    if (!(await lstat(file)).isFile()) refuse(file, "a regular file");
+  }
+}
+
+/**
  * Move `paths` (files or whole directories) into a fresh trash snapshot under
  * `<crewhausDir>/trash/<ts>/`, preserving each path's location relative to
  * `crewhausDir`. Missing paths are skipped (clearing an empty store is a
  * no-op, not an error); paths outside `crewhausDir` — or inside the trash
- * itself — fail closed, and so does a trash that is a link: what it took could
- * not be put back. The snapshot directory is only created when at least one
- * path actually moves.
+ * itself — fail closed, and so does what a restore would refuse: a trash that
+ * is a link, or a path that is one, holds one or is reached through one. Every
+ * path is checked before the first one moves. The snapshot directory is only
+ * created when at least one path actually moves.
  */
 export async function moveToTrash(
   paths: readonly string[],
@@ -150,7 +179,7 @@ export async function moveToTrash(
     trashDir = join(trashRoot, ts);
   }
 
-  const moved: string[] = [];
+  const going: string[] = [];
   for (const path of paths) {
     const abs = resolve(path);
     assertUnder(abs, root, "path");
@@ -161,12 +190,12 @@ export async function moveToTrash(
     if (relToTrash === "" || !(relToTrash.startsWith("..") || isAbsolute(relToTrash))) {
       throw new TrashError(`path "${abs}" is inside the trash — refusing to trash the trash`);
     }
-    try {
-      await lstat(abs);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw err;
-    }
+    if (!(await isThere(abs))) continue;
+    await assertRestorable(abs, root);
+    going.push(abs);
+  }
+  const moved: string[] = [];
+  for (const abs of going) {
     const rel = relative(root, abs);
     const dest = join(trashDir, rel);
     await mkdir(dirname(dest), { recursive: true });
@@ -197,7 +226,8 @@ export async function listTrash(crewhausDir: string): Promise<readonly TrashSnap
  * What {@link restoreFromTrash} would put back, or the {@link TrashError} it would refuse
  * with. Reads only. A snapshot goes back whole or not at all, and only when each of its
  * files is a regular one under `state/<spec>/`, every folder on the way to its place is a
- * folder and no link, and nothing is there already.
+ * folder and no link, and nothing is there already. What an operating system left in it
+ * (`.DS_Store`) is no file of it: it neither goes back nor stands in the way.
  */
 export async function planRestore(ts: string, crewhausDir: string): Promise<readonly string[]> {
   if (!TRASH_TS_REGEX.test(ts)) {
@@ -217,10 +247,18 @@ export async function planRestore(ts: string, crewhausDir: string): Promise<read
   for (const rel of files) {
     const parts = rel.split(sep);
     if (parts[0] !== STATE_DIR_NAME || parts.length < 3) {
-      throw new TrashError(`restore ${ts}: "${rel}" is not working memory — nothing was restored`);
+      throw new TrashError(
+        `restore ${ts}: "${rel}" is not working memory — nothing was restored`,
+        "unsafe",
+        [rel],
+      );
     }
     if (!(await lstat(join(trashDir, rel))).isFile()) {
-      throw new TrashError(`restore ${ts}: "${rel}" is not a regular file — nothing was restored`);
+      throw new TrashError(
+        `restore ${ts}: "${rel}" is not a regular file — nothing was restored`,
+        "unsafe",
+        [rel],
+      );
     }
     for (let at = dirname(rel); at !== "."; at = dirname(at)) folders.add(at);
   }
@@ -229,28 +267,53 @@ export async function planRestore(ts: string, crewhausDir: string): Promise<read
     if ((await isThere(folder)) && !(await isOwnFolder(folder))) {
       throw new TrashError(
         `restore ${ts}: "${folder}" is not a folder of its own — nothing was restored`,
+        "unsafe",
+        [rel],
       );
     }
   }
-  for (const rel of files) {
-    const dest = join(root, rel);
-    if (await isThere(dest)) {
-      throw new TrashError(
-        `restore ${ts} would overwrite "${dest}" — move the current file aside first`,
-        "occupied",
-      );
-    }
+  const occupied: string[] = [];
+  for (const rel of files) if (await isThere(join(root, rel))) occupied.push(rel);
+  if (occupied.length > 0) {
+    throw new TrashError(
+      `restore ${ts} would overwrite "${join(root, occupied[0] as string)}" — move the current file aside first`,
+      "occupied",
+      occupied,
+    );
   }
   return files;
+}
+
+/**
+ * Why a snapshot can't go back now, or `undefined` when it can: {@link planRestore}'s own
+ * answer, for a list that offers the restore. Reads only.
+ */
+export async function restoreBlockedBy(
+  ts: string,
+  crewhausDir: string,
+): Promise<TrashError | undefined> {
+  try {
+    await planRestore(ts, crewhausDir);
+    return undefined;
+  } catch (err) {
+    if (err instanceof TrashError) return err;
+    throw err;
+  }
 }
 
 /**
  * Move every file of snapshot `ts` back to its original location under
  * `crewhausDir`, as {@link planRestore} allows it: a refused restore moves
  * nothing (a clear made after the snapshot must not be silently clobbered).
- * The emptied snapshot directory is removed afterwards.
+ * The emptied snapshot directory is removed afterwards. With `cmd`, the command
+ * that asked is recorded beside the snapshots, so {@link restoredBy} can say
+ * later that it was this that took the snapshot out, and no purge.
  */
-export async function restoreFromTrash(ts: string, crewhausDir: string): Promise<RestoreResult> {
+export async function restoreFromTrash(
+  ts: string,
+  crewhausDir: string,
+  opts: { readonly cmd?: string; readonly now?: () => Date } = {},
+): Promise<RestoreResult> {
   const files = await planRestore(ts, crewhausDir);
   const root = resolve(crewhausDir);
   const trashDir = join(root, TRASH_DIR_NAME, ts);
@@ -261,8 +324,40 @@ export async function restoreFromTrash(ts: string, crewhausDir: string): Promise
     await rename(join(trashDir, rel), dest);
     restored.push(rel);
   }
+  if (opts.cmd !== undefined) {
+    const at = (opts.now?.() ?? new Date()).toISOString();
+    const row = JSON.stringify({ v: 1, at, snapshot: ts, cmd: opts.cmd });
+    try {
+      if (await isOwnFileOrAbsent(restoredFile(root))) {
+        await appendFile(restoredFile(root), `${row}\n`, { mode: 0o600 });
+      }
+    } catch {
+      // The files are back. What is lost is only the word that this command did it.
+    }
+  }
   await rm(trashDir, { recursive: true, force: true });
   return { ts, restored };
+}
+
+const restoredFile = (root: string): string => join(root, TRASH_DIR_NAME, RESTORED_FILE);
+
+async function isOwnFileOrAbsent(path: string): Promise<boolean> {
+  return !(await isThere(path)) || (await lstat(path)).isFile();
+}
+
+/** Whether command `cmd` put a snapshot back, as its restore recorded it. Reads only. */
+export async function restoredBy(cmd: string, crewhausDir: string): Promise<boolean> {
+  const root = resolve(crewhausDir);
+  const file = restoredFile(root);
+  if (!(await isOwnFolder(join(root, TRASH_DIR_NAME)))) return false;
+  if (!(await isThere(file)) || !(await lstat(file)).isFile()) return false;
+  return (await readFile(file, "utf8")).split("\n").some((line) => {
+    try {
+      return (JSON.parse(line) as { cmd?: unknown } | null)?.cmd === cmd;
+    } catch {
+      return false; // a torn line
+    }
+  });
 }
 
 /** Default purge window (design §2.6: "trash is purged after 7 days"). */

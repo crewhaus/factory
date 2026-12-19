@@ -307,24 +307,29 @@ export async function search(opts: SearchOptions): Promise<SearchAnswer> {
       compare(a.source.harness.hrn, b.source.harness.hrn),
   );
 
+  const { gone, stale } = await changedSince(matches, query, opts, now);
+  const kept = gone.size === 0 ? matches : matches.filter(({ doc }) => !gone.has(doc));
   const of = revisionOf(
     JSON.stringify([
       opts.q,
       scope,
       [...(wanted ?? [])].sort(),
       sources.map((s) => [s.harness.hrn, s.epoch]),
+      // Docs that left since the index was built move every place after them.
+      kept.length,
     ]),
   );
   const cursor = readCursor(opts.cursor);
   const start = cursor !== undefined && cursor.of === of ? cursor.at : 0;
-  const page = matches.slice(start, start + limit);
-  const { hits, gone } = await withFreshness(page, query, opts, now);
-  const kept = gone.size === 0 ? matches : matches.filter(({ doc }) => !gone.has(doc));
+  const terms = queryTerms(query.words);
+  const hits = kept
+    .slice(start, start + limit)
+    .map((match) => hitOf(match, terms, stale.has(match.doc)));
   const namesOnly = sources.filter((s) => s.namesOnly).map((s) => s.harness.hrn);
   const truncated = sources.some((s) => s.truncated);
   return {
     items: hits,
-    ...(start + limit < matches.length
+    ...(start + limit < kept.length
       ? {
           next: Buffer.from(JSON.stringify({ at: start + limit, of } satisfies Cursor)).toString(
             "base64url",
@@ -395,20 +400,22 @@ function emptyOf(at: {
 }
 
 /**
- * The page's hits. A hit from a store that changed since its index was built is stale and is
- * read again from that store: one that is not there any more, is personal now or is not what
- * the query asked for is gone.
+ * What changed under the index. A match from a store that moved since its index was built is
+ * stale and is read again from that store: one that is not there any more, is personal now or
+ * is not what the query asked for is gone. Every match is asked, not one page of them, so no
+ * count, facet or next page holds one that is gone.
  */
-async function withFreshness(
-  page: readonly Match[],
+async function changedSince(
+  all: readonly Match[],
   query: ParsedQuery,
   opts: SearchOptions,
   now: Date,
-): Promise<{ readonly hits: SearchHit[]; readonly gone: ReadonlySet<SearchDoc> }> {
-  const terms = queryTerms(query.words);
+): Promise<{ readonly stale: ReadonlySet<SearchDoc>; readonly gone: ReadonlySet<SearchDoc> }> {
   const bySource = new Map<Source, Match[]>();
-  for (const match of page) {
-    bySource.set(match.source, [...(bySource.get(match.source) ?? []), match]);
+  for (const match of all) {
+    const its = bySource.get(match.source);
+    if (its === undefined) bySource.set(match.source, [match]);
+    else its.push(match);
   }
   const gone = new Set<SearchDoc>();
   const stale = new Set<SearchDoc>();
@@ -438,12 +445,7 @@ async function withFreshness(
       if (!passes(fresh, query, now)) gone.add(doc);
     }
   }
-  return {
-    hits: page
-      .filter(({ doc }) => !gone.has(doc))
-      .map((match) => hitOf(match, terms, stale.has(match.doc))),
-    gone,
-  };
+  return { stale, gone };
 }
 
 function hitOf(match: Match, terms: readonly string[], stale: boolean): SearchHit {

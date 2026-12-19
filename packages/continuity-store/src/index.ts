@@ -110,7 +110,9 @@ export {
   parseTrashTimestamp,
   planRestore,
   purgeTrash,
+  restoreBlockedBy,
   restoreFromTrash,
+  restoredBy,
 } from "./trash";
 export {
   type EvidenceRef,

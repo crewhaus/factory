@@ -43,6 +43,8 @@ export type ThredzSource = {
     readonly wiki?: readonly ThredzRow[];
     readonly records?: readonly ThredzRow[];
     readonly tasks?: readonly ThredzRow[];
+    /** How many more there are whose id no item can have. */
+    readonly unaddressable?: number;
   }>;
 };
 
@@ -197,10 +199,10 @@ export class HarnessRead {
     return `${shape}${await personalItemDigest(key, localId)}`;
   }
 
-  note(code: CoverageNote["code"], store: string, message: string): void {
+  note(code: CoverageNote["code"], store: string, message: string, times = 1): void {
     const at = `${code}\0${store}`;
     const before = this.noted.get(at);
-    this.noted.set(at, { code, store, message, count: (before?.count ?? 0) + 1 });
+    this.noted.set(at, { code, store, message, count: (before?.count ?? 0) + times });
   }
 
   notes(): readonly CoverageNote[] {

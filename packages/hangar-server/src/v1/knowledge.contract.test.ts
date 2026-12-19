@@ -10,6 +10,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -20,6 +21,7 @@ import { createContinuityStore } from "@crewhaus/continuity-store";
 import { KNOWLEDGE_MODULE } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { ensureDigestKey } from "@crewhaus/control-records";
+import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { KNOWLEDGE_INDEX_REL } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { createWikiStore } from "@crewhaus/wiki-store";
@@ -249,6 +251,7 @@ describe("facts", () => {
       correct: { text: "The office opens at nine", reason: "read the sign" },
       forget: { reason: "it moved" },
       "keep-evidence": {},
+      mark: { category: "person" },
     };
     for (const [verb, body] of Object.entries(bodies)) {
       const name = `first-${verb}`;
@@ -643,6 +646,66 @@ describe("working memory", () => {
     expect(readFileSync(placed, "utf8")).toBe("{}\n");
   });
 
+  test("nothing is cleared into a trash kept elsewhere, nor from working memory kept elsewhere", async () => {
+    const own = await home.harness("state-kept");
+    const root = join(own.dir, ".crewhaus");
+    await working(own, "state-kept").writeFocus("Answer the hours question");
+    const focus = join(root, "state", "state-kept", "focus.md");
+    const { body } = await home.call("POST", `${K(own)}/working/plan`, {
+      body: { scope: "focus" },
+    });
+    const clear = async () => {
+      const res = await send(`${K(own)}/working/clear`, {
+        scope: "focus",
+        fingerprint: body["fingerprint"],
+      });
+      return [res.status, errorOf(res)?.["reason"]];
+    };
+    const elsewhere = join(home.t.workspace, "kept-for-state");
+    mkdirSync(elsewhere);
+    symlinkSync(elsewhere, join(root, "trash"));
+    expect(await clear()).toEqual([409, "no_trash"]);
+    expect([existsSync(focus), readdirSync(elsewhere)]).toEqual([true, []]);
+    rmSync(join(root, "trash"));
+
+    // Somewhere else in the harness, and somewhere else altogether: that is not its own.
+    for (const [to, reason] of [
+      [join(own.dir, "moved-state"), "no_trash"],
+      [join(elsewhere, "state"), "nothing_to_clear"],
+    ] as const) {
+      renameSync(join(root, "state"), to);
+      symlinkSync(to, join(root, "state"));
+      expect(await clear()).toEqual([409, reason]);
+      expect([existsSync(focus), existsSync(join(root, "trash"))]).toEqual([true, false]);
+      rmSync(join(root, "state"));
+      renameSync(to, join(root, "state"));
+    }
+    expect(await clear()).toEqual([200, undefined]);
+    expect(existsSync(focus)).toBe(false);
+  });
+
+  test("what an operating system left in the trash stops no restore", async () => {
+    const own = await home.harness("state-strays");
+    const trash = join(own.dir, ".crewhaus", "trash");
+    await working(own, "state-strays").writeFocus("Answer the hours question");
+    const { ts } = await working(own, "state-strays").clear("focus");
+    writeFileSync(join(trash, ts, ".DS_Store"), "x");
+    const rows = (await home.call("GET", `${K(own)}/items?type=focus`)).body["items"] as {
+      lifecycle: string;
+      operations: { op: string; supported: boolean }[];
+    }[];
+    expect(rows.map((row) => [row.lifecycle, row.operations])).toEqual([
+      [
+        "deleted-restorable",
+        [expect.objectContaining({ op: "restore", supported: true }) as unknown as never],
+      ],
+    ] as never);
+    expect((await send(`${K(own)}/working/restore`, { stamp: ts })).status).toBe(200);
+    expect(
+      readFileSync(join(own.dir, ".crewhaus", "state", "state-strays", "focus.md"), "utf8"),
+    ).toContain("Answer the hours question");
+  });
+
   test("nothing to clear is said, and a harness with several specs asks which", async () => {
     const empty = await plan({ scope: "goals" });
     const res = await send(`${K(h)}/working/clear`, {
@@ -744,6 +807,109 @@ describe("erasing personal data", () => {
     const gone = await home.call("POST", `${K(h)}/erase/plan`, { body: { items: [handle] } });
     expect((gone.body["refusals"] as unknown[]).length).toBe(1);
   });
+});
+
+describe("an erasure that can't look everywhere", () => {
+  const CANARY = ["CANARY", "linkedname", "7721"].join("");
+  const STAMP = "2026-11-01T00-00-00";
+  const cases: readonly (readonly [string, (trash: string, elsewhere: string) => void])[] = [
+    ["trash", (trash, elsewhere) => symlinkSync(elsewhere, trash)],
+    [
+      "snapshot",
+      (trash, elsewhere) => {
+        mkdirSync(trash);
+        symlinkSync(join(elsewhere, STAMP), join(trash, STAMP));
+      },
+    ],
+  ];
+  for (const [name, link] of cases) {
+    test(`a ${name} behind a link is said before anyone confirms, and the receipt does not say it succeeded`, async () => {
+      const own = await home.harness(`erase-${name}`, {
+        sessions: [{ id: SESSION, name: "hours", updatedAt: new Date().toISOString() }],
+      });
+      const elsewhere = join(home.t.workspace, `trash-of-${name}`);
+      const copy = join(elsewhere, STAMP, "state", "erase", "sessions", SESSION, "focus.md");
+      mkdirSync(join(copy, ".."), { recursive: true });
+      writeFileSync(copy, `Robin is ${CANARY}`);
+      link(join(own.dir, ".crewhaus", "trash"), elsewhere);
+      const store = memory(own, `erase-${name}`);
+      const { id } = await store.remember(`Robin is ${CANARY}`, [], {
+        provenance: { sessionId: SESSION },
+      });
+      expect((await ensureDigestKey(own.dir)).state).toBe("present");
+      await store.annotate(id, { category: "person" });
+      const body = { items: [await handleIn(own)], includeSources: true };
+      const plan = await home.call("POST", `${K(own)}/erase/plan`, { body });
+      expect(plan.body["residue"]).toContainEqual(expect.objectContaining({ code: "unread-here" }));
+      const res = await send(`${K(own)}/erase`, {
+        ...body,
+        digest: plan.body["digest"],
+        confirmName: `erase-${name}`,
+      });
+      expect(receiptOf(res).state).not.toBe("succeeded");
+      expect(receiptOf(res).effects).toContainEqual(
+        expect.objectContaining({ kind: "trash", status: "failed" }),
+      );
+      // The rest is gone; what is behind the link was not touched.
+      expect(await memory(own, `erase-${name}`).list()).toEqual([]);
+      expect(readFileSync(copy, "utf8")).toContain(CANARY);
+    });
+  }
+});
+
+describe("a retired harness", () => {
+  test("its changes say it is not in search, and it can't be indexed", async () => {
+    const own = await home.harness("retired-w");
+    const store = memory(own, "retired-w");
+    const path = async (text: string, verb: string) =>
+      itemPath(own, factId("retired-w", (await store.remember(text, [])).id), verb);
+    await working(own, "retired-w").writeFocus("Look busy");
+    const shard = join(home.t.hangarRoot, KNOWLEDGE_INDEX_REL, own.id);
+    const before = await send(await path("The cat is in", "forget"), { reason: "out" });
+    expect(receiptOf(before).effects.at(-1)).toMatchObject({ kind: "index", status: "done" });
+    expect(existsSync(shard)).toBe(true);
+
+    const registry = openHangarRegistry({
+      root: home.t.registryRoot,
+      env: { CREWHAUS_WATCHME_ROOT: join(home.t.workspace, "watchme") },
+      now: Date.now,
+      onWarn: () => {},
+    });
+    registry.archive(own.id, { at: new Date().toISOString(), by: "sam", cmd: "cmd_x" });
+    const { fingerprint } = (
+      await home.call("POST", `${K(own)}/working/plan`, { body: { scope: "focus" } })
+    ).body;
+    const writes: readonly (readonly [string, () => Promise<Answer>])[] = [
+      ["forget", async () => send(await path("The dog is in", "forget"), { reason: "out" })],
+      ["clear", () => send(`${K(own)}/working/clear`, { scope: "focus", fingerprint })],
+      ["mark", async () => send(await path("Ada sings", "mark"), { category: "person" })],
+      [
+        "erase",
+        async () => {
+          const items = [await handleIn(own)];
+          const plan = await home.call("POST", `${K(own)}/erase/plan`, { body: { items } });
+          const { digest } = plan.body;
+          return send(`${K(own)}/erase`, { items, digest, confirmName: "retired-w" });
+        },
+      ],
+    ];
+    for (const [name, write] of writes) {
+      const res = await write();
+      expect([name, res.status, receiptOf(res).state]).toEqual([name, 200, "succeeded"]);
+      expect([name, receiptOf(res).effects.at(-1)]).toEqual([
+        name,
+        {
+          kind: "index",
+          status: "skipped",
+          note: "A retired harness is not in Home's search.",
+        },
+      ] as never);
+      expect([name, existsSync(shard)]).toEqual([name, false]);
+    }
+    const reindex = await send(`${K(own)}/reindex`, {});
+    expect([reindex.status, errorOf(reindex)["reason"]]).toEqual([409, "retired"]);
+    expect(existsSync(shard)).toBe(false);
+  }, 60_000);
 });
 
 describe("what a receipt says of search", () => {

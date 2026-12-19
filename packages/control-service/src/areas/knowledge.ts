@@ -15,13 +15,16 @@
  * Nothing here answers `done` or `not-done` from a store it could not read.
  */
 import { createHash } from "node:crypto";
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   type ClearPlanEntry,
+  type ContinuityScope,
   type TrashSnapshot,
+  createContinuityStore,
   listTrash,
   parseTrashTimestamp,
+  restoredBy,
 } from "@crewhaus/continuity-store";
 import { type CommandReceipt, SESSION_ID_PATTERN, parseRef } from "@crewhaus/control-contract";
 import { type KnowledgeIdParts, parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
@@ -38,7 +41,6 @@ import { openForReadSync } from "@crewhaus/tool-safety/fs";
 import { type WikiArticle, type WikiStore, createWikiStore } from "@crewhaus/wiki-store";
 import { askedRequest, harnessNames } from "../asked";
 import type { AreaRuntime, ReconcileContext, Reconciler, Reconciliation } from "../executor";
-import { readLedgerKey } from "../ledgers";
 import { ledgerNames } from "./delegation";
 
 /** How many of an article's newest versions are looked at for the command's name. */
@@ -348,6 +350,48 @@ function filesOf(trash: string, { ts, files }: TrashSnapshot): readonly ClearPla
   });
 }
 
+const CLEARED_SCOPES = ["focus", "plans", "goals", "all"] as const;
+
+/** Every clear that would find this working memory as it is now, each as its request. */
+async function* clearsNow(root: string): AsyncGenerator<Request> {
+  const rootDir = join(root, "state");
+  const specs = readdirSync(rootDir, { withFileTypes: true }).filter((entry) =>
+    entry.isDirectory(),
+  );
+  for (const { name: specName } of specs) {
+    const scopes: ContinuityScope[] = [{ kind: "spec" }];
+    const { sessions } = await createContinuityStore({ specName, rootDir }).listScopes();
+    for (const sessionId of sessions) scopes.push({ kind: "session", sessionId });
+    for (const scope of scopes) {
+      const store = createContinuityStore({ specName, rootDir, scope });
+      for (const each of CLEARED_SCOPES) {
+        const { entries, fingerprint } = await store.planClear(each);
+        if (entries.length === 0) continue;
+        yield* clearRequests(
+          specName,
+          scope.kind === "session" ? scope.sessionId : undefined,
+          [each],
+          fingerprint,
+        );
+      }
+    }
+  }
+}
+
+/** The requests that ask for one clear: with its spec named, or left to the only one there is. */
+function clearRequests(
+  spec: string,
+  session: string | undefined,
+  scopes: readonly (typeof CLEARED_SCOPES)[number][],
+  fingerprint: string,
+): Request[] {
+  return scopes.flatMap((scope) =>
+    [{}, { spec }].map((named) => ({
+      body: { scope, ...named, ...(session !== undefined ? { session } : {}), fingerprint },
+    })),
+  );
+}
+
 const STATE_FILE_RE = new RegExp(`^state/([^/]+)/(?:sessions/(${SESSION_ID_PATTERN})/)?`);
 
 const cleared: Reconciler = async (receipt, ctx) => {
@@ -359,40 +403,31 @@ const cleared: Reconciler = async (receipt, ctx) => {
   const snapshots = (await listTrash(root)).filter(
     ({ ts }) => (parseTrashTimestamp(ts) ?? 0) >= accepted,
   );
-  if (snapshots.length === 0) return "not-done";
   for (const snapshot of snapshots) {
     const files = filesOf(join(root, "trash"), snapshot);
     const [, spec, session] = STATE_FILE_RE.exec(files[0]?.path ?? "") ?? [];
     if (spec === undefined) continue;
-    const fingerprint = fingerprintOfFiles(files);
-    const requests = (["focus", "plans", "goals", "all"] as const).flatMap((scope) =>
-      [{}, { spec }].map((named) => ({
-        body: {
-          scope,
-          ...named,
-          ...(session !== undefined ? { session } : {}),
-          fingerprint,
-        },
-      })),
-    );
+    const requests = clearRequests(spec, session, CLEARED_SCOPES, fingerprintOfFiles(files));
     if ((await asked(receipt, ctx, target.id, requests)) !== undefined) return "done";
   }
-  // Something was moved, and it is not all of what was asked for.
-  return "unknown";
+  // What was asked to go is still there, as it was. Anything else can be a clear whose
+  // snapshot has left the trash since, or one that moved a part.
+  const now: Request[] = [];
+  try {
+    for await (const request of clearsNow(root)) now.push(request);
+  } catch {
+    return "unknown";
+  }
+  return (await asked(receipt, ctx, target.id, now)) !== undefined ? "not-done" : "unknown";
 };
 
 const restored: Reconciler = async (receipt, ctx) => {
   const { harnessDir } = ctx;
   const root = harnessDir === undefined ? undefined : resolveInside(harnessDir, [".crewhaus"]);
-  const target = parseRef(receipt.target);
-  if (root === undefined || "error" in target) return "unknown";
-  const there = (await listTrash(root)).map(({ ts }) => ({ body: { stamp: ts } }));
-  // A restore takes the whole snapshot out of the trash, and one that is still there was not
-  // restored, or not all of it.
-  if (ctx.hangarRoot === undefined || harnessDir === undefined) return "unknown";
-  const key = await readLedgerKey({ harness: harnessDir }, ctx.hangarRoot);
-  if (key.state !== "present") return "unknown";
-  return (await asked(receipt, ctx, target.id, there)) === undefined ? "done" : "unknown";
+  if (root === undefined) return "unknown";
+  // A snapshot leaves the trash when it is put back, and when it is purged: only the record a
+  // restore makes of its command tells the two apart.
+  return (await restoredBy(receipt.id, root)) ? "done" : "unknown";
 };
 
 /** The knowledge area's entry. */

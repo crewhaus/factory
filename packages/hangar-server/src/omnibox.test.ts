@@ -175,15 +175,14 @@ describe("buildHarnessEntries", () => {
       };
       const entries = buildHarnessEntries(harness);
       const kinds = new Set(entries.map((e) => e.kind));
-      for (const kind of ["harness", "group", "tag", "session", "wiki", "fact", "eval-run"]) {
+      for (const kind of ["harness", "group", "tag", "session", "fact", "eval-run"]) {
         expect(`${kind}:${kinds.has(kind as OmniEntry["kind"])}`).toBe(`${kind}:true`);
       }
+      // A folder does not say which conversation an article came from, so it names none.
+      expect(kinds.has("wiki")).toBe(false);
       // Deep links are console routes, and the harness id is in them.
       const session = entries.find((e) => e.kind === "session");
       expect(session?.href).toBe("#/h/hrn_00000000000000a1/work/sessions/sess_00000000000000aa");
-      expect(entries.find((e) => e.kind === "wiki")?.href).toBe(
-        "#/h/hrn_00000000000000a1/knowledge/wiki/how-to-deploy",
-      );
       expect(entries.find((e) => e.kind === "eval-run")?.href).toBe(
         "#/h/hrn_00000000000000a1/quality/results/run_00000000000000aa",
       );
@@ -384,7 +383,6 @@ describe("GET /api/search", () => {
       makeFixtureHarness(dir, {
         specName: "polymarket-trader",
         sessions: [{ id: "sess_00000000000000aa" }],
-        wikiArticles: { "how-to-deploy": "# How to deploy\n" },
       });
       const added = await t.api("/api/harnesses", {
         method: "POST",
@@ -404,10 +402,10 @@ describe("GET /api/search", () => {
       expect(entries[0]?.harnessId).toBe(id);
       expect(hit.body["indexed"]).toBe(1);
 
-      const wiki = await t.api("/api/search?q=deploy");
-      expect((wiki.body["entries"] as OmniEntry[]).some((e) => e.kind === "wiki")).toBe(true);
+      const again = await t.api("/api/search?q=sess_00000000000000aa");
+      expect((again.body["entries"] as OmniEntry[]).some((e) => e.kind === "session")).toBe(true);
       // Cached: the second query indexed nothing.
-      expect(wiki.body["indexed"]).toBe(0);
+      expect(again.body["indexed"]).toBe(0);
 
       const action = await t.api("/api/search?q=start%20polymarket");
       const actions = action.body["actions"] as Array<{ confirm: boolean; route: string }>;
@@ -542,7 +540,8 @@ describe("one caller's answer", () => {
 
   test("an index answers for what it holds, names for a harness without one, and nothing withheld", async () => {
     const { v1Home } = await import("./__test__/v1-home");
-    const { append, runsLedger } = await import("@crewhaus/control-records");
+    const { openHangarRegistry } = await import("@crewhaus/harness-registry");
+    const { append, appendTouchedRow, runsLedger } = await import("@crewhaus/control-records");
     const { mintId, mintRunId } = await import("@crewhaus/control-contract");
     const { recordRunSensitivity } = await import("@crewhaus/control-service");
     const { createMemoryStore } = await import("@crewhaus/memory-store");
@@ -577,6 +576,18 @@ describe("one caller's answer", () => {
           ],
         });
         await aboutSomeone(h.dir, PEOPLE);
+        expect(
+          await appendTouchedRow(h.dir, {
+            at: new Date().toISOString(),
+            session: PEOPLE,
+            grant: mintId("pgr"),
+            rev: 1,
+            slot: "person",
+            purpose: "support",
+            domains: ["work"],
+            claims: 1,
+          }),
+        ).toBe(true);
         const at = { specName: name, now: () => new Date() };
         const store = createMemoryStore({ ...at, rootDir: join(h.dir, ".crewhaus", "memories") });
         const old = await store.remember("Visits end at four");
@@ -586,6 +597,13 @@ describe("one caller's answer", () => {
           slug: "front-desk",
           title: "Visitors",
           body: "Sign the book.",
+        });
+        // Written in the conversation about a person, and kept for the whole spec.
+        await createWikiStore({ ...at, rootDir: join(h.dir, ".crewhaus", "wiki") }).write({
+          slug: "pats-handover",
+          title: "Handover",
+          body: "While away.",
+          createdBy: { sessionId: PEOPLE },
         });
         return h;
       };
@@ -651,7 +669,7 @@ describe("one caller's answer", () => {
       expect(rows(byId, indexed)).toEqual([["session", "Visiting hours"]]);
       expect(rows(byId, named)).toEqual([["session", SEEN]]);
       expect(rows(await ask("front desk"), indexed)).toEqual([["wiki", "Visitors"]]);
-      expect(rows(await ask("front desk"), named)).toEqual([["wiki", "front desk"]]);
+      expect(rows(await ask("front desk"), named)).toEqual([]);
 
       // A conversation about a person is nowhere, whoever asks and whichever way, nor counted.
       const held = [indexed, named].flatMap(({ id, dir }, i) =>
@@ -673,6 +691,19 @@ describe("one caller's answer", () => {
           ]);
         }
       }
+
+      // Nor is an article it wrote: where nothing can say who wrote one, none is listed.
+      for (const secret of [undefined, reader.secret]) {
+        expect(JSON.stringify((await ask("pats handover", secret)).entries)).not.toContain("pats");
+      }
+      openHangarRegistry({
+        root: home.t.registryRoot,
+        env: { CREWHAUS_WATCHME_ROOT: join(home.t.workspace, "watchme") },
+        now: Date.now,
+        onWarn: () => {},
+      }).archive(named.id, { at: new Date().toISOString(), by: "sam", cmd: "cmd_x" });
+      for (const q of ["pats handover", "front desk"])
+        expect(rows(await ask(q), named)).toEqual([]);
 
       // Without leave to read content: names, and no fact.
       expect(rows(await ask("visi", reader.secret), indexed)).toEqual([
