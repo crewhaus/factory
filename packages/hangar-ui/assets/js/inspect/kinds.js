@@ -106,6 +106,11 @@ export const INSPECT_KINDS = Object.freeze({
     homeRoute: (ref) => hrefHarness(ref.scope, "work", "items", ref.id),
     tabs: Object.freeze([SUMMARY, TECHNICAL, RUNS]),
   },
+  source: {
+    noun: "Source",
+    homeRoute: (ref) => hrefHarness(ref.scope, "work", "sources", ref.id),
+    tabs: BASE_TABS,
+  },
 });
 
 /** A tab of a kind by its id, or null: an unknown one opens nothing. */

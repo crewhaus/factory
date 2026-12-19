@@ -8,7 +8,9 @@
  * when, Why (a proposal's evidence, each labelled in words), its runs and its history, and
  * the actions its state allows: Accept or Decline a proposal, Start now or Cancel an open
  * item, Reopen a closed one, Edit, and "Move above…" to correct the ranking (a form, never
- * a drag). Every action shows its CLI twin where one exists. What the item delivered (its
+ * a drag). Every action shows its CLI twin where one exists. A quote in the evidence is shown
+ * as a quotation that says whether it was found where it points. An item whose pull request was
+ * declined asks why, once; answering is optional. What the item delivered (its
  * pull request, where its last publish stands) and its workspace are `./work-delivery.js`.
  *
  * Status is a word beside a mark, never colour alone. A refresh never moves focus or
@@ -18,7 +20,7 @@
  */
 
 import { clear, el, statusBadge } from "../dom.js";
-import { hrefHarness } from "../router.js";
+import { hrefHarness, hrefInspect } from "../router.js";
 import { emptyFor } from "../ui/empty.js";
 import { announce } from "../ui/live.js";
 import { call, createAction } from "../v1.js";
@@ -46,6 +48,14 @@ export const WORK_COPY = Object.freeze({
   tracked: "Tracking it here. Changes in Thredz don't update this item.",
   noContent: "You can see this harness but not its work details. Ask an owner for access.",
   usageUnknown: "Usage unknown",
+  impactUnknown: "Impact not measured",
+  quoteFound: "Found in that message when the owner's policy accepted it",
+  quoteUnchecked: "Quoted by the harness, not verified",
+  openSession: "Open the session",
+  whyDeclined: "Why was this declined?",
+  whyDeclinedHelp: "Optional. Your answer is kept with this item and shown in the weekly report.",
+  answerSaved: "Saved.",
+  answerSkipped: "Skipped.",
   notDone: (message) => `Not done: ${message ?? "Something went wrong."}`,
   back: "Back to work items",
 });
@@ -315,6 +325,46 @@ export function feedModel(feed, hrn, workspaces = []) {
   };
 }
 
+/** A ref to one line of a conversation, whole: anything else is text and never a link. */
+const SESSION_REF_RE = /^session:(sess_[0-9a-f]{16})#[1-9][0-9]{0,8}$/;
+
+/**
+ * The words an observed piece of evidence quotes, whether they were found in the message it
+ * names, and the conversation that message is in. Null when it quotes nothing.
+ */
+export function quoteModel(e, hrn) {
+  if (e?.label !== "observed" || typeof e.quote !== "string" || e.quote === "") return null;
+  const session = typeof e.ref === "string" ? SESSION_REF_RE.exec(e.ref)?.[1] : undefined;
+  return {
+    text: e.quote,
+    label: e.found === true ? WORK_COPY.quoteFound : WORK_COPY.quoteUnchecked,
+    href: session === undefined ? null : hrefInspect(`${hrn}/session/${session}`),
+  };
+}
+
+/** One piece of evidence: its line, and what it quotes. */
+const evidenceItem = (hrn) => (e) => ({ line: evidenceLine(e), quote: quoteModel(e, hrn) });
+
+/**
+ * The one question a declined pull request asks: `ask` with the choices, for a caller who may
+ * answer; the answer in words; or null when there is nothing to ask or it was skipped.
+ */
+export function declineReasonModel(asked, item, can, hrn) {
+  if (asked?.state === "answered") {
+    const label = DECLINE_CHOICES.find((c) => c.value === asked.reason)?.label;
+    return label === undefined ? null : { answer: label };
+  }
+  if (asked?.state !== "ask" || can?.["h.run.submit"] !== true) return null;
+  const wi = String(item?.id ?? "");
+  return {
+    ask: {
+      choices: DECLINE_CHOICES,
+      twinFor: (reason) => `crewhaus work decline-reason ${wi} --reason ${reason} --harness ${hrn}`,
+      skipTwin: `crewhaus work decline-reason ${wi} --skip --harness ${hrn}`,
+    },
+  };
+}
+
 function evidenceLine(e) {
   const how = EVIDENCE_WORDS[e?.label] ?? "hypothesis — not observed";
   const when = typeof e?.observedAt === "string" ? ` (${e.observedAt.slice(0, 10)})` : "";
@@ -322,8 +372,11 @@ function evidenceLine(e) {
   return `${how}${when}: ${String(e?.note ?? "")}${where}`;
 }
 
-/** An item's page as the screen draws it: header, what's asked, done when, why, runs, history. */
-export function itemModel(detail) {
+/**
+ * An item's page as the screen draws it: header, what's asked, done when, why, runs, history.
+ * `hrn` is the harness its links are in.
+ */
+export function itemModel(detail, hrn = "") {
   const item = detail?.item ?? {};
   const content = detail?.content;
   const a = content?.assessment;
@@ -335,9 +388,10 @@ export function itemModel(detail) {
           audience: typeof a.audience === "string" ? a.audience : null,
           evidence:
             Array.isArray(a.evidence) && a.evidence.length > 0
-              ? a.evidence.map(evidenceLine)
-              : [WORK_COPY.usageUnknown],
-          counter: Array.isArray(a.counterEvidence) ? a.counterEvidence.map(evidenceLine) : [],
+              ? a.evidence.map(evidenceItem(hrn))
+              : [{ line: WORK_COPY.usageUnknown, quote: null }],
+          counter: Array.isArray(a.counterEvidence) ? a.counterEvidence.map(evidenceItem(hrn)) : [],
+          impact: measured(a) ? null : WORK_COPY.impactUnknown,
           fit: [a.intentFit?.supports, a.intentFit?.conflicts].filter((s) => typeof s === "string"),
           doNothing: typeof a.doNothing === "string" ? a.doNothing : null,
           alternatives: Array.isArray(a.alternatives) ? a.alternatives.map(String) : [],
@@ -376,6 +430,11 @@ export function itemModel(detail) {
     history: Array.isArray(detail?.history) ? detail.history.map(historyLine) : [],
   };
 }
+
+/** Whether anything measured how many times this happened: usage, and nothing a person said. */
+const measured = (a) =>
+  Array.isArray(a?.evidence) &&
+  a.evidence.some((e) => e?.label === "observed" && e?.kind === "observed-usage");
 
 const VIA_WORDS = Object.freeze({
   home: "in Home",
@@ -563,6 +622,101 @@ function select(id, choices) {
 function retwin(line, command) {
   const code = line?.querySelector(".twin-cmd");
   if (code) code.textContent = command;
+}
+
+/** Evidence as a list: each line, and what it quotes as a quotation with its label. */
+function evidenceList(items, id) {
+  return el(
+    "ul",
+    {},
+    items.map((item, i) =>
+      el("li", {}, [item.line, item.quote === null ? null : quoteBlock(item.quote, `${id}-${i}`)]),
+    ),
+  );
+}
+
+function quoteBlock(quote, id) {
+  return el("figure", { class: "project-quote" }, [
+    el("blockquote", { "aria-labelledby": id, text: quote.text }),
+    el("figcaption", {}, [
+      el("span", { id, class: "muted", text: quote.label }),
+      quote.href === null
+        ? null
+        : [" · ", el("a", { href: quote.href, text: WORK_COPY.openSession })],
+    ]),
+  ]);
+}
+
+/** The card that asks why a pull request was declined, or says what was answered. */
+function declineReasonCard(model, { wi, ref, after }) {
+  if (model === null) return null;
+  if (model.ask === undefined) {
+    return el("p", { text: `Declined because: ${model.answer.toLowerCase()}` });
+  }
+  const { ask } = model;
+  const name = `work-why-${wi}`;
+  const key = `${wi}:why-note`;
+  const radios = ask.choices.map((c) =>
+    el("input", { type: "radio", name, id: `${name}-${c.value}`, value: c.value }),
+  );
+  const kept = drafts.get(`${wi}:why`);
+  for (const radio of radios) radio.checked = radio.value === kept;
+  const note = draftField(key, { id: `${name}-note`, type: "text", maxlength: "4096" });
+  const status = el("p", { class: "muted", role: "status" });
+  const twins = el("div", {}, [twinLine(ask.twinFor(kept ?? "<reason>")), twinLine(ask.skipTwin)]);
+  const save = el("button", { class: "btn btn-primary", type: "submit", text: "Save" });
+  const skip = el("button", { class: "btn", type: "button", text: "Skip" });
+  const send = async (body, words) => {
+    save.disabled = true;
+    skip.disabled = true;
+    const done = await createAction("work.declineReason", { params: { ref } }).run({ body });
+    save.disabled = false;
+    skip.disabled = false;
+    if (!done.ok) {
+      status.textContent = errorText(done);
+      announce(status.textContent);
+      return;
+    }
+    drafts.delete(key);
+    drafts.delete(`${wi}:why`);
+    await after(done, words);
+  };
+  const form = el("form", { class: "work-why", "aria-labelledby": name }, [
+    el("fieldset", {}, [
+      el("legend", { id: name, text: WORK_COPY.whyDeclined }),
+      el("p", { class: "muted", text: WORK_COPY.whyDeclinedHelp }),
+      el(
+        "p",
+        { class: "work-scope" },
+        ask.choices.map((c, i) =>
+          el("label", { for: `${name}-${c.value}` }, [radios[i], " ", c.label]),
+        ),
+      ),
+      el("p", {}, [el("label", { for: `${name}-note`, text: "Note (optional)" }), " ", note]),
+      el("p", {}, [save, " ", skip]),
+    ]),
+    status,
+    twins,
+  ]);
+  form.addEventListener("change", (event) => {
+    const reason = event.target?.value;
+    if (event.target?.name !== name) return;
+    drafts.set(`${wi}:why`, reason);
+    retwin(twins, ask.twinFor(reason));
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const reason = radios.find((radio) => radio.checked)?.value;
+    if (reason === undefined) {
+      status.textContent = "Choose a reason, or skip.";
+      radios[0].focus();
+      return;
+    }
+    const said = note.value.trim();
+    await send({ reason, ...(said !== "" ? { note: note.value } : {}) }, WORK_COPY.answerSaved);
+  });
+  skip.addEventListener("click", () => void send({ reason: "skipped" }, WORK_COPY.answerSkipped));
+  return form;
 }
 
 function drawGroups(host, model, refresh) {
@@ -778,16 +932,15 @@ export async function renderWorkItem(root, ctx, wi) {
     root.appendChild(el("p", { text: errorText(detail) }));
     return undefined;
   }
-  const model = itemModel(detail.body);
+  const model = itemModel(detail.body, ctx.id);
   const heading = el("h2", { tabindex: "-1", class: "work-text", text: model.title });
   root.appendChild(back);
   root.appendChild(heading);
-  root.appendChild(
-    el("p", {}, [
-      statusBadge(model.tone, model.word),
-      model.facts.length > 0 ? ` · ${model.facts.join(" · ")}` : "",
-    ]),
-  );
+  const outcome = el("p", {}, [
+    statusBadge(model.tone, model.word),
+    model.facts.length > 0 ? ` · ${model.facts.join(" · ")}` : "",
+  ]);
+  root.appendChild(outcome);
   if (model.hidden) root.appendChild(el("p", { class: "muted", text: WORK_COPY.noContent }));
   const block = (title, children) =>
     el("section", { class: "work-text", "aria-label": title }, [
@@ -814,20 +967,10 @@ export async function renderWorkItem(root, ctx, wi) {
         el("p", { text: w.problem }),
         w.audience !== null ? el("p", { text: `Who it affects: ${w.audience}` }) : null,
         el("h4", { text: "Evidence" }),
-        el(
-          "ul",
-          {},
-          w.evidence.map((line) => el("li", { text: line })),
-        ),
+        evidenceList(w.evidence, `evidence-${wi}`),
+        w.impact !== null ? el("p", { class: "muted", text: w.impact }) : null,
         w.counter.length > 0
-          ? [
-              el("h4", { text: "Against it" }),
-              el(
-                "ul",
-                {},
-                w.counter.map((line) => el("li", { text: line })),
-              ),
-            ]
+          ? [el("h4", { text: "Against it" }), evidenceList(w.counter, `against-${wi}`)]
           : null,
         w.fit.length > 0 ? el("p", { text: `Fit with its purpose: ${w.fit.join(" ")}` }) : null,
         w.doNothing !== null ? el("p", { text: `If nothing is done: ${w.doNothing}` }) : null,
@@ -883,6 +1026,20 @@ export async function renderWorkItem(root, ctx, wi) {
     }
     status.textContent = errorText(answer);
   };
+  // Under the item's status, where the outcome is.
+  const why = declineReasonCard(
+    declineReasonModel(detail.body?.declineReason, detail.body.item, can, ctx.id),
+    {
+      wi,
+      ref,
+      after: async (answer, words) => {
+        await after(answer, words);
+        // The question is gone from the page, so the reader starts from its title.
+        root.querySelector("h2")?.focus();
+      },
+    },
+  );
+  if (why !== null) outcome.after(why);
   // What it delivered and its workspace, in the place the Delivered section always had.
   const delivery = deliverySections({
     delivered: deliveredModel(detail.body?.content?.delivered, model.title, ws),

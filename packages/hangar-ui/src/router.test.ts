@@ -190,9 +190,10 @@ describe("ROUTE_TEMPLATES", () => {
     expect(fleetTemplates.length).toBe(22);
     // Setup › Delegations is the twenty-eighth; Work › Work items and an item's page
     // follow, then Setup › Access, then Setup › Authority, then Quality's Criteria,
-    // Graders and Proof evidence. One run's proof evidence is reached from the Proof
-    // evidence page's own list, so its captured form is not a template of its own.
-    expect(harnessTemplates.length).toBe(35);
+    // Graders and Proof evidence, then Work › Sources and Work › Reports, each with its
+    // own page. One run's proof evidence is reached from the Proof evidence page's own
+    // list, so its captured form is not a template of its own.
+    expect(harnessTemplates.length).toBe(39);
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/quality/criteria");
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/quality/proof");
     expect(ROUTE_TEMPLATES).not.toContain("#/h/:id/quality/proof/:run");
@@ -200,6 +201,9 @@ describe("ROUTE_TEMPLATES", () => {
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/setup/delegations");
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/work/items");
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/work/items/:wi");
+    for (const page of ["sources", "sources/:source", "reports", "reports/:week"]) {
+      expect(ROUTE_TEMPLATES).toContain(`#/h/:id/work/${page}`);
+    }
     expect(new Set(ROUTE_TEMPLATES).size).toBe(ROUTE_TEMPLATES.length);
     expect(Object.isFrozen(ROUTE_TEMPLATES)).toBe(true);
     for (const t of [
@@ -230,6 +234,8 @@ describe("ROUTE_TEMPLATES", () => {
       session: "sess_1",
       slug: "notes",
       wi: "wi_01m76e6f05hp514w9j4v3qymka",
+      source: "src_01m76e6f05hp514w9j4v3qymka",
+      week: "2026-W48",
     };
     for (const template of ROUTE_TEMPLATES) {
       const route = parseRoute(routeFor(template, params));

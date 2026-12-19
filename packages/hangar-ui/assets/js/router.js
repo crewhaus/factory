@@ -486,6 +486,8 @@ const TOKEN_PARAMS = {
   ":slug": "slug",
   ":sample": "sample",
   ":wi": "wi",
+  ":source": "source",
+  ":week": "week",
 };
 
 /** A template filled in: `routeFor("#/h/:id/work/runs/:run", { id, run })`. Throws on a missing value. */

@@ -943,6 +943,56 @@ button.tab {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* Words that are somebody's and nobody checked: a bar beside them, and they wrap as written. */
+.project-quote {
+  margin: 8px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--rule-2);
+}
+.project-quote blockquote,
+.project-page .prewrap {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Sources and reports: a long path, title or command wraps or scrolls inside its own line. */
+.project-part {
+  margin-top: 16px;
+}
+.project-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.project-row {
+  padding: 8px 0;
+  border-top: 1px solid var(--rule-2);
+  overflow-wrap: anywhere;
+}
+.project-copies {
+  margin-left: 16px;
+}
+.project-action {
+  margin-top: 6px;
+}
+/* A badge that says why wraps; a link among words is told apart by more than its color. */
+.project-row .status-badge {
+  white-space: normal;
+}
+.project-row a,
+.project-part a,
+.project-quote a {
+  text-decoration: underline;
+}
+.project-page code {
+  overflow-wrap: anywhere;
+}
+.project-page .input {
+  max-width: 100%;
+}
+.work-why fieldset {
+  min-width: 0;
+}
 .work-scope label {
   display: inline-flex;
   align-items: center;

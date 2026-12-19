@@ -28,10 +28,12 @@ import {
   WORK_COPY,
   actionsFor,
   causeOf,
+  declineReasonModel,
   declineTwin,
   editTwin,
   feedModel,
   itemModel,
+  quoteModel,
   rankControlModel,
   rankTwin,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
@@ -360,9 +362,10 @@ describe("the item page", () => {
     expect(model).toMatchObject({ word: "Proposed", tone: "info", goal: "Keep dates as dates." });
     expect(model.facts).toEqual(["Fix", "Priority 2", "People ran into this"]);
     expect(model.why.evidence).toEqual([
-      "reported (2026-11-01): Two people. — ticket-12",
-      "hypothesis — not observed: A simulated reaction.",
+      { line: "reported (2026-11-01): Two people. — ticket-12", quote: null },
+      { line: "hypothesis — not observed: A simulated reaction.", quote: null },
     ]);
+    expect(model.why.impact).toBe("Impact not measured");
     expect(model.why.doNothing).toBe("People keep fixing it by hand.");
     expect(model.why.levels).toEqual(["Cost: low"]);
     expect(model.history[0]).toContain("Opened");
@@ -372,10 +375,132 @@ describe("the item page", () => {
       content: { assessment: { problem: "x", evidence: [], counterEvidence: [] } },
       history: [],
     });
-    expect(unknown.why.evidence).toEqual(["Usage unknown"]);
+    expect(unknown.why.evidence).toEqual([{ line: "Usage unknown", quote: null }]);
     expect(EVIDENCE_WORDS.hypothesis).toBe("hypothesis — not observed");
     const hidden = itemModel({ item: item(), hidden: ["content"], history: [] });
     expect(hidden).toMatchObject({ hidden: true, goal: null, why: null });
+  });
+
+  const SESSION = "sess_0123456789abcdef";
+  const quoting = (over: Record<string, unknown> = {}) => ({
+    label: "observed",
+    kind: "user-report",
+    ref: `session:${SESSION}#3`,
+    note: "Asked for an export.",
+    quote: "can I get this as <b>CSV</b>?",
+    ...over,
+  });
+
+  test("a quote is shown with whether it was found, and links to its conversation", () => {
+    const { why } = itemModel(
+      {
+        item: item({ state: "proposed" }),
+        content: {
+          assessment: { problem: "x", evidence: [quoting()], counterEvidence: [quoting()] },
+        },
+        history: [],
+      },
+      HRN,
+    );
+    expect(why.evidence).toEqual([
+      {
+        line: `observed: Asked for an export. — session:${SESSION}#3`,
+        quote: {
+          text: "can I get this as <b>CSV</b>?",
+          label: "Quoted by the harness, not verified",
+          href: `#/i/${HRN}/session/${SESSION}`,
+        },
+      },
+    ]);
+    expect(why.counter[0].quote).toEqual(why.evidence[0].quote);
+    expect(quoteModel(quoting({ found: true }), HRN)?.label).toBe(
+      "Found in that message when the owner's policy accepted it",
+    );
+    // Found is said by the server alone: nothing else in the item says it.
+    for (const found of [undefined, false, "true", 1]) {
+      expect(quoteModel(quoting({ found }), HRN)?.label).toBe(
+        "Quoted by the harness, not verified",
+      );
+    }
+    expect(quoteModel(quoting({ label: "reported" }), HRN)).toBeNull();
+    expect(quoteModel(quoting({ quote: undefined }), HRN)).toBeNull();
+  });
+
+  test("an accept by the owner's policy does not by itself call a quote found", () => {
+    const accepted = itemModel(
+      {
+        item: item(),
+        content: { assessment: { problem: "x", evidence: [quoting()], counterEvidence: [] } },
+        history: [
+          {
+            at: "2026-11-18T09:00:00.000Z",
+            event: "accepted",
+            by: "sys:runtime",
+            via: "tool",
+            rule: "work.owner-policy",
+          },
+        ],
+      },
+      HRN,
+    );
+    expect(accepted.why.evidence[0].quote.label).toBe("Quoted by the harness, not verified");
+  });
+
+  test("a ref that is not one line of a conversation is text, and never a link", () => {
+    for (const ref of [
+      "session:../x#1",
+      "javascript:alert(1)",
+      `session:${SESSION}`,
+      `session:${SESSION}#0`,
+      `session:${SESSION}#1 `,
+      ` session:${SESSION}#1`,
+      `session:${SESSION}#1\n`,
+      `x session:${SESSION}#1`,
+      "session:sess_0123#1",
+      undefined,
+    ]) {
+      expect([ref, quoteModel(quoting({ ref }), HRN)?.href]).toEqual([ref, null]);
+    }
+  });
+
+  test("why a pull request was declined: asked of a caller who may answer, then the answer in words", () => {
+    const declined = item({ state: "closed", status: "declined" });
+    const may = { "h.run.submit": true };
+    const asked = declineReasonModel({ state: "ask" }, declined, may, HRN);
+    expect(asked?.ask.choices).toEqual(DECLINE_CHOICES);
+    expect(asked?.ask.twinFor("wont-fix")).toBe(
+      `crewhaus work decline-reason ${WI} --reason wont-fix --harness ${HRN}`,
+    );
+    expect(asked?.ask.skipTwin).toBe(`crewhaus work decline-reason ${WI} --skip --harness ${HRN}`);
+    expect(declineReasonModel({ state: "ask" }, declined, {}, HRN)).toBeNull();
+    expect(
+      declineReasonModel({ state: "answered", reason: "wont-fix" }, declined, {}, HRN),
+    ).toEqual({ answer: "Won't fix" });
+    for (const none of [
+      null,
+      undefined,
+      { state: "skipped" },
+      { state: "answered", reason: "x" },
+    ]) {
+      expect(declineReasonModel(none, declined, may, HRN)).toBeNull();
+    }
+    expect(WORK_COPY.whyDeclinedHelp).toBe(
+      "Optional. Your answer is kept with this item and shown in the weekly report.",
+    );
+  });
+
+  test("usage is what measures an impact, and nothing a person said is", () => {
+    const impact = (evidence: unknown[]) =>
+      itemModel({
+        item: item(),
+        content: { assessment: { problem: "x", evidence, counterEvidence: [] } },
+        history: [],
+      }).why.impact;
+    expect(impact([quoting()])).toBe("Impact not measured");
+    expect(impact([{ label: "hypothesis", kind: "observed-usage", note: "Many." }])).toBe(
+      "Impact not measured",
+    );
+    expect(impact([{ label: "observed", kind: "observed-usage", note: "12 events." }])).toBeNull();
   });
 
   test("actions by state and by what the caller may do, each with its CLI twin", () => {

@@ -141,6 +141,8 @@ describe("the query, and what never redirects", () => {
       session: "sess_1",
       slug: "notes",
       wi: "wi_01m76e6f05hp514w9j4v3qymka",
+      source: "src_01m76e6f05hp514w9j4v3qymka",
+      week: "2026-W48",
     };
     expect(r.ROUTE_TEMPLATES.length).toBeGreaterThanOrEqual(40);
     for (const template of r.ROUTE_TEMPLATES) {

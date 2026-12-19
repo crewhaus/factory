@@ -164,3 +164,28 @@ export function bindDraft(field, key, opts = {}) {
   });
   return { clear: () => clearDraft(key), kept };
 }
+
+/**
+ * Whether a part of a page holds something a person is in the middle of: focus inside it, or a
+ * typed value in one of its fields. It is never replaced under them. Pure over
+ * the nodes it is given.
+ */
+export function holdsDraft(
+  node,
+  active = typeof document === "undefined" ? null : document.activeElement,
+) {
+  if (node === null || node === undefined) return false;
+  if (
+    active !== null &&
+    active !== undefined &&
+    typeof node.contains === "function" &&
+    node.contains(active)
+  ) {
+    return true;
+  }
+  const fields =
+    typeof node.querySelectorAll === "function"
+      ? [...node.querySelectorAll("input, textarea")]
+      : [];
+  return fields.some((field) => field.type !== "hidden" && String(field.value ?? "") !== "");
+}

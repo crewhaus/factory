@@ -45,13 +45,14 @@ const SAMPLE_IDS: Readonly<Record<string, string>> = {
   evalrun: "run_0123456789abcdef",
   session: "sess_0123456789abcdef",
   work: "wi_01m76e6f05hp514w9j4v3qymka",
+  source: "src_01m76e6f05hp514w9j4v3qymka",
 };
 const SCOPE: Readonly<Record<string, string>> = { harness: "home", principal: "home" };
 
 describe("INSPECT_KINDS", () => {
-  test("the eight kinds Home resolves, and eval runs, conversations and work items, each open on a real page", () => {
+  test("the eight kinds Home resolves, and eval runs, conversations, work items and sources, each open on a real page", () => {
     const served = ["harness", "deployment", "run", "exec", "decision", "rule", "cmd", "principal"];
-    const kinds = [...served, "evalrun", "session", "work"];
+    const kinds = [...served, "evalrun", "session", "work", "source"];
     for (const kind of kinds) {
       const row = INSPECT_KINDS[kind];
       expect([kind, row !== undefined]).toEqual([kind, true]);
@@ -97,6 +98,15 @@ describe("INSPECT_KINDS", () => {
       workItem: SAMPLE_IDS["work"],
     });
     expect(INSPECT_KINDS["work"]?.noun).toBe("Work item");
+    const source = INSPECT_KINDS["source"]?.homeRoute({
+      scope: HRN,
+      kind: "source",
+      id: SAMPLE_IDS["source"] as string,
+    });
+    expect(parseRoute(source ?? "")).toMatchObject({
+      sub: "sources",
+      source: SAMPLE_IDS["source"],
+    });
     const { tabOf } = kinds as { tabOf(kind: string, id: unknown): { id: string } | null };
     expect(tabOf("run", "why")?.id).toBe("why");
     expect(tabOf("run", "nope")).toBeNull();

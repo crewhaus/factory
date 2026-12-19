@@ -1,8 +1,20 @@
 /**
- * The creation area's console modules, keyed by serve path. Empty until the
- * area adds a screen: it imports each new file `with { type: "text" }` here
- * and adds its row, and `../index.ts` already spreads this map.
+ * The creation area's console modules, keyed by serve path. Each is imported
+ * `with { type: "text" }` here, and `../index.ts` already spreads this map.
  */
-import type { HangarAsset } from "./asset";
+import projectLiveJs from "../../assets/js/views/project-live.js" with { type: "text" };
+import projectReportsJs from "../../assets/js/views/project-reports.js" with { type: "text" };
+import projectSourcesJs from "../../assets/js/views/project-sources.js" with { type: "text" };
+import { type HangarAsset, asset } from "./asset";
 
-export const creationAssets: Readonly<Record<string, HangarAsset>> = {};
+export const creationAssets: Readonly<Record<string, HangarAsset>> = {
+  "/assets/js/views/project-live.js": asset(projectLiveJs, "/assets/js/views/project-live.js"),
+  "/assets/js/views/project-sources.js": asset(
+    projectSourcesJs,
+    "/assets/js/views/project-sources.js",
+  ),
+  "/assets/js/views/project-reports.js": asset(
+    projectReportsJs,
+    "/assets/js/views/project-reports.js",
+  ),
+};

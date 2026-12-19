@@ -30,6 +30,8 @@ export const CAPTURE_TOKENS = Object.freeze({
   sessionId: ":session",
   wikiSlug: ":slug",
   workItem: ":wi",
+  source: ":source",
+  week: ":week",
 });
 
 /** A section by id, or null. */
