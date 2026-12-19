@@ -42,9 +42,14 @@
  * renders the spec it would write and touches nothing.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { catalog, generateHarness, specFromTemplate } from "@crewhaus/creation-engine";
+import {
+  catalog,
+  generateHarness,
+  newFolderProblem,
+  specFromTemplate,
+} from "@crewhaus/creation-engine";
 import { openSession, saveAnswers } from "@crewhaus/creation-engine/session";
 import {
   type GradersConfig,
@@ -154,7 +159,8 @@ export const wizardTemplates: M3Handler = () => ({
  * IS THE DEFAULT: the first call renders the spec and touches nothing, and
  * only `{"dryRun": false}` plus the typed spec name writes it.
  *
- * The folder must not exist yet, or be empty. The harness is entered in the Library; the
+ * The folder must not exist yet, or be empty; the plan says so as the confirmed call does,
+ * except that one with a spec in it already is planned and shown as such. The harness is entered in the Library; the
  * answer still names the registration route, which changes nothing about an entered one.
  */
 export const wizardCreate: M3Handler = async (ctx) => {
@@ -203,9 +209,17 @@ export const wizardCreate: M3Handler = async (ctx) => {
   }
   const [hidden] = placeholderIssues(undefined, yaml);
   if (hidden !== undefined) return refusal("edit_rejected", hidden.message, { dir });
+  const { hangarRoot, registry } = ctx;
+  if (hangarRoot === undefined || registry === undefined) {
+    throw new HttpError(503, "Home keeps no creation sessions here");
+  }
+  const root = join(hangarRoot, "creation");
   const specPath = `${dir}/${SPEC_FILE}`;
   const dirExists = existsSync(dir);
   const specExists = existsSync(specPath);
+  const problem = specExists ? undefined : newFolderProblem(root, dir);
+  if (problem?.code === "file") throw new HttpError(400, problem.message);
+  if (problem !== undefined) return refusal(problem.code, problem.message, { dir });
   const dryRun = ctx.body["dryRun"] !== false;
   if (dryRun) {
     return {
@@ -233,21 +247,6 @@ export const wizardCreate: M3Handler = async (ctx) => {
     });
   }
   requireTypedConfirm(ctx.body, readSeedName(yaml));
-  if (dirExists) {
-    if (!statSync(dir).isDirectory()) {
-      throw new HttpError(400, '"dir" exists and is not a directory');
-    }
-    if (readdirSync(dir).length > 0) {
-      return refusal("not_empty", "that folder already has files in it — pick an empty one", {
-        dir,
-      });
-    }
-  }
-  const { hangarRoot, registry } = ctx;
-  if (hangarRoot === undefined || registry === undefined) {
-    throw new HttpError(503, "Home keeps no creation sessions here");
-  }
-  const root = join(hangarRoot, "creation");
   const command = currentCommand();
   const cmd = command !== undefined ? { cmd: command.commandId } : {};
   let crs: string;

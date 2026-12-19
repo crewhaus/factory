@@ -24,6 +24,7 @@ export const CREATE_COPY = Object.freeze({
   start: "What would you like help with?",
   resume: "Pick up where you left off",
   shapes: "Start from a shape instead",
+  templates: "Templates from your registry",
   reads: "Reading runs nothing. Installing or running anything needs your OK later.",
   noModel: "Nothing you add is sent to a model while you set this up.",
   noSources: "Nothing added yet. You can go on without it.",
@@ -50,6 +51,17 @@ export const PAGES = Object.freeze([
   Object.freeze({ id: "agreement", title: CREATE_COPY.agreement }),
   Object.freeze({ id: "summary", title: "Check and create" }),
 ]);
+
+/**
+ * The word beside a page's title. A setup with no questions never asked any, so that page is
+ * skipped, not done. Pure.
+ */
+export function pageWord(id, at, session) {
+  const i = PAGES.findIndex((p) => p.id === id);
+  if (i === at) return "now";
+  if (id === "questions" && session && list(session.questions).length === 0) return "skipped";
+  return i < at ? "done" : "later";
+}
 
 /** Why a source, or a part of one, was left out. A reason not listed is shown as it is. */
 const OMITTED_WORDS = Object.freeze({
@@ -341,12 +353,43 @@ export const madeLine = (item) => ({
   path: typeof item?.label === "string" ? item.label : null,
 });
 
-/** The outcome's name, for a list of sessions. Pure. */
-export function sessionLine(row, catalog) {
-  const outcome = list(catalog?.outcomes).find((o) => o.id === row.outcome);
-  const shape = list(catalog?.shapes).find((s) => s.id === row.template);
-  return String(outcome?.title ?? shape?.title ?? "A new harness");
+/** When a setup was started, in the reader's own time and language; `null` for no time. */
+function startedAt(iso, { locale, timeZone } = {}) {
+  const at = new Date(String(iso));
+  if (Number.isNaN(at.getTime())) return null;
+  const said = (parts) => new Intl.DateTimeFormat(locale, { ...parts, timeZone }).format(at);
+  return `${said({ day: "numeric", month: "short" })}, ${said({ hour: "2-digit", minute: "2-digit" })}`;
 }
+
+/**
+ * A setup in one line: its name once it has one, what it started from, and when. A setup
+ * started from a shape says the shape. Pure.
+ */
+export function sessionLine(row, catalog, reader) {
+  const shape = list(catalog?.shapes).find((s) => s.id === row.template);
+  const outcome = list(catalog?.outcomes).find((o) => o.id === row.outcome);
+  const from = String((row.template ? shape : outcome)?.title ?? "A new harness");
+  const at = startedAt(row.createdAt, reader);
+  return `${row.name ? `${row.name}: ` : ""}${from}${at === null ? "" : `, started ${at}`}`;
+}
+
+/** The line of each setup, each its own: two that read the same end with their id's end. Pure. */
+export function sessionLines(rows, catalog, reader) {
+  const lines = rows.map((row) => sessionLine(row, catalog, reader));
+  return lines.map((line, i) =>
+    lines.indexOf(line) === lines.lastIndexOf(line)
+      ? line
+      : `${line} (${String(rows[i].id).slice(-4)})`,
+  );
+}
+
+/** The signed templates a new harness can start from, each with its command. Pure. */
+export const templateRows = (catalog) =>
+  list(catalog?.registry).map((t) => ({
+    title: `${t.name} v${t.version}`,
+    description: String(t.description ?? ""),
+    command: `crewhaus templates use ${t.name}`,
+  }));
 
 // ---------------------------------------------------------------------------
 // Drawing
@@ -454,6 +497,7 @@ export async function renderCreate(root, ctx) {
     catalog: null,
     crs: typeof asked === "string" ? asked : null,
     page: null,
+    session: null,
     jobs: [],
   };
   const problem = el("p", { class: "reason", hidden: true });
@@ -493,7 +537,7 @@ export async function renderCreate(root, ctx) {
     const at = PAGES.findIndex((p) => p.id === page);
     steps.hidden = at === -1;
     for (const [i, p] of PAGES.entries()) {
-      const word = i < at ? "done" : i === at ? "now" : "later";
+      const word = pageWord(p.id, at, state.session);
       steps.appendChild(
         el("li", { "aria-current": i === at ? "step" : null }, [
           el("span", { text: p.title }),
@@ -519,6 +563,7 @@ export async function renderCreate(root, ctx) {
     if (gone()) return null;
     if (answer.ok) {
       const session = answer.body.session;
+      state.session = session;
       state.jobs = [];
       if (session.state === "open" && list(session.sources).length > 0) {
         state.jobs = await api.jobs().then(jobRows, () => []);
@@ -571,6 +616,8 @@ export async function renderCreate(root, ctx) {
     const unfinished = (sessions.ok ? list(sessions.body?.items) : []).filter(
       (row) => row.state === "open" && row.mine,
     );
+    const lines = sessionLines(unfinished, state.catalog);
+    const templates = templateRows(state.catalog);
     const card = (item, request) =>
       el("li", { class: "card" }, [
         el("h3", { class: "card-title", text: item.title }),
@@ -597,11 +644,11 @@ export async function renderCreate(root, ctx) {
               el(
                 "ul",
                 {},
-                unfinished.map((row) =>
+                unfinished.map((row, i) =>
                   el("li", {}, [
                     el("a", {
                       href: hrefFleet("harnesses", "new", { session: row.id }),
-                      text: `${sessionLine(row, state.catalog)}, started ${String(row.createdAt).slice(0, 10)}`,
+                      text: lines[i],
                     }),
                   ]),
                 ),
@@ -620,6 +667,22 @@ export async function renderCreate(root, ctx) {
             list(state.catalog?.shapes).map((s) => card(s, { template: s.id })),
           ),
         ]),
+        templates.length === 0
+          ? null
+          : el("section", { "aria-label": CREATE_COPY.templates }, [
+              el("h3", { text: CREATE_COPY.templates }),
+              el(
+                "ul",
+                { class: "create-choices" },
+                templates.map((t) =>
+                  el("li", { class: "card" }, [
+                    el("h4", { class: "card-title", text: t.title }),
+                    el("p", { text: t.description }),
+                    twin(t.command),
+                  ]),
+                ),
+              ),
+            ]),
         technical([twin("crewhaus create start --outcome <outcome>")]),
       ],
       moved,

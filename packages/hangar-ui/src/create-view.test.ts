@@ -19,11 +19,15 @@ import {
   jobProblem,
   jobRows,
   madeLine,
+  pageWord,
   sentence,
+  sessionLine,
+  sessionLines,
   sourceRows,
   startingAnswer,
   stoppedSteps,
   summaryModel,
+  templateRows,
   understoodLines,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/create.js";
@@ -145,6 +149,70 @@ describe("where a session opens", () => {
     expect(startingAnswer(q("repo"), out)).toBe("");
     const folder = session({ sources: [{ ...repo, target: "/srv/widgets" }, repo] });
     expect(startingAnswer(q("repo"), folder)).toBe("acme/widgets");
+  });
+});
+
+describe("a setup in the list of unfinished ones", () => {
+  const catalog = {
+    outcomes: [
+      { id: "maintain-project", title: "Maintain a project" },
+      { id: "something-else", title: "Start from something else" },
+    ],
+    shapes: [{ id: "cli", title: "Terminal assistant" }],
+  };
+  const reader = { locale: "en-GB", timeZone: "UTC" };
+  const row = (over: Record<string, unknown> = {}) => ({
+    id: "crs_01m76e6f05hp514w9j4v3qymka",
+    name: null,
+    outcome: "maintain-project",
+    template: null,
+    createdAt: "2026-12-19T14:05:31.000Z",
+    ...over,
+  });
+
+  test("says its name, what it started from and when, in the reader's own time", () => {
+    const named = row({ name: "budget-steward" });
+    expect(sessionLine(named, catalog, reader)).toBe(
+      "budget-steward: Maintain a project, started 19 Dec, 14:05",
+    );
+    expect(sessionLine(named, catalog, { ...reader, timeZone: "Asia/Tokyo" })).toContain("23:05");
+    expect(sessionLine(row(), catalog, reader)).toBe("Maintain a project, started 19 Dec, 14:05");
+    const shaped = row({ outcome: "something-else", template: "cli" });
+    expect(sessionLine(shaped, catalog, reader)).toBe("Terminal assistant, started 19 Dec, 14:05");
+    expect(sessionLine(row({ createdAt: "soon" }), catalog, reader)).toBe("Maintain a project");
+  });
+
+  test("two of one kind started in the same minute end differently", () => {
+    const rows = [
+      row(),
+      row({ id: "crs_01m76e6f05hp514w9j4v3q9999", createdAt: "2026-12-19T14:05:59.000Z" }),
+      row({ name: "steward" }),
+    ];
+    expect(sessionLines(rows, catalog, reader)).toEqual([
+      "Maintain a project, started 19 Dec, 14:05 (ymka)",
+      "Maintain a project, started 19 Dec, 14:05 (9999)",
+      "steward: Maintain a project, started 19 Dec, 14:05",
+    ]);
+  });
+
+  test("the signed templates of a registry, each with the command that uses it", () => {
+    const registry = [{ name: "greeter", version: "1.2.0", description: "Says hello" }];
+    expect(templateRows({ registry })).toEqual([
+      {
+        title: "greeter v1.2.0",
+        description: "Says hello",
+        command: "crewhaus templates use greeter",
+      },
+    ]);
+    for (const none of [{ registry: [] }, null]) expect(templateRows(none)).toEqual([]);
+  });
+
+  test("a setup with no questions skips that page, and one with some is done with it", () => {
+    const words = (over: Record<string, unknown>, at: number) =>
+      PAGES.map((p: { id: string }) => pageWord(p.id, at, session(over)));
+    expect(words({}, 2)).toEqual(["done", "done", "now", "later"]);
+    expect(words({ questions: [] }, 2)).toEqual(["done", "skipped", "now", "later"]);
+    expect(words({ questions: [] }, 0)).toEqual(["now", "skipped", "later", "later"]);
   });
 });
 

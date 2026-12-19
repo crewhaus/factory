@@ -7,8 +7,16 @@
  * must never install INTO the demos checkout it copied from.
  */
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { existsSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import {
@@ -270,11 +278,11 @@ describe("GET /api/onboarding and POST /api/onboarding/demo", () => {
       });
       expect(installed.status).toBe(201);
       const entry = installed.body["entry"] as { id: string; dir: string; specName: string };
-      expect(entry.dir).toBe(dest);
+      expect(entry.dir).toBe(realpathSync(dest));
       expect(entry.specName).toBe("cli-quickstart");
 
       const rows = (await t.api("/api/harnesses")).body["harnesses"] as Array<{ dir: string }>;
-      expect(rows.some((r) => r.dir === dest)).toBe(true);
+      expect(rows.some((r) => r.dir === entry.dir)).toBe(true);
       // Onboarding is now marked complete, so the console stops leading with it.
       expect((await t.api("/api/onboarding")).body["completedAt"]).not.toBeNull();
 
@@ -304,4 +312,42 @@ describe("GET /api/onboarding and POST /api/onboarding/demo", () => {
       rmSync(scratch, { recursive: true, force: true });
     }
   }, 20_000);
+});
+
+describe("cleaning up an installed starter", () => {
+  test.each([true, false])(
+    "removes its Library entry only when the install made it (there before: %p)",
+    async (before) => {
+      const scratch = mkdtempSync(join(tmpdir(), "hangar-demo-"));
+      const demosDir = makeDemosCheckout(join(scratch, "demos"));
+      const t = bootTestServer({ now: () => NOW, demosDir });
+      try {
+        const dir = join(t.workspace, "theirs");
+        const post = (path: string, body: unknown, headers = {}) =>
+          t.api(path, { method: "POST", headers, body: JSON.stringify(body) });
+        if (before) {
+          mkdirSync(dir);
+          expect((await post("/api/harnesses", { dir })).status).toBeLessThan(300);
+        }
+        const installed = await post("/api/onboarding/demo", { starter: "cli-quickstart", dir });
+        expect(installed.status).toBe(201);
+        const cleanup = `/api/v1/creation/${installed.body["crs"]}/cleanup`;
+        const plan = await post(cleanup, { dryRun: true }, { "idempotency-key": "plan" });
+        expect(JSON.stringify(plan.body).includes('"registry-entry"')).toBe(!before);
+        const done = await post(
+          cleanup,
+          { dryRun: false, confirmName: "theirs" },
+          { "idempotency-key": "clean" },
+        );
+        expect(done.status, JSON.stringify(done.body)).toBeLessThan(300);
+        expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(false);
+        const rows = (await t.api("/api/harnesses")).body["harnesses"] as { dir: string }[];
+        expect(rows.map((row) => row.dir)).toEqual(before ? [dir] : []);
+      } finally {
+        await t.stop();
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
 });

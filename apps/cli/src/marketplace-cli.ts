@@ -44,7 +44,12 @@
  * Install delivers the manifest only: the plugin's index.js is placed
  * by hand. Templates carry their own `verifyingRegistry` wrapper (out of scope
  * here — install fetches the manifest verbatim).
+ *
+ * THE CATALOG: {@link signedTemplates} answers the templates Home and `crewhaus create
+ * catalog` may offer. It asks only a registry CREWHAUS_TEMPLATE_REGISTRY names, never the
+ * default one, and offers only what a trusted publisher signed.
  */
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import type { ModuleRegistrySource, PluginMetadata } from "@crewhaus/module-marketplace-client";
@@ -55,7 +60,7 @@ import {
 } from "@crewhaus/plugin-loader";
 import type { PluginRegistryEntry, TrustAnchorSource } from "@crewhaus/plugin-registry";
 import type { PluginManifest } from "@crewhaus/plugin-sdk";
-import type { RegistrySource } from "@crewhaus/template-registry";
+import type { RegistrySource, TemplateManifest } from "@crewhaus/template-registry";
 
 /** Thrown for operational failures (no registry configured, bad ref, driver
  *  failure). The CLI routes the message through `die()`; tests assert on
@@ -131,25 +136,177 @@ export async function templatesToUse(
     readonly trustAnchors: ReadonlyArray<TrustAnchorSource>;
   },
 ): Promise<{ readonly source: RegistrySource; readonly unverified: () => boolean }> {
-  const { verifyingRegistry } = await import("@crewhaus/template-registry");
-  const publicKeys = opts.trustAnchors.flatMap((anchor) =>
-    anchor.kind === "pem" ? [anchor.publicKeyPem] : [],
+  const { requireNamed, templateKind, verifyingRegistry } = await import(
+    "@crewhaus/template-registry"
   );
+  const publicKeys = publicKeysOf(opts.trustAnchors);
   const verifying = verifyingRegistry({ source, trustRoot: { publicKeys } });
   let unverified = false;
+  const fetched = async (name: string): Promise<TemplateManifest> => {
+    if (!opts.allowUnsigned) return verifying.fetch(name);
+    const manifest = await source.fetch(name);
+    const signed = manifest.signature !== undefined && manifest.signature !== "";
+    unverified = !signed || publicKeys.length === 0;
+    if (!unverified) return verifying.fetch(name);
+    requireNamed(manifest, name);
+    return manifest;
+  };
   return {
     source: {
       ...verifying,
       fetch: async (name) => {
-        if (!opts.allowUnsigned) return verifying.fetch(name);
-        const manifest = await source.fetch(name);
-        const signed = manifest.signature !== undefined && manifest.signature !== "";
-        unverified = !signed || publicKeys.length === 0;
-        return unverified ? manifest : verifying.fetch(name);
+        const manifest = await fetched(name);
+        // What the manifest says it is, not what the listing said.
+        if (templateKind(manifest) !== "spec-template") {
+          throw new MarketplaceCliError(notASpecTemplate(name));
+        }
+        return manifest;
       },
     },
     unverified: () => unverified,
   };
+}
+
+const publicKeysOf = (anchors: ReadonlyArray<TrustAnchorSource>): string[] =>
+  anchors.flatMap((anchor) => (anchor.kind === "pem" ? [anchor.publicKeyPem] : []));
+
+/**
+ * E47 — what `templates use` says when the named template is an eval asset.
+ * Deliberately does NOT route to `scaffold-evals --template <name>`: that flag
+ * resolves the CLI's EMBEDDED families only, so it would answer "unknown
+ * --template" for the very name `templates list` just advertised.
+ */
+export const notASpecTemplate = (name: string): string =>
+  `"${name}" is an eval-asset template, not a spec template. \`templates use\` scaffolds a crewhaus.yaml and cannot install it. Registry-hosted eval assets have no consumer verb yet: \`scaffold-evals --template\` resolves only the families embedded in this CLI (rag, summarize, extract, support, safety, classify). To use this one, fetch its graders.yaml and dataset from the registry by hand.`;
+
+/** The template registry at `ref`: a folder of manifests, or an address. */
+export async function openTemplateRegistry(
+  ref: string | undefined,
+  fetchImpl?: typeof fetch,
+): Promise<RegistrySource> {
+  const resolved = resolveRegistryRef(ref, "template");
+  const { HttpRegistrySource, LocalRegistrySource } = await import("@crewhaus/template-registry");
+  return resolved.kind === "http"
+    ? new HttpRegistrySource({
+        id: "git",
+        listUrl: resolved.baseUrl,
+        fetchUrl: (name: string) => `${resolved.baseUrl}/${name}.json`,
+        ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+      })
+    : new LocalRegistrySource({ rootDir: resolved.dir });
+}
+
+/** A template a new harness can start from, in its publisher's signed words. */
+export type SignedTemplate = {
+  readonly name: string;
+  readonly version: string;
+  readonly description: string;
+};
+
+export const TEMPLATE_REGISTRY_ENV = "CREWHAUS_TEMPLATE_REGISTRY";
+
+const CATALOG_MAX_TEMPLATES = 50;
+const CATALOG_WAIT_MS = 5_000;
+const CATALOG_KEPT_MS = 10 * 60_000;
+/** How many templates are fetched at once. */
+const CATALOG_FETCHES = 8;
+
+/**
+ * The reader of the templates the catalog offers: those in the registry
+ * CREWHAUS_TEMPLATE_REGISTRY names that a publisher this computer trusts signed, under the
+ * names they were signed with. What is listed comes from the signed manifest; the registry's
+ * own listing only says which names to ask for.
+ *
+ * With no registry named or no key to check with, nothing is asked and nothing is offered. A
+ * registry that fails offers nothing, and one that is slow what was checked in time. An answer
+ * is kept for ten minutes, so opening a page again asks nothing.
+ *
+ * First consumers: Home's `creation.catalog`, and `crewhaus create catalog`.
+ */
+export function signedTemplates(
+  env: Readonly<Record<string, string | undefined>>,
+  opts: {
+    readonly fetchImpl?: typeof fetch;
+    readonly homeDir?: string;
+    readonly now?: () => number;
+    readonly waitMs?: number;
+  } = {},
+): () => Promise<readonly SignedTemplate[]> {
+  const now = opts.now ?? Date.now;
+  let kept:
+    | { readonly until: number; readonly answer: Promise<readonly SignedTemplate[]> }
+    | undefined;
+  return async () => {
+    const ref = env[TEMPLATE_REGISTRY_ENV];
+    if (ref === undefined || ref === "") return [];
+    if (kept !== undefined && kept.until > now()) return kept.answer;
+    let publicKeys: readonly string[];
+    try {
+      const { homeDir } = opts;
+      publicKeys = publicKeysOf(
+        resolveInstallTrustAnchors({
+          allowUnsigned: false,
+          env,
+          ...(homeDir !== undefined ? { homeDir } : {}),
+        }),
+      );
+    } catch {
+      return [];
+    }
+    const answer = readSignedTemplates(ref, publicKeys, opts);
+    kept = { until: now() + CATALOG_KEPT_MS, answer };
+    return answer;
+  };
+}
+
+/** One read of the registry, over when it is done or when its time is up. Never rejects. */
+async function readSignedTemplates(
+  ref: string,
+  publicKeys: readonly string[],
+  opts: { readonly fetchImpl?: typeof fetch; readonly waitMs?: number },
+): Promise<readonly SignedTemplate[]> {
+  const stop = new AbortController();
+  const found = new Map<number, SignedTemplate>();
+  const ask = opts.fetchImpl ?? fetch;
+  const bounded = ((input, init) => ask(input, { ...init, signal: stop.signal })) as typeof fetch;
+  const read = async (): Promise<void> => {
+    const at = resolveRegistryRef(ref, "template");
+    // Opening a folder that is not there would make it, and this only looks.
+    if (at.kind === "local" && !existsSync(at.dir)) return;
+    const { TEMPLATE_NAME_RE, templateKind, verifyingRegistry } = await import(
+      "@crewhaus/template-registry"
+    );
+    const source = await openTemplateRegistry(ref, bounded);
+    const verified = verifyingRegistry({ source, trustRoot: { publicKeys } });
+    const listed = await source.list();
+    const names = new Set(
+      listed
+        .filter((t) => t?.kind !== "grader-template" && typeof t?.name === "string")
+        .map((t) => t.name)
+        .filter((name) => TEMPLATE_NAME_RE.test(name)),
+    );
+    const queue = [...names].slice(0, CATALOG_MAX_TEMPLATES).entries();
+    const take = async (): Promise<void> => {
+      for (const [i, name] of queue) {
+        if (stop.signal.aborted) return;
+        // One that cannot be fetched or checked is left out; the others are still offered.
+        const manifest = await verified.fetch(name).catch(() => undefined);
+        if (manifest === undefined || templateKind(manifest) !== "spec-template") continue;
+        const { version, description } = manifest;
+        found.set(i, { name, version: String(version), description: String(description) });
+      }
+    };
+    await Promise.all(Array.from({ length: CATALOG_FETCHES }, take));
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeUp = new Promise<void>((done) => {
+    timer = setTimeout(done, opts.waitMs ?? CATALOG_WAIT_MS);
+  });
+  await Promise.race([read().catch(() => {}), timeUp]);
+  clearTimeout(timer);
+  const answer = [...found].sort(([a], [b]) => a - b).map(([, template]) => template);
+  stop.abort();
+  return answer;
 }
 
 /**

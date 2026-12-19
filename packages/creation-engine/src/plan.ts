@@ -130,7 +130,7 @@ function trayRepository(root: string, crs: string): string | undefined {
 }
 
 /** The repository a session works on: the answer, else the one repository in its tray. */
-function repositoryOf(root: string, crs: string, answers: Answers): string | undefined {
+export function repositoryOf(root: string, crs: string, answers: Answers): string | undefined {
   const given = answers["repo"];
   return given !== undefined && given !== UNKNOWN ? given : trayRepository(root, crs);
 }

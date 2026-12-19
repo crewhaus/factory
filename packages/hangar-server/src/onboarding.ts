@@ -203,6 +203,8 @@ export function recordStarter(
   install: StarterInstall,
   made: {
     readonly id: string;
+    /** Whether its registry entry was made for this install. */
+    readonly newEntry: boolean;
     readonly madeDir: boolean;
     readonly createdBy: string | null;
     readonly cmd?: string;

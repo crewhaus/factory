@@ -49,6 +49,7 @@ import {
   sessionSummary,
   sessionView,
   shapeTemplate,
+  startedOutcome,
 } from "@crewhaus/creation-engine";
 import {
   type AgreementDraft,
@@ -346,7 +347,7 @@ const catalog: V1Handler = async (ctx) => {
       ...catalogView(),
       reflection: reflectionView(modelOf(ctx)),
       demo: gated.demo,
-      registry: (await places?.templates?.()) ?? [],
+      registry: (await places?.templates?.().catch(() => [])) ?? [],
       scanRootCount: gated.scanRootCount,
       note: gated.note,
       ...(gated.needs !== undefined ? { needs: gated.needs } : {}),
@@ -420,7 +421,7 @@ const start: V1Handler = async (ctx) => {
       root: rootOf(ctx),
       crs,
       cmd: receipt.id,
-      outcome: body.outcome ?? null,
+      outcome: startedOutcome(body.outcome, body.template),
       createdBy: receipt.actor,
       ...(viewer.credential !== undefined && viewer.credential !== ""
         ? { credential: viewer.credential }

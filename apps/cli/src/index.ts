@@ -1254,6 +1254,8 @@ import {
   formatPluginList,
   installLocationNotice,
   installedVersions,
+  notASpecTemplate,
+  openTemplateRegistry,
   resolveInstallTrustAnchors,
   resolveRegistryRef as resolveMarketplaceRegistryRef,
   templatesToUse,
@@ -19597,18 +19599,6 @@ function createPublishPrDriver(): PublishPrDriver {
 }
 
 /**
- * E47 — what `templates use` says when the named template is an eval asset.
- * Deliberately does NOT route to `scaffold-evals --template <name>`: that flag
- * resolves the CLI's EMBEDDED families only, so it would answer "unknown
- * --template" for the very name `templates list` just advertised.
- */
-const EVAL_TEMPLATE_NO_CONSUMER =
-  "`templates use` scaffolds a crewhaus.yaml and cannot install it. Registry-hosted eval assets have no " +
-  "consumer verb yet: `scaffold-evals --template` resolves only the families embedded in this CLI " +
-  "(rag, summarize, extract, support, safety, classify). To use this one, fetch its graders.yaml and " +
-  "dataset from the registry by hand.";
-
-/**
  * Item 60 — `crewhaus templates {list,search,use}`. Wraps §40
  * `template-marketplace-client` over §40 `template-registry`. `use` scaffolds
  * a template's crewhaus.yaml into the workspace (the install verb, named
@@ -19641,17 +19631,7 @@ async function runTemplates(args: ParsedArgs, action: string): Promise<void> {
     typeof args.flags["registry"] === "string"
       ? args.flags["registry"]
       : (process.env["CREWHAUS_TEMPLATE_REGISTRY"] ?? DEFAULT_TEMPLATE_REGISTRY_URL);
-  const resolved = resolveMarketplaceRegistryRef(registryRef, "template");
-
-  const { LocalRegistrySource, HttpRegistrySource } = await import("@crewhaus/template-registry");
-  const source =
-    resolved.kind === "http"
-      ? new HttpRegistrySource({
-          id: "git",
-          listUrl: resolved.baseUrl,
-          fetchUrl: (name: string) => `${resolved.baseUrl}/${name}.json`,
-        })
-      : new LocalRegistrySource({ rootDir: resolved.dir });
+  const source = await openTemplateRegistry(registryRef);
 
   const { MarketplaceClient } = await import("@crewhaus/template-marketplace-client");
 
@@ -19710,9 +19690,7 @@ async function runTemplates(args: ParsedArgs, action: string): Promise<void> {
       // no consumer verb yet; say so plainly.
       const meta = await source.metadata(name).catch(() => undefined);
       if (meta?.kind === "grader-template") {
-        die(
-          `"${name}" is an eval-asset template, not a spec template. ${EVAL_TEMPLATE_NO_CONSUMER}`,
-        );
+        die(notASpecTemplate(name));
       }
       const intoFlag = args.flags["into"];
       const workspaceDir =
@@ -19732,8 +19710,9 @@ async function runTemplates(args: ParsedArgs, action: string): Promise<void> {
         ...(typeof subdirFlag === "string" ? { subdir: subdirFlag } : {}),
         ...(args.flags["force"] === true ? { overwrite: true } : {}),
       });
+      const { name: wrote, version } = result.manifest;
       process.stdout.write(
-        `scaffolded ${result.manifest.name}${checked.unverified() ? " (UNVERIFIED: no signature was checked)" : ""} → ${result.path}\n`,
+        `scaffolded ${printable(`${wrote} v${version}`)}${checked.unverified() ? " (UNVERIFIED: no signature was checked)" : ""} → ${result.path}\n`,
       );
       return;
     }

@@ -154,6 +154,73 @@ function realTarget(path: string): string {
   return rest.reduce((dir, name) => join(dir, name), realpathSync(at));
 }
 
+/** A full path, as a person gives one. */
+function requirePath(given: string): void {
+  if (!isAbsolute(given) || given.includes("\u0000")) {
+    throw new SessionError("invalid", "Give the harness folder's full path.");
+  }
+}
+
+/** `dir`, a real path, refused where no harness goes: a root, the home folder, Home's records. */
+function requireOwnFolder(root: string, dir: string): string {
+  if (dirname(dir) === dir || dir === realTarget(homedir())) {
+    throw new SessionError("invalid", "Pick a folder of its own for the harness.");
+  }
+  const home = realTarget(dirname(root));
+  if (isUnder(home, dir) || isUnder(dir, home)) {
+    throw new SessionError("invalid", "That folder holds Home's own records. Pick another one.");
+  }
+  return dir;
+}
+
+/** Why a new harness does not go in a folder: what is there, or where it is. */
+export type FolderProblem = {
+  readonly code: "file" | "spec" | "not_empty" | "not_allowed";
+  readonly message: string;
+};
+
+/** What at `dir` keeps a new harness out: a folder is used only while it is empty. */
+function occupied(dir: string): FolderProblem | undefined {
+  let at = dir;
+  while (!isThere(at) && dirname(at) !== at) at = dirname(at);
+  if (!lstatSync(at).isDirectory()) {
+    return { code: "file", message: "There is a file where the harness goes." };
+  }
+  if (at !== dir) return undefined;
+  let held: readonly string[];
+  try {
+    held = readdirSync(dir);
+  } catch {
+    return { code: "not_allowed", message: "That folder cannot be read. Pick another one." };
+  }
+  if (held.length === 0) return undefined;
+  return isThere(join(dir, SPEC_FILE))
+    ? {
+        code: "spec",
+        message: "That folder already has a harness in it. Pick another folder.",
+      }
+    : {
+        code: "not_empty",
+        message: "That folder already has files in it. Pick an empty one.",
+      };
+}
+
+/**
+ * Why a new setup could not make its harness in `dir`, by the checks {@link generateHarness}
+ * makes; `undefined` when it could. Reads only.
+ *
+ * First consumer: `POST /api/builders/spec`, whose plan answers what its confirmed call would.
+ */
+export function newFolderProblem(root: string, dir: string): FolderProblem | undefined {
+  try {
+    requirePath(dir);
+    return occupied(requireOwnFolder(root, realTarget(dir)));
+  } catch (err) {
+    if (!(err instanceof SessionError)) throw err;
+    return { code: "not_allowed", message: err.message };
+  }
+}
+
 /**
  * Where the harness goes, checked: an absolute path that is not a filesystem root, the home
  * folder, or anywhere among Home's own records. A session that started one folder keeps it.
@@ -165,9 +232,7 @@ function targetDir(root: string, crs: string, opts: GenerateOptions): string {
     if (before === undefined) throw new SessionError("invalid", "Say where the harness goes.");
     return before;
   }
-  if (!isAbsolute(given) || given.includes("\u0000")) {
-    throw new SessionError("invalid", "Give the harness folder's full path.");
-  }
+  requirePath(given);
   if (resolve(given) === before) return before;
   const dir = realTarget(given);
   if (before !== undefined && dir !== before) {
@@ -177,14 +242,7 @@ function targetDir(root: string, crs: string, opts: GenerateOptions): string {
       `This setup already started in ${where}. Leave the folder out to go on there.`,
     );
   }
-  if (dirname(dir) === dir || dir === realTarget(homedir())) {
-    throw new SessionError("invalid", "Pick a folder of its own for the harness.");
-  }
-  const home = realTarget(dirname(root));
-  if (isUnder(home, dir) || isUnder(dir, home)) {
-    throw new SessionError("invalid", "That folder holds Home's own records. Pick another one.");
-  }
-  return dir;
+  return requireOwnFolder(root, dir);
 }
 
 const conflict = (message: string): GenerateAnswer => ({
@@ -316,23 +374,16 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
   // The folder. One that was there before is the person's: it is used only while it is empty.
   const started = startedFolder(root, crs) !== undefined;
   if (started && realTarget(dir) !== dir) return stop(REPLACED);
+  const full = started ? undefined : occupied(dir);
+  if (full !== undefined) return stop(full.message);
   if (!isThere(dir)) {
     recordResource(root, crs, { kind: "harness-dir", path: dir, state: "created" });
     seam("harness-dir:created");
     mkdirSync(dir, { recursive: true });
     recordResource(root, crs, { kind: "harness-dir", path: dir, state: "finished" });
     seam("harness-dir:finished");
-  } else {
-    if (!lstatSync(dir).isDirectory()) {
-      return stop(started ? REPLACED : "There is a file where the harness goes.");
-    }
-    if (!started && readdirSync(dir).length > 0) {
-      return stop(
-        isThere(join(dir, SPEC_FILE))
-          ? "That folder already has a harness in it. Pick another folder."
-          : "That folder already has files in it. Pick an empty one.",
-      );
-    }
+  } else if (!lstatSync(dir).isDirectory()) {
+    return stop(REPLACED);
   }
 
   const asks = plan.pending.length > 0 && opts.fileApproval !== undefined;

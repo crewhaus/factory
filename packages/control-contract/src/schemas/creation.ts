@@ -363,6 +363,7 @@ export const creationCatalogAnswer = z
 
 const summaryFields = {
   id: ulidOf("crs"),
+  name: z.string().nullable(),
   state: oneOf(CREATION_SESSION_STATES),
   outcome: outcomeId.nullable(),
   template: z.string().nullable(),

@@ -12,6 +12,7 @@
     "./scaffolded-workflows": "./src/scaffolded-workflows.ts",
     "./plugin-grants": "./src/plugin-grants.ts",
     "./notifications": "./src/notify-local.ts",
+    "./onboarding": "./src/onboarding.ts",
     "./spec-commit": "./src/spec-commit.ts"
   },
   "scripts": {

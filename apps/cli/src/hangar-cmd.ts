@@ -130,6 +130,7 @@ import {
   NO_LAN_ADDRESS_REFUSAL,
   pickLanAddress,
 } from "./lan-address";
+import { signedTemplates } from "./marketplace-cli";
 import { peopleDomains } from "./people-domains";
 import { REMOTE_BIND_ENV, isLoopbackHost, remoteBindRefusal } from "./remote-bind";
 import type { CliFamily } from "./verbs";
@@ -1278,6 +1279,7 @@ async function hangarServe(
     now,
     ...(version !== undefined ? { version } : {}),
     ...(homeCrewhaus !== undefined ? { homeCrewhaus } : {}),
+    signedTemplates: signedTemplates(env),
   });
 
   // Claim the lock with the real bound port. The pre-boot check above makes

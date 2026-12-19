@@ -23,15 +23,16 @@ import { type LocalIdentity, ensureAccessSetUp, localActorOf } from "@crewhaus/a
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import { readAgreementApprovals } from "@crewhaus/control-records";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
-import { OUTCOMES, generateHarness } from "@crewhaus/creation-engine";
+import { OUTCOMES, SHAPE_TEMPLATES, generateHarness } from "@crewhaus/creation-engine";
 import { readFinishedCommands, readSession, sessionPaths } from "@crewhaus/creation-engine/session";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createProcessOps, writeRunfile } from "@crewhaus/harness-supervisor";
 import { workspaceJobEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { templateRegistry } from "./__fixtures__/template-registry";
 import { AGENT_TOOL_ENV, runApprovalsCommand } from "./approvals-cmd";
-import { runCreateCommand } from "./create-cmd";
+import { type NextOf, nextCommand, runCreateCommand } from "./create-cmd";
 import { runCreateJob } from "./create-job";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
 
@@ -263,7 +264,17 @@ describe("crewhaus create", () => {
     const asked = readAgreementApprovals(dir);
     const [row] = asked.state === "present" ? asked.rows : [];
     if (row === undefined) throw new Error("the owner was never asked");
-    expect(made.lines.join("\n")).toContain("owner");
+    const SOMEONE_ELSES = "An owner has to approve some of these settings.";
+    const GRANT = `  crewhaus approvals grant ${row.id} --dir ${dir}`;
+    const said = async (identity: LocalIdentity) =>
+      (await w.as(["show", crs], { identity, cwd: tmp("create-cmd-away-") })).lines;
+    expect(made.lines.join("\n")).toContain(SOMEONE_ELSES);
+    const theirView = await said(IDENTITY);
+    expect(theirView).toContain(SOMEONE_ELSES);
+    for (const lines of [made.lines, theirView]) {
+      expect(lines.join("\n")).not.toContain("approvals grant");
+    }
+    expect(await said(owner)).toContain(GRANT);
     const spec = join(dir, "crewhaus.yaml");
     const before = readFileSync(spec, "utf8");
 
@@ -348,11 +359,19 @@ describe("crewhaus create", () => {
         chmodSync(dir, 0o700);
       }
     }
+    // The line `create show` prints names the folder, so it is typed from anywhere.
+    const line = (await said(owner)).find((l) => l.includes("approvals grant")) ?? "";
+    const [, named, at] = / grant (dec_\S+) --dir (.+)$/.exec(line) ?? [];
+    expect([named, at]).toEqual([row.id, dir]);
     const owners = await approvals("grant", owner, {}, "y");
     expect(owners).toMatchObject({ code: 0 });
     expect(owners.text).not.toContain("WRITTEN");
     expect(readFileSync(spec, "utf8")).not.toBe(before);
     expect(open()).toBe("consumed");
+    // Settled, it waits for nobody.
+    const after = (await said(owner)).join("\n");
+    expect(after).not.toContain("approvals grant");
+    expect(after).not.toContain(SOMEONE_ELSES);
   }, 60_000);
 
   test("every change writes a receipt, and a refused one says so there", async () => {
@@ -822,4 +841,176 @@ describe("crewhaus create _job", () => {
       [],
     );
   });
+});
+
+/** The command an answer says to type next. */
+const nextOf = (lines: readonly string[]) =>
+  lines.map((line) => /next: (.+)$/.exec(line)?.[1]).find((found) => found !== undefined) ?? "";
+
+describe("the next command", () => {
+  test.each([
+    ["--outcome", "maintain-project"],
+    ["--outcome", "recurring-work"],
+    ["--template", "cli"],
+  ])(
+    "typed each time as printed, takes a setup from start to a made harness (%s %s)",
+    async (flag, value) => {
+      const w = world();
+      let out = await w.create(["start", flag, value]);
+      const crs = crsOf(out.lines);
+      const typed: string[] = [];
+      for (;;) {
+        const next = nextOf(out.lines);
+        expect(next).not.toBe("");
+        // Every command that reads the session says the same one.
+        const shown = nextOf((await w.create(["show", crs])).lines);
+        const resumed = nextOf((await w.create(["resume", crs])).lines);
+        const listed = nextOf((await w.create(["list"])).lines);
+        expect([shown, resumed, listed]).toEqual([next, next, next]);
+        expect(typed).not.toContain(next);
+        typed.push(next);
+        if (!next.startsWith("crewhaus create ")) break;
+        const argv = next.slice("crewhaus create ".length).split(" ");
+        if (argv[0] === "answer") {
+          const said = CREATION_WORDS[argv[2] ?? ""];
+          if (said === undefined) throw new Error(`no words for ${argv[2]}`);
+          argv.splice(3, argv.length, ...said.words);
+        }
+        out = await w.create(argv);
+        expect([next, out.exitCode]).toEqual([next, 0]);
+      }
+      const dir = join(w.work, "my-harness");
+      expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
+      expect(typed.at(-1)).toBe(
+        `crewhaus compile ${join(dir, "crewhaus.yaml")} -o ${join(dir, "dist")}`,
+      );
+      const { questions } = JSON.parse((await w.create(["show", crs, "--json"])).lines.join("\n"))
+        .session as { questions: { id: string }[] };
+      expect(typed.filter((t) => t.includes(" answer "))).toHaveLength(questions.length);
+    },
+    120_000,
+  );
+
+  test("for each step, each state, and a question that stops the rest", () => {
+    const crs = "crs_01m9d71tf97bs89yc8be9e9zsg";
+    const ask = (id: string, rest: object = {}) =>
+      ({ id, text: "?", kind: "text", class: "style", ...rest }) as NextOf["questions"][number];
+    const view = (over: Partial<NextOf> = {}): NextOf => ({
+      id: crs as NextOf["id"],
+      outcome: "maintain-project",
+      template: null,
+      state: "open",
+      questions: [],
+      missing: [],
+      problem: null,
+      folder: null,
+      removed: false,
+      ...over,
+    });
+    const answerTo = (question: string) =>
+      `crewhaus create answer ${crs} ${question} "<your answer>"`;
+    const agree = `crewhaus create agree ${crs} --preset prepare`;
+    for (const step of ["context", "agreement"] as const) {
+      expect(nextCommand(view(), step)).toBe(agree);
+      const questions = [
+        ask("name", { answer: "a" }),
+        ask("repo"),
+        ask("budget", { default: "20" }),
+      ];
+      // A repository read from a source needs no answer; one that is missing does.
+      expect(nextCommand(view({ questions }), step)).toBe(answerTo("budget"));
+      expect(nextCommand(view({ questions, missing: ["repo"] }), step)).toBe(answerTo("repo"));
+    }
+    for (const step of ["discover", "reflect", "generate"] as const) {
+      expect(nextCommand(view(), step)).toBe(`crewhaus create ${step} ${crs}`);
+    }
+    expect(nextCommand(view({ missing: ["purpose"] }), "generate")).toBe(answerTo("purpose"));
+    for (const step of ["context", "discover", "reflect", "agreement", "generate"] as const) {
+      const problem = { question: "checks", message: "Give one plain command." };
+      expect(nextCommand(view({ problem }), step)).toBe(answerTo("checks"));
+    }
+    const unasked = { question: null, message: "Cannot be read." };
+    expect(nextCommand(view({ problem: unasked }), "generate")).toBe(
+      `crewhaus create generate ${crs}`,
+    );
+    const folder = "/work/my harness";
+    for (const state of ["generated", "ready", "activated"] as const) {
+      expect(nextCommand(view({ state, folder }), null)).toBe(
+        "crewhaus compile '/work/my harness/crewhaus.yaml' -o '/work/my harness/dist'",
+      );
+    }
+    const again = "crewhaus create start --outcome maintain-project";
+    expect(nextCommand(view({ state: "cancelled", folder }), null)).toBe(again);
+    expect(nextCommand(view({ state: "generated", removed: true }), null)).toBe(again);
+    expect(nextCommand(view({ state: "cancelled", template: "cli" }), null)).toBe(
+      "crewhaus create start --template cli",
+    );
+    expect(nextCommand(view({ state: "cancelled", outcome: null }), null)).toBe(
+      "crewhaus create catalog",
+    );
+  });
+});
+
+describe("what can be started, and what was", () => {
+  test("each shape asks for a name, a purpose and a spending limit, and is listed by its title", async () => {
+    const w = world();
+    for (const { id, title } of SHAPE_TEMPLATES) {
+      const crs = crsOf((await w.create(["start", "--template", id])).lines);
+      const { session } = JSON.parse((await w.create(["show", crs, "--json"])).lines.join("\n"));
+      const asked = (session.questions as { id: string }[]).map((q) => q.id);
+      expect([id, asked.sort()]).toEqual([id, ["budget", "name", "purpose"]]);
+      await w.create(["answer", crs, "name", `my-${id}`]);
+      await w.create(["answer", crs, "purpose", "Keep", "my", "notes", "tidy."]);
+      const made = await w.create(["generate", crs]);
+      expect({ id, ...made }).toMatchObject({ id, exitCode: 0 });
+      const spec = readFileSync(join(w.work, `my-${id}`, "crewhaus.yaml"), "utf8");
+      expect(spec).toContain(`name: my-${id}`);
+      expect(spec).toContain("Keep my notes tidy.");
+      const row = (await w.create(["list"])).lines.find((line) => line.startsWith(crs));
+      expect(row).toContain(title);
+      expect(row).not.toContain("Start from something else");
+    }
+  }, 120_000);
+
+  test("the list has a column for the name: none yet, then the repository, then the name given", async () => {
+    const w = world();
+    const crs = crsOf((await w.create(["start", "--outcome", "maintain-project"])).lines);
+    const name = async () => (await w.create(["list"])).lines[0]?.split(/ {2,}/)[2];
+    expect(await name()).toBe("(no name yet)");
+    await w.create(["answer", crs, "repo", "acme/widgets"]);
+    expect(await name()).toBe("acme/widgets");
+    await w.create(["answer", crs, "name", "steward"]);
+    expect(await name()).toBe("steward");
+  }, 60_000);
+
+  test("the catalog lists a registry's signed templates, each with its command", async () => {
+    const w = world();
+    const { lines } = await w.create(["catalog"], templateRegistry(w.work).env);
+    const at = lines.indexOf("Templates from your registry:");
+    expect(lines.slice(at + 1, at + 4)).toEqual([
+      "  greeter              v1.2.0: Says hello",
+      "                       crewhaus templates use greeter",
+      "",
+    ]);
+    const { registry } = JSON.parse(
+      (await w.create(["catalog", "--json"], templateRegistry(w.work).env)).lines.join("\n"),
+    );
+    expect(registry).toEqual([{ name: "greeter", version: "1.2.0", description: "Says hello" }]);
+    expect((await w.create(["catalog"])).lines.join("\n")).not.toContain("from your registry");
+  }, 60_000);
+
+  test("the catalog lists the example harnesses with what installs one, or why there are none", async () => {
+    const w = world();
+    const none = (await w.create(["catalog"])).lines.join("\n");
+    expect(none).toContain("no demos checkout configured (CREWHAUS_DEMOS_DIR is unset)");
+    expect(none).toContain("https://github.com/crewhaus/demos");
+    const demos = join(w.work, "my demos");
+    mkdirSync(join(demos, "starters", "hello-cli"), { recursive: true });
+    writeFileSync(join(demos, "starters", "hello-cli", "crewhaus.yaml"), "name: hello\n");
+    const { lines } = await w.create(["catalog"], { CREWHAUS_DEMOS_DIR: demos });
+    expect(lines).toContain("  hello-cli");
+    expect(lines).toContain(
+      `  cp -R '${join(demos, "starters")}'/<name> <folder> && crewhaus harness add <folder>`,
+    );
+  }, 60_000);
 });

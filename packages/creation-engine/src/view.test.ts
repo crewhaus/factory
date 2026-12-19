@@ -14,6 +14,7 @@ import {
   readAgreementApprovals,
 } from "@crewhaus/control-records";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { shapeTemplate } from "./catalog";
 import { generateHarness } from "./generation";
 import { runCreationJob } from "./session/jobs";
 import { addToTray, answerQuestion, editAgreement } from "./session/steps";
@@ -41,6 +42,7 @@ import {
   sessionSummary,
   sessionView,
   startedBy,
+  startedFrom,
 } from "./view";
 
 const ROOTS: string[] = [];
@@ -385,4 +387,32 @@ describe("what waits for the owner", () => {
     await move("consumed", { consumedAt: new Date().toISOString() });
     for (const owner of [true, false]) expect(shown(owner).pending).toEqual([]);
   }, 20_000);
+});
+
+describe("a session in a list", () => {
+  test("is named by its repository until the person names it, and never by a folder", () => {
+    const root = home();
+    const { crs } = opened(root, { outcome: "maintain-project" });
+    const named = () => sessionSummary(root, readSession(root, crs).head, viewer()).name;
+    expect(named()).toBeNull();
+    const folder = realpathSync(mkdtempSync(join(tmpdir(), "creation-view-folder-")));
+    ROOTS.push(folder);
+    addToTray(root, crs, { kind: "path", path: folder }, {});
+    expect(named()).toBeNull();
+    answerQuestion(root, crs, "repo", { answer: "acme/widgets" }, {});
+    expect(named()).toBe("acme/widgets");
+    answerQuestion(root, crs, "name", { unknown: true }, {});
+    expect(named()).toBe("acme/widgets");
+    answerQuestion(root, crs, "name", { answer: "budget-steward" }, {});
+    expect(named()).toBe("budget-steward");
+  });
+
+  test("says the shape it started from, else what it helps with, else who made it", () => {
+    const of = (over: Partial<Parameters<typeof startedFrom>[0]>) =>
+      startedFrom({ template: null, outcome: null, from: "cli", ...over });
+    expect(of({ template: "cli", outcome: "something-else" })).toBe(shapeTemplate("cli")?.title);
+    expect(of({ outcome: "maintain-project" })).toBe("Maintain a project");
+    expect(of({})).toBe("(from init)");
+    expect(of({ from: "demo" })).toBe("(an example harness)");
+  });
 });

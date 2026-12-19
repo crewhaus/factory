@@ -52,7 +52,8 @@ async function preparedWithoutHarness(dir: string): Promise<string> {
 }
 
 beforeAll(async () => {
-  home = await v1Home();
+  // Each job ends at once: cancelling a setup waits for the jobs it started.
+  home = await v1Home({ runJob: async () => ({ exitCode: 0 }) });
   const pre = (await import("../fixture")).makeFixtureHarness(
     (await import("node:path")).join(home.t.harnessesRoot, "alpha"),
     {

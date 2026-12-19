@@ -26,14 +26,35 @@ import { agreementApprovalState, readAgreementApprovals } from "@crewhaus/contro
 import { parseSpec } from "@crewhaus/spec";
 import { AGREEMENT_FOOTER, uniqueCommands, withValues } from "./agreement";
 import { parseApproval } from "./approval";
-import { type Answers, type Question, catalog, normalAnswer, outcomeOf } from "./catalog";
+import {
+  type Answers,
+  type Question,
+  REPO_NAME_RE,
+  UNKNOWN,
+  catalog,
+  normalAnswer,
+  outcomeOf,
+  shapeTemplate,
+} from "./catalog";
 import { type Claim, PROVENANCE_LABELS } from "./claims";
-import { type GenerationPlan, type PlanProblem, planOrProblem, unanswered } from "./plan";
+import {
+  type GenerationPlan,
+  type PlanProblem,
+  planOrProblem,
+  repositoryOf,
+  unanswered,
+} from "./plan";
 import { COST_UNKNOWN } from "./reflect";
 import { REFLECTION_RELEASED } from "./release";
 import { readAgreement, readAnswers, readIntent } from "./session/drafts";
 import { startedFolder } from "./session/harness-folder";
-import { type CleanupItem, cleanupPlan, harnessRemoved, nextStep } from "./session/resume";
+import {
+  type CleanupItem,
+  type ResumePlan,
+  cleanupPlan,
+  harnessRemoved,
+  nextStep,
+} from "./session/resume";
 import { understanding } from "./session/steps";
 import {
   SessionError,
@@ -79,14 +100,41 @@ export function maySeeSession(head: SessionHead, viewer: SessionViewer): boolean
   return viewer.managesHome || (viewer.actor !== undefined && startedBy(head, viewer));
 }
 
+/**
+ * What tells one setup from another: the name the person gave it, else the hosted repository
+ * it works on. A folder's path is never a name here.
+ */
+function setupName(root: string, crs: string): string | null {
+  const answers = readAnswers(root, crs).value;
+  const { name } = answers;
+  if (name !== undefined && name !== UNKNOWN) return name;
+  const repo = repositoryOf(root, crs, answers);
+  return repo !== undefined && REPO_NAME_RE.test(repo) ? repo : null;
+}
+
+/** What a setup started from, as a list says it: its shape's title, else what it helps with. */
+export function startedFrom({
+  template,
+  outcome,
+  from,
+}: Pick<CreationSummary, "template" | "outcome" | "from">): string {
+  if (template !== null) return shapeTemplate(template)?.title ?? template;
+  if (outcome !== null) return outcomeOf(outcome).title;
+  return from === "demo" ? "(an example harness)" : "(from init)";
+}
+
+/** The step a session is at: one this engine runs, never one that only a record can name. */
+type NextStep = { readonly next: ResumePlan["retry"] };
+
 /** One session, as a list shows it. */
 export function sessionSummary(
   root: string,
   head: SessionHead,
   viewer: SessionViewer,
-): CreationSummary {
+): CreationSummary & NextStep {
   return {
     id: head.crs,
+    name: setupName(root, head.crs),
     state: head.state,
     outcome: head.outcome,
     template: head.template ?? null,
@@ -318,7 +366,7 @@ export function sessionView(
     /** Why folders are hidden from this caller, and the permission that shows them. */
     readonly hidden?: { readonly note: string; readonly needs: string };
   },
-): CreationSessionView {
+): CreationSessionView & NextStep {
   let { head } = readSession(root, crs);
   let busy = sessionHolder(root, crs)?.what ?? null;
   if (busy === null && Object.values(head.steps).includes("working")) {

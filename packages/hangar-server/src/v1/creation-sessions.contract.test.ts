@@ -33,7 +33,7 @@ import {
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { agreementRevisionsFileOf, readAgreementApprovals } from "@crewhaus/control-records";
 import { CREATION_RUNTIME, fileAgreementApproval } from "@crewhaus/control-service";
-import { generateHarness } from "@crewhaus/creation-engine";
+import { SHAPE_TEMPLATES, generateHarness } from "@crewhaus/creation-engine";
 import {
   answerQuestion,
   editAgreement,
@@ -175,6 +175,24 @@ describe("who sees what", () => {
     expect(manager.body).toMatchObject({ scanRootCount: 1, note: null });
     expect(manager.body["needs"]).toBeUndefined();
   });
+
+  test("the catalog offers the signed templates it is handed, and none when they cannot be read", async () => {
+    const greeter = { name: "greeter", version: "1.2.0", description: "Says hello" };
+    for (const [signedTemplates, registry] of [
+      [async () => [greeter], [greeter]],
+      [() => Promise.reject(new Error("down")), []],
+    ] as const) {
+      const other = await v1Home({ signedTemplates });
+      try {
+        const got = await other.call("GET", "/api/v1/creation/catalog");
+        expect(problemsOf("creationCatalogAnswer", got.body)).toEqual([]);
+        expect([got.status, got.body["registry"]]).toEqual([200, registry]);
+      } finally {
+        await other.t.stop();
+      }
+    }
+    expect((await read("/catalog")).body["registry"]).toEqual([]);
+  }, 20_000);
 
   test("the catalog's reading step is off and says so", async () => {
     const got = await read("/catalog");
@@ -382,6 +400,31 @@ describe("making the harness", () => {
       expect(spec.body).toMatchObject({ harness: id, present: true, specName: "notekeeper" });
       const history = await home.call("GET", `/api/v1/harnesses/${id}/commands`);
       expect(JSON.stringify(history.body)).toContain("creation.generate");
+    },
+    SLOW,
+  );
+
+  test(
+    "a setup started from a shape asks its name, purpose and limit, and makes a harness with them",
+    async () => {
+      for (const { id } of SHAPE_TEMPLATES) {
+        const crs = await started({ body: { template: id } });
+        const open = await sessionOf(crs);
+        expect(open).toMatchObject({ template: id, outcome: "something-else", name: null });
+        const asked = (open["questions"] as { id: string }[]).map((q) => q.id).sort();
+        expect([id, asked]).toEqual([id, ["budget", "name", "purpose"]]);
+        const name = `from-${id}`;
+        await answered(crs, { name, purpose: "Keep my notes in order.", budget: "5" });
+        const made = await post(`/${crs}/generate`);
+        expect([id, made.status, made.body["error"]]).toEqual([id, 200, undefined]);
+        const spec = readFileSync(join(parent, "made", name, "crewhaus.yaml"), "utf8");
+        expect(spec).toContain(`name: ${name}`);
+        expect(spec).toContain("Keep my notes in order.");
+        const gone = await post(`/${crs}/cleanup`, {
+          body: { dryRun: false, confirmName: name },
+        });
+        expect([id, gone.status, existsSync(join(parent, "made", name))]).toEqual([id, 200, false]);
+      }
     },
     SLOW,
   );

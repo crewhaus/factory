@@ -30,6 +30,7 @@ import {
   AGREEMENT_PRESETS,
   type CommandReceipt,
   type CreationAgreementView,
+  type CreationSessionView,
   EXIT_FOR_ERROR,
   type ErrorCode,
   REPO_SLUG_RE,
@@ -49,6 +50,7 @@ import {
   withdrawAgreementApprovals,
 } from "@crewhaus/control-service";
 import {
+  type OutcomeId,
   REFLECTION_RELEASED,
   type SessionViewer,
   argvOf,
@@ -63,9 +65,12 @@ import {
   sessionSummary,
   sessionView,
   shapeTemplate,
+  startedFrom,
+  startedOutcome,
 } from "@crewhaus/creation-engine";
 import {
   type AgreementDraft,
+  type ResumePlan,
   SessionError,
   type SessionHolder,
   type SourceAdd,
@@ -93,6 +98,7 @@ import {
   startedFolder,
   uploadToTray,
 } from "@crewhaus/creation-engine/session";
+import { demoAvailability } from "@crewhaus/hangar-server/onboarding";
 import { placeholderIssues } from "@crewhaus/hangar-server/spec-commit";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
@@ -100,6 +106,7 @@ import { terminalSafe } from "@crewhaus/run-inspect";
 import { agentToolRefusal, creationDeps, jobLine } from "./create-job";
 import { directControl } from "./daemon-cmd";
 import { type FamilyArgs, parseFamilyArgs as parseArgs } from "./family-args";
+import { type SignedTemplate, signedTemplates } from "./marketplace-cli";
 import { homeOwnerCheck, specOwnerCheck } from "./owner-check";
 import { jsonOut } from "./printable";
 import { daemonIsLive } from "./retire-cmd";
@@ -142,6 +149,8 @@ export type CreateDeps = {
   readonly control?: () => ControlService;
   readonly identity?: LocalIdentity;
   readonly now?: () => number;
+  /** The signed templates the catalog offers. Absent: the registry the environment names. */
+  readonly templates?: () => Promise<readonly SignedTemplate[]>;
 };
 
 export type CreateOutput = { readonly lines: readonly string[]; readonly exitCode: number };
@@ -250,6 +259,7 @@ type Context = {
   readonly identity: LocalIdentity;
   readonly control: () => ControlService;
   readonly now: () => number;
+  readonly templates: () => Promise<readonly SignedTemplate[]>;
 };
 
 function contextOf(
@@ -279,6 +289,7 @@ function contextOf(
     identity,
     control: () => deps.control?.() ?? directControl({ env, identity }),
     now: deps.now ?? Date.now,
+    templates: deps.templates ?? signedTemplates(env),
   };
 }
 
@@ -419,7 +430,8 @@ async function runVerb(
         return {
           lines: [
             `${crs} is ${head.state}.`,
-            retry === null ? "  Nothing is left to run." : `  next: ${nextCommand(crs, retry)}`,
+            ...(retry === null ? ["  Nothing is left to run."] : []),
+            nextLine(cx, crs),
           ],
           extra: { session: crs, retry },
         };
@@ -455,10 +467,14 @@ async function runVerb(
 // Reads
 // ---------------------------------------------------------------------------
 
-function catalogLines(cx: Context): CreateOutput {
+async function catalogLines(cx: Context): Promise<CreateOutput> {
   const view = catalogView();
+  const demo = demoAvailability(cx.env);
+  const registry = await cx.templates();
   const reflection = reflectionView(modelOf(cx.hangarRoot));
-  if (cx.json) return { lines: [jsonOut({ ...view, reflection })], exitCode: 0 };
+  if (cx.json) {
+    return { lines: [jsonOut({ ...view, reflection, demo, registry })], exitCode: 0 };
+  }
   return {
     lines: [
       "What would you like help with?",
@@ -470,8 +486,30 @@ function catalogLines(cx: Context): CreateOutput {
       "Or start from a shape:",
       ...view.shapes.map((s) => `  ${s.id.padEnd(20)} ${s.title}: ${s.summary}`),
       "",
+      ...(registry.length > 0
+        ? [
+            "Templates from your registry:",
+            ...registry.flatMap((t) => [
+              `  ${t.name.padEnd(20)} v${t.version}: ${t.description}`,
+              `${" ".repeat(23)}crewhaus templates use ${t.name}`,
+            ]),
+            "",
+          ]
+        : []),
+      "Example harnesses:",
+      ...(demo.source !== null && demo.available
+        ? [
+            ...demo.starters.map((name) => `  ${name}`),
+            "  Copy one here and add it to Home with:",
+            `  cp -R ${shellQuote(join(demo.source, "starters"))}/<name> <folder> && crewhaus harness add <folder>`,
+          ]
+        : [
+            `  ${demo.reason ?? "There are none here."}`,
+            ...(demo.remedy !== null ? [`  ${demo.remedy}`] : []),
+          ]),
+      "",
       ...(reflection.reason !== null ? [reflection.reason, ""] : []),
-      "Start one with: crewhaus create start --outcome <id>",
+      "Start one with: crewhaus create start --outcome <id>, or --template <shape>",
     ],
     exitCode: 0,
   };
@@ -491,29 +529,95 @@ function listLines(cx: Context): CreateOutput {
       [
         s.id,
         s.state.padEnd(10),
-        (s.outcome ?? s.template ?? "(from init)").padEnd(20),
+        (s.name ?? "(no name yet)").padEnd(20),
+        startedFrom(s).padEnd(26),
         s.createdAt.slice(0, 16).replace("T", " "),
-        s.next === null ? "" : `next: ${s.next}`,
-      ]
-        .join("  ")
-        .trimEnd(),
+        nextLine(cx, s.id).trim(),
+      ].join("  "),
     ),
     exitCode: 0,
   };
 }
 
-/** The command that runs a step, as a person types it. */
-function nextCommand(crs: string, step: string): string {
+/** What {@link nextCommand} reads of a session. */
+export type NextOf = Pick<
+  CreationSessionView,
+  | "id"
+  | "outcome"
+  | "template"
+  | "state"
+  | "questions"
+  | "missing"
+  | "problem"
+  | "folder"
+  | "removed"
+>;
+
+/** The next command of a setup with no step left: compile what it made, or start again. */
+function afterLast(view: NextOf): string {
+  if (view.state !== "cancelled" && !view.removed && view.folder !== null) {
+    const at = (name: string) => shellQuote(join(view.folder ?? "", name));
+    return `crewhaus compile ${at("crewhaus.yaml")} -o ${at("dist")}`;
+  }
+  if (view.template !== null) return `crewhaus create start --template ${view.template}`;
+  if (view.outcome !== null) return `crewhaus create start --outcome ${view.outcome}`;
+  return "crewhaus create catalog";
+}
+
+/**
+ * The one command that moves a setup on from `step`, ready to type. A question that stops the
+ * rest is answered first, and the questions are all asked before the agreement.
+ */
+export function nextCommand(view: NextOf, step: ResumePlan["retry"]): string {
+  const answer = (question: string) =>
+    `crewhaus create answer ${view.id} ${question} "<your answer>"`;
+  if (step === null) return afterLast(view);
+  const stopped = view.problem?.question ?? null;
+  if (stopped !== null) return answer(stopped);
   switch (step) {
+    case "context":
+    case "agreement": {
+      // One with no default that is not missing has its answer from a source.
+      const open = view.questions.find(
+        (q) => q.answer === undefined && (q.default !== undefined || view.missing.includes(q.id)),
+      );
+      return open !== undefined
+        ? answer(open.id)
+        : `crewhaus create agree ${view.id} --preset prepare`;
+    }
     case "discover":
     case "reflect":
-    case "generate":
-      return `crewhaus create ${step} ${crs}`;
-    case "agree":
-      return `crewhaus create agree ${crs} --preset prepare`;
-    default:
-      return `crewhaus create show ${crs}`;
+      return `crewhaus create ${step} ${view.id}`;
+    case "generate": {
+      const [missing] = view.missing;
+      return missing !== undefined ? answer(missing) : `crewhaus create generate ${view.id}`;
+    }
   }
+}
+
+/** The line that names the next command of a session as it is now. */
+function nextLine(cx: Context, crs: string): string {
+  const say = (command: string) => `  next: ${command}`;
+  try {
+    const view = sessionView(cx.root, crs, cx.viewer, { model: null });
+    return say(nextCommand(view, view.next));
+  } catch (err) {
+    // One whose records cannot be read whole says why when it is opened.
+    if (!(err instanceof SessionError)) throw err;
+    return say(`crewhaus create show ${crs}`);
+  }
+}
+
+/** How the owner approves what a setup asked for; anyone else reads that an owner has to. */
+function approvalLines(cx: Context, decision: string, harnessDir: string): readonly string[] {
+  return cx
+    .control()
+    .decisions.mayDecideAgreement(harnessDir, { kind: "local", identity: cx.identity })
+    ? [
+        "Some settings wait for an owner's approval. Approve them with:",
+        `  crewhaus approvals grant ${decision} --dir ${shellQuote(harnessDir)}`,
+      ]
+    : ["An owner has to approve some of these settings."];
 }
 
 /** The agreement in words, one line a setting. The settings themselves are under `--json`. */
@@ -529,7 +633,7 @@ function showLines(cx: Context): CreateOutput {
   const view = sessionView(cx.root, crs, cx.viewer, { model: modelOf(cx.hangarRoot) });
   if (cx.json) return { lines: [jsonOut({ session: view })], exitCode: 0 };
   const lines = [
-    `${view.id}  ${view.state}  ${view.outcome ?? view.template ?? "(from init)"}`,
+    `${view.id}  ${view.state}  ${view.name !== null ? `${view.name}: ` : ""}${startedFrom(view)}`,
     ...(view.busy !== null ? [`  working now: ${view.busy}`] : []),
     ...(view.folder !== null ? [`  Folder: ${view.folder}`] : []),
     ...(view.removed ? ["  This harness was removed."] : []),
@@ -567,10 +671,11 @@ function showLines(cx: Context): CreateOutput {
     const { question, message } = view.problem;
     lines.push("", `Change this first: ${question !== null ? `${question}: ` : ""}${message}`);
   }
-  if (view.approval !== null) {
-    lines.push("", `Some settings wait for an owner: crewhaus approvals grant ${view.approval}`);
+  // A request that was settled waits for nobody, and its rows are no longer pending.
+  if (view.approval !== null && view.folder !== null && view.agreement?.pending.length !== 0) {
+    lines.push("", ...approvalLines(cx, view.approval, view.folder));
   }
-  if (view.next !== null) lines.push("", `next: ${nextCommand(crs, view.next)}`);
+  lines.push("", `next: ${nextCommand(view, view.next)}`);
   return { lines, exitCode: 0 };
 }
 
@@ -609,7 +714,7 @@ function start(cx: Context): Promise<CreateOutput> {
         root: cx.root,
         crs: mintId("crs", { now: cx.now() }),
         cmd: receipt.id,
-        outcome: (known?.id ?? null) as never,
+        outcome: startedOutcome(known?.id as OutcomeId | undefined, template),
         createdBy: receipt.actor,
         from: "cli",
         ...(template !== undefined ? { template } : {}),
@@ -620,6 +725,7 @@ function start(cx: Context): Promise<CreateOutput> {
           `Started ${crs}.`,
           `  See its questions: crewhaus create show ${crs}`,
           `  Give it something to read: crewhaus create add ${crs} <owner/name | folder | link | file>`,
+          nextLine(cx, crs),
         ],
         extra: { session: crs },
       };
@@ -719,9 +825,8 @@ function answer(cx: Context): Promise<CreateOutput> {
     return {
       lines: [
         "Saved.",
-        missing.length > 0
-          ? `  Still needed: ${missing.join(", ")}`
-          : `  next: crewhaus create agree ${crs} --preset prepare`,
+        ...(missing.length > 0 ? [`  Still needed: ${missing.join(", ")}`] : []),
+        nextLine(cx, crs),
       ],
       extra: { session: crs, rev, missing },
     };
@@ -750,7 +855,7 @@ function agree(cx: Context): Promise<CreateOutput> {
     return {
       lines: [
         ...(agreement !== null ? [...agreementLines(agreement), agreement.footer] : ["Saved."]),
-        `  next: crewhaus create generate ${crs}`,
+        nextLine(cx, crs),
       ],
       extra: { session: crs, rev },
     };
@@ -813,11 +918,12 @@ async function generate(cx: Context): Promise<CreateOutput> {
         `Made ${made.harness.dir}`,
         ...(made.decision !== undefined
           ? [
-              "  It starts with the safer settings. An owner approves the rest:",
-              `  crewhaus approvals grant ${made.decision} --dir ${made.harness.dir}`,
+              "  It starts with the safer settings.",
+              ...approvalLines(cx, made.decision, made.harness.dir).map((line) => `  ${line}`),
             ]
           : []),
-        "  Nothing runs yet. From that folder: crewhaus compile crewhaus.yaml -o dist",
+        "  Nothing runs yet.",
+        nextLine(cx, crs),
       ],
       extra: {
         session: crs,

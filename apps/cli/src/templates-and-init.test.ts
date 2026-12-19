@@ -68,6 +68,8 @@ function registry(
   base: string,
   keys?: { readonly privateKey: string; readonly publicKey: string },
   change: Partial<SignableManifest> = {},
+  /** What it was signed as, when that is not the template asked for. */
+  signedAs: Partial<SignableManifest> = {},
 ): string {
   const dir = join(base, "templates");
   mkdirSync(dir, { recursive: true });
@@ -79,6 +81,7 @@ function registry(
     target: "cli",
     yaml: YAML,
     ...(keys !== undefined ? { publicKey: keys.publicKey } : {}),
+    ...signedAs,
   };
   const signed = keys === undefined ? {} : { signature: signManifest(body, keys.privateKey) };
   writeFileSync(join(dir, "greeter.json"), JSON.stringify({ ...body, ...change, ...signed }));
@@ -96,7 +99,9 @@ describe("crewhaus templates use", () => {
     const use = ["templates", "use", "greeter", "--registry", dir, "--trust-anchor", pem];
     const first = await w.run(use);
     expect(first.stderr).toBe("");
-    expect(first.stdout).not.toContain("UNVERIFIED");
+    expect(first.stdout).toBe(
+      `scaffolded greeter v1.0.0 → ${join(w.work, "greeter", "crewhaus.yaml")}\n`,
+    );
     const path = join(w.work, "greeter", "crewhaus.yaml");
     expect(readFileSync(path, "utf8")).toBe(YAML);
     writeFileSync(path, "name: mine\ntarget: cli\n");
@@ -126,9 +131,70 @@ describe("crewhaus templates use", () => {
     expect(bad.stderr).toContain("signature");
     expect(existsSync(path)).toBe(false);
     const allowed = await use(registry(w.base), "--allow-unsigned");
-    expect(allowed.stdout).toContain("UNVERIFIED");
+    expect(allowed.stdout).toContain("scaffolded greeter v1.0.0 (UNVERIFIED");
     expect(existsSync(path)).toBe(true);
   }, 120_000);
+});
+
+describe("crewhaus templates use, against what the registry answers", () => {
+  /** Use `greeter` from a registry that first describes it as a spec, then sends `signedAs`. */
+  async function used(signedAs: Partial<SignableManifest>, signed: boolean) {
+    const w = world();
+    const keys = generateSigningKeypair();
+    const pem = join(w.base, "publisher.pem");
+    writeFileSync(pem, keys.publicKey);
+    const dir = registry(w.base, signed ? keys : undefined, {}, signedAs);
+    const manifest = readFileSync(join(dir, "greeter.json"), "utf8");
+    const described = { ...JSON.parse(manifest), name: "greeter", kind: "spec-template" };
+    let asked = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => {
+        asked += 1;
+        return asked === 1 ? Response.json(described) : new Response(manifest);
+      },
+    });
+    try {
+      const out = await w.run([
+        "templates",
+        "use",
+        "greeter",
+        "--registry",
+        `http://127.0.0.1:${server.port}/registry`,
+        "--trust-anchor",
+        pem,
+        ...(signed ? [] : ["--allow-unsigned"]),
+      ]);
+      expect(asked).toBe(2);
+      expect(existsSync(join(w.work, "greeter"))).toBe(false);
+      return out;
+    } finally {
+      await server.stop(true);
+    }
+  }
+
+  test.each([true, false])(
+    "a manifest of another template writes nothing (signed: %p)",
+    async (signed) => {
+      const out = await used({ name: "stranger" }, signed);
+      expect(out.exitCode).toBe(1);
+      expect(out.stderr).toContain(
+        "The registry answered stranger for greeter. Nothing was written.",
+      );
+    },
+    60_000,
+  );
+
+  test.each([true, false])(
+    "a manifest that is an eval asset writes nothing, whatever its listing says (signed: %p)",
+    async (signed) => {
+      const out = await used({ kind: "grader-template" }, signed);
+      expect(out.exitCode).toBe(1);
+      expect(out.stderr).toContain('"greeter" is an eval-asset template');
+    },
+    60_000,
+  );
 });
 
 describe("crewhaus init", () => {

@@ -47,8 +47,10 @@ export type MadeHarness = {
   readonly credential?: string;
   readonly cmd?: string;
   readonly outcome?: CreationOutcome | null;
-  /** `id` is its registry entry's, when it was entered for the first time. */
+  /** `id` is its registry entry's, when it has one. */
   readonly harness: { readonly id: string | null; readonly dir: string };
+  /** Whether that entry was made with it. One that was there before is never the session's. */
+  readonly newEntry: boolean;
   /** Whether the folder was made too. One that was already there is never the session's. */
   readonly madeDir: boolean;
   readonly files: readonly {
@@ -87,7 +89,7 @@ export function recordMadeHarness(root: string, made: MadeHarness): string {
   const finished = { state: "finished" } as const;
   if (made.madeDir) recordResource(root, crs, { kind: "harness-dir", path: dir, ...finished });
   for (const file of files) recordResource(root, crs, { ...file, ...finished });
-  if (id !== null) recordResource(root, crs, { kind: "registry-entry", path: dir, ...finished });
+  if (made.newEntry) recordResource(root, crs, { kind: "registry-entry", path: dir, ...finished });
   const move = made.cmd !== undefined ? { cmd: made.cmd } : {};
   transition(root, crs, "generate", "working", move);
   transition(root, crs, "generate", "succeeded", move);
@@ -138,6 +140,7 @@ export function recordInitSession(fields: {
       createdBy: null,
       outcome: fields.outcome ?? null,
       harness: { id: null, dir },
+      newEntry: false,
       madeDir: fields.madeDir,
       files: [
         { kind: "spec-file", path: join(dir, fields.specFile), sha256: digestOf(fields.specText) },

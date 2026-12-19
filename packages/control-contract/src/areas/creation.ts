@@ -841,7 +841,10 @@ export type CreationCatalogAnswer = {
     readonly reason: string | null;
     readonly remedy: string | null;
   };
-  /** The signed templates in the template registry; empty when none can be checked. */
+  /**
+   * The templates a trusted publisher signed, in the registry this Home is told to use; empty
+   * when it is told of none, or none can be checked.
+   */
   readonly registry: readonly {
     readonly name: string;
     readonly version: string;
@@ -858,6 +861,8 @@ export type CreationCatalogAnswer = {
 /** One session in a list. */
 export type CreationSummary = {
   readonly id: string;
+  /** The name the person gave it, else the repository it works on; `null` before either. */
+  readonly name: string | null;
   readonly state: CreationSessionState;
   readonly outcome: CreationOutcome | null;
   readonly template: string | null;
@@ -1012,6 +1017,7 @@ export type CreationSessionAnswer = { readonly session: CreationSessionView };
 
 export type CreationStartRequest = {
   readonly outcome?: CreationOutcome;
+  /** A shape to start from, in place of an outcome. It is kept as `something-else`. */
   readonly template?: string;
   readonly from?: "home" | "cli";
 };

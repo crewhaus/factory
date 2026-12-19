@@ -43,6 +43,7 @@ const CHUNK = { span: [0, 12], text: "Widgets docs", verdict: "clean" } as const
 const CRS = mintId("crs");
 const SUMMARY = {
   id: CRS,
+  name: "budget-steward",
   state: "open",
   outcome: "maintain-project",
   template: null,
@@ -139,7 +140,7 @@ const SESSION_EXAMPLES = {
     model: "claude-opus-5",
     reflection: REFLECTION,
     demo: { available: false, source: null, starters: [], reason: "None here.", remedy: null },
-    registry: [],
+    registry: [{ name: "greeter", version: "1.0.0", description: "Says hello." }],
     scanRootCount: null,
     note: "Ask the owner.",
     needs: "home.registry.manage",

@@ -873,6 +873,19 @@ export function startProblem(
 }
 
 /**
+ * The outcome a start is kept with. A shape picked on its own is "something else", so its
+ * name, its purpose and its spending limit are asked.
+ *
+ * First consumers: Home's `creation.start` and `crewhaus create start`.
+ */
+export function startedOutcome(
+  outcome: OutcomeId | undefined,
+  template: string | undefined,
+): OutcomeId | null {
+  return outcome ?? (template === undefined ? null : "something-else");
+}
+
+/**
  * The spec a picked shape and its answers make: the shape's own seed, with the name, model
  * and instructions its form asks for, and for "something else" the purpose and the spending
  * limit too. A shape of steps, nodes or roles gets the purpose in the first one's

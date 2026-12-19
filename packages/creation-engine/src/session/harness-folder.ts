@@ -48,9 +48,14 @@ export function fileDigest(path: string): string | undefined {
   }
 }
 
-/** Whether anything has this name, a link that leads nowhere too. */
+/** Whether anything has this name, a link that leads nowhere too. Nothing is below a file. */
 export function isThere(path: string): boolean {
-  return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  try {
+    return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOTDIR") return false;
+    throw err;
+  }
 }
 
 /** Whether `dir` is a real folder at the path it was recorded with: no part of it is a link. */

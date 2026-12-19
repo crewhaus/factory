@@ -1610,6 +1610,12 @@ describe("builders", () => {
       const session = await t.api(`/api/v1/creation/${made.body["crs"]}`);
       expect(session.status).toBe(200);
       expect(JSON.stringify(session.body)).toContain('"generated"');
+      // The form asked its own questions, so the session has none.
+      expect(session.body["session"]).toMatchObject({
+        outcome: null,
+        template: "cli",
+        questions: [],
+      });
       const rows = (await t.api("/api/harnesses")).body["harnesses"] as Array<{ dir: string }>;
       expect(rows.filter((r) => r.dir === made.body["dir"])).toHaveLength(1);
 
@@ -1650,6 +1656,62 @@ describe("builders", () => {
       await t.stop();
     }
   });
+
+  test("the wizard's plan refuses a folder its confirmed call would, in the same words", async () => {
+    const t = boot();
+    try {
+      const both = async (dir: string) => {
+        const body = { dir, template: "cli", answers: { name: "planned" } };
+        const plan = await t.api("/api/builders/spec", post(body));
+        const done = await t.api(
+          "/api/builders/spec",
+          post({ ...body, dryRun: false, confirmName: "planned" }),
+        );
+        return { plan, done };
+      };
+      /** What was answered, apart from the receipt each call has of its own. */
+      const said = ({ receipt: _, ...body }: Record<string, unknown>) => body;
+      const busy = join(t.workspace, "holds-files");
+      mkdirSync(busy);
+      writeFileSync(join(busy, "notes.txt"), "mine");
+      const file = join(t.workspace, "a-file");
+      writeFileSync(file, "mine");
+      const inHome = join(t.hangarRoot, "creation", "mine");
+      for (const [dir, status, words] of [
+        [busy, 200, "That folder already has files in it. Pick an empty one."],
+        [file, 400, "There is a file where the harness goes."],
+        [join(file, "below"), 400, "There is a file where the harness goes."],
+        [inHome, 200, "That folder holds Home's own records. Pick another one."],
+      ] as const) {
+        const { plan, done } = await both(dir);
+        expect([dir, said(plan.body)]).toEqual([dir, said(done.body)]);
+        expect([dir, done.status]).toEqual([dir, status]);
+        expect([dir, plan.status]).toEqual([dir, status]);
+        expect(JSON.stringify(plan.body)).toContain(words);
+      }
+      expect([readdirSync(busy), readFileSync(file, "utf8")]).toEqual([["notes.txt"], "mine"]);
+      expect(existsSync(inHome)).toBe(false);
+
+      // One with a spec is planned, and shown as one this never writes over.
+      const held = join(t.workspace, "holds-a-spec");
+      mkdirSync(held);
+      writeFileSync(join(held, "crewhaus.yaml"), "name: mine\ntarget: cli\n");
+      const kept = await both(held);
+      expect(kept.plan.body).toMatchObject({ dryRun: true, specExists: true, willCreate: [] });
+      expect(kept.done.body["code"]).toBe("spec_exists");
+
+      const empty = join(t.workspace, "empty");
+      mkdirSync(empty);
+      for (const dir of [empty, join(t.workspace, "not-there-yet")]) {
+        const { plan, done } = await both(dir);
+        expect(plan.body).toMatchObject({ dryRun: true, specExists: false });
+        expect(plan.body["willCreate"]).toContain("crewhaus.yaml");
+        expect([dir, done.body["created"]]).toEqual([dir, true]);
+      }
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
 
   test("an answer the template does not declare is refused rather than written somewhere", async () => {
     const t = boot();

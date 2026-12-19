@@ -1,6 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { PluginMetadata } from "@crewhaus/module-marketplace-client";
 import type { PluginManifest } from "@crewhaus/plugin-sdk";
+import { SIGNED_TEMPLATE, templateRegistry } from "./__fixtures__/template-registry";
 import {
   MarketplaceCliError,
   type PublishDraftLike,
@@ -13,6 +17,7 @@ import {
   formatPluginList,
   installedVersions,
   resolveRegistryRef,
+  signedTemplates,
   toMetadata,
 } from "./marketplace-cli";
 
@@ -209,5 +214,103 @@ describe("buildPublishPrPlan", () => {
     expect(plan.branch).toBe("publish/a-1.0.0-2026-07-02T12-00-00");
     expect(plan.files["plugins/a.json"]).toBe("{}");
     expect(plan.commitMessage).toContain("a");
+  });
+});
+
+describe("signedTemplates", () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "signed-templates-")));
+  afterAll(() => rmSync(base, { recursive: true, force: true }));
+  const made = templateRegistry(base);
+  // No publisher key of the person running the tests is read.
+  const homeDir = base;
+  const ADDRESS = "https://templates.example.com/registry";
+  const overHttp = { ...made.env, CREWHAUS_TEMPLATE_REGISTRY: ADDRESS };
+
+  /** The folder registry over HTTP, with a listing that claims another version. */
+  const counted = (listing: () => unknown) => {
+    const asked: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url = String(input);
+      asked.push(url);
+      if (url === ADDRESS) return Response.json({ templates: listing() });
+      const path = join(made.dir, url.slice(ADDRESS.length + 1));
+      return existsSync(path)
+        ? new Response(readFileSync(path))
+        : new Response("no", { status: 404 });
+    }) as unknown as typeof fetch;
+    return { asked, fetchImpl };
+  };
+  const listing = () =>
+    ["missing", "greeter", "greeter", "unsigned", "elsewhere", "graders", "renamed", "../up"].map(
+      (name) => ({ name, version: "9.9.9", description: "As listed", kind: "spec-template" }),
+    );
+
+  test("answers only what a trusted publisher signed, under that name, in the manifest's words", async () => {
+    expect(await signedTemplates(made.env, { homeDir })()).toEqual([SIGNED_TEMPLATE]);
+    const { asked, fetchImpl } = counted(listing);
+    expect(await signedTemplates(overHttp, { homeDir, fetchImpl })()).toEqual([SIGNED_TEMPLATE]);
+    expect(asked.some((url) => url.includes("up.json"))).toBe(false);
+    expect(asked.filter((url) => url.endsWith("/greeter.json"))).toHaveLength(1);
+  });
+
+  test("asks nothing with no registry named or no key, and never makes a folder", async () => {
+    const { asked, fetchImpl } = counted(listing);
+    for (const env of [
+      { CREWHAUS_PLUGIN_TRUST_ANCHORS: made.pem },
+      { ...overHttp, CREWHAUS_TEMPLATE_REGISTRY: "" },
+      { CREWHAUS_TEMPLATE_REGISTRY: ADDRESS },
+      { ...overHttp, CREWHAUS_PLUGIN_TRUST_ANCHORS: join(base, "no-such.pem") },
+    ]) {
+      expect(await signedTemplates(env, { homeDir, fetchImpl })()).toEqual([]);
+    }
+    expect(asked).toEqual([]);
+    const gone = join(base, "not-there");
+    const env = { ...made.env, CREWHAUS_TEMPLATE_REGISTRY: gone };
+    expect(await signedTemplates(env, { homeDir })()).toEqual([]);
+    expect(existsSync(gone)).toBe(false);
+  });
+
+  test("keeps an answer for ten minutes, and asks for at most fifty names", async () => {
+    const many = Array.from({ length: 80 }, (_, i) => ({ name: `t${i}`, kind: "spec-template" }));
+    const { asked, fetchImpl } = counted(() => many);
+    let now = 0;
+    const read = signedTemplates(overHttp, { homeDir, fetchImpl, now: () => now });
+    await read();
+    expect(asked).toHaveLength(51);
+    now = 10 * 60_000 - 1;
+    await read();
+    expect(asked).toHaveLength(51);
+    now += 1;
+    await read();
+    expect(asked).toHaveLength(102);
+  });
+
+  test("offers nothing from a registry that fails, or that never answers", async () => {
+    for (const fetchImpl of [
+      async () => new Response("down", { status: 503 }),
+      async () => new Response("not json"),
+      async () => Response.json({ templates: "not a list" }),
+      () => new Promise<Response>(() => {}),
+    ]) {
+      const read = signedTemplates(overHttp, {
+        homeDir,
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        waitMs: 20,
+      });
+      expect(await read()).toEqual([]);
+    }
+  });
+
+  test("what was checked before the time ran out is still offered", async () => {
+    const { fetchImpl } = counted(() => [{ name: "slow" }, { name: "greeter" }]);
+    const read = signedTemplates(overHttp, {
+      homeDir,
+      waitMs: 500,
+      fetchImpl: ((input: string) =>
+        input.endsWith("/slow.json")
+          ? new Promise<Response>(() => {})
+          : fetchImpl(input)) as unknown as typeof fetch,
+    });
+    expect(await read()).toEqual([SIGNED_TEMPLATE]);
   });
 });

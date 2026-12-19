@@ -23,6 +23,8 @@
  *   - from `./notifications`: Home's notification service, which
  *     `crewhaus notify status|test|digest` opens over the same records, with
  *     the same people and the same delivery ledger, as Home's tick does;
+ *   - from `./onboarding`: the example harnesses a demos checkout holds, which
+ *     `crewhaus create catalog` lists as Home does;
  *   - from `./spec-commit`: the one guarded way Home changes a spec, which `crewhaus spec`,
  *     `crewhaus create generate` and an approval granted here write through.
  * `daemon-cmd.ts` may not import the server at all. A namespace, default,
@@ -77,6 +79,8 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     "mineOf",
     "openLocalNotifications",
   ],
+  // The example harnesses Home offers: `crewhaus create catalog` lists the same ones.
+  "@crewhaus/hangar-server/onboarding": ["demoAvailability"],
   // The guarded commit Home's editor makes: a spec changed from a terminal meets the same
   // revision check, hidden-value check and authority, and keeps a conflict as the same draft.
   "@crewhaus/hangar-server/spec-commit": [
@@ -235,12 +239,13 @@ describe("what the CLI takes from @crewhaus/hangar-server", () => {
     expect(scanned.some((name) => name.endsWith(".test.ts"))).toBe(false);
   });
 
-  test("it finds exactly the nine statements that may import the server", () => {
+  test("it finds exactly the ten statements that may import the server", () => {
     // Its own hit count: a grammar that silently stopped matching would
     // otherwise pass every test below by finding nothing.
     expect(hits.map((hit) => `${hit.file} ← ${hit.specifier}`).sort()).toEqual([
       "agreement-commit.ts ← @crewhaus/hangar-server/spec-commit",
       "ci-scaffold.ts ← @crewhaus/hangar-server/scaffolded-workflows",
+      "create-cmd.ts ← @crewhaus/hangar-server/onboarding",
       "create-cmd.ts ← @crewhaus/hangar-server/spec-commit",
       "flywheel.ts ← @crewhaus/hangar-server/scaffolded-workflows",
       "hangar-cmd.ts ← @crewhaus/hangar-server",

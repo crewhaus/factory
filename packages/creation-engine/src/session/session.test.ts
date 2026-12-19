@@ -28,7 +28,7 @@ import { PROJECT_TOOLS } from "../catalog";
 import { generateHarness } from "../generation";
 import { planGeneration } from "../plan";
 import { readAgreement, readIntent } from "./drafts";
-import { recordInitSession } from "./init";
+import { recordInitSession, recordMadeHarness } from "./init";
 import { runCreationJob } from "./jobs";
 import {
   type HarnessChecks,
@@ -897,6 +897,23 @@ describe("what crewhaus init records", () => {
     const root = join(hangar, "creation");
     expect(readSession(root, got.crs).head.state).toBe("generated");
     expect(readResources(root, got.crs).map((r) => r.kind)).toEqual(["harness-dir", "spec-file"]);
+  });
+
+  test("a registry entry is the session's only when it was made with it", () => {
+    for (const newEntry of [true, false]) {
+      const root = home("made-home");
+      const dir = temp("made-harness");
+      const crs = recordMadeHarness(root, {
+        from: "demo",
+        harness: { id: "hns_0123456789ab", dir },
+        newEntry,
+        createdBy: null,
+        madeDir: false,
+        files: [],
+      });
+      const kinds = readResources(root, crs).map((row) => row.kind);
+      expect([newEntry, kinds.includes("registry-entry")]).toEqual([newEntry, newEntry]);
+    }
   });
 
   test("cleaning up after init keeps a spec edited since, and a folder that was there before", async () => {

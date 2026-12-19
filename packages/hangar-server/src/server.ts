@@ -58,7 +58,7 @@
  * only be about their own subject. Each handler's docblock carries the write
  * covenant it honours.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname as osHostname, uptime, userInfo } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import {
@@ -362,6 +362,7 @@ import {
   sweepsOf,
 } from "./v1/areas";
 import { harnessAttentionOf } from "./v1/attention";
+import type { V1Deps } from "./v1/context";
 import { sessionVisibleToRequest } from "./v1/creation-sessions";
 import { scopedNamer } from "./v1/decided-by";
 import { decisionView } from "./v1/decisions";
@@ -441,6 +442,11 @@ export type HangarServerOptions = {
   readonly demosDir?: string;
   /** The folder a new harness goes in when nobody names one. Defaults to `~/harnesses`. */
   readonly harnessParent?: string;
+  /**
+   * The signed templates a new harness can start from. The CLI passes it, since it holds the
+   * publisher keys and the registry's address. Absent: none is offered.
+   */
+  readonly signedTemplates?: NonNullable<V1Deps["creationPlaces"]>["templates"];
   /** M4 (HM-12): the directory shown as "where you started the manager" in
    *  the scan-root picker. Defaults to `process.cwd()`. */
   readonly cwd?: string;
@@ -3164,8 +3170,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         throw err;
       }
       const header = readHeaderSafe(install.dir);
+      // A folder can be registered while it is empty: that entry is not this install's. A new
+      // one names the real folder, as a generated harness's does, so a cleanup finds it.
+      const real = realpathSync(install.dir);
+      const known = registry.get(install.dir) ?? registry.get(real);
       const entry = registry.upsert({
-        dir: install.dir,
+        dir: known?.dir ?? real,
         ...(header.name !== undefined ? { specName: header.name } : {}),
         ...(header.target !== undefined ? { target: header.target } : {}),
         origin: "manual",
@@ -3177,6 +3187,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         const command = currentCommand();
         crs = recordStarter(hangarRoot, install, {
           id: entry.id,
+          newEntry: known === undefined,
           madeDir,
           createdBy: command?.by ?? null,
           ...(command !== undefined ? { cmd: command.commandId } : {}),
@@ -3662,6 +3673,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       scanRootCount: () => registry.listScanRoots().length,
       demo: () => demoAvailability(env, demosDir),
       harnessParent: opts.harnessParent ?? join(homedir(), "harnesses"),
+      ...(opts.signedTemplates !== undefined ? { templates: opts.signedTemplates } : {}),
     },
     // What an inbox item's choice starts: a closed command in the harness folder.
     submitItemJob: (entry, job, command) =>

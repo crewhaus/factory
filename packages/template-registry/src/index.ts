@@ -111,6 +111,9 @@ export type TemplateManifest = {
 
 export type SignableManifest = Omit<TemplateManifest, "signature">;
 
+/** What a template may be called. A name goes into a path and into a URL. */
+export const TEMPLATE_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
+
 export type TemplateMetadata = Omit<TemplateManifest, "yaml">;
 
 export interface RegistrySource {
@@ -371,7 +374,7 @@ export class LocalRegistrySource implements RegistrySource {
   }
 
   private manifestPath(name: string): string {
-    if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) {
+    if (!TEMPLATE_NAME_RE.test(name)) {
       throw new TemplateRegistryError(`invalid template name "${name}"`);
     }
     return join(this.opts.rootDir, `${name}.json`);
@@ -386,6 +389,7 @@ export class LocalRegistrySource implements RegistrySource {
       if (!statSync(path).isFile()) continue;
       try {
         const m = JSON.parse(readFileSync(path, "utf8")) as TemplateManifest;
+        if (typeof m.name !== "string") continue;
         const { yaml: _yaml, ...meta } = m;
         out.push(meta);
       } catch {
@@ -525,13 +529,27 @@ export function cachedRegistry(opts: CachedRegistryOptions): CachedRegistry {
 // --------------------------------------------------------------------
 // Verifying registry — wraps any source with mandatory signature
 // verification. Throws if the manifest's signature does not verify
-// against the configured trust root.
+// against the configured trust root, or the manifest is another
+// template than the one asked for.
 // --------------------------------------------------------------------
 
 export type VerifyingRegistryOptions = {
   readonly source: RegistrySource;
   readonly trustRoot: TrustRoot;
 };
+
+/**
+ * Refuse a manifest that is not the template asked for. A signature says who made a template,
+ * never that it is the one a registry was asked for.
+ *
+ * First consumers: {@link verifyingRegistry}, and `crewhaus templates use --allow-unsigned`.
+ */
+export function requireNamed(manifest: TemplateManifest, name: string): void {
+  if (manifest.name === name) return;
+  throw new TemplateRegistryError(
+    `The registry answered ${manifest.name} for ${name}. Nothing was written.`,
+  );
+}
 
 export function verifyingRegistry(opts: VerifyingRegistryOptions): RegistrySource {
   return {
@@ -550,6 +568,7 @@ export function verifyingRegistry(opts: VerifyingRegistryOptions): RegistrySourc
           `template "${name}" failed signature verification: ${result.reason ?? "unknown reason"}`,
         );
       }
+      requireNamed(manifest, name);
       return manifest;
     },
     async metadata(name: string): Promise<TemplateMetadata> {
