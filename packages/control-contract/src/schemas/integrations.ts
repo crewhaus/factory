@@ -141,7 +141,7 @@ const githubAppView = z
     connection: z.string(),
     state: z.string(),
     name: z.string(),
-    host: z.string(),
+    host: z.string().nullable(),
     account: z.string(),
     accountType: oneOf(GITHUB_ACCOUNTS),
     access: oneOf(GITHUB_ACCESS),

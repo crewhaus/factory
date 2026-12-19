@@ -1,0 +1,83 @@
+/**
+ * What is left in Home of an app whose record was removed: its secrets in Home's store, a
+ * token issued under it, or a connection it backed. Removing the record comes first, so
+ * nothing more is issued; a step that stopped after it, or a store that refused, leaves the
+ * rest to be finished by the sweep or by disconnecting the app again.
+ *
+ * An app's secrets count as left until the store confirmed deleting all of them
+ * (`connections/github-cleared.json`, connection ids only, `0600`). A list that cannot be
+ * read confirms nothing: they are deleted again, which is safe to do twice.
+ */
+import { isId } from "@crewhaus/control-contract";
+import { type ConnectionRecord, readRecordFile } from "@crewhaus/control-records";
+import type { Secrets } from "@crewhaus/secrets-manager";
+import { writeFileSafe } from "@crewhaus/tool-safety/fs";
+import { pendingConversions } from "./flows";
+import { readIssued, whileHeld } from "./issued";
+import { type AppSecretKind, deleteAppSecrets } from "./secrets";
+
+const CLEARED_FILE = "connections/github-cleared.json";
+const CLEARED_MAX_BYTES = 1024 * 1024;
+
+function clearedApps(hangarRoot: string): ReadonlySet<string> {
+  const read = readRecordFile(hangarRoot, CLEARED_FILE, CLEARED_MAX_BYTES);
+  if (!read.ok || read.truncated) return new Set();
+  try {
+    const body = JSON.parse(Buffer.from(read.bytes).toString("utf8")) as Record<string, unknown>;
+    const apps = body["v"] === 1 && Array.isArray(body["apps"]) ? body["apps"] : [];
+    return new Set(apps.filter((con): con is string => isId("con", con)));
+  } catch {
+    return new Set();
+  }
+}
+
+/** Removed apps whose secrets the store has not confirmed deleting. Reads only. */
+export function unclearedApps(
+  hangarRoot: string,
+  byId: ReadonlyMap<string, ConnectionRecord>,
+): readonly ConnectionRecord[] {
+  const removed = [...byId.values()].filter(
+    (c) => c.kind === "github-app" && c.state === "removed" && c.appId !== undefined,
+  );
+  if (removed.length === 0) return [];
+  const cleared = clearedApps(hangarRoot);
+  return removed.filter((c) => !cleared.has(c.id));
+}
+
+/** Delete a removed app's secrets; answers the ones the store would not delete. */
+export async function clearApp(
+  home: { readonly hangarRoot: string; readonly secrets: Secrets },
+  app: ConnectionRecord,
+): Promise<readonly AppSecretKind[]> {
+  if (app.appId === undefined) return [];
+  const left = await deleteAppSecrets(home.secrets, app.appId);
+  if (left.length === 0) {
+    // When this is not written the secrets are deleted once more, and nothing is lost.
+    await whileHeld(home.hangarRoot, () => {
+      const apps = [...new Set([...clearedApps(home.hangarRoot), app.id])].sort();
+      return writeFileSafe(
+        home.hangarRoot,
+        CLEARED_FILE,
+        `${JSON.stringify({ v: 1, apps }, null, 2)}\n`,
+        { overwrite: true, createParents: true, mode: 0o600 },
+      ).ok;
+    });
+  }
+  return left;
+}
+
+/** Whether anything is left in Home of a removed app. Reads only. */
+export function appHasRemains(
+  hangarRoot: string,
+  byId: ReadonlyMap<string, ConnectionRecord>,
+  con: string,
+): boolean {
+  if (unclearedApps(hangarRoot, byId).some((app) => app.id === con)) return true;
+  if (pendingConversions(hangarRoot).some(({ flow }) => flow.connection === con)) return true;
+  const issued = readIssued(hangarRoot);
+  if (issued.state === "unreadable" || issued.tokens.some((t) => t.app === con)) return true;
+  const live = [...byId.values()].filter((c) => c.state !== "removed");
+  return live.some(
+    (c) => c.app === con || (c.installation !== undefined && byId.get(c.installation)?.app === con),
+  );
+}

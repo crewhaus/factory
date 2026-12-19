@@ -78,7 +78,7 @@ function startedAtHome(ctx: V1Context): void {
             `Open ${home.origin}`,
           ];
   throw new V1Error({
-    status: 409,
+    status: 412,
     code: "precondition_failed",
     reason: "other_address",
     message,
@@ -121,6 +121,7 @@ async function homeOf(ctx: V1Context): Promise<GithubCommandHome> {
         return dir === undefined ? [] : [{ id: e.id, dir }];
       }),
     homeOrigin: homeOriginOf(ctx),
+    addressIsSet: ctx.deps.baseUrl !== undefined,
     ...(github.publicUrl !== undefined ? { publicUrl: github.publicUrl } : {}),
     issuePage: github.issuePage,
   };
@@ -222,7 +223,6 @@ const status: V1Handler = async (ctx) => {
   let store: "keychain" | "file" | null = null;
   for (const app of appRecords) {
     const subject = subjectOfCon(ctx.deps.hangarRoot, app.id);
-    const host = subject?.host ?? "github.com";
     if (app.appId !== undefined && store !== "file") {
       store = (await secrets.storeOf(appSecretName(app.appId, "pem"))) ?? store;
     }
@@ -230,7 +230,7 @@ const status: V1Handler = async (ctx) => {
       connection: app.id,
       state: app.state,
       name: subject?.label ?? app.id,
-      host,
+      host: subject?.host ?? null,
       account: subject?.login ?? "",
       accountType: app.accountType ?? "personal",
       access: app.access ?? "read",
@@ -350,7 +350,7 @@ const disconnect: V1Handler = async (ctx) => {
 const linkStart: V1Handler = async (ctx) => {
   const home = await homeOf(ctx);
   const app = typeof ctx.body["app"] === "string" ? (ctx.body["app"] as string) : undefined;
-  return startsFlow(ctx, {}, () => githubCommands().linkStart(home, app));
+  return startsFlow(ctx, {}, () => githubCommands().linkStart(home, app, ctx.actor));
 };
 
 export const GITHUB_HANDLERS: Readonly<Record<string, V1Handler>> = {

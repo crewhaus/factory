@@ -121,7 +121,12 @@ async function commandsCommand(argv: readonly string[], deps: CommandsDeps): Pro
     const page = control.commands.list({ harness: dir }, { limit });
     if (args.json) return { lines: [jsonOut(page.items)], exitCode: 0 };
     if (page.items.length === 0)
-      return { lines: ["Nothing has been asked of this harness yet."], exitCode: 0 };
+      return {
+        lines: [
+          "Nothing is recorded in this harness's own history yet. Binding or unbinding a repository is recorded in Home's: crewhaus commands show <cmd_>",
+        ],
+        exitCode: 0,
+      };
     return {
       lines: [
         ...page.items.map(line),

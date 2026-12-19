@@ -106,7 +106,8 @@ function homeOf(ctx: V1Context): ConnectionHome {
         .filter((e) => e.archived === undefined)
         .map((e) => liveDirOf(e))
         .filter((d): d is string => d !== undefined),
-    registeredDirs: () => ctx.deps.registry.list().map((e) => ({ id: e.id, dir: liveDirOf(e) })),
+    // As Home lists them, there or not: what is missing is the commands' to see.
+    registeredDirs: () => ctx.deps.registry.list().map((e) => ({ id: e.id, dir: e.dir })),
     now: ctx.deps.now,
   };
 }
@@ -258,11 +259,19 @@ function onHarness(ctx: V1Context) {
 
 /**
  * A change to a harness's bindings, whose receipt is in Home's ledger: the harness can hold
- * its own, and ending its access may not wait for that.
+ * its own, and ending its access may not wait for that. Nor may it wait for the harness's
+ * folder: it is the one Home lists, there or not, and the command says what needs it.
  */
 function onBinding(ctx: V1Context) {
-  const { ledger: _own, ...h } = onHarness(ctx);
-  return { ...h, ledger: "workspace" as const, onHarness: h.dir };
+  const entry = harnessOf(ctx);
+  return {
+    entry,
+    dir: entry.dir,
+    target: `home/harness/${entry.id}`,
+    ledger: "workspace" as const,
+    onHarness: entry.dir,
+    scrubDir: entry.dir,
+  };
 }
 
 const connectionsBind: V1Handler = async (ctx) => {

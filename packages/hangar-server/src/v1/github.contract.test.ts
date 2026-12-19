@@ -3,10 +3,15 @@
  * access, and that binding again, unbinding and retiring each end the token Home issued.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
-import { controlPaths, foldStates } from "@crewhaus/control-records";
+import {
+  changeConnections,
+  controlPaths,
+  foldStates,
+  readHomeInstallationBindings,
+} from "@crewhaus/control-records";
 import { workspaceCommandsLedger } from "@crewhaus/control-service";
 import { connectionsById } from "@crewhaus/github-app";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
@@ -144,6 +149,101 @@ describe("a harness bound through a GitHub App", () => {
         scope: "propose",
       });
       expect(bound.body["receipt"]).toMatchObject({ state: "succeeded" });
+    },
+    SLOW,
+  );
+
+  const unbind = () =>
+    home.call("DELETE", `/api/v1/harnesses/${h.id}/connections/app`, {
+      headers: { [IDEMPOTENCY_HEADER]: `github-${++keys}` },
+    });
+  const bindAt = (scope: string) =>
+    post(`/api/v1/harnesses/${h.id}/connections`, {
+      name: "app",
+      connection: seeded.repo.con,
+      scope,
+    });
+  const bindingOf = () => {
+    const read = readHomeInstallationBindings(home.t.hangarRoot);
+    return read.state === "present" ? read.bindings[h.id]?.["app"] : undefined;
+  };
+  for (const [what, hide] of [
+    ["spec file", () => join(h.dir, "crewhaus.yaml")],
+    ["folder", () => h.dir],
+  ] as const) {
+    test(
+      `a harness whose ${what} is gone is narrowed and unbound all the same`,
+      async () => {
+        const token = await refresh();
+        const path = hide();
+        renameSync(path, `${path}-away`);
+        try {
+          const narrowed = await bindAt("read");
+          expect(narrowed.body["receipt"]).toMatchObject({ state: "succeeded" });
+          expect(bindingOf()).toMatchObject({ scope: "read" });
+          expect(fake.revokedTokens()).toContain(token);
+          const unbound = await unbind();
+          expect(unbound.body["receipt"]).toMatchObject({ state: "succeeded" });
+          expect(bindingOf()).toBeUndefined();
+          expect(JSON.stringify(unbound.body).includes("own file could not follow")).toBe(
+            what === "folder",
+          );
+          // Giving access needs the folder, and makes none.
+          if (what === "folder") {
+            const bound = await bindAt("read");
+            expect(bound.status).toBe(409);
+            expect(bound.body["error"]).toMatchObject({ reason: "harness_missing" });
+            expect(existsSync(h.dir)).toBe(false);
+          }
+        } finally {
+          renameSync(`${path}-away`, path);
+        }
+        if (what === "folder") await unbind();
+        expect((await bindAt("propose")).body["receipt"]).toMatchObject({ state: "succeeded" });
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "whoever may read the harness may read the receipt of a change to its bindings, and no one else",
+    async () => {
+      const bound = await bindAt("propose");
+      const { id } = bound.body["receipt"] as { id: string };
+      const other = await home.harness("another-one");
+      const reader = await home.member("Rae", "viewer", { scope: `harness:${h.id}` });
+      const stranger = await home.member("Sol", "viewer", { scope: `harness:${other.id}` });
+      const read = (secret: string) => home.call("GET", `/api/v1/refs/home/cmd/${id}`, { secret });
+      expect((await read(reader.secret)).status).toBe(200);
+      expect((await read(stranger.secret)).status).toBe(404);
+      // A receipt on a connection is Home's own, whoever asks.
+      const synced = await post(`/api/v1/connections/github/installations/${seeded.app.con}/sync`);
+      const own = (synced.body["receipt"] as { id: string } | undefined)?.id;
+      if (own === undefined) throw new Error(JSON.stringify(synced.body));
+      const asked = await home.call("GET", `/api/v1/refs/home/cmd/${own}`, {
+        secret: reader.secret,
+      });
+      expect(asked.status).toBe(404);
+    },
+    SLOW,
+  );
+
+  test(
+    "an app whose server Home cannot read is shown with none",
+    async () => {
+      const hosts = async () => {
+        const status = await home.call("GET", "/api/v1/connections/github");
+        return (status.body["apps"] as { host: unknown }[]).map((a) => a.host);
+      };
+      expect(await hosts()).toEqual(["github.com"]);
+      const put = (host?: string) =>
+        changeConnections(home.t.hangarRoot, (held) => {
+          const { host: _host, ...rest } = held.subjects.get(seeded.app.con) ?? { label: "x" };
+          held.name(seeded.app.con, { ...rest, ...(host !== undefined ? { host } : {}) });
+        });
+      await put();
+      expect(await hosts()).toEqual([null]);
+      await put("github.com");
     },
     SLOW,
   );

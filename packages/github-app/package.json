@@ -17,6 +17,7 @@
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/secrets-manager": "workspace:*",
+    "@crewhaus/spec-patch": "workspace:*",
     "@crewhaus/tool-codehost": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*"
   },

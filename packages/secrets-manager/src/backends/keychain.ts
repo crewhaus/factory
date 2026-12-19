@@ -12,10 +12,12 @@
  * through it, else in a file per secret under `<hangarRoot>/secrets/` (directory 0700,
  * files 0600). The probe writes to the keychain, so it runs before the first secret is
  * stored and never for a read or a removal. `storeOf` says where a secret is, so a view can
- * say the weaker one plainly.
+ * say the weaker one plainly. An empty file per name under `<hangarRoot>/secrets/.keychain/`
+ * says the keychain was given that name, so a keychain that refuses a delete is taken for one
+ * that still holds the secret only where it can.
  */
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   type SecretValue,
@@ -144,16 +146,25 @@ export type HomeSecrets = Secrets & {
  * file that is there holds the newest value, and it is read first.
  *
  * Deleting a secret deletes it from both places. The keychain is always asked, whether or
- * not it takes new secrets now, and a delete it does not answer is an error: it may still
- * hold the secret.
+ * not it takes new secrets now. A delete it refuses is an error when it was given that name
+ * before, because it may still hold the secret; a name it was never given is in no keychain.
  */
 export async function createHomeSecrets(
   hangarRoot: string,
   opts: { readonly keychain?: KeychainPort } = {},
 ): Promise<HomeSecrets> {
   const files = createFileBackend({ rootDir: join(hangarRoot, "secrets") });
+  const given = keychainNames(join(hangarRoot, "secrets", ".keychain"));
   if (opts.keychain === undefined) {
-    return Object.assign(createSecrets({ backend: files }), {
+    const only: SecretsBackend = {
+      ...files,
+      async delete(name) {
+        const gone = await files.delete?.(name);
+        if (given.has(name)) throw mayStillHold();
+        return gone === true;
+      },
+    };
+    return Object.assign(createSecrets({ backend: only }), {
       storeOf: async (name: string) => ((await holds(files, name)) ? ("file" as const) : undefined),
     });
   }
@@ -180,6 +191,8 @@ export async function createHomeSecrets(
     },
     async rotate(name, rotateOpts) {
       if (!(await usable())) return files.rotate(name, rotateOpts);
+      // Before the value, so no value is in the keychain without it.
+      given.add(name);
       const value = await keychain.rotate(name, rotateOpts);
       await files.delete?.(name);
       return value;
@@ -191,11 +204,10 @@ export async function createHomeSecrets(
       ]);
       if (filed.status === "rejected") throw filed.reason;
       if (kept.status === "rejected") {
-        throw new SecretsError(
-          "the keychain did not answer, so a copy it holds may still be there",
-          kept.reason,
-        );
+        if (given.has(name)) throw mayStillHold(kept.reason);
+        return filed.value === true;
       }
+      given.remove(name);
       return filed.value === true || kept.value === true;
     },
   };
@@ -207,6 +219,42 @@ export async function createHomeSecrets(
           ? ("keychain" as const)
           : undefined,
   });
+}
+
+const mayStillHold = (cause?: unknown): SecretsError =>
+  new SecretsError("the keychain did not answer, so a copy it holds may still be there", cause);
+
+/** The names the keychain was given and did not confirm deleting: one empty 0600 file each. */
+function keychainNames(dir: string) {
+  return {
+    add(name: string): void {
+      if (!NAME_RE.test(name)) throw new SecretsError("invalid secret name");
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileSync(join(dir, name), "", { mode: 0o600, flag: "wx" });
+      } catch (err) {
+        if ((err as { code?: unknown } | null)?.code === "EEXIST") return;
+        throw new SecretsError("the keychain's list of names cannot be written", err);
+      }
+    },
+    /** Whether the keychain may hold `name`; one that cannot be looked up may. */
+    has(name: string): boolean {
+      try {
+        lstatSync(join(dir, name));
+        return true;
+      } catch (err) {
+        const code = (err as { code?: unknown } | null)?.code;
+        return code !== "ENOENT" && code !== "ENOTDIR";
+      }
+    },
+    remove(name: string): void {
+      try {
+        rmSync(join(dir, name), { force: true });
+      } catch {
+        // The name stays listed: the next delete asks the keychain again.
+      }
+    },
+  };
 }
 
 async function holds(backend: SecretsBackend, name: string): Promise<boolean> {

@@ -194,7 +194,8 @@ export type GithubAppView = {
   readonly connection: string;
   readonly state: string;
   readonly name: string;
-  readonly host: string;
+  /** The GitHub server it is on; null when Home cannot read which. */
+  readonly host: string | null;
   readonly account: string;
   readonly accountType: GithubAccount;
   readonly access: GithubAccess;

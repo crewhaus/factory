@@ -1,7 +1,8 @@
 /**
  * Command receipts through the API: one receipt, wherever it is kept, and a harness's
  * receipts, newest first, a page at a time over its command ledger. A receipt in Home's
- * own ledger is shown to its own actor and to the owner.
+ * own ledger is shown to its own actor and to the owner, and one for a change to a harness
+ * also to whoever may read that harness; the list does not hold those.
  */
 import type { V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -53,7 +54,11 @@ const list: V1Handler = async (ctx) => {
             },
           }
         : {}),
-      ...emptyOf(page.items, "no-data", "Nothing has been asked of this harness yet."),
+      ...emptyOf(
+        page.items,
+        "no-data",
+        "Nothing is recorded in this harness's own history yet. Binding or unbinding a repository is recorded in Home's.",
+      ),
     },
     scrubDir: dir,
   };

@@ -6,10 +6,16 @@ import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
 import {
   appendConnection,
   connectionSubjectDigest,
+  readSubjects,
   writeSubjects,
 } from "@crewhaus/control-records";
 import { createHomeSecrets } from "@crewhaus/secrets-manager";
-import { type GithubCommandHome, type GithubPage, githubCommands } from "./areas/integrations";
+import {
+  type GithubCommandHome,
+  type GithubPage,
+  INTEGRATIONS_RUNTIME,
+  githubCommands,
+} from "./areas/integrations";
 import { syncEffects, unfinishedLines } from "./areas/lease-effects";
 
 const made: string[] = [];
@@ -79,6 +85,62 @@ describe("the GitHub commands, refused before a receipt", () => {
     expect(!install.ok && install.refusal.reason).toBe("subject_unreadable");
   });
 
+  test("a disconnect is run again while something of the app is left, and only then is it done", async () => {
+    const { h, con } = await home();
+    const asked = { target: `home/connection/${con}`, id: mintId("cmd") } as CommandReceipt;
+    const seen = () =>
+      INTEGRATIONS_RUNTIME.reconcilers?.["github.disconnect"]?.(asked, {
+        hangarRoot: h.hangarRoot,
+      } as never);
+    expect(seen()).toBe("unknown");
+    await h.secrets.rotate("github-app.42.pem", { newValue: "the app's key" });
+    let locked = true;
+    const store = {
+      ...h.secrets,
+      delete: (name: string) =>
+        locked ? Promise.reject(new Error("the store is locked")) : h.secrets.delete(name),
+    };
+    const run = async (typed: string) => {
+      const plan = githubCommands().disconnect({ ...h, secrets: store }, con, typed);
+      if (!plan.ok) throw new Error(plan.refusal.message);
+      return plan.effect(asked);
+    };
+    const first = await run("CrewHaus for acme");
+    expect(first.settle.state).toBe("succeeded");
+    expect(unfinishedLines(first.settle.effects)).toEqual([
+      `Home's secret store did not delete the app's key, webhook secret, client secret. Home tries again while it runs. To try now: crewhaus github disconnect ${con} --confirm ${con}`,
+    ]);
+    // Its record is gone, and its key is not: that is not done.
+    expect(seen()).toBe("unknown");
+    const named = githubCommands().disconnect(h, con, "CrewHaus for acme");
+    expect(!named.ok && named.refusal.message).toContain(`Type its id, ${con}, to finish`);
+    const refusedKey = await githubCommands().replaceKey(h, con, "a key");
+    expect(!refusedKey.ok && refusedKey.refusal.code).toBe("not_found");
+    locked = false;
+    const again = await run(con);
+    expect(unfinishedLines(again.settle.effects)).toEqual([]);
+    expect(seen()).toBe("done");
+    const over = githubCommands().disconnect(h, con, con);
+    expect(!over.ok && over.refusal.message).toBe("No GitHub App has that id.");
+  });
+
+  test("a flow refused at another address names Home's other address only where Home may be opened there", async () => {
+    for (const addressIsSet of [false, true]) {
+      const { h, con } = await home({ issuePage: () => "/oauth/github/go/x", addressIsSet });
+      const read = readSubjects(h.hangarRoot);
+      if (read.state !== "present") throw new Error("no subjects");
+      const subject = { ...read.subjects[con], label: "x", homeOrigin: "http://localhost:7777" };
+      await writeSubjects(h.hangarRoot, { con, subject }, read.rev);
+      const plan = await githubCommands().installStart(h, con);
+      if (plan.ok) throw new Error("not refused");
+      expect(plan.refusal.reason).toBe("other_address");
+      expect(plan.refusal.message.includes("Open Home there to do this")).toBe(!addressIsSet);
+      expect(plan.refusal.message).toContain(
+        "change http://localhost:7777 to http://127.0.0.1:7777 in",
+      );
+    }
+  });
+
   test("a sync's effects say what GitHub lists beyond what Home reads, and each token still valid, whether or not it failed", () => {
     const until = "2026-12-09T13:00:00.000Z";
     const answer = {
@@ -141,8 +203,17 @@ describe("the GitHub commands, refused before a receipt", () => {
 
   test("linking an account needs the app's client secret in Home's store", async () => {
     const { h } = await home({ issuePage: () => "/oauth/github/go/x" });
-    const plan = await githubCommands().linkStart(h, undefined);
+    const plan = await githubCommands().linkStart(h, undefined, mintId("prn"));
     expect(!plan.ok && plan.refusal.reason).toBe("secret_missing");
+    // A link is a member's: with nobody signed in, nothing is started.
+    for (const nobody of [undefined, "local:#0"]) {
+      const unsigned = await githubCommands().linkStart(h, undefined, nobody);
+      expect(!unsigned.ok && unsigned.refusal).toMatchObject({
+        code: "precondition_failed",
+        reason: "sign_in_off",
+        message: expect.stringContaining("this Home has sign-in turned off"),
+      });
+    }
   });
 
   test("a flow starts only where Home serves its pages, and answers its page's path alone", async () => {
@@ -151,7 +222,7 @@ describe("the GitHub commands, refused before a receipt", () => {
     const prn = mintId("prn");
     for (const plan of [
       await commands.installStart(without.h, without.con),
-      await commands.linkStart(without.h, undefined),
+      await commands.linkStart(without.h, undefined, prn),
     ]) {
       expect(!plan.ok && plan.refusal.reason).toBe("not_served");
     }

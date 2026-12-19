@@ -60,6 +60,18 @@ describe("crewhaus commands", () => {
     expect(JSON.parse(shown.lines.join("\n")).kind).toBe("controls.pause");
   });
 
+  test("an empty history says where changes to a harness's repositories are", async () => {
+    const control = directControl({ env });
+    const out = await runCommandsCommand(["list", "--harness", dir], {
+      env,
+      control: () => control,
+    });
+    expect(out.exitCode).toBe(0);
+    expect(out.lines).toEqual([
+      "Nothing is recorded in this harness's own history yet. Binding or unbinding a repository is recorded in Home's: crewhaus commands show <cmd_>",
+    ]);
+  });
+
   test("a missing harness, a bad id and an unknown command each say so", async () => {
     const control = directControl({ env });
     expect((await runCommandsCommand(["list"], { env, control: () => control })).exitCode).toBe(55);

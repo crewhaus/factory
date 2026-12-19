@@ -226,7 +226,7 @@ describe("connecting GitHub from a browser", () => {
           body: APP_BODY,
           headers: { ...key(), origin },
         });
-        expect(`${origin} ${refused.status}`).toBe(`${origin} 409`);
+        expect(`${origin} ${refused.status}`).toBe(`${origin} 412`);
         expect(refused.headers.get("set-cookie")).toBeNull();
         return (refused.body["error"] as Record<string, unknown>)["message"] as string;
       };
@@ -279,6 +279,8 @@ describe("connecting GitHub from a browser", () => {
         await create("acme", "CrewHaus for everyone at acme inc"),
         // The organization's own name is part of the address.
         await create(`acme-${"x".repeat(30)}`),
+        // One that reads as a credential is covered wherever Home answers it.
+        await create(["sk", "widgets-and-gadgets"].join("-")),
       ]) {
         expect(unshown.url).toBeNull();
         expect(unshown.next).toStartWith("Remove the app on GitHub too: ");
@@ -333,6 +335,17 @@ describe("a Home with sign-in turned off", () => {
           ...receiptsOf(t.hangarRoot).map((r) => r["actor"] as string),
         ]);
         expect([...owners]).toEqual([expect.stringMatching(/^local:#/)]);
+        // An account is linked to someone who signs in: here nobody does, and nothing starts.
+        const receipts = receiptsOf(t.hangarRoot).length;
+        const link = await t.fetchRaw(LINK, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...key() },
+          body: "{}",
+        });
+        expect(link.status).toBe(412);
+        expect(await link.text()).toContain("this Home has sign-in turned off");
+        expect(link.headers.get("set-cookie")).toBeNull();
+        expect(receiptsOf(t.hangarRoot)).toHaveLength(receipts);
       } finally {
         await t.stop();
         await fake.stop();
@@ -376,7 +389,7 @@ describe("a Home whose own address is another one", () => {
             body,
             headers: { ...key(), ...headers },
           });
-          expect(`${path} ${refused.status}`).toBe(`${path} 409`);
+          expect(`${path} ${refused.status}`).toBe(`${path} 412`);
           const error = refused.body["error"] as Record<string, unknown>;
           expect(error["code"]).toBe("precondition_failed");
           expect(error["message"]).toContain(`https://${OWN}`);
@@ -388,7 +401,7 @@ describe("a Home whose own address is another one", () => {
         body: APP_BODY,
         headers: { ...key(), origin: `https://${OWN}` },
       });
-      expect(proxied.status).toBe(409);
+      expect(proxied.status).toBe(412);
       const says = (proxied.body["error"] as Record<string, unknown>)["message"];
       expect(says).toContain("Have the proxy pass on the Host it was asked for");
       expect(says).not.toContain("Open Home there");

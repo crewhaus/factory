@@ -25,7 +25,7 @@ import {
 import { fakeGitHub } from "service-fakes";
 import { connectionsById, disconnectApp } from "./home";
 import { readIssued } from "./issued";
-import { endLeases, hasLeaseWork, leasePermissions, refreshLeases } from "./leases";
+import { NO_HOST, endLeases, hasLeaseWork, leasePermissions, refreshLeases } from "./leases";
 import {
   HARNESS_ID,
   MINT,
@@ -564,6 +564,34 @@ describe("Home's record decides which tokens end, where and when", () => {
         expect(answer.failed).toHaveLength(1);
         expect(fake.issuedTokens()).toHaveLength(1);
         expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+      }),
+    );
+  }
+
+  for (const [what, spoil] of [
+    ["the names cannot be read", () => "{"],
+    [
+      "the app's name holds no server",
+      (text: string, home: TestHome) => {
+        const body = JSON.parse(text);
+        Reflect.deleteProperty(body.subjects[home.app.con], "host");
+        return JSON.stringify(body);
+      },
+    ],
+  ] as const) {
+    slow(`where ${what} nothing is minted, no server is guessed, and no token ends`, () =>
+      on({}, async (home, fake) => {
+        await refresh(home);
+        const names = join(home.hangarRoot, "connections", "subjects.json");
+        writeFileSync(names, spoil(readFileSync(names, "utf8"), home));
+        const asked = fake.requests().length;
+        const answer = await refresh(home, true);
+        expect(answer).toMatchObject({ minted: 0, fresh: 0 });
+        expect(answer.failed).toHaveLength(1);
+        if (what !== "the names cannot be read") expect(answer.failed[0]?.why).toBe(NO_HOST);
+        expect(answer.left).toHaveLength(1);
+        expect(fake.requests()).toHaveLength(asked);
+        expect(fake.revokedTokens()).toEqual([]);
       }),
     );
   }

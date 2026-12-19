@@ -7,6 +7,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -24,12 +25,19 @@ import {
   connectionSubjectDigest,
   controlPaths,
   foldConnections,
+  foldStates,
   readConnectionBindings,
   readHomeInstallationBindings,
   writeConnectionBindings,
   writeHarnessIdentity,
 } from "@crewhaus/control-records";
-import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
+import {
+  AREA_RUNTIMES,
+  type ControlService,
+  commandsLedgerOf,
+  wireControl,
+  workspaceCommandsLedger,
+} from "@crewhaus/control-service";
 import { refreshLeases } from "@crewhaus/github-app";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { readLease } from "@crewhaus/tool-codehost/credentials";
@@ -95,6 +103,8 @@ function world() {
     harness,
     hangarRoot,
     env,
+    /** In the Home's own folder, with GitHub reached as `github` says. */
+    deps: (github: RepoDeps["github"]): RepoDeps => ({ ...deps({}, hangarRoot), github }),
     repo: (argv: readonly string[], extra: Record<string, string> = {}) =>
       runRepoCommand(argv, deps(extra)),
     /** In `cwd`, with GitHub reached as `github` says. */
@@ -271,6 +281,103 @@ describe("crewhaus repo", () => {
       removeRoots();
     }
   }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  for (const [what, hide] of [
+    ["spec file", (dir: string) => join(dir, "crewhaus.yaml")],
+    ["folder", (dir: string) => dir],
+  ] as const) {
+    test(`a harness whose ${what} is gone is narrowed and unbound all the same, by its id or its folder`, async () => {
+      const w = world();
+      const fake = fakeGitHub();
+      try {
+        const seeded = await seedHome(fake, {
+          at: { hangarRoot: w.hangarRoot, harnessDir: w.harness, harness: HRN },
+        });
+        openHangarRegistry({ env: w.env }).upsert({ dir: w.harness });
+        await refreshLeases({ ...seeded, harnesses: [{ id: HRN, dir: w.harness }] });
+        rmSync(hide(w.harness), { recursive: true });
+        const at = (ref: string, argv: readonly string[]) =>
+          runRepoCommand([...argv, "--harness", ref], w.deps(seeded.ports));
+        const narrowed = await at(HRN, ["bind", "app", seeded.repo.con, "--scope", "read"]);
+        expect([narrowed.exitCode, narrowed.lines[0]]).toEqual([
+          0,
+          `Bound app to ${seeded.repo.con}`,
+        ]);
+        expect(readHomeInstallationBindings(w.hangarRoot)).toMatchObject({
+          bindings: { [HRN]: { app: { scope: "read" } } },
+        });
+        expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+        const unbound = await at(w.harness, ["unbind", "app"]);
+        expect([unbound.exitCode, unbound.lines[0]]).toEqual([0, "Unbound app"]);
+        expect(readHomeInstallationBindings(w.hangarRoot)).toMatchObject({ bindings: {} });
+        expect(existsSync(w.harness)).toBe(what !== "folder");
+        if (what === "folder") {
+          expect(unbound.lines[1]).toContain("the harness's own file could not follow");
+          const bound = await at(HRN, ["bind", "app", seeded.repo.con]);
+          expect(bound.exitCode).toBe(EXIT_FOR_ERROR.conflict);
+          expect(bound.lines[0]).toContain("This harness's folder is missing");
+        }
+        // Reading its repository is work in the folder, so it still needs a harness there.
+        await expect(at(HRN, ["sync", "app"])).rejects.toThrow("is not a harness");
+      } finally {
+        await fake.stop();
+        removeRoots();
+      }
+    }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+  }
+
+  test("an unbind that could not change Home's record says it is not done, and what stays valid", async () => {
+    const w = world();
+    const fake = fakeGitHub();
+    try {
+      const seeded = await seedHome(fake, {
+        at: { hangarRoot: w.hangarRoot, harnessDir: w.harness, harness: HRN },
+      });
+      openHangarRegistry({ env: w.env }).upsert({ dir: w.harness });
+      await refreshLeases({ ...seeded, harnesses: [{ id: HRN, dir: w.harness }] });
+      writeFileSync(join(w.hangarRoot, "connections", "installation-bindings.json"), "{");
+      const { home } = interrupting(seeded, {
+        match: REVOKE,
+        answer: () => new Response(null, { status: 503 }),
+      });
+      const out = await w.repoIn(w.harness, ["unbind", "app"], home.ports);
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
+      expect(out.lines[0]).toBe(
+        "repo unbind: not done: Home's record of app could not be changed.",
+      );
+      expect(out.lines).toContain(
+        `  GitHub did not confirm that app's token is over. It is valid until ${timeOf(fake.issuedTokens()[0])}.`,
+      );
+      expect(out.lines.at(-1)).toMatch(/^ {2}receipt cmd_/);
+    } finally {
+      await fake.stop();
+      removeRoots();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("what a copy changes is in its own history, and what the listed harness changes is in Home's", async () => {
+    const w = world();
+    openHangarRegistry({ env: w.env }).upsert({ dir: w.harness });
+    const copy = tmp("repo-cmd-copy-");
+    cpSync(w.harness, copy, { recursive: true });
+    const notes = tmp("repo-cmd-notes-");
+    const folder = conOf((await w.repo(["add", notes])).lines);
+    const kinds = (ledger: ReturnType<typeof workspaceCommandsLedger>) => {
+      const fold = foldStates(ledger);
+      if (!fold.ok) throw new Error(fold.reason);
+      return [...fold.objects.values()]
+        .map((o) => String(o.record["kind"]))
+        .filter((kind) => kind !== "connections.repositories.add");
+    };
+    for (const dir of [copy, w.harness]) {
+      expect((await w.repoIn(dir, ["bind", "notes", folder])).exitCode).toBe(0);
+      expect((await w.repoIn(dir, ["unbind", "notes"])).exitCode).toBe(0);
+    }
+    const changes = ["connections.bind", "connections.unbind"];
+    expect(kinds(commandsLedgerOf(copy))).toEqual(changes);
+    expect(kinds(workspaceCommandsLedger(w.hangarRoot))).toEqual(changes);
+    expect(kinds(commandsLedgerOf(w.harness))).toEqual([]);
+  });
 
   test("an unbind GitHub did not confirm says so, and until when the token is valid", async () => {
     const w = world();

@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
@@ -15,8 +15,8 @@ import { fakeGitHub } from "service-fakes";
 import { LIST_LIMIT, convertManifest } from "./api";
 import { noteFlow, startFlow, sweepFlows, takeFlow } from "./flows";
 import {
-  NO_HOST,
   appNameFor,
+  clearRemovedApps,
   completeConversion,
   connectionsById,
   createAppRecord,
@@ -35,8 +35,9 @@ import {
   wayBackOf,
   whatIsNew,
 } from "./home";
-import { refreshLeases } from "./leases";
+import { NO_HOST, refreshLeases } from "./leases";
 import { PRESETS, buildManifest } from "./manifest";
+import { appHasRemains, unclearedApps } from "./remains";
 import { configuredOf, storeAppSecrets } from "./secrets";
 import {
   HARNESS_ID,
@@ -359,6 +360,81 @@ describe("Home's records follow GitHub, once", () => {
     }),
   );
 
+  slow(
+    "what a disconnect left is ended by running it again, and its secrets by the sweep too",
+    () =>
+      on(async (home, fake) => {
+        const { con, appId } = home.app;
+        const left = () => unclearedApps(home.hangarRoot, records(home)).map((app) => app.id);
+        for (const finish of ["again", "sweep"] as const) {
+          if (finish === "sweep") rmSync(file(home, "github-cleared.json"));
+          else await refresh(home);
+          await storeAppSecrets(home.secrets, appId, {
+            pem: "p",
+            webhook: "w",
+            clientId: "c",
+            clientSecret: "s",
+          });
+          if (finish === "again") {
+            // Stopped once its record was removed, before anything else.
+            const record = records(home).get(con);
+            if (record === undefined) throw new Error("not recorded");
+            await appendConnection(
+              home.hangarRoot,
+              connectionLineFrom(record, {
+                event: "removed",
+                state: "removed",
+                at: new Date().toISOString(),
+              }),
+            );
+            expect(left()).toEqual([con]);
+            const done = await disconnectApp(home, con, folders(home));
+            expect(done).toMatchObject({ ok: true, onGithub: true });
+            expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+            expect([...records(home).values()].every((c) => c.state === "removed")).toBe(true);
+          } else {
+            const locked = {
+              ...home.secrets,
+              delete: () => Promise.reject(new Error("the store is locked")),
+            };
+            expect(await clearRemovedApps({ ...home, secrets: locked })).toEqual([
+              {
+                connection: con,
+                why: "Home's secret store did not delete the app's key, webhook secret, client secret.",
+              },
+            ]);
+            expect(left()).toEqual([con]);
+            expect(await clearRemovedApps(home)).toEqual([]);
+          }
+          expect(await configuredOf(home.secrets, appId)).toEqual(NONE);
+          expect(left()).toEqual([]);
+        }
+        // Nothing is left: there is no app to disconnect, and no secret to ask the store about.
+        expect(appHasRemains(home.hangarRoot, records(home), con)).toBe(false);
+        expect((await disconnectApp(home, con, folders(home))).ok).toBe(false);
+        const unopened = { ...home, secrets: new Proxy(home.secrets, { get: () => undefined }) };
+        expect(await clearRemovedApps(unopened)).toEqual([]);
+        // A list that cannot be read confirms nothing.
+        writeFileSync(file(home, "github-cleared.json"), "{");
+        expect(left()).toEqual([con]);
+      }),
+  );
+
+  slow("an app's secrets are deleted before GitHub is asked to end its tokens", () =>
+    on(async (seeded) => {
+      await refresh(seeded);
+      const during: unknown[] = [];
+      const { home } = interrupting(seeded, {
+        match: REVOKE,
+        after: async () => {
+          during.push(await configuredOf(seeded.secrets, seeded.app.appId));
+        },
+      });
+      await disconnectApp(home, home.app.con, folders(home));
+      expect(during).toEqual([NONE]);
+    }),
+  );
+
   /** An app still `creating` whose conversion stored its secrets and got no further. */
   async function halfConverted(home: TestHome, id: number): Promise<string> {
     const made = await createAppRecord(home, {
@@ -598,6 +674,83 @@ describe("Home's records follow GitHub, once", () => {
       }),
   );
 
+  slow("a cut list of installations takes none for uninstalled, and the sync says so", () =>
+    on(async (seeded, fake) => {
+      await syncApp(seeded, seeded.app.con);
+      // Every page is full of other accounts, whichever page is asked for.
+      const full = (per: number) =>
+        Array.from({ length: per }, (_, i) => ({
+          id: 900_000 + i,
+          account: { id: 7, login: "acme-other" },
+          repository_selection: "selected",
+          permissions: {},
+          suspended_at: "2026-12-01T00:00:00Z",
+        }));
+      const cut = {
+        ...seeded,
+        ports: {
+          ...seeded.ports,
+          fetch: async (input: string, init: RequestInit): Promise<Response> => {
+            const url = new URL(input);
+            if (url.pathname !== "/app/installations") return fetch(input, init);
+            return Response.json(full(Number(url.searchParams.get("per_page"))));
+          },
+        },
+      } as TestHome;
+      const answer = await syncApp(cut, cut.app.con);
+      expect(answer.cut).toContain(
+        `GitHub lists more than ${LIST_LIMIT} installations of this app, and Home reads the first ${LIST_LIMIT}. None is taken for uninstalled.`,
+      );
+      expect(records(cut).get(cut.installation.con)?.state).toBe("connected");
+      // A whole list that leaves it out does.
+      fake.uninstall(seeded.installation.id);
+      expect((await syncApp(seeded, seeded.app.con)).cut).toBeUndefined();
+      expect(records(seeded).get(seeded.installation.con)?.state).toBe("removed");
+    }),
+  );
+
+  slow(
+    "an installation whose repositories GitHub did not list is named in the sync's problem",
+    () =>
+      on(async (seeded, fake) => {
+        fake.install(seeded.app.appId, { account: "acme-two", repos: ["acme-two/tools"] });
+        const { home, stop } = interrupting(seeded, {
+          match: (_method, path) => path === "/installation/repositories",
+          answer: () => new Response(null, { status: 503 }),
+        });
+        const asked = await seen(home);
+        expect([...asked.unread.values()]).toEqual([
+          expect.stringMatching(
+            /^GitHub did not list the repositories of acme: .+ Run the sync again\.$/,
+          ),
+          expect.stringMatching(/^GitHub did not list the repositories of acme-two: /),
+        ]);
+        expect(whatIsNew(home, asked).problem).toContain("the repositories of acme:");
+        const answer = await recordApp(home, asked);
+        expect(answer.problem).toContain("the repositories of acme-two:");
+        // What is recorded of them stays, and the next sync reads them.
+        expect(records(home).get(home.repo.con)?.state).toBe("pending");
+        stop();
+        expect((await syncApp(home, home.app.con)).problem).toBeUndefined();
+      }),
+  );
+
+  slow("an app whose name Home lost is completed with no server, and none is guessed", () =>
+    on(async (home) => {
+      const con = await halfConverted(home, 8181);
+      const read = readSubjects(home.hangarRoot);
+      if (read.state !== "present") throw new Error("no subjects");
+      const { [con]: _lost, ...subjects } = read.subjects;
+      writeFileSync(
+        file(home, "subjects.json"),
+        JSON.stringify({ v: 1, rev: read.rev + 1, subjects }),
+      );
+      expect(await completeConversion(home, con, { id: 8181, slug: "x" })).toEqual({ ok: true });
+      expect(records(home).get(con)?.state).toBe("connected");
+      expect(subjectOfCon(home.hangarRoot, con)).toEqual({ label: "CrewHaus Home", slug: "x" });
+    }),
+  );
+
   slow("only the permissions Home knows are recorded, so one GitHub adds holds nothing up", () =>
     on(async (seeded) => {
       const home = listing(seeded, "/app/installations", (page) =>
@@ -739,6 +892,10 @@ describe("where GitHub sends people back to from an app", () => {
     );
     expect(settingsPageOf(org, { ...at, slug: `${longest}s` })).toBeUndefined();
     expect(settingsPageOf(org, { ...at, login: `a${longest}`, slug: "x" })).toBeUndefined();
+    // One that reads as a credential is covered, so no address is built from it.
+    const reads = ["sk", "widgets-and-gadgets"].join("-");
+    expect(settingsPageOf(org, { ...at, login: reads, slug: "x" })).toBeUndefined();
+    expect(appNameFor(reads)).toBe("CrewHaus Home");
     // Nothing is guessed for a server, a slug or an organization Home does not know.
     expect(settingsPageOf({ accountType: "personal" }, { label: "x", slug: "x" })).toBeUndefined();
     expect(settingsPageOf(org, { label: "x", host: "github.com", slug: "x" })).toBeUndefined();

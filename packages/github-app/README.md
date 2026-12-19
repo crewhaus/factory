@@ -47,7 +47,9 @@ none), and gives a harness a token for one repository that lasts at most an hour
   flow is over with nothing created, for `endUncreatedApp`; `settleConversions` finishes an app whose key was
   stored and whose record was not, or deletes that key when the app is gone; `disconnectApp`
   removes the records, ends every token under them and deletes the app's secrets, naming any
-  secret the store kept. The name Home proposes is at most `APP_NAME_MAX` characters, and
+  secret the store kept. It can be run again by the app's id until nothing is left, and
+  `clearRemovedApps` (the sweep's) deletes what a removed app still has in the store;
+  `connections/github-cleared.json` lists the apps the store confirmed. The name Home proposes is at most `APP_NAME_MAX` characters, and
   `settingsPageOf` is the app's settings page, or nothing when the address cannot be shown whole.
 
 Every request goes to the GitHub server the owner connected, through

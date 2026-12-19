@@ -36,6 +36,7 @@ import {
   NO_HOST,
   type SyncAnswer,
   clearFlowCookie,
+  clearRemovedApps,
   completeConversion,
   connectionsById,
   convertManifest,
@@ -68,6 +69,7 @@ import {
   sweepFlows,
   syncApp,
   takeFlow,
+  unclearedApps,
   uncreatedApps,
   verifyGithubSignature,
   whatIsNew,
@@ -381,10 +383,13 @@ async function appCreated(
     }
   } catch {
     const left = await deleteAppSecrets(home.secrets, app.id);
-    return ended(
+    const answer = await ended(
       "Home could not store the app's key",
       `${left.length > 0 ? `${secretsLeftWords(left)} ` : ""}Delete the app on GitHub, then open Home and start again.`,
     );
+    // What the store kept goes on the flow, so Home's sweep deletes it.
+    if (left.length > 0) noteFlow(home.hangarRoot, digest, { ...flow, converted });
+    return answer;
   }
   const completed = await completeConversion(home, con, converted, cmd);
   if (!completed.ok) {
@@ -637,7 +642,8 @@ export function githubLeaseSweep(serving: GithubServing): Sweep<HomePorts> {
 /**
  * What GitHub does not tell Home by webhook, found by asking: a conversion whose key was
  * stored but whose app record was not completed is completed, or its secrets deleted when
- * the app was disconnected meanwhile; an app that was never created is removed once its flow
+ * the app was disconnected meanwhile; the secrets of a removed app are deleted until the
+ * store confirms it; an app that was never created is removed once its flow
  * is over; an app that receives no webhooks, or has an installation waiting for an owner's
  * approval, is synced. Each change to Home's records is a command of the scheduler's; an
  * answer from GitHub that changes nothing writes no receipt.
@@ -704,8 +710,9 @@ export function githubInstallationsSweep(serving: GithubServing): Sweep<HomePort
             )),
       );
       const uncreated = uncreatedApps(serving.hangarRoot, ctx.now);
+      const uncleared = unclearedApps(serving.hangarRoot, byId);
       // Home's secret store is opened only when there is something to do.
-      if (uncreated.length === 0 && pending.length === 0 && polled.length === 0) return;
+      if ([uncreated, uncleared, pending, polled].every((some) => some.length === 0)) return;
       const home = await githubHomeOf(serving);
       for (const con of uncreated) {
         const done = await command("github.disconnect", con, (cmd) =>
@@ -716,7 +723,11 @@ export function githubInstallationsSweep(serving: GithubServing): Sweep<HomePort
       const unsettled = await settleConversions(home, (con, complete) =>
         command("github.callback", con, complete),
       );
-      for (const open of unsettled) ctx.warn(`github app ${open.connection}: ${open.why}`);
+      // The removal has its receipt; deleting what it left is its upkeep, and writes none.
+      const kept = uncleared.length > 0 ? await clearRemovedApps(home) : [];
+      for (const open of [...unsettled, ...kept]) {
+        ctx.warn(`github app ${open.connection}: ${open.why}`);
+      }
       for (const app of polled) {
         const asked = await seeApp(home, app.id);
         if ("problem" in asked) {

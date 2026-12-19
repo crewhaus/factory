@@ -9,7 +9,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { isId } from "@crewhaus/control-contract";
 import { connectionsLedger, readRecordFile, withLedgerLock } from "@crewhaus/control-records";
-import type { HomeSecrets, Secrets } from "@crewhaus/secrets-manager";
+import type { Secrets } from "@crewhaus/secrets-manager";
 import {
   type CodehostLease,
   LEASE_BINDING_RE,
@@ -177,21 +177,13 @@ export async function keptToken(
   }
 }
 
-/**
- * Delete a token's stored value. `false` when the store may still hold it. A token is stored
- * once, in one place, so one that was in a file is gone with the file, whatever a keychain
- * that takes no secrets here says.
- */
+/** Delete a token's stored value. `false` when the store may still hold it. */
 export async function forgetToken(secrets: Secrets, id: string): Promise<boolean> {
-  const { storeOf } = secrets as Partial<HomeSecrets>;
-  const name = nameOf(id);
-  let filed = false;
   try {
-    filed = (await storeOf?.(name)) === "file";
-    await secrets.delete(name);
+    await secrets.delete(nameOf(id));
     return true;
   } catch {
-    return filed && (await storeOf?.(name)) !== "file";
+    return false;
   }
 }
 

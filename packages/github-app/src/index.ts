@@ -49,10 +49,10 @@ export {
   type AppSeen,
   type DisconnectAnswer,
   type GithubHome,
-  NO_HOST,
   type SyncAnswer,
   type WayBack,
   appNameFor,
+  clearRemovedApps,
   completeConversion,
   connectionsById,
   createAppRecord,
@@ -83,6 +83,7 @@ export {
   type LeaseScope,
   type LeasesEnded,
   type MintAnswer,
+  NO_HOST,
   type RefreshAnswer,
   deleteLease,
   endLeases,
@@ -110,6 +111,7 @@ export {
   serverFor,
   serverOf,
 } from "./manifest";
+export { appHasRemains, unclearedApps } from "./remains";
 export {
   type AppSecretKind,
   appSecretName,

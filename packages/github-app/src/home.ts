@@ -17,6 +17,7 @@ import {
   readSubjects,
 } from "@crewhaus/control-records";
 import type { Secrets } from "@crewhaus/secrets-manager";
+import { maskCredentialTokens } from "@crewhaus/spec-patch";
 import {
   type ConvertedApp,
   type GithubPorts,
@@ -31,7 +32,7 @@ import {
 } from "./api";
 import { FLOW_TTL_MS, finishFlow, pendingConversions } from "./flows";
 import { appJwt } from "./jwt";
-import { type LeaseHarness, type LeasesEnded, endLeases } from "./leases";
+import { type LeaseHarness, type LeasesEnded, NO_HOST, endLeases } from "./leases";
 import {
   APP_NAME_MAX,
   type GithubServer,
@@ -41,6 +42,7 @@ import {
   repositorySubject,
   serverFor,
 } from "./manifest";
+import { appHasRemains, clearApp, unclearedApps } from "./remains";
 import { type AppSecretKind, deleteAppSecrets, readAppSecret, storeAppSecrets } from "./secrets";
 
 /** What Home's GitHub work is done with. */
@@ -83,14 +85,16 @@ export function hostOfApp(hangarRoot: string, con: string): string | undefined {
   return subjectOfCon(hangarRoot, con)?.host;
 }
 
-/** Why nothing is asked of an app's server when {@link hostOfApp} has none. */
-export const NO_HOST = "Home cannot read which GitHub server this app is on.";
-
-/** The app's name on GitHub, as Home proposes it: a long account's name is cut. */
+/**
+ * The app's name on GitHub, as Home proposes it: a long account's name is cut. Disconnecting
+ * asks for the name as Home shows it, so an account whose name reads as a credential, which
+ * Home's answers cover, is left out of it.
+ */
 export function appNameFor(account: string | undefined): string {
-  return account === undefined
-    ? "CrewHaus Home"
-    : `CrewHaus for ${account}`.slice(0, APP_NAME_MAX).replace(/-+$/, "");
+  const plain = "CrewHaus Home";
+  if (account === undefined) return plain;
+  const name = `CrewHaus for ${account}`.slice(0, APP_NAME_MAX).replace(/-+$/, "");
+  return maskCredentialTokens(name) === name ? name : plain;
 }
 
 /** The app's settings page on GitHub, when Home knows where it is and can answer it whole. */
@@ -219,7 +223,8 @@ export async function createAppRecord(
 
 /**
  * Finish a conversion whose secrets are stored: the app's line moves to `connected` with
- * GitHub's numbers, and its subject learns the slug and owner. Safe to run twice.
+ * GitHub's numbers, and its subject learns the slug and owner. A subject with no server gets
+ * none: the app then says its server cannot be read. Safe to run twice.
  */
 export async function completeConversion(
   home: GithubHome,
@@ -254,7 +259,6 @@ export async function completeConversion(
       held.name(con, {
         ...subject,
         label: subject?.label ?? appNameFor(app.ownerLogin),
-        host: subject?.host ?? "github.com",
         ...(app.slug !== undefined ? { slug: app.slug } : {}),
         ...(app.ownerLogin !== undefined ? { login: app.ownerLogin } : {}),
       });
@@ -373,6 +377,23 @@ const SECRET_WORDS: Readonly<Record<AppSecretKind, string>> = {
   client: "client secret",
 };
 
+/**
+ * Delete the secrets of every removed app the store still has any of: what a disconnect that
+ * stopped part-way, or a store that refused, left. Answers why some are still there.
+ */
+export async function clearRemovedApps(
+  home: GithubHome,
+): Promise<readonly { readonly connection: string; readonly why: string }[]> {
+  const byId = connectionsById(home.hangarRoot);
+  if (typeof byId === "string") return [];
+  const open: { connection: string; why: string }[] = [];
+  for (const app of unclearedApps(home.hangarRoot, byId)) {
+    const left = await clearApp(home, app);
+    if (left.length > 0) open.push({ connection: app.id, why: secretsLeftWords(left) });
+  }
+  return open;
+}
+
 /** Which of an app's secrets the store would not delete, in words. */
 export function secretsLeftWords(left: readonly AppSecretKind[]): string {
   return `Home's secret store did not delete the app's ${left.map((k) => SECRET_WORDS[k]).join(", ")}.`;
@@ -445,6 +466,8 @@ export type AppSeen = {
     /** By installation id. */
     readonly repositories: ReadonlySet<number>;
   };
+  /** Why an installation's repositories could not be read, by its id, in words. */
+  readonly unread: ReadonlyMap<number, string>;
   /** A new installation's record, by its GitHub id. */
   readonly freshInstallations: ReadonlyMap<number, Fresh>;
   /** A new repository's record, by its GitHub id. */
@@ -498,6 +521,7 @@ export async function seeApp(
       .map((c) => `${c.installation}:${c.repoId}`),
   );
   const cutRepositories = new Set<number>();
+  const unread = new Map<number, string>();
   for (const info of installed.items) {
     freshInstallations.set(info.id, await fresh(`installation:${info.id}`));
     if (info.suspended) continue;
@@ -514,8 +538,9 @@ export async function seeApp(
       } finally {
         await revokeInstallationToken(home.ports, server, minted.token);
       }
-    } catch {
-      // Not read this time: what is recorded of them stays as it is.
+    } catch (err) {
+      // Not read this time: what is recorded of them stays as it is, and the sync says so.
+      unread.set(info.id, notListedWords(info, (err as Error).message));
       continue;
     }
     repositories.set(info.id, repos);
@@ -539,6 +564,7 @@ export async function seeApp(
       installed: installed.items,
       repositories,
       cut: { installations: installed.cut, repositories: cutRepositories },
+      unread,
       freshInstallations,
       freshRepositories,
     },
@@ -546,6 +572,13 @@ export async function seeApp(
 }
 
 const NO_APP = "No connected app has that id.";
+
+/** Why an installation's repositories are not in a sync. A name that is not a login is left out. */
+function notListedWords(info: InstallationInfo, reason: string): string {
+  const { login } = info.account;
+  const whose = /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(login) ? login : `installation ${info.id}`;
+  return `GitHub did not list the repositories of ${whose}: ${reason.replace(/\.$/, "")}. Run the sync again.`;
+}
 
 /** What a change to held records could not record, in words. */
 type Refused = string[];
@@ -620,7 +653,7 @@ export function whatIsNew(
     applyGone(held, seen, undefined, refused);
     applySeen(held, seen, undefined, refused);
   });
-  const problem = saidOf(refused);
+  const problem = saidOf([...refused, ...seen.unread.values()]);
   // Records that cannot be read are reported by the write itself.
   return { changes: changes ?? true, ...(problem !== undefined ? { problem } : {}) };
 }
@@ -666,6 +699,7 @@ export async function recordApp(
     removed.ok ? undefined : removed.reason,
     recorded.ok ? undefined : recorded.reason,
     ...refused,
+    ...seen.unread.values(),
     over.problem,
   ]);
   const cut = cutWords(seen);
@@ -871,10 +905,13 @@ export type DisconnectAnswer = {
 
 /**
  * Disconnect an app. Its records go first, its installations and the repositories they back
- * with it, so nothing more is minted under it; then every token Home issued under it is
- * ended, whatever Home's other records say or cannot say, and its lease file deleted across `harnesses` (archived entries included); then its
- * secrets are deleted, those of a conversion that stored them and did not finish included.
- * GitHub keeps the app itself.
+ * with it, so nothing more is minted under it; then its secrets are deleted, those of a
+ * conversion that stored them and did not finish included; then every token Home issued under
+ * it is ended, whatever Home's other records say or cannot say, and its lease file deleted
+ * across `harnesses` (archived entries included). GitHub keeps the app itself.
+ *
+ * A removed app is taken again while anything is left of it ({@link appHasRemains}), so a
+ * disconnect that stopped part-way is finished by running it again.
  */
 export async function disconnectApp(
   home: GithubHome,
@@ -887,13 +924,19 @@ export async function disconnectApp(
   const when = at(home);
   const removed = await changeConnections(home.hangarRoot, (held) => {
     const app = held.records.get(appCon);
-    if (app === undefined || app.kind !== "github-app" || app.state === "removed") {
+    if (
+      app === undefined ||
+      app.kind !== "github-app" ||
+      (app.state === "removed" && !appHasRemains(home.hangarRoot, held.records, appCon))
+    ) {
       return { reason: "No app has that id." };
     }
     // Its name goes with it, and the answer still says where its page on GitHub is.
     const subject = held.subjects.get(appCon);
-    const wrote = held.append(moveLine(app, "removed", when, cmd));
-    if (!wrote.ok) return { reason: wrote.reason };
+    if (app.state !== "removed") {
+      const wrote = held.append(moveLine(app, "removed", when, cmd));
+      if (!wrote.ok) return { reason: wrote.reason };
+    }
     const under = new Set([appCon]);
     for (const c of [...held.records.values()]) {
       if (c.kind !== "github-installation" || c.app !== appCon) continue;
@@ -906,12 +949,8 @@ export async function disconnectApp(
   if (app === undefined || under === undefined) {
     return { ok: false, ...(reason !== undefined ? { reason } : {}), leases: nothing };
   }
-  const { problem: unended, ...leases } = await endLeases(home, { under, all: true }, harnesses);
-  const problem = saidOf([unended, ...refused]);
   let onGithub = app.appId !== undefined;
-  const left = new Set<AppSecretKind>(
-    app.appId !== undefined ? await deleteAppSecrets(home.secrets, app.appId) : [],
-  );
+  const left = new Set<AppSecretKind>(await clearApp(home, app));
   for (const { flow, digest } of pendingConversions(home.hangarRoot)) {
     if (flow.connection !== appCon || flow.converted === undefined) continue;
     onGithub = true;
@@ -920,6 +959,8 @@ export async function disconnectApp(
     if (kept.length === 0) finishFlow(home.hangarRoot, digest);
     for (const kind of kept) left.add(kind);
   }
+  const { problem: unended, ...leases } = await endLeases(home, { under, all: true }, harnesses);
+  const problem = saidOf([unended, ...refused]);
   const settingsUrl = settingsPageOf(app, subject);
   return {
     ok: true,

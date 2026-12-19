@@ -11,6 +11,7 @@
     { "path": "../control-records" },
     { "path": "../secrets-manager" },
     { "path": "../service-fakes" },
+    { "path": "../spec-patch" },
     { "path": "../tool-codehost" },
     { "path": "../tool-safety" }
   ],

@@ -43,6 +43,7 @@ import {
   type DaemonCommandOptions,
   directControl,
   harnessIdOf,
+  listedHarness,
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
@@ -189,14 +190,15 @@ function homeOf(
       const here = existsSync(join(cwd, "crewhaus.yaml")) ? [resolve(cwd)] : [];
       return [...new Set([...registered, ...here])];
     },
-    // Every registry entry, archived ones included, and the harness in this folder: removing
-    // a connection sees every binding of it, and refuses on a folder it cannot read.
+    // Every registry entry, archived ones included, its folder there or not, and the harness
+    // in this folder: removing a connection sees every binding of it, and refuses on a folder
+    // it cannot read.
     registeredDirs: () => {
-      let entries: { readonly id: string; readonly dir: string | undefined }[];
+      let entries: { readonly id: string; readonly dir: string }[];
       try {
         entries = openHangarRegistry({ env })
           .list()
-          .map((e) => ({ id: e.id, dir: existsSync(e.dir) ? e.dir : undefined }));
+          .map((e) => ({ id: e.id, dir: e.dir }));
       } catch (err) {
         throw new RepoCmdError(
           `repo: Home's harness registry cannot be read: ${(err as Error).message}`,
@@ -204,7 +206,7 @@ function homeOf(
         );
       }
       const here = resolve(cwd);
-      const listed = entries.some((e) => e.dir !== undefined && resolve(e.dir) === here);
+      const listed = entries.some((e) => resolve(e.dir) === here);
       return existsSync(join(cwd, "crewhaus.yaml")) && !listed
         ? [...entries, { id: here, dir: here }]
         : entries;
@@ -317,18 +319,23 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
       plan = projectCommands({ github }).remove(home, caller, arg);
     }
   } else {
-    const harness = resolveHarness(args.values.get("harness")?.[0], opts);
-    const dir = harness.dir;
+    const named = args.values.get("harness")?.[0];
+    // A binding is changed at the harness Home lists, whatever its folder holds, or whether
+    // it is there: a harness must not be able to keep its access by what it deletes.
+    const listed = verb === "sync" ? undefined : listedHarness(named, opts);
+    const { dir } = listed ?? resolveHarness(named, opts);
     // A copy of a listed harness carries that harness's id. Whether a change is the copy's
     // own to make, or the listed harness's, is the command's to say.
-    const id = harnessIdOf(dir, opts) ?? ensureIdentity(dir);
+    const id = listed?.id ?? harnessIdOf(dir, opts) ?? ensureIdentity(dir);
+    const copy = listed === undefined && harnessIdOf(dir, opts) === undefined;
     const head = {
       harnessDir: dir,
       harness: id,
       ...(deps.now !== undefined ? { now: deps.now } : {}),
     };
-    // A binding's receipt is in Home's ledger: the harness can hold its own.
-    if (verb === "sync") ledger = { harness: dir };
+    // A binding's receipt is in Home's ledger: the harness can hold its own. What a copy
+    // changes is its own, and Home's ledger would name the listed harness for it.
+    if (verb === "sync" || copy) ledger = { harness: dir };
     else onHarness = dir;
     target = `home/harness/${id}`;
     const name = args.positional[0];

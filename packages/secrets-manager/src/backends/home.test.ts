@@ -70,10 +70,18 @@ describe("createHomeSecrets", () => {
     const [key] = [...keychain.entries.keys()];
     expect(key?.startsWith(`${HOME_KEYCHAIN_SERVICE}|`)).toBe(true);
     expect(key?.endsWith("/github-app.1.webhook")).toBe(true);
-    // Nothing was written under Home's root.
-    expect(existsSync(join(root, "secrets"))).toBe(false);
+    // Under Home's root is its name, and nothing of its value.
+    const names = join(root, "secrets", ".keychain");
+    expect(readdirSync(join(root, "secrets"))).toEqual([".keychain"]);
+    expect(readdirSync(names)).toEqual(["github-app.1.webhook"]);
+    expect(readFileSync(join(names, "github-app.1.webhook"), "utf8")).toBe("");
+    if (process.platform !== "win32") {
+      expect(modeOf(names)).toBe(0o700);
+      expect(modeOf(join(names, "github-app.1.webhook"))).toBe(0o600);
+    }
     expect(await secrets.delete("github-app.1.webhook")).toBe(true);
     expect(keychain.entries.size).toBe(0);
+    expect(readdirSync(names)).toEqual([]);
     await expect(secrets.get("github-app.1.webhook")).rejects.toThrow("not found");
   });
 
@@ -83,6 +91,7 @@ describe("createHomeSecrets", () => {
     const first = await createHomeSecrets(root, { keychain: keychain.port });
     await first.rotate("github-app.1.pem", { newValue: "the key" });
     keychain.calls.length = 0;
+    const before = readdirSync(join(root, "secrets"), { recursive: true });
     const secrets = await createHomeSecrets(root, { keychain: keychain.port });
     expect(await secrets.get("github-app.1.pem")).toBe("the key");
     expect(await secrets.storeOf("github-app.1.pem")).toBe("keychain");
@@ -90,7 +99,7 @@ describe("createHomeSecrets", () => {
     await expect(secrets.get("github-app.1.client")).rejects.toThrow("not found");
     expect(keychain.calls.length).toBeGreaterThan(0);
     expect(keychain.calls.filter((c) => !c.startsWith("get "))).toEqual([]);
-    expect(existsSync(join(root, "secrets"))).toBe(false);
+    expect(readdirSync(join(root, "secrets"), { recursive: true })).toEqual(before);
   });
 
   test("a secret kept in a file is read from it, and storing it in the keychain removes the file", async () => {
@@ -103,7 +112,7 @@ describe("createHomeSecrets", () => {
     await secrets.rotate("github-app.1.pem", { newValue: "in the keychain" });
     expect(await secrets.storeOf("github-app.1.pem")).toBe("keychain");
     expect(await secrets.get("github-app.1.pem")).toBe("in the keychain");
-    expect(readdirSync(join(root, "secrets"))).toEqual([]);
+    expect(existsSync(join(root, "secrets", "github-app.1.pem"))).toBe(false);
     expect(await secrets.delete("github-app.1.pem")).toBe(true);
     expect(await secrets.storeOf("github-app.1.pem")).toBeUndefined();
   });
@@ -116,7 +125,7 @@ describe("createHomeSecrets", () => {
     await expect(b.get("same")).rejects.toThrow("not found");
   });
 
-  test("a delete asks the keychain whatever it holds, and throws when it does not answer", async () => {
+  test("a delete the keychain refuses fails only for a name the keychain was given", async () => {
     const root = tempRoot();
     const state = { broken: false };
     const keychain = fakeKeychain(state);
@@ -126,6 +135,18 @@ describe("createHomeSecrets", () => {
     state.broken = true;
     await expect(secrets.delete("github-app.1.pem")).rejects.toThrow("keychain did not answer");
     expect(keychain.entries.size).toBe(1);
+    // A Home opened without a keychain cannot delete that copy either, and says so.
+    const without = await createHomeSecrets(root);
+    await expect(without.delete("github-app.1.pem")).rejects.toThrow("keychain did not answer");
+    // A name it was never given is in no keychain, locked or not.
+    expect(await secrets.delete("github-app.1.webhook")).toBe(false);
+    // Neither is one that a Home with no keychain to use kept in a file.
+    const filing = await createHomeSecrets(root, { keychain: fakeKeychain(state).port });
+    await filing.rotate("github-app.2.pem", { newValue: "in a file" });
+    expect(await filing.delete("github-app.2.pem")).toBe(true);
+    // One that has a newer value in a file still has the older one in the keychain.
+    await filing.rotate("github-app.1.pem", { newValue: "in a file" });
+    await expect(filing.delete("github-app.1.pem")).rejects.toThrow("keychain did not answer");
     state.broken = false;
     expect(await secrets.delete("github-app.1.pem")).toBe(true);
     expect(keychain.entries.size).toBe(0);
@@ -150,10 +171,7 @@ describe("createHomeSecrets", () => {
         expect(modeOf(join(dir, "github-app.7.pem"))).toBe(0o600);
       }
       expect(await secrets.get("github-app.7.pem")).toBe("pem-bytes");
-      // The file goes either way; a keychain that does not answer may still hold a copy.
-      const deleted = secrets.delete("github-app.7.pem");
-      if (keychain === undefined) expect(await deleted).toBe(true);
-      else await expect(deleted).rejects.toThrow("keychain did not answer");
+      expect(await secrets.delete("github-app.7.pem")).toBe(true);
       expect(readdirSync(dir)).toEqual([]);
     });
   }

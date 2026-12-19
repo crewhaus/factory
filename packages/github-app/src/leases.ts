@@ -167,6 +167,9 @@ const rebind = (binding: string, con = "<connection>"): string =>
  * Home's records, as they are now. The log and the names are read once, the first time a
  * binding Home recorded needs them: a name Home has no record of costs neither.
  */
+/** Why nothing is asked of an app's server when Home's record of it names none. */
+export const NO_HOST = "Home cannot read which GitHub server this app is on.";
+
 function homeRecords(hangarRoot: string): HomeRecords {
   const bindings = readHomeInstallationBindings(hangarRoot);
   let read: ReturnType<typeof readLog> | undefined;
@@ -223,12 +226,15 @@ function homeRecords(hangarRoot: string): HomeRecords {
         `This repository's connection does not match what was bound. ${rebind(binding, recorded.connection)}`,
       );
     }
+    // No server is guessed for an app: nothing is minted for it, and nothing it has ends.
+    const host = subjectOf(app.id)?.host;
+    if (host === undefined) return unknown(NO_HOST);
     return {
       state: "right",
       recorded,
       installation,
       app,
-      host: subjectOf(app.id)?.host ?? "github.com",
+      host,
       permissions: leasePermissions(recorded.scope, installation.permissions ?? {}),
     };
   };

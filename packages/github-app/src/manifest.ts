@@ -3,6 +3,7 @@
  * under Home's own address, and a webhook only when Home has a public address for GitHub.
  */
 import type { GithubAccess } from "@crewhaus/control-contract";
+import { maskCredentialTokens } from "@crewhaus/spec-patch";
 import {
   GITHUB_SERVER,
   codehostServerOf,
@@ -138,8 +139,9 @@ export function buildManifest(opts: {
 }
 
 /**
- * The app's settings page on GitHub, or `undefined` when a part of its address is too long to
- * be answered whole: an address with a part covered leads nowhere.
+ * The app's settings page on GitHub, or `undefined` when Home's answers would cover any part
+ * of its address, for its length or because it reads as a credential: an address with a part
+ * covered leads nowhere.
  */
 export function appSettingsUrl(opts: {
   readonly host: string;
@@ -148,9 +150,11 @@ export function appSettingsUrl(opts: {
 }): string | undefined {
   if ([opts.slug, opts.org ?? ""].some((part) => part.length >= ADDRESS_PART_MAX)) return undefined;
   const web = `https://${opts.host}`;
-  return opts.org === undefined
-    ? `${web}/settings/apps/${opts.slug}`
-    : `${web}/organizations/${encodeURIComponent(opts.org)}/settings/apps/${opts.slug}`;
+  const url =
+    opts.org === undefined
+      ? `${web}/settings/apps/${opts.slug}`
+      : `${web}/organizations/${encodeURIComponent(opts.org)}/settings/apps/${opts.slug}`;
+  return maskCredentialTokens(url) === url ? url : undefined;
 }
 
 /** Where a person picks the repositories an app may reach. */

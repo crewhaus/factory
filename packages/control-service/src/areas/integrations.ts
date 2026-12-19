@@ -5,10 +5,11 @@
  * the receipt is written. Text owners type (an organization's name, the confirm name) is
  * checked against a closed grammar and never reaches a model.
  */
-import type {
-  CommandReceipt,
-  GithubAppStartRequest,
-  ReceiptEffect,
+import {
+  type CommandReceipt,
+  type GithubAppStartRequest,
+  type ReceiptEffect,
+  isId,
 } from "@crewhaus/control-contract";
 import {
   connectionsLedger,
@@ -22,6 +23,7 @@ import {
   type LeaseHarness,
   NO_HOST,
   type WayBack,
+  appHasRemains,
   appSecretName,
   buildManifest,
   connectionsById,
@@ -59,6 +61,8 @@ export type GithubCommandHome = GithubHome & {
   readonly registered: () => readonly LeaseHarness[];
   /** Home's own address, where GitHub sends people back. */
   readonly homeOrigin: string;
+  /** The owner set Home's address, so there is no other one Home could be opened at. */
+  readonly addressIsSet?: boolean;
   /** Home's public address for GitHub's webhooks, when the owner set one. */
   readonly publicUrl?: string;
   /** Keep a page for one flow; answers its path on Home. Absent: this head serves no pages. */
@@ -105,7 +109,8 @@ function refused(
   return { ok: false, refusal: { code, reason, message, ...more } };
 }
 
-const ref = (con: string) => `home/connection/${con}`;
+const CON_REF = "home/connection/";
+const ref = (con: string) => `${CON_REF}${con}`;
 
 function failed(problem: string) {
   return {
@@ -114,13 +119,17 @@ function failed(problem: string) {
   };
 }
 
-/** The app `con` names, live, or why not. */
-function appOf(home: GithubCommandHome, con: string) {
+/** The app `con` names, live (or, with `removed`, one a disconnect left something of), or why not. */
+function appOf(home: GithubCommandHome, con: string, removed = false) {
   const byId = connectionsById(home.hangarRoot);
   if (typeof byId === "string")
     return { code: "unavailable" as const, reason: "log_unreadable", message: byId };
   const app = byId.get(con);
-  if (app === undefined || app.kind !== "github-app" || app.state === "removed") {
+  if (
+    app === undefined ||
+    app.kind !== "github-app" ||
+    (app.state === "removed" && !(removed && appHasRemains(home.hangarRoot, byId, con)))
+  ) {
     return {
       code: "not_found" as const,
       reason: "connection_unknown",
@@ -132,16 +141,18 @@ function appOf(home: GithubCommandHome, con: string) {
 
 /**
  * A flow from an app GitHub sends people back from to another address: it could not finish
- * here, so it does not start. Says where Home is to be opened, and how the app is moved.
+ * here, so it does not start. Says how the app is moved, and where else Home may be opened,
+ * unless its owner set this address as Home's only one.
  */
-function elsewhere(back: Extract<WayBack, { here: false }>, here: string): ProjectPlan {
+function elsewhere(home: GithubCommandHome, back: Extract<WayBack, { here: false }>): ProjectPlan {
   const { address, settings } = back;
+  const here = addressOf(home);
   const page = `the app's Homepage, Callback and Setup URLs on its settings page on GitHub${settings !== undefined ? ` (${settings})` : ""}`;
   return refused(
     "precondition_failed",
     "other_address",
     address !== undefined
-      ? `GitHub sends people back from this app to Home at ${address}. Open Home there to do this. To use ${here} instead, change ${address} to ${here} in ${page}, then try again.`
+      ? `GitHub sends people back from this app to Home at ${address}. ${home.addressIsSet === true ? `To use it at ${here}` : `Open Home there to do this. To use ${here} instead`}, change ${address} to ${here} in ${page}, then try again.`
       : `Home has no record of the address GitHub sends people back to from this app. Make ${here} the address in ${page}, then try again.`,
   );
 }
@@ -251,7 +262,7 @@ export function githubCommands() {
       }
       const { slug, host } = subject;
       const back = await wayBackOf(home, app, addressOf(home));
-      if (!back.here) return elsewhere(back, addressOf(home));
+      if (!back.here) return elsewhere(home, back);
       return startFrom(home, con, back.moved, (receipt) => {
         const flow = startFlow(
           home.hangarRoot,
@@ -411,19 +422,24 @@ export function githubCommands() {
 
     /**
      * `github.disconnect`: typed confirm against the app's name, or against its id when Home
-     * cannot read the name; everything under it goes.
+     * cannot read the name; everything under it goes. An app that is removed already has no
+     * name any more: it is taken by its id while something of it is left, so a disconnect
+     * that stopped part-way is finished by running it again.
      */
     disconnect(home: GithubCommandHome, con: string, confirmName: string): ProjectPlan {
-      const app = appOf(home, con);
+      const app = appOf(home, con, true);
       if ("code" in app) return { ok: false, refusal: app };
-      const name = subjectOfCon(home.hangarRoot, con)?.label;
+      const again = app.state === "removed";
+      const name = again ? undefined : subjectOfCon(home.hangarRoot, con)?.label;
       if (confirmName !== (name ?? con)) {
         return refused(
           "invalid",
           "invalid_field",
-          name === undefined
-            ? `Home cannot read this app's name. Type its id, ${con}, to disconnect it.`
-            : "Type the app's name exactly to disconnect it.",
+          again
+            ? `This app is disconnected, and Home still has something of it to end. Type its id, ${con}, to finish.`
+            : name === undefined
+              ? `Home cannot read this app's name. Type its id, ${con}, to disconnect it.`
+              : "Type the app's name exactly to disconnect it.",
           {
             field: "confirmName",
           },
@@ -444,7 +460,13 @@ export function githubCommands() {
                   ...(done.reason !== undefined ? { problem: done.reason } : {}),
                 }),
                 ...(done.secretsLeft !== undefined
-                  ? [{ kind: "secret", status: "failed" as const, note: done.secretsLeft }]
+                  ? [
+                      {
+                        kind: "secret",
+                        status: "failed" as const,
+                        note: `${done.secretsLeft} Home tries again while it runs. To try now: crewhaus github disconnect ${con} --confirm ${con}`,
+                      },
+                    ]
                   : []),
               ],
             },
@@ -464,10 +486,24 @@ export function githubCommands() {
       };
     },
 
-    /** `me.links.github.start`: the way to GitHub's sign-in, for linking the caller's account. */
-    async linkStart(home: GithubCommandHome, appCon: string | undefined): Promise<ProjectPlan> {
+    /**
+     * `me.links.github.start`: the way to GitHub's sign-in, for linking the caller's account.
+     * A link is a member's: with nobody signed in there is no one to link to.
+     */
+    async linkStart(
+      home: GithubCommandHome,
+      appCon: string | undefined,
+      member: string | undefined,
+    ): Promise<ProjectPlan> {
       const issuePage = home.issuePage;
       if (issuePage === undefined) return noPages();
+      if (!isId("prn", member)) {
+        return refused(
+          "precondition_failed",
+          "sign_in_off",
+          "Linking your GitHub account needs you to be signed in to Home, and this Home has sign-in turned off.",
+        );
+      }
       const byId = connectionsById(home.hangarRoot);
       if (typeof byId === "string") return refused("unavailable", "log_unreadable", byId);
       const app =
@@ -498,7 +534,7 @@ export function githubCommands() {
       const host = hostOfApp(home.hangarRoot, appId);
       if (host === undefined) return refused("unavailable", "subject_unreadable", NO_HOST);
       const back = await wayBackOf(home, app, addressOf(home));
-      if (!back.here) return elsewhere(back, addressOf(home));
+      if (!back.here) return elsewhere(home, back);
       return startFrom(home, appId, back.moved, (receipt) => {
         const flow = startFlow(
           home.hangarRoot,
@@ -526,6 +562,21 @@ export function githubCommands() {
 }
 
 export type GithubCommands = ReturnType<typeof githubCommands>;
+
+/**
+ * A disconnect is done once the app is removed and nothing of it is left to end, whichever
+ * step got there. Its records alone do not say so: they go before its secrets do.
+ */
+const onDisconnect: Reconciler = (receipt, { hangarRoot }) => {
+  if (hangarRoot === undefined || !receipt.target.startsWith(CON_REF)) return "unknown";
+  const con = receipt.target.slice(CON_REF.length);
+  const byId = connectionsById(hangarRoot);
+  return typeof byId !== "string" &&
+    byId.get(con)?.state === "removed" &&
+    !appHasRemains(hangarRoot, byId, con)
+    ? "done"
+    : "unknown";
+};
 
 const onConnections: Reconciler = (receipt, { hangarRoot }) =>
   hangarRoot !== undefined && ledgerNames(connectionsLedger(hangarRoot), receipt.id)
@@ -601,7 +652,7 @@ export const INTEGRATIONS_RUNTIME: AreaRuntime = {
   area: "integrations",
   reconcilers: {
     "github.installations.sync": onConnections,
-    "github.disconnect": onConnections,
+    "github.disconnect": onDisconnect,
     "github.callback": onConnections,
   },
   unsupervised: [

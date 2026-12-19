@@ -656,4 +656,38 @@ describe("several changes in one step", () => {
       expect(readFileSync(file, "utf8")).toBe(before);
     }
   });
+
+  test("a change decided from a record that moved on since is a conflict, and writes nothing", async () => {
+    const root = tempDir();
+    const at = { harness: "hrn_0123456789abcdef", name: "app" };
+    const wide = { connection: mintId("con"), repoId: 7, repo: SLUG, scope: "propose" } as const;
+    const narrow = { ...wide, scope: "read" as const };
+    const write = (
+      binding: typeof wide | typeof narrow | null,
+      expected?: typeof wide | typeof narrow | null,
+    ) =>
+      writeHomeInstallationBinding(root, {
+        ...at,
+        binding,
+        ...(expected !== undefined ? { expected } : {}),
+      });
+    expect(await write(wide, null)).toMatchObject({ ok: true });
+    expect(await write(wide, null)).toMatchObject({ ok: false, code: "conflict", current: 1 });
+    expect(await write(narrow, wide)).toMatchObject({ ok: true });
+    expect(await write(null, wide)).toMatchObject({ ok: false, code: "conflict" });
+    expect(await write(null)).toMatchObject({ ok: true });
+    // It is gone: what was to narrow it does not bring it back.
+    let ran = false;
+    const late = await writeHomeInstallationBinding(
+      root,
+      { ...at, binding: narrow, expected: wide },
+      async () => {
+        ran = true;
+        return { ok: true };
+      },
+    );
+    expect(late).toMatchObject({ ok: false, code: "conflict" });
+    expect(ran).toBe(false);
+    expect(readHomeInstallationBindings(root)).toMatchObject({ state: "present", bindings: {} });
+  });
 });

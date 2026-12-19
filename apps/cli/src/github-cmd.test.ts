@@ -94,6 +94,36 @@ describe("crewhaus github", () => {
     }
   }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
 
+  test("a sync that is not done says what it did not read, and each token still valid", async () => {
+    const fake = fakeGitHub();
+    try {
+      const seeded = await seedHome(fake);
+      await refreshLeases({ ...seeded, harnesses: [{ id: HARNESS_ID, dir: seeded.harnessDir }] });
+      fake.uninstall(seeded.installation.id);
+      fake.install(seeded.app.appId, { account: "acme-two", repos: ["acme-two/tools"] });
+      const { home } = interrupting(seeded, {
+        match: (method, path) => REVOKE(method, path) || path === "/installation/repositories",
+        answer: () => new Response(null, { status: 503 }),
+      });
+      const out = await runGithubCommand(["sync", home.app.con], {
+        env: { ...env(), CREWHAUS_HANGAR_ROOT: home.hangarRoot },
+        github: home.ports,
+      });
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
+      expect(out.lines[0]).toStartWith(
+        "github sync: not done: GitHub did not list the repositories of acme-two: ",
+      );
+      expect(out.lines[0]).toEndWith("Run the sync again.");
+      expect(out.lines[1]).toBe(
+        `  GitHub did not confirm that app's token is over. It is valid until ${timeOf(fake.issuedTokens()[0])}.`,
+      );
+      expect(out.lines.at(-1)).toMatch(/^ {2}receipt cmd_/);
+    } finally {
+      await fake.stop();
+      removeRoots();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
   test("a disconnect names each token GitHub did not confirm, and until when it is valid", async () => {
     const fake = fakeGitHub();
     try {

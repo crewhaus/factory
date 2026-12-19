@@ -1045,6 +1045,20 @@ function storeHomeBindings(
   );
 }
 
+/** Whether Home's record of a binding is still `expected`; `null` expects there is none. */
+function bindingStands(
+  there: HomeInstallationBinding | undefined,
+  expected: HomeInstallationBinding | null,
+): boolean {
+  if (there === undefined || expected === null) return there === undefined && expected === null;
+  return (
+    there.connection === expected.connection &&
+    there.repoId === expected.repoId &&
+    there.repo === expected.repo &&
+    there.scope === expected.scope
+  );
+}
+
 /** A write of Home's binding record; `undone` when the write alongside it was not made. */
 export type HomeBindingWrite =
   | SubjectsWrite
@@ -1061,6 +1075,10 @@ export type HomeBindingWrite =
  * Home's record is put back as it was and the answer is `undone`. A change that takes access
  * away has none, so nothing under a harness can put it back.
  *
+ * `expected` is what the caller read under that name when it decided. When the record says
+ * otherwise by now, nothing is written and the answer is `conflict`: a change decided before
+ * an unbind cannot bring the binding back.
+ *
  * First consumers: control-service's bind, unbind and retire.
  */
 export async function writeHomeInstallationBinding(
@@ -1069,6 +1087,7 @@ export async function writeHomeInstallationBinding(
     readonly harness: string;
     readonly name?: string;
     readonly binding: HomeInstallationBinding | null;
+    readonly expected?: HomeInstallationBinding | null;
   },
   alongside?: () => Promise<{ readonly ok: boolean }>,
 ): Promise<HomeBindingWrite> {
@@ -1101,6 +1120,20 @@ export async function writeHomeInstallationBinding(
           for (const [h, named] of Object.entries(read.bindings)) bindings[h] = { ...named };
         }
         const own = bindings[change.harness] ?? {};
+        if (
+          change.name !== undefined &&
+          change.expected !== undefined &&
+          !bindingStands(own[change.name], change.expected)
+        ) {
+          return {
+            done: {
+              ok: false,
+              code: "conflict",
+              current: rev,
+              reason: `Another change to ${change.name} came first. Look at it and decide again.`,
+            },
+          };
+        }
         const there = change.name === undefined ? bindings[change.harness] : own[change.name];
         const writes = change.binding !== null || there !== undefined;
         if (change.name === undefined) {
