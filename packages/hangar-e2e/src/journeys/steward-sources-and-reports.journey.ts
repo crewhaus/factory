@@ -8,12 +8,7 @@
  */
 import { mintId } from "@crewhaus/control-contract";
 import { readConnectionBindings, writeConnectionBindings } from "@crewhaus/control-records";
-import {
-  buildReport,
-  isoWeekOf,
-  projectStore,
-  reportText,
-} from "@crewhaus/tool-project/repo-discovery";
+import { createProjectTools, isoWeekOf } from "@crewhaus/tool-project";
 import type { Page } from "playwright";
 import { runAxe } from "../a11y/axe";
 import { reflowFinding } from "../a11y/reflow";
@@ -195,12 +190,11 @@ export const stewardSourcesAndReports: Journey = {
       await page.getByText(`Declined because: ${reason.toLowerCase()}`).waitFor();
       if ((await page.locator("form.work-why").count()) !== 0) out.push("it asked again");
 
-      // The harness writes its report, from its records.
+      // The harness writes its report, from its records, with its own tool.
       const now = Date.now();
       const week = isoWeekOf(now);
-      const report = buildReport(harness.dir, week, { now: () => now, harness: harness.id });
-      const wrote = projectStore(harness.dir).writeReport(report, reportText(report));
-      if (!wrote.ok) throw new Error(`the report: ${wrote.reason}`);
+      const { projectReport } = createProjectTools({ harnessDir: harness.dir, now: () => now });
+      await projectReport.execute({});
       await session.visit(routeFor("#/h/:id/work/reports", harness));
       await accessible(page, "the reports", out);
       await tabTo(page, `.project-row a[href$="/reports/${week}"]`);

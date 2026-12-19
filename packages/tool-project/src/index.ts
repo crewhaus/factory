@@ -539,3 +539,6 @@ export const sourceGet: RegisteredTool = tools.sourceGet;
 export const projectMap: RegisteredTool = tools.projectMap;
 export const outcomesRefresh: RegisteredTool = tools.outcomesRefresh;
 export const projectReport: RegisteredTool = tools.projectReport;
+
+/** The week `ProjectReport` files a moment under, such as `2026-W48`. */
+export { isoWeekOf };

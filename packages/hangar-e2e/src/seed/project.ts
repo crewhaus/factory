@@ -4,8 +4,9 @@
  * same text, and a weekly report that links them and holds the harness's own words.
  *
  * The project store names a source at random and digests it under the harness's own key, so a
- * seed writes the store's records with its own ids instead, and reads them back through the
- * store. Nothing here is reached over the network: a seeded address is a reserved one.
+ * seed writes the store's records with its own ids instead; the seed's test reads them back
+ * through the store. Nothing here is reached over the network: a seeded address is a reserved
+ * one.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -17,12 +18,7 @@ import {
   projectSourcesLedger,
   writeConnectionBindings,
 } from "@crewhaus/control-records";
-import {
-  type ReportModel,
-  isoWeekOf,
-  projectStore,
-  reportText,
-} from "@crewhaus/tool-project/repo-discovery";
+import { isoWeekOf } from "@crewhaus/tool-project";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -42,7 +38,7 @@ export type SeedProjectOptions = {
   readonly untrusted: (plain: string) => string;
 };
 
-/** Write one harness's project records, and read them back. */
+/** Write one harness's project records. */
 export async function seedProject(
   harnessDir: string,
   opts: SeedProjectOptions,
@@ -132,14 +128,9 @@ export async function seedProject(
     writeFileSync(join(bodies, `${src}.json`), `${JSON.stringify(body)}\n`, { mode: 0o600 });
   }
 
-  const store = projectStore(harnessDir, { now: () => opts.now });
   const source = idOf("src", "source-guide");
-  const copies = store.duplicates();
-  if (store.sources().total !== rows.length || copies.get(idOf("src", "source-copy")) !== source) {
-    throw new Error(`the project store did not read back the seeded sources of ${opts.target}`);
-  }
   const week = isoWeekOf(opts.now);
-  const report: ReportModel = {
+  const report = {
     v: 1,
     week,
     sections: [
@@ -162,10 +153,14 @@ export async function seedProject(
       },
     ],
   };
-  const wrote = store.writeReport(report, reportText(report));
-  if (!wrote.ok) throw new Error(`the report of ${opts.target}: ${wrote.reason}`);
-  if (store.reportModel(week)?.sections.length !== report.sections.length) {
-    throw new Error(`the project store did not read back the seeded report of ${opts.target}`);
-  }
+  const text = report.sections
+    .map((s) => `## ${s.heading}\n\n${s.lines.map((line) => `- ${line.text}\n`).join("")}`)
+    .join("\n");
+  const reports = join(harnessDir, projectDirOf(harnessDir), "reports");
+  mkdirSync(reports, { recursive: true, mode: 0o700 });
+  const keep = (name: string, body: string): void =>
+    writeFileSync(join(reports, name), body, { mode: 0o600 });
+  keep(`${week}.json`, `${JSON.stringify(report)}\n`);
+  keep(`${week}.md`, text);
   return { source, week };
 }
