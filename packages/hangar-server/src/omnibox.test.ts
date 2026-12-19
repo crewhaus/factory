@@ -692,6 +692,43 @@ describe("one caller's answer", () => {
     }
   }, 60_000); // a booted Home, two harnesses and an index
 
+  test("a waiting request is found by whoever may see it, and its decision's id is not served", async () => {
+    const { v1Home } = await import("./__test__/v1-home");
+    const home = await v1Home();
+    try {
+      const asked = "appr_00000000000000a1";
+      const h = await home.harness("box-asks", {
+        sessions: [{ id: SEEN, name: "Visiting hours" }],
+        approvals: [
+          {
+            id: asked,
+            toolName: "SendMessage",
+            inputHash: "hash-1",
+            input: { channel: "ops" },
+            runId: "run_00000000000000a0",
+            sessionId: SEEN,
+            surface: "daemon",
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      });
+      const viewer = await home.member("Vera", "viewer");
+      const reader = await home.service("box-asks-names", [h.id], { permissions: ["home.read"] });
+      for (const secret of [undefined, viewer.secret, reader.secret]) {
+        const { body } = await home.call("GET", "/api/search?q=sendmess", {
+          ...(secret !== undefined ? { secret } : {}),
+        });
+        const entries = body["entries"] as OmniEntry[];
+        expect(entries.map((each) => [each.kind, each.title])).toEqual([
+          ["approval", "SendMessage"],
+        ]);
+        expect(JSON.stringify(body)).not.toContain(asked);
+      }
+    } finally {
+      await home.t.stop();
+    }
+  }, 30_000); // a booted Home and a member's sign-in
+
   test("rebuilding search is offered to a caller who may run jobs there, and to no other", async () => {
     const { v1Home } = await import("./__test__/v1-home");
     const home = await v1Home();
