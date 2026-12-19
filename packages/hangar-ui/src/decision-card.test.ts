@@ -228,4 +228,17 @@ describe("the decision card", () => {
     const link = nodes.find((n) => n.tag === "a" && n.ownText === "Vote in the inbox");
     expect(link?.attrs["href"]).toBe(model.voteHref);
   });
+
+  test("an owner's grant that is not written yet is granted again, and says why it failed", () => {
+    const asked = { ...MERGE, kind: "agreement-approval", state: "granted" };
+    expect(card.decisionCardModel(asked, 0)).toMatchObject({
+      choices: ["grant"],
+      stateWords: "Granted, not written yet",
+    });
+    expect(card.decisionCardModel({ ...asked, state: "consumed" }, 0).choices).toEqual([]);
+    const message = "The harness's settings changed after this was sent.";
+    expect(card.choiceRefusalWords({ status: 409, error: { code: "conflict", message } })).toBe(
+      message,
+    );
+  });
 });

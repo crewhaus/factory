@@ -66,6 +66,12 @@ afterEach(() => clearPostCommitHooks());
 
 /** A Home's creation folder: the sessions live under it, and nothing a person picks does. */
 const home = (name: string): string => join(temp(name), "creation");
+/** What was frozen for the owner, as it is kept. */
+const frozenText = (root: string, crs: string): string => {
+  const frozen = readApprovalSnapshot(root, crs);
+  if (frozen.state !== "present") throw new Error(`the frozen settings are ${frozen.state}`);
+  return frozen.text;
+};
 /** The placeholder check, where a test is not about it. */
 const check = () => [];
 
@@ -544,7 +550,7 @@ describe("generation", () => {
         "budget",
         "intent",
       ]);
-      const frozen = JSON.parse(readApprovalSnapshot(root, crs) as string) as {
+      const frozen = JSON.parse(frozenText(root, crs)) as {
         rows: { id: string; value: unknown }[];
       };
       const asked = (id: string) => frozen.rows.find((r) => r.id === id)?.value;
@@ -789,7 +795,7 @@ describe("the owner's approval", () => {
     const { root, crs, ref, yaml } = await generated("stale");
     const moved = applySpecEdits(yaml, [{ path: ["agent", "instructions"], value: "Moved." }]).yaml;
     expect(approvalEdits(root, ref, moved).state).toBe("stale");
-    const frozen = readApprovalSnapshot(root, crs) as string;
+    const frozen = frozenText(root, crs);
     writeApprovalSnapshot(root, crs, frozen.replace("acme/widgets", "acme/elsewhere"));
     expect(approvalEdits(root, ref, yaml).state).toBe("stale");
     rmSync(join(root, crs), { recursive: true });

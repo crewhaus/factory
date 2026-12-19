@@ -20,6 +20,7 @@ import {
 import {
   HttpError,
   SPEC_SECURITY_PERMISSION,
+  UNREADABLE_SPEC_REFUSAL,
   commitSpecBatch,
   commitSpecText,
   harnessPathOf,
@@ -34,7 +35,7 @@ import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { SPEC_CHANGE_SCHEMA, SPEC_READ_SCHEMA } from "./arg-schemas";
 import { directControl, harnessIdOf, resolveHarness } from "./daemon-cmd";
 import { parseFamilyArgs } from "./family-args";
-import { homeOwnerCheck, ownerCheck } from "./owner-check";
+import { type OwnerCheck, specOwnerCheck } from "./owner-check";
 import { jsonOut } from "./printable";
 import type { VerbFlagSpec } from "./verbs";
 
@@ -141,8 +142,18 @@ async function editLines(
   };
   const flag = (name: string): string | undefined => args.values.get(name)?.[0];
   const identity = deps.identity ?? currentLocalIdentity();
-  const { principal } = homeOwnerCheck(env, { identity });
-  const context = (body: Readonly<Record<string, unknown>>) => ({
+  let made: ControlService | undefined;
+  const control = (): ControlService => {
+    made ??= deps.control?.() ?? directControl({ ...opts, identity });
+    return made;
+  };
+  // One answer says both who may make this change and who it is recorded as.
+  let asked: ReturnType<typeof specOwnerCheck> | undefined;
+  const owner = (): ReturnType<typeof specOwnerCheck> => {
+    asked ??= specOwnerCheck(harness.dir, { env, identity, control: control() });
+    return asked;
+  };
+  const context = (body: Readonly<Record<string, unknown>>, principal?: string) => ({
     entry,
     harnessDir: harness.dir,
     adopted: entry !== null && runsOwnCode(entry),
@@ -151,12 +162,10 @@ async function editLines(
     query: new URLSearchParams(),
     env: {},
     ...(principal !== undefined ? { principal } : {}),
-    authorize: () => {
-      const owner = ownerCheck(harness.dir, undefined, env, { identity });
-      return owner.ok
+    authorize: () =>
+      owner().ok
         ? { allow: true as const, grant: "local" }
-        : { allow: false as const, needs: SPEC_SECURITY_PERMISSION, role: null };
-    },
+        : { allow: false as const, needs: SPEC_SECURITY_PERMISSION, role: null },
   });
   const file = readSpecFile({ contain, entry });
 
@@ -231,10 +240,9 @@ async function editLines(
             },
           ],
         };
-  const write = context(body);
+  const write = context(body, owner().principal);
   const id = harnessIdOf(harness.dir, opts) ?? madeIdentity(harness.dir);
-  const control = deps.control?.() ?? directControl({ ...opts, identity });
-  const submitted = await control.commands.submit<
+  const submitted = await control().commands.submit<
     { readonly answer: Record<string, unknown> } | { readonly refused: SpecCmdError }
   >(
     {
@@ -258,7 +266,7 @@ async function editLines(
         if (answer["ok"] !== true) {
           return done(
             new SpecCmdError(
-              String(answer["message"] ?? "the spec does not accept that change"),
+              String(answer["reason"] ?? "the spec does not accept that change"),
               "invalid",
               issueLines(answer["issues"]),
             ),
@@ -267,7 +275,7 @@ async function editLines(
         return { settle: { state: "succeeded" as const }, value: { answer } };
       } catch (err) {
         if (err instanceof SpecCmdError) return done(err);
-        if (err instanceof HttpError) return done(refusedAs(err, file.specName));
+        if (err instanceof HttpError) return done(refusedAs(err, file.specName, owner()));
         throw err;
       }
     },
@@ -335,6 +343,7 @@ function issueLines(issues: unknown): string[] {
 function refusedAs(
   err: { readonly status: number; readonly message: string; readonly body?: unknown },
   name: string,
+  owner: OwnerCheck,
 ): SpecCmdError {
   const body = (err.body ?? {}) as Readonly<Record<string, unknown>>;
   const code = CODES[err.status] ?? "invalid";
@@ -352,6 +361,13 @@ function refusedAs(
       ...(typeof body["warning"] === "string" && body["warning"] !== "" ? [body["warning"]] : []),
       `add: --confirm-name ${JSON.stringify(name)}`,
     ]);
+  }
+  if (body["needs"] === SPEC_SECURITY_PERMISSION && !owner.ok) {
+    return new SpecCmdError(
+      owner.reason,
+      code,
+      err.message === UNREADABLE_SPEC_REFUSAL ? [UNREADABLE_SPEC_REFUSAL] : [],
+    );
   }
   return new SpecCmdError(err.message, code, issueLines(body["issues"]));
 }

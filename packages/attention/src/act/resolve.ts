@@ -54,7 +54,10 @@ function refusalOf(answer: ResolveAnswer): ActRefusal {
       });
     case "stale":
       return refuse("conflict", "stale", answer.reason ?? "It changed meanwhile.");
-    default:
+    case "unavailable":
+      return refuse("unavailable", "not_written", answer.reason ?? "Try again in a moment.");
+    case "already-decided":
+    case "decided":
       return refuse("already_decided", "already_decided", "This was already settled.");
   }
 }

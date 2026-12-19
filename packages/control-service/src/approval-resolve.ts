@@ -80,7 +80,12 @@ export type ResolveAnswer = {
     | "expired"
     | "forbidden"
     | "not-found"
-    | "invalid";
+    | "invalid"
+    /**
+     * Nothing could be written now, and nothing is wrong with the request: trying again may
+     * do it. A grant that was recorded is kept.
+     */
+    | "unavailable";
   /** The tool approval as it now stands; `null` for a request to the owner, or none. */
   readonly record: PendingApproval | null;
   readonly winner?: PendingApproval;

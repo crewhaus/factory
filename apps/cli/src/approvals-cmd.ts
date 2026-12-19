@@ -16,6 +16,10 @@
  * authority. A command started by an agent's tool (`CREWHAUS_AGENT_TOOL` set) decides
  * nothing: a person decides approvals.
  *
+ * A request for the settings someone chose for a new harness is listed and shown with what
+ * each setting would be and what it is now, to who may decide it, and `grant` shows them
+ * again and asks before it writes them.
+ *
  * The module has no side effect on import, and its I/O comes through `ApprovalsDeps`,
  * so a test drives it in-process.
  */
@@ -30,11 +34,19 @@ import {
   EXIT_FOR_REJECTED_RECEIPT,
   isId,
 } from "@crewhaus/control-contract";
-import { readApproverProjection, readHarnessIdentity } from "@crewhaus/control-records";
+import {
+  type AgreementApprovalRow,
+  agreementApprovalState,
+  readAgreementApprovals,
+  readApproverProjection,
+  readHarnessIdentity,
+} from "@crewhaus/control-records";
 import {
   type ControlService,
   DEFAULT_RULE_DAYS,
   type DecisionActor,
+  GRANT_KEPT,
+  GRANT_NOT_READ,
   MAX_RULE_DAYS,
   type ResolveAnswer,
   type RuleWriteAnswer,
@@ -46,6 +58,8 @@ import {
   harnessForSessionRoot,
   outcomeOf,
 } from "@crewhaus/control-service";
+import type { ApprovalSetting, ApprovalSettings } from "@crewhaus/creation-engine";
+import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import type { ParsedArgs } from "@crewhaus/infra-utils";
 import { emptyRuleSet, evaluate } from "@crewhaus/permission-engine";
 import { adoptCommandOf, readChange } from "@crewhaus/quality-service";
@@ -56,6 +70,7 @@ import {
   parseDeferUntil,
 } from "@crewhaus/session-store";
 import { REDACTED_VALUE, isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
+import { cliAgreementSettings } from "./agreement-port";
 import {
   DEFER_REASON_CODES,
   SUPERSEDE_REASON_CODES,
@@ -149,6 +164,8 @@ const HELP: readonly string[] = [
   "       crewhaus approvals revoke <rule_id> | --legacy <pattern> [--dir <root>]",
   "  list                 all parked approvals under .crewhaus/sessions/, newest first",
   "  show <id>            full detail for one approval (incl. the verbatim tool input)",
+  "                       Both also show the settings someone asked the owner for, to the",
+  "                       owner: what each would be, and what it is now.",
   "  grant <id> [--once]  record a GRANT — the next run re-issuing the same tool call",
   "                       proceeds pre-approved. --once (default) is one-shot: the",
   "                       runtime consumes the grant on use, so a later identical call",
@@ -165,7 +182,9 @@ const HELP: readonly string[] = [
   "                       tool; it shows the approvals it would cover and asks you to",
   "                       type the tool's name.",
   "  grant|deny <dec_id>  answer a member's request for a standing rule, or for the",
-  "                       settings they chose for a new harness (the owner).",
+  "                       settings they chose for a new harness (the owner). A grant of",
+  "                       settings shows them and asks; --yes answers it, and is needed",
+  "                       with no terminal and with --json.",
   "  deny <id>            record a DENY — the parked call is refused with a note on resume.",
   "  The first decision on a request wins: a second grant or deny is refused.",
   "  --by <label>         a label shown with the decision; it grants no authority",
@@ -222,6 +241,7 @@ function settlementOf(answer: { readonly outcome: string }): Settlement {
 
 /** The exit for a refused decision: forbidden is the control band's, any other refusal a rejected receipt's. */
 function exitFor(outcome: string): number {
+  if (outcome === "unavailable") return EXIT_FOR_ERROR.unavailable;
   return outcome === "forbidden" ? EXIT_FOR_ERROR.forbidden : EXIT_FOR_REJECTED_RECEIPT;
 }
 
@@ -538,6 +558,95 @@ function ruleNote(answer: ResolveAnswer, harnessDir: string | undefined): string
   return "";
 }
 
+/** A request for settings as this terminal shows it: what it asks for, to who may decide it. */
+type SettingsAsked = {
+  readonly row: AgreementApprovalRow;
+  readonly state: ReturnType<typeof agreementApprovalState>;
+  /** The settings, or why they cannot be shown; none to who may not decide, or once settled. */
+  readonly read?: ApprovalSettings;
+};
+
+/** The harness's requests for settings, or `undefined` when their record cannot be read. */
+async function settingsRequests(
+  harnessDir: string | undefined,
+  actor: DecisionActor,
+  deps: ApprovalsDeps,
+  now: number,
+  only?: string,
+): Promise<readonly SettingsAsked[] | undefined> {
+  if (harnessDir === undefined) return [];
+  const ledger = readAgreementApprovals(harnessDir);
+  if (ledger.state === "unreadable") return undefined;
+  const rows = ledger.state === "present" ? ledger.rows : [];
+  const decides = rows.length > 0 && deps.control.decisions.mayDecideAgreement(harnessDir, actor);
+  const asked: SettingsAsked[] = [];
+  for (const row of rows) {
+    if (only !== undefined && row.id !== only) continue;
+    const state = agreementApprovalState(row, now);
+    // A grant that was not written yet waits too.
+    const waits = state === "pending" || state === "granted";
+    const read =
+      waits && decides
+        ? await cliAgreementSettings(resolveHangarRoot(deps.env), harnessDir, row.subject)
+        : undefined;
+    asked.push({ row, state, ...(read !== undefined ? { read } : {}) });
+  }
+  return asked.sort((a, b) => (a.row.createdAt < b.row.createdAt ? 1 : -1));
+}
+
+/** Each setting in a line, with what it names under it; credentials hidden. */
+function settingLines(settings: readonly ApprovalSetting[]): string[] {
+  const line = (text: string): string => displayPattern(String(masked(text)));
+  return settings.flatMap((s) => [
+    line(`${s.label}: ${s.consequence} (now: ${s.beforeConsequence})`),
+    ...s.details.map((detail) => line(`  - ${detail}`)),
+  ]);
+}
+
+/** One request for settings, as `list` and `show` print it. */
+function requestLines({ row, state, read }: SettingsAsked): string[] {
+  const head = `${row.id}  ${state === "granted" ? "granted, not written yet" : state}  settings someone chose for this harness`;
+  if (read === undefined) {
+    return [
+      head,
+      ...(state === "pending" ? ["  Only this harness's owner sees and approves them."] : []),
+    ];
+  }
+  if (read.state !== "ready") {
+    const deny = state === "pending" ? ` Clear it with: crewhaus approvals deny ${row.id}` : "";
+    return [
+      head,
+      read.state === "stale"
+        ? `  Out of date, so it cannot be granted: ${read.reason}${deny}`
+        : `  ${read.reason}`,
+    ];
+  }
+  return [
+    head,
+    ...settingLines(read.settings).map((text) => `  ${text}`),
+    `  Answer it with: crewhaus approvals ${state === "granted" ? "grant" : "grant|deny"} ${row.id}`,
+  ];
+}
+
+/** The same request as JSON, credentials hidden. */
+function requestJson({ row, state, read }: SettingsAsked): Record<string, unknown> {
+  return {
+    id: row.id,
+    kind: row.kind,
+    state,
+    createdAt: row.createdAt,
+    expiresAt: row.expiresAt,
+    requiredClass: row.requiredClass,
+    subject: {
+      crs: row.subject.crs,
+      rows: row.subject.rows,
+      ...(read?.state === "ready" ? { settings: masked(read.settings) } : {}),
+      ...(read?.state === "stale" ? { outOfDate: read.reason } : {}),
+      ...(read?.state === "unavailable" ? { settingsUnavailable: read.reason } : {}),
+    },
+  };
+}
+
 /**
  * Run `crewhaus approvals <action>`. Answers the exit code; every line goes through
  * `deps`.
@@ -573,6 +682,9 @@ export async function runApprovalsCommand(
   const located = locate(args, deps, always && action === "grant");
   if (!located.ok) return fail(located.code, located.message);
   const { rootDir, harnessDir } = located;
+  const display = str(args, "by") ?? deps.env["CREWHAUS_USER"] ?? "cli";
+  const actor: DecisionActor = { kind: "local", identity: deps.identity, display };
+  const UNREAD = "the requests for this harness's owner cannot be read; run `crewhaus doctor` here";
 
   if (action === "list" || action === "show") {
     const folded = foldReadOnly(rootDir);
@@ -584,12 +696,31 @@ export async function runApprovalsCommand(
     }
     if (action === "list") {
       const list = listedApprovals(folded.records, now(), DEFAULT_TTL_DAYS);
-      out(json ? `${jsonOut(list)}\n` : formatApprovalsTable(list));
-      return 0;
+      const requests = await settingsRequests(harnessDir, actor, deps, now());
+      const open = (requests ?? []).filter((r) => r.state === "pending" || r.state === "granted");
+      if (json) {
+        out(`${jsonOut([...list, ...open.map(requestJson)])}\n`);
+      } else {
+        if (list.length > 0 || open.length === 0) out(formatApprovalsTable(list));
+        if (open.length > 0) {
+          const gap = list.length > 0 ? "\n" : "";
+          out(`${gap}waiting for the owner:\n${open.flatMap(requestLines).join("\n")}\n`);
+        }
+      }
+      return requests === undefined ? fail(1, UNREAD) : 0;
     }
     const id = args.positional[0];
     if (typeof id !== "string" || id === "")
       return fail(1, "missing <id> — see `crewhaus approvals`");
+    if (isId("dec", id)) {
+      const requests = await settingsRequests(harnessDir, actor, deps, now(), id);
+      if (requests === undefined) return fail(1, UNREAD);
+      const request = requests[0];
+      if (request !== undefined) {
+        out(json ? `${jsonOut(requestJson(request))}\n` : `${requestLines(request).join("\n")}\n`);
+        return 0;
+      }
+    }
     const found = folded.records.find((a: PendingApproval) => a.id === id);
     if (found === undefined) return fail(1, `no approval "${id}" under ${rootDir}`);
     out(
@@ -614,8 +745,6 @@ export async function runApprovalsCommand(
   if (harnessDir === undefined && APPROVAL_ID_RE.test(id) && !existsSync(rootDir)) {
     return fail(EXIT_FOR_REJECTED_RECEIPT, `no approval "${id}" under ${rootDir}`);
   }
-  const display = str(args, "by") ?? deps.env["CREWHAUS_USER"] ?? "cli";
-  const actor: DecisionActor = { kind: "local", identity: deps.identity, display };
   const hrn = harnessDir !== undefined ? deps.harnessIdOf(harnessDir) : undefined;
   const decisionTarget = hrn !== undefined ? `${hrn}/decision/${id}` : undefined;
 
@@ -776,6 +905,40 @@ export async function runApprovalsCommand(
     ).trim();
   }
 
+  if (choice === "grant" && isId("dec", id)) {
+    const request = (await settingsRequests(harnessDir, actor, deps, now(), id))?.[0];
+    // Who may not decide it, and one already settled, are answered by the decision itself.
+    if (request?.read !== undefined) {
+      const { read, state } = request;
+      if (read.state === "unavailable") {
+        return fail(
+          EXIT_FOR_ERROR.unavailable,
+          state === "granted" ? GRANT_KEPT : `${GRANT_NOT_READ} (${read.reason})`,
+        );
+      }
+      if (read.state === "stale" && state === "pending") {
+        return fail(
+          EXIT_FOR_REJECTED_RECEIPT,
+          `${id} is out of date, so nothing was written: ${read.reason} Clear it with: crewhaus approvals deny ${id}`,
+        );
+      }
+      if (read.state === "ready") {
+        const yes = args.flags["yes"] === true;
+        if (!yes && (json || !deps.isTTY())) {
+          return fail(
+            EXIT_FOR_ERROR.invalid,
+            `nothing was written: read the settings with \`crewhaus approvals show ${id}\`, then add --yes to approve them`,
+          );
+        }
+        if (!json) out(`${settingLines(read.settings).join("\n")}\n`);
+        if (!yes && !/^y(es)?$/i.test((await deps.ask("Approve these settings? [y/N] ")).trim())) {
+          out("Nothing was approved.\n");
+          return 1;
+        }
+      }
+    }
+  }
+
   const done = await receipted(deps, harnessDir, "decisions.resolve", decisionTarget, () =>
     deps.control.decisions.resolve(
       {
@@ -808,6 +971,8 @@ export async function runApprovalsCommand(
       return fail(exitFor(answer.outcome), answer.reason ?? "not allowed to decide this request");
     case "invalid":
       return fail(exitFor(answer.outcome), answer.reason ?? "the request is not valid");
+    case "unavailable":
+      return fail(exitFor(answer.outcome), answer.reason ?? "it could not be written; try again");
     case "expired":
       return fail(exitFor(answer.outcome), `${id} has expired`);
     case "already-decided":

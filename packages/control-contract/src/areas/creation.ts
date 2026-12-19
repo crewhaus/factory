@@ -738,6 +738,28 @@ export type AgreementApprovalSubject = {
   readonly rowsDigest: string;
 };
 
+/** One setting an owner is asked to approve: what it would be, and what it is now. */
+export type AgreementSettingView = {
+  readonly id: string;
+  readonly label: string;
+  readonly before?: unknown;
+  readonly beforeConsequence: string;
+  readonly beforeDetails: readonly string[];
+  readonly value?: unknown;
+  readonly consequence: string;
+  readonly details: readonly string[];
+};
+
+/** An agreement approval's subject as the API serves it. */
+export type AgreementApprovalSubjectView = Pick<AgreementApprovalSubject, "crs" | "rows"> & {
+  /** What each row says: only for a caller who may decide the request, while it waits. */
+  readonly settings?: readonly AgreementSettingView[];
+  /** Why granting it would write nothing: the spec or the choices changed since. */
+  readonly outOfDate?: string;
+  /** Why the settings cannot be shown now. */
+  readonly settingsUnavailable?: string;
+};
+
 // ---------------------------------------------------------------------------
 // Creation sessions: what a client reads and sends
 // ---------------------------------------------------------------------------
@@ -914,7 +936,10 @@ export type CreationSuggestedCheckView = {
 export type CreationAgreementView = {
   readonly rev: number;
   readonly rows: readonly AgreementRowView[];
-  /** The rows that wait for the owner's approval if the caller generates. */
+  /**
+   * The rows that wait for the owner's approval if the caller generates. Once the owner was
+   * asked: the rows of that request while it waits, whoever looks, with the values it froze.
+   */
   readonly pending: readonly string[];
   readonly footer: string;
   /** The checks required now, each as the command it runs. */

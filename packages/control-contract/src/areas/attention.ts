@@ -261,6 +261,7 @@ export const ATTENTION_CHOICE_ROWS = deepFreeze([
   { kind: "quality-adoption", choice: "adopt", does: "open" },
   { kind: "decision", choice: "grant", does: "decide" },
   { kind: "decision", choice: "deny", does: "decide" },
+  { kind: "decision", choice: "review", does: "open" },
   { kind: "checkpoint", choice: "approve", does: "decide" },
   { kind: "checkpoint", choice: "reject", does: "decide" },
   { kind: "deploy-approval", choice: "approve", does: "decide" },

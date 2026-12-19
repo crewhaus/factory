@@ -3,15 +3,23 @@
  * revision they were chosen for, once; and nothing when any of that has changed.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
-import type { ApprovalRef } from "./approval";
+import { type ApprovalRef, approvalSettings } from "./approval";
 import { agreementCommitPort } from "./approval-port";
 import { type GenerateIssue, generateHarness } from "./generation";
 import { answerQuestion } from "./session/steps";
-import { openSession, writeApprovalSnapshot } from "./session/store";
+import { openSession, sessionPaths, writeApprovalSnapshot } from "./session/store";
 
 const ROOTS: string[] = [];
 const temp = (name: string): string => {
@@ -112,5 +120,73 @@ describe("what an approval writes", () => {
       reason: expect.stringContaining("placeholder"),
     });
     expect(h.text()).toBe(before);
+  }, 20_000);
+
+  const asRoot = process.getuid?.() === 0;
+  test.skipIf(asRoot)(
+    "a folder or a file that cannot be read or written now is not a spec that moved",
+    async () => {
+      const h = await asked("locked");
+      const before = h.text();
+      const port = portOf(h.hangarRoot);
+      for (const path of [h.spec, sessionPaths(h.root, h.crs).approval]) {
+        chmodSync(path, 0o000);
+        expect((await port.read(h.dir, h.row)).state).toBe("unwritable");
+        expect((await port.commit(h.dir, h.row)).state).toBe("unwritable");
+        expect(approvalSettings(h.root, h.row.subject, h.dir).state).toBe("unavailable");
+        chmodSync(path, 0o600);
+      }
+      mkdirSync(join(h.dir, ".crewhaus"), { recursive: true });
+      chmodSync(h.dir, 0o500);
+      try {
+        expect(await port.read(h.dir, h.row)).toEqual({ state: "ready" });
+        expect((await port.commit(h.dir, h.row)).state).toBe("unwritable");
+        expect(h.text()).toBe(before);
+      } finally {
+        chmodSync(h.dir, 0o700);
+      }
+      expect(await port.commit(h.dir, h.row)).toEqual({ state: "applied" });
+      expect(h.text()).not.toBe(before);
+    },
+    20_000,
+  );
+});
+
+describe("what an owner is asked to approve", () => {
+  test("each setting as a grant would write it, beside what it is now", async () => {
+    const h = await asked("shown");
+    const port = portOf(h.hangarRoot);
+    const subject = h.row.subject;
+    const read = approvalSettings(h.root, subject, h.dir);
+    if (read.state !== "ready") throw new Error(read.reason);
+    expect(read.settings.map((s) => String(s.id))).toEqual([...subject.rows]);
+    for (const s of read.settings) {
+      expect(s.label).not.toBe("");
+      expect([s.value, s.consequence, s.details]).not.toEqual([
+        s.before,
+        s.beforeConsequence,
+        s.beforeDetails,
+      ]);
+    }
+    expect(JSON.stringify(read.settings.map((s) => s.value))).toContain("acme/widgets");
+    // Once written, what it is now is what was asked for.
+    await port.commit(h.dir, h.row);
+    const after = approvalSettings(h.root, subject, h.dir);
+    if (after.state !== "ready") throw new Error(after.reason);
+    expect(after.settings.map((s) => s.value)).toEqual(read.settings.map((s) => s.value));
+    expect(after.settings.map((s) => s.before)).toEqual(read.settings.map((s) => s.value));
+  }, 20_000);
+
+  test("nothing but why, once the spec or the choices changed", async () => {
+    const h = await asked("outdated");
+    const spec = h.text();
+    writeFileSync(h.spec, `${spec}\n# a note\n`);
+    expect(approvalSettings(h.root, h.row.subject, h.dir)).toMatchObject({ state: "stale" });
+    writeFileSync(h.spec, "name: [\n");
+    expect(approvalSettings(h.root, h.row.subject, h.dir)).toMatchObject({ state: "stale" });
+    writeFileSync(h.spec, spec);
+    const frozen = sessionPaths(h.root, h.crs).approval;
+    writeFileSync(frozen, readFileSync(frozen, "utf8").replace("acme/widgets", "other/place"));
+    expect(approvalSettings(h.root, h.row.subject, h.dir)).toMatchObject({ state: "stale" });
   }, 20_000);
 });

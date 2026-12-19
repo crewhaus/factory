@@ -387,6 +387,8 @@ export {
   AGREEMENT_APPROVAL_KIND,
   AGREEMENT_ROW_ID_RE,
   type AgreementApprovalSubject,
+  type AgreementApprovalSubjectView,
+  type AgreementSettingView,
   CONNECTION_BINDING_RE,
   ISO_WEEK_RE,
   REPO_SLUG_RE,

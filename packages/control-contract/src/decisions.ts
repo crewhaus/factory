@@ -9,7 +9,7 @@
  */
 import type { DeployQuorumSubject } from "./areas/attention.js";
 import { OPERATOR_SUPERSEDE_REASONS, VERIFY_REASONS } from "./areas/core.js";
-import type { AgreementApprovalSubject } from "./areas/creation.js";
+import type { AgreementApprovalSubjectView } from "./areas/creation.js";
 import type { DelegableDecisionKind, DelegationSubject } from "./areas/delegation.js";
 import { MODULES, type ModuleField } from "./areas/index.js";
 import type { Role } from "./areas/types.js";
@@ -305,7 +305,7 @@ export type DecisionRecordView = {
     | ChangeAdoptionSubject
     | DelegationSubject
     | DeployQuorumSubject
-    | Pick<AgreementApprovalSubject, "crs" | "rows">;
+    | AgreementApprovalSubjectView;
 };
 
 /** A change-adoption decision's subject: content-free ids, keyed digests and a revision. */

@@ -14,6 +14,7 @@ export { HttpError } from "./http";
 export {
   SPEC_SECURITY_PERMISSION,
   type SpecWriteContext,
+  UNREADABLE_SPEC_REFUSAL,
   commitSpecBatch,
   commitSpecText,
   placeholderIssues,

@@ -33,6 +33,7 @@ import {
   readDeployQuorums,
 } from "@crewhaus/control-records";
 import { type DecisionActor, outcomeOf } from "@crewhaus/control-service";
+import { approvalSettings } from "@crewhaus/creation-engine";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import {
@@ -45,6 +46,7 @@ import { foldApprovals } from "../approvals";
 import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
 import { maskDeep } from "../mask";
 import type { V1Context, V1Handler } from "./context";
+import { creationRootOf } from "./creation-sessions";
 import { type DecidedByReader, decidedByReader } from "./decided-by";
 import { V1Error } from "./errors";
 import { fleetSnapshot } from "./lists";
@@ -52,6 +54,9 @@ import { entryOf, liveDirOf, visibleHarnesses } from "./resolve";
 import { acceptedAnswer, submitCommand } from "./submit";
 
 const MAX_TTL = Number.MAX_SAFE_INTEGER;
+
+/** The permission `decisions.resolve` asks for, on the harness the decision lives in. */
+const RESOLVE_PERMISSION = "h.decision.resolve";
 
 /** The door a decision came through, as a closed word: `unknown` for any other value. */
 function viaOf(value: unknown): Record<string, string> {
@@ -192,9 +197,35 @@ export function quorumDecisionView(
 }
 
 /**
+ * What an agreement approval asks for, to a caller who may decide it and to nobody else:
+ * each setting as it would be and as it is now, or why granting it would write nothing. The
+ * stored row holds ids and digests only, so the words are read from the frozen settings.
+ */
+function settingsAsked(
+  ctx: V1Context,
+  entry: HangarHarnessEntry,
+  dir: string,
+  row: AgreementApprovalRow,
+  now: number,
+): Record<string, unknown> {
+  const state = agreementApprovalState(row, now);
+  if (state !== "pending" && state !== "granted") return {};
+  if (
+    !ctx.access.authorize(RESOLVE_PERMISSION, { harness: entry.id }).allow ||
+    !homeListInPlace(ctx.deps, entry, dir) ||
+    !ctx.deps.control.decisions.mayDecideAgreement(dir, actorOf(ctx))
+  ) {
+    return {};
+  }
+  const read = approvalSettings(creationRootOf(ctx.deps.hangarRoot), row.subject, dir);
+  if (read.state === "ready") return { settings: maskDeep(read.settings) };
+  return read.state === "stale" ? { outOfDate: read.reason } : { settingsUnavailable: read.reason };
+}
+
+/**
  * A creator's settings that wait for the harness's owner: the session, which settings, and
- * the state. What each one says stays in the session, which only its owner and Home's
- * managers read.
+ * the state. `asked` is what they say, given only for a caller who may decide the request
+ * ({@link settingsAsked}); everyone else sees the ids.
  */
 export function agreementDecisionView(
   row: AgreementApprovalRow,
@@ -202,6 +233,7 @@ export function agreementDecisionView(
   now: number,
   ids: boolean,
   decidedByText?: string,
+  asked: Readonly<Record<string, unknown>> = {},
 ): Record<string, unknown> {
   const fields = row as unknown as Readonly<Record<string, unknown>>;
   return {
@@ -209,7 +241,7 @@ export function agreementDecisionView(
     kind: row.kind,
     createdAt: row.createdAt,
     requiredClass: row.requiredClass,
-    subject: { crs: row.subject.crs, rows: [...row.subject.rows] },
+    subject: { crs: row.subject.crs, rows: [...row.subject.rows], ...asked },
     bindingDigest: row.bindingDigest,
     expiresAt: row.expiresAt,
     ...actorField(fields, "proposedBy", ids),
@@ -405,7 +437,8 @@ function viewOf(
   const ids = idsShownTo(ctx);
   if (located.agreement !== undefined) {
     const row = (record as AgreementApprovalRow | undefined) ?? located.agreement;
-    return agreementDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row));
+    const asked = settingsAsked(ctx, entry, dir, row, now);
+    return agreementDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row), asked);
   }
   if (located.action !== undefined) {
     const row = (record as ActionDecisionRow | undefined) ?? located.action;
@@ -510,7 +543,8 @@ const list: V1Handler = async (ctx) => {
       unreadable.push(entry.id);
     }
     for (const row of agreementsIn(dir)) {
-      rows.push(agreementDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row)));
+      const asked = settingsAsked(ctx, entry, dir, row, now);
+      rows.push(agreementDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row), asked));
     }
     // A protected environment's quorum that waits for a vote is a decision that waits too.
     const quorums = readDeployQuorums(dir);
@@ -610,6 +644,8 @@ function settleOf(outcome: string) {
     case "stale":
     case "unsynced":
       return rejected("conflict");
+    case "unavailable":
+      return { state: "failed" as const, outcome: outcomeOf("unavailable") };
     default:
       return rejected("already_decided");
   }
@@ -656,6 +692,22 @@ function refusalOf(
         code: "invalid",
         reason: "invalid",
         message: answer.reason ?? "Not valid.",
+        details,
+      });
+    case "unavailable":
+      return new V1Error({
+        status: 503,
+        code: "unavailable",
+        reason: "not_written",
+        message: answer.reason ?? "This could not be written now. Try again in a moment.",
+        details,
+      });
+    case "stale":
+      return new V1Error({
+        status: 409,
+        code: "conflict",
+        reason: "out_of_date",
+        message: answer.reason ?? "This changed meanwhile. Read it again.",
         details,
       });
     case "expired":

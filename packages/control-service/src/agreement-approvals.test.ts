@@ -18,7 +18,10 @@ import {
 import {
   type AgreementApply,
   type AgreementApprovalPort,
+  GRANT_KEPT,
+  GRANT_NOT_READ,
   fileAgreementApproval,
+  finishAgreementApprovals,
   mayApproveAgreement,
 } from "./agreement-approvals";
 import type { DecisionActor } from "./decisions";
@@ -33,19 +36,33 @@ const LOCAL: DecisionActor = { kind: "local", identity: IDENTITY };
 
 /** A spec with a revision: the settings are written once, and only at the revision named. */
 function fakeSpec() {
-  const spec = { rev: DIGEST, applied: false, commits: 0, crashAfter: false, crashBefore: false };
+  const spec = {
+    rev: DIGEST,
+    applied: false,
+    commits: 0,
+    crashAfter: false,
+    crashBefore: false,
+    /** The folder cannot be read; it reads and cannot be written; the spec refuses the text. */
+    blind: false,
+    locked: false,
+    refuses: false,
+  };
   const read = (row: AgreementApprovalRow): AgreementApply =>
-    spec.applied
-      ? { state: "applied" }
-      : spec.rev === row.subject.specRev
-        ? { state: "ready" }
-        : { state: "stale", reason: "The settings changed." };
+    spec.blind
+      ? { state: "unwritable", reason: "EACCES" }
+      : spec.applied
+        ? { state: "applied" }
+        : spec.rev === row.subject.specRev
+          ? { state: "ready" }
+          : { state: "stale", reason: "The settings changed." };
   const port: AgreementApprovalPort = {
     read: async (_dir, row) => read(row),
     commit: async (_dir, row) => {
       if (spec.crashBefore) throw new Error("crashed");
       const now = read(row);
       if (now.state !== "ready") return now;
+      if (spec.locked) return { state: "unwritable", reason: "EACCES" };
+      if (spec.refuses) return { state: "refused", reason: "holds a placeholder" };
       spec.applied = true;
       spec.commits += 1;
       if (spec.crashAfter) throw new Error("crashed");
@@ -75,7 +92,7 @@ function setUp(options: { readonly governed?: boolean } = {}) {
   }
   const decide = (ref: string, actor: DecisionActor, choice: "grant" | "deny" = "grant") =>
     r.service.decisions.resolve({ harnessDir: r.harness, ref, choice, actor, via: "home" });
-  return { ...r, spec, owner, maintainer, decide };
+  return { ...r, spec, port, owner, maintainer, decide };
 }
 
 const rowOf = (harness: string, id: string): AgreementApprovalRow => {
@@ -225,6 +242,65 @@ describe("an owner's approval of what a creator chose", () => {
       await r.service.commands.recover({ harness: r.harness });
       expect(r.spec.commits).toBe(1);
     }
+  });
+
+  test("a folder that cannot be written keeps the grant, and the next grant or recovery writes it once", async () => {
+    for (const how of ["grant", "recovery"] as const) {
+      const r = setUp();
+      const id = await ask(r.harness);
+      r.spec.locked = true;
+      for (const _ of [1, 2]) {
+        const answer = await r.decide(id, as(r.owner));
+        expect([answer.outcome, answer.reason]).toEqual(["unavailable", GRANT_KEPT]);
+        expect(rowOf(r.harness, id)).toMatchObject({
+          state: "granted",
+          decidedByPrincipal: r.owner,
+        });
+      }
+      // Recovery tries too, and does not call it settled.
+      const port = { read: r.port.read, commit: r.port.commit };
+      expect(await finishAgreementApprovals(r.harness, port, () => NOW)).toBe(0);
+      expect(rowOf(r.harness, id).state).toBe("granted");
+      r.spec.locked = false;
+      if (how === "grant") {
+        expect((await r.decide(id, as(r.owner))).outcome).toBe("decided");
+      } else {
+        expect(await finishAgreementApprovals(r.harness, port, () => NOW)).toBe(1);
+      }
+      expect([rowOf(r.harness, id).state, r.spec.commits]).toEqual(["consumed", 1]);
+    }
+  });
+
+  test("a folder that cannot be read decides nothing", async () => {
+    const r = setUp();
+    const id = await ask(r.harness);
+    r.spec.blind = true;
+    const answer = await r.decide(id, as(r.owner));
+    expect([answer.outcome, answer.reason]).toEqual(["unavailable", GRANT_NOT_READ]);
+    expect(rowOf(r.harness, id)).toMatchObject({ state: "pending" });
+    expect(rowOf(r.harness, id).decision).toBeUndefined();
+  });
+
+  test("settings the spec refuses end as not applied, and a spec that moved as changed", async () => {
+    const r = setUp();
+    const id = await ask(r.harness);
+    r.spec.refuses = true;
+    const refused = await r.decide(id, as(r.owner));
+    expect([refused.outcome, refused.reason]).toEqual(["invalid", "holds a placeholder"]);
+    expect(rowOf(r.harness, id)).toMatchObject({
+      state: "superseded",
+      supersededReason: "not-applied",
+    });
+    const moved = setUp();
+    const other = await ask(moved.harness);
+    moved.spec.locked = true;
+    await moved.decide(other, as(moved.owner));
+    moved.spec.rev = "moved";
+    expect((await moved.decide(other, as(moved.owner))).outcome).toBe("stale");
+    expect(rowOf(moved.harness, other)).toMatchObject({
+      state: "superseded",
+      supersededReason: "revision-changed",
+    });
   });
 
   test("a head that cannot write the settings decides nothing", async () => {

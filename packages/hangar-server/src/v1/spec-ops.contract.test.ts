@@ -169,6 +169,41 @@ describe("changing", () => {
     expect(onDisk()).toBe(SPEC);
   });
 
+  test("a spec nobody can read is replaced only by who may change its security, and never by such text", async () => {
+    const mary = await home.member("mary", "maintainer");
+    const wide = `${SPEC}permissions:\n  mode: auto\n`;
+    for (const [what, text] of Object.entries({
+      "a key twice": `${SPEC}name: edited\n`,
+      "an unclosed bracket": `${SPEC}x: [unclosed\n`,
+      "two documents": `${SPEC}---\n${SPEC}`,
+    })) {
+      writeFileSync(file, text);
+      const at = { expectedRev: await rev(), confirmName: "edited" };
+      const refused = await commit({ ...at, replace: wide }, { secret: mary.secret });
+      expect([what, refused.status, errorOf(refused.body)["message"]]).toEqual([
+        what,
+        403,
+        "The current spec cannot be read, so only an owner can replace it.",
+      ]);
+      expect(errorOf(refused.body)["needs"]).toBe("h.spec.edit.security");
+      for (const secret of [mary.secret, undefined]) {
+        const broken = await commit(
+          { ...at, replace: `${text}# again\n` },
+          secret !== undefined ? { secret } : {},
+        );
+        expect([what, broken.status, errorOf(broken.body)["message"]]).toEqual([
+          what,
+          422,
+          "That text is not a spec Home can read.",
+        ]);
+      }
+      expect(onDisk()).toBe(text);
+      const done = await commit({ ...at, replace: wide });
+      expect([what, done.status]).toEqual([what, 200]);
+      expect(onDisk()).toBe(wide);
+    }
+  });
+
   test("someone who may only look changes nothing", async () => {
     const vic = await home.member("vic", "viewer");
     const got = await commit(

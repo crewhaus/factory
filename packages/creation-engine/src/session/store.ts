@@ -912,13 +912,24 @@ export function writeApprovalSnapshot(root: string, crs: string, text: string): 
   withLock(root, crs, () => writeWhole(sessionPaths(root, crs).approval, text));
 }
 
-/** The frozen rows' exact text, or `undefined` when there are none. */
-export function readApprovalSnapshot(root: string, crs: string): string | undefined {
+/** What a file holds. One that is there and cannot be read is never called absent. */
+export type TextRead =
+  | { readonly state: "present"; readonly text: string }
+  | { readonly state: "absent" }
+  | { readonly state: "unreadable" };
+
+/** Read a text file, telling one that is not there from one that cannot be read now. */
+export function readTextFile(path: string): TextRead {
   try {
-    return readFileSync(sessionPaths(root, crs).approval, "utf8");
-  } catch {
-    return undefined;
+    return { state: "present", text: readFileSync(path, "utf8") };
+  } catch (err) {
+    return { state: (err as { code?: unknown }).code === "ENOENT" ? "absent" : "unreadable" };
   }
+}
+
+/** The frozen rows' exact text. */
+export function readApprovalSnapshot(root: string, crs: string): TextRead {
+  return readTextFile(sessionPaths(root, crs).approval);
 }
 
 // ---------------------------------------------------------------------------

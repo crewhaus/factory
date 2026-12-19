@@ -7,6 +7,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -435,14 +436,71 @@ describe("making the harness", () => {
         state: "pending",
         harness: id,
       });
-      // It waits in the owner's inbox under its own name, with both answers on offer.
+      // The owner reads each setting as it would be and as it is now.
+      const subjectOf = (body: Record<string, unknown>) =>
+        body["subject"] as Record<string, unknown> & { rows: string[] };
+      const { rows: wanted, settings } = subjectOf(seen.body) as ReturnType<typeof subjectOf> & {
+        settings: { id: string; value: unknown; before: unknown; consequence: string }[];
+      };
+      expect(settings.map((s) => s.id)).toEqual(wanted);
+      expect(settings.every((s) => s.consequence !== "" && "before" in s)).toBe(true);
+      expect(JSON.stringify(settings.map((s) => s.value))).toContain("acme/widgets");
+      const spec = join(dir, "crewhaus.yaml");
+      // Everyone who may not decide it reads which settings, and nothing of what they say.
+      const bot = await home.service("reads-decisions", [id], {
+        permissions: ["h.read", "h.decision.resolve"],
+      });
+      const secrets = [maintainer, operator, viewer, bot.secret];
+      for (const secret of secrets) {
+        const theirs = await home.call("GET", `/api/v1/decisions/${ref}`, { secret });
+        const listed = await home.call("GET", `/api/v1/decisions?harness=${id}`, { secret });
+        for (const body of [
+          theirs.body,
+          ...((listed.body["items"] ?? []) as Record<string, unknown>[]),
+        ]) {
+          if (body["subject"] === undefined) continue;
+          expect(Object.keys(subjectOf(body)).sort()).toEqual(["crs", "rows"]);
+        }
+      }
+      // The session says what waits, whoever of those who may see it looks.
+      for (const secret of [maintainer, undefined]) {
+        const got = await read(`/${crs}`, secret);
+        if (got.status !== 200) continue;
+        const { agreement } = got.body["session"] as { agreement: { pending: string[] } };
+        expect(agreement.pending).toEqual(wanted);
+      }
+      // Choices that changed since are said to be out of date, and nothing is shown of them.
+      const { approval } = sessionPaths(creationRootOf(home.t.hangarRoot), crs);
+      const frozen = readFileSync(approval, "utf8");
+      writeFileSync(approval, frozen.replaceAll("acme/widgets", "other/place"));
+      const changed = await home.call("GET", `/api/v1/decisions/${ref}`);
+      expect(problemsOf("decision", changed.body)).toEqual([]);
+      expect(subjectOf(changed.body)["outOfDate"]).toBeString();
+      expect(subjectOf(changed.body)["settings"]).toBeUndefined();
+      const stale = await home.call("POST", `/api/v1/decisions/${ref}/resolve`, {
+        body: { choice: "grant" },
+        headers: key(),
+      });
+      expect([stale.status, errorOf(stale.body)["code"]]).toEqual([409, "conflict"]);
+      expect(readFileSync(spec, "utf8")).toBe(before);
+      writeFileSync(approval, frozen);
+      // It waits in the owner's inbox under its own name: opened there, or refused there.
       const inbox = await home.call("GET", `/api/v1/attention?harness=${id}`);
       const items = inbox.body["items"] as Record<string, unknown>[];
       const item = items.find((row) => JSON.stringify(row["source"]).includes(dec));
       expect(item?.["kind"]).toBe("decision");
       expect(JSON.stringify(item?.["title"])).toContain("agreement-approval");
-      const offered = JSON.stringify(item?.["choices"]);
-      for (const choice of ["grant", "deny"]) expect(offered).toContain(choice);
+      const offered = item?.["choices"] as { id: string; nullReason?: string }[];
+      expect(offered.map((c) => c.id)).toEqual(["review", "deny"]);
+      expect(offered[0]?.nullReason).toContain(`crewhaus approvals show ${dec}`);
+      const att = String(item?.["ref"]).split("/").at(-1);
+      const act = `/api/v1/harnesses/${id}/attention/${att}/resolve`;
+      const unseen = await home.call("POST", act, { body: { choice: "grant" }, headers: key() });
+      expect([unseen.status, errorOf(unseen.body)["current"]]).toEqual([
+        409,
+        { choices: ["review", "deny"] },
+      ]);
+      expect(readFileSync(spec, "utf8")).toBe(before);
       const revisions = () => {
         const file = join(dir, agreementRevisionsFileOf(dir));
         return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").length : 0;
@@ -453,6 +511,33 @@ describe("making the harness", () => {
         headers: key(),
       });
       expect(deferred.status).toBeGreaterThanOrEqual(400);
+
+      // A folder that cannot be written now keeps the approval.
+      if (process.getuid?.() !== 0) {
+        chmodSync(dir, 0o500);
+        try {
+          const kept = await home.call("POST", `/api/v1/decisions/${ref}/resolve`, {
+            body: { choice: "grant" },
+            headers: key(),
+          });
+          expect([kept.status, errorOf(kept.body)["code"], errorOf(kept.body)["message"]]).toEqual([
+            503,
+            "unavailable",
+            "Your approval is kept, but the settings could not be written yet. Grant it again once the folder can be written.",
+          ]);
+          expect(readFileSync(spec, "utf8")).toBe(before);
+          const waiting = await home.call("GET", `/api/v1/decisions/${ref}`);
+          expect(waiting.body["state"]).toBe("granted");
+          expect(subjectOf(waiting.body)["settings"]).toEqual(settings);
+          const again = await home.call("GET", `/api/v1/attention?harness=${id}`);
+          const open = (again.body["items"] as Record<string, unknown>[]).find((row) =>
+            JSON.stringify(row["source"]).includes(dec),
+          );
+          expect((open?.["choices"] as { id: string }[]).map((c) => c.id)).toEqual(["review"]);
+        } finally {
+          chmodSync(dir, 0o700);
+        }
+      }
 
       const granted = await home.call("POST", `/api/v1/decisions/${ref}/resolve`, {
         body: { choice: "grant" },
@@ -469,6 +554,55 @@ describe("making the harness", () => {
         headers: key(),
       });
       expect(twice.status).toBe(409);
+    },
+    SLOW,
+  );
+
+  test(
+    "what the owner is shown hides a credential, and the inbox refuses without opening it",
+    async () => {
+      // Built from parts: a value shaped like a credential that is not one.
+      const planted = ["sk", "x".repeat(24)].join("-");
+      const crs = await started({ body: { outcome: "maintain-project" }, secret: maintainer });
+      await answered(
+        crs,
+        {
+          name: "keeper",
+          purpose: "Keep the dependencies fresh.",
+          repo: "acme/widgets",
+          checks: `bun test --filter ${planted}`,
+        },
+        maintainer,
+      );
+      const made = await post(`/${crs}/generate`, { secret: maintainer });
+      expect(made.status).toBe(200);
+      const [dec, id] = [made.body["decision"], made.body["harness"]] as [string, string];
+      const spec = join(parent, "made", "keeper", "crewhaus.yaml");
+      const before = readFileSync(spec, "utf8");
+      await home.sync();
+      const seen = await home.call("GET", `/api/v1/decisions/${id}/decision/${dec}`);
+      expect((seen.body["subject"] as { settings: unknown[] }).settings.length).toBeGreaterThan(0);
+      expect(
+        readFileSync(sessionPaths(creationRootOf(home.t.hangarRoot), crs).approval, "utf8"),
+      ).toContain(planted);
+      expect(JSON.stringify(seen.body)).not.toContain(planted);
+
+      const inbox = await home.call("GET", `/api/v1/attention?harness=${id}`);
+      const item = (inbox.body["items"] as Record<string, unknown>[]).find((row) =>
+        JSON.stringify(row["source"]).includes(dec),
+      );
+      const att = String(item?.["ref"]).split("/").at(-1);
+      const denied = await home.call("POST", `/api/v1/harnesses/${id}/attention/${att}/resolve`, {
+        body: { choice: "deny" },
+        headers: key(),
+      });
+      expect({ status: denied.status, error: denied.body["error"] }).toEqual({
+        status: 200,
+        error: undefined,
+      });
+      expect(readFileSync(spec, "utf8")).toBe(before);
+      const rows = readAgreementApprovals(join(parent, "made", "keeper"));
+      expect(rows.state === "present" && rows.rows.map((r) => r.state)).toEqual(["denied"]);
     },
     SLOW,
   );

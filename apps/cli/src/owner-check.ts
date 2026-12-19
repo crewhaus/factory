@@ -108,6 +108,44 @@ export function homeOwnerCheck(
   return owns ? { ok: true, ...who } : { ok: false, reason: NOT_THE_HOME_OWNER, ...who };
 }
 
+/** Why a local user who is not the harness's owner may not change what it may do. */
+export const NOT_THE_SPEC_OWNER = "Only this harness's owner can change that.";
+
+/**
+ * Whether the local user may make a change to a harness that is its owner's: what its spec
+ * lets it do or spend, or removing what a setup made for it. An approver list that governs
+ * the folder decides, as {@link ownerCheck} does. With none, the Home's own records do, as
+ * {@link homeOwnerCheck} does: a harness nobody listed yet is no less its owner's. Records
+ * that cannot be read refuse. `principal` is who the deciding records say the local user
+ * is, whatever the answer, so what is recorded of a change names the person it was judged as.
+ *
+ * First consumers: `crewhaus spec set|unset|replace`.
+ */
+export function specOwnerCheck(
+  harnessDir: string,
+  deps: OwnerCheckDeps & { readonly env?: Readonly<Record<string, string | undefined>> } = {},
+): OwnerCheck & { readonly principal?: string } {
+  const env = deps.env ?? process.env;
+  const identity = deps.identity ?? currentLocalIdentity();
+  const governing = governingProjection(harnessDir, readApproverProjection);
+  if (governing === undefined) {
+    const home = homeOwnerCheck(env, { identity });
+    return home.ok || home.reason !== NOT_THE_HOME_OWNER
+      ? home
+      : { ...home, reason: NOT_THE_SPEC_OWNER };
+  }
+  const { dir, read } = governing;
+  const control = deps.control ?? directControl({ env, identity });
+  const owner = ownerCheck(dir, () => read, env, { identity, control });
+  if (owner.ok) return owner;
+  const { principal } = control.decisions.principalOf({ kind: "local", identity }, dir);
+  return {
+    ok: false,
+    reason: owner.reason === NOT_THE_OWNER ? NOT_THE_SPEC_OWNER : owner.reason,
+    ...(principal !== undefined ? { principal } : {}),
+  };
+}
+
 export function ownerCheck(
   harnessDir: string,
   reader: (harnessDir: string) => ApproverRead = readApproverProjection,

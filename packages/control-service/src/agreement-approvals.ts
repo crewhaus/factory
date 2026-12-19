@@ -7,8 +7,9 @@
  *
  * Granting is three moves: pending → granted, one commit at the revision the settings were
  * chosen for, granted → consumed. It answers `stale`, and writes nothing, when the spec
- * moved, the frozen settings changed or the session is gone. A process that dies in between
- * leaves a granted row: {@link finishAgreementApprovals} completes it, and since the commit
+ * moved, the frozen settings changed or the session is gone. A folder that cannot be written
+ * now keeps the approval: it answers `unavailable`, and the row stays granted. So does a
+ * process that dies in between: {@link finishAgreementApprovals} completes the row, and since the commit
  * names the revision it replaces, the settings are written once.
  *
  * Only an owner decides, in person: never a service credential, and no delegation rule
@@ -47,7 +48,9 @@ export type AgreementApply =
   /** The spec, the frozen settings or the session changed: nothing was written. */
   | { readonly state: "stale"; readonly reason: string }
   /** The spec with them in it is refused: nothing was written. */
-  | { readonly state: "refused"; readonly reason: string };
+  | { readonly state: "refused"; readonly reason: string }
+  /** The spec or the frozen settings cannot be read or written now; a later try may do it. */
+  | { readonly state: "unwritable"; readonly reason: string };
 
 /**
  * The part a head lends, since the creation engine and the spec's writer live above this
@@ -64,6 +67,14 @@ export type AgreementApprovalPort = {
 /** Why a head that lends no {@link AgreementApprovalPort} refuses. */
 export const AGREEMENT_NOT_DECIDED_HERE =
   "this is decided in Home, or with `crewhaus approvals` on Home's computer";
+
+/** What a grant answers when it is recorded and its settings are not written yet. */
+export const GRANT_KEPT =
+  "Your approval is kept, but the settings could not be written yet. Grant it again once the folder can be written.";
+
+/** What a grant answers when nothing can be read to decide it by. */
+export const GRANT_NOT_READ =
+  "Nothing was decided: the settings cannot be read now. Try again once the folder can be read.";
 
 const changed = (row: AgreementApprovalRow, next: Partial<AgreementApprovalRow>) => ({
   ...row,
@@ -167,7 +178,11 @@ export function mayApproveAgreement(
   });
 }
 
-/** Spend a granted decision: one commit, then `consumed`; or `superseded` when it is stale. */
+/**
+ * Spend a granted decision: one commit, then `consumed`. It ends `superseded` when the
+ * settings are out of date or the spec refuses them, each with its own reason. A commit that
+ * could not be written leaves it `granted`, for the next try.
+ */
 async function spend(
   harnessDir: string,
   row: AgreementApprovalRow,
@@ -175,6 +190,9 @@ async function spend(
   now: () => number,
 ): Promise<ResolveAnswer> {
   const done = await port.commit(harnessDir, row);
+  if (done.state === "unwritable") {
+    return { outcome: "unavailable", record: null, agreement: row, reason: GRANT_KEPT };
+  }
   const at = new Date(now()).toISOString();
   const next =
     done.state === "applied"
@@ -182,7 +200,7 @@ async function spend(
       : changed(row, {
           state: "superseded",
           supersededAt: at,
-          supersededReason: "revision-changed",
+          supersededReason: done.state === "refused" ? "not-applied" : "revision-changed",
         });
   const cas = await casAppend(decisionsLedger(harnessDir), row.id, "granted", next);
   if (!cas.ok) throw new Error(`control-service: the decision cannot be recorded: ${cas.reason}`);
@@ -191,7 +209,7 @@ async function spend(
   return settled.state === "consumed"
     ? { outcome: "decided", record: null, agreement: settled }
     : {
-        outcome: "stale",
+        outcome: done.state === "refused" ? "invalid" : "stale",
         record: null,
         agreement: settled,
         ...("reason" in done ? { reason: done.reason } : {}),
@@ -245,6 +263,9 @@ export async function resolveAgreementApproval(
   }
   if (input.choice === "grant") {
     const would = await port.read(harnessDir, row);
+    if (would.state === "unwritable") {
+      return { outcome: "unavailable", record: null, agreement: row, reason: GRANT_NOT_READ };
+    }
     if (would.state === "stale" || would.state === "refused") {
       return {
         outcome: would.state === "stale" ? "stale" : "invalid",
@@ -275,8 +296,9 @@ export async function resolveAgreementApproval(
 }
 
 /**
- * Finish every granted approval of one harness whose commit a process did not live to
- * record. Recovery runs it once per harness; it answers how many it settled.
+ * Finish every granted approval of one harness whose commit was not recorded: a process that
+ * died, or a folder that could not be written. Recovery runs it once per harness; it answers
+ * how many it settled, and one that still cannot be written is not one of them.
  */
 export async function finishAgreementApprovals(
   harnessDir: string,
@@ -288,8 +310,8 @@ export async function finishAgreementApprovals(
   let settled = 0;
   for (const row of read.rows) {
     if (row.state !== "granted") continue;
-    await spend(harnessDir, row, port, now);
-    settled += 1;
+    const answer = await spend(harnessDir, row, port, now);
+    if (answer.outcome !== "unavailable") settled += 1;
   }
   return settled;
 }

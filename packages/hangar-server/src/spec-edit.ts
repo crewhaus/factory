@@ -77,6 +77,7 @@ import {
   RESERVED_PATH_SEGMENTS,
   type SpecDiffEntry,
   type SpecEdit,
+  type SpecEscalation,
   applySpecEdits,
   diffSpecYaml,
   escalationFor,
@@ -602,51 +603,105 @@ export const SPEC_SECURITY_PERMISSION = "h.spec.edit.security";
 const SECURITY_EDIT_REFUSAL =
   "Only an owner of this harness can change this part of the spec: it touches what the agent may do or what it may spend.";
 
+/** Said when the new text of a spec cannot be read, to anyone. */
+export const UNREADABLE_TEXT_REFUSAL = "That text is not a spec Home can read.";
+
+/** Said to a caller without the security edit permission when the spec on disk cannot be read. */
+export const UNREADABLE_SPEC_REFUSAL =
+  "The current spec cannot be read, so only an owner can replace it.";
+
 /**
- * The spec paths in a batch that need the security edit permission: every edit on a
- * security surface, and every path a raise of spending touches. Empty when none does.
+ * What a spec change needs of the caller, or that it cannot be told. A text that does not
+ * parse, holds a key twice, holds more than one document or is no set of settings is
+ * `unreadable`, never "nothing changes". `escalations` are the confirmations the change
+ * asks for: a rename, a raise of spending, a loosened protected bar.
  */
-export function securityPathsOf(
-  target: string,
-  before: string,
-  edits: readonly SpecEdit[],
-): string[] {
-  const paths = new Set<string>();
-  for (const edit of edits) {
-    const row = classifyPath(target, segmentsOf(edit));
-    if (row.securitySurface) paths.add(row.path);
-  }
-  for (const escalation of escalationsFor(before, edits)) {
-    if (escalation.needs === SPEC_SECURITY_PERMISSION) {
-      for (const path of escalation.paths) paths.add(path);
+export type SecurityNeed =
+  | { readonly state: "none"; readonly escalations: readonly SpecEscalation[] }
+  | {
+      readonly state: "needs";
+      readonly paths: readonly string[];
+      readonly escalations: readonly SpecEscalation[];
     }
-  }
-  // By what the batch changes, not by where each edit points: one edit on a parent block
-  // can carry a security surface inside its value.
-  let after: string | undefined;
-  try {
-    after = applySpecEdits(before, edits, { parse: parseYamlOnly }).yaml;
-  } catch {
-    after = undefined;
-  }
-  if (after !== undefined) {
-    for (const path of securityChangesOf(before, after)) paths.add(path);
-  }
-  return [...paths];
-}
+  | { readonly state: "unreadable"; readonly which: "before" | "after" };
 
-/** {@link securityChangesBetween} over two spec texts; empty when either does not parse. */
-function securityChangesOf(before: string, after: string): string[] {
-  try {
-    return securityChangesBetween(parseYamlOnly(before), parseYamlOnly(after));
-  } catch {
-    return [];
-  }
+/** A spec's settings, or `undefined` for a text that has none to read. An empty one sets nothing. */
+function settingsOf(text: string): Record<string, unknown> | undefined {
+  const tree = parsedTree(text)?.tree;
+  if (tree === null) return {};
+  return isPlainObject(tree) ? tree : undefined;
 }
 
 /**
- * Refuse a spec change the caller may not make: one that touches a security surface or
- * raises spending needs the security edit permission, whatever name was typed. A 403
+ * Whether the change from `before` to `after` needs the security edit permission: it touches
+ * a security surface, raises what may be spent or loosens a protected bar. The new text is
+ * read first, so one nobody can read is refused as that whoever sends it.
+ *
+ * First consumers: every spec write and preview here, and a change proposed for review.
+ */
+export function securityNeedOf(before: string, after: string): SecurityNeed {
+  const now = settingsOf(after);
+  if (now === undefined) return { state: "unreadable", which: "after" };
+  const was = settingsOf(before);
+  if (was === undefined) return { state: "unreadable", which: "before" };
+  const escalations = escalationFor(was, now);
+  const paths = new Set([
+    ...securityChangesBetween(was, now),
+    ...escalations.filter((e) => e.needs === SPEC_SECURITY_PERMISSION).flatMap((e) => e.paths),
+  ]);
+  return paths.size === 0
+    ? { state: "none", escalations }
+    : { state: "needs", paths: [...paths], escalations };
+}
+
+/**
+ * {@link securityNeedOf} for a batch of edits: what the batch changes, and every security
+ * surface an edit points at, since an edit on one counts whatever it would change. A batch
+ * that does not apply to a readable spec is judged by where it points; the commit refuses it.
+ */
+export function securityNeedOfEdits(before: string, edits: readonly SpecEdit[]): SecurityNeed {
+  if (settingsOf(before) === undefined) return { state: "unreadable", which: "before" };
+  const pointed = edits.flatMap((edit) => {
+    const path = segmentsOf(edit);
+    return surfaceFor(path) === undefined ? [] : [path.join(".")];
+  });
+  let need: SecurityNeed = { state: "none", escalations: [] };
+  try {
+    need = securityNeedOf(before, applySpecEdits(before, edits, { parse: parseYamlOnly }).yaml);
+  } catch {
+    // Not applied, so nothing but where it points is known.
+  }
+  if (need.state === "unreadable" || pointed.length === 0) return need;
+  const paths = [...new Set([...pointed, ...(need.state === "needs" ? need.paths : [])])];
+  return { state: "needs", paths, escalations: need.escalations };
+}
+
+/** What a need says when it is refused: the sentence, and the settings it is about. */
+function needWords(need: Exclude<SecurityNeed, { readonly state: "none" }>): {
+  readonly message: string;
+  readonly paths: readonly string[];
+} {
+  return need.state === "needs"
+    ? { message: SECURITY_EDIT_REFUSAL, paths: need.paths }
+    : { message: UNREADABLE_SPEC_REFUSAL, paths: [] };
+}
+
+/** The confirmations a change asks for, as a preview lists them. */
+function escalationsOf(need: SecurityNeed): readonly SpecEscalation[] {
+  if (need.state !== "unreadable") return need.escalations;
+  return [
+    {
+      needs: SPEC_SECURITY_PERMISSION,
+      reason: need.which === "before" ? UNREADABLE_SPEC_REFUSAL : UNREADABLE_TEXT_REFUSAL,
+      paths: [],
+    },
+  ];
+}
+
+/**
+ * Refuse a spec change the caller may not make: one that touches a security surface, raises
+ * spending or starts from a spec that cannot be read needs the security edit permission,
+ * whatever name was typed. A 403
  * naming what is missing, before any preview asks for a typed name.
  *
  * First consumers: every spec write this manager makes (the editor, a patch, advice,
@@ -657,15 +712,14 @@ export function requireSpecEditAuthority(
   before: string,
   edits: readonly SpecEdit[],
 ): void {
-  let target = "unknown";
-  try {
-    target = readSpecHeader(before).target ?? "unknown";
-  } catch {
-    // An unreadable header still has its security surfaces, which no target changes.
-  }
-  const paths = securityPathsOf(target, before, edits);
-  if (paths.length === 0) return;
-  requirePermission(ctx, SPEC_SECURITY_PERMISSION, { paths, message: SECURITY_EDIT_REFUSAL });
+  requireNeed(ctx, securityNeedOfEdits(before, edits));
+}
+
+/** Refuse a caller who may not make a change with this need. */
+function requireNeed(ctx: Pick<M3Context, "authorize">, need: SecurityNeed): void {
+  if (need.state === "none") return;
+  const words = needWords(need);
+  requirePermission(ctx, SPEC_SECURITY_PERMISSION, { paths: words.paths, message: words.message });
 }
 
 /**
@@ -698,7 +752,9 @@ async function commitHomeChange(
 ): Promise<CommitSuccess | HomeCommitRefusal> {
   const edits = change.kind === "edits" ? change.edits : [];
   const check = await checkSpec(ctx, file.text, "issues");
-  let securityRefusal: { readonly role: unknown; readonly paths: readonly string[] } | undefined;
+  let securityRefusal:
+    | { readonly role: unknown; readonly message: string; readonly paths: readonly string[] }
+    | undefined;
   /** The check of the text the validator refused, so the answer names who refused it. */
   let refusedBy: SchemaCheck | undefined;
   const committed = await commitSpec(
@@ -723,28 +779,16 @@ async function commitHomeChange(
         // A hidden value's placeholder is never written, whoever sends it.
         const masked = placeholderRefusal(before, yamlText);
         if (masked !== undefined) return { ok: false, ...masked };
-        if (before !== undefined) {
-          // On the text this commit writes, inside the lock: a change on a security surface
-          // or a raise of spending needs the security edit permission, whatever the
-          // caller's preview said.
-          const needing = [
-            ...new Set([
-              ...securityChangesOf(before, yamlText),
-              ...escalationBetween(before, yamlText)
-                .filter((e) => e.needs === SPEC_SECURITY_PERMISSION)
-                .flatMap((e) => e.paths),
-            ]),
-          ];
-          if (needing.length > 0) {
-            const verdict = ctx.authorize(SPEC_SECURITY_PERMISSION);
-            if (!verdict.allow) {
-              securityRefusal = { role: verdict.role, paths: needing };
-              return {
-                ok: false,
-                reason: SECURITY_EDIT_REFUSAL,
-                paths: securityRefusal.paths,
-              };
-            }
+        // On the text this commit writes, inside the lock, whatever the caller's preview said.
+        const need = securityNeedOf(before ?? "", yamlText);
+        if (need.state === "unreadable" && need.which === "after") {
+          return { ok: false, reason: UNREADABLE_TEXT_REFUSAL, issues: [UNREADABLE_TEXT_ISSUE] };
+        }
+        if (need.state !== "none") {
+          const verdict = ctx.authorize(SPEC_SECURITY_PERMISSION);
+          if (!verdict.allow) {
+            securityRefusal = { role: verdict.role, ...needWords(need) };
+            return { ok: false, reason: securityRefusal.message, paths: securityRefusal.paths };
           }
         }
         if (check.source === "harness") {
@@ -765,7 +809,7 @@ async function commitHomeChange(
   );
   if (committed.ok) return committed;
   if (securityRefusal !== undefined) {
-    throw new HttpError(403, SECURITY_EDIT_REFUSAL, {
+    throw new HttpError(403, securityRefusal.message, {
       code: "forbidden",
       reason: "permission",
       needs: SPEC_SECURITY_PERMISSION,
@@ -774,15 +818,6 @@ async function commitHomeChange(
     });
   }
   return await homeCommitFailure(ctx, file, edits, committed, check, opts.restrict, refusedBy);
-}
-
-/** The confirmations the change from `before` to `after` would need, by its text. */
-function escalationBetween(before: string, after: string): ReturnType<typeof escalationFor> {
-  try {
-    return escalationFor(parseYamlOnly(before), parseYamlOnly(after));
-  } catch {
-    return [];
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -987,6 +1022,13 @@ export type EditIssueRow = {
   readonly code: string | null;
 };
 
+/** The one issue of a text that cannot be read: it is about no field. */
+const UNREADABLE_TEXT_ISSUE: EditIssueRow = {
+  path: [],
+  message: UNREADABLE_TEXT_REFUSAL,
+  code: "unreadable",
+};
+
 /** Whether a value a validator handed back is an issue row this module can name. */
 function isIssueLike(
   value: unknown,
@@ -1130,19 +1172,6 @@ async function homeCommitFailure(
     }
     case "unwritable":
       return { refused: refusal("not_writable", maskText(failure.reason), { rev: file.rev }) };
-  }
-}
-
-/** The confirmations a batch would need: a rename, a budget raise. Empty when it needs none. */
-export function escalationsFor(
-  before: string,
-  edits: readonly SpecEdit[],
-): ReturnType<typeof escalationFor> {
-  try {
-    const after = applySpecEdits(before, edits, { parse: parseYamlOnly }).yaml;
-    return escalationFor(parseYamlOnly(before), parseYamlOnly(after));
-  } catch {
-    return [];
   }
 }
 
@@ -1632,7 +1661,7 @@ async function applyBatch(
         tiers: { autoTunable: auto, humanOwned: human },
       };
     }
-    const escalations = escalationsFor(file.text, edits);
+    const escalations = escalationsOf(securityNeedOfEdits(file.text, edits));
     const warning = escalations.map((e) => e.reason).join(" ");
     throw new HttpError(
       409,
@@ -1719,6 +1748,17 @@ export async function commitSpecText(
   requireWholeSpec(file);
   await requireEditable(ctx, file.text);
   const expectedRev = requireExpectedRev(ctx);
+  const need = securityNeedOf(file.text, text);
+  if (need.state === "unreadable" && need.which === "after") {
+    return refusal("edit_rejected", UNREADABLE_TEXT_REFUSAL, {
+      specName: file.specName,
+      issues: [UNREADABLE_TEXT_ISSUE],
+      rev: file.rev,
+      hash: file.hash,
+    });
+  }
+  // Before a name is asked for, as for a batch of edits; the commit asks again on its text.
+  requireNeed(ctx, need);
   requireTypedConfirm(ctx.body, file.specName);
   const committed = await commitHomeChange(
     ctx,
@@ -1901,7 +1941,8 @@ export const specDiff: M3Handler = async (ctx) => {
   const readOnly = readOnlyOf(check, ctx);
   const { auto, human } = splitByTier(file.target, edits, file.text);
   const preview = await previewHomeEdits(ctx, file.text, edits, check);
-  const escalations = escalationsFor(file.text, edits);
+  const need = securityNeedOfEdits(file.text, edits);
+  const escalations = escalationsOf(need);
   // A refused preview names the edited text's issues, so the editor can put each beside its field.
   const refused = preview.ok
     ? null

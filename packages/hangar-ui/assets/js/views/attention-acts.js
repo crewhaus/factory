@@ -65,6 +65,7 @@ export const CHOICES = Object.freeze({
   "quality-adoption.adopt": ["open", "Opens the change, to review and adopt it."],
   "decision.grant": ["decide", "Allows it to go ahead."],
   "decision.deny": ["decide", "Refuses it. It does not go ahead."],
+  "decision.review": ["open", "Opens the settings it asks for, to grant them there."],
   "checkpoint.approve": ["decide", "Lets the paused run go on."],
   "checkpoint.reject": ["decide", "Skips the paused step, and the run goes on without it."],
   "deploy-approval.approve": [
@@ -212,6 +213,7 @@ const CHOICE_LABELS = Object.freeze({
   open: "Open in Advice",
   adopt: "Review and adopt",
   review: "See what it would allow",
+  "decision.review": "See what it asks for",
   merge: "Merge",
   "not-yet": "Not yet",
   "delegation-alert.inspect": "See what happened",
@@ -324,6 +326,11 @@ export function openHref(item, id) {
       return ref === null ? null : hrefInspect(ref);
     case "review": {
       if (harness === null) return null;
+      // A decision's own page shows its settings and has the button that grants them.
+      if (item?.kind === "decision") {
+        const id = item?.source?.id;
+        return typeof id === "string" ? hrefInspect(`${harness}/decision/${id}`) : null;
+      }
       const action = item?.title?.params?.delegationAction;
       return typeof action === "string" && action !== "" && action !== "unknown"
         ? hrefHarness(harness, "setup", "delegations", "new", action, item?.source?.id)

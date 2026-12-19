@@ -254,6 +254,19 @@ function choicesOf(fact: DecisionFact, harness: string, needs: DecisionClass): A
     ];
   }
   if (fact.kind === "standing-rule-proposal") return decides(["grant", "deny"]);
+  if (fact.kind === AGREEMENT_APPROVAL_KIND) {
+    // A grant is made where the settings are shown; refusing them is decided here. One that
+    // was granted and not written yet can only be granted again.
+    return [
+      {
+        id: "review",
+        needs,
+        cliTwin: null,
+        nullReason: `Run \`crewhaus approvals show ${fact.id}\` in the harness's folder.`,
+      },
+      ...decides(fact.state === "granted" ? [] : ["deny"]),
+    ];
+  }
   if (fact.kind === "change-adoption") {
     return [
       ...decides(["grant", "deny"]),
@@ -415,7 +428,9 @@ export function decisionItems(
     );
     // An approved version waits for the move it was approved for.
     const ready = readyToPromote(fact, ctx.now);
-    const open = effective.state === "open" || ready;
+    // So does an owner's grant that is not written to the harness yet.
+    const waits = ready || (fact.kind === AGREEMENT_APPROVAL_KIND && fact.state === "granted");
+    const open = effective.state === "open" || waits;
     const settledAt = msOf(effective.resolution?.at ?? fact.decidedAt ?? fact.createdAt) ?? 0;
     if (!open && ctx.now - settledAt > SETTLED_KEPT_MS) continue;
     const own = classOf(
@@ -499,8 +514,8 @@ export function decisionItems(
           ? { ifUnanswered: { template: `if-unanswered.${fact.ifUnanswered}` } }
           : {}),
         requiredClass: needs,
-        state: ready ? "open" : effective.state,
-        ...(!ready && effective.resolution !== undefined
+        state: waits ? "open" : effective.state,
+        ...(!waits && effective.resolution !== undefined
           ? { resolution: effective.resolution }
           : {}),
         since: fact.createdAt,

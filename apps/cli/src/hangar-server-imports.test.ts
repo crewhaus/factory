@@ -82,6 +82,7 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
   "@crewhaus/hangar-server/spec-commit": [
     "HttpError",
     "SPEC_SECURITY_PERMISSION",
+    "UNREADABLE_SPEC_REFUSAL",
     "commitSpecBatch",
     "commitSpecText",
     "harnessPathOf",

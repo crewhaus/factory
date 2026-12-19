@@ -280,6 +280,10 @@
               "takesValue": false
             },
             {
+              "name": "yes",
+              "takesValue": false
+            },
+            {
               "name": "reason",
               "takesValue": true
             },
@@ -326,6 +330,10 @@
             },
             {
               "name": "always",
+              "takesValue": false
+            },
+            {
+              "name": "yes",
               "takesValue": false
             },
             {
@@ -378,6 +386,10 @@
               "takesValue": false
             },
             {
+              "name": "yes",
+              "takesValue": false
+            },
+            {
               "name": "reason",
               "takesValue": true
             },
@@ -424,6 +436,10 @@
             },
             {
               "name": "always",
+              "takesValue": false
+            },
+            {
+              "name": "yes",
               "takesValue": false
             },
             {
@@ -476,6 +492,10 @@
               "takesValue": false
             },
             {
+              "name": "yes",
+              "takesValue": false
+            },
+            {
               "name": "reason",
               "takesValue": true
             },
@@ -522,6 +542,10 @@
             },
             {
               "name": "always",
+              "takesValue": false
+            },
+            {
+              "name": "yes",
               "takesValue": false
             },
             {
@@ -574,6 +598,10 @@
               "takesValue": false
             },
             {
+              "name": "yes",
+              "takesValue": false
+            },
+            {
               "name": "reason",
               "takesValue": true
             },
@@ -620,6 +648,10 @@
             },
             {
               "name": "always",
+              "takesValue": false
+            },
+            {
+              "name": "yes",
               "takesValue": false
             },
             {
@@ -672,6 +704,10 @@
               "takesValue": false
             },
             {
+              "name": "yes",
+              "takesValue": false
+            },
+            {
               "name": "reason",
               "takesValue": true
             },
@@ -718,6 +754,10 @@
         },
         {
           "name": "always",
+          "takesValue": false
+        },
+        {
+          "name": "yes",
           "takesValue": false
         },
         {

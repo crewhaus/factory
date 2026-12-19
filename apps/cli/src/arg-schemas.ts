@@ -1146,6 +1146,9 @@ export const APPROVALS_SCHEMA: ParseArgsSchema = {
     // call acted on, for 30 days, in `.crewhaus/settings.json` and its record.
     // The owner's alone; a member's grants once and asks the owner.
     { name: "always", takesValue: false },
+    // grant only — approve the settings a creator asked the owner for without being
+    // asked again. Needed with no terminal and with --json; a tool approval never asks.
+    { name: "yes", takesValue: false },
     // supersede and defer — a code from the verb's closed list.
     { name: "reason", takesValue: true },
     // defer only — an ISO date and time with Z or an offset, later than now.

@@ -6,6 +6,7 @@
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -22,6 +23,7 @@ import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import { readAgreementApprovals } from "@crewhaus/control-records";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
 import { OUTCOMES } from "@crewhaus/creation-engine";
+import { sessionPaths } from "@crewhaus/creation-engine/session";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
@@ -219,31 +221,95 @@ describe("crewhaus create", () => {
     const [row] = asked.state === "present" ? asked.rows : [];
     if (row === undefined) throw new Error("the owner was never asked");
     expect(made.lines.join("\n")).toContain("owner");
-    const before = readFileSync(join(dir, "crewhaus.yaml"), "utf8");
+    const spec = join(dir, "crewhaus.yaml");
+    const before = readFileSync(spec, "utf8");
 
-    const grant = async (identity: { readonly username: string; readonly hostname: string }) => {
+    type Person = { readonly username: string; readonly hostname: string };
+    const approvals = async (
+      action: string,
+      identity: Person,
+      flags: Record<string, string | boolean> = {},
+      answer?: string,
+    ) => {
       const out: string[] = [];
-      const code = await runApprovalsCommand({ positional: [row.id], flags: { dir } }, "grant", {
+      const positional = action === "list" ? [] : [row.id];
+      const code = await runApprovalsCommand({ positional, flags: { dir, ...flags } }, action, {
         env: w.env,
         cwd: w.work,
         identity,
         stdout: (text) => void out.push(text),
         stderr: (text) => void out.push(text),
         scopedSessionRoot: () => undefined,
-        isTTY: () => false,
-        ask: async () => "",
+        isTTY: () => answer !== undefined,
+        ask: async (question) => {
+          out.push(`${readFileSync(spec, "utf8") === before ? "" : "WRITTEN "}${question}`);
+          return answer ?? "";
+        },
         control: directControl({ env: w.env, identity }),
         registryDirs: () => liveHarnessDirs({ env: w.env }),
         harnessIdOf: (at) => harnessIdOf(at, { env: w.env }),
       });
       return { code, text: out.join("") };
     };
-    const theirs = await grant(IDENTITY);
+    const setting = /Open pull requests and post updates: .*acme\/widgets.* \(now: .+\)/;
+    const theirs = await approvals("grant", IDENTITY, { yes: true });
     expect(theirs.code).not.toBe(0);
-    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(before);
-    const owners = await grant(owner);
+    const unshown = await approvals("show", IDENTITY);
+    expect(unshown.text).toContain(row.id);
+    expect(unshown.text).not.toContain("acme/widgets");
+    for (const action of ["list", "show"]) {
+      const shown = await approvals(action, owner);
+      expect(shown).toMatchObject({ code: 0 });
+      expect(shown.text).toContain(row.id);
+      expect(shown.text).toMatch(setting);
+      const json = JSON.parse((await approvals(action, owner, { json: true })).text);
+      const one = Array.isArray(json) ? json.find((r: { id: string }) => r.id === row.id) : json;
+      expect(one.subject.settings.map((s: { id: string }) => s.id)).toEqual(one.subject.rows);
+    }
+    // With nobody to ask, and for a script, it takes --yes.
+    for (const flags of [{}, { json: true }]) {
+      const silent = await approvals("grant", owner, flags);
+      expect([silent.code, silent.text.includes("--yes")]).toEqual([EXIT_FOR_ERROR.invalid, true]);
+    }
+    const no = await approvals("grant", owner, {}, "n");
+    expect(no.code).toBe(1);
+    expect(no.text).toMatch(setting);
+    expect(no.text).toContain("Approve these settings? [y/N]");
+    expect(readFileSync(spec, "utf8")).toBe(before);
+    const open = () => {
+      const now = readAgreementApprovals(dir);
+      return now.state === "present" ? now.rows[0]?.state : now.state;
+    };
+    expect(open()).toBe("pending");
+
+    // One that is out of date is offered no grant.
+    const { approval } = sessionPaths(join(w.hangarRoot, "creation"), crs);
+    const frozen = readFileSync(approval, "utf8");
+    writeFileSync(approval, "{}");
+    expect((await approvals("show", owner)).text).toContain("Out of date");
+    const stale = await approvals("grant", owner, { yes: true });
+    expect([stale.code === 0, stale.text.includes("out of date")]).toEqual([false, true]);
+    expect([open(), readFileSync(spec, "utf8") === before]).toEqual(["pending", true]);
+    writeFileSync(approval, frozen);
+
+    // A folder that cannot be written keeps the approval; granting again writes it.
+    if (process.getuid?.() !== 0) {
+      chmodSync(dir, 0o500);
+      try {
+        const kept = await approvals("grant", owner, { yes: true });
+        expect(kept.code).toBe(EXIT_FOR_ERROR.unavailable);
+        expect(kept.text).toContain("Your approval is kept");
+        expect([open(), readFileSync(spec, "utf8") === before]).toEqual(["granted", true]);
+        expect((await approvals("list", owner)).text).toContain("granted, not written yet");
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+    }
+    const owners = await approvals("grant", owner, {}, "y");
     expect(owners).toMatchObject({ code: 0 });
-    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).not.toBe(before);
+    expect(owners.text).not.toContain("WRITTEN");
+    expect(readFileSync(spec, "utf8")).not.toBe(before);
+    expect(open()).toBe("consumed");
   }, 60_000);
 
   test("every change writes a receipt, and a refused one says so there", async () => {

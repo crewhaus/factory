@@ -474,6 +474,11 @@ export type Decisions = {
   /** Whether this actor may make and end standing rules on the harness. */
   mayManageRules(harnessDir: string | undefined, actor: DecisionActor): boolean;
   /**
+   * Whether this actor is the owner an agreement approval of the harness waits for: the one
+   * who may decide it, and so the one who is shown what it would set.
+   */
+  mayDecideAgreement(harnessDir: string, actor: DecisionActor): boolean;
+  /**
    * The principal an actor decides as, when there is one; on `harnessDir`, a local user's
    * only through the Home that wrote its approver projection.
    */
@@ -802,6 +807,13 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     );
   };
 
+  const mayApprove = (harnessDir: string, who: ApprovalPrincipal, actor: DecisionActor): boolean =>
+    mayApproveAgreement(harnessDir, who, actor, {
+      hangarRoot: deps.hangarRoot,
+      approvers,
+      now: deps.now,
+    });
+
   async function resolveProposal(
     request: ResolveRequest,
     who: ApprovalPrincipal,
@@ -831,11 +843,7 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
           row: agreement,
           choice: request.choice,
           ...(request.expect !== undefined ? { expect: request.expect } : {}),
-          allowed: mayApproveAgreement(harnessDir, who, request.actor, {
-            hangarRoot: deps.hangarRoot,
-            approvers,
-            now: deps.now,
-          }),
+          allowed: mayApprove(harnessDir, who, request.actor),
           by: () => storedActor(harnessDir, request.actor, who),
         },
         deps.agreements,
@@ -1083,6 +1091,10 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     mayManageRules: (harnessDir, actor) => {
       const on = whoOn(actor, harnessDir);
       return "who" in on && mayManage(harnessDir, on.who);
+    },
+    mayDecideAgreement: (harnessDir, actor) => {
+      const on = whoOn(actor, harnessDir);
+      return "who" in on && mayApprove(harnessDir, on.who, actor);
     },
     principalOf: (actor, harnessDir) => {
       const on = whoOn(actor, harnessDir);

@@ -152,6 +152,109 @@ describe("crewhaus spec", () => {
     expect(owner.lines[0]).toBe("Saved.");
   }, 30_000);
 
+  const MODE = ["permissions.mode", '"auto"'] as const;
+  const RAE: LocalIdentity = { username: "rae", hostname: "laptop" };
+  const ALLOWED = `${SPEC}permissions:\n  mode: default\n`;
+  /** The one change through each of the three commands: what the harness may do, widened. */
+  const widening = (rev: string): readonly (readonly string[])[] =>
+    [
+      ["set", ...MODE],
+      ["unset", "permissions.mode"],
+      ["replace", "wider.yaml"],
+    ].map((argv) => [...argv, "--expect", rev, "--confirm-name", "helper"]);
+
+  test("with no list of who may approve, what a harness may do is the Home owner's", async () => {
+    const home = await governedHome(ME);
+    const rae = linkMember(home.hangarRoot, RAE, home.owner);
+    expect(rae).toStartWith("prn_");
+    const w = world(home.hangarRoot);
+    writeFileSync(w.path, ALLOWED);
+    writeFileSync(join(w.harness, "wider.yaml"), ALLOWED.replace("default", "auto"));
+    const rev = await revOf(w);
+    for (const as of [RAE, { username: "zed", hostname: "laptop" }]) {
+      for (const argv of widening(rev)) {
+        const refused = await w.run(argv, { as });
+        expect([argv[0], refused.exitCode, refused.lines]).toEqual([
+          argv[0],
+          EXIT_FOR_ERROR.forbidden,
+          [`spec ${argv[0]}: Only this harness's owner can change that.`],
+        ]);
+        expect(w.text()).toBe(ALLOWED);
+      }
+    }
+    for (const index of [0, 1, 2]) {
+      writeFileSync(w.path, ALLOWED);
+      const done = await w.run(widening(rev)[index] as readonly string[]);
+      expect(done).toMatchObject({ exitCode: 0 });
+      expect(w.text()).not.toBe(ALLOWED);
+    }
+    // Words are anyone's to change who may change the file.
+    writeFileSync(w.path, ALLOWED);
+    const words = ["set", "agent.instructions", '"Hi."', "--expect", rev];
+    expect((await w.run(words, { as: RAE })).exitCode).toBe(0);
+  }, 60_000);
+
+  test("a Home nobody is recorded in is its local user's; records that cannot be read refuse", async () => {
+    const w = world();
+    const rev = await revOf(w);
+    const argv = ["set", ...MODE, "--expect", rev, "--confirm-name", "helper"];
+    mkdirSync(join(w.hangarRoot, "access"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(w.hangarRoot, "access", "principals.jsonl"), "{ not a record\n");
+    const refused = await w.run(argv);
+    expect(refused.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    expect(refused.lines.join("\n")).toContain("cannot be read");
+    expect(w.text()).toBe(SPEC);
+    const alone = world();
+    expect((await alone.run(argv)).exitCode).toBe(0);
+  }, 60_000);
+
+  test("a spec that cannot be read is replaced by its owner only, and never by unreadable text", async () => {
+    const home = await governedHome(ME);
+    const member = linkMember(home.hangarRoot, RAE, home.owner);
+    const w = world(home.hangarRoot);
+    const wide = `${SPEC}permissions:\n  mode: auto\n`;
+    writeFileSync(join(w.harness, "wide.yaml"), wide);
+    const unreadable = {
+      "a key twice": `${SPEC}name: helper\n`,
+      "an unclosed bracket": `${SPEC}x: [unclosed\n`,
+      "two documents": `${SPEC}---\n${SPEC}`,
+      "no settings": "hello\n",
+    };
+    for (const governed of [false, true]) {
+      if (governed) {
+        const members = [{ principal: member, decide: "maintainer" }];
+        project(w.harness, home.owner, members, home.hangarRoot);
+      }
+      for (const [what, text] of Object.entries(unreadable)) {
+        writeFileSync(w.path, text);
+        const rev = await revOf(w);
+        // A file that says no name is called "spec".
+        const name = what === "no settings" ? "spec" : "helper";
+        const tail = ["--expect", rev, "--confirm-name", name];
+        const refused = await w.run(["replace", "wide.yaml", ...tail], { as: RAE });
+        expect([what, refused.exitCode]).toEqual([what, EXIT_FOR_ERROR.forbidden]);
+        expect(refused.lines.join("\n")).toContain(
+          "The current spec cannot be read, so only an owner can replace it.",
+        );
+        expect(w.text()).toBe(text);
+
+        writeFileSync(join(w.harness, "broken.yaml"), `${text}# again\n`);
+        for (const as of [RAE, ME]) {
+          const broken = await w.run(["replace", "broken.yaml", ...tail], { as });
+          expect([what, broken.exitCode]).toEqual([what, EXIT_FOR_ERROR.invalid]);
+          expect(broken.lines.join("\n")).toContain("That text is not a spec Home can read.");
+        }
+        expect(w.text()).toBe(text);
+
+        expect([what, (await w.run(["replace", "wide.yaml", ...tail])).exitCode]).toEqual([
+          what,
+          0,
+        ]);
+        expect(w.text()).toBe(wide);
+      }
+    }
+  }, 120_000);
+
   test("no change runs under an agent's tool; the reads do", async () => {
     const w = world();
     const rev = await revOf(w);

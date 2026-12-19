@@ -167,8 +167,8 @@ const commit: V1Handler = async (ctx) => {
           throw new V1Error({
             status: 422,
             code: "invalid",
-            reason: String(answer["reason"] ?? "edit_rejected"),
-            message: String(answer["message"] ?? "The spec does not accept that change."),
+            reason: String(answer["code"] ?? "edit_rejected"),
+            message: String(answer["reason"] ?? "The spec does not accept that change."),
             details: { issues: answer["issues"] ?? [] },
           });
         }

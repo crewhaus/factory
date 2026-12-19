@@ -500,6 +500,45 @@ criteria:
 });
 
 describe("who may act on a change over the API", () => {
+  test("a change to a spec nobody can read is proposed only by who may change its security", async () => {
+    const g = await home.harness("unreadable-spec");
+    await home.sync();
+    const spec = join(g.dir, "crewhaus.yaml");
+    const good = readFileSync(spec, "utf8");
+    const propose = (from: string, secret?: string) =>
+      home.call("POST", `${Q(g.id)}/changes`, {
+        body: { from, source: "manual" },
+        ...(secret !== undefined ? { secret } : {}),
+      });
+    writeFileSync(join(g.dir, "next.yaml"), `${good}permissions:\n  mode: auto\n`);
+    for (const [what, text] of Object.entries({
+      "a key twice": `${good}name: twice\n`,
+      "an unclosed bracket": `${good}x: [unclosed\n`,
+      "two documents": `${good}---\n${good}`,
+    })) {
+      writeFileSync(spec, text);
+      const refused = await propose("next.yaml", mia.secret);
+      expect([what, refused.status, errorOf(refused)["message"]]).toEqual([
+        what,
+        403,
+        "The current spec cannot be read, so only an owner can replace it.",
+      ]);
+      expect((await propose("next.yaml")).status).not.toBe(403);
+      writeFileSync(spec, good);
+      writeFileSync(join(g.dir, "broken.yaml"), text);
+      for (const secret of [mia.secret, undefined]) {
+        const broken = await propose("broken.yaml", secret);
+        expect([what, broken.status, errorOf(broken)["message"]]).toEqual([
+          what,
+          400,
+          "That text is not a spec Home can read.",
+        ]);
+      }
+    }
+    // A change that can be read is proposed as any other is: adopting it needs the owner.
+    expect((await propose("next.yaml", mia.secret)).status).toBeLessThan(300);
+  }, 20_000);
+
   test("a governed harness whose own list is not in place decides nothing, and records nothing", async () => {
     const g = await home.harness("unsynced");
     const chg = await plantChange(g.dir);

@@ -22,8 +22,10 @@ import type {
   CreationSuggestedCheckView,
   CreationSummary,
 } from "@crewhaus/control-contract";
+import { agreementApprovalState, readAgreementApprovals } from "@crewhaus/control-records";
 import { parseSpec } from "@crewhaus/spec";
-import { AGREEMENT_FOOTER, uniqueCommands } from "./agreement";
+import { AGREEMENT_FOOTER, uniqueCommands, withValues } from "./agreement";
+import { parseApproval } from "./approval";
 import { type Answers, type Question, catalog, normalAnswer, outcomeOf } from "./catalog";
 import { type Claim, PROVENANCE_LABELS, fromExcluded } from "./claims";
 import { type GenerationPlan, type PlanProblem, planOrProblem, unanswered } from "./plan";
@@ -37,6 +39,7 @@ import {
   type SessionHead,
   type SourceRow,
   digestOf,
+  readApprovalSnapshot,
   readExcerpts,
   readSession,
   readSources,
@@ -234,16 +237,45 @@ function suggestedChecks(
   return [...yours.map((argv) => ({ argv, from: "you" as const })), ...found.values()];
 }
 
+/**
+ * What this session asked the owner for: its rows with the values frozen when they were
+ * sent, while the request waits, and none once it was settled. `undefined` when nothing was
+ * asked, or the request cannot be read.
+ */
+function askedOwner(
+  root: string,
+  { crs, approval, harness }: SessionHead,
+): { readonly rows: readonly string[]; readonly values: Record<string, unknown> } | undefined {
+  if (approval === undefined || harness === undefined) return undefined;
+  const read = readAgreementApprovals(harness.dir);
+  const row = read.state === "present" ? read.rows.find((r) => r.id === approval) : undefined;
+  if (row === undefined) return undefined;
+  const state = agreementApprovalState(row, Date.now());
+  // One that was granted and not written yet waits too: the harness does not have it.
+  if (state !== "pending" && state !== "granted") return { rows: [], values: {} };
+  const frozen = readApprovalSnapshot(root, crs);
+  const sent =
+    frozen.state === "present" && `sha256:${digestOf(frozen.text)}` === row.subject.rowsDigest
+      ? parseApproval(frozen.text)
+      : undefined;
+  return {
+    rows: row.subject.rows,
+    values: Object.fromEntries((sent?.rows ?? []).map((r) => [r.id, r.value])),
+  };
+}
+
 function agreementView(
   root: string,
-  crs: string,
+  head: SessionHead,
   plan: GenerationPlan,
   claims: readonly Claim[],
   sources: readonly SourceRow[],
 ): CreationAgreementView {
+  const asked = askedOwner(root, head);
+  const rows = asked === undefined ? plan.chosen : withValues(plan.chosen, asked.values);
   return {
-    rev: readAgreement(root, crs).rev,
-    rows: plan.chosen.map((r) => ({
+    rev: readAgreement(root, head.crs).rev,
+    rows: rows.map((r) => ({
       id: r.id,
       label: r.label,
       control: r.control,
@@ -253,7 +285,7 @@ function agreementView(
       paths: r.paths,
       owner: r.owner,
     })),
-    pending: plan.pending,
+    pending: asked?.rows ?? plan.pending,
     footer: AGREEMENT_FOOTER,
     checks: plan.checks.required,
     checksOnThisComputer: plan.checks.onThisComputer,
@@ -322,7 +354,7 @@ export function sessionView(
     missing: unanswered(root, head, answers.value).map((q) => q.id),
     problem,
     claims: claimViews(claims, sources),
-    agreement: plan === undefined ? null : agreementView(root, crs, plan, claims, sources),
+    agreement: plan === undefined ? null : agreementView(root, head, plan, claims, sources),
     deployment: plan?.deployment ?? null,
     reflection: reflectionView(opts.model, opts.released),
     cost: {

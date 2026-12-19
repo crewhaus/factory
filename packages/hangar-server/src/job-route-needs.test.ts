@@ -893,7 +893,7 @@ describe("every job route carries what it checked into the job's start-time chec
         (src, masked, open) =>
           argSpans(src, masked, open)[2] !== undefined && !namesOrHidesATarget(src, masked, open),
       ),
-    ).toEqual(["inspect.ts settingsWrite", "spec-edit.ts requireSpecEditAuthority"]);
+    ).toEqual(["inspect.ts settingsWrite", "spec-edit.ts requireNeed"]);
     // `requirePermission` used any way but a direct call (an alias, a value passed on):
     // none outside its own import lines.
     expect(
@@ -956,6 +956,7 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/creation-sessions.ts sessionViewerOf",
         "v1/decisions.ts decisionCommand",
         "v1/decisions.ts idsShownTo",
+        "v1/decisions.ts settingsAsked",
         "v1/delegations.ts list",
         "v1/events.ts fleetEvents",
         "v1/events.ts viewOf",

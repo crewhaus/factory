@@ -3,11 +3,10 @@
  * control service. The edits come from the rows frozen when the owner was asked, and the
  * commit is refused when the spec is not the one they were chosen for.
  */
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SpecEdit } from "@crewhaus/spec-patch";
 import { type WriterId, commitSpec } from "@crewhaus/spec-patch/commit";
-import { type ApprovalRead, approvalEdits } from "./approval";
+import { approvalEditsFor } from "./approval";
 import type { GenerateIssue } from "./generation";
 
 const SPEC_FILE = "crewhaus.yaml";
@@ -24,7 +23,9 @@ export type ApprovalDecision = {
 
 type Stale = { readonly state: "stale"; readonly reason: string };
 type Refused = { readonly state: "refused"; readonly reason: string };
-type Done = { readonly state: "applied" } | Stale | Refused;
+/** The folder or the frozen settings cannot be read or written now. Nothing was decided by it. */
+type Unwritable = { readonly state: "unwritable"; readonly reason: string };
+type Done = { readonly state: "applied" } | Stale | Refused | Unwritable;
 
 export type AgreementCommitPort = {
   readonly read: (
@@ -44,14 +45,9 @@ export function agreementCommitPort(opts: {
   readonly check: (before: string, after: string) => readonly GenerateIssue[];
 }): AgreementCommitPort {
   const root = join(opts.hangarRoot, "creation");
-  const look = (harnessDir: string, row: ApprovalDecision): ApprovalRead => {
-    let yaml: string;
-    try {
-      yaml = readFileSync(join(harnessDir, SPEC_FILE), "utf8");
-    } catch {
-      return { state: "stale", reason: "The harness's spec cannot be read." };
-    }
-    return approvalEdits(root, row.subject, yaml);
+  const look = (harnessDir: string, row: ApprovalDecision) => {
+    const { yaml: _, ...read } = approvalEditsFor(root, row.subject, harnessDir);
+    return read;
   };
   const write = async (
     harnessDir: string,
@@ -75,12 +71,20 @@ export function agreementCommitPort(opts: {
             : { ok: false, reason: first.message, paths: [first.path.join(".")] };
         },
       },
-    );
+    ).catch((err: unknown) => ({
+      // A lock that is held, or a file that cannot be opened: the next try may do it.
+      ok: false as const,
+      code: "unwritable" as const,
+      reason: err instanceof Error ? err.message : String(err),
+    }));
     if (wrote.ok) return { state: "applied" };
     // A conflict may be this same approval, written by a process that died before it said so.
     const now = look(harnessDir, row);
     if (now.state !== "ready") return now;
-    return { state: "refused", reason: wrote.reason };
+    // Still the spec it was chosen for, so another try may write it: another writer held the
+    // file for a moment, or it could not be written. Anything else is the spec's own refusal.
+    const later = wrote.code === "unwritable" || wrote.code === "conflict";
+    return { state: later ? "unwritable" : "refused", reason: wrote.reason };
   };
   return {
     read: async (harnessDir, row) => {

@@ -6,6 +6,15 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  type AgreementApprovalRow,
+  type LedgerRecord,
+  casAppend,
+  decisionsLedger,
+  readAgreementApprovals,
+} from "@crewhaus/control-records";
+import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { generateHarness } from "./generation";
 import { runCreationJob } from "./session/jobs";
 import { addToTray, answerQuestion, editAgreement } from "./session/steps";
 import {
@@ -13,6 +22,7 @@ import {
   type SessionHead,
   openSession,
   readSession,
+  sessionPaths,
   transition,
   underLease,
   writeDraft,
@@ -286,4 +296,93 @@ describe("what a session shows", () => {
       kept: "It was edited.",
     });
   });
+});
+
+describe("what waits for the owner", () => {
+  const DEC = "dec_01m9d71tf97bs89yc8be9e9zsg";
+  const DIGEST = `sha256:${"a".repeat(64)}`;
+
+  test("is what was asked, whoever looks, with the values that were sent", async () => {
+    const root = home();
+    const { crs } = opened(root, { outcome: "maintain-project" });
+    for (const [question, text] of Object.entries({
+      name: "steward",
+      purpose: "Keep the dependencies fresh.",
+      repo: "acme/widgets",
+      checks: "bun test",
+    })) {
+      answerQuestion(root, crs, question, { text });
+    }
+    const dir = join(home(), "steward");
+    let filed: Omit<AgreementApprovalRow, "state"> | undefined;
+    const move = async (state: string, over: Record<string, unknown> = {}) => {
+      const at = readAgreementApprovals(dir);
+      const before = at.state === "present" ? at.rows.find((r) => r.id === DEC) : undefined;
+      const { state: _, ...rest } = before ?? { ...(filed as object) };
+      const done = await casAppend(decisionsLedger(dir), DEC, before?.state ?? null, {
+        ...rest,
+        ...over,
+        state,
+      } as unknown as LedgerRecord);
+      expect(done.ok).toBe(true);
+    };
+    const made = await generateHarness(root, crs, {
+      dir,
+      owner: false,
+      registry: openHangarRegistry({
+        root: join(root, "..", "registry"),
+        watchmeRoot: join(root, "..", "watchme"),
+        env: {},
+      }),
+      check: () => [],
+      fileApproval: async ({ harnessDir: _, ...subject }) => {
+        filed = {
+          id: DEC,
+          kind: "agreement-approval",
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+          requiredClass: "owner",
+          subject: {
+            crs,
+            specRev: subject.specRev,
+            rows: subject.rows,
+            rowsDigest: subject.rowsDigest,
+          },
+          bindingDigest: DIGEST,
+          proposedBy: BEN,
+        } as Omit<AgreementApprovalRow, "state">;
+        await move("pending");
+        return DEC;
+      },
+    });
+    expect(made.ok).toBe(true);
+    const shown = (owner: boolean) => {
+      const view = sessionView(root, crs, viewer({ owner, managesHome: true }), {
+        model: null,
+      });
+      if (view.agreement === null) throw new Error("nothing is agreed");
+      return view.agreement;
+    };
+    const wanted = (filed as { subject: { rows: string[] } }).subject.rows;
+    expect(wanted.length).toBeGreaterThan(0);
+    const values = (owner: boolean) =>
+      shown(owner)
+        .rows.filter((r) => wanted.includes(r.id))
+        .map((r) => r.value);
+    const sent = JSON.parse(readFileSync(sessionPaths(root, crs).approval, "utf8")) as {
+      rows: { id: string; value: unknown }[];
+    };
+    for (const owner of [true, false]) {
+      expect(shown(owner).pending).toEqual(wanted);
+      expect(values(owner)).toEqual(
+        wanted.map((id) => sent.rows.find((r) => r.id === id)?.value ?? null),
+      );
+    }
+    // Granted and not written yet, it still waits; settled, nothing does.
+    const by = { decision: "grant", decidedAt: new Date().toISOString(), decidedByPrincipal: ANA };
+    await move("granted", { ...by, decidedVia: "home" });
+    expect(shown(true).pending).toEqual(wanted);
+    await move("consumed", { consumedAt: new Date().toISOString() });
+    for (const owner of [true, false]) expect(shown(owner).pending).toEqual([]);
+  }, 20_000);
 });

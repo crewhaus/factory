@@ -72,6 +72,15 @@ export function deadlineWords(iso) {
   });
 }
 
+/**
+ * What may be answered. An owner's grant whose settings were not written yet is granted
+ * again to write them; a deployment's vote is cast in the inbox.
+ */
+function choicesOf(kind, state) {
+  if (kind === "agreement-approval" && state === "granted") return ["grant"];
+  return state === "pending" && kind !== "deploy-quorum" ? ["grant", "deny"] : [];
+}
+
 /** The card's model. Pure: no DOM, no clock but `nowMs`. */
 export function decisionCardModel(decision, nowMs = Date.now()) {
   const d = decision && typeof decision === "object" ? decision : {};
@@ -103,7 +112,10 @@ export function decisionCardModel(decision, nowMs = Date.now()) {
     harness,
     title,
     state,
-    stateWords: DECISION_STATE_WORDS[state] ?? state,
+    stateWords:
+      kind === "agreement-approval" && state === "granted"
+        ? "Granted, not written yet"
+        : (DECISION_STATE_WORDS[state] ?? state),
     pending: state === "pending",
     runHref: runId !== null && harness !== null ? `#/i/${harness}/run/${runId}` : null,
     runId,
@@ -128,7 +140,7 @@ export function decisionCardModel(decision, nowMs = Date.now()) {
     expect: text(d.bindingDigest),
     // A deployment's vote is cast on its own item in the inbox, where its version and
     // environment are shown: this card links there and offers no choice of its own.
-    choices: state === "pending" && kind !== "deploy-quorum" ? ["grant", "deny"] : [],
+    choices: choicesOf(kind, state),
     voteHref:
       kind === "deploy-quorum" && state === "pending" && harness !== null
         ? `#/home/needs-you?harness=${encodeURIComponent(harness)}&kind=deploy-approval`
@@ -140,6 +152,8 @@ export function decisionCardModel(decision, nowMs = Date.now()) {
 export function choiceRefusalWords(answer) {
   const error = answer?.error ?? {};
   if (answer?.status === 412) return "This changed since you opened it.";
+  // Refused for another reason than someone's answer: the server says which.
+  if (error.code === "conflict" && typeof error.message === "string") return error.message;
   if (error.code === "already_decided" || answer?.status === 409) {
     const current = error.current && typeof error.current === "object" ? error.current : {};
     const who = text(current.decidedByText);
