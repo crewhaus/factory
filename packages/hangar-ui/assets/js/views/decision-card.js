@@ -5,15 +5,18 @@
  * deadline and fallback, its state in words, and who decided it, in the server's own
  * words (`decidedByText`), shown as they are. The client never composes "decided by".
  *
+ * A request for the settings of a new harness lists each one, as it would be and as it is
+ * now, and offers Grant only where they are shown.
+ *
  * Choosing sends the decision's binding digest as `expect`: a 412 says "This changed
  * since you opened it" with the record as it is now, and `already_decided` says who
- * decided and through which door. A one-key choice only arms its button; Enter confirms.
+ * decided and through which door. Any other refusal is the server's sentence. A one-key choice only arms its button; Enter confirms.
  *
  * `decisionCardModel` is pure; `renderDecisionCard` builds DOM with `el` only.
  */
 
 import { el } from "../dom.js";
-import { hrefHarness } from "../router.js";
+import { hrefFleet, hrefHarness } from "../router.js";
 import { createAction } from "../v1.js";
 
 /** A decision's state, in words. */
@@ -72,12 +75,70 @@ export function deadlineWords(iso) {
   });
 }
 
+const strings = (value) => (Array.isArray(value) ? value.map(String) : []);
+
+/** Each row of an agreement by its label, for who is not shown what the rows say. */
+const SETTING_LABELS = Object.freeze({
+  preset: "How much it does on its own",
+  publish: "Open pull requests and post updates",
+  checks: "Checks before a pull request",
+  "local-checks": "Where the checks run",
+  budget: "Spending limit",
+  schedule: "When it runs on its own",
+  tools: "Tools",
+  intent: "What it is for",
+});
+
+/** A setting by its label; one kept as the spec has it, by where it is. Pure. */
+export function settingLabel(id) {
+  if (Object.hasOwn(SETTING_LABELS, id)) return SETTING_LABELS[id];
+  return `A setting kept as written (${String(id).replace(/^as-written:/, "")})`;
+}
+
 /**
- * What may be answered. An owner's grant whose settings were not written yet is granted
- * again to write them; a deployment's vote is cast in the inbox.
+ * What a request for settings asks: each setting as it would be beside what it is now, to
+ * who may decide it, or why they are not shown. Everyone else reads which settings. Pure.
  */
-function choicesOf(kind, state) {
-  if (kind === "agreement-approval" && state === "granted") return ["grant"];
+function settingsAsked(subject, state) {
+  const asked = subject && typeof subject === "object" ? subject : {};
+  const open = state === "pending" || state === "granted";
+  const crs = text(asked.crs);
+  const stale = text(asked.outOfDate);
+  const shown = stale === null && Array.isArray(asked.settings) ? asked.settings : null;
+  return {
+    labels: strings(asked.rows).map(settingLabel),
+    settings:
+      shown?.map((s) => ({
+        label: String(s.label ?? settingLabel(s.id)),
+        consequence: String(s.consequence ?? ""),
+        before: String(s.beforeConsequence ?? ""),
+        details: strings(s.details),
+        beforeDetails: strings(s.beforeDetails),
+      })) ?? null,
+    note:
+      !open || shown !== null
+        ? null
+        : stale !== null
+          ? `Out of date, so it cannot be granted. ${stale}`
+          : (text(asked.settingsUnavailable) ?? "The owner sees each value."),
+    /** Only someone who may decide it is told that it is out of date or cannot be read. */
+    decides: shown !== null || stale !== null || text(asked.settingsUnavailable) !== null,
+    setupHref: crs === null ? null : hrefFleet("harnesses", "new", { session: crs }),
+  };
+}
+
+/**
+ * What may be answered. Settings are granted only where they are shown, and an owner's grant
+ * that was not written yet is granted again to write them; a deployment's vote is cast in
+ * the inbox.
+ */
+function choicesOf(kind, state, asked) {
+  if (asked !== null) {
+    return [
+      ...(asked.settings !== null && (state === "pending" || state === "granted") ? ["grant"] : []),
+      ...(asked.decides && state === "pending" ? ["deny"] : []),
+    ];
+  }
   return state === "pending" && kind !== "deploy-quorum" ? ["grant", "deny"] : [];
 }
 
@@ -100,7 +161,8 @@ export function decisionCardModel(decision, nowMs = Date.now()) {
   const places = Array.isArray(d.places) ? d.places.filter((p) => p && typeof p === "object") : [];
   const supersedes = d.supersedes && typeof d.supersedes === "object" ? d.supersedes : null;
   const expires = Date.parse(String(d.expiresAt ?? ""));
-  const binding =
+  const asked = kind === "agreement-approval" ? settingsAsked(d.subject, state) : null;
+  const bound =
     typeof d.bindingDigest === "string" && d.bindingDigest !== ""
       ? "Bound to this run and this spec revision"
       : tool !== null
@@ -128,7 +190,8 @@ export function decisionCardModel(decision, nowMs = Date.now()) {
     places,
     supersedes,
     classNeeded: CLASS_WORDS[text(d.requiredClass) ?? ""] ?? null,
-    binding,
+    asked,
+    binding: asked !== null ? "For the settings as they were chosen." : bound,
     deadline: Number.isFinite(expires) ? new Date(expires).toISOString() : null,
     overdue:
       d.overdue === true || (Number.isFinite(expires) && expires <= nowMs && state === "pending"),
@@ -140,7 +203,7 @@ export function decisionCardModel(decision, nowMs = Date.now()) {
     expect: text(d.bindingDigest),
     // A deployment's vote is cast on its own item in the inbox, where its version and
     // environment are shown: this card links there and offers no choice of its own.
-    choices: choicesOf(kind, state),
+    choices: choicesOf(kind, state, asked),
     voteHref:
       kind === "deploy-quorum" && state === "pending" && harness !== null
         ? `#/home/needs-you?harness=${encodeURIComponent(harness)}&kind=deploy-approval`
@@ -151,10 +214,10 @@ export function decisionCardModel(decision, nowMs = Date.now()) {
 /** What a refused choice says, from the API's answer. Pure. */
 export function choiceRefusalWords(answer) {
   const error = answer?.error ?? {};
-  if (answer?.status === 412) return "This changed since you opened it.";
-  // Refused for another reason than someone's answer: the server says which.
-  if (error.code === "conflict" && typeof error.message === "string") return error.message;
-  if (error.code === "already_decided" || answer?.status === 409) {
+  if (answer?.status === 412 && error.reason !== "expired") {
+    return "This changed since you opened it.";
+  }
+  if (error.code === "already_decided") {
     const current = error.current && typeof error.current === "object" ? error.current : {};
     const who = text(current.decidedByText);
     const door = DOOR_WORDS[text(current.surface) ?? ""] ?? null;
@@ -180,6 +243,47 @@ export function chooseDecision(model, choice, deps = { createAction }) {
 }
 
 const CHOICE_LABEL = Object.freeze({ grant: "Grant", deny: "Deny" });
+
+/** The settings a request asks for, with their raw values under Technical details. */
+function settingsNodes(asked) {
+  const lines = (title, rows) =>
+    rows.length === 0
+      ? null
+      : el("li", null, [
+          `${title}: `,
+          el(
+            "ul",
+            null,
+            rows.map((row) => el("li", null, [el("code", { text: row })])),
+          ),
+        ]);
+  const raw = (asked.settings ?? []).flatMap((s) => [
+    lines(s.label, s.details),
+    lines(`${s.label}, now`, s.beforeDetails),
+  ]);
+  return [
+    el(
+      "ul",
+      { class: "decision-settings", "aria-label": "What it asks for" },
+      asked.settings !== null
+        ? asked.settings.map((s) =>
+            el("li", null, [
+              el("strong", { text: `${s.label}: ` }),
+              s.consequence,
+              el("p", { class: "muted", text: `Now: ${s.before}` }),
+            ]),
+          )
+        : asked.labels.map((label) => el("li", { text: label })),
+    ),
+    asked.note === null ? null : el("p", { text: asked.note }),
+    raw.some((node) => node !== null)
+      ? el("details", null, [el("summary", { text: "Technical details" }), el("ul", null, raw)])
+      : null,
+    asked.setupHref === null
+      ? null
+      : el("p", null, [el("a", { href: asked.setupHref, text: "Open the setup" })]),
+  ];
+}
 
 /** The card, built with `el` only. `opts.onDecided(answer)` hears each answer. */
 export function renderDecisionCard(decision, opts = {}) {
@@ -217,6 +321,7 @@ export function renderDecisionCard(decision, opts = {}) {
           el("a", { class: "mono", href: model.runHref, text: model.runId }),
         ])
       : null,
+    ...(model.asked === null ? [] : settingsNodes(model.asked)),
     model.input === null
       ? null
       : model.input.shown

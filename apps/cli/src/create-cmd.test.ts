@@ -595,6 +595,10 @@ describe("crewhaus create", () => {
       const done = await w.create(["cleanup", crs, "--yes", "--confirm-name", "note-helper"]);
       expect(done.exitCode).toBe(0);
       expect(existsSync(dir)).toBe(why !== undefined);
+      const shown = (await w.create(["show", crs])).lines;
+      expect(shown.filter((line) => line.includes("kept:"))).toEqual(
+        why !== undefined ? [`  ${dir}  kept: ${why}`] : [],
+      );
       if (plant !== undefined) expect(existsSync(join(dir, plant))).toBe(true);
       else {
         const next = await ready(w);

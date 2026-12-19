@@ -430,6 +430,16 @@ const deploymentView = z
   })
   .passthrough();
 
+const resourceView = z
+  .object({
+    id: z.string().regex(CREATION_RESOURCE_ID_RE),
+    kind: oneOf(CREATION_RESOURCE_KINDS),
+    label: z.string().nullable(),
+    confirmName: z.string().optional(),
+    kept: z.string().optional(),
+  })
+  .passthrough();
+
 export const creationSessionView = z
   .object({
     ...summaryFields,
@@ -486,6 +496,7 @@ export const creationSessionView = z
     folder: z.string().nullable(),
     made: count,
     removed: z.boolean(),
+    kept: z.array(resourceView),
     approval: ulidOf("dec").nullable(),
     note: z.string().nullable(),
     needs: z.string().optional(),
@@ -557,16 +568,6 @@ export const creationCleanupRequest = z
     confirmName: z.string().max(255).optional(),
   })
   .strict();
-
-const resourceView = z
-  .object({
-    id: z.string().regex(CREATION_RESOURCE_ID_RE),
-    kind: oneOf(CREATION_RESOURCE_KINDS),
-    label: z.string().nullable(),
-    confirmName: z.string().optional(),
-    kept: z.string().optional(),
-  })
-  .passthrough();
 
 export const creationCommandAnswer = z
   .object({

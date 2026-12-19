@@ -305,6 +305,11 @@ export function cleanupPlan(root: string, crs: string): readonly CleanupItem[] {
   return judged(root, crs, madeItems(root, crs)).go;
 }
 
+/** What a cleanup would leave now, and why each thing stays. Pure. */
+export function cleanupKept(root: string, crs: string): readonly Kept[] {
+  return judged(root, crs, madeItems(root, crs)).kept;
+}
+
 /** Whether a cleanup took the harness: its spec or its registry entry. Pure. */
 export function harnessRemoved(root: string, crs: string): boolean {
   return readResources(root, crs).some(

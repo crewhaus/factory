@@ -51,6 +51,7 @@ import { startedFolder } from "./session/harness-folder";
 import {
   type CleanupItem,
   type ResumePlan,
+  cleanupKept,
   cleanupPlan,
   harnessRemoved,
   nextStep,
@@ -423,6 +424,9 @@ export function sessionView(
     folder: viewer.managesRegistry ? folderOf(root, head, removed) : null,
     made: cleanupPlan(root, crs).length,
     removed,
+    kept: removed
+      ? cleanupKept(root, crs).map(({ item, why }) => resourceView(item, viewer, why))
+      : [],
     approval: head.approval ?? null,
     note: viewer.managesRegistry ? null : (opts.hidden?.note ?? null),
     ...(!viewer.managesRegistry && opts.hidden !== undefined ? { needs: opts.hidden.needs } : {}),

@@ -14,7 +14,7 @@
 
 import { api } from "../api.js";
 import { clear, el, statusBadge } from "../dom.js";
-import { hrefFleet, hrefHarness } from "../router.js";
+import { hrefFleet, hrefHarness, hrefInspect } from "../router.js";
 import { announce } from "../ui/live.js";
 import { call, createAction, discover } from "../v1.js";
 import { PRESET_WORDS } from "./authority.js";
@@ -38,8 +38,13 @@ export const CREATE_COPY = Object.freeze({
   ship: "Merging, deploying and new permissions always ask a person.",
   next: "Build and rehearse arrive with the next update. Finish now with the CLI:",
   compile: "crewhaus compile crewhaus.yaml -o dist",
-  cancelled: "This setup was cancelled.",
-  removed: "This harness was removed.",
+  cancelled: "This setup was cancelled",
+  removed: "This harness was removed",
+  again: "Start a new harness",
+  cancelAsk: "Cancel this setup? Your answers can't be picked up again.",
+  stopping: "Stopping…",
+  nothingLeft: "There is nothing left to remove.",
+  noHarness: "No harness can be made from this setup. Start a new one.",
   busy: (what) => `Working: ${what}`,
   saving: "Saving.",
   reading: "Reading your sources.",
@@ -109,6 +114,10 @@ export const REMEDY_WORDS = Object.freeze({
 const list = (value) => (Array.isArray(value) ? value : []);
 const stepOf = (session, id) => list(session?.steps).find((s) => s?.step === id);
 
+/** A link or a name in full, as text. A folder the caller may not see has no name here. */
+const sourceLabel = ({ target }) =>
+  target === null ? "a folder on Home's computer" : String(target);
+
 /** Each source as its row says it: what it is, and whether it was read. Pure. */
 export function sourceRows(session) {
   return list(session?.sources).map((source) => {
@@ -124,8 +133,7 @@ export function sourceRows(session) {
             : { tone: "info", word: "Not read yet" };
     return {
       id: String(source.id),
-      // A link or a name in full, as text. A folder the caller may not see has no name here.
-      label: source.target === null ? "A folder on Home's computer" : String(source.target),
+      label: source.target === null ? "A folder on Home's computer" : sourceLabel(source),
       ...read,
       included: source.included !== false,
       waiting: source.included !== false && source.read === undefined,
@@ -133,7 +141,11 @@ export function sourceRows(session) {
   });
 }
 
-/** The answer a question starts from: the person's, what a source says, or its default. Pure. */
+/**
+ * The answer a question starts from: the person's, the repository they added, or its default.
+ * A command read from the project is offered beside its question ({@link projectCommands}),
+ * never filled in: which command has to pass is the person's to say. Pure.
+ */
 export function startingAnswer(question, session) {
   if (question.answer !== undefined && question.answer !== "unknown") return question.answer;
   if (question.id === "repo") {
@@ -143,11 +155,24 @@ export function startingAnswer(question, session) {
     );
     if (repo !== undefined) return repo.target;
   }
-  if (question.id === "checks" && question.answer === undefined) {
-    const found = list(session?.agreement?.checks)[0];
-    if (Array.isArray(found)) return found.join(" ");
-  }
   return question.answer === "unknown" || question.default === undefined ? "" : question.default;
+}
+
+/** The commands read from the project that could be its checks, as a person types them. Pure. */
+export const projectCommands = (session) =>
+  list(session?.agreement?.suggestedChecks)
+    .filter((check) => check?.from === "project")
+    .map((check) => list(check.argv).join(" "));
+
+/**
+ * The repository a person named: `owner/name`, also from the address of its page on GitHub or
+ * a clone link. Anything else is sent as it was typed, for Home to judge. Pure.
+ */
+export function repositoryNamed(text) {
+  const page = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/?#\s]+\/[^/?#\s]+)(?:[/?#]\S*)?$/i;
+  const clone = /^git@github\.com:([^/\s]+\/[^/\s]+)$/i;
+  const named = (page.exec(text) ?? clone.exec(text))?.[1];
+  return named === undefined ? text : named.replace(/\.git$/i, "");
 }
 
 /** Every job Home's list names, whatever state it is in. Pure. */
@@ -182,6 +207,21 @@ export function jobProblem(session, jobs) {
 }
 
 /**
+ * The question to go back to when no harness can be made from what was said, and why: the one
+ * Home names, or the last once every question has an answer. `null` when nothing is in the
+ * way, or a question with no answer comes first. Pure.
+ */
+export function stuckQuestion(session) {
+  if (session?.state !== "open" || (session.agreement ?? null) !== null) return null;
+  const questions = list(session.questions);
+  const message = String(session.problem?.message ?? "Change an answer to go on.");
+  const named = questions.findIndex((q) => q.id === session.problem?.question);
+  if (named !== -1 && questions[named].answer !== undefined) return { at: named, message };
+  if (questions.length === 0 || questions.some((q) => q.answer === undefined)) return null;
+  return { at: questions.length - 1, message };
+}
+
+/**
  * The page a session opens at: the first that is not done. A finished or cancelled session
  * opens at its summary. Pure.
  */
@@ -193,7 +233,7 @@ export function firstOpenPage(session, jobs = []) {
   const answered = questions.filter((q) => q.answer !== undefined);
   const agreed = (session.agreement?.rev ?? 0) > 0;
   if (rows.length === 0 && answered.length === 0 && !agreed) return "context";
-  if (answered.length < questions.length) return "questions";
+  if (answered.length < questions.length || stuckQuestion(session) !== null) return "questions";
   return agreed ? "summary" : "agreement";
 }
 
@@ -246,8 +286,18 @@ export function stoppedSteps(session) {
     }));
 }
 
-/** The agreement as the form draws it: one entry per row, with the control it gets. Pure. */
-export function agreementModel(agreement) {
+/** Where a check that is known and not required comes from, in words. */
+function checkFrom(check, sources) {
+  if (check?.from !== "project") return "You named this one before.";
+  const source = list(sources).find((s) => s.id === check.source);
+  return source === undefined ? "From the project." : `From ${sourceLabel(source)}.`;
+}
+
+/**
+ * The agreement as the form draws it: one entry per row, with the control it gets. `sources`
+ * are the session's, so a check read from the project names the one it is from. Pure.
+ */
+export function agreementModel(agreement, sources = []) {
   const rows = list(agreement?.rows);
   const pending = new Set(list(agreement?.pending).map(String));
   const controls = { preset: "preset", budget: "budget", "local-checks": "checks-here" };
@@ -256,7 +306,10 @@ export function agreementModel(agreement) {
     footer: String(agreement?.footer ?? ""),
     checks: list(agreement?.checks).map((argv) => list(argv).map(String)),
     // Known and not required now: drawn unticked, so one left out can be picked again.
-    suggested: list(agreement?.suggestedChecks).map((check) => list(check?.argv).map(String)),
+    suggested: list(agreement?.suggestedChecks).map((check) => ({
+      argv: list(check?.argv).map(String),
+      from: checkFrom(check, sources),
+    })),
     checksHere: agreement?.checksOnThisComputer === true,
     waitsForOwner: pending.size > 0,
     rows: rows.map((row) => ({
@@ -266,25 +319,39 @@ export function agreementModel(agreement) {
       control: controls[row.id] ?? (row.id === "checks" ? "checks" : "shown"),
       value: row.value ?? null,
       consequence: String(row.consequence ?? ""),
+      details: list(row.details).map(String),
       paths: list(row.paths).map(String),
       pending: pending.has(String(row.id)),
     })),
   };
 }
 
+/** The spending limit a row holds, as the form gives one: dollars, or `null` for none. */
+const limitOf = (row) => (typeof row?.value === "number" ? row.value : null);
+
 /**
- * The edit a saved form sends: only the parts it drew a control for. What it leaves out
- * keeps its value on the server. Pure.
+ * The edit a saved form sends: only what differs from what was drawn, so a setting nobody
+ * touched keeps its value on the server. A first agreement is sent as it stands, with the
+ * preset that is shown; after it, a form with nothing changed is `null`. Pure.
  */
 export function agreementEdit(model, form) {
-  const has = (control) => model.rows.some((row) => row.control === control);
-  return {
-    expectedRev: model.rev,
-    ...(has("preset") && form.preset !== null ? { preset: form.preset } : {}),
-    ...(model.checks.length + model.suggested.length > 0 ? { checks: form.checks } : {}),
-    ...(has("checks-here") ? { checksOnThisComputer: form.checksHere } : {}),
-    ...(has("budget") ? { rows: { budget: form.budget } } : {}),
+  const row = (control) => model.rows.find((r) => r.control === control);
+  const [preset, budget] = [row("preset"), row("budget")];
+  const first = model.rev === 0;
+  const picked = form.preset !== null && (first || form.preset !== preset?.value);
+  const edit = {
+    ...(preset !== undefined && picked ? { preset: form.preset } : {}),
+    ...(JSON.stringify(form.checks) === JSON.stringify(model.checks)
+      ? {}
+      : { checks: form.checks }),
+    ...(row("checks-here") !== undefined && form.checksHere !== model.checksHere
+      ? { checksOnThisComputer: form.checksHere }
+      : {}),
+    ...(budget !== undefined && form.budget !== limitOf(budget)
+      ? { rows: { budget: form.budget } }
+      : {}),
   };
+  return first || Object.keys(edit).length > 0 ? { expectedRev: model.rev, ...edit } : null;
 }
 
 /**
@@ -320,7 +387,10 @@ export function budgetOf(text) {
   return Number.isFinite(value) && value > 0 ? { ok: true, value } : { ok: false };
 }
 
-/** What the summary says about a harness's state. Pure. */
+/**
+ * What the last page says about a setup: ready to create, made, cancelled, or made and
+ * removed again. An owner's answer is waited for only while their request is open. Pure.
+ */
 export function summaryModel(session) {
   const made = typeof session?.harness === "string" ? session.harness : null;
   // One that was being set up when its files were removed can still be made again.
@@ -336,8 +406,13 @@ export function summaryModel(session) {
             : "made",
     harness: made,
     folder: typeof session?.folder === "string" ? session.folder : null,
-    waiting: typeof session?.approval === "string",
-    missing: list(session?.missing).map(String),
+    request:
+      typeof session?.approval === "string" && session.agreement?.pending?.length !== 0
+        ? session.approval
+        : null,
+    /** Whether anything it made can still be removed, and what stays of a removed harness. */
+    removable: Number(session?.made ?? 0) > 0,
+    kept: list(session?.kept),
     credentials: list(session?.deployment?.credentialNames).map(String),
     connections: list(session?.deployment?.requiredConnections).map(String),
   };
@@ -391,6 +466,9 @@ const MADE_WORDS = Object.freeze({
   upload: "A file you added",
   connection: "The connection to the repository",
 });
+
+/** The kinds that are the harness's own: they go only with its folder's name typed. */
+const HARNESS_KINDS = ["harness-dir", "spec-file", "eval-file", "knowledge-file", "registry-entry"];
 
 /** A made thing as its row says it. A path the caller may not see is not there to say. Pure. */
 export const madeLine = (item) => ({
@@ -734,7 +812,7 @@ export async function renderCreate(root, ctx) {
   const turnTo = (session, page, moved) => {
     const to = session.state === "open" ? page : "summary";
     if (to === "context") context(session, moved);
-    else if (to === "questions") questions(session, 0, moved);
+    else if (to === "questions") questions(session, moved);
     else if (to === "agreement") agreement(session, moved);
     else summary(session, moved);
   };
@@ -864,7 +942,7 @@ export async function renderCreate(root, ctx) {
       "A name like GITHUB_TOKEN, set where Home runs. Never the token itself.",
     );
     const addRepo = async () => {
-      const name = repo.input.value.trim();
+      const name = repositoryNamed(repo.input.value.trim());
       const held = variable.input.value.trim();
       repo.fail(null);
       variable.fail(null);
@@ -1090,15 +1168,74 @@ export async function renderCreate(root, ctx) {
       ]),
     );
 
+  /**
+   * The way out. The first press asks, in the button's place, because a cancelled setup is
+   * not picked up again; focus goes to the answer that changes nothing, and back to the
+   * button when that is the one taken.
+   */
+  const wayOut = () => {
+    const slot = el("div");
+    const put = (node) => {
+      clear(slot);
+      slot.appendChild(node);
+    };
+    const first = el("button", {
+      class: "btn",
+      type: "button",
+      id: "create-cancel",
+      text: "Cancel this setup",
+    });
+    let stopping = false;
+    const keepGoing = () => {
+      if (stopping) return;
+      put(first);
+      first.focus();
+    };
+    first.addEventListener("click", () => {
+      const asks = el("p", { id: "create-cancel-ask", text: CREATE_COPY.cancelAsk });
+      const stop = async () => {
+        stopping = true;
+        asks.textContent = CREATE_COPY.stopping;
+        const opts = { params: params(), body: {} };
+        const done = await act("creation.cancel", opts, { says: CREATE_COPY.stopping });
+        stopping = false;
+        if (done !== null) return show("summary");
+        asks.textContent = CREATE_COPY.cancelAsk;
+      };
+      const stay = el("button", {
+        class: "btn",
+        type: "button",
+        id: "create-keep-going",
+        text: "Keep going",
+      });
+      stay.addEventListener("click", keepGoing);
+      const question = el(
+        "div",
+        { role: "group", id: "create-cancelling", "aria-labelledby": "create-cancel-ask" },
+        [
+          asks,
+          el("div", { class: "modal-actions" }, [
+            stay,
+            button("create-cancel-setup", "Cancel setup", stop, { class: "btn btn-danger" }),
+          ]),
+        ],
+      );
+      question.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        keepGoing();
+      });
+      put(question);
+      stay.focus();
+    });
+    put(first);
+    return slot;
+  };
+
   /** What every page ends with: its command lines, and the way out. */
   const footer = (twins) =>
-    el("div", { class: "create-foot" }, [
-      technical(twins),
-      button("create-cancel", "Cancel this setup", async () => {
-        const done = await act("creation.cancel", { params: params(), body: {} });
-        if (done !== null) await show("summary");
-      }),
-    ]);
+    el("div", { class: "create-foot" }, [twins.length > 0 ? technical(twins) : null, wayOut()]);
 
   // --- the questions -------------------------------------------------------
 
@@ -1122,11 +1259,21 @@ export async function renderCreate(root, ctx) {
     ]);
   };
 
-  /** One question at a time, from the first with no answer unless a page back was asked for. */
-  const questions = (session, from, moved, back = false) => {
+  /**
+   * The question whose answer stands in the way, with what is wrong at its field; else the
+   * first with no answer; else the agreement.
+   */
+  const questions = (session, moved) => {
+    const stuck = stuckQuestion(session);
+    const open = list(session.questions).findIndex((q) => q.answer === undefined);
+    if (stuck !== null) question(session, stuck.at, moved).fail(stuck.message);
+    else if (open !== -1) question(session, open, moved);
+    else agreement(session, moved);
+  };
+
+  /** One question, by its place. `back`: the person went back, so they go on one by one. */
+  const question = (session, open, moved, back = false) => {
     const all = list(session.questions);
-    const open = all.findIndex((q, i) => i >= from && (back || q.answer === undefined));
-    if (open === -1) return void agreement(session, moved);
     const q = all[open];
     const first = startingAnswer(q, session);
     const key = `answer/${q.id}`;
@@ -1171,10 +1318,8 @@ export async function renderCreate(root, ctx) {
       saved(key);
       const next = await read();
       if (next === null) return;
-      // After a page back, go on one by one; otherwise to the next with no answer.
-      if (back && open + 1 < all.length) questions(next, open + 1, true, true);
-      else if (list(next.questions).some((x) => x.answer === undefined)) questions(next, 0, true);
-      else agreement(next, true);
+      if (back && open + 1 < all.length) question(next, open + 1, true, true);
+      else questions(next, true);
     };
     const save = () => {
       if (group === null) return send({ text: input.input.value.trim() });
@@ -1184,6 +1329,14 @@ export async function renderCreate(root, ctx) {
     };
     const saveButton = button("create-save", "Save and go on", save, PRIMARY);
     if (input !== null && !long) enter(input, saveButton);
+    const offered = input !== null && q.id === "checks" ? projectCommands(session) : [];
+    const use = (command, i) =>
+      button(`create-use-${i}`, `Use ${command}`, () => {
+        input.input.value = command;
+        drafts.set(key, command);
+        input.fail(null);
+        input.input.focus();
+      });
     draw(
       "questions",
       PAGES[1].title,
@@ -1191,10 +1344,16 @@ export async function renderCreate(root, ctx) {
         ...stoppedCards(session),
         understood(session),
         el("p", { class: "muted", text: `Question ${open + 1} of ${all.length}` }),
-        group === null ? input.node : group.node,
+        asked.node,
+        offered.length === 0
+          ? null
+          : el("div", {}, [
+              el("p", { class: "muted", text: "Found in the project:" }),
+              el("div", { class: "modal-actions" }, offered.map(use)),
+            ]),
         el("div", { class: "modal-actions" }, [
           button("create-back", "Back", () =>
-            open === 0 ? show("context") : questions(session, open - 1, true, true),
+            open === 0 ? show("context") : question(session, open - 1, true, true),
           ),
           input !== null
             ? button("create-unknown", CREATE_COPY.unknown, () => send({ unknown: true }))
@@ -1205,19 +1364,21 @@ export async function renderCreate(root, ctx) {
       ],
       moved,
     );
+    return asked;
   };
 
   // --- what it may do ------------------------------------------------------
 
+  /** With nothing to agree to, a setup goes back to its questions; one that has none says so. */
+  const noAgreement = (session, moved) => {
+    if (list(session.questions).length > 0) return questions(session, moved);
+    const why = String(session.problem?.message ?? CREATE_COPY.noHarness);
+    draw("agreement", PAGES[2].title, [el("p", { text: why }), anotherOne(), footer([])], moved);
+  };
+
   const agreement = (session, moved) => {
-    if (session.agreement === null) {
-      // A spec cannot be made yet: the answers still needed come first.
-      const missing = list(session.missing).map(String);
-      const at = list(session.questions).findIndex((q) => missing.includes(String(q.id)));
-      if (at >= 0) return questions(session, at, moved, true);
-      return summary(session, moved);
-    }
-    const model = agreementModel(session.agreement);
+    if (session.agreement === null) return noAgreement(session, moved);
+    const model = agreementModel(session.agreement, session.sources);
     const preset = model.rows.find((row) => row.control === "preset");
     const budget = model.rows.find((row) => row.control === "budget");
     const here = model.rows.find((row) => row.control === "checks-here");
@@ -1234,7 +1395,7 @@ export async function renderCreate(root, ctx) {
       el("input", { class: "input", type: "text", inputmode: "decimal", autocomplete: "off" }),
       "In dollars of model costs. Leave it empty for no limit.",
     );
-    limit.input.value = typeof budget?.value === "number" ? String(budget.value) : "";
+    limit.input.value = String(limitOf(budget) ?? "");
     keep(`agreed/budget/${budget?.value}`, limit.input);
     const local = el("input", {
       type: "checkbox",
@@ -1242,14 +1403,18 @@ export async function renderCreate(root, ctx) {
       checked: model.checksHere,
     });
     keep(`agreed/checks-here/${model.checksHere}`, local, "checked");
-    const checks = [...model.checks, ...model.suggested].map((argv, i) => ({
-      argv,
-      box: el("input", {
-        type: "checkbox",
-        id: `create-check-${i}`,
-        checked: i < model.checks.length,
+    const checks = [...model.checks.map((argv) => ({ argv })), ...model.suggested].map(
+      ({ argv, from }, i) => ({
+        argv,
+        from,
+        box: el("input", {
+          type: "checkbox",
+          id: `create-check-${i}`,
+          checked: i < model.checks.length,
+          "aria-describedby": from === undefined ? null : `create-check-${i}-says`,
+        }),
       }),
-    }));
+    );
     for (const [i, { argv, box }] of checks.entries()) {
       keep(`agreed/check/${i < model.checks.length}/${argv.join(" ")}`, box, "checked");
     }
@@ -1264,13 +1429,17 @@ export async function renderCreate(root, ctx) {
         checks: checks.filter((c) => c.box.checked).map((c) => c.argv),
       });
       const opts = { params: params(), body: edit };
-      if ((await act("creation.agreement.edit", opts, named("budget", limit))) === null) return;
+      const sent =
+        edit === null || (await act("creation.agreement.edit", opts, named("budget", limit)));
+      if (sent === null) return;
       for (const key of [...drafts.keys()]) if (key.startsWith("agreed/")) saved(key);
       await show("summary");
     };
     const saveButton = button("create-save", "Save and go on", save, PRIMARY);
     enter(limit, saveButton);
-    const others = model.rows.filter((row) => row.control === "shown");
+    const others = model.rows.filter(
+      (row) => row.control === "shown" || (row.control === "checks" && checks.length === 0),
+    );
     draw(
       "agreement",
       PAGES[2].title,
@@ -1281,7 +1450,9 @@ export async function renderCreate(root, ctx) {
           ? null
           : el("fieldset", {}, [
               el("legend", { text: "Before it opens a pull request, these have to pass" }),
-              ...checks.map(({ argv, box }) => tickRow(box, el("code", { text: argv.join(" ") }))),
+              ...checks.map(({ argv, from, box }) =>
+                tickRow(box, el("code", { text: argv.join(" ") }), from),
+              ),
             ]),
         here === undefined ? null : tickRow(local, here.tick),
         budget === undefined ? null : limit.node,
@@ -1298,7 +1469,7 @@ export async function renderCreate(root, ctx) {
         el("div", { class: "modal-actions" }, [
           button("create-back", "Back", () => {
             const last = list(session.questions).length - 1;
-            return last < 0 ? show("context") : questions(session, last, true, true);
+            return last < 0 ? show("context") : question(session, last, true, true);
           }),
           saveButton,
         ]),
@@ -1309,7 +1480,17 @@ export async function renderCreate(root, ctx) {
             model.rows
               .filter((row) => row.paths.length > 0)
               .map((row) =>
-                el("li", {}, [`${row.label}: `, el("code", { text: row.paths.join(", ") })]),
+                el("li", {}, [
+                  `${row.label}: `,
+                  el("code", { text: row.paths.join(", ") }),
+                  row.details.length === 0
+                    ? null
+                    : el(
+                        "ul",
+                        {},
+                        row.details.map((line) => el("li", {}, [el("code", { text: line })])),
+                      ),
+                ]),
               ),
           ),
           twin(`crewhaus create agree ${state.crs} --preset <preset>`),
@@ -1321,6 +1502,19 @@ export async function renderCreate(root, ctx) {
 
   // --- the summary ---------------------------------------------------------
 
+  const anotherOne = () =>
+    el("p", {}, [
+      el("a", { class: "btn", href: hrefFleet("harnesses", "new"), text: CREATE_COPY.again }),
+    ]);
+
+  /** What stays, and why. */
+  const keptRows = (items) =>
+    el(
+      "ul",
+      { "aria-label": "Kept" },
+      list(items).map((item) => el("li", {}, [...madeRow(item), ` (${String(item.kept ?? "")})`])),
+    );
+
   /** What the session made, listed first, then removed when told to. */
   const undo = (slot) => async () => {
     const look = { params: params(), body: { dryRun: true } };
@@ -1328,51 +1522,50 @@ export async function renderCreate(root, ctx) {
     clear(slot);
     if (plan === null) return;
     const made = list(plan.removed);
-    const keptRows = (items) =>
-      el(
-        "ul",
-        {},
-        list(items).map((item) => el("li", {}, [...madeRow(item), `: ${String(item.kept ?? "")}`])),
-      );
     if (made.length === 0) {
-      slot.appendChild(el("p", { text: "There is nothing left to remove." }));
+      const line = el("p", { tabindex: "-1", text: CREATE_COPY.nothingLeft });
+      slot.appendChild(line);
       if (list(plan.kept).length > 0) slot.appendChild(keptRows(plan.kept));
+      line.focus();
+      announce(CREATE_COPY.nothingLeft);
       return;
     }
-    const folder = made.find((item) => typeof item.confirmName === "string");
+    // One name for the harness and everything in its folder. Someone who may not see folders
+    // has to know it.
+    const ofHarness = made.filter((item) => HARNESS_KINDS.includes(item.kind));
+    const folder = ofHarness.find((item) => typeof item.confirmName === "string")?.confirmName;
     const typed =
-      folder === undefined
+      ofHarness.length === 0
         ? null
         : field(
             "create-confirm",
-            `Type ${folder.confirmName} to remove it`,
+            `Type ${folder ?? "its folder's name"} to remove this harness.`,
             el("input", { class: "input", type: "text", autocomplete: "off" }),
             "That is the name of the harness's folder.",
           );
     const run = async () => {
       const name = typed?.input.value.trim() ?? "";
-      if (typed !== null && name !== folder.confirmName) {
+      if (typed !== null && (name === "" || name !== (folder ?? name))) {
         return typed.fail("That is not the folder's name.");
       }
       typed?.fail(null);
-      const ids = made.map((m) => m.id);
       const body = {
         dryRun: false,
-        resources: ids,
+        resources: made.map((m) => m.id),
         ...(name !== "" ? { confirmName: name } : {}),
       };
-      const says = CREATE_COPY.removing;
-      const answer = await act("creation.cleanup", { params: params(), body }, { says });
+      const answer = await act(
+        "creation.cleanup",
+        { params: params(), body },
+        { says: CREATE_COPY.removing, to: ({ status }) => (status === 400 ? typed : null) },
+      );
       if (answer === null) return;
-      const kept = list(answer.kept);
-      clear(slot);
-      const line = kept.length === 0 ? "Removed." : "Removed, except for:";
-      slot.appendChild(el("p", { tabindex: "-1", text: line }));
-      slot.appendChild(keptRows(kept));
-      slot.firstChild.focus();
-      announce(line);
+      const now = await read();
+      if (now !== null) summary(now, true, list(answer.kept));
     };
     const head = el("h3", { tabindex: "-1", text: "Made for this setup" });
+    const removeButton = button("create-remove", "Remove these", run, { class: "btn btn-danger" });
+    if (typed !== null) enter(typed, removeButton);
     for (const node of [
       head,
       el(
@@ -1383,49 +1576,72 @@ export async function renderCreate(root, ctx) {
       typed?.node ?? null,
       el("p", { class: "muted", text: "Files you changed or added are kept." }),
       list(plan.kept).length === 0 ? null : keptRows(plan.kept),
-      button("create-remove", "Remove these", run, { class: "btn btn-danger" }),
+      removeButton,
     ]) {
       if (node !== null) slot.appendChild(node);
     }
     head.focus();
   };
 
-  const summary = (session, moved) => {
+  /**
+   * The last page, by what became of the setup. `kept` is there right after a removal: what
+   * stayed. A removed harness says so in its heading, on a later visit too; any other page
+   * says at its top what was removed, with focus there.
+   */
+  const summary = (session, moved, kept = null) => {
+    if (session.state === "open" && session.agreement === null) return noAgreement(session, moved);
     const model = summaryModel(session);
     const slot = el("div");
-    const undoIt = button("create-undo", "Remove what it made…", undo(slot));
+    const undoIt = model.removable
+      ? button("create-undo", "Remove what it made…", undo(slot))
+      : null;
+    const stayed = kept ?? model.kept;
+    const told =
+      kept === null || model.state === "removed"
+        ? null
+        : el("p", {
+            tabindex: "-1",
+            text: kept.length === 0 ? "Removed." : "Removed, except for:",
+          });
+    const ended = (title, children) => {
+      draw(model.state === "made" ? "summary" : "ended", title, children, moved, told);
+      if (told !== null) announce(told.textContent);
+    };
+    const left = [
+      told ?? (stayed.length === 0 ? null : el("p", { text: "This was kept:" })),
+      stayed.length === 0 ? null : keptRows(stayed),
+    ];
     if (model.state === "cancelled" || model.state === "removed") {
-      draw("summary", CREATE_COPY[model.state], [undoIt, slot], moved);
+      ended(CREATE_COPY[model.state], [...left, anotherOne(), undoIt, slot]);
       return;
     }
     if (model.state === "made") {
-      draw(
-        "summary",
-        "Your harness is made",
-        [
-          model.waiting
-            ? el("p", {}, [
-                `${CREATE_COPY.ownerWaiting} `,
-                el("a", { href: hrefFleet("home", "needs-you"), text: "See the request" }),
-              ])
-            : null,
-          el("p", {}, [
-            el("a", {
-              class: "btn btn-primary",
-              href: hrefHarness(model.harness),
-              text: "Open the harness",
-            }),
-          ]),
-          model.folder === null
-            ? null
-            : el("p", {}, ["Its folder: ", el("code", { text: model.folder })]),
-          el("p", { text: CREATE_COPY.next }),
-          twin(CREATE_COPY.compile),
-          undoIt,
-          slot,
-        ],
-        moved,
-      );
+      ended("Your harness is made", [
+        ...left,
+        model.request === null
+          ? null
+          : el("p", {}, [
+              `${CREATE_COPY.ownerWaiting} `,
+              el("a", {
+                href: hrefInspect(`${model.harness}/decision/${model.request}`),
+                text: "See the request",
+              }),
+            ]),
+        el("p", {}, [
+          el("a", {
+            class: "btn btn-primary",
+            href: hrefHarness(model.harness),
+            text: "Open the harness",
+          }),
+        ]),
+        model.folder === null
+          ? null
+          : el("p", {}, ["Its folder: ", el("code", { text: model.folder })]),
+        el("p", { text: CREATE_COPY.next }),
+        twin(CREATE_COPY.compile),
+        undoIt,
+        slot,
+      ]);
       return;
     }
     const folder = field(
@@ -1454,9 +1670,6 @@ export async function renderCreate(root, ctx) {
       [
         ...stoppedCards(session),
         understood(session),
-        model.missing.length === 0
-          ? null
-          : el("p", { class: "reason", text: "Some questions still need an answer." }),
         el(
           "ul",
           { "aria-label": CREATE_COPY.agreement },
@@ -1473,9 +1686,7 @@ export async function renderCreate(root, ctx) {
             ]),
         folder.node,
         el("div", { class: "modal-actions" }, [
-          button("create-back", "Back", () =>
-            show(model.missing.length > 0 ? "questions" : "agreement"),
-          ),
+          button("create-back", "Back", () => show("agreement")),
           createButton,
         ]),
         footer([twin(`crewhaus create generate ${state.crs}`)]),

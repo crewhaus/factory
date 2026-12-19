@@ -5,6 +5,7 @@
  * card never words "decided by" itself. A refused choice says what changed and who won.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { join } from "node:path";
 
 class FakeNode {
   readonly children: FakeNode[] = [];
@@ -229,16 +230,108 @@ describe("the decision card", () => {
     expect(link?.attrs["href"]).toBe(model.voteHref);
   });
 
-  test("an owner's grant that is not written yet is granted again, and says why it failed", () => {
-    const asked = { ...MERGE, kind: "agreement-approval", state: "granted" };
-    expect(card.decisionCardModel(asked, 0)).toMatchObject({
-      choices: ["grant"],
-      stateWords: "Granted, not written yet",
+  describe("a request for the settings of a new harness", () => {
+    const crs = "crs_01m76e6f05hp514w9j4v3qymka";
+    const setting = (label: string, over = {}) => ({
+      id: "publish",
+      label,
+      value: { policy: "auto" },
+      consequence: "Publishes on its own only to acme/widgets",
+      details: ['permissions.authority.classes.publish: {"policy":"auto"}'],
+      before: null,
+      beforeConsequence: "Asks before it publishes anything",
+      beforeDetails: [],
+      ...over,
     });
-    expect(card.decisionCardModel({ ...asked, state: "consumed" }, 0).choices).toEqual([]);
-    const message = "The harness's settings changed after this was sent.";
-    expect(card.choiceRefusalWords({ status: 409, error: { code: "conflict", message } })).toBe(
-      message,
-    );
+    const asked = (subject = {}, over = {}) => ({
+      ...MERGE,
+      kind: "agreement-approval",
+      state: "pending",
+      decision: undefined,
+      decidedByText: undefined,
+      requiredClass: "owner",
+      bindingDigest: "sha256:abc",
+      subject: { crs, rows: ["publish", "as-written:permissions.rules"], ...subject },
+      ...over,
+    });
+    const drawn = (decision: object) => {
+      const nodes = all(card.renderDecisionCard(decision) as FakeNode);
+      return {
+        text: nodes[0]?.textContent ?? "",
+        buttons: nodes.filter((n) => n.tag === "button").map((n) => n.ownText),
+        link: nodes.find((n) => n.ownText === "Open the setup")?.attrs["href"],
+        details: nodes.find((n) => n.tag === "details")?.textContent,
+        list: nodes.find((n) => n.attrs["aria-label"] === "What it asks for"),
+      };
+    };
+
+    test("who may decide it reads each setting as it would be and as it is now", () => {
+      const settings = [setting("Open pull requests"), setting("Spending limit", { details: [] })];
+      const shown = drawn(asked({ settings }));
+      expect(shown.list?.children.map((li) => li.textContent)).toEqual([
+        "Open pull requests: Publishes on its own only to acme/widgetsNow: Asks before it publishes anything",
+        "Spending limit: Publishes on its own only to acme/widgetsNow: Asks before it publishes anything",
+      ]);
+      expect(shown.details).toContain('classes.publish: {"policy":"auto"}');
+      expect(shown.buttons).toEqual(["Grant", "Deny"]);
+      expect(shown.link).toBe(`#/harnesses/new?session=${crs}`);
+      expect(shown.text).toContain("For the settings as they were chosen.");
+      expect(shown.text).not.toContain("this run");
+    });
+
+    test("one that is out of date or cannot be shown is not granted, and can be refused", () => {
+      const stale = "The harness's settings changed after this was sent.";
+      const old = drawn(asked({ outOfDate: stale }));
+      expect(old.text).toContain(`Out of date, so it cannot be granted. ${stale}`);
+      expect(old.buttons).toEqual(["Deny"]);
+      const unread = drawn(asked({ settingsUnavailable: "They cannot be shown." }));
+      expect(unread.text).toContain("They cannot be shown.");
+      expect(unread.buttons).toEqual(["Deny"]);
+      // Even beside settings, what is out of date is never granted.
+      const both = asked({ outOfDate: stale, settings: [setting("Tools")] });
+      expect(card.decisionCardModel(both, 0).choices).toEqual(["deny"]);
+    });
+
+    test("everyone else reads which settings, and has nothing to press", () => {
+      const shown = drawn(asked());
+      expect(shown.list?.children.map((li) => li.textContent)).toEqual([
+        "Open pull requests and post updates",
+        "A setting kept as written (permissions.rules)",
+      ]);
+      expect(shown.text).toContain("The owner sees each value.");
+      expect([shown.buttons, shown.details]).toEqual([[], undefined]);
+      const settled = drawn(asked({}, { state: "denied" }));
+      expect(settled.text).not.toContain("The owner sees each value.");
+    });
+
+    test("the labels are the agreement's own", async () => {
+      const { projectAgreement } = (await import(
+        join(import.meta.dir, "..", "..", "creation-engine", "src", "agreement.ts")
+      )) as { projectAgreement: (spec: string) => { id: string; label: string }[] };
+      const rows = projectAgreement("name: a\ntarget: cli\n").filter((r) => r.id !== "ship");
+      expect(rows.length).toBeGreaterThan(7);
+      for (const { id, label } of rows) expect(card.settingLabel(id)).toBe(label);
+    });
+
+    test("a grant that is not written yet is granted again, and a settled one is not", () => {
+      const granted = asked({ settings: [setting("Tools")] }, { state: "granted" });
+      expect(card.decisionCardModel(granted, 0)).toMatchObject({
+        choices: ["grant"],
+        stateWords: "Granted, not written yet",
+      });
+      expect(card.decisionCardModel({ ...granted, state: "consumed" }, 0).choices).toEqual([]);
+    });
+
+    test("only an answer someone gave is said to be one; any other refusal is the server's", () => {
+      for (const [status, code, reason] of [
+        [409, "conflict", "out_of_date"],
+        [409, "conflict", "approvers_unsynced"],
+        [503, "unavailable", "not_written"],
+        [412, "precondition_failed", "expired"],
+      ] as const) {
+        const message = `Why: ${reason}.`;
+        expect(card.choiceRefusalWords({ status, error: { code, reason, message } })).toBe(message);
+      }
+    });
   });
 });

@@ -280,6 +280,7 @@ describe("object links", () => {
     refShape(text: unknown): { scope: string; kind: string; id: string } | null;
     withInspect(hash: string, ref: string, opts?: { tab?: string; at?: string }): string;
     withoutInspect(hash: string): string;
+    leavesPage(oldUrl: string | undefined, hash: string): boolean;
     INSPECT_KEYS: readonly string[];
     hrefInspect(ref: string, harness?: string | null): string;
   };
@@ -322,6 +323,18 @@ describe("object links", () => {
     ]) {
       expect([hash, parseRoute(hash).view]).toEqual([hash, "notfound"]);
     }
+  });
+
+  test("the inspector opens over a page; an address the page gave itself is left by its plain one", () => {
+    const at = (hash: string) => `http://127.0.0.1:4199/${hash}`;
+    const setup = "#/harnesses/new?session=crs_1";
+    // The start screen names its setup in the address, and "Start a new harness" leaves it.
+    expect(links.leavesPage(at(setup), "#/harnesses/new")).toBe(true);
+    expect(links.leavesPage(at("#/harnesses/new"), setup)).toBe(true);
+    expect(links.leavesPage(at(setup), `${setup}&inspect=a`)).toBe(false);
+    expect(links.leavesPage(at(`${setup}&inspect=a`), setup)).toBe(false);
+    expect(links.leavesPage(at(""), "#/")).toBe(false);
+    expect(links.leavesPage(undefined, "#/")).toBe(false);
   });
 
   test("?inspect= is kept beside any route, and set or dropped without touching the rest", () => {

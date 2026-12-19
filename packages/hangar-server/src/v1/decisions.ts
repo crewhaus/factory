@@ -212,10 +212,14 @@ function settingsAsked(
   if (state !== "pending" && state !== "granted") return {};
   if (
     !ctx.access.authorize(RESOLVE_PERMISSION, { harness: entry.id }).allow ||
-    !homeListInPlace(ctx.deps, entry, dir) ||
     !ctx.deps.control.decisions.mayDecideAgreement(dir, actorOf(ctx))
   ) {
     return {};
+  }
+  // A new harness gets its list a moment after it is made: its owner is told, never left to
+  // read the card as someone who may not decide.
+  if (!homeListInPlace(ctx.deps, entry, dir)) {
+    return { settingsUnavailable: `${APPROVERS_UNSYNCED.message} ${APPROVERS_UNSYNCED.remedy}` };
   }
   const read = approvalSettings(creationRootOf(ctx.deps.hangarRoot), row.subject, dir);
   if (read.state === "ready") return { settings: maskDeep(read.settings) };
@@ -296,6 +300,33 @@ const idOf = (located: Located): string => {
 function agreementsIn(dir: string): readonly AgreementApprovalRow[] {
   const read = readAgreementApprovals(dir);
   return read.state === "present" ? read.rows : [];
+}
+
+/**
+ * A harness's decision that is no tool approval, by id, in the words and the revision
+ * `refs.resolve` answers: a link opens every decision `decisions.get` serves.
+ */
+export function decisionRefIn(
+  dir: string,
+  id: string,
+  now: number,
+): { readonly rev: string; readonly summary: string } | undefined {
+  const found = isId("dec", id) ? findIn(dir, id) : undefined;
+  if (found === undefined || "record" in found) return undefined;
+  if ("action" in found) {
+    const { kind, subject } = found.action;
+    const state = actionDecisionState(found.action, now);
+    return { rev: `${state}:${subject.revision}`, summary: `A ${state} ${kind} decision` };
+  }
+  if ("agreement" in found) {
+    const state = agreementApprovalState(found.agreement, now);
+    return {
+      rev: `${state}:${found.agreement.bindingDigest.slice(0, 19)}`,
+      summary: `A ${state} request for a new harness's settings`,
+    };
+  }
+  const state = deployQuorumState(found.quorum, now);
+  return { rev: state, summary: `A ${state} vote on a deployment` };
 }
 
 /** A tool approval, a merge or rollout decision, or a quorum of one harness, by id. */

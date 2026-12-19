@@ -15,6 +15,7 @@ import {
   atPage,
   creationHome,
   fakeHost,
+  isRefusedAt,
   isSaid,
   pageIsClean,
   projectHost,
@@ -26,22 +27,59 @@ import type { JourneyScope } from "../journey";
 const NAME = "budget-steward";
 /** What the project says of itself, written as a page would be: shown as words, never as a page. */
 const SAID = `Budget app keeps a <img src="x" onerror="document.title='run'"> household's spending.`;
+const REPO_QUESTION = "Which repository should it work on? (owner/name)";
+const CHECKS_QUESTION = "Which command runs the project's tests? Leave it empty if there is none.";
+const PROJECT_CHECK = "node --test";
+/** Answers that cannot be used: the question, what is typed, and what its field says. */
+const WRONG = [
+  [
+    "What should this harness be called?",
+    "Max's helper!",
+    "Use letters, digits, spaces, dots, dashes or underscores, like my-helper.",
+  ],
+  [
+    REPO_QUESTION,
+    "https://gitlab.com/a/b",
+    "Give the repository as owner/name, like acme/budget-app.",
+  ],
+] as const;
 const NEXT = "Build and rehearse arrive with the next update. Finish now with the CLI:" as const;
+
+/** The setup the address names. */
+const sessionIn = (page: Page): string | null =>
+  new URLSearchParams(new URL(page.url()).hash.split("?")[1]).get("session");
+
+/**
+ * The question on screen refuses an answer that cannot be used, at its field and before the
+ * next one is asked. `mine` are its label, what is typed, and what it says.
+ */
+async function refusesAnAnswer(
+  page: Page,
+  expected: ExpectedStatus[],
+  [label, typed, says]: readonly [string, string, string],
+): Promise<void> {
+  const input = page.getByLabel(label, { exact: true });
+  if ((await input.count()) === 0) return;
+  const right = await input.inputValue();
+  const q = ((await input.getAttribute("id")) ?? "").replace("create-q-", "");
+  expected.push({
+    pathname: `/api/v1/creation/${sessionIn(page)}/questions/${q}/answer`,
+    status: 400,
+  });
+  await input.fill(typed);
+  await input.press("Enter");
+  await isRefusedAt(page, label, says);
+  if ((await input.inputValue()) !== typed) throw new Error(`"${label}" lost what was typed`);
+  await input.fill(right);
+}
 
 /** Enter on a link that is none says why at the field, and the link typed stays until it goes. */
 async function refusesALink(page: Page, expected: ExpectedStatus[]): Promise<void> {
-  const crs = new URLSearchParams(new URL(page.url()).hash.split("?")[1]).get("session");
-  expected.push({ pathname: `/api/v1/creation/${crs}/sources`, status: 400 });
+  expected.push({ pathname: `/api/v1/creation/${sessionIn(page)}/sources`, status: 400 });
   const link = page.getByLabel("A link", { exact: true });
   await link.fill("not a link");
   await link.press("Enter");
-  await isSaid(page, "assertive", "That is not a link.");
-  const told = await link.evaluate((node) => {
-    const ids = (node.getAttribute("aria-describedby") ?? "").split(" ");
-    const words = ids.map((id) => document.getElementById(id)?.textContent);
-    return document.activeElement === node && words.includes("That is not a link.");
-  });
-  if (!told) throw new Error("the link's field does not say why it was refused");
+  await isRefusedAt(page, "A link", "That is not a link.");
   await page.getByRole("button", { name: "Go on", exact: true }).click();
   await isSaid(page, "assertive", "Add this link, or clear it, to go on.");
   if ((await link.inputValue()) !== "not a link") throw new Error("the typed link is gone");
@@ -106,15 +144,27 @@ export async function bootstrapLeg(scope: JourneyScope): Promise<void> {
     {
       "What should this harness be called?": NAME,
       "In one sentence, what should it do for this project?": "Keep the currency rounding right.",
+      // Pasted from a browser's address bar, and kept as the project's name.
+      [REPO_QUESTION]: `https://github.com/${PROJECT}`,
     },
     async (n) => {
       if (n === 1) await pageIsClean(page, "New harness, a question");
+      for (const wrong of WRONG) await refusesAnAnswer(page, expectedStatuses, wrong);
+      // Which command has to pass is never filled in; the project's is a button.
+      const checks = page.getByLabel(CHECKS_QUESTION, { exact: true });
+      if ((await checks.count()) === 0) return;
+      if ((await checks.inputValue()) !== "") throw new Error("the checks were filled in");
+      await page.getByRole("button", { name: `Use ${PROJECT_CHECK}`, exact: true }).click();
+      if ((await checks.inputValue()) !== PROJECT_CHECK) throw new Error("the button did nothing");
     },
   );
   if (asked < 4) throw new Error(`only ${asked} questions were asked`);
 
   await atPage(page, "What it may do");
   await pageIsClean(page, "New harness, the agreement");
+  if (!(await page.getByLabel(PROJECT_CHECK, { exact: true }).isChecked())) {
+    throw new Error("the check the person picked is not ticked");
+  }
   await page.getByRole("button", { name: "Save and go on", exact: true }).click();
 
   await atPage(page, "Check and create");

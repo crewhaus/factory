@@ -637,6 +637,7 @@ function showLines(cx: Context): CreateOutput {
     ...(view.busy !== null ? [`  working now: ${view.busy}`] : []),
     ...(view.folder !== null ? [`  Folder: ${view.folder}`] : []),
     ...(view.removed ? ["  This harness was removed."] : []),
+    ...view.kept.map((item) => `  ${item.label ?? item.id}  kept: ${item.kept}`),
   ];
   if (view.sources.length > 0) {
     lines.push("", "Sources");

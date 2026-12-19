@@ -1006,6 +1006,8 @@ export type CreationSessionView = CreationSummary & {
   readonly made: number;
   /** Whether a cleanup took its harness: the spec file or the registry entry. */
   readonly removed: boolean;
+  /** What is left of a harness that was removed, each with why it was kept; else empty. */
+  readonly kept: readonly CreationResourceView[];
   /** The decision that asks the owner for what the creator chose. */
   readonly approval: string | null;
   /** Why folders are not shown; `null` when they are. */

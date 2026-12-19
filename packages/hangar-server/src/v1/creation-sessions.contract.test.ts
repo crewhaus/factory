@@ -478,6 +478,28 @@ describe("making the harness", () => {
       expect(rows.state === "present" ? rows.rows.map((row) => row.id) : rows.state).toEqual([dec]);
       const before = readFileSync(join(dir, "crewhaus.yaml"), "utf8");
 
+      // Until the harness has its list of who may decide, its owner reads that, and no value.
+      const early = async (secret?: string) => {
+        const got = await home.call("GET", `/api/v1/decisions/${ref}`, {
+          ...(secret !== undefined ? { secret } : {}),
+        });
+        return got.body["subject"] as Record<string, unknown>;
+      };
+      expect(await early()).toEqual({
+        crs,
+        rows: expect.any(Array),
+        settingsUnavailable: expect.stringContaining("crewhaus access sync"),
+      });
+      expect(Object.keys(await early(maintainer)).sort()).toEqual(["crs", "rows"]);
+      // Its link opens it, for everyone who may read the harness.
+      for (const who of [{}, { secret: maintainer }]) {
+        const opened = await home.call("GET", `/api/v1/refs/${ref}`, who);
+        expect(opened.status).toBe(200);
+        expect(opened.body).toMatchObject({
+          kind: "decision",
+          summary: "A pending request for a new harness's settings",
+        });
+      }
       await home.sync();
       const mine = await home.call("POST", `/api/v1/decisions/${ref}/resolve`, {
         body: { choice: "grant" },
@@ -1331,7 +1353,13 @@ describe("the folder a setup starts in, and cleaning it up", () => {
           "registry-entry",
         ]);
         expect(existsSync(dir)).toBe(true);
-        expect(await sessionOf(crs)).toMatchObject({ made: 0, removed: true, folder: dir });
+        expect(await sessionOf(crs)).toMatchObject({
+          made: 0,
+          removed: true,
+          folder: dir,
+          // Said on every later visit, not only in the answer to the removal.
+          kept: [{ kind: "harness-dir", label: dir, kept: why }],
+        });
       }
       expect(readFileSync(join(inMade("kept-0"), "notes.txt"), "utf8")).toBe("mine");
       expect(readdirSync(join(parent, "records-elsewhere"))).toContain("commands");

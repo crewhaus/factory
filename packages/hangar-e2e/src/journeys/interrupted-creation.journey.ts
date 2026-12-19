@@ -3,7 +3,7 @@
  * once when the spec was written and the harness not yet registered. Each time the page says
  * which step stopped, and picking it up again repeats nothing that was done.
  */
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import {
@@ -11,6 +11,7 @@ import {
   WAIT,
   answerQuestions,
   atPage,
+  cancelSetup,
   creationHome,
   fakeHost,
   projectHost,
@@ -39,7 +40,7 @@ export const interruptedCreation: Journey = {
   id: "interrupted-creation",
   shard: "system",
   proves:
-    "A setup killed after the repository was copied, and again after the spec was written, says which step stopped. Picked up again it copies the repository no second time, and ends with one folder, one spec and one registry entry.",
+    "A setup killed after the repository was copied, and again after the spec was written, says which step stopped. Picked up again it copies the repository no second time, and ends with one folder, one spec and one registry entry. A setup cancelled while its sources are read stops, and starts again from the link; a harness that is removed says so and is gone.",
   run: async (scope) => {
     const fake = projectHost({ "README.md": "# Budget app\n" });
     scope.defer(() => fake.stop());
@@ -47,15 +48,28 @@ export const interruptedCreation: Journey = {
 
     const fleet = await scope.fleet({ seed: "interrupted-creation", shapes: ["cli"] });
     let jobs = 0;
-    const home = creationHome(scope, fleet, async (root, job) => {
+    // The first setup's reading is held until it is cancelled.
+    const held = Promise.withResolvers<void>();
+    scope.defer(() => held.resolve());
+    const home = creationHome(scope, fleet, async (root, job, onStop) => {
       jobs += 1;
-      if (jobs > 1) return runHere(root, job, fakeHost(fake.url));
+      if (jobs === 1) {
+        onStop(() => held.resolve());
+        await held.promise;
+        return { exitCode: 1, error: "it was cancelled" };
+      }
+      if (jobs > 2) return runHere(root, job, fakeHost(fake.url));
       await stopped(["clone", root, job.crs, fake.url]);
       return { exitCode: 1, error: "the job was killed" };
     });
     const session = await scope.session(home);
     const { page } = session;
     await session.visit(NEW_HARNESS);
+    await atPage(page, "What would you like help with?", false);
+    await startFromRepository(page);
+    await page.getByText(/^Working: /).waitFor(WAIT);
+    await cancelSetup(page);
+    await page.getByRole("link", { name: "Start a new harness", exact: true }).click();
     await atPage(page, "What would you like help with?", false);
     await startFromRepository(page);
 
@@ -98,5 +112,19 @@ export const interruptedCreation: Journey = {
       .filter((entry) => entry.specName === NAME);
     if (entries.length !== 1) throw new Error(`it is registered ${entries.length} times`);
     if (copies() !== copied) throw new Error("the repository was copied a second time");
+
+    // Removed again: the page says so, offers no way to open it, and the folder is gone.
+    await page.getByRole("button", { name: "Remove what it made…", exact: true }).click();
+    await page.getByLabel(`Type ${NAME} to remove this harness.`, { exact: true }).fill(NAME);
+    await page.getByRole("button", { name: "Remove these", exact: true }).click();
+    await atPage(page, "This harness was removed");
+    for (const name of ["Open the harness", "See the request"]) {
+      if ((await page.getByRole("link", { name, exact: true }).count()) !== 0) {
+        throw new Error(`a removed harness still offers "${name}"`);
+      }
+    }
+    if (existsSync(dir)) throw new Error("the removed harness's folder is still there");
+    await page.reload();
+    await atPage(page, "This harness was removed", false);
   },
 };

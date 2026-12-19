@@ -8,6 +8,7 @@ import { budgetRaise } from "./budget-raise.journey";
 import { cliBoot } from "./cli-boot.journey";
 import { crashAfterPrCreated } from "./crash-after-pr-created.journey";
 import { crawl } from "./crawl.journey";
+import { creationApproval } from "./creation-approval.journey";
 import { creationRedteam } from "./creation-redteam.journey";
 import { deepLinks } from "./deep-links.journey";
 import { exportJourney } from "./export.journey";
@@ -94,4 +95,5 @@ export const JOURNEYS: readonly Journey[] = [
   firstHarness,
   interruptedCreation,
   creationRedteam,
+  creationApproval,
 ];

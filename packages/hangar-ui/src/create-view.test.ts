@@ -12,7 +12,8 @@ import {
   spyOn,
   test,
 } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { resetDiscovery } from "../assets/js/v1.js";
@@ -32,14 +33,17 @@ import {
   jobRows,
   madeLine,
   pageWord,
+  projectCommands,
   refusesInput,
   renderCreate,
+  repositoryNamed,
   sentence,
   sessionLine,
   sessionLines,
   sourceRows,
   startingAnswer,
   stoppedSteps,
+  stuckQuestion,
   summaryModel,
   templateRows,
   understoodLines,
@@ -69,6 +73,36 @@ const { CREATION_MODULE, CREATION_REMEDIES, CREATION_RESOURCE_KINDS, CREATION_UP
     CREATION_RESOURCE_KINDS: readonly string[];
   };
 
+/** The engine Home answers with, from its source too: what a saved form does to a real plan. */
+type Agreed = Record<string, unknown>;
+const engineAt = (...path: string[]) =>
+  import(join(import.meta.dir, "..", "..", "creation-engine", "src", ...path));
+const { normalAnswer } = (await engineAt("catalog.ts")) as {
+  normalAnswer: (question: string, text: string) => { value?: string; problem?: string };
+};
+const { planGeneration } = (await engineAt("plan.ts")) as {
+  planGeneration: (root: string, crs: string, opts: { owner: boolean }) => { chosen: unknown };
+};
+const { sessionView } = (await engineAt("view.ts")) as {
+  sessionView: (
+    root: string,
+    crs: string,
+    viewer: object,
+    opts: object,
+  ) => Record<string, unknown> & { agreement: Agreed; sources: object[] };
+};
+const { openSession } = (await engineAt("session", "store.ts")) as {
+  openSession: (opts: object) => { crs: string };
+};
+const { runCreationJob } = (await engineAt("session", "jobs.ts")) as {
+  runCreationJob: (root: string, crs: string, job: string, deps: object) => Promise<unknown>;
+};
+const { addToTray, answerQuestion, editAgreement } = (await engineAt("session", "steps.ts")) as {
+  addToTray: (root: string, crs: string, source: object, opts: object) => { id: string };
+  answerQuestion: (root: string, crs: string, id: string, answer: object) => unknown;
+  editAgreement: (root: string, crs: string, draft: Agreed, opts: object) => unknown;
+};
+
 const SOURCE = readFileSync(
   join(import.meta.dir, "..", "assets", "js", "views", "create.js"),
   "utf8",
@@ -89,6 +123,8 @@ const session = (over: Record<string, unknown> = {}) => ({
   folder: null,
   made: 0,
   removed: false,
+  kept: [],
+  problem: null,
   approval: null,
   steps: [{ step: "discover", state: "pending" }],
   sources: [],
@@ -159,19 +195,51 @@ describe("where a session opens", () => {
 
   test("a question starts from the person's answer, what a source says, or its default", () => {
     const repo = source({ kind: "repo", target: "acme/widgets", read: "read" });
+    const found = [
+      { argv: ["npm", "test"], from: "project" },
+      { argv: ["make", "check"], from: "you" },
+    ];
     const given = session({
       sources: [repo],
-      agreement: { ...session().agreement, checks: [["bun", "test"]] },
+      agreement: { ...session().agreement, checks: [["bun", "test"]], suggestedChecks: found },
     });
     expect(startingAnswer(q("repo"), given)).toBe("acme/widgets");
     expect(startingAnswer(q("repo", "acme/other"), given)).toBe("acme/other");
-    expect(startingAnswer(q("checks", undefined, { default: "" }), given)).toBe("bun test");
+    // Which command has to pass is the person's to say: the project's is only offered.
+    expect(startingAnswer(q("checks", undefined, { default: "" }), given)).toBe("");
+    expect(projectCommands(given)).toEqual(["npm test"]);
+    expect(projectCommands(session({ agreement: null }))).toEqual([]);
     expect(startingAnswer(q("budget", undefined, { default: "20" }), given)).toBe("20");
     expect(startingAnswer(q("name", "unknown", { default: "my-harness" }), given)).toBe("");
     const out = session({ sources: [{ ...repo, included: false }] });
     expect(startingAnswer(q("repo"), out)).toBe("");
     const folder = session({ sources: [{ ...repo, target: "/srv/widgets" }, repo] });
     expect(startingAnswer(q("repo"), folder)).toBe("acme/widgets");
+  });
+});
+
+describe("a setup no harness can be made from", () => {
+  const stuck = (over = {}) =>
+    session({
+      questions: [q("name", "steward"), q("repo", "nowhere"), q("budget", "20")],
+      agreement: null,
+      problem: { question: "repo", message: "Give the repository as owner/name." },
+      ...over,
+    });
+
+  test("goes back to the question Home names, else to the last, once the others are answered", () => {
+    const message = "Give the repository as owner/name.";
+    expect(stuckQuestion(stuck())).toEqual({ at: 1, message });
+    expect(firstOpenPage(stuck())).toBe("questions");
+    const unnamed = { question: null, message: "These settings do not make a working harness." };
+    expect(stuckQuestion(stuck({ problem: unnamed }))).toEqual({ at: 2, message: unnamed.message });
+    // A question with no answer comes before what nobody is named for.
+    const open = [q("name", "steward"), q("repo", "nowhere"), q("budget")];
+    expect(stuckQuestion(stuck({ questions: open, problem: unnamed }))).toBeNull();
+    expect(stuckQuestion(stuck({ questions: open }))).toEqual({ at: 1, message });
+    expect(stuckQuestion(stuck({ questions: [] }))).toBeNull();
+    expect(stuckQuestion(stuck({ state: "cancelled" }))).toBeNull();
+    expect(stuckQuestion(session())).toBeNull();
   });
 });
 
@@ -328,8 +396,13 @@ describe("what it says", () => {
       state: "generated",
       harness: "hrn_0000000000000001",
       approval: "dec_01m76e6f05hp514w9j4v3qymka",
+      agreement: { ...session().agreement, pending: ["publish"] },
     });
-    expect(summaryModel(made)).toMatchObject({ state: "made", waiting: true });
+    expect(summaryModel(made)).toMatchObject({ state: "made", request: made.approval });
+    // Once the owner answered, nobody is waited for.
+    expect(summaryModel({ ...made, agreement: session().agreement }).request).toBeNull();
+    expect(summaryModel({ ...made, made: 3 }).removable).toBe(true);
+    expect(summaryModel(made).removable).toBe(false);
     expect(summaryModel({ ...made, state: "cancelled" }).state).toBe("cancelled");
     const gone = { harness: null, removed: true };
     expect(summaryModel({ ...made, ...gone }).state).toBe("removed");
@@ -363,10 +436,12 @@ describe("what it sends", () => {
     checksOnThisComputer: false,
   };
 
-  test("only the parts with a control, so a setting made elsewhere is never written back", () => {
+  const form = { preset: "observe", budget: 35, checksHere: true, checks: [] as string[][] };
+  const drawn = { preset: "prepare", budget: 20, checksHere: false, checks: [["bun", "test"]] };
+
+  test("only what was changed, so a setting made elsewhere is never written back", () => {
     const model = agreementModel(agreement);
     expect(model.waitsForOwner).toBe(true);
-    const form = { preset: "observe", budget: 35, checksHere: true, checks: [] };
     expect(agreementEdit(model, form)).toEqual({
       expectedRev: 3,
       preset: "observe",
@@ -374,14 +449,45 @@ describe("what it sends", () => {
       checksOnThisComputer: true,
       rows: { budget: 35 },
     });
-    // A check that is known and not required can be picked, so the form sends its ticks too.
-    const suggested = { ...agreement, checks: [], suggestedChecks: [{ argv: ["npm", "test"] }] };
-    expect(agreementModel(suggested).suggested).toEqual([["npm", "test"]]);
-    expect(agreementEdit(agreementModel(suggested), form)).toHaveProperty("checks", []);
-    const bare = agreementModel({ ...agreement, rows: [row("tools", ["Read"])], checks: [] });
-    expect(agreementEdit(bare, form)).toEqual({ expectedRev: 3 });
+    expect(agreementEdit(model, drawn)).toBeNull();
+    for (const [change, sent] of [
+      [{ preset: "operate" }, { preset: "operate" }],
+      [{ budget: null }, { rows: { budget: null } }],
+      [{ checks: [] }, { checks: [] }],
+      [{ checksHere: true }, { checksOnThisComputer: true }],
+    ]) {
+      expect(agreementEdit(model, { ...drawn, ...change })).toEqual({ expectedRev: 3, ...sent });
+    }
+    const bare = agreementModel({ ...agreement, rows: [row("tools", ["Read"])] });
+    expect(agreementEdit(bare, { ...form, checks: drawn.checks })).toBeNull();
     // No preset chosen is not the same as the safest one: it is left as it is.
     expect(agreementEdit(model, { ...form, preset: null })).not.toHaveProperty("preset");
+  });
+
+  test("a first agreement is sent as it stands, with the preset that is shown", () => {
+    const model = agreementModel({ ...agreement, rev: 0 });
+    expect(agreementEdit(model, drawn)).toEqual({ expectedRev: 0, preset: "prepare" });
+  });
+
+  test("a check that is known and not required names where it is from, and is sent once picked", () => {
+    const model = agreementModel(
+      {
+        ...agreement,
+        suggestedChecks: [
+          { argv: ["npm", "test"], from: "project", source: "csrc_1" },
+          { argv: ["npm", "run", "lint"], from: "project" },
+          { argv: ["make", "check"], from: "you" },
+        ],
+      },
+      [source({ kind: "repo", target: "acme/widgets" })],
+    );
+    expect(model.suggested).toEqual([
+      { argv: ["npm", "test"], from: "From acme/widgets." },
+      { argv: ["npm", "run", "lint"], from: "From the project." },
+      { argv: ["make", "check"], from: "You named this one before." },
+    ]);
+    const checks = [["bun", "test"], model.suggested[0].argv];
+    expect(agreementEdit(model, { ...drawn, checks })).toEqual({ expectedRev: 3, checks });
   });
 
   test("a spending limit is dollars, or nothing at all for none", () => {
@@ -395,6 +501,21 @@ describe("what it sends", () => {
     for (const pasted of [`${"gh"}p_${"a1".repeat(18)}`, "github_token=x", "", " A"]) {
       expect(isVariableName(pasted)).toBe(false);
     }
+  });
+
+  test("a repository pasted as its address or its clone link is its owner/name, as Home reads it", () => {
+    for (const typed of [
+      "https://github.com/acme/budget-app",
+      "http://www.github.com/acme/budget-app.git",
+      "github.com/acme/budget-app/tree/main?tab=readme",
+      "git@github.com:acme/budget-app.git",
+      "acme/budget-app",
+    ]) {
+      expect(repositoryNamed(typed)).toBe("acme/budget-app");
+      expect(normalAnswer("repo", typed)).toEqual({ value: "acme/budget-app" });
+    }
+    // Anything else goes as it was typed, and Home says what is wrong with it.
+    expect(repositoryNamed("https://gitlab.com/a/b")).toBe("https://gitlab.com/a/b");
   });
 
   test("a repository Home already has is used as it is, never connected twice", () => {
@@ -525,7 +646,8 @@ class FakeNode {
     if (this.isConnected) fakeDocument.activeElement = this;
   }
   fire(name: string, event: object = {}): void {
-    for (const fn of this.listeners[name] ?? []) void fn({ preventDefault: () => {}, ...event });
+    const given = { preventDefault: () => {}, stopPropagation: () => {}, ...event };
+    for (const fn of this.listeners[name] ?? []) void fn(given);
   }
   click(): void {
     this.fire("click");
@@ -1032,6 +1154,446 @@ describe("the screen, used", () => {
         button: "See what stopped",
       });
       expect(afterReading(done())).toMatchObject({ page: "questions", button: "Go on" });
+    });
+  });
+
+  describe("an answer no harness can be made from", () => {
+    const message = "Give the repository as owner/name, like acme/budget-app.";
+    const answers = (repo: string) => [q("name", "steward"), q("repo", repo), q("budget", "20")];
+    const stuck = (problem: object = { question: "repo", message }) => ({
+      sources: [read()],
+      questions: answers("nowhere"),
+      agreement: null,
+      problem,
+    });
+
+    test("a refused answer keeps the question, and what is wrong is at its field", async () => {
+      await open({ sources: [read()], questions: [q("name", "steward"), q("repo")] });
+      on["creation.answer"] = () => refused(400, "session_invalid", message, { field: "repo" });
+      type("create-q-repo", "https://gitlab.com/a/b");
+      await press("create-save");
+      refusedAt("create-q-repo", message);
+      expect([title(), focused()]).toEqual(["A few questions", "create-q-repo"]);
+    });
+
+    test("a fresh load opens the question Home names, with why, and an answer that works goes on", async () => {
+      await open(stuck());
+      expect(title()).toBe("A few questions");
+      expect(find("create-q-repo").value).toBe("nowhere");
+      expect(find("create-q-repo-error").textContent).toBe(message);
+      expect(find("create-q-repo").attrs["aria-describedby"]).toContain("create-q-repo-error");
+      expect(focused()).toBe("create-q-repo");
+      on["creation.answer"] = () => {
+        held = session({ sources: [read()], questions: answers("acme/budget-app") });
+        return ok();
+      };
+      type("create-q-repo", "https://github.com/acme/budget-app");
+      await press("create-save");
+      expect(title()).toBe("What it may do");
+      // The field shows the answer as it was kept.
+      await press("create-back");
+      await press("create-back");
+      expect(find("create-q-repo").value).toBe("acme/budget-app");
+    });
+
+    test("with no question named, the last one says it, and Back goes on from there", async () => {
+      await open(stuck({ question: null, message: "These settings do not make a harness." }));
+      expect(find("create-q-budget-error").textContent).toBe(
+        "These settings do not make a harness.",
+      );
+      await press("create-back");
+      expect(find("create-q-repo").value).toBe("nowhere");
+    });
+
+    test("a plan that fails while the last page is open leads Back to the question", async () => {
+      const agreement = { ...session().agreement, rev: 1 };
+      await open({ ...stuck(), agreement, problem: null });
+      expect(title()).toBe("Check and create");
+      held = session(stuck());
+      await press("create-back");
+      refusedAt("create-q-repo", message);
+    });
+
+    test("the last page is never drawn without an agreement, with or without questions", async () => {
+      await open(stuck());
+      expect(find("create-it")).toBeNull();
+      fakeBody.textContent = "";
+      await open({ questions: [], sources: [read()], agreement: null });
+      expect([title(), find("create-it")]).toEqual(["What it may do", null]);
+      const links = under(fakeBody).filter((n) => n.tag === "a");
+      expect(links.map((n) => n.attrs["href"])).toEqual(["#/harnesses/new"]);
+    });
+  });
+
+  describe("the agreement, over the engine", () => {
+    const FOLDERS: string[] = [];
+    const scratch = () => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "create-view-")));
+      FOLDERS.push(dir);
+      return dir;
+    };
+    afterAll(() => {
+      for (const dir of FOLDERS) rmSync(dir, { recursive: true, force: true });
+    });
+    const viewer = { managesHome: true, managesRegistry: true, owner: true };
+
+    /** A setup whose project has `vitest run` as its test script, answered as given. */
+    const project = async (given: Record<string, string>) => {
+      const [root, folder] = [join(scratch(), "creation"), scratch()];
+      const pkg = { name: "widgets", scripts: { test: "vitest run" } };
+      writeFileSync(join(folder, "package.json"), JSON.stringify(pkg));
+      const { crs } = openSession({
+        root,
+        outcome: "maintain-project",
+        createdBy: null,
+        from: "home",
+      });
+      addToTray(root, crs, { kind: "path", path: folder }, {});
+      await runCreationJob(root, crs, "discover", {
+        env: {},
+        by: "sys:creation",
+        mayReadFolders: true,
+      });
+      const answers = { name: "steward", purpose: "Keep it.", repo: "acme/widgets", ...given };
+      for (const [id, text] of Object.entries(answers))
+        answerQuestion(root, crs, id, { answer: text });
+      const now = () => sessionView(root, crs, viewer, { model: null });
+      const chosen = () => JSON.stringify(planGeneration(root, crs, { owner: true }).chosen);
+      on["creation.agreement.edit"] = ({ body: { expectedRev, ...draft } }) => {
+        editAgreement(root, crs, draft, { expectedRev });
+        held = now() as never;
+        return ok();
+      };
+      on["creation.answer"] = ({ params: { q: id }, body }) => {
+        answerQuestion(root, crs, id as string, body);
+        held = now() as never;
+        return ok();
+      };
+      return { root, crs, now, chosen, shown: () => open(now()) };
+    };
+    const all = { "local-checks": "no", budget: "20" };
+    const boxes = () =>
+      under(fakeBody)
+        .filter((n) => /^create-check-\d+$/.test(n.id))
+        .map((n) => {
+          const label = under(fakeBody).find((l) => l.attrs["for"] === n.id);
+          return [label?.textContent, n.checked];
+        });
+
+    for (const [what, given, drawn, edit] of [
+      [
+        "a typed command that is not the project's",
+        { ...all, checks: "npm test" },
+        [
+          ["npm test", true],
+          ["vitest run", false],
+        ],
+        undefined,
+      ],
+      ["an empty answer", { ...all, checks: "" }, [["vitest run", false]], undefined],
+      [
+        "checks on this computer",
+        { ...all, checks: "npm test", "local-checks": "yes" },
+        [
+          ["npm test", true],
+          ["vitest run", false],
+        ],
+        undefined,
+      ],
+      [
+        "a saved agreement",
+        { ...all, checks: "npm test", "local-checks": "yes" },
+        [
+          ["npm test", false],
+          ["vitest run", false],
+        ],
+        { checks: [], preset: "observe", rows: { budget: 35 } },
+      ],
+    ] as const) {
+      test(`opened and saved untouched, ${what} stays as it was`, async () => {
+        const setup = await project(given);
+        if (edit !== undefined) editAgreement(setup.root, setup.crs, { ...edit }, {});
+        const before = setup.chosen();
+        await setup.shown();
+        if (edit !== undefined) await press("create-back");
+        expect(title()).toBe("What it may do");
+        expect(boxes()).toEqual(drawn as never);
+        await press("create-save");
+        expect(title()).toBe("Check and create");
+        expect(setup.chosen()).toBe(before);
+        // A first agreement is saved; after it, an untouched page sends nothing.
+        const first = { expectedRev: 0, preset: "prepare" };
+        expect(sent.map((s) => s.body)).toEqual(edit === undefined ? [first] : []);
+        await press("create-back");
+        await press("create-save");
+        expect(sent).toHaveLength(edit === undefined ? 1 : 0);
+        expect(setup.chosen()).toBe(before);
+      }, 20_000);
+    }
+
+    test("a check left out can be picked again, and names where it came from", async () => {
+      const setup = await project({ ...all, checks: "npm test" });
+      const before = setup.chosen();
+      await setup.shown();
+      const tick = (id: string, checked: boolean) => {
+        find(id).checked = checked;
+        find(id).fire("change");
+      };
+      tick("create-check-0", false);
+      await press("create-save");
+      expect(setup.now().agreement["checks"]).toEqual([]);
+      await press("create-back");
+      expect(boxes()).toEqual([
+        ["npm test", false],
+        ["vitest run", false],
+      ]);
+      expect(find("create-check-0-says").textContent).toBe("You named this one before.");
+      expect(find("create-check-1-says").textContent).toMatch(/^From .+\.$/);
+      expect(find("create-check-1").attrs["aria-describedby"]).toBe("create-check-1-says");
+      tick("create-check-0", true);
+      await press("create-save");
+      expect(setup.now().agreement["checks"]).toEqual([["npm", "test"]]);
+      expect(setup.chosen()).toBe(before);
+    }, 20_000);
+
+    test("the checks question starts empty, and the project's command is a button that fills it", async () => {
+      const setup = await project({});
+      await setup.shown();
+      expect(find("create-q-checks").value).toBe("");
+      expect(find("create-use-0").textContent).toBe("Use vitest run");
+      await press("create-use-0");
+      expect([find("create-q-checks").value, focused()]).toEqual(["vitest run", "create-q-checks"]);
+      expect(sent).toEqual([]);
+      await press("create-save");
+      expect(sent[0]?.body).toEqual({ text: "vitest run" });
+      expect(setup.now().agreement["checks"]).toEqual([["vitest", "run"]]);
+    }, 20_000);
+
+    test("a setting's raw form is under Technical details; checks with nothing to tick are said", async () => {
+      const rows = [
+        {
+          id: "schedule",
+          label: "When it runs",
+          control: {},
+          value: {},
+          consequence: "Every day at 08:00 UTC",
+          details: ["daily: 0 8 * * *"],
+          paths: ["schedule"],
+        },
+        {
+          id: "checks",
+          label: "Checks before a pull request",
+          control: { kind: "list" },
+          value: null,
+          consequence: "No repository yet",
+          details: [],
+          paths: ["repositories"],
+        },
+      ];
+      const agreement = { ...session().agreement, rows };
+      await open({ questions: [q("name", "a")], sources: [read()], agreement });
+      const part = (tag: string, name: string) =>
+        under(fakeBody).find((n) => n.tag === tag && n.textContent.startsWith(name))?.textContent;
+      expect(part("details", "Technical details")).toContain(
+        "When it runs: scheduledaily: 0 8 * * *",
+      );
+      const rest = under(fakeBody).find(
+        (n) => n.attrs["aria-label"] === "The rest of the agreement",
+      );
+      expect(rest?.textContent).toContain("Checks before a pull request: No repository yet.");
+      expect(rest?.textContent).not.toContain("0 8 * * *");
+    });
+  });
+
+  describe("the way out", () => {
+    test("one press asks and sends nothing; Keep going and Escape give the button back", async () => {
+      await open({ sources: [read()] });
+      await press("create-cancel");
+      expect(sent).toEqual([]);
+      expect(find("create-cancel")).toBeNull();
+      const group = find("create-cancelling");
+      expect(find(group.attrs["aria-labelledby"] as string).textContent).toBe(
+        "Cancel this setup? Your answers can't be picked up again.",
+      );
+      expect(focused()).toBe("create-keep-going");
+      await press("create-keep-going");
+      expect([focused(), find("create-cancelling")]).toEqual(["create-cancel", null]);
+      await press("create-cancel");
+      find("create-cancelling").fire("keydown", { key: "Escape" });
+      expect([focused(), find("create-cancelling")]).toEqual(["create-cancel", null]);
+      expect([sent, title()]).toEqual([[], "A few questions"]);
+    });
+
+    for (const made of [0, 2]) {
+      test(`a cancelled setup that made ${made} things has no steps and starts a new one`, async () => {
+        await open({ sources: [read()] });
+        on["creation.cancel"] = () => {
+          held = session({ state: "cancelled", made });
+          return ok();
+        };
+        await press("create-cancel");
+        await press("create-cancel-setup");
+        expect(sent.map((s) => s.id)).toEqual(["creation.cancel"]);
+        expect([title(), focused()]).toEqual(["This setup was cancelled", "create-heading"]);
+        const steps = under(fakeBody).find((n) => n.attrs["aria-label"] === "Steps");
+        expect(steps?.hidden).toBe(true);
+        const again = under(fakeBody).find((n) => n.textContent === "Start a new harness");
+        expect(again).toBeDefined();
+        expect(find("create-undo") !== null).toBe(made > 0);
+      });
+    }
+
+    test("while sources are read it says that it is stopping, and a refusal asks again", async () => {
+      await open({ sources: [source()], steps: [{ step: "discover", state: "working" }] });
+      const { promise, resolve } = Promise.withResolvers<Answer>();
+      on["creation.cancel"] = () => promise;
+      await press("create-cancel");
+      await press("create-cancel-setup");
+      expect(find("create-cancel-ask").textContent).toBe("Stopping…");
+      expect(said.polite).toEqual(["Stopping…"]);
+      // It is on its way: going back now would say something that is not so.
+      await press("create-keep-going");
+      expect(find("create-cancelling")).not.toBeNull();
+      resolve(refused(503, "session_unavailable", "Try again."));
+      await settled();
+      expect(find("create-cancel-ask").textContent).toContain("Cancel this setup?");
+      expect(problem().textContent).toContain("Try again.");
+    });
+  });
+
+  describe("removing what it made", () => {
+    const harness = "hrn_0000000000000001";
+    const item = (kind: string, over = {}) => ({
+      id: `${kind}.1`,
+      kind,
+      label: `/srv/steward/${kind}`,
+      confirmName: "steward",
+      ...over,
+    });
+    const generated = (over = {}) => ({
+      state: "generated",
+      harness,
+      folder: "/srv/steward",
+      made: 2,
+      ...over,
+    });
+    const gone = (over = {}) =>
+      session(generated({ harness: null, removed: true, made: 0, folder: null, ...over }));
+    const listed = [item("spec-file"), item("harness-dir", { label: "/srv/steward" })];
+    /** Press through to the removal, which Home answers with `kept`, leaving `after`. */
+    const remove = async (after: ReturnType<typeof session>, kept: object[] = []) => {
+      on["creation.cleanup"] = ({ body }) => {
+        if (body["dryRun"] !== false) return ok({ dryRun: true, removed: listed, kept: [] });
+        held = after;
+        return ok({ dryRun: false, removed: listed, kept });
+      };
+      await press("create-undo");
+      expect(
+        under(fakeBody).some((n) => n.textContent === "Type steward to remove this harness."),
+      ).toBe(true);
+      type("create-confirm", "steward");
+      await press("create-remove");
+    };
+    const link = (text: string) =>
+      under(fakeBody).find((n) => n.tag === "a" && n.textContent === text);
+    const text = () => fakeBody.textContent;
+
+    test("everything removed: the page says so, with no way to open it, now and on a later visit", async () => {
+      await open(generated());
+      await remove(gone());
+      const removed = () => {
+        expect(title()).toBe("This harness was removed");
+        expect([link("Open the harness"), find("create-undo")]).toEqual([undefined, null]);
+        expect(text()).not.toContain(CREATE_COPY.compile);
+        expect(link("Start a new harness")?.attrs["href"]).toBe("#/harnesses/new");
+      };
+      removed();
+      expect(focused()).toBe("create-heading");
+      expect(said.polite.at(-1)).toBe("This harness was removed");
+      fakeBody.textContent = "";
+      await open(gone());
+      removed();
+    });
+
+    test("only its folder left: where it is and why, now and later, and nothing more to remove", async () => {
+      const why = "it holds this harness's history";
+      const folder = item("harness-dir", { label: "/srv/steward", kept: why });
+      const after = gone({ folder: "/srv/steward", kept: [folder] });
+      await open(generated());
+      await remove(after, [folder]);
+      for (const again of [false, true]) {
+        if (again) {
+          fakeBody.textContent = "";
+          await open(after);
+        }
+        expect(title()).toBe("This harness was removed");
+        expect(text()).toContain(`Its folder: /srv/steward (${why})`);
+        expect(find("create-undo")).toBeNull();
+      }
+    });
+
+    test("a spec someone edited keeps the harness, which still opens", async () => {
+      const kept = item("spec-file", { kept: "it was edited after the session wrote it" });
+      await open(generated());
+      await remove(session(generated({ made: 0 })), [kept]);
+      expect(title()).toBe("Your harness is made");
+      expect(fakeDocument.activeElement.textContent).toBe("Removed, except for:");
+      expect(said.polite.at(-1)).toBe("Removed, except for:");
+      expect(text()).toContain("(it was edited after the session wrote it)");
+      expect(link("Open the harness")).toBeDefined();
+      expect(find("create-undo")).toBeNull();
+    });
+
+    test("a wrong name is refused at its field; someone who may not remove it reads why", async () => {
+      await open(generated());
+      on["creation.cleanup"] = ({ body }) =>
+        body["dryRun"] === false
+          ? refused(403, "session_forbidden", "Only this harness's owner can remove it.")
+          : ok({ dryRun: true, removed: listed, kept: [] });
+      await press("create-undo");
+      type("create-confirm", "stewart");
+      await press("create-remove");
+      refusedAt("create-confirm", "That is not the folder's name.");
+      expect(sent).toHaveLength(1);
+      type("create-confirm", "steward");
+      await enter("create-confirm");
+      expect(sent[1]?.body).toEqual({
+        dryRun: false,
+        resources: ["spec-file.1", "harness-dir.1"],
+        confirmName: "steward",
+      });
+      expect(problem().textContent).toContain("Only this harness's owner can remove it.");
+      expect(title()).toBe("Your harness is made");
+    });
+
+    test("who may not see folders types the name they know, and Home judges it", async () => {
+      await open(generated({ folder: null }));
+      on["creation.cleanup"] = ({ body }) =>
+        body["dryRun"] === false
+          ? refused(400, "session_invalid", "Type the folder's name.")
+          : ok({ dryRun: true, removed: [{ id: "spec-file.1", kind: "spec-file", label: null }] });
+      await press("create-undo");
+      await press("create-remove");
+      refusedAt("create-confirm", "That is not the folder's name.");
+      type("create-confirm", "mine");
+      await press("create-remove");
+      refusedAt("create-confirm", "Type the folder's name.");
+    });
+
+    test("nothing left is said once, with focus on it", async () => {
+      await open(generated());
+      on["creation.cleanup"] = () => ok({ dryRun: true, removed: [], kept: [] });
+      await press("create-undo");
+      expect(fakeDocument.activeElement.textContent).toBe("There is nothing left to remove.");
+      expect(said.polite).toEqual(["There is nothing left to remove."]);
+    });
+
+    test("the owner's request is linked to while it waits, and a harness with nothing to remove has no button", async () => {
+      const approval = "dec_01m76e6f05hp514w9j4v3qymka";
+      const agreement = { ...session().agreement, pending: ["publish"] };
+      await open(generated({ approval, agreement, made: 0 }));
+      expect(link("See the request")?.attrs["href"]).toBe(`#/i/${harness}/decision/${approval}`);
+      expect(find("create-undo")).toBeNull();
     });
   });
 

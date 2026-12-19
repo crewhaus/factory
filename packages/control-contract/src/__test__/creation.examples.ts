@@ -110,6 +110,7 @@ const SESSION = {
   folder: null,
   made: 1,
   removed: false,
+  kept: [],
   approval: null,
   note: null,
 } as const;

@@ -48,19 +48,25 @@ export function fakeHost(url: string): JobDeps {
 type RunJob = NonNullable<NonNullable<Parameters<typeof bootHome>[1]>["runJob"]>;
 type CreationJob = { readonly crs: string; readonly suffix: "discover" | "fetch" | "reflect" };
 
-/** Boot Home over `fleet` with its creation jobs run by `run`. */
+/** Boot Home over `fleet` with its creation jobs run by `run`; `onStop` hears Home stop the job. */
 export function creationHome(
   scope: JourneyScope,
   fleet: Fleet,
-  run: (root: string, job: CreationJob) => Promise<{ exitCode?: number; error?: string }>,
+  run: (
+    root: string,
+    job: CreationJob,
+    onStop: (stopped: () => void) => void,
+  ) => Promise<{ exitCode?: number; error?: string }>,
 ): Home {
   const at: { root?: string } = {};
-  const runJob: RunJob = (job) => {
+  const runJob: RunJob = (job, ctx) => {
     const suffix = CREATION_JOB_SUFFIXES[job.kind as keyof typeof CREATION_JOB_SUFFIXES];
     if (job.crs === undefined || suffix === undefined || at.root === undefined) {
       return Promise.resolve({ exitCode: 1, error: `no ${job.kind} job here` });
     }
-    return run(at.root, { crs: job.crs, suffix });
+    return run(at.root, { crs: job.crs, suffix }, (stopped) =>
+      ctx.register({ terminate: stopped, forceKill: stopped }),
+    );
   };
   const home = bootHome(fleet, { runJob });
   at.root = join(home.hangarRoot, "creation");
@@ -122,6 +128,35 @@ export async function startFromRepository(
   await page.getByRole("button", { name: "Add repository", exact: true }).click();
   await page.locator(".create-sources").getByText(PROJECT, { exact: true }).waitFor(WAIT);
   await page.getByRole("button", { name: "Read these", exact: true }).click();
+}
+
+/** Press the way out and say yes: the setup is cancelled, and the page says so. */
+export async function cancelSetup(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Cancel this setup", exact: true }).click();
+  const stay = page.getByRole("button", { name: "Keep going", exact: true });
+  await stay.waitFor(WAIT);
+  if (!(await stay.evaluate((node) => node === document.activeElement))) {
+    throw new Error("focus is not on Keep going");
+  }
+  await page.keyboard.press("Escape");
+  const first = page.getByRole("button", { name: "Cancel this setup", exact: true });
+  if (!(await first.evaluate((node) => node === document.activeElement))) {
+    throw new Error("Escape did not give focus back to the button that asked");
+  }
+  await first.click();
+  await page.getByRole("button", { name: "Cancel setup", exact: true }).click();
+  await atPage(page, "This setup was cancelled");
+}
+
+/** The field says `message`, to everyone: it has focus, and is described by it. */
+export async function isRefusedAt(page: Page, label: string, message: string): Promise<void> {
+  await isSaid(page, "assertive", message);
+  const told = await page.getByLabel(label, { exact: true }).evaluate((node, said) => {
+    const ids = (node.getAttribute("aria-describedby") ?? "").split(" ");
+    const words = ids.map((id) => document.getElementById(id)?.textContent);
+    return document.activeElement === node && words.includes(said);
+  }, message);
+  if (!told) throw new Error(`"${label}" does not say: ${message}`);
 }
 
 /** Answer every question, taking what Home already knows; answers how many were asked. */
