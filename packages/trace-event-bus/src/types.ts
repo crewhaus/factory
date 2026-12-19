@@ -320,6 +320,20 @@ export type CurateEvent = TraceEventEnvelope & {
 };
 
 /**
+ * Published by runtime-core each model call that carries a `<people_context>`
+ * block: the slot, the grant and its revision, and counts. Content-free: no
+ * note, no person.
+ */
+export type PeopleContextEvent = TraceEventEnvelope & {
+  kind: "people_context";
+  slot: string;
+  grant: string;
+  rev: number;
+  items: number;
+  withheld: number;
+};
+
+/**
  * v0.3.0 Goal 1 (§2.5) — published by runtime-core when
  * `prompt-cache-manager.manage()` injects a fresh cache marker at boot.
  * `rotatedAt` is the ms-epoch timestamp the caller must persist and thread
@@ -1284,6 +1298,7 @@ export type TraceEvent =
   | HookFiredEvent
   | CompactionFiredEvent
   | CurateEvent
+  | PeopleContextEvent
   | CacheRotationEvent
   | PermissionDecisionEvent
   | ErrorRecoveredEvent

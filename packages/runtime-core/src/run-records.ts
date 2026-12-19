@@ -411,6 +411,8 @@ export type RequestRegions = {
   /** One kind per block of the frozen prefix (instructions, project memory, recalled memory, skills). */
   readonly frozen: readonly ContextBlockKind[];
   readonly volatileRecall: number;
+  /** The `<people_context>` blocks (a count): bytes and a keyed fingerprint are recorded, never the text. */
+  readonly people?: number;
   /**
    * The continuity tail's blocks: a plan block, a ledger block, or both. A
    * plan block carries the refs of what it rendered when the seam gives them.
@@ -426,6 +428,7 @@ export function regionKinds(regions: RequestRegions): ContextBlockKind[] {
   return [
     ...regions.frozen,
     ...Array.from({ length: regions.volatileRecall }, () => "volatile-recall" as const),
+    ...Array.from({ length: regions.people ?? 0 }, () => "people" as const),
     ...regions.tail.map((b) =>
       b.text.startsWith("<current_plan>") ? ("plan" as const) : ("ledger" as const),
     ),
@@ -468,6 +471,7 @@ export function regionRefs(regions: RequestRegions): Array<readonly RecalledRef[
   return [
     ...regions.frozen.map(() => undefined),
     ...Array.from({ length: regions.volatileRecall }, () => undefined),
+    ...Array.from({ length: regions.people ?? 0 }, () => undefined),
     ...regions.tail.map((b) => b.refs),
     ...Array.from({ length: regions.guide }, () => undefined),
     ...(regions.overlay ? [undefined] : []),

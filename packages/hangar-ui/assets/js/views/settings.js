@@ -34,6 +34,7 @@ import {
 import { hrefFleet, hrefHarness } from "../router.js";
 import { signOut } from "../sign-in.js";
 import { fmtRelativeTime } from "../util.js";
+import { createAction, call as v1Call } from "../v1.js";
 import { renderYourAccess } from "./access.js";
 import { HOME_WIDE, writeTwin } from "./control.js";
 
@@ -54,14 +55,54 @@ const KIND_LABELS = {
 
 const SINKS = ["in-app", "os", "webhook"];
 
+/** Each sink in the words a person reads. */
+const SINK_WORDS = {
+  "in-app": "In Home",
+  os: "This computer",
+  webhook: "Home's webhook (shared)",
+  email: "Email",
+  slack: "Slack",
+};
+
+/** Where a test went, as the end of a sentence. */
+const SENT_TO = {
+  "in-app": "your list in Home",
+  os: "this computer",
+  webhook: "Home's webhook",
+  email: "your email",
+  slack: "Slack",
+};
+
 /** Why an event did not notify — the sentence beside the reason slug. */
 const SUPPRESSED_REASONS = {
   "rule-off": "the rule is off",
   "group-muted": "the harness is in a muted group",
-  "quiet-hours": "quiet hours silenced every sink it had",
-  "already-delivered": "already notified this session",
+  "quiet-hours": "held until quiet hours end",
+  "already-delivered": "already sent to you",
+  "harness-off": "you turned notices from this harness off",
   "sink-unavailable": "no sink this manager can deliver on was selected",
 };
+
+/** The legacy kinds a person is asked about as "a decision needs me"; the rest break. */
+const DECISION_KINDS = ["approval-parked"];
+
+/** Quiet days, as the schedule names them, with the word a person reads. */
+const DAYS = [
+  ["mon", "Mon"],
+  ["tue", "Tue"],
+  ["wed", "Wed"],
+  ["thu", "Thu"],
+  ["fri", "Fri"],
+  ["sat", "Sat"],
+  ["sun", "Sun"],
+];
+
+/** A harness's notices for one person: every one, only in the daily summary, or none. */
+const HARNESS_CHOICES = [
+  ["all", "all"],
+  ["digest", "summary only"],
+  ["off", "off"],
+];
 
 /**
  * Readability (`#/settings/readability`). The first-run card's Adjust lands
@@ -76,17 +117,38 @@ export async function renderReadabilitySettings(root) {
   }
 }
 
-/** Notifications (`#/settings/notifications`): the rules, from the shared poll. */
+/**
+ * Notifications (`#/settings/notifications`): your own preferences, then Home's rules,
+ * both from the shared poll.
+ */
 export async function renderNotificationSettings(root) {
   clear(root).appendChild(skeleton(6));
-  const [notifRes, groupsRes] = await Promise.allSettled([
-    // The shared poll's state — never a second evaluating GET from here.
+  const [notifRes, groupsRes, fleetRes] = await Promise.allSettled([
+    // The shared poll's state — never a second GET of the notifications from here.
     notifications.current(),
     api.groups(),
+    api.harnesses(),
   ]);
-  clear(root).appendChild(
-    notificationCard(settled(notifRes), settled(groupsRes), () => renderNotificationSettings(root)),
-  );
+  clear(root);
+  for (const card of notificationCards(
+    settled(notifRes),
+    settled(groupsRes),
+    settled(fleetRes),
+    () => renderNotificationSettings(root),
+  )) {
+    root.appendChild(card);
+  }
+}
+
+/**
+ * Both notification cards from one poll payload: yours, then Home's. Exported for the
+ * unit tests.
+ */
+export function notificationCards(state, groupsPayload, fleetPayload, reload) {
+  return [
+    yourNotificationsCard(state, fleetPayload, reload),
+    notificationCard(state, groupsPayload, reload),
+  ];
 }
 
 /** Home settings (`#/settings/home`): read-only mode. Plugins have their own page. */
@@ -349,17 +411,518 @@ function notificationServiceLine(service) {
   ]);
 }
 
-function notificationCard(state, groupsPayload, reload) {
+/** This browser's time zone, the one a new summary or quiet window is set in. */
+function localZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+/** A checkbox inside its label, so the words are its name. */
+function labelled(box, words) {
+  return el("label", { class: "field-inline" }, [box, el("span", { text: ` ${words}` })]);
+}
+
+function plainBox(checked, disabled = false) {
+  const node = el("input", { type: "checkbox" });
+  node.checked = checked === true;
+  node.disabled = disabled === true;
+  return node;
+}
+
+/**
+ * Your notifications: what tells you, on top of Home's rules, and where. Everyone signed
+ * in has this card; what it saves is theirs alone. The address an email goes to is shown
+ * only here, to the person it belongs to. Save sends `{mine}` on the same write the card
+ * below uses; a preview and a test notice go through the versioned API by operation id.
+ */
+function yourNotificationsCard(state, fleetPayload, _reload) {
+  const mine = state?.mine !== null && typeof state?.mine === "object" ? state.mine : {};
+  const homeRules = Array.isArray(state?.rules) ? state.rules : [];
+  const sinkRows = Array.isArray(state?.sinkAvailability) ? state.sinkAvailability : [];
+  const rowOf = (sink) => sinkRows.find((row) => row?.sink === sink) ?? null;
+  const owner = state?.you?.owner === true;
+  const zone = localZone();
+  const card = el("section", { class: "card", "aria-labelledby": "your-notifications-title" }, [
+    el("h3", { class: "card-title", id: "your-notifications-title", text: "Your notifications" }),
+    el("p", {
+      class: "muted",
+      text: "What tells you, on top of Home's rules. These are yours: they change nothing for anyone else.",
+    }),
+  ]);
+  const serviceLine = notificationServiceLine(state?.service);
+  if (serviceLine !== null) card.appendChild(serviceLine);
+  if (state === null) {
+    card.appendChild(emptyState("Your notifications could not be read", "crewhaus notify status"));
+    return card;
+  }
+
+  // Tell me right away when…
+  const homeOn = new Map(homeRules.map((r) => [String(r?.kind ?? ""), r?.enabled === true]));
+  const on = new Map(homeOn);
+  for (const r of Array.isArray(mine.rules) ? mine.rules : []) {
+    on.set(String(r?.kind ?? ""), r?.enabled === true);
+  }
+  const kinds = [...homeOn.keys()].filter((kind) => kind !== "");
+  const ruleBoxes = new Map();
+  const ruleSet = (legend, list) =>
+    el("fieldset", { class: "notif-set" }, [
+      el("legend", { text: legend }),
+      ...list.map((kind) => {
+        const box = plainBox(on.get(kind) === true);
+        ruleBoxes.set(kind, box);
+        return labelled(box, KIND_LABELS[kind] ?? kind);
+      }),
+    ]);
+  card.appendChild(
+    el("fieldset", { class: "notif-set" }, [
+      el("legend", { text: "Tell me right away when" }),
+      ruleSet(
+        "A decision needs me",
+        kinds.filter((kind) => DECISION_KINDS.includes(kind)),
+      ),
+      ruleSet(
+        "Something breaks",
+        kinds.filter((kind) => !DECISION_KINDS.includes(kind)),
+      ),
+      el("p", {
+        class: "muted note",
+        text: "Work given to you, and anything that waits too long for someone of your role, always reaches you.",
+      }),
+    ]),
+  );
+
+  // Daily summary.
+  const digest = mine.digest !== null && typeof mine.digest === "object" ? mine.digest : null;
+  const digestOn = plainBox(digest !== null);
+  const digestAt = el("input", {
+    class: "input",
+    type: "time",
+    value: typeof digest?.at === "string" ? digest.at : "09:00",
+    "aria-label": "Daily summary time",
+  });
+  const digestZone = el("input", {
+    class: "input mono",
+    type: "text",
+    value: typeof digest?.timezone === "string" ? digest.timezone : zone,
+    autocomplete: "off",
+    spellcheck: "false",
+    "aria-label": "Daily summary time zone",
+  });
+  const preview = el("div", { class: "notif-preview", role: "status", "aria-live": "polite" });
+  card.appendChild(
+    el("fieldset", { class: "notif-set" }, [
+      el("legend", { text: "Daily summary" }),
+      labelled(digestOn, "Send me a daily summary"),
+      el("div", { class: "add-form" }, [
+        el("label", { class: "field-inline" }, [el("span", { text: "at " }), digestAt]),
+        el("label", { class: "field-inline" }, [el("span", { text: "time zone " }), digestZone]),
+        el("button", {
+          class: "btn btn-ghost",
+          type: "button",
+          text: "Preview",
+          onClick: async () => {
+            preview.replaceChildren(
+              el("p", { class: "muted note", text: "Reading your summary…" }),
+            );
+            const answer = await v1Call("notifications.digest");
+            preview.replaceChildren(
+              answer.ok
+                ? el("pre", { class: "notif-digest", text: String(answer.body?.text ?? "") })
+                : el("p", { class: "note", text: answer.error?.message ?? "No preview." }),
+            );
+          },
+        }),
+      ]),
+      preview,
+    ]),
+  );
+
+  // Quiet hours.
+  const quiet = mine.quiet !== null && typeof mine.quiet === "object" ? mine.quiet : null;
+  const first = Array.isArray(quiet?.quietWindows) ? (quiet.quietWindows[0] ?? null) : null;
+  const quietOn = plainBox(quiet !== null);
+  const quietStart = el("input", {
+    class: "input",
+    type: "time",
+    value: typeof first?.start === "string" ? first.start : "22:00",
+    "aria-label": "Quiet hours start",
+  });
+  const quietEnd = el("input", {
+    class: "input",
+    type: "time",
+    value: typeof first?.end === "string" ? first.end : "07:00",
+    "aria-label": "Quiet hours end",
+  });
+  const quietZone = el("input", {
+    class: "input mono",
+    type: "text",
+    value: typeof quiet?.timezone === "string" ? quiet.timezone : zone,
+    autocomplete: "off",
+    spellcheck: "false",
+    "aria-label": "Quiet hours time zone",
+  });
+  const chosenDays = Array.isArray(first?.days) ? first.days.map(String) : [];
+  const dayBoxes = new Map(DAYS.map(([day]) => [day, plainBox(chosenDays.includes(day))]));
+  const urgent = plainBox(mine.letUrgentThrough === true);
+  card.appendChild(
+    el("fieldset", { class: "notif-set" }, [
+      el("legend", { text: "Quiet hours" }),
+      labelled(quietOn, "Hold notices during quiet hours"),
+      el("div", { class: "add-form" }, [
+        el("label", { class: "field-inline" }, [el("span", { text: "from " }), quietStart]),
+        el("label", { class: "field-inline" }, [el("span", { text: "to " }), quietEnd]),
+        el("label", { class: "field-inline" }, [el("span", { text: "time zone " }), quietZone]),
+      ]),
+      el("fieldset", { class: "notif-set" }, [
+        el("legend", { text: "Days they start on (none ticked: every day)" }),
+        ...DAYS.map(([day, word]) => labelled(dayBoxes.get(day), word)),
+      ]),
+      labelled(urgent, "Let urgent items through: decisions, work given to me, escalations"),
+      el("p", {
+        class: "muted note",
+        text: "A held notice goes when your quiet hours end. Your list in Home is never held.",
+      }),
+    ]),
+  );
+
+  // Where.
+  const reasonOf = (sink) => {
+    const row = rowOf(sink);
+    return row !== null && row.available !== true && typeof row.reason === "string"
+      ? row.reason
+      : null;
+  };
+  const osReason = reasonOf("os");
+  // What applies now: your own choice, else whether Home's rules send to this computer.
+  const homeNamesOs = homeRules.some(
+    (r) => r?.enabled === true && Array.isArray(r?.sinks) && r.sinks.includes("os"),
+  );
+  const osOwn = typeof mine.sinks?.os === "boolean" ? mine.sinks.os : null;
+  const osBox = plainBox((osOwn ?? homeNamesOs) && osReason === null, osReason !== null);
+  const slackReason = reasonOf("slack");
+  const slackBox = plainBox(mine.sinks?.slack === true, slackReason !== null);
+  const emailField = el("input", {
+    class: "input mono grow",
+    type: "email",
+    value: typeof mine.sinks?.email === "string" ? mine.sinks.email : "",
+    autocomplete: "email",
+    "aria-label": "Email address for notices",
+  });
+  const emailReason = reasonOf("email");
+  const why = (reason) =>
+    reason === null ? null : el("span", { class: "muted note", text: ` ${reason}` });
+  /** Whether the address is confirmed, and while it is not, the way to confirm it. */
+  const emailState = el("div", { class: "notif-email-state" });
+  const emailStatus = el("p", { class: "muted note", role: "status", "aria-live": "polite" });
+  const showEmailState = (current) => {
+    const address = typeof current?.sinks?.email === "string" ? current.sinks.email : null;
+    if (address === null) {
+      emailState.replaceChildren();
+      return;
+    }
+    if (current?.emailConfirmed === true) {
+      emailState.replaceChildren(el("p", { class: "muted note", text: "Address confirmed." }));
+      return;
+    }
+    const code = el("input", {
+      class: "input mono num-input",
+      type: "text",
+      inputmode: "numeric",
+      autocomplete: "one-time-code",
+      maxlength: "6",
+      "aria-label": "Code from the email",
+    });
+    emailState.replaceChildren(
+      el("p", {
+        class: "muted note",
+        text: "Not confirmed yet: Home sends nothing to this address until you enter the code it mails there.",
+      }),
+      el("div", { class: "add-form" }, [
+        el("button", {
+          class: "btn btn-ghost",
+          type: "button",
+          text: "Email me a code",
+          onClick: async (event) => {
+            const button = event.currentTarget;
+            button.disabled = true;
+            emailStatus.textContent = "Sending your code…";
+            const answer = await createAction("notifications.test", {
+              body: { sink: "email" },
+            }).run();
+            emailStatus.textContent =
+              answer.ok && answer.body?.sent === true
+                ? "Sent. Enter the code from the email below."
+                : (answer.error?.message ?? answer.body?.error ?? "The code was not sent.");
+            button.disabled = false;
+          },
+        }),
+        el("label", { class: "field-inline" }, [el("span", { text: "Code " }), code]),
+        el("button", {
+          class: "btn btn-ghost",
+          type: "button",
+          text: "Confirm address",
+          onClick: async (event) => {
+            const button = event.currentTarget;
+            button.disabled = true;
+            try {
+              const updated = await api.setNotifications({
+                mine: { emailCode: code.value.trim() },
+              });
+              notifications.accept(updated);
+              showEmailState(updated?.mine);
+              emailStatus.textContent = "Your address is confirmed.";
+              emailField.focus();
+            } catch (err) {
+              emailStatus.textContent = err instanceof Error ? err.message : String(err);
+              button.disabled = false;
+            }
+          },
+        }),
+      ]),
+    );
+  };
+  showEmailState(mine);
+  card.appendChild(
+    el("fieldset", { class: "notif-set" }, [
+      el("legend", { text: "Where" }),
+      el("div", null, [labelled(plainBox(true, true), "In Home (always)")]),
+      el("div", null, [labelled(osBox, "This computer"), why(osReason)]),
+      el("div", { class: "add-form" }, [
+        el("label", { class: "field-inline" }, [el("span", { text: "Email " }), emailField]),
+        mine.emailConfirmed === false ? null : why(emailReason),
+      ]),
+      emailState,
+      emailStatus,
+      el("div", null, [labelled(slackBox, "Slack"), why(slackReason)]),
+      el("p", {
+        class: "muted note",
+        text: "Email and other notices carry what happened and a link that needs sign-in, never what a harness was asked or said.",
+      }),
+    ]),
+  );
+
+  // Muted groups and per harness.
+  const mutedField = el("input", {
+    class: "input mono grow",
+    type: "text",
+    value: Array.isArray(mine.mutedGroups) ? mine.mutedGroups.join(", ") : "",
+    placeholder: "group-a, group-b",
+    "aria-label": "Groups you hear nothing from",
+  });
+  card.appendChild(
+    el("div", { class: "add-form" }, [
+      el("label", { class: "field-inline" }, [el("span", { text: "Mute groups " }), mutedField]),
+    ]),
+  );
+  const fleet = Array.isArray(fleetPayload?.harnesses) ? fleetPayload.harnesses : [];
+  const chosen =
+    mine.harnesses !== null && typeof mine.harnesses === "object" ? mine.harnesses : {};
+  const harnessSelects = new Map();
+  if (fleet.length > 0) {
+    const rows = fleet.map((h) => {
+      const id = String(h?.id ?? "");
+      const name = String(h?.specName ?? id);
+      const select = el(
+        "select",
+        { class: "input", "aria-label": `Notices from ${name}` },
+        HARNESS_CHOICES.map(([value, word]) => el("option", { value, text: word })),
+      );
+      select.value = typeof chosen[id] === "string" ? chosen[id] : "all";
+      harnessSelects.set(id, select);
+      return el("tr", null, [el("td", { text: name }), el("td", null, [select])]);
+    });
+    card.appendChild(
+      scrollRegion("Notices per harness", [
+        el("table", { class: "table" }, [
+          el("thead", null, [
+            el("tr", null, [el("th", { text: "Harness" }), el("th", { text: "Notices" })]),
+          ]),
+          el("tbody", null, rows),
+        ]),
+      ]),
+    );
+  }
+
+  const minePayload = () => {
+    const days = DAYS.map(([day]) => day).filter((day) => dayBoxes.get(day).checked);
+    const harnesses = {};
+    for (const [id, select] of harnessSelects) {
+      if (select.value !== "all") harnesses[id] = select.value;
+    }
+    const email = emailField.value.trim();
+    return {
+      // Only where you differ from Home's rule, so Home's later changes still reach you.
+      rules: kinds
+        .filter((kind) => ruleBoxes.get(kind).checked !== (homeOn.get(kind) === true))
+        .map((kind) => ({ kind, enabled: ruleBoxes.get(kind).checked })),
+      mutedGroups: splitList(mutedField.value),
+      harnesses,
+      quiet: quietOn.checked
+        ? {
+            timezone: quietZone.value.trim(),
+            quietWindows: [
+              {
+                start: quietStart.value,
+                end: quietEnd.value,
+                ...(days.length > 0 ? { days } : {}),
+              },
+            ],
+          }
+        : null,
+      letUrgentThrough: urgent.checked,
+      digest: digestOn.checked ? { at: digestAt.value, timezone: digestZone.value.trim() } : null,
+      sinks: {
+        // Saying nothing keeps Home's rules for this computer; a choice that differs is yours.
+        ...(owner && (osOwn !== null || osBox.checked !== homeNamesOs)
+          ? { os: osBox.checked }
+          : {}),
+        email: email === "" ? null : email,
+        slack: slackBox.checked,
+      },
+    };
+  };
+
+  const status = el("p", { class: "muted note", role: "status", "aria-live": "polite" });
+  /** The raw reason a send failed, kept out of the sentence above it. */
+  const detail = el("p", { class: "muted mono note", hidden: true });
+  const say = (sentence, raw = null) => {
+    status.textContent = sentence;
+    detail.textContent = raw ?? "";
+    detail.hidden = raw === null || raw === "";
+  };
+  const testSink = el(
+    "select",
+    { class: "input", "aria-label": "Where to send a test notice" },
+    sinkRows
+      .filter((row) => row?.available === true)
+      .map((row) =>
+        el("option", {
+          value: String(row.sink),
+          text: SINK_WORDS[row.sink] ?? String(row.sink),
+        }),
+      ),
+  );
+  card.appendChild(
+    el("div", { class: "add-form" }, [
+      el("button", {
+        class: "btn btn-primary",
+        type: "button",
+        text: "Save my notifications",
+        onClick: async (event) => {
+          const button = event.currentTarget;
+          button.disabled = true;
+          try {
+            const updated = await api.setNotifications({ mine: minePayload() });
+            notifications.accept(updated);
+            showEmailState(updated?.mine);
+            say(
+              updated?.mine?.emailConfirmed === false
+                ? "Your notifications are saved. Confirm your email address below before Home sends to it."
+                : "Your notifications are saved.",
+            );
+          } catch (err) {
+            say(err instanceof Error ? err.message : String(err));
+          }
+          button.disabled = false;
+        },
+      }),
+      el("label", { class: "field-inline" }, [el("span", { text: "Test on " }), testSink]),
+      el("button", {
+        class: "btn btn-ghost",
+        type: "button",
+        text: "Send a test",
+        onClick: async (event) => {
+          const button = event.currentTarget;
+          const sink = testSink.value;
+          const where = SENT_TO[sink] ?? sink;
+          button.disabled = true;
+          say("Sending a test…");
+          const answer = await createAction("notifications.test", { body: { sink } }).run();
+          if (!answer.ok) say(answer.error?.message ?? "The test was not sent.");
+          else if (answer.body?.sent === true) say(`Sent a test to ${where}.`);
+          else say(`The test to ${where} did not go.`, answer.body?.error ?? null);
+          button.disabled = false;
+        },
+      }),
+    ]),
+  );
+  card.appendChild(status);
+  card.appendChild(detail);
+
+  // What reached you, what waits for quiet hours to end, and what did not go. Clearing
+  // swaps only these lists, so focus, the status line and unsaved choices above stay.
+  const lists = el("div", { class: "notif-lists" });
+  const fillLists = (snapshot) => {
+    lists.replaceChildren(
+      ...[pendingList(snapshot), heldList(snapshot), suppressedList(snapshot)].filter(
+        (node) => node !== null,
+      ),
+    );
+  };
+  fillLists(state);
+  card.appendChild(lists);
+  const clearStatus = el("p", { class: "muted note", role: "status", "aria-live": "polite" });
+  card.appendChild(
+    el("div", { class: "add-form" }, [
+      el("button", {
+        class: "btn btn-ghost",
+        type: "button",
+        text: "Clear my list",
+        onClick: async (event) => {
+          const button = event.currentTarget;
+          button.disabled = true;
+          try {
+            await api.clearNotifications();
+            await notifications.refresh();
+            fillLists(notifications.snapshot() ?? { ...state, inApp: [], badge: 0 });
+            clearStatus.textContent = "Your list is cleared.";
+          } catch (err) {
+            clearStatus.textContent = err instanceof Error ? err.message : String(err);
+          }
+          button.disabled = false;
+          button.focus();
+        },
+      }),
+    ]),
+  );
+  card.appendChild(clearStatus);
+  // Your list is your own: its Clear is not one of Home's writes.
+  card.appendChild(writeTwin("clearNotifications", {}, "Clear"));
+  return card;
+}
+
+/**
+ * Home's notifications: the rules everyone gets unless they set their own, quiet hours,
+ * muted groups and the webhook. Only whoever manages Home's settings changes them; anyone
+ * else reads them here, with no control that would be refused.
+ */
+function notificationCard(state, groupsPayload, _reload) {
   const rules = Array.isArray(state?.rules) ? state.rules : [];
-  const card = el("section", { class: "card" }, [
-    el("h3", { class: "card-title", text: "Notifications" }),
+  const manages = state?.you?.manage === true;
+  /** Every control, so a reader who cannot change Home's rules sees them all disabled. */
+  const controls = [];
+  const track = (node) => {
+    controls.push(node);
+    return node;
+  };
+  const card = el("section", { class: "card", "aria-labelledby": "home-notifications-title" }, [
+    el("h3", { class: "card-title", id: "home-notifications-title", text: "Home's notifications" }),
     el("p", {
       class: "muted",
       text: "Only parked approvals notify by default — everything else is visible on a screen you already open, so it waits for you to ask for it.",
     }),
   ]);
-  const serviceLine = notificationServiceLine(state?.service);
-  if (serviceLine !== null) card.appendChild(serviceLine);
+  if (!manages) {
+    card.appendChild(
+      el("p", {
+        class: "muted note",
+        text: "Only whoever manages Home's settings changes these. Your own choices are above.",
+      }),
+    );
+  }
   if (rules.length === 0) {
     card.appendChild(emptyState("No rules loaded", "crewhaus hangar serve"));
     return card;
@@ -402,24 +965,28 @@ function notificationCard(state, groupsPayload, reload) {
         el("div", { class: "muted mono note", text: rule.kind }),
       ]),
       el("td", null, [
-        checkbox(
-          rule.enabled,
-          (on) => {
-            rule.enabled = on;
-          },
-          `enable ${rule.kind}`,
+        track(
+          checkbox(
+            rule.enabled,
+            (on) => {
+              rule.enabled = on;
+            },
+            `enable ${rule.kind}`,
+          ),
         ),
       ]),
       ...SINKS.map((sink) =>
         el("td", null, [
-          checkbox(
-            rule.sinks.includes(sink),
-            (on) => {
-              rule.sinks = on
-                ? [...new Set([...rule.sinks, sink])]
-                : rule.sinks.filter((s) => s !== sink);
-            },
-            `${sink} for ${rule.kind}`,
+          track(
+            checkbox(
+              rule.sinks.includes(sink),
+              (on) => {
+                rule.sinks = on
+                  ? [...new Set([...rule.sinks, sink])]
+                  : rule.sinks.filter((s) => s !== sink);
+              },
+              `${sink} for ${rule.kind}`,
+            ),
           ),
         ]),
       ),
@@ -430,15 +997,17 @@ function notificationCard(state, groupsPayload, reload) {
   card.appendChild(scrollRegion("Notification rules", [table]));
 
   // Quiet hours + muting + webhook.
-  const start = numberField(draft.quietHours.startHour, "quiet hours start (0–23)");
-  const end = numberField(draft.quietHours.endHour, "quiet hours end (0–23)");
-  const offset = numberField(draft.quietHours.utcOffsetMinutes, "UTC offset in minutes");
-  const quietOn = checkbox(
-    draft.quietHours.enabled,
-    (on) => {
-      draft.quietHours.enabled = on;
-    },
-    "quiet hours",
+  const start = track(numberField(draft.quietHours.startHour, "quiet hours start (0–23)"));
+  const end = track(numberField(draft.quietHours.endHour, "quiet hours end (0–23)"));
+  const offset = track(numberField(draft.quietHours.utcOffsetMinutes, "UTC offset in minutes"));
+  const quietOn = track(
+    checkbox(
+      draft.quietHours.enabled,
+      (on) => {
+        draft.quietHours.enabled = on;
+      },
+      "quiet hours",
+    ),
   );
   card.appendChild(
     el("div", { class: "add-form" }, [
@@ -451,24 +1020,28 @@ function notificationCard(state, groupsPayload, reload) {
   card.appendChild(
     el("p", {
       class: "muted note",
-      text: "Quiet hours silence the OS toast and the webhook. The in-app badge stays — waking up to a console that says everything is fine would be worse than a number you can ignore.",
+      text: "Quiet hours hold notices to this computer, email, Slack and the webhook until they end. Your list in Home is never held.",
     }),
   );
 
-  const mutedField = el("input", {
-    class: "input mono grow",
-    type: "text",
-    value: draft.mutedGroups.join(", "),
-    placeholder: groups.length > 0 ? groups.join(", ") : "group-a, group-b",
-    "aria-label": "muted groups",
-  });
-  const webhookField = el("input", {
-    class: "input mono grow",
-    type: "url",
-    value: draft.webhookUrl,
-    placeholder: "https://hooks.example.com/hangar",
-    "aria-label": "webhook URL",
-  });
+  const mutedField = track(
+    el("input", {
+      class: "input mono grow",
+      type: "text",
+      value: draft.mutedGroups.join(", "),
+      placeholder: groups.length > 0 ? groups.join(", ") : "group-a, group-b",
+      "aria-label": "muted groups",
+    }),
+  );
+  const webhookField = track(
+    el("input", {
+      class: "input mono grow",
+      type: "url",
+      value: draft.webhookUrl,
+      placeholder: "https://hooks.example.com/hangar",
+      "aria-label": "webhook URL",
+    }),
+  );
   card.appendChild(
     el("div", { class: "add-form" }, [
       el("label", { class: "field-inline" }, [el("span", { text: "Mute groups " }), mutedField]),
@@ -481,6 +1054,14 @@ function notificationCard(state, groupsPayload, reload) {
       text: "A webhook URL must not embed credentials — the manager refuses one that does rather than storing it and masking it later.",
     }),
   );
+  if (!manages) {
+    for (const control of controls) control.disabled = true;
+    if (state?.webhookSet === true) {
+      webhookField.placeholder = "set; shown only to whoever manages Home's settings";
+    }
+    return card;
+  }
+  const saved = el("p", { class: "muted note", role: "status", "aria-live": "polite" });
   card.appendChild(
     el("div", { class: "add-form" }, [
       el("button", {
@@ -502,39 +1083,22 @@ function notificationCard(state, groupsPayload, reload) {
               mutedGroups: splitList(mutedField.value),
               webhookUrl: webhookField.value.trim() === "" ? null : webhookField.value.trim(),
             });
-            // The PUT answers with the same evaluated view the GET does —
-            // deliveries included. Fold it into the shared poll so nothing it
-            // just consumed goes unseen, and so the badge follows the save.
+            // The PUT answers with the same view the GET does, deliveries included. Fold
+            // it into the shared poll so nothing it answered goes unseen, and so the badge
+            // follows the save.
             notifications.accept(updated);
-            toast("Notification rules saved", "info");
+            saved.textContent = "Home's rules are saved.";
           } catch (err) {
-            toast(err instanceof Error ? err.message : String(err), "error");
+            saved.textContent = err instanceof Error ? err.message : String(err);
+            toast(saved.textContent, "error");
           }
           button.disabled = false;
         },
       }),
-      el("button", {
-        class: "btn btn-ghost",
-        type: "button",
-        text: "Clear the badge",
-        onClick: async () => {
-          try {
-            await api.clearNotifications();
-            await notifications.refresh();
-            toast("Badge cleared", "info");
-            reload?.();
-          } catch (err) {
-            toast(err instanceof Error ? err.message : String(err), "error");
-          }
-        },
-      }),
     ]),
   );
-  card.appendChild(pendingList(state));
-  const why = suppressedList(state);
-  if (why !== null) card.appendChild(why);
+  card.appendChild(saved);
   card.appendChild(writeTwin("setNotifications", HOME_WIDE, "Save"));
-  card.appendChild(writeTwin("clearNotifications", HOME_WIDE, "Clear"));
   return card;
 }
 
@@ -552,6 +1116,9 @@ function pendingList(state) {
   if (inApp.length === 0) {
     box.appendChild(el("p", { class: "muted note", text: "Nothing pending." }));
     return box;
+  }
+  if (state?.inAppTruncated === true) {
+    box.appendChild(el("p", { class: "muted note", text: "Older notices are not shown." }));
   }
   const now = Date.now();
   box.appendChild(
@@ -580,7 +1147,9 @@ function pendingList(state) {
  * is "it sometimes tells me things".
  */
 function suppressedList(state) {
-  const suppressed = Array.isArray(state?.suppressed) ? state.suppressed : [];
+  const suppressed = (Array.isArray(state?.suppressed) ? state.suppressed : []).filter(
+    (s) => s?.held !== true,
+  );
   if (suppressed.length === 0) return null;
   const counts = new Map();
   for (const s of suppressed) {
@@ -596,6 +1165,36 @@ function suppressedList(state) {
         el("li", null, [
           dot("off", `${n} × ${reason}`),
           el("span", { class: "muted", text: ` — ${SUPPRESSED_REASONS[reason] ?? reason}` }),
+        ]),
+      ),
+    ),
+  ]);
+}
+
+/**
+ * What quiet hours hold: each goes when they end, unless it is settled first. Apart from
+ * what was not sent, because these will arrive.
+ */
+function heldList(state) {
+  const held = (Array.isArray(state?.suppressed) ? state.suppressed : []).filter(
+    (s) => s?.held === true,
+  );
+  if (held.length === 0) return null;
+  const until = (iso) => {
+    const at = Date.parse(String(iso ?? ""));
+    return Number.isFinite(at)
+      ? `held until ${new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, then sent`
+      : "held until quiet hours end, then sent";
+  };
+  return el("div", { class: "notif-held" }, [
+    el("h4", { class: "sheet-section", text: "Held for quiet hours" }),
+    el(
+      "ul",
+      { class: "check-list" },
+      held.map((h) =>
+        el("li", null, [
+          dot("warn", KIND_LABELS[String(h?.kind ?? "")] ?? String(h?.kind ?? "a notice")),
+          el("span", { class: "muted", text: ` — ${until(h?.nextAllowed)}` }),
         ]),
       ),
     ),

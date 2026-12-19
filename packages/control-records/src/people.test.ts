@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { append } from "./ledger";
 import { controlPaths, runsLedger } from "./paths";
-import { readTouchedSessions, touchedUndetermined } from "./people";
+import { appendTouchedRow, readTouchedSessions, touchedUndetermined } from "./people";
 import { removeTempDirs, snapshotTree, tempDir } from "./test-helpers";
 
 afterAll(removeTempDirs);
@@ -128,5 +128,111 @@ describe("readTouchedSessions", () => {
     expect(readTouchedSessions(root, { sessionRoot: moved }).sessions).toEqual(
       [S1, UNTOUCHED].sort(),
     );
+  });
+});
+
+describe("one touched rule", () => {
+  const projected = (root: string, session: string, grant = GRANT): void => {
+    const dir = join(root, ".crewhaus", "sessions");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, `${session}.jsonl`),
+      `${JSON.stringify({ kind: "user_message", payload: { text: "hi" } })}\n${JSON.stringify({
+        kind: "people_projected",
+        payload: { projectionId: "p1", slot: "asker", grant, rev: 1, claimRefs: [] },
+      })}\n`,
+    );
+  };
+
+  const peopleDir = (root: string): void => {
+    mkdirSync(join(root, ".crewhaus", "run", "control", "people"), { recursive: true });
+  };
+
+  test("a log with a people_projected line and no row is touched", () => {
+    const root = tempDir();
+    peopleDir(root);
+    projected(root, S1);
+    projected(root, S2, OTHER_GRANT);
+    expect(readTouchedSessions(root).sessions).toEqual([S1, S2]);
+    expect(readTouchedSessions(root, { grants: [OTHER_GRANT] }).sessions).toEqual([S2]);
+  });
+
+  test("a harness with no people records reads no log, past the log cap too, and is determined", () => {
+    const root = tempDir();
+    const dir = join(root, ".crewhaus", "sessions");
+    mkdirSync(dir, { recursive: true });
+    const line = `${JSON.stringify({ kind: "user_message", payload: { text: "hi" } })}\n`;
+    for (let i = 0; i < 4097; i += 1) {
+      writeFileSync(join(dir, `sess_${i.toString(16).padStart(16, "0")}.jsonl`), line);
+    }
+    // A line no harness without people records writes: were the logs read, it would count.
+    projected(root, S1);
+    const read = readTouchedSessions(root);
+    expect(read).toEqual({ sessions: [], runs: [], unread: 0, truncated: false });
+    expect(touchedUndetermined(read)).toBe(false);
+  }, 20_000); // writes 4097 files
+
+  test("with people records, the same harness's logs are read", () => {
+    const root = tempDir();
+    peopleDir(root);
+    projected(root, S1);
+    expect(readTouchedSessions(root).sessions).toEqual([S1]);
+  });
+
+  test("a walk the depth cap ends while it still finds children is truncated", () => {
+    const root = tempDir();
+    const runs = runsLedger(root);
+    const chain = Array.from({ length: 10 }, () => mintId("run"));
+    touched(root, [row(S1, { run: chain[0] })]);
+    append(runs, { id: chain[0], state: "running", session: S1 });
+    for (let i = 1; i < chain.length; i += 1) {
+      append(runs, { id: chain[i], state: "running", parent: chain[i - 1] });
+    }
+    const read = readTouchedSessions(root);
+    expect(read.truncated).toBe(true);
+    expect(touchedUndetermined(read)).toBe(true);
+  });
+
+  test("a chain inside the cap is not truncated", () => {
+    const root = tempDir();
+    const runs = runsLedger(root);
+    const chain = Array.from({ length: 3 }, () => mintId("run"));
+    touched(root, [row(S1, { run: chain[0] })]);
+    append(runs, { id: chain[0], state: "running", session: S1 });
+    for (let i = 1; i < chain.length; i += 1) {
+      append(runs, { id: chain[i], state: "running", parent: chain[i - 1] });
+    }
+    expect(readTouchedSessions(root).truncated).toBe(false);
+  });
+
+  test("the seam's row is the shape the reader parses", async () => {
+    const root = tempDir();
+    const run = mintId("run");
+    expect(
+      await appendTouchedRow(root, {
+        at: "2026-12-01T00:00:00.000Z",
+        session: S1,
+        run,
+        grant: GRANT,
+        rev: 2,
+        slot: "asker",
+        purpose: "communication",
+        domains: ["communication"],
+        claims: 3,
+        subjectRef: "ab".repeat(16),
+      }),
+    ).toBe(true);
+    const read = readTouchedSessions(root, { grants: [GRANT] });
+    expect(read.sessions).toEqual([S1]);
+    expect(read.unread).toBe(0);
+    expect(
+      await appendTouchedRow(root, {
+        ...{ at: "x", session: "bad", grant: GRANT, rev: 1 },
+        slot: "a",
+        purpose: "b",
+        domains: [],
+        claims: 0,
+      }),
+    ).toBe(false);
   });
 });

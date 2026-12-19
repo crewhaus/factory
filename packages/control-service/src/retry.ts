@@ -1,3 +1,4 @@
+import type { RunSensitivityMarks } from "@crewhaus/control-records";
 /**
  * Retry a run that ended without finishing its work: the one re-run primitive with
  * `runs.create`'s `from` ({@link planRerun}), plus the run's one retry claim.
@@ -10,7 +11,7 @@
  * it starts.
  */
 import { outcomeOf } from "./refusal";
-import { claimRetry, planRerun } from "./rerun";
+import { claimRetry, newestRunState, planRerun } from "./rerun";
 import {
   type RunCreateValue,
   type RunHome,
@@ -35,6 +36,8 @@ export type RetryRequest = {
   readonly expect?: string;
   /** A retry Home started on its own (`retry-once`): the new run's trigger kind is `retry`. */
   readonly automatic?: boolean;
+  /** The marks the new run carries from its first row on: the retried run's. */
+  readonly marks?: RunSensitivityMarks;
 };
 
 /** What a retry's effect answers: the new run, or the attempt a first retry already started. */
@@ -49,7 +52,7 @@ export async function planRetry(req: RetryRequest): Promise<RunPlan<RetryValue>>
     now: req.now,
   });
   if (!planned.ok) return planned;
-  const state = String(planned.rows[0]?.["state"] ?? "");
+  const state = newestRunState(planned.rows);
   if (req.expect !== undefined && req.expect !== state) {
     const refusal: RunRefusal = {
       code: "precondition_failed",
@@ -68,6 +71,7 @@ export async function planRetry(req: RetryRequest): Promise<RunPlan<RetryValue>>
     admission: "queue",
     attemptOf: req.runId,
     ...(req.automatic === true ? { triggerKind: "retry" as const } : {}),
+    ...(req.marks !== undefined ? { marks: req.marks } : {}),
     home: req.home,
   });
   if (!create.ok) return create;

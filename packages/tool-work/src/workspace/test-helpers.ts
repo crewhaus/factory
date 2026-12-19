@@ -70,6 +70,12 @@ const cleanEnv = (home: string): Record<string, string> => ({
   GIT_AUTHOR_EMAIL: "seed@example.invalid",
   GIT_COMMITTER_NAME: "Seed",
   GIT_COMMITTER_EMAIL: "seed@example.invalid",
+  // A fixture's git must leave nothing running that writes into the repository later.
+  GIT_CONFIG_COUNT: "2",
+  GIT_CONFIG_KEY_0: "maintenance.auto",
+  GIT_CONFIG_VALUE_0: "false",
+  GIT_CONFIG_KEY_1: "gc.auto",
+  GIT_CONFIG_VALUE_1: "0",
 });
 
 /** Run git outside the engine, as a test would on its own checkout. */

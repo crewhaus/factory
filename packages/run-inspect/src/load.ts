@@ -242,14 +242,26 @@ function runsOf(
   return out;
 }
 
-/** The newest run that no other run of this session started. */
-function defaultRun(lines: readonly SessionLine[], runs: readonly string[]): string | undefined {
+/**
+ * The run that started each run the lines stamp, as its `run_stamp` names it: a sub-agent's
+ * run, to the run that spawned it.
+ *
+ * First consumers: picking a session's default run, and hangar-server's people checks,
+ * which decide a run with no rows of its own by the run that started it.
+ */
+export function stampParentsOf(lines: readonly SessionLine[]): ReadonlyMap<string, string> {
   const parents = new Map<string, string>();
   for (const line of lines) {
     const run = stampedRun(line);
     const parent = payloadOf(line)["parent"];
     if (run !== undefined && typeof parent === "string") parents.set(run, parent);
   }
+  return parents;
+}
+
+/** The newest run that no other run of this session started. */
+function defaultRun(lines: readonly SessionLine[], runs: readonly string[]): string | undefined {
+  const parents = stampParentsOf(lines);
   const inSession = new Set(runs);
   for (const run of [...runs].reverse()) {
     const parent = parents.get(run);

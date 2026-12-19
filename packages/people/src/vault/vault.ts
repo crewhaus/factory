@@ -36,6 +36,7 @@ import {
   mintId,
 } from "@crewhaus/control-contract";
 import {
+  DOMAIN,
   KEY_HEX_RE,
   type PersonKeys,
   type Sealed,
@@ -70,6 +71,13 @@ import {
   withVaultLock,
   writeText,
 } from "./files";
+import {
+  deriveBytes,
+  destroyHarnessKey,
+  environmentHarnessKey,
+  putHarnessKey,
+  readHarnessKey,
+} from "./harness-key";
 import { type RootRefusal, rootRefusal } from "./root";
 
 /** A claims or activity segment rolls over at this size. */
@@ -197,6 +205,35 @@ export type PersonGrant = {
   readonly harness: string;
 };
 
+/** Where a grant lets a harness process the notes (run-context's `LocalityFence`). */
+export type GrantProcessingRecord =
+  | { readonly mode: "this-computer" }
+  | {
+      readonly mode: "listed";
+      readonly providers: readonly string[];
+      readonly hosts: readonly string[];
+    };
+
+/** `grants/<pgr>.json`: ids, closed values and dates; never a note. */
+export type GrantRecord = PersonGrant & {
+  readonly v: 1;
+  readonly rev: number;
+  readonly slot: string;
+  readonly purposes: readonly string[];
+  readonly include: { readonly areas?: readonly string[]; readonly claims?: readonly string[] };
+  readonly recipients: readonly { readonly kind: "self" | "direct" }[];
+  readonly processing: GrantProcessingRecord;
+  readonly learn?: boolean;
+  readonly viewers: readonly string[];
+  /** Who a personal grant serves, as the harness index keys it (`prn_…`). */
+  readonly subject?: string;
+  readonly expiresAt?: string;
+  readonly createdBy: string;
+  readonly createdAt: string;
+  readonly state: "active" | "revoked";
+  readonly revokedAt?: string;
+};
+
 /**
  * A copy of a harness's state made with its people records kept (`--include-people`): a
  * backup or a retire's archive. Content-free; an erasure names each as residue.
@@ -307,6 +344,21 @@ export type VaultWriter = {
   eraseMarked(person: string): Promise<{ readonly rotation: RotationResult | "skipped" }>;
   /** Delete one grant's file and its pack. Idempotent: an absent one is done. */
   removeGrant(grant: PersonGrant): void;
+  /** Write a grant's record, replacing the one there. */
+  writeGrant(record: GrantRecord): void;
+  /** Write one grant's sealed pack. */
+  writePack(hrn: string, pgr: string, sealed: Sealed): void;
+  /** Delete one grant's pack. Idempotent. */
+  removePack(hrn: string, pgr: string): void;
+  /** Write a harness's sealed index. */
+  writeHarnessIndex(hrn: string, sealed: Sealed): void;
+  /**
+   * The harness's key, made and kept on first use (file or credential store); under
+   * environment custody, derived from the space key.
+   */
+  ensureHarnessKey(hrn: string): Promise<Uint8Array>;
+  /** Delete a harness's packs, index and key. Idempotent. */
+  removeHarness(hrn: string): Promise<void>;
 };
 
 export type Vault = {
@@ -368,6 +420,19 @@ export type Vault = {
    */
   appendRetained(row: Omit<RetainedRow, "v">): Promise<boolean>;
   readRetained(): readonly RetainedRow[];
+  /** Every grant record; `unread` counts one that could not be read. Reads only. */
+  grantRecords(): { readonly records: readonly GrantRecord[]; readonly unread: number };
+  /** The custody the vault keeps its keys in, or `undefined` before set-up. */
+  custody(): VaultCustody | undefined;
+  /**
+   * A person's keys for one harness, derived from the person key: `audit` seals the
+   * harness's audit text about them, `subject` keys the run row's pseudonym. Erasing the
+   * person key leaves neither derivable.
+   */
+  personHarnessKeys(
+    person: string,
+    hrn: string,
+  ): Promise<{ readonly audit: string; readonly subject: string }>;
 };
 
 type Meta = {
@@ -405,6 +470,35 @@ function asRow(value: unknown): IndexRow | undefined {
   if (!Array.isArray(value["viewers"]) || typeof value["rev"] !== "number") return undefined;
   if (value["state"] !== "active" && value["state"] !== "erasing") return undefined;
   return value as IndexRow;
+}
+
+const isStringList = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+
+/** A grant record read back, or `undefined` when any field is not what a grant holds. */
+function asGrant(value: unknown, pgr: string): GrantRecord | undefined {
+  if (!isRecord(value) || value["v"] !== 1 || value["pgr"] !== pgr) return undefined;
+  if (!isId("psn", value["person"])) return undefined;
+  const harness = value["harness"];
+  if (typeof harness !== "string" || !HARNESS_ID_RE.test(harness)) return undefined;
+  const rev = value["rev"];
+  if (typeof rev !== "number" || !Number.isInteger(rev) || rev < 1) return undefined;
+  if (typeof value["slot"] !== "string" || !isStringList(value["purposes"])) return undefined;
+  if (value["state"] !== "active" && value["state"] !== "revoked") return undefined;
+  const processing = value["processing"];
+  if (!isRecord(processing)) return undefined;
+  if (processing["mode"] === "listed") {
+    if (!isStringList(processing["providers"]) || !isStringList(processing["hosts"])) {
+      return undefined;
+    }
+  } else if (processing["mode"] !== "this-computer") {
+    return undefined;
+  }
+  if (!isRecord(value["include"]) || !Array.isArray(value["recipients"])) return undefined;
+  if (typeof value["createdAt"] !== "string" || typeof value["createdBy"] !== "string") {
+    return undefined;
+  }
+  return value as GrantRecord;
 }
 
 /** Notes compare by meaning, not spelling: NFKC, lowercase, collapsed whitespace. */
@@ -1037,6 +1131,76 @@ export function openVault(options: OpenVaultOptions): Vault | RootRefusal {
         removeFile(root, `harnesses/${grant.harness}/packs/${grant.pgr}.sealed`);
       }
     },
+
+    writeGrant(record) {
+      if (!isId("pgr", record.pgr) || !isId("psn", record.person)) {
+        throw new VaultError("invalid", "That is not a grant.");
+      }
+      if (!HARNESS_ID_RE.test(record.harness)) {
+        throw new VaultError("invalid", "That is not a harness id.");
+      }
+      write(`grants/${record.pgr}.json`, `${JSON.stringify(record)}\n`);
+    },
+
+    writePack(hrn, pgr, sealed) {
+      if (!HARNESS_ID_RE.test(hrn) || !isId("pgr", pgr)) {
+        throw new VaultError("invalid", "That is not a pack.");
+      }
+      write(
+        `harnesses/${hrn}/packs/${pgr}.sealed`,
+        `${JSON.stringify({ v: 1, iv: sealed.iv, ct: sealed.ct })}\n`,
+      );
+    },
+
+    removePack(hrn, pgr) {
+      if (!HARNESS_ID_RE.test(hrn) || !isId("pgr", pgr)) return;
+      removeFile(root, `harnesses/${hrn}/packs/${pgr}.sealed`);
+    },
+
+    writeHarnessIndex(hrn, sealed) {
+      if (!HARNESS_ID_RE.test(hrn)) throw new VaultError("invalid", "That is not a harness id.");
+      write(
+        `harnesses/${hrn}/index.sealed`,
+        `${JSON.stringify({ v: 1, iv: sealed.iv, ct: sealed.ct })}\n`,
+      );
+    },
+
+    async ensureHarnessKey(hrn) {
+      if (!HARNESS_ID_RE.test(hrn)) throw new VaultError("invalid", "That is not a harness id.");
+      const meta = requireMeta();
+      if (meta.custody === "environment") {
+        return environmentHarnessKey(await kek(meta, meta.kekVersion), hrn);
+      }
+      const ctx = {
+        root,
+        hrn,
+        custody: meta.custody,
+        ...(options.secrets !== undefined ? { secrets: options.secrets } : {}),
+        env,
+        platform,
+      };
+      const read = await readHarnessKey(ctx);
+      if (read.state === "present") return read.key;
+      if (read.state === "unreachable") throw new VaultError("locked", read.reason);
+      const key = randomKey();
+      await putHarnessKey(ctx, key);
+      observe({ op: "write", file: `keys/harness-${hrn}` });
+      return key;
+    },
+
+    async removeHarness(hrn) {
+      if (!HARNESS_ID_RE.test(hrn)) return;
+      removeTree(root, `harnesses/${hrn}`);
+      const meta = readMeta();
+      await destroyHarnessKey({
+        root,
+        hrn,
+        custody: meta?.custody ?? "file",
+        ...(options.secrets !== undefined ? { secrets: options.secrets } : {}),
+        env,
+        platform,
+      });
+    },
   });
 
   const handle: Vault = {
@@ -1344,6 +1508,54 @@ export function openVault(options: OpenVaultOptions): Vault | RootRefusal {
         grants.push({ pgr, person, harness });
       }
       return { grants, unread };
+    },
+
+    grantRecords() {
+      const records: GrantRecord[] = [];
+      let unread = 0;
+      let names: string[];
+      try {
+        names = listNames(root, "grants", /^.*\.json$/);
+      } catch {
+        return { records, unread: 1 };
+      }
+      for (const name of names) {
+        const pgr = name.slice(0, -".json".length);
+        if (!isId("pgr", pgr)) continue;
+        let value: unknown;
+        try {
+          const read = readText(root, `grants/${name}`, SMALL_FILE);
+          if (read.state === "absent") continue;
+          value = JSON.parse(read.text);
+        } catch {
+          unread += 1;
+          continue;
+        }
+        const record = asGrant(value, pgr);
+        if (record === undefined) unread += 1;
+        else records.push(record);
+      }
+      return { records, unread };
+    },
+
+    custody() {
+      return readMeta()?.custody;
+    },
+
+    async personHarnessKeys(person, hrn) {
+      if (!HARNESS_ID_RE.test(hrn)) throw new VaultError("invalid", "That is not a harness id.");
+      const meta = await ready();
+      requireRow(meta, person);
+      const file = readKeyFile(meta, person);
+      if (file === undefined) {
+        throw new VaultError("not-found", `Profile ${person} has no key: it was erased.`);
+      }
+      const raw = await unwrapRaw(meta, person, file);
+      const [audit, subject] = await Promise.all([
+        deriveBytes(raw, `${DOMAIN}/audit|${hrn}`),
+        deriveBytes(raw, `${DOMAIN}/subject|${hrn}`),
+      ]);
+      return { audit: hexOf(audit), subject: hexOf(subject) };
     },
 
     async appendRetained(row) {

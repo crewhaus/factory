@@ -12,6 +12,7 @@
     { "path": "../circuit-breaker" },
     { "path": "../errors" },
     { "path": "../model-plan" },
+    { "path": "../run-context" },
     { "path": "../trace-event-bus" }
   ],
   "include": ["src/**/*"]

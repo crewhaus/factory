@@ -46,7 +46,9 @@ export { type DropAnswer, dropSegmentsBefore } from "./retention";
 export { WORKSPACE_BINDINGS_FILE, clearWorkspaceBindings } from "./workspace-bindings";
 export {
   type TouchedLayout,
+  type TouchedRowInput,
   type TouchedSessions,
+  appendTouchedRow,
   readTouchedSessions,
   touchedUndetermined,
 } from "./people";
@@ -125,10 +127,12 @@ export {
   type UnstartedClose,
   RUN_MARK_REFS_MAX,
   type RunMarkAnswer,
+  type RunMarkFields,
   type RunSensitivityMarks,
   appendPreparingRun,
   newestRunRows,
   recordRunSensitivity,
+  runMarkFieldsOf,
   settleUnstartedRun,
 } from "./runs";
 export {

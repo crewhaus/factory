@@ -101,8 +101,8 @@ describe("sensitivity per event type and per trace kind", () => {
     () => {
       const kinds = traceKindsInSource();
       // The union's own count: a docblock mentioning a kind is not a member.
-      expect(kinds.length).toBe(47);
-      expect(new Set(kinds).size).toBe(47);
+      expect(kinds.length).toBe(48);
+      expect(new Set(kinds).size).toBe(48);
       expect(Object.keys(TRACE_KIND_SENSITIVITY).sort()).toEqual([...kinds].sort());
       // A kind the source does not declare is not in the table.
       expect([...kinds, "fake_kind"].sort()).not.toEqual(

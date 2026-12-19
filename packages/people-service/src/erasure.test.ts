@@ -130,9 +130,16 @@ async function fleet(onStep?: (step: string) => void, vaultStep?: (step: string)
   for (const pgr of [grant, other]) {
     jsonl(join(crewhaus, "run", "control", "people", "inbox", pgr, "000001.jsonl"), [{}]);
   }
+  // Each log's own `people_projected` line names the grant its conversation used, as the
+  // touched rows do: one rule, whichever record survived. The plain one used none.
+  const projectedUnder = new Map<string, string>([
+    [S1, grant],
+    [S2, other],
+  ]);
   for (const id of [S1, S2, PLAIN]) {
+    const used = projectedUnder.get(id);
     jsonl(join(sessions, `${id}.jsonl`), [
-      { kind: "people_projected", payload: { grant } },
+      ...(used !== undefined ? [{ kind: "people_projected", payload: { grant: used } }] : []),
       { kind: "user_message", payload: { content: `${MARKER} ${id}` } },
     ]);
     jsonl(join(sessions, `${id}.json`), [{ id, name: "a call", target: "cli" }]);

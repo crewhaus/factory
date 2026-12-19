@@ -131,7 +131,8 @@ export async function recordCompiledBundle(
   let spec: ReturnType<typeof parseSpec>;
   try {
     spec = parseSpec(input.yamlText);
-    ir = lower(spec);
+    // Lowered as the bundle beside it was: the spec's own file name is part of the agreement.
+    ir = lower(spec, { specFile: input.specPath });
   } catch (err) {
     return { recorded: false, reason: err instanceof Error ? err.message : String(err) };
   }

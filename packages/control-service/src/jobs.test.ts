@@ -1,9 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, readFileSync, readdirSync } from "node:fs";
+import { chmodSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { mintId } from "@crewhaus/control-contract";
-import { append } from "@crewhaus/control-records";
+import { type ApproverProjection, mintId } from "@crewhaus/control-contract";
+import { type ApproverRead, append } from "@crewhaus/control-records";
 import {
   type JobQueue,
   type JobRunner,
@@ -15,7 +15,7 @@ import {
 import type { Settlement } from "./executor";
 import { commandsLedgerOf } from "./ledgers";
 import { outcomeOf } from "./refusal";
-import { type Rig, removeTempDirs, rig, rowsOf, tempDir } from "./test-helpers";
+import { type Rig, removeTempDirs, rig, rowsOf, setUpOwner, tempDir } from "./test-helpers";
 import type { ControlService } from "./wire";
 
 afterAll(removeTempDirs);
@@ -75,7 +75,13 @@ const permissionOf = (kind: string): string | undefined =>
 
 function setup(
   concurrency = 3,
-  over: { readonly hangarRoot?: string; readonly harness?: string; readonly path?: string } = {},
+  over: {
+    readonly hangarRoot?: string;
+    readonly harness?: string;
+    readonly path?: string;
+    /** Who may decide on the harness, as Home's approver reader answers it. */
+    readonly approvers?: (harnessDir: string) => ApproverRead;
+  } = {},
 ): Setup {
   const authority: Authority = { answer: true, refuses: new Set(), calls: [] };
   const r = rig({
@@ -83,6 +89,7 @@ function setup(
     mode: "server",
     ...(over.hangarRoot !== undefined ? { hangarRoot: over.hangarRoot } : {}),
     ...(over.harness !== undefined ? { harness: over.harness } : {}),
+    ...(over.approvers !== undefined ? { approvers: over.approvers } : {}),
     authorizeActor: (...args) => {
       authority.calls.push(args);
       return authority.refuses.has(args[1]) ? false : authority.answer;
@@ -657,5 +664,183 @@ describe("a job that carries a command starts only while its submitter may still
     s.runner.finish(job.jobId);
     await s.queue.idle();
     expect(s.authority.calls).toEqual([]);
+  });
+});
+
+describe("a job that carries a class is decided again for the person who asked, before it starts", () => {
+  const LIST_OWNER = mintId("prn");
+
+  /** A list of who may decide, written by `hangarRoot`'s Home, naming these members. */
+  function listOf(
+    hangarRoot: string,
+    members: ReadonlyArray<{ principal: string; decide: "maintainer" | "owner" }>,
+  ): ApproverRead {
+    const projection: ApproverProjection = {
+      v: 1,
+      epoch: 1,
+      generatedAt: new Date().toISOString(),
+      harness: "hrn_0123456789abcdef",
+      owner: LIST_OWNER,
+      governedSince: new Date(Date.now() - 86_400_000).toISOString(),
+      members: [...members],
+      links: [],
+      accessRoot: realpathSync(hangarRoot),
+    };
+    return { state: "present", projection };
+  }
+
+  /** A Home whose approver reader answers whatever `read.now` holds when it is asked. */
+  function deciding(concurrency = 1, hangarRoot: string = tempDir("control-service-decide-")) {
+    const read: { now: ApproverRead } = { now: { state: "absent" } };
+    const s = setup(concurrency, { hangarRoot, approvers: () => read.now });
+    return { s, read, hangarRoot };
+  }
+
+  /** A command carried out by a job that carries `decider`, submitted as `actor`. */
+  async function submitDeciding(
+    s: Setup,
+    decider: "maintainer" | "owner",
+    actor: string = MEMBER,
+  ): Promise<{ readonly receiptId: string; readonly jobId: string }> {
+    let jobId = "";
+    const answer = await s.service.commands.submit(
+      {
+        kind: "legacy.submitJob",
+        target: HRN,
+        ledger: { harness: s.harness },
+        via: "home",
+        queued: true,
+        actor,
+        credentialRef: CRD,
+      },
+      async (receipt) => {
+        jobId = s.queue.submit({
+          harnessDir: s.harness,
+          kind: "quality-change",
+          argv: ["changes", "adopt"],
+          commandId: receipt.id,
+          by: receipt.actor,
+          decider,
+        }).jobId;
+        return { value: undefined };
+      },
+    );
+    if (!answer.ok) throw new Error("refused");
+    return { receiptId: answer.receipt.id, jobId };
+  }
+
+  /** The job never ran: it ends cancelled, and its receipt is rejected as forbidden, naming the class. */
+  function expectRefused(s: Setup, held: { receiptId: string; jobId: string }, needs: string) {
+    expect(s.runner.started).not.toContain(held.jobId);
+    expect(jobRowsOf(s, held.jobId).at(-1)?.["state"]).toBe("cancelled");
+    expect(statesOf(s, held.receiptId)).toEqual(["accepted", "rejected"]);
+    const outcome = stateOf(s, held.receiptId)?.outcome as
+      | { code?: string; needs?: string }
+      | undefined;
+    expect([outcome?.code, outcome?.needs]).toEqual(["forbidden", needs]);
+  }
+
+  test("an owner-class job whose asker is now listed as a maintainer never runs", async () => {
+    const { s, read, hangarRoot } = deciding();
+    read.now = listOf(hangarRoot, [{ principal: MEMBER, decide: "owner" }]);
+    const first = await submitJob(s);
+    const held = await submitDeciding(s, "owner");
+    read.now = listOf(hangarRoot, [{ principal: MEMBER, decide: "maintainer" }]);
+    s.runner.finish(first.job.jobId);
+    await s.queue.idle();
+    await settled(s);
+    expect(s.runner.started).toEqual([first.job.jobId]);
+    expectRefused(s, held, "owner");
+  });
+
+  test("a maintainer-class job whose asker is off the list when it starts never runs", async () => {
+    const { s, read, hangarRoot } = deciding();
+    read.now = listOf(hangarRoot, [{ principal: MEMBER, decide: "maintainer" }]);
+    const first = await submitJob(s);
+    const held = await submitDeciding(s, "maintainer");
+    read.now = listOf(hangarRoot, []);
+    s.runner.finish(first.job.jobId);
+    await s.queue.idle();
+    await settled(s);
+    expectRefused(s, held, "maintainer");
+  });
+
+  test("a list that cannot be read starts no job that carries a class", async () => {
+    const { s, read } = deciding();
+    const first = await submitJob(s);
+    const held = await submitDeciding(s, "maintainer");
+    read.now = { state: "unreadable", reason: "torn" };
+    s.runner.finish(first.job.jobId);
+    await s.queue.idle();
+    await settled(s);
+    expectRefused(s, held, "maintainer");
+  });
+
+  test("where no list exists, Home's owner's job runs and anyone else's does not", async () => {
+    const hangarRoot = tempDir("control-service-decide-");
+    const owner = await setUpOwner(hangarRoot);
+    const { s } = deciding(1, hangarRoot);
+    const first = await submitJob(s);
+    const theirs = await submitDeciding(s, "owner", MEMBER);
+    const owners = await submitDeciding(s, "owner", owner);
+    s.runner.finish(first.job.jobId);
+    await settled(s);
+    expectRefused(s, theirs, "owner");
+    expect(s.runner.started).toEqual([first.job.jobId, owners.jobId]);
+    s.runner.finish(owners.jobId);
+    await s.queue.idle();
+    await settled(s);
+    expect(statesOf(s, owners.receiptId)).toEqual(["accepted", "running", "succeeded"]);
+  });
+
+  test("an owner-class job whose asker still holds the class runs once", async () => {
+    const { s, read, hangarRoot } = deciding();
+    read.now = listOf(hangarRoot, [{ principal: MEMBER, decide: "owner" }]);
+    const first = await submitJob(s);
+    const held = await submitDeciding(s, "owner");
+    s.runner.finish(first.job.jobId);
+    await settled(s);
+    expect(s.runner.started).toEqual([first.job.jobId, held.jobId]);
+    expect(s.runner.started.filter((id) => id === held.jobId)).toHaveLength(1);
+    s.runner.finish(held.jobId);
+    await s.queue.idle();
+    await settled(s);
+    expect(statesOf(s, held.receiptId)).toEqual(["accepted", "running", "succeeded"]);
+  });
+
+  test("a pending job the queue's restore puts back is decided again", async () => {
+    const { s, read, hangarRoot } = deciding();
+    read.now = listOf(hangarRoot, [{ principal: MEMBER, decide: "owner" }]);
+    await submitJob(s);
+    const held = await submitDeciding(s, "owner");
+    await settled(s);
+    // The next manager, over the same Home, harness and job file, after a restart.
+    const demoted = listOf(hangarRoot, [{ principal: MEMBER, decide: "maintainer" }]);
+    const next = setup(1, {
+      hangarRoot,
+      harness: s.harness,
+      path: s.path,
+      approvers: () => demoted,
+    });
+    const restored = next.queue.restore();
+    expect(restored.requeued.map((job) => job.jobId)).toEqual([held.jobId]);
+    expect(restored.requeued[0]?.decider).toBe("owner");
+    await next.queue.idle();
+    await settled(next);
+    expectRefused(next, held, "owner");
+  });
+
+  test("a job that carries a class but names no command never runs", async () => {
+    const { s, read, hangarRoot } = deciding(3);
+    read.now = listOf(hangarRoot, [{ principal: MEMBER, decide: "owner" }]);
+    const job = s.queue.submit({
+      harnessDir: s.harness,
+      kind: "quality-change",
+      argv: ["changes", "adopt"],
+      decider: "owner",
+    });
+    await s.queue.idle();
+    expect(s.runner.started).toEqual([]);
+    expect(jobRowsOf(s, job.jobId).at(-1)?.["state"]).toBe("cancelled");
   });
 });

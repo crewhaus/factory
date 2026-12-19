@@ -9,14 +9,15 @@
  * - The caller's principal is the one the decision service resolves for the request.
  * - Who may decide is read through Home's own approver reader: a listed member decides by
  *   their class, the list's owner decides everything, and a list that cannot be read
- *   decides nothing. Where no list exists, only Home's owner decides.
+ *   decides nothing. Where no list exists, only Home's owner decides. This is control
+ *   service's `mayDecideAtClass`, the rule the job adapter decides by again, for the same
+ *   person, before the job that carries the act out starts.
  *
  * A refusal answers 403 `{reason: "decider", needs: <class>}` before anything is
  * recorded or started.
  */
-import { memberMayDecide } from "@crewhaus/control-contract";
+import { homeRootOf, mayDecideAtClass } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
-import { isOwnerCaller } from "../access";
 import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
 import type { V1Context } from "./context";
 import { actorOf } from "./decisions";
@@ -33,16 +34,17 @@ export function mayDecideOverV1(
 ): boolean {
   const via = ctx.access.caller.via;
   if (via === "service" || via === "scoped") return false;
-  const who = ctx.deps.control.decisions.principalOf(actorOf(ctx), dir);
-  if (who.service === true || who.principal === undefined) return false;
-  const read = ctx.deps.control.approvers(dir);
-  if (read.state === "present") {
-    return memberMayDecide(read.projection, who.principal, requiredClass, ctx.deps.now());
-  }
-  if (read.state === "absent") {
-    return isOwnerCaller(ctx.access.caller, ctx.deps.home.signIn.snapshot());
-  }
-  return false;
+  return mayDecideAtClass({
+    read: ctx.deps.control.approvers(dir),
+    who: ctx.deps.control.decisions.principalOf(actorOf(ctx), dir),
+    requiredClass,
+    now: ctx.deps.now(),
+    homeRoot: homeRootOf(ctx.deps.hangarRoot),
+    homeOwner: () => {
+      const read = ctx.deps.home.signIn.snapshot();
+      return read.state === "present" ? read.snapshot.owner : undefined;
+    },
+  });
 }
 
 /**

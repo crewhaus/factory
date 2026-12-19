@@ -29,8 +29,14 @@ export type TwinHome = {
   stop(): Promise<void>;
 };
 
-export function bootTwinHome(now: () => number): TwinHome {
-  const scratch = mkdtempSync(join(tmpdir(), "cli-twins-home-"));
+/**
+ * Boot Home at `scratch` (a new temporary directory by default): its Hangar root at
+ * `hangar`, the registry at `registry` and `HOME` at `scratch` itself, so a test that
+ * already wrote those can boot Home over them. Only a directory it made is removed.
+ */
+export function bootTwinHome(now: () => number, at?: string): TwinHome {
+  const owned = at === undefined;
+  const scratch = at ?? mkdtempSync(join(tmpdir(), "cli-twins-home-"));
   const root = join(scratch, "hangar");
   const registryRoot = join(scratch, "registry");
   const harnessesRoot = join(scratch, "harnesses");
@@ -99,7 +105,7 @@ export function bootTwinHome(now: () => number): TwinHome {
     },
     stop: async () => {
       await server.stop();
-      rmSync(scratch, { recursive: true, force: true });
+      if (owned) rmSync(scratch, { recursive: true, force: true });
     },
   };
 }

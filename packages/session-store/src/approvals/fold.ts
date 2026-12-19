@@ -332,11 +332,16 @@ export function parseSupersedeClaim(
 }
 
 /**
- * Whether a record's supersede withdrew it (its run was cancelled, or the person it was
- * about was erased), rather than replaced it: nothing is asked in its place.
+ * Whether a record's supersede withdrew it (its run was cancelled, the person it was
+ * about was erased, or the grant its conversation used was revoked), rather than replaced
+ * it: nothing is asked in its place.
  */
 export function wasWithdrawn(record: Pick<PendingApproval, "supersededReason">): boolean {
-  return record.supersededReason === "run-cancelled" || record.supersededReason === "people-erased";
+  return (
+    record.supersededReason === "run-cancelled" ||
+    record.supersededReason === "people-erased" ||
+    record.supersededReason === "people-grant-revoked"
+  );
 }
 
 /** A consume claim's record, or why it is not one. */

@@ -44,6 +44,8 @@ export type CompileDraftOptions = {
   readonly readme?: boolean;
   /** Pins the date the model-sunset checks read (`YYYY-MM-DD`). */
   readonly today?: string;
+  /** The path the spec was read from, when it was read from a file (`LowerOptions.specFile`). */
+  readonly specFile?: string;
 };
 
 export type CompileDraftResult = {
@@ -74,7 +76,10 @@ export async function compileDraft(
     // As `crewhaus compile --emit-as cf-worker` builds it: lowered with its
     // warnings, then the Worker emitters behind the edge gates.
     const spec = parseSpec(yamlText);
-    const lowered = lowerWithWarnings(spec, opts.today !== undefined ? { today: opts.today } : {});
+    const lowered = lowerWithWarnings(spec, {
+      ...(opts.today !== undefined ? { today: opts.today } : {}),
+      ...(opts.specFile !== undefined ? { specFile: opts.specFile } : {}),
+    });
     const emitted = emitCfWorkerBundle(
       spec,
       lowered.ir,
@@ -86,6 +91,7 @@ export async function compileDraft(
     const result = compile(yamlText, {
       ...(opts.readme !== undefined ? { readme: opts.readme } : {}),
       ...(opts.today !== undefined ? { today: opts.today } : {}),
+      ...(opts.specFile !== undefined ? { specFile: opts.specFile } : {}),
     });
     files = result.files;
     warnings = result.warnings;

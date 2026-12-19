@@ -33,6 +33,15 @@ import { Buffer } from "node:buffer";
 import { type Socket, connect as netConnect } from "node:net";
 import { type TLSSocket, connect as tlsConnect } from "node:tls";
 import { dotStuff } from "./lib/mime";
+
+export {
+  type ComposeInput,
+  type ComposeResult,
+  type Mailbox,
+  composeMessage,
+  isValidAddress,
+} from "./lib/mime";
+export { assertNotSsrf } from "./net";
 import { expandIpv6, normalizeIpv4 } from "./net";
 
 /**

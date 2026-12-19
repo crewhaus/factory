@@ -89,6 +89,18 @@ export const HOME_JOB_OWNER_ENV = "CREWHAUS_HOME_JOB_OWNER";
 export const OWNER_DECIDED_PERMISSION = "h.spec.edit.security";
 
 /**
+ * Set beside {@link HOME_JOB_ENV} on every command Home runs as a job: `"maintainer"` or
+ * `"owner"` only for a job that carries that class (the class its submit required of the
+ * person who asked) and whose start Home allowed after deciding that class again for them;
+ * `""` for every other job. A command Home runs acts at a class only when this value is
+ * that class, or `"owner"`, which holds both.
+ */
+export const HOME_JOB_DECIDER_ENV = "CREWHAUS_HOME_JOB_DECIDER";
+
+/** The classes a job can carry for the person who asked. */
+export type HomeJobDecider = "maintainer" | "owner";
+
+/**
  * The job that archives a whole harness for its owner: `crewhaus state backup --out <path>`.
  * It is not one of {@link JOB_KINDS}, so the job route that names a kind never starts it;
  * only the export operation does, with a path it chose itself.
@@ -204,6 +216,7 @@ export const LEASE_REF_ENV = "CREWHAUS_LEASE_REF";
 export const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   HOME_JOB_ENV,
   HOME_JOB_OWNER_ENV,
+  HOME_JOB_DECIDER_ENV,
   "CREWHAUS_AGENT_TOOL",
   LEASE_REF_ENV,
   "CREWHAUS_INTAKE_PAUSE_IGNORED",
@@ -226,16 +239,21 @@ export function isReservedEnvName(
  * The names Home sets on every command it runs for a job, laid over everything else in
  * the job's environment: {@link HOME_JOB_ENV} is `"1"`; {@link HOME_JOB_OWNER_ENV} is `"1"`
  * only for a job that carries {@link OWNER_DECIDED_PERMISSION} and `""` for every other
- * job; {@link LEASE_REF_ENV} is the lease the job holds, or `""` when it holds none. Each
- * name is always present, so a command never takes it from an env file.
+ * job; {@link HOME_JOB_DECIDER_ENV} is the class the job carries, `"maintainer"` or
+ * `"owner"`, and `""` for a job that carries none; {@link LEASE_REF_ENV} is the lease the
+ * job holds, or `""` when it holds none. Each name is always present, so a command never
+ * takes it from an env file. Only a job whose start Home allowed reaches a command, so the
+ * class it carries is one Home decided again for the person who asked.
  */
 export function homeJobEnv(
-  job: { readonly needs?: readonly string[] },
+  job: { readonly needs?: readonly string[]; readonly decider?: string },
   leaseRef: string | undefined,
 ): Record<string, string> {
   return {
     [HOME_JOB_ENV]: "1",
     [HOME_JOB_OWNER_ENV]: job.needs?.includes(OWNER_DECIDED_PERMISSION) === true ? "1" : "",
+    [HOME_JOB_DECIDER_ENV]:
+      job.decider === "maintainer" || job.decider === "owner" ? job.decider : "",
     [LEASE_REF_ENV]: leaseRef ?? "",
   };
 }

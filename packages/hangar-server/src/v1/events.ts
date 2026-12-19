@@ -65,6 +65,7 @@ import {
   sourcePathOf,
 } from "@crewhaus/control-records";
 import type { RequestAccess } from "../access";
+import { executionMarksOf } from "../people-marks";
 import { reachableSessionRoot } from "../sessions";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -705,15 +706,21 @@ async function executionStream(
   const sealer = await sealerOf(ctx, runStreamAad(harness, execution));
   const cursor = resumeSealed(ctx, sealer);
   const encodeVector = sealedOf(sealer);
-  // The marks of the canonical run whose rows name this execution, read once per batch:
-  // its lines are that run's, and carry its sensitivity (`people` when it cannot be read).
-  let marked: EventSensitivity | undefined;
-  const markNow = (): EventSensitivity => {
-    marked ??= modelMarksOf(ctx.deps, harness, found.dir)(execution) ?? "people";
-    return marked;
+  // The runs' marks, read once per batch. The execution's own lines carry the most
+  // sensitive mark of every canonical run naming it; a trace line carries its own run's
+  // mark when it is that run's, as on that run's stream, and the execution's otherwise.
+  // A mark that cannot be read is `people`.
+  let marks: ReturnType<typeof executionMarksOf> | undefined;
+  const marksNow = () => {
+    marks ??= executionMarksOf(ctx.deps, harness, found.dir, execution);
+    return marks;
   };
-  const sent = (fields: EnvelopeFields | undefined, access: RequestAccess) => {
-    const out = raised(fields, markNow());
+  const sent = (
+    fields: EnvelopeFields | undefined,
+    by: EventSensitivity,
+    access: RequestAccess,
+  ) => {
+    const out = raised(fields, by);
     return out === undefined || hiddenBy(view, out.sensitivity, access, harness) ? undefined : out;
   };
   const sources: LineSource[] = [
@@ -722,13 +729,14 @@ async function executionStream(
       source: supervisorLedgerOf(found.dir),
       eventOf: (record, access) =>
         record["runId"] === execution
-          ? sent(executionLineEvent(record, harness), access)
+          ? sent(executionLineEvent(record, harness), marksNow().own, access)
           : undefined,
     },
     {
       name: "trace",
       source: traceSource(found.dir, execution),
-      eventOf: (record, access) => sent(traceLineEvent(record, harness, execution), access),
+      eventOf: (record, access) =>
+        sent(traceLineEvent(record, harness, execution), marksNow().trace(record), access),
     },
   ];
   const reader = vectorReader(sources, cursor, {
@@ -744,7 +752,7 @@ async function executionStream(
   // retention removed) ends its stream once its trace is read, wherever it resumed.
   let ended = found.rows.some(executionLineEnds) || (found.pruned && found.rows.length === 0);
   const plan = planOf(ctx, start, (access) => {
-    marked = undefined;
+    marks = undefined;
     const batch = reader.read(access, (item) => {
       if (item.source === "rows" && item.record["runId"] === execution) {
         if (executionLineEnds(item.record)) ended = true;

@@ -7,7 +7,7 @@ import { PERMISSIONS, mintId } from "@crewhaus/control-contract";
 import type { IndexRow } from "@crewhaus/people/vault";
 import { NOT_FOUND } from "./admin";
 import { PERSON_PERMISSIONS, authorizePerson, authorizeSpace, peopleDomainChecker } from "./policy";
-import { fixture, ok, removeTempDirs } from "./test-helpers";
+import { fixture, ok, removeTempDirs, snapshot } from "./test-helpers";
 
 afterAll(removeTempDirs);
 
@@ -43,19 +43,21 @@ describe("authorizePerson", () => {
 
   test("a custodian holds all but what the basis withholds", () => {
     const contract = row({ custodian: KEEPER, basisKind: "contract" });
-    expect(allowed(contract, KEEPER)).toEqual(
-      PERSON_PERMISSIONS.filter((p) => p !== "people.export"),
+    const kept = PERSON_PERMISSIONS.filter(
+      (p) => p !== "people.export" && p !== "people.grant.manage",
     );
+    expect(allowed(contract, KEEPER)).toEqual(kept);
     expect(authorizePerson(contract, KEEPER, "people.export")).toEqual({ allow: false });
-    expect(allowed(row({ custodian: KEEPER, basisKind: "consent" }), KEEPER)).not.toContain(
-      "people.export",
-    );
+    expect(authorizePerson(contract, KEEPER, "people.grant.manage")).toEqual({ allow: false });
+    expect(allowed(row({ custodian: KEEPER, basisKind: "consent" }), KEEPER)).toEqual(kept);
     expect(allowed(row({ custodian: KEEPER, basisKind: "custodian" }), KEEPER)).toEqual([
       ...PERSON_PERMISSIONS,
     ]);
-    // A row whose basis it cannot name withholds export and erasure.
+    // A row whose basis it cannot name withholds export, grant management and erasure.
     expect(allowed(row({ custodian: KEEPER }), KEEPER)).toEqual(
-      PERSON_PERMISSIONS.filter((p) => p !== "people.export" && p !== "people.erase"),
+      PERSON_PERMISSIONS.filter(
+        (p) => p !== "people.export" && p !== "people.erase" && p !== "people.grant.manage",
+      ),
     );
   });
 
@@ -177,4 +179,34 @@ describe("the people permission domain", () => {
       }).allow,
     ).toBe(false);
   });
+});
+
+describe("a custodian by consent or contract manages no grant", () => {
+  for (const basis of ["consent", "contract"] as const) {
+    test(`${basis}: a viewer patch and a grant answer not found, and nothing is written`, async () => {
+      const f = await fixture();
+      const psn = ok(
+        await f.admin.createPerson({
+          kind: "personal",
+          label: "Dana",
+          describes: "someone-else",
+          basis,
+        }),
+      ).person;
+      const before = snapshot([f.vaultRoot]);
+      expect(await f.admin.updatePerson(psn, { viewers: [VIEWER] }, 1)).toEqual(NOT_FOUND);
+      expect(await f.admin.updatePerson(psn, { removeViewers: [VIEWER] }, 1)).toEqual(NOT_FOUND);
+      expect(
+        await f.admin.createGrant(psn, {
+          harness: "hrn_00000000000000d1",
+          slot: "asker",
+          purposes: ["communication"],
+          processing: { mode: "this-computer" },
+        }),
+      ).toEqual(NOT_FOUND);
+      expect(snapshot([f.vaultRoot])).toEqual(before);
+      // An ordinary edit still works for them.
+      ok(await f.admin.updatePerson(psn, { offLimits: ["family"] }, 1));
+    });
+  }
 });

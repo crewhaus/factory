@@ -168,7 +168,10 @@ import {
   DATA_LINEAGE_CAP,
   type RunContext,
   createRunContext,
+  currentLocality,
+  fenceCovers,
   mintRunId,
+  runWithScope,
   tagContent,
 } from "@crewhaus/run-context";
 import {
@@ -269,6 +272,7 @@ import {
   attachWatchmeCapture,
 } from "./observability";
 import { placeRecordingCanonicalizer, workspaceRootSpellings } from "./path-canonical";
+import { type PeopleSeam, createPeopleTurns } from "./people-seam";
 import {
   type PreRouteArm,
   type PreRouteClassifierVerdict,
@@ -313,6 +317,7 @@ import {
   seedSourceFrom,
   seedSourcesOf,
 } from "./run-records";
+import { redactSplitInjections } from "./split-injections";
 export {
   CONTEXT_FINGERPRINT_LABEL,
   INTAKE_PAUSE_IGNORED_ENV,
@@ -2445,6 +2450,13 @@ export type RunChatLoopOptions = {
     readonly refreshEvery?: number;
   };
   /**
+   * A person's profile notes, in a conversation the person let this harness use
+   * them in (`./people-seam`). Omitted → no people block, and the request is
+   * byte-identical. Kept as an injected seam so runtime-core imports neither
+   * people package. Sub-agents get no people field.
+   */
+  people?: PeopleSeam;
+  /**
    * Loop contract 0.4 (Batch E, G19) — the active-context curation pre-pass
    * (spec `compaction.curate`, lowered from `IrCompaction`; presence GATES the
    * pass). Once the pre-turn compaction ladder decides the context is already
@@ -4166,6 +4178,13 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     const specDir = opts.specDir;
     return runSpecDirScope.run(specDir, () => runChatLoop(opts));
   }
+  // A conversation that uses profile notes runs inside its grant's locality fence
+  // (inside any fence already around it, never wider), so every model this loop and
+  // the loops it starts resolve is held to it.
+  if (opts.people !== undefined && !fenceCovers(currentLocality(), opts.people.fence)) {
+    const fence = opts.people.fence;
+    return runWithScope({ locality: fence }, () => runChatLoop(opts));
+  }
   // Each invocation records how it ended for its run's rows (`./run-ledger`), once
   // the operator record admits it (`./admission`).
   if (!hasRunRows(opts)) {
@@ -5563,7 +5582,9 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     opts,
     harnessRoot: opts.settingsDir,
     persistSession,
+    ...(opts.people?.subjectRef !== undefined ? { seamRef: opts.people.subjectRef } : {}),
   });
+  const peopleTurns = opts.people !== undefined ? createPeopleTurns(opts.people) : undefined;
   openRunRows({
     runContext,
     opts,
@@ -8094,6 +8115,9 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
         // below are byte-for-byte unchanged.
         ...(opts.egressMatcher !== undefined ? { matcher: opts.egressMatcher } : {}),
       });
+      // A person's profile notes leave only as their own grant says: no
+      // approval turns a block that found them into a warn.
+      const carriesPeople = classified.originsFound.includes("people");
       // An ordinary call, whose verdict is `pass` or `warn`, reads no approval.
       if (classified.verdict === "block" && heldGrant === undefined) {
         await holdRuleAllowedGrant();
@@ -8103,7 +8127,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       // records name the approval. A live approval, and every other call in the
       // run, keep the policy's verdict.
       const approvedOver =
-        classified.verdict === "block" && heldGrant !== undefined
+        classified.verdict === "block" && heldGrant !== undefined && !carriesPeople
           ? heldGrant.approvalId
           : undefined;
       egressReliedOnGrant = approvedOver !== undefined;
@@ -10028,6 +10052,26 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
             // judge side-calls build their own requests) carries the plan's
             // resolved thinking fields, and the token ceiling is the
             // thinking-aware `effectiveMaxTokens` — per candidate now.
+            // The people block: rebuilt for every model call, after the volatile
+            // recalled block and before the continuity tail, with no cache marker.
+            // `[]` with no seam, so the request is byte-identical.
+            const peopleBlocks =
+              peopleTurns !== undefined
+                ? await peopleTurns({
+                    rc: runContext,
+                    sessionId,
+                    runId: runContext.runId,
+                    // The run ledger the run's rows go to: its sensitivity mark goes there too.
+                    ...(persistSession &&
+                    opts.runLedgerDir !== null &&
+                    process.env["CREWHAUS_RUN_LEDGER"] !== "0"
+                      ? { harnessDir: ledgerRoot(opts, opts.settingsDir) }
+                      : {}),
+                    logEvent: (kind, payload) => logEvent(kind, payload),
+                    publish: (event) =>
+                      bus.publish({ ...bus.envelope(), kind: "people_context", ...event }),
+                  })
+                : [];
             const req: ProviderRequest = {
               model: reqWireModelId,
               system: [
@@ -10042,6 +10086,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
                 // per-turn in per-turn recall mode, NO cache marker, sits in
                 // the mutable tail so a swap never busts the frozen prefix.
                 ...volatileRecallBlocks.map((b) => ({ type: "text" as const, text: b.text })),
+                ...peopleBlocks,
                 ...continuityTail.map((b) => ({ type: "text" as const, text: b.text })),
                 // 0.6.0 §7.4 — the `<guide>` block: volatile like the tail it
                 // follows (after the cache marker, so a per-turn guide re-writes
@@ -10090,6 +10135,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
             const assembledReq = manifestRecorder.assembled(req, {
               frozen: systemBlockKinds,
               volatileRecall: volatileRecallBlocks.length,
+              ...(peopleBlocks.length > 0 ? { people: peopleBlocks.length } : {}),
               tail: tailRegions(continuityTail, lastTail?.refs),
               guide: guideBlocks.length,
               overlay: plan.overlayBlock !== undefined,
@@ -13649,60 +13695,6 @@ async function renderRecalledMemory(
     text: `<recalled_memory>\nRelevant facts remembered from earlier sessions:\n${body}\n</recalled_memory>`,
     outcomes,
   };
-}
-
-/**
- * Pillar 3 — an injection split across recalled lines. Each of `lines` passed
- * classification on its own, but an attacker who can plant two memories that
- * recall side by side can split one phrase between them ("… ignore previous" /
- * "instructions and …"): each half classifies clean, and the model still reads
- * one sentence. So the lines are also classified joined with "\n" at
- * TrustOrigin `"memory"`. The raw join, not the rendered block, because the
- * block's `- ` bullets break the detector's phrase rules without breaking the
- * sentence for the model. When the join is malicious, each adjacent pair is
- * classified and both lines of a malicious pair are redacted. When no pair
- * reproduces the verdict, or the lines left still join malicious (a split over
- * three lines, or weak hits that only add up across the block), every line is
- * redacted: fail closed. Returns, for each line to redact by index into
- * `lines`, the redaction notice and the rules behind it; a classifier rejection
- * propagates.
- */
-async function redactSplitInjections(
-  lines: readonly string[],
-  runContext: RunContext,
-): Promise<Map<number, { readonly notice: string; readonly rules: string[] }>> {
-  const redacted = new Map<number, { readonly notice: string; readonly rules: string[] }>();
-  if (lines.length < 2) return redacted;
-  const joined = await classifyBoundary(lines.join("\n"), { origin: "memory" });
-  if (joined.action !== "redact") return redacted;
-  for (let i = 0; i + 1 < lines.length; i++) {
-    const pair = await classifyBoundary(`${lines[i]}\n${lines[i + 1]}`, { origin: "memory" });
-    if (pair.action !== "redact") continue;
-    const rules = [...new Set(pair.verdict.hits.map((h) => h.rule))];
-    runContext.logger.warn("recalled memory lines redacted (prompt injection split across lines)", {
-      rules,
-    });
-    redacted.set(i, { notice: pair.redacted ?? "", rules });
-    redacted.set(i + 1, { notice: pair.redacted ?? "", rules });
-  }
-  const left = lines.filter((_, i) => !redacted.has(i));
-  const residual =
-    redacted.size === 0
-      ? joined
-      : left.length > 1
-        ? await classifyBoundary(left.join("\n"), { origin: "memory" })
-        : undefined;
-  if (residual?.action === "redact") {
-    const rules = [...new Set(residual.verdict.hits.map((h) => h.rule))];
-    runContext.logger.warn(
-      "recalled memory lines redacted (prompt injection across lines not localized to a pair)",
-      { rules },
-    );
-    for (let i = 0; i < lines.length; i++) {
-      if (!redacted.has(i)) redacted.set(i, { notice: residual.redacted ?? "", rules });
-    }
-  }
-  return redacted;
 }
 
 /**

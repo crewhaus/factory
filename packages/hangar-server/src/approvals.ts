@@ -63,6 +63,10 @@ export type ApprovalRow = {
   readonly surface: string;
   readonly createdAt: string;
   readonly status: "pending" | "granted" | "granted-always" | "denied" | "consumed" | "superseded";
+  /**
+   * Who decided, as Home shows it: the person's display name while a live grant covering this
+   * harness is theirs, else "a person"; `null` while it waits and when no person decided it.
+   */
   readonly decidedBy: string | null;
   readonly decidedAt: string | null;
   /** The grant was recorded with a standing rule: a narrow, expiring `alwaysAllow`
@@ -130,7 +134,39 @@ export type ApprovalHarness = {
   readonly id: string;
   readonly dir: string;
   readonly specName: string;
+  /** The harness's groups, which a name is scoped to with its id. */
+  readonly groups?: readonly string[];
 };
+
+/** The scoped display name of a principal on a harness, or `undefined` where Home shows none. */
+export type ApprovalLabelOf = (
+  principal: unknown,
+  harness: { readonly id: string; readonly groups: readonly string[] },
+) => string | undefined;
+
+/** The words a person's decision is shown with when Home names no one for it. */
+export const UNNAMED_DECIDER = "a person";
+
+/**
+ * Who decided a row, as the inbox shows it: the scoped name of the person who decided, or
+ * "a person" when Home names no one for them on this harness. `null` while it waits, and for
+ * a request an agreement or a delegated rule decided, since no person did. The free text a
+ * record keeps for who decided is never shown.
+ */
+export function decidedByLabel(
+  a: PendingApproval,
+  harness: { readonly id: string; readonly groups: readonly string[] },
+  labelOf: ApprovalLabelOf | undefined,
+): string | null {
+  if (a.decision !== "grant" && a.decision !== "deny") return null;
+  const resolvedBy: unknown = (a as { readonly resolvedBy?: unknown }).resolvedBy;
+  if (resolvedBy === "policy" || resolvedBy === "delegation") return null;
+  const stored = typeof a.decidedBy === "string" ? a.decidedBy.trim() : undefined;
+  const named =
+    labelOf?.(a.decidedByPrincipal, harness) ??
+    (stored !== undefined && /^prn_/.test(stored) ? labelOf?.(stored, harness) : undefined);
+  return named ?? UNNAMED_DECIDER;
+}
 
 /** Fold every registered harness's approvals into one inbox, newest first. */
 export function approvalsInbox(
@@ -139,6 +175,8 @@ export function approvalsInbox(
     readonly includeSettled?: boolean;
     /** Whether the reader may read this harness's content; the tool input is withheld otherwise. */
     readonly showsContent?: (harnessId: string) => boolean;
+    /** Who decided, by name, scoped to the harness; absent, every person reads "a person". */
+    readonly labelOf?: ApprovalLabelOf;
   } = {},
 ): ApprovalsView {
   const rows: ApprovalRow[] = [];
@@ -169,7 +207,11 @@ export function approvalsInbox(
         surface: a.surface,
         createdAt: a.createdAt,
         status,
-        decidedBy: a.decidedBy ?? null,
+        decidedBy: decidedByLabel(
+          a,
+          { id: harness.id, groups: harness.groups ?? [] },
+          opts.labelOf,
+        ),
         decidedAt: a.decidedAt ?? null,
         ...(a.always === true ? { always: true } : {}),
         runId: a.runId,

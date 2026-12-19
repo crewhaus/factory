@@ -36,10 +36,12 @@
     { "path": "../runtime-core" },
     { "path": "../quality-service" },
     { "path": "../run-inspect" },
+    { "path": "../secrets-manager" },
     { "path": "../service-fakes" },
     { "path": "../spec" },
     { "path": "../spec-changelog" },
     { "path": "../spec-patch" },
+    { "path": "../tool-notify" },
     { "path": "../tool-project" },
     { "path": "../tool-safety" },
     { "path": "../tool-work" }

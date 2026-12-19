@@ -60,6 +60,7 @@ export type {
   Span,
   SubAgentEndEvent,
   SubAgentStartEvent,
+  PeopleContextEvent,
   Subscriber,
   TestVerdictEvent,
   ToolCallEndEvent,

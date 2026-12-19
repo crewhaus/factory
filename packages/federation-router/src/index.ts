@@ -27,7 +27,7 @@
  *     produces a clear failure message in the agent transcript.
  */
 import { classifyBoundary } from "@crewhaus/boundary-classifier";
-import { CrewhausError } from "@crewhaus/errors";
+import { CrewhausError, LocalityRefusedError } from "@crewhaus/errors";
 import { type Discovery, createDiscovery } from "@crewhaus/federation-discovery";
 import {
   type A2AMessage,
@@ -38,7 +38,13 @@ import {
   federationCall,
   textFromA2AMessage,
 } from "@crewhaus/federation-protocol";
-import { type RunContext, tagContent } from "@crewhaus/run-context";
+import {
+  type RunContext,
+  currentLocality,
+  fenceRefusal,
+  hostOfUrl,
+  tagContent,
+} from "@crewhaus/run-context";
 import { mentionsUnreachablePeer } from "./unreachable-peer";
 
 export class FederationRouterError extends CrewhausError {
@@ -134,6 +140,19 @@ export function createFederationRouter(config: FederationRouterConfig): Federati
           throw new FederationRouterError(
             `pinned fingerprint mismatch for ${args.to.deployment}: discovery says ${peer.publicKeyFingerprint}, local pin is ${config.credentials.pinnedFingerprint}`,
           );
+        }
+        // A conversation limited to approved hosts sends the peer nothing unless the
+        // endpoint discovery named (the one called) is on one of them.
+        const fence = currentLocality();
+        if (fence !== undefined) {
+          const host = hostOfUrl(peer.endpoint);
+          const refused = fenceRefusal(fence, {
+            provider: "federation",
+            ...(host !== undefined ? { host } : {}),
+          });
+          if (refused !== undefined) {
+            throw new LocalityRefusedError(`federation:${host ?? "unknown"}`, refused);
+          }
         }
         const envelope: FederationEnvelope = {
           version: FEDERATION_VERSION,

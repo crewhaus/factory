@@ -12,7 +12,10 @@
  *
  * Every writing sub-verb runs under a `quality.changes.*` command receipt in the
  * harness's own ledger and takes the harness's mutating lease; a refusal exits with the
- * core's exit band. Deciding is `crewhaus approvals grant|deny <dec_>`. Factored out of
+ * core's exit band. Deciding is `crewhaus approvals grant|deny <dec_>`. Inside a command
+ * Home runs as a job, a live check, an adoption and a rollback act only at the class Home
+ * decided for the person who asked (`CREWHAUS_HOME_JOB_DECIDER`), never as the local user
+ * the command runs as. Factored out of
  * the entry file `index.ts`; side-effect-free on import, each verb returns lines and an
  * exit code, and bad arguments throw plain `Error`s that `index.ts` routes through
  * `die()`.
@@ -37,6 +40,7 @@ import {
 import { type ControlService, currentLocalIdentity, outcomeOf } from "@crewhaus/control-service";
 import { parseRegistryRef } from "@crewhaus/dataset-ops/datasets";
 import { createFileBackedRegistry, latestVersion } from "@crewhaus/dataset-registry";
+import { HOME_JOB_DECIDER_ENV, HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import {
   type CheckPlan,
   adoptChange,
@@ -55,6 +59,7 @@ import {
   readChangeContent,
   readChanges,
   reconcileBaselineMoves,
+  requiredClassFor,
   rollbackChange,
   watchSignals,
   withdrawChange,
@@ -221,8 +226,28 @@ function sessionOf(options: ChangesCommandOptions): Session {
   };
 }
 
-/** Whether the local user may decide at `requiredClass` here, now. */
+/**
+ * Inside a command Home runs as a job, the class Home decided for the person who asked:
+ * `owner`, `maintainer`, or `none` for any other value of `CREWHAUS_HOME_JOB_DECIDER`.
+ * `undefined` outside a Home job.
+ */
+function homeJobClass(session: Session): "owner" | "maintainer" | "none" | undefined {
+  const job = session.env[HOME_JOB_ENV];
+  if (job === undefined || job === "") return undefined;
+  const decided = session.env[HOME_JOB_DECIDER_ENV];
+  return decided === "owner" || decided === "maintainer" ? decided : "none";
+}
+
+/**
+ * Whether the local user may decide at `requiredClass` here, now. Inside a Home job, only
+ * the class Home decided counts (`owner` holds both classes): no list and no local
+ * identity is read there.
+ */
 function localMayDecide(session: Session, requiredClass: "maintainer" | "owner"): boolean {
+  const decided = homeJobClass(session);
+  if (decided !== undefined) {
+    return decided === "owner" || (decided === "maintainer" && requiredClass === "maintainer");
+  }
   const read = readApproverProjection(session.harnessDir);
   if (read.state === "absent") return true;
   if (read.state !== "present") return false;
@@ -242,6 +267,33 @@ function agentToolRefusal(session: Session, what: string): ChangesCommandResult 
     lines: [`This command was started by an agent's tool; a person ${what}.`],
     exitCode: EXIT_FOR_ERROR.forbidden,
   };
+}
+
+/**
+ * Inside a Home job, an act at a class Home did not decide for the person who asked is
+ * refused before the lease, the receipt or any write. Outside a Home job: nothing here.
+ */
+function homeJobRefusal(
+  session: Session,
+  classOf: () => "maintainer" | "owner",
+  what: string,
+): ChangesCommandResult | undefined {
+  if (homeJobClass(session) === undefined) return undefined;
+  const requiredClass = classOf();
+  if (localMayDecide(session, requiredClass)) return undefined;
+  const who = requiredClass === "owner" ? "the owner" : "a maintainer or the owner";
+  return {
+    lines: [
+      `This command was run by Home for someone it did not decide is ${who} of this harness; ${who} ${what}.`,
+    ],
+    exitCode: EXIT_FOR_ERROR.forbidden,
+  };
+}
+
+/** The class an act on this change needs: the change's own, or a maintainer's when it is unknown here. */
+function classOfChange(session: Session, chg: string): "maintainer" | "owner" {
+  const row = readChange(session.harnessDir, chg);
+  return row !== undefined ? requiredClassFor(row.touches) : "maintainer";
 }
 
 /**
@@ -555,7 +607,9 @@ async function checkVerb(session: Session, argv: readonly string[]): Promise<Cha
   const chg = changeId("check", args);
   const live = args.booleans.has("live");
   if (live) {
-    const refused = agentToolRefusal(session, "confirms a live check");
+    const refused =
+      agentToolRefusal(session, "confirms a live check") ??
+      homeJobRefusal(session, () => "maintainer", "confirms a live check");
     if (refused !== undefined) return refused;
   }
   const row = readChange(session.harnessDir, chg);
@@ -696,7 +750,9 @@ async function adoptVerb(session: Session, argv: readonly string[]): Promise<Cha
   const args = parseArgs("adopt", argv, CLI_FAMILY.sub.adopt.flags);
   const chg = changeId("adopt", args);
   const expect = requireValue("adopt", args, "expect");
-  const refused = agentToolRefusal(session, "adopts a change");
+  const refused =
+    agentToolRefusal(session, "adopts a change") ??
+    homeJobRefusal(session, () => classOfChange(session, chg), "adopts this change");
   if (refused !== undefined) return refused;
   const hoursFlag = args.values.get("watch-hours");
   const watchHours = hoursFlag === undefined ? undefined : Number(hoursFlag);
@@ -807,7 +863,9 @@ async function rollbackVerb(
   const args = parseArgs("rollback", argv, CLI_FAMILY.sub.rollback.flags);
   const chg = changeId("rollback", args);
   const expect = requireValue("rollback", args, "expect");
-  const refused = agentToolRefusal(session, "rolls back a change");
+  const refused =
+    agentToolRefusal(session, "rolls back a change") ??
+    homeJobRefusal(session, () => classOfChange(session, chg), "rolls this change back");
   if (refused !== undefined) return refused;
   await holdCliMutatingLease(session.harnessDir, "changes rollback", { env: session.env });
   await observe(session);
