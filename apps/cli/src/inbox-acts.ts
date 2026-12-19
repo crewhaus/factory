@@ -47,6 +47,7 @@ import {
 } from "@crewhaus/control-contract";
 import { type ControlService, type DecisionActor, outcomeOf } from "@crewhaus/control-service";
 import { adjudicateReviewEntry } from "@crewhaus/feedback-distill/adjudicate";
+import { preferSideFromHere } from "@crewhaus/hangar-server/knowledge-conflicts";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { containedSessionRoot } from "@crewhaus/session-store";
 import { type GraphResumeDeps, startGraphResume } from "./graph-resume";
@@ -214,7 +215,10 @@ function planOf(ask: ActAsk, request: ActRequest, deps: ActDeps): ActPlan {
   }
 }
 
-/** What this terminal lends an act: its own review writer, and a graph run's build. */
+/**
+ * What this terminal lends an act: its own review writer, a graph run's build, and the
+ * writer that keeps one of two things a harness knows.
+ */
 function depsOf(context: ActContext, harness: ActHarness): ActDeps {
   return {
     decisions: context.control.decisions,
@@ -259,6 +263,12 @@ function depsOf(context: ActContext, harness: ActHarness): ActDeps {
             ...(answer.verb !== undefined ? { verb: answer.verb } : {}),
           };
     },
+    preferSource: (request) =>
+      preferSideFromHere(request, {
+        harness: { id: harness.id, dir: harness.dir },
+        hangarRoot: context.hangarRoot,
+        now: context.now,
+      }),
   };
 }
 
@@ -314,7 +324,10 @@ export async function actIn(
       const answer = await planned.run(receipt.id);
       return {
         settle: answer.ok
-          ? { state: "succeeded" as const }
+          ? {
+              state: "succeeded" as const,
+              ...(answer.effects !== undefined ? { effects: answer.effects } : {}),
+            }
           : { state: "rejected" as const, outcome: outcomeOf(answer.code) },
         value: answer,
       };

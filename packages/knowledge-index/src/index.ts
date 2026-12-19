@@ -18,6 +18,23 @@ export {
 export { NOT_PERSONAL } from "./adapters/facts";
 export { type ParsedLesson, lessonIdOf, parseLessons } from "./adapters/sources";
 export {
+  CONFLICTS_MAX,
+  type Conflict,
+  type ConflictKind,
+  type ConflictOptions,
+  type ConflictSide,
+  type ConflictSource,
+  type ConflictText,
+  type FoundConflict,
+  type Statement,
+  conflictKeyOf,
+  conflictMarks,
+  conflictText,
+  factsSaying,
+  findConflicts,
+  readConflicts,
+} from "./conflicts";
+export {
   type CoverageNote,
   HarnessRead,
   type HarnessReadOptions,

@@ -164,6 +164,23 @@ export {
   parseAuthoritySnapshot,
   readAuthoritySnapshot,
 } from "./authority-snapshot";
+export {
+  CONFLICT_WRITE_PERMISSION,
+  knowledgeConflictItems,
+  registerConflictProducers,
+} from "./conflict-producers";
+export {
+  CONFLICT_ENTRIES_MAX,
+  CONFLICT_SNAPSHOT_MAX_BYTES,
+  CONFLICT_SNAPSHOT_NAME,
+  type ConflictSideFact,
+  type ConflictSnapshot,
+  type KnowledgeConflictFact,
+  conflictSnapshotRecord,
+  conflictSnapshotRel,
+  parseConflictSnapshot,
+  readConflictSnapshot,
+} from "./conflict-snapshot";
 
 // The agreement's producers are part of every inbox this package folds.
 import { registerAuthorityProducers as registerAuthority } from "./authority-producers";
@@ -171,3 +188,6 @@ registerAuthority();
 // So is what an owner's merge rule did.
 import { registerDelegationProducers as registerDelegation } from "./delegation-producers";
 registerDelegation();
+// And what a harness knows that disagrees with itself.
+import { registerConflictProducers as registerConflicts } from "./conflict-producers";
+registerConflicts();

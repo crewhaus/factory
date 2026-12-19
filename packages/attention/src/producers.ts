@@ -32,6 +32,7 @@ import {
   attentionBandOf,
   attentionChoiceDoes,
   isId,
+  isPermission,
   isRef,
 } from "@crewhaus/control-contract";
 import { KEY_SHAPE_RE, attRefOf } from "./ids";
@@ -47,6 +48,8 @@ export type ProducedChoice = {
   /** A ready command is never served: give `twin`. */
   readonly cliTwin?: string | null;
   readonly nullReason?: string;
+  /** The permission it needs beyond the one to decide; one that is not a permission is left out. */
+  readonly permission?: string;
 };
 
 export type ProducedItem = {
@@ -105,9 +108,14 @@ function servedChoice(choice: ProducedChoice, floor: DecisionClass): AttentionCh
     choice.twin === undefined ? undefined : twinOf(choice.twin.template, choice.twin.params);
   // A class that is not one reads as the item's own, never lower.
   const needs = isClass(choice.needs) ? choice.needs : floor;
+  const base = {
+    id: choice.id,
+    needs,
+    ...(isPermission(choice.permission) ? { permission: choice.permission } : {}),
+  };
   return cliTwin !== undefined
-    ? { id: choice.id, needs, cliTwin }
-    : { id: choice.id, needs, cliTwin: null, nullReason: NO_COMMAND };
+    ? { ...base, cliTwin }
+    : { ...base, cliTwin: null, nullReason: NO_COMMAND };
 }
 
 const isClass = (value: unknown): value is DecisionClass =>

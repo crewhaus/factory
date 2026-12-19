@@ -23,6 +23,9 @@
  *   - from `./notifications`: Home's notification service, which
  *     `crewhaus notify status|test|digest` opens over the same records, with
  *     the same people and the same delivery ledger, as Home's tick does.
+ *   - from `./knowledge-conflicts`: what two things a harness knows say that disagree,
+ *     and the writer that keeps one of them, which `crewhaus inbox show|decide` uses over
+ *     the same stores as Home.
  * `daemon-cmd.ts` may not import the server at all. A namespace, default,
  * side-effect or dynamic import of the server is a violation wherever it is,
  * because none of them can be held to a list of names.
@@ -75,6 +78,9 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     "mineOf",
     "openLocalNotifications",
   ],
+  // Two things a harness knows that disagree: `crewhaus inbox` shows what each says and
+  // keeps the one a person chose, through the same code Home does.
+  "@crewhaus/hangar-server/knowledge-conflicts": ["conflictTextOf", "preferSideFromHere"],
 };
 
 /** Sources that may not import the server in any form. */
@@ -219,13 +225,15 @@ describe("what the CLI takes from @crewhaus/hangar-server", () => {
     expect(scanned.some((name) => name.endsWith(".test.ts"))).toBe(false);
   });
 
-  test("it finds exactly the six statements that may import the server", () => {
+  test("it finds exactly the eight statements that may import the server", () => {
     // Its own hit count: a grammar that silently stopped matching would
     // otherwise pass every test below by finding nothing.
     expect(hits.map((hit) => `${hit.file} ← ${hit.specifier}`).sort()).toEqual([
       "ci-scaffold.ts ← @crewhaus/hangar-server/scaffolded-workflows",
       "flywheel.ts ← @crewhaus/hangar-server/scaffolded-workflows",
       "hangar-cmd.ts ← @crewhaus/hangar-server",
+      "inbox-acts.ts ← @crewhaus/hangar-server/knowledge-conflicts",
+      "inbox-cmd.ts ← @crewhaus/hangar-server/knowledge-conflicts",
       "notify-cmd.ts ← @crewhaus/hangar-server",
       "notify-cmd.ts ← @crewhaus/hangar-server/notifications",
       "plugins-grant-cmd.ts ← @crewhaus/hangar-server/plugin-grants",

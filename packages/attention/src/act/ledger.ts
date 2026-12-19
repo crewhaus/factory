@@ -44,7 +44,7 @@ export type ActionLine = {
  * starts a new round with each ask that reuses its id, and its `since` (the oldest
  * evidence time) names the round. A problem item has no rounds.
  */
-function roundOf(item: Pick<AttentionItem, "band" | "since">): string | undefined {
+function roundOf(item: Pick<AttentionItem, "band" | "since" | "source">): string | undefined {
   return decidesItself(item) && typeof item.since === "string" ? item.since : undefined;
 }
 
@@ -61,7 +61,7 @@ const ATTEMPTS = 4;
 /** Append one line for an item, with the item's round when it has one; why it could not be. */
 export async function appendAction(
   dir: string,
-  item: Pick<AttentionItem, "ref" | "band" | "since">,
+  item: Pick<AttentionItem, "ref" | "band" | "since" | "source">,
   line: ActionLine,
 ): Promise<ActRefusal | undefined> {
   const ledger = attentionActionsLedger(dir);

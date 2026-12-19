@@ -82,6 +82,7 @@ import { liveSpecName, wikiAuthorityOf } from "../store-layout";
 import { wikiSourcesRequired } from "../wiki-ops";
 import type { V1BodyAnswer, V1Context, V1Handler } from "./context";
 import { V1Error, type V1ErrorInput } from "./errors";
+import { dropConflictsOf } from "./knowledge-conflict-sweep";
 import { indexedNow, knowledgePass } from "./knowledge-index-sweep";
 import {
   type KnowledgeAt,
@@ -127,7 +128,10 @@ export function moved(reason: string, message: string, current: unknown): V1Erro
 }
 
 /** What every write to one harness brings up to date, and what its receipt says of search. */
-export function indexEffectOf(ctx: V1Context, at: KnowledgeAt): Promise<ReceiptEffect> {
+export function indexEffectOf(
+  ctx: V1Context,
+  at: Pick<KnowledgeAt, "entry" | "dir">,
+): Promise<ReceiptEffect> {
   return indexedNow({
     hangarRoot: ctx.deps.hangarRoot,
     harness: { id: at.entry.id, dir: at.dir },
@@ -374,6 +378,10 @@ const mark: V1Handler = async (ctx) => {
             // The index goes first: if this stops halfway there is none, never one that
             // still holds the words.
             deleteShard(ctx.deps.hangarRoot, at.entry.id);
+            const raw = await place.itemIdOf(place.factId, false);
+            if (raw !== undefined) {
+              dropConflictsOf(ctx.deps.hangarRoot, at.entry.id, `${at.entry.id}/knowledge/${raw}`);
+            }
             if (!place.marked.includes(place.factId)) {
               await store.annotate(place.factId, { category: "person" });
             }

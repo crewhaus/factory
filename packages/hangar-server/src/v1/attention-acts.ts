@@ -10,7 +10,7 @@
  * move), each from a closed vocabulary, carrying the command's receipt and re-checked for
  * the permissions it needed when it starts.
  */
-import { idOfItem, readAdvisorSnapshot } from "@crewhaus/attention";
+import { CONFLICT_WRITE_PERMISSION, idOfItem, readAdvisorSnapshot } from "@crewhaus/attention";
 import {
   type ActAnswer,
   type ActDeps,
@@ -47,11 +47,13 @@ import { RUNS_RESUME_JOB_KIND, runsResumeArgv } from "@crewhaus/harness-supervis
 import { permissionMessage } from "../access";
 import { ADVISOR_JOB_ARGV, ADVISOR_JOB_PERMISSIONS } from "../advisor";
 import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
+import { preferSide } from "../knowledge-conflicts";
 import { adjudicateReview } from "../review";
 import type { V1Context, V1Handler } from "./context";
 import { type NamedOn, scopedNamer } from "./decided-by";
 import { actorOf } from "./decisions";
 import { V1Error } from "./errors";
+import { indexEffectOf } from "./knowledge-writes";
 import { entryOf, harnessOf, liveDirOr409 } from "./resolve";
 import { acceptedAnswer, replayedCommand, submitCommand } from "./submit";
 
@@ -113,11 +115,15 @@ function advisorJobOf(ctx: V1Context, entry: HangarHarnessEntry, itemId: string)
 
 /**
  * The permission a choice needs beyond deciding, when it does something more: promoting
- * deploys, acting on a finding runs its job, and approving or rejecting a paused run
- * resumes it (as `graphs.resume` does).
+ * deploys, acting on a finding runs its job, approving or rejecting a paused run resumes it
+ * (as `graphs.resume` does), and keeping one of two things a harness knows sets the other
+ * aside in its store.
  */
 function extraPermission(ctx: V1Context, found: Found, choice: string): string | undefined {
   if (choice === "promote") return "h.deploy";
+  if (found.item.kind === "source-conflict" && (choice === "prefer-a" || choice === "prefer-b")) {
+    return CONFLICT_WRITE_PERMISSION;
+  }
   if (found.item.source.kind === "checkpoint" && (choice === "approve" || choice === "reject")) {
     return "h.run.submit";
   }
@@ -284,6 +290,16 @@ function depsOf(ctx: V1Context, entry: HangarHarnessEntry): ActDeps {
       const move = moveArgv(subject);
       return queue(ctx, entry, { ...move, needs: ["h.deploy", "h.decision.resolve"] }, cmd);
     },
+    preferSource: async (request) => {
+      const done = await preferSide(request, {
+        harness: { id: entry.id, dir: request.dir },
+        now: ctx.deps.now,
+      });
+      const changed = done.ok && done.effects?.some((each) => each.status === "done");
+      if (!done.ok || changed !== true) return done;
+      const index = await indexEffectOf(ctx, { entry, dir: request.dir });
+      return { ...done, effects: [...(done.effects ?? []), index] };
+    },
   };
 }
 
@@ -295,9 +311,12 @@ function settlementOf(answer: ActAnswer) {
       value: answer,
     };
   }
-  return answer.job !== undefined
-    ? { value: answer }
-    : { settle: { state: "succeeded" as const }, value: answer };
+  if (answer.job !== undefined) return { value: answer };
+  const effects = answer.effects;
+  return {
+    settle: { state: "succeeded" as const, ...(effects !== undefined ? { effects } : {}) },
+    value: answer,
+  };
 }
 
 /** Whether this act settles a decision: a verdict on a request or a decision, or putting a request off. */

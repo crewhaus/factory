@@ -25,6 +25,7 @@ import { liveSpecName, wikiAuthorityOf } from "../store-layout";
 import type { HomeAreaRuntime } from "./areas";
 import type { RefResolver, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
+import { KNOWLEDGE_CONFLICTS_SWEEP } from "./knowledge-conflict-sweep";
 import { KNOWLEDGE_INDEX_SWEEP, THREDZ_NAMES_SWEEP } from "./knowledge-index-sweep";
 import {
   type KnowledgeAt,
@@ -264,7 +265,7 @@ export const KNOWLEDGE_HANDLERS: Readonly<Record<string, V1Handler>> = {
 /** The knowledge area's entry. */
 export const HOME_KNOWLEDGE: HomeAreaRuntime = {
   area: "knowledge",
-  sweeps: [KNOWLEDGE_INDEX_SWEEP, THREDZ_NAMES_SWEEP],
+  sweeps: [KNOWLEDGE_INDEX_SWEEP, THREDZ_NAMES_SWEEP, KNOWLEDGE_CONFLICTS_SWEEP],
   handlers: {
     ...KNOWLEDGE_HANDLERS,
     ...KNOWLEDGE_WRITE_HANDLERS,

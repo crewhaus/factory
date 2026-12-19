@@ -53,6 +53,7 @@ import {
   readModel,
   readStoredActor,
 } from "@crewhaus/control-service";
+import { conflictTextOf } from "@crewhaus/hangar-server/knowledge-conflicts";
 import {
   HARNESS_ID_RE,
   openHangarRegistry,
@@ -253,6 +254,26 @@ async function readHarness(
 function shown(item: AttentionItem): AttentionItem {
   return item.body === undefined ? item : { ...item, body: masked(item.body) };
 }
+
+/** An item that names two things a harness knows, with what each says now, as Home shows it. */
+async function withSides(
+  item: AttentionItem,
+  harnesses: readonly Harness[],
+  now: number,
+): Promise<AttentionItem> {
+  const at = harnesses.find((h) => h.id === item.harness);
+  if (item.kind !== "source-conflict" || at === undefined) return item;
+  const found = await conflictTextOf({ id: at.id, dir: at.dir }, item.evidenceRev, () => now);
+  return found === undefined
+    ? item
+    : { ...item, body: { about: found.about, a: found.a, b: found.b } };
+}
+
+/** What the body of an item is, above it. */
+const bodyLabel = (item: AttentionItem): string =>
+  item.kind === "source-conflict"
+    ? "What they are about, and what each says (masked):"
+    : "What the harness sent (masked):";
 
 const ago = (iso: string, now: number): string => {
   const ms = now - Date.parse(iso);
@@ -642,7 +663,7 @@ async function inboxCommand(argv: readonly string[], deps: InboxDeps): Promise<O
     const item = inbox.all.find((candidate) => candidate.ref === attentionRef(id));
     if (item === undefined) return unknownItem("inbox show", id);
     if (args.booleans.has("messages")) return showMessages(item, all, now, json, inbox.who);
-    const view = shown(item);
+    const view = shown(await withSides(item, all, now));
     if (json) return { lines: [JSON.stringify(view, null, 2)], exitCode: 0 };
     return {
       lines: [
@@ -650,7 +671,7 @@ async function inboxCommand(argv: readonly string[], deps: InboxDeps): Promise<O
         ...itemLines(view, names, now, inbox.owns, inbox.who),
         ...(view.body !== undefined
           ? [
-              "  What the harness sent (masked):",
+              `  ${bodyLabel(view)}`,
               ...JSON.stringify(view.body, null, 2)
                 .split("\n")
                 .map((l) => `    ${l}`),
