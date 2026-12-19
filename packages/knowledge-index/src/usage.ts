@@ -179,7 +179,10 @@ export class UsageFold {
     this.byRun = byRun;
   }
 
-  static async of(harnessDir: string): Promise<UsageFold> {
+  static async of(
+    harnessDir: string,
+    counts: (run: string) => boolean = () => true,
+  ): Promise<UsageFold> {
     const usage = readLog(
       harnessLedger(harnessDir, { dir: controlPaths(harnessDir).knowledgeUsageDir }),
     );
@@ -194,7 +197,7 @@ export class UsageFold {
       key: key.state === "present" ? key.hmac : undefined,
       lines: usage.lines.flatMap((raw) => {
         const line = usageLine(raw);
-        return line === undefined ? [] : [line];
+        return line === undefined || !counts(line.run) ? [] : [line];
       }),
       segments: usage.segments,
       evicted: usage.evicted,
@@ -300,7 +303,13 @@ export class UsageFold {
   }
 }
 
-/** Fold one harness's usage. Reads only; a harness that recorded none answers that it did not. */
-export async function foldUsage(harnessDir: string): Promise<UsageFold> {
-  return UsageFold.of(harnessDir);
+/**
+ * Fold one harness's usage. Reads only; a harness that recorded none answers that it did not.
+ * With `counts`, a run it refuses is in no answer, as if it had used nothing.
+ */
+export async function foldUsage(
+  harnessDir: string,
+  counts?: (run: string) => boolean,
+): Promise<UsageFold> {
+  return UsageFold.of(harnessDir, counts);
 }

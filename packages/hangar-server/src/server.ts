@@ -3935,6 +3935,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const homePorts: HomePorts = {
     hangarRoot,
     liveHarnesses: () => liveHarnesses().map((h) => ({ id: h.id, dir: h.dir })),
+    registeredHarnesses: () =>
+      registry.list().flatMap((entry) => (entry.archived === undefined ? [entry.id] : [])),
     accessHarnesses: () =>
       registry.list().map((entry) => ({ id: entry.id, dir: entry.dir, groups: entry.groups })),
     adoptIfRunfile: async (dir) => {

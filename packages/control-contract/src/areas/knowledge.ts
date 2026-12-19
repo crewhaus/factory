@@ -54,9 +54,9 @@ export const THREDZ_OBJECTS = deepFreeze([
 ] as const);
 export type ThredzObject = (typeof THREDZ_OBJECTS)[number];
 
-/** The longest text a correction or an article takes. */
+/** The longest text a correction or an article takes; a request body has a bound of its own. */
 export const KNOWLEDGE_TEXT_MAX = 20_000;
-export const KNOWLEDGE_BODY_MAX = 1_000_000;
+export const KNOWLEDGE_BODY_MAX = 200_000;
 export const SEARCH_QUERY_MAX = 512;
 
 // ---------------------------------------------------------------------------

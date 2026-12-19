@@ -10,7 +10,7 @@
  */
 import type { ListTruncated } from "@crewhaus/control-contract";
 import { KNOWLEDGE_LIFECYCLES } from "@crewhaus/control-contract/knowledge";
-import type { SearchHit, SearchPage } from "@crewhaus/control-contract/search";
+import type { SearchHit, SearchKind, SearchPage } from "@crewhaus/control-contract/search";
 import { queryTerms, searchIndex, snippet } from "@crewhaus/tool-state/bm25";
 import { currentItems, readAgainWith } from "./adapters";
 import { HarnessRead, type HarnessReadOptions, type ThredzSource } from "./context";
@@ -58,6 +58,13 @@ export type SearchOptions = {
   /** `harness`: one harness is asked about, so a customer's memory may answer. Default `fleet`. */
   readonly scope?: "fleet" | "harness";
   readonly includeHidden?: boolean;
+  /** Only these kinds, beside what the query itself asks for. */
+  readonly kinds?: readonly SearchKind[];
+  /**
+   * Whether the reader may get this doc at all, asked before anything is ranked, counted or
+   * cut: what a reader's own permissions say beyond reading the harness and its content.
+   */
+  readonly allowDoc?: (harness: SearchHarness, doc: SearchDoc) => boolean;
   /** Fold a harness that has no index in memory and search it whole; only for one harness. */
   readonly foldMissing?: boolean;
   readonly thredz?: (hrn: string) => ThredzSource | undefined;
@@ -240,6 +247,7 @@ export async function search(opts: SearchOptions): Promise<SearchAnswer> {
   const sources: Source[] = [];
   for (const harness of readable) sources.push(await sourceOf(harness, opts));
 
+  const wanted = opts.kinds === undefined ? undefined : new Set<string>(opts.kinds);
   const matches: Match[] = [];
   for (const source of sources) {
     const content = opts.canReadContent(source.harness.hrn);
@@ -255,6 +263,8 @@ export async function search(opts: SearchOptions): Promise<SearchAnswer> {
     for (const { i, score } of scored) {
       const doc = source.docs[i];
       if (doc === undefined || !visible(doc, scope, content)) continue;
+      if (wanted !== undefined && !wanted.has(doc.kind)) continue;
+      if (opts.allowDoc?.(source.harness, doc) === false) continue;
       if (passes(doc, query, now)) matches.push({ source, doc, score, content });
     }
   }
@@ -267,7 +277,12 @@ export async function search(opts: SearchOptions): Promise<SearchAnswer> {
   );
 
   const of = revisionOf(
-    JSON.stringify([opts.q, scope, sources.map((s) => [s.harness.hrn, s.epoch])]),
+    JSON.stringify([
+      opts.q,
+      scope,
+      [...(wanted ?? [])].sort(),
+      sources.map((s) => [s.harness.hrn, s.epoch]),
+    ]),
   );
   const cursor = readCursor(opts.cursor);
   const start = cursor !== undefined && cursor.of === of ? cursor.at : 0;
@@ -293,7 +308,12 @@ export async function search(opts: SearchOptions): Promise<SearchAnswer> {
       thredz: thredzOf(sources),
     },
     ...(truncated ? { truncated: truncatedNote() } : {}),
-    ...emptyOf({ query, total: kept.length, readable: readable.length, namesOnly }),
+    ...emptyOf({
+      filtered: wanted !== undefined || isFiltered(query),
+      total: kept.length,
+      readable: readable.length,
+      namesOnly,
+    }),
   };
 }
 
@@ -319,9 +339,16 @@ function facetsOf(matches: readonly Match[], now: Date): SearchPage["facets"] {
   return { kind, harness, status };
 }
 
+/** Whether a query asks for less than everything its words match. */
+const isFiltered = (query: ParsedQuery): boolean =>
+  query.kinds.length > 0 ||
+  query.tags.length > 0 ||
+  query.statuses.length > 0 ||
+  query.sinceDays !== undefined;
+
 /** Why an answer is empty, or that names only were searched. */
 function emptyOf(at: {
-  readonly query: ParsedQuery;
+  readonly filtered: boolean;
   readonly total: number;
   readonly readable: number;
   readonly namesOnly: readonly string[];
@@ -331,12 +358,7 @@ function emptyOf(at: {
     return { empty: { reason: "no-access", remedy: "Ask an owner for access to a harness." } };
   }
   if (at.namesOnly.length > 0) return { empty: { reason: "not-indexed", remedy: STILL_BUILDING } };
-  const filtered =
-    at.query.kinds.length > 0 ||
-    at.query.tags.length > 0 ||
-    at.query.statuses.length > 0 ||
-    at.query.sinceDays !== undefined;
-  return filtered
+  return at.filtered
     ? { empty: { reason: "filtered", remedy: "Remove a filter from the search." } }
     : { empty: { reason: "no-data" } };
 }

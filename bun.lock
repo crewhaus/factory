@@ -1399,6 +1399,7 @@
         "@crewhaus/harness-registry": "workspace:*",
         "@crewhaus/harness-supervisor": "workspace:*",
         "@crewhaus/ir": "workspace:*",
+        "@crewhaus/knowledge-index": "workspace:*",
         "@crewhaus/memory-store": "workspace:*",
         "@crewhaus/permission-engine": "workspace:*",
         "@crewhaus/plugin-loader": "workspace:*",

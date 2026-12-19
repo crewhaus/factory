@@ -30,6 +30,7 @@ import {
   adapterNameOf,
   contentFree,
   itemRow,
+  revisionOf,
   shardContent,
 } from "./shard";
 import { foldUsage } from "./usage";
@@ -57,6 +58,8 @@ export type ItemsRead = {
   readonly notes: readonly CoverageNote[];
   readonly usageRecorded: boolean;
   readonly thredz: "live" | "cached" | "off";
+  /** Another one means other rows: a place in this list is a place in no other. */
+  readonly epoch: string;
 };
 
 export type ReadItemsOptions = HarnessReadOptions & {
@@ -137,11 +140,16 @@ type CurrentRows = Pick<ShardContent, "truncated" | "notes" | "thredz"> & {
   readonly rows: readonly ItemRow[];
   readonly usageRecorded: boolean;
   readonly freshness: ItemsRead["freshness"];
+  readonly epoch: string;
   /** Read from their stores since the index was built, so the index counts no use of them. */
   readonly folded: ReadonlyMap<string, FoldedItem>;
 };
 
 const NOT_FOLDED: ReadonlyMap<string, FoldedItem> = new Map();
+
+/** Which rows these are, when no index names them: their ids, in order. */
+const epochOf = (rows: readonly ItemRow[]): string =>
+  revisionOf(rows.map((row) => row.item.id).join("\n"));
 
 /**
  * Every row of one harness, never behind its stores: the index's rows for a store that is what
@@ -163,6 +171,7 @@ async function currentRows(opts: ReadItemsOptions, read: HarnessRead): Promise<C
       notes,
       thredz,
       freshness: { asOf: now, from: "direct-fold" },
+      epoch: epochOf(rows),
       folded: NOT_FOLDED,
     };
   }
@@ -176,6 +185,7 @@ async function currentRows(opts: ReadItemsOptions, read: HarnessRead): Promise<C
       notes,
       thredz,
       freshness: { asOf, from: "index" },
+      epoch: shard.epoch,
       folded: NOT_FOLDED,
     };
   }
@@ -195,6 +205,7 @@ async function currentRows(opts: ReadItemsOptions, read: HarnessRead): Promise<C
     notes: [...said.values()],
     thredz,
     freshness: { asOf: now, from: "direct-fold" },
+    epoch: epochOf(rows),
     folded: new Map(fold.items.map((item) => [item.item.id, item])),
   };
 }
@@ -211,10 +222,8 @@ export async function readItems(opts: ReadItemsOptions): Promise<ItemsRead> {
   const filter = opts.filter ?? {};
   const limit = opts.limit ?? ITEMS_LIMIT_DEFAULT;
   const offset = opts.offset ?? 0;
-  const { rows, folded, freshness, usageRecorded, truncated, notes, thredz } = await currentRows(
-    opts,
-    read,
-  );
+  const { rows, folded, freshness, epoch, usageRecorded, truncated, notes, thredz } =
+    await currentRows(opts, read);
   const kept = rows.filter(
     (row) => (opts.canReadContent || !row.contentOnly) && matches(row, filter, now),
   );
@@ -238,6 +247,7 @@ export async function readItems(opts: ReadItemsOptions): Promise<ItemsRead> {
     notes,
     usageRecorded,
     thredz,
+    epoch,
   };
 }
 
@@ -248,7 +258,7 @@ async function withUse(
   read: HarnessRead,
 ): Promise<readonly ItemRow[]> {
   if (!page.some((row) => folded.has(row.item.id))) return page;
-  const usage = await foldUsage(read.dir);
+  const usage = await foldUsage(read.dir, read.countsRun);
   const out: ItemRow[] = [];
   for (const row of page) {
     const item = folded.get(row.item.id);

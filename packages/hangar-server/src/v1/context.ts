@@ -10,6 +10,7 @@ import type { ApiRunCapacity, ControlService, Projection } from "@crewhaus/contr
 import type { ControlClient, ControlTarget } from "@crewhaus/gateway-protocol/control-client";
 import type { HangarHarnessEntry, HangarRegistry } from "@crewhaus/harness-registry";
 import type { ApiRunInput, JobRecord, StartResult } from "@crewhaus/harness-supervisor";
+import type { ThredzSource } from "@crewhaus/knowledge-index";
 import type { Caller, HomeAccess, RequestAccess } from "../access";
 import type { TextScrubber } from "../mask";
 import type { HomeNotificationsService } from "../notification-ports";
@@ -143,6 +144,11 @@ export type V1Deps = {
    * Thredz workspace is read, and both answer that Home cannot reach one.
    */
   readonly thredzTasks?: (entry: HangarHarnessEntry) => Promise<ThredzTasksRead>;
+  /** What Home last read of a harness's Thredz names. Asks nothing of the network. */
+  readonly knowledgeThredz?: (harness: {
+    readonly id: string;
+    readonly dir: string;
+  }) => ThredzSource | undefined;
 };
 
 export type V1Context = {

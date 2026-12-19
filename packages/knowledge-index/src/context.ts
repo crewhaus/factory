@@ -72,6 +72,8 @@ export type HarnessReadOptions = {
   readonly thredz?: ThredzSource;
   /** Home's root, for a search provider whose rows Home folds under it. Never opened here. */
   readonly hangarRoot?: string;
+  /** Whether a run counts as a use. Home leaves out the runs that are about a person. */
+  readonly countsRun?: (run: string) => boolean;
   /** How long a session log is kept, in days. Default: the harness's own policy, else 30. */
   readonly sessionMaxAgeDays?: number;
 };
@@ -90,6 +92,7 @@ export class HarnessRead {
   readonly tenantsRoot: string;
   readonly thredz: ThredzSource | undefined;
   readonly hangarRoot: string | undefined;
+  readonly countsRun: ((run: string) => boolean) | undefined;
   readonly sessionMaxAgeDays: number;
   private readonly noted: Map<string, CoverageNote>;
 
@@ -100,6 +103,7 @@ export class HarnessRead {
     this.tenantsRoot = opts.tenantsRoot ?? join(".crewhaus", "tenants");
     this.thredz = opts.thredz;
     this.hangarRoot = opts.hangarRoot;
+    this.countsRun = opts.countsRun;
     this.noted = new Map();
     this.name = opts.harnessName ?? harnessSpecName(opts.harnessDir) ?? "harness";
     this.sessionMaxAgeDays = opts.sessionMaxAgeDays ?? this.policyDays();

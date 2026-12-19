@@ -130,13 +130,14 @@ const SESSIONS_REL = relOf(".crewhaus", "sessions");
 const sessions: SearchProvider = {
   kind: "session",
   // A session's metadata is replaced by a rename into the directory, so its time says it all.
-  marks: (read) => marksOf(read, [SESSIONS_REL]),
+  marks: (read) => marksOf(read, [SESSIONS_REL, controlPaths(read.dir).peopleTouchedFile]),
   async list(read) {
     const dir = SESSIONS_REL;
     const out: SearchRow[] = [];
     for (const name of read.names(dir, "files", "sessions")) {
       const id = name.endsWith(".json") ? name.slice(0, -".json".length) : "";
-      if (!SESSION_ID_RE.test(id)) continue;
+      // A conversation that used a person's profile is named nowhere.
+      if (!SESSION_ID_RE.test(id) || read.touchedSessions().has(id)) continue;
       const session = read.json(relOf(dir, name), "sessions");
       const title = typeof session?.["name"] === "string" ? session["name"] : "session";
       const updatedAt = session?.["updatedAt"];

@@ -67,6 +67,8 @@ export {
   _setShardTapForTest,
   buildShard,
   deleteShard,
+  indexedHarnesses,
+  searchedKinds,
 } from "./shard";
 export { PREVIEW_MAX, TITLE_MAX, maskedBody } from "./text";
 export {

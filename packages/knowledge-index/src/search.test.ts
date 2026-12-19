@@ -107,6 +107,32 @@ describe("a reader gets only what they may read", () => {
     expect(both.total).toBeGreaterThan(alone.total);
   });
 
+  test("a row the caller's own check refuses has no part in the count, the facets or a page", async () => {
+    const { find, b } = await fleet();
+    const all = await find("refunds manager");
+    const kept = await find("refunds manager", {
+      allowDoc: (harness, doc) => harness.dir !== b || doc.kind !== "facts",
+    });
+    expect(all.items.some((hit) => hit.kind === "facts" && hit.source.harness === B)).toBe(true);
+    expect(kept.items).toEqual(
+      all.items.filter((hit) => hit.source.harness !== B || hit.kind !== "facts"),
+    );
+    expect(kept.total).toBe(kept.items.length);
+    expect(kept.facets.harness[B] ?? 0).toBe(
+      kept.items.filter((hit) => hit.source.harness === B).length,
+    );
+    const first = await find("refunds manager", { allowDoc: () => false, limit: 1 });
+    expect([first.total, first.next, first.facets.kind]).toEqual([0, undefined, {}]);
+  });
+
+  test("the kinds a caller names narrow what the query itself asks for", async () => {
+    const { find } = await fleet();
+    const answer = await find("refunds", { kinds: ["session"] });
+    expect(new Set(answer.items.map((hit) => hit.kind))).toEqual(new Set(["session"]));
+    expect((await find("type:fact refunds", { kinds: ["session"] })).total).toBe(0);
+    expect((await find("nothinghere", { kinds: ["session"] })).empty?.reason).toBe("filtered");
+  });
+
   test("a hidden harness answers only when asked for", async () => {
     const { find, harnesses, planted } = await fleet();
     const hidden = harnesses.map((h) => (h.hrn === B ? { ...h, hidden: true } : h));

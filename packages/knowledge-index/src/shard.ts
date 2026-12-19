@@ -18,7 +18,7 @@
  * Only {@link buildShard} writes; {@link readShard} and its callers never do.
  */
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { HARNESS_ID_RE } from "@crewhaus/control-contract";
 import type { KnowledgeItem } from "@crewhaus/control-contract/knowledge";
@@ -216,7 +216,7 @@ export async function shardContent(
   const fold = await foldItems(read);
   const truncated = fold.items.length > cap;
   const items = fold.items.slice(0, cap);
-  const usage = await foldUsage(read.dir);
+  const usage = await foldUsage(read.dir, read.countsRun);
   const used: Record<string, StoredUse> = {};
   for (const folded of items) {
     if (folded.item.category === "person") continue;
@@ -389,6 +389,20 @@ export function postingsOf(docs: readonly IndexedDoc[]): Postings {
       ),
     );
   return { v: 1, names: index("names"), fleet: index("fleet"), full: index("full") };
+}
+
+/** The harnesses whose index is under this Home root, by id. */
+export function indexedHarnesses(hangarRoot: string): readonly string[] {
+  const at = resolveContained(hangarRoot, KNOWLEDGE_INDEX_REL, { followLeaf: false });
+  if (!at.ok) return [];
+  try {
+    return readdirSync(at.real, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && HARNESS_ID_RE.test(entry.name))
+      .map((entry) => entry.name)
+      .sort();
+  } catch {
+    return [];
+  }
 }
 
 /** Remove one harness's index. Answers whether there was one. */
