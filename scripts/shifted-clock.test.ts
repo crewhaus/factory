@@ -1,14 +1,19 @@
-/** The clock moved forward: the preload that moves it. */
+/**
+ * The clock moved forward: the preload that moves it, the guard that runs the packages with
+ * dated records under it, and the workflow that runs the guard. These tests also pass with
+ * the clock already moved, so a shift and a date they make start from the clock they see.
+ */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { ARTIFACTS, PACKAGES, WITHOUT_TESTS, checkPackage } from "./shifted-clock";
 
 const ROOT = dirname(import.meta.dir);
 const PRELOAD = join(ROOT, "scripts", "shifted-clock-preload.ts");
 const DAY_MS = 86_400_000;
 
-const scratch = mkdtempSync(join(tmpdir(), "shifted-clock-"));
+const scratch = mkdtempSync(join(realpathSync(tmpdir()), "shifted-clock-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 function script(name: string, text: string): string {
@@ -71,7 +76,7 @@ describe("the preload", () => {
     });
   });
 
-  // Starts a dozen Bun processes, one after another.
+  // Starts sixteen Bun processes, one after another.
   test("every child runs at the same shift, whatever environment it is given", () => {
     const child = script("child.ts", `console.log(${SHIFT_OF});`);
     const file = script(
@@ -129,7 +134,7 @@ describe("the preload", () => {
     const viaEnvironment = run(file, { SHIFT_DAYS: "45", BUN_OPTIONS: options });
     expect(viaEnvironment.err).toBe("");
     expect(JSON.parse(viaEnvironment.out)).toEqual(everyWay);
-  }, 20_000);
+  }, 60_000);
 
   test("loaded from the command line alone, it still reaches the children", () => {
     const child = script("only-child.ts", `console.log(${SHIFT_OF});`);
@@ -160,5 +165,179 @@ describe("the preload", () => {
     expect(got.err).toContain(`SHIFT_DAYS must be a number of days, not ${JSON.stringify(shift)}`);
     expect(got.out).toBe("");
     expect(got.code).not.toBe(0);
+  });
+});
+
+describe("the guard", () => {
+  /** The shift this very process runs at. */
+  const outer = Number(process.env["SHIFT_DAYS"] ?? "0");
+  const YESTERDAY = new Date(Date.now() - DAY_MS).toISOString();
+  const STORE = join(ROOT, "packages", "session-store", "src", "index.ts");
+
+  let made = 0;
+  function pkg(files: Record<string, string>): string {
+    const dir = join(scratch, `pkg-${++made}`);
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "made", private: true }));
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, "src", name), text);
+    return dir;
+  }
+  const check = (dir: string, days: number, artifacts: { file: string; test: string }[] = []) =>
+    checkPackage(dir, outer + days, { artifacts, output: "ignore" });
+
+  /** A test that parks an approval at a literal date and has `read` list the store. */
+  const parked = (name: string, read: string) => `
+    import { expect, test } from "bun:test";
+    import { mkdtempSync, rmSync } from "node:fs";
+    import { join } from "node:path";
+    import { createPendingApprovalStore } from ${JSON.stringify(STORE)};
+    test(${JSON.stringify(name)}, async () => {
+      const rootDir = mkdtempSync(join(import.meta.dir, "store-"));
+      try {
+        await createPendingApprovalStore({ rootDir, now: () => new Date("${YESTERDAY}") }).persist({
+          id: "appr_" + "a".repeat(16), toolName: "SendMessage", inputHash: "b".repeat(64),
+          input: {}, runId: "run_" + "c".repeat(16), sessionId: "sess_" + "d".repeat(16),
+          surface: "daemon", createdAt: "${YESTERDAY}",
+        } as never);
+        ${read}
+      } finally {
+        rmSync(rootDir, { recursive: true, force: true });
+      }
+    }, 20_000);`;
+
+  // Each test below starts several `bun test` runs, one after another.
+  test("names a test whose approval was parked at a fixed date", async () => {
+    const dir = pkg({
+      "parked.test.ts": parked(
+        "lists what is waiting",
+        "expect(await createPendingApprovalStore({ rootDir }).list()).toHaveLength(1);",
+      ),
+    });
+    expect(await check(dir, 0)).toEqual([]);
+    expect(await check(dir, 45)).toEqual(["src/parked.test.ts: lists what is waiting: failed"]);
+  }, 60_000);
+
+  test("names it too when a process with its own environment reads the approval", async () => {
+    const reader = `import { createPendingApprovalStore } from ${JSON.stringify(STORE)};
+      console.log((await createPendingApprovalStore({ rootDir: process.argv[2] }).list()).length);`;
+    const dir = pkg({
+      "reader.ts": reader,
+      "spawned.test.ts": parked(
+        "a process lists what is waiting",
+        `const out = Bun.spawnSync([process.execPath, join(import.meta.dir, "reader.ts"), rootDir], {
+           env: { PATH: process.env["PATH"] ?? "" },
+         });
+         expect(out.stdout.toString().trim()).toBe("1");`,
+      ),
+    });
+    expect(await check(dir, 0)).toEqual([]);
+    expect(await check(dir, 45)).toEqual([
+      "src/spawned.test.ts: a process lists what is waiting: failed",
+    ]);
+  }, 60_000);
+
+  const FAILS = `import { describe, expect, test } from "bun:test";
+    describe("a <lock>", () => {
+      describe("held & live", () => { test('is "kept"', () => { expect(1).toBe(2); }); });
+    });`;
+  const listed = { file: "src/lock.test.ts", test: 'a <lock> > held & live > is "kept"' };
+
+  test("holds the list of artifacts to exactly what failed", async () => {
+    const fails = pkg({ "lock.test.ts": FAILS });
+    expect(await check(fails, 0, [listed])).toEqual([]);
+
+    const fixed = pkg({ "lock.test.ts": FAILS.replace("toBe(2)", "toBe(1)") });
+    expect(await check(fixed, 0, [listed])).toEqual([
+      'src/lock.test.ts: a <lock> > held & live > is "kept": is a listed artifact and did not fail',
+    ]);
+
+    const another = pkg({
+      "lock.test.ts": FAILS,
+      "other.test.ts": `import { test } from "bun:test"; test("another", () => { throw new Error("no"); });`,
+    });
+    expect(await check(another, 0, [listed])).toEqual(["src/other.test.ts: another: failed"]);
+
+    const twice = pkg({
+      "each.test.ts": `import { expect, test } from "bun:test";
+        test.each([1, 2])("case %s", (n) => { expect(n).toBe(0); });`,
+    });
+    expect(await check(twice, 0, [{ file: "src/each.test.ts", test: "case %s" }])).toEqual([
+      "src/each.test.ts: case %s: failed 2 times, listed 1",
+    ]);
+  }, 60_000);
+
+  test("a run that did not test everything is never a pass", async () => {
+    const PASSES = `import { test } from "bun:test"; test("fine", () => {});`;
+    const broken = `import "./missing"; ${PASSES}`;
+    const notLoaded =
+      "src/broken.test.ts: is not in the report, so it did not load or registered no test";
+    expect(await check(pkg({ "ok.test.ts": PASSES, "broken.test.ts": broken }), 0)).toEqual([
+      notLoaded,
+    ]);
+    const beside = pkg({ "lock.test.ts": FAILS, "broken.test.ts": broken });
+    expect(await check(beside, 0, [listed])).toEqual([notLoaded]);
+    const died = pkg({
+      "ok.test.ts": PASSES,
+      "quits.test.ts": `import { test } from "bun:test"; test("quits", () => { process.exit(0); });`,
+    });
+    expect(await check(died, 0)).toEqual(["no test reported a result (exit code 0)"]);
+    expect(await check(pkg({}), 0)).toEqual(["no test reported a result (exit code 1)"]);
+
+    const silent = pkg({ "ok.test.ts": PASSES, "silent.test.ts": "export {};" });
+    expect(
+      await checkPackage(silent, outer, {
+        withoutTests: [{ file: "src/silent.test.ts" }, { file: "src/ok.test.ts" }],
+        output: "ignore",
+      }),
+    ).toEqual(["src/ok.test.ts: is listed as without tests and is not"]);
+  }, 60_000);
+
+  test("every exception names a test file of a package it runs, and no hook", () => {
+    for (const row of [...ARTIFACTS, ...WITHOUT_TESTS]) {
+      expect(PACKAGES as readonly string[]).toContain(row.package);
+      expect(readFileSync(join(ROOT, row.package, row.file), "utf8")).not.toBe("");
+      expect(row.why).not.toBe("");
+    }
+    expect(ARTIFACTS.filter((row) => /\(unnamed\)$/.test(row.test))).toEqual([]);
+  });
+});
+
+describe("the workflow", () => {
+  type Excuse = { if?: string; "continue-on-error"?: unknown };
+  type Job = Excuse & {
+    uses?: string;
+    "timeout-minutes"?: number;
+    steps?: (Excuse & { run?: string })[];
+  };
+  const workflow = (name: string) =>
+    Bun.YAML.parse(readFileSync(join(ROOT, ".github", "workflows", name), "utf8")) as {
+      on: { schedule?: { cron: string }[]; pull_request?: { paths?: string[] } };
+      jobs: Record<string, Job>;
+    };
+
+  test("runs the guard every week, bounded, and no step may fail quietly", () => {
+    const { on, jobs } = workflow("shifted-clock.yml");
+    expect(on.schedule?.map((s) => s.cron)).toEqual(["47 6 * * 1"]);
+    expect(Object.keys(jobs)).toEqual(["shifted-clock"]);
+    const job = jobs["shifted-clock"] as Job;
+    expect(job["timeout-minutes"]).toBeGreaterThan(0);
+    expect(job.if).toBe(
+      "${{ github.event_name != 'schedule' || github.repository == 'crewhaus/factory' }}",
+    );
+    expect(job.steps?.at(-1)?.run).toBe("bun scripts/shifted-clock.ts 45");
+    expect([job, ...(job.steps ?? [])].filter((part) => "continue-on-error" in part)).toEqual([]);
+    expect((job.steps ?? []).filter((step) => step.if !== undefined)).toEqual([]);
+  });
+
+  test("holds no pull request that does not touch it, and no release", () => {
+    expect(workflow("shifted-clock.yml").on.pull_request?.paths).toEqual([
+      ".github/workflows/shifted-clock.yml",
+      "scripts/shifted-clock*",
+    ]);
+    const reused = ["release.yml", "ci.yml"].flatMap((name) =>
+      Object.values(workflow(name).jobs).flatMap((job) => (job.uses ? [job.uses] : [])),
+    );
+    expect(reused.length).toBeGreaterThan(0);
+    expect(reused.filter((uses) => uses.includes("shifted-clock"))).toEqual([]);
   });
 });
