@@ -295,6 +295,16 @@ describe("a creation session's jobs", () => {
     }
   });
 
+  test("every key the model router reads is one of them, so a new provider's key is blanked too", async () => {
+    const { OPENAI_COMPAT_HOSTS } = (await import(
+      join(import.meta.dir, "..", "..", "model-router", "src", "parse.ts")
+    )) as { OPENAI_COMPAT_HOSTS: Record<string, { readonly apiKeyEnv: string }> };
+    const read = Object.values(OPENAI_COMPAT_HOSTS).map((host) => host.apiKeyEnv);
+    expect(read.length).toBeGreaterThan(5);
+    const known: readonly string[] = MODEL_KEY_VARIABLES;
+    expect(read.filter((name) => !known.includes(name))).toEqual([]);
+  });
+
   test("only the reflection job holds the model key, and only the one the owner named", () => {
     const fake = (name: string) => ["not", "a", "key", name].join("-");
     const env = {

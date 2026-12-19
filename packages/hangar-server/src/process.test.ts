@@ -12,13 +12,18 @@
  * what the console renders.
  */
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireMutatingLease, controlPaths } from "@crewhaus/control-records";
 import { type HangarHarnessEntry, openHangarRegistry } from "@crewhaus/harness-registry";
-import { buildDigest, createProcessOps, runLogPath } from "@crewhaus/harness-supervisor";
+import {
+  type JobRecord,
+  buildDigest,
+  createProcessOps,
+  runLogPath,
+} from "@crewhaus/harness-supervisor";
 import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { makeFixtureHarness } from "./fixture";
 import {
@@ -851,6 +856,91 @@ describe("job argv", () => {
     // one place a mistake becomes an injection.
     for (const bad of ["--write-back", "../../etc/passwd", "/abs/path", "a b", "a;b", ""]) {
       expect(() => jobArgv("eval", { dataset: bad })).toThrow(JobArgumentError);
+    }
+  });
+});
+
+describe("a creation session's job", () => {
+  const CRS = "crs_01m76e6f05hp514w9j4v3qymka";
+  const job = (over: Record<string, unknown> = {}): JobRecord =>
+    ({
+      jobId: "job_00000000000000d4",
+      scope: "workspace",
+      crs: CRS,
+      kind: "creation-discover",
+      // What a row says to run is never what runs.
+      argv: ["run", "anything.yaml"],
+      mutating: true,
+      state: "running",
+      enqueuedAt: new Date(NOW).toISOString(),
+      ...over,
+    }) as JobRecord;
+  const context = { register: () => {}, isCancelled: () => false } as never;
+
+  test("runs Home's own command in the session's empty folder, with no model key", async () => {
+    const hangarRoot = mkdtempSync(join(tmpdir(), "hangar-creation-job-"));
+    try {
+      const session = join(hangarRoot, "creation", CRS);
+      mkdirSync(session, { recursive: true });
+      writeFileSync(join(session, "session.json"), "{}");
+      const ops = createTestProcessOps(() => NOW);
+      const held = ["not", "a", "key"].join("-");
+      const runner = defaultJobRunner(
+        ops,
+        () => "/harness/crewhaus",
+        {},
+        {
+          hangarRoot,
+          bin: () => ["/home/crewhaus"],
+          env: () => ({
+            PATH: "/bin",
+            ANTHROPIC_API_KEY: held,
+            CREWHAUS_HANGAR_ROOT: "/elsewhere",
+          }),
+        },
+      );
+      const running = runner(job(), context);
+      const child = ops.last();
+      expect(child?.request.argv).toEqual(["/home/crewhaus", "create", "_job", "discover", CRS]);
+      expect(child?.request.cwd).toBe(join(session, "work"));
+      expect(readdirSync(join(session, "work"))).toEqual([]);
+      expect(child?.request.env).toMatchObject({
+        ANTHROPIC_API_KEY: "",
+        CREWHAUS_HANGAR_ROOT: hangarRoot,
+      });
+      child?.writeLog("reading\nthe step stopped\n");
+      child?.exit(1);
+      expect(await running).toEqual({ exitCode: 1, error: "the step stopped" });
+      expect(readdirSync(join(session, "jobs"))).toEqual(["job_00000000000000d4.log"]);
+    } finally {
+      rmSync(hangarRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("one whose session is gone, or whose kind is not known, starts nothing", async () => {
+    const hangarRoot = mkdtempSync(join(tmpdir(), "hangar-creation-job-"));
+    try {
+      const ops = createTestProcessOps(() => NOW);
+      const runner = defaultJobRunner(
+        ops,
+        () => "/harness/crewhaus",
+        {},
+        {
+          hangarRoot,
+          bin: () => ["/home/crewhaus"],
+          env: () => ({}),
+        },
+      );
+      expect((await runner(job(), context)).error).toContain("not here any more");
+      const session = join(hangarRoot, "creation", CRS);
+      mkdirSync(session, { recursive: true });
+      writeFileSync(join(session, "session.json"), "{}");
+      expect((await runner(job({ kind: "eval" }), context)).error).toContain("not known");
+      const hostless = defaultJobRunner(ops, () => "/harness/crewhaus");
+      expect((await hostless(job(), context)).error).toContain("no `crewhaus` command");
+      expect(ops.children).toEqual([]);
+    } finally {
+      rmSync(hangarRoot, { recursive: true, force: true });
     }
   });
 });

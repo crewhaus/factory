@@ -17,13 +17,16 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
+import { readAgreementApprovals } from "@crewhaus/control-records";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { AGENT_TOOL_ENV, runApprovalsCommand } from "./approvals-cmd";
 import { runCreateCommand } from "./create-cmd";
 import { runCreateJob } from "./create-job";
+import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
 
 const IDENTITY = { username: "sam", hostname: "laptop" } as const;
 const dirs: string[] = [];
@@ -105,6 +108,55 @@ describe("crewhaus create", () => {
     const shown = (await w.create(["show", crs])).lines.join("\n");
     expect(shown).toContain("generated");
     expect(shown).toContain(dir);
+  }, 60_000);
+
+  test("someone who is not Home's owner gets the safer settings, and only the owner approves the rest", async () => {
+    const w = world();
+    const owner = { username: "ana", hostname: "laptop" } as const;
+    const set = await ensureAccessSetUp(w.hangarRoot, { localActor: localActorOf(owner) });
+    if (!set.ok) throw new Error(set.reason);
+    const crs = crsOf((await w.create(["start", "--outcome", "maintain-project"])).lines);
+    for (const [question, answer] of [
+      ["name", "steward"],
+      ["purpose", "Keep the dependencies fresh."],
+      ["repo", "acme/widgets"],
+      ["checks", "bun test"],
+    ] as const) {
+      await w.create(["answer", crs, question, answer]);
+    }
+    await w.create(["agree", crs, "--preset", "prepare"]);
+    const made = await w.create(["generate", crs]);
+    expect({ code: made.exitCode, lines: made.lines }).toMatchObject({ code: 0 });
+    const dir = join(w.work, "steward");
+    const asked = readAgreementApprovals(dir);
+    const [row] = asked.state === "present" ? asked.rows : [];
+    if (row === undefined) throw new Error("the owner was never asked");
+    expect(made.lines.join("\n")).toContain("owner");
+    const before = readFileSync(join(dir, "crewhaus.yaml"), "utf8");
+
+    const grant = async (identity: { readonly username: string; readonly hostname: string }) => {
+      const out: string[] = [];
+      const code = await runApprovalsCommand({ positional: [row.id], flags: { dir } }, "grant", {
+        env: w.env,
+        cwd: w.work,
+        identity,
+        stdout: (text) => void out.push(text),
+        stderr: (text) => void out.push(text),
+        scopedSessionRoot: () => undefined,
+        isTTY: () => false,
+        ask: async () => "",
+        control: directControl({ env: w.env, identity }),
+        registryDirs: () => liveHarnessDirs({ env: w.env }),
+        harnessIdOf: (at) => harnessIdOf(at, { env: w.env }),
+      });
+      return { code, text: out.join("") };
+    };
+    const theirs = await grant(IDENTITY);
+    expect(theirs.code).not.toBe(0);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(before);
+    const owners = await grant(owner);
+    expect(owners).toMatchObject({ code: 0 });
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).not.toBe(before);
   }, 60_000);
 
   test("every change writes a receipt, and a refused one says so there", async () => {

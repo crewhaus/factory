@@ -26,7 +26,6 @@ import {
   isId,
   mintId,
 } from "@crewhaus/control-contract";
-import { foldConnections, readSubjects } from "@crewhaus/control-records";
 import { fileAgreementApproval, outcomeOf } from "@crewhaus/control-service";
 import {
   REFLECTION_RELEASED,
@@ -54,6 +53,7 @@ import {
   cancelSession,
   cleanup,
   cleanupPlan,
+  connectionSource,
   editAgreement,
   editIntent,
   leaveOut,
@@ -393,39 +393,20 @@ const start: V1Handler = async (ctx) => {
   });
 };
 
-/** The name a repository is read under when the caller gives none: its own, made a plain word. */
-function sourceName(repo: string): string {
-  const name = (repo.split("/").pop() ?? "")
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/^[^a-z]+|-+$/g, "")
-    .slice(0, 40);
-  return name === "" ? "project" : name;
-}
-
 /** The connection a source names, as the tray keeps it: one Home still holds. */
-function connectionSource(ctx: V1Context, con: string, name: string | undefined): SourceAdd {
-  const fold = foldConnections(ctx.deps.hangarRoot, { cap: Number.MAX_SAFE_INTEGER });
-  const found = fold.ok ? fold.connections.find((c) => c.id === con) : undefined;
-  const subjects = readSubjects(ctx.deps.hangarRoot);
-  const subject = subjects.state === "present" ? subjects.subjects[con] : undefined;
-  const target = subject?.repo ?? subject?.path;
-  if (found === undefined || target === undefined) {
+function connectedRepository(ctx: V1Context, con: string, name: string | undefined): SourceAdd {
+  try {
+    return connectionSource(ctx.deps.hangarRoot, con, name);
+  } catch (err) {
+    if (!(err instanceof SessionError)) throw err;
     throw new V1Error({
       status: 404,
       code: "not_found",
       reason: "connection_unknown",
-      message: "No connection has that id.",
+      message: err.message,
       verb: "crewhaus repo list",
     });
   }
-  return {
-    kind: "repo",
-    connection: con,
-    binding: name ?? sourceName(target),
-    provider: found.provider,
-    target,
-  };
 }
 
 const addSource: V1Handler = async (ctx) => {
@@ -442,7 +423,7 @@ const addSource: V1Handler = async (ctx) => {
   }
   const add: SourceAdd =
     body.connection !== undefined
-      ? connectionSource(ctx, body.connection, body.name)
+      ? connectedRepository(ctx, body.connection, body.name)
       : body.path !== undefined
         ? { kind: "path", path: body.path }
         : { kind: "url", url: body.url as string };

@@ -25,7 +25,7 @@ import {
   IDEMPOTENCY_HEADER,
 } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { readAgreementApprovals } from "@crewhaus/control-records";
+import { agreementRevisionsFileOf, readAgreementApprovals } from "@crewhaus/control-records";
 import { readSources, sessionPaths } from "@crewhaus/creation-engine/session";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { bearer } from "../__test__/browser";
@@ -429,6 +429,19 @@ describe("making the harness", () => {
         state: "pending",
         harness: id,
       });
+      // It waits in the owner's inbox under its own name, with both answers on offer.
+      const inbox = await home.call("GET", `/api/v1/attention?harness=${id}`);
+      const items = inbox.body["items"] as Record<string, unknown>[];
+      const item = items.find((row) => JSON.stringify(row["source"]).includes(dec));
+      expect(item?.["kind"]).toBe("decision");
+      expect(JSON.stringify(item?.["title"])).toContain("agreement-approval");
+      const offered = JSON.stringify(item?.["choices"]);
+      for (const choice of ["grant", "deny"]) expect(offered).toContain(choice);
+      const revisions = () => {
+        const file = join(dir, agreementRevisionsFileOf(dir));
+        return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").length : 0;
+      };
+      const revised = revisions();
       const deferred = await home.call("POST", `/api/v1/decisions/${ref}/defer`, {
         body: {},
         headers: key(),
@@ -444,6 +457,7 @@ describe("making the harness", () => {
         error: undefined,
       });
       expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).not.toBe(before);
+      expect(revisions()).toBe(revised + 1);
       const twice = await home.call("POST", `/api/v1/decisions/${ref}/resolve`, {
         body: { choice: "grant" },
         headers: key(),
