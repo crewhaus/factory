@@ -78,6 +78,7 @@ import {
   sessionExists,
   uploadToTray,
 } from "@crewhaus/creation-engine/session";
+import { placeholderIssues } from "@crewhaus/hangar-server/spec-commit";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { terminalSafe } from "@crewhaus/run-inspect";
@@ -726,7 +727,6 @@ async function generate(cx: Context): Promise<CreateOutput> {
       : plan !== undefined
         ? harnessFolderFor(cx.cwd, plannedName(plan))
         : undefined;
-  const { placeholderIssues } = await import("@crewhaus/hangar-server/spec-commit");
   return act(cx, "creation.generate", crs, {}, async (receipt) => {
     const made = await generateHarness(cx.root, crs, {
       ...(dir !== undefined ? { dir } : {}),

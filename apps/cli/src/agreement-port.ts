@@ -7,11 +7,7 @@ import type { AgreementApprovalPort } from "@crewhaus/control-service";
 export function cliAgreementPort(hangarRoot: string): AgreementApprovalPort {
   let port: Promise<AgreementApprovalPort> | undefined;
   const loaded = (): Promise<AgreementApprovalPort> => {
-    port ??= (async () => {
-      const { agreementCommitPort } = await import("@crewhaus/creation-engine");
-      const { placeholderIssues } = await import("@crewhaus/hangar-server/spec-commit");
-      return agreementCommitPort({ hangarRoot, writer: "cli.spec", check: placeholderIssues });
-    })();
+    port ??= import("./agreement-commit").then(({ commitPort }) => commitPort(hangarRoot));
     return port;
   };
   return {

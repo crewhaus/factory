@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
 import type {
@@ -6,6 +6,7 @@ import type {
   TemplateManifest,
   TemplateMetadata,
 } from "@crewhaus/template-registry";
+import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 
 /**
  * Catalog F4 `template-marketplace-client` — Section 40 Studio
@@ -153,18 +154,17 @@ export class MarketplaceClient {
       mkdirSync(targetDir, { recursive: true, mode: 0o700 });
     }
     const path = join(targetDir, filename);
-    if (opts.overwrite === true) {
-      // Written beside it and moved into place: a link there is replaced, never written through.
-      const next = `${path}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(next, manifest.yaml, { mode: 0o600, flag: "wx" });
-      renameSync(next, path);
-      return { path, manifest };
-    }
-    try {
-      writeFileSync(path, manifest.yaml, { mode: 0o600, flag: "wx" });
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      throw new MarketplaceClientError(`${path} already exists; nothing was written`);
+    // A link at the name is refused, told to overwrite or not: nothing is written through one.
+    const wrote = writeFileSafe(targetDir, filename, manifest.yaml, {
+      overwrite: opts.overwrite === true,
+      mode: 0o600,
+    });
+    if (!wrote.ok) {
+      throw new MarketplaceClientError(
+        wrote.code === "exists"
+          ? `${path} already exists; nothing was written`
+          : `nothing was written: ${wrote.reason}`,
+      );
     }
     return { path, manifest };
   }

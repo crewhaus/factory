@@ -17,6 +17,16 @@ import {
   ensureHarnessIdentity,
   outcomeOf,
 } from "@crewhaus/control-service";
+import {
+  HttpError,
+  SPEC_SECURITY_PERMISSION,
+  commitSpecBatch,
+  commitSpecText,
+  harnessPathOf,
+  readSpecFile,
+  specDraftRows,
+  specDraftView,
+} from "@crewhaus/hangar-server/spec-commit";
 import { openHangarRegistry, resolveHangarRoot, runsOwnCode } from "@crewhaus/harness-registry";
 import type { ParseArgsSchema } from "@crewhaus/infra-utils";
 import { terminalSafe } from "@crewhaus/run-inspect";
@@ -120,13 +130,12 @@ async function editLines(
       "forbidden",
     );
   }
-  const edit = await import("@crewhaus/hangar-server/spec-commit");
   const opts = { env, cwd };
   const harness = resolveHarness(args.values.get("harness")?.[0], opts);
   const hangarRoot = resolveHangarRoot(env);
   const entry = openHangarRegistry({ env }).get(harness.dir) ?? null;
   const contain = (segments: readonly string[]): string => {
-    const found = edit.harnessPathOf(harness.dir, hangarRoot, segments);
+    const found = harnessPathOf(harness.dir, hangarRoot, segments);
     if (found.ok) return found.path;
     throw new SpecCmdError("that file is not this harness's own", "not_found");
   };
@@ -146,10 +155,10 @@ async function editLines(
       const owner = ownerCheck(harness.dir, undefined, env, { identity });
       return owner.ok
         ? { allow: true as const, grant: "local" }
-        : { allow: false as const, needs: edit.SPEC_SECURITY_PERMISSION, role: null };
+        : { allow: false as const, needs: SPEC_SECURITY_PERMISSION, role: null };
     },
   });
-  const file = edit.readSpecFile({ contain, entry });
+  const file = readSpecFile({ contain, entry });
 
   if (action === "rev") {
     if (!file.present) throw new SpecCmdError("this harness has no crewhaus.yaml", "not_found");
@@ -158,7 +167,7 @@ async function editLines(
   if (action === "drafts") {
     const id = args.positional[0];
     if (id === undefined) {
-      const { rows, total } = edit.specDraftRows(file.path, DRAFTS_SHOWN);
+      const { rows, total } = specDraftRows(file.path, DRAFTS_SHOWN);
       if (json) return { lines: [jsonOut({ items: rows, total })], exitCode: 0 };
       return {
         lines:
@@ -171,8 +180,8 @@ async function editLines(
         exitCode: 0,
       };
     }
-    const draft = await edit.specDraftView(context({}), id).catch((err: unknown) => {
-      throw err instanceof edit.HttpError ? new SpecCmdError("no such draft", "not_found") : err;
+    const draft = await specDraftView(context({}), id).catch((err: unknown) => {
+      throw err instanceof HttpError ? new SpecCmdError("no such draft", "not_found") : err;
     });
     if (json) return { lines: [jsonOut({ draft })], exitCode: 0 };
     return {
@@ -244,8 +253,8 @@ async function editLines(
       try {
         const answer =
           text !== undefined
-            ? await edit.commitSpecText(write, text, "cli.spec")
-            : await edit.commitSpecBatch(write, "cli.spec");
+            ? await commitSpecText(write, text, "cli.spec")
+            : await commitSpecBatch(write, "cli.spec");
         if (answer["ok"] !== true) {
           return done(
             new SpecCmdError(
@@ -258,7 +267,7 @@ async function editLines(
         return { settle: { state: "succeeded" as const }, value: { answer } };
       } catch (err) {
         if (err instanceof SpecCmdError) return done(err);
-        if (err instanceof edit.HttpError) return done(refusedAs(err, file.specName));
+        if (err instanceof HttpError) return done(refusedAs(err, file.specName));
         throw err;
       }
     },

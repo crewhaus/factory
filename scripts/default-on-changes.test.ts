@@ -5948,7 +5948,13 @@ describe("the release notes name the spec edits Home refuses for a hidden value'
       expect(stop).toBeGreaterThan(at);
       return source.slice(at, stop);
     };
-    const commit = bodyOf("export async function commitHomeEdits(", "\n}\n");
+    // Edits and a whole text are one commit, and it is the only one in the file.
+    const commit = bodyOf("async function commitHomeChange(", "\n}\n");
+    expect(source.split("await commitSpec(")).toHaveLength(2);
+    expect(commit).toContain("await commitSpec(");
+    expect(bodyOf("export async function commitHomeEdits(", "\n}\n")).toContain(
+      "return await commitHomeChange(ctx, file, {",
+    );
     const preview = bodyOf("export async function previewHomeEdits(", "\n}\n");
     expect(commit).toContain("placeholderRefusal(before, yamlText)");
     expect(preview.split("placeholderPreview(before, edits, preview)")).toHaveLength(3);

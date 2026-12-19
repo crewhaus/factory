@@ -440,7 +440,7 @@ export async function renderCreate(root, ctx) {
     page: null,
     jobs: [],
   };
-  const problem = el("p", { class: "reason", role: "alert", hidden: true });
+  const problem = el("p", { class: "reason", hidden: true });
   const steps = el("ol", { class: "create-steps", "aria-label": "Steps" });
   const body = el("section", { class: "create-page" });
   clear(root);
@@ -453,6 +453,7 @@ export async function renderCreate(root, ctx) {
     const message = String(error?.message ?? "Something went wrong.");
     problem.appendChild(el("strong", { text: CREATE_COPY.unreadable }));
     problem.appendChild(document.createTextNode(message));
+    announce(`${CREATE_COPY.unreadable}${message}`, { assertive: true });
     if (typeof error?.verb === "string") problem.appendChild(twin(error.verb));
   };
 

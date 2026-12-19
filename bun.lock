@@ -2769,6 +2769,7 @@
       "dependencies": {
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/template-registry": "workspace:*",
+        "@crewhaus/tool-safety": "workspace:*",
       },
     },
     "packages/template-registry": {
