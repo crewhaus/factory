@@ -206,6 +206,11 @@ describe("every served operation answers its row's shape", () => {
       const list = await home.call("GET", `/api/v1/harnesses/${a.id}/runs?limit=1`);
       return ((list.body["items"] as { id: string }[])[0]?.id ?? mintRunId()) as string;
     };
+    const DRAFT = `20261218T120000Z-${"0".repeat(8)}`;
+    const begun = await home.call("POST", "/api/v1/creation", {
+      body: { outcome: "something-else" },
+    });
+    const crs = String(begun.body["session"]);
     const asks: Record<string, Ask | (() => Promise<Ask>)> = {
       "meta.discover": { path: "/api/v1" },
       "me.get": { path: "/api/v1/me" },
@@ -215,6 +220,48 @@ describe("every served operation answers its row's shape", () => {
       "harnesses.capabilities": { path: `/api/v1/harnesses/${a.id}/capabilities` },
       "harnesses.health": { path: `/api/v1/harnesses/${a.id}/health` },
       "specs.schema": { path: `/api/v1/harnesses/${a.id}/spec/schema` },
+      "specs.get": { path: `/api/v1/harnesses/${a.id}/spec` },
+      "specs.commit": {
+        path: `/api/v1/harnesses/${a.id}/spec/commits`,
+        body: {
+          expectedRev: `sha256:${"0".repeat(64)}`,
+          edits: [{ path: ["agent", "max_tokens"], value: 1024 }],
+        },
+      },
+      "specs.drafts.list": { path: `/api/v1/harnesses/${a.id}/spec/drafts` },
+      "specs.drafts.get": { path: `/api/v1/harnesses/${a.id}/spec/drafts/${DRAFT}` },
+      // A creation session's operations; their own contract test asks each with data.
+      "creation.catalog": { path: "/api/v1/creation/catalog" },
+      "creation.list": { path: "/api/v1/creation" },
+      "creation.start": { path: "/api/v1/creation", body: { outcome: "something-else" } },
+      "creation.get": { path: `/api/v1/creation/${crs}` },
+      "creation.sources.add": {
+        path: `/api/v1/creation/${crs}/sources`,
+        body: { url: "https://example.com/guide" },
+      },
+      "creation.sources.exclude": {
+        path: `/api/v1/creation/${crs}/sources/${mintId("csrc")}/exclude`,
+        body: {},
+      },
+      "creation.uploads.add": { path: `/api/v1/creation/${crs}/uploads`, body: {} },
+      "creation.discover": { path: `/api/v1/creation/${crs}/discover`, body: {} },
+      "creation.reflect": { path: `/api/v1/creation/${crs}/reflect`, body: {} },
+      "creation.intent.edit": {
+        path: `/api/v1/creation/${crs}/intent`,
+        body: { expectedRev: 1, edits: { purpose: "Keep notes." } },
+      },
+      "creation.answer": {
+        path: `/api/v1/creation/${crs}/questions/name/answer`,
+        body: { text: "notes" },
+      },
+      "creation.agreement.edit": {
+        path: `/api/v1/creation/${crs}/agreement`,
+        body: { expectedRev: 1, preset: "prepare" },
+      },
+      "creation.generate": { path: `/api/v1/creation/${crs}/generate`, body: {} },
+      "creation.resume": { path: `/api/v1/creation/${crs}/resume`, body: {} },
+      "creation.cancel": { path: `/api/v1/creation/${crs}/cancel`, body: {} },
+      "creation.cleanup": { path: `/api/v1/creation/${crs}/cleanup`, body: {} },
       // The connection and project operations; their own contract test asks each with data.
       "connections.list": { path: "/api/v1/connections" },
       "connections.get": { path: `/api/v1/connections/${mintId("con")}` },
@@ -392,6 +439,11 @@ describe("every served operation answers its row's shape", () => {
       "harnesses.capabilities",
       "harnesses.health",
       "specs.schema",
+      "specs.get",
+      "specs.drafts.list",
+      "creation.catalog",
+      "creation.list",
+      "creation.start",
       "deployments.list",
       "deployments.get",
       "controls.pause",

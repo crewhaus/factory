@@ -1,0 +1,190 @@
+/**
+ * A harness's spec through Home's versioned API: a change names the revision it was made
+ * from, meets every rule the editor's own save does, and is recorded; a refused one writes
+ * nothing; and a draft kept by a conflict is listed and read with hidden values hidden.
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
+import { SCHEMAS } from "@crewhaus/control-contract/schemas";
+import { type V1Home, v1Home } from "../__test__/v1-home";
+
+/** Built from parts: a value shaped like a credential that is not one. */
+const PLANTED = ["thz", "live", "q".repeat(28)].join("_");
+
+const SPEC = [
+  "name: edited",
+  "target: cli",
+  "agent:",
+  "  model: claude-opus-5",
+  "  instructions: |",
+  "    You help.",
+  "  max_tokens: 2048",
+  "thredz:",
+  `  api_key: ${PLANTED}`,
+  "",
+].join("\n");
+
+let home: V1Home;
+let h: { id: string; dir: string };
+let file: string;
+
+beforeAll(async () => {
+  home = await v1Home();
+  h = await home.harness("edited", { noSpec: true });
+  file = join(h.dir, "crewhaus.yaml");
+}, 60_000);
+beforeEach(() => writeFileSync(file, SPEC));
+afterAll(async () => {
+  await home?.t.stop();
+});
+
+function problemsOf(schema: string, body: unknown): readonly string[] {
+  const read = SCHEMAS[schema]?.safeParse(body);
+  if (read === undefined) return [`no schema is called ${schema}`];
+  return read.success ? [] : read.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`);
+}
+
+const errorOf = (body: Record<string, unknown>) => body["error"] as Record<string, unknown>;
+const onDisk = () => readFileSync(file, "utf8");
+const get = (path = "", secret?: string) =>
+  home.call("GET", `/api/v1/harnesses/${h.id}/spec${path}`, secret !== undefined ? { secret } : {});
+const rev = async () => String((await get()).body["rev"]);
+let keys = 0;
+const commit = (
+  body: Record<string, unknown>,
+  opts: { secret?: string; headers?: Record<string, string> } = {},
+) =>
+  home.call("POST", `/api/v1/harnesses/${h.id}/spec/commits`, {
+    body,
+    headers: { [IDEMPOTENCY_HEADER]: `spec-${++keys}`, ...opts.headers },
+    ...(opts.secret !== undefined ? { secret: opts.secret } : {}),
+  });
+const tokens = (value: number) => [{ path: ["agent", "max_tokens"], value }];
+
+describe("reading", () => {
+  test("the spec comes with its revision and its hidden values hidden", async () => {
+    const got = await get();
+    expect(got.status).toBe(200);
+    expect(problemsOf("specFileView", got.body)).toEqual([]);
+    expect(got.body).toMatchObject({ harness: h.id, present: true, specName: "edited" });
+    expect(JSON.stringify(got.body)).not.toContain(PLANTED);
+  });
+});
+
+describe("changing", () => {
+  test("an edit at the current revision is written once, with a receipt on the harness", async () => {
+    const headers = { [IDEMPOTENCY_HEADER]: "spec-once" };
+    const body = { expectedRev: await rev(), edits: tokens(1024) };
+    const first = await commit(body, { headers });
+    expect({ status: first.status, error: first.body["error"] }).toEqual({
+      status: 200,
+      error: undefined,
+    });
+    expect(problemsOf("specCommitAnswer", first.body)).toEqual([]);
+    expect(first.body).toMatchObject({ changed: true, rev: await rev() });
+    expect(first.body["receipt"]).toMatchObject({ kind: "specs.commit", state: "succeeded" });
+    const written = onDisk();
+    expect(written).toContain("max_tokens: 1024");
+    expect(written).toContain(PLANTED);
+    const again = await commit(body, { headers });
+    expect((again.body["receipt"] as { id: string }).id).toBe(
+      (first.body["receipt"] as { id: string }).id,
+    );
+    expect(onDisk()).toBe(written);
+  });
+
+  test("a change with no revision names the command that prints it", async () => {
+    const got = await commit({ edits: tokens(1024) });
+    expect(got.status).toBe(400);
+    const legacy = await home.call("POST", `/api/h/${h.id}/spec/edits`, {
+      body: { edits: tokens(1024) },
+    });
+    if (legacy.status === 428) {
+      expect(legacy.body["verb"]).toBe(`crewhaus spec rev --harness ${h.id}`);
+    }
+    expect(onDisk()).toBe(SPEC);
+  });
+
+  test("a change made from an older revision writes nothing and is kept as a draft", async () => {
+    const old = await rev();
+    writeFileSync(file, SPEC.replace("You help.", "You help a lot."));
+    const moved = onDisk();
+    const got = await commit({ expectedRev: old, edits: tokens(512) });
+    expect(got.status).toBe(412);
+    expect(errorOf(got.body)["code"]).toBe("precondition_failed");
+    expect(onDisk()).toBe(moved);
+
+    const listed = await get("/drafts");
+    expect(problemsOf("specDraftList", listed.body)).toEqual([]);
+    const [draft] = listed.body["items"] as { id: string; writer: string; baseRev: string }[];
+    expect(draft).toMatchObject({ writer: "home.spec", baseRev: old });
+    const one = await get(`/drafts/${draft?.id}`);
+    expect(problemsOf("specDraftAnswer", one.body)).toEqual([]);
+    expect(one.body).toMatchObject({ id: draft?.id, harness: h.id, currentRev: await rev() });
+    expect(String(one.body["diff"])).toContain("512");
+    expect(JSON.stringify(one.body)).not.toContain(PLANTED);
+  });
+
+  test("a hidden value's placeholder is never written back", async () => {
+    const hidden = ["[", "red", "acted", "]"].join("");
+    const asEdit = await commit({
+      expectedRev: await rev(),
+      edits: [{ path: ["agent", "instructions"], value: `Say ${hidden}.` }],
+    });
+    expect(asEdit.status).toBe(422);
+    const shown = String((await get()).body["yaml"]);
+    const asText = await commit({
+      expectedRev: await rev(),
+      replace: shown,
+      confirmName: "edited",
+    });
+    expect(asText.status).toBe(422);
+    expect(onDisk()).toBe(SPEC);
+  });
+
+  test("replacing the whole spec asks for its name, and then writes it", async () => {
+    const next = SPEC.replace("2048", "4096");
+    const unnamed = await commit({ expectedRev: await rev(), replace: next });
+    expect(unnamed.status).toBe(409);
+    expect(onDisk()).toBe(SPEC);
+    const named = await commit({ expectedRev: await rev(), replace: next, confirmName: "edited" });
+    expect({ status: named.status, error: named.body["error"] }).toEqual({
+      status: 200,
+      error: undefined,
+    });
+    expect(onDisk()).toBe(next);
+  });
+
+  test("a security change needs more than the right to edit", async () => {
+    const mia = await home.member("mia", "maintainer");
+    const edits = [{ path: ["permissions", "mode"], value: "bypass" }];
+    const got = await commit(
+      { expectedRev: await rev(), edits, confirmName: "edited" },
+      { secret: mia.secret },
+    );
+    expect(got.status).toBe(403);
+    expect(errorOf(got.body)["needs"]).toBe("h.spec.edit.security");
+    expect(onDisk()).toBe(SPEC);
+  });
+
+  test("someone who may only look changes nothing", async () => {
+    const vic = await home.member("vic", "viewer");
+    const got = await commit(
+      { expectedRev: await rev(), edits: tokens(1) },
+      { secret: vic.secret },
+    );
+    expect(got.status).toBe(403);
+    expect((await get("", vic.secret)).status).toBe(200);
+    expect(onDisk()).toBe(SPEC);
+  });
+
+  test("give the edits or the whole text, and a draft id is never a path", async () => {
+    for (const body of [{}, { edits: tokens(1), replace: SPEC }]) {
+      const got = await commit({ expectedRev: await rev(), ...body });
+      expect(got.status).toBe(400);
+    }
+    expect((await get("/drafts/..%2F..%2Fcrewhaus")).status).toBe(404);
+  });
+});

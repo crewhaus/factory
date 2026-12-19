@@ -7,12 +7,15 @@
  *    `unsupported_protocol`), and every answer echoes it.
  * 2. An operation declared and not served yet answers 501 `unsupported` with its twin.
  * 3. The query holds only the names the operation takes, and the body parses strictly
- *    with the operation's request schema: an unknown field is 400 `invalid` naming it.
+ *    with the operation's request schema: an unknown field is 400 `invalid` naming it. An
+ *    operation that declares `rawBody` takes a file instead, read within its own cap.
  * 4. The handler answers; every answer passes the dispatch masker at this one exit (made
  *    ready for it by `readyForMask`, then `maskDeep`), with the harness's scrubber or the
  *    fleet's.
  */
+import { createHash } from "node:crypto";
 import {
+  FILE_NAME_HEADER,
   IDEMPOTENCY_HEADER,
   IDEMPOTENCY_VALUE_RE,
   type OperationRow,
@@ -24,7 +27,10 @@ import {
 } from "@crewhaus/control-contract";
 import { EXECUTION_RUN_ID_RE } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { readRequestBodyCapped } from "@crewhaus/gateway-protocol/body-limit";
+import {
+  readRequestBodyCapped,
+  readRequestBytesCapped,
+} from "@crewhaus/gateway-protocol/body-limit";
 import { HARNESS_ID_RE } from "@crewhaus/harness-registry";
 import { type Caller, type RequestAccess, currentRequestAccess } from "../access";
 import { HttpError, json } from "../http";
@@ -52,6 +58,10 @@ const BINARY = "crewhaus";
 
 /** A body the API takes is a few kilobytes; anything past this is not one. */
 const MAX_BODY_BYTES = 256 * 1024;
+
+/** A file's own name: no folder in it, and no control character. */
+const plainFileName = (name: string): boolean =>
+  ![...name].some((c) => c === "/" || c === "\\" || c < " " || c === "\u007f");
 
 /** The query names each request schema takes; an operation with a `{ref}`, `{cmd}` or `{run}` also takes `harness`. */
 const QUERY_NAMES: Readonly<Record<string, readonly string[]>> = {
@@ -245,6 +255,56 @@ export function createV1Router(
         message: "The request body is not JSON.",
       });
     }
+    return checkedBody(op, parsed);
+  };
+
+  /**
+   * A request whose body is a file: read whole within the operation's cap, counted as it
+   * arrives. What the request schema checks, and what an `Idempotency-Key` covers, is the
+   * file's name, size and digest.
+   */
+  const fileOf = async (
+    op: OperationRow,
+    maxBytes: number,
+    req: Request,
+  ): Promise<{ readonly body: Record<string, unknown>; readonly raw: Uint8Array }> => {
+    const read = await readRequestBytesCapped(req, maxBytes);
+    if (!read.ok) {
+      const tooLarge = read.response.status === 413;
+      throw new V1Error({
+        status: read.response.status,
+        code: "invalid",
+        reason: tooLarge ? "body_too_large" : "body_invalid",
+        message: tooLarge
+          ? `A file may be at most ${maxBytes} bytes.`
+          : "The file could not be read.",
+        ...(tooLarge ? { details: { maxBytes } } : {}),
+      });
+    }
+    let name = "";
+    try {
+      name = decodeURIComponent(req.headers.get(FILE_NAME_HEADER) ?? "");
+    } catch {
+      // Not percent-encoded: refused below like a missing one.
+    }
+    if (name === "" || !plainFileName(name)) {
+      throw new V1Error({
+        status: 400,
+        code: "invalid",
+        reason: "file_name",
+        message: `Send the file's own name, percent-encoded, in ${FILE_NAME_HEADER}.`,
+      });
+    }
+    const body = checkedBody(op, {
+      name,
+      bytes: read.bytes.byteLength,
+      sha256: createHash("sha256").update(read.bytes).digest("hex"),
+    });
+    return { body, raw: read.bytes };
+  };
+
+  /** A parsed body, checked strictly with the operation's request schema. */
+  const checkedBody = (op: OperationRow, parsed: unknown): Record<string, unknown> => {
     const schema = (SCHEMAS as Readonly<Record<string, { safeParse(v: unknown): unknown }>>)[
       op.request
     ];
@@ -344,7 +404,9 @@ export function createV1Router(
         });
       }
       const query = queryOf(op, url);
-      const body = await bodyOf(op, req);
+      const file =
+        op.rawBody !== undefined ? await fileOf(op, op.rawBody.maxBytes, req) : undefined;
+      const body = file !== undefined ? file.body : await bodyOf(op, req);
       const ctx: V1Context = {
         req,
         url,
@@ -352,6 +414,7 @@ export function createV1Router(
         params: matched.params,
         query,
         body,
+        ...(file !== undefined ? { raw: file.raw } : {}),
         access,
         deps,
         ...(idempotency !== undefined ? { idempotency } : {}),
@@ -467,6 +530,7 @@ export function createV1Router(
 function codeForStatus(status: number): string {
   switch (status) {
     case 400:
+    case 413:
     case 422:
       return "invalid";
     case 401:

@@ -1,0 +1,311 @@
+/**
+ * A creation session as a person reads it: the one view Home's API and `crewhaus create`
+ * both answer, and who may see it.
+ *
+ * - A session is seen by the person who started it and by whoever manages Home's settings.
+ *   A token sees only what was started with that same token.
+ * - A folder on Home's computer is named only to a caller who may manage Home's harnesses.
+ *   Everyone else is told that it is hidden, and nothing else about it.
+ *
+ * Pure reads over the session's records: nothing here writes, and no model is asked.
+ */
+import type {
+  CreationAgreementView,
+  CreationClaimView,
+  CreationOutcomeView,
+  CreationQuestionView,
+  CreationReflectionView,
+  CreationResourceView,
+  CreationSessionView,
+  CreationShapeView,
+  CreationSourceView,
+  CreationSummary,
+} from "@crewhaus/control-contract";
+import { AGREEMENT_FOOTER } from "./agreement";
+import { type Answers, type Question, catalog, missingAnswers, outcomeOf } from "./catalog";
+import { type Claim, PROVENANCE_LABELS, fromExcluded } from "./claims";
+import { type GenerationPlan, planGeneration } from "./generation";
+import { COST_UNKNOWN } from "./reflect";
+import { REFLECTION_RELEASED } from "./release";
+import { type CleanupItem, nextStep } from "./session/resume";
+import { readAgreement, readAnswers, readIntent, understanding } from "./session/steps";
+import {
+  type SessionHead,
+  type SourceRow,
+  digestOf,
+  readExcerpts,
+  readSession,
+  readSources,
+  sessionHolder,
+} from "./session/store";
+
+/** Who is asking, as the head that answers decided it. */
+export type SessionViewer = {
+  /** The caller as a stored actor; absent for the person at Home's own computer. */
+  readonly actor?: string;
+  /** The credential a token came with: it sees only the sessions started with it. */
+  readonly credential?: string;
+  /** Whether the caller manages Home's settings, and so every session. */
+  readonly managesHome: boolean;
+  /** Whether the caller may see folders on Home's computer. */
+  readonly managesRegistry: boolean;
+  /** Whether the caller is a Home owner, who needs no approval for an owner's rows. */
+  readonly owner: boolean;
+};
+
+/** Whether the caller started this session. */
+export function startedBy(head: SessionHead, viewer: SessionViewer): boolean {
+  if (viewer.credential !== undefined) {
+    return head.credential === viewer.credential && head.createdBy === viewer.actor;
+  }
+  if (viewer.actor !== undefined) return head.createdBy === viewer.actor;
+  // The person at Home's own computer has no account: their sessions carry a local actor,
+  // and `crewhaus init` records one with none.
+  return head.createdBy === null || head.createdBy.startsWith("local:");
+}
+
+/** Whether the caller may see and change this session at all. */
+export function maySeeSession(head: SessionHead, viewer: SessionViewer): boolean {
+  if (viewer.credential !== undefined) return startedBy(head, viewer);
+  return viewer.managesHome || (viewer.actor !== undefined && startedBy(head, viewer));
+}
+
+/** One session, as a list shows it. */
+export function sessionSummary(
+  root: string,
+  head: SessionHead,
+  viewer: SessionViewer,
+): CreationSummary {
+  return {
+    id: head.crs,
+    state: head.state,
+    outcome: head.outcome,
+    template: head.template ?? null,
+    from: head.from,
+    createdAt: head.createdAt,
+    mine: startedBy(head, viewer),
+    next: nextStep(root, head.crs, head),
+    harness: head.harness?.id ?? null,
+  };
+}
+
+/** What a question shows: the answer given, and the one "I don't know" uses. */
+export function questionView(question: Question, answers: Answers = {}): CreationQuestionView {
+  const answer = answers[question.id];
+  return {
+    id: question.id,
+    text: question.text,
+    kind: question.kind,
+    class: question.class,
+    ...(question.choices !== undefined ? { choices: question.choices } : {}),
+    ...(question.hint !== undefined ? { hint: question.hint } : {}),
+    ...(question.default !== undefined ? { default: question.default } : {}),
+    ...(answer !== undefined ? { answer } : {}),
+  };
+}
+
+/** The outcomes and shapes a new harness can start from. */
+export function catalogView(): {
+  readonly outcomes: readonly CreationOutcomeView[];
+  readonly shapes: readonly CreationShapeView[];
+  readonly model: string;
+} {
+  const { outcomes, shapes, model } = catalog();
+  return {
+    outcomes: outcomes.map((o) => ({
+      id: o.id,
+      title: o.title,
+      describe: o.describe,
+      runsContinuously: o.runsContinuously,
+      questions: o.questionnaire.map((q) => questionView(q)),
+    })),
+    shapes: shapes.map((s) => ({
+      id: s.id,
+      title: s.title,
+      target: s.target,
+      summary: s.summary,
+      scaffolds: s.scaffolds,
+      answers: Object.keys(s.answers),
+    })),
+    model,
+  };
+}
+
+/** Said while reading with a model is not part of the release. */
+export const REFLECTION_NOT_RELEASED =
+  "This version asks fixed questions instead of reading your sources with a model.";
+/** Said when the owner has set no model connection. */
+export const REFLECTION_NO_MODEL =
+  "Home has no model connection yet: crewhaus create model set <provider>/<model>";
+
+/** Whether a session may ask a model, and which one. */
+export function reflectionView(
+  model: string | null,
+  released: boolean = REFLECTION_RELEASED,
+): CreationReflectionView {
+  const reason = !released ? REFLECTION_NOT_RELEASED : model === null ? REFLECTION_NO_MODEL : null;
+  return { available: reason === null, model, reason };
+}
+
+/** A source's name as its kind is shown: a folder only to who may see folders. */
+function targetOf(row: SourceRow, viewer: SessionViewer): string | null {
+  if (row.kind === "upload") return row.name ?? "file";
+  const folder = row.kind === "path" || row.name === "local";
+  return folder && !viewer.managesRegistry ? null : row.target;
+}
+
+function sourceViews(root: string, crs: string, viewer: SessionViewer): CreationSourceView[] {
+  const kept = readExcerpts(root, crs).filter((e) => e.state === "included");
+  return readSources(root, crs).map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    target: targetOf(row, viewer),
+    included: row.included,
+    ...(row.read !== undefined
+      ? { read: row.read.state === "read" ? ("read" as const) : ("omitted" as const) }
+      : {}),
+    ...(row.read?.reason !== undefined ? { reason: row.read.reason } : {}),
+    excerpts: kept.filter((e) => fromExcluded(e.ref, [row.ref])).length,
+  }));
+}
+
+function claimViews(claims: readonly Claim[], sources: readonly SourceRow[]): CreationClaimView[] {
+  return claims.map((claim) => {
+    // A claim names its source by path or link; a reader gets the source's own id instead.
+    const from =
+      claim.source === undefined
+        ? undefined
+        : sources.find((s) => fromExcluded(claim.source as string, [s.ref]));
+    return {
+      id: claim.id,
+      kind: claim.kind,
+      label: PROVENANCE_LABELS[claim.kind],
+      text: claim.text,
+      ...(claim.quote !== undefined ? { quote: claim.quote } : {}),
+      ...(from !== undefined ? { source: from.id } : {}),
+    };
+  });
+}
+
+/** What generating now would make, or `undefined` while something is still missing. */
+export function plannedGeneration(
+  root: string,
+  head: SessionHead,
+  owner: boolean,
+): GenerationPlan | undefined {
+  if (head.outcome === null && head.template === undefined) return undefined;
+  try {
+    return planGeneration(root, head.crs, { owner });
+  } catch {
+    return undefined;
+  }
+}
+
+function agreementView(
+  root: string,
+  crs: string,
+  plan: GenerationPlan,
+  claims: readonly Claim[],
+): CreationAgreementView {
+  const draft = readAgreement(root, crs);
+  const found = claims.flatMap((c) => (c.argv !== undefined ? [c.argv] : []));
+  return {
+    rev: draft.rev,
+    rows: plan.chosen.map((r) => ({
+      id: r.id,
+      label: r.label,
+      control: r.control,
+      value: r.value,
+      consequence: r.consequence,
+      paths: r.paths,
+      owner: r.owner,
+    })),
+    pending: plan.pending,
+    footer: AGREEMENT_FOOTER,
+    checks: draft.value.checks ?? found,
+    checksOnThisComputer: draft.value.checksOnThisComputer ?? false,
+  };
+}
+
+/** A cost a person reads; a call with no known price is never shown as free. */
+export function costLabel(usdMicros: number | null): string {
+  return usdMicros === null ? COST_UNKNOWN : `$${(usdMicros / 1_000_000).toFixed(2)}`;
+}
+
+/** One session, whole, as its owner reads it. The caller checked {@link maySeeSession}. */
+export function sessionView(
+  root: string,
+  crs: string,
+  viewer: SessionViewer,
+  opts: {
+    readonly model: string | null;
+    readonly released?: boolean;
+    /** Why folders are hidden from this caller, and the permission that shows them. */
+    readonly hidden?: { readonly note: string; readonly needs: string };
+  },
+): CreationSessionView {
+  const { head } = readSession(root, crs);
+  const sources = readSources(root, crs);
+  const answers = readAnswers(root, crs);
+  const intent = readIntent(root, crs);
+  const { claims } = understanding(root, crs);
+  const plan = plannedGeneration(root, head, viewer.owner);
+  return {
+    ...sessionSummary(root, head, viewer),
+    rev: head.rev,
+    steps: Object.entries(head.steps).map(([step, state]) => {
+      const remedy = head.remedies?.[step];
+      return { step, state, ...(remedy !== undefined ? { remedy } : {}) };
+    }),
+    busy: sessionHolder(root, crs)?.what ?? null,
+    sources: sourceViews(root, crs, viewer),
+    intent: { rev: intent.rev, value: intent.value },
+    answersRev: answers.rev,
+    questions:
+      head.outcome === null
+        ? []
+        : outcomeOf(head.outcome).questionnaire.map((q) => questionView(q, answers.value)),
+    missing: head.outcome === null ? [] : missingAnswers(head.outcome, answers.value),
+    claims: claimViews(claims, sources),
+    agreement: plan === undefined ? null : agreementView(root, crs, plan, claims),
+    deployment: plan?.deployment ?? null,
+    reflection: reflectionView(opts.model, opts.released),
+    cost: {
+      usdMicros: head.cost.usdMicros,
+      capUsdMicros: head.cost.capUsdMicros,
+      label: costLabel(head.cost.usdMicros),
+    },
+    folder: viewer.managesRegistry ? (head.harness?.dir ?? null) : null,
+    approval: head.approval ?? null,
+    note: viewer.managesRegistry ? null : (opts.hidden?.note ?? null),
+    ...(!viewer.managesRegistry && opts.hidden !== undefined ? { needs: opts.hidden.needs } : {}),
+  };
+}
+
+/** One made thing's id in an answer or a request: its kind and a digest, never its path. */
+export function resourceId(item: CleanupItem): string {
+  return `${item.kind}.${digestOf(item.path ?? item.id ?? "").slice(0, 16)}`;
+}
+
+/** One made thing, as a cleanup shows it. Its path goes only to who may see folders. */
+export function resourceView(
+  item: CleanupItem,
+  viewer: SessionViewer,
+  kept?: string,
+): CreationResourceView {
+  const label = item.path ?? item.id ?? null;
+  return {
+    id: resourceId(item),
+    kind: item.kind,
+    label: item.path !== undefined && !viewer.managesRegistry ? null : label,
+    ...(item.confirmName !== undefined && viewer.managesRegistry
+      ? { confirmName: item.confirmName }
+      : {}),
+    ...(kept !== undefined ? { kept } : {}),
+  };
+}
+
+/** The name a generated spec carries: what its folder is called when the caller names none. */
+export function plannedName(plan: GenerationPlan): string {
+  return /^name:\s*["']?([A-Za-z0-9._-]+)/m.exec(plan.yaml)?.[1] ?? "my-harness";
+}

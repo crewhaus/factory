@@ -90,6 +90,8 @@ export type SessionHead = {
   readonly steps: Readonly<Record<string, CreationStepState>>;
   /** Who started it, as a stored actor; `null` for a session `crewhaus init` recorded. */
   readonly createdBy: string | null;
+  /** The credential (`crd_…`) it was started with, when a token started it. */
+  readonly credential?: string;
   readonly createdAt: string;
   readonly from: SessionFrom;
   /** The shape template it started from, when one was picked. */
@@ -412,12 +414,15 @@ export type OpenOptions = {
   readonly root: string;
   readonly outcome: CreationOutcome | null;
   readonly createdBy: string | null;
+  readonly credential?: string;
   readonly from: SessionFrom;
   readonly template?: string;
   readonly capUsdMicros?: number;
   readonly now?: () => Date;
   /** The id to use: a caller that names the session before it exists (a receipt). */
   readonly crs?: string;
+  /** The command that starts it, kept on its first step row. */
+  readonly cmd?: string;
 };
 
 /** Start a session: its folder, its head, and its first step row. */
@@ -448,12 +453,19 @@ export function openSession(opts: OpenOptions): SessionHead {
     state: "open",
     steps: Object.fromEntries(CREATION_STEPS.map((s) => [s, "pending"])),
     createdBy: opts.createdBy,
+    ...(opts.credential !== undefined ? { credential: opts.credential } : {}),
     createdAt: at,
     from: opts.from,
     ...(opts.template !== undefined ? { template: opts.template } : {}),
     cost: { usdMicros: 0, capUsdMicros: opts.capUsdMicros ?? DEFAULT_SESSION_CAP_USD_MICROS },
   };
-  appendLine(join(paths.steps, stepFileName(1)), { at, step: "session", from: null, to: "open" });
+  appendLine(join(paths.steps, stepFileName(1)), {
+    at,
+    step: "session",
+    from: null,
+    to: "open",
+    ...(opts.cmd !== undefined ? { cmd: opts.cmd } : {}),
+  });
   writeWhole(paths.head, `${JSON.stringify(head, null, 2)}\n`);
   return head;
 }

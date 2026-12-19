@@ -163,6 +163,20 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 // the spec file
 // ---------------------------------------------------------------------------
 
+/** What a guarded spec write needs of a request: the harness, who asks, and what they sent. */
+export type SpecWriteContext = Pick<
+  M3Context,
+  | "entry"
+  | "harnessDir"
+  | "adopted"
+  | "contain"
+  | "body"
+  | "query"
+  | "env"
+  | "principal"
+  | "authorize"
+>;
+
 export type SpecFileRead = {
   /** Absolute, contained path — safe to read and to write back through. */
   readonly path: string;
@@ -533,10 +547,13 @@ export async function requireEditable(
  * from the body, or `?expectedRev=` on a route with no body. A write without
  * one is answered 428.
  */
-export function requireExpectedRev(ctx: M3Context): string {
+export function requireExpectedRev(ctx: Pick<M3Context, "body" | "query" | "entry">): string {
   const raw = ctx.body["expectedRev"] ?? ctx.body["expectedHash"] ?? ctx.query.get("expectedRev");
   if (typeof raw !== "string" || raw === "") {
-    throw new HttpError(428, "send the revision you loaded as expectedRev", { verb: null });
+    const id = ctx.entry?.id;
+    throw new HttpError(428, "send the revision you loaded as expectedRev", {
+      verb: id === undefined ? null : `crewhaus spec rev --harness ${id}`,
+    });
   }
   return raw;
 }
@@ -553,7 +570,7 @@ function nameOf(yamlText: string): string | undefined {
 
 /** Record a version of `yamlText` in this harness's registry (`.crewhaus/specs`). */
 async function registerHomeVersion(
-  ctx: M3Context,
+  ctx: Pick<M3Context, "contain">,
   specName: string,
   yamlText: string,
 ): Promise<{ version: string }> {
@@ -709,18 +726,33 @@ export function requireSpecEditAuthority(
  * `{ refused }`, the typed envelope the editor renders beside the field.
  */
 export async function commitHomeEdits(
-  ctx: M3Context,
+  ctx: SpecWriteContext,
   file: SpecFileRead,
   edits: readonly SpecEdit[],
   opts: HomeCommitOptions,
 ): Promise<CommitSuccess | HomeCommitRefusal> {
+  return await commitHomeChange(ctx, file, { kind: "edits", edits }, opts);
+}
+
+/** {@link commitHomeEdits} for either form of change: edits, or the whole text. */
+async function commitHomeChange(
+  ctx: SpecWriteContext,
+  file: SpecFileRead,
+  change:
+    | { readonly kind: "edits"; readonly edits: readonly SpecEdit[] }
+    | { readonly kind: "text"; readonly text: string },
+  opts: HomeCommitOptions,
+): Promise<CommitSuccess | HomeCommitRefusal> {
+  const edits = change.kind === "edits" ? change.edits : [];
   const check = await checkSpec(ctx, file.text, "issues");
   let securityRefusal: { readonly role: unknown; readonly paths: readonly string[] } | undefined;
   /** The check of the text the validator refused, so the answer names who refused it. */
   let refusedBy: SchemaCheck | undefined;
   const committed = await commitSpec(
     { specPath: file.path },
-    { kind: "edits", edits, ...(opts.restrict ? { restrictToOptimizable: true } : {}) },
+    change.kind === "text"
+      ? change
+      : { ...change, ...(opts.restrict ? { restrictToOptimizable: true } : {}) },
     {
       expectedRev: opts.expectedRev,
       writer: opts.writer,
@@ -912,6 +944,15 @@ export function maskedPlaceholderPaths(before: string | undefined, after: string
   return placeholderHits(before, after).map((hit) => hit.path);
 }
 
+/**
+ * The refusal rows of {@link maskedPlaceholderPaths}: each place, and what to do about it.
+ *
+ * First consumer: creating a harness, where there is no text before the first one.
+ */
+export function placeholderIssues(before: string | undefined, after: string): EditIssueRow[] {
+  return placeholderHits(before, after).map(placeholderIssue);
+}
+
 /** A path as the refusal names it: a segment holding placeholder text is not quoted. */
 function placeholderPathText(path: readonly string[]): string {
   return path
@@ -1048,7 +1089,7 @@ export async function editedIssues(
 
 /** Map a refused commit onto Home's answers. Throws for the request-level ones. */
 async function homeCommitFailure(
-  ctx: M3Context,
+  ctx: SpecWriteContext,
   file: SpecFileRead,
   edits: readonly SpecEdit[],
   failure: CommitFailure,
@@ -1577,7 +1618,7 @@ export async function previewHomeEdits(
  * revision the editor loaded, and records a version.
  */
 async function applyBatch(
-  ctx: M3Context,
+  ctx: SpecWriteContext,
   edits: readonly SpecEdit[],
   gated = true,
   writer: WriterId = "home.spec",
@@ -1693,6 +1734,56 @@ async function applyBatch(
       (committed.wrote
         ? `written and recorded as version ${committed.registered ?? "(none)"}`
         : "the spec already says this — nothing was written"),
+  };
+}
+
+/**
+ * Apply the batch a request's body holds, as the editor's own save does. The versioned API's
+ * `specs.commit` writes edits through this.
+ */
+export async function commitSpecBatch(
+  ctx: SpecWriteContext,
+  writer: WriterId,
+): Promise<Record<string, unknown>> {
+  return await applyBatch(ctx, parseEdits(ctx.body), true, writer);
+}
+
+/**
+ * Replace the whole spec with `text`, through the same commit. Replacing everything always
+ * asks for the spec's name, typed: a text has no list of edits to weigh one by one.
+ */
+export async function commitSpecText(
+  ctx: SpecWriteContext,
+  text: string,
+  writer: WriterId,
+): Promise<Record<string, unknown>> {
+  const file = readSpecFile(ctx);
+  if (!file.present) {
+    return refusal("no_spec", `this harness has no ${SPEC_FILE} to replace`, {
+      verb: "crewhaus init",
+    });
+  }
+  requireWholeSpec(file);
+  await requireEditable(ctx, file.text);
+  const expectedRev = requireExpectedRev(ctx);
+  requireTypedConfirm(ctx.body, file.specName);
+  const committed = await commitHomeChange(
+    ctx,
+    file,
+    { kind: "text", text },
+    {
+      writer,
+      expectedRev,
+      restrict: false,
+      confirmName: String(ctx.body["confirmName"]),
+    },
+  );
+  if ("refused" in committed) return committed.refused;
+  return {
+    ok: true,
+    wrote: committed.wrote,
+    rev: committed.rev,
+    registered: committed.registered ?? null,
   };
 }
 
@@ -2514,8 +2605,25 @@ function maskDraftEdit(raw: unknown): unknown {
  * tree) and the diff it would make on top of the spec as it is now. An id
  * that is not a draft id, or names no draft, is a 404.
  */
-export const specDraft: M3Handler = async (ctx) => {
-  const id = ctx.params["draft"] ?? "";
+export const specDraft: M3Handler = async (ctx) => ({
+  ...base(true, null, null),
+  ...(await specDraftView(ctx, ctx.params["draft"] ?? "")),
+});
+
+/** A kept draft and the diff it would make now. `specs.drafts.get` answers the same fields. */
+export async function specDraftView(
+  ctx: Pick<M3Context, "entry" | "harnessDir" | "adopted" | "contain" | "env">,
+  id: string,
+): Promise<{
+  readonly draftId: string;
+  readonly at: string | null;
+  readonly writer: string | null;
+  readonly baseRev: string | null;
+  readonly currentRev: string;
+  readonly yaml: string | null;
+  readonly edits: unknown;
+  readonly diff: string;
+}> {
   if (!DRAFT_ID_RE.test(id)) throw new HttpError(404, "no such draft");
   try {
     // Per file, through the dispatcher's closure: a draft is read only from inside the harness.
@@ -2547,7 +2655,6 @@ export const specDraft: M3Handler = async (ctx) => {
     diff = preview.ok ? preview.diff : (preview.error ?? "");
   }
   return {
-    ...base(true, null, null),
     draftId: id,
     at: typeof draft.at === "string" ? draft.at : null,
     writer: typeof draft.writer === "string" ? draft.writer : null,
@@ -2557,4 +2664,4 @@ export const specDraft: M3Handler = async (ctx) => {
     edits,
     diff,
   };
-};
+}

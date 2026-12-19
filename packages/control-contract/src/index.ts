@@ -751,6 +751,7 @@ export {
 } from "./permissions.js";
 export {
   API_PREFIX,
+  FILE_NAME_HEADER,
   IDEMPOTENCY_HEADER,
   IDEMPOTENCY_VALUE_RE,
   IDEMPOTENT_REPLAYED_HEADER,

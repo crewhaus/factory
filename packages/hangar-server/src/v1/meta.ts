@@ -63,6 +63,7 @@ function discoveryOperations() {
     ...(op.noReceiptReason !== undefined ? { noReceiptReason: op.noReceiptReason } : {}),
     ...(op.noTwinReason !== undefined ? { noTwinReason: op.noTwinReason } : {}),
     ...(op.stream !== undefined ? { stream: op.stream } : {}),
+    ...(op.rawBody !== undefined ? { rawBody: op.rawBody } : {}),
     ...(op.secretFields !== undefined ? { secretFields: op.secretFields } : {}),
     ...(op.modelBound !== undefined ? { modelBound: op.modelBound } : {}),
   }));

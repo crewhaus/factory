@@ -1,6 +1,7 @@
 /**
- * The creation area's running code (#515, module briefs 324 and 336): repository connections
- * and their bindings, and the project record, for Home and the CLI alike.
+ * The creation area's running code (#515, module briefs 324, 336 and 337): repository
+ * connections and their bindings, the project record, and what recovery makes of a creation
+ * session's command, for Home and the CLI alike.
  *
  * - **Connections** are Home's own records (`<hangarRoot>/connections/`): adding one makes no
  *   network call and starts it `pending`; removing one is refused while a harness binds it.
@@ -16,8 +17,8 @@
  * `connections.sync` and `project.discover` reach the code host, so each has a reconciler
  * that reads what its effect records (the binding's last sync, the sources log).
  */
-import { realpathSync, statSync } from "node:fs";
-import { basename, isAbsolute } from "node:path";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, isAbsolute, join } from "node:path";
 import {
   CONNECTION_BINDING_RE,
   type CommandReceipt,
@@ -728,6 +729,80 @@ const onConnections: Reconciler = (receipt, { hangarRoot }) =>
     ? "done"
     : "unknown";
 
+// ---------------------------------------------------------------------------
+// Creation sessions
+// ---------------------------------------------------------------------------
+
+/** Every command that changes a creation session. Its receipt is in Home's own ledger. */
+const SESSION_KINDS = [
+  "creation.start",
+  "creation.sources.add",
+  "creation.sources.exclude",
+  "creation.uploads.add",
+  "creation.discover",
+  "creation.reflect",
+  "creation.intent.edit",
+  "creation.answer",
+  "creation.agreement.edit",
+  "creation.generate",
+  "creation.resume",
+  "creation.cancel",
+  "creation.cleanup",
+] as const;
+
+const CREATION_REF = "home/creation/";
+
+/** The session folders a receipt may be about: the one it names, or every one for a start. */
+function sessionFoldersOf(receipt: CommandReceipt, hangarRoot: string): readonly string[] {
+  const root = join(hangarRoot, "creation");
+  const { target } = receipt;
+  if (target?.startsWith(CREATION_REF) === true) {
+    const crs = target.slice(CREATION_REF.length);
+    return isId("crs", crs) ? [join(root, crs)] : [];
+  }
+  try {
+    return readdirSync(root)
+      .filter((name) => isId("crs", name))
+      .map((name) => join(root, name));
+  } catch {
+    return [];
+  }
+}
+
+/** Whether a session's step rows name the command: its step was recorded. */
+function sessionNames(receipt: CommandReceipt, hangarRoot: string): boolean {
+  return sessionFoldersOf(receipt, hangarRoot).some((dir) => {
+    const steps = join(dir, "steps");
+    let files: string[];
+    try {
+      files = readdirSync(steps).filter((name) => /^\d{6}\.jsonl$/.test(name));
+    } catch {
+      return false;
+    }
+    return files.some((name) => {
+      try {
+        return readFileSync(join(steps, name), "utf8").includes(`"cmd":"${receipt.id}"`);
+      } catch {
+        return false;
+      }
+    });
+  });
+}
+
+/** A session command is never run again from its receipt: a person picks the session up. */
+const onSession: Executor = async ({ receipt, harnessDir }) =>
+  sessionNames(receipt, harnessDir)
+    ? { state: "succeeded" }
+    : { state: "unknown", outcome: NEEDS_DECISION };
+
+const reconcileSession: Reconciler = (receipt, { hangarRoot, harnessDir }) => {
+  const root = hangarRoot ?? harnessDir;
+  return root !== undefined && sessionNames(receipt, root) ? "done" : "unknown";
+};
+
+const forEachSession = <T>(value: T): Readonly<Record<string, T>> =>
+  Object.fromEntries(SESSION_KINDS.map((kind) => [kind, value]));
+
 /** Ends a retired harness's repository bindings. The connections themselves stay Home's. */
 export const REPOSITORY_BINDINGS_REVOKER: RetireRevoker = {
   name: "repository-bindings",
@@ -769,6 +844,7 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync": executorFor(onSync),
     "project.discover": executorFor(onSources),
     "project.sources.exclude": executorFor(onSources),
+    ...forEachSession(onSession),
   },
   reconcilers: {
     "connections.repositories.add": onConnections,
@@ -777,6 +853,7 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync": reconcilerFor(onSync),
     "project.discover": reconcilerFor(onSources),
     "project.sources.exclude": reconcilerFor(onSources),
+    ...forEachSession(reconcileSession),
   },
   unsupervised: [
     "connections.repositories.add",
@@ -786,6 +863,8 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync",
     "project.discover",
     "project.sources.exclude",
+    ...SESSION_KINDS,
   ],
+  workspace: SESSION_KINDS,
   retireRevokers: [REPOSITORY_BINDINGS_REVOKER],
 };

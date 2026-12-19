@@ -13,6 +13,7 @@ import type { ApiRunInput, JobRecord, StartResult } from "@crewhaus/harness-supe
 import type { Caller, HomeAccess, RequestAccess } from "../access";
 import type { TextScrubber } from "../mask";
 import type { HomeNotificationsService } from "../notification-ports";
+import type { DemoAvailability } from "../onboarding";
 import type { ThredzTasksRead } from "../thredz";
 import type { StreamSourceDecl } from "./event-map";
 import type { StreamPlan, StreamTimings } from "./stream";
@@ -94,6 +95,32 @@ export type V1Deps = {
     },
     command: { readonly commandId: string; readonly by: string },
   ) => JobRecord;
+  /**
+   * Queue one of a creation session's jobs: its command line comes from its kind and session
+   * alone. Absent: Home starts no jobs, and the session says which command to run instead.
+   */
+  readonly submitCreationJob?: (
+    job: {
+      readonly kind: "creation-discover" | "creation-fetch" | "creation-reflect";
+      readonly crs: string;
+      readonly needs: readonly string[];
+    },
+    command: { readonly commandId: string; readonly by: string },
+  ) => JobRecord;
+  /**
+   * Places on Home's computer a new harness involves. Each is read only for a caller who
+   * manages Home's harnesses. Absent: none is offered.
+   */
+  readonly creationPlaces?: {
+    readonly scanRootCount: () => number;
+    readonly demo: () => DemoAvailability;
+    /** The folder new harnesses go in when nobody names one. */
+    readonly harnessParent?: string;
+    /** The signed templates Home may offer; none when their signatures cannot be checked. */
+    readonly templates?: () => Promise<
+      readonly { readonly name: string; readonly version: string; readonly description: string }[]
+    >;
+  };
   /** Stop the job a run Home started is running in; `false` when Home holds none for it. */
   readonly stopRunJob?: (entry: HangarHarnessEntry, runId: string) => Promise<boolean>;
   /** Whether Home has room for one more API job run on a harness. Absent: no cap is asked. */
@@ -153,6 +180,8 @@ export type V1Context = {
   readonly query: Readonly<Record<string, string>>;
   /** The request body, checked against the operation's request schema. */
   readonly body: Readonly<Record<string, unknown>>;
+  /** The file the request carried, for an operation whose body is one (`rawBody`). */
+  readonly raw?: Uint8Array;
   readonly access: RequestAccess;
   readonly deps: V1Deps;
   /** The `Idempotency-Key` the caller sent, checked. */

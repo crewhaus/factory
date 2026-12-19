@@ -30,6 +30,7 @@ import { HOME_COMPILER } from "./compiler";
 import type { CapabilityProvider, RefResolver, V1Handler } from "./context";
 import { CONTROL_HANDLERS } from "./controls";
 import { CREATION_HANDLERS } from "./creation";
+import { SESSION_REF_RESOLVERS } from "./creation-sessions";
 import { DECISION_HANDLERS } from "./decisions";
 import { HOME_DELEGATION } from "./delegations";
 import { DEPLOYMENT_HANDLERS } from "./deployments";
@@ -87,11 +88,14 @@ export const HOME_CORE: HomeAreaRuntime = {
   streamSources: CORE_STREAM_SOURCES,
 };
 
-/** The creation area's entry: the spec's schema, repository connections and the project record. */
+/**
+ * The creation area's entry: creation sessions, a harness's spec, repository connections and
+ * the project record.
+ */
 export const HOME_CREATION: HomeAreaRuntime = {
   area: "creation",
   handlers: { ...CREATION_HANDLERS, ...PROJECT_HANDLERS },
-  refResolvers: PROJECT_REF_RESOLVERS,
+  refResolvers: { ...PROJECT_REF_RESOLVERS, ...SESSION_REF_RESOLVERS },
 };
 
 export const HOME_AREAS: readonly HomeAreaRuntime[] = [

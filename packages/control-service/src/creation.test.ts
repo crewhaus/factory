@@ -3,10 +3,10 @@
  * the build check on a binding, and what a retire ends.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
+import { CREATION_COMMAND_KINDS, type CommandReceipt, mintId } from "@crewhaus/control-contract";
 import {
   connectionBindingsFileOf,
   foldConnections,
@@ -275,6 +275,45 @@ describe("the creation area's runtime", () => {
     expect(Object.keys(CREATION_RUNTIME.reconcilers ?? {})).toEqual(
       expect.arrayContaining(["connections.sync", "project.discover"]),
     );
+  });
+
+  test("every command that changes a session has its recovery, in Home's own ledger", () => {
+    const kinds = CREATION_COMMAND_KINDS.map((row) => row.id).filter((kind) =>
+      kind.startsWith("creation."),
+    );
+    expect(kinds.length).toBeGreaterThan(10);
+    for (const kind of kinds) {
+      expect(`${kind} ${Object.hasOwn(CREATION_RUNTIME.executors ?? {}, kind)}`).toBe(
+        `${kind} true`,
+      );
+      expect(`${kind} ${Object.hasOwn(CREATION_RUNTIME.reconcilers ?? {}, kind)}`).toBe(
+        `${kind} true`,
+      );
+      expect(CREATION_RUNTIME.workspace ?? []).toContain(kind);
+    }
+  });
+
+  test("a session command is done when the session's steps name it, and asks a person when they do not", async () => {
+    const r = rig();
+    const crs = mintId("crs");
+    const steps = join(r.hangarRoot, "creation", crs, "steps");
+    mkdirSync(steps, { recursive: true });
+    const [known, unknown] = [mintId("cmd"), mintId("cmd")];
+    writeFileSync(
+      join(steps, "000001.jsonl"),
+      `${JSON.stringify({ step: "generate", from: "pending", to: "working", cmd: known })}\n`,
+    );
+    const look = (kind: string, id: string, target?: string) =>
+      CREATION_RUNTIME.reconcilers?.[kind]?.(
+        { id, kind, ...(target !== undefined ? { target } : {}) } as CommandReceipt,
+        { hangarRoot: r.hangarRoot, now: NOW } as never,
+      );
+    const at = `home/creation/${crs}`;
+    expect(await look("creation.generate", known, at)).toBe("done");
+    expect(await look("creation.generate", unknown, at)).toBe("unknown");
+    // A start names no session: each one is asked.
+    expect(await look("creation.start", known)).toBe("done");
+    expect(await look("creation.generate", known, "home/creation/../../x")).toBe("unknown");
   });
 
   test("retire: plan lists one item per binding and writes nothing; revoke empties the bindings, one effect each", async () => {

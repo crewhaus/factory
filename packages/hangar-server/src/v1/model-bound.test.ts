@@ -106,8 +106,9 @@ describe("every free-text request field says whether it reaches a model", () => 
     expect(walked.missing).toEqual([]);
     // The core's rows, three work rows whose text a person or a caller writes, the five
     // inbox rows that take a person's note or message, the two quality rows that take
-    // a typed harness name, and Home's notification settings (a URL and two secrets).
-    expect(walked.checked).toBe(29);
+    // a typed harness name, Home's notification settings (a URL and two secrets), and the
+    // six creation and spec rows that take an answer, a source, a file's name or a spec.
+    expect(walked.checked).toBe(35);
   });
 
   test("a planted undeclared field is caught", () => {

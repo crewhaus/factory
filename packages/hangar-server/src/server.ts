@@ -96,6 +96,7 @@ import {
   wireControl,
   withOwnStartTime,
 } from "@crewhaus/control-service";
+import { agreementCommitPort, registerAgreementRevisionsHook } from "@crewhaus/creation-engine";
 import { readRunIndex } from "@crewhaus/eval-report";
 import {
   type BuildInventoryDeps,
@@ -116,6 +117,7 @@ import {
   type ApiRunInput,
   type GateDecision,
   type HostFacts,
+  type JobRecord,
   type RunfileObservation,
   SpawnPlanError,
   type StartResult,
@@ -123,6 +125,7 @@ import {
   cliTwin,
   createProcessOps,
   isUnforceable,
+  isWorkspaceJob,
   observeRunfile,
   readHarnessEnvFiles,
   readHostFacts,
@@ -335,7 +338,7 @@ import {
   readOnlyRefusal,
 } from "./settings";
 import { SIGN_IN_ROUTES, isSignInPath, serveSignIn } from "./sign-in-routes";
-import { SPEC_SECURITY_PERMISSION } from "./spec-edit";
+import { SPEC_SECURITY_PERMISSION, placeholderIssues } from "./spec-edit";
 import { readSpecFile } from "./spec-read";
 import {
   BADGE_KEYS,
@@ -358,6 +361,7 @@ import {
   sweepsOf,
 } from "./v1/areas";
 import { harnessAttentionOf } from "./v1/attention";
+import { sessionVisibleToRequest } from "./v1/creation-sessions";
 import { scopedNamer } from "./v1/decided-by";
 import { decisionView } from "./v1/decisions";
 import { createV1Router, daemonStateOf } from "./v1/router";
@@ -434,6 +438,8 @@ export type HangarServerOptions = {
   /** M4 (HM-12): the demos checkout demo mode copies starters from.
    *  Defaults to `CREWHAUS_DEMOS_DIR` in `env`. */
   readonly demosDir?: string;
+  /** The folder a new harness goes in when nobody names one. Defaults to `~/harnesses`. */
+  readonly harnessParent?: string;
   /** M4 (HM-12): the directory shown as "where you started the manager" in
    *  the scan-root picker. Defaults to `process.cwd()`. */
   readonly cwd?: string;
@@ -764,6 +770,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           .filter((e) => e.missingSince === null && existsSync(e.dir))
           .map((e) => ({ id: e.id, dir: e.dir, groups: e.groups, target: e.target })),
       domains: homeAccess.domains,
+      // An owner's approval of a creator's settings is one commit to the harness's spec.
+      agreements: agreementCommitPort({
+        hangarRoot,
+        writer: "home.creation",
+        check: placeholderIssues,
+      }),
     },
     { mode: homeMode === "resident" ? "resident" : "server" },
   );
@@ -3356,9 +3368,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       // visible to the operator it exists to inform.
       const limitRaw = url.searchParams.get("recent");
       const limit = limitRaw === null ? undefined : Number.parseInt(limitRaw, 10);
-      // Only the jobs of harnesses this caller may read.
-      const mine = <T extends { readonly harnessId?: string }>(jobs: readonly T[]): T[] =>
-        jobs.filter((job) => job.harnessId === undefined || visibleToRequest(job.harnessId));
+      // Only the jobs of harnesses this caller may read, and a creation session's jobs only
+      // for who may see that session.
+      const mine = (jobs: readonly JobRecord[]): JobRecord[] =>
+        jobs.filter((job) =>
+          isWorkspaceJob(job)
+            ? sessionVisibleToRequest(hangarRoot, job.crs, signIn.snapshot())
+            : job.harnessId === undefined || visibleToRequest(job.harnessId),
+        );
       return json({
         pending: mine(processes.jobs.pending()),
         running: mine(processes.jobs.running()),
@@ -3607,6 +3624,20 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         commandId: command.commandId,
         by: command.by,
       }),
+    // What a creation session's step starts: its own closed command, in its own folder.
+    submitCreationJob: (job, command) =>
+      processes.jobs.submitWorkspace({
+        kind: job.kind,
+        crs: job.crs,
+        commandId: command.commandId,
+        by: command.by,
+        needs: [...job.needs],
+      }),
+    creationPlaces: {
+      scanRootCount: () => registry.listScanRoots().length,
+      demo: () => demoAvailability(env, demosDir),
+      harnessParent: opts.harnessParent ?? join(homedir(), "harnesses"),
+    },
     // What an inbox item's choice starts: a closed command in the harness folder.
     submitItemJob: (entry, job, command) =>
       processes.jobs.submit({
