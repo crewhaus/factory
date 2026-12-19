@@ -22,21 +22,18 @@
  */
 import { createHash } from "node:crypto";
 import {
-  appendFileSync,
   closeSync,
   existsSync,
   mkdirSync,
   openSync,
   readFileSync,
   readdirSync,
-  renameSync,
   rmSync,
   statSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
 import { hostname } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   CREATION_REMEDIES,
   CREATION_RESOURCE_KINDS,
@@ -53,6 +50,7 @@ import {
 } from "@crewhaus/control-contract";
 import { type LeaseProbe, holderProvablyDead, systemLeaseProbe } from "@crewhaus/control-records";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
+import { appendContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 
 export const SESSION_VERSION = 1;
 
@@ -207,15 +205,21 @@ function ensureDir(path: string): void {
   mkdirSync(path, { recursive: true, mode: 0o700 });
 }
 
-/** Replace a file whole: a temporary file beside it, then a rename. */
+/** Replace a file whole: a temporary file beside it, then a rename. A link there is refused. */
 export function writeWhole(path: string, text: string): void {
-  const tmp = `${path}.${process.pid}.${Date.now().toString(36)}.tmp`;
-  writeFileSync(tmp, text, { mode: 0o600 });
-  renameSync(tmp, path);
+  const wrote = writeFileSafe(dirname(path), basename(path), text, {
+    overwrite: true,
+    mode: 0o600,
+  });
+  if (!wrote.ok) throw new SessionError("unavailable", "The session's record cannot be written.");
 }
 
+/** Append one row to a record. A link there is refused. */
 function appendLine(path: string, row: unknown): void {
-  appendFileSync(path, `${JSON.stringify(row)}\n`, { mode: 0o600 });
+  const wrote = appendContained(dirname(path), basename(path), `${JSON.stringify(row)}\n`, {
+    mode: 0o600,
+  });
+  if (!wrote.ok) throw new SessionError("unavailable", "The session's record cannot be written.");
 }
 
 /** Hold the session's lock for `fn`: a folder made exclusively, removed after. */

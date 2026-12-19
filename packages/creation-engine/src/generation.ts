@@ -401,7 +401,7 @@ function realTarget(path: string): string {
     rest.unshift(basename(at));
     at = up;
   }
-  return join(realpathSync(at), ...rest);
+  return rest.reduce((dir, name) => join(dir, name), realpathSync(at));
 }
 
 /**
