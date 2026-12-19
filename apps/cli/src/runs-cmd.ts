@@ -287,6 +287,7 @@ async function carryOut<T>(
       readonly code: ErrorCode;
       readonly message: string;
       readonly verb?: string;
+      readonly remedy?: string;
     }
 > {
   if (!plan.ok) {
@@ -295,6 +296,7 @@ async function carryOut<T>(
       code: plan.refusal.code,
       message: plan.refusal.message,
       ...(plan.refusal.verb !== undefined ? { verb: plan.refusal.verb } : {}),
+      ...(plan.refusal.remedy !== undefined ? { remedy: plan.refusal.remedy } : {}),
     };
   }
   const answer = await control.commands.submit<T>(
@@ -652,7 +654,7 @@ async function ledgerCommand(
     return {
       lines: [
         `runs cancel: ${done.message}`,
-        ...(done.verb !== undefined ? [`  try: ${done.verb}`] : []),
+        ...((done.verb ?? done.remedy) !== undefined ? [`  try: ${done.verb ?? done.remedy}`] : []),
       ],
       exitCode: refusalExit(done.code),
     };

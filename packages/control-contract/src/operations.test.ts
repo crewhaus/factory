@@ -115,6 +115,15 @@ const CORE_ROWS = [
     "commandAccepted",
   ],
   [
+    "controls.wake",
+    "POST",
+    "/api/v1/harnesses/{h}/controls/wake",
+    "h.control",
+    "harness",
+    "wakeRequest",
+    "commandAccepted",
+  ],
+  [
     "controls.stop",
     "POST",
     "/api/v1/harnesses/{h}/controls/stop",
@@ -551,6 +560,7 @@ const CORE_KIND_PERMISSIONS = {
   "controls.pause": "h.control",
   "controls.resume": "h.control",
   "controls.drain": "h.control",
+  "controls.wake": "h.control",
   "controls.stop": "h.control",
   "controls.start": "h.control",
   "controls.restart": "h.control",
@@ -585,8 +595,8 @@ describe("the table holds together", () => {
     expect(OPERATIONS.length).toBeGreaterThanOrEqual(66);
   });
 
-  test("the core has exactly 66 rows, and rollback is not one of them", () => {
-    expect(CORE).toHaveLength(66);
+  test("the core has exactly 67 rows, and rollback is not one of them", () => {
+    expect(CORE).toHaveLength(67);
     expect(CORE.some((op) => op.id === "deployments.rollback")).toBe(false);
   });
 
@@ -799,7 +809,7 @@ describe("rows, pinned", () => {
       op.response,
     ]);
     expect(actual).toEqual(CORE_ROWS.map((cells) => [...cells]));
-    expect(actual).toHaveLength(66);
+    expect(actual).toHaveLength(67);
   });
 
   test("each core command kind's permission, written apart from its row", () => {
@@ -807,7 +817,7 @@ describe("rows, pinned", () => {
       CORE_MODULE.commandKinds.map((kind) => [kind.id, kind.permission]),
     );
     expect(actual).toEqual(CORE_KIND_PERMISSIONS);
-    expect(Object.keys(actual)).toHaveLength(30);
+    expect(Object.keys(actual)).toHaveLength(31);
   });
 
   test("permissions where the cell is not a member", () => {
@@ -975,6 +985,7 @@ describe("rows, pinned", () => {
       ["controls.pause", "daemon pause {hrn}"],
       ["controls.resume", "daemon resume {hrn}"],
       ["controls.drain", "daemon drain {hrn}"],
+      ["controls.wake", "daemon wake {hrn} --lane {lane}"],
       ["controls.stop", "daemon stop {hrn}"],
       ["controls.start", "daemon start {hrn}"],
       ["controls.restart", "daemon restart {hrn}"],
@@ -1049,8 +1060,8 @@ describe("rows, pinned", () => {
       ].sort(),
     );
     const receipted = CORE.filter((op) => op.receipt !== "none");
-    expect(receipted).toHaveLength(30);
-    expect(CORE_MODULE.commandKinds).toHaveLength(30);
+    expect(receipted).toHaveLength(31);
+    expect(CORE_MODULE.commandKinds).toHaveLength(31);
     expect(CORE_MODULE.commandKinds.every((kind) => kind.effect === "local")).toBe(true);
   });
 
