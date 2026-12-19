@@ -77,6 +77,16 @@ const PROJECT = {
   sink: "email",
 };
 
+const CREATION = {
+  crs: mintId("crs"),
+  csrc: mintId("csrc"),
+  outcome: "maintain-project",
+  question: "cadence",
+  answer: "weekly",
+  preset: "prepare",
+  draft: "20261218T000000Z-0a1b2c3d",
+};
+
 const SAMPLES = [
   {
     hrn: HRN,
@@ -102,6 +112,7 @@ const SAMPLES = [
     ...ACT,
     ...WORK,
     ...PROJECT,
+    ...CREATION,
     declineReason: "not-now",
     correctionScope: "item",
     usd: "50",
@@ -137,6 +148,9 @@ const SAMPLES = [
     version: DEP,
     ...WORK,
     ...PROJECT,
+    ...CREATION,
+    outcome: "something-else",
+    preset: "observe",
     scope: "propose",
     declineReason: "needs-evidence",
     correctionScope: "all",
@@ -318,9 +332,29 @@ test("the placeholders, pinned, with empty flags", () => {
     "{scope}",
     "{repoSlug}",
     "{week}",
+    "{crs}",
+    "{csrc}",
+    "{outcome}",
+    "{question}",
+    "{answer}",
+    "{preset}",
+    "{draft}",
     "{sink}",
   ]);
   for (const grammar of Object.values(TWIN_PLACEHOLDERS)) expect(grammar.flags).toBe("");
+});
+
+test("the creation placeholders take an id, a closed name or a choice, never a typed answer", () => {
+  const grammar = TWIN_PLACEHOLDERS as Readonly<Record<string, RegExp>>;
+  const refused = (name: string, values: readonly string[]) =>
+    values.filter((value) => (grammar[name] as RegExp).test(value));
+  expect(refused("{crs}", ["", "crs_1", "../crs", CREATION.crs.toUpperCase()])).toEqual([]);
+  expect(refused("{csrc}", [CREATION.crs, "https://example.com", "/srv/poly"])).toEqual([]);
+  expect(refused("{outcome}", ["", "anything", "Chat", "chat x"])).toEqual([]);
+  expect(refused("{question}", ["", "--yes", "a b", "../x"])).toEqual([]);
+  expect(refused("{answer}", ["", "--yes", "two words", "x; rm"])).toEqual([]);
+  expect(refused("{preset}", ["", "mature", "autonomous"])).toEqual([]);
+  expect(refused("{draft}", ["", "../x", "d_1"])).toEqual([]);
 });
 
 test("{sink} takes the closed sink names and nothing else", () => {

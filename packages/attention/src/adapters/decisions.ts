@@ -1,12 +1,14 @@
 /**
  * `dec_` decisions: requests to the owner for a standing rule or a delegation, change
  * adoptions, the decisions a delegation rule may settle (a merge, a rollout), and a
- * protected environment's quorum (which, once met, waits for the move it allows). The
+ * protected environment's quorum (which, once met, waits for the move it allows), and the
+ * owner's approval of what a creator chose. The
  * ledger is folded line by line into each decision's newest row; an item's state is the
  * decision's own (`effectiveDecisionState`). A kind no row of the attention vocabulary
  * claims yet is a `decision` item with its decision kind as a param.
  */
 import {
+  AGREEMENT_APPROVAL_KIND,
   type AttentionChoice,
   type AttentionKind,
   type AttentionText,
@@ -60,6 +62,7 @@ export const MINTED_DECISION_KINDS: readonly string[] = Object.freeze([
   "change-adoption",
   ...DELEGABLE_DECISION_KINDS,
   DEPLOY_QUORUM_KIND,
+  AGREEMENT_APPROVAL_KIND,
 ]);
 
 /** A ledger row's kind as the inbox keeps it. */
@@ -417,7 +420,7 @@ export function decisionItems(
     if (!open && ctx.now - settledAt > SETTLED_KEPT_MS) continue;
     const own = classOf(
       fact.requiredClass ??
-        (fact.kind === "standing-rule-proposal"
+        (fact.kind === "standing-rule-proposal" || fact.kind === AGREEMENT_APPROVAL_KIND
           ? "owner"
           : fact.kind === DEPLOY_QUORUM_KIND
             ? "maintainer"
@@ -431,7 +434,9 @@ export function decisionItems(
         ? higherClass(own, shipDecisionClass(ctx.dir))
         : fact.kind === DEPLOY_QUORUM_KIND
           ? higherClass(own, "maintainer")
-          : own;
+          : fact.kind === AGREEMENT_APPROVAL_KIND
+            ? "owner"
+            : own;
     const delegation = fact.kind === "standing-rule-proposal" && fact.ruleKind === "delegate";
     const quorum = fact.quorum;
     const title: AttentionText =

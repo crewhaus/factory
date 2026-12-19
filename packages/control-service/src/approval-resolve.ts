@@ -29,6 +29,7 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type ActionDecisionRow,
+  type AgreementApprovalRow,
   type ApproverRead,
   type ChangeAdoptionRow,
   PROPOSAL_TTL_MS,
@@ -94,6 +95,8 @@ export type ResolveAnswer = {
   readonly adoption?: ChangeAdoptionRow;
   /** The merge or rollout decision this decided. */
   readonly actionDecision?: ActionDecisionRow;
+  /** The owner's approval of a creator's settings this decided. `consumed`: they are written. */
+  readonly agreement?: AgreementApprovalRow;
 };
 
 export type ToolApprovalRequest = {

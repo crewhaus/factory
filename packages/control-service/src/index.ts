@@ -4,6 +4,14 @@
  * whose receipt is written before anything answers. It never enters a compiled harness and
  * never imports `@crewhaus/hangar-server`.
  */
+export {
+  AGREEMENT_NOT_DECIDED_HERE,
+  type AgreementApply,
+  type AgreementApprovalPort,
+  fileAgreementApproval,
+  finishAgreementApprovals,
+  mayApproveAgreement,
+} from "./agreement-approvals";
 export { currentLocalIdentity, readStoredActor, storedActorFor } from "./actor";
 export {
   type ActiveAgreement,

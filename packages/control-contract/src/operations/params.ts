@@ -1,5 +1,10 @@
 /** What each `{param}` in an operation's path accepts. Closed. */
-import { CONNECTION_BINDING_RE, ISO_WEEK_RE } from "../areas/creation.js";
+import {
+  CONNECTION_BINDING_RE,
+  CREATION_QUESTION_RE,
+  ISO_WEEK_RE,
+  SPEC_DRAFT_ID_RE,
+} from "../areas/creation.js";
 import { CONTEXT_CALL_RE, WHY_ACTION_RE } from "../areas/inspection.js";
 import { PLUGIN_NAME_RE } from "../areas/integrations.js";
 import { CRITERION_ID_RE, DATASET_NAME_RE, GRADER_NAME_RE } from "../areas/quality.js";
@@ -82,6 +87,14 @@ export const PATH_PARAMS = deepFreeze({
     segments.length === 1 && DATASET_NAME_RE.test(segments[0] ?? "") && segments[0] !== "..",
   grader: (segments: readonly string[]): boolean =>
     segments.length === 1 && GRADER_NAME_RE.test(segments[0] ?? ""),
+  // A creation session, one source in its tray (an id, never a path or a link), one of its
+  // questions, and a kept spec draft.
+  crs: prefixed("crs"),
+  csrc: prefixed("csrc"),
+  q: (segments: readonly string[]): boolean =>
+    segments.length === 1 && CREATION_QUESTION_RE.test(segments[0] ?? ""),
+  draft: (segments: readonly string[]): boolean =>
+    segments.length === 1 && SPEC_DRAFT_ID_RE.test(segments[0] ?? ""),
 });
 
 export type PathParam = keyof typeof PATH_PARAMS;

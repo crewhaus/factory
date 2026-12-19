@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  AGREEMENT_APPROVAL_KIND,
   APPROVAL_ID_RE,
   CANONICAL_RUN_ID_RE,
   CAPABILITY_NAMES,
@@ -528,6 +529,7 @@ export const decision = z
         "change-adoption",
         ...DELEGABLE_DECISION_KINDS,
         DEPLOY_QUORUM_KIND,
+        AGREEMENT_APPROVAL_KIND,
       ])
       .optional(),
     decidedByPrincipal: storedActor.optional(),

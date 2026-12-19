@@ -254,6 +254,7 @@ export type DecisionRecordView = {
     | "standing-rule-proposal"
     | "change-adoption"
     | "deploy-quorum"
+    | "agreement-approval"
     | DelegableDecisionKind;
   /** The decider as a stored actor: `prn_`, `local:#<digest>` or `sys:`. */
   readonly decidedByPrincipal?: string;

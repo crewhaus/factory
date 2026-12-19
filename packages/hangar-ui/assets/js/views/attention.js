@@ -121,6 +121,7 @@ export const ATTENTION_TEXT = Object.freeze({
   "quality-adoption.pending": () => "A change is ready to adopt",
   "decision.pending": (p) => {
     const kind = word(p.decisionKind, "other");
+    if (kind === "agreement-approval") return "What a new harness may do needs its owner";
     return kind === "other" ? "A decision is waiting" : `A ${kind} decision is waiting`;
   },
   "checkpoint.waiting": (p) =>

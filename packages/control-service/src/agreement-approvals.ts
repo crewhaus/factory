@@ -1,0 +1,292 @@
+/**
+ * The owner's approval of the settings a creator chose (`dec_`, kind `agreement-approval`).
+ *
+ * A person who is not an owner may create a harness. It starts with an owner's settings at
+ * their safest, and one decision carries what they chose to the owner. The decision holds
+ * ids and digests; the settings stay frozen in the creation session.
+ *
+ * Granting is three moves: pending → granted, one commit at the revision the settings were
+ * chosen for, granted → consumed. It answers `stale`, and writes nothing, when the spec
+ * moved, the frozen settings changed or the session is gone. A process that dies in between
+ * leaves a granted row: {@link finishAgreementApprovals} completes it, and since the commit
+ * names the revision it replaces, the settings are written once.
+ *
+ * Only an owner decides, in person: never a service credential, and no delegation rule
+ * covers the kind. Where the harness has no approver list yet, as a new one has none, Home's
+ * own owner is the one who decides, and only a Home with no access records at all takes the
+ * local user as its owner.
+ */
+import type { LocalIdentity } from "@crewhaus/access-control";
+import { loadAccessSnapshot } from "@crewhaus/access-control";
+import {
+  AGREEMENT_APPROVAL_KIND,
+  type AgreementApprovalSubject,
+  mintId,
+} from "@crewhaus/control-contract";
+import {
+  type AgreementApprovalRow,
+  type ApproverRead,
+  type LedgerRecord,
+  PROPOSAL_TTL_MS,
+  agreementApprovalOf,
+  agreementApprovalState,
+  casAppend,
+  decisionsLedger,
+  readAgreementApprovals,
+} from "@crewhaus/control-records";
+import { type ApprovalPrincipal, needsClassReason } from "@crewhaus/session-store";
+import type { ResolveAnswer } from "./approval-resolve";
+import { homeRootOf, mayDecideAtClass } from "./decide-class";
+
+/** What the frozen settings would do to the harness's spec now, or did. */
+export type AgreementApply =
+  /** They can be written: the spec and the frozen settings are the ones that were sent. */
+  | { readonly state: "ready" }
+  /** The spec already holds every one of them. */
+  | { readonly state: "applied" }
+  /** The spec, the frozen settings or the session changed: nothing was written. */
+  | { readonly state: "stale"; readonly reason: string }
+  /** The spec with them in it is refused: nothing was written. */
+  | { readonly state: "refused"; readonly reason: string };
+
+/**
+ * The part a head lends, since the creation engine and the spec's writer live above this
+ * package: read what granting would do, and write it as one commit.
+ */
+export type AgreementApprovalPort = {
+  readonly read: (harnessDir: string, row: AgreementApprovalRow) => Promise<AgreementApply>;
+  readonly commit: (
+    harnessDir: string,
+    row: AgreementApprovalRow,
+  ) => Promise<Exclude<AgreementApply, { readonly state: "ready" }>>;
+};
+
+/** Why a head that lends no {@link AgreementApprovalPort} refuses. */
+export const AGREEMENT_NOT_DECIDED_HERE =
+  "this is decided in Home, or with `crewhaus approvals` on Home's computer";
+
+const changed = (row: AgreementApprovalRow, next: Partial<AgreementApprovalRow>) => ({
+  ...row,
+  ...next,
+});
+
+const latest = (harnessDir: string, id: string): AgreementApprovalRow | undefined => {
+  const read = readAgreementApprovals(harnessDir);
+  return read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
+};
+
+/**
+ * Ask the owner for what a creator chose. The same choices for the same spec are one
+ * decision, however often they are sent: an earlier one answers its own id, whatever came
+ * of it.
+ *
+ * First consumers: Home's `creation.generate` and `crewhaus create generate`.
+ */
+export async function fileAgreementApproval(
+  harnessDir: string,
+  input: {
+    readonly subject: AgreementApprovalSubject;
+    readonly bindingDigest: string;
+    readonly proposedBy: string;
+    readonly now: number;
+  },
+): Promise<string> {
+  const read = readAgreementApprovals(harnessDir);
+  if (read.state === "unreadable") {
+    throw new Error(`control-service: the owner's decisions cannot be read: ${read.reason}`);
+  }
+  const same =
+    read.state === "present"
+      ? read.rows.find((r) => r.bindingDigest === input.bindingDigest)
+      : undefined;
+  if (same !== undefined) return same.id;
+  const id = mintId("dec", { now: input.now });
+  const { crs, specRev, rows, rowsDigest } = input.subject;
+  const row: AgreementApprovalRow = {
+    id,
+    kind: AGREEMENT_APPROVAL_KIND,
+    createdAt: new Date(input.now).toISOString(),
+    expiresAt: new Date(input.now + PROPOSAL_TTL_MS).toISOString(),
+    requiredClass: "owner",
+    subject: { crs, specRev, rows: [...rows], rowsDigest },
+    bindingDigest: input.bindingDigest,
+    proposedBy: input.proposedBy,
+    state: "pending",
+  };
+  if (agreementApprovalOf(row as unknown as LedgerRecord) === undefined) {
+    throw new Error("control-service: the owner could not be asked: the request is malformed");
+  }
+  const filed = await casAppend(decisionsLedger(harnessDir), id, null, row);
+  if (!filed.ok || !filed.applied) {
+    throw new Error(
+      `control-service: the owner could not be asked${filed.ok ? "" : `: ${filed.reason}`}`,
+    );
+  }
+  return id;
+}
+
+export type AgreementJudge = {
+  readonly hangarRoot: string;
+  readonly approvers: (harnessDir: string) => ApproverRead;
+  readonly now: () => number;
+};
+
+/**
+ * Whether this person is the owner such a decision waits for. A harness with an approver
+ * list asks that list. One with none asks Home's access records, whose owner decides; with
+ * no access records at all there is one person, and they do. Records that cannot be read
+ * let nobody decide.
+ */
+export function mayApproveAgreement(
+  harnessDir: string,
+  who: ApprovalPrincipal,
+  actor: { readonly kind: "principal" | "local" | "anonymous"; readonly identity?: LocalIdentity },
+  judge: AgreementJudge,
+): boolean {
+  if (who.service === true || actor.kind === "anonymous") return false;
+  const read = judge.approvers(harnessDir);
+  const root = homeRootOf(judge.hangarRoot);
+  let records: ReturnType<typeof loadAccessSnapshot>;
+  try {
+    records = loadAccessSnapshot(root);
+  } catch {
+    return false;
+  }
+  const owner = records.state === "present" ? records.snapshot.owner : undefined;
+  if (read.state === "absent" && records.state !== "unreadable" && owner === undefined) return true;
+  return mayDecideAtClass({
+    read,
+    who,
+    requiredClass: "owner",
+    now: judge.now(),
+    homeRoot: root,
+    homeOwner: () => owner,
+  });
+}
+
+/** Spend a granted decision: one commit, then `consumed`; or `superseded` when it is stale. */
+async function spend(
+  harnessDir: string,
+  row: AgreementApprovalRow,
+  port: AgreementApprovalPort,
+  now: () => number,
+): Promise<ResolveAnswer> {
+  const done = await port.commit(harnessDir, row);
+  const at = new Date(now()).toISOString();
+  const next =
+    done.state === "applied"
+      ? changed(row, { state: "consumed", consumedAt: at })
+      : changed(row, {
+          state: "superseded",
+          supersededAt: at,
+          supersededReason: "revision-changed",
+        });
+  const cas = await casAppend(decisionsLedger(harnessDir), row.id, "granted", next);
+  if (!cas.ok) throw new Error(`control-service: the decision cannot be recorded: ${cas.reason}`);
+  // Another process finished the same grant first: the row says how.
+  const settled = cas.applied ? next : (latest(harnessDir, row.id) ?? next);
+  return settled.state === "consumed"
+    ? { outcome: "decided", record: null, agreement: settled }
+    : {
+        outcome: "stale",
+        record: null,
+        agreement: settled,
+        ...("reason" in done ? { reason: done.reason } : {}),
+      };
+}
+
+/** Decide an agreement approval: `createDecisions` calls this for the kind. */
+export async function resolveAgreementApproval(
+  input: {
+    readonly harnessDir: string;
+    readonly row: AgreementApprovalRow;
+    readonly choice: "grant" | "deny";
+    readonly expect?: string;
+    readonly allowed: boolean;
+    readonly by: () => Promise<string>;
+  },
+  port: AgreementApprovalPort | undefined,
+  now: () => number,
+): Promise<ResolveAnswer> {
+  const { harnessDir, row } = input;
+  if (!input.allowed) {
+    return {
+      outcome: "forbidden",
+      record: null,
+      agreement: row,
+      reason: needsClassReason("owner"),
+    };
+  }
+  if (port === undefined) {
+    return {
+      outcome: "forbidden",
+      record: null,
+      agreement: row,
+      reason: AGREEMENT_NOT_DECIDED_HERE,
+    };
+  }
+  // A grant whose commit did not finish is finished by granting it again.
+  if (row.state === "granted" && input.choice === "grant") {
+    return spend(harnessDir, row, port, now);
+  }
+  const state = agreementApprovalState(row, now());
+  if (state === "expired") return { outcome: "expired", record: null, agreement: row };
+  if (state !== "pending") return { outcome: "already-decided", record: null, agreement: row };
+  if (input.expect !== undefined && input.expect !== "pending") {
+    return {
+      outcome: "stale",
+      record: null,
+      agreement: row,
+      reason: "the decision is pending",
+    };
+  }
+  if (input.choice === "grant") {
+    const would = await port.read(harnessDir, row);
+    if (would.state === "stale" || would.state === "refused") {
+      return {
+        outcome: would.state === "stale" ? "stale" : "invalid",
+        record: null,
+        agreement: row,
+        reason: would.reason,
+      };
+    }
+  }
+  const decided = changed(row, {
+    state: input.choice === "grant" ? "granted" : "denied",
+    decision: input.choice,
+    decidedAt: new Date(now()).toISOString(),
+    decidedByPrincipal: await input.by(),
+  });
+  // The first decision wins: its generation claim decides.
+  const cas = await casAppend(decisionsLedger(harnessDir), row.id, "pending", decided);
+  if (!cas.ok) throw new Error(`control-service: the decision cannot be made: ${cas.reason}`);
+  if (!cas.applied) {
+    return {
+      outcome: "already-decided",
+      record: null,
+      agreement: latest(harnessDir, row.id) ?? row,
+    };
+  }
+  if (input.choice === "deny") return { outcome: "decided", record: null, agreement: decided };
+  return spend(harnessDir, decided, port, now);
+}
+
+/**
+ * Finish every granted approval of one harness whose commit a process did not live to
+ * record. Recovery runs it once per harness; it answers how many it settled.
+ */
+export async function finishAgreementApprovals(
+  harnessDir: string,
+  port: AgreementApprovalPort,
+  now: () => number,
+): Promise<number> {
+  const read = readAgreementApprovals(harnessDir);
+  if (read.state !== "present") return 0;
+  let settled = 0;
+  for (const row of read.rows) {
+    if (row.state !== "granted") continue;
+    await spend(harnessDir, row, port, now);
+    settled += 1;
+  }
+  return settled;
+}

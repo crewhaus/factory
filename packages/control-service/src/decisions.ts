@@ -29,6 +29,10 @@
  * recorded as the rule's (`resolvedBy: "delegation"`), never as a person's. No surface's
  * request can name `resolvedBy`.
  *
+ * A `dec_` of kind `agreement-approval` asks the owner for the settings a creator chose.
+ * Only an owner decides it, in person, and a grant writes those settings as one commit
+ * (`./agreement-approvals`).
+ *
  * A request to the owner for a delegation rule (`terms.ruleKind: "delegate"`) is never
  * granted here: an owner turns the rule on from its consequences page.
  *
@@ -74,6 +78,7 @@ import {
   ensureDigestKey,
   proposalState,
   readActionDecisions,
+  readAgreementApprovals,
   readApproverProjection,
   readChangeAdoptions,
   readDigestKey,
@@ -94,6 +99,11 @@ import {
   resolveHarnessSessionRoot,
 } from "@crewhaus/session-store";
 import { higherClass, shipDecisionClass } from "./agreement";
+import {
+  type AgreementApprovalPort,
+  mayApproveAgreement,
+  resolveAgreementApproval,
+} from "./agreement-approvals";
 import {
   type ResolveAnswer,
   type ResolveHooks,
@@ -139,6 +149,8 @@ export type DecisionsDeps = {
   readonly now: () => number;
   /** The approver projection reader; the default caches for one second. */
   readonly approvers?: (harnessDir: string) => ApproverRead;
+  /** Writes what an owner approves of a creator's settings. Without it, none is decided here. */
+  readonly agreements?: AgreementApprovalPort;
 };
 
 /**
@@ -807,6 +819,29 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     const action =
       actions.state === "present" ? actions.rows.find((r) => r.id === request.ref) : undefined;
     if (action !== undefined) return resolveActionDecision(request, harnessDir, who, action);
+    const agreements = readAgreementApprovals(harnessDir);
+    const agreement =
+      agreements.state === "present"
+        ? agreements.rows.find((r) => r.id === request.ref)
+        : undefined;
+    if (agreement !== undefined) {
+      return resolveAgreementApproval(
+        {
+          harnessDir,
+          row: agreement,
+          choice: request.choice,
+          ...(request.expect !== undefined ? { expect: request.expect } : {}),
+          allowed: mayApproveAgreement(harnessDir, who, request.actor, {
+            hangarRoot: deps.hangarRoot,
+            approvers,
+            now: deps.now,
+          }),
+          by: () => storedActor(harnessDir, request.actor, who),
+        },
+        deps.agreements,
+        deps.now,
+      );
+    }
     const read = approvers(harnessDir);
     if (read.state === "unreadable") {
       return {

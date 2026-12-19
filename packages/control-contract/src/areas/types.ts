@@ -136,6 +136,11 @@ export type OperationRow = {
   readonly noReceiptReason?: string;
   readonly idempotency: IdempotencyMode;
   readonly stream?: "sse";
+  /**
+   * The request's body is a file, not JSON, of at most this many bytes. Its name travels in
+   * `CrewHaus-File-Name`; the request schema checks its name, size and digest.
+   */
+  readonly rawBody?: { readonly maxBytes: number };
   /** Request fields that hold a secret; a receipt's fingerprint never hashes them. */
   readonly secretFields?: readonly string[];
   readonly noTwinReason?: string;

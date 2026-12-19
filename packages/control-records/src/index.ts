@@ -262,6 +262,10 @@ export type { CachedReader } from "./fail-closed";
 export {
   ACTION_DECISION_TTL_MS,
   type ActionDecisionRow,
+  type AgreementApprovalRow,
+  agreementApprovalOf,
+  agreementApprovalState,
+  readAgreementApprovals,
   type OpenActionDecision,
   actionDecisionOf,
   actionDecisionOverdue,

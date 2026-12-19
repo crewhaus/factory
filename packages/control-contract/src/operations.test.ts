@@ -1103,6 +1103,10 @@ describe("path params", () => {
         "criterion",
         "dataset",
         "grader",
+        "crs",
+        "csrc",
+        "q",
+        "draft",
       ].sort(),
     );
     expect(isPathParam("nope", ["x"])).toBe(false);
@@ -1269,6 +1273,26 @@ describe("the creation area's rows", () => {
       "project.outcomes.list",
       "project.reports.list",
       "project.reports.get",
+      "creation.catalog",
+      "creation.list",
+      "creation.start",
+      "creation.get",
+      "creation.sources.add",
+      "creation.sources.exclude",
+      "creation.uploads.add",
+      "creation.discover",
+      "creation.reflect",
+      "creation.intent.edit",
+      "creation.answer",
+      "creation.agreement.edit",
+      "creation.generate",
+      "creation.resume",
+      "creation.cancel",
+      "creation.cleanup",
+      "specs.get",
+      "specs.commit",
+      "specs.drafts.list",
+      "specs.drafts.get",
     ]);
     // Not one of the core's own rows: the core's pins do not move.
     expect(CORE.some((o) => o.id === "specs.schema")).toBe(false);

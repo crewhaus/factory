@@ -1,0 +1,211 @@
+/**
+ * The owner's approval of a creator's settings: only an owner decides it, a grant writes the
+ * settings once, and a stale one writes nothing.
+ */
+import { afterAll, describe, expect, test } from "bun:test";
+import { mintId } from "@crewhaus/control-contract";
+import {
+  type AgreementApprovalRow,
+  type LedgerRecord,
+  casAppend,
+  decisionsLedger,
+  readAgreementApprovals,
+  readProposals,
+} from "@crewhaus/control-records";
+import {
+  type AgreementApply,
+  type AgreementApprovalPort,
+  fileAgreementApproval,
+  mayApproveAgreement,
+} from "./agreement-approvals";
+import type { DecisionActor } from "./decisions";
+import { IDENTITY, NOW, plantProjection, removeTempDirs, rig } from "./test-helpers";
+
+afterAll(removeTempDirs);
+
+const DIGEST = `sha256:${"a".repeat(64)}`;
+const as = (principal: string, extra: Partial<{ service: true }> = {}) =>
+  ({ kind: "principal", principal, ...extra }) as DecisionActor;
+const LOCAL: DecisionActor = { kind: "local", identity: IDENTITY };
+
+/** A spec with a revision: the settings are written once, and only at the revision named. */
+function fakeSpec() {
+  const spec = { rev: DIGEST, applied: false, commits: 0, crashAfter: false, crashBefore: false };
+  const read = (row: AgreementApprovalRow): AgreementApply =>
+    spec.applied
+      ? { state: "applied" }
+      : spec.rev === row.subject.specRev
+        ? { state: "ready" }
+        : { state: "stale", reason: "The settings changed." };
+  const port: AgreementApprovalPort = {
+    read: async (_dir, row) => read(row),
+    commit: async (_dir, row) => {
+      if (spec.crashBefore) throw new Error("crashed");
+      const now = read(row);
+      if (now.state !== "ready") return now;
+      spec.applied = true;
+      spec.commits += 1;
+      if (spec.crashAfter) throw new Error("crashed");
+      return { state: "applied" };
+    },
+  };
+  return { spec, port };
+}
+
+const subject = {
+  crs: mintId("crs"),
+  specRev: DIGEST,
+  rows: ["publish", "tools"],
+  rowsDigest: DIGEST,
+};
+const CREATOR = mintId("prn");
+const ask = (harness: string, bindingDigest = DIGEST, proposedBy = CREATOR) =>
+  fileAgreementApproval(harness, { subject, bindingDigest, proposedBy, now: NOW });
+
+function setUp(options: { readonly governed?: boolean } = {}) {
+  const { spec, port } = fakeSpec();
+  const r = rig({ agreements: port });
+  const owner = mintId("prn");
+  const maintainer = mintId("prn");
+  if (options.governed !== false) {
+    plantProjection(r.harness, owner, [{ principal: maintainer, decide: "maintainer" }]);
+  }
+  const decide = (ref: string, actor: DecisionActor, choice: "grant" | "deny" = "grant") =>
+    r.service.decisions.resolve({ harnessDir: r.harness, ref, choice, actor, via: "home" });
+  return { ...r, spec, owner, maintainer, decide };
+}
+
+const rowOf = (harness: string, id: string): AgreementApprovalRow => {
+  const read = readAgreementApprovals(harness);
+  const row = read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
+  if (row === undefined) throw new Error("no such decision");
+  return row;
+};
+
+describe("an owner's approval of what a creator chose", () => {
+  test("the owner's grant writes the settings once, and the decision is spent", async () => {
+    const r = setUp();
+    const id = await ask(r.harness);
+    const answer = await r.decide(id, as(r.owner));
+    expect([answer.outcome, answer.agreement?.state]).toEqual(["decided", "consumed"]);
+    expect(r.spec.commits).toBe(1);
+    expect(rowOf(r.harness, id)).toMatchObject({
+      state: "consumed",
+      decision: "grant",
+      decidedByPrincipal: r.owner,
+    });
+    expect((await r.decide(id, as(r.owner))).outcome).toBe("already-decided");
+    expect(r.spec.commits).toBe(1);
+    // The other readers of the ledger pass over it.
+    expect(readProposals(r.harness)).toMatchObject({ rows: [], anomalies: [] });
+  });
+
+  test("anyone who is not an owner is refused, and nothing is written", async () => {
+    const r = setUp();
+    const id = await ask(r.harness);
+    for (const actor of [
+      as(r.maintainer),
+      as(r.owner, { service: true }),
+      as(mintId("prn")),
+      LOCAL,
+      { kind: "anonymous" } as const,
+    ]) {
+      const answer = await r.decide(id, actor);
+      expect([answer.outcome, answer.reason]).toEqual(["forbidden", "Needs the owner."]);
+    }
+    expect(r.spec.commits).toBe(0);
+    expect(rowOf(r.harness, id).state).toBe("pending");
+  });
+
+  test("a refusal keeps the harness's settings as they are", async () => {
+    const r = setUp();
+    const id = await ask(r.harness);
+    expect((await r.decide(id, as(r.owner), "deny")).agreement?.state).toBe("denied");
+    expect(r.spec.commits).toBe(0);
+  });
+
+  test("a spec that moved answers stale, writes nothing and leaves the decision waiting", async () => {
+    const r = setUp();
+    const id = await ask(r.harness);
+    r.spec.rev = "moved";
+    const answer = await r.decide(id, as(r.owner));
+    expect([answer.outcome, answer.reason]).toEqual(["stale", "The settings changed."]);
+    expect(r.spec.commits).toBe(0);
+    expect(rowOf(r.harness, id).state).toBe("pending");
+  });
+
+  test("a harness with no list of its own is decided by the Home's owner, not by whoever asks", () => {
+    const home = rig();
+    const owner = mintId("prn");
+    const judge = {
+      hangarRoot: home.hangarRoot,
+      approvers: () => ({ state: "absent" }) as const,
+      now: () => NOW,
+    };
+    // A Home with no access records has one person.
+    expect(mayApproveAgreement(home.harness, {}, LOCAL, judge)).toBe(true);
+    expect(mayApproveAgreement(home.harness, { service: true }, LOCAL, judge)).toBe(false);
+    const unreadable = {
+      ...judge,
+      approvers: () => ({ state: "unreadable", reason: "x" }) as const,
+    };
+    expect(mayApproveAgreement(home.harness, { principal: owner }, as(owner), unreadable)).toBe(
+      false,
+    );
+  });
+
+  test("the same choices for the same spec are asked once", async () => {
+    const r = setUp();
+    const first = await ask(r.harness);
+    expect(await ask(r.harness)).toBe(first);
+    expect(await ask(r.harness, `sha256:${"b".repeat(64)}`)).not.toBe(first);
+    expect(rowOf(r.harness, first).subject.rows).toEqual(["publish", "tools"]);
+  });
+
+  test("a crash between the grant and its record ends with one commit, finished by recovery", async () => {
+    for (const when of ["crashBefore", "crashAfter"] as const) {
+      const r = setUp();
+      const id = await ask(r.harness);
+      r.spec[when] = true;
+      await expect(r.decide(id, as(r.owner))).rejects.toThrow("crashed");
+      expect(rowOf(r.harness, id).state).toBe("granted");
+      r.spec[when] = false;
+      await r.service.commands.recover({ harness: r.harness });
+      expect(rowOf(r.harness, id).state).toBe("consumed");
+      await r.service.commands.recover({ harness: r.harness });
+      expect(r.spec.commits).toBe(1);
+    }
+  });
+
+  test("a head that cannot write the settings decides nothing", async () => {
+    const r = rig();
+    const owner = mintId("prn");
+    plantProjection(r.harness, owner, []);
+    const id = await ask(r.harness);
+    const answer = await r.service.decisions.resolve({
+      harnessDir: r.harness,
+      ref: id,
+      choice: "grant",
+      actor: as(owner),
+      via: "cli",
+    });
+    expect([answer.outcome, rowOf(r.harness, id).state]).toEqual(["forbidden", "pending"]);
+  });
+
+  test("a row that carries anything but ids and digests is not one", async () => {
+    const r = setUp();
+    const id = await ask(r.harness);
+    const row = rowOf(r.harness, id);
+    await expect(ask(r.harness, `sha256:${"c".repeat(64)}`, "someone")).rejects.toThrow(
+      "malformed",
+    );
+    const bad = mintId("dec", { now: NOW });
+    await casAppend(decisionsLedger(r.harness), bad, null, {
+      ...row,
+      id: bad,
+      subject: { ...subject, value: "github:acme/widgets" },
+    } as unknown as LedgerRecord);
+    const read = readAgreementApprovals(r.harness);
+    expect(read.state === "present" && [read.rows.length, read.anomalies.length]).toEqual([1, 1]);
+  });
+});

@@ -38,6 +38,7 @@ import {
   withControlLock,
 } from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
+import { type AgreementApprovalPort, finishAgreementApprovals } from "./agreement-approvals";
 import { AREA_RUNTIMES, compositionProblems, delegatedActions } from "./areas";
 import {
   type Commands,
@@ -130,6 +131,11 @@ export type ControlDeps = {
    * `.crewhaus/audit`, only when that directory already exists: nothing is made.
    */
   readonly audit?: AuditSinkFor;
+  /**
+   * Writes the settings an owner approves for a harness someone else created. A head without
+   * one decides no such request.
+   */
+  readonly agreements?: AgreementApprovalPort;
 };
 
 export type ControlService = {
@@ -286,12 +292,20 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
 
   const commands = createCommands(core);
   const jobs = createJobAdapter(core, commands);
-  const recover = createRecover(
-    core,
-    commands,
-    jobs,
-    areas.flatMap((area) => area.runSweeps ?? []),
-  );
+  const { agreements } = deps;
+  const recover = createRecover(core, commands, jobs, [
+    ...areas.flatMap((area) => area.runSweeps ?? []),
+    // An approval granted by a process that died before it wrote the settings is finished.
+    // It closes no run, so it adds nothing to the count.
+    ...(agreements !== undefined
+      ? [
+          async (harnessDir: string) => {
+            await finishAgreementApprovals(harnessDir, agreements, now);
+            return 0;
+          },
+        ]
+      : []),
+  ]);
   const reconcile = createReconcile(core, commands);
   const settle = async (
     choice: LedgerChoice,
@@ -323,6 +337,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     identity: deps.identity,
     now,
     approvers,
+    ...(agreements !== undefined ? { agreements } : {}),
   });
   const delegations = createDelegations({
     hangarRoot: deps.hangarRoot,

@@ -15,10 +15,15 @@ import {
 } from "./areas/attention.js";
 import { DEFER_REASONS, OPERATOR_SUPERSEDE_REASONS } from "./areas/core.js";
 import {
+  AGREEMENT_PRESETS,
   CONNECTION_BINDING_RE,
   CONNECTION_SCOPES,
+  CREATION_CHOICE_RE,
+  CREATION_OUTCOMES,
+  CREATION_QUESTION_RE,
   ISO_WEEK_RE,
   REPO_SLUG_RE,
+  SPEC_DRAFT_ID_RE,
 } from "./areas/creation.js";
 import { DELEGATION_ACTIONS } from "./areas/delegation.js";
 import { CONTEXT_CALL_RE, WHY_ACTION_RE } from "./areas/inspection.js";
@@ -108,6 +113,22 @@ export const CLI_VERBS = deepFreeze({
   hangar: ["status"],
   repo: ["list", "show", "add", "remove", "bind", "unbind", "sync"],
   project: ["discover", "sources", "exclude", "outcomes", "reports", "report"],
+  create: [
+    "catalog",
+    "list",
+    "show",
+    "start",
+    "exclude",
+    "discover",
+    "reflect",
+    "answer",
+    "agree",
+    "generate",
+    "resume",
+    "cancel",
+    "cleanup",
+  ],
+  spec: ["rev", "drafts"],
 } as const);
 
 /**
@@ -153,6 +174,11 @@ export const CLI_VERBS = deepFreeze({
  * `{con}` is a repository connection's id and `{src}` a project source's. `{binding}` is a
  * harness's name for a bound repository, `{scope}` what the harness may do with it,
  * `{repoSlug}` a hosted repository as `owner/name` and `{week}` a weekly report's ISO week.
+ *
+ * `{crs}` is a creation session's id and `{csrc}` one source in its tray. `{outcome}` is what
+ * the person wants help with, `{question}` one of its questions, `{answer}` a choice that
+ * question offers (a typed answer has no twin: it is the person's own words) and `{preset}`
+ * how much the harness does on its own. `{draft}` is a kept spec draft's id.
  *
  * `{revocationTarget}` is what a revocation names: a grant's, an invite's or a token's id, or a
  * member's or service's `prn_` id.
@@ -224,6 +250,13 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{scope}": new RegExp(`^(?:${CONNECTION_SCOPES.join("|")})$`),
   "{repoSlug}": REPO_SLUG_RE,
   "{week}": ISO_WEEK_RE,
+  "{crs}": /^crs_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{csrc}": /^csrc_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{outcome}": new RegExp(`^(?:${CREATION_OUTCOMES.join("|")})$`),
+  "{question}": CREATION_QUESTION_RE,
+  "{answer}": CREATION_CHOICE_RE,
+  "{preset}": new RegExp(`^(?:${AGREEMENT_PRESETS.join("|")})$`),
+  "{draft}": SPEC_DRAFT_ID_RE,
   "{sink}": new RegExp(`^(?:${NOTIFICATION_SINK_NAMES.join("|")})$`),
 });
 

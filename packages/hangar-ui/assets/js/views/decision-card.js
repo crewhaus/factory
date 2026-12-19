@@ -55,6 +55,7 @@ const KIND_WORDS = Object.freeze({
   rollout: "Roll out",
   "change-adoption": "Adopt a change",
   "standing-rule-proposal": "Allow it from now on",
+  "agreement-approval": "Approve what this harness may do",
 });
 
 const text = (value) => (typeof value === "string" && value !== "" ? value : null);
