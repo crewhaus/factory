@@ -7,8 +7,14 @@
  *   only it;
  * - `context/sources.json`, `context/uploads/`, `context/excerpts.jsonl`: the source tray,
  *   the uploaded files and the checked excerpts;
- * - `drafts/{intent,agreement,answers}.json` with `history/`, and `drafts/reflection/`;
- * - `work/`: a workspace job's working folder.
+ * - `drafts/{intent,agreement,answers}.json` with `history/`, `drafts/reflection/`, and
+ *   `drafts/approval.json`: the owner's rows, frozen when they were sent for approval;
+ * - `work/`: a workspace job's working folder;
+ * - `lease.json`: who is changing the session now.
+ *
+ * One command changes a session at a time ({@link underLease}): a second one is answered
+ * `busy` while the first one's process lives. Taking the lease also brings the head back in
+ * line with the step rows, so a crash between the two is never seen by a command.
  *
  * Folders are `0700` and files `0600`. Every write is a whole-file replace (a temporary
  * file, then a rename) or an append, and every move of a step is written before it is
@@ -29,6 +35,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { hostname } from "node:os";
 import { basename, join } from "node:path";
 import {
   CREATION_REMEDIES,
@@ -44,6 +51,7 @@ import {
   isStoredActor,
   mintId,
 } from "@crewhaus/control-contract";
+import { type LeaseProbe, holderProvablyDead, systemLeaseProbe } from "@crewhaus/control-records";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
 
 export const SESSION_VERSION = 1;
@@ -90,7 +98,14 @@ export type SessionHead = {
   readonly template?: string;
   /** The harness it generated: its registry id (none until it is registered) and folder. */
   readonly harness?: { readonly id: string | null; readonly dir: string };
-  readonly cost: { readonly usdMicros: number | null; readonly capUsdMicros: number };
+  /** The decision that asks the owner for what the creator chose, when one was needed. */
+  readonly approval?: string;
+  /** What reflection has cost: `usdMicros` is `null` once a call had no known price. */
+  readonly cost: {
+    readonly usdMicros: number | null;
+    readonly capUsdMicros: number;
+    readonly unpricedCalls?: number;
+  };
   /** A step waiting for a person, with what it needs. */
   readonly remedies?: Readonly<Record<string, CreationRemedy>>;
 };
@@ -109,14 +124,24 @@ export type StepRow = {
 
 export type ResourceState = "created" | "finished" | "removed";
 
-/** One thing a session made: a folder or file by path, a record by id. */
+/**
+ * One thing a session made: a folder or file by path, a record by id. A file's row carries
+ * the digest of the bytes the session wrote, so a cleanup can tell the session's own file
+ * from one a person has edited since.
+ */
 export type ResourceRow = {
   readonly at: string;
   readonly kind: CreationResourceKind;
   readonly id?: string;
   readonly path?: string;
+  readonly sha256?: string;
   readonly state: ResourceState;
 };
+
+/** The sha256 a resource row records for a file's bytes. */
+export function digestOf(bytes: string | Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
 
 /** The reading and writing a session does, so a test can count what it opens. */
 export type SessionFs = {
@@ -131,7 +156,14 @@ const NODE_FS: SessionFs = {
 
 export class SessionError extends Error {
   override readonly name = "SessionError";
-  readonly code: "not_found" | "invalid" | "conflict" | "illegal" | "unavailable" | "too_large";
+  readonly code:
+    | "not_found"
+    | "invalid"
+    | "conflict"
+    | "illegal"
+    | "busy"
+    | "unavailable"
+    | "too_large";
   constructor(code: SessionError["code"], message: string) {
     super(message);
     this.code = code;
@@ -157,6 +189,7 @@ export const sessionPaths = (root: string, crs: string) => {
     dir,
     head: join(dir, "session.json"),
     lock: join(dir, ".lock"),
+    lease: join(dir, "lease.json"),
     steps: join(dir, "steps"),
     resources: join(dir, "resources.jsonl"),
     context: join(dir, "context"),
@@ -165,6 +198,7 @@ export const sessionPaths = (root: string, crs: string) => {
     excerpts: join(dir, "context", "excerpts.jsonl"),
     drafts: join(dir, "drafts"),
     reflection: join(dir, "drafts", "reflection"),
+    approval: join(dir, "drafts", "approval.json"),
     work: join(dir, "work"),
   };
 };
@@ -209,6 +243,163 @@ function withLock<T>(root: string, crs: string, fn: () => T): T {
   } finally {
     rmSync(lock, { recursive: true, force: true });
   }
+}
+
+// ---------------------------------------------------------------------------
+// The lease: one changing command at a time
+// ---------------------------------------------------------------------------
+
+/** Who is changing a session: its process, and what it is doing. */
+export type SessionHolder = {
+  readonly pid: number;
+  /** When the process started, so another process on a recycled pid is not taken for it. */
+  readonly startedAtMs?: number;
+  readonly host: string;
+  readonly what: string;
+  readonly at: string;
+};
+
+type LeaseFile = SessionHolder & { readonly token: string };
+
+function readLease(root: string, crs: string): LeaseFile | undefined {
+  let text: string;
+  try {
+    text = readFileSync(sessionPaths(root, crs).lease, "utf8");
+  } catch {
+    return undefined;
+  }
+  try {
+    const row = JSON.parse(text) as Partial<LeaseFile>;
+    if (
+      typeof row.pid === "number" &&
+      typeof row.host === "string" &&
+      typeof row.token === "string"
+    ) {
+      return {
+        pid: row.pid,
+        ...(typeof row.startedAtMs === "number" ? { startedAtMs: row.startedAtMs } : {}),
+        host: row.host,
+        token: row.token,
+        what: typeof row.what === "string" ? row.what : "a command",
+        at: typeof row.at === "string" ? row.at : "",
+      };
+    }
+  } catch {
+    // a torn lease: nobody this reader can name holds it
+  }
+  return undefined;
+}
+
+/** The command changing this session now, or `undefined` when its process is gone or none is. */
+export function sessionHolder(
+  root: string,
+  crs: string,
+  probe: LeaseProbe = systemLeaseProbe,
+): SessionHolder | undefined {
+  const lease = readLease(root, crs);
+  if (lease === undefined || holderProvablyDead(lease, probe, hostname())) return undefined;
+  const { token: _token, ...holder } = lease;
+  return holder;
+}
+
+export type LeaseOptions = {
+  /** What the command does, for the answer a second command gets. */
+  readonly what: string;
+  /** The states it may run in: `open` (the default), any but cancelled, or any. */
+  readonly state?: "open" | "live" | "any";
+  readonly probe?: LeaseProbe;
+  readonly now?: () => Date;
+};
+
+/** The refusal a session that has moved on gives a change. */
+function stateProblem(state: CreationSessionState, needs: "open" | "live" | "any"): void {
+  if (needs === "any") return;
+  if (state === "cancelled") throw new SessionError("illegal", "The session was cancelled.");
+  if (needs === "open" && state !== "open") {
+    throw new SessionError("illegal", "This session already generated its harness.");
+  }
+}
+
+/**
+ * Run `fn` as the one command changing this session. While another command's process lives
+ * it is refused `busy` and nothing runs; a holder whose process is gone is replaced. Before
+ * `fn` runs, the head is brought in line with the step rows, and a step its dead holder left
+ * `working` becomes `unknown`, so it can be looked at and tried again.
+ */
+export function underLease<T>(root: string, crs: string, opts: LeaseOptions, fn: () => T): T {
+  const paths = sessionPaths(root, crs);
+  if (!existsSync(paths.head)) {
+    throw new SessionError("not_found", "There is no such creation session.");
+  }
+  const token = mintId("cmd");
+  withLock(root, crs, () => {
+    const holder = sessionHolder(root, crs, opts.probe);
+    if (holder !== undefined) {
+      throw new SessionError(
+        "busy",
+        `This session is busy: ${holder.what}. Try again in a moment.`,
+      );
+    }
+    const startedAtMs = (opts.probe ?? systemLeaseProbe).startTimeMs(process.pid);
+    const lease: LeaseFile = {
+      pid: process.pid,
+      ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+      host: hostname(),
+      what: opts.what,
+      at: nowIso(opts.now),
+      token,
+    };
+    writeWhole(paths.lease, `${JSON.stringify(lease)}\n`);
+  });
+  const release = () => {
+    withLock(root, crs, () => {
+      if (readLease(root, crs)?.token === token) rmSync(paths.lease, { force: true });
+    });
+  };
+  let out: T;
+  try {
+    const head = repairHead(root, crs, opts.now);
+    stateProblem(head.state, opts.state ?? "open");
+    out = fn();
+  } catch (err) {
+    release();
+    throw err;
+  }
+  if (out instanceof Promise) return out.finally(release) as T;
+  release();
+  return out;
+}
+
+/**
+ * Bring the head in line with the step rows, which are written first, and move a step left
+ * `working` to `unknown`. Called with the lease held: nothing else is running.
+ */
+function repairHead(root: string, crs: string, now?: () => Date): SessionHead {
+  return withLock(root, crs, () => {
+    let { head } = readSession(root, crs);
+    const fold = foldSteps(readSteps(root, crs));
+    const steps: Record<string, CreationStepState> = { ...head.steps, ...fold.steps };
+    const stuck = Object.keys(steps).filter((k) => steps[k] === "working");
+    for (const step of stuck) {
+      appendStep(root, crs, { at: nowIso(now), step, from: "working", to: "unknown" });
+      steps[step] = "unknown";
+    }
+    const same =
+      stuck.length === 0 &&
+      head.state === fold.session &&
+      Object.keys(steps).every((k) => head.steps[k] === steps[k]) &&
+      JSON.stringify(head.remedies ?? {}) === JSON.stringify(fold.remedies);
+    if (same) return head;
+    head = {
+      ...head,
+      rev: head.rev + 1,
+      state: fold.session,
+      steps,
+      remedies: Object.keys(fold.remedies).length > 0 ? fold.remedies : undefined,
+    };
+    writeHead(root, crs, head);
+    return head;
+  });
 }
 
 const nowIso = (now?: () => Date): string => (now ?? (() => new Date()))().toISOString();
@@ -499,6 +690,7 @@ export function moveSession(
       rev: head.rev + 1,
       state: to,
       steps,
+      ...(to === "cancelled" ? { remedies: undefined } : {}),
       ...(opts.harness !== undefined ? { harness: opts.harness } : {}),
     };
     writeHead(root, crs, next);
@@ -506,11 +698,11 @@ export function moveSession(
   });
 }
 
-/** Update the head's fields a step owns (the harness pointer, the cost, the outcome). */
+/** Update the head's fields a step owns: the harness pointer, the cost, the approval. */
 export function updateHead(
   root: string,
   crs: string,
-  change: Partial<Pick<SessionHead, "harness" | "cost" | "outcome" | "template">>,
+  change: Partial<Pick<SessionHead, "harness" | "cost" | "approval">>,
   opts: { readonly expectedRev?: number } = {},
 ): SessionHead {
   return withLock(root, crs, () => {
@@ -528,8 +720,11 @@ export function updateHead(
 export function foldSteps(rows: readonly StepRow[]): {
   readonly steps: Readonly<Record<string, CreationStepState>>;
   readonly session: CreationSessionState;
+  /** What each step waiting for a person needs. */
+  readonly remedies: Readonly<Record<string, CreationRemedy>>;
   readonly anomalies: readonly Anomaly[];
 } {
+  const remedies: Record<string, CreationRemedy> = {};
   const steps: Record<string, CreationStepState> = Object.fromEntries(
     CREATION_STEPS.map((s) => [s, "pending" as const]),
   );
@@ -543,6 +738,7 @@ export function foldSteps(rows: readonly StepRow[]): {
         if (session === "cancelled") {
           for (const k of Object.keys(steps)) {
             if (steps[k] !== "skipped") steps[k] = "cancelled";
+            delete remedies[k];
           }
         }
       } else {
@@ -556,6 +752,11 @@ export function foldSteps(rows: readonly StepRow[]): {
     const from = steps[row.step] ?? "pending";
     if (isStepId(row.step) && canMove(CREATION_STEP_MACHINE, from, row.to)) {
       steps[row.step] = row.to as CreationStepState;
+      if (row.to === "needs-user-action" && row.remedy !== undefined) {
+        remedies[row.step] = row.remedy;
+      } else {
+        delete remedies[row.step];
+      }
     } else {
       anomalies.push({
         kind: "anomaly",
@@ -563,7 +764,7 @@ export function foldSteps(rows: readonly StepRow[]): {
       });
     }
   }
-  return { steps, session, anomalies };
+  return { steps, session, remedies, anomalies };
 }
 
 // ---------------------------------------------------------------------------
@@ -582,6 +783,7 @@ export function recordResource(
   if ((row.id === undefined) === (row.path === undefined)) {
     throw new SessionError("invalid", "A resource is named by an id or by a path.");
   }
+  if (row.state !== "removed") stateProblem(readSession(root, crs).head.state, "live");
   appendLine(sessionPaths(root, crs).resources, { ...row, at: row.at ?? new Date().toISOString() });
 }
 
@@ -637,6 +839,7 @@ export function writeDraft<T>(
   opts: { readonly expectedRev?: number } = {},
 ): Draft<T> {
   return withLock(root, crs, () => {
+    stateProblem(readSession(root, crs).head.state, "open");
     const dir = sessionPaths(root, crs).drafts;
     const current = readDraft<T | undefined>(root, crs, name, undefined);
     if (opts.expectedRev !== undefined && opts.expectedRev !== current.rev) {
@@ -669,18 +872,37 @@ export function writeReflection(root: string, crs: string, record: unknown): num
   return n;
 }
 
-/** The latest persisted reflection, or `undefined`. */
-export function latestReflection<T>(root: string, crs: string): T | undefined {
+/** Every persisted reflection, newest first. */
+export function readReflections<T>(root: string, crs: string): T[] {
   const dir = sessionPaths(root, crs).reflection;
   let files: string[];
   try {
     files = readdirSync(dir).filter((f) => /^\d+\.json$/.test(f));
   } catch {
+    return [];
+  }
+  return files
+    .map((f) => Number(f.slice(0, -5)))
+    .sort((a, b) => b - a)
+    .map((n) => JSON.parse(readFileSync(join(dir, `${n}.json`), "utf8")) as T);
+}
+
+// ---------------------------------------------------------------------------
+// The frozen approval
+// ---------------------------------------------------------------------------
+
+/** Freeze the rows sent to the owner: written whole, once the session generates. */
+export function writeApprovalSnapshot(root: string, crs: string, text: string): void {
+  withLock(root, crs, () => writeWhole(sessionPaths(root, crs).approval, text));
+}
+
+/** The frozen rows' exact text, or `undefined` when there are none. */
+export function readApprovalSnapshot(root: string, crs: string): string | undefined {
+  try {
+    return readFileSync(sessionPaths(root, crs).approval, "utf8");
+  } catch {
     return undefined;
   }
-  const last = files.map((f) => Number(f.slice(0, -5))).sort((a, b) => b - a)[0];
-  if (last === undefined) return undefined;
-  return JSON.parse(readFileSync(join(dir, `${last}.json`), "utf8")) as T;
 }
 
 // ---------------------------------------------------------------------------
@@ -689,12 +911,26 @@ export function latestReflection<T>(root: string, crs: string): T | undefined {
 
 export type SourceKind = "repo" | "path" | "url" | "upload";
 
-/** One source in the tray: what it is, whether it is sent, and why not. */
+/** What the last read of a source found. Only a `read` source has anything to send. */
+export type SourceRead = {
+  readonly state: "read" | "left-out";
+  readonly at: string;
+  /** Why it was left out: one of discovery's words, never a path, a link or any text. */
+  readonly reason?: string;
+};
+
+/**
+ * One source in the tray. `included` is the person's choice and only a person changes it;
+ * `read` is what discovery found, so a source that could not be read is tried again.
+ */
 export type SourceRow = {
+  /** A content-free id. Anything that names a source outside the session uses it. */
+  readonly id: string;
+  /** What it is: holds a path or a link, so it stays in the session. */
   readonly ref: string;
   readonly kind: SourceKind;
   readonly included: boolean;
-  readonly reason?: string;
+  readonly read?: SourceRead;
   /** A repository: the connection and the name it is read under. */
   readonly connection?: string;
   readonly binding?: string;
@@ -721,6 +957,7 @@ export function updateSources(
   change: (rows: SourceRow[]) => SourceRow[],
 ): SourceRow[] {
   return withLock(root, crs, () => {
+    stateProblem(readSession(root, crs).head.state, "open");
     const next = change(readSources(root, crs));
     writeWhole(sessionPaths(root, crs).sources, `${JSON.stringify(next, null, 2)}\n`);
     return next;
@@ -805,8 +1042,9 @@ export function addUpload(
     const uploads = rows.filter((r) => r.kind === "upload");
     const existing = uploads.find((r) => r.target === stored);
     if (existing !== undefined) {
-      row = existing;
-      return rows;
+      const again = { ...existing, included: true };
+      row = again;
+      return rows.map((r) => (r === existing ? again : r));
     }
     if (uploads.length >= UPLOAD_CAPS.files) {
       throw new SessionError("too_large", `A session holds at most ${UPLOAD_CAPS.files} files.`);
@@ -828,9 +1066,11 @@ export function addUpload(
     recordResource(root, crs, {
       kind: "upload",
       path: join(paths.uploads, stored),
+      sha256: sha,
       state: "finished",
     });
     row = {
+      id: mintId("csrc"),
       ref: `upload:${stored}`,
       kind: "upload",
       included: true,

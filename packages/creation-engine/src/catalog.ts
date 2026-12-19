@@ -66,6 +66,14 @@ export type Outcome = {
 /** A person's answers, by question id. `"unknown"` takes the question's default. */
 export type Answers = Readonly<Record<string, string>>;
 
+/** What the harness is for, in the person's own words: the spec's `intent:` fields. */
+export type IntentDraft = {
+  readonly purpose?: string;
+  readonly serves?: readonly string[];
+  readonly outcomes?: readonly string[];
+  readonly excludes?: readonly string[];
+};
+
 const NAME_Q: Question = {
   id: "name",
   text: "What should this harness be called?",
@@ -495,7 +503,7 @@ export const PROJECT_TOOLS = Object.freeze([
 export const PROJECT_BINDING = "project";
 
 /** `owner/name`. */
-const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._][A-Za-z0-9._-]{0,99}$/;
+export const REPO_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._][A-Za-z0-9._-]{0,99}$/;
 
 /** A command line as an argv list: words split on spaces, nothing else interpreted. */
 export function argvOf(command: string): string[] {
@@ -505,13 +513,42 @@ export function argvOf(command: string): string[] {
     .filter((w) => w !== "");
 }
 
+/** What the person said it is for: their own edit first, then the answer that asked. */
+export function purposeOf(answers: Answers, intent: IntentDraft = {}): string {
+  const given = intent.purpose ?? answers["purpose"] ?? answers["topic"] ?? answers["task"] ?? "";
+  return given === "unknown" ? "" : given.trim();
+}
+
+/** The `intent:` block those words make, or `undefined` when there are none. */
+function intentBlock(
+  outcome: OutcomeId,
+  answers: Answers,
+  intent: IntentDraft,
+): Record<string, unknown> | undefined {
+  const lists = Object.fromEntries(
+    (["serves", "outcomes", "excludes"] as const).flatMap((k) =>
+      (intent[k] ?? []).length > 0 ? [[k, [...(intent[k] as readonly string[])]]] : [],
+    ),
+  );
+  const purpose = purposeOf(answers, intent);
+  if (purpose === "" && Object.keys(lists).length === 0) return undefined;
+  return {
+    purpose: (purpose === "" ? outcomeOf(outcome).title : purpose).slice(0, 500),
+    ...lists,
+  };
+}
+
 /**
  * The instructions a generated harness carries: fixed lines for its outcome, then the
  * person's own words. Nothing a source said reaches them: reflection writes claims, and a
  * claim reaches the spec only as the person's answer.
  */
-export function instructionsFor(outcome: OutcomeId, answers: Answers): string {
-  const purpose = (answers["purpose"] ?? answers["topic"] ?? answers["task"] ?? "").trim();
+export function instructionsFor(
+  outcome: OutcomeId,
+  answers: Answers,
+  intent: IntentDraft = {},
+): string {
+  const purpose = purposeOf(answers, intent);
   const lines: string[] = [];
   switch (outcome) {
     case "maintain-project":
@@ -534,6 +571,13 @@ export function instructionsFor(outcome: OutcomeId, answers: Answers): string {
       break;
   }
   if (purpose !== "") lines.push(`The person you work for asked for this: ${purpose}`);
+  const listed = (items: readonly string[] | undefined) => (items ?? []).map((l) => l.trim());
+  const serves = listed(intent.serves);
+  const outcomes = listed(intent.outcomes);
+  const excludes = listed(intent.excludes);
+  if (serves.length > 0) lines.push(`It is for: ${serves.join("; ")}`);
+  if (outcomes.length > 0) lines.push(`A good result: ${outcomes.join("; ")}`);
+  if (excludes.length > 0) lines.push(`Do not do this: ${excludes.join("; ")}`);
   return `${lines.join("\n")}\n`;
 }
 
@@ -594,7 +638,11 @@ export function lanesFor(
  * credential-free. A repository answer that is not `owner/name` and a budget that is not a
  * positive number are left out, so the spec they make still validates.
  */
-export function answersToEdits(outcome: OutcomeId, answers: Answers): SpecEdit[] {
+export function answersToEdits(
+  outcome: OutcomeId,
+  answers: Answers,
+  intent: IntentDraft = {},
+): SpecEdit[] {
   const shape = shapeFor(outcome, answers);
   const def = outcomeOf(outcome);
   const at = (id: string) => {
@@ -604,10 +652,10 @@ export function answersToEdits(outcome: OutcomeId, answers: Answers): SpecEdit[]
   const edits: SpecEdit[] = [];
   const name = at("name");
   if (name !== undefined && name !== "") edits.push({ path: ["name"], value: name });
-  const instructions = instructionsFor(outcome, answers);
+  const instructions = instructionsFor(outcome, answers, intent);
   edits.push({ path: ["agent", "instructions"], value: instructions });
-  const purpose = (answers["purpose"] ?? answers["topic"] ?? answers["task"] ?? "").trim();
-  if (purpose !== "") edits.push({ path: ["intent"], value: { purpose: purpose.slice(0, 500) } });
+  const block = intentBlock(outcome, answers, intent);
+  if (block !== undefined) edits.push({ path: ["intent"], value: block });
   if (shape === "research") {
     const topic = (answers["topic"] ?? "").trim();
     if (topic !== "") edits.push({ path: ["goal"], value: topic });
@@ -618,7 +666,7 @@ export function answersToEdits(outcome: OutcomeId, answers: Answers): SpecEdit[]
   if (outcome === "maintain-project") {
     edits.push({ path: ["agent", "tools"], value: [...PROJECT_TOOLS] });
     const repo = (answers["repo"] ?? "").trim();
-    if (REPO_RE.test(repo)) {
+    if (REPO_NAME_RE.test(repo)) {
       const checks = argvOf(at("checks") ?? "");
       edits.push({
         path: ["repositories"],
@@ -651,10 +699,64 @@ export function specFromAnswers(
   outcome: OutcomeId,
   answers: Answers,
   extra: readonly SpecEdit[] = [],
+  intent: IntentDraft = {},
 ): { readonly yaml: string; readonly shape: string } {
   const shape = shapeFor(outcome, answers);
-  const result = applySpecEdits(seedFor(shape), [...answersToEdits(outcome, answers), ...extra]);
+  const result = applySpecEdits(seedFor(shape), [
+    ...answersToEdits(outcome, answers, intent),
+    ...extra,
+  ]);
   return { yaml: result.yaml, shape };
+}
+
+/** The shape template with this id, or `undefined`. */
+export function shapeTemplate(id: string): ShapeTemplate | undefined {
+  return SHAPE_TEMPLATES.find((t) => t.id === id);
+}
+
+/** Why a session cannot start from this pair, or `undefined` when it can. */
+export function startProblem(
+  outcome: OutcomeId | null,
+  template: string | undefined,
+): string | undefined {
+  if (template === undefined) {
+    return outcome === null ? "Pick what you want help with first." : undefined;
+  }
+  if (shapeTemplate(template) === undefined) return "There is no shape with that name.";
+  return outcome === null || outcome === "something-else"
+    ? undefined
+    : "A shape is picked only for something else; the other choices pick their own.";
+}
+
+/**
+ * The spec a picked shape and its answers make: the shape's own seed, with the name, model
+ * and instructions its form asks for, and for "something else" the purpose and the spending
+ * limit too.
+ */
+export function specFromTemplate(
+  template: ShapeTemplate,
+  outcome: OutcomeId | null,
+  answers: Answers,
+  intent: IntentDraft = {},
+): { readonly yaml: string; readonly shape: string } {
+  const edits: SpecEdit[] = [];
+  if (outcome === null) {
+    for (const [key, path] of Object.entries(template.answers)) {
+      const value = answers[key];
+      if (value !== undefined && value !== "") edits.push({ path, value });
+    }
+  } else {
+    for (const edit of answersToEdits(outcome, answers, intent)) {
+      if (edit.path[0] === "agent" && template.answers["instructions"] === undefined) continue;
+      edits.push(edit);
+    }
+    const model = answers["model"];
+    const path = template.answers["model"];
+    if (model !== undefined && model !== "" && path !== undefined) {
+      edits.push({ path, value: model });
+    }
+  }
+  return { yaml: applySpecEdits(template.seed, edits).yaml, shape: template.target };
 }
 
 function deepFreeze<T>(value: T): T {

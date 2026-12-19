@@ -1,25 +1,40 @@
 /**
  * Picking a session up again, and cleaning up after one.
  *
- * Resume reconciles each resource the session started making and never finished: one that
- * is there is reused (recorded finished), one that is not is left for its step to make
- * again. Then it names the first step that is not done, for the caller to retry.
+ * Resume takes the session's lease, so it is answered `busy` while the command it would pick
+ * up is still running. A step whose command died is `unknown` by then. Each resource the
+ * session started making and never finished is looked at: one that is there is reused
+ * (recorded finished), one that is not is left for its step to make again. Then it names the
+ * first step that is not done, for the caller to retry.
  *
- * Cleanup removes only what the session's resource ledger names. A harness folder is
- * removed only when a person types its name, and only once it is empty: a file the session
- * did not make stays.
+ * Cleanup removes only what the session's resource ledger names, and a file only while its
+ * bytes are the ones the session wrote: a file a person has edited stays. A harness folder is
+ * removed only when a person types its name, and only once it is empty.
  */
-import { existsSync, readdirSync, rmSync, rmdirSync, unlinkSync } from "node:fs";
-import { basename, isAbsolute, relative, resolve } from "node:path";
-import type { CreationResourceKind } from "@crewhaus/control-contract";
 import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  rmdirSync,
+  unlinkSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import type { CreationResourceKind } from "@crewhaus/control-contract";
+import { unread } from "./sources";
+import {
+  type LeaseOptions,
   type ResourceRow,
   SessionError,
   type SessionHead,
+  digestOf,
   readResources,
   readSession,
+  readSources,
   recordResource,
   sessionPaths,
+  underLease,
 } from "./store";
 
 /** What a reconciler finds for one resource. */
@@ -31,13 +46,40 @@ export type Reconciler = {
   readonly observe: (resource: ResourceRow) => Observed | Promise<Observed>;
 };
 
-/** The default reconcilers: a path is there or not. A registry entry needs the registry. */
+/** The digest of a plain file's bytes, or `undefined` when it is not one this can read. */
+export function fileDigest(path: string): string | undefined {
+  try {
+    return lstatSync(path).isFile() ? digestOf(readFileSync(path)) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The default reconcilers: a folder is there or not, and a file is the session's own only
+ * while its bytes are the ones the session set out to write. A registry entry needs the
+ * registry.
+ */
 export function pathReconcilers(): Reconciler[] {
   const byPath = (kind: CreationResourceKind): Reconciler => ({
     kind,
     observe: (r) => (r.path !== undefined && existsSync(r.path) ? "present" : "absent"),
   });
-  return [byPath("harness-dir"), byPath("spec-file"), byPath("clone"), byPath("upload")];
+  const byDigest = (kind: CreationResourceKind): Reconciler => ({
+    kind,
+    observe: (r) => {
+      if (r.path === undefined || !existsSync(r.path)) return "absent";
+      return r.sha256 !== undefined && fileDigest(r.path) === r.sha256 ? "present" : "partial";
+    },
+  });
+  return [
+    byPath("harness-dir"),
+    byPath("clone"),
+    byDigest("spec-file"),
+    byDigest("eval-file"),
+    byDigest("knowledge-file"),
+    byDigest("upload"),
+  ];
 }
 
 /** A registry entry is there when the registry holds the session's harness folder. */
@@ -72,37 +114,54 @@ export type ResumePlan = {
   readonly retry: (typeof ORDER)[number] | null;
 };
 
+/** The first step of an open session that is not done, or `null` when every one is. */
+export function nextStep(root: string, crs: string, head: SessionHead): ResumePlan["retry"] {
+  if (head.state !== "open") return null;
+  const sources = readSources(root, crs).filter((s) => s.included);
+  return (
+    ORDER.find((step) => {
+      if (done(head.steps[step])) return false;
+      // With nothing to read there is nothing to discover: the questions carry the session.
+      if (step === "discover") return sources.some((s) => unread(s));
+      return true;
+    }) ?? null
+  );
+}
+
 /**
  * Reconcile the session's unfinished resources, then name the step to retry. A resource
  * that is there is recorded finished (reused); one that is absent is left to its step.
+ * Refused `busy` while the command that was changing the session still runs.
  */
 export async function resume(
   root: string,
   crs: string,
   reconcilers: readonly Reconciler[],
+  opts: Pick<LeaseOptions, "probe" | "now"> = {},
 ): Promise<ResumePlan> {
-  const { head } = readSession(root, crs);
-  if (head.state === "cancelled") throw new SessionError("illegal", "The session was cancelled.");
-  const reused: ResourceRow[] = [];
-  const absent: ResourceRow[] = [];
-  for (const resource of readResources(root, crs)) {
-    if (resource.state !== "created") continue;
-    const reconciler = reconcilers.find((r) => r.kind === resource.kind);
-    const seen = reconciler === undefined ? "absent" : await reconciler.observe(resource);
-    if (seen === "present") {
-      recordResource(root, crs, {
-        kind: resource.kind,
-        ...(resource.id !== undefined ? { id: resource.id } : { path: resource.path as string }),
-        state: "finished",
-      });
-      reused.push(resource);
-    } else {
-      absent.push(resource);
-    }
-  }
-  const retry =
-    head.state === "open" ? (ORDER.find((step) => !done(head.steps[step])) ?? null) : null;
-  return { head, reused, absent, retry };
+  return underLease(
+    root,
+    crs,
+    { what: "picking it up again", state: "live", ...opts },
+    async () => {
+      const reused: ResourceRow[] = [];
+      const absent: ResourceRow[] = [];
+      for (const resource of readResources(root, crs)) {
+        if (resource.state !== "created") continue;
+        const reconciler = reconcilers.find((r) => r.kind === resource.kind);
+        const seen = reconciler === undefined ? "absent" : await reconciler.observe(resource);
+        if (seen === "present") {
+          const { at: _at, ...row } = resource;
+          recordResource(root, crs, { ...row, state: "finished" });
+          reused.push(resource);
+        } else {
+          absent.push(resource);
+        }
+      }
+      const { head } = readSession(root, crs);
+      return { head, reused, absent, retry: nextStep(root, crs, head) };
+    },
+  );
 }
 
 /** One thing a cleanup would remove. */
@@ -149,9 +208,23 @@ const within = (root: string, path: string): boolean => {
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 };
 
+/** Remove the empty folders between a removed file and the harness folder, never the folder itself. */
+function removeEmptyParents(path: string, harnessDirs: readonly string[]): void {
+  const top = harnessDirs.find((dir) => within(dir, path));
+  if (top === undefined) return;
+  for (let dir = dirname(path); within(top, dir); dir = dirname(dir)) {
+    try {
+      rmdirSync(dir);
+    } catch {
+      return;
+    }
+  }
+}
+
 /**
- * Remove what `plan` lists. A dry run unless `confirm` is `true`. A harness folder needs its
- * name typed, and is removed only once it is empty: what the session did not make stays.
+ * Remove what `plan` lists. A dry run unless `confirm` is `true`. A file goes only while its
+ * bytes are the ones the session wrote. A harness folder needs its name typed, and is removed
+ * only once it is empty: what the session did not make stays.
  */
 export async function cleanup(
   root: string,
@@ -159,6 +232,22 @@ export async function cleanup(
   plan: readonly CleanupItem[],
   opts: CleanupOptions = {},
 ): Promise<CleanupAnswer> {
+  return underLease(root, crs, { what: "cleaning up", state: "any" }, () =>
+    cleanupUnderLease(root, crs, plan, opts),
+  );
+}
+
+async function cleanupUnderLease(
+  root: string,
+  crs: string,
+  plan: readonly CleanupItem[],
+  opts: CleanupOptions,
+): Promise<CleanupAnswer> {
+  const rows = readResources(root, crs);
+  const harnessDirs = [
+    ...rows.filter((r) => r.kind === "harness-dir").map((r) => r.path as string),
+    ...rows.filter((r) => r.kind === "spec-file").map((r) => dirname(r.path as string)),
+  ];
   const ledgered = cleanupPlan(root, crs);
   const known = (item: CleanupItem) =>
     ledgered.some((l) => l.kind === item.kind && l.id === item.id && l.path === item.path);
@@ -198,8 +287,19 @@ export async function cleanup(
           break;
         }
         case "spec-file":
+        case "eval-file":
+        case "knowledge-file":
         case "upload": {
-          if (item.path !== undefined && existsSync(item.path)) unlinkSync(item.path);
+          const path = item.path as string;
+          if (existsSync(path)) {
+            const wrote = rows.find((r) => r.kind === item.kind && r.path === path)?.sha256;
+            if (wrote === undefined || fileDigest(path) !== wrote) {
+              kept.push({ item, why: "it was edited after the session wrote it" });
+              break;
+            }
+            unlinkSync(path);
+            if (item.kind !== "upload") removeEmptyParents(path, harnessDirs);
+          }
           mark();
           break;
         }
@@ -230,8 +330,8 @@ export async function cleanup(
           kept.push({ item, why: "a connection is removed from its own screen" });
           break;
       }
-    } catch (err) {
-      kept.push({ item, why: (err as Error).message.slice(0, 200) });
+    } catch {
+      kept.push({ item, why: "it could not be removed" });
     }
   }
   return { dryRun: false, removed, kept };

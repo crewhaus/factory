@@ -15,15 +15,25 @@ import { agreementRevisionsFileOf, appendAgreementRevision } from "@crewhaus/con
 import { policyRevision } from "@crewhaus/ir/policy";
 import { parseSpec } from "@crewhaus/spec";
 import { type PostCommitEvent, registerPostCommitHook } from "@crewhaus/spec-patch/commit";
+import type { AgreementRowId } from "./agreement";
 
-/** The agreement row a changed setting belongs to, or `undefined` when it is not one. */
-export function agreementRowOf(field: string): string | undefined {
-  const [top, sub] = field.split(".");
+/**
+ * The agreement row a changed setting belongs to, or `undefined` when it is not one: the same
+ * ids the agreement view's rows have.
+ */
+export function agreementRowOf(field: string): AgreementRowId | undefined {
+  const [top, sub, ...rest] = field.split(".");
   switch (top) {
-    case "permissions":
-      if (sub === undefined || sub === "authority") return "authority";
-      if (sub === "decisions") return "decision-owner";
-      return `permissions.${sub}`;
+    case "permissions": {
+      if (sub === undefined) return "preset";
+      if (sub !== "authority") return `as-written:permissions.${sub}`;
+      const [part, name, setting] = rest;
+      if (part === undefined || part === "preset") return "preset";
+      if (part !== "classes") return `as-written:permissions.authority.${part}`;
+      if (name === undefined || name === "publish") return "publish";
+      if (name === "draft" && setting === "checks_on") return "local-checks";
+      return `as-written:permissions.authority.classes.${name}`;
+    }
     case "repositories":
       return "checks";
     case "budget":
@@ -42,8 +52,8 @@ export function agreementRowOf(field: string): string | undefined {
 }
 
 /** The agreement rows a commit's changed fields touch, sorted, each once. */
-export function agreementRowsOf(fields: readonly string[]): string[] {
-  const rows = new Set<string>();
+export function agreementRowsOf(fields: readonly string[]): AgreementRowId[] {
+  const rows = new Set<AgreementRowId>();
   for (const field of fields) {
     const row = agreementRowOf(field);
     if (row !== undefined) rows.add(row);

@@ -832,6 +832,9 @@
         "yaml": "^2.6.0",
         "zod": "^3.23.8",
       },
+      "devDependencies": {
+        "@crewhaus/eval-grader": "workspace:*",
+      },
     },
     "packages/crew-orchestrator": {
       "name": "@crewhaus/crew-orchestrator",

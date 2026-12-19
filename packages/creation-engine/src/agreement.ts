@@ -204,7 +204,7 @@ export function projectAgreement(spec: string | Doc): AgreementRow[] {
       { kind: "list" },
       isObject(doc["repositories"]) ? sorted(doc["repositories"]) : null,
       ["repositories"],
-      false,
+      true,
     ),
     row(
       "local-checks",
@@ -334,6 +334,9 @@ export function agreementToEdits(rows: readonly AgreementRow[]): SpecEdit[] {
       if (r.value !== null) classes["publish"] = r.value;
     } else if (r.id === "local-checks") {
       if (r.value === "this-computer") draft["checks_on"] = "this-computer";
+    } else if (r.id.startsWith("as-written:") && r.value === null) {
+      // A setting put back to nothing: outside the authority block it is removed by name.
+      if (!r.id.startsWith(AUTH)) edits.push({ path: split(r.paths[0] as string) });
     } else if (r.id === `${AUTH}classes.draft`) {
       if (isObject(r.value)) Object.assign(draft, r.value);
     } else if (r.id.startsWith(`${AUTH}classes.`)) {
@@ -356,15 +359,26 @@ export function agreementToEdits(rows: readonly AgreementRow[]): SpecEdit[] {
   return edits;
 }
 
+/** `rows` with the values a person set put in, each with its consequence worked out again. */
+export function withValues(
+  rows: readonly AgreementRow[],
+  values: Readonly<Partial<Record<string, unknown>>>,
+): AgreementRow[] {
+  return rows.map((r) =>
+    Object.hasOwn(values, r.id)
+      ? {
+          ...r,
+          value: values[r.id] ?? null,
+          consequence: consequences({ id: r.id, value: values[r.id] ?? null }),
+        }
+      : r,
+  );
+}
+
 /** The rows a spec with `preset` applied reads back as: the preset row set, the rest kept. */
 export function agreementRows(spec: string | Doc, preset?: Preset): AgreementRow[] {
   const rows = projectAgreement(spec);
-  if (preset === undefined) return rows;
-  return rows.map((r) =>
-    r.id === "preset"
-      ? { ...r, value: preset, consequence: consequences({ id: "preset", value: preset }) }
-      : r,
-  );
+  return preset === undefined ? rows : withValues(rows, { preset });
 }
 
 /** What a person confirmed about a project: the repository, its checks, where they run. */
@@ -410,15 +424,27 @@ export function recommendedProjectAgreement(facts: ProjectAgreementFacts): SpecE
   ];
 }
 
-/** The safest value of each owner row: what a spec holds until an owner approves more. */
-export function safeOwnerEdits(rows: readonly AgreementRow[]): {
+/**
+ * The safest value of each owner row: what a spec holds until an owner approves more.
+ * `seed` is what the template and the answers alone make. A tool list, the checks before a
+ * pull request and a setting shown as written are safe as the seed has them, so any change
+ * to one waits for the owner.
+ */
+export function safeOwnerEdits(
+  rows: readonly AgreementRow[],
+  seed: readonly AgreementRow[],
+): {
   readonly edits: SpecEdit[];
   readonly pending: readonly AgreementRowId[];
 } {
   const pending: AgreementRowId[] = [];
-  const safeRows = rows.map((r) => {
+  // A setting only the seed has is put back: taking a rule away is a change too.
+  const removed = seed
+    .filter((s) => s.id.startsWith("as-written:") && !rows.some((r) => r.id === s.id))
+    .map((s) => ({ ...s, value: null }));
+  const safeRows = [...rows, ...removed].map((r) => {
     if (!r.owner) return r;
-    const safe = safeValueOf(r);
+    const safe = safeValueOf(r, seed);
     if (JSON.stringify(sorted(safe)) === JSON.stringify(sorted(r.value))) return r;
     pending.push(r.id);
     return { ...r, value: safe, consequence: consequences({ id: r.id, value: safe }) };
@@ -426,19 +452,20 @@ export function safeOwnerEdits(rows: readonly AgreementRow[]): {
   return { edits: agreementToEdits(safeRows), pending };
 }
 
-/** The safest value an owner row takes: Observe, no destinations, no local checks, no intent. */
-function safeValueOf(r: AgreementRow): unknown {
+/**
+ * The safest value an owner row takes: Observe, no destinations, no local checks, no intent,
+ * and for the rest what the seed has.
+ */
+function safeValueOf(r: AgreementRow, seed: readonly AgreementRow[]): unknown {
   switch (r.id) {
     case "preset":
-      return "observe";
+      // No agreement chosen: the harness's own rules decide, and they ask.
+      return r.value === null ? null : "observe";
     case "publish":
     case "local-checks":
     case "intent":
       return null;
-    case "tools":
-      // The template's own tool list is the safe value: it is what the outcome carries.
-      return r.value;
     default:
-      return null;
+      return seed.find((s) => s.id === r.id)?.value ?? null;
   }
 }

@@ -201,9 +201,10 @@ export type PostCommitEvent = {
   readonly toRev: string;
   readonly paths: ReadonlyArray<string>;
   /**
-   * The settings that changed, one level deeper than `paths` where both sides hold a
-   * mapping there (`agent.tools`, `agent.instructions`), else the top-level key. Names only,
-   * never a value; handed to hooks, never written.
+   * The settings that changed, dotted, down to the first one that is not a mapping on both
+   * sides (`agent.tools`, `permissions.authority.classes.publish.policy`). A block added or
+   * removed whole lists what it holds. Names only, never a value; handed to hooks, never
+   * written.
    */
   readonly fields?: ReadonlyArray<string>;
   readonly writer: WriterId;
@@ -469,28 +470,38 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The top-level keys whose values differ between two texts. */
+/** How deep {@link touchedFields} names a setting. */
+const MAX_FIELD_DEPTH = 6;
+
+/** The settings whose values differ between two texts, dotted; see `PostCommitEvent.fields`. */
 function touchedFields(before: string | undefined, after: string): string[] {
+  const out: string[] = [];
+  const walk = (left: unknown, right: unknown, path: readonly string[]): void => {
+    if (Bun.deepEquals(left, right, true)) return;
+    const mapping = (v: unknown) => v === undefined || isPlainObject(v);
+    const keys = new Set([
+      ...(isPlainObject(left) ? Object.keys(left) : []),
+      ...(isPlainObject(right) ? Object.keys(right) : []),
+    ]);
+    if (!mapping(left) || !mapping(right) || keys.size === 0 || path.length >= MAX_FIELD_DEPTH) {
+      if (path.length > 0) out.push(path.join("."));
+      return;
+    }
+    for (const key of keys) {
+      walk(
+        isPlainObject(left) ? left[key] : undefined,
+        isPlainObject(right) ? right[key] : undefined,
+        [...path, key],
+      );
+    }
+  };
   const a = rawParse(before);
   const b = rawParse(after);
-  const left = isPlainObject(a) ? a : {};
-  const right = isPlainObject(b) ? b : {};
-  const out: string[] = [];
-  for (const key of touchedTopLevel(before, after)) {
-    const l = left[key];
-    const r = right[key];
-    if (!isPlainObject(l) || !isPlainObject(r)) {
-      out.push(key);
-      continue;
-    }
-    const subs = new Set([...Object.keys(l), ...Object.keys(r)]);
-    for (const sub of subs) {
-      if (!Bun.deepEquals(l[sub], r[sub], true)) out.push(`${key}.${sub}`);
-    }
-  }
+  walk(isPlainObject(a) ? a : {}, isPlainObject(b) ? b : {}, []);
   return out.sort();
 }
 
+/** The top-level keys whose values differ between two texts. */
 function touchedTopLevel(before: string | undefined, after: string): string[] {
   const a = rawParse(before);
   const b = rawParse(after);

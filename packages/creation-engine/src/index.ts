@@ -14,6 +14,7 @@
  */
 export * from "./agreement";
 export * from "./agreement-revisions";
+export * from "./approval";
 export * from "./catalog";
 export * from "./claims";
 export * from "./generation";

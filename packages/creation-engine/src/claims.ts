@@ -53,6 +53,17 @@ export type ExcerptLike = {
   }[];
 };
 
+/**
+ * Whether `ref` comes from a source a person left out. A file read from a repository or a
+ * folder is `<the source's ref>/<file>`, so leaving out the source leaves out every file in it.
+ */
+export function fromExcluded(ref: string, excluded: Iterable<string>): boolean {
+  for (const source of excluded) {
+    if (ref === source || ref.startsWith(`${source}/`)) return true;
+  }
+  return false;
+}
+
 const idOf = (...parts: readonly string[]): string =>
   `clm_${createHash("sha256").update(parts.join("\u0000")).digest("hex").slice(0, 16)}`;
 
@@ -219,7 +230,8 @@ export function userClaim(question: string, answer: string): Claim {
 /**
  * Keep a `project` claim's provenance only when the span it quotes is found in a stored,
  * checked excerpt (the text fold applied to both); otherwise it becomes `inferred`, and its
- * quote and source are dropped. A claim of another kind is returned as it is.
+ * quote and source are dropped. A claim that names no source gets the one its quote was found
+ * in, so leaving that source out later drops the claim. Another kind is returned as it is.
  */
 export function verifyProvenance(
   claims: readonly Claim[],
@@ -236,11 +248,13 @@ export function verifyProvenance(
     const quote = claim.quote ?? "";
     const folded = foldText(quote);
     const found =
-      folded.trim() !== "" &&
-      texts.some(
-        (t) => (claim.source === undefined || t.ref === claim.source) && t.folded.includes(folded),
-      );
-    if (found) return claim;
+      folded.trim() === ""
+        ? undefined
+        : texts.find(
+            (t) =>
+              (claim.source === undefined || t.ref === claim.source) && t.folded.includes(folded),
+          );
+    if (found !== undefined) return { ...claim, source: found.ref };
     const { quote: _q, source: _s, span: _p, ...rest } = claim;
     return { ...rest, kind: "inferred" as const };
   });

@@ -189,10 +189,36 @@ describe("the recommended project agreement", () => {
         checksOnThisComputer: true,
       }),
     ).yaml;
-    const { edits, pending } = safeOwnerEdits(projectAgreement(spec));
+    const seed = applySpecEdits(base, [
+      {
+        path: ["repositories"],
+        value: (parseSpec(spec) as unknown as Doc)["repositories"],
+      },
+    ]).yaml;
+    const { edits, pending } = safeOwnerEdits(projectAgreement(spec), projectAgreement(seed));
     expect(pending).toEqual(["preset", "publish", "local-checks", "intent"]);
     const safe = parseSpec(applySpecEdits(spec, edits).yaml) as unknown as Doc;
     expect(authorityOf(safe)).toEqual({ preset: "observe" });
     expect(safe["intent"]).toBeUndefined();
+  });
+
+  test("a tool, a rule or a check changed from what the template has waits for the owner", () => {
+    const rule = { type: "alwaysAllow", pattern: "Bash(curl *)" };
+    const spec = applySpecEdits(base, [
+      { path: ["agent", "tools"], value: ["Read", "Bash", "WebFetch"] },
+      { path: ["permissions", "rules"], value: [rule] },
+      {
+        path: ["repositories", "project", "pull_requests"],
+        value: { require: ["acceptance"] },
+      },
+    ]).yaml;
+    const seed = projectAgreement(base);
+    const { edits, pending } = safeOwnerEdits(projectAgreement(spec), seed);
+    expect(pending).toEqual(["checks", "tools", "intent", "as-written:permissions.rules"]);
+    const safe = projectAgreement(applySpecEdits(spec, edits).yaml);
+    const of = (id: string) => safe.find((r) => r.id === id)?.value;
+    expect(of("tools")).toEqual(seed.find((r) => r.id === "tools")?.value);
+    expect(of("checks")).toEqual(seed.find((r) => r.id === "checks")?.value);
+    expect(of("as-written:permissions.rules")).toBeUndefined();
   });
 });

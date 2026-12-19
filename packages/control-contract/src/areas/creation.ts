@@ -653,6 +653,8 @@ export type CreationRemedy = (typeof CREATION_REMEDIES)[number];
 export const CREATION_RESOURCE_KINDS = deepFreeze([
   "harness-dir",
   "spec-file",
+  "eval-file",
+  "knowledge-file",
   "registry-entry",
   "clone",
   "upload",
@@ -664,8 +666,9 @@ export type CreationResourceKind = (typeof CREATION_RESOURCE_KINDS)[number];
 export const CREATION_LINK_OMISSIONS = deepFreeze(["private-address", "redirect-refused"] as const);
 
 /**
- * A step's lifecycle. A step that succeeded may run again (sources changed); a cancelled or
- * skipped one is done.
+ * A step's lifecycle. A step that succeeded may run again (sources changed), and one that did
+ * part of its work goes back to `pending` (links read, a repository still unread); a cancelled
+ * or skipped one is done.
  */
 export const CREATION_STEP_MACHINE = {
   states: [...CREATION_STEP_STATES],
@@ -673,7 +676,7 @@ export const CREATION_STEP_MACHINE = {
   terminal: ["cancelled", "skipped"],
   transitions: {
     pending: ["working", "skipped", "cancelled"],
-    working: ["succeeded", "failed", "needs-user-action", "cancelled", "unknown"],
+    working: ["succeeded", "failed", "needs-user-action", "cancelled", "unknown", "pending"],
     succeeded: ["working", "cancelled"],
     failed: ["working", "skipped", "cancelled"],
     "needs-user-action": ["working", "skipped", "cancelled"],
@@ -732,8 +735,12 @@ export const CREATION_MODULE = {
 
     ...PROJECT_OPERATIONS,
   ],
-  // A project source.
-  grammars: [{ prefix: "src", grammar: "ulid" }],
+  grammars: [
+    // A project source.
+    { prefix: "src", grammar: "ulid" },
+    // One source in a creation session's tray. Its path or link is never in an id.
+    { prefix: "csrc", grammar: "ulid" },
+  ],
   refKinds: [{ kind: "source", scope: "harness", ids: [{ prefix: "src", grammar: "ulid" }] }],
   eventFamilies: [...PROJECT_EVENT_FAMILIES],
   machines: {

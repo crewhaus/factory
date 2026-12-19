@@ -43,7 +43,7 @@ function agreementRevisionsLedger(harnessDir: string): Ledger {
   return harnessLedger(harnessDir, { file: agreementRevisionsFileOf(harnessDir) });
 }
 
-const ROW_ID_RE = /^[a-z][a-z0-9:.-]{0,80}$/;
+const ROW_ID_RE = /^[a-z][a-z0-9:._-]{0,120}$/;
 const REV_RE = /^[A-Za-z0-9:_.-]{1,200}$/;
 const RECEIPT_RE = /^[a-z]{3}_[0-9a-hjkmnp-tv-z]{26}$/;
 

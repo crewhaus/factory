@@ -10,7 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CREATION_STEP_MACHINE,
@@ -21,8 +21,9 @@ import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createSpecFile } from "@crewhaus/spec-patch/commit";
 import { generateHarness } from "../generation";
 import { recordInitSession } from "./init";
+import { runCreationJob } from "./jobs";
 import { cleanup, cleanupPlan, pathReconcilers, registryReconciler, resume } from "./resume";
-import { answerQuestion } from "./steps";
+import { addToTray, answerQuestion, editAgreement, editIntent, uploadToTray } from "./steps";
 import {
   SessionError,
   type SessionFs,
@@ -30,6 +31,7 @@ import {
   _setAfterStepAppendForTest,
   addUpload,
   foldSteps,
+  moveSession,
   openSession,
   readResources,
   readSession,
@@ -37,6 +39,7 @@ import {
   readSteps,
   recordResource,
   transition,
+  writeDraft,
 } from "./store";
 
 const ROOTS: string[] = [];
@@ -49,6 +52,11 @@ afterAll(() => {
   for (const dir of ROOTS) rmSync(dir, { recursive: true, force: true });
 });
 afterEach(() => _setAfterStepAppendForTest(undefined));
+
+/** A Home's creation folder: the sessions live under it, and nothing a person picks does. */
+const home = (name: string): string => join(temp(name), "creation");
+/** The placeholder check, where a test is not about it. */
+const check = () => [];
 
 const open = (root: string) =>
   openSession({ root, outcome: "something-else", createdBy: null, from: "cli" });
@@ -77,7 +85,7 @@ describe("the step machine", () => {
   });
 
   test("a move it does not allow is refused and nothing is written; in a fold it is an anomaly", () => {
-    const root = temp("illegal");
+    const root = home("illegal");
     const head = open(root);
     expect(() => transition(root, head.crs, "discover", "succeeded")).toThrow(SessionError);
     expect(readSteps(root, head.crs)).toHaveLength(1);
@@ -90,7 +98,7 @@ describe("the step machine", () => {
   });
 
   test("a step waiting for a person names what it needs", () => {
-    const root = temp("remedy");
+    const root = home("remedy");
     const head = open(root);
     transition(root, head.crs, "reflect", "working");
     expect(() => transition(root, head.crs, "reflect", "needs-user-action")).toThrow(SessionError);
@@ -103,7 +111,7 @@ describe("the step machine", () => {
 
 describe("the session's records", () => {
   test("live under the root, folders 0700 and files 0600", () => {
-    const root = temp("modes");
+    const root = home("modes");
     const head = open(root);
     const dir = join(root, head.crs);
     expect(statSync(dir).mode & 0o777).toBe(0o700);
@@ -112,7 +120,7 @@ describe("the session's records", () => {
   });
 
   test("a step is written before it is answered: a crash after the row leaves the row to resume from", () => {
-    const root = temp("persist");
+    const root = home("persist");
     const head = open(root);
     _setAfterStepAppendForTest(() => {
       throw new Error("crashed");
@@ -125,7 +133,7 @@ describe("the session's records", () => {
   });
 
   test("the head is compare-and-set: a second writer on the same revision gets a conflict", () => {
-    const root = temp("cas");
+    const root = home("cas");
     const head = open(root);
     transition(root, head.crs, "context", "working", { expectedRev: head.rev });
     expect(() =>
@@ -134,7 +142,7 @@ describe("the session's records", () => {
   });
 
   test("reading a session opens at most two files", () => {
-    const root = temp("reads");
+    const root = home("reads");
     const head = open(root);
     for (let i = 0; i < 5; i++) {
       transition(root, head.crs, "discover", "working");
@@ -154,7 +162,7 @@ describe("the session's records", () => {
   });
 
   test("an answer must be one the question offers", () => {
-    const root = temp("answers");
+    const root = home("answers");
     const head = openSession({ root, outcome: "research-topic", createdBy: null, from: "cli" });
     expect(() => answerQuestion(root, head.crs, "cadence", { choice: "yearly" })).toThrow(
       SessionError,
@@ -170,7 +178,7 @@ describe("the session's records", () => {
 
 describe("uploads", () => {
   test("are stored by their digest, and a file, a count or a session past its cap is refused with nothing stored", () => {
-    const root = temp("uploads");
+    const root = home("uploads");
     const head = open(root);
     const row = addUpload(root, head.crs, {
       name: "notes.md",
@@ -217,18 +225,18 @@ describe("uploads", () => {
 describe("generation, interrupted and resumed", () => {
   const registryAt = (root: string) =>
     openHangarRegistry({
-      root: join(root, "registry"),
-      watchmeRoot: join(root, "watchme"),
+      root: join(root, "..", "registry"),
+      watchmeRoot: join(root, "..", "watchme"),
       env: {},
     });
 
   test("a crash after the spec and before the registry entry resumes into one spec and one entry", async () => {
-    const root = temp("resume");
+    const root = home("resume");
     const head = open(root);
     answerQuestion(root, head.crs, "name", { text: "helper" });
     answerQuestion(root, head.crs, "purpose", { text: "Answer questions." });
     const registry = registryAt(root);
-    const dir = join(root, "harnesses", "helper");
+    const dir = join(temp("harnesses"), "helper");
     let creates = 0;
     const counted: typeof createSpecFile = (path, text) => {
       creates += 1;
@@ -239,6 +247,7 @@ describe("generation, interrupted and resumed", () => {
         dir,
         owner: true,
         registry,
+        check,
         createSpecFile: counted,
         afterResource: (k) => {
           if (k === "spec-file:finished") throw new Error("crashed");
@@ -250,9 +259,9 @@ describe("generation, interrupted and resumed", () => {
     const plan = await resume(root, head.crs, [...pathReconcilers(), registryReconciler(registry)]);
     expect(plan.retry).toBe("context");
     const done = await generateHarness(root, head.crs, {
-      dir,
       owner: true,
       registry,
+      check,
       createSpecFile: counted,
     });
     expect(done.ok).toBe(true);
@@ -264,7 +273,7 @@ describe("generation, interrupted and resumed", () => {
   });
 
   test("a resource that is there is reused; one that is not is left to its step", async () => {
-    const root = temp("reuse");
+    const root = home("reuse");
     const head = open(root);
     const clone = join(root, head.crs, "work", "clone-a");
     mkdirSync(clone, { recursive: true });
@@ -277,23 +286,156 @@ describe("generation, interrupted and resumed", () => {
   });
 });
 
+/** Writes the session's lease as another process would have left it. */
+function holdAs(root: string, crs: string, pid: number): void {
+  writeFileSync(
+    join(root, crs, "lease.json"),
+    JSON.stringify({ pid, host: hostname(), what: "reading your sources", at: "", token: "t" }),
+  );
+}
+/** A process that has exited, so its pid names nothing alive. */
+function gonePid(): number {
+  const child = Bun.spawnSync({ cmd: [process.execPath, "-e", "0"], env: {} });
+  return child.pid;
+}
+
+describe("one command at a time", () => {
+  test("a command is refused while another process holds the session, and runs once it is gone", () => {
+    const root = home("held");
+    const head = open(root);
+    holdAs(root, head.crs, process.ppid);
+    expect(() => answerQuestion(root, head.crs, "name", { text: "helper" })).toThrow(
+      expect.objectContaining({ code: "busy" }),
+    );
+    expect(readSession(root, head.crs).head.rev).toBe(head.rev);
+    holdAs(root, head.crs, gonePid());
+    expect(answerQuestion(root, head.crs, "name", { text: "helper" }).value).toEqual({
+      name: "helper",
+    });
+    expect(existsSync(join(root, head.crs, "lease.json"))).toBe(false);
+  });
+
+  test("a step whose command died is picked up again, and never while its command lives", async () => {
+    const root = home("stuck");
+    const head = open(root);
+    addToTray(root, head.crs, { kind: "url", url: "https://docs.example.com/a" });
+    transition(root, head.crs, "discover", "working");
+    holdAs(root, head.crs, process.ppid);
+    await expect(resume(root, head.crs, pathReconcilers())).rejects.toThrow(
+      expect.objectContaining({ code: "busy" }),
+    );
+    expect(readSession(root, head.crs).head.steps["discover"]).toBe("working");
+    holdAs(root, head.crs, gonePid());
+    const plan = await resume(root, head.crs, pathReconcilers());
+    expect(plan.head.steps["discover"]).toBe("unknown");
+    expect(plan.retry).toBe("discover");
+    const answer = await runCreationJob(root, head.crs, "discover", {
+      env: {},
+      by: "sys:creation",
+      fetchLink: async () => ({
+        ok: true,
+        url: "https://docs.example.com/a",
+        status: 200,
+        contentType: "text/plain",
+        text: "Widgets.",
+      }),
+    });
+    expect(answer.state).toBe("succeeded");
+  });
+
+  test("a head left behind its step rows is brought back in line before anything else runs", async () => {
+    const root = home("behind");
+    const head = open(root);
+    _setAfterStepAppendForTest(() => {
+      throw new Error("crashed");
+    });
+    expect(() => transition(root, head.crs, "reflect", "working")).toThrow("crashed");
+    _setAfterStepAppendForTest(undefined);
+    expect(readSession(root, head.crs).head.steps["reflect"]).toBe("pending");
+    const plan = await resume(root, head.crs, pathReconcilers());
+    expect(plan.head.steps["reflect"]).toBe("unknown");
+    expect(foldSteps(readSteps(root, head.crs)).steps["reflect"]).toBe("unknown");
+  });
+});
+
+describe("after the harness is generated, or the session is cancelled", () => {
+  test("nothing more is written: not an answer, a row, a purpose or a source", () => {
+    for (const to of ["generated", "cancelled"] as const) {
+      const root = home(`frozen-${to}`);
+      const head = open(root);
+      moveSession(root, head.crs, to);
+      const before = readFileSync(join(root, head.crs, "session.json"), "utf8");
+      const writes: (() => unknown)[] = [
+        () => answerQuestion(root, head.crs, "name", { text: "other" }),
+        () => editAgreement(root, head.crs, { preset: "operate" }),
+        () => editIntent(root, head.crs, { purpose: "Something else." }),
+        () => addToTray(root, head.crs, { kind: "url", url: "https://docs.example.com/a" }),
+        () => uploadToTray(root, head.crs, { name: "a.txt", bytes: new Uint8Array([97]) }),
+        () => writeDraft(root, head.crs, "answers", {}),
+      ];
+      for (const write of writes) {
+        expect(write).toThrow(expect.objectContaining({ code: "illegal" }));
+      }
+      expect(readFileSync(join(root, head.crs, "session.json"), "utf8")).toBe(before);
+      expect(readSources(root, head.crs)).toEqual([]);
+    }
+  });
+});
+
+describe("the discovery step", () => {
+  const page = async (url: string) => ({
+    ok: true as const,
+    url,
+    status: 200,
+    contentType: "text/plain" as const,
+    text: "Widgets.",
+  });
+
+  test("reading the links alone leaves it unfinished while another source waits", async () => {
+    const root = home("links-only");
+    const head = open(root);
+    const deps = { env: {}, by: "sys:creation", fetchLink: page };
+    addToTray(root, head.crs, { kind: "url", url: "https://docs.example.com/a" });
+    uploadToTray(root, head.crs, { name: "a.txt", bytes: new TextEncoder().encode("Notes.") });
+    expect((await runCreationJob(root, head.crs, "fetch", deps)).state).toBe("pending");
+    expect(readSession(root, head.crs).head.steps["discover"]).toBe("pending");
+    expect((await runCreationJob(root, head.crs, "discover", deps)).state).toBe("succeeded");
+  });
+
+  test("a source added after it finished reopens it", async () => {
+    const root = home("reopened");
+    const head = open(root);
+    const deps = { env: {}, by: "sys:creation", fetchLink: page };
+    addToTray(root, head.crs, { kind: "url", url: "https://docs.example.com/a" });
+    await runCreationJob(root, head.crs, "discover", deps);
+    addToTray(root, head.crs, { kind: "url", url: "https://docs.example.com/b" });
+    expect(readSession(root, head.crs).head.steps["discover"]).toBe("pending");
+  });
+});
+
 describe("cleanup", () => {
   test("lists only what the session made, keeps a file it did not make, and needs the folder's name", async () => {
-    const root = temp("cleanup");
+    const root = home("cleanup");
     const head = open(root);
     answerQuestion(root, head.crs, "name", { text: "helper" });
     const registry = openHangarRegistry({
-      root: join(root, "registry"),
-      watchmeRoot: join(root, "watchme"),
+      root: join(root, "..", "registry"),
+      watchmeRoot: join(root, "..", "watchme"),
       env: {},
     });
-    const dir = join(root, "harnesses", "helper");
-    const made = await generateHarness(root, head.crs, { dir, owner: true, registry });
+    const dir = join(temp("harnesses"), "helper");
+    const made = await generateHarness(root, head.crs, { dir, owner: true, registry, check });
     expect(made.ok).toBe(true);
     writeFileSync(join(dir, "notes.txt"), "mine");
 
     const plan = cleanupPlan(root, head.crs);
-    expect(plan.map((i) => i.kind)).toEqual(["registry-entry", "spec-file", "harness-dir"]);
+    expect(plan.map((i) => i.kind)).toEqual([
+      "registry-entry",
+      "eval-file",
+      "eval-file",
+      "spec-file",
+      "harness-dir",
+    ]);
     await expect(cleanup(root, head.crs, plan, { confirm: true })).rejects.toThrow(
       "Type the folder's name",
     );
@@ -308,7 +450,13 @@ describe("cleanup", () => {
         registry.remove(key);
       },
     });
-    expect(done.removed.map((i) => i.kind)).toEqual(["registry-entry", "spec-file"]);
+    expect(done.removed.map((i) => i.kind)).toEqual([
+      "registry-entry",
+      "eval-file",
+      "eval-file",
+      "spec-file",
+    ]);
+    expect(existsSync(join(dir, "eval"))).toBe(false);
     expect(done.kept.map((k) => k.item.kind)).toEqual(["harness-dir"]);
     expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(false);
     expect(readFileSync(join(dir, "notes.txt"), "utf8")).toBe("mine");
@@ -316,7 +464,7 @@ describe("cleanup", () => {
   });
 
   test("refuses anything the ledger does not name", async () => {
-    const root = temp("unknown");
+    const root = home("unknown");
     const head = open(root);
     await expect(
       cleanup(root, head.crs, [{ kind: "spec-file", path: join(root, "elsewhere.yaml") }], {
@@ -333,6 +481,8 @@ describe("what crewhaus init records", () => {
     const got = recordInitSession({
       dir,
       specFile: "crewhaus.yaml",
+      specText: "name: helper\n",
+      madeDir: true,
       env: { CREWHAUS_HANGAR_ROOT: hangar },
     });
     expect(got.recorded).toBe(true);
@@ -342,18 +492,59 @@ describe("what crewhaus init records", () => {
     expect(readResources(root, got.crs).map((r) => r.kind)).toEqual(["harness-dir", "spec-file"]);
   });
 
+  test("cleaning up after init keeps a spec edited since, and a folder that was there before", async () => {
+    const hangar = temp("init-clean-root");
+    const env = { CREWHAUS_HANGAR_ROOT: hangar };
+    const root = join(hangar, "creation");
+    const record = (dir: string) => {
+      writeFileSync(join(dir, "crewhaus.yaml"), "name: helper\n");
+      const got = recordInitSession({
+        dir,
+        specFile: "crewhaus.yaml",
+        specText: "name: helper\n",
+        madeDir: false,
+        env,
+      });
+      if (!got.recorded) throw new Error(got.why);
+      return got.crs;
+    };
+    const edited = temp("init-edited");
+    const one = record(edited);
+    writeFileSync(join(edited, "crewhaus.yaml"), "name: mine\n");
+    const kept = await cleanup(root, one, cleanupPlan(root, one), { confirm: true });
+    expect(kept.removed).toEqual([]);
+    expect(kept.kept.map((k) => k.why)).toEqual(["it was edited after the session wrote it"]);
+    expect(readFileSync(join(edited, "crewhaus.yaml"), "utf8")).toBe("name: mine\n");
+
+    const plain = temp("init-plain");
+    const two = record(plain);
+    const plan = cleanupPlan(root, two);
+    expect(plan.map((i) => i.kind)).toEqual(["spec-file"]);
+    await cleanup(root, two, plan, { confirm: true });
+    expect(existsSync(join(plain, "crewhaus.yaml"))).toBe(false);
+    expect(existsSync(plain)).toBe(true);
+  });
+
   test("nothing when the registry is turned off, or for a temporary folder under the default root", () => {
     const hangar = temp("init-off");
     expect(
       recordInitSession({
         dir: temp("init-dir"),
         specFile: "crewhaus.yaml",
+        specText: "name: helper\n",
+        madeDir: true,
         env: { CREWHAUS_HANGAR_ROOT: hangar, CREWHAUS_NO_REGISTRY: "1" },
       }),
     ).toEqual({ recorded: false, why: "opted-out" });
     expect(existsSync(join(hangar, "creation"))).toBe(false);
     expect(
-      recordInitSession({ dir: temp("init-dir"), specFile: "crewhaus.yaml", env: {} }),
+      recordInitSession({
+        dir: temp("init-dir"),
+        specFile: "crewhaus.yaml",
+        specText: "name: helper\n",
+        madeDir: true,
+        env: {},
+      }),
     ).toEqual({
       recorded: false,
       why: "temporary",
