@@ -219,6 +219,8 @@ describe("emitCrew — llm routing (loop contract 0.4, G08)", () => {
     expect(orch).toContain('model: "claude-sonnet-4-6",');
     expect(orch).toContain("singleTurn: true,");
     expect(orch).toContain('sessionName: "hello-crew (llm-router)",');
+    // The classify turn's seed is the crew's own text, labelled so.
+    expect(orch).toContain('      sessionTarget: "crew",\n      seedSource: "crew",\n');
     // The run-scoped passthroughs ride the RouterArgs seam.
     expect(orch).toContain("...(sessionRootDir !== undefined ? { sessionRootDir } : {}),");
     expect(orch).toContain("...(_adapter !== undefined ? { _adapter } : {}),");
