@@ -536,9 +536,12 @@ export class Shard {
     }
   }
 
-  /** The adapters whose stores changed since it was built: a few `stat`s, no file opened. */
-  changed(read: HarnessRead): ReadonlySet<string> {
-    return changedAdapters(this.meta.marks, read);
+  /**
+   * The adapters whose stores changed since it was built: a few `stat`s, no file opened. `now`
+   * is what {@link sourceMarks} answered, when the caller has it already.
+   */
+  changed(read: HarnessRead, now?: ShardMeta["marks"]): ReadonlySet<string> {
+    return changedAdapters(this.meta.marks, read, now);
   }
 
   /**

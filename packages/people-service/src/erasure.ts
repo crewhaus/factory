@@ -351,7 +351,9 @@ async function partOf(
   const left =
     sessionRoot !== undefined
       ? sessionFilesOf(sessionRoot, sessions, runs, stateDirOf(row.dir))
-      : { files: [], dirs: [] };
+      : { files: [], dirs: [], unread: 0 };
+  // What a link leads to is never looked at: removing the link would leave it there.
+  if (left.unread > 0) unread();
   let pins: readonly string[] = [];
   try {
     pins = pinsNaming(row.dir, sessions);

@@ -62,7 +62,7 @@ import {
 } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { type MemoryEntry, createMemoryStore } from "@crewhaus/memory-store";
 import { purge, purgeWhere } from "@crewhaus/memory-store/erasure";
-import { purgeSummaries, summariesOf } from "@crewhaus/session-store/erasure";
+import { purgeSummaries, summariesHeld } from "@crewhaus/session-store/erasure";
 import { openForReadSync } from "@crewhaus/tool-safety/fs";
 import { eraseVersions, versionsWrittenIn } from "@crewhaus/wiki-store/erasure";
 import { NOT_PERSONAL, type SpecStore, loadSpecFacts, specStores } from "./adapters/facts";
@@ -183,6 +183,8 @@ export type ErasurePlan = {
 };
 
 const ITEM_MISSING = "There is no such item here.";
+const ITEM_UNREAD =
+  "The facts this is kept with can't be read here, so it can't be erased. Fix that, then try again.";
 const SHARED_MAX_BYTES = 512 * 1024 * 1024;
 
 /** One harness's part of a plan. */
@@ -365,7 +367,17 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
   const refusals: ErasureRefusal[] = [];
   const stores = specStores(read);
   const loaded = new Map<SpecStore, Awaited<ReturnType<typeof loadSpecFacts>>>();
-  for (const at of stores) loaded.set(at, await loadSpecFacts(at));
+  const unseen = new Map<ErasureTargetStore, number>();
+  const couldNotLook = (store: ErasureTargetStore, places: number): void => {
+    if (places > 0) unseen.set(store, (unseen.get(store) ?? 0) + places);
+  };
+  for (const at of stores) {
+    try {
+      loaded.set(at, await loadSpecFacts(at));
+    } catch {
+      couldNotLook("facts", 1);
+    }
+  }
 
   // 1. The facts asked for, each with its whole chain.
   const entries = new Map<string, MemoryEntry>();
@@ -400,6 +412,8 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
     const chain = localId === undefined ? undefined : facts?.chainOf.get(localId);
     if (parts !== undefined && parts.store !== "facts") {
       refusals.push({ item, reason: NOT_PERSONAL });
+    } else if (at !== undefined && facts === undefined) {
+      refusals.push({ item, reason: ITEM_UNREAD });
     } else if (at === undefined || facts === undefined || chain === undefined) {
       refusals.push({ item, reason: ITEM_MISSING });
     } else if (!facts.personal.has(localId ?? "")) {
@@ -453,10 +467,6 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
       lines[at] = { ...before, copies: before.copies + copies };
     }
   };
-  const unseen = new Map<ErasureTargetStore, number>();
-  const couldNotLook = (store: ErasureTargetStore, places: number): void => {
-    if (places > 0) unseen.set(store, (unseen.get(store) ?? 0) + places);
-  };
   if (sessions.length > 0) {
     for (const at of stores) {
       if (!bases.has(at.root.base)) continue;
@@ -479,8 +489,6 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
         steps.push({ store: left.store, run: left.run });
       }
     }
-    ownUnread(read, couldNotLook);
-    covered.push(["unread", [...unseen].sort(([a], [b]) => (a < b ? -1 : 1))]);
   }
 
   // 3. The copies other harnesses pulled, and shared copies: each matched by what it says.
@@ -508,6 +516,9 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
       pulledUnconfirmed.add(harness.name ?? basename(resolve(harness.dir)));
   }
   legacyShared(home, read, hashes);
+  // After everything that reads a store here, so each thing it passed over is known.
+  ownUnread(read, sessions.length > 0, couldNotLook);
+  covered.push(["unread", [...unseen].sort(([a], [b]) => (a < b ? -1 : 1))]);
   // A shared line is removed only for a harness this erasure reaches, whose owner's check
   // applies: the one asked about, and each that pulled a copy. A line names its harness by
   // folder name, so a name counts only when exactly one registered harness has it: a line
@@ -642,27 +653,52 @@ type CouldNotLook = (store: ErasureTargetStore, places: number) => void;
 function passedOver(read: HarnessRead, rel: string): number {
   const at = read.directory(rel);
   if (at === undefined) return 0;
-  return readdirSync(at, { withFileTypes: true }).filter(
-    (entry) => !entry.isFile() && !entry.isDirectory(),
-  ).length;
+  try {
+    return readdirSync(at, { withFileTypes: true }).filter(
+      (entry) => !entry.isFile() && !entry.isDirectory(),
+    ).length;
+  } catch {
+    // A folder that can't be listed is one place nobody looked in.
+    return 1;
+  }
+}
+
+/**
+ * How many places of a harness's facts are there and no reader here follows: the live files,
+ * each spec's archive and its segments, for the harness and for each customer.
+ */
+function factsUnread(read: HarnessRead): number {
+  let places = passedOver(read, read.tenantsRoot);
+  for (const { base } of storeRoots(read)) {
+    const archive = relOf(base, "memories", "archive");
+    places += passedOver(read, relOf(base, "memories")) + passedOver(read, archive);
+    for (const spec of read.names(archive, "dirs", "facts")) {
+      places += passedOver(read, relOf(archive, spec));
+    }
+  }
+  for (const { code, store, count } of read.notes()) {
+    if (code !== "outside-harness" && code !== "unreadable") continue;
+    if (store === "facts" || store === "shared" || store === "customers") places += count;
+  }
+  return places;
 }
 
 /**
  * The stores of this harness that are kept where no reader here follows: outside its folder,
- * or behind a link in the folder that holds them.
+ * or behind a link in the folder that holds them. Every erasure looks in the facts; the rest
+ * are looked in only for what conversations left.
  */
-function ownUnread(read: HarnessRead, couldNotLook: CouldNotLook): void {
+function ownUnread(read: HarnessRead, ofConversations: boolean, couldNotLook: CouldNotLook): void {
+  couldNotLook("facts", factsUnread(read));
+  if (!ofConversations) return;
   for (const { base } of storeRoots(read)) {
     couldNotLook("wiki-versions", passedOver(read, relOf(base, "wiki")));
     couldNotLook("working-memory", passedOver(read, relOf(base, "state")));
-    couldNotLook("facts", passedOver(read, relOf(base, "memories")));
   }
-  couldNotLook("facts", passedOver(read, read.tenantsRoot));
   for (const { code, store, count } of read.notes()) {
     if (code !== "outside-harness" && code !== "unreadable") continue;
     if (store === "wiki") couldNotLook("wiki-versions", count);
     else if (store === "plans") couldNotLook("working-memory", count);
-    else if (store === "facts" || store === "customers") couldNotLook("facts", count);
   }
 }
 
@@ -679,7 +715,17 @@ function leftBehind(
   const root = read.directory(base, "harness");
   if (root === undefined) return [];
   const out: LeftBehind[] = [];
-  const summaries = summariesOf(root, sessions);
+  /** What a store holds, or `none` when it could not be looked in: never an error out of here. */
+  const held = <T>(store: ErasureTargetStore, look: () => T, none: T): T => {
+    try {
+      return look();
+    } catch {
+      couldNotLook(store, 1);
+      return none;
+    }
+  };
+  const { ids: summaries, unread: unreadSummaries } = summariesHeld(root, sessions);
+  couldNotLook("session-summaries", unreadSummaries);
   if (summaries.length > 0) {
     out.push({
       store: "session-summaries",
@@ -691,7 +737,7 @@ function leftBehind(
   }
   for (const place of storePlaces(read, "wiki").filter((p) => p.root.base === base)) {
     const at = { rootDir: place.rootDir, specName: place.name };
-    const versions = versionsWrittenIn(at, sessions);
+    const versions = held("wiki-versions", () => versionsWrittenIn(at, sessions), []);
     for (const rel of [
       relOf(place.rel, "articles"),
       relOf(place.rel, "versions"),
@@ -712,8 +758,11 @@ function leftBehind(
   }
   for (const place of storePlaces(read, "state").filter((p) => p.root.base === base)) {
     const at = { rootDir: place.rootDir, specName: place.name };
-    const left = stateFromSessions(at, sessions);
-    couldNotLook("working-memory", stateUnread(at, sessions));
+    const left = held("working-memory", () => stateFromSessions(at, sessions), NO_STATE);
+    couldNotLook(
+      "working-memory",
+      held("working-memory", () => stateUnread(at, sessions), 0),
+    );
     if (sumOf(left) === 0) continue;
     out.push({
       store: "working-memory",
@@ -743,6 +792,7 @@ function leftBehind(
 
 const hasIds = (part: Part): boolean => [...part.facts.values()].some(({ ids }) => ids.size > 0);
 
+const NO_STATE: ContinuityErasure = { sessions: 0, requirements: 0, proofs: 0 };
 const sumOf = (left: ContinuityErasure): number => left.sessions + left.requirements + left.proofs;
 
 /** How many lines of a store are about these facts, live and archived. */
@@ -847,11 +897,9 @@ async function pulledInto(
     }
   }
   legacyShared(part, read, hashes);
-  // A fact store kept outside that harness's folder, or one that is there and cannot be read.
-  unread += read
-    .notes()
-    .filter((note) => ["facts", "shared", "customers"].includes(note.store))
-    .reduce((sum, note) => sum + note.count, 0);
+  // A fact store kept outside that harness's folder or behind a link, or one that is there and
+  // cannot be read.
+  unread += factsUnread(read);
   return { part: hasIds(part) ? part : undefined, unread, unconfirmed };
 }
 

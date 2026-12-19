@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 import { symlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -14,11 +14,13 @@ import {
   seedTenant,
   session,
   tempDir,
+  touchedSession,
   wiki,
   write,
   writeJson,
 } from "./__test__/fixtures";
 import { sessionEvidence } from "./adapters/types";
+import { wikiAdapter } from "./adapters/wiki";
 import { HarnessRead } from "./context";
 import { _resetSearchProvidersForTest, registerSearchProvider, searchProviders } from "./providers";
 import { STILL_BUILDING, type SearchOptions, search } from "./search";
@@ -493,6 +495,58 @@ describe("a mark newer than the index", () => {
     expect(seen).toEqual(whole.items.map((hit) => hit.id));
     for (const id of marked) expect(JSON.stringify(whole)).not.toContain(id);
   }, 20_000); // thirty facts in an index, read page by page
+
+  test("a cursor from before it starts the answer again, so nothing moved up past the page", async () => {
+    const { find, b, planted } = await fleet();
+    const facts = { kinds: ["facts"] as const, limit: 4 };
+    const first = await find(planted, facts);
+    const id = (first.items[0]?.ref ?? "").split("~").at(-1) as string;
+    await memories(b).annotate(id, { category: "person" });
+    const next = await find(planted, { ...facts, cursor: first.next as string });
+    expect(next.items).toEqual((await find(planted, facts)).items);
+    expect(next.items.map((hit) => hit.ref)).toContain(first.items[1]?.ref as string);
+  });
+});
+
+describe("a store that moved since its index was built", () => {
+  test("is read again once for a run of queries, and again once it moves again", async () => {
+    const { find, a, home } = await fleet();
+    const articles = wiki(a);
+    const write = (n: number) =>
+      articles.write({
+        slug: `refund-${n}`,
+        title: `Refund rule ${n}`,
+        body: "Refunds need a manager.",
+        createdBy: { sessionId: n === 0 ? OTHER_SESS : SESS },
+      });
+    for (let n = 0; n < 6; n += 1) await write(n);
+    await buildShard({ hangarRoot: home, hrn: HRN, harnessDir: a, now });
+    await write(6);
+    let read = 0;
+    const current = wikiAdapter.current;
+    const spy = spyOn(wikiAdapter, "current").mockImplementation((at, ids) => {
+      read += ids.length;
+      return current(at, ids);
+    });
+    const ask = async (q: string) => {
+      const answer = await find(q, { kinds: ["wiki"] });
+      expect(answer.items.every((hit) => hit.freshness.stale)).toBe(true);
+      return answer.items.filter((hit) => hit.title.startsWith("Refund rule")).length;
+    };
+    try {
+      expect(await ask("refund")).toBe(6);
+      const once = read;
+      expect(once).toBeGreaterThanOrEqual(6);
+      for (const q of ["refund", "refund rule", "refund"]) expect(await ask(q)).toBe(6);
+      expect(read).toBe(once);
+      // One that came to be about a person is gone at once, however often it was asked about.
+      await touchedSession(a, OTHER_SESS);
+      expect(await ask("refund")).toBe(5);
+      expect(read).toBeGreaterThan(once);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 describe("ranked by the caller's own rule", () => {

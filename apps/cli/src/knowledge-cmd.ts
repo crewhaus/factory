@@ -765,7 +765,7 @@ const RESIDUE_WORDS: Readonly<Record<ErasureResidue["code"], string>> = {
   "unread-stores":
     "A place a copy may be that could not be read: a harness's facts, or a shared store. Fix it, then run this again.",
   "unread-here":
-    "Part of what this harness keeps could not be looked in: its trash, working memory, articles or facts are behind a link or can't be read. Fix it, then run this again.",
+    "Part of what this harness keeps could not be looked in: its trash, working memory, conversation summaries, articles or facts are behind a link or can't be read. Fix it, then run this again.",
   "shared-elsewhere":
     "A shared store that knowledge sync was pointed at with --shared or CREWHAUS_SHARED_DIR is not known here. Name it with --shared <dir> to delete the copies there too.",
   "shared-unconfirmed":

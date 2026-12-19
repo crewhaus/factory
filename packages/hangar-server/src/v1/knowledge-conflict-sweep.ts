@@ -72,20 +72,23 @@ export function dropConflictsOf(hangarRoot: string, hrn: string, ref: string): v
 
 /**
  * Leave out of the kept list every conflict that names an item its store does not have under
- * that id now: one that became personal, or was erased. Opens no store when nothing is kept.
- * When the stores can't be read nobody can tell, so the whole list goes.
+ * that id now: one that became personal, or was erased. Opens no store when the list names no
+ * such item. When the stores can't be read nobody can tell, so every conflict that names one
+ * goes. A project source is no item and is never personal: a conflict between two of them
+ * stays until the harness is compared again.
  */
 export async function recheckConflictsOf(
   hangarRoot: string,
   harness: ConflictHarness,
   now: number,
 ): Promise<void> {
-  const kept = readConflictSnapshot(hangarRoot, harness.id);
-  if (kept === undefined || kept.conflicts.length === 0) return;
   const before = `${harness.id}/knowledge/`;
-  const ids = kept.conflicts
-    .flatMap(({ a, b }) => [a.ref, b.ref])
-    .flatMap((ref) => (ref.startsWith(before) ? [ref.slice(before.length)] : []));
+  const itemOf = (ref: string): string | undefined =>
+    ref.startsWith(before) ? ref.slice(before.length) : undefined;
+  const ids = (readConflictSnapshot(hangarRoot, harness.id)?.conflicts ?? [])
+    .flatMap(({ a, b }) => [itemOf(a.ref), itemOf(b.ref)])
+    .filter((id) => id !== undefined);
+  if (ids.length === 0) return;
   let there: ReadonlySet<string> = new Set();
   try {
     const read = new HarnessRead({
@@ -97,7 +100,10 @@ export async function recheckConflictsOf(
   } catch {
     // Nothing is known to be there.
   }
-  keepConflicts(hangarRoot, harness.id, (ref) => there.has(ref.slice(before.length)));
+  keepConflicts(hangarRoot, harness.id, (ref) => {
+    const id = itemOf(ref);
+    return id === undefined || there.has(id);
+  });
 }
 
 /** Keep the conflicts whose two sides are both named by a ref this allows. */

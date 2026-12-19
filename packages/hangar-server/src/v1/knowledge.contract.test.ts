@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { createContinuityStore } from "@crewhaus/continuity-store";
+import { createContinuityStore, restoredBy } from "@crewhaus/continuity-store";
 import { KNOWLEDGE_MODULE } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { ensureDigestKey } from "@crewhaus/control-records";
@@ -601,8 +601,11 @@ describe("working memory", () => {
       spec: "state-w",
       fingerprint: listedAgain.fingerprint,
     });
-    expect((await send(`${K(h)}/working/restore`, { stamp })).status).toBe(200);
+    const back = await send(`${K(h)}/working/restore`, { stamp });
+    expect(back.status).toBe(200);
     expect(readFileSync(focus, "utf8")).toContain("Something newer");
+    // The trash's own record names the command, which is what settles one that was interrupted.
+    expect(await restoredBy(receiptOf(back).id, join(h.dir, ".crewhaus"))).toBe(true);
     const gone = await send(`${K(h)}/working/restore`, { stamp });
     expect([gone.status, errorOf(gone)["reason"]]).toEqual([404, "trash_unknown"]);
   });
@@ -864,6 +867,7 @@ describe("a retired harness", () => {
     const path = async (text: string, verb: string) =>
       itemPath(own, factId("retired-w", (await store.remember(text, [])).id), verb);
     await working(own, "retired-w").writeFocus("Look busy");
+    await wiki(own, "retired-w").write({ slug: "notes", title: "Notes", body: "Eight." });
     const shard = join(home.t.hangarRoot, KNOWLEDGE_INDEX_REL, own.id);
     const before = await send(await path("The cat is in", "forget"), { reason: "out" });
     expect(receiptOf(before).effects.at(-1)).toMatchObject({ kind: "index", status: "done" });
@@ -881,6 +885,13 @@ describe("a retired harness", () => {
     ).body;
     const writes: readonly (readonly [string, () => Promise<Answer>])[] = [
       ["forget", async () => send(await path("The dog is in", "forget"), { reason: "out" })],
+      [
+        "an article, through the earlier route",
+        () =>
+          home.call("POST", `/api/h/${own.id}/memory/wiki/notes/archive`, {
+            body: { archived: true, confirm: true },
+          }),
+      ],
       ["clear", () => send(`${K(own)}/working/clear`, { scope: "focus", fingerprint })],
       ["mark", async () => send(await path("Ada sings", "mark"), { category: "person" })],
       [

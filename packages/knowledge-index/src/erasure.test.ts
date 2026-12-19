@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -553,9 +554,40 @@ describe("a store of this harness that can't be looked in", () => {
       "wiki-versions",
       (s, to) => swap(at(s, "wiki", "bot", "articles", "linked.md"), join(to, "copy.md")),
     ],
+    "the articles of the spec itself": [
+      "wiki-versions",
+      (s, to) => swap(at(s, "wiki", "bot", "articles"), to),
+    ],
+    "an article's versions": [
+      "wiki-versions",
+      (s, to) => swap(at(s, "wiki", "bot", "versions", "regulars"), to),
+    ],
     "another spec's facts": [
       "facts",
       (s, to) => swap(at(s, "memories", "linked.jsonl"), join(to, "copy.md")),
+    ],
+    "the facts an older sync left": [
+      "facts",
+      (s, to) => swap(at(s, "memories", "shared.jsonl"), join(to, "copy.md")),
+    ],
+    "the archive of facts": ["facts", (s, to) => swap(at(s, "memories", "archive"), to)],
+    "another spec's archive": ["facts", (s, to) => swap(at(s, "memories", "archive", "other"), to)],
+    "a part of an archive": [
+      "facts",
+      (s, to) => swap(at(s, "memories", "archive", "bot", "000009.jsonl"), join(to, "copy.md")),
+    ],
+    "a conversation's summary": [
+      "session-summaries",
+      (s, to) => swap(at(s, "sessions-index", `${TALK}.json`), join(to, "copy.md")),
+    ],
+    "every summary": ["session-summaries", (s, to) => swap(at(s, "sessions-index"), to)],
+    "every summary, elsewhere in the harness": [
+      "session-summaries",
+      (s) => {
+        const moved = join(s.dir, "summaries");
+        renameSync(at(s, "sessions-index"), moved);
+        symlinkSync(moved, at(s, "sessions-index"));
+      },
     ],
   };
   for (const [name, [store, link]] of Object.entries(cases)) {
@@ -570,6 +602,71 @@ describe("a store of this harness that can't be looked in", () => {
       });
     });
   }
+
+  test("a link at a summary stays, so running it again says the same", async () => {
+    const s = await scene();
+    const elsewhere = join(tempDir(), "copy.json");
+    writeFileSync(elsewhere, PERSON);
+    const link = at(s, "sessions-index", `${TALK}.json`);
+    swap(link, elsewhere);
+    expect((await run(s.request)).failed).toEqual(["session-summaries"]);
+    expect(readFileSync(link, "utf8")).toBe(PERSON);
+  });
+
+  test("a part of the archive counts for one fact alone, with nothing else asked for", async () => {
+    const s = await scene();
+    swap(at(s, "memories", "archive", "bot", "000009.jsonl"), join(tempDir(), "gone.jsonl"));
+    const request = { ...s.request, includeSources: false };
+    expect((await planErasure(request)).residue).toContainEqual(HERE);
+    expect((await run(request)).failed).toEqual(["facts"]);
+  });
+
+  test("facts that can't be read are named, and one kept there is refused in so many words", async () => {
+    const s = await scene();
+    const other = memories(s.dir, "other");
+    const { id } = await other.remember(`${PERSON} sings`);
+    await other.annotate(id, { category: "person" });
+    const path = at(s, "memories", "other.jsonl");
+    chmodSync(path, 0o000);
+    closed.push(path);
+    const plan = await planErasure(s.request);
+    expect([plan.refusals, plan.residue]).toEqual([[], expect.arrayContaining([HERE])]);
+    const asked = await planErasure({ ...s.request, items: [`facts~other~-~${id}`] });
+    expect(asked.refusals).toEqual([
+      {
+        item: `facts~other~-~${id}`,
+        reason:
+          "The facts this is kept with can't be read here, so it can't be erased. Fix that, then try again.",
+      },
+    ]);
+  });
+
+  test("a folder that can't be listed is named too, never an error", async () => {
+    const s = await scene();
+    for (const [store, ...rest] of [
+      ["facts", "memories", "archive", "bot"],
+      ["wiki-versions", "wiki", "bot", "articles"],
+      ["working-memory", "state", "bot", "plans"],
+    ] as const) {
+      const path = at(s, ...rest);
+      mkdirSync(path, { recursive: true });
+      chmodSync(path, 0o000);
+      try {
+        const { residue } = await planErasure(s.request);
+        expect([store, residue.filter(({ code }) => code === HERE.code)]).toEqual([store, [HERE]]);
+      } finally {
+        chmodSync(path, 0o700);
+      }
+    }
+  });
+
+  test("another harness's facts behind a link are a place a copy may be", async () => {
+    const s = await scene();
+    const codes = async () => (await planErasure(s.request)).residue.map(({ code }) => code);
+    expect(await codes()).not.toContain("unread-stores");
+    symlinkSync(tempDir(), join(s.other, ".crewhaus", "memories", "linked.jsonl"));
+    expect(await codes()).toContain("unread-stores");
+  });
 
   test("without the conversations' own leavings asked for, nobody looks there", async () => {
     const s = await scene();

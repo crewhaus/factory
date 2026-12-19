@@ -169,9 +169,10 @@ export function sourceMarks(read: HarnessRead): Record<string, Readonly<Record<s
 export function changedAdapters(
   before: Readonly<Record<string, Readonly<Record<string, string>> | undefined>>,
   read: HarnessRead,
+  now: ReturnType<typeof sourceMarks> = sourceMarks(read),
 ): ReadonlySet<string> {
   const out = new Set<string>();
-  for (const [name, marks] of Object.entries(sourceMarks(read))) {
+  for (const [name, marks] of Object.entries(now)) {
     if (name === thredzAdapter.name && read.thredz?.mark === undefined) continue;
     if (JSON.stringify(before[name] ?? {}) !== JSON.stringify(marks)) out.add(name);
   }

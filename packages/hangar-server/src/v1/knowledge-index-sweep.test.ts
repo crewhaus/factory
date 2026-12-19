@@ -22,7 +22,7 @@ import {
   conflictSnapshotRel,
   readConflictSnapshot,
 } from "@crewhaus/attention";
-import { mintRunId } from "@crewhaus/control-contract";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { append, runsLedger, writeIndexRecord, writeNudgeMarker } from "@crewhaus/control-records";
 import {
   HarnessRead,
@@ -415,6 +415,40 @@ describe("the kept list of what disagrees", () => {
     });
     expect(failed.failed).toEqual([h.id]);
     expect(kept(h.id)).not.toContain(made[2] as string);
+  });
+
+  test("keeps what is between two project sources, whatever leaves it beside them", async () => {
+    const h = harness(1);
+    const store = facts(h.dir);
+    const side = (ref: string) => ({ ref: `${h.id}/${ref}`, at: HOUR });
+    const sources = {
+      kind: "source" as const,
+      a: { ...side(`source/${mintId("src")}`), line: 1 },
+      b: { ...side(`source/${mintId("src")}`), line: 1 },
+      others: 0,
+      rev: "a".repeat(16),
+    };
+    const fact = async (text: string) => (await store.remember(text, [])).id;
+    const build = async () => {
+      throw new Error("no");
+    };
+    for (const [n, over] of [{}, { budget: 0 }, { build }].entries()) {
+      const [one, two] = [await fact(`Opens at ${n}`), await fact(`Closes at ${n}`)];
+      const between = {
+        kind: "fact" as const,
+        a: side(`knowledge/facts~bot~-~${one}`),
+        b: side(`knowledge/facts~bot~-~${two}`),
+        others: 0,
+        rev: "b".repeat(16),
+      };
+      for (const conflicts of [[sources], [between, sources]]) {
+        const record = conflictSnapshotRecord(HOUR, { conflicts, truncated: false });
+        expect(writeIndexRecord(hangarRoot, conflictSnapshotRel(h.id), record).ok).toBe(true);
+        await store.annotate(two, { category: "person" });
+        await pass([h], over);
+        expect(readConflictSnapshot(hangarRoot, h.id)?.conflicts).toEqual([sources]);
+      }
+    }
   });
 });
 

@@ -4,7 +4,7 @@
  * side, with its history kept.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readConflictSnapshot } from "@crewhaus/attention";
 import { projectDirOf } from "@crewhaus/control-records";
@@ -60,6 +60,20 @@ async function swept(): Promise<void> {
     shift += CONFLICT_SWEEP_EVERY_MS;
     await home.t.server.scheduler.tick();
   }
+}
+
+/** One run of the sweep by itself, over these harnesses: what it warned about. */
+async function sweepOnly(harnesses: readonly Harness[]): Promise<string[]> {
+  const warned: string[] = [];
+  await KNOWLEDGE_CONFLICTS_SWEEP.run({
+    home: {
+      hangarRoot: home.t.hangarRoot,
+      liveHarnesses: () => harnesses.map(({ id, dir }) => ({ id, dir })),
+    } as unknown as HomePorts,
+    now: Date.now() + shift,
+    warn: (message: string) => warned.push(message),
+  } as Parameters<typeof KNOWLEDGE_CONFLICTS_SWEEP.run>[0]);
+  return warned;
 }
 
 /** The stores, at a time this many minutes before the test began, so facts have an order. */
@@ -244,19 +258,9 @@ describe("two facts", () => {
       const name = `busy-${made}-${n}`;
       others.push({ ...(await home.harness(name)), name });
     }
-    await memory().annotate(nine.id, { category: "person" });
     // As many harnesses as one tick looks at have never had a turn, so they go first.
-    const home_ = {
-      hangarRoot: home.t.hangarRoot,
-      liveHarnesses: () => [...others, h].map(({ id, dir }) => ({ id, dir })),
-    } as unknown as HomePorts;
-    const warned: string[] = [];
-    await KNOWLEDGE_CONFLICTS_SWEEP.run({
-      home: home_,
-      now: Date.now() + shift,
-      warn: (message: string) => warned.push(message),
-    } as Parameters<typeof KNOWLEDGE_CONFLICTS_SWEEP.run>[0]);
-    expect(warned).toEqual([]);
+    await memory().annotate(nine.id, { category: "person" });
+    expect(await sweepOnly([...others, h])).toEqual([]);
     expect(JSON.stringify(readConflictSnapshot(home.t.hangarRoot, h.id))).not.toContain(nine.id);
   }, 60_000); // five harnesses
 });
@@ -336,6 +340,31 @@ describe("two project sources of different dates", () => {
     expect(readFileSync(join(h.dir, ".crewhaus", "memories", `${h.name}.jsonl`), "utf8")).toContain(
       `conflict ${h.id}/source/${newer}`,
     );
+  });
+
+  test("it stays listed, and can be settled, while the harness writes something else", async () => {
+    await record(9, "Opens at eight");
+    await record(2, "Opens at nine");
+    await swept();
+    const item = await open();
+    // Home's pass over the search index, two seconds after a fact that has nothing to do with it.
+    await memory().remember("The cat is called Tuna", []);
+    shift += 2_000;
+    await home.t.server.scheduler.tick();
+    expect((await open()).ref).toBe(item.ref);
+    expect((await choose(item, "keep-both")).status).toBe(200);
+    expect(await listed()).toEqual([]);
+  });
+
+  test("a fact marked personal leaves the kept list though the harness can't be compared", async () => {
+    const { nine } = await twoFacts();
+    const source = await record(2, "Opens at nine");
+    const body = join(h.dir, projectDirOf(h.dir), "bodies", `${source}.json`);
+    const { chunks: _chunks, ...rest } = JSON.parse(readFileSync(body, "utf8"));
+    writeFileSync(body, JSON.stringify({ ...rest, chunks: [{ span: [1, 1], verdict: "clean" }] }));
+    await memory().annotate(nine.id, { category: "person" });
+    expect(await sweepOnly([h])).toEqual([`what ${h.id} knows could not be compared`]);
+    expect(JSON.stringify(readConflictSnapshot(home.t.hangarRoot, h.id))).not.toContain(nine.id);
   });
 
   test("with no fact that says it, only the choice is recorded, and the receipt says skipped", async () => {

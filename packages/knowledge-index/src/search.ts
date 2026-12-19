@@ -12,7 +12,7 @@ import type { ListTruncated } from "@crewhaus/control-contract";
 import { KNOWLEDGE_LIFECYCLES } from "@crewhaus/control-contract/knowledge";
 import type { SearchHit, SearchKind, SearchPage } from "@crewhaus/control-contract/search";
 import { queryTerms, searchIndex, snippet } from "@crewhaus/tool-state/bm25";
-import { currentItems, readAgainWith } from "./adapters";
+import { currentItems, readAgainWith, sourceMarks } from "./adapters";
 import { HarnessRead, type HarnessReadOptions, type ThredzSource } from "./context";
 import { truncatedNote } from "./items";
 import {
@@ -400,6 +400,57 @@ function emptyOf(at: {
 }
 
 /**
+ * What the items of one harness's store were when a search last read them again: each one's
+ * status, or `undefined` for one that is not there any more or is personal.
+ */
+type ReadAgain = { readonly marks: string; readonly status: Map<string, string | undefined> };
+
+/** How many stores' readings are kept, the last used ones. */
+export const READ_AGAIN_STORES = 32;
+
+/**
+ * Those readings, by harness, folder and adapter. They hold while the store's marks are the
+ * ones taken before it was read, so a run of queries reads a changed store once. No word of
+ * an item is kept here.
+ */
+const readAgain = new Map<string, ReadAgain>();
+
+/** The status of each of these items as its store has it now. */
+async function statusNow(
+  read: HarnessRead,
+  adapter: string,
+  marks: string,
+  ids: readonly string[],
+): Promise<ReadAgain["status"]> {
+  const key = JSON.stringify([read.hrn, read.dir, adapter]);
+  const before = readAgain.get(key);
+  const its: ReadAgain = before?.marks === marks ? before : { marks, status: new Map() };
+  const asked = ids.filter((id) => !its.status.has(id));
+  if (asked.length > 0) {
+    const current = await currentItems(read, asked);
+    for (const id of asked) {
+      const item = current.get(id)?.item;
+      const status =
+        item === undefined || item.category === "person"
+          ? undefined
+          : item.lifecycle === "live"
+            ? (item.status ?? "live")
+            : item.lifecycle;
+      its.status.set(id, status);
+    }
+  }
+  readAgain.delete(key);
+  // What could not be read is asked for again: making it readable need not move a mark.
+  if (read.notes().some(({ code }) => code === "unreadable")) return its.status;
+  readAgain.set(key, its);
+  for (const oldest of readAgain.keys()) {
+    if (readAgain.size <= READ_AGAIN_STORES) break;
+    readAgain.delete(oldest);
+  }
+  return its.status;
+}
+
+/**
  * What changed under the index. A match from a store that moved since its index was built is
  * stale and is read again from that store: one that is not there any more, is personal now or
  * is not what the query asked for is gone. Every match is asked, not one page of them, so no
@@ -422,27 +473,29 @@ async function changedSince(
   for (const [source, matches] of bySource) {
     if (source.shard === undefined) continue;
     const read = new HarnessRead(readOptions(source.harness, opts));
-    const changed = readAgainWith(source.shard.changed(read));
-    if (changed.size === 0) continue;
-    const affected = matches.filter(
-      ({ doc }) =>
-        doc.store !== undefined &&
-        changed.has(adapterNameOf({ store: doc.store, backend: doc.backend ?? "local" })),
-    );
-    const current = await currentItems(
-      read,
-      affected.flatMap(({ doc }) => (doc.item !== undefined ? [doc.item] : [])),
-    );
-    for (const { doc } of affected) {
-      stale.add(doc);
-      const item = doc.item === undefined ? undefined : current.get(doc.item);
-      if (item === undefined || item.item.category === "person") {
-        gone.add(doc);
-        continue;
+    // The marks first: a store that changes while it is read is read again by the next search.
+    const marks = sourceMarks(read);
+    for (const adapter of readAgainWith(source.shard.changed(read, marks))) {
+      const affected = matches.filter(
+        ({ doc }) =>
+          doc.store !== undefined &&
+          adapterNameOf({ store: doc.store, backend: doc.backend ?? "local" }) === adapter,
+      );
+      if (affected.length === 0) continue;
+      const current = await statusNow(
+        read,
+        adapter,
+        // A consolidation finding is judged with the facts it quotes.
+        JSON.stringify(
+          adapter === "suggestions" ? [marks[adapter], marks["facts"]] : marks[adapter],
+        ),
+        affected.flatMap(({ doc }) => (doc.item !== undefined ? [doc.item] : [])),
+      );
+      for (const { doc } of affected) {
+        stale.add(doc);
+        const status = doc.item === undefined ? undefined : current.get(doc.item);
+        if (status === undefined || !passes({ ...doc, status }, query, now)) gone.add(doc);
       }
-      const { lifecycle, status } = item.item;
-      const fresh = { ...doc, status: lifecycle === "live" ? (status ?? "live") : lifecycle };
-      if (!passes(fresh, query, now)) gone.add(doc);
     }
   }
   return { stale, gone };
