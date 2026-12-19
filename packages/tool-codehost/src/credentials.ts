@@ -61,11 +61,6 @@ export const GITHUB_SERVER = Object.freeze({
   git: "https://github.com",
 });
 
-/** The API base of a GitHub server: GitHub's own, or an Enterprise Server's `/api/v3`. */
-export function githubApiBaseOf(host: string): string {
-  return host === "github.com" ? GITHUB_SERVER.api : `https://${host}/api/v3`;
-}
-
 function originOf(raw: string): string | undefined {
   try {
     return new URL(raw).origin;
@@ -74,18 +69,43 @@ function originOf(raw: string): string | undefined {
   }
 }
 
+/** A company's own GitHub at `<name>.ghe.com`: its API is at `api.<name>.ghe.com`. */
+const TENANT_HOST_RE = /^(?:api\.)?([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ghe\.com)$/;
+
 /**
- * The two origins of the server whose API answers at `api` (an origin, or a whole API
- * base): GitHub's API and github.com, or for any other server the one origin that serves
- * both. `undefined` when `api` is not a URL.
+ * The two origins of one GitHub server, from either of them (an origin, or a URL under one):
+ * GitHub's API and github.com, `https://api.<name>.ghe.com` and `https://<name>.ghe.com`,
+ * or for any other server the one origin that serves both. `undefined` when `at` is not a
+ * URL. This is the one place that decides which origins are one server's.
  */
 export function codehostServerOf(
-  api: string,
+  at: string,
 ): { readonly api: string; readonly git: string } | undefined {
-  const origin = originOf(api);
+  const origin = originOf(at);
   if (origin === undefined) return undefined;
-  const github = originOf(GITHUB_SERVER.api);
-  return { api: origin, git: origin === github ? GITHUB_SERVER.git : origin };
+  if (origin === GITHUB_SERVER.api || origin === GITHUB_SERVER.git) return GITHUB_SERVER;
+  const { protocol, host } = new URL(origin);
+  const tenant = protocol === "https:" ? TENANT_HOST_RE.exec(host)?.[1] : undefined;
+  return tenant === undefined
+    ? { api: origin, git: origin }
+    : { api: `https://api.${tenant}`, git: `https://${tenant}` };
+}
+
+/** The API base of the GitHub server at `host`; see {@link githubApiBaseAt}. */
+export function githubApiBaseOf(host: string): string {
+  return githubApiBaseAt(`https://${host}`);
+}
+
+/**
+ * The API base of the GitHub server at `origin`, either of its two: the API's own origin
+ * where it has one, or an Enterprise Server's `/api/v3`. A loopback `http:` server answers
+ * at its root.
+ */
+export function githubApiBaseAt(origin: string): string {
+  const server = codehostServerOf(origin);
+  if (server === undefined) return origin;
+  if (server.api !== server.git || server.api.startsWith("http:")) return server.api;
+  return `${server.api}/api/v3`;
 }
 
 /**

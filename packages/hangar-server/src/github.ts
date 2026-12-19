@@ -23,8 +23,8 @@ import type { ReceiptEffect } from "@crewhaus/control-contract";
 import {
   type ControlService,
   type GithubPage,
-  leftEffects,
   outcomeOf,
+  syncEffects,
 } from "@crewhaus/control-service";
 import {
   type Flow,
@@ -33,6 +33,7 @@ import {
   type GithubPorts,
   type GithubServer,
   type LeaseHarness,
+  NO_HOST,
   type SyncAnswer,
   clearFlowCookie,
   completeConversion,
@@ -48,6 +49,7 @@ import {
   flowIsOpenFor,
   getUser,
   hasLeaseWork,
+  hostOfApp,
   noteFlow,
   parseDelivery,
   pendingConversions,
@@ -58,17 +60,17 @@ import {
   refreshLeases,
   returnFlow,
   revokeUserToken,
+  secretsLeftWords,
   seeApp,
-  seenIsNew,
   serverFor,
   settleConversions,
   storeConverted,
-  subjectOfCon,
   sweepFlows,
   syncApp,
   takeFlow,
   uncreatedApps,
   verifyGithubSignature,
+  whatIsNew,
 } from "@crewhaus/github-app";
 import type { HomeSecrets } from "@crewhaus/secrets-manager";
 import type { Receiver } from "./ingress";
@@ -172,16 +174,13 @@ export function githubReceiver(serving: GithubServing): Receiver {
         delivery.receipt.id,
         serving.registered?.() ?? [],
       );
-      const ref = `home/connection/${app.con}`;
+      const effects = syncEffects(answer, `home/connection/${app.con}`);
       return answer.problem === undefined
-        ? {
-            state: "succeeded",
-            effects: [{ kind: "sync", ref, status: "done" }, ...leftEffects(answer.left)],
-          }
+        ? { state: "succeeded", effects }
         : {
             state: "failed",
             outcome: { code: "unavailable", message: answer.problem },
-            effects: [{ kind: "sync", ref, status: "failed" }],
+            effects,
           };
     },
   };
@@ -352,13 +351,13 @@ async function appCreated(
     await endUncreatedApp(home, con, cmd);
     return { ok: false, heading, next, effects: effect("failed") };
   };
+  const host = hostOfApp(home.hangarRoot, con);
+  if (host === undefined) {
+    return ended("Home could not finish this", `${NO_HOST} Delete the app on GitHub.`);
+  }
   let app: Awaited<ReturnType<typeof convertManifest>>;
   try {
-    app = await convertManifest(
-      home.ports,
-      serverFor(home, subjectOfCon(home.hangarRoot, con)?.host ?? "github.com"),
-      code,
-    );
+    app = await convertManifest(home.ports, serverFor(home, host), code);
   } catch {
     return ended(
       "GitHub did not hand over the app",
@@ -378,10 +377,10 @@ async function appCreated(
     await storeConverted(home, app);
     noteFlow(home.hangarRoot, digest, { ...flow, converted });
   } catch {
-    await deleteAppSecrets(home.secrets, app.id);
+    const left = await deleteAppSecrets(home.secrets, app.id);
     return ended(
       "Home could not store the app's key",
-      "Delete the app on GitHub, then open Home and start again.",
+      `${left.length > 0 ? `${secretsLeftWords(left)} ` : ""}Delete the app on GitHub, then open Home and start again.`,
     );
   }
   const completed = await completeConversion(home, con, converted, cmd);
@@ -431,18 +430,19 @@ async function appInstalled(
         };
   }
   const answer = await syncApp(home, con, cmd, harnesses);
+  const effects = syncEffects(answer, ref);
   return answer.problem === undefined
     ? {
         ok: true,
         heading: "GitHub is connected",
-        next: "Open Home to use the repositories you chose.",
-        effects: [{ kind: "sync", ref, status: "done" }, ...leftEffects(answer.left)],
+        next: `${answer.cut !== undefined ? `${answer.cut} ` : ""}Open Home to use the repositories you chose.`,
+        effects,
       }
     : {
         ok: false,
         heading: "Home could not read your repositories yet",
         next: `${answer.problem} Your choice on GitHub is kept. Open Home and sync GitHub again.`,
-        effects: [{ kind: "sync", ref, status: "failed" }],
+        effects,
       };
 }
 
@@ -467,7 +467,9 @@ async function accountLinked(
   }
   const client = await readClient(home.secrets, app.appId);
   if (client === undefined) return failed("The app's client secret is not in Home's store.");
-  const server = serverFor(home, subjectOfCon(home.hangarRoot, app.id)?.host ?? "github.com");
+  const host = hostOfApp(home.hangarRoot, app.id);
+  if (host === undefined) return failed(NO_HOST);
+  const server = serverFor(home, host);
   let linked: { readonly ok: boolean; readonly reason?: string };
   try {
     const token = await exchangeUserCode(home.ports, server, { ...client, code });
@@ -607,7 +609,21 @@ export function githubLeaseSweep(serving: GithubServing): Sweep<HomePorts> {
       };
       const over = await endLeases(home, {}, serving.registered?.() ?? []);
       if (over.problem !== undefined) ctx.warn(`github leases: ${over.problem}`);
+      // Tokens nothing could be decided about, named by what could not be read.
+      for (const why of new Set(over.left.flatMap((t) => (t.why !== undefined ? [t.why] : [])))) {
+        const passed = over.left.filter((t) => t.why === why);
+        const until = passed
+          .map((t) => t.until)
+          .sort()
+          .at(-1);
+        ctx.warn(
+          `github leases: ${passed.length} token(s) were passed over and stay valid, the last until ${until}: ${why}`,
+        );
+      }
       const answer = await refreshLeases({ ...home, harnesses: ctx.home.liveHarnesses() });
+      if (answer.problem !== undefined && answer.problem !== over.problem) {
+        ctx.warn(`github leases: ${answer.problem}`);
+      }
       for (const f of answer.failed) ctx.warn(`github lease ${f.binding}: ${f.why}`);
     },
   };
@@ -631,7 +647,8 @@ export function githubInstallationsSweep(serving: GithubServing): Sweep<HomePort
       type Done = {
         readonly ok: boolean;
         readonly reason?: string;
-        readonly left?: SyncAnswer["left"];
+        /** What it did, one effect each; the connection's own when it says nothing. */
+        readonly effects?: readonly ReceiptEffect[];
       };
       const command = async (
         kind: "github.callback" | "github.installations.sync" | "github.disconnect",
@@ -649,13 +666,12 @@ export function githubInstallationsSweep(serving: GithubServing): Sweep<HomePort
           },
           async (receipt) => {
             did = await work(receipt.id);
-            const effects: ReceiptEffect[] = [
+            const effects: readonly ReceiptEffect[] = did.effects ?? [
               {
-                kind: kind === "github.installations.sync" ? "sync" : "connection",
+                kind: "connection",
                 ref: `home/connection/${con}`,
                 status: did.ok ? "done" : "failed",
               },
-              ...leftEffects(did.left ?? []),
             ];
             return {
               settle: did.ok
@@ -702,18 +718,18 @@ export function githubInstallationsSweep(serving: GithubServing): Sweep<HomePort
           ctx.warn(`github app ${app.id}: ${asked.problem}`);
           continue;
         }
-        if (!seenIsNew(home, asked.seen)) continue;
+        const fresh = whatIsNew(home, asked.seen);
+        if (!fresh.changes) {
+          // Nothing to record writes no receipt; what could not be recorded is still said.
+          if (fresh.problem !== undefined) ctx.warn(`github app ${app.id}: ${fresh.problem}`);
+          continue;
+        }
         const done = await command("github.installations.sync", app.id, async (cmd) => {
-          const { problem, left } = await recordApp(
-            home,
-            asked.seen,
-            cmd,
-            serving.registered?.() ?? [],
-          );
+          const answer = await recordApp(home, asked.seen, cmd, serving.registered?.() ?? []);
           return {
-            ok: problem === undefined,
-            left,
-            ...(problem !== undefined ? { reason: problem } : {}),
+            ok: answer.problem === undefined,
+            effects: syncEffects(answer, `home/connection/${app.id}`),
+            ...(answer.problem !== undefined ? { reason: answer.problem } : {}),
           };
         });
         if (!done.ok) ctx.warn(`github app ${app.id}: ${done.reason}`);

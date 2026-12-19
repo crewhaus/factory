@@ -7,7 +7,7 @@
  *   subject, states, codes and times: never a repository's name or a folder's path.
  * - **The subjects**: `<hangarRoot>/connections/subjects.json` (`0600`, rewritten whole under
  *   the log's lock, guarded by its `rev`): what each connection names, for the people who may
- *   see it. Removing a connection removes its subject.
+ *   see it. The change that removes a connection removes its name.
  * - **The binding file**: `.crewhaus/run/control/connections.json` in a harness (`0600`,
  *   under the control lock, guarded by its `rev`): which connection the harness reads under
  *   which name, and its last sync. A file that cannot be read is never written.
@@ -63,7 +63,8 @@ const HOME_BINDINGS_FILE = join(CONNECTIONS_DIR, "installation-bindings.json");
 const HOME_BINDINGS_MAX_BYTES = 1024 * 1024;
 const GRANTS_MAX_BYTES = 256 * 1024;
 const SUBJECT_KEY_FILE = join(CONNECTIONS_DIR, "keys", "subject.key");
-const SUBJECTS_MAX_BYTES = 512 * 1024;
+/** Room for ten thousand names, each as long as a name can be. */
+const SUBJECTS_MAX_BYTES = 8 * 1024 * 1024;
 const BINDINGS_MAX_BYTES = 256 * 1024;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -73,6 +74,21 @@ const SUBJECT_LABEL = "connection-subject";
  * First consumer: {@link connectionSubjectDigest}.
  */
 export const CONNECTION_SUBJECT_LABEL = SUBJECT_LABEL;
+
+/**
+ * Write one of this module's records whole, `0600`. A body larger than its reader takes is
+ * refused before it is written, so the file that is there stays readable.
+ */
+function storeWhole(root: string, rel: string, body: object, maxBytes: number) {
+  const text = `${JSON.stringify(body, null, 2)}\n`;
+  if (Buffer.byteLength(text) > maxBytes) {
+    return {
+      ok: false as const,
+      reason: `${rel} would be larger than ${maxBytes} bytes, so it was left as it is`,
+    };
+  }
+  return writeFileSafe(root, rel, text, { overwrite: true, createParents: true, mode: 0o600 });
+}
 
 /** The connection log of Home at `hangarRoot`, on the `connection` machine.  *
  * First consumers: control-service's connection commands and the creation reconcilers.
@@ -356,7 +372,10 @@ export type HeldConnections = {
   readonly records: ReadonlyMap<string, ConnectionRecord>;
   /** What each connection names, with this change's own names applied. */
   readonly subjects: ReadonlyMap<string, ConnectionSubject>;
-  /** Take one line, when the machine allows it from the state it has here. */
+  /**
+   * Take one line, when the machine allows it from the state it has here. A line that
+   * removes a connection removes its name with it.
+   */
   readonly append: (line: ConnectionLine) => ConnectionWrite;
   /** Set what a connection names, or remove it. */
   readonly name: (con: string, subject: ConnectionSubject | null) => void;
@@ -377,7 +396,10 @@ function holding(hangarRoot: string, ledger: ReturnType<typeof connectionsLedger
   const subjects = new Map<string, ConnectionSubject>(
     read.state === "present" ? Object.entries(read.subjects) : [],
   );
-  const took = { lines: [] as ConnectionLine[], named: false };
+  const took = { lines: [] as ConnectionLine[], named: false, dropped: false };
+  const drop = (con: string): void => {
+    if (subjects.delete(con)) took.dropped = true;
+  };
   const held: HeldConnections = {
     records,
     subjects,
@@ -396,15 +418,19 @@ function holding(hangarRoot: string, ledger: ReturnType<typeof connectionsLedger
       states.set(line.id, { state: line.state, kind: line.kind });
       const record = recordOf(line.id, line);
       if (record !== undefined) records.set(line.id, record);
+      if (line.state === "removed") drop(line.id);
       return { ok: true };
     },
     name: (con, subject) => {
+      if (subject === null) return drop(con);
       took.named = true;
-      if (subject === null) subjects.delete(con);
-      else subjects.set(con, subject);
+      subjects.set(con, subject);
     },
   };
-  return { ok: true as const, held, took, read, subjects };
+  /** Every name this change leaves, but a removed connection's. */
+  const names = (): Record<string, ConnectionSubject> =>
+    Object.fromEntries([...subjects].filter(([con]) => states.get(con)?.state !== "removed"));
+  return { ok: true as const, held, took, read, names };
 }
 
 /**
@@ -422,7 +448,7 @@ export function connectionsWouldChange(
   const open = holding(hangarRoot, connectionsLedger(hangarRoot));
   if (!open.ok) return undefined;
   change(open.held);
-  return open.took.named || open.took.lines.length > 0;
+  return open.took.named || open.took.dropped || open.took.lines.length > 0;
 }
 
 /**
@@ -430,6 +456,10 @@ export function connectionsWouldChange(
  * the records as they are now, so two callers that find the same thing missing record it
  * once. What it names is written first, then every line it took, after one fold. Nothing is
  * written when `change` throws, or when a subject it names cannot be.
+ *
+ * A removal never waits for the names file: a change that only removes writes its lines, and
+ * then the names without the ones that went. A name that could not be taken out then goes
+ * with the next write of the file.
  *
  * First consumers: {@link appendConnection}, and `@crewhaus/github-app`'s sync and disconnect.
  */
@@ -448,23 +478,21 @@ export async function changeConnections<T>(
     const answer = await withLedgerLock(ledger, (lockedAppend) => {
       const open = holding(hangarRoot, ledger);
       if (!open.ok) return unavailable(open.reason);
-      const { read, subjects, took } = open;
+      const { read, names, took } = open;
+      const rev = (read.state === "present" ? read.rev : 0) + 1;
       const value = change(open.held);
       if (took.named) {
         if (read.state === "unreadable") {
           return unavailable(`${read.reason}; it was left as it is: repair or remove it by hand`);
         }
-        const wrote = storeSubjects(
-          hangarRoot,
-          (read.state === "present" ? read.rev : 0) + 1,
-          Object.fromEntries(subjects),
-        );
+        const wrote = storeSubjects(hangarRoot, rev, names());
         if (!wrote.ok) return unavailable(wrote.reason);
       }
       for (const line of took.lines) {
         const written = lockedAppend(line);
         if (!written.ok) return unavailable(written.reason);
       }
+      if (took.dropped && !took.named) storeSubjects(hangarRoot, rev, names());
       return { done: { ok: true as const, value } };
     });
     return "done" in answer ? answer.done : unavailable(answer.reason).done;
@@ -708,12 +736,7 @@ function storeSubjects(
   rev: number,
   subjects: Readonly<Record<string, ConnectionSubject>>,
 ) {
-  return writeFileSafe(
-    hangarRoot,
-    SUBJECTS_FILE,
-    `${JSON.stringify({ v: 1, rev, subjects }, null, 2)}\n`,
-    { overwrite: true, mode: 0o600 },
-  );
+  return storeWhole(hangarRoot, SUBJECTS_FILE, { v: 1, rev, subjects }, SUBJECTS_MAX_BYTES);
 }
 
 export type SubjectsWrite =
@@ -731,7 +754,7 @@ export type SubjectsWrite =
  * `expectedRev` (0 for a file that is not there yet). A stale `expectedRev` answers the
  * current one and writes nothing; an unreadable file is never written.
  *
- * First consumers: control-service's `connections.repositories.add` and `connections.remove`.
+ * First consumer: control-service's `connections.repositories.add`.
  */
 export async function writeSubjects(
   hangarRoot: string,
@@ -895,11 +918,11 @@ export async function writeConnectionGrants(
         if (members.size === 0) Reflect.deleteProperty(grants, change.con);
         else grants[change.con] = [...members].sort();
         const next = rev + 1;
-        const written = writeFileSafe(
+        const written = storeWhole(
           hangarRoot,
           GRANTS_FILE,
-          `${JSON.stringify({ v: 1, rev: next, grants }, null, 2)}\n`,
-          { overwrite: true, mode: 0o600 },
+          { v: 1, rev: next, grants },
+          GRANTS_MAX_BYTES,
         );
         return {
           done: written.ok
@@ -1008,11 +1031,11 @@ function storeHomeBindings(
   rev: number,
   bindings: Readonly<Record<string, Readonly<Record<string, HomeInstallationBinding>>>>,
 ) {
-  return writeFileSafe(
+  return storeWhole(
     hangarRoot,
     HOME_BINDINGS_FILE,
-    `${JSON.stringify({ v: 1, rev, bindings }, null, 2)}\n`,
-    { overwrite: true, createParents: true, mode: 0o600 },
+    { v: 1, rev, bindings },
+    HOME_BINDINGS_MAX_BYTES,
   );
 }
 
@@ -1027,9 +1050,10 @@ export type HomeBindingWrite =
  * connection log's lock. An unreadable file is never written, and dropping what is not
  * there writes nothing. Ids, names and scopes only, `0600`.
  *
- * `alongside` is the write that goes with it, the harness's own binding file: it runs while
- * the lock is still held, and when it answers not ok, or throws, Home's record is put back
- * as it was and the answer is `undone`.
+ * `alongside` is the write that goes with a binding that gives access, the harness's own
+ * binding file: it runs while the lock is still held, and when it answers not ok, or throws,
+ * Home's record is put back as it was and the answer is `undone`. A change that takes access
+ * away has none, so nothing under a harness can put it back.
  *
  * First consumers: control-service's bind, unbind and retire.
  */
@@ -1320,7 +1344,8 @@ export type ConnectionBindingsWrite =
  * Write the binding file under the control lock, from a fresh read, atomically (`0600`,
  * the control directory `0700`), never through a link. `expectedRev` is the `rev` the
  * caller read (0 for no file); a stale one answers the current `rev` and writes nothing.
- * An unreadable file is never written. The control lock is the one every harness ledger
+ * Without one, the change is made to the file as it is under the lock, and removing a name
+ * it does not hold writes nothing. An unreadable file is never written. The control lock is the one every harness ledger
  * shares and is not re-entrant: never call this while holding a ledger lock.
  *
  * First consumers: control-service's `connections.bind` and `connections.unbind`, and tool-project's sync record.
@@ -1328,7 +1353,7 @@ export type ConnectionBindingsWrite =
 export async function writeConnectionBindings(
   harnessDir: string,
   change: ConnectionBindingsChange,
-  options: { readonly expectedRev: number },
+  options: { readonly expectedRev?: number } = {},
 ): Promise<ConnectionBindingsWrite> {
   const rel = connectionBindingsFileOf(harnessDir);
   if ("set" in change) {
@@ -1346,6 +1371,19 @@ export async function writeConnectionBindings(
       reason: `${before.reason}; repair or remove it by hand`,
     };
   }
+  /** The file, when the change leaves it as it is. */
+  const unchanged = (read: ConnectionBindingsRead): ConnectionBindingsFile | undefined => {
+    if (options.expectedRev !== undefined || read.state === "unreadable") return undefined;
+    const file = read.state === "present" ? read.file : { v: 1 as const, rev: 0, bindings: {} };
+    if ("set" in change) return undefined;
+    const keeps =
+      "clear" in change
+        ? Object.keys(file.bindings).length === 0
+        : file.bindings[change.remove] === undefined;
+    return keeps ? file : undefined;
+  };
+  const same = unchanged(before);
+  if (same !== undefined) return { ok: true, file: same };
   const paths = controlPaths(harnessDir);
   const dir = ensureDirContained(harnessDir, paths.controlDir, { mode: 0o700 });
   if (!dir.ok)
@@ -1363,7 +1401,9 @@ export async function writeConnectionBindings(
           };
         }
         const rev = read.state === "present" ? read.file.rev : 0;
-        if (rev !== options.expectedRev) {
+        const kept = unchanged(read);
+        if (kept !== undefined) return { ok: true, file: kept };
+        if (options.expectedRev !== undefined && rev !== options.expectedRev) {
           return {
             ok: false,
             code: "conflict",
@@ -1377,10 +1417,7 @@ export async function writeConnectionBindings(
         if ("set" in change) bindings[change.set] = change.binding;
         if ("remove" in change) Reflect.deleteProperty(bindings, change.remove);
         const file: ConnectionBindingsFile = { v: 1, rev: rev + 1, bindings };
-        const written = writeFileSafe(harnessDir, rel, `${JSON.stringify(file, null, 2)}\n`, {
-          overwrite: true,
-          mode: 0o600,
-        });
+        const written = storeWhole(harnessDir, rel, file, BINDINGS_MAX_BYTES);
         return written.ok
           ? { ok: true, file }
           : {

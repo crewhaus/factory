@@ -12,10 +12,12 @@ import {
   GITHUB_SERVER,
   LEASE_DIR,
   OPERATION_NEEDS,
+  codehostServerOf,
   githubApiBaseOf,
   leaseCredentialProvider,
   leasePathOf,
   readLease,
+  serverHolds,
 } from "./credentials";
 import {
   CODEHOST_TOOLS,
@@ -265,5 +267,26 @@ describe("installation mode's configuration", () => {
   test("an Enterprise Server's API base carries its path", () => {
     expect(githubApiBaseOf("github.com")).toBe(GITHUB_SERVER.api);
     expect(githubApiBaseOf("ghe.example.com")).toBe("https://ghe.example.com/api/v3");
+  });
+
+  test("the two origins of a server are known from either of them", () => {
+    const tenant = { api: "https://api.acme.ghe.com", git: "https://acme.ghe.com" };
+    for (const server of [GITHUB_SERVER, tenant]) {
+      for (const at of [server.api, server.git]) {
+        expect(codehostServerOf(at)).toEqual(server);
+        expect(githubApiBaseOf(new URL(at).host)).toBe(server.api);
+        expect(serverHolds(at, [server.api, server.git])).toBe(true);
+      }
+    }
+    // Another company's, another scheme and a look-alike are servers of their own.
+    for (const other of [
+      "https://other.ghe.com",
+      "http://acme.ghe.com",
+      "https://api.acme.ghe.com.example.com",
+      "https://ghe.com",
+    ]) {
+      expect(serverHolds(tenant.api, [other])).toBe(false);
+      expect(serverHolds(other, [tenant.git])).toBe(false);
+    }
   });
 });

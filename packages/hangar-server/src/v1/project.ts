@@ -132,6 +132,7 @@ async function receipted(
   command: {
     readonly target?: string;
     readonly ledger: "workspace" | { readonly harness: string };
+    readonly onHarness?: string;
     readonly scrubDir?: string;
   },
   plan: () => ProjectPlan | Promise<ProjectPlan>,
@@ -144,6 +145,7 @@ async function receipted(
   const submitted = await submitCommand<{ connection?: string; problem?: string }>(ctx, {
     ...(command.target !== undefined ? { target: command.target } : {}),
     ledger: command.ledger,
+    ...(command.onHarness !== undefined ? { onHarness: command.onHarness } : {}),
     effect: async (receipt) => effect(receipt),
   });
   const value = submitted.value;
@@ -254,8 +256,17 @@ function onHarness(ctx: V1Context) {
   };
 }
 
+/**
+ * A change to a harness's bindings, whose receipt is in Home's ledger: the harness can hold
+ * its own, and ending its access may not wait for that.
+ */
+function onBinding(ctx: V1Context) {
+  const { ledger: _own, ...h } = onHarness(ctx);
+  return { ...h, ledger: "workspace" as const, onHarness: h.dir };
+}
+
 const connectionsBind: V1Handler = async (ctx) => {
-  const h = onHarness(ctx);
+  const h = onBinding(ctx);
   return receipted(ctx, h, () =>
     projectCommands(githubPorts(ctx)).bind(
       homeOf(ctx),
@@ -267,7 +278,7 @@ const connectionsBind: V1Handler = async (ctx) => {
 };
 
 const connectionsUnbind: V1Handler = async (ctx) => {
-  const h = onHarness(ctx);
+  const h = onBinding(ctx);
   return receipted(ctx, h, () =>
     projectCommands(githubPorts(ctx)).unbind(
       homeOf(ctx),

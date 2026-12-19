@@ -426,8 +426,9 @@ export const PROJECT_OPERATIONS = [
     qualifiers: [],
   },
   {
-    receipt: "harness",
-    idempotency: "accepted",
+    // In Home's ledger: a harness can hold its own ledger's lock, and neither of these two
+    // may wait for it, since either can take access away from that harness.
+    ...WORKSPACE_COMMAND,
     id: "connections.bind",
     method: "POST",
     path: BINDINGS,
@@ -439,8 +440,7 @@ export const PROJECT_OPERATIONS = [
     modelBound: { name: NOT_TO_A_MODEL, base: NOT_TO_A_MODEL },
   },
   {
-    receipt: "harness",
-    idempotency: "accepted",
+    ...WORKSPACE_COMMAND,
     id: "connections.unbind",
     method: "DELETE",
     path: `${BINDINGS}/{name}`,

@@ -24,7 +24,11 @@ none), and gives a harness a token for one repository that lasts at most an hour
   and disconnecting end it whatever the harness's file says. A token that arrives after its
   binding ended is revoked and written nowhere. `endLeases` sends a revoke only to the server
   of the app's own record, and calls a token ended only when GitHub confirmed it; any other is
-  named with the time it stays valid until, and is asked for again until then.
+  named with the time it stays valid until, and is asked for again until then. A token is on
+  that record, marked as one that is to end, before its value is stored, so a mint that stops
+  half-way leaves nothing Home does not know of. A token under a removed connection,
+  installation or app ends whatever the other records say; one passed over because a record
+  cannot be read is named the same way, with the reason.
 - **Webhooks.** `verifyGithubSignature` checks `X-Hub-Signature-256`; `parseDelivery` reads
   structure only; `githubConsumers` dispatches a delivery to registered consumers.
 - **Flows.** `startFlow` returns a single-use state, stored as a digest for an hour, and a
@@ -35,7 +39,8 @@ none), and gives a harness a token for one repository that lasts at most an hour
 - **Home.** `createAppRecord`, `completeConversion` and `storeConverted` record an app as
   it is created; `syncApp` keeps its installations and their repositories in step with
   GitHub, once each however many syncs run (`seeApp` asks, `recordApp` writes, and
-  `seenIsNew` says whether there is anything to write); `uncreatedApps` names the apps whose
+  `whatIsNew` says whether there is anything to write). When GitHub lists more than
+  `LIST_LIMIT` of something, the sync says so and judges none of them gone; `uncreatedApps` names the apps whose
   flow is over with nothing created, for `endUncreatedApp`; `settleConversions` finishes an app whose key was
   stored and whose record was not, or deletes that key when the app is gone; `disconnectApp`
   removes the records, ends every token under them and deletes the app's secrets, naming any

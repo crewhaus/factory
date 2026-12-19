@@ -11,7 +11,7 @@
  * `createHomeSecrets` keeps Home's secrets in the keychain when a probe value round-trips
  * through it, else in a file per secret under `<hangarRoot>/secrets/` (directory 0700,
  * files 0600). The probe writes to the keychain, so it runs before the first secret is
- * stored or removed and never for a read. `storeOf` says where a secret is, so a view can
+ * stored and never for a read or a removal. `storeOf` says where a secret is, so a view can
  * say the weaker one plainly.
  */
 import { createHash } from "node:crypto";
@@ -139,9 +139,13 @@ export type HomeSecrets = Secrets & {
  * Home's secret store: the OS keychain when `keychain` is given and a probe round-trips
  * through it, else one 0600 file per secret under `<hangarRoot>/secrets/`.
  *
- * The probe runs once, before the first secret is stored or removed: opening the store and
- * reading from it write nothing to the keychain. Storing a secret in the keychain removes
- * its file, so a file that is there holds the newest value, and it is read first.
+ * The probe runs once, before the first secret is stored: opening the store and reading from
+ * it write nothing to the keychain. Storing a secret in the keychain removes its file, so a
+ * file that is there holds the newest value, and it is read first.
+ *
+ * Deleting a secret deletes it from both places. The keychain is always asked, whether or
+ * not it takes new secrets now, and a delete it does not answer is an error: it may still
+ * hold the secret.
  */
 export async function createHomeSecrets(
   hangarRoot: string,
@@ -181,8 +185,18 @@ export async function createHomeSecrets(
       return value;
     },
     async delete(name) {
-      const kept = (await usable()) && (await keychain.delete?.(name)) === true;
-      return (await files.delete?.(name)) === true || kept;
+      const [filed, kept] = await Promise.allSettled([
+        files.delete?.(name),
+        keychain.delete?.(name),
+      ]);
+      if (filed.status === "rejected") throw filed.reason;
+      if (kept.status === "rejected") {
+        throw new SecretsError(
+          "the keychain did not answer, so a copy it holds may still be there",
+          kept.reason,
+        );
+      }
+      return filed.value === true || kept.value === true;
     },
   };
   return Object.assign(createSecrets({ backend }), {

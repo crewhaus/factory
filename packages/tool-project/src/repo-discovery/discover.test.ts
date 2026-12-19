@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
   appendConnection,
@@ -28,7 +28,9 @@ import {
   readConnectionBindings,
   writeConnectionBindings,
 } from "@crewhaus/control-records";
+import { type CodehostLease, leasePathOf } from "@crewhaus/tool-codehost/credentials";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
+import { writeBindings } from "../../../tool-work/src/workspace/bindings";
 import {
   type Bench,
   PERSON,
@@ -39,7 +41,13 @@ import {
   plainGit,
 } from "../../../tool-work/src/workspace/test-helpers";
 import { collectRepository } from "./collect";
-import { GITHUB_SERVER, discoverProject, issueSource, syncBinding } from "./discover";
+import {
+  GITHUB_SERVER,
+  bindingForRepo,
+  discoverProject,
+  issueSource,
+  syncBinding,
+} from "./discover";
 import { projectStore } from "./store";
 
 const open: Bench[] = [];
@@ -378,6 +386,110 @@ describe("issues", () => {
         excerpt: "Steps: import a CSV.",
         kind: "request",
         origin: "source",
+      });
+    },
+    SLOW,
+  );
+});
+
+describe("a binding the build does not declare", () => {
+  const sync = (b: Bench) =>
+    syncBinding(b.dir, "app", {
+      env: b.env,
+      actor: { by: "sys:home", via: "home", role: "system" },
+      allowPrivateTarget: true,
+    });
+  const CON = mintId("con");
+  const installed = {
+    connection: CON,
+    apiOrigin: undefined,
+    credentialRef: { kind: "installation", connection: mintId("con"), repoId: 7 },
+  };
+  function lease(b: Bench, over: Partial<CodehostLease> = {}): void {
+    const path = join(b.dir, leasePathOf("app"));
+    mkdirSync(dirname(path), { recursive: true });
+    const written: CodehostLease = {
+      v: 1,
+      binding: "app",
+      connection: CON,
+      repo: REPO,
+      repoId: 7,
+      installation: installed.credentialRef.connection,
+      host: new URL(b.fake.url).host,
+      apiBase: b.fake.url,
+      permissions: { contents: "read", issues: "read", metadata: "read" },
+      issuedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      token: b.token,
+      ...over,
+    };
+    writeFileSync(path, JSON.stringify(written), { mode: 0o600 });
+  }
+
+  for (const [what, over] of [
+    ["its connection was added for", {}],
+    ["its lease names", installed],
+  ] as const) {
+    test(
+      `is read from the server ${what}`,
+      async () => {
+        const b = await bench();
+        open.push(b);
+        await bound(b, over);
+        if (over === installed) lease(b);
+        const n = await seedIssue(b, "Dates parse wrong", "Steps: import a CSV.");
+        const before = b.fake.requests().length;
+        expect(await sync(b)).toMatchObject({ ok: true });
+        expect(b.fake.requests().length).toBeGreaterThan(before);
+        const deps = { env: b.env, allowPrivateTarget: true as const };
+        expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
+          title: "Dates parse wrong",
+        });
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "asks nobody while a GitHub App's repository has no lease, and names the command that gets one",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      await bound(b, installed);
+      const says = `Run: crewhaus github refresh --harness ${b.dir}`;
+      const synced = await sync(b);
+      expect(synced).toMatchObject({ ok: false, code: "credential_unavailable" });
+      expect(synced.ok === false && synced.message).toContain(says);
+      const read = readConnectionBindings(b.dir);
+      expect(read.state === "present" && read.file.bindings["app"]?.sync).toBe("failed");
+      const deps = { env: b.env, allowPrivateTarget: true as const };
+      expect(await issueSource(b.dir, `${REPO}#3`, deps)()).toMatchObject({
+        ok: false,
+        reason: "issue_unreadable",
+        message: expect.stringContaining(says),
+      });
+    },
+    SLOW,
+  );
+
+  test(
+    "keeps its own server though the build declares the same owner/name on another under another name",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      await bound(b);
+      const elsewhere = { api: "https://ghe.example.com", git: "https://ghe.example.com" };
+      writeBindings(b.dir, {
+        v: 1,
+        repositories: [b.binding({ name: "theirs", server: elsewhere })],
+        tokenEnv: TOKEN_VARIABLE,
+      });
+      expect(bindingForRepo(b.dir, REPO)).toMatchObject({ name: "app" });
+      expect(bindingForRepo(b.dir, REPO)).not.toHaveProperty("declared");
+      const n = await seedIssue(b, "Dates parse wrong", "Steps: import a CSV.");
+      const deps = { env: b.env, allowPrivateTarget: true as const };
+      expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
+        title: "Dates parse wrong",
       });
     },
     SLOW,

@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
@@ -10,6 +10,7 @@ import {
 } from "@crewhaus/control-records";
 import { createHomeSecrets } from "@crewhaus/secrets-manager";
 import { type GithubCommandHome, type GithubPage, githubCommands } from "./areas/integrations";
+import { syncEffects, unfinishedLines } from "./areas/lease-effects";
 
 const made: string[] = [];
 const temp = (p: string) => {
@@ -66,6 +67,50 @@ describe("the GitHub commands, refused before a receipt", () => {
     expect(githubCommands().disconnect(h, con, "CrewHaus for acme").ok).toBe(true);
     const unknown = githubCommands().disconnect(h, mintId("con"), "CrewHaus for acme");
     expect(!unknown.ok && unknown.refusal.code).toBe("not_found");
+  });
+
+  test("with the names unreadable, an app is disconnected by its id, and no server is guessed for it", async () => {
+    const { h, con } = await home({ issuePage: () => "/oauth/github/go/x" });
+    writeFileSync(join(h.hangarRoot, "connections", "subjects.json"), "{");
+    const named = githubCommands().disconnect(h, con, "CrewHaus for acme");
+    expect(!named.ok && named.refusal.message).toContain(`Type its id, ${con}`);
+    expect(githubCommands().disconnect(h, con, con).ok).toBe(true);
+    const install = githubCommands().installStart(h, mintId("prn"), con);
+    expect(!install.ok && install.refusal.reason).toBe("subject_unreadable");
+  });
+
+  test("a sync's effects say what GitHub lists beyond what Home reads, and each token still valid, whether or not it failed", () => {
+    const until = "2026-12-09T13:00:00.000Z";
+    const answer = {
+      installations: 1,
+      repositories: 1000,
+      cut: "GitHub lists more than Home reads.",
+      left: [
+        { harness: "hrn_0123456789abcdef", binding: "app", repo: "acme/widgets", until },
+        {
+          harness: "hrn_0123456789abcdef",
+          binding: "docs",
+          repo: "acme/docs",
+          until,
+          why: "Home's record cannot be read.",
+        },
+      ],
+    };
+    for (const problem of [undefined, "Home did not record repository 7."]) {
+      const effects = syncEffects(
+        { ...answer, ...(problem !== undefined ? { problem } : {}) },
+        "home/connection/x",
+      );
+      expect(effects[0]).toMatchObject({
+        kind: "sync",
+        status: problem === undefined ? "done" : "failed",
+      });
+      expect(unfinishedLines(effects)).toEqual([
+        "GitHub lists more than Home reads.",
+        `GitHub did not confirm that app's token is over. It is valid until ${until}.`,
+        `Home did not end docs's token: Home's record cannot be read. It is valid until ${until}.`,
+      ]);
+    }
   });
 
   test("starting an app needs Home's browser pages", async () => {

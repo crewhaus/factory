@@ -10,9 +10,10 @@ import {
 } from "@crewhaus/control-records";
 import { leasePathOf, readLease } from "@crewhaus/tool-codehost/credentials";
 import { fakeGitHub } from "service-fakes";
-import { convertManifest } from "./api";
+import { LIST_LIMIT, convertManifest } from "./api";
 import { noteFlow, startFlow, sweepFlows, takeFlow } from "./flows";
 import {
+  NO_HOST,
   completeConversion,
   connectionsById,
   createAppRecord,
@@ -21,12 +22,12 @@ import {
   recordApp,
   recordWaiting,
   seeApp,
-  seenIsNew,
   settleConversions,
   storeConverted,
   subjectOfCon,
   syncApp,
   uncreatedApps,
+  whatIsNew,
 } from "./home";
 import { refreshLeases } from "./leases";
 import { PRESETS } from "./manifest";
@@ -475,14 +476,157 @@ describe("Home's records follow GitHub, once", () => {
         if ("problem" in asked) throw new Error(asked.problem);
         return asked.seen;
       };
-      expect(seenIsNew(home, await see())).toBe(false);
+      expect(whatIsNew(home, await see())).toEqual({ changes: false });
       fake.coverRepositories(home.installation.id, [home.repo.fullName, "acme/more"]);
       const seen = await see();
-      expect(seenIsNew(home, seen)).toBe(true);
+      expect(whatIsNew(home, seen)).toEqual({ changes: true });
       const count = records(home).size;
       expect(await recordApp(home, seen)).toMatchObject({ repositories: 2, left: [] });
       expect(records(home).size).toBe(count + 1);
-      expect(seenIsNew(home, seen)).toBe(false);
+      expect(whatIsNew(home, seen)).toEqual({ changes: false });
+    }),
+  );
+
+  const file = (home: TestHome, name: string) => join(home.hangarRoot, "connections", name);
+  for (const name of ["installation-bindings.json", "subjects.json"]) {
+    slow(`a disconnect ends every token under the app though ${name} cannot be read`, () =>
+      on(async (home, fake) => {
+        await refresh(home);
+        writeFileSync(file(home, name), "{");
+        const done = await disconnectApp(home, home.app.con, folders(home));
+        expect(done).toMatchObject({ ok: true, leases: { left: [] } });
+        expect(done.leases.ended.map((t) => t.binding)).toEqual(["app"]);
+        expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+        expect(readLease(home.harnessDir, "app")).toEqual({ state: "absent" });
+      }),
+    );
+  }
+
+  slow(
+    "an uninstall ends the tokens under the installation though the bindings cannot be read",
+    () =>
+      on(async (home, fake) => {
+        await refresh(home);
+        fake.uninstall(home.installation.id);
+        writeFileSync(file(home, "installation-bindings.json"), "{");
+        expect(await syncApp(home, home.app.con, undefined, folders(home))).toMatchObject({
+          left: [],
+        });
+        expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+        expect(readSubjects(home.hangarRoot)).toMatchObject({ state: "present" });
+        expect(subjectOfCon(home.hangarRoot, home.repo.con)).toBeUndefined();
+      }),
+  );
+
+  const seen = async (home: TestHome) => {
+    const asked = await seeApp(home, home.app.con);
+    if ("problem" in asked) throw new Error(asked.problem);
+    return asked.seen;
+  };
+
+  slow("an app disconnected while GitHub was asked takes nothing of the answer", () =>
+    on(async (home, fake) => {
+      fake.install(home.app.appId, { account: "acme", repos: ["acme/late"] });
+      const answer = await seen(home);
+      expect((await disconnectApp(home, home.app.con, folders(home))).ok).toBe(true);
+      const count = records(home).size;
+      expect((await recordApp(home, answer)).problem).toBeDefined();
+      expect(records(home).size).toBe(count);
+      expect([...records(home).values()].map((c) => c.state)).not.toContain("connected");
+    }),
+  );
+
+  slow("what was added while GitHub was asked is not judged gone by an answer from before it", () =>
+    on(async (home, fake) => {
+      const before = await seen(home);
+      fake.coverRepositories(home.installation.id, [home.repo.fullName, "acme/late"]);
+      const added = fake.install(home.app.appId, { account: "acme", repos: ["acme/gears"] });
+      expect((await syncApp(home, home.app.con)).problem).toBeUndefined();
+      expect((await recordApp(home, before)).problem).toBeUndefined();
+      const all = [...records(home).values()];
+      expect(all.find((c) => c.installationId === added)?.state).toBe("connected");
+      const stateOf = (repo: string) =>
+        all.find((c) => subjectOfCon(home.hangarRoot, c.id)?.repo === repo)?.state;
+      expect([stateOf("acme/late"), stateOf("acme/gears")]).toEqual(["pending", "pending"]);
+    }),
+  );
+
+  /** GitHub says it lists `total` of something, and gives the rows `rows` makes. */
+  const listing = (home: TestHome, path: string, body: (page: unknown) => unknown) => {
+    const ports = {
+      ...home.ports,
+      fetch: async (input: string, init: RequestInit): Promise<Response> => {
+        const answered = await fetch(input, init);
+        if (new URL(input).pathname !== path) return answered;
+        return Response.json(body(await answered.json()));
+      },
+    };
+    return { ...home, ports } as TestHome;
+  };
+
+  slow(
+    "when GitHub lists more repositories than Home reads, the sync says so and marks none unreachable",
+    () =>
+      on(async (seeded, fake) => {
+        await syncApp(seeded, seeded.app.con);
+        fake.coverRepositories(seeded.installation.id, ["acme/other"]);
+        const home = listing(seeded, "/installation/repositories", (page) => ({
+          ...(page as object),
+          total_count: LIST_LIMIT + 1,
+        }));
+        const answer = await syncApp(home, home.app.con);
+        expect(answer.problem).toBeUndefined();
+        expect(answer.cut).toBe(
+          `GitHub lists more than ${LIST_LIMIT} repositories for this app, and Home reads the first ${LIST_LIMIT}. None is marked unreachable. On GitHub, let the app see only the repositories you need.`,
+        );
+        expect(records(home).get(home.repo.con)?.state).toBe("pending");
+        // A whole list that leaves it out does.
+        expect((await syncApp(seeded, home.app.con)).cut).toBeUndefined();
+        expect(records(home).get(home.repo.con)?.state).toBe("unreachable");
+      }),
+  );
+
+  slow("only the permissions Home knows are recorded, so one GitHub adds holds nothing up", () =>
+    on(async (seeded) => {
+      const home = listing(seeded, "/app/installations", (page) =>
+        (page as { permissions: object }[]).map((i) => ({
+          ...i,
+          permissions: { ...i.permissions, a_permission_of_tomorrow: "write" },
+        })),
+      );
+      expect((await syncApp(home, home.app.con)).problem).toBeUndefined();
+      const held = records(home).get(home.installation.con)?.permissions;
+      expect(held).toMatchObject({ contents: "write" });
+      expect(held).not.toHaveProperty("a_permission_of_tomorrow");
+      expect(whatIsNew(home, await seen(home))).toEqual({ changes: false });
+    }),
+  );
+
+  slow("a line Home's records refuse is the sync's problem, and the rest is recorded", () =>
+    on(async (home, fake) => {
+      fake.coverRepositories(home.installation.id, [home.repo.fullName, "acme/more"]);
+      const answer = await seen(home);
+      const [info] = answer.installed;
+      const spoiled = {
+        ...answer,
+        installed: [{ ...(info as NonNullable<typeof info>), selection: "some" as "selected" }],
+      };
+      expect(whatIsNew(home, spoiled)).toMatchObject({
+        problem: expect.stringContaining(`Home did not record installation ${info?.id}:`),
+      });
+      const done = await recordApp(home, spoiled);
+      expect(done.problem).toContain(`Home did not record installation ${info?.id}:`);
+      const names = [...records(home).keys()].map((c) => subjectOfCon(home.hangarRoot, c)?.repo);
+      expect(names).toContain("acme/more");
+    }),
+  );
+
+  slow("an app whose server cannot be read is asked nothing", () =>
+    on(async (home, fake) => {
+      writeFileSync(file(home, "subjects.json"), "{");
+      const before = fake.requests().length;
+      expect(await syncApp(home, home.app.con)).toMatchObject({ problem: NO_HOST });
+      expect(fake.requests()).toHaveLength(before);
     }),
   );
 });

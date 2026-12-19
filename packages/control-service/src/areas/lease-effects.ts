@@ -4,7 +4,7 @@
  * until, in the receipt and in the line a person reads.
  */
 import type { ReceiptEffect } from "@crewhaus/control-contract";
-import type { EndedLease, LeaseHome, LeasesEnded } from "@crewhaus/github-app";
+import type { EndedLease, LeaseHome, LeasesEnded, SyncAnswer } from "@crewhaus/github-app";
 
 /** How a head lends GitHub and Home's secret store to a command that ends access. */
 export type GithubAccessPorts = Pick<LeaseHome, "secrets" | "ports">;
@@ -33,14 +33,32 @@ export function leaseEffects(
   ];
 }
 
-/** The tokens GitHub did not confirm are over, each with how long it stays valid. */
+/**
+ * What a sync of a GitHub App did, whoever started it: whether it is all recorded, what
+ * GitHub lists beyond what Home reads, and each token that was to end and stays valid.
+ */
+export function syncEffects(answer: SyncAnswer, ref: string): ReceiptEffect[] {
+  return [
+    { kind: "sync", ref, status: answer.problem === undefined ? "done" : "failed" },
+    ...(answer.cut !== undefined
+      ? [{ kind: "sync", ref, status: "failed" as const, note: answer.cut }]
+      : []),
+    ...leftEffects(answer.left),
+  ];
+}
+
+/** Each token that stays valid though a command was to end it, why, and until when. */
 export function leftEffects(left: readonly EndedLease[], kind = "lease"): ReceiptEffect[] {
   return left.map((t) => ({
     kind,
     ref: refOf(t),
     status: "failed" as const,
     observed: t.binding,
-    note: `GitHub did not confirm that ${t.binding}'s token is over. It is valid until ${t.until}.`,
+    note: `${
+      t.why === undefined
+        ? `GitHub did not confirm that ${t.binding}'s token is over.`
+        : `Home did not end ${t.binding}'s token: ${t.why.replace(/\.$/, "")}.`
+    } It is valid until ${t.until}.`,
   }));
 }
 

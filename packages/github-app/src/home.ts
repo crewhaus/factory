@@ -3,7 +3,7 @@
  * installations and their repositories, and disconnecting it. Each reads and writes Home's
  * connection records (`@crewhaus/control-records`) and talks only to the app's own server.
  */
-import { type GithubAccess, mintId } from "@crewhaus/control-contract";
+import { GITHUB_PERMISSION_KEYS, type GithubAccess, mintId } from "@crewhaus/control-contract";
 import {
   type ConnectionLine,
   type ConnectionRecord,
@@ -22,6 +22,7 @@ import {
   type GithubPorts,
   type InstallationInfo,
   type InstalledRepository,
+  LIST_LIMIT,
   listInstallationRepositories,
   listInstallations,
   mintInstallationToken,
@@ -32,6 +33,7 @@ import { appJwt } from "./jwt";
 import { type LeaseHarness, type LeasesEnded, endLeases } from "./leases";
 import {
   type GithubServer,
+  type Permissions,
   apiBaseOf,
   appSettingsUrl,
   repositorySubject,
@@ -70,6 +72,17 @@ export function subjectOfCon(hangarRoot: string, con: string): ConnectionSubject
   const read = readSubjects(hangarRoot);
   return read.state === "present" ? read.subjects[con] : undefined;
 }
+
+/**
+ * The host of the GitHub server an app is on, as Home recorded it; `undefined` when the name
+ * cannot be read. Nothing of an app's is sent to a server guessed for it.
+ */
+export function hostOfApp(hangarRoot: string, con: string): string | undefined {
+  return subjectOfCon(hangarRoot, con)?.host;
+}
+
+/** Why nothing is asked of an app's server when {@link hostOfApp} has none. */
+export const NO_HOST = "Home cannot read which GitHub server this app is on.";
 
 /** The app's name on GitHub, as Home proposes it. */
 export function appNameFor(account: string | undefined): string {
@@ -319,7 +332,10 @@ export async function recordWaiting(
 export type SyncAnswer = {
   readonly installations: number;
   readonly repositories: number;
+  /** What could not be read, recorded or ended. The rest of the sync is done. */
   readonly problem?: string;
+  /** GitHub lists more than Home reads: what was left out, and the way out of it. */
+  readonly cut?: string;
   /** Tokens under an installation that is gone, which GitHub did not confirm are over. */
   readonly left: LeasesEnded["left"];
 };
@@ -339,6 +355,12 @@ export type AppSeen = {
   readonly installed: readonly InstallationInfo[];
   /** By installation id; none for one that is suspended, or whose list could not be read. */
   readonly repositories: ReadonlyMap<number, readonly InstalledRepository[]>;
+  /** The lists GitHub has more of than Home read: nothing missing from one is judged gone. */
+  readonly cut: {
+    readonly installations: boolean;
+    /** By installation id. */
+    readonly repositories: ReadonlySet<number>;
+  };
   /** A new installation's record, by its GitHub id. */
   readonly freshInstallations: ReadonlyMap<number, Fresh>;
   /** A new repository's record, by its GitHub id. */
@@ -346,7 +368,7 @@ export type AppSeen = {
 };
 
 /**
- * Ask GitHub what an app reaches: one installations list, and per installation that is not
+ * Ask GitHub what an app reaches: the installations list, and per installation that is not
  * suspended one repository list, read with a short-lived, metadata-only token that is
  * revoked at once. Writes nothing.
  */
@@ -367,12 +389,13 @@ export async function seeApp(
   }
   const pem = await readAppSecret(home.secrets, app.appId, "pem");
   if (pem === undefined) return { problem: "The app's key is not in Home's secret store." };
-  const host = subjectOfCon(home.hangarRoot, appCon)?.host ?? "github.com";
+  const host = hostOfApp(home.hangarRoot, appCon);
+  if (host === undefined) return { problem: NO_HOST };
   const server = serverFor(home, host);
   const now = home.now ?? home.ports.now ?? Date.now;
   const appId = app.appId;
   const jwt = () => appJwt({ iss: appId, pkcs1Pem: pem, now });
-  let installed: readonly InstallationInfo[];
+  let installed: Awaited<ReturnType<typeof listInstallations>>;
   try {
     installed = await listInstallations(home.ports, server, await jwt());
   } catch (err) {
@@ -390,7 +413,8 @@ export async function seeApp(
       .filter((c) => c.kind === "repository" && c.state !== "removed")
       .map((c) => `${c.installation}:${c.repoId}`),
   );
-  for (const info of installed) {
+  const cutRepositories = new Set<number>();
+  for (const info of installed.items) {
     freshInstallations.set(info.id, await fresh(`installation:${info.id}`));
     if (info.suspended) continue;
     let repos: readonly InstalledRepository[];
@@ -400,7 +424,9 @@ export async function seeApp(
         permissions: { metadata: "read" },
       });
       try {
-        repos = await listInstallationRepositories(home.ports, server, minted.token);
+        const listed = await listInstallationRepositories(home.ports, server, minted.token);
+        repos = listed.items;
+        if (listed.cut) cutRepositories.add(info.id);
       } finally {
         await revokeInstallationToken(home.ports, server, minted.token);
       }
@@ -426,8 +452,9 @@ export async function seeApp(
       host,
       at: at(home),
       before,
-      installed,
+      installed: installed.items,
       repositories,
+      cut: { installations: installed.cut, repositories: cutRepositories },
       freshInstallations,
       freshRepositories,
     },
@@ -436,57 +463,101 @@ export async function seeApp(
 
 const NO_APP = "No connected app has that id.";
 
+/** What a change to held records could not record, in words. */
+type Refused = string[];
+
+/** Take one line; a refused one is said. `what` names it without a name GitHub supplies. */
+function take(held: HeldConnections, line: ConnectionLine, what: string, refused: Refused) {
+  const wrote = held.append(line);
+  if (!wrote.ok) refused.push(`Home did not record ${what}: ${wrote.reason}`);
+  return wrote.ok;
+}
+
 /**
- * Bring held records up to date with what GitHub said. Only a record there before GitHub was
- * asked is judged gone from its answer. Answers the repository connections that went with an
- * installation, or `undefined` when the app is not connected any more.
+ * Remove every installation there before GitHub was asked that its answer does not list, and
+ * the repositories each backs. Answers what went, or `undefined` when the app is not
+ * connected any more. A change of its own: it only removes, so nothing holds it up.
  */
-function applySeen(
+function applyGone(
   held: HeldConnections,
   seen: AppSeen,
   cmd: string | undefined,
+  refused: Refused,
 ): ReadonlySet<string> | undefined {
-  const { app, before, installed, host } = seen;
-  if (held.records.get(app.id)?.state !== "connected") return undefined;
-  const cons = new Map<number, string>();
-  for (const info of installed) {
-    const con = recordInstallation(
-      held,
-      app,
-      info,
-      host,
-      seen.at,
-      seen.freshInstallations.get(info.id) as Fresh,
-      cmd,
-    );
-    if (con !== undefined) cons.set(info.id, con);
-  }
+  if (held.records.get(seen.app.id)?.state !== "connected") return undefined;
   const gone = new Set<string>();
-  for (const record of before.values()) {
-    if (record.kind !== "github-installation" || record.app !== app.id) continue;
-    if (record.installationId === undefined) continue;
-    if (installed.some((i) => i.id === record.installationId)) continue;
-    for (const repo of removeInstallation(held, record.id, seen.at, cmd)) gone.add(repo);
-  }
-  for (const [installationId, repos] of seen.repositories) {
-    const con = cons.get(installationId);
-    if (con !== undefined) applyRepositories(held, seen, con, repos, cmd);
+  if (seen.cut.installations) return gone;
+  for (const record of seen.before.values()) {
+    if (record.kind !== "github-installation" || record.app !== seen.app.id) continue;
+    if (record.installationId === undefined || record.state === "removed") continue;
+    if (seen.installed.some((i) => i.id === record.installationId)) continue;
+    for (const con of removeInstallation(held, record.id, seen.at, cmd, refused)) gone.add(con);
   }
   return gone;
 }
 
-/** Whether {@link recordApp} would change Home's records as they are now. Writes nothing. */
-export function seenIsNew(home: GithubHome, seen: AppSeen): boolean {
+/** Bring held records up to date with the installations and repositories GitHub listed. */
+function applySeen(
+  held: HeldConnections,
+  seen: AppSeen,
+  cmd: string | undefined,
+  refused: Refused,
+): void {
+  if (held.records.get(seen.app.id)?.state !== "connected") return;
+  const cons = new Map<number, string>();
+  for (const info of seen.installed) {
+    const con = recordInstallation(held, seen, info, cmd, refused);
+    if (con !== undefined) cons.set(info.id, con);
+  }
+  for (const [installationId, repos] of seen.repositories) {
+    const con = cons.get(installationId);
+    if (con !== undefined) applyRepositories(held, seen, installationId, con, repos, cmd, refused);
+  }
+}
+
+/** Every reason once, the first few, as one text. */
+const saidOf = (reasons: readonly (string | undefined)[]): string | undefined => {
+  const all = [...new Set(reasons.filter((r): r is string => r !== undefined))];
+  if (all.length === 0) return undefined;
+  const more = all.length - 3;
+  return [...all.slice(0, 3), ...(more > 0 ? [`And ${more} more.`] : [])].join(" ");
+};
+
+/**
+ * What {@link recordApp} would do with Home's records as they are now: whether it would
+ * change them, and what it could not record. Writes nothing.
+ */
+export function whatIsNew(
+  home: GithubHome,
+  seen: AppSeen,
+): { readonly changes: boolean; readonly problem?: string } {
+  const refused: Refused = [];
+  const changes = connectionsWouldChange(home.hangarRoot, (held) => {
+    applyGone(held, seen, undefined, refused);
+    applySeen(held, seen, undefined, refused);
+  });
+  const problem = saidOf(refused);
   // Records that cannot be read are reported by the write itself.
-  return (
-    connectionsWouldChange(home.hangarRoot, (held) => applySeen(held, seen, undefined)) ?? true
-  );
+  return { changes: changes ?? true, ...(problem !== undefined ? { problem } : {}) };
+}
+
+/** What a sync left out, and the way out of it. */
+function cutWords(seen: AppSeen): string | undefined {
+  return saidOf([
+    seen.cut.installations
+      ? `GitHub lists more than ${LIST_LIMIT} installations of this app, and Home reads the first ${LIST_LIMIT}. None is taken for uninstalled. Uninstall the app from the accounts that do not need it.`
+      : undefined,
+    seen.cut.repositories.size > 0
+      ? `GitHub lists more than ${LIST_LIMIT} repositories for this app, and Home reads the first ${LIST_LIMIT}. None is marked unreachable. On GitHub, let the app see only the repositories you need.`
+      : undefined,
+  ]);
 }
 
 /**
  * Record what {@link seeApp} answered, compared with the records as they are, held, so two
- * syncs at once record a new installation or repository once. Tokens under an installation
- * that is gone are ended; `harnesses` are the folders their lease files go from.
+ * syncs at once record a new installation or repository once. Installations that are gone
+ * are removed first, in a change of their own, and every token under one is ended, whatever
+ * becomes of the rest; `harnesses` are the folders their lease files go from.
  */
 export async function recordApp(
   home: GithubHome,
@@ -494,15 +565,35 @@ export async function recordApp(
   cmd?: string,
   harnesses: readonly LeaseHarness[] = [],
 ): Promise<SyncAnswer> {
-  const recorded = await changeConnections(home.hangarRoot, (held) => applySeen(held, seen, cmd));
-  if (!recorded.ok) return notSynced(recorded.reason);
-  const gone = recorded.value;
-  if (gone === undefined) return notSynced(NO_APP);
-  const over =
-    gone.size > 0 ? await endLeases(home, { connections: gone }, harnesses) : { left: [] };
+  const refused: Refused = [];
+  const removed = await changeConnections(home.hangarRoot, (held) =>
+    applyGone(held, seen, cmd, refused),
+  );
+  if (removed.ok && removed.value === undefined) return notSynced(NO_APP);
+  const gone = removed.ok ? removed.value : undefined;
+  const over: Awaited<ReturnType<typeof endLeases>> =
+    gone !== undefined && gone.size > 0
+      ? await endLeases(home, { under: gone, all: true }, harnesses)
+      : { ended: [], left: [] };
+  const recorded = await changeConnections(home.hangarRoot, (held) =>
+    applySeen(held, seen, cmd, refused),
+  );
+  const problem = saidOf([
+    removed.ok ? undefined : removed.reason,
+    recorded.ok ? undefined : recorded.reason,
+    ...refused,
+    over.problem,
+  ]);
+  const cut = cutWords(seen);
   let repositories = 0;
   for (const repos of seen.repositories.values()) repositories += repos.length;
-  return { installations: seen.installed.length, repositories, left: over.left };
+  return {
+    installations: seen.installed.length,
+    repositories,
+    ...(problem !== undefined ? { problem } : {}),
+    ...(cut !== undefined ? { cut } : {}),
+    left: over.left,
+  };
 }
 
 const notSynced = (problem: string): SyncAnswer => ({
@@ -525,16 +616,26 @@ export async function syncApp(
     : recordApp(home, asked.seen, cmd, harnesses);
 }
 
+/** The permissions Home records of what an installation holds, in one order. */
+const recordedPermissions = (held: Permissions): Permissions =>
+  Object.fromEntries(
+    GITHUB_PERMISSION_KEYS.flatMap((key) => {
+      const level = held[key];
+      return level === undefined ? [] : [[key, level]];
+    }),
+  );
+
 /** One installation GitHub lists: recorded when it is new, moved when it changed. */
 function recordInstallation(
   held: HeldConnections,
-  app: ConnectionRecord,
+  seen: AppSeen,
   info: InstallationInfo,
-  host: string,
-  when: string,
-  fresh: Fresh,
   cmd: string | undefined,
+  refused: Refused,
 ): string | undefined {
+  const { app, host, at: when } = seen;
+  const fresh = seen.freshInstallations.get(info.id) as Fresh;
+  const what = `installation ${info.id}`;
   const mine = [...held.records.values()].filter(
     (c) => c.kind === "github-installation" && c.app === app.id && c.state !== "removed",
   );
@@ -543,15 +644,16 @@ function recordInstallation(
     installationId: info.id,
     ...(info.account.id > 0 ? { accountId: info.account.id } : {}),
     selection: info.selection,
-    permissions: info.permissions,
+    permissions: recordedPermissions(info.permissions),
   };
   const known = mine.find((c) => c.installationId === info.id);
   if (known !== undefined) {
     const same =
       known.state === state &&
-      known.selection === info.selection &&
-      JSON.stringify(known.permissions) === JSON.stringify(info.permissions);
-    if (!same) held.append(moveLine(known, state, when, cmd, patch));
+      known.selection === patch.selection &&
+      JSON.stringify(recordedPermissions((known.permissions ?? {}) as Permissions)) ===
+        JSON.stringify(patch.permissions);
+    if (!same) take(held, moveLine(known, state, when, cmd, patch), what, refused);
     return known.id;
   }
   const waiting = mine.find((c) => c.state === "waiting" && c.installationId === undefined);
@@ -559,7 +661,8 @@ function recordInstallation(
   if (waiting !== undefined) {
     con = waiting.id;
     // A waiting installation is approved first; one suspended since then moves on from there.
-    if (!held.append(moveLine(waiting, "connected", when, cmd, patch)).ok) return undefined;
+    const moved = moveLine(waiting, "connected", when, cmd, patch);
+    if (!take(held, moved, what, refused)) return undefined;
   } else {
     con = fresh.con;
     const first: ConnectionLine = {
@@ -576,11 +679,14 @@ function recordInstallation(
       app: app.id,
       ...patch,
     };
-    if (!held.append(first).ok) return undefined;
-    if (!held.append({ ...first, event: "state", state: "connected" }).ok) return undefined;
+    if (!take(held, first, what, refused)) return undefined;
+    const second: ConnectionLine = { ...first, event: "state", state: "connected" };
+    if (!take(held, second, what, refused)) return undefined;
   }
   const record = held.records.get(con);
-  if (info.suspended && record !== undefined) held.append(moveLine(record, state, when, cmd));
+  if (info.suspended && record !== undefined) {
+    take(held, moveLine(record, state, when, cmd), what, refused);
+  }
   held.name(con, { label: info.account.login, host, login: info.account.login });
   return con;
 }
@@ -588,13 +694,16 @@ function recordInstallation(
 /**
  * The repositories one installation covers: a new one is added, one that left is
  * `unreachable`, one that came back is `connected` again, and a renamed one takes its name.
+ * A list GitHub has more of than Home read marks nothing `unreachable`.
  */
 function applyRepositories(
   held: HeldConnections,
   seen: AppSeen,
+  installationId: number,
   installationCon: string,
   repos: readonly InstalledRepository[],
   cmd: string | undefined,
+  refused: Refused,
 ): void {
   if (held.records.get(installationCon)?.state !== "connected") return;
   const isMine = (c: ConnectionRecord): boolean =>
@@ -603,19 +712,20 @@ function applyRepositories(
   const mine = new Map(
     [...held.records.values()].filter(isMine).map((c) => [c.repoId as number, c]),
   );
+  const whatOf = (id: number): string => `repository ${id}`;
   for (const repo of repos) {
     const existing = mine.get(repo.id);
     const subject = { label: repo.fullName, repo: repo.fullName, host: seen.host };
     if (existing !== undefined) {
       if (existing.state === "unreachable") {
-        held.append(moveLine(existing, "connected", seen.at, cmd));
+        take(held, moveLine(existing, "connected", seen.at, cmd), whatOf(repo.id), refused);
       }
       if (held.subjects.get(existing.id)?.repo !== repo.fullName) held.name(existing.id, subject);
       continue;
     }
     const made = seen.freshRepositories.get(repo.id);
     if (made === undefined) continue;
-    const wrote = held.append({
+    const first: ConnectionLine = {
       v: 1,
       at: seen.at,
       id: made.con,
@@ -629,35 +739,38 @@ function applyRepositories(
       credentialRef: { kind: "installation", connection: installationCon, repoId: repo.id },
       installation: installationCon,
       repoId: repo.id,
-    });
-    if (wrote.ok) held.name(made.con, subject);
+    };
+    if (take(held, first, whatOf(repo.id), refused)) held.name(made.con, subject);
   }
+  if (seen.cut.repositories.has(installationId)) return;
   const listed = new Set(repos.map((r) => r.id));
   for (const stale of mine.values()) {
     const id = stale.repoId as number;
     if (stale.state === "unreachable" || listed.has(id) || !known.has(id)) continue;
-    held.append(moveLine(stale, "unreachable", seen.at, cmd));
+    take(held, moveLine(stale, "unreachable", seen.at, cmd), whatOf(id), refused);
   }
 }
 
 /**
  * An installation and every repository it backs, removed while the records are held.
- * Answers the repository connections under it, whose tokens the caller then ends.
+ * Answers its id and theirs: what the tokens the caller then ends were issued under.
  */
 function removeInstallation(
   held: HeldConnections,
   installation: string,
   when: string,
-  cmd?: string,
+  cmd: string | undefined,
+  refused: Refused,
 ): readonly string[] {
   const under = [...held.records.values()].filter(
     (c) => c.kind === "repository" && c.installation === installation,
   );
   const record = held.records.get(installation);
   for (const c of [...under, ...(record !== undefined ? [record] : [])]) {
-    if (c.state !== "removed") held.append(moveLine(c, "removed", when, cmd));
+    if (c.state === "removed") continue;
+    take(held, moveLine(c, "removed", when, cmd), `that ${c.id} is removed`, refused);
   }
-  return under.map((c) => c.id);
+  return [installation, ...under.map((c) => c.id)];
 }
 
 export type DisconnectAnswer = {
@@ -673,7 +786,7 @@ export type DisconnectAnswer = {
 /**
  * Disconnect an app. Its records go first, its installations and the repositories they back
  * with it, so nothing more is minted under it; then every token Home issued under it is
- * ended and its lease file deleted across `harnesses` (archived entries included); then its
+ * ended, whatever Home's other records say or cannot say, and its lease file deleted across `harnesses` (archived entries included); then its
  * secrets are deleted, those of a conversion that stored them and did not finish included.
  * GitHub keeps the app itself.
  */
@@ -684,27 +797,31 @@ export async function disconnectApp(
   cmd?: string,
 ): Promise<DisconnectAnswer> {
   const nothing: LeasesEnded = { ended: [], left: [] };
+  const refused: Refused = [];
   const when = at(home);
   const removed = await changeConnections(home.hangarRoot, (held) => {
     const app = held.records.get(appCon);
     if (app === undefined || app.kind !== "github-app" || app.state === "removed") {
       return { reason: "No app has that id." };
     }
+    // Its name goes with it, and the answer still says where its page on GitHub is.
+    const subject = held.subjects.get(appCon);
     const wrote = held.append(moveLine(app, "removed", when, cmd));
     if (!wrote.ok) return { reason: wrote.reason };
-    const repos = new Set<string>();
+    const under = new Set([appCon]);
     for (const c of [...held.records.values()]) {
       if (c.kind !== "github-installation" || c.app !== appCon) continue;
-      for (const repo of removeInstallation(held, c.id, when, cmd)) repos.add(repo);
+      for (const con of removeInstallation(held, c.id, when, cmd, refused)) under.add(con);
     }
-    return { app, repos, subject: held.subjects.get(appCon) };
+    return { app, under, subject };
   });
   if (!removed.ok) return { ok: false, reason: removed.reason, leases: nothing };
-  const { app, repos, subject, reason } = removed.value;
-  if (app === undefined || repos === undefined) {
+  const { app, under, subject, reason } = removed.value;
+  if (app === undefined || under === undefined) {
     return { ok: false, ...(reason !== undefined ? { reason } : {}), leases: nothing };
   }
-  const { problem, ...leases } = await endLeases(home, { connections: repos }, harnesses);
+  const { problem: unended, ...leases } = await endLeases(home, { under, all: true }, harnesses);
+  const problem = saidOf([unended, ...refused]);
   const left = new Set<AppSecretKind>(
     app.appId !== undefined ? await deleteAppSecrets(home.secrets, app.appId) : [],
   );
@@ -716,9 +833,9 @@ export async function disconnectApp(
     for (const kind of kept) left.add(kind);
   }
   const settingsUrl =
-    subject?.slug !== undefined
+    subject?.slug !== undefined && subject.host !== undefined
       ? appSettingsUrl({
-          host: subject.host ?? "github.com",
+          host: subject.host,
           slug: subject.slug,
           ...(app.accountType === "organization" && subject.login !== undefined
             ? { org: subject.login }

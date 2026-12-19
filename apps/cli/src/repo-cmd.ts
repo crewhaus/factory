@@ -23,7 +23,7 @@ import {
   type ErrorCode,
   REPO_SLUG_RE,
 } from "@crewhaus/control-contract";
-import { foldConnections, readHarnessIdentity, readSubjects } from "@crewhaus/control-records";
+import { foldConnections, readSubjects } from "@crewhaus/control-records";
 import {
   type ConnectionHome,
   type ControlService,
@@ -278,6 +278,7 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
 
   let plan: ProjectPlan;
   let ledger: "workspace" | { readonly harness: string } = "workspace";
+  let onHarness: string | undefined;
   let target: string | undefined;
   let body: Record<string, unknown> = {};
   if (verb === "grant" || verb === "ungrant") {
@@ -318,23 +319,17 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
   } else {
     const harness = resolveHarness(args.values.get("harness")?.[0], opts);
     const dir = harness.dir;
-    const id = harnessIdOf(dir, opts) ?? (copied(dir) ? undefined : ensureIdentity(dir));
-    if (id === undefined) {
-      // A copy of a listed harness carries that harness's id, whose bindings are not its own.
-      return {
-        lines: [
-          `${label}: this folder is a copy of a harness Home lists elsewhere, and has no id of its own yet`,
-          `  try: crewhaus harness add ${terminalSafe(dir)}`,
-        ],
-        exitCode: EXIT_FOR_ERROR.precondition_failed,
-      };
-    }
+    // A copy of a listed harness carries that harness's id. Whether a change is the copy's
+    // own to make, or the listed harness's, is the command's to say.
+    const id = harnessIdOf(dir, opts) ?? ensureIdentity(dir);
     const head = {
       harnessDir: dir,
       harness: id,
       ...(deps.now !== undefined ? { now: deps.now } : {}),
     };
-    ledger = { harness: dir };
+    // A binding's receipt is in Home's ledger: the harness can hold its own.
+    if (verb === "sync") ledger = { harness: dir };
+    else onHarness = dir;
     target = `home/harness/${id}`;
     const name = args.positional[0];
     if (name === undefined) throw new RepoCmdError(`repo ${verb}: name the binding`);
@@ -385,7 +380,14 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
     };
   }
   const answer = await control().commands.submit<{ connection?: string; problem?: string }>(
-    { kind: KIND[verb], ...(target !== undefined ? { target } : {}), ledger, via: "cli", body },
+    {
+      kind: KIND[verb],
+      ...(target !== undefined ? { target } : {}),
+      ledger,
+      ...(onHarness !== undefined ? { onHarness } : {}),
+      via: "cli",
+      body,
+    },
     plan.effect,
   );
   if (!answer.ok)
@@ -401,10 +403,13 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
       exitCode: receipt.state === "succeeded" ? 0 : EXIT_FOR_ERROR.conflict,
     };
   }
+  // What the command could not do or confirm, whichever way it ended.
+  const open = unfinishedLines(receipt.effects).map((line) => `  ${terminalSafe(line)}`);
   if (receipt.state !== "succeeded") {
     return {
       lines: [
         `${label}: not done${value?.problem !== undefined ? `: ${terminalSafe(value.problem)}` : ""}`,
+        ...open,
         `  receipt ${receipt.id}`,
       ],
       exitCode: receipt.state === "rejected" ? EXIT_FOR_ERROR.conflict : EXIT_FOR_ERROR.unavailable,
@@ -420,11 +425,7 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
     ungrant: `${terminalSafe(args.positional[1] ?? "")} lost its use-grant on ${terminalSafe(args.positional[0] ?? "")}`,
   };
   return {
-    lines: [
-      done[verb],
-      ...unfinishedLines(receipt.effects).map((line) => `  ${terminalSafe(line)}`),
-      `  receipt ${receipt.id}`,
-    ],
+    lines: [done[verb], ...open, `  receipt ${receipt.id}`],
     exitCode: 0,
   };
 }
@@ -439,14 +440,6 @@ export function githubAccess(
     secrets: () => createHomeSecrets(hangarRoot, keychain !== undefined ? { keychain } : {}),
     ports,
   };
-}
-
-/**
- * Whether a folder {@link harnessIdOf} gives no id still carries one: that id is the
- * harness's Home lists at another folder.
- */
-function copied(harnessDir: string): boolean {
-  return readHarnessIdentity(harnessDir).state === "present";
 }
 
 function ensureIdentity(harnessDir: string): string {

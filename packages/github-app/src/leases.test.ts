@@ -1,8 +1,21 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 import { CONNECTION_BINDING_RE } from "@crewhaus/control-contract";
-import { connectionBindingsFileOf, writeHomeInstallationBinding } from "@crewhaus/control-records";
+import {
+  appendConnection,
+  connectionBindingsFileOf,
+  connectionLineFrom,
+  writeHomeInstallationBinding,
+} from "@crewhaus/control-records";
 import {
   LEASE_BINDING_RE,
   LEASE_DIR,
@@ -10,7 +23,7 @@ import {
   readLease,
 } from "@crewhaus/tool-codehost/credentials";
 import { fakeGitHub } from "service-fakes";
-import { disconnectApp } from "./home";
+import { connectionsById, disconnectApp } from "./home";
 import { readIssued } from "./issued";
 import { endLeases, hasLeaseWork, leasePermissions, refreshLeases } from "./leases";
 import {
@@ -519,6 +532,153 @@ describe("Home's record decides which tokens end, where and when", () => {
       await endLeases(lazy, {}, folders(home));
       expect(opened).toBe(0);
     }),
+  );
+
+  /** One line of Home's log, as another command would write it. */
+  const move = async (home: TestHome, con: string, state: "suspended" | "removed") => {
+    const byId = connectionsById(home.hangarRoot);
+    const record = typeof byId === "string" ? undefined : byId.get(con);
+    if (record === undefined) throw new Error("not recorded");
+    const wrote = await appendConnection(
+      home.hangarRoot,
+      connectionLineFrom(record, {
+        event: state === "removed" ? "removed" : "state",
+        state,
+        at: new Date().toISOString(),
+      }),
+    );
+    expect(wrote).toEqual({ ok: true });
+  };
+  for (const [what, state, conOf] of [
+    ["the installation is suspended", "suspended", (home: TestHome) => home.installation.con],
+    ["the repository's connection was removed", "removed", (home: TestHome) => home.repo.con],
+    ["the installation was removed", "removed", (home: TestHome) => home.installation.con],
+    ["the app was removed", "removed", (home: TestHome) => home.app.con],
+  ] as const) {
+    slow(`while ${what} nothing is issued, and the token from before it ends`, () =>
+      on({}, async (home, fake) => {
+        await refresh(home);
+        await move(home, conOf(home), state);
+        const answer = await refresh(home, true);
+        expect(answer).toMatchObject({ minted: 0, fresh: 0 });
+        expect(answer.failed).toHaveLength(1);
+        expect(fake.issuedTokens()).toHaveLength(1);
+        expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+      }),
+    );
+  }
+
+  slow(
+    "a token under a removed connection ends though Home's bindings cannot be read; any other is named with its time",
+    () =>
+      on({}, async (home, fake) => {
+        await refresh(home);
+        const bindings = join(home.hangarRoot, "connections", "installation-bindings.json");
+        writeFileSync(bindings, "{");
+        const passed = await endLeases(home, {}, folders(home));
+        expect(passed.ended).toEqual([]);
+        expect(passed.left).toMatchObject([
+          { binding: "app", until: timeOf(fake.issuedTokens()[0]), why: expect.any(String) },
+        ]);
+        expect((await refresh(home)).left).toEqual(passed.left);
+        expect(fake.revokedTokens()).toEqual([]);
+        await move(home, home.repo.con, "removed");
+        expect(await endLeases(home, {}, folders(home))).toMatchObject({ left: [] });
+        expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+      }),
+  );
+
+  slow(
+    "a token is on record, as one that is to end, before its value is stored; one left half-way is ended",
+    () =>
+      on({}, async (home, fake) => {
+        const atStore: unknown[] = [];
+        const stopped = {
+          ...home.secrets,
+          rotate: async (name: string, to: { newValue: string }) => {
+            atStore.push(...onRecord(home));
+            await home.secrets.rotate(name, to);
+            // The process ends here: nothing after this runs.
+            await new Promise(() => undefined);
+          },
+        };
+        const minting = refresh({ ...home, secrets: stopped });
+        while (atStore.length === 0) await Bun.sleep(5);
+        expect(atStore).toMatchObject([{ binding: "app", ending: true, placing: true }]);
+        void minting;
+        expect(readLease(home.harnessDir, "app")).toEqual({ state: "absent" });
+        const token = fake.issuedTokens()[0]?.token as string;
+        while (
+          (await home.secrets.get(`github-lease.${onRecord(home)[0]?.id}`).catch(() => "")) !==
+          token
+        )
+          await Bun.sleep(5);
+        const later = { ...home, ports: { ...home.ports, now: () => Date.now() + 5 * 60 * 1000 } };
+        expect((await endLeases(later, {}, folders(home))).ended).toHaveLength(1);
+        expect(fake.revokedTokens()).toEqual([token]);
+        expect(onRecord(home)).toEqual([]);
+      }),
+  );
+
+  slow(
+    "a token that could not be placed, and that GitHub did not confirm over, stays on record until it is",
+    () =>
+      on({}, async (seeded, fake) => {
+        const keys = join(seeded.harnessDir, LEASE_DIR);
+        mkdirSync(dirname(keys), { recursive: true });
+        symlinkSync(tempRoot("github-elsewhere-"), keys);
+        const { home, stop } = interrupting(seeded, {
+          match: REVOKE,
+          answer: () => new Response(null, { status: 503 }),
+        });
+        const [failed] = (await refresh(home)).failed;
+        expect(failed?.why).toContain("could not be written under the harness");
+        expect(failed?.why).toContain(`it is valid until ${timeOf(fake.issuedTokens()[0])}`);
+        expect(onRecord(home)).toMatchObject([{ ending: true }]);
+        stop();
+        expect((await endLeases(home, {}, [])).ended).toHaveLength(1);
+        expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+        expect(onRecord(home)).toEqual([]);
+      }),
+  );
+
+  slow("a token that ran out stays on record until its stored value is deleted", async () => {
+    let now = T0;
+    await on({ now: () => now }, async (home) => {
+      await refresh(home);
+      now = T0 + 2 * 60 * 60 * 1000;
+      const locked = {
+        ...home.secrets,
+        storeOf: async () => "keychain" as const,
+        delete: () => Promise.reject(new Error("the store is locked")),
+      };
+      await endLeases({ ...home, secrets: locked }, {}, folders(home));
+      expect(onRecord(home)).toHaveLength(1);
+      await endLeases(home, {}, folders(home));
+      expect(onRecord(home)).toEqual([]);
+    });
+  });
+
+  slow(
+    "names only the harness's own file holds are one failure, and cost no look at Home's log",
+    () =>
+      on({}, async (home, fake) => {
+        await unrecord(home);
+        const path = join(home.harnessDir, connectionBindingsFileOf(home.harnessDir));
+        const file = JSON.parse(readFileSync(path, "utf8"));
+        for (let i = 0; i < 200; i += 1) file.bindings[`made-up-${i}`] = file.bindings.app;
+        writeFileSync(path, JSON.stringify(file));
+        // A log that cannot be read would be the answer, if it were asked.
+        writeFileSync(join(home.hangarRoot, "connections", "000001.jsonl"), "{");
+        const before = fake.requests().length;
+        const answer = await refresh(home);
+        expect(answer.failed).toHaveLength(1);
+        expect(answer.failed[0]).toMatchObject({
+          binding: "app, made-up-0, made-up-1, made-up-10, made-up-100 and 196 more",
+          why: expect.stringContaining("Home has no record of these bindings"),
+        });
+        expect(fake.requests()).toHaveLength(before);
+      }),
   );
 
   const records: readonly [string, (home: TestHome) => { repoId: number; repo: string }][] = [

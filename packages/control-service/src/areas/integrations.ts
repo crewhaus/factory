@@ -16,6 +16,7 @@ import {
   type FlowBinding,
   type GithubHome,
   type LeaseHarness,
+  NO_HOST,
   appSecretName,
   buildManifest,
   connectionsById,
@@ -24,6 +25,7 @@ import {
   disconnectApp,
   endLeases,
   formTarget,
+  hostOfApp,
   importAppKey,
   installUrl,
   leasedBindings,
@@ -39,7 +41,7 @@ import type { AreaRuntime, Reconciler, RetireRevoker } from "../executor";
 import { outcomeOf } from "../refusal";
 import type { ProjectCommandRefusal, ProjectPlan } from "./creation";
 import { ledgerNames } from "./delegation";
-import { NO_GITHUB, leaseEffects, leftEffects } from "./lease-effects";
+import { NO_GITHUB, leaseEffects, leftEffects, syncEffects } from "./lease-effects";
 import { sameFolder } from "./same-folder";
 
 /** Home, for the GitHub commands: its records, its secret store, and every harness it knows. */
@@ -186,14 +188,17 @@ export function githubCommands() {
       const app = appOf(home, con);
       if ("code" in app) return { ok: false, refusal: app };
       const subject = subjectOfCon(home.hangarRoot, con);
-      if (app.state !== "connected" || subject?.slug === undefined) {
+      if (app.state === "connected" && subject?.host === undefined) {
+        return refused("unavailable", "subject_unreadable", NO_HOST);
+      }
+      if (app.state !== "connected" || subject?.slug === undefined || subject.host === undefined) {
         return refused(
           "precondition_failed",
           "app_not_ready",
           "This app is not created on GitHub yet.",
         );
       }
-      const slug = subject.slug;
+      const { slug, host } = subject;
       return {
         ok: true,
         effect: async () => {
@@ -208,7 +213,7 @@ export function githubCommands() {
             home.now,
           );
           const { path, browserBinding } = startedFlow(issuePage, flow, {
-            target: `${installUrl({ host: subject.host ?? "github.com", slug })}?state=${flow.state}`,
+            target: `${installUrl({ host, slug })}?state=${flow.state}`,
           });
           return {
             settle: { state: "succeeded", effects: [] },
@@ -240,17 +245,12 @@ export function githubCommands() {
         ok: true,
         effect: async (receipt) => {
           const answer = await syncApp(home, appCon, receipt.id, home.registered());
-          if (answer.problem !== undefined) return failed(answer.problem);
-          return {
-            settle: {
-              state: "succeeded",
-              effects: [
-                { kind: "sync", ref: ref(appCon), status: "done" },
-                ...leftEffects(answer.left),
-              ],
-            },
-            value: { connection: appCon },
-          };
+          const effects = syncEffects(answer, ref(appCon));
+          if (answer.problem !== undefined) {
+            const { settle, value } = failed(answer.problem);
+            return { settle: { ...settle, effects }, value };
+          }
+          return { settle: { state: "succeeded", effects }, value: { connection: appCon } };
         },
       };
     },
@@ -275,17 +275,13 @@ export function githubCommands() {
       const recorded = readHomeInstallationBindings(home.hangarRoot);
       if (recorded.state === "unreadable")
         return refused("unavailable", "bindings_unreadable", recorded.reason);
-      const names = [
-        ...new Set([
-          ...(recorded.state === "present" ? Object.keys(recorded.bindings[harness.id] ?? {}) : []),
-          ...(read.state === "present"
-            ? Object.entries(read.file.bindings)
-                .filter(([, b]) => b.credentialRef?.kind === "installation")
-                .map(([n]) => n)
-            : []),
-        ]),
-      ].sort();
-      if (names.length === 0) {
+      const names = (
+        recorded.state === "present" ? Object.keys(recorded.bindings[harness.id] ?? {}) : []
+      ).sort();
+      const copies =
+        read.state === "present" &&
+        Object.values(read.file.bindings).some((b) => b.credentialRef?.kind === "installation");
+      if (names.length === 0 && !copies) {
         return refused(
           "unsupported",
           "needs_connection",
@@ -313,8 +309,17 @@ export function githubCommands() {
                 observed: name,
               }),
             ),
+            // Bindings only the harness's own file holds, one effect for them all.
+            ...answer.failed
+              .filter((f) => !names.includes(f.binding))
+              .map(
+                (f): ReceiptEffect => ({ kind: "lease", status: "failed", observed: f.binding }),
+              ),
             // The tokens these replaced, where GitHub did not confirm they are over.
             ...leftEffects(answer.left, "lease.replaced"),
+            ...(answer.problem !== undefined
+              ? [{ kind: "lease", status: "failed" as const, note: answer.problem }]
+              : []),
           ];
           if (answer.failed.length > 0) {
             return {
@@ -357,16 +362,21 @@ export function githubCommands() {
       };
     },
 
-    /** `github.disconnect`: typed confirm against the app's name; everything under it goes. */
+    /**
+     * `github.disconnect`: typed confirm against the app's name, or against its id when Home
+     * cannot read the name; everything under it goes.
+     */
     disconnect(home: GithubCommandHome, con: string, confirmName: string): ProjectPlan {
       const app = appOf(home, con);
       if ("code" in app) return { ok: false, refusal: app };
       const name = subjectOfCon(home.hangarRoot, con)?.label;
-      if (name === undefined || confirmName !== name) {
+      if (confirmName !== (name ?? con)) {
         return refused(
           "invalid",
           "invalid_field",
-          "Type the app's name exactly to disconnect it.",
+          name === undefined
+            ? `Home cannot read this app's name. Type its id, ${con}, to disconnect it.`
+            : "Type the app's name exactly to disconnect it.",
           {
             field: "confirmName",
           },
@@ -437,10 +447,11 @@ export function githubCommands() {
         );
       }
       const appId = app.id;
+      const host = hostOfApp(home.hangarRoot, appId);
+      if (host === undefined) return refused("unavailable", "subject_unreadable", NO_HOST);
       return {
         ok: true,
         effect: async () => {
-          const host = subjectOfCon(home.hangarRoot, appId)?.host ?? "github.com";
           const flow = startFlow(
             home.hangarRoot,
             {

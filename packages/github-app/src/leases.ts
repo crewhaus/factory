@@ -10,7 +10,8 @@
  * token stands only while those records say exactly what it was minted for. A bind, an
  * unbind, a retire, a disconnect or an uninstall changes the records, and {@link endLeases}
  * then ends every token they no longer bear out. A token counts as ended only once GitHub
- * confirmed it; until then it stays on record, and Home's sweep asks again.
+ * confirmed it; until then it stays on record, and Home's sweep asks again. A token passed
+ * over because a record cannot be read is named, with how long it stays valid.
  */
 import { chmodSync, lstatSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -37,6 +38,7 @@ import { type GithubPorts, mintInstallationToken, revokeInstallationToken } from
 import {
   type IssuedToken,
   forgetToken,
+  isPlacing,
   keepToken,
   keptToken,
   leaseOfIssued,
@@ -150,25 +152,29 @@ type Right =
   /** A record cannot be read, so nothing is decided from it. */
   | { readonly state: "unknown"; readonly why: string };
 
-type HomeRecords = (harness: string, binding: string) => Right;
+type HomeRecords = {
+  /** What Home's records say of one binding. */
+  readonly right: (harness: string, binding: string) => Right;
+  /** Whether Home's log holds `con` as removed. A log that cannot be read says so of none. */
+  readonly removed: (con: string) => boolean;
+};
 
 /** The command that binds a repository again, to the connection it had when one is known. */
 const rebind = (binding: string, con = "<connection>"): string =>
   `Bind it again: crewhaus repo bind ${binding} ${con}`;
 
-/** Home's records, read once, and what they say of any binding. */
+/**
+ * Home's records, as they are now. The log and the names are read once, the first time a
+ * binding Home recorded needs them: a name Home has no record of costs neither.
+ */
 function homeRecords(hangarRoot: string): HomeRecords {
   const bindings = readHomeInstallationBindings(hangarRoot);
-  const fold = foldConnections(hangarRoot, {
-    cap: Number.MAX_SAFE_INTEGER,
-    withRemoved: true,
-    kinds: CONNECTION_KINDS,
-  });
-  const byId = new Map(fold.ok ? fold.connections.map((c) => [c.id, c]) : []);
-  const subjects = readSubjects(hangarRoot);
-  const subjectOf = (con: string): ConnectionSubject | undefined =>
-    subjects.state === "present" ? subjects.subjects[con] : undefined;
-  return (harness, binding) => {
+  let read: ReturnType<typeof readLog> | undefined;
+  const log = () => {
+    read ??= readLog(hangarRoot);
+    return read;
+  };
+  const right: HomeRecords["right"] = (harness, binding) => {
     const none = (why: string): Right => ({ state: "none", why });
     const unknown = (why: string): Right => ({ state: "unknown", why });
     if (bindings.state === "unreadable") return unknown(bindings.reason);
@@ -177,8 +183,8 @@ function homeRecords(hangarRoot: string): HomeRecords {
     if (recorded === undefined) {
       return none(`Home has no record of this binding for this harness. ${rebind(binding)}`);
     }
+    const { fold, byId, subjects } = log();
     if (!fold.ok) return unknown(fold.reason);
-    if (subjects.state === "unreadable") return unknown(subjects.reason);
     const repository = byId.get(recorded.connection);
     if (
       repository === undefined ||
@@ -203,6 +209,9 @@ function homeRecords(hangarRoot: string): HomeRecords {
     if (installation.state !== "connected") {
       return none(`The installation is ${installation.state}.`);
     }
+    if (subjects.state === "unreadable") return unknown(subjects.reason);
+    const subjectOf = (con: string): ConnectionSubject | undefined =>
+      subjects.state === "present" ? subjects.subjects[con] : undefined;
     if (
       repository.repoId !== recorded.repoId ||
       subjectOf(repository.id)?.repo !== recorded.repo ||
@@ -222,6 +231,21 @@ function homeRecords(hangarRoot: string): HomeRecords {
       host: subjectOf(app.id)?.host ?? "github.com",
       permissions: leasePermissions(recorded.scope, installation.permissions ?? {}),
     };
+  };
+  return { right, removed: (con) => log().byId.get(con)?.state === "removed" };
+}
+
+/** Every connection by id, removed ones included, and what each names. */
+function readLog(hangarRoot: string) {
+  const fold = foldConnections(hangarRoot, {
+    cap: Number.MAX_SAFE_INTEGER,
+    withRemoved: true,
+    kinds: CONNECTION_KINDS,
+  });
+  return {
+    fold,
+    byId: new Map<string, ConnectionRecord>(fold.ok ? fold.connections.map((c) => [c.id, c]) : []),
+    subjects: readSubjects(hangarRoot),
   };
 }
 
@@ -275,12 +299,17 @@ export type EndedLease = {
   readonly binding: string;
   readonly repo: string;
   readonly until: string;
+  /** Why Home passed it over, when it did: a record it decides from cannot be read. */
+  readonly why?: string;
 };
 
 export type LeasesEnded = {
   /** GitHub confirmed these are over. */
   readonly ended: readonly EndedLease[];
-  /** GitHub did not confirm these: each is valid until its `until`. Home asks again. */
+  /**
+   * Each is valid until its `until`: GitHub did not confirm that it is over, or Home passed
+   * it over (`why`). Home asks again.
+   */
   readonly left: readonly EndedLease[];
 };
 
@@ -288,17 +317,21 @@ export type LeasesEnded = {
 export type LeaseScope = {
   readonly harness?: string;
   readonly binding?: string;
-  /** Tokens for these repository connections. */
-  readonly connections?: ReadonlySet<string>;
-  /** End them whatever the records say: a harness that is retired keeps none. */
+  /** Tokens for, or issued through, one of these connections, whatever kind each is. */
+  readonly under?: ReadonlySet<string>;
+  /**
+   * End them without looking up whether they stand: what they stood on was just removed, or
+   * the harness is retired.
+   */
   readonly all?: boolean;
 };
 
-const endedOf = (t: IssuedToken): EndedLease => ({
+const endedOf = (t: IssuedToken, why?: string): EndedLease => ({
   harness: t.harness,
   binding: t.binding,
   repo: t.repo,
   until: t.expiresAt,
+  ...(why !== undefined ? { why } : {}),
 });
 
 const expiredAt = (t: IssuedToken, now: number): boolean => Date.parse(t.expiresAt) <= now;
@@ -319,56 +352,94 @@ function serverOfApp(home: LeaseHome, token: IssuedToken): GithubServer {
   return serverFor(home, host ?? token.host);
 }
 
+/** What a step does with each token on record. */
+type Decided = {
+  /** Run out, or confirmed over: only the stored value is left to delete. */
+  readonly spent: readonly IssuedToken[];
+  readonly ending: readonly IssuedToken[];
+  /** Kept though nothing could be decided about them, each with why. */
+  readonly passed: readonly EndedLease[];
+};
+
+/**
+ * Sort `tokens` by what Home's records say of each. A token whose connection, installation
+ * or app Home's log holds as removed has nothing left to stand on, so it ends whatever the
+ * other records say or cannot say.
+ */
+function decide(
+  tokens: readonly IssuedToken[],
+  scope: LeaseScope,
+  hangarRoot: string,
+  now: number,
+): Decided {
+  const spent: IssuedToken[] = [];
+  const ending: IssuedToken[] = [];
+  const passed: EndedLease[] = [];
+  let records: HomeRecords | undefined;
+  const rights = new Map<string, Right>();
+  for (const t of tokens) {
+    if (t.over === true || expiredAt(t, now)) {
+      spent.push(t);
+      continue;
+    }
+    // A mint under way reads the records again before its token reaches the harness.
+    if (isPlacing(t, now)) continue;
+    const inScope =
+      (scope.harness === undefined || t.harness === scope.harness) &&
+      (scope.binding === undefined || t.binding === scope.binding) &&
+      (scope.under === undefined ||
+        [t.connection, t.installation, t.app].some((con) => scope.under?.has(con)));
+    if (!inScope) continue;
+    if (t.ending === true || scope.all === true) {
+      ending.push(t);
+      continue;
+    }
+    records ??= homeRecords(hangarRoot);
+    const { removed } = records;
+    if ([t.connection, t.installation, t.app].some(removed)) {
+      ending.push(t);
+      continue;
+    }
+    const key = `${t.harness} ${t.binding}`;
+    const right = rights.get(key) ?? records.right(t.harness, t.binding);
+    rights.set(key, right);
+    if (right.state === "unknown") passed.push(endedOf(t, right.why));
+    else if (!stands(t, right)) ending.push(t);
+  }
+  return { spent, ending, passed };
+}
+
 /**
  * End every token in `scope` that Home's records no longer bear out: the lease file goes
  * from each harness in `harnesses`, and GitHub is shown the token to revoke it. Works from
  * Home's record of what it minted, so a harness's own files change nothing about which
- * tokens end, or where. Expired tokens are dropped from the record on the way. `secrets` is
- * not opened when there is nothing to end.
+ * tokens end, or where. A token that ran out leaves the record once its stored value is
+ * deleted. `secrets` is not opened when there is nothing to end or delete.
+ *
+ * Every token in scope that stays valid is answered in `left`: one GitHub did not confirm,
+ * and one passed over because a record cannot be read.
  */
 export async function endLeases(
   home: LeaseHome,
   scope: LeaseScope,
   harnesses: readonly LeaseHarness[],
 ): Promise<LeasesEnded & { readonly problem?: string }> {
+  const { hangarRoot } = home;
   const now = (home.ports.now ?? Date.now)();
-  const inScope = (t: IssuedToken): boolean =>
-    (scope.harness === undefined || t.harness === scope.harness) &&
-    (scope.binding === undefined || t.binding === scope.binding) &&
-    (scope.connections === undefined || scope.connections.has(t.connection));
   const dirOf = (id: string): string | undefined => harnesses.find((h) => h.id === id)?.dir;
 
   // Decide and mark, with the records held: a mint under way sees the same records.
-  type Marked = {
-    readonly expired: readonly IssuedToken[];
-    readonly ending: readonly IssuedToken[];
-    readonly problem?: string;
-  };
-  const marked = await whileHeld(home.hangarRoot, (): Marked => {
-    const read = readIssued(home.hangarRoot);
-    if (read.state === "unreadable") return { expired: [], ending: [], problem: read.reason };
-    if (read.tokens.length === 0) return { expired: [], ending: [] };
-    const records = homeRecords(home.hangarRoot);
-    const rights = new Map<string, Right>();
-    const rightOf = (t: IssuedToken): Right => {
-      const key = `${t.harness} ${t.binding}`;
-      const right = rights.get(key) ?? records(t.harness, t.binding);
-      rights.set(key, right);
-      return right;
-    };
-    const ends = (t: IssuedToken): boolean => {
-      if (t.ending === true || scope.all === true) return true;
-      const right = rightOf(t);
-      return right.state !== "unknown" && !stands(t, right);
-    };
-    const expired = read.tokens.filter((t) => expiredAt(t, now));
-    const ending = read.tokens.filter((t) => !expiredAt(t, now) && inScope(t) && ends(t));
-    const kept = read.tokens
-      .filter((t) => !expiredAt(t, now))
-      .map((t): IssuedToken => (ending.includes(t) ? { ...t, ending: true } : t));
-    const changed = expired.length > 0 || ending.some((t) => t.ending !== true);
-    const stored = !changed || storeIssued(home.hangarRoot, kept);
-    for (const t of ending) {
+  const marked = await whileHeld(hangarRoot, (): Decided & { readonly problem?: string } => {
+    const read = readIssued(hangarRoot);
+    if (read.state === "unreadable") {
+      return { spent: [], ending: [], passed: [], problem: read.reason };
+    }
+    const decided = decide(read.tokens, scope, hangarRoot, now);
+    const ends = new Set(decided.ending.map((t) => t.id));
+    const kept = read.tokens.map((t) => (ends.has(t.id) ? { ...t, ending: true as const } : t));
+    const changed = decided.ending.some((t) => t.ending !== true);
+    const stored = !changed || storeIssued(hangarRoot, kept);
+    for (const t of decided.ending) {
       const dir = dirOf(t.harness);
       const held = kept.some(
         (k) => k.ending !== true && k.harness === t.harness && k.binding === t.binding,
@@ -376,15 +447,23 @@ export async function endLeases(
       if (dir !== undefined && !held) deleteLease(dir, t.binding);
     }
     return {
-      expired: stored ? expired : [],
-      ending,
+      ...decided,
       ...(stored ? {} : { problem: "Home's record of its GitHub tokens cannot be written." }),
     };
   });
-  if (!marked.ok) return { ended: [], left: [], problem: marked.why };
-  const { ending, expired, problem } = marked.value;
+  if (!marked.ok) {
+    // Nothing was decided with the records held, so each token that was to end still stands.
+    const read = readIssued(hangarRoot);
+    const seen = read.state === "read" ? decide(read.tokens, scope, hangarRoot, now) : undefined;
+    return {
+      ended: [],
+      left: [...(seen?.ending ?? []).map((t) => endedOf(t, marked.why)), ...(seen?.passed ?? [])],
+      problem: marked.why,
+    };
+  }
+  const { ending, spent, passed, problem } = marked.value;
   const said = problem !== undefined ? { problem } : {};
-  if (ending.length === 0 && expired.length === 0) return { ended: [], left: [], ...said };
+  if (ending.length === 0 && spent.length === 0) return { ended: [], left: passed, ...said };
 
   const secrets = await openSecrets(home);
   const over = new Set<string>();
@@ -393,24 +472,32 @@ export async function endLeases(
     if (token === undefined) continue;
     if (await revokeInstallationToken(home.ports, serverOfApp(home, t), token)) over.add(t.id);
   }
-  if (ending.length > 0) {
-    await whileHeld(home.hangarRoot, () => {
-      const read = readIssued(home.hangarRoot);
+  const forgotten = new Set<string>();
+  if (secrets !== undefined) {
+    for (const id of [...over, ...spent.map((t) => t.id)]) {
+      if (await forgetToken(secrets, id)) forgotten.add(id);
+    }
+  }
+  if (over.size > 0 || forgotten.size > 0 || ending.length > 0) {
+    await whileHeld(hangarRoot, () => {
+      const read = readIssued(hangarRoot);
       if (read.state === "unreadable") return;
       // A token another step ended meanwhile is off the record already: GitHub confirmed it.
       if (problem === undefined) {
         for (const t of ending) if (!read.tokens.some((r) => r.id === t.id)) over.add(t.id);
       }
-      const kept = read.tokens.filter((t) => !over.has(t.id));
-      if (kept.length !== read.tokens.length) storeIssued(home.hangarRoot, kept);
+      if (over.size === 0 && forgotten.size === 0) return;
+      storeIssued(
+        hangarRoot,
+        read.tokens
+          .filter((t) => !forgotten.has(t.id))
+          .map((t) => (over.has(t.id) ? { ...t, ending: true as const, over: true as const } : t)),
+      );
     });
   }
-  if (secrets !== undefined) {
-    for (const id of [...over, ...expired.map((t) => t.id)]) await forgetToken(secrets, id);
-  }
   return {
-    ended: ending.filter((t) => over.has(t.id)).map(endedOf),
-    left: ending.filter((t) => !over.has(t.id)).map(endedOf),
+    ended: ending.filter((t) => over.has(t.id)).map((t) => endedOf(t)),
+    left: [...ending.filter((t) => !over.has(t.id)).map((t) => endedOf(t)), ...passed],
     ...said,
   };
 }
@@ -456,13 +543,15 @@ export type MintAnswer =
  * and the repository, its id and the scope come from there. When the harness's own copy
  * says anything else, nothing is minted.
  *
- * The records are read again, held, once GitHub has answered: a token whose binding ended
- * or changed meanwhile, or that cannot be recorded or written, is revoked and never reaches
+ * The token is on record, as one that is to end, before its value is stored anywhere, so a
+ * mint that stops half-way leaves nothing Home does not know of. The records are read again,
+ * held, when the lease is placed, and only that takes the mark away: a token whose binding
+ * ended or changed meanwhile, or whose lease cannot be written, is revoked and never reaches
  * the harness. The tokens it replaces are ended.
  */
 export async function mintLease(opts: MintOptions): Promise<MintAnswer> {
   const { hangarRoot, harness, harnessDir, binding, ports } = opts;
-  const right = homeRecords(hangarRoot)(harness, binding);
+  const right = homeRecords(hangarRoot).right(harness, binding);
   if (right.state !== "right") return { ok: false, why: right.why };
   const differs = copyProblem(harnessDir, binding, right.recorded);
   if (differs !== undefined) return { ok: false, why: differs };
@@ -506,50 +595,64 @@ export async function mintLease(opts: MintOptions): Promise<MintAnswer> {
     proof: proofOf(minted.token),
   };
   const lease = leaseOfIssued(issued, minted.token);
-  const kept = await keepToken(secrets, issued.id, minted.token);
-  const placed = kept
-    ? await whileHeld(hangarRoot, (): string | undefined => {
-        const again = homeRecords(hangarRoot)(harness, binding);
-        if (again.state !== "right") return again.why;
-        if (!stands(issued, again)) return "The binding changed while its access was being issued.";
-        const changed = copyProblem(harnessDir, binding, again.recorded);
-        if (changed !== undefined) return changed;
-        const read = readIssued(hangarRoot);
-        if (read.state === "unreadable") return read.reason;
-        const others = read.tokens.map((t): IssuedToken => {
-          return t.harness === harness && t.binding === binding ? { ...t, ending: true } : t;
-        });
-        if (!storeIssued(hangarRoot, [...others, issued])) {
-          return "Home's record of its GitHub tokens cannot be written.";
-        }
-        if (writeLease(harnessDir, binding, lease)) return undefined;
-        storeIssued(hangarRoot, read.tokens);
-        return "The lease could not be written under the harness.";
-      })
-    : { ok: true as const, value: "Home's secret store did not take the token." };
-  const why = placed.ok ? placed.value : placed.why;
+  const placing: IssuedToken = { ...issued, ending: true, placing: true };
+  const UNWRITTEN = "Home's record of its GitHub tokens cannot be written.";
+  const step = async (work: () => string | undefined): Promise<string | undefined> => {
+    const held = await whileHeld(hangarRoot, work);
+    return held.ok ? held.value : held.why;
+  };
+  let why = await step(() => {
+    const read = readIssued(hangarRoot);
+    if (read.state === "unreadable") return read.reason;
+    return storeIssued(hangarRoot, [...read.tokens, placing]) ? undefined : UNWRITTEN;
+  });
+  const recorded = why === undefined;
+  if (recorded && !(await keepToken(secrets, issued.id, minted.token))) {
+    why = "Home's secret store did not take the token.";
+  }
+  why ??= await step(() => {
+    const again = homeRecords(hangarRoot).right(harness, binding);
+    if (again.state !== "right") return again.why;
+    if (!stands(issued, again)) return "The binding changed while its access was being issued.";
+    const changed = copyProblem(harnessDir, binding, again.recorded);
+    if (changed !== undefined) return changed;
+    const read = readIssued(hangarRoot);
+    if (read.state === "unreadable") return read.reason;
+    if (!read.tokens.some((t) => t.id === issued.id && t.over !== true)) {
+      return "Home ended this token before it could be used.";
+    }
+    const tokens = read.tokens.map((t): IssuedToken => {
+      if (t.id === issued.id) return issued;
+      return t.harness === harness && t.binding === binding ? { ...t, ending: true } : t;
+    });
+    if (!storeIssued(hangarRoot, tokens)) return UNWRITTEN;
+    if (writeLease(harnessDir, binding, lease)) return undefined;
+    storeIssued(hangarRoot, read.tokens);
+    return "The lease could not be written under the harness.";
+  });
   if (why === undefined) {
     const replaced = await endLeases(opts, { harness, binding }, [
       { id: harness, dir: harnessDir },
     ]);
     return { ok: true, lease, left: replaced.left };
   }
-  if (await revokeInstallationToken(ports, server, minted.token)) {
-    await forgetToken(secrets, issued.id);
-    return { ok: false, why };
-  }
-  // GitHub did not confirm: the token stays on record, so Home's sweep asks again.
-  if (kept) {
-    await whileHeld(hangarRoot, () => {
+  // What GitHub or the store does not confirm stays on record, so Home's sweep asks again.
+  const over = await revokeInstallationToken(ports, server, minted.token);
+  const forgotten = over && (await forgetToken(secrets, issued.id));
+  if (recorded || !over) {
+    await step(() => {
       const read = readIssued(hangarRoot);
-      if (read.state === "read" && !read.tokens.some((t) => t.id === issued.id)) {
-        storeIssued(hangarRoot, [...read.tokens, { ...issued, ending: true }]);
-      }
+      if (read.state === "unreadable") return read.reason;
+      const rest = read.tokens.filter((t) => t.id !== issued.id);
+      const mark: IssuedToken = { ...issued, ending: true, ...(over ? { over: true } : {}) };
+      return storeIssued(hangarRoot, forgotten ? rest : [...rest, mark]) ? undefined : UNWRITTEN;
     });
   }
   return {
     ok: false,
-    why: `${why} GitHub did not confirm that the token it had just issued is over; it is valid until ${issued.expiresAt}.`,
+    why: over
+      ? why
+      : `${why} GitHub did not confirm that the token it had just issued is over; it is valid until ${issued.expiresAt}.`,
   };
 }
 
@@ -561,8 +664,10 @@ export type RefreshAnswer = {
     readonly binding: string;
     readonly why: string;
   }[];
-  /** Tokens that were to end and GitHub has not confirmed: each is valid until its `until`. */
+  /** Tokens that were to end, or were passed over: each is valid until its `until`. */
   readonly left: readonly EndedLease[];
+  /** Why Home's record of its tokens could not be read or written, when it could not. */
+  readonly problem?: string;
 };
 
 /** Whether the harness's lease file is, whole, the lease Home issued. */
@@ -592,11 +697,39 @@ async function restoreLease(
     const current = read.state === "read" ? read.tokens.find((t) => t.id === issued.id) : undefined;
     return (
       current !== undefined &&
-      stands(current, homeRecords(home.hangarRoot)(issued.harness, issued.binding)) &&
+      stands(current, homeRecords(home.hangarRoot).right(issued.harness, issued.binding)) &&
       writeLease(harness.dir, issued.binding, leaseOfIssued(issued, token))
     );
   });
   return wrote.ok && wrote.value;
+}
+
+/** At most this many names are written out in one failure. */
+const NAMED = 5;
+
+/**
+ * The installation bindings only the harness's own file holds, as one failure: Home records
+ * the bindings it issues access for, so nothing is asked of GitHub for any of these.
+ */
+function strayBindings(
+  harness: string,
+  names: readonly string[],
+  why: string | undefined,
+): RefreshAnswer["failed"] {
+  const [first, ...more] = names;
+  if (first === undefined) return [];
+  const rest = names.length - NAMED;
+  return [
+    {
+      harness,
+      binding: `${names.slice(0, NAMED).join(", ")}${rest > 0 ? ` and ${rest} more` : ""}`,
+      why:
+        why ??
+        (more.length === 0
+          ? `Home has no record of this binding for this harness. ${rebind(first)}`
+          : "Home has no record of these bindings for this harness. Bind each again: crewhaus repo bind <name> <connection>"),
+    },
+  ];
 }
 
 /**
@@ -604,7 +737,8 @@ async function restoreLease(
  * bear out are ended first. Then, for every installation binding Home recorded, the token
  * on record is kept while it stands and has over twenty minutes left, its file put back when
  * the harness's copy is gone or differs, and otherwise a new one is minted. A failed mint
- * leaves a standing token and its lease as they are.
+ * leaves a standing token and its lease as they are. Home's records are read once for each
+ * harness; a mint reads them again for itself.
  */
 export async function refreshLeases(
   opts: LeaseHome & {
@@ -618,21 +752,29 @@ export async function refreshLeases(
   let fresh = 0;
   const failed: { harness: string; binding: string; why: string }[] = [];
   const left: EndedLease[] = [];
+  let problem: string | undefined;
   for (const harness of opts.harnesses) {
     const over = await endLeases(opts, { harness: harness.id }, [harness]);
     left.push(...over.left);
+    problem ??= over.problem;
     const homes = readHomeInstallationBindings(opts.hangarRoot);
     const copies = readConnectionBindings(harness.dir);
-    const names = new Set([
-      ...(homes.state === "present" ? Object.keys(homes.bindings[harness.id] ?? {}) : []),
-      ...(copies.state === "present"
+    const names = homes.state === "present" ? Object.keys(homes.bindings[harness.id] ?? {}) : [];
+    const strays =
+      copies.state === "present"
         ? Object.entries(copies.file.bindings)
-            .filter(([, b]) => b.credentialRef?.kind === "installation")
+            .filter(
+              ([name, b]) => b.credentialRef?.kind === "installation" && !names.includes(name),
+            )
             .map(([name]) => name)
-        : []),
-    ]);
+            .sort()
+        : [];
+    failed.push(
+      ...strayBindings(harness.id, strays, homes.state === "unreadable" ? homes.reason : undefined),
+    );
+    const records = homeRecords(opts.hangarRoot);
     for (const binding of [...names].sort()) {
-      const right = homeRecords(opts.hangarRoot)(harness.id, binding);
+      const right = records.right(harness.id, binding);
       const issued = readIssued(opts.hangarRoot);
       const held =
         issued.state === "read"
@@ -664,5 +806,5 @@ export async function refreshLeases(
       } else failed.push({ harness: harness.id, binding, why: got.why });
     }
   }
-  return { minted, fresh, failed, left };
+  return { minted, fresh, failed, left, ...(problem !== undefined ? { problem } : {}) };
 }

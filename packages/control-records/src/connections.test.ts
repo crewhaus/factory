@@ -182,6 +182,23 @@ describe("the binding file", () => {
     expect(removed.ok && removed.file).toEqual({ v: 1, rev: 2, bindings: {} });
   });
 
+  test("without a rev the file is changed as it is, and taking out what is not there writes nothing", async () => {
+    const root = tempDir();
+    for (const name of ["one", "two"]) {
+      expect((await writeConnectionBindings(root, { set: name, binding: binding() })).ok).toBe(
+        true,
+      );
+    }
+    const names = () => {
+      const read = readConnectionBindings(root);
+      return read.state === "present" ? [read.file.rev, Object.keys(read.file.bindings)] : read;
+    };
+    expect((await writeConnectionBindings(root, { remove: "one" })).ok).toBe(true);
+    expect(names()).toEqual([3, ["two"]]);
+    expect((await writeConnectionBindings(root, { remove: "one" })).ok).toBe(true);
+    expect(names()).toEqual([3, ["two"]]);
+  });
+
   test("an unreadable file is never written", async () => {
     const root = tempDir();
     const file = join(root, connectionBindingsFileOf(root));
@@ -573,6 +590,54 @@ describe("several changes in one step", () => {
     expect(connectionsWouldChange(root, (held) => held.append(added))).toBe(false);
     expect(connectionsWouldChange(root, () => undefined)).toBe(false);
   });
+
+  test("the change that removes a connection removes its name, though the names cannot be read", async () => {
+    const root = tempDir();
+    const [gone, kept] = [mintId("con"), mintId("con")];
+    for (const id of [gone, kept]) {
+      const added = await line(root, { id });
+      await changeConnections(root, (held) => {
+        held.append(added);
+        held.name(id, { label: SLUG, repo: SLUG });
+      });
+    }
+    const remove = async (id: string) => {
+      const record = foldConnections(root);
+      const found = record.ok ? record.connections.find((c) => c.id === id) : undefined;
+      if (found === undefined) throw new Error("not recorded");
+      return appendConnection(
+        root,
+        connectionLineFrom(found, { event: "removed", state: "removed", at: AT }),
+      );
+    };
+    expect(await remove(gone)).toEqual({ ok: true });
+    const names = readSubjects(root);
+    expect(names.state === "present" && Object.keys(names.subjects)).toEqual([kept]);
+    writeFileSync(join(root, "connections", "subjects.json"), "{");
+    expect(await remove(kept)).toEqual({ ok: true });
+    expect(foldConnections(root)).toMatchObject({ ok: true, connections: [] });
+  });
+
+  test("ten thousand names are read back, and names past the limit are refused with the file as it was", async () => {
+    const root = tempDir();
+    const long = `${"o".repeat(39)}/${"r".repeat(99)}`;
+    const many = Array.from({ length: 10_000 }, () => mintId("con"));
+    const named = await changeConnections(root, (held) => {
+      for (const id of many) held.name(id, { label: long, repo: long, host: "github.com" });
+    });
+    expect(named).toMatchObject({ ok: true });
+    const read = readSubjects(root);
+    expect(read.state === "present" && Object.keys(read.subjects)).toHaveLength(10_000);
+    const path = join(root, "connections", "subjects.json");
+    const before = readFileSync(path, "utf8");
+    const more = await changeConnections(root, (held) => {
+      for (let i = 0; i < 30_000; i += 1) {
+        held.name(mintId("con"), { label: long, repo: long, host: "github.com" });
+      }
+    });
+    expect(more).toMatchObject({ ok: false, reason: expect.stringContaining("left as it is") });
+    expect(readFileSync(path, "utf8") === before).toBe(true);
+  }, 20_000); // Forty thousand names are made and written out.
 
   test("Home's record of a binding is put back, byte for byte, when the step beside it fails", async () => {
     const root = tempDir();

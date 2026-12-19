@@ -9,7 +9,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { isId } from "@crewhaus/control-contract";
 import { connectionsLedger, readRecordFile, withLedgerLock } from "@crewhaus/control-records";
-import type { Secrets } from "@crewhaus/secrets-manager";
+import type { HomeSecrets, Secrets } from "@crewhaus/secrets-manager";
 import {
   type CodehostLease,
   LEASE_BINDING_RE,
@@ -46,7 +46,22 @@ export type IssuedToken = {
   readonly proof: string;
   /** It is to end: replaced, or its binding did. Kept until GitHub confirms or it runs out. */
   readonly ending?: true;
+  /**
+   * Home is still storing it and writing its lease: it is `ending` until that is done, and
+   * the mint under way decides what becomes of it ({@link isPlacing}).
+   */
+  readonly placing?: true;
+  /** GitHub confirmed it is over. Kept only until its stored value is deleted. */
+  readonly over?: true;
 };
+
+/** How long a mint may take to place the token GitHub answered. */
+const PLACING_MS = 2 * 60 * 1000;
+
+/** Whether a mint under way still decides about `token`; one that stopped half-way does not. */
+export function isPlacing(token: IssuedToken, now: number): boolean {
+  return token.placing === true && Math.abs(now - Date.parse(token.issuedAt)) < PLACING_MS;
+}
 
 export type IssuedRead =
   | { readonly state: "read"; readonly tokens: readonly IssuedToken[] }
@@ -79,7 +94,7 @@ function issuedOf(raw: unknown): IssuedToken | undefined {
     typeof r["expiresAt"] === "string" &&
     !Number.isNaN(Date.parse(r["expiresAt"])) &&
     typeof r["proof"] === "string" &&
-    (r["ending"] === undefined || r["ending"] === true);
+    [r["ending"], r["placing"], r["over"]].every((mark) => mark === undefined || mark === true);
   return good ? (r as unknown as IssuedToken) : undefined;
 }
 
@@ -107,7 +122,10 @@ export function readIssued(hangarRoot: string): IssuedRead {
 
 /** Write the record whole, `0600`. The caller holds the connections' lock. */
 export function storeIssued(hangarRoot: string, tokens: readonly IssuedToken[]): boolean {
-  return writeFileSafe(hangarRoot, ISSUED_FILE, `${JSON.stringify({ v: 1, tokens }, null, 2)}\n`, {
+  const text = `${JSON.stringify({ v: 1, tokens }, null, 2)}\n`;
+  // A record larger than its reader takes would be one Home cannot read.
+  if (Buffer.byteLength(text) > ISSUED_MAX_BYTES) return false;
+  return writeFileSafe(hangarRoot, ISSUED_FILE, text, {
     overwrite: true,
     createParents: true,
     mode: 0o600,
@@ -159,12 +177,21 @@ export async function keptToken(
   }
 }
 
-/** Forget a token that has ended. */
-export async function forgetToken(secrets: Secrets, id: string): Promise<void> {
+/**
+ * Delete a token's stored value. `false` when the store may still hold it. A token is stored
+ * once, in one place, so one that was in a file is gone with the file, whatever a keychain
+ * that takes no secrets here says.
+ */
+export async function forgetToken(secrets: Secrets, id: string): Promise<boolean> {
+  const { storeOf } = secrets as Partial<HomeSecrets>;
+  const name = nameOf(id);
+  let filed = false;
   try {
-    await secrets.delete(nameOf(id));
+    filed = (await storeOf?.(name)) === "file";
+    await secrets.delete(name);
+    return true;
   } catch {
-    // It has ended: what the store still holds opens nothing.
+    return filed && (await storeOf?.(name)) !== "file";
   }
 }
 

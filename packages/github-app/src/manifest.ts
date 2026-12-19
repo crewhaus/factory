@@ -3,7 +3,11 @@
  * under Home's own address, and a webhook only when Home has a public address for GitHub.
  */
 import type { GithubAccess } from "@crewhaus/control-contract";
-import { githubApiBaseOf } from "@crewhaus/tool-codehost/credentials";
+import {
+  GITHUB_SERVER,
+  codehostServerOf,
+  githubApiBaseOf,
+} from "@crewhaus/tool-codehost/credentials";
 
 export type PermissionLevel = "read" | "write";
 export type Permissions = Readonly<Record<string, PermissionLevel>>;
@@ -40,19 +44,20 @@ export const DEFAULT_EVENTS = Object.freeze([
 /** A GitHub server's web and API bases. */
 export type GithubServer = { readonly web: string; readonly api: string };
 
-/** `https://api.github.com`, or an Enterprise Server's `https://<host>/api/v3`. */
+/** The API base of the GitHub server at `host` (`githubApiBaseOf`). */
 export function apiBaseOf(host: string): string {
   return githubApiBaseOf(host);
 }
 
 /**
  * What a hosted repository's connection is found by: `owner/name` on github.com, and its
- * server's origin before it anywhere else, so one name on two servers is two repositories.
+ * server's API origin before it anywhere else, so one name on two servers is two
+ * repositories, and one server named by either of its origins is one.
  */
 export function repositorySubject(repo: string, api?: string): string {
-  const github = new URL(githubApiBaseOf("github.com")).origin;
-  const origin = api === undefined ? github : new URL(api).origin;
-  return origin === github ? repo : `${origin}/${repo}`;
+  const server = api === undefined ? GITHUB_SERVER : codehostServerOf(api);
+  if (server === undefined) throw new Error("A GitHub server is named by a URL.");
+  return server.api === GITHUB_SERVER.api ? repo : `${server.api}/${repo}`;
 }
 
 /** The web and API bases of `host`. */

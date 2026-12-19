@@ -244,16 +244,16 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
       exitCode: receipt.state === "succeeded" ? 0 : EXIT_FOR_ERROR.unavailable,
     };
   }
+  // What GitHub or the secret store did not confirm is named before anything else.
+  const open = unfinishedLines(receipt.effects).map((line) => `  ${line}`);
   if (receipt.state !== "succeeded") {
     const problem = typeof value?.["problem"] === "string" ? `: ${value["problem"]}` : "";
     return {
-      lines: [`${label}: not done${problem}`, `  receipt ${receipt.id}`],
+      lines: [`${label}: not done${problem}`, ...open, `  receipt ${receipt.id}`],
       exitCode: EXIT_FOR_ERROR.unavailable,
     };
   }
   const next = typeof value?.["next"] === "string" ? [value["next"] as string] : [];
-  // What GitHub or the secret store did not confirm is named before anything else.
-  const open = unfinishedLines(receipt.effects).map((line) => `  ${line}`);
   return {
     lines: [`${label}: done`, ...open, ...next, `  receipt ${receipt.id}`],
     exitCode: 0,

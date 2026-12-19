@@ -359,6 +359,15 @@ export type RunRetirementResult = {
   readonly postArchiveFailures: readonly StepOutcome[];
 };
 
+/** Run one step; one that throws failed, for the reason it threw. */
+async function endingWith(step: string, run: () => Promise<StepOutcome>): Promise<StepOutcome> {
+  try {
+    return await run();
+  } catch (err) {
+    return { step, ok: false, detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /**
  * Execute the plan. Each heavy step runs in order and its outcome is recorded.
  * A step that returns `ok: false` ABORTS the retirement BEFORE the destructive
@@ -414,13 +423,21 @@ export async function runRetirement(opts: RunRetirementOptions): Promise<RunReti
   const forceUnverified = opts.forceUnverified ?? false;
 
   // End what the harness could still do, before anything is archived. A failure aborts
-  // like a failed backup, and the harness stays disabled for a person to look at.
+  // like a failed backup, and the harness stays disabled for a person to look at. Its
+  // connections are revoked whichever step failed: the earlier ones depend on the harness's
+  // own records, and ending its access does not.
   for (const name of PRE_ARCHIVE_STEPS) {
     const run = steps[name];
     if (!plan.steps.includes(name) || run === undefined) continue;
-    const outcome = record(await run());
+    const outcome = record(await endingWith(name, run));
     if (outcome.ok) continue;
     if (name === "revokeConnections" && forceUnverified) continue;
+    const revoke = plan.steps.includes("revokeConnections") ? steps.revokeConnections : undefined;
+    const revoked = outcomes.some((o) => o.step === "revokeConnections");
+    const also =
+      revoke !== undefined && !revoked
+        ? record(await endingWith("revokeConnections", revoke))
+        : undefined;
     writeLogDurably(join(plan.archiveDir, RETIREMENT_LOG_FILENAME), {
       specName: plan.specName,
       harnessDir: plan.harnessDir,
@@ -433,6 +450,8 @@ export async function runRetirement(opts: RunRetirementOptions): Promise<RunReti
     const disabled = outcomes.some((o) => o.step === "stopAndDisable" && o.ok);
     throw new RetireError(
       `${name} failed — aborting before any destructive step: ${outcome.detail}.${
+        also !== undefined && !also.ok ? ` revokeConnections ${also.detail}.` : ""
+      }${
         disabled ? " The harness stays disabled; `crewhaus daemon enable` allows starts again." : ""
       }${name === "revokeConnections" ? " Pass --force-unverified to retire anyway." : ""}`,
     );

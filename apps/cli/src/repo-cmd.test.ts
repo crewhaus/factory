@@ -5,7 +5,15 @@
  * change refuses under an agent's tool.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
@@ -14,6 +22,7 @@ import {
   appendConnection,
   connectionLineFrom,
   connectionSubjectDigest,
+  controlPaths,
   foldConnections,
   readConnectionBindings,
   readHomeInstallationBindings,
@@ -203,12 +212,60 @@ describe("crewhaus repo", () => {
         expect(refused.lines.join("\n")).toContain("a copy of a harness Home lists elsewhere");
         expect(refused.lines.join("\n")).toContain(`try: crewhaus harness add ${copy}`);
       }
+      // Only a GitHub App's binding is refused there: the copy binds, syncs and unbinds its own.
+      const notes = tmp("repo-cmd-notes-");
+      writeFileSync(join(notes, "README.md"), "# Notes\n");
+      const folder = conOf((await w.repo(["add", notes])).lines);
+      for (const argv of [
+        ["bind", "notes", folder],
+        ["sync", "notes"],
+        ["unbind", "notes"],
+      ]) {
+        const own = await w.repoIn(copy, argv, seeded.ports);
+        expect(own.lines.join("\n")).not.toContain("a copy of a harness");
+        if (argv[0] !== "sync") expect(own.exitCode).toBe(0);
+      }
       expect(readHomeInstallationBindings(w.hangarRoot)).toEqual(before);
       expect(fake.revokedTokens()).toEqual([]);
       expect(readLease(w.harness, "app").state).toBe("present");
+      // With the listed folder gone, the harness moved: Home is told where, then it goes on.
+      const away = `${w.harness}-away`;
+      dirs.push(away);
+      renameSync(w.harness, away);
+      const moved = await w.repoIn(copy, ["unbind", "app"], seeded.ports);
+      expect(moved.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
+      expect(moved.lines.join("\n")).toContain(`try: crewhaus harness relocate ${HRN} ${copy}`);
+      renameSync(away, w.harness);
       // Where Home lists it, unbinding ends the token.
       expect((await w.repoIn(w.harness, ["unbind", "app"], seeded.ports)).exitCode).toBe(0);
       expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+    } finally {
+      await fake.stop();
+      removeRoots();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("a harness that holds its own lock keeps no access: unbind ends it, and says what the folder still lists", async () => {
+    const w = world();
+    const fake = fakeGitHub();
+    try {
+      const seeded = await seedHome(fake, {
+        at: { hangarRoot: w.hangarRoot, harnessDir: w.harness, harness: HRN },
+      });
+      openHangarRegistry({ env: w.env }).upsert({ dir: w.harness });
+      await refreshLeases({ ...seeded, harnesses: [{ id: HRN, dir: w.harness }] });
+      // Nothing under the harness's control directory can be written without this lock.
+      mkdirSync(join(w.harness, controlPaths(w.harness).lockFile));
+      for (const argv of [
+        ["bind", "app", seeded.repo.con, "--scope", "read"],
+        ["unbind", "app"],
+      ]) {
+        const out = await w.repoIn(w.harness, argv, seeded.ports);
+        expect(out.exitCode).toBe(0);
+        expect(out.lines.join("\n")).toContain("the harness's own file");
+        expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+      }
+      expect(readHomeInstallationBindings(w.hangarRoot)).toMatchObject({ bindings: {} });
     } finally {
       await fake.stop();
       removeRoots();

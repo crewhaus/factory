@@ -116,6 +116,22 @@ describe("createHomeSecrets", () => {
     await expect(b.get("same")).rejects.toThrow("not found");
   });
 
+  test("a delete asks the keychain whatever it holds, and throws when it does not answer", async () => {
+    const root = tempRoot();
+    const state = { broken: false };
+    const keychain = fakeKeychain(state);
+    const secrets = await createHomeSecrets(root, { keychain: keychain.port });
+    await secrets.rotate("github-app.1.pem", { newValue: "in the keychain" });
+    // A locked keychain still holds its copy, so the secret is not called deleted.
+    state.broken = true;
+    await expect(secrets.delete("github-app.1.pem")).rejects.toThrow("keychain did not answer");
+    expect(keychain.entries.size).toBe(1);
+    state.broken = false;
+    expect(await secrets.delete("github-app.1.pem")).toBe(true);
+    expect(keychain.entries.size).toBe(0);
+    expect(await secrets.delete("github-app.1.pem")).toBe(false);
+  });
+
   for (const [what, keychain] of [
     ["no keychain", undefined],
     ["a keychain that cannot store", fakeKeychain({ broken: true }).port],
@@ -134,7 +150,10 @@ describe("createHomeSecrets", () => {
         expect(modeOf(join(dir, "github-app.7.pem"))).toBe(0o600);
       }
       expect(await secrets.get("github-app.7.pem")).toBe("pem-bytes");
-      expect(await secrets.delete("github-app.7.pem")).toBe(true);
+      // The file goes either way; a keychain that does not answer may still hold a copy.
+      const deleted = secrets.delete("github-app.7.pem");
+      if (keychain === undefined) expect(await deleted).toBe(true);
+      else await expect(deleted).rejects.toThrow("keychain did not answer");
       expect(readdirSync(dir)).toEqual([]);
     });
   }

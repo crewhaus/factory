@@ -481,9 +481,27 @@ describe("a retire that ends what the harness could still do", () => {
     const run = runRetirement({ plan, steps, dryRun: false });
     await expect(run).rejects.toThrow(RetireError);
     await expect(run).rejects.toThrow("crewhaus daemon enable");
-    expect(calls).toEqual(["stopAndDisable", "cancelQueuedRuns"]);
+    // Its connections are revoked all the same.
+    expect(calls).toEqual(["stopAndDisable", "cancelQueuedRuns", "revokeConnections"]);
     expect(existsSync(join(stateDir, "marker"))).toBe(true);
     expect(readRetirementLog(join(root, "archive"))?.archived).toBe(false);
+  });
+
+  test("a step that throws aborts too, and the connections are revoked first", async () => {
+    const { steps, calls } = stubSteps({});
+    const stopAndDisable = () => Promise.reject(new Error("the harness holds its own lock"));
+    await expect(
+      runRetirement({
+        plan: buildRetirementPlan(options()),
+        steps: { ...steps, stopAndDisable },
+        dryRun: false,
+      }),
+    ).rejects.toThrow("stopAndDisable failed");
+    expect(calls).toEqual(["revokeConnections"]);
+    expect(readRetirementLog(join(root, "archive"))?.outcomes).toMatchObject([
+      { step: "stopAndDisable", ok: false, detail: "the harness holds its own lock" },
+      { step: "revokeConnections", ok: true },
+    ]);
   });
 
   test("a failed revoker aborts, and --force-unverified lets it through", async () => {

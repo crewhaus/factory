@@ -182,25 +182,61 @@ function installationOf(raw: unknown): InstallationInfo | undefined {
   };
 }
 
-/** Every installation of the app the JWT is for (at most 100). */
+/** The rows of a list GitHub pages, 100 to a page, and how many pages of one are read. */
+const PAGE = 100;
+const PAGES = 10;
+
+/** The most rows Home reads of any one list. */
+export const LIST_LIMIT = PAGE * PAGES;
+
+/** What a list answered. `cut`: GitHub lists more than Home read. */
+export type Listed<T> = { readonly items: readonly T[]; readonly cut: boolean };
+
+/**
+ * Read a list page by page, to {@link LIST_LIMIT} rows. It is whole once a page comes short,
+ * or the rows read reach the total GitHub gives; anything else is `cut`. A row that a list
+ * changing between two pages gives twice is read once, and counts once.
+ */
+async function pagesOf<T extends { readonly id: number }>(
+  page: (query: string) => Promise<{ readonly rows: readonly unknown[]; readonly total?: number }>,
+  itemOf: (row: unknown) => T | undefined,
+): Promise<Listed<T>> {
+  const items = new Map<number, T>();
+  let read = 0;
+  for (let n = 1; n <= PAGES; n += 1) {
+    const { rows, total } = await page(`per_page=${PAGE}&page=${n}`);
+    for (const row of rows) {
+      const item = itemOf(row);
+      if (item !== undefined && items.has(item.id)) continue;
+      read += 1;
+      if (item !== undefined) items.set(item.id, item);
+    }
+    if (total !== undefined ? read >= total : rows.length < PAGE) {
+      return { items: [...items.values()], cut: false };
+    }
+    if (rows.length === 0) break;
+  }
+  return { items: [...items.values()], cut: true };
+}
+
+/** The installations of the app the JWT is for. */
 export async function listInstallations(
   ports: GithubPorts,
   server: GithubServer,
   jwt: string,
-): Promise<InstallationInfo[]> {
-  const answer = await githubRequest(ports, server.api, "/app/installations?per_page=100", {
-    auth: bearer(jwt),
-  });
-  if (answer.status < 200 || answer.status >= 300 || !Array.isArray(answer.body)) {
-    throw new GithubApiError(
-      `GitHub refused the installations list (${answer.status}).`,
-      answer.status,
-    );
-  }
-  return answer.body.flatMap((row) => {
-    const one = installationOf(row);
-    return one === undefined ? [] : [one];
-  });
+): Promise<Listed<InstallationInfo>> {
+  return pagesOf(async (query) => {
+    const answer = await githubRequest(ports, server.api, `/app/installations?${query}`, {
+      auth: bearer(jwt),
+    });
+    if (answer.status < 200 || answer.status >= 300 || !Array.isArray(answer.body)) {
+      throw new GithubApiError(
+        `GitHub refused the installations list (${answer.status}).`,
+        answer.status,
+      );
+    }
+    return { rows: answer.body };
+  }, installationOf);
 }
 
 /** One installation, or `undefined` when GitHub does not have it. */
@@ -220,34 +256,32 @@ export async function getInstallation(
 /** A repository an installation reaches. */
 export type InstalledRepository = { readonly id: number; readonly fullName: string };
 
-/** The repositories an installation token reaches (at most 10 pages of 100). */
+function repositoryOf(raw: unknown): InstalledRepository | undefined {
+  const row = (raw ?? {}) as Record<string, unknown>;
+  return typeof row["id"] === "number" && typeof row["full_name"] === "string"
+    ? { id: row["id"], fullName: row["full_name"] }
+    : undefined;
+}
+
+/** The repositories an installation token reaches. */
 export async function listInstallationRepositories(
   ports: GithubPorts,
   server: GithubServer,
   token: string,
-): Promise<InstalledRepository[]> {
-  const out: InstalledRepository[] = [];
-  for (let page = 1; page <= 10; page++) {
+): Promise<Listed<InstalledRepository>> {
+  return pagesOf(async (query) => {
     const b = expect2xx(
-      await githubRequest(
-        ports,
-        server.api,
-        `/installation/repositories?per_page=100&page=${page}`,
-        {
-          auth: bearer(token),
-        },
-      ),
+      await githubRequest(ports, server.api, `/installation/repositories?${query}`, {
+        auth: bearer(token),
+      }),
       "the repositories list",
     );
-    const rows = Array.isArray(b["repositories"]) ? b["repositories"] : [];
-    for (const row of rows as Record<string, unknown>[]) {
-      if (typeof row["id"] === "number" && typeof row["full_name"] === "string") {
-        out.push({ id: row["id"], fullName: row["full_name"] });
-      }
-    }
-    if (rows.length < 100) break;
-  }
-  return out;
+    const total = b["total_count"];
+    return {
+      rows: Array.isArray(b["repositories"]) ? b["repositories"] : [],
+      ...(typeof total === "number" ? { total } : {}),
+    };
+  }, repositoryOf);
 }
 
 /** A minted installation token. */

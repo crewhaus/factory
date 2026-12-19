@@ -477,4 +477,9 @@ export {
   INTEGRATIONS_RUNTIME,
   githubCommands,
 } from "./areas/integrations";
-export { type GithubAccessPorts, leftEffects, unfinishedLines } from "./areas/lease-effects";
+export {
+  type GithubAccessPorts,
+  leftEffects,
+  syncEffects,
+  unfinishedLines,
+} from "./areas/lease-effects";

@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
+import { controlPaths } from "@crewhaus/control-records";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { leasePathOf } from "@crewhaus/tool-codehost/credentials";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
@@ -109,6 +110,38 @@ describe("a harness bound through a GitHub App", () => {
       writeFileSync(file(), JSON.stringify({ ...lease, expiresAt: lease.issuedAt }));
       expect(await access()).toMatchObject({ leaseUntil: lease.issuedAt, why: "expired", verb });
       rmSync(file());
+    },
+    SLOW,
+  );
+
+  test(
+    "a harness that holds its own lock keeps no access: an unbind ends it, its receipt in Home's ledger",
+    async () => {
+      const token = await refresh();
+      const lock = join(h.dir, controlPaths(h.dir).lockFile);
+      mkdirSync(lock);
+      try {
+        const unbound = await home.call("DELETE", `/api/v1/harnesses/${h.id}/connections/app`, {
+          headers: { [IDEMPOTENCY_HEADER]: `github-${++keys}` },
+        });
+        expect(unbound.body["receipt"]).toMatchObject({
+          state: "succeeded",
+          target: `home/harness/${h.id}`,
+        });
+        expect(fake.revokedTokens()).toContain(token);
+        expect(JSON.stringify(unbound.body)).toContain("the harness's own file could not follow");
+        const id = (unbound.body["receipt"] as { id: string }).id;
+        const read = await home.call("GET", `/api/v1/refs/home/cmd/${id}`);
+        expect(read.status).toBe(200);
+      } finally {
+        rmSync(lock, { recursive: true });
+      }
+      const bound = await post(`/api/v1/harnesses/${h.id}/connections`, {
+        name: "app",
+        connection: seeded.repo.con,
+        scope: "propose",
+      });
+      expect(bound.body["receipt"]).toMatchObject({ state: "succeeded" });
     },
     SLOW,
   );

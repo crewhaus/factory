@@ -9,9 +9,12 @@
  *   and its git on the server the connection's credential is for, and the same base when one
  *   is given, or it is refused `connection_mismatch`. A local folder is read only.
  * - **A GitHub App's bindings** are recorded by Home too, for a harness it lists at that
- *   folder. Both records are written under one lock, so a bind or an unbind that is turned
- *   down leaves both as they were, and any token the new records do not bear out is ended in
- *   the same command.
+ *   folder. A bind that gives access needs both records to agree: they are written under one
+ *   lock, and one that is turned down leaves both as they were. Anything that takes access
+ *   away (an unbind, a bind that narrows the scope or goes to another repository) changes
+ *   Home's record and ends the token first, and nothing puts those back; the harness's own
+ *   file follows, from a fresh read, as an effect that may fail. The receipts of both are in
+ *   Home's ledger, so nothing a harness holds decides whether its access ends.
  * - **Syncing, discovery and exclusion** reach the code host or the project store through
  *   ports the head lends (`ProjectPorts`), so this package imports no collector: the head's
  *   own code calls `@crewhaus/tool-project`.
@@ -56,7 +59,12 @@ import {
   writeSubjects,
 } from "@crewhaus/control-records";
 import { deleteLease, endLeases, repositorySubject } from "@crewhaus/github-app";
-import { GITHUB_SERVER, githubApiBaseOf, serverHolds } from "@crewhaus/tool-codehost/credentials";
+import {
+  GITHUB_SERVER,
+  codehostServerOf,
+  githubApiBaseOf,
+  serverHolds,
+} from "@crewhaus/tool-codehost/credentials";
 import {
   WorkspaceConfigError,
   ensureBindingDir,
@@ -199,6 +207,14 @@ function connectionOf(hangarRoot: string, con: string): ConnectionRecord | Proje
 /** The command that repairs or drops a registry entry Home cannot read. */
 const HARNESS_REPAIR_VERB = "crewhaus harness relocate|remove";
 
+function isFolder(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Who binds `con` among every registry entry, archived included, by the harness's own file
  * or by Home's record: the binders' ids, or the first entry that cannot be read.
@@ -210,6 +226,8 @@ function registeredBinders(
   const binders: string[] = [];
   const recorded = readHomeInstallationBindings(home.hangarRoot);
   for (const entry of home.registeredDirs()) {
+    // A harness whose folder is gone cannot be unbound: its entry is repaired or dropped.
+    if (entry.dir === undefined || !isFolder(entry.dir)) return { unreadable: entry.id };
     if (
       recorded.state === "present" &&
       Object.values(recorded.bindings[entry.id] ?? {}).some((b) => b.connection === con)
@@ -217,13 +235,6 @@ function registeredBinders(
       binders.push(entry.id);
       continue;
     }
-    let isDir = false;
-    try {
-      isDir = entry.dir !== undefined && statSync(entry.dir).isDirectory();
-    } catch {
-      isDir = false;
-    }
-    if (!isDir || entry.dir === undefined) return { unreadable: entry.id };
     const read = readConnectionBindings(entry.dir);
     if (read.state === "unreadable") return { unreadable: entry.id };
     if (
@@ -237,25 +248,43 @@ function registeredBinders(
 }
 
 /**
- * Whether Home lists `head`'s harness under its id at this folder. Home's record of a
- * binding is that harness's alone: a copy of its folder carries the id, and changes nothing
- * there.
+ * Where Home lists the harness `head` names. Home's record of a binding is that harness's
+ * alone: a copy of its folder carries the id, and changes nothing there.
+ *
+ * - `here`: at this folder.
+ * - `elsewhere`: at another folder that is there, so this one is a copy.
+ * - `moved`: at a folder that is gone, so this is where the harness went.
+ * - `none`: nowhere; no entry holds the id.
  */
-function listedHere(home: ConnectionHome, head: ProjectHead): boolean {
-  return home
+type Listing = "here" | "elsewhere" | "moved" | "none";
+
+function listingOf(home: ConnectionHome, head: ProjectHead): Listing {
+  const dirs = home
     .registeredDirs()
-    .some(
-      (r) => r.id === head.harness && r.dir !== undefined && sameFolder(r.dir, head.harnessDir),
-    );
+    .filter((r) => r.id === head.harness)
+    .map((r) => r.dir);
+  if (dirs.length === 0) return "none";
+  if (dirs.some((dir) => dir !== undefined && sameFolder(dir, head.harnessDir))) return "here";
+  return dirs.some((dir) => dir !== undefined && isFolder(dir)) ? "elsewhere" : "moved";
 }
 
-/** Whether Home's record holds `name` for this harness; an unreadable record may. */
-function recordedByHome(hangarRoot: string, head: ProjectHead, name: string): boolean {
-  const read = readHomeInstallationBindings(hangarRoot);
-  return (
-    read.state === "unreadable" ||
-    (read.state === "present" && read.bindings[head.harness]?.[name] !== undefined)
-  );
+/** A change to a GitHub App's binding, refused because Home does not list the harness here. */
+function notListed(listing: Exclude<Listing, "here">, head: ProjectHead): ProjectPlan {
+  const [message, verb] = {
+    elsewhere: [
+      "This folder is a copy of a harness Home lists elsewhere, whose GitHub App repositories are not its own.",
+      `crewhaus harness add ${head.harnessDir}`,
+    ],
+    moved: [
+      "Home lists this harness at a folder that is gone. Tell Home where it is now, then run this again.",
+      `crewhaus harness relocate ${head.harness} ${head.harnessDir}`,
+    ],
+    none: [
+      "Home does not list this harness here, so no GitHub App repository is bound to it.",
+      `crewhaus harness add ${head.harnessDir}`,
+    ],
+  }[listing] as [string, string];
+  return refused("precondition_failed", "harness_unregistered", message, { verb });
 }
 
 /**
@@ -269,7 +298,7 @@ function connectionApi(
 ): string | undefined {
   if (found.provider !== "github" || found.credentialRef === undefined) return undefined;
   if (found.credentialRef.kind === "installation") {
-    return githubApiBaseOf(subject.host ?? "github.com");
+    return subject.host === undefined ? undefined : githubApiBaseOf(subject.host);
   }
   return subject.apiOrigin ?? GITHUB_SERVER.api;
 }
@@ -287,14 +316,15 @@ type HarnessWrite =
   | { readonly ok: false; readonly code: string; readonly reason: string };
 
 /**
- * Change Home's record of one binding and the harness's own file as one step: `write` runs
- * while Home's record is held, and when it is turned down that record is put back first.
+ * Give a harness access: Home's record of one binding and the harness's own file, as one
+ * step. `write` runs while Home's record is held, and when it is turned down that record is
+ * put back first. What takes access away goes through {@link takeAccess}.
  */
 async function withHomeRecord(
   hangarRoot: string,
   head: ProjectHead,
   name: string,
-  binding: HomeInstallationBinding | null,
+  binding: HomeInstallationBinding,
   write: () => Promise<HarnessWrite>,
 ): Promise<HarnessWrite> {
   let wrote: HarnessWrite | undefined;
@@ -310,6 +340,50 @@ async function withHomeRecord(
   return recorded.code === "undone" && wrote !== undefined
     ? wrote
     : { ok: false, code: "unavailable", reason: recorded.reason };
+}
+
+/**
+ * Take away access a harness has through one binding: Home's record of it goes, or becomes
+ * the narrower `next`, and every token issued for it ends. Nothing under the harness decides
+ * whether this happens, and nothing puts it back. Tokens end even when Home's record cannot
+ * be written: `ok` is false then.
+ */
+async function takeAccess(
+  home: ConnectionHome,
+  github: GithubAccessPorts | undefined,
+  head: ProjectHead,
+  name: string,
+  next: HomeInstallationBinding | null,
+): Promise<{ readonly ok: boolean; readonly effects: readonly ReceiptEffect[] }> {
+  const recorded = await writeHomeInstallationBinding(home.hangarRoot, {
+    harness: head.harness,
+    name,
+    binding: next,
+  });
+  const over = await endLeases(
+    { hangarRoot: home.hangarRoot, ...(github ?? NO_GITHUB) },
+    { harness: head.harness, binding: name, all: true },
+    [{ id: head.harness, dir: head.harnessDir }],
+  );
+  // A lease file Home has no token on record for opens nothing; it goes too.
+  deleteLease(head.harnessDir, name);
+  return {
+    ok: recorded.ok,
+    effects: [
+      ...(recorded.ok
+        ? []
+        : [{ kind: "binding", status: "failed" as const, note: recorded.reason }]),
+      ...leaseEffects(over),
+    ],
+  };
+}
+
+/** What is left in the harness's folder once Home's side is done, when its file did not follow. */
+function folderLeft(
+  wrote: { readonly ok: boolean; readonly reason?: string },
+  says: string,
+): ReceiptEffect[] {
+  return wrote.ok ? [] : [{ kind: "binding", status: "failed", note: `${says}: ${wrote.reason}` }];
 }
 
 /** A binding write that was turned down: `rejected` only when another change came first. */
@@ -365,11 +439,12 @@ export function projectCommands(ports: ProjectPorts = {}) {
             { field: "apiOrigin" },
           );
         }
-        // GitHub's own server is the default, so only another one is recorded.
+        // Either of a server's origins names it, and its API's is kept. GitHub's own server
+        // is the default, so only another one is recorded.
+        const server =
+          body.apiOrigin !== undefined ? codehostServerOf(body.apiOrigin) : GITHUB_SERVER;
         const other =
-          body.apiOrigin !== undefined && body.apiOrigin !== new URL(GITHUB_SERVER.api).origin
-            ? { apiOrigin: body.apiOrigin }
-            : {};
+          server !== undefined && server.api !== GITHUB_SERVER.api ? { apiOrigin: server.api } : {};
         subject = { label: body.repo, repo: body.repo, ...other };
       } else if (body.provider === "local") {
         if (
@@ -513,13 +588,9 @@ export function projectCommands(ports: ProjectPorts = {}) {
                 }
               : failedSettle("unavailable", wrote.reason);
           }
-          const subjects = readSubjects(home.hangarRoot);
-          if (subjects.state === "present") {
-            await writeSubjects(home.hangarRoot, { con, subject: null }, subjects.rev);
-          }
           const over = await endLeases(
             { hangarRoot: home.hangarRoot, ...(ports.github ?? NO_GITHUB) },
-            { connections: new Set([con]) },
+            { under: new Set([con]), all: true },
             home
               .registeredDirs()
               .flatMap((r) => (r.dir !== undefined ? [{ id: r.id, dir: r.dir }] : [])),
@@ -544,6 +615,9 @@ export function projectCommands(ports: ProjectPorts = {}) {
      * when one is given. A repository a GitHub App reaches is bound only to a harness Home
      * lists, at the folder it lists. Binding at another scope, or to another repository,
      * ends the token the old binding had.
+     *
+     * A bind that narrows what Home recorded is decided from Home's records alone: nothing
+     * in the harness's folder refuses it.
      */
     bind(
       home: ConnectionHome,
@@ -580,25 +654,60 @@ export function projectCommands(ports: ProjectPorts = {}) {
           field: "scope",
         });
       }
+      const listing = listingOf(home, head);
+      const homes = readHomeInstallationBindings(home.hangarRoot);
+      const recorded =
+        homes.state === "present" ? homes.bindings[head.harness]?.[body.name] : undefined;
+      const viaApp = found.credentialRef?.kind === "installation" ? found.credentialRef : undefined;
+      const narrows =
+        listing === "here" &&
+        recorded !== undefined &&
+        recorded.connection === found.id &&
+        recorded.repoId === viaApp?.repoId &&
+        recorded.scope === "propose" &&
+        body.scope === "read";
       const subjects = readSubjects(home.hangarRoot);
-      const subject = subjects.state === "present" ? subjects.subjects[found.id] : undefined;
-      if (subject === undefined) {
+      const subject =
+        (subjects.state === "present" ? subjects.subjects[found.id] : undefined) ??
+        (narrows ? { label: recorded.repo, repo: recorded.repo } : undefined);
+      if (
+        subject === undefined ||
+        // An app's repository names its server: nothing falls back to another one.
+        (viaApp !== undefined &&
+          !narrows &&
+          (subject.repo === undefined || subject.host === undefined))
+      ) {
         return refused(
           "unavailable",
           "subject_unreadable",
           "What this connection names could not be read.",
         );
       }
+      if (viaApp !== undefined && listing !== "here") return notListed(listing, head);
+      // A copy of the harness's folder holds a name for itself alone: what Home recorded
+      // under it is the listed harness's.
+      const copy = listing === "elsewhere" || listing === "moved";
+      // What ends the access this name has, when the folder is what stands in the way.
+      const endsIt = { verb: `crewhaus repo unbind ${body.name}` };
+      if (homes.state === "unreadable" && !copy)
+        return refused("unavailable", "bindings_unreadable", homes.reason, endsIt);
       let declared: ReturnType<typeof readBindings>;
       try {
         declared = readBindings(head.harnessDir);
       } catch (err) {
         if (!(err instanceof WorkspaceConfigError)) throw err;
-        return refused("unavailable", "bindings_unreadable", err.message);
+        if (!narrows)
+          return refused(
+            "unavailable",
+            "bindings_unreadable",
+            err.message,
+            recorded !== undefined && !copy ? endsIt : {},
+          );
       }
       const built = declared?.repositories.find((r) => r.name === body.name);
       const api = connectionApi(found, subject);
       if (
+        !narrows &&
         built !== undefined &&
         api !== undefined &&
         !serverHolds(api, [built.server.api, built.server.git])
@@ -610,7 +719,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
           { field: "name" },
         );
       }
-      if (built !== undefined) {
+      if (!narrows && built !== undefined) {
         if (found.provider !== "github" || built.repo !== subject.repo) {
           return refused(
             "conflict",
@@ -629,43 +738,37 @@ export function projectCommands(ports: ProjectPorts = {}) {
         }
       }
       const read = readConnectionBindings(head.harnessDir);
-      if (read.state === "unreadable")
-        return refused("unavailable", "bindings_unreadable", read.reason);
+      if (read.state === "unreadable" && !narrows)
+        return refused(
+          "unavailable",
+          "bindings_unreadable",
+          read.reason,
+          recorded !== undefined && !copy ? endsIt : {},
+        );
       const rev = read.state === "present" ? read.file.rev : 0;
       const existing = read.state === "present" ? read.file.bindings[body.name] : undefined;
-      if (existing !== undefined && existing.connection !== found.id) {
+      if (!narrows && existing !== undefined && existing.connection !== found.id) {
         return refused(
           "conflict",
           "name_taken",
           `${body.name} already binds another connection. Unbind it first.`,
-          {
-            verb: `crewhaus repo unbind ${body.name}`,
-          },
+          endsIt,
         );
       }
-      const installed =
-        found.credentialRef?.kind === "installation" && subject.repo !== undefined
-          ? { repoId: found.credentialRef.repoId, repo: subject.repo }
+      const homeBinding =
+        viaApp !== undefined
+          ? {
+              connection: found.id,
+              repoId: viaApp.repoId,
+              repo: subject.repo ?? (recorded?.repo as string),
+              scope: body.scope,
+            }
           : undefined;
-      if (found.credentialRef?.kind === "installation" && installed === undefined) {
-        return refused(
-          "unavailable",
-          "subject_unreadable",
-          "What this connection names could not be read.",
-        );
-      }
-      // Home's record takes part when this binding is a GitHub App's, or replaces one that was.
-      const listed =
-        (installed !== undefined || recordedByHome(home.hangarRoot, head, body.name)) &&
-        listedHere(home, head);
-      if (installed !== undefined && !listed) {
-        return refused(
-          "precondition_failed",
-          "harness_unregistered",
-          "Home does not list this harness here, so no GitHub App repository is bound to it.",
-          { verb: "crewhaus harness add" },
-        );
-      }
+      // What Home recorded under this name for another repository ends with this bind.
+      const moves =
+        !copy &&
+        recorded !== undefined &&
+        (recorded.connection !== found.id || recorded.repoId !== viaApp?.repoId);
       return {
         ok: true,
         effect: async (receipt) => {
@@ -688,31 +791,66 @@ export function projectCommands(ports: ProjectPorts = {}) {
             boundBy: receipt.actor,
             cmd: receipt.id,
           };
+          const ref = connectionRef(found.id);
+          if (narrows && homeBinding !== undefined) {
+            const taken = await takeAccess(home, ports.github, head, body.name, homeBinding);
+            const wrote = await writeConnectionBindings(head.harnessDir, {
+              set: body.name,
+              binding,
+            });
+            const effects: ReceiptEffect[] = [
+              { kind: "binding", ref, status: taken.ok ? "done" : "failed" },
+              ...taken.effects,
+              ...folderLeft(
+                wrote,
+                `${body.name} is bound to read, and the harness's own file still says otherwise, so no access is issued for it`,
+              ),
+            ];
+            return taken.ok
+              ? { settle: { state: "succeeded", effects }, value: { connection: found.id } }
+              : {
+                  settle: { state: "failed", outcome: outcomeOf("unavailable"), effects },
+                  value: { problem: `Home's record of ${body.name} was not narrowed.` },
+                };
+          }
+          const taken = moves
+            ? await takeAccess(home, ports.github, head, body.name, null)
+            : { ok: true, effects: [] };
           const write = () =>
             writeConnectionBindings(
               head.harnessDir,
               { set: body.name, binding },
               { expectedRev: rev },
             );
-          const wrote = listed
-            ? await withHomeRecord(
-                home.hangarRoot,
-                head,
-                body.name,
-                installed !== undefined
-                  ? { connection: found.id, ...installed, scope: body.scope }
-                  : null,
-                write,
-              )
-            : await write();
-          if (!wrote.ok) return notWritten(wrote);
-          const over = listed
-            ? await endLeases(
-                { hangarRoot: home.hangarRoot, ...(ports.github ?? NO_GITHUB) },
-                { harness: head.harness, binding: body.name },
-                [{ id: head.harness, dir: head.harnessDir }],
-              )
-            : { ended: [], left: [] };
+          const wrote: HarnessWrite = !taken.ok
+            ? {
+                ok: false,
+                code: "unavailable",
+                reason: `Home's record of ${body.name} could not be changed.`,
+              }
+            : homeBinding !== undefined
+              ? await withHomeRecord(home.hangarRoot, head, body.name, homeBinding, write)
+              : await write();
+          if (!wrote.ok) {
+            if (!moves) return notWritten(wrote);
+            // The access it had is over all the same.
+            return {
+              settle: {
+                state: "failed",
+                outcome: outcomeOf("unavailable"),
+                effects: [{ kind: "binding", ref, status: "failed" }, ...taken.effects],
+              },
+              value: { problem: wrote.reason },
+            };
+          }
+          const over =
+            homeBinding !== undefined
+              ? await endLeases(
+                  { hangarRoot: home.hangarRoot, ...(ports.github ?? NO_GITHUB) },
+                  { harness: head.harness, binding: body.name },
+                  [{ id: head.harness, dir: head.harnessDir }],
+                )
+              : { ended: [], left: [] };
           // The managed clone's directory, made now, so a run that starts later counts the
           // clone as the engine's. A folder read in place has none.
           if (found.provider !== "local") ensureBindingDir(head.harnessDir, body.name);
@@ -720,7 +858,8 @@ export function projectCommands(ports: ProjectPorts = {}) {
             settle: {
               state: "succeeded",
               effects: [
-                { kind: "binding", ref: connectionRef(found.id), status: "done" },
+                { kind: "binding", ref, status: "done" },
+                ...taken.effects,
                 ...leaseEffects(over),
               ],
             },
@@ -732,8 +871,10 @@ export function projectCommands(ports: ProjectPorts = {}) {
 
     /**
      * `connections.unbind`: the binding goes, by Home's record or the harness's own file,
-     * whichever names it; the managed clone stays. The token Home issued for it is ended. In
-     * a folder Home does not list under this id, only that folder's own files change.
+     * whichever names it; the managed clone stays. What Home recorded goes first, with every
+     * token issued for it, and the harness's file follows as an effect that may fail. A
+     * harness no entry of Home's lists any more is unbound by its id; in a copy of a listed
+     * one, a binding of Home's is not this folder's to end.
      */
     unbind(home: ConnectionHome, head: ProjectHead, name: string): ProjectPlan {
       if (!CONNECTION_BINDING_RE.test(name)) {
@@ -741,56 +882,53 @@ export function projectCommands(ports: ProjectPorts = {}) {
           field: "name",
         });
       }
-      const listed = recordedByHome(home.hangarRoot, head, name) && listedHere(home, head);
       const read = readConnectionBindings(head.harnessDir);
-      if (read.state === "unreadable" && !listed)
-        return refused("unavailable", "bindings_unreadable", read.reason);
       const binding = read.state === "present" ? read.file.bindings[name] : undefined;
-      if (binding === undefined && !listed) {
+      const homes = readHomeInstallationBindings(home.hangarRoot);
+      const recorded = homes.state === "present" ? homes.bindings[head.harness]?.[name] : undefined;
+      const listing = listingOf(home, head);
+      const copy = listing === "elsewhere" || listing === "moved";
+      // Home's record cannot be read: it may hold this name, unless this folder is not the
+      // harness's own and its file says the binding is of another kind.
+      const mayHold =
+        homes.state === "unreadable" &&
+        !(copy && binding !== undefined && binding.credentialRef?.kind !== "installation");
+      const homeSide = recorded !== undefined || mayHold;
+      if (homeSide && (listing === "elsewhere" || listing === "moved"))
+        return notListed(listing, head);
+      if (!homeSide && read.state === "unreadable")
+        return refused("unavailable", "bindings_unreadable", read.reason);
+      if (!homeSide && binding === undefined) {
         return refused("not_found", "binding_unknown", `No repository is bound as ${name}.`);
       }
-      const rev = read.state === "present" ? read.file.rev : 0;
-      const homes = readHomeInstallationBindings(home.hangarRoot);
-      const recorded =
-        listed && homes.state === "present" ? homes.bindings[head.harness]?.[name] : undefined;
       const con = recorded?.connection ?? binding?.connection;
+      const ref = con !== undefined ? { ref: connectionRef(con) } : {};
+      const value = con !== undefined ? { connection: con } : {};
       return {
         ok: true,
         effect: async () => {
-          const write = async (): Promise<HarnessWrite> =>
-            binding === undefined
-              ? { ok: true }
-              : writeConnectionBindings(head.harnessDir, { remove: name }, { expectedRev: rev });
-          const wrote = listed
-            ? await withHomeRecord(home.hangarRoot, head, name, null, write)
-            : await write();
-          if (!wrote.ok) return notWritten(wrote);
-          const over = listed
-            ? await endLeases(
-                { hangarRoot: home.hangarRoot, ...(ports.github ?? NO_GITHUB) },
-                { harness: head.harness, binding: name },
-                [{ id: head.harness, dir: head.harnessDir }],
-              )
-            : { ended: [], left: [] };
-          deleteLease(head.harnessDir, name);
-          return {
-            settle: {
-              state: "succeeded",
-              effects: [
-                {
-                  kind: "binding",
-                  ...(con !== undefined ? { ref: connectionRef(con) } : {}),
-                  status: "done",
-                },
-                // Home's side is over; the harness keeps a file nobody here can change.
-                ...(read.state === "unreadable"
-                  ? [{ kind: "binding", status: "failed" as const, note: read.reason }]
-                  : []),
-                ...leaseEffects(over),
-              ],
-            },
-            value: con !== undefined ? { connection: con } : {},
-          };
+          const taken = homeSide
+            ? await takeAccess(home, ports.github, head, name, null)
+            : { ok: true, effects: [] };
+          const wrote = await writeConnectionBindings(head.harnessDir, { remove: name });
+          if (!homeSide) {
+            if (!wrote.ok) return notWritten(wrote);
+            deleteLease(head.harnessDir, name);
+          }
+          const effects: ReceiptEffect[] = [
+            { kind: "binding", ...ref, status: taken.ok ? "done" : "failed" },
+            ...taken.effects,
+            ...folderLeft(
+              wrote,
+              `Home ended ${name}, and the harness's own file could not follow, so it may still list it`,
+            ),
+          ];
+          return taken.ok
+            ? { settle: { state: "succeeded", effects }, value }
+            : {
+                settle: { state: "failed", outcome: outcomeOf("unavailable"), effects },
+                value: { ...value, problem: `Home's record of ${name} could not be changed.` },
+              };
         },
       };
     },
@@ -1043,19 +1181,28 @@ export const REPOSITORY_BINDINGS_REVOKER: RetireRevoker = {
   },
   async revoke({ harnessDir }) {
     const read = readConnectionBindings(harnessDir);
+    if (read.state === "unreadable") {
+      // It opens nothing by itself: what a GitHub App reaches ended with Home's record.
+      return [
+        {
+          kind: "retire.repository-binding",
+          status: "skipped",
+          note: `The harness's own list of repositories stays as it is: ${read.reason}`,
+        },
+      ];
+    }
     if (read.state !== "present") return [];
     const names = Object.keys(read.file.bindings).sort();
     if (names.length === 0) return [];
-    const wrote = await writeConnectionBindings(
-      harnessDir,
-      { clear: true },
-      { expectedRev: read.file.rev },
-    );
+    const wrote = await writeConnectionBindings(harnessDir, { clear: true });
     return names.map(
       (name): ReceiptEffect => ({
         kind: "retire.repository-binding",
         status: wrote.ok ? "done" : "failed",
         observed: name,
+        ...(wrote.ok
+          ? {}
+          : { note: `The harness's own file still lists ${name}: ${wrote.reason}` }),
       }),
     );
   },
