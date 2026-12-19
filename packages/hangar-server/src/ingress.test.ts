@@ -1222,4 +1222,43 @@ describe("the inbound record is never written or stamped through a link", () => 
     expect(readFileSync(target, "utf8")).toBe("outside bytes\n");
     expect(statSync(target).mtimeMs).toBe(mtimeMs);
   });
+
+  for (const swappedFor of ["a link to it", "another file"] as const) {
+    test(`a record replaced by ${swappedFor} once it is open: 503, nothing claimed, neither file stamped`, async () => {
+      const warnings: string[] = [];
+      const s = setUp(receiver(), warnings);
+      const { target, mtimeMs } = outsideTarget();
+      const id = `replaced-${swappedFor.length}`;
+      const dir = join(s.hangarRoot, "ingress", "test");
+      mkdirSync(dir, { recursive: true });
+      const place = join(dir, `${digestOf(id)}.json`);
+      // An earlier attempt's record, moved aside while it is open.
+      writeFileSync(place, "{}\n", { mode: 0o600 });
+      const at = (T0 - 2 * DAY) / 1000;
+      utimesSync(place, at, at);
+      const recordMtimeMs = statSync(place).mtimeMs;
+      const aside = `${target}.aside`;
+      let swapped = 0;
+      ingressTestHooks.afterOpen = (path) => {
+        if (swapped > 0 || path !== place) return;
+        swapped += 1;
+        renameSync(place, aside);
+        if (swappedFor === "another file") renameSync(target, place);
+        else symlinkSync(aside, place);
+      };
+      let res: Response;
+      try {
+        res = await s.ingress.fetch(delivery('{"n":3}', id));
+      } finally {
+        ingressTestHooks.afterOpen = undefined;
+      }
+      expect(swapped).toBe(1);
+      expect(res.status).toBe(503);
+      expect(warnings.some((w) => w.includes("could not be recorded"))).toBe(true);
+      expect(s.claims()).toEqual([]);
+      expect(s.receipts()).toEqual([]);
+      expect(statSync(aside).mtimeMs).toBe(recordMtimeMs);
+      if (swappedFor === "another file") expect(statSync(place).mtimeMs).toBe(mtimeMs);
+    });
+  }
 });

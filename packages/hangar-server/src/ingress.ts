@@ -298,13 +298,15 @@ function lstatOrUndefined(path: string): Stats | undefined {
 
 /**
  * Test hooks, internal to this module (the package index does not export them): a test
- * changes the disk between two steps through them. Production never sets either.
+ * changes the disk between two steps through them. Production never sets any.
  */
 export const ingressTestHooks: {
   /** Runs once the sweep has collected its records, before it decides on any. */
   afterCollect?: () => void;
   /** Runs between the record's existence check and the stamp of its mtime. */
   beforeStamp?: (path: string) => void;
+  /** Runs once the record is open, before the check that it is still the one in place. */
+  afterOpen?: (path: string) => void;
 } = {};
 
 /** The same entry: the device and inode an earlier look saw. */
@@ -540,8 +542,9 @@ export function createIngress(deps: {
    * Make sure the delivery's inbound record is on disk: written whole (0600, exclusive),
    * or the one an earlier attempt of the same delivery left. Its mtime is set to this
    * ingress's clock, so the sweep's age rule reads the clock it was given, through a
-   * descriptor opened without following a link, and only when that descriptor is a
-   * regular file. Throws when it cannot.
+   * descriptor, and only while the record's place holds a regular file, not a link, and
+   * that same file (device and inode) is the one the descriptor has open. Throws when it
+   * cannot.
    */
   const ensureRecord = (provider: string, digest: string, text: string): void => {
     mkdirSync(deps.hangarRoot, { recursive: true, mode: 0o700 });
@@ -560,8 +563,9 @@ export function createIngress(deps: {
       }
     }
     ingressTestHooks.beforeStamp?.(path);
-    // O_NOFOLLOW is undefined on Windows, where the lstat above is the check. Windows sets
-    // a descriptor's times only when it was opened for writing; nothing is written to it.
+    // Windows has no O_NOFOLLOW: there the check after the open is the one that refuses a
+    // link. Windows also sets a descriptor's times only when it was opened for writing;
+    // nothing is written to it.
     const fd = openSync(
       path,
       process.platform === "win32"
@@ -569,7 +573,16 @@ export function createIngress(deps: {
         : constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
     );
     try {
-      if (!fstatSync(fd).isFile()) {
+      ingressTestHooks.afterOpen?.(path);
+      // Whole 64-bit inodes: a Windows one can be larger than a number holds exactly.
+      const opened = fstatSync(fd, { bigint: true });
+      const placed = lstatSync(path, { bigint: true });
+      if (
+        !opened.isFile() ||
+        !placed.isFile() ||
+        placed.dev !== opened.dev ||
+        placed.ino !== opened.ino
+      ) {
         throw new Error("the inbound record's place holds something else");
       }
       const at = deps.now() / 1000;
