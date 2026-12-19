@@ -8,9 +8,14 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadAccessSnapshot } from "@crewhaus/access-control";
-import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
+import { IDEMPOTENCY_HEADER, mintId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { foldStates } from "@crewhaus/control-records";
+import {
+  appendConnection,
+  changeConnections,
+  connectionSubjectDigest,
+  foldStates,
+} from "@crewhaus/control-records";
 import { workspaceCommandsLedger } from "@crewhaus/control-service";
 import { connectionsById } from "@crewhaus/github-app";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
@@ -414,6 +419,46 @@ describe("a Home whose own address is another one", () => {
       });
       expect(there.status).toBe(200);
       expect(there.headers.get("set-cookie")).toContain("; Secure;");
+    },
+    SLOW,
+  );
+
+  test(
+    "an app created at another address is refused there, and the person is not sent to open Home at it",
+    async () => {
+      const root = home.t.hangarRoot;
+      const con = mintId("con");
+      const line = {
+        v: 1 as const,
+        at: new Date().toISOString(),
+        id: con,
+        event: "added" as const,
+        state: "creating" as const,
+        kind: "github-app" as const,
+        provider: "github" as const,
+        owner: mintId("prn"),
+        subjectDigest: await connectionSubjectDigest(root, "github", `app:${con}`),
+        access: "read" as const,
+        issuesWrite: false,
+        webhooks: false,
+      };
+      expect((await appendConnection(root, line)).ok).toBe(true);
+      const connected = { ...line, event: "state" as const, state: "connected" as const, appId: 7 };
+      expect((await appendConnection(root, connected)).ok).toBe(true);
+      const was = "http://127.0.0.1:7777";
+      const named = await changeConnections(root, (held) =>
+        held.name(con, { label: "x", host: "github.com", slug: "x", homeOrigin: was }),
+      );
+      expect(named.ok).toBe(true);
+      const refused = await home.call("POST", `${APPS}/${con}/installations`, {
+        body: {},
+        headers: { ...key(), host: OWN, origin: `https://${OWN}` },
+      });
+      expect(refused.status).toBe(412);
+      const says = (refused.body["error"] as Record<string, unknown>)["message"];
+      expect(says).toContain(`GitHub sends people back from this app to Home at ${was}.`);
+      expect(says).toContain(`change ${was} to https://${OWN}`);
+      expect(says).not.toContain("Open Home there");
     },
     SLOW,
   );

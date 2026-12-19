@@ -63,6 +63,10 @@ function line(receipt: CommandReceipt): string {
   return `${receipt.id}  ${receipt.state.padEnd(9)}  ${receipt.kind}  ${receipt.acceptedAt}`;
 }
 
+/** Under every list of one harness's history: which changes to it are kept elsewhere. */
+const IN_HOMES =
+  "Binding or unbinding a repository is recorded in Home's own history. Each one printed its cmd_ id: crewhaus commands show <cmd_>";
+
 type CommandsOut = { readonly lines: readonly string[]; readonly exitCode: number };
 
 /**
@@ -120,17 +124,13 @@ async function commandsCommand(argv: readonly string[], deps: CommandsDeps): Pro
     }
     const page = control.commands.list({ harness: dir }, { limit });
     if (args.json) return { lines: [jsonOut(page.items)], exitCode: 0 };
-    if (page.items.length === 0)
-      return {
-        lines: [
-          "Nothing is recorded in this harness's own history yet. Binding or unbinding a repository is recorded in Home's: crewhaus commands show <cmd_>",
-        ],
-        exitCode: 0,
-      };
     return {
       lines: [
-        ...page.items.map(line),
+        ...(page.items.length === 0
+          ? ["Nothing is recorded in this harness's own history yet."]
+          : page.items.map(line)),
         ...(page.next !== undefined ? [`(the newest ${limit}; pass --limit for more)`] : []),
+        IN_HOMES,
       ],
       exitCode: 0,
     };

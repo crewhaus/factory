@@ -420,7 +420,7 @@ async function hostOf(
     const provider =
       deps.provider ??
       connectionCredential(harnessDir, binding.name, {
-        tokenEnv: bindings.tokenEnv,
+        build: bindings,
         env: deps.env ?? process.env,
         repo: binding.repo,
         purpose: "read",

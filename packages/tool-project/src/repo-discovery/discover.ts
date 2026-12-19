@@ -323,7 +323,7 @@ function issueReader(
   name: string | undefined,
   binding: ConnectionBinding | undefined,
   declared: RepositoryBinding | undefined,
-  tokenEnv: string | undefined,
+  build: BindingsFile | undefined,
   deps: HostDeps,
 ): (number: number) => Promise<IssueRead | { readonly problem: string }> {
   return async (number) => {
@@ -332,7 +332,7 @@ function issueReader(
     const provider =
       deps.provider ??
       connectionCredential(harnessDir, name ?? "", {
-        tokenEnv,
+        build,
         env: deps.env,
         repo,
         purpose: "read",
@@ -390,7 +390,8 @@ export function bindingForRepo(
       readonly name?: string;
       readonly binding?: ConnectionBinding;
       readonly declared?: RepositoryBinding;
-      readonly tokenEnv?: string;
+      /** Everything the build declares, when it declares anything. */
+      readonly build?: BindingsFile;
     }
   | undefined {
   const read = readConnectionBindings(harnessDir);
@@ -406,12 +407,11 @@ export function bindingForRepo(
   );
   if (bound === undefined && built === undefined) return undefined;
   const name = bound?.[0] ?? built?.name;
-  const tokenEnv = declared?.tokenEnv;
   return {
     ...(name !== undefined ? { name } : {}),
     ...(bound !== undefined ? { binding: bound[1] } : {}),
     ...(built !== undefined ? { declared: built } : {}),
-    ...(tokenEnv !== undefined ? { tokenEnv } : {}),
+    ...(declared !== undefined ? { build: declared } : {}),
   };
 }
 
@@ -450,7 +450,7 @@ export function issueSource(harnessDir: string, ref: string, deps: HostDeps): Ad
       found.name,
       found.binding,
       found.declared,
-      found.tokenEnv,
+      found.build,
       deps,
     )(number);
     if ("problem" in read) {
@@ -631,7 +631,7 @@ export async function discoverProject(
       parts.push(
         await collectIssues(name, numbers, {
           ...policy,
-          read: issueReader(harnessDir, repo, name, binding, built, declared?.tokenEnv, deps),
+          read: issueReader(harnessDir, repo, name, binding, built, declared, deps),
         }),
       );
     }

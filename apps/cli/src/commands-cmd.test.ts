@@ -13,6 +13,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { runCommandsCommand } from "./commands-cmd";
+
+const IN_HOMES =
+  "Binding or unbinding a repository is recorded in Home's own history. Each one printed its cmd_ id: crewhaus commands show <cmd_>";
 import { directControl } from "./daemon-cmd";
 
 let base: string;
@@ -60,16 +63,24 @@ describe("crewhaus commands", () => {
     expect(JSON.parse(shown.lines.join("\n")).kind).toBe("controls.pause");
   });
 
-  test("an empty history says where changes to a harness's repositories are", async () => {
+  test("every list of one harness says where changes to its repositories are", async () => {
     const control = directControl({ env });
     const out = await runCommandsCommand(["list", "--harness", dir], {
       env,
       control: () => control,
     });
     expect(out.exitCode).toBe(0);
-    expect(out.lines).toEqual([
-      "Nothing is recorded in this harness's own history yet. Binding or unbinding a repository is recorded in Home's: crewhaus commands show <cmd_>",
-    ]);
+    expect(out.lines).toEqual(["Nothing is recorded in this harness's own history yet.", IN_HOMES]);
+    await control.commands.submit(
+      { kind: "controls.pause", ledger: { harness: dir }, via: "cli" },
+      async () => ({ settle: { state: "succeeded" }, value: 0 }),
+    );
+    const some = await runCommandsCommand(["list", "--harness", dir], {
+      env,
+      control: () => control,
+    });
+    expect(some.lines).toHaveLength(2);
+    expect(some.lines[1]).toBe(IN_HOMES);
   });
 
   test("a missing harness, a bad id and an unknown command each say so", async () => {

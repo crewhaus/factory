@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import {
   readSubjects,
   writeSubjects,
 } from "@crewhaus/control-records";
+import { configuredOf } from "@crewhaus/github-app";
 import { createHomeSecrets } from "@crewhaus/secrets-manager";
 import {
   type GithubCommandHome,
@@ -83,6 +85,9 @@ describe("the GitHub commands, refused before a receipt", () => {
     expect(githubCommands().disconnect(h, con, con).ok).toBe(true);
     const install = await githubCommands().installStart(h, con);
     expect(!install.ok && install.refusal.reason).toBe("subject_unreadable");
+    expect(!install.ok && install.refusal.message).toContain(
+      `then connect GitHub again: crewhaus github disconnect ${con}`,
+    );
   });
 
   test("a disconnect is run again while something of the app is left, and only then is it done", async () => {
@@ -93,7 +98,7 @@ describe("the GitHub commands, refused before a receipt", () => {
         hangarRoot: h.hangarRoot,
       } as never);
     expect(seen()).toBe("unknown");
-    await h.secrets.rotate("github-app.42.pem", { newValue: "the app's key" });
+    await h.secrets.rotate(`github-app.${con}.pem`, { newValue: "the app's key" });
     let locked = true;
     const store = {
       ...h.secrets,
@@ -123,6 +128,28 @@ describe("the GitHub commands, refused before a receipt", () => {
     const over = githubCommands().disconnect(h, con, con);
     expect(!over.ok && over.refusal.message).toBe("No GitHub App has that id.");
   });
+
+  test("a key replaced after the app was disconnected is not kept, and the command fails", async () => {
+    const { h, con } = await home();
+    const asked = { target: `home/connection/${con}`, id: mintId("cmd") } as CommandReceipt;
+    const key = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs1", format: "pem" },
+    }).privateKey;
+    const replace = await githubCommands().replaceKey(h, con, key);
+    const disconnect = githubCommands().disconnect(h, con, "CrewHaus for acme");
+    if (!replace.ok || !disconnect.ok) throw new Error("refused");
+    expect((await disconnect.effect(asked)).settle.state).toBe("succeeded");
+    const late = await replace.effect(asked);
+    expect(late.settle.state).toBe("failed");
+    expect(JSON.stringify(late.value)).toContain("This app was disconnected before its key");
+    expect(await configuredOf(h.secrets, con)).toEqual({
+      pem: false,
+      webhook: false,
+      client: false,
+    });
+  }, 20_000); // It makes an RSA key, slow on a busy machine.
 
   test("a flow refused at another address names Home's other address only where Home may be opened there", async () => {
     for (const addressIsSet of [false, true]) {

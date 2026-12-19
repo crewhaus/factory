@@ -51,7 +51,12 @@ async function homeWithApp(
   ).toBe(true);
   // Built at run time from parts: nothing secret-shaped is committed.
   const hook = ["hook", "secret", String(Date.now())].join("-");
-  await storeAppSecrets(secrets, 42, { pem: "x", webhook: hook, clientId: "c", clientSecret: "s" });
+  await storeAppSecrets(secrets, con, {
+    pem: "x",
+    webhook: hook,
+    clientId: "c",
+    clientSecret: "s",
+  });
   return {
     serving: {
       hangarRoot: root,

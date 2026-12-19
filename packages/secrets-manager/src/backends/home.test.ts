@@ -153,6 +153,31 @@ describe("createHomeSecrets", () => {
     expect(await secrets.delete("github-app.1.pem")).toBe(false);
   });
 
+  test("a keychain that kept the value and then failed is known to hold it when it refuses the delete", async () => {
+    const root = tempRoot();
+    const keychain = fakeKeychain();
+    const name = "github-app.1.pem";
+    let failing = true;
+    const port: KeychainPort = {
+      get: keychain.port.get,
+      set: async (entry) => {
+        await keychain.port.set(entry);
+        if (failing && entry.name.endsWith(name)) throw new Error("it kept that, and failed");
+      },
+      delete: (entry) =>
+        failing && entry.name.endsWith(name)
+          ? Promise.reject(new Error("the keychain is locked"))
+          : keychain.port.delete(entry),
+    };
+    const secrets = await createHomeSecrets(root, { keychain: port });
+    await expect(secrets.rotate(name, { newValue: "a key" })).rejects.toThrow("write failed");
+    expect([...keychain.entries.values()]).toEqual(["a key"]);
+    await expect(secrets.delete(name)).rejects.toThrow("keychain did not answer");
+    failing = false;
+    expect(await secrets.delete(name)).toBe(true);
+    expect(keychain.entries.size).toBe(0);
+  });
+
   for (const [what, keychain] of [
     ["no keychain", undefined],
     ["a keychain that cannot store", fakeKeychain({ broken: true }).port],

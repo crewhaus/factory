@@ -1238,6 +1238,59 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
       }),
   );
 
+  /** Move `app` to the app's second repository, as a person does once the folder lost the name. */
+  const moveApp = async (w: World, scope: "read" | "propose") => {
+    rewrite(w, (b) => {
+      Reflect.deleteProperty(b, "app");
+    });
+    const { con } = w.home.extraRepos[0] as { con: string };
+    return w.change("connections.bind", bindAt(w, scope, "app", con));
+  };
+
+  slow(
+    "a name moves between two repositories of the app: the first's token ends, and the second's is issued",
+    () =>
+      on(
+        async (w) => {
+          await w.refresh();
+          const moved = await moveApp(w, "read");
+          expect(moved.receipt?.state).toBe("succeeded");
+          const there = w.home.extraRepos[0];
+          expect(w.recorded()).toMatchObject({
+            app: { connection: there?.con, repo: "acme/gears", scope: "read" },
+          });
+          expect(w.bound()).toMatchObject({ app: { connection: there?.con } });
+          expect(w.fake.revokedTokens()).toEqual([w.fake.issuedTokens()[0]?.token as string]);
+          expect(await w.refresh()).toMatchObject({ minted: 1, failed: [] });
+          const lease = readLease(w.r.harness, "app");
+          expect(lease.state === "present" && lease.lease.repo).toBe("acme/gears");
+        },
+        { extraRepos: ["acme/gears"] },
+      ),
+  );
+
+  slow(
+    "a narrowing that another change overtook leaves that change's token and its lease alone",
+    () =>
+      on(
+        async (w) => {
+          await w.refresh();
+          const late = bindAt(w, "read");
+          expect((await moveApp(w, "propose")).receipt?.state).toBe("succeeded");
+          await w.refresh();
+          const [first, second] = w.fake.issuedTokens();
+          const lease = readLease(w.r.harness, "app");
+          expect(lease.state === "present" && lease.lease.token).toBe(second?.token as string);
+          const done = await w.change("connections.bind", late);
+          expect(done.receipt?.state).toBe("rejected");
+          expect(w.fake.revokedTokens()).toEqual([first?.token as string]);
+          expect(readLease(w.r.harness, "app")).toEqual(lease);
+          expect(w.recorded()).toMatchObject({ app: { repo: "acme/gears", scope: "propose" } });
+        },
+        { scope: "propose", extraRepos: ["acme/gears"] },
+      ),
+  );
+
   slow(
     "a name that moves to another repository loses the first one's access, whatever follows",
     () =>

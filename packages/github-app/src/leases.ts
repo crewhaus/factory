@@ -163,13 +163,17 @@ type HomeRecords = {
 const rebind = (binding: string, con = "<connection>"): string =>
   `Bind it again: crewhaus repo bind ${binding} ${con}`;
 
+/** Why nothing is asked of an app's server when Home's record of it names none. */
+export const NO_HOST = "Home cannot read which GitHub server this app is on.";
+
+/** {@link NO_HOST} for the app whose connection is `con`, with the way out of it. */
+export const noHost = (con: string): string =>
+  `${NO_HOST} Disconnect the app by its id, then connect GitHub again: crewhaus github disconnect ${con}`;
+
 /**
  * Home's records, as they are now. The log and the names are read once, the first time a
  * binding Home recorded needs them: a name Home has no record of costs neither.
  */
-/** Why nothing is asked of an app's server when Home's record of it names none. */
-export const NO_HOST = "Home cannot read which GitHub server this app is on.";
-
 function homeRecords(hangarRoot: string): HomeRecords {
   const bindings = readHomeInstallationBindings(hangarRoot);
   let read: ReturnType<typeof readLog> | undefined;
@@ -228,7 +232,7 @@ function homeRecords(hangarRoot: string): HomeRecords {
     }
     // No server is guessed for an app: nothing is minted for it, and nothing it has ends.
     const host = subjectOf(app.id)?.host;
-    if (host === undefined) return unknown(NO_HOST);
+    if (host === undefined) return unknown(noHost(app.id));
     return {
       state: "right",
       recorded,
@@ -564,7 +568,7 @@ export async function mintLease(opts: MintOptions): Promise<MintAnswer> {
   const secrets = await openSecrets(opts);
   if (secrets === undefined) return { ok: false, why: "Home's secret store cannot be opened." };
   const appId = right.app.appId as number;
-  const pem = await readAppSecret(secrets, appId, "pem");
+  const pem = await readAppSecret(secrets, right.app.id, "pem");
   if (pem === undefined) return { ok: false, why: "The app's key is not in Home's secret store." };
   const now = ports.now ?? Date.now;
   const server = serverFor(opts, right.host);

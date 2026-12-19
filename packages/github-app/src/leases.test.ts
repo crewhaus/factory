@@ -25,7 +25,7 @@ import {
 import { fakeGitHub } from "service-fakes";
 import { connectionsById, disconnectApp } from "./home";
 import { readIssued } from "./issued";
-import { NO_HOST, endLeases, hasLeaseWork, leasePermissions, refreshLeases } from "./leases";
+import { endLeases, hasLeaseWork, leasePermissions, noHost, refreshLeases } from "./leases";
 import {
   HARNESS_ID,
   MINT,
@@ -588,7 +588,8 @@ describe("Home's record decides which tokens end, where and when", () => {
         const answer = await refresh(home, true);
         expect(answer).toMatchObject({ minted: 0, fresh: 0 });
         expect(answer.failed).toHaveLength(1);
-        if (what !== "the names cannot be read") expect(answer.failed[0]?.why).toBe(NO_HOST);
+        if (what !== "the names cannot be read")
+          expect(answer.failed[0]?.why).toBe(noHost(home.app.con));
         expect(answer.left).toHaveLength(1);
         expect(fake.requests()).toHaveLength(asked);
         expect(fake.revokedTokens()).toEqual([]);

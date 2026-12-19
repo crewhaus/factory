@@ -21,10 +21,8 @@ import {
   type FlowBinding,
   type GithubHome,
   type LeaseHarness,
-  NO_HOST,
   type WayBack,
   appHasRemains,
-  appSecretName,
   buildManifest,
   connectionsById,
   createAppRecord,
@@ -36,10 +34,12 @@ import {
   importAppKey,
   installUrl,
   leasedBindings,
+  noHost,
   readClient,
   readIssued,
   recordWayBack,
   refreshLeases,
+  replaceAppKey,
   serverFor,
   startFlow,
   subjectOfCon,
@@ -251,7 +251,7 @@ export function githubCommands() {
       if ("code" in app) return { ok: false, refusal: app };
       const subject = subjectOfCon(home.hangarRoot, con);
       if (app.state === "connected" && subject?.host === undefined) {
-        return refused("unavailable", "subject_unreadable", NO_HOST);
+        return refused("unavailable", "subject_unreadable", noHost(con));
       }
       if (app.state !== "connected" || subject?.slug === undefined || subject.host === undefined) {
         return refused(
@@ -410,11 +410,11 @@ export function githubCommands() {
       } catch (err) {
         return refused("invalid", "invalid_field", (err as Error).message, { field: "privateKey" });
       }
-      const appId = app.appId;
       return {
         ok: true,
         effect: async () => {
-          await home.secrets.rotate(appSecretName(appId, "pem"), { newValue: privateKey });
+          const kept = await replaceAppKey(home, con, privateKey);
+          if (!kept.ok) return failed(kept.reason);
           return { settle: { state: "succeeded", effects: [] }, value: { connection: con } };
         },
       };
@@ -522,7 +522,7 @@ export function githubCommands() {
           "No GitHub App is connected to this Home, so there is nothing to link to.",
         );
       }
-      const client = await readClient(home.secrets, app.appId);
+      const client = await readClient(home.secrets, app.id);
       if (client === undefined) {
         return refused(
           "unavailable",
@@ -532,7 +532,7 @@ export function githubCommands() {
       }
       const appId = app.id;
       const host = hostOfApp(home.hangarRoot, appId);
-      if (host === undefined) return refused("unavailable", "subject_unreadable", NO_HOST);
+      if (host === undefined) return refused("unavailable", "subject_unreadable", noHost(appId));
       const back = await wayBackOf(home, app, addressOf(home));
       if (!back.here) return elsewhere(home, back);
       return startFrom(home, appId, back.moved, (receipt) => {

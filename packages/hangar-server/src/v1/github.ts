@@ -224,7 +224,7 @@ const status: V1Handler = async (ctx) => {
   for (const app of appRecords) {
     const subject = subjectOfCon(ctx.deps.hangarRoot, app.id);
     if (app.appId !== undefined && store !== "file") {
-      store = (await secrets.storeOf(appSecretName(app.appId, "pem"))) ?? store;
+      store = (await secrets.storeOf(appSecretName(app.id, "pem"))) ?? store;
     }
     apps.push({
       connection: app.id,
@@ -236,7 +236,7 @@ const status: V1Handler = async (ctx) => {
       access: app.access ?? "read",
       issuesWrite: app.issuesWrite === true,
       updates: app.webhooks === true ? "webhooks" : "polling",
-      configured: await configuredOf(secrets, app.appId),
+      configured: await configuredOf(secrets, app.id),
       settingsUrl: settingsPageOf(app, subject) ?? null,
       installations: all
         .filter((i) => i.kind === "github-installation" && i.app === app.id)

@@ -26,12 +26,13 @@ import {
 import {
   type CredentialProvider,
   GITHUB_SERVER,
+  codehostServerOf,
   leaseCredentialProvider,
   serverHolds,
   tokenEnvProvider,
 } from "@crewhaus/tool-codehost/credentials";
 import { alternateLeadingOut, linkLeadingOut, runGit } from "@crewhaus/tool-git/run";
-import { bindingDirOf } from "./bindings";
+import { type BindingsFile, bindingDirOf } from "./bindings";
 import { type GitPort, SHA_RE, git } from "./git";
 
 /** One entry of a commit's tree. `size` is a blob's, as git lists it. */
@@ -426,6 +427,43 @@ export function bindingConnectionRemoved(
   return standing === "removed" || standing === "unknown";
 }
 
+/** What a build declares that decides where its own token may go. */
+export type BuildBindings = Pick<BindingsFile, "repositories" | "tokenEnv">;
+
+/**
+ * Whether the build's token may go to every one of `origins`: they are all the server's that
+ * one of its repositories names, or GitHub's own when it names no repository.
+ */
+function buildServerHolds(build: BuildBindings | undefined, origins: readonly string[]): boolean {
+  const repositories = build?.repositories ?? [];
+  if (repositories.length === 0) return serverHolds(GITHUB_SERVER.api, origins);
+  return (
+    origins.length > 0 &&
+    repositories.some(({ server }) =>
+      origins.every((o) => serverHolds(server.api, [o]) || serverHolds(server.git, [o])),
+    )
+  );
+}
+
+/**
+ * What a step is told where neither its connection nor the build has a credential for the
+ * server: how to add the repository again with one. The command line adds one for GitHub's
+ * own server, and Home's API one for any other.
+ */
+function noCredentialMessage(
+  binding: string,
+  repo: string,
+  connection: string | undefined,
+  origin: string | undefined,
+): string {
+  const server = origin === undefined ? undefined : codehostServerOf(origin);
+  const again =
+    server?.api === GITHUB_SERVER.api
+      ? `crewhaus repo add ${repo} --credential-env <NAME>`
+      : "POST /api/v1/connections/repositories with apiOrigin and credentialRef";
+  return `This connection has no credential for ${server?.git ?? "that server"}, and the build has none for it. Unbind ${binding}, remove ${connection ?? "its connection"}, then add the repository again with a credential: ${again}`;
+}
+
 /**
  * The credential a binding is reached with, when nobody passes a provider. The binding
  * file's credential (`credentialRef`) is used only when that binding names the same
@@ -436,12 +474,15 @@ export function bindingConnectionRemoved(
  * - An `env` credential is the variable's value, lent only to the server the connection was
  *   added for: GitHub's own (`GITHUB_SERVER`), or the binding's `apiOrigin`. The choice is
  *   made per query, by every origin the query names (`serverHolds`); a step that reaches
- *   any other server is answered with `tokenEnv` instead.
+ *   any other server is answered with the build's token instead.
  * - An `installation` credential is the binding's lease, which answers only for its own
  *   repository and server.
- * - Otherwise it is `tokenEnv`, the variable the build's bindings name; when that gives none,
- *   a propose step on a read-scoped connection is refused naming the command that binds it
- *   for proposals.
+ * - Otherwise it is the build's token, the variable `build.tokenEnv` names. That token belongs
+ *   to the servers the build's repositories name, or to GitHub's own when it names no
+ *   repository, and is lent to no other: there the answer says that this connection has no
+ *   credential, and how to add the repository again with one. When the build's gives none, a
+ *   propose step on a read-scoped connection is refused naming the command that binds it for
+ *   proposals.
  *
  * With `hangarRoot`, a binding whose connection Home's log holds as removed, or never held,
  * is refused before any variable is read. Each variable is read from `env`, the harness's
@@ -452,7 +493,8 @@ export function connectionCredential(
   harnessDir: string,
   binding: string,
   opts: {
-    readonly tokenEnv: string | undefined;
+    /** What the build declares: its repositories, and the variable that holds its token. */
+    readonly build: BuildBindings | undefined;
     readonly env: Readonly<Record<string, string | undefined>>;
     /** The repository the step reaches, `owner/name`. */
     readonly repo: string;
@@ -465,14 +507,25 @@ export function connectionCredential(
   const bound = read.state === "present" ? read.file.bindings[binding] : undefined;
   const ref = bound !== undefined && bound.repo === opts.repo ? bound.credentialRef : undefined;
   const envName = ref?.kind === "env" ? ref.name : undefined;
+  const tokenEnv = opts.build?.tokenEnv;
   if (bindingConnectionRemoved(harnessDir, binding, opts.hangarRoot)) {
     const message = removedConnectionMessage(binding);
     return {
       provider: async () => ({ ok: false, code: "credential_unavailable", message }),
-      credentialEnv: envName ?? opts.tokenEnv,
+      credentialEnv: envName ?? tokenEnv,
     };
   }
-  const fallback = tokenEnvProvider({ tokenEnv: opts.tokenEnv, env: opts.env });
+  // The one way to the build's token, so no branch below lends it to a server it is not for.
+  const ofBuild = tokenEnvProvider({ tokenEnv, env: opts.env });
+  const fallback: CredentialProvider = async (query) =>
+    buildServerHolds(opts.build, query.origins)
+      ? ofBuild(query)
+      : {
+          ok: false,
+          code: "credential_unavailable",
+          why: "other_server",
+          message: noCredentialMessage(binding, opts.repo, bound?.connection, query.origins[0]),
+        };
   const allowed = ref !== undefined && (opts.purpose === "read" || bound?.scope === "propose");
   if (ref !== undefined && bound !== undefined && !allowed) {
     // Bound for reading only: a proposal goes out only with the build's own credential.
@@ -486,13 +539,13 @@ export function connectionCredential(
           message: `The repository bound as ${binding} is bound for reading only, so nothing is proposed to it with its connection. A person binds it for proposals: crewhaus repo bind ${binding} ${bound.connection} --scope propose`,
         };
       },
-      credentialEnv: envName ?? opts.tokenEnv,
+      credentialEnv: envName ?? tokenEnv,
     };
   }
   if (ref?.kind === "installation") {
     return {
       provider: leaseCredentialProvider({ harnessDir, binding }),
-      credentialEnv: opts.tokenEnv,
+      credentialEnv: tokenEnv,
     };
   }
   if (envName !== undefined) {
@@ -505,5 +558,5 @@ export function connectionCredential(
       credentialEnv: envName,
     };
   }
-  return { provider: fallback, credentialEnv: opts.tokenEnv };
+  return { provider: fallback, credentialEnv: tokenEnv };
 }

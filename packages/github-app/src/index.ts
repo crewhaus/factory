@@ -62,6 +62,7 @@ export {
   recordApp,
   recordWaiting,
   recordWayBack,
+  replaceAppKey,
   seeApp,
   secretsLeftWords,
   settingsPageOf,
@@ -91,6 +92,7 @@ export {
   leasePermissions,
   leasedBindings,
   mintLease,
+  noHost,
   refreshLeases,
   writeLease,
 } from "./leases";

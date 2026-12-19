@@ -496,6 +496,48 @@ describe("a binding the build does not declare", () => {
   );
 });
 
+describe("a binding on a server it has no credential for", () => {
+  test(
+    "never gets the build's token from another server, in a sync or an issue read, and does from its own",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      await bound(b, { credentialRef: undefined });
+      const n = await seedIssue(b, "Dates parse wrong", "Steps: import a CSV.");
+      const build = (server: { api: string; git: string }) =>
+        writeBindings(b.dir, {
+          v: 1,
+          repositories: [b.binding({ name: "theirs", repo: "acme/theirs", server })],
+          tokenEnv: TOKEN_VARIABLE,
+        });
+      const deps = { env: b.env, allowPrivateTarget: true as const };
+      const sync = () =>
+        syncBinding(b.dir, "app", {
+          ...deps,
+          actor: { by: "sys:home", via: "home", role: "system" },
+        });
+      build(GITHUB_SERVER);
+      const before = b.fake.requests().length;
+      const says = `no credential for ${b.fake.url}`;
+      const refused = await sync();
+      expect(refused).toMatchObject({ ok: false, code: "credential_unavailable" });
+      expect(refused.ok === false && refused.message).toContain(says);
+      expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
+        ok: false,
+        reason: "issue_unreadable",
+        message: expect.stringContaining(says),
+      });
+      expect(b.fake.requests()).toHaveLength(before);
+      build({ api: b.fake.url, git: b.fake.url });
+      expect(await sync()).toMatchObject({ ok: true });
+      expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
+        title: "Dates parse wrong",
+      });
+    },
+    SLOW,
+  );
+});
+
 describe("GitHub's own origins", () => {
   test("are the spec's repositories defaults", () => {
     const spec = readFileSync(

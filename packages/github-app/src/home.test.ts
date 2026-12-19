@@ -1,5 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
@@ -25,6 +34,7 @@ import {
   recordApp,
   recordWaiting,
   recordWayBack,
+  replaceAppKey,
   seeApp,
   settingsPageOf,
   settleConversions,
@@ -35,10 +45,10 @@ import {
   wayBackOf,
   whatIsNew,
 } from "./home";
-import { NO_HOST, refreshLeases } from "./leases";
+import { noHost, refreshLeases } from "./leases";
 import { PRESETS, buildManifest } from "./manifest";
 import { appHasRemains, unclearedApps } from "./remains";
-import { configuredOf, storeAppSecrets } from "./secrets";
+import { configuredOf, readAppSecret, storeAppSecrets } from "./secrets";
 import {
   HARNESS_ID,
   OWNER,
@@ -48,6 +58,7 @@ import {
   removeRoots,
   seedHome,
   timeOf,
+  twoServers,
 } from "./test-helpers";
 
 afterAll(removeRoots);
@@ -91,8 +102,8 @@ describe("Home's side of its GitHub App", () => {
           { login: "widgets-inc", type: "Organization" },
         );
         const app = await convertManifest(home.ports, home.ports.serverFor("github.com"), code);
-        await storeConverted(home, app);
-        expect(await configuredOf(home.secrets, app.id)).toEqual({
+        await storeConverted(home, made.con, app);
+        expect(await configuredOf(home.secrets, made.con)).toEqual({
           pem: true,
           webhook: true,
           client: true,
@@ -177,7 +188,7 @@ describe("Home's side of its GitHub App", () => {
         const byId = connectionsById(home.hangarRoot);
         const records = typeof byId === "string" ? [] : [...byId.values()];
         expect(records.every((c) => c.state === "removed")).toBe(true);
-        expect(await configuredOf(home.secrets, seeded.app.appId)).toEqual({
+        expect(await configuredOf(home.secrets, seeded.app.con)).toEqual({
           pem: false,
           webhook: false,
           client: false,
@@ -364,12 +375,12 @@ describe("Home's records follow GitHub, once", () => {
     "what a disconnect left is ended by running it again, and its secrets by the sweep too",
     () =>
       on(async (home, fake) => {
-        const { con, appId } = home.app;
+        const { con } = home.app;
         const left = () => unclearedApps(home.hangarRoot, records(home)).map((app) => app.id);
         for (const finish of ["again", "sweep"] as const) {
           if (finish === "sweep") rmSync(file(home, "github-cleared.json"));
           else await refresh(home);
-          await storeAppSecrets(home.secrets, appId, {
+          await storeAppSecrets(home.secrets, con, {
             pem: "p",
             webhook: "w",
             clientId: "c",
@@ -406,7 +417,7 @@ describe("Home's records follow GitHub, once", () => {
             expect(left()).toEqual([con]);
             expect(await clearRemovedApps(home)).toEqual([]);
           }
-          expect(await configuredOf(home.secrets, appId)).toEqual(NONE);
+          expect(await configuredOf(home.secrets, con)).toEqual(NONE);
           expect(left()).toEqual([]);
         }
         // Nothing is left: there is no app to disconnect, and no secret to ask the store about.
@@ -427,11 +438,73 @@ describe("Home's records follow GitHub, once", () => {
       const { home } = interrupting(seeded, {
         match: REVOKE,
         after: async () => {
-          during.push(await configuredOf(seeded.secrets, seeded.app.appId));
+          during.push(await configuredOf(seeded.secrets, seeded.app.con));
         },
       });
       await disconnectApp(home, home.app.con, folders(home));
       expect(during).toEqual([NONE]);
+    }),
+  );
+
+  slow("a token GitHub would not end is ended when the disconnect is run again", () =>
+    on(async (seeded, fake) => {
+      await refresh(seeded);
+      const { con } = seeded.app;
+      const { home, stop } = interrupting(seeded, {
+        match: REVOKE,
+        answer: () => new Response(null, { status: 500 }),
+      });
+      const first = await disconnectApp(home, con, folders(home));
+      expect(first.leases.left.map((t) => t.binding)).toEqual(["app"]);
+      // Its secrets and its records are gone; the token alone is left.
+      expect(first.secretsLeft).toBeUndefined();
+      expect(unclearedApps(home.hangarRoot, records(home))).toEqual([]);
+      expect(appHasRemains(home.hangarRoot, records(home), con)).toBe(true);
+      expect(fake.revokedTokens()).toEqual([]);
+      stop();
+      const again = await disconnectApp(home, con, folders(home));
+      expect(again).toMatchObject({ ok: true, leases: { left: [] } });
+      expect(again.leases.ended.map((t) => t.binding)).toEqual(["app"]);
+      expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+      expect(appHasRemains(home.hangarRoot, records(home), con)).toBe(false);
+    }),
+  );
+
+  slow("a key that arrives for an app that was disconnected is not kept", () =>
+    on(async (home) => {
+      const { con } = home.app;
+      const pem = () => configuredOf(home.secrets, con).then((has) => has.pem);
+      expect(await replaceAppKey(home, con, "a new key")).toEqual({ ok: true });
+      expect(await readAppSecret(home.secrets, con, "pem")).toBe("a new key");
+      await disconnectApp(home, con, folders(home));
+      expect(await replaceAppKey(home, con, "a late key")).toEqual({
+        ok: false,
+        reason:
+          "This app was disconnected before its key was replaced, so Home keeps no key for it.",
+      });
+      expect(await pem()).toBe(false);
+      expect(appHasRemains(home.hangarRoot, records(home), con)).toBe(false);
+      // Where the store does not let it go, the app has something left, and the sweep ends it.
+      const locked = {
+        ...home.secrets,
+        delete: () => Promise.reject(new Error("the store is locked")),
+      };
+      const kept = await replaceAppKey({ ...home, secrets: locked }, con, "a late key");
+      expect(!kept.ok && kept.reason).toContain("Home's secret store did not delete the app's key");
+      expect(await pem()).toBe(true);
+      expect(appHasRemains(home.hangarRoot, records(home), con)).toBe(true);
+      expect(await clearRemovedApps(home)).toEqual([]);
+      expect(await pem()).toBe(false);
+      // So it is where the records cannot say whether the app is gone.
+      const log = file(home, "000001.jsonl");
+      renameSync(log, `${log}.aside`);
+      mkdirSync(log);
+      const unsaid = await replaceAppKey(home, con, "a late key");
+      rmSync(log, { recursive: true });
+      renameSync(`${log}.aside`, log);
+      expect(!unsaid.ok && unsaid.reason).toContain("could not read whether the app is still");
+      expect(await clearRemovedApps(home)).toEqual([]);
+      expect(await pem()).toBe(false);
     }),
   );
 
@@ -460,7 +533,7 @@ describe("Home's records follow GitHub, once", () => {
       now: Date.now,
     });
     if (taken === undefined) throw new Error("not taken");
-    await storeAppSecrets(home.secrets, id, {
+    await storeAppSecrets(home.secrets, made.con, {
       pem: "p",
       webhook: "w",
       clientId: "c",
@@ -475,12 +548,12 @@ describe("Home's records follow GitHub, once", () => {
   slow("disconnecting an app whose conversion did not finish deletes the secrets it stored", () =>
     on(async (home) => {
       const con = await halfConverted(home, 4242);
-      expect(await configuredOf(home.secrets, 4242)).toMatchObject({ pem: true });
+      expect(await configuredOf(home.secrets, con)).toMatchObject({ pem: true });
       expect((await disconnectApp(home, con, [])).ok).toBe(true);
-      expect(await configuredOf(home.secrets, 4242)).toEqual(NONE);
+      expect(await configuredOf(home.secrets, con)).toEqual(NONE);
       expect(flows(home)).toEqual([]);
       // Another app's secrets are its own.
-      expect(await configuredOf(home.secrets, home.app.appId)).toMatchObject({ pem: true });
+      expect(await configuredOf(home.secrets, home.app.con)).toMatchObject({ pem: true });
     }),
   );
 
@@ -502,8 +575,8 @@ describe("Home's records follow GitHub, once", () => {
         );
         expect(await settleConversions(home)).toEqual([]);
         expect(records(home).get(live)).toMatchObject({ state: "connected", appId: 5151 });
-        expect(await configuredOf(home.secrets, 5151)).toMatchObject({ pem: true });
-        expect(await configuredOf(home.secrets, 6161)).toEqual(NONE);
+        expect(await configuredOf(home.secrets, live)).toMatchObject({ pem: true });
+        expect(await configuredOf(home.secrets, gone)).toEqual(NONE);
         expect(flows(home)).toEqual([]);
       }),
   );
@@ -790,10 +863,59 @@ describe("Home's records follow GitHub, once", () => {
     on(async (home, fake) => {
       writeFileSync(file(home, "subjects.json"), "{");
       const before = fake.requests().length;
-      expect(await syncApp(home, home.app.con)).toMatchObject({ problem: NO_HOST });
+      expect(await syncApp(home, home.app.con)).toMatchObject({
+        problem: noHost(home.app.con),
+      });
       expect(fake.requests()).toHaveLength(before);
     }),
   );
+});
+
+describe("apps on two GitHub servers that gave out the same numbers", () => {
+  test("each works with its own secrets, and disconnecting one leaves the other working", async () => {
+    const fakes = [fakeGitHub(), fakeGitHub()] as const;
+    try {
+      const { home, harnessDir, one, two } = await twoServers(fakes);
+      expect(one.appId).toBe(two.appId);
+      expect(one.repoCon).not.toBe(two.repoCon);
+      const harnesses = [{ id: HARNESS_ID, dir: harnessDir }];
+      const refresh = () => refreshLeases({ ...home, harnesses, force: true });
+      const tokens = () => fakes.map((f) => f.issuedTokens().length);
+      const before = tokens();
+      expect(await refresh()).toMatchObject({ minted: 2, failed: [] });
+      expect(tokens()).toEqual(before.map((n) => n + 1));
+      const secretsOf = (con: string) =>
+        Promise.all(
+          (["pem", "webhook", "client"] as const).map((k) => readAppSecret(home.secrets, con, k)),
+        );
+      const [first, second] = [await secretsOf(one.con), await secretsOf(two.con)];
+      expect(new Set([...first, ...second]).size).toBe(6);
+
+      // A key GitHub does not know stops the app it was given to, and no other.
+      const key = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs1", format: "pem" },
+      }).privateKey;
+      expect(await replaceAppKey(home, one.con, key)).toEqual({ ok: true });
+      expect(await secretsOf(two.con)).toEqual(second);
+      expect((await syncApp(home, one.con)).problem).toBeDefined();
+      expect((await syncApp(home, two.con)).problem).toBeUndefined();
+      expect(await replaceAppKey(home, one.con, first[0] as string)).toEqual({ ok: true });
+      expect((await syncApp(home, one.con)).problem).toBeUndefined();
+
+      const done = await disconnectApp(home, one.con, harnesses);
+      expect(done).toMatchObject({ ok: true, leases: { left: [] } });
+      expect(await secretsOf(one.con)).toEqual([undefined, undefined, undefined]);
+      expect(await secretsOf(two.con)).toEqual(second);
+      expect(await clearRemovedApps(home)).toEqual([]);
+      // The harness still names the removed one, and only that is refused a token.
+      expect(await refresh()).toMatchObject({ minted: 1, failed: [{ binding: one.binding }] });
+      expect((await syncApp(home, two.con)).problem).toBeUndefined();
+    } finally {
+      for (const fake of fakes) await fake.stop();
+    }
+  }, 60_000); // Two apps are made, and a key more; each is an RSA key, slow on a busy machine.
 });
 
 describe("where GitHub sends people back to from an app", () => {
@@ -821,7 +943,7 @@ describe("where GitHub sends people back to from an app", () => {
       });
       const code = fake.submitManifest(manifest, { login: "acme" });
       const app = await convertManifest(home.ports, home.ports.serverFor("github.com"), code);
-      await storeConverted(home, app);
+      await storeConverted(home, made.con, app);
       expect(
         await completeConversion(home, made.con, {
           id: app.id,

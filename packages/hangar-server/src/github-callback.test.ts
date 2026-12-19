@@ -8,7 +8,7 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type ReceiptEffect, mintId } from "@crewhaus/control-contract";
+import { type ReceiptEffect, mintId, parseLinkSubject } from "@crewhaus/control-contract";
 import * as records from "@crewhaus/control-records";
 import {
   appendConnection,
@@ -29,6 +29,7 @@ import {
   convertManifest,
   createAppRecord,
   flowCookieName,
+  noHost,
   noteFlow,
   pendingConversions,
   readClient,
@@ -50,6 +51,7 @@ import {
   removeRoots,
   seedHome,
   timeOf,
+  twoServers,
 } from "../../github-app/src/test-helpers";
 import {
   type GithubServing,
@@ -158,7 +160,7 @@ async function userFlow(fake: FakeGitHub, home: TestHome, principal: string) {
     host: HOST,
     connection: home.app.con,
   });
-  const client = await readClient(home.secrets, home.app.appId);
+  const client = await readClient(home.secrets, home.app.con);
   const code = fake.authorizeUser(client?.clientId ?? "", { id: 9001, login: "someone" });
   return { ...flow, code };
 }
@@ -179,13 +181,44 @@ describe("a person linking their GitHub account", () => {
         }),
       );
       expect(answer?.status).toBe(502);
-      expect(await answer?.text()).toContain(NO_HOST);
+      expect(await answer?.text()).toContain(noHost(home.app.con));
       expect(userCalls(fake)).toEqual([]);
       expect(linked).toEqual([]);
     } finally {
       await fake.stop();
     }
   }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("on two servers that number apps and people alike, each is signed in to and linked as its own", async () => {
+    const fakes = [fakeGitHub(), fakeGitHub()] as const;
+    try {
+      const { home, one, two } = await twoServers(fakes);
+      const links: Linked[] = [];
+      for (const app of [one, two]) {
+        const principal = mintId("prn");
+        const flow = startFlow(home.hangarRoot, {
+          purpose: "user",
+          principal,
+          host: HOST,
+          connection: app.con,
+        });
+        const { clientId } = app.fake.apps()[0] as { clientId: string };
+        const code = app.fake.authorizeUser(clientId, { id: 9001, login: "someone" });
+        const answer = await githubCallback(back("user", { state: flow.state, code }, flow), {
+          ...servingOf(home as unknown as TestHome, async (p, subject) => {
+            links.push({ principal: p, subject });
+            return { ok: true };
+          }),
+        });
+        expect(answer?.status).toBe(200);
+        expect(app.fake.revokedUserTokens()).toHaveLength(1);
+        expect(links.at(-1)).toEqual({ principal, subject: `github:${app.host}:9001` });
+        expect(parseLinkSubject(links.at(-1)?.subject)).toBe("github");
+      }
+    } finally {
+      for (const fake of fakes) await fake.stop();
+    }
+  }, 60_000); // Two apps are made, each with an RSA key, slow on a busy machine.
 
   test("without the starting browser's cookie, or with another flow's, nothing is traded, linked or kept", async () => {
     const fake = fakeGitHub();
@@ -353,7 +386,7 @@ describe("registering the app", () => {
         state: "succeeded",
       });
       expect(recordedUnder(home)).toContain(receipt?.["id"] as string);
-      expect(await configuredOf(home.secrets, app?.appId as number)).toMatchObject({ pem: true });
+      expect(await configuredOf(home.secrets, created.con)).toMatchObject({ pem: true });
       const replay = await githubCallback(
         back("manifest", { state: flow.state, code }, flow),
         serving,
@@ -428,8 +461,8 @@ describe("registering the app", () => {
       expect(second?.status).toBe(502);
       expect(await second?.text()).toContain("<h1>Home could not store the app's key</h1>");
       expect(recordOf(home, unkept.con)?.state).toBe("removed");
-      const made = fake.apps().slice(apps)[0]?.id as number;
-      expect(await configuredOf(home.secrets, made)).toMatchObject({ pem: false });
+      expect(fake.apps()).toHaveLength(apps + 1);
+      expect(await configuredOf(home.secrets, unkept.con)).toMatchObject({ pem: false });
       expect(pendingConversions(home.hangarRoot)).toEqual([]);
       expect(readdirSync(join(home.hangarRoot, "connections", "flows"))).toEqual([]);
       expect(receiptsOf(home).map((r) => [r["kind"], r["state"]])).toEqual([
@@ -453,7 +486,9 @@ describe("registering the app", () => {
         servingOf(home, undefined),
       );
       expect(answer?.status).toBe(502);
-      expect(await answer?.text()).toContain(`${NO_HOST} Delete the app on GitHub.`);
+      expect(await answer?.text()).toContain(
+        `${NO_HOST} Delete the app on GitHub, then open Home and start again.`,
+      );
       expect(fake.requests()).toHaveLength(before);
       expect(recordOf(home, con)?.state).toBe("removed");
     } finally {
@@ -485,11 +520,10 @@ describe("registering the app", () => {
       expect(await answer?.text()).toContain(
         "Home's secret store did not delete the app's key. Delete the app on GitHub",
       );
-      const made = fake.apps().at(-1)?.id as number;
-      expect(await configuredOf(home.secrets, made)).toMatchObject({ pem: true });
+      expect(await configuredOf(home.secrets, con)).toMatchObject({ pem: true });
       expect(recordOf(home, con)?.state).toBe("removed");
       expect(await sweep(servingOf(home, undefined))).toEqual([]);
-      expect(await configuredOf(home.secrets, made)).toMatchObject({ pem: false });
+      expect(await configuredOf(home.secrets, con)).toMatchObject({ pem: false });
       expect(pendingConversions(home.hangarRoot)).toEqual([]);
     } finally {
       await fake.stop();
@@ -538,8 +572,7 @@ describe("registering the app", () => {
       const page = (await answer?.text()) ?? "";
       expect(page).toContain("<h1>Home could not store the app's key</h1>");
       expect(page).toContain("Delete the app on GitHub, then open Home and start again.");
-      const made = fake.apps().at(-1)?.id as number;
-      expect(await configuredOf(home.secrets, made)).toEqual({
+      expect(await configuredOf(home.secrets, con)).toEqual({
         pem: false,
         webhook: false,
         client: false,
@@ -802,7 +835,7 @@ describe("the installations sweep", () => {
         { login: "acme" },
       );
       const app = await convertManifest(home.ports, home.ports.serverFor("github.com"), code);
-      await storeConverted(githubHome, app);
+      await storeConverted(githubHome, created.con, app);
       noteFlow(home.hangarRoot, taken.digest, {
         ...taken.flow,
         converted: {
@@ -919,7 +952,7 @@ describe("the installations sweep", () => {
         },
       };
       expect(await sweep(serving)).toEqual([]);
-      expect(await configuredOf(home.secrets, home.app.appId)).toEqual({
+      expect(await configuredOf(home.secrets, home.app.con)).toEqual({
         pem: false,
         webhook: false,
         client: false,

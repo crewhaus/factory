@@ -5,12 +5,14 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mintId } from "@crewhaus/control-contract";
+import { CONNECTION_KINDS, mintId } from "@crewhaus/control-contract";
 import {
   type ConnectionBinding,
   type ConnectionLine,
+  type ConnectionRecord,
   appendConnection,
   connectionSubjectDigest,
+  foldConnections,
   readConnectionBindings,
   writeConnectionBindings,
   writeHomeInstallationBinding,
@@ -19,6 +21,7 @@ import {
 import { type HomeSecrets, createHomeSecrets } from "@crewhaus/secrets-manager";
 import type { FakeGitHub } from "service-fakes";
 import { type GithubPorts, convertManifest } from "./api";
+import { completeConversion, createAppRecord, storeConverted, syncApp } from "./home";
 import { type GithubServer, PRESETS } from "./manifest";
 import { storeAppSecrets } from "./secrets";
 
@@ -128,6 +131,100 @@ export async function rebindAt(home: TestHome, scope: "read" | "propose"): Promi
   );
 }
 
+/** An app of one GitHub server, as {@link twoServers} connects it. */
+export type AppOnServer = {
+  readonly fake: FakeGitHub;
+  readonly host: string;
+  readonly con: string;
+  readonly appId: number;
+  /** Its repository's connection, and the name one harness binds it under. */
+  readonly repoCon: string;
+  readonly binding: string;
+};
+
+/**
+ * One Home with an app on each of two GitHub servers, through the calls Home makes. Each fake
+ * counts from the same number, so the two servers give their apps, installations and
+ * repositories the same ones. One harness binds each app's `acme/widgets`.
+ */
+export async function twoServers(fakes: readonly [FakeGitHub, FakeGitHub]) {
+  const hangarRoot = tempRoot("github-two-home-");
+  const harnessDir = tempRoot("github-two-harness-");
+  const hosts = ["one.example.com", "two.example.com"] as const;
+  const at = (fake: FakeGitHub): GithubServer => ({ web: fake.url, api: fake.url });
+  const home = {
+    hangarRoot,
+    secrets: await createHomeSecrets(hangarRoot),
+    ports: {
+      allowLoopback: true,
+      serverFor: (host: string) => at(host === hosts[0] ? fakes[0] : fakes[1]),
+    },
+  };
+  const connect = async (fake: FakeGitHub, host: string, binding: string): Promise<AppOnServer> => {
+    const made = await createAppRecord(home, {
+      owner: OWNER,
+      host,
+      access: "read",
+      issuesWrite: false,
+      webhooks: true,
+      homeOrigin: "http://127.0.0.1:7777",
+    });
+    if (!made.ok) throw new Error(made.reason);
+    const code = fake.submitManifest(
+      { name: made.name, default_permissions: PRESETS.read },
+      { login: "acme" },
+    );
+    const app = await convertManifest(home.ports, at(fake), code);
+    await storeConverted(home, made.con, app);
+    const done = await completeConversion(home, made.con, { id: app.id, slug: app.slug });
+    if (!done.ok) throw new Error(done.reason);
+    fake.install(app.id, { account: "acme", repos: ["acme/widgets"] });
+    const synced = await syncApp(home, made.con);
+    if (synced.problem !== undefined) throw new Error(synced.problem);
+    const repo = repositoryUnder(hangarRoot, made.con);
+    const { repoId, credentialRef } = repo;
+    if (repoId === undefined || credentialRef === undefined) throw new Error("no installation");
+    const fullName = "acme/widgets";
+    await writeHomeInstallationBinding(hangarRoot, {
+      harness: HARNESS_ID,
+      name: binding,
+      binding: { connection: repo.id, repoId, repo: fullName, scope: "read" },
+    });
+    const read = readConnectionBindings(harnessDir);
+    await writeConnectionBindings(
+      harnessDir,
+      {
+        set: binding,
+        binding: {
+          connection: repo.id,
+          kind: "repository",
+          provider: "github",
+          scope: "read",
+          repo: fullName,
+          credentialRef,
+          boundAt: AT,
+          boundBy: OWNER,
+        },
+      },
+      { expectedRev: read.state === "present" ? read.file.rev : 0 },
+    );
+    return { fake, host, con: made.con, appId: app.id, repoCon: repo.id, binding };
+  };
+  const one = await connect(fakes[0], hosts[0], "first");
+  const two = await connect(fakes[1], hosts[1], "second");
+  return { home, harnessDir, one, two };
+}
+
+/** The one repository recorded under an app's installation. */
+function repositoryUnder(hangarRoot: string, app: string): ConnectionRecord {
+  const fold = foldConnections(hangarRoot, { cap: 100, kinds: CONNECTION_KINDS });
+  const all = fold.ok ? fold.connections : [];
+  const installation = all.find((c) => c.kind === "github-installation" && c.app === app);
+  const found = all.filter((c) => c.kind === "repository" && c.installation === installation?.id);
+  if (found[0] === undefined || found.length > 1) throw new Error("not one repository");
+  return found[0];
+}
+
 /** Seed the Home: `access` is the app's preset, `scope` the binding's. */
 export async function seedHome(
   fake: FakeGitHub,
@@ -162,13 +259,13 @@ export async function seedHome(
     { login: "acme" },
   );
   const converted = await convertManifest(ports, server, code);
-  await storeAppSecrets(secrets, converted.id, {
+  const appCon = mintId("con");
+  await storeAppSecrets(secrets, appCon, {
     pem: converted.pem,
     webhook: converted.webhookSecret,
     clientId: converted.clientId,
     clientSecret: converted.clientSecret,
   });
-  const appCon = mintId("con");
   const appLine = await line(hangarRoot, {
     id: appCon,
     kind: "github-app",

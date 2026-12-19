@@ -17,7 +17,12 @@ import {
   foldConnections,
   writeConnectionBindings,
 } from "@crewhaus/control-records";
-import { connectionCredential, harnessHangarRoot, removedConnectionMessage } from "./reader";
+import {
+  type BuildBindings,
+  connectionCredential,
+  harnessHangarRoot,
+  removedConnectionMessage,
+} from "./reader";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -34,6 +39,24 @@ const REPO = "acme/widgets";
 const AT = "2026-12-09T12:00:00.000Z";
 const VARIABLE = "ACME_CONNECTION_HOST";
 const secret = () => ["conn", "ection", Math.random().toString(36).slice(2), "value"].join("-");
+
+/** A build with one repository, on the server at `api` and `git`, and a token of its own. */
+const buildOn = (api: string, git = api): BuildBindings => ({
+  tokenEnv: "BUILD_HOST",
+  repositories: [
+    {
+      name: "app",
+      host: "github",
+      repo: REPO,
+      base: "main",
+      branchPrefix: "crewhaus/",
+      checks: [],
+      checkTimeoutMs: 1000,
+      server: { api, git },
+      pullRequests: { draft: true, maxFiles: 1, maxLines: 1, revalidate: "rebase", require: [] },
+    },
+  ],
+});
 
 async function bindApp(
   harnessDir: string,
@@ -107,7 +130,7 @@ describe("a connection's credential goes only to its own server", () => {
     const own = secret();
     const build = secret();
     const chosen = connectionCredential(harnessDir, "app", {
-      tokenEnv: "BUILD_HOST",
+      build: buildOn("https://ghe.example.com"),
       env: { [VARIABLE]: own, BUILD_HOST: build },
       repo: REPO,
       purpose: "propose",
@@ -122,11 +145,14 @@ describe("a connection's credential goes only to its own server", () => {
       "https://ghe.example.com",
       // Discovery queries with the API base whole, a path included on GitHub Enterprise.
       "https://ghe.example.com/api/v3",
-      "http://127.0.0.1:9",
     ]) {
       const answer = await chosen.provider({ origins: [origin], repo: REPO });
       expect(answer).toEqual({ ok: true, token: build });
     }
+    // A server neither of them names gets neither.
+    const nobodys = await chosen.provider({ origins: ["http://127.0.0.1:9"], repo: REPO });
+    expect(nobodys).toMatchObject({ ok: false, why: "other_server" });
+    expect(JSON.stringify(nobodys)).not.toContain(build);
   });
 
   test("with no build variable, another server is refused and never offered the connection's", async () => {
@@ -135,7 +161,7 @@ describe("a connection's credential goes only to its own server", () => {
     const own = secret();
     const { env, reads } = countingEnv({ [VARIABLE]: own });
     const chosen = connectionCredential(harnessDir, "app", {
-      tokenEnv: undefined,
+      build: undefined,
       env,
       repo: REPO,
       purpose: "propose",
@@ -154,7 +180,7 @@ describe("a connection's credential goes only to its own server", () => {
     await bindApp(harnessDir, { apiOrigin: "https://ghe.example.com" });
     const own = secret();
     const chosen = connectionCredential(harnessDir, "app", {
-      tokenEnv: undefined,
+      build: undefined,
       env: { [VARIABLE]: own },
       repo: REPO,
       purpose: "read",
@@ -172,23 +198,102 @@ describe("a step that sends one credential to two origins names both", () => {
     const harnessDir = temp("credential-pair-");
     await bindApp(harnessDir);
     const own = secret();
-    const build = secret();
-    const ask = (...origins: string[]) =>
+    const token = secret();
+    const ask = (build: BuildBindings, ...origins: string[]) =>
       connectionCredential(harnessDir, "app", {
-        tokenEnv: "BUILD_HOST",
-        env: { [VARIABLE]: own, BUILD_HOST: build },
+        build,
+        env: { [VARIABLE]: own, BUILD_HOST: token },
         repo: REPO,
         purpose: "propose",
       }).provider({ origins, repo: REPO });
-    expect(await ask("https://api.github.com", "https://github.com")).toEqual({
+    expect(
+      await ask(
+        buildOn("https://api.github.com", "https://github.com"),
+        "https://api.github.com",
+        "https://github.com",
+      ),
+    ).toEqual({
       ok: true,
       token: own,
     });
     for (const mixed of [
       ["https://api.github.com", "https://ghe.example.com"],
       ["https://ghe.example.com", "https://github.com"],
-    ]) {
-      expect(await ask(...mixed)).toEqual({ ok: true, token: build });
+    ] as const) {
+      // The build's goes to the two only where one of its repositories names them together.
+      expect(await ask(buildOn(...mixed), ...mixed)).toEqual({ ok: true, token });
+      const apart = {
+        ...buildOn("https://api.github.com", "https://github.com"),
+        repositories: [
+          ...buildOn("https://api.github.com", "https://github.com").repositories,
+          ...buildOn("https://ghe.example.com").repositories,
+        ],
+      };
+      expect(await ask(apart, ...mixed)).toMatchObject({ ok: false, why: "other_server" });
+    }
+  });
+});
+
+describe("the build's token goes only to the servers the build names", () => {
+  const GHE = "https://ghe.example.com";
+  const ask = async (
+    over: Partial<ConnectionBinding>,
+    build: BuildBindings | undefined,
+    origin: string,
+    purpose: "read" | "propose" = "read",
+  ) => {
+    const harnessDir = temp("credential-build-");
+    await bindApp(harnessDir, over);
+    const { env, reads } = countingEnv({ BUILD_HOST: "the build's" });
+    const answer = await connectionCredential(harnessDir, "app", {
+      build,
+      env,
+      repo: REPO,
+      purpose,
+    }).provider({ origins: [origin], repo: REPO });
+    return { answer, reads: reads("BUILD_HOST") };
+  };
+  const none = { credentialRef: undefined };
+  const lent = { ok: true, token: "the build's" } as const;
+
+  test("a connection with no credential gets it on a server the build names, and on no other", async () => {
+    const onGithub = buildOn("https://api.github.com", "https://github.com");
+    const there = { ...none, apiOrigin: GHE };
+    expect((await ask(there, buildOn(GHE), `${GHE}/api/v3`)).answer).toEqual(lent);
+    expect((await ask(none, onGithub, "https://api.github.com")).answer).toEqual(lent);
+    for (const [over, build, origin, again] of [
+      [there, onGithub, GHE, "apiOrigin and credentialRef"],
+      [there, { ...onGithub, repositories: [] }, GHE, "apiOrigin and credentialRef"],
+      [there, undefined, GHE, "apiOrigin and credentialRef"],
+      [none, buildOn(GHE), "https://api.github.com", `crewhaus repo add ${REPO} --credential-env`],
+    ] as const) {
+      const { answer, reads } = await ask(over, build, origin);
+      expect(answer).toMatchObject({
+        ok: false,
+        code: "credential_unavailable",
+        why: "other_server",
+      });
+      const message = answer.ok ? "" : answer.message;
+      expect(message).toContain("This connection has no credential for https://");
+      expect(message).toContain(again);
+      // A binding keeps the first 300 characters of why its sync failed.
+      expect(message.length).toBeLessThan(300);
+      expect(reads).toBe(0);
+    }
+  });
+
+  test("a build that names no repository lends it to GitHub's own server", async () => {
+    const build = { repositories: [], tokenEnv: "BUILD_HOST" };
+    expect((await ask(none, build, "https://api.github.com")).answer).toEqual(lent);
+  });
+
+  test("nor does it go elsewhere after a variable's credential, or for a proposal on a read-only connection", async () => {
+    const onGithub = buildOn("https://api.github.com", "https://github.com");
+    for (const purpose of ["read", "propose"] as const) {
+      const over = { apiOrigin: "https://other.example.com", scope: "read" } as const;
+      const { answer, reads } = await ask(over, onGithub, GHE, purpose);
+      expect(answer).toMatchObject({ ok: false, code: "credential_unavailable" });
+      expect(reads).toBe(0);
     }
   });
 });
@@ -205,7 +310,7 @@ describe("a removed connection lends no credential", () => {
       const hangarRoot = await homeHolding(removed ? binding.connection : mintId("con"), removed);
       const { env, reads } = countingEnv({ [VARIABLE]: secret(), BUILD_HOST: secret() });
       const chosen = connectionCredential(harnessDir, "app", {
-        tokenEnv: "BUILD_HOST",
+        build: buildOn("https://ghe.example.com"),
         env,
         repo: REPO,
         purpose: "read",
@@ -229,7 +334,7 @@ describe("a removed connection lends no credential", () => {
     const hangarRoot = await homeHolding(binding.connection, false);
     const own = secret();
     const chosen = connectionCredential(harnessDir, "app", {
-      tokenEnv: undefined,
+      build: undefined,
       env: { [VARIABLE]: own },
       repo: REPO,
       purpose: "read",

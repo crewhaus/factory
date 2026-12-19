@@ -701,7 +701,8 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
   /**
    * The credential a binding is reached with: the variable the harness's binding file names
    * for it when that binding is the same repository's and its scope allows the step, else
-   * the one the build's bindings name, read from the harness's environment.
+   * the one the build's bindings name, read from the harness's environment, each only for its
+   * own servers ({@link connectionCredential}).
    */
   function defaultProvider(
     name: string,
@@ -709,16 +710,16 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
     purpose: CredentialPurpose,
   ): CredentialProvider {
     const b = deps.bindings();
-    const tokenEnv = b !== undefined && "repositories" in b ? b.tokenEnv : undefined;
+    const build = b !== undefined && "repositories" in b ? b : undefined;
     const hangarRoot = deps.hangarRoot ?? harnessHangarRoot(harnessDir, env);
     const chosen = connectionCredential(harnessDir, name, {
-      tokenEnv,
+      build,
       env,
       repo,
       purpose,
       ...(hangarRoot !== undefined ? { hangarRoot } : {}),
     });
-    if (chosen.credentialEnv !== undefined && chosen.credentialEnv !== tokenEnv) {
+    if (chosen.credentialEnv !== undefined && chosen.credentialEnv !== build?.tokenEnv) {
       credentialEnvs.add(chosen.credentialEnv);
     }
     return chosen.provider;

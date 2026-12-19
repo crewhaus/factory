@@ -51,6 +51,7 @@ import {
   getUser,
   hasLeaseWork,
   hostOfApp,
+  noHost,
   noteFlow,
   parseDelivery,
   pendingConversions,
@@ -129,7 +130,7 @@ function appOfDelivery(path: string, hangarRoot: string) {
     app.state !== "removed" &&
     app.webhooks === true &&
     app.appId !== undefined
-    ? { con, appId: app.appId }
+    ? { con }
     : undefined;
 }
 
@@ -150,7 +151,7 @@ export function githubReceiver(serving: GithubServing): Receiver {
     async verify(req, raw) {
       const app = appOfDelivery(new URL(req.url).pathname, serving.hangarRoot);
       if (app === undefined) return false;
-      const secret = await readAppSecret(await serving.secrets(), app.appId, "webhook");
+      const secret = await readAppSecret(await serving.secrets(), app.con, "webhook");
       return (
         secret !== undefined &&
         verifyGithubSignature(raw, req.headers.get("x-hub-signature-256"), secret)
@@ -355,7 +356,10 @@ async function appCreated(
   };
   const host = hostOfApp(home.hangarRoot, con);
   if (host === undefined) {
-    return ended("Home could not finish this", `${NO_HOST} Delete the app on GitHub.`);
+    return ended(
+      "Home could not finish this",
+      `${NO_HOST} Delete the app on GitHub, then open Home and start again.`,
+    );
   }
   let app: Awaited<ReturnType<typeof convertManifest>>;
   try {
@@ -377,12 +381,12 @@ async function appCreated(
   // numbers, so Home's GitHub sweep completes the app record if this request does not. With
   // no such record nothing would find the key again, so it is not kept either.
   try {
-    await storeConverted(home, app);
+    await storeConverted(home, con, app);
     if (!noteFlow(home.hangarRoot, digest, { ...flow, converted })) {
       throw new Error("the flow's record could not be written");
     }
   } catch {
-    const left = await deleteAppSecrets(home.secrets, app.id);
+    const left = await deleteAppSecrets(home.secrets, con);
     const answer = await ended(
       "Home could not store the app's key",
       `${left.length > 0 ? `${secretsLeftWords(left)} ` : ""}Delete the app on GitHub, then open Home and start again.`,
@@ -449,10 +453,20 @@ async function appInstalled(
     : {
         ok: false,
         heading: "Home could not read your repositories yet",
-        next: `${answer.problem} Your choice on GitHub is kept. Open Home and sync GitHub again.`,
+        next:
+          hostOfApp(home.hangarRoot, con) === undefined
+            ? answer.problem
+            : `${answer.problem} Your choice on GitHub is kept. Open Home and sync GitHub again.`,
         effects,
       };
 }
+
+/**
+ * The account `id` on the GitHub server at `host`, as a link names it. Each server numbers its
+ * own accounts, so one on another server than github.com is named with its server.
+ */
+const linkSubjectOf = (host: string, id: number): string =>
+  host === "github.com" ? `github:${id}` : `github:${host}:${id}`;
 
 /** A person back from signing in to GitHub: link their account, as GitHub verified it. */
 async function accountLinked(
@@ -471,19 +485,25 @@ async function accountLinked(
   const byId = connectionsById(home.hangarRoot);
   const app = typeof byId === "string" ? undefined : byId.get(flow.connection as string);
   if (app?.appId === undefined || app.state !== "connected" || serving.linkSelf === undefined) {
-    return failed("This Home has no GitHub App to link accounts with.");
+    return failed(
+      "This Home has no GitHub App to link accounts with. Connect GitHub in Home first.",
+    );
   }
-  const client = await readClient(home.secrets, app.appId);
-  if (client === undefined) return failed("The app's client secret is not in Home's store.");
+  const client = await readClient(home.secrets, app.id);
+  if (client === undefined) {
+    return failed(
+      `The app's client secret is not in Home's store. Disconnect the app, then connect GitHub again: crewhaus github disconnect ${app.id}`,
+    );
+  }
   const host = hostOfApp(home.hangarRoot, app.id);
-  if (host === undefined) return failed(NO_HOST);
+  if (host === undefined) return failed(noHost(app.id));
   const server = serverFor(home, host);
   let linked: { readonly ok: boolean; readonly reason?: string };
   try {
     const token = await exchangeUserCode(home.ports, server, { ...client, code });
     try {
       const user = await getUser(home.ports, server, token);
-      linked = await serving.linkSelf(flow.principal, `github:${user.id}`);
+      linked = await serving.linkSelf(flow.principal, linkSubjectOf(host, user.id));
     } finally {
       await revokeUserToken(home.ports, server, { ...client, token });
     }
@@ -497,7 +517,11 @@ async function accountLinked(
         next: "There is nothing else to do here.",
         effects: [{ kind: "link", status: "done" }],
       }
-    : failed(linked.reason ?? again);
+    : failed(
+        linked.reason === undefined
+          ? again
+          : `${linked.reason} Home's owner can change who an account is linked to.`,
+      );
 }
 
 const PURPOSES: ReadonlySet<string> = new Set<FlowPurpose>(["manifest", "setup", "user"]);

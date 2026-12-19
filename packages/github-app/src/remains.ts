@@ -44,26 +44,39 @@ export function unclearedApps(
   return removed.filter((c) => !cleared.has(c.id));
 }
 
-/** Delete a removed app's secrets; answers the ones the store would not delete. */
+/**
+ * Delete a removed app's secrets; answers the ones the store would not delete. An app is on
+ * the list of cleared ones only while the last try deleted everything, so the sweep takes one
+ * that has a secret again.
+ */
 export async function clearApp(
   home: { readonly hangarRoot: string; readonly secrets: Secrets },
-  app: ConnectionRecord,
+  con: string,
 ): Promise<readonly AppSecretKind[]> {
-  if (app.appId === undefined) return [];
-  const left = await deleteAppSecrets(home.secrets, app.appId);
-  if (left.length === 0) {
-    // When this is not written the secrets are deleted once more, and nothing is lost.
-    await whileHeld(home.hangarRoot, () => {
-      const apps = [...new Set([...clearedApps(home.hangarRoot), app.id])].sort();
-      return writeFileSafe(
-        home.hangarRoot,
-        CLEARED_FILE,
-        `${JSON.stringify({ v: 1, apps }, null, 2)}\n`,
-        { overwrite: true, createParents: true, mode: 0o600 },
-      ).ok;
-    });
-  }
+  const left = await deleteAppSecrets(home.secrets, con);
+  // When this is not written the secrets are deleted once more, and nothing is lost.
+  await markCleared(home.hangarRoot, con, left.length === 0);
   return left;
+}
+
+/** Put an app on the list of cleared ones, or take it off. */
+export async function markCleared(
+  hangarRoot: string,
+  con: string,
+  cleared: boolean,
+): Promise<void> {
+  await whileHeld(hangarRoot, () => {
+    const apps = new Set(clearedApps(hangarRoot));
+    if (apps.has(con) === cleared) return;
+    if (cleared) apps.add(con);
+    else apps.delete(con);
+    writeFileSafe(
+      hangarRoot,
+      CLEARED_FILE,
+      `${JSON.stringify({ v: 1, apps: [...apps].sort() }, null, 2)}\n`,
+      { overwrite: true, createParents: true, mode: 0o600 },
+    );
+  });
 }
 
 /** Whether anything is left in Home of a removed app. Reads only. */

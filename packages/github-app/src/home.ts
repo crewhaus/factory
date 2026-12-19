@@ -32,7 +32,7 @@ import {
 } from "./api";
 import { FLOW_TTL_MS, finishFlow, pendingConversions } from "./flows";
 import { appJwt } from "./jwt";
-import { type LeaseHarness, type LeasesEnded, NO_HOST, endLeases } from "./leases";
+import { type LeaseHarness, type LeasesEnded, endLeases, noHost } from "./leases";
 import {
   APP_NAME_MAX,
   type GithubServer,
@@ -42,8 +42,14 @@ import {
   repositorySubject,
   serverFor,
 } from "./manifest";
-import { appHasRemains, clearApp, unclearedApps } from "./remains";
-import { type AppSecretKind, deleteAppSecrets, readAppSecret, storeAppSecrets } from "./secrets";
+import { appHasRemains, clearApp, markCleared, unclearedApps } from "./remains";
+import {
+  type AppSecretKind,
+  appSecretName,
+  deleteAppSecrets,
+  readAppSecret,
+  storeAppSecrets,
+} from "./secrets";
 
 /** What Home's GitHub work is done with. */
 export type GithubHome = {
@@ -146,7 +152,7 @@ async function homepageOriginOf(
   host: string | undefined,
 ): Promise<string | undefined> {
   if (app.appId === undefined || host === undefined) return undefined;
-  const pem = await readAppSecret(home.secrets, app.appId, "pem");
+  const pem = await readAppSecret(home.secrets, app.id, "pem");
   if (pem === undefined) return undefined;
   try {
     const now = home.now ?? home.ports.now ?? Date.now;
@@ -268,14 +274,48 @@ export async function completeConversion(
   return done.ok ? done.value : { ok: false, reason: done.reason };
 }
 
-/** Store a converted app's key and secrets: the first thing done with GitHub's answer. */
-export async function storeConverted(home: GithubHome, app: ConvertedApp): Promise<void> {
-  await storeAppSecrets(home.secrets, app.id, {
+/**
+ * Store the key and secrets GitHub handed over for the app whose connection is `con`: the
+ * first thing done with its answer.
+ */
+export async function storeConverted(
+  home: GithubHome,
+  con: string,
+  app: ConvertedApp,
+): Promise<void> {
+  await storeAppSecrets(home.secrets, con, {
     pem: app.pem,
     webhook: app.webhookSecret,
     clientId: app.clientId,
     clientSecret: app.clientSecret,
   });
+}
+
+/**
+ * Keep a new key for an app, in the old one's place. An app that was disconnected meanwhile
+ * has nothing to keep one for: the key is deleted again, and the answer says so.
+ */
+export async function replaceAppKey(
+  home: GithubHome,
+  con: string,
+  pem: string,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  await home.secrets.rotate(appSecretName(con, "pem"), { newValue: pem });
+  const byId = connectionsById(home.hangarRoot);
+  if (typeof byId === "string") {
+    // The app may be gone: then Home's sweep deletes the key once the records can be read.
+    await markCleared(home.hangarRoot, con, false);
+    return {
+      ok: false,
+      reason: `Home stored the key, and could not read whether the app is still connected: ${byId}`,
+    };
+  }
+  if (byId.get(con)?.state !== "removed") return { ok: true };
+  const left = await clearApp(home, con);
+  return {
+    ok: false,
+    reason: `This app was disconnected before its key was replaced, so Home keeps no key for it.${left.length > 0 ? ` ${secretsLeftWords(left)} Home tries again while it runs.` : ""}`,
+  };
 }
 
 function moveLine(
@@ -361,7 +401,7 @@ export async function settleConversions(
       continue;
     }
     if (state === "removed") {
-      const left = await deleteAppSecrets(home.secrets, converted.id);
+      const left = await deleteAppSecrets(home.secrets, connection);
       if (left.length === 0) finishFlow(home.hangarRoot, digest);
       else open.push({ connection, why: secretsLeftWords(left) });
       continue;
@@ -388,7 +428,7 @@ export async function clearRemovedApps(
   if (typeof byId === "string") return [];
   const open: { connection: string; why: string }[] = [];
   for (const app of unclearedApps(home.hangarRoot, byId)) {
-    const left = await clearApp(home, app);
+    const left = await clearApp(home, app.id);
     if (left.length > 0) open.push({ connection: app.id, why: secretsLeftWords(left) });
   }
   return open;
@@ -494,10 +534,10 @@ export async function seeApp(
   ) {
     return { problem: NO_APP };
   }
-  const pem = await readAppSecret(home.secrets, app.appId, "pem");
+  const pem = await readAppSecret(home.secrets, app.id, "pem");
   if (pem === undefined) return { problem: "The app's key is not in Home's secret store." };
   const host = hostOfApp(home.hangarRoot, appCon);
-  if (host === undefined) return { problem: NO_HOST };
+  if (host === undefined) return { problem: noHost(appCon) };
   const server = serverFor(home, host);
   const now = home.now ?? home.ports.now ?? Date.now;
   const appId = app.appId;
@@ -523,7 +563,7 @@ export async function seeApp(
   const cutRepositories = new Set<number>();
   const unread = new Map<number, string>();
   for (const info of installed.items) {
-    freshInstallations.set(info.id, await fresh(`installation:${info.id}`));
+    freshInstallations.set(info.id, await fresh(`installation:${host}:${info.id}`));
     if (info.suspended) continue;
     let repos: readonly InstalledRepository[];
     try {
@@ -544,8 +584,9 @@ export async function seeApp(
       continue;
     }
     repositories.set(info.id, repos);
+    // GitHub's number for an installation is unique only on the app's own server.
     const con = [...before.values()].find(
-      (c) => c.kind === "github-installation" && c.installationId === info.id,
+      (c) => c.kind === "github-installation" && c.app === appCon && c.installationId === info.id,
     )?.id;
     for (const repo of repos) {
       if (con !== undefined && known.has(`${con}:${repo.id}`)) continue;
@@ -949,16 +990,14 @@ export async function disconnectApp(
   if (app === undefined || under === undefined) {
     return { ok: false, ...(reason !== undefined ? { reason } : {}), leases: nothing };
   }
-  let onGithub = app.appId !== undefined;
-  const left = new Set<AppSecretKind>(await clearApp(home, app));
-  for (const { flow, digest } of pendingConversions(home.hangarRoot)) {
-    if (flow.connection !== appCon || flow.converted === undefined) continue;
-    onGithub = true;
-    const kept = await deleteAppSecrets(home.secrets, flow.converted.id);
-    // What the store would not delete stays on the flow, so Home's sweep tries again.
-    if (kept.length === 0) finishFlow(home.hangarRoot, digest);
-    for (const kind of kept) left.add(kind);
-  }
+  // Read before the secrets go: a conversion that stores its own after that stays for the sweep.
+  const stored = pendingConversions(home.hangarRoot).filter(
+    ({ flow }) => flow.connection === appCon && flow.converted !== undefined,
+  );
+  const onGithub = app.appId !== undefined || stored.length > 0;
+  const left = onGithub ? await clearApp(home, appCon) : [];
+  // What the store would not delete stays on the flow, so Home's sweep tries again.
+  if (left.length === 0) for (const { digest } of stored) finishFlow(home.hangarRoot, digest);
   const { problem: unended, ...leases } = await endLeases(home, { under, all: true }, harnesses);
   const problem = saidOf([unended, ...refused]);
   const settingsUrl = settingsPageOf(app, subject);
@@ -968,6 +1007,6 @@ export async function disconnectApp(
     ...(settingsUrl !== undefined ? { settingsUrl } : {}),
     ...(onGithub ? { onGithub } : {}),
     leases,
-    ...(left.size > 0 ? { secretsLeft: secretsLeftWords([...left]) } : {}),
+    ...(left.length > 0 ? { secretsLeft: secretsLeftWords(left) } : {}),
   };
 }

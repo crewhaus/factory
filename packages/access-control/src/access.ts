@@ -1281,7 +1281,10 @@ async function removeMember(
 // ---------------------------------------------------------------------------
 
 export type LinkInput = {
-  /** `slack:<team>:<user>`, `github:<numeric id>` or `proxy:<header>:<value>`. */
+  /**
+   * `slack:<team>:<user>`, `github:<numeric id>` (`github:<host>:<numeric id>` on another
+   * server than github.com) or `proxy:<header>:<value>`.
+   */
   readonly subject: string;
   /** `prn_…` or a display name. */
   readonly member: string;
@@ -1807,7 +1810,7 @@ export type AccessHandle = {
   link(actor: AccessActor, input: LinkInput): Promise<Done<LinkResult> | Refusal>;
   /**
    * Link `subject` to the actor's own membership, as GitHub verified it: the person signed in
-   * to GitHub in this flow. Only `github:<numeric id>`; never another member.
+   * to GitHub in this flow. Only a GitHub account; never another member.
    */
   linkSelf(
     actor: AccessActor,

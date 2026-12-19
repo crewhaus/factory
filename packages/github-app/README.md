@@ -11,6 +11,8 @@ none), and gives a harness a token for one repository that lasts at most an hour
   read`; `propose` adds `contents, pull_requests: write`; `issuesWrite` adds `issues: write`.
   No other permission is ever asked for.
 - **App tokens.** `appJwt` signs a ten-minute App JWT (RS256) from GitHub's PKCS#1 key.
+- **Secrets.** An app's key, webhook secret and client secret are stored under the app's
+  connection id (`appSecretName`), because each GitHub server numbers its own apps.
 - **Leases.** `refreshLeases` mints an installation token per binding, narrowed to that one
   repository and to the binding's scope, and writes it under the harness
   (`.crewhaus/run/control/keys/codehost/<binding>.json`, 0600). The bundle side reads leases

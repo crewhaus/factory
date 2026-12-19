@@ -133,6 +133,7 @@ export {
   type TreeListing,
   cloneReader,
   bindingConnectionRemoved,
+  type BuildBindings,
   connectionCredential,
   harnessHangarRoot,
   removedConnectionMessage,
