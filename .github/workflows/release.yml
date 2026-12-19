@@ -112,7 +112,7 @@ jobs:
           # Pinned to match ci.yml, at the supported floor: bun 1.4.0 wedges
           # `bun run --filter` on ubuntu-latest, and 1.3.11 fails
           # tool-safety's regex-worker guarantees there (see ci.yml's
-          # setup-bun comment for the runs). The standalone binaries embed the
+          # `ci` job for the runs). The standalone binaries embed the
           # Bun that builds them, so this pin is the Bun every Homebrew,
           # Scoop, winget and apt user runs. Re-float together with ci.yml.
           bun-version: "1.3.14"
@@ -407,7 +407,7 @@ jobs:
           # Pinned to match ci.yml, at the supported floor: bun 1.4.0 wedges
           # `bun run --filter` on ubuntu-latest, and 1.3.11 fails
           # tool-safety's regex-worker guarantees there (see ci.yml's
-          # setup-bun comment for the runs). The standalone binaries embed the
+          # `ci` job for the runs). The standalone binaries embed the
           # Bun that builds them, so this pin is the Bun every Homebrew,
           # Scoop, winget and apt user runs. Re-float together with ci.yml.
           bun-version: "1.3.14"
@@ -712,7 +712,7 @@ jobs:
           # Pinned to match ci.yml, at the supported floor: bun 1.4.0 wedges
           # `bun run --filter` on ubuntu-latest, and 1.3.11 fails
           # tool-safety's regex-worker guarantees there (see ci.yml's
-          # setup-bun comment for the runs). The standalone binaries embed the
+          # `ci` job for the runs). The standalone binaries embed the
           # Bun that builds them, so this pin is the Bun every Homebrew,
           # Scoop, winget and apt user runs. Re-float together with ci.yml.
           bun-version: "1.3.14"
