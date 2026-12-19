@@ -586,10 +586,13 @@ describe("hangar serve argument validation", () => {
     const ws = newWorkspace();
     const made = templateRegistry(ws.root);
     const [named] = await driveServe([], { env: { ...ws.env, ...made.env } });
-    expect(await named?.signedTemplates?.()).toEqual([SIGNED_TEMPLATE]);
+    expect(await named?.signedTemplates?.()).toEqual({
+      templates: [SIGNED_TEMPLATE],
+      reason: null,
+    });
     const { CREWHAUS_TEMPLATE_REGISTRY: _, ...keyOnly } = made.env;
     const [none] = await driveServe([], { env: { ...ws.env, ...keyOnly } });
-    expect(await none?.signedTemplates?.()).toEqual([]);
+    expect(await none?.signedTemplates?.()).toEqual({ templates: [], reason: null });
   });
 
   test("--read-only and --read-only-locked reach the server (the flag the 403 remedy names)", async () => {

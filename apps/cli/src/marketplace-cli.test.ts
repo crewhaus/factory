@@ -224,6 +224,10 @@ describe("signedTemplates", () => {
   // No publisher key of the person running the tests is read.
   const homeDir = base;
   const ADDRESS = "https://templates.example.com/registry";
+  const OFFERED = { templates: [SIGNED_TEMPLATE], reason: null };
+  const NO_KEY =
+    "None can be checked here: no publisher's key is set up. Add one with CREWHAUS_PLUGIN_TRUST_ANCHORS.";
+  const UNREAD = "The registry could not be read. Try again in a moment.";
   const overHttp = { ...made.env, CREWHAUS_TEMPLATE_REGISTRY: ADDRESS };
 
   /** The folder registry over HTTP, with a listing that claims another version. */
@@ -246,28 +250,51 @@ describe("signedTemplates", () => {
     );
 
   test("answers only what a trusted publisher signed, under that name, in the manifest's words", async () => {
-    expect(await signedTemplates(made.env, { homeDir })()).toEqual([SIGNED_TEMPLATE]);
+    expect(await signedTemplates(made.env, { homeDir })()).toEqual(OFFERED);
     const { asked, fetchImpl } = counted(listing);
-    expect(await signedTemplates(overHttp, { homeDir, fetchImpl })()).toEqual([SIGNED_TEMPLATE]);
+    expect(await signedTemplates(overHttp, { homeDir, fetchImpl })()).toEqual(OFFERED);
     expect(asked.some((url) => url.includes("up.json"))).toBe(false);
     expect(asked.filter((url) => url.endsWith("/greeter.json"))).toHaveLength(1);
   });
 
   test("asks nothing with no registry named or no key, and never makes a folder", async () => {
     const { asked, fetchImpl } = counted(listing);
-    for (const env of [
-      { CREWHAUS_PLUGIN_TRUST_ANCHORS: made.pem },
-      { ...overHttp, CREWHAUS_TEMPLATE_REGISTRY: "" },
-      { CREWHAUS_TEMPLATE_REGISTRY: ADDRESS },
-      { ...overHttp, CREWHAUS_PLUGIN_TRUST_ANCHORS: join(base, "no-such.pem") },
-    ]) {
-      expect(await signedTemplates(env, { homeDir, fetchImpl })()).toEqual([]);
+    for (const [env, reason] of [
+      [{ CREWHAUS_PLUGIN_TRUST_ANCHORS: made.pem }, null],
+      [{ ...overHttp, CREWHAUS_TEMPLATE_REGISTRY: "" }, null],
+      [{ CREWHAUS_TEMPLATE_REGISTRY: ADDRESS }, NO_KEY],
+      [{ ...overHttp, CREWHAUS_PLUGIN_TRUST_ANCHORS: join(base, "no-such.pem") }, NO_KEY],
+    ] as const) {
+      const got = await signedTemplates(env, { homeDir, fetchImpl })();
+      expect(got).toEqual({ templates: [], reason });
     }
     expect(asked).toEqual([]);
     const gone = join(base, "not-there");
     const env = { ...made.env, CREWHAUS_TEMPLATE_REGISTRY: gone };
-    expect(await signedTemplates(env, { homeDir })()).toEqual([]);
+    expect(await signedTemplates(env, { homeDir })()).toEqual({ templates: [], reason: UNREAD });
     expect(existsSync(gone)).toBe(false);
+  });
+
+  test("a registry with nothing a trusted publisher signed says so, and is not asked again", async () => {
+    const { asked, fetchImpl } = counted(() => [{ name: "unsigned" }]);
+    const read = signedTemplates(overHttp, { homeDir, fetchImpl, now: () => 0 });
+    const said = { templates: [], reason: "It has none signed by a publisher you trust." };
+    expect([await read(), await read()]).toEqual([said, said]);
+    expect(asked).toHaveLength(2);
+  });
+
+  test("a read that failed is not kept: the next one asks, and offers what is there", async () => {
+    const { fetchImpl } = counted(listing);
+    let down = true;
+    const read = signedTemplates(overHttp, {
+      homeDir,
+      now: () => 0,
+      fetchImpl: ((input: string) =>
+        down ? Promise.reject(new Error("down")) : fetchImpl(input)) as unknown as typeof fetch,
+    });
+    expect(await read()).toEqual({ templates: [], reason: UNREAD });
+    down = false;
+    expect(await read()).toEqual(OFFERED);
   });
 
   test("keeps an answer for ten minutes, and asks for at most fifty names", async () => {
@@ -297,7 +324,7 @@ describe("signedTemplates", () => {
         fetchImpl: fetchImpl as unknown as typeof fetch,
         waitMs: 20,
       });
-      expect(await read()).toEqual([]);
+      expect(await read()).toEqual({ templates: [], reason: UNREAD });
     }
   });
 
@@ -311,6 +338,6 @@ describe("signedTemplates", () => {
           ? new Promise<Response>(() => {})
           : fetchImpl(input)) as unknown as typeof fetch,
     });
-    expect(await read()).toEqual([SIGNED_TEMPLATE]);
+    expect(await read()).toEqual(OFFERED);
   });
 });

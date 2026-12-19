@@ -15,6 +15,7 @@
  * state, or a prefix of its binding digest, first.
  */
 import {
+  type CommandReceipt,
   type ErrorCode,
   RECEIPT_VIA,
   effectiveDecisionState,
@@ -51,7 +52,7 @@ import { type DecidedByReader, decidedByReader } from "./decided-by";
 import { V1Error } from "./errors";
 import { fleetSnapshot } from "./lists";
 import { entryOf, liveDirOf, visibleHarnesses } from "./resolve";
-import { acceptedAnswer, submitCommand } from "./submit";
+import { acceptedAnswer, refusedBefore, submitCommand } from "./submit";
 
 const MAX_TTL = Number.MAX_SAFE_INTEGER;
 
@@ -217,9 +218,12 @@ function settingsAsked(
     return {};
   }
   // A new harness gets its list a moment after it is made: its owner is told, never left to
-  // read the card as someone who may not decide.
+  // read the card as someone who may not decide, and is offered no choice that is refused.
   if (!homeListInPlace(ctx.deps, entry, dir)) {
-    return { settingsUnavailable: `${APPROVERS_UNSYNCED.message} ${APPROVERS_UNSYNCED.remedy}` };
+    return {
+      settingsUnavailable: `${APPROVERS_UNSYNCED.message} ${APPROVERS_UNSYNCED.remedy}`,
+      undecidable: true,
+    };
   }
   const read = approvalSettings(creationRootOf(ctx.deps.hangarRoot), row.subject, dir);
   if (read.state === "ready") return { settings: maskDeep(read.settings) };
@@ -682,6 +686,27 @@ function settleOf(outcome: string) {
   }
 }
 
+/** A decision that could not be written, or not all of it. */
+const notWritten = (message: string, receipt: unknown): V1Error =>
+  new V1Error({
+    status: 503,
+    code: "unavailable",
+    reason: "not_written",
+    message,
+    details: { receipt },
+  });
+
+/**
+ * A repeat of a decision that did not go through, answered as it was the first time and never
+ * as done. `undefined` for one that went through, or that has not ended.
+ */
+function refusedRepeat(receipt: CommandReceipt): V1Error | undefined {
+  if (receipt.state !== "rejected" && receipt.state !== "failed") return undefined;
+  return receipt.outcome?.code === "unavailable"
+    ? notWritten("This could not be written when it was first sent. Send it again as new.", receipt)
+    : refusedBefore(receipt);
+}
+
 /** A refused decision, in the API's words; the receipt that recorded it rides along. */
 function refusalOf(
   outcome: string,
@@ -726,13 +751,7 @@ function refusalOf(
         details,
       });
     case "unavailable":
-      return new V1Error({
-        status: 503,
-        code: "unavailable",
-        reason: "not_written",
-        message: answer.reason ?? "This could not be written now. Try again in a moment.",
-        details,
-      });
+      return notWritten(answer.reason ?? "This could not be written now.", receipt);
     case "stale":
       return new V1Error({
         status: 409,
@@ -828,6 +847,8 @@ function decisionCommand(
         return { settle: settleOf(answer.outcome), value: answer };
       },
     });
+    const repeat = submitted.replayed ? refusedRepeat(submitted.receipt) : undefined;
+    if (repeat !== undefined) throw repeat;
     const answer = submitted.value;
     const who = decidedByReader(ctx);
     if (answer !== undefined && settleOf(answer.outcome).state !== "succeeded") {

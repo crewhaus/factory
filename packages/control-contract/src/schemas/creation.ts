@@ -306,6 +306,7 @@ const questionView = z
     hint: z.string().optional(),
     default: z.string().optional(),
     answer: z.string().optional(),
+    agreed: z.string().optional(),
   })
   .passthrough();
 const reflectionView = z
@@ -355,6 +356,7 @@ export const creationCatalogAnswer = z
     registry: z.array(
       z.object({ name: z.string(), version: z.string(), description: z.string() }).passthrough(),
     ),
+    registryReason: z.string().nullable().optional(),
     scanRootCount: count.nullable(),
     note: z.string().nullable(),
     needs: z.string().optional(),
@@ -403,6 +405,7 @@ const agreementView = z
         .passthrough(),
     ),
     pending: z.array(z.string()),
+    notApproved: z.array(z.string()).optional(),
     footer: z.string(),
     checks: z.array(z.array(z.string())),
     checksOnThisComputer: z.boolean(),

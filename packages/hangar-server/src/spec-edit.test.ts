@@ -1677,7 +1677,17 @@ describe("builders", () => {
       const file = join(t.workspace, "a-file");
       writeFileSync(file, "mine");
       const inHome = join(t.hangarRoot, "creation", "mine");
+      const locked = join(t.workspace, "locked");
+      mkdirSync(locked, { mode: 0o500 });
+      const noFolder = "A folder cannot be made there. Pick another one.";
       for (const [dir, status, words] of [
+        [join(t.workspace, "x".repeat(300), "in"), 200, noFolder],
+        ...(process.getuid?.() === 0
+          ? []
+          : ([
+              [join(locked, "in"), 200, noFolder],
+              [locked, 200, noFolder],
+            ] as const)),
         [busy, 200, "That folder already has files in it. Pick an empty one."],
         [file, 400, "There is a file where the harness goes."],
         [join(file, "below"), 400, "There is a file where the harness goes."],

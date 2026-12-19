@@ -4,7 +4,7 @@
  *
  * It ships `false`. It is turned on only by a release, once the creation
  * red-team run passes against the release candidate (module brief
- * `337-creation-engine`). While it is off, every entry point asks the
+ * `337-creation-engine`). While it is off, a session asks the
  * outcome's fixed questions and makes no model call. No environment variable
  * or setting changes it; tests pass `released: true` to `reflect` instead.
  */

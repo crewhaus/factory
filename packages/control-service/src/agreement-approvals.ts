@@ -117,10 +117,21 @@ export async function withdrawAgreementApprovals(
 }
 
 /**
+ * Whether an earlier request still answers for the same choices: it waits, it was denied, or
+ * it was granted and the spec holds what it granted. One that expired, was set aside, or
+ * whose settings are no longer in the spec does not, so the owner is asked anew.
+ */
+function stillAnswers(row: AgreementApprovalRow, applied: boolean, now: number): boolean {
+  const state = agreementApprovalState(row, now);
+  if (state === "consumed") return applied;
+  return state === "pending" || state === "granted" || state === "denied";
+}
+
+/**
  * Ask the owner for what a creator chose. The same choices for the same spec are one
- * decision, however often they are sent: an earlier one answers its own id, whatever came
- * of it, unless it was taken back for other choices since. Other choices for the same setup
- * take back the request that waits, so an owner is asked for one thing.
+ * decision, however often they are sent, for as long as it answers for them
+ * ({@link stillAnswers}). Other choices for the same setup take back the request that waits,
+ * so an owner is asked for one thing.
  *
  * First consumers: Home's `creation.generate` and `crewhaus create generate`.
  */
@@ -131,6 +142,8 @@ export async function fileAgreementApproval(
     readonly bindingDigest: string;
     readonly proposedBy: string;
     readonly now: number;
+    /** The spec already holds these settings. Left out: it does not. */
+    readonly applied?: boolean;
   },
 ): Promise<string> {
   const read = readAgreementApprovals(harnessDir);
@@ -140,13 +153,15 @@ export async function fileAgreementApproval(
   const same =
     read.state === "present"
       ? read.rows.find(
-          (r) => r.bindingDigest === input.bindingDigest && r.supersededReason !== RE_ASKED,
+          (r) =>
+            r.bindingDigest === input.bindingDigest &&
+            stillAnswers(r, input.applied === true, input.now),
         )
       : undefined;
   await withdrawAgreementApprovals(harnessDir, {
     crs: input.subject.crs,
     now: input.now,
-    except: input.bindingDigest,
+    ...(same !== undefined ? { except: input.bindingDigest } : {}),
   });
   if (same !== undefined) return same.id;
   const id = mintId("dec", { now: input.now });

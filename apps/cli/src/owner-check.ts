@@ -57,7 +57,7 @@ export const UNNAMED_HOME =
   "this harness's list of who may approve does not say which Home wrote it; rewrite it with `crewhaus access sync`";
 
 /** Why a command an agent's tool or a job of Home's started is not the owner's own. */
-function notAPerson(env: Readonly<Record<string, string | undefined>>): string | undefined {
+export function notAPerson(env: Readonly<Record<string, string | undefined>>): string | undefined {
   const agentTool = env[AGENT_TOOL_ENV];
   if (agentTool !== undefined && agentTool !== "") {
     return "this command was started by an agent's tool; a person makes this change";

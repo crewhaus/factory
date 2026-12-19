@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { compile } from "@crewhaus/compiler";
 import {
   BUILTIN_DEFAULT_RULES,
   type RuleSet,
@@ -109,7 +110,7 @@ describe("the agreement view", () => {
 /** What each outcome's harness is told it may do, word for word. */
 const NO_PRESET = "No agreement: the harness's own rules decide";
 const ASKS = "Asks before it publishes anything";
-const NO_REPOSITORY = "No repository yet: name one before it can maintain a project";
+const NO_REPOSITORY = "It works on no repository";
 const NO_CHECKS = "There are no checks to run";
 const SHIP =
   "Merge or deploy — Asks a person, unless the owner delegates it. Spend more — Always asks.";
@@ -124,7 +125,7 @@ const SENTENCES: Readonly<Record<OutcomeId, readonly string[]>> = {
     SHIP,
     TWENTY,
     "Reads the project every day at 08:00 UTC and writes a report every Monday at 09:00 UTC",
-    "Can read and change files, run commands, and open and comment on pull requests",
+    "Can read and change files, run commands, open pull requests, open a copy of the project, run the project's checks, and read and suggest work items",
     purpose("Keep it tidy."),
   ],
   "research-topic": [
@@ -404,13 +405,12 @@ function ruleSetOf(block: AuthorityBlock, carried: CarriedTools): RuleSet {
   };
 }
 
-const prCreate = (repo: string): ToolCallContext => ({
-  toolName: "PrCreate",
-  input: { repo, title: "t", head: "h", base: "main" },
-  operativeValues: [{ kind: "url", canonical: [`https://api.github.com/${repo}`] }],
+const publishItem: ToolCallContext = {
+  toolName: "WorkspacePublish",
+  input: { work: "wi_01", title: "t", summary: "s" },
   readOnly: false,
-  destructive: false,
-});
+  destructive: true,
+};
 const bash = (command: string): ToolCallContext => ({
   toolName: "Bash",
   input: { command },
@@ -445,15 +445,49 @@ describe("the recommended project agreement", () => {
     expect((bindingOf(spec)["pull_requests"] as Doc)["require"]).toEqual(["checks", "acceptance"]);
     expect((spec["permissions"] as Doc)["delegation"]).toBeUndefined();
 
-    const rules = ruleSetOf(authority, {
-      tools: ((spec["agent"] as Doc)["tools"] as string[]).slice(),
-      githubRepositories: ["acme/widgets"],
-    });
-    const decide = (call: ToolCallContext) => evaluateWithReason(call, "default", rules).decision;
-    expect(decide(prCreate("acme/widgets"))).toBe("allow");
-    expect(decide(prCreate("acme/other"))).toBe("ask");
+    const rulesFor = (repo: string) =>
+      ruleSetOf(authority, {
+        tools: ((spec["agent"] as Doc)["tools"] as string[]).slice(),
+        githubRepositories: [repo],
+      });
+    const decide = (call: ToolCallContext, repo = "acme/widgets") =>
+      evaluateWithReason(call, "default", rulesFor(repo)).decision;
+    expect(decide(publishItem)).toBe("allow");
+    expect(decide(publishItem, "acme/other")).toBe("ask");
     expect(decide(bash("gh pr merge 1"))).toBe("ask");
     expect(decide(bash("crewhaus deploy promote a b c"))).toBe("ask");
+  });
+
+  test("its repository is read by a tool it has, in every form the answers give it", () => {
+    for (const checks of [[["bun", "test"]], []]) {
+      const { yaml } = specFromAnswers("maintain-project", {
+        ...OUTCOME_ANSWERS["maintain-project"],
+        checks: checks.map((argv) => argv.join(" ")).join(),
+      });
+      const agreed = applySpecEdits(
+        yaml,
+        recommendedProjectAgreement({
+          binding: "project",
+          repo: "acme/widgets",
+          checks,
+          checksOnThisComputer: false,
+        }),
+      ).yaml;
+      expect(compile(agreed, { readme: false }).warnings.map((w) => [w.code, w.path])).toEqual([]);
+    }
+  });
+
+  test("without the tool that checks a change first, nothing is said to be checked", () => {
+    const spec = generate([["bun", "test"]], false);
+    const agent = spec["agent"] as Doc;
+    for (const tools of [["read", "bash", "prCreate"], ["workspaceOpen", "workspaceCheck"], []]) {
+      const rows = projectAgreement({ ...spec, agent: { ...agent, tools } });
+      expect(rows.find((r) => r.id === "checks")?.consequence).toBe(
+        "Nothing is checked before a pull request on acme/widgets: it does not have the tool that checks one",
+      );
+    }
+    const back = projectAgreement({ ...spec, agent: { ...agent, tools: ["WorkspacePublish"] } });
+    expect(back.find((r) => r.id === "checks")?.consequence).toContain("only after bun test");
   });
 
   test("with no confirmed check it requires the acceptance check only, and still parses", () => {
@@ -503,6 +537,15 @@ describe("the recommended project agreement", () => {
     );
     expect([outside, escalationFor(before, after)]).toEqual([[], []]);
     expect(ownersChangesLeft(written, plain)).toEqual([]);
+  });
+
+  test("a rule the template has and the chosen spec leaves out is put back, and waits", () => {
+    const rule = { type: "alwaysDeny", pattern: "Bash(rm *)" };
+    const seed = applySpecEdits(base, [{ path: ["permissions", "rules"], value: [rule] }]).yaml;
+    const { edits, pending } = safeOwnerEdits(base, seed);
+    expect(pending).toContain("as-written:permissions.rules");
+    const safe = parseSpec(applySpecEdits(base, edits).yaml) as unknown as Doc;
+    expect((safe["permissions"] as Doc)["rules"]).toEqual([rule]);
   });
 
   test("a tool, a rule or a check changed from what the template has waits for the owner", () => {

@@ -176,6 +176,8 @@ describe("changing", () => {
       "a key twice": `${SPEC}name: edited\n`,
       "an unclosed bracket": `${SPEC}x: [unclosed\n`,
       "two documents": `${SPEC}---\n${SPEC}`,
+      "a setting that holds itself": `${SPEC}permissions:\n  rules: &loop\n    - *loop\n`,
+      "a list nested without end": `${SPEC}permissions: ${"[".repeat(400)}${"]".repeat(400)}\n`,
     })) {
       writeFileSync(file, text);
       const at = { expectedRev: await rev(), confirmName: "edited" };

@@ -157,7 +157,7 @@ test("creation: the words in an agreement row are said to go into the spec, and 
     ["creation.intent.edit", "edits"],
   ] as const) {
     const reason = reasonOf(id, field);
-    expect(reason).toContain("Checked as `api` before the one step that asks a model");
+    expect(reason).toContain("Checked as `api` before the one step of a session that asks a model");
     expect(reason).toContain("holds it as that person's own words");
   }
   expect(reasonOf("creation.uploads.add", "name")).toContain("never this name");

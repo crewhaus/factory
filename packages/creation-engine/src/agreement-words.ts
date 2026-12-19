@@ -137,10 +137,20 @@ const TOOL_WORDS: readonly {
     to: "pull requests",
     does: [
       ["read", ["prGet", "prList", "prFiles", "prComments", "prReviews"]],
-      ["open", ["prCreate"]],
+      ["open", ["prCreate", "workspacePublish"]],
       ["update", ["prUpdate"]],
       ["review", ["prReviewSubmit"]],
       ["comment on", ["prComment"]],
+    ],
+  },
+  { to: "a copy of the project", does: [["open", ["workspaceOpen"]]] },
+  { to: "the project's checks", does: [["run", ["workspaceCheck"]]] },
+  {
+    to: "work items",
+    does: [
+      ["read", ["workList", "workGet"]],
+      ["suggest", ["workPropose"]],
+      ["update", ["workUpdate"]],
     ],
   },
   {

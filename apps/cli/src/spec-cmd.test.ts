@@ -152,6 +152,19 @@ describe("crewhaus spec", () => {
     expect(owner.lines[0]).toBe("Saved.");
   }, 30_000);
 
+  test("a change the spec does not accept says each thing that is wrong once", async () => {
+    const w = world();
+    const refused = await w.run(["set", "agent.instructions", "5", "--expect", await revOf(w)]);
+    expect([refused.exitCode, refused.lines]).toEqual([
+      EXIT_FOR_ERROR.invalid,
+      [
+        "spec set: the spec does not accept that change",
+        "  agent.instructions: Expected string, received number",
+      ],
+    ]);
+    expect(w.text()).toBe(SPEC);
+  }, 30_000);
+
   const MODE = ["permissions.mode", '"auto"'] as const;
   const RAE: LocalIdentity = { username: "rae", hostname: "laptop" };
   const ALLOWED = `${SPEC}permissions:\n  mode: default\n`;
@@ -218,6 +231,8 @@ describe("crewhaus spec", () => {
       "a key twice": `${SPEC}name: helper\n`,
       "an unclosed bracket": `${SPEC}x: [unclosed\n`,
       "two documents": `${SPEC}---\n${SPEC}`,
+      "a setting that holds itself": `${SPEC}permissions:\n  rules: &loop\n    - *loop\n`,
+      "a list nested without end": `${SPEC}permissions: ${"[".repeat(400)}${"]".repeat(400)}\n`,
       "no settings": "hello\n",
     };
     for (const governed of [false, true]) {
@@ -242,7 +257,10 @@ describe("crewhaus spec", () => {
         for (const as of [RAE, ME]) {
           const broken = await w.run(["replace", "broken.yaml", ...tail], { as });
           expect([what, broken.exitCode]).toEqual([what, EXIT_FOR_ERROR.invalid]);
-          expect(broken.lines.join("\n")).toContain("That text is not a spec Home can read.");
+          expect(broken.lines).toEqual([
+            "spec replace: the spec does not accept that change",
+            "  spec: That text is not a spec Home can read.",
+          ]);
         }
         expect(w.text()).toBe(text);
 

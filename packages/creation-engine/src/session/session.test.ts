@@ -302,7 +302,7 @@ describe("an edit that cannot be used", () => {
     const { root, crs } = started("kept-edits");
     expect(answerQuestion(root, crs, "budget", { answer: "$50" }).value["budget"]).toBe("50");
     editAgreement(root, crs, { rows: { tools: [...PROJECT_TOOLS, "webFetch"] } });
-    expect(planGeneration(root, crs, { owner: true }).yaml).toContain("usd: 35");
+    expect(planGeneration(root, crs, { owner: true }).yaml).toContain("usd: 50");
     editAgreement(root, crs, { rows: { budget: null } });
     expect(planGeneration(root, crs, { owner: true }).yaml).not.toContain("usd:");
     const answered = home("kept-budget");
@@ -401,7 +401,7 @@ describe("generation, interrupted and resumed", () => {
     expect(registry.list()).toHaveLength(0);
 
     const plan = await resume(root, head.crs, [...pathReconcilers(), registryReconciler(registry)]);
-    expect(plan.retry).toBe("context");
+    expect(plan.retry).toBe("generate");
     const done = await generateHarness(root, head.crs, {
       owner: true,
       registry,

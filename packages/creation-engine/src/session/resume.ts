@@ -12,7 +12,9 @@
  * registry entry of the harness it is the spec of. It takes the files first, then the folder,
  * then the entry. Anything that is the harness's needs the folder's name typed and, once the
  * harness was registered, someone who may remove it; and it is never removed while it runs.
- * The folder goes only when nothing but this setup's own records is left in it.
+ * The folder goes only when nothing but this setup's own records is left in it, and a folder
+ * that was the person's before loses those records alone. What has to stay of the harness is
+ * let go: the session still names it, and makes its harness in another folder next.
  */
 import { existsSync, rmSync, unlinkSync } from "node:fs";
 import { basename } from "node:path";
@@ -20,12 +22,18 @@ import type { CreationResourceKind } from "@crewhaus/control-contract";
 import { isBelow } from "../contained";
 import { REFLECTION_RELEASED } from "../release";
 import {
+  KEPT,
+  cannotRead,
+  clearOwnFolder,
   fileDigest,
   folderKept,
   harnessFolders,
-  isRealFolder,
+  isFileError,
+  isOwnPath,
   isThere,
   linkBetween,
+  ownFolders,
+  recordsKept,
   removeEmptyParents,
   removeHarnessFolder,
 } from "./harness-folder";
@@ -35,6 +43,7 @@ import {
   type ResourceRow,
   SessionError,
   type SessionHead,
+  isHeld,
   ownsBytes,
   readResources,
   readSession,
@@ -105,6 +114,14 @@ const ORDER = ["context", "discover", "reflect", "agreement", "generate"] as con
 const done = (state: string | undefined): boolean =>
   state === "succeeded" || state === "skipped" || state === "cancelled";
 
+/** A step that was started and did not end well. */
+const UNFINISHED: ReadonlySet<string | undefined> = new Set([
+  "working",
+  "unknown",
+  "failed",
+  "needs-user-action",
+]);
+
 export type ResumePlan = {
   readonly head: SessionHead;
   readonly reused: readonly ResourceRow[];
@@ -116,6 +133,8 @@ export type ResumePlan = {
 /** The first step of an open session that is not done, or `null` when every one is. */
 export function nextStep(root: string, crs: string, head: SessionHead): ResumePlan["retry"] {
   if (head.state !== "open") return null;
+  // One that was asked to make the harness and did not finish goes on there.
+  if (UNFINISHED.has(head.steps["generate"])) return "generate";
   const sources = readSources(root, crs).filter((s) => s.included);
   return (
     ORDER.find((step) => {
@@ -198,6 +217,12 @@ const HARNESS_FILES: ReadonlySet<CreationResourceKind> = new Set([
   "knowledge-file",
 ]);
 
+const HARNESS_KINDS: ReadonlySet<CreationResourceKind> = new Set([
+  ...HARNESS_FILES,
+  "harness-dir",
+  "registry-entry",
+]);
+
 /** The harness folder an item is, names or is in; `undefined` for a thing of the session's. */
 function folderOf(item: CleanupItem, folders: readonly string[]): string | undefined {
   const { kind, path } = item;
@@ -214,7 +239,7 @@ export function madeItems(root: string, crs: string): readonly CleanupItem[] {
   const rows = readResources(root, crs);
   const folders = harnessFolders(rows);
   return rows
-    .filter((r) => r.state !== "removed")
+    .filter((r) => r.state !== "removed" && r.own !== true)
     .reverse()
     .sort((a, b) => (TURN[a.kind] ?? 0) - (TURN[b.kind] ?? 0))
     .map((r) => {
@@ -228,11 +253,41 @@ export function madeItems(root: string, crs: string): readonly CleanupItem[] {
     });
 }
 
+/**
+ * What a whole cleanup takes: everything, less what an earlier one left behind while the
+ * harness is in another folder now. With no harness there, that can go as well.
+ */
+function cleanable(root: string, crs: string): readonly CleanupItem[] {
+  const rows = readResources(root, crs).filter((r) => HARNESS_KINDS.has(r.kind));
+  const made = madeItems(root, crs);
+  if (!rows.some(isHeld)) return made;
+  const left = rows.filter((r) => r.state === "released");
+  return made.filter((item) => !left.some((r) => r.kind === item.kind && r.path === item.path));
+}
+
+const UNREADABLE = "it cannot be read now";
 const LINKED = "a folder on the way to it is a link";
 const EDITED = "it was edited after the session wrote it";
 
-/** Why one thing stays, once the paths in `gone` are removed; `undefined` when it can go. */
+/**
+ * Why one thing stays, once the paths in `gone` are removed; `undefined` when it can go. One
+ * that cannot be looked at now stays for that reason, and says nothing about the rest.
+ */
 function keptFor(
+  root: string,
+  crs: string,
+  item: CleanupItem,
+  gone: ReadonlySet<string>,
+): string | undefined {
+  try {
+    return whyKept(root, crs, item, gone);
+  } catch (err) {
+    if (!isFileError(err)) throw err;
+    return UNREADABLE;
+  }
+}
+
+function whyKept(
   root: string,
   crs: string,
   item: CleanupItem,
@@ -256,21 +311,27 @@ function keptFor(
       const top =
         kind === "upload" ? sessionPaths(root, crs).dir : folderOf(item, harnessFolders(rows));
       if (top === undefined) return "it is not in the session's folder";
-      if (kind !== "upload" && isThere(top) && !isRealFolder(top)) return LINKED;
+      if (kind !== "upload" && isThere(top) && !isOwnPath(top)) return LINKED;
       if (linkBetween(top, path)) return LINKED;
       if (!isThere(path)) return undefined;
       const row = rows.find((r) => r.kind === kind && r.path === path);
-      return ownsBytes(row, fileDigest(path)) ? undefined : EDITED;
+      if (ownsBytes(row, fileDigest(path))) return undefined;
+      return cannotRead(path) ? UNREADABLE : EDITED;
     }
     case "harness-dir":
       if (path === undefined || !isThere(path)) return undefined;
-      return isRealFolder(path) ? folderKept(path, crs, rows, gone) : LINKED;
+      return isOwnPath(path) ? folderKept(path, crs, rows, gone) : LINKED;
     case "registry-entry": {
       const spec = rows.find(
-        (r) => r.kind === "spec-file" && r.state !== "removed" && r.path !== undefined,
+        (r) =>
+          r.kind === "spec-file" &&
+          r.state !== "removed" &&
+          r.path !== undefined &&
+          path !== undefined &&
+          isBelow(path, r.path),
       );
       const at = spec?.path;
-      if (at === undefined || path === undefined || !isBelow(path, at)) return undefined;
+      if (at === undefined) return undefined;
       if (gone.has(at) || !isThere(at)) return undefined;
       return ownsBytes(spec, fileDigest(at))
         ? "its spec is still there"
@@ -279,11 +340,39 @@ function keptFor(
   }
 }
 
-/** What would go, in order, and what would stay and why, with only `items` asked for. Pure. */
+/** A person's own folder, as a cleanup names it when CrewHaus's records in it stay. */
+const ownFolderItem = (dir: string): CleanupItem => ({
+  kind: "harness-dir",
+  path: dir,
+  confirmName: basename(dir),
+});
+
+/** Why this setup's records stay in a person's own folder, or `undefined`. Never an error. */
+function ownFolderKept(
+  dir: string,
+  crs: string,
+  rows: readonly ResourceRow[],
+  gone: ReadonlySet<string>,
+): string | undefined {
+  try {
+    const why = recordsKept(dir, crs, rows, gone);
+    // The file itself is named as kept, and its folder was never the session's.
+    return why === KEPT.ours ? undefined : why;
+  } catch (err) {
+    if (!isFileError(err)) throw err;
+    return UNREADABLE;
+  }
+}
+
+/**
+ * What would go, in order, and what would stay and why, with only `items` asked for. A
+ * `whole` cleanup also says when its records stay in a folder that is the person's. Pure.
+ */
 function judged(
   root: string,
   crs: string,
   items: readonly CleanupItem[],
+  whole = true,
 ): { readonly go: readonly CleanupItem[]; readonly kept: readonly Kept[] } {
   const gone = new Set<string>();
   const go: CleanupItem[] = [];
@@ -297,12 +386,17 @@ function judged(
     if (item.path !== undefined && item.kind !== "registry-entry") gone.add(item.path);
     go.push(item);
   }
+  const rows = readResources(root, crs);
+  for (const dir of whole ? ownFolders(rows) : []) {
+    const why = ownFolderKept(dir, crs, rows, gone);
+    if (why !== undefined) kept.push({ item: ownFolderItem(dir), why });
+  }
   return { go, kept };
 }
 
 /** What a cleanup would remove now: only what the ledger names and can go, in order. Pure. */
 export function cleanupPlan(root: string, crs: string): readonly CleanupItem[] {
-  return judged(root, crs, madeItems(root, crs)).go;
+  return judged(root, crs, cleanable(root, crs)).go;
 }
 
 /** What a cleanup would leave now, and why each thing stays. Pure. */
@@ -310,9 +404,29 @@ export function cleanupKept(root: string, crs: string): readonly Kept[] {
   return judged(root, crs, madeItems(root, crs)).kept;
 }
 
-/** Whether a cleanup took the harness: its spec or its registry entry. Pure. */
+/** What an earlier cleanup had to leave and still is there, and why. Pure. */
+export function leftBehind(root: string, crs: string): readonly Kept[] {
+  const left = new Set(
+    readResources(root, crs)
+      .filter((r) => r.state === "released")
+      .map((r) => `${r.kind}:${r.path}`),
+  );
+  if (left.size === 0) return [];
+  return cleanupKept(root, crs).filter(({ item }) => left.has(`${item.kind}:${item.path}`));
+}
+
+/**
+ * Whether a cleanup took the harness: its spec or its registry entry went, and the harness
+ * is in no folder now. Pure.
+ */
 export function harnessRemoved(root: string, crs: string): boolean {
-  return readResources(root, crs).some(
+  const rows = readResources(root, crs);
+  const specs = rows.filter((r) => r.kind === "spec-file" && r.state !== "removed");
+  if (specs.some(isHeld)) return false;
+  const dir = specs.length > 0 ? readSession(root, crs).head.harness?.dir : undefined;
+  // A spec that a cleanup left is the harness still, unless it was made elsewhere since.
+  if (specs.some((r) => dir === undefined || isBelow(dir, r.path as string))) return false;
+  return rows.some(
     (r) => (r.kind === "spec-file" || r.kind === "registry-entry") && r.state === "removed",
   );
 }
@@ -421,21 +535,42 @@ async function cleanupUnderLease(
   if (plan.length > made.filter(asks).length) {
     throw new SessionError("invalid", "A cleanup removes only what the session made.");
   }
-  const whole = judged(root, crs, made).go.every(asks);
-  const items = whole ? made : made.filter(asks);
-  const { go, kept: stays } = judged(root, crs, items);
+  const all = cleanable(root, crs);
+  const whole = judged(root, crs, all).go.every(asks);
+  const items = whole ? all : made.filter(asks);
+  const { go, kept: stays } = judged(root, crs, items, whole);
   // A dry run removes nothing, so it lists the harness before anyone types its name.
   if (opts.confirm !== true) return { dryRun: true, removed: go, kept: stays };
   // Asked for by itself, a thing needs its name even when it would have to stay.
-  await checkHarness(root, crs, items, whole ? go : items, opts);
+  const names = new Set(go.map((item) => item.confirmName).filter((name) => name !== undefined));
+  // Two folders an earlier cleanup left: the name that was typed says which one this is about.
+  const about = (item: CleanupItem): boolean =>
+    !whole ||
+    item.confirmName === undefined ||
+    item.confirmName === opts.confirmName ||
+    !names.has(opts.confirmName ?? "");
+  await checkHarness(root, crs, items, (whole ? go : items).filter(about), opts);
   const removed: CleanupItem[] = [];
   const kept: Kept[] = [];
+  /** The harness is the person's now: the session names it and goes on in another folder. */
+  const release = (item: CleanupItem): void => {
+    if (!whole || item.path === undefined || !HARNESS_KINDS.has(item.kind)) return;
+    const row = readResources(root, crs).find((r) => r.kind === item.kind && r.path === item.path);
+    const { at: _, ...held } = row ?? { at: "", kind: item.kind, path: item.path, own: true };
+    recordResource(root, crs, { ...held, state: "released" });
+  };
+  const own = ownFolders(readResources(root, crs));
   for (const item of items) {
+    if (!about(item)) {
+      kept.push({ item, why: "it is in another folder, which has its own name to type" });
+      continue;
+    }
     try {
       // Looked at again here: what came before it in this cleanup is gone by now.
       const why = keptFor(root, crs, item, new Set()) ?? (await remove(root, crs, item, opts));
       if (why !== undefined) {
         kept.push({ item, why });
+        release(item);
         continue;
       }
       recordResource(root, crs, {
@@ -446,6 +581,21 @@ async function cleanupUnderLease(
       removed.push(item);
     } catch {
       kept.push({ item, why: "it could not be removed" });
+      release(item);
+    }
+  }
+  for (const dir of whole ? own : []) {
+    const item = ownFolderItem(dir);
+    let why: string | undefined = "this setup's records in it could not be removed";
+    try {
+      why = await clearOwnFolder(dir, crs, readResources(root, crs));
+    } catch {}
+    if (why === KEPT.ours) continue;
+    if (why !== undefined) {
+      kept.push({ item, why });
+      release(item);
+    } else if (readResources(root, crs).some((r) => r.own === true && r.path === dir)) {
+      recordResource(root, crs, { kind: "harness-dir", path: dir, state: "removed" });
     }
   }
   return { dryRun: false, removed, kept };

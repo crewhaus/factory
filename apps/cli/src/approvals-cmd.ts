@@ -83,7 +83,9 @@ import {
   withdrawnMessage,
 } from "./approvals-cli";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
+import { notAPerson } from "./owner-check";
 import { displayPattern, escapeControls, jsonOut, printable, printableLines } from "./printable";
+import { shellQuote } from "./schedule-generate";
 
 export { displayPattern } from "./printable";
 
@@ -595,6 +597,16 @@ async function settingsRequests(
   return asked.sort((a, b) => (a.row.createdAt < b.row.createdAt ? 1 : -1));
 }
 
+/** Whether `id` is a request for settings here: one whose record cannot be read counts as one. */
+function isAgreement(harnessDir: string | undefined, id: string): boolean {
+  if (harnessDir === undefined) return false;
+  const ledger = readAgreementApprovals(harnessDir);
+  return (
+    ledger.state === "unreadable" ||
+    (ledger.state === "present" && ledger.rows.some((r) => r.id === id))
+  );
+}
+
 /** Each setting in a line, with what it names under it; credentials hidden. */
 function settingLines(settings: readonly ApprovalSetting[]): string[] {
   const line = (text: string): string => displayPattern(String(masked(text)));
@@ -604,8 +616,13 @@ function settingLines(settings: readonly ApprovalSetting[]): string[] {
   ]);
 }
 
-/** One request for settings, as `list` and `show` print it. */
-function requestLines({ row, state, read }: SettingsAsked): string[] {
+/** The command that answers a request about the harness at `dir`, typed from anywhere. */
+export function approvalsCommand(action: "grant" | "deny" | "show", id: string, dir?: string) {
+  return `crewhaus approvals ${action} ${id}${dir !== undefined ? ` --dir ${shellQuote(dir)}` : ""}`;
+}
+
+/** One request for settings, as `list` and `show` print it; `dir` is named in its commands. */
+function requestLines({ row, state, read }: SettingsAsked, dir: string | undefined): string[] {
   const head = `${row.id}  ${state === "granted" ? "granted, not written yet" : state}  settings someone chose for this harness`;
   if (read === undefined) {
     return [
@@ -614,7 +631,8 @@ function requestLines({ row, state, read }: SettingsAsked): string[] {
     ];
   }
   if (read.state !== "ready") {
-    const deny = state === "pending" ? ` Clear it with: crewhaus approvals deny ${row.id}` : "";
+    const deny =
+      state === "pending" ? ` Clear it with: ${approvalsCommand("deny", row.id, dir)}` : "";
     return [
       head,
       read.state === "stale"
@@ -625,7 +643,8 @@ function requestLines({ row, state, read }: SettingsAsked): string[] {
   return [
     head,
     ...settingLines(read.settings).map((text) => `  ${text}`),
-    `  Answer it with: crewhaus approvals ${state === "granted" ? "grant" : "grant|deny"} ${row.id}`,
+    `  Approve with: ${approvalsCommand("grant", row.id, dir)}`,
+    ...(state === "pending" ? [`  Refuse with: ${approvalsCommand("deny", row.id, dir)}`] : []),
   ];
 }
 
@@ -683,6 +702,9 @@ export async function runApprovalsCommand(
   const located = locate(args, deps, always && action === "grant");
   if (!located.ok) return fail(located.code, located.message);
   const { rootDir, harnessDir } = located;
+  // A printed command names the harness unless it is the folder the next one is typed in.
+  const named =
+    str(args, "dir") !== undefined || harnessDir !== resolve(deps.cwd) ? harnessDir : undefined;
   const display = str(args, "by") ?? deps.env["CREWHAUS_USER"] ?? "cli";
   const actor: DecisionActor = { kind: "local", identity: deps.identity, display };
   const UNREAD = "the requests for this harness's owner cannot be read; run `crewhaus doctor` here";
@@ -705,7 +727,9 @@ export async function runApprovalsCommand(
         if (list.length > 0 || open.length === 0) out(formatApprovalsTable(list));
         if (open.length > 0) {
           const gap = list.length > 0 ? "\n" : "";
-          out(`${gap}waiting for the owner:\n${open.flatMap(requestLines).join("\n")}\n`);
+          out(
+            `${gap}waiting for the owner:\n${open.flatMap((r) => requestLines(r, named)).join("\n")}\n`,
+          );
         }
       }
       return requests === undefined ? fail(1, UNREAD) : 0;
@@ -718,7 +742,8 @@ export async function runApprovalsCommand(
       if (requests === undefined) return fail(1, UNREAD);
       const request = requests[0];
       if (request !== undefined) {
-        out(json ? `${jsonOut(requestJson(request))}\n` : `${requestLines(request).join("\n")}\n`);
+        const said = json ? jsonOut(requestJson(request)) : requestLines(request, named).join("\n");
+        out(`${said}\n`);
         return 0;
       }
     }
@@ -906,6 +931,10 @@ export async function runApprovalsCommand(
     ).trim();
   }
 
+  // Home runs its jobs as this computer's user, who may not be who asked for the job.
+  const notPerson =
+    isId("dec", id) && isAgreement(harnessDir, id) ? notAPerson(deps.env) : undefined;
+  if (notPerson !== undefined) return fail(EXIT_FOR_ERROR.forbidden, notPerson);
   if (choice === "grant" && isId("dec", id)) {
     const request = (await settingsRequests(harnessDir, actor, deps, now(), id))?.[0];
     // Who may not decide it, and one already settled, are answered by the decision itself.
@@ -920,7 +949,7 @@ export async function runApprovalsCommand(
       if (read.state === "stale" && state === "pending") {
         return fail(
           EXIT_FOR_REJECTED_RECEIPT,
-          `${id} is out of date, so nothing was written: ${read.reason} Clear it with: crewhaus approvals deny ${id}`,
+          `${id} is out of date, so nothing was written: ${read.reason} Clear it with: ${approvalsCommand("deny", id, named)}`,
         );
       }
       if (read.state === "ready") {
@@ -928,7 +957,7 @@ export async function runApprovalsCommand(
         if (!yes && (json || !deps.isTTY())) {
           return fail(
             EXIT_FOR_ERROR.invalid,
-            `nothing was written: read the settings with \`crewhaus approvals show ${id}\`, then add --yes to approve them`,
+            `nothing was written: read the settings with \`${approvalsCommand("show", id, named)}\`, then add --yes to approve them`,
           );
         }
         if (!json) out(`${settingLines(read.settings).join("\n")}\n`);

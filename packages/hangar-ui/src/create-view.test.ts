@@ -24,10 +24,12 @@ import {
   afterReading,
   agreementEdit,
   agreementModel,
+  answerTooLong,
   budgetOf,
   connectedAs,
   firstOpenPage,
   isReading,
+  isRepository,
   isVariableName,
   jobProblem,
   jobRows,
@@ -702,6 +704,8 @@ describe("the screen, used", () => {
   /** The session Home keeps, the jobs it lists, and what it answers to one command. */
   let held: ReturnType<typeof session>;
   let jobs: object[] = [];
+  let [looks, lookFails, jobsFail] = [0, false, false];
+  let catalog: object = {};
   let on: Record<string, (sent: Sent) => Answer | Promise<Answer>> = {};
   let sent: Sent[] = [];
   /** What each live region was told, in order. */
@@ -725,10 +729,19 @@ describe("the screen, used", () => {
 
   const home = async (path: string, init: RequestInit = {}): Promise<Response> => {
     if (path === "/api/v1") return Response.json({ operations: table });
-    if (path === "/api/jobs") return Response.json({ pending: jobs, running: [], recent: [] });
+    if (path === "/api/jobs") {
+      if (jobsFail) return Response.json({ error: "no" }, { status: 503 });
+      return Response.json({ pending: jobs, running: [], recent: [] });
+    }
     const { id, params } = matched(init.method ?? "GET", path);
-    if (id === "creation.get") return Response.json({ session: held });
+    if (id === "creation.get") {
+      looks += 1;
+      const lost = { error: { code: "unavailable", message: "Home could not be reached." } };
+      return lookFails ? Response.json(lost, { status: 503 }) : Response.json({ session: held });
+    }
     if (id === "connections.list") return Response.json({ items: [] });
+    if (id === "creation.catalog") return Response.json(catalog);
+    if (id === "creation.list") return Response.json({ items: [] });
     const body = init.body as unknown;
     const one: Sent = {
       id,
@@ -767,6 +780,7 @@ describe("the screen, used", () => {
     fakeDocument.activeElement = fakeBody;
     held = session();
     [jobs, on, sent, said] = [[], {}, [], { polite: [], assertive: [] }];
+    [looks, lookFails, jobsFail, catalog] = [0, false, false, { outcomes: [], shapes: [] }];
   });
   // A page left behind stops looking.
   afterEach(() => shown?.abort());
@@ -840,7 +854,7 @@ describe("the screen, used", () => {
         id: "create-repo",
         button: "create-add-repo",
         op: "connections.repositories.add",
-        typed: "acme",
+        typed: "acme/nothing",
       },
       { id: "create-variable", button: "create-add-repo", op: null, typed: "not a name" },
       { id: "create-q-name", button: "create-save", op: "creation.answer", typed: "A B" },
@@ -1028,6 +1042,180 @@ describe("the screen, used", () => {
     }
   });
 
+  describe("someone who went on while a command runs", () => {
+    /** Press `id`, go on to `next` and type there; then Home answers. */
+    const wentOn = async (id: string, op: string, next: string, answer: Answer) => {
+      const { promise, resolve } = Promise.withResolvers<Answer>();
+      on[op] = () => promise;
+      await press(id);
+      find(next).focus();
+      type(next, "typed meanwhile");
+      resolve(answer);
+      await settled();
+    };
+
+    test("keeps their field and what they type when a link is added", async () => {
+      await open();
+      type("create-link", "https://example.com/a");
+      await wentOn("create-add-link", "creation.sources.add", "create-repo", ok());
+      expect([focused(), find("create-repo").value]).toEqual(["create-repo", "typed meanwhile"]);
+      expect(find("create-link").value).toBe("");
+      expect(said.polite.at(-1)).toBe("What it works from");
+    });
+
+    test("keeps it when a source is left out, and when files are added", async () => {
+      await open({ sources: [source()] });
+      await wentOn("create-leave-csrc_1", "creation.sources.exclude", "create-link", ok());
+      expect([focused(), find("create-link").value]).toEqual(["create-link", "typed meanwhile"]);
+      const { promise, resolve } = Promise.withResolvers<Answer>();
+      on["creation.uploads.add"] = () => promise;
+      find("create-files").focus();
+      find("create-files").files = [{ name: "a.md", size: 10 }];
+      find("create-files").fire("change");
+      await settled();
+      find("create-folder").focus();
+      resolve(refused(400, "session_invalid", "That is not text."));
+      await settled();
+      expect(focused()).toBe("create-folder");
+      expect(find("create-files-error").textContent).toContain("That is not text.");
+      expect(said.assertive.at(-1)).toContain("That is not text.");
+    });
+
+    test("keeps it when Home refuses what was sent, which is said at its own field", async () => {
+      await open();
+      type("create-link", "not a link");
+      const no = refused(400, "session_invalid", "That is not a link.");
+      await wentOn("create-add-link", "creation.sources.add", "create-repo", no);
+      expect(focused()).toBe("create-repo");
+      expect(find("create-link-error").textContent).toBe("That is not a link.");
+      expect(said.assertive).toEqual(["That is not a link."]);
+    });
+
+    test("goes to the heading when their control is not on the next page", async () => {
+      await open({ sources: [read()] });
+      await wentOn("create-save", "creation.answer", "create-q-name", ok());
+      held = session({ sources: [read()], questions: [q("name", "a"), q("purpose")] });
+      await press("create-save");
+      find("create-q-purpose").focus();
+      const all = { questions: [q("name", "a"), q("purpose", "b")], sources: [read()] };
+      on["creation.answer"] = () => {
+        find("create-unknown").focus();
+        held = session(all);
+        return ok();
+      };
+      await press("create-save");
+      expect([title(), focused()]).toEqual(["What it may do", "create-heading"]);
+    });
+
+    test("is not moved from a control outside the page", async () => {
+      await open();
+      const nav = new FakeNode("a");
+      nav.id = "nav-home";
+      fakeBody.appendChild(nav);
+      on["creation.sources.add"] = () => {
+        nav.focus();
+        return ok();
+      };
+      type("create-link", "https://example.com/a");
+      await press("create-add-link");
+      expect(focused()).toBe("nav-home");
+    });
+  });
+
+  describe("what cannot be sent is said at its field", () => {
+    test("a repository that is no owner/name", async () => {
+      for (const typed of ["acme", "https://gitlab.com/a/b", "acme/a b"]) {
+        fakeBody.textContent = "";
+        await open();
+        type("create-repo", typed);
+        await press("create-add-repo");
+        refusedAt("create-repo", "Give the repository as owner/name, like acme/budget-app.");
+        expect([sent, find("create-repo").value]).toEqual([[], typed]);
+      }
+      expect(["acme/app", "a/.github"].map(isRepository)).toEqual([true, true]);
+    });
+
+    test("an answer longer than Home takes, whole and before it is sent", async () => {
+      const purpose = { sources: [read()], questions: [q("purpose")] };
+      await open(purpose);
+      type("create-q-purpose", "a".repeat(501));
+      await press("create-save");
+      refusedAt("create-q-purpose", "Keep it to 500 characters.");
+      expect([sent, find("create-q-purpose").value.length]).toEqual([[], 501]);
+      // The page and Home agree on where the limit is, and on its words.
+      for (const id of ["purpose", "topic", "task"]) {
+        for (const n of [500, 501]) {
+          const home = normalAnswer(id, "a".repeat(n)).problem ?? null;
+          expect(answerTooLong(id, "a".repeat(n))).toBe(home);
+        }
+      }
+      expect(answerTooLong("name", "a".repeat(2001))).toBe("Keep it to 2000 characters.");
+    });
+
+    test("what Home cannot take at all is said in plain words", async () => {
+      await open();
+      on["creation.sources.add"] = () =>
+        refused(400, "body_invalid", "The request body is not what this operation takes.");
+      type("create-link", `https://example.com/${"a".repeat(3000)}`);
+      await press("create-add-link");
+      refusedAt("create-link", CREATE_COPY.notTaken);
+    });
+  });
+
+  test("each question says its place first, once, and what was agreed over its answer", async () => {
+    const agreed = "Asks before it publishes anything";
+    const questions = [q("name", "a"), q("repo", "acme/app", { agreed }), q("purpose")];
+    await open({ sources: [read()], questions });
+    await press("create-back");
+    const page = under(fakeBody).find((n) => n.className === "create-page") as FakeNode;
+    expect(page.children.slice(0, 2).map((n) => n.textContent)).toEqual([
+      "A few questions",
+      "Question 2 of 3",
+    ]);
+    expect(page.textContent).toContain(`Now set on the agreement page: ${agreed}.`);
+    expect(said.polite).toEqual(["Question 2 of 3. A few questions."]);
+    await press("create-back");
+    expect(page.textContent).not.toContain("Now set on the agreement page");
+  });
+
+  test("an agreement saved over a later one is not sent again: what is there now is drawn", async () => {
+    const at = (rev: number, value: number) => ({
+      ...session().agreement,
+      rev,
+      rows: [{ id: "budget", label: "Spending limit", value, control: {}, paths: [] }],
+    });
+    const given = { questions: [q("name", "a")], sources: [read()] };
+    await open({ ...given, agreement: at(0, 20) });
+    on["creation.agreement.edit"] = () => {
+      held = session({ ...given, agreement: at(2, 50) });
+      return refused(409, "session_conflict", "The agreement changed (it is at revision 2).");
+    };
+    type("create-budget", "35");
+    await press("create-save");
+    expect([title(), find("create-budget").value]).toEqual(["What it may do", "50"]);
+    expect(problem().textContent).toBe(`${CREATE_COPY.unreadable}${CREATE_COPY.changed}`);
+    expect(said.assertive).toEqual([`${CREATE_COPY.unreadable}${CREATE_COPY.changed}`]);
+    on["creation.agreement.edit"] = () => ok();
+    type("create-budget", "35");
+    await press("create-save");
+    expect(sent.at(-1)?.body).toMatchObject({ expectedRev: 2, rows: { budget: 35 } });
+  });
+
+  test("a registry that offers nothing says why, under its own heading", async () => {
+    for (const registryReason of ["The registry could not be read.", null]) {
+      fakeBody.textContent = "";
+      catalog = { outcomes: [], shapes: [], registry: [], registryReason };
+      shown = new AbortController();
+      const root = new FakeNode("main");
+      fakeBody.appendChild(root);
+      await renderCreate(root, { route: { query: {} }, signal: shown.signal });
+      const part = under(fakeBody).find((n) => n.attrs["aria-label"] === CREATE_COPY.templates);
+      expect(part?.textContent).toBe(
+        registryReason === null ? undefined : `${CREATE_COPY.templates}${registryReason}`,
+      );
+    }
+  });
+
   describe("creating", () => {
     const ready = () => ({
       sources: [read()],
@@ -1072,7 +1260,8 @@ describe("the screen, used", () => {
       await settled();
       expect(find("create-it").attrs["aria-disabled"]).toBe("true");
       expect([focused(), title()]).toEqual(["create-it", "Check and create"]);
-      expect(said.polite).toEqual(["Creating your harness."]);
+      // A second press is the same press; another button's is told to wait.
+      expect(said.polite).toEqual(["Creating your harness.", CREATE_COPY.wait]);
       held = made();
       resolve(ok());
       await settled();
@@ -1128,7 +1317,7 @@ describe("the screen, used", () => {
       held = done();
       await settled();
       expect([title(), focused()]).toEqual(["A few questions", "create-heading"]);
-      expect(said.polite).toEqual(["Your sources are read. A few questions."]);
+      expect(said.polite).toEqual(["Your sources are read. Question 1 of 2. A few questions."]);
     });
 
     test("so does someone with focus nowhere", async () => {
@@ -1137,7 +1326,78 @@ describe("the screen, used", () => {
       held = done();
       await settled();
       expect([title(), focused()]).toEqual(["A few questions", "create-heading"]);
-      expect(said.polite).toEqual(["Your sources are read. A few questions."]);
+      expect(said.polite).toEqual(["Your sources are read. Question 1 of 2. A few questions."]);
+    });
+
+    test("a look that fails is said once, and the page goes on when one succeeds", async () => {
+      await readThese();
+      lookFails = true;
+      await settled();
+      expect(problem().textContent).toBe("Not done: Home could not be reached.");
+      expect(said.assertive).toEqual(["Not done: Home could not be reached."]);
+      expect([title(), focused()]).toEqual(["What it works from", "create-working"]);
+      const failed = looks;
+      await settled();
+      expect(looks).toBeGreaterThan(failed);
+      expect(said.assertive).toHaveLength(1);
+      // Home answers again while it still reads: what was said of the failure goes.
+      lookFails = false;
+      await settled();
+      expect([problem().hidden, title()]).toEqual([true, "What it works from"]);
+      held = done();
+      await settled();
+      expect([title(), focused()]).toEqual(["A few questions", "create-heading"]);
+    });
+
+    test("the look right after the press may fail too, and what Home took is still followed", async () => {
+      await open({ sources: [source()] });
+      on["creation.discover"] = () => {
+        held = working();
+        lookFails = true;
+        return ok();
+      };
+      await press("create-go");
+      expect([title(), focused()]).toEqual(["What it works from", "create-working"]);
+      [lookFails, held] = [false, done()];
+      await settled();
+      expect(title()).toBe("A few questions");
+    });
+
+    test("a look at the jobs that fails does not say that reading stopped", async () => {
+      const waits = session({ sources: [source()] });
+      jobs = [{ crs: waits.id, state: "pending", kind: "creation.discover" }];
+      await open(waits);
+      expect(find("create-working")).not.toBeNull();
+      jobsFail = true;
+      await settled();
+      expect([title(), said.polite]).toEqual(["What it works from", []]);
+      expect(find("create-working")).not.toBeNull();
+    });
+
+    test("a setup that ended meanwhile shows its last page, and says only its title", async () => {
+      for (const at of ["create-working", "create-cancel"]) {
+        fakeBody.textContent = "";
+        await readThese();
+        find(at).focus();
+        held = session({ sources: [source()], state: "cancelled" });
+        await settled();
+        expect([title(), focused()]).toEqual([CREATE_COPY.cancelled, "create-heading"]);
+        expect(said.polite).toEqual([CREATE_COPY.cancelled]);
+      }
+    });
+
+    test("sources of which some were not read are not called read", async () => {
+      await readThese();
+      held = session({
+        sources: [read(), source({ id: "csrc_2", read: "omitted", reason: "unreadable" })],
+      });
+      await settled();
+      expect(said.polite).toEqual([
+        "Some of your sources were not read. Question 1 of 2. A few questions.",
+      ]);
+      // One the person left out is not missed.
+      const left = session({ sources: [read(), source({ id: "csrc_2", included: false })] });
+      expect(afterReading(left).said).toBe("Your sources are read.");
     });
 
     test("someone elsewhere keeps their place, is told once, and goes on when they like", async () => {
@@ -1471,6 +1731,28 @@ describe("the screen, used", () => {
     });
   });
 
+  test("a way out pressed while something is being saved waits for it, then cancels", async () => {
+    await open({ sources: [read()] });
+    const { promise, resolve } = Promise.withResolvers<Answer>();
+    on["creation.answer"] = () => promise;
+    on["creation.cancel"] = () => {
+      held = session({ state: "cancelled" });
+      return ok();
+    };
+    await press("create-save");
+    await press("create-cancel");
+    await press("create-cancel-setup");
+    await press("create-cancel-setup");
+    expect(sent.map((s) => s.id)).toEqual(["creation.answer"]);
+    expect(find("create-cancel-ask").textContent).toBe("Stopping…");
+    expect(said.polite.at(-1)).toBe("Stopping…");
+    held = session({ sources: [read()], questions: [q("name", "a"), q("purpose")] });
+    resolve(ok());
+    await settled();
+    expect(sent.map((s) => s.id)).toEqual(["creation.answer", "creation.cancel"]);
+    expect([title(), focused()]).toEqual([CREATE_COPY.cancelled, "create-heading"]);
+  });
+
   describe("removing what it made", () => {
     const harness = "hrn_0000000000000001";
     const item = (kind: string, over = {}) => ({
@@ -1552,6 +1834,62 @@ describe("the screen, used", () => {
       expect(text()).toContain("(it was edited after the session wrote it)");
       expect(link("Open the harness")).toBeDefined();
       expect(find("create-undo")).toBeNull();
+    });
+
+    describe("a harness that was started and has to stay", () => {
+      const why = "it was edited after the session wrote it";
+      const kept = [item("spec-file", { kept: why })];
+      const stopped = (over = {}) => ({
+        questions: [q("name", "a")],
+        sources: [read()],
+        agreement: { ...session().agreement, rev: 1 },
+        steps: [{ step: "generate", state: "needs-user-action", remedy: "resolve-conflict" }],
+        folder: "/srv/steward",
+        ...over,
+      });
+      for (const [who, over] of [
+        ["its folder named", {}],
+        ["who may not see folders", { folder: null, note: "Folders are not shown." }],
+      ] as const) {
+        test(`is left where it is, for another folder: ${who}`, async () => {
+          await open(stopped(over));
+          expect(title()).toBe("Check and create");
+          expect(find("create-undo").textContent).toBe("Use another folder…");
+          on["creation.cleanup"] = ({ body }) => {
+            if (body["dryRun"] === false)
+              held = session(stopped({ folder: null, steps: [], kept }));
+            return ok({ dryRun: body["dryRun"], removed: [], kept });
+          };
+          await press("create-undo");
+          expect(fakeDocument.activeElement.textContent).toBe("These stay where they are");
+          expect(text()).toContain(`(${why})`);
+          await press("create-leave");
+          expect(sent.map((s) => s.body)).toEqual([{ dryRun: true }, { dryRun: false }]);
+          expect(title()).toBe("Check and create");
+          expect(fakeDocument.activeElement.textContent).toBe(CREATE_COPY.left);
+          expect(said.polite.at(-1)).toBe(CREATE_COPY.left);
+          expect(find("create-undo")).toBeNull();
+        });
+      }
+
+      test("and what can go is offered on the same page, while nothing started offers neither", async () => {
+        await open(stopped({ made: 2 }));
+        expect(find("create-undo").textContent).toBe("Remove what it made…");
+        fakeBody.textContent = "";
+        // Files that were added are no harness yet.
+        await open(stopped({ folder: null, steps: [], made: 1 }));
+        expect(find("create-undo")).toBeNull();
+      });
+    });
+
+    test("what the owner did not approve is named, made or removed", async () => {
+      const rows = [{ id: "publish", label: "Publishing", paths: [] }];
+      const agreement = { ...session().agreement, rows, notApproved: ["publish", "budget"] };
+      for (const over of [{}, { harness: null, removed: true, made: 0 }]) {
+        fakeBody.textContent = "";
+        await open(generated({ agreement, ...over }));
+        expect(text()).toContain("The owner did not approve: Publishing; Spending limit.");
+      }
     });
 
     test("a wrong name is refused at its field; someone who may not remove it reads why", async () => {

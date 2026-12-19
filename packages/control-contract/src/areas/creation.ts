@@ -758,6 +758,8 @@ export type AgreementApprovalSubjectView = Pick<AgreementApprovalSubject, "crs" 
   readonly outOfDate?: string;
   /** Why the settings cannot be shown now. */
   readonly settingsUnavailable?: string;
+  /** Nobody can grant or deny it now; `settingsUnavailable` says what to do first. */
+  readonly undecidable?: true;
 };
 
 // ---------------------------------------------------------------------------
@@ -798,6 +800,8 @@ export type CreationQuestionView = {
   /** What "I don't know" uses. */
   readonly default?: string;
   readonly answer?: string;
+  /** What was agreed to about the same setting in place of the answer, in words. */
+  readonly agreed?: string;
 };
 
 export type CreationOutcomeView = {
@@ -850,6 +854,8 @@ export type CreationCatalogAnswer = {
     readonly version: string;
     readonly description: string;
   }[];
+  /** Why that registry offers none; `null` when it does, or when this Home is told of none. */
+  readonly registryReason?: string | null;
   /** How many folders Home looks for harnesses in; `null` for a caller who may not see them. */
   readonly scanRootCount: number | null;
   /** Why folders are not shown; `null` when they are. */
@@ -946,6 +952,11 @@ export type CreationAgreementView = {
    * asked: the rows of that request while it waits, whoever looks, with the values it froze.
    */
   readonly pending: readonly string[];
+  /**
+   * The rows the owner was asked for and did not approve, once the request ended. The rows
+   * here are then the ones the harness was made with.
+   */
+  readonly notApproved?: readonly string[];
   readonly footer: string;
   /** The checks required now, each as the command it runs. */
   readonly checks: readonly (readonly string[])[];
@@ -1006,7 +1017,7 @@ export type CreationSessionView = CreationSummary & {
   readonly made: number;
   /** Whether a cleanup took its harness: the spec file or the registry entry. */
   readonly removed: boolean;
-  /** What is left of a harness that was removed, each with why it was kept; else empty. */
+  /** What a cleanup had to leave of a harness, each with why it was kept; else empty. */
   readonly kept: readonly CreationResourceView[];
   /** The decision that asks the owner for what the creator chose. */
   readonly approval: string | null;
@@ -1190,7 +1201,7 @@ const SESSION = `${SESSIONS}/{crs}` as const;
 const CHECKED_AT_USE = {
   none: true,
   reason:
-    "Checked as `api` before the one step that asks a model, which ships turned off. A generated spec or eval file holds it as that person's own words.",
+    "Checked as `api` before the one step of a session that asks a model, which ships turned off. A generated spec or eval file holds it as that person's own words.",
 } as const;
 const NAMES_AN_UPLOAD = {
   none: true,

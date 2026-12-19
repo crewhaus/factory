@@ -661,6 +661,14 @@ describe("against a test Home", () => {
       for (const q of session.questions as { id: string; answer?: string }[]) {
         expect([id, q.id, q.answer]).toEqual([id, q.id, CREATION_WORDS[q.id]?.kept]);
       }
+      // No checks is an answer to that question, sent as it is said here.
+      if (questionnaire.some((q) => q.id === "checks")) {
+        await create(["answer", crs, "checks", ""]);
+        const checks = (await create(["show", crs])).session.questions.find(
+          (q: { id: string }) => q.id === "checks",
+        );
+        expect([id, checks.answer]).toEqual([id, ""]);
+      }
       const [first] = questionnaire;
       if (first === undefined) continue;
       await create(["answer", crs, first.id, "--unknown"]);

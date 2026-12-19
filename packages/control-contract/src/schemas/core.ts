@@ -614,6 +614,7 @@ export const decision = z
               .optional(),
             outOfDate: z.string().optional(),
             settingsUnavailable: z.string().optional(),
+            undecidable: z.literal(true).optional(),
           })
           .passthrough(),
       ])

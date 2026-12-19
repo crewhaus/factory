@@ -80,8 +80,8 @@ const subject = {
   rowsDigest: DIGEST,
 };
 const CREATOR = mintId("prn");
-const ask = (harness: string, bindingDigest = DIGEST, proposedBy = CREATOR) =>
-  fileAgreementApproval(harness, { subject, bindingDigest, proposedBy, now: NOW });
+const ask = (harness: string, bindingDigest = DIGEST, proposedBy = CREATOR, more = {}) =>
+  fileAgreementApproval(harness, { subject, bindingDigest, proposedBy, now: NOW, ...more });
 
 function setUp(options: { readonly governed?: boolean } = {}) {
   const { spec, port } = fakeSpec();
@@ -270,6 +270,26 @@ describe("an owner's approval of what a creator chose", () => {
     expect(await ask(r.harness)).toBe(first);
     expect(await ask(r.harness, `sha256:${"b".repeat(64)}`)).not.toBe(first);
     expect(rowOf(r.harness, first).subject.rows).toEqual(["publish", "tools"]);
+  });
+
+  test("a request answers again only while it stands for the same choices", async () => {
+    const r = setUp();
+    const spent = await ask(r.harness);
+    await r.decide(spent, as(r.owner));
+    expect(await ask(r.harness, DIGEST, CREATOR, { applied: true })).toBe(spent);
+    // The spec no longer holds what was granted.
+    const anew = await ask(r.harness);
+    expect(anew).not.toBe(spent);
+    await r.decide(anew, as(r.owner), "deny");
+    expect(await ask(r.harness)).toBe(anew);
+    // Nobody can decide one that expired.
+    const late = setUp();
+    const old = await ask(late.harness);
+    const now = Date.parse(rowOf(late.harness, old).expiresAt) + 1;
+    const next = await ask(late.harness, DIGEST, CREATOR, { now });
+    expect(next).not.toBe(old);
+    expect(rowOf(late.harness, old).state).toBe("superseded");
+    expect(rowOf(late.harness, next).state).toBe("pending");
   });
 
   test("a crash between the grant and its record ends with one commit, finished by recovery", async () => {

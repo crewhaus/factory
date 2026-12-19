@@ -948,7 +948,7 @@ describe("generation", () => {
       });
       expect(got.ok ? "made" : [got.code, got.issues[0]?.message]).toEqual([
         "exists",
-        `${file} was changed after this setup wrote it. Keep your change and remove the rest with crewhaus create cleanup ${crs}, then start again.`,
+        `${file} was changed after this setup wrote it. A cleanup keeps your change. Clean up with crewhaus create cleanup ${crs}, then pick another folder.`,
       ]);
       expect(
         ["crewhaus.yaml", "eval/graders.yaml", "eval/dataset.jsonl"].map((f) =>
@@ -991,7 +991,9 @@ describe("generation", () => {
       const opts = { owner: true, registry: registryAt(root), check };
       const got = await generateHarness(root, crs, opts);
       expect(got.ok ? "" : got.issues[0]?.message).toMatch(
-        new RegExp(`^A folder on the way to ${planted}/.* is a link\\.$`),
+        new RegExp(
+          `^A folder on the way to ${planted}/.* is a link\\. Clean up with crewhaus create cleanup ${crs}, then pick another folder\\.$`,
+        ),
       );
       expect(readdirSync(other)).toEqual([]);
 
@@ -1003,7 +1005,7 @@ describe("generation", () => {
       for (const at of [{}, { dir }]) {
         const swapped = await generateHarness(root, crs, { ...opts, ...at });
         expect(swapped.ok ? "" : swapped.issues[0]?.message).toBe(
-          "The folder this setup started in was replaced.",
+          `The folder this setup started in was replaced. Clean up with crewhaus create cleanup ${crs}, then pick another folder.`,
         );
       }
       expect(readdirSync(moved, { recursive: true })).toEqual(before);

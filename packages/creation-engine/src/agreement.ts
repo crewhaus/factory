@@ -108,6 +108,8 @@ export type Around = {
   readonly preset?: unknown;
   /** Whether any repository has a check to run; left out where that is not known. */
   readonly hasChecks?: boolean;
+  /** Every tool it has, by its spec key; left out where that is not known. */
+  readonly tools?: readonly string[];
 };
 
 const strings = (v: unknown): string[] =>
@@ -174,10 +176,24 @@ export function requiredChecks(repositories: unknown): (readonly string[])[] {
   });
 }
 
-function checksWords(repositories: unknown): string {
+/** The tool that asks for a repository's checks before it opens a pull request there. */
+const GATED_BY = "workspacePublish";
+
+/**
+ * What has to pass before a pull request. Only {@link GATED_BY} holds a change back, so
+ * without it the words never say that anything is checked first.
+ */
+function checksWords(repositories: unknown, tools: readonly string[] | undefined): string {
   const bindings = bindingsOf(repositories);
+  const gated = tools === undefined || tools.includes(GATED_BY);
   if (bindings.length === 0) {
-    return "No repository yet: name one before it can maintain a project";
+    return gated && tools !== undefined
+      ? "No repository yet: name one before it can maintain a project"
+      : "It works on no repository";
+  }
+  if (!gated) {
+    const repos = bindings.map(([, b]) => String(valueAt(b, ["repo"]) ?? "the repository"));
+    return `Nothing is checked before a pull request on ${joined(repos)}: it does not have the tool that checks one`;
   }
   return bindings
     .map(([, binding]) => {
@@ -224,7 +240,7 @@ export function consequences(row: Pick<AgreementRow, "id" | "value">, around: Ar
         : "Asks before it publishes anything";
     }
     case "checks":
-      return checksWords(v);
+      return checksWords(v, around.tools);
     case "local-checks":
       if (v === "this-computer") return LOCAL_CHECKS_LINE;
       return around.hasChecks === false
@@ -283,6 +299,22 @@ function detailsOf(row: Pick<AgreementRow, "id" | "value" | "paths">): string[] 
   }
 }
 
+/** Every tool a tools row grants: from one list, or from each of several. */
+function grantedIn(value: unknown): string[] {
+  const lists = isObject(value) ? Object.values(value) : [value];
+  return [...new Set(lists.flatMap((list) => toolsGranted(strings(list))))];
+}
+
+/** Whether a spec's checks rows say anything: it has a repository, or the tool that uses one. */
+export function aboutProject(rows: readonly Pick<AgreementRow, "id" | "value">[]): boolean {
+  const value = (id: AgreementRowId) => rows.find((r) => r.id === id)?.value ?? null;
+  return (
+    value("checks") !== null ||
+    value("local-checks") !== null ||
+    grantedIn(value("tools")).includes(GATED_BY)
+  );
+}
+
 type Undescribed = Omit<AgreementRow, "consequence" | "details">;
 
 /** Rows with their words and details worked out, each from its value and the rows beside it. */
@@ -291,6 +323,7 @@ function described(rows: readonly Undescribed[]): AgreementRow[] {
   const around: Around = {
     preset: value("preset"),
     hasChecks: bindingsOf(value("checks")).some(([, b]) => gatesOf(b).checks.length > 0),
+    tools: grantedIn(value("tools")),
   };
   return rows.map((r) => ({ ...r, consequence: consequences(r, around), details: detailsOf(r) }));
 }

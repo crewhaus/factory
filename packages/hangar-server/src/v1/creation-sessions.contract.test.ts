@@ -178,15 +178,18 @@ describe("who sees what", () => {
 
   test("the catalog offers the signed templates it is handed, and none when they cannot be read", async () => {
     const greeter = { name: "greeter", version: "1.2.0", description: "Says hello" };
-    for (const [signedTemplates, registry] of [
-      [async () => [greeter], [greeter]],
-      [() => Promise.reject(new Error("down")), []],
+    const why = "It has none signed by a publisher you trust.";
+    for (const [signedTemplates, registry, reason] of [
+      [async () => ({ templates: [greeter], reason: null }), [greeter], null],
+      [async () => ({ templates: [], reason: why }), [], why],
+      [() => Promise.reject(new Error("down")), [], null],
     ] as const) {
       const other = await v1Home({ signedTemplates });
       try {
         const got = await other.call("GET", "/api/v1/creation/catalog");
         expect(problemsOf("creationCatalogAnswer", got.body)).toEqual([]);
         expect([got.status, got.body["registry"]]).toEqual([200, registry]);
+        expect(got.body["registryReason"]).toBe(reason);
       } finally {
         await other.t.stop();
       }
@@ -489,6 +492,7 @@ describe("making the harness", () => {
         crs,
         rows: expect.any(Array),
         settingsUnavailable: expect.stringContaining("crewhaus access sync"),
+        undecidable: true,
       });
       expect(Object.keys(await early(maintainer)).sort()).toEqual(["crs", "rows"]);
       // Its link opens it, for everyone who may read the harness.
@@ -600,15 +604,28 @@ describe("making the harness", () => {
       if (process.getuid?.() !== 0) {
         chmodSync(dir, 0o500);
         try {
-          const kept = await home.call("POST", `/api/v1/decisions/${ref}/resolve`, {
-            body: { choice: "grant" },
-            headers: key(),
-          });
+          const headers = key();
+          const grant = () =>
+            home.call("POST", `/api/v1/decisions/${ref}/resolve`, {
+              body: { choice: "grant" },
+              headers,
+            });
+          const kept = await grant();
           expect([kept.status, errorOf(kept.body)["code"], errorOf(kept.body)["message"]]).toEqual([
             503,
             "unavailable",
             "Your approval is kept, but the settings could not be written yet. Grant it again once the folder can be written.",
           ]);
+          // The same request again is answered the same, with its receipt, and never as done.
+          const repeat = await grant();
+          const { receipt } = errorOf(kept.body)["details"] as { receipt: { id: string } };
+          expect([repeat.status, repeat.body["decision"]]).toEqual([503, undefined]);
+          expect(errorOf(repeat.body)).toMatchObject({
+            code: "unavailable",
+            reason: "not_written",
+            message: "This could not be written when it was first sent. Send it again as new.",
+            details: { receipt: { id: receipt.id, state: "failed" } },
+          });
           expect(readFileSync(spec, "utf8")).toBe(before);
           const waiting = await home.call("GET", `/api/v1/decisions/${ref}`);
           expect(waiting.body["state"]).toBe("granted");
@@ -834,6 +851,27 @@ describe("one command at a time", () => {
   );
 });
 
+test("a setup that became busy after the command was accepted is refused with its receipt, and no time to resend it", async () => {
+  const crs = await started();
+  const root = creationRootOf(home.t.hangarRoot);
+  writeFileSync(
+    sessionPaths(root, crs).lease,
+    JSON.stringify({
+      pid: process.ppid,
+      host: "another-computer",
+      homeJob: true,
+      what: "reading your sources",
+      at: "",
+      token: "t",
+    }),
+  );
+  const got = await post(`/${crs}/cancel`);
+  expect([got.status, errorOf(got.body)["reason"]]).toEqual([409, "session_busy"]);
+  expect(errorOf(got.body)["details"]).toMatchObject({ receipt: { state: "rejected" } });
+  expect(errorOf(got.body)["retryAfterMs"]).toBeUndefined();
+  letGo(root, crs);
+});
+
 describe("cancelling while Home reads", () => {
   test(
     "stops the job that runs, drops the one that waits, and closes the setup",
@@ -1049,9 +1087,10 @@ describe("the folder a setup starts in, and cleaning it up", () => {
       owner,
       registry: registry(),
       check: () => [],
-      fileApproval: ({ harnessDir, bindingDigest, ...subject }) =>
+      fileApproval: ({ harnessDir, bindingDigest, applied, ...subject }) =>
         fileAgreementApproval(harnessDir, {
           subject,
+          applied,
           bindingDigest,
           proposedBy: mintId("prn"),
           now: Date.now(),
@@ -1099,7 +1138,7 @@ describe("the folder a setup starts in, and cleaning it up", () => {
       const got = await post(`/${crs}/generate`);
       expect([got.status, errorOf(got.body)["message"]]).toEqual([
         409,
-        `crewhaus.yaml was changed after this setup wrote it. Keep your change and remove the rest with crewhaus create cleanup ${crs}, then start again.`,
+        `crewhaus.yaml was changed after this setup wrote it. A cleanup keeps your change. Clean up with crewhaus create cleanup ${crs}, then pick another folder.`,
       ]);
       expect(readFileSync(spec, "utf8")).toBe(mine);
       expect(errorOf(got.body)["details"]).not.toHaveProperty("field");
@@ -1356,13 +1395,136 @@ describe("the folder a setup starts in, and cleaning it up", () => {
         expect(await sessionOf(crs)).toMatchObject({
           made: 0,
           removed: true,
-          folder: dir,
+          // It is the person's now; this setup works in it no more.
+          folder: null,
           // Said on every later visit, not only in the answer to the removal.
           kept: [{ kind: "harness-dir", label: dir, kept: why }],
         });
       }
       expect(readFileSync(join(inMade("kept-0"), "notes.txt"), "utf8")).toBe("mine");
       expect(readdirSync(join(parent, "records-elsewhere"))).toContain("commands");
+    },
+    SLOW,
+  );
+
+  const decisionsIn = (dir: string) => {
+    const read = readAgreementApprovals(dir);
+    return read.state === "present"
+      ? read.rows.map((row) => [row.id, row.state, row.supersededReason])
+      : [];
+  };
+
+  test(
+    "a request is taken back once its owner makes the same harness",
+    async () => {
+      const crs = await ready("finished-by-owner", maintainer);
+      const dir = inMade("finished-by-owner");
+      await stopAt(crs, "approval:filed", dir, false);
+      const [[asked]] = decisionsIn(dir) as [[string]];
+      const done = await generated(crs);
+      expect(done.decision).toBeUndefined();
+      expect(decisionsIn(dir)).toEqual([[asked, "superseded", "re-asked"]]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a spent grant answers again only while the spec holds what it granted",
+    async () => {
+      const crs = await ready("granted-once", maintainer);
+      const dir = inMade("granted-once");
+      const spec = join(dir, "crewhaus.yaml");
+      await stopAt(crs, "approval:filed", dir, false);
+      const [[first]] = decisionsIn(dir) as [[string]];
+      await home.sync();
+      const id = registry().get(dir)?.id as string;
+      expect((await resolve(id, first, "grant")).status).toBe(200);
+      const granted = readFileSync(spec, "utf8");
+      // Nothing changed: what was granted is kept, and nobody is asked again.
+      await stopAt(crs, "approval:filed", dir, false);
+      expect(readFileSync(spec, "utf8")).toBe(granted);
+      expect(decisionsIn(dir)).toEqual([[first, "consumed", undefined]]);
+      // Other words and back: the grant is no longer in the spec, so the owner is asked.
+      await answered(crs, { purpose: "Keep the docs fresh." }, maintainer);
+      await stopAt(crs, "approval:filed", dir, false);
+      await answered(crs, { purpose: PROJECT.purpose }, maintainer);
+      const { decision } = await generated(crs, {}, maintainer);
+      expect(decision).not.toBe(first);
+      expect(decisionsIn(dir).map(([row, state]) => [row, state])).toEqual([
+        [first, "consumed"],
+        [expect.any(String), "superseded"],
+        [decision, "pending"],
+      ]);
+      expect(readFileSync(spec, "utf8")).not.toBe(granted);
+      await home.sync();
+      expect((await resolve(id, decision as string, "grant")).status).toBe(200);
+      expect(readFileSync(spec, "utf8")).toBe(granted);
+    },
+    SLOW,
+  );
+
+  test(
+    "a folder with a file a person changed in it is let go by a cleanup, and the harness is made elsewhere",
+    async () => {
+      const crs = await ready("let-go");
+      const dir = inMade("let-go");
+      await stopAt(crs, "registry-entry:created", dir);
+      const edited = join(dir, "eval", "graders.yaml");
+      const mine = `${readFileSync(edited, "utf8")}# mine\n`;
+      writeFileSync(edited, mine);
+      const elsewhere = join(parent, "made", "let-go-2");
+      for (const body of [{}, { dir: elsewhere }]) {
+        const got = await post(`/${crs}/generate`, { body });
+        expect(got.status).toBe(409);
+      }
+      const refused = await post(`/${crs}/generate`);
+      expect(String(errorOf(refused.body)["message"])).toContain(`crewhaus create cleanup ${crs}`);
+      expect((await clean(crs, { dryRun: false, confirmName: "let-go" })).status).toBe(200);
+      await generated(crs, { dir: elsewhere });
+      expect(existsSync(join(elsewhere, "crewhaus.yaml"))).toBe(true);
+      expect(readFileSync(edited, "utf8")).toBe(mine);
+    },
+    SLOW,
+  );
+
+  test(
+    "a folder that cannot be made is refused on the folder, never as a fault of Home's",
+    async () => {
+      const crs = await ready("no-room");
+      const locked = join(parent, "locked");
+      mkdirSync(locked, { mode: 0o500 });
+      try {
+        for (const dir of [
+          join(parent, "x".repeat(300), "in"),
+          ...(process.getuid?.() === 0 ? [] : [join(locked, "in")]),
+        ]) {
+          const got = await post(`/${crs}/generate`, { body: { dir } });
+          expect([got.status < 500, errorOf(got.body)["message"]]).toEqual([
+            true,
+            "A folder cannot be made there. Pick another one.",
+          ]);
+          expect(errorOf(got.body)["details"]).toMatchObject({ field: "dir" });
+        }
+        await generated(crs, { dir: inMade("no-room") });
+      } finally {
+        chmodSync(locked, 0o700);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "a person's own empty folder stays and is empty again, so the next setup may use it",
+    async () => {
+      const dir = join(parent, "my-own");
+      mkdirSync(dir);
+      const crs = await ready("own-folder");
+      await generated(crs, { dir });
+      const done = await clean(crs, { dryRun: false, confirmName: "my-own" });
+      expect([done.status, rowsOf(done.body, "kept")]).toEqual([200, []]);
+      expect([existsSync(dir), filesIn(dir)]).toEqual([true, []]);
+      await generated(await ready("own-folder"), { dir });
+      expect(filesIn(dir)).toContain("crewhaus.yaml");
     },
     SLOW,
   );

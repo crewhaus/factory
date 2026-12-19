@@ -100,6 +100,17 @@ export async function submitCommand<T>(
       };
 }
 
+/** A repeat of a command that was refused when it was first sent, with the receipt of that. */
+export function refusedBefore(receipt: CommandReceipt): V1Error {
+  return new V1Error({
+    status: 409,
+    code: "conflict",
+    reason: "command_rejected",
+    message: "This was refused when it was first sent, so nothing was done. Send it again as new.",
+    details: { receipt },
+  });
+}
+
 /** `commandAccepted`: the receipt, and anything the operation adds beside it. */
 export function acceptedAnswer(
   submitted: Submitted<unknown>,

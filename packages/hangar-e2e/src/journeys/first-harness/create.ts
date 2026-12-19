@@ -29,7 +29,8 @@ const NAME = "budget-steward";
 const SAID = `Budget app keeps a <img src="x" onerror="document.title='run'"> household's spending.`;
 const REPO_QUESTION = "Which repository should it work on? (owner/name)";
 const CHECKS_QUESTION = "Which command runs the project's tests? Leave it empty if there is none.";
-const PROJECT_CHECK = "node --test";
+/** One long word in it, as a path in a command is: it wraps, and the page never scrolls sideways. */
+const PROJECT_CHECK = `node --test --test-reporter=./tools/${"reporters/".repeat(8)}spec.mjs`;
 /** Answers that cannot be used: the question, what is typed, and what its field says. */
 const WRONG = [
   [
@@ -100,7 +101,7 @@ function receiptsOfGenerate(hangarRoot: string): number {
 export async function bootstrapLeg(scope: JourneyScope): Promise<void> {
   const fake = projectHost({
     "README.md": `# Budget app\n\n${SAID}\n`,
-    "package.json": `${JSON.stringify({ name: "budget-app", scripts: { test: "node --test" } })}\n`,
+    "package.json": `${JSON.stringify({ name: "budget-app", scripts: { test: PROJECT_CHECK } })}\n`,
   });
   scope.defer(() => fake.stop());
   const fleet = await scope.fleet({ seed: "first-harness", shapes: ["cli"] });
@@ -131,7 +132,9 @@ export async function bootstrapLeg(scope: JourneyScope): Promise<void> {
   await pageIsClean(page, "New harness, while its sources are read");
   reading.resolve();
   await atPage(page, "A few questions");
-  await isSaid(page, "polite", "Your sources are read. A few questions.");
+  const place = await page.locator(".create-page > h2 + p").textContent(WAIT);
+  if (!/^Question 1 of \d+$/.test(place ?? "")) throw new Error(`the first line is "${place}"`);
+  await isSaid(page, "polite", `Your sources are read. ${place}. A few questions.`);
   // What was read is on the page, in the project's own words, and so is where each came from.
   const understood = page.getByRole("region", { name: "What I understand", exact: true });
   await understood.getByText("The project says", { exact: true }).first().waitFor(WAIT);

@@ -13,6 +13,8 @@ class FakeNode {
   readonly dataset: Record<string, string> = {};
   readonly style: Record<string, string> = {};
   readonly classes = new Set<string>();
+  readonly listeners: Record<string, (event: object) => unknown> = {};
+  parentNode: FakeNode | null = null;
   ownText = "";
   constructor(readonly tag: string) {}
   get className(): string {
@@ -32,10 +34,28 @@ class FakeNode {
   setAttribute(name: string, value: string): void {
     this.attrs[name] = value;
   }
-  addEventListener(): void {}
+  addEventListener(name: string, fn: (event: object) => unknown): void {
+    this.listeners[name] = fn;
+  }
   appendChild<T extends FakeNode>(child: T): T {
     this.children.push(child);
+    child.parentNode = this;
     return child;
+  }
+  replaceWith(next: FakeNode): void {
+    const within = (this.parentNode as FakeNode).children;
+    within.splice(within.indexOf(this), 1, next);
+    next.parentNode = this.parentNode;
+  }
+  remove(): void {
+    const within = (this.parentNode as FakeNode).children;
+    within.splice(within.indexOf(this), 1);
+  }
+  contains(node: FakeNode): boolean {
+    return this === node || this.children.some((c) => c.contains(node));
+  }
+  focus(): void {
+    (document as unknown as { activeElement: FakeNode }).activeElement = this;
   }
 }
 
@@ -49,6 +69,8 @@ beforeAll(() => {
   g["document"] = {
     addEventListener: () => {},
     hidden: false,
+    activeElement: null,
+    body: new FakeNode("body"),
     createElement: (tag: string) => new FakeNode(tag),
     createTextNode: (value: string) => {
       const node = new FakeNode("#text");
@@ -101,6 +123,126 @@ const TOOL = {
 function all(node: FakeNode): FakeNode[] {
   return [node, ...node.children.flatMap(all)];
 }
+
+describe("a choice that was taken", () => {
+  type Answer = { ok: boolean; status: number; body?: object; error?: object };
+  const SETTINGS = {
+    ...MERGE,
+    kind: "agreement-approval",
+    state: "pending",
+    decision: undefined,
+    decidedByText: undefined,
+    subject: {
+      crs: "crs_01m76e6f05hp514w9j4v3qymka",
+      rows: ["publish"],
+      settings: [{ id: "publish", label: "Publishing", consequence: "On its own" }],
+    },
+  };
+  /** Press a choice on `decision`, which Home answers with `answer` and then reads as `now`. */
+  const pressed = async (
+    label: string,
+    decision: object,
+    answer: Answer,
+    now: object | null,
+    elsewhere?: FakeNode,
+  ) => {
+    const asked: string[] = [];
+    const page = new FakeNode("div");
+    const deps = {
+      createAction: (id: string) => ({
+        run: async () => {
+          asked.push(id);
+          return answer;
+        },
+      }),
+      call: async (id: string, opts: { params: object }) => {
+        asked.push(id);
+        expect(opts.params).toEqual({
+          ref: (decision as { ref?: string }).ref ?? expect.anything(),
+        });
+        return now === null ? { ok: false, status: 503, error: {} } : { ok: true, body: now };
+      },
+    };
+    page.appendChild(card.renderDecisionCard(decision, { deps }) as FakeNode);
+    const button = all(page).find((n) => n.tag === "button" && n.ownText === label) as FakeNode;
+    (elsewhere ?? button).focus();
+    button.listeners["click"]?.({});
+    // Pressed again before Home answered: the same press.
+    button.listeners["click"]?.({});
+    await new Promise((done) => setImmediate(done));
+    const on = (document as unknown as { activeElement: FakeNode }).activeElement;
+    return {
+      asked,
+      text: page.textContent,
+      status: all(page).find((n) => n.classes.has("decision-status"))?.textContent,
+      on,
+      buttons: all(page)
+        .filter((n) => n.tag === "button")
+        .map((n) => n.ownText),
+    };
+  };
+  const took: Answer = { ok: true, status: 200, body: {} };
+
+  for (const [what, label, decision, now, says, chip] of [
+    [
+      "settings that were saved",
+      "Grant",
+      SETTINGS,
+      { ...SETTINGS, state: "consumed" },
+      "Granted. The settings are saved.",
+      "Used",
+    ],
+    ["settings refused", "Deny", SETTINGS, { ...SETTINGS, state: "denied" }, "Denied.", "Denied"],
+    ["a tool", "Grant", TOOL, { ...TOOL, state: "granted" }, "Granted.", "Granted"],
+  ] as const) {
+    test(`${what}: the card is drawn again as it is now, with focus on what came of it`, async () => {
+      const after = await pressed(label, decision, took, now);
+      expect(after.asked).toEqual(["decisions.resolve", "decisions.get"]);
+      expect([after.buttons, after.status, after.on.textContent]).toEqual([[], says, says]);
+      expect(after.text).toContain(chip);
+    });
+  }
+
+  test("a grant whose settings are not saved yet says so, and can be pressed again", async () => {
+    const after = await pressed("Grant", SETTINGS, took, { ...SETTINGS, state: "granted" });
+    expect(after.status).toBe("Granted. The settings are not saved yet.");
+    expect(after.buttons).toEqual(["Grant"]);
+  });
+
+  test("when it cannot be read again, nothing is left to press", async () => {
+    const after = await pressed("Grant", SETTINGS, took, null);
+    expect([after.buttons, after.status, after.on.textContent]).toEqual([
+      [],
+      "Granted.",
+      "Granted.",
+    ]);
+  });
+
+  test("one that someone else decided, or that changed, is drawn as it is now", async () => {
+    const won = { ok: false, status: 409, error: { code: "already_decided" } };
+    const decided = await pressed("Deny", TOOL, won, { ...TOOL, state: "granted" });
+    expect([decided.buttons, decided.status]).toEqual([[], "Someone already decided this."]);
+    const moved = { ok: false, status: 412, error: {} };
+    const changed = await pressed("Grant", TOOL, moved, { ...TOOL, bindingDigest: "def" });
+    expect([changed.buttons, changed.status]).toEqual([
+      ["Grant", "Deny"],
+      "This changed since you opened it.",
+    ]);
+  });
+
+  test("any other refusal leaves the card as it was, and focus stays with who went on", async () => {
+    const no = { ok: false, status: 403, error: { message: "Only an owner can do that." } };
+    const refused = await pressed("Grant", TOOL, no, TOOL);
+    expect(refused.asked).toEqual(["decisions.resolve"]);
+    expect([refused.buttons, refused.status]).toEqual([
+      ["Grant", "Deny"],
+      "Only an owner can do that.",
+    ]);
+    const link = new FakeNode("a");
+    const after = await pressed("Grant", TOOL, took, { ...TOOL, state: "granted" }, link);
+    expect(after.on).toBe(link);
+  });
+});
 
 describe("the decision card", () => {
   test("a delegated decision's text is the server's, verbatim, and names no person", () => {
@@ -290,6 +432,15 @@ describe("the decision card", () => {
       // Even beside settings, what is out of date is never granted.
       const both = asked({ outOfDate: stale, settings: [setting("Tools")] });
       expect(card.decisionCardModel(both, 0).choices).toEqual(["deny"]);
+    });
+
+    test("one that nobody can decide now says what to do first, and has nothing to press", () => {
+      const first = "Home is still setting up who decides. Try again in a minute.";
+      for (const over of [{}, { settings: [setting("Tools")] }]) {
+        const shown = drawn(asked({ settingsUnavailable: first, undecidable: true, ...over }));
+        expect(shown.buttons).toEqual([]);
+      }
+      expect(drawn(asked({ settingsUnavailable: first, undecidable: true })).text).toContain(first);
     });
 
     test("everyone else reads which settings, and has nothing to press", () => {

@@ -103,10 +103,11 @@ import { placeholderIssues } from "@crewhaus/hangar-server/spec-commit";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { terminalSafe } from "@crewhaus/run-inspect";
+import { approvalsCommand } from "./approvals-cmd";
 import { agentToolRefusal, creationDeps, jobLine } from "./create-job";
 import { directControl } from "./daemon-cmd";
 import { type FamilyArgs, parseFamilyArgs as parseArgs } from "./family-args";
-import { type SignedTemplate, signedTemplates } from "./marketplace-cli";
+import { type TemplateOffer, signedTemplates } from "./marketplace-cli";
 import { homeOwnerCheck, specOwnerCheck } from "./owner-check";
 import { jsonOut } from "./printable";
 import { daemonIsLive } from "./retire-cmd";
@@ -150,7 +151,7 @@ export type CreateDeps = {
   readonly identity?: LocalIdentity;
   readonly now?: () => number;
   /** The signed templates the catalog offers. Absent: the registry the environment names. */
-  readonly templates?: () => Promise<readonly SignedTemplate[]>;
+  readonly templates?: () => Promise<TemplateOffer>;
 };
 
 export type CreateOutput = { readonly lines: readonly string[]; readonly exitCode: number };
@@ -259,7 +260,7 @@ type Context = {
   readonly identity: LocalIdentity;
   readonly control: () => ControlService;
   readonly now: () => number;
-  readonly templates: () => Promise<readonly SignedTemplate[]>;
+  readonly templates: () => Promise<TemplateOffer>;
 };
 
 function contextOf(
@@ -442,7 +443,11 @@ async function runVerb(
       const close = (receipt: CommandReceipt): Made => {
         cancelSession(cx.root, crs, { cmd: receipt.id });
         return {
-          lines: [`Closed ${crs}. What it made is kept: crewhaus create cleanup ${crs}`],
+          lines: [
+            madeItems(cx.root, crs).length > 0
+              ? `Closed ${crs}. What it made is kept: crewhaus create cleanup ${crs}`
+              : `Closed ${crs}.`,
+          ],
           extra: { session: crs },
         };
       };
@@ -470,10 +475,13 @@ async function runVerb(
 async function catalogLines(cx: Context): Promise<CreateOutput> {
   const view = catalogView();
   const demo = demoAvailability(cx.env);
-  const registry = await cx.templates();
+  const { templates: registry, reason: registryReason } = await cx.templates();
   const reflection = reflectionView(modelOf(cx.hangarRoot));
   if (cx.json) {
-    return { lines: [jsonOut({ ...view, reflection, demo, registry })], exitCode: 0 };
+    return {
+      lines: [jsonOut({ ...view, reflection, demo, registry, registryReason })],
+      exitCode: 0,
+    };
   }
   return {
     lines: [
@@ -486,13 +494,14 @@ async function catalogLines(cx: Context): Promise<CreateOutput> {
       "Or start from a shape:",
       ...view.shapes.map((s) => `  ${s.id.padEnd(20)} ${s.title}: ${s.summary}`),
       "",
-      ...(registry.length > 0
+      ...(registry.length > 0 || registryReason !== null
         ? [
             "Templates from your registry:",
             ...registry.flatMap((t) => [
               `  ${t.name.padEnd(20)} v${t.version}: ${t.description}`,
               `${" ".repeat(23)}crewhaus templates use ${t.name}`,
             ]),
+            ...(registryReason !== null ? [`  ${registryReason}`] : []),
             "",
           ]
         : []),
@@ -531,7 +540,7 @@ function listLines(cx: Context): CreateOutput {
         s.state.padEnd(10),
         (s.name ?? "(no name yet)").padEnd(20),
         startedFrom(s).padEnd(26),
-        s.createdAt.slice(0, 16).replace("T", " "),
+        `${s.createdAt.slice(0, 16).replace("T", " ")} UTC`,
         nextLine(cx, s.id).trim(),
       ].join("  "),
     ),
@@ -615,17 +624,26 @@ function approvalLines(cx: Context, decision: string, harnessDir: string): reado
     .decisions.mayDecideAgreement(harnessDir, { kind: "local", identity: cx.identity })
     ? [
         "Some settings wait for an owner's approval. Approve them with:",
-        `  crewhaus approvals grant ${decision} --dir ${shellQuote(harnessDir)}`,
+        `  ${approvalsCommand("grant", decision, harnessDir)}`,
       ]
     : ["An owner has to approve some of these settings."];
 }
 
-/** The agreement in words, one line a setting. The settings themselves are under `--json`. */
+/**
+ * The agreement in words, one line a setting, and what the owner was asked for and did not
+ * approve. The settings themselves are under `--json`.
+ */
 function agreementLines(agreement: CreationAgreementView): string[] {
-  return agreement.rows.map((row) => {
-    const waits = agreement.pending.includes(row.id) ? " (an owner approves this)" : "";
-    return `  ${row.label}: ${row.consequence}${waits}`;
-  });
+  const refused = (agreement.notApproved ?? []).map(
+    (id) => agreement.rows.find((row) => row.id === id)?.label ?? id,
+  );
+  return [
+    ...agreement.rows.map((row) => {
+      const waits = agreement.pending.includes(row.id) ? " (an owner approves this)" : "";
+      return `  ${row.label}: ${row.consequence}${waits}`;
+    }),
+    ...(refused.length > 0 ? [`  The owner did not approve: ${refused.join("; ")}`] : []),
+  ];
 }
 
 function showLines(cx: Context): CreateOutput {
@@ -657,15 +675,18 @@ function showLines(cx: Context): CreateOutput {
       lines.push(
         `${" ".repeat(15)}${q.answer !== undefined ? `answer: ${q.answer}` : "no answer yet"}`,
       );
+      if (q.agreed !== undefined) {
+        lines.push(`${" ".repeat(15)}now set with \`crewhaus create agree\`: ${q.agreed}`);
+      }
     }
   }
   if (view.claims.length > 0) {
     lines.push("", "What is known so far");
     for (const c of view.claims) lines.push(`  ${c.label}: ${c.text}`);
   }
-  if (view.agreement !== null) {
+  if (view.agreement !== null && !view.removed) {
     lines.push("", "What it may do", ...agreementLines(view.agreement));
-    lines.push(`  ${view.agreement.footer}`);
+    if (view.state === "open") lines.push(`  ${view.agreement.footer}`);
   }
   if (view.missing.length > 0) lines.push("", `Still needed: ${view.missing.join(", ")}`);
   if (view.problem !== null) {
@@ -876,6 +897,7 @@ async function generate(cx: Context): Promise<CreateOutput> {
       : !started && "plan" in planned
         ? harnessFolderFor(cx.cwd, plannedName(planned.plan))
         : undefined;
+  const elsewhere = `  crewhaus create generate ${crs} --dir <an empty folder>`;
   return act(cx, "creation.generate", crs, {}, async (receipt) => {
     const made = await generateHarness(cx.root, crs, {
       ...(dir !== undefined ? { dir } : {}),
@@ -884,9 +906,10 @@ async function generate(cx: Context): Promise<CreateOutput> {
       writer: "cli.create",
       registry: openHangarRegistry({ env: cx.env }),
       check: (yaml) => placeholderIssues(undefined, yaml),
-      fileApproval: ({ harnessDir, bindingDigest, ...subject }) =>
+      fileApproval: ({ harnessDir, bindingDigest, applied, ...subject }) =>
         fileAgreementApproval(harnessDir, {
           subject,
+          applied,
           bindingDigest,
           proposedBy: receipt.actor,
           now: cx.now(),
@@ -894,13 +917,27 @@ async function generate(cx: Context): Promise<CreateOutput> {
       withdrawApproval: ({ crs, harnessDir }) =>
         withdrawAgreementApprovals(harnessDir, { crs, now: cx.now() }),
       cmd: receipt.id,
+    }).catch((err: unknown) => {
+      // A folder no harness goes in is named by the refusal; a setup that started in one keeps it.
+      const picksAnother = err instanceof SessionError && err.field === "dir" && !started;
+      if (!picksAnother) throw err;
+      return { refused: SESSION_CODES[err.code], message: err.message };
     });
+    if ("refused" in made) {
+      return {
+        refused: made.refused,
+        lines: [`create generate: ${made.message}`, elsewhere],
+      };
+    }
     if (!made.ok) {
       return {
         refused: made.code === "exists" ? "conflict" : "invalid",
         lines:
           made.code === "exists"
-            ? made.issues.map((i) => `create generate: ${i.message}`)
+            ? [
+                ...made.issues.map((i) => `create generate: ${i.message}`),
+                ...(made.field === "dir" ? [elsewhere] : []),
+              ]
             : [
                 "create generate: these answers do not make a valid harness yet",
                 ...made.issues.map(
@@ -968,7 +1005,15 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
       lines: !done.dryRun
         ? [`Removed ${done.removed.length}.`, ...done.removed.map(row), ...kept]
         : done.removed.length === 0
-          ? ["This session has nothing to remove.", ...kept]
+          ? [
+              "This session has nothing to remove.",
+              ...kept,
+              ...(kept.length > 0 && only === undefined
+                ? [
+                    `Leave that where it is, and use another folder, with: crewhaus create cleanup ${crs} --yes`,
+                  ]
+                : []),
+            ]
           : [
               "This would remove:",
               ...done.removed.map(row),

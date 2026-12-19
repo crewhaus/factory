@@ -18,6 +18,7 @@ import { hrefFleet, hrefHarness, hrefInspect } from "../router.js";
 import { announce } from "../ui/live.js";
 import { call, createAction, discover } from "../v1.js";
 import { PRESET_WORDS } from "./authority.js";
+import { settingLabel } from "./decision-card.js";
 
 /** The words the screen says, in one place. */
 export const CREATE_COPY = Object.freeze({
@@ -55,6 +56,15 @@ export const CREATE_COPY = Object.freeze({
     "Files are added as soon as you pick them. PDF, Word (.docx), calendar (.ics), text, Markdown, CSV, JSON, YAML or logs.",
   choose: "Pick one of the choices.",
   stillSaving: "Something is still being saved. Pick the files again when it is done.",
+  wait: "Something is still being saved. Try again in a moment.",
+  changed: "This was changed somewhere else. Check it and save again.",
+  notTaken: "That can't be used here. Check it and try again.",
+  repository: "Give the repository as owner/name, like acme/budget-app.",
+  undo: "Remove what it made…",
+  elsewhere: "Use another folder…",
+  staying: "These stay where they are",
+  leave: "Leave them, and use another folder",
+  left: "They stay where they are. Name another folder below.",
   unreadable: "Not done: ",
 });
 
@@ -167,7 +177,7 @@ export const projectCommands = (session) =>
 
 /**
  * The repository a person named: `owner/name`, also from the address of its page on GitHub or
- * a clone link. Anything else is sent as it was typed, for Home to judge. Pure.
+ * a clone link. Anything else is as it was typed. Pure.
  */
 export function repositoryNamed(text) {
   const page = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/?#\s]+\/[^/?#\s]+)(?:[/?#]\S*)?$/i;
@@ -192,6 +202,22 @@ export function isReading(session, jobs = []) {
     stepOf(session, "discover")?.state === "working" ||
     list(jobs).some((j) => j?.crs === session?.id && ["pending", "running"].includes(j.state))
   );
+}
+
+/** Whether a text is a repository's `owner/name`, as Home takes one. Pure. */
+export const isRepository = (text) =>
+  /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._][A-Za-z0-9._-]{0,99}$/.test(String(text ?? ""));
+
+/** The most characters the answer to a question may have, as Home takes one. */
+const ANSWER_CHARS = Object.freeze({ purpose: 500, topic: 500, task: 500 });
+const ANY_ANSWER_CHARS = 2000;
+
+/** Why a typed answer is too long to send, or `null`. Pure. */
+export function answerTooLong(questionId, text) {
+  const most = Object.hasOwn(ANSWER_CHARS, questionId)
+    ? ANSWER_CHARS[questionId]
+    : ANY_ANSWER_CHARS;
+  return text.length > most ? `Keep it to ${most} characters.` : null;
 }
 
 /** Why this session's last job ended without its step saying so, when it did. Pure. */
@@ -240,15 +266,21 @@ export function firstOpenPage(session, jobs = []) {
 
 /**
  * Where a session goes when its sources are no longer being read, and what is said of it:
- * on to the first page that is not done, or back to the sources when something stopped. Pure.
+ * on to the first page that is not done, or back to the sources when something stopped. One
+ * that ended meanwhile goes to its last page, whose title says what became of it. Pure.
  */
 export function afterReading(session, jobs = []) {
   const next = firstOpenPage(session, jobs);
+  if (session?.state !== "open") return { page: next, said: null, button: "Go on" };
   const stopped = stoppedSteps(session);
   const failed = next === "context" || stopped.some((s) => s.step === "discover");
   return {
     page: stopped.length > 0 ? "context" : next,
-    said: failed ? "Reading stopped." : "Your sources are read.",
+    said: failed
+      ? "Reading stopped."
+      : list(session.sources).some((s) => s.included !== false && s.read !== "read")
+        ? "Some of your sources were not read."
+        : "Your sources are read.",
     button: failed ? "See what stopped" : "Go on",
   };
 }
@@ -396,6 +428,8 @@ export function summaryModel(session) {
   const made = typeof session?.harness === "string" ? session.harness : null;
   // One that was being set up when its files were removed can still be made again.
   const removed = session?.removed === true && session.state !== "open";
+  const rows = list(session?.agreement?.rows);
+  const stopped = stepOf(session, "generate")?.state;
   return {
     state:
       session?.state === "cancelled"
@@ -414,6 +448,19 @@ export function summaryModel(session) {
     /** Whether anything it made can still be removed, and what stays of a removed harness. */
     removable: Number(session?.made ?? 0) > 0,
     kept: list(session?.kept),
+    /**
+     * Whether a harness was started in a folder and not finished, so a person can take it out
+     * or leave it there. Who may not see folders is told by the step that stopped.
+     */
+    started:
+      session?.state === "open" &&
+      (typeof session.folder === "string" ||
+        (typeof session.note === "string" &&
+          ["failed", "needs-user-action", "unknown"].includes(stopped))),
+    /** What the owner was asked for and did not approve, by name. */
+    notApproved: list(session?.agreement?.notApproved).map((id) =>
+      String(rows.find((row) => row?.id === id)?.label ?? settingLabel(id)),
+    ),
     credentials: list(session?.deployment?.credentialNames).map(String),
     connections: list(session?.deployment?.requiredConnections).map(String),
   };
@@ -535,7 +582,7 @@ function technical(children) {
 
 /**
  * The error line of one control: shown, tied to it and said at once, with focus on the
- * control. `null` clears it and says nothing.
+ * control, or where it is when `take` is false. `null` clears it and says nothing.
  */
 function errorLine(id, owner, hints, focusOn) {
   const error = el("p", { class: "field-issue", id: `${id}-error`, hidden: true });
@@ -546,13 +593,13 @@ function errorLine(id, owner, hints, focusOn) {
   describe(hints);
   return {
     error,
-    fail: (message) => {
+    fail: (message, take = true) => {
       error.textContent = message ?? "";
       error.hidden = message === null;
       describe(message === null ? hints : [`${id}-error`, ...hints]);
       if (message === null) return;
       const target = focusOn();
-      if (document.activeElement !== target) target?.focus();
+      if (take && document.activeElement !== target) target?.focus();
       announce(message, { assertive: true });
     },
   };
@@ -572,10 +619,10 @@ function field(id, label, input, hint) {
       line.error,
     ]),
     input,
-    fail: (message) => {
+    fail: (message, take = true) => {
       if (message === null) input.removeAttribute("aria-invalid");
       else input.setAttribute("aria-invalid", "true");
-      line.fail(message);
+      line.fail(message, take);
     },
   };
 }
@@ -656,6 +703,11 @@ export async function renderCreate(root, ctx) {
   const drafts = new Map();
   /** The drafts as they were when the command at work was started; `null` when none is. */
   let sending = null;
+  /**
+   * The command at work: the control that was pressed, where focus was then (a field whose
+   * Enter pressed it), and when it is over. `null` when none is.
+   */
+  let atWork = null;
   const problem = el("p", { class: "reason", hidden: true });
   const steps = el("ol", { class: "create-steps", "aria-label": "Steps" });
   const body = el("section", { class: "create-page" });
@@ -692,14 +744,41 @@ export async function renderCreate(root, ctx) {
   const alone = async (control, run) => {
     if (sending !== null) return false;
     sending = new Map(drafts);
+    let ended = () => {};
+    const over = new Promise((done) => {
+      ended = done;
+    });
+    atWork = { control, from: document.activeElement, over };
     control.setAttribute("aria-disabled", "true");
     try {
       await run();
     } finally {
       sending = null;
+      atWork = null;
       control.removeAttribute("aria-disabled");
+      ended();
     }
     return true;
+  };
+  /**
+   * Whether the person went on to another control while a command ran. Its answer is then said,
+   * and focus stays with them.
+   */
+  const wentOn = () => {
+    const on = document.activeElement;
+    return (
+      atWork !== null &&
+      on !== null &&
+      on !== document.body &&
+      on !== atWork.control &&
+      on !== atWork.from &&
+      on.id !== "create-heading"
+    );
+  };
+  /** Put focus on a line that answers the person, or say it when they went on. */
+  const land = (line) => {
+    if (wentOn()) announce(line.textContent);
+    else line.focus();
   };
   /** What was sent is saved. What was typed since is not, so it stays. */
   const saved = (key) => {
@@ -707,7 +786,11 @@ export async function renderCreate(root, ctx) {
   };
   const button = (id, label, run, attrs = {}) => {
     const node = el("button", { class: "btn", type: "button", id, text: label, ...attrs });
-    node.addEventListener("click", () => alone(node, run));
+    node.addEventListener("click", async () => {
+      const busy = atWork?.control;
+      // A second press of the control at work is the same press; another one is told to wait.
+      if (!(await alone(node, run)) && busy !== node) announce(CREATE_COPY.wait);
+    });
     return node;
   };
   const PRIMARY = { class: "btn btn-primary" };
@@ -715,9 +798,10 @@ export async function renderCreate(root, ctx) {
   /**
    * Send one command and say that it runs; on a refusal say why and answer `null`. `to`
    * names the field a refusal belongs to; any other goes to the page. When the setup was
-   * finished or cancelled somewhere else, the page shows that instead.
+   * finished or cancelled somewhere else, the page shows that instead; `changed` draws what
+   * was sent over a version that is no longer the last.
    */
-  const act = async (id, opts, { says = CREATE_COPY.saving, to = () => null } = {}) => {
+  const act = async (id, opts, { says = CREATE_COPY.saving, to = () => null, changed } = {}) => {
     tell(null);
     if (says !== null) announce(says);
     const answer = await createAction(id, opts).run();
@@ -731,16 +815,24 @@ export async function renderCreate(root, ctx) {
         return null;
       }
     }
+    if (answer.error.reason === "session_conflict" && changed !== undefined) {
+      await changed();
+      return null;
+    }
     const about = to(answer);
     if (about === null) tell(answer.error);
-    else about.fail(String(answer.error.message));
+    else {
+      const why = answer.error.reason === "body_invalid" ? CREATE_COPY.notTaken : null;
+      about.fail(why ?? String(answer.error.message), !wentOn());
+    }
     return null;
   };
   /** A refusal of what was typed goes to its field. */
   const typedIn = (from) => ({ to: (answer) => (refusesInput(answer) ? from : null) });
   /** A refusal Home gives to one named setting goes to the field that sets it. */
   const named = (name, from) => ({
-    to: (answer) => (answer.error.details?.field === name ? from : null),
+    to: ({ error }) =>
+      error.details?.field === name || error.reason === "body_invalid" ? from : null,
   });
   const params = (more = {}) => ({ crs: state.crs, ...more });
 
@@ -749,11 +841,13 @@ export async function renderCreate(root, ctx) {
   /**
    * Replace the page. A person's own move puts focus on its heading, or on `line` when the
    * page has one, and says its title, after what `moved` says when that is a text. Any other
-   * redraw leaves focus on the control it was on.
+   * redraw leaves focus on the control it was on, and so does a move whose person went on to
+   * a control that the new page has too, or to one outside it.
    */
   const draw = (page, title, children, moved, line = null) => {
     const on = document.activeElement;
-    const held = !moved && on !== null && body.contains(on) ? on.id : null;
+    const inside = on !== null && on !== document.body && body.contains(on);
+    const held = inside && (!moved || (atWork !== null && on !== atWork.control)) ? on.id : null;
     // What the last page could not do says nothing about this one.
     if (state.page !== null && (moved || page !== state.page)) tell(null);
     state.page = page;
@@ -775,28 +869,32 @@ export async function renderCreate(root, ctx) {
     body.setAttribute("aria-labelledby", "create-heading");
     body.appendChild(head);
     for (const child of children) if (child !== null) body.appendChild(child);
-    if (moved) (line ?? head).focus();
-    else if (held !== null) (document.getElementById(held) ?? head).focus();
+    const same = held === null || held === "" ? null : document.getElementById(held);
+    const outside = !inside && wentOn() && on.isConnected;
+    if (same !== null) same.focus();
+    else if (moved && !outside) (line ?? head).focus();
+    else if (held !== null) head.focus();
     if (moved && line === null) {
       announce(typeof moved === "string" ? `${moved} ${sentence(title)}` : title);
-    }
+    } else if (moved && document.activeElement !== line) announce(line.textContent);
   };
 
-  /** The session, and Home's jobs when it has something to read: a job may wait its turn. */
-  const read = async () => {
+  /**
+   * The session, and Home's jobs when it has something to read: a job may wait its turn. A
+   * look at the jobs that failed says nothing of them, so the last ones seen stand.
+   */
+  const read = async (failed = tell) => {
     const answer = await call("creation.get", { params: params() });
     if (gone()) return null;
     if (answer.ok) {
       const session = answer.body.session;
       state.session = session;
-      state.jobs = [];
-      if (session.state === "open" && list(session.sources).length > 0) {
-        state.jobs = await api.jobs().then(jobRows, () => []);
-        if (gone()) return null;
-      }
-      return session;
+      const reads = session.state === "open" && list(session.sources).length > 0;
+      const seen = state.jobs;
+      state.jobs = reads ? await api.jobs().then(jobRows, () => seen) : [];
+      return gone() ? null : session;
     }
-    tell(answer.error);
+    failed(answer.error);
     return null;
   };
 
@@ -848,6 +946,8 @@ export async function renderCreate(root, ctx) {
     );
     const lines = sessionLines(unfinished, state.catalog);
     const templates = templateRows(state.catalog);
+    const why = state.catalog?.registryReason;
+    const noTemplates = typeof why === "string" && why !== "" ? why : null;
     const card = (item, id, request) =>
       el("li", { class: "card" }, [
         el("h3", { class: "card-title", text: item.title }),
@@ -893,10 +993,11 @@ export async function renderCreate(root, ctx) {
             list(state.catalog?.shapes).map((s) => card(s, `shape-${s.id}`, { template: s.id })),
           ),
         ]),
-        templates.length === 0
+        templates.length === 0 && noTemplates === null
           ? null
           : el("section", { "aria-label": CREATE_COPY.templates }, [
               el("h3", { text: CREATE_COPY.templates }),
+              noTemplates === null ? null : el("p", { text: noTemplates }),
               el(
                 "ul",
                 { class: "create-choices" },
@@ -948,6 +1049,7 @@ export async function renderCreate(root, ctx) {
       repo.fail(null);
       variable.fail(null);
       if (name === "") return repo.fail("Type a repository, like owner/name.");
+      if (!isRepository(name)) return repo.fail(CREATE_COPY.repository);
       // A token pasted here by mistake goes nowhere: only a variable's name is ever sent.
       if (held !== "" && !isVariableName(held)) {
         variable.fail("Give the variable's name, not what it holds.");
@@ -957,7 +1059,7 @@ export async function renderCreate(root, ctx) {
       if (gone()) return;
       const match = connectedAs(known.ok ? known.body?.items : [], name, held);
       if (match.problem !== undefined) {
-        variable.fail(match.problem);
+        variable.fail(match.problem, !wentOn());
         return;
       }
       let connection = match.connection;
@@ -970,7 +1072,7 @@ export async function renderCreate(root, ctx) {
         const made = await act("connections.repositories.add", { body }, typedIn(repo));
         if (made === null) return;
         if (typeof made.connection !== "string") {
-          return repo.fail("That repository could not be connected.");
+          return repo.fail("That repository could not be connected.", !wentOn());
         }
         connection = made.connection;
       }
@@ -1020,7 +1122,9 @@ export async function renderCreate(root, ctx) {
         if (!fits) break;
       }
       await show("context", refused.length === 0);
-      if (refused.length > 0 && state.page === "context") state.files.fail(refused.join(" "));
+      if (refused.length > 0 && state.page === "context") {
+        state.files.fail(refused.join(" "), !wentOn());
+      }
     };
     files.input.addEventListener("change", async () => {
       if (await alone(files.input, addFiles)) return;
@@ -1124,30 +1228,45 @@ export async function renderCreate(root, ctx) {
   const readSources = async () => {
     const opts = { params: params(), body: {} };
     if ((await act("creation.discover", opts, { says: CREATE_COPY.reading })) === null) return;
-    const session = await read();
-    if (session === null) return;
+    const session = await read(() => {});
+    if (gone()) return;
+    if (session === null) {
+      // Home has the command, so they are being read: the page looks again until it is told.
+      const working = { step: "discover", state: "working" };
+      return context({ ...state.session, steps: [working] }, true);
+    }
     if (isReading(session, state.jobs)) return context(session, true);
     const after = afterReading(session, state.jobs);
-    turnTo(session, after.page, after.said);
+    turnTo(session, after.page, after.said ?? true);
   };
 
   /**
    * While sources are read, look again until the step ends. Someone who waited at the line
    * that says so goes on to what it found; someone busy elsewhere is told, and keeps their
-   * place until they press the button that takes the line's.
+   * place until they press the button that takes the line's. A look that fails is said once,
+   * until one succeeds.
    */
   const watch = async (line) => {
+    /** What the page says of the look that failed, or `null`. */
+    let lost = null;
     for (;;) {
       await new Promise((done) => setTimeout(done, POLL_MS));
       if (gone() || !line.isConnected) return;
       if (sending !== null) continue;
-      const session = await read();
-      if (session === null || !line.isConnected) return;
+      const session = await read((error) => {
+        if (lost !== null || sending !== null || !line.isConnected) return;
+        tell(error);
+        lost = problem.textContent;
+      });
+      if (gone() || !line.isConnected) return;
+      if (session === null) continue;
+      if (lost !== null && problem.textContent === lost) tell(null);
+      lost = null;
       if (sending !== null || isReading(session, state.jobs)) continue;
       const after = afterReading(session, state.jobs);
       const on = document.activeElement;
-      if (on === null || on === document.body || on === line) {
-        turnTo(session, after.page, after.said);
+      if (session.state !== "open" || on === null || on === document.body || on === line) {
+        turnTo(session, after.page, after.said ?? true);
         return;
       }
       line.replaceWith(button("create-go", after.button, () => show(after.page), PRIMARY));
@@ -1195,14 +1314,27 @@ export async function renderCreate(root, ctx) {
     first.addEventListener("click", () => {
       const asks = el("p", { id: "create-cancel-ask", text: CREATE_COPY.cancelAsk });
       const stop = async () => {
-        stopping = true;
-        asks.textContent = CREATE_COPY.stopping;
         const opts = { params: params(), body: {} };
         const done = await act("creation.cancel", opts, { says: CREATE_COPY.stopping });
         stopping = false;
         if (done !== null) return show("summary");
         asks.textContent = CREATE_COPY.cancelAsk;
       };
+      const cancel = el("button", {
+        class: "btn btn-danger",
+        type: "button",
+        id: "create-cancel-setup",
+        text: "Cancel setup",
+      });
+      // A press is taken at once, and sent when the command at work is over.
+      cancel.addEventListener("click", async () => {
+        if (stopping) return;
+        stopping = true;
+        asks.textContent = CREATE_COPY.stopping;
+        if (atWork !== null) announce(CREATE_COPY.stopping);
+        while (atWork !== null) await atWork.over;
+        if (!gone()) await alone(cancel, stop);
+      });
       const stay = el("button", {
         class: "btn",
         type: "button",
@@ -1213,13 +1345,7 @@ export async function renderCreate(root, ctx) {
       const question = el(
         "div",
         { role: "group", id: "create-cancelling", "aria-labelledby": "create-cancel-ask" },
-        [
-          asks,
-          el("div", { class: "modal-actions" }, [
-            stay,
-            button("create-cancel-setup", "Cancel setup", stop, { class: "btn btn-danger" }),
-          ]),
-        ],
+        [asks, el("div", { class: "modal-actions" }, [stay, cancel])],
       );
       question.addEventListener("keydown", (event) => {
         if (event.key !== "Escape") return;
@@ -1267,14 +1393,18 @@ export async function renderCreate(root, ctx) {
   const questions = (session, moved) => {
     const stuck = stuckQuestion(session);
     const open = list(session.questions).findIndex((q) => q.answer === undefined);
-    if (stuck !== null) question(session, stuck.at, moved).fail(stuck.message);
+    if (stuck !== null) question(session, stuck.at, moved).fail(stuck.message, !wentOn());
     else if (open !== -1) question(session, open, moved);
     else agreement(session, moved);
   };
 
-  /** One question, by its place. `back`: the person went back, so they go on one by one. */
+  /**
+   * One question, by its place, which is said with the page. `back`: the person went back, so
+   * they go on one by one.
+   */
   const question = (session, open, moved, back = false) => {
     const all = list(session.questions);
+    const place = `Question ${open + 1} of ${all.length}`;
     const q = all[open];
     const first = startingAnswer(q, session);
     const key = `answer/${q.id}`;
@@ -1323,7 +1453,11 @@ export async function renderCreate(root, ctx) {
       else questions(next, true);
     };
     const save = () => {
-      if (group === null) return send({ text: input.input.value.trim() });
+      if (group === null) {
+        const text = input.input.value.trim();
+        const tooLong = answerTooLong(q.id, text);
+        return tooLong === null ? send({ text }) : input.fail(tooLong);
+      }
       const picked = group.value();
       if (picked === null) return group.fail(CREATE_COPY.choose);
       return send(picked === "unknown" ? { unknown: true } : { choice: picked });
@@ -1342,10 +1476,13 @@ export async function renderCreate(root, ctx) {
       "questions",
       PAGES[1].title,
       [
+        el("p", { class: "muted", text: place }),
         ...stoppedCards(session),
         understood(session),
-        el("p", { class: "muted", text: `Question ${open + 1} of ${all.length}` }),
         asked.node,
+        typeof q.agreed !== "string"
+          ? null
+          : el("p", { text: `Now set on the agreement page: ${sentence(q.agreed)}` }),
         offered.length === 0
           ? null
           : el("div", {}, [
@@ -1363,7 +1500,7 @@ export async function renderCreate(root, ctx) {
         ]),
         footer([twin(`crewhaus create answer ${state.crs} ${q.id} <answer>`)]),
       ],
-      moved,
+      moved && `${typeof moved === "string" ? `${moved} ` : ""}${place}.`,
     );
     return asked;
   };
@@ -1430,8 +1567,20 @@ export async function renderCreate(root, ctx) {
         checks: checks.filter((c) => c.box.checked).map((c) => c.argv),
       });
       const opts = { params: params(), body: edit };
+      // Saved somewhere else since: what is there now is drawn, with nothing of this sent.
+      const changed = async () => {
+        await show("agreement");
+        if (state.page === "agreement") tell({ message: CREATE_COPY.changed });
+      };
       const sent =
-        edit === null || (await act("creation.agreement.edit", opts, named("budget", limit)));
+        edit === null ||
+        (await act("creation.agreement.edit", opts, {
+          changed,
+          to: (answer) =>
+            edit.rows !== undefined || answer.error.reason !== "body_invalid"
+              ? named("budget", limit).to(answer)
+              : null,
+        }));
       if (sent === null) return;
       for (const key of [...drafts.keys()]) if (key.startsWith("agreed/")) saved(key);
       await show("summary");
@@ -1516,19 +1665,41 @@ export async function renderCreate(root, ctx) {
       list(items).map((item) => el("li", {}, [...madeRow(item), ` (${String(item.kept ?? "")})`])),
     );
 
-  /** What the session made, listed first, then removed when told to. */
-  const undo = (slot) => async () => {
+  /** What a cleanup did, drawn on the page the setup is at now. */
+  const cleaned = async (answer) => {
+    if (answer === null) return;
+    const now = await read();
+    if (now !== null) {
+      summary(now, true, { removed: list(answer.removed), kept: list(answer.kept) });
+    }
+  };
+
+  /**
+   * What the session made, listed first, then removed when told to. When all of it has to
+   * stay and the harness is not made yet, it can be left there for another folder.
+   */
+  const undo = (slot, started) => async () => {
     const look = { params: params(), body: { dryRun: true } };
     const plan = await act("creation.cleanup", look, { says: null });
     clear(slot);
     if (plan === null) return;
     const made = list(plan.removed);
     if (made.length === 0) {
-      const line = el("p", { tabindex: "-1", text: CREATE_COPY.nothingLeft });
+      const stays = started && list(plan.kept).length > 0;
+      const words = stays ? CREATE_COPY.staying : CREATE_COPY.nothingLeft;
+      const line = el(stays ? "h3" : "p", { tabindex: "-1", text: words });
       slot.appendChild(line);
       if (list(plan.kept).length > 0) slot.appendChild(keptRows(plan.kept));
-      line.focus();
-      announce(CREATE_COPY.nothingLeft);
+      if (stays) {
+        const opts = { params: params(), body: { dryRun: false } };
+        slot.appendChild(
+          button("create-leave", CREATE_COPY.leave, async () =>
+            cleaned(await act("creation.cleanup", opts)),
+          ),
+        );
+      }
+      if (!wentOn()) line.focus();
+      announce(words);
       return;
     }
     // One name for the harness and everything in its folder. Someone who may not see folders
@@ -1560,9 +1731,7 @@ export async function renderCreate(root, ctx) {
         { params: params(), body },
         { says: CREATE_COPY.removing, to: ({ status }) => (status === 400 ? typed : null) },
       );
-      if (answer === null) return;
-      const now = await read();
-      if (now !== null) summary(now, true, list(answer.kept));
+      await cleaned(answer);
     };
     const head = el("h3", { tabindex: "-1", text: "Made for this setup" });
     const removeButton = button("create-remove", "Remove these", run, { class: "btn btn-danger" });
@@ -1581,44 +1750,54 @@ export async function renderCreate(root, ctx) {
     ]) {
       if (node !== null) slot.appendChild(node);
     }
-    head.focus();
+    land(head);
   };
 
   /**
-   * The last page, by what became of the setup. `kept` is there right after a removal: what
-   * stayed. A removed harness says so in its heading, on a later visit too; any other page
-   * says at its top what was removed, with focus there.
+   * The last page, by what became of the setup. `cleanup` is there right after one: what went
+   * and what stayed. A removed harness says so in its heading, on a later visit too; any other
+   * page says at its top what was removed, with focus there.
    */
-  const summary = (session, moved, kept = null) => {
+  const summary = (session, moved, cleanup = null) => {
     if (session.state === "open" && session.agreement === null) return noAgreement(session, moved);
     const model = summaryModel(session);
     const slot = el("div");
-    const undoIt = model.removable
-      ? button("create-undo", "Remove what it made…", undo(slot))
-      : null;
-    const stayed = kept ?? model.kept;
+    const offered = model.state === "ready" ? model.started : model.removable;
+    const undoLabel = model.removable ? CREATE_COPY.undo : CREATE_COPY.elsewhere;
+    const undoIt = offered ? button("create-undo", undoLabel, undo(slot, model.started)) : null;
+    const stayed = cleanup?.kept ?? model.kept;
     const told =
-      kept === null || model.state === "removed"
+      cleanup === null || model.state === "removed"
         ? null
         : el("p", {
             tabindex: "-1",
-            text: kept.length === 0 ? "Removed." : "Removed, except for:",
+            text:
+              stayed.length === 0
+                ? "Removed."
+                : model.state === "ready" && cleanup.removed.length === 0
+                  ? CREATE_COPY.left
+                  : "Removed, except for:",
           });
-    const ended = (title, children) => {
-      draw(model.state === "made" ? "summary" : "ended", title, children, moved, told);
-      if (told !== null) announce(told.textContent);
+    const last = (page, title, children) => {
+      draw(page, title, children, moved, told);
+      if (told !== null && document.activeElement === told) announce(told.textContent);
     };
+    const refused =
+      model.notApproved.length === 0
+        ? null
+        : el("p", { text: `The owner did not approve: ${model.notApproved.join("; ")}.` });
     const left = [
       told ?? (stayed.length === 0 ? null : el("p", { text: "This was kept:" })),
       stayed.length === 0 ? null : keptRows(stayed),
     ];
     if (model.state === "cancelled" || model.state === "removed") {
-      ended(CREATE_COPY[model.state], [...left, anotherOne(), undoIt, slot]);
+      last("ended", CREATE_COPY[model.state], [...left, refused, anotherOne(), undoIt, slot]);
       return;
     }
     if (model.state === "made") {
-      ended("Your harness is made", [
+      last("summary", "Your harness is made", [
         ...left,
+        refused,
         model.request === null
           ? null
           : el("p", {}, [
@@ -1665,35 +1844,33 @@ export async function renderCreate(root, ctx) {
     const createButton = button("create-it", "Create it", create, PRIMARY);
     enter(folder, createButton);
     const agreed = agreementModel(session.agreement);
-    draw(
-      "summary",
-      PAGES[3].title,
-      [
-        ...stoppedCards(session),
-        understood(session),
-        el(
-          "ul",
-          { "aria-label": CREATE_COPY.agreement },
-          agreed.rows.map((row) =>
-            el("li", {}, [el("strong", { text: `${row.label}: ` }), sentence(row.consequence)]),
-          ),
+    last("summary", PAGES[3].title, [
+      ...left,
+      ...stoppedCards(session),
+      understood(session),
+      el(
+        "ul",
+        { "aria-label": CREATE_COPY.agreement },
+        agreed.rows.map((row) =>
+          el("li", {}, [el("strong", { text: `${row.label}: ` }), sentence(row.consequence)]),
         ),
-        agreed.waitsForOwner ? el("p", { text: CREATE_COPY.ownerFirst }) : null,
-        model.credentials.length === 0
-          ? null
-          : el("p", {}, [
-              "Before it runs it needs: ",
-              el("code", { text: model.credentials.join(", ") }),
-            ]),
-        folder.node,
-        el("div", { class: "modal-actions" }, [
-          button("create-back", "Back", () => show("agreement")),
-          createButton,
-        ]),
-        footer([twin(`crewhaus create generate ${state.crs}`)]),
-      ],
-      moved,
-    );
+      ),
+      agreed.waitsForOwner ? el("p", { text: CREATE_COPY.ownerFirst }) : null,
+      model.credentials.length === 0
+        ? null
+        : el("p", {}, [
+            "Before it runs it needs: ",
+            el("code", { text: model.credentials.join(", ") }),
+          ]),
+      folder.node,
+      el("div", { class: "modal-actions" }, [
+        button("create-back", "Back", () => show("agreement")),
+        createButton,
+      ]),
+      undoIt,
+      slot,
+      footer([twin(`crewhaus create generate ${state.crs}`)]),
+    ]);
   };
 
   if (state.crs === null) await start(false);

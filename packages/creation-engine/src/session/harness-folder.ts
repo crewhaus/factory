@@ -34,7 +34,7 @@ import {
   withLedgerLock,
 } from "@crewhaus/control-records";
 import { isBelow, isUnder } from "../contained";
-import { type ResourceRow, digestOf, readResources } from "./store";
+import { type ResourceRow, digestOf, isHeld, readResources } from "./store";
 
 /** The writers a generate replaces its own spec as. */
 export const SETUP_WRITERS = ["home.creation", "cli.create"] as const;
@@ -58,14 +58,28 @@ export function isThere(path: string): boolean {
   }
 }
 
+/** Whether the file system refused: a place that cannot be looked at, read or written. */
+export function isFileError(err: unknown): err is NodeJS.ErrnoException {
+  const code = (err as { readonly code?: unknown } | null)?.code;
+  return typeof code === "string" && /^E[A-Z0-9]+$/.test(code);
+}
+
+/** Whether a plain file is there and its bytes cannot be read now. */
+export const cannotRead = (path: string): boolean =>
+  lstatSync(path, { throwIfNoEntry: false })?.isFile() === true && fileDigest(path) === undefined;
+
 /** Whether `dir` is a real folder at the path it was recorded with: no part of it is a link. */
 export function isRealFolder(dir: string): boolean {
   try {
-    return lstatSync(dir).isDirectory() && realpathSync(dir) === dir;
+    return isOwnPath(dir);
   } catch {
     return false;
   }
 }
+
+/** {@link isRealFolder} for a folder that is there: one that cannot be looked at throws. */
+export const isOwnPath = (dir: string): boolean =>
+  lstatSync(dir).isDirectory() && realpathSync(dir) === dir;
 
 /** Whether a folder between `top` and `path` is a link, or is no folder. */
 export function linkBetween(top: string, path: string): boolean {
@@ -103,19 +117,33 @@ const folderNamed = (row: ResourceRow): string | undefined =>
 
 /** Every folder a session's harness was in, the present one first. */
 export function harnessFolders(rows: readonly ResourceRow[]): string[] {
-  const kept = [...rows.filter((r) => r.state !== "removed"), ...rows];
+  const kept = [...rows.filter(isHeld), ...rows.filter((r) => r.state !== "removed"), ...rows];
   return [...new Set(kept.map(folderNamed).filter((dir) => dir !== undefined))];
 }
 
+/** Whether anything has this name, or whether it cannot be told: never an error. */
+const maybeThere = (path: string): boolean => {
+  try {
+    return isThere(path);
+  } catch {
+    return true;
+  }
+};
+
+/** Whether a folder was only about to be made: its row is there and it is not. */
+export const neverMade = (row: ResourceRow): boolean =>
+  row.kind === "harness-dir" && row.state === "created" && !maybeThere(row.path as string);
+
 /**
- * The folder the session has started its harness in, or `undefined` while it has none.
+ * The folder the session has started its harness in, or `undefined` while it has none. One
+ * that was never made, and one a cleanup let go, is not it.
  *
  * First consumers: Home's `creation.generate` and `crewhaus create generate`, which name a
  * folder only for a session that has not started one.
  */
 export function startedFolder(root: string, crs: string): string | undefined {
   const row = readResources(root, crs).find(
-    (r) => (r.kind === "harness-dir" || r.kind === "spec-file") && r.state !== "removed",
+    (r) => (r.kind === "harness-dir" || r.kind === "spec-file") && isHeld(r) && !neverMade(r),
   );
   return row === undefined ? undefined : folderNamed(row);
 }
@@ -279,29 +307,91 @@ export async function removeHarnessFolder(
 ): Promise<string | undefined> {
   const before = folderKept(dir, crs, rows, new Set());
   if (before !== undefined) return before;
-  if (existsSync(join(dir, CREWHAUS_DIR))) {
-    const { lockFile } = controlPaths(dir);
-    const why = await withLedgerLock(decisionsLedger(dir), () => {
-      const records = setupRecords(dir, crs);
-      if ("why" in records) return records.why;
-      // What names another record goes first, so a stop part way leaves nothing unexplained.
-      const { decisionsDir, attentionDir } = controlPaths(dir);
-      const named = [decisionsDir, attentionDir, SPEC_STATE];
-      const last = (path: string) => named.some((at) => isBelow(join(dir, at), path));
-      const ordered = [...records.files.filter((p) => !last(p)), ...records.files.filter(last)];
-      for (const path of ordered) {
-        if (linkBetween(dir, path)) return KEPT.others;
-        if (relative(dir, path) !== lockFile) unlinkSync(path);
-      }
-      return undefined;
-    });
-    if (typeof why === "string") return why;
-    if (why !== undefined) throw new Error(why.reason);
-    const left = setupRecords(dir, crs);
-    if ("why" in left) return left.why;
-    // Deepest first. One that something was just written to is not empty, and stops this.
-    for (const folder of [...left.folders].reverse()) rmdirSync(folder);
-  }
+  const why = await removeSetupRecords(dir, crs);
+  if (why !== undefined) return why;
   rmdirSync(dir);
   return undefined;
+}
+
+/** Remove this setup's records from a harness folder, and nothing else. Answers why they stayed. */
+async function removeSetupRecords(dir: string, crs: string): Promise<string | undefined> {
+  if (!existsSync(join(dir, CREWHAUS_DIR))) return undefined;
+  const { lockFile } = controlPaths(dir);
+  const why = await withLedgerLock(decisionsLedger(dir), () => {
+    const records = setupRecords(dir, crs);
+    if ("why" in records) return records.why;
+    // What names another record goes first, so a stop part way leaves nothing unexplained.
+    const { decisionsDir, attentionDir } = controlPaths(dir);
+    const named = [decisionsDir, attentionDir, SPEC_STATE];
+    const last = (path: string) => named.some((at) => isBelow(join(dir, at), path));
+    const ordered = [...records.files.filter((p) => !last(p)), ...records.files.filter(last)];
+    for (const path of ordered) {
+      if (linkBetween(dir, path)) return KEPT.others;
+      if (relative(dir, path) !== lockFile) unlinkSync(path);
+    }
+    return undefined;
+  });
+  if (typeof why === "string") return why;
+  if (why !== undefined) throw new Error(why.reason);
+  const left = setupRecords(dir, crs);
+  if ("why" in left) return left.why;
+  // Deepest first. One that something was just written to is not empty, and stops this.
+  for (const folder of [...left.folders].reverse()) rmdirSync(folder);
+  return undefined;
+}
+
+/**
+ * The folders that were there before the session used them, a person's own: the one its
+ * harness is in, and any its records stayed in.
+ */
+export function ownFolders(rows: readonly ResourceRow[]): string[] {
+  const there = rows.filter((r) => r.state !== "removed");
+  const made = new Set(
+    there.filter((r) => r.kind === "harness-dir" && r.own !== true).map((r) => r.path),
+  );
+  const dirs = there
+    .filter((r) => r.own === true || r.kind === "spec-file")
+    .map(folderNamed)
+    .filter((dir) => dir !== undefined && !made.has(dir));
+  return [...new Set(dirs)] as string[];
+}
+
+/**
+ * Why CrewHaus's records in a person's own folder would stay once the files in `gone` are
+ * removed, or `undefined`: they go with the harness, and stay while a file of it does. Pure.
+ */
+export function recordsKept(
+  dir: string,
+  crs: string,
+  rows: readonly ResourceRow[],
+  gone: ReadonlySet<string>,
+): string | undefined {
+  if (!isRealFolder(dir)) return undefined;
+  const left = rows.some(
+    (r) =>
+      r.state !== "removed" &&
+      r.kind !== "registry-entry" &&
+      r.path !== undefined &&
+      isBelow(dir, r.path) &&
+      !gone.has(r.path) &&
+      isThere(r.path),
+  );
+  if (left) return KEPT.ours;
+  const records = setupRecords(dir, crs);
+  return "why" in records ? records.why : undefined;
+}
+
+/**
+ * Leave a person's own folder as it was before the session used it: without this setup's
+ * records, by the same checks and under the same lock as {@link removeHarnessFolder}.
+ * Answers why they stayed, or `undefined`.
+ */
+export async function clearOwnFolder(
+  dir: string,
+  crs: string,
+  rows: readonly ResourceRow[],
+): Promise<string | undefined> {
+  const before = recordsKept(dir, crs, rows, new Set());
+  if (before !== undefined || !isRealFolder(dir)) return before;
+  return removeSetupRecords(dir, crs);
 }

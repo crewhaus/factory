@@ -4,10 +4,12 @@
  * each step's result is written before it is answered. After the harness is generated a
  * session takes no more changes.
  */
+import { isDeepStrictEqual } from "node:util";
 import type { CreationOutcome, CreationStep } from "@crewhaus/control-contract";
 import { uniqueCommands, withChecks } from "../agreement";
 import { type Answers, type IntentDraft, UNKNOWN, outcomeOf, readAnswer } from "../catalog";
 import type { Claim } from "../claims";
+import { afterAnswer, intentInOnePlace } from "../last-word";
 import { checkEdit, intentProblem } from "../plan";
 import {
   type Classify,
@@ -20,10 +22,12 @@ import {
 } from "../reflect";
 import {
   type AgreementDraft,
+  type Drafts,
   EDITABLE_ROWS,
   type EditableRow,
   readAgreement,
   readAnswers,
+  readDrafts,
   readIntent,
 } from "./drafts";
 import { type SourceAdd, addSource, excludeSource } from "./sources";
@@ -50,6 +54,23 @@ export type StepMove = { readonly cmd?: string; readonly now?: () => Date };
 
 /** A change to a draft: the receipt it ran under, and the revision it was made from. */
 export type DraftEdit = Pick<StepMove, "cmd"> & { readonly expectedRev?: number };
+
+/** The drafts a change to one of them also changes, as they were and as they become. */
+type Beside = Pick<Drafts, "agreement" | "intent">;
+
+/** Write the drafts that `next` changes. Each is written whole, under the session's lease. */
+function writeBeside(root: string, crs: string, before: Beside, next: Beside): void {
+  for (const name of ["agreement", "intent"] as const) {
+    if (!isDeepStrictEqual(before[name], next[name])) writeDraft(root, crs, name, next[name]);
+  }
+}
+
+/** Refuse a change made from a draft that has changed since, before anything is written. */
+function checkRev(name: "answers" | "intent", rev: number, { expectedRev }: DraftEdit): void {
+  if (expectedRev !== undefined && expectedRev !== rev) {
+    throw new SessionError("conflict", `The ${name} changed (it is at revision ${rev}).`);
+  }
+}
 
 const guardOf = ({ expectedRev }: DraftEdit): { readonly expectedRev?: number } =>
   expectedRev !== undefined ? { expectedRev } : {};
@@ -143,7 +164,9 @@ export type GivenAnswer = {
 /**
  * Answer one question: a choice, a text, or `"unknown"` (the question's default is used).
  * A choice must be one the question offers, and a text is kept in the form the spec takes.
- * Refused, with nothing saved, when the answer cannot be used.
+ * Another answer than the saved one counts over what was agreed about the same setting; the
+ * same one again leaves the agreement as it is. Refused, with nothing saved, when the answer
+ * cannot be used.
  */
 export function answerQuestion(
   root: string,
@@ -155,8 +178,12 @@ export function answerQuestion(
   const command = { kind: "creation.answer", cmd: opts.cmd } as const;
   return underLease(root, crs, { what: "saving an answer", command }, () => {
     const value = checkedAnswer(readSession(root, crs).head, question, answer);
-    const answers = { ...readAnswers(root, crs).value, [question]: value };
-    checkEdit(root, crs, { answers });
+    const { answers: saved, ...before } = readDrafts(root, crs);
+    checkRev("answers", readAnswers(root, crs).rev, opts);
+    const answers = { ...saved, [question]: value };
+    const next = saved[question] === value ? before : afterAnswer(question, value, before);
+    checkEdit(root, crs, { answers, ...next });
+    writeBeside(root, crs, before, next);
     return writeDraft(root, crs, "answers", answers, guardOf(opts));
   });
 }
@@ -256,9 +283,13 @@ export function editIntent(
   if (problem !== undefined) throw new SessionError("invalid", problem);
   const command = { kind: "creation.intent.edit", cmd: opts.cmd } as const;
   return underLease(root, crs, { what: "saving what it is for", command }, () => {
-    const intent = { ...readIntent(root, crs).value, ...edits };
-    checkEdit(root, crs, { intent });
-    return writeDraft(root, crs, "intent", intent, guardOf(opts));
+    checkRev("intent", readIntent(root, crs).rev, opts);
+    const { agreement: agreed, intent: said } = readDrafts(root, crs);
+    const { agreement, intent } = intentInOnePlace({ agreement: agreed, intent: said });
+    const next = { agreement, intent: { ...intent, ...edits } };
+    checkEdit(root, crs, next);
+    writeBeside(root, crs, { agreement: agreed, intent: next.intent }, next);
+    return writeDraft(root, crs, "intent", next.intent, guardOf(opts));
   });
 }
 

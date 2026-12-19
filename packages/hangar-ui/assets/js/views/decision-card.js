@@ -10,14 +10,16 @@
  *
  * Choosing sends the decision's binding digest as `expect`: a 412 says "This changed
  * since you opened it" with the record as it is now, and `already_decided` says who
- * decided and through which door. Any other refusal is the server's sentence. A one-key choice only arms its button; Enter confirms.
+ * decided and through which door. Any other refusal is the server's sentence. Once it is
+ * decided, the card is read again and drawn as it is now, in the same place, with focus on
+ * the sentence that says what came of it. A one-key choice only arms its button; Enter confirms.
  *
  * `decisionCardModel` is pure; `renderDecisionCard` builds DOM with `el` only.
  */
 
 import { el } from "../dom.js";
 import { hrefFleet, hrefHarness } from "../router.js";
-import { createAction } from "../v1.js";
+import { call, createAction } from "../v1.js";
 
 /** A decision's state, in words. */
 export const DECISION_STATE_WORDS = Object.freeze({
@@ -122,7 +124,9 @@ function settingsAsked(subject, state) {
           ? `Out of date, so it cannot be granted. ${stale}`
           : (text(asked.settingsUnavailable) ?? "The owner sees each value."),
     /** Only someone who may decide it is told that it is out of date or cannot be read. */
-    decides: shown !== null || stale !== null || text(asked.settingsUnavailable) !== null,
+    decides:
+      asked.undecidable !== true &&
+      (shown !== null || stale !== null || text(asked.settingsUnavailable) !== null),
     setupHref: crs === null ? null : hrefFleet("harnesses", "new", { session: crs }),
   };
 }
@@ -130,13 +134,14 @@ function settingsAsked(subject, state) {
 /**
  * What may be answered. Settings are granted only where they are shown, and an owner's grant
  * that was not written yet is granted again to write them; a deployment's vote is cast in
- * the inbox.
+ * the inbox. One that nobody can decide now offers neither.
  */
 function choicesOf(kind, state, asked) {
   if (asked !== null) {
+    if (!asked.decides) return [];
     return [
       ...(asked.settings !== null && (state === "pending" || state === "granted") ? ["grant"] : []),
-      ...(asked.decides && state === "pending" ? ["deny"] : []),
+      ...(state === "pending" ? ["deny"] : []),
     ];
   }
   return state === "pending" && kind !== "deploy-quorum" ? ["grant", "deny"] : [];
@@ -244,6 +249,21 @@ export function chooseDecision(model, choice, deps = { createAction }) {
 
 const CHOICE_LABEL = Object.freeze({ grant: "Grant", deny: "Deny" });
 
+/**
+ * What an accepted choice came to, from the decision's model as it is now (`null` when it
+ * could not be read). Settings are saved once their grant is used. Pure.
+ */
+export function choiceMadeWords(choice, now) {
+  if (choice === "deny") return "Denied.";
+  if (now === null || now.asked === null) return "Granted.";
+  return now.state === "consumed"
+    ? "Granted. The settings are saved."
+    : "Granted. The settings are not saved yet.";
+}
+
+/** Whether a refusal says that the card shows what is no longer so. */
+const outdated = (answer) => answer.status === 412 || answer.error?.code === "already_decided";
+
 /** The settings a request asks for, with their raw values under Technical details. */
 function settingsNodes(asked) {
   const lines = (title, rows) =>
@@ -285,17 +305,56 @@ function settingsNodes(asked) {
   ];
 }
 
-/** The card, built with `el` only. `opts.onDecided(answer)` hears each answer. */
+/**
+ * The card, built with `el` only. `opts.onDecided(answer)` hears each answer, and
+ * `opts.deps` stands in for the API in a test.
+ */
 export function renderDecisionCard(decision, opts = {}) {
+  return drawCard(decision, opts).card;
+}
+
+/** One card with the line that says what came of a choice, which starts with `said`. */
+function drawCard(decision, opts, said = "") {
   const model = decisionCardModel(decision, opts.nowMs ?? Date.now());
-  const status = el("p", { class: "decision-status", role: "status", "aria-live": "polite" });
+  const deps = { createAction, call, ...opts.deps };
+  const status = el("p", {
+    class: "decision-status",
+    role: "status",
+    "aria-live": "polite",
+    tabindex: "-1",
+    text: said,
+  });
+  let sending = false;
   const choose = async (choice) => {
+    if (sending) return;
+    sending = true;
     status.textContent = "Sending…";
-    const answer = await chooseDecision(model, choice, opts.deps);
-    status.textContent = answer.ok
-      ? `${CHOICE_LABEL[choice] ?? choice}: sent.`
-      : choiceRefusalWords(answer);
+    const answer = await chooseDecision(model, choice, deps);
+    const refusal = answer.ok ? null : choiceRefusalWords(answer);
+    if (answer.ok || outdated(answer)) await redraw(choice, answer, refusal);
+    else status.textContent = refusal;
+    sending = false;
     opts.onDecided?.(answer);
+  };
+  /** Draw the decision as it is now in this card's place, and say what came of the choice. */
+  const redraw = async (choice, answer, refusal) => {
+    const one = await deps.call("decisions.get", { params: { ref: model.ref ?? "" } });
+    const now = one.ok ? one.body : null;
+    const words =
+      refusal ?? choiceMadeWords(choice, now === null ? null : decisionCardModel(now, opts.nowMs));
+    status.textContent = words;
+    const on = document.activeElement;
+    const here = on === null || on === document.body || card.contains(on);
+    let line = status;
+    if (now !== null) {
+      const next = drawCard(now, opts, words);
+      card.replaceWith(next.card);
+      line = next.status;
+    } else if (answer.status !== 412) {
+      // It is decided, so nothing here can be pressed again.
+      for (const { button } of buttons) button.remove();
+    }
+    if (here) line.focus();
   };
   let armed = null;
   const buttons = model.choices.map((choice) => {
@@ -396,5 +455,5 @@ export function renderDecisionCard(decision, opts = {}) {
       armed = null;
     }
   });
-  return card;
+  return { card, status };
 }

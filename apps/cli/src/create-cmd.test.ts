@@ -13,8 +13,10 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -27,7 +29,7 @@ import { OUTCOMES, SHAPE_TEMPLATES, generateHarness } from "@crewhaus/creation-e
 import { readFinishedCommands, readSession, sessionPaths } from "@crewhaus/creation-engine/session";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createProcessOps, writeRunfile } from "@crewhaus/harness-supervisor";
-import { workspaceJobEnv } from "@crewhaus/harness-supervisor/job-kinds";
+import { HOME_JOB_ENV, workspaceJobEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { templateRegistry } from "./__fixtures__/template-registry";
@@ -228,7 +230,7 @@ describe("crewhaus create", () => {
       "  Where the checks run: Runs your project's checks in a sandbox",
       "  Spending limit: Stops when it has spent $20.00 in model costs",
       "  When it runs on its own: Reads the project every day at 08:00 UTC and writes a report every Monday at 09:00 UTC",
-      "  Tools: Can read and change files, run commands, and open and comment on pull requests",
+      "  Tools: Can read and change files, run commands, open pull requests, open a copy of the project, run the project's checks, and read and suggest work items",
     ];
     for (const args of [
       ["agree", crs, "--preset", "prepare"],
@@ -284,12 +286,14 @@ describe("crewhaus create", () => {
       identity: Person,
       flags: Record<string, string | boolean> = {},
       answer?: string,
+      { cwd = w.work, ...job }: Record<string, string> = {},
     ) => {
       const out: string[] = [];
       const positional = action === "list" ? [] : [row.id];
-      const code = await runApprovalsCommand({ positional, flags: { dir, ...flags } }, action, {
-        env: w.env,
-        cwd: w.work,
+      const at = cwd === w.work ? { dir } : {};
+      const code = await runApprovalsCommand({ positional, flags: { ...at, ...flags } }, action, {
+        env: { ...w.env, ...job },
+        cwd,
         identity,
         stdout: (text) => void out.push(text),
         stderr: (text) => void out.push(text),
@@ -305,6 +309,12 @@ describe("crewhaus create", () => {
       });
       return { code, text: out.join("") };
     };
+    // A job of Home's runs as this user, whoever asked Home for it.
+    for (const action of ["grant", "deny"]) {
+      const job = await approvals(action, owner, { yes: true }, undefined, { [HOME_JOB_ENV]: "1" });
+      expect(job.code).toBe(EXIT_FOR_ERROR.forbidden);
+      expect(job.text).toContain("run by Home for someone it did not decide is the owner");
+    }
     const setting = /Open pull requests and post updates: .*acme\/widgets.* \(now: .+\)/;
     const theirs = await approvals("grant", IDENTITY, { yes: true });
     expect(theirs.code).not.toBe(0);
@@ -317,6 +327,14 @@ describe("crewhaus create", () => {
       expect(shown.text).toContain(row.id);
       expect(shown.text).toMatch(setting);
       const json = JSON.parse((await approvals(action, owner, { json: true })).text);
+      // One line to approve and one to refuse, each typed from anywhere.
+      for (const answer of ["grant", "deny"] as const) {
+        const lines = shown.text.split("\n").filter((l) => l.includes(`approvals ${answer} `));
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toEndWith(`crewhaus approvals ${answer} ${row.id} --dir ${dir}`);
+      }
+      const inside = await approvals(action, owner, {}, undefined, { cwd: dir });
+      expect(inside.text).toContain(`crewhaus approvals grant ${row.id}\n`);
       const one = Array.isArray(json) ? json.find((r: { id: string }) => r.id === row.id) : json;
       expect(one.subject.settings.map((s: { id: string }) => s.id)).toEqual(one.subject.rows);
     }
@@ -324,6 +342,7 @@ describe("crewhaus create", () => {
     for (const flags of [{}, { json: true }]) {
       const silent = await approvals("grant", owner, flags);
       expect([silent.code, silent.text.includes("--yes")]).toEqual([EXIT_FOR_ERROR.invalid, true]);
+      expect(silent.text).toContain(`crewhaus approvals show ${row.id} --dir ${dir}`);
     }
     const no = await approvals("grant", owner, {}, "n");
     expect(no.code).toBe(1);
@@ -343,6 +362,7 @@ describe("crewhaus create", () => {
     expect((await approvals("show", owner)).text).toContain("Out of date");
     const stale = await approvals("grant", owner, { yes: true });
     expect([stale.code === 0, stale.text.includes("out of date")]).toEqual([false, true]);
+    expect(stale.text).toContain(`crewhaus approvals deny ${row.id} --dir ${dir}`);
     expect([open(), readFileSync(spec, "utf8") === before]).toEqual(["pending", true]);
     writeFileSync(approval, frozen);
 
@@ -372,6 +392,40 @@ describe("crewhaus create", () => {
     const after = (await said(owner)).join("\n");
     expect(after).not.toContain("approvals grant");
     expect(after).not.toContain(SOMEONE_ELSES);
+  }, 60_000);
+
+  test("what the owner did not approve is named, and what the harness does is what it was made with", async () => {
+    const w = world();
+    const owner = { username: "ana", hostname: "laptop" } as const;
+    const set = await ensureAccessSetUp(w.hangarRoot, { localActor: localActorOf(owner) });
+    if (!set.ok) throw new Error(set.reason);
+    const crs = crsOf((await w.create(["start", "--outcome", "maintain-project"])).lines);
+    for (const [question, answer] of [
+      ["name", "steward"],
+      ["purpose", "Keep the dependencies fresh."],
+      ["repo", "acme/widgets"],
+      ["checks", "bun test"],
+    ] as const) {
+      await w.create(["answer", crs, question, answer]);
+    }
+    await w.create(["generate", crs]);
+    const dir = join(w.work, "steward");
+    const asked = readAgreementApprovals(dir);
+    const ref = asked.state === "present" ? (asked.rows[0]?.id as string) : "";
+    const actor = { kind: "local" as const, identity: owner };
+    const denied = await directControl({ env: w.env, identity: owner }).decisions.resolve({
+      harnessDir: dir,
+      ref,
+      choice: "deny",
+      actor,
+      via: "cli",
+    });
+    expect(denied.outcome).toBe("decided");
+    const { lines } = await w.create(["show", crs]);
+    const refused = lines.filter((line) => line.startsWith("  The owner did not approve: "));
+    expect(refused).toHaveLength(1);
+    expect(refused[0]).toContain("Open pull requests and post updates");
+    expect(lines.join("\n")).not.toContain("Publishes on its own only to acme/widgets");
   }, 60_000);
 
   test("every change writes a receipt, and a refused one says so there", async () => {
@@ -501,13 +555,125 @@ describe("crewhaus create", () => {
     expect([got.exitCode, got.lines]).toEqual([
       EXIT_FOR_ERROR.conflict,
       [
-        `create generate: eval/graders.yaml was changed after this setup wrote it. Keep your change and remove the rest with crewhaus create cleanup ${crs}, then start again.`,
+        `create generate: eval/graders.yaml was changed after this setup wrote it. A cleanup keeps your change. Clean up with crewhaus create cleanup ${crs}, then pick another folder.`,
       ],
     ]);
     const cleaned = await w.create(["cleanup", crs, "--yes", "--confirm-name", "helper"]);
     expect(cleaned.exitCode).toBe(0);
     expect(readFileSync(join(dir, "eval", "graders.yaml"), "utf8")).toBe("# mine\n");
     expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(false);
+    // The folder is the person's now, so the harness is made in another one.
+    const here = await w.create(["generate", crs, "--dir", "helper"]);
+    expect([here.exitCode, here.lines.at(-1)]).toEqual([
+      EXIT_FOR_ERROR.conflict,
+      `  crewhaus create generate ${crs} --dir <an empty folder>`,
+    ]);
+    expect((await w.create(["generate", crs, "--dir", "another"])).exitCode).toBe(0);
+    expect(existsSync(join(w.work, "another", "crewhaus.yaml"))).toBe(true);
+    expect(readFileSync(join(dir, "eval", "graders.yaml"), "utf8")).toBe("# mine\n");
+  }, 60_000);
+
+  test("a folder with nothing to remove in it is let go by the command the plan prints", async () => {
+    const w = world();
+    const crs = await ready(w);
+    const dir = join(w.work, "helper");
+    await w.stopAt(crs, "harness-dir:finished", dir);
+    // Moved, and a link put in its place: nothing there is this setup's to remove.
+    const moved = join(w.work, "moved");
+    renameSync(dir, moved);
+    symlinkSync(moved, dir);
+    const refused = await w.create(["generate", crs]);
+    expect(refused.lines.join("\n")).toContain(`crewhaus create cleanup ${crs}`);
+    const plan = await w.create(["cleanup", crs]);
+    const letGo = `crewhaus create cleanup ${crs} --yes`;
+    expect(plan.lines[0]).toBe("This session has nothing to remove.");
+    expect(plan.lines.some((line) => line.endsWith(`with: ${letGo}`))).toBe(true);
+    expect((await w.create(letGo.split(" ").slice(2))).exitCode).toBe(0);
+    expect((await w.create(["generate", crs, "--dir", "another"])).exitCode).toBe(0);
+    expect([readdirSync(moved), readdirSync(w.work).sort()]).toEqual([
+      [],
+      ["another", "helper", "moved"],
+    ]);
+    // With nothing kept there is nothing to let go.
+    const none = await w.create(["cleanup", await ready(w)]);
+    expect(none.lines.join("\n")).not.toContain("--yes");
+  }, 60_000);
+
+  test("a folder no harness goes in is refused in words, with the command that names another", async () => {
+    const w = world();
+    const crs = await ready(w);
+    const locked = join(w.work, "locked");
+    mkdirSync(locked, { mode: 0o500 });
+    const inUse = join(w.work, "in-use");
+    mkdirSync(inUse);
+    writeFileSync(join(inUse, "notes.txt"), "mine");
+    const noFolder = "A folder cannot be made there. Pick another one.";
+    try {
+      for (const [dir, words] of [
+        [inUse, "That folder already has files in it. Pick an empty one."],
+        ["x".repeat(300), noFolder],
+        [w.env.HOME, undefined],
+        ...(process.getuid?.() === 0 ? [] : ([[join(locked, "in"), noFolder]] as const)),
+      ] as const) {
+        const got = await w.create(["generate", crs, "--dir", dir]);
+        expect(got.exitCode).not.toBe(0);
+        if (words !== undefined) expect(got.lines[0]).toBe(`create generate: ${words}`);
+        expect(got.lines).toHaveLength(2);
+        expect(got.lines[1]).toBe(`  crewhaus create generate ${crs} --dir <an empty folder>`);
+      }
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+    expect((await w.create(["generate", crs])).exitCode).toBe(0);
+  }, 60_000);
+
+  test("a person's own empty folder stays after a cleanup, empty, and the next setup may use it", async () => {
+    const w = world();
+    const dir = join(w.work, "mine");
+    mkdirSync(dir);
+    const crs = await ready(w);
+    expect((await w.create(["generate", crs, "--dir", "mine"])).exitCode).toBe(0);
+    const done = await w.create(["cleanup", crs, "--yes", "--confirm-name", "mine"]);
+    expect([done.exitCode, done.lines.filter((line) => line.includes("kept:"))]).toEqual([0, []]);
+    expect(filesUnder(dir)).toEqual([]);
+    expect(existsSync(dir)).toBe(true);
+    expect((await w.create(["generate", await ready(w), "--dir", "mine"])).exitCode).toBe(0);
+  }, 60_000);
+
+  test("a closed setup says what is kept only when it made something, and shows no draft", async () => {
+    const w = world();
+    const empty = await ready(w);
+    const draft = "  Saved as a draft. Nothing runs yet.";
+    expect((await w.create(["show", empty])).lines).toContain(draft);
+    expect((await w.create(["cancel", empty])).lines[0]).toBe(`Closed ${empty}.`);
+    expect((await w.create(["show", empty])).lines).not.toContain(draft);
+    const made = await ready(w);
+    await w.stopAt(made, "spec-file:finished", join(w.work, "made"));
+    expect((await w.create(["cancel", made])).lines[0]).toBe(
+      `Closed ${made}. What it made is kept: crewhaus create cleanup ${made}`,
+    );
+    // A harness that is gone may do nothing.
+    const gone = await ready(w);
+    await w.create(["generate", gone]);
+    expect((await w.create(["show", gone])).lines).toContain("What it may do");
+    await w.create(["cleanup", gone, "--yes", "--confirm-name", "note-helper"]);
+    const after = (await w.create(["show", gone])).lines;
+    expect(after).toContain("  This harness was removed.");
+    expect(after).not.toContain("What it may do");
+  }, 60_000);
+
+  test("what was agreed to in place of an answer is said under the question", async () => {
+    const w = world();
+    const crs = crsOf((await w.create(["start", "--outcome", "maintain-project"])).lines);
+    await w.create(["answer", crs, "repo", "acme/widgets"]);
+    await w.create(["answer", crs, "checks", "bun test"]);
+    const said = async () =>
+      (await w.create(["show", crs])).lines.filter((line) => line.includes("now set with"));
+    expect(await said()).toEqual([]);
+    await w.create(["agree", crs, "--check", "bun run lint"]);
+    const [line, ...more] = await said();
+    expect(more).toEqual([]);
+    expect(line).toContain("bun run lint");
   }, 60_000);
 
   const filesIn = (dir: string) =>
@@ -976,6 +1142,13 @@ describe("what can be started, and what was", () => {
     }
   }, 120_000);
 
+  test("the list gives each setup's time with its zone", async () => {
+    const w = world();
+    await w.create(["start", "--outcome", "something-else"]);
+    const [row] = (await w.create(["list"])).lines;
+    expect(row?.split(/ {2,}/)[4]).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/);
+  }, 60_000);
+
   test("the list has a column for the name: none yet, then the repository, then the name given", async () => {
     const w = world();
     const crs = crsOf((await w.create(["start", "--outcome", "maintain-project"])).lines);
@@ -1001,6 +1174,12 @@ describe("what can be started, and what was", () => {
     );
     expect(registry).toEqual([{ name: "greeter", version: "1.2.0", description: "Says hello" }]);
     expect((await w.create(["catalog"])).lines.join("\n")).not.toContain("from your registry");
+    // A registry that is named and offers nothing says why, in the same place.
+    const none = { CREWHAUS_TEMPLATE_REGISTRY: join(w.work, "not-there") };
+    const said = (await w.create(["catalog"], { ...templateRegistry(w.work).env, ...none })).lines;
+    expect(said[said.indexOf("Templates from your registry:") + 1]).toBe(
+      "  The registry could not be read. Try again in a moment.",
+    );
   }, 60_000);
 
   test("the catalog lists the example harnesses with what installs one, or why there are none", async () => {

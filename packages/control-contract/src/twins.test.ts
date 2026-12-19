@@ -365,10 +365,11 @@ test("the creation placeholders take an id, a closed name or one line of answer,
   expect(refused("{csrc}", [CREATION.crs, "https://example.com", "/srv/poly"])).toEqual([]);
   expect(refused("{outcome}", ["", "anything", "Chat", "chat x"])).toEqual([]);
   expect(refused("{question}", ["", "--yes", "a b", "../x"])).toEqual([]);
-  expect(refused("{answer}", ["", "--yes", "-x", "a\nb", "a\u0000", "x".repeat(2_001)])).toEqual(
-    [],
+  expect(refused("{answer}", ["--yes", "-x", "a\nb", "a\u0000", "x".repeat(2_001)])).toEqual([]);
+  // No answer at all is one to a question that may have none, such as which checks to run.
+  expect(refused("{answer}", ["", "weekly", "acme/widgets", "$50", "Keep it fresh."])).toHaveLength(
+    5,
   );
-  expect(refused("{answer}", ["weekly", "acme/widgets", "$50", "Keep it fresh."])).toHaveLength(4);
   expect(refused("{preset}", ["", "mature", "autonomous"])).toEqual([]);
   expect(refused("{draft}", ["", "../x", "d_1"])).toEqual([]);
   expect(refused("{folderName}", ["", "--yes", "a/b", "a\\b", "a\nb", "x".repeat(256)])).toEqual(

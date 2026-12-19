@@ -3294,6 +3294,7 @@ dialog.inspector-full .modal-title {
 }
 .create-page {
   max-width: 48rem;
+  overflow-wrap: anywhere;
 }
 .create-page > * + * {
   margin-top: 14px;
@@ -3325,10 +3326,6 @@ dialog.inspector-full .modal-title {
 }
 .create-lines li {
   margin: 6px 0;
-}
-.create-page code,
-.create-page blockquote {
-  overflow-wrap: anywhere;
 }
 .create-page blockquote {
   margin: 4px 0 4px 12px;

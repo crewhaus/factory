@@ -99,7 +99,16 @@ export const creationApproval: Journey = {
     }
     await pageIsClean(owner.page, "The request for a new harness's settings");
     await asks.getByRole("button", { name: "Grant", exact: true }).click();
-    await asks.getByText("Grant: sent.", { exact: true }).waitFor(WAIT);
+    // The card is drawn again as it is now, with nothing left to press and focus on what came of it.
+    const came = asks.getByText("Granted. The settings are saved.", { exact: true });
+    await came.waitFor(WAIT);
+    if (!(await came.evaluate((node) => node === document.activeElement))) {
+      throw new Error("focus is not on the line that says what came of the grant");
+    }
+    if ((await asks.getByRole("button").count()) !== 0) {
+      throw new Error("a granted request still has buttons");
+    }
+    await asks.getByText("Used", { exact: true }).waitFor(WAIT);
     const spec = readFileSync(file, "utf8");
     for (const held of [`github:${PROJECT}`, "npm", "acceptance"]) {
       if (!spec.includes(held)) throw new Error(`the spec does not hold "${held}":\n${spec}`);

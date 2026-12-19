@@ -515,6 +515,8 @@ describe("who may act on a change over the API", () => {
       "a key twice": `${good}name: twice\n`,
       "an unclosed bracket": `${good}x: [unclosed\n`,
       "two documents": `${good}---\n${good}`,
+      "a setting that holds itself": `${good}permissions:\n  rules: &loop\n    - *loop\n`,
+      "a list nested without end": `${good}permissions: ${"[".repeat(400)}${"]".repeat(400)}\n`,
     })) {
       writeFileSync(spec, text);
       const refused = await propose("next.yaml", mia.secret);

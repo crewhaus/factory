@@ -9,6 +9,7 @@
  *
  * Pure reads over the session's records: nothing here writes, and no model is asked.
  */
+import { isDeepStrictEqual } from "node:util";
 import type {
   CreationAgreementView,
   CreationClaimView,
@@ -24,7 +25,15 @@ import type {
 } from "@crewhaus/control-contract";
 import { agreementApprovalState, readAgreementApprovals } from "@crewhaus/control-records";
 import { parseSpec } from "@crewhaus/spec";
-import { AGREEMENT_FOOTER, uniqueCommands, withValues } from "./agreement";
+import {
+  AGREEMENT_FOOTER,
+  type AgreementRow,
+  aboutProject,
+  projectAgreement,
+  requiredChecks,
+  uniqueCommands,
+  withValues,
+} from "./agreement";
 import { parseApproval } from "./approval";
 import {
   type Answers,
@@ -37,6 +46,7 @@ import {
   shapeTemplate,
 } from "./catalog";
 import { type Claim, PROVENANCE_LABELS } from "./claims";
+import { afterAnswer, agreedInstead, rowOfQuestion } from "./last-word";
 import {
   type GenerationPlan,
   type PlanProblem,
@@ -46,7 +56,7 @@ import {
 } from "./plan";
 import { COST_UNKNOWN } from "./reflect";
 import { REFLECTION_RELEASED } from "./release";
-import { readAgreement, readAnswers, readIntent } from "./session/drafts";
+import { type Drafts, readAgreement, readAnswers, readIntent } from "./session/drafts";
 import { startedFolder } from "./session/harness-folder";
 import {
   type CleanupItem,
@@ -54,6 +64,7 @@ import {
   cleanupKept,
   cleanupPlan,
   harnessRemoved,
+  leftBehind,
   nextStep,
 } from "./session/resume";
 import { understanding } from "./session/steps";
@@ -106,7 +117,14 @@ export function maySeeSession(head: SessionHead, viewer: SessionViewer): boolean
  * it works on. A folder's path is never a name here.
  */
 function setupName(root: string, crs: string): string | null {
-  const answers = readAnswers(root, crs).value;
+  let answers: Answers;
+  try {
+    answers = readAnswers(root, crs).value;
+  } catch (err) {
+    // One setup whose answers cannot be read has no name; the list still shows every other.
+    if (!(err instanceof SessionError)) throw err;
+    return null;
+  }
   const { name } = answers;
   if (name !== undefined && name !== UNKNOWN) return name;
   const repo = repositoryOf(root, crs, answers);
@@ -147,8 +165,12 @@ export function sessionSummary(
   };
 }
 
-/** What a question shows: the answer given, and the one "I don't know" uses. */
-export function questionView(question: Question, answers: Answers = {}): CreationQuestionView {
+/** What a question shows: the answer given, the one "I don't know" uses, and what was agreed over it. */
+export function questionView(
+  question: Question,
+  answers: Answers = {},
+  agreed?: string,
+): CreationQuestionView {
   const answer = answers[question.id];
   return {
     id: question.id,
@@ -159,7 +181,35 @@ export function questionView(question: Question, answers: Answers = {}): Creatio
     ...(question.hint !== undefined ? { hint: question.hint } : {}),
     ...(question.default !== undefined ? { default: question.default } : {}),
     ...(answer !== undefined ? { answer } : {}),
+    ...(agreed !== undefined ? { agreed } : {}),
   };
+}
+
+/**
+ * What was agreed to in place of each answer, by question: only where the two differ. `rows`
+ * are the planned ones.
+ */
+function agreedOverAnswers(
+  root: string,
+  head: SessionHead,
+  drafts: Drafts,
+  rows: readonly AgreementRow[],
+): (question: string) => string | undefined {
+  const { answers, agreement, intent } = drafts;
+  const set = Object.keys(answers).filter((question) => {
+    if (rowOfQuestion(question) === null) return false;
+    const without = afterAnswer(question, answers[question] as string, drafts);
+    return !isDeepStrictEqual(without, { agreement, intent });
+  });
+  if (set.length === 0) return () => undefined;
+  const answered = set.reduce(
+    (kept, question) => afterAnswer(question, answers[question] as string, kept),
+    { agreement, intent },
+  );
+  const alone = planOrProblem(root, head.crs, { owner: true, drafts: { answers, ...answered } });
+  if ("problem" in alone) return () => undefined;
+  return (question) =>
+    set.includes(question) ? agreedInstead(question, rows, alone.plan.chosen) : undefined;
 }
 
 /** The outcomes and shapes a new harness can start from. */
@@ -291,31 +341,50 @@ function suggestedChecks(
 }
 
 /**
- * What this session asked the owner for: its rows with the values frozen when they were
- * sent, while the request waits, and none once it was settled. `undefined` when nothing was
- * asked, or the request cannot be read.
+ * What became of what this session asked the owner for. Only `granted` is in the harness:
+ * one that `waits` is not yet, and one that `ended` any other way never was.
  */
-function askedOwner(
-  root: string,
-  { crs, approval, harness }: SessionHead,
-): { readonly rows: readonly string[]; readonly values: Record<string, unknown> } | undefined {
+type AskedOwner = {
+  readonly now: "waits" | "granted" | "ended";
+  readonly rows: readonly string[];
+  /** The values as they were frozen when they were sent. */
+  readonly values: Readonly<Record<string, unknown>>;
+};
+
+/** What this session asked the owner for, or `undefined` when nothing was asked. */
+function askedOwner(root: string, { crs, approval, harness }: SessionHead): AskedOwner | undefined {
   if (approval === undefined || harness === undefined) return undefined;
   const read = readAgreementApprovals(harness.dir);
   const row = read.state === "present" ? read.rows.find((r) => r.id === approval) : undefined;
-  if (row === undefined) return undefined;
-  const state = agreementApprovalState(row, Date.now());
-  // One that was granted and not written yet waits too: the harness does not have it.
-  if (state !== "pending" && state !== "granted") return { rows: [], values: {} };
   const frozen = readApprovalSnapshot(root, crs);
-  const sent =
-    frozen.state === "present" && `sha256:${digestOf(frozen.text)}` === row.subject.rowsDigest
-      ? parseApproval(frozen.text)
+  const text =
+    frozen.state === "present" &&
+    (row === undefined || `sha256:${digestOf(frozen.text)}` === row.subject.rowsDigest)
+      ? frozen.text
       : undefined;
-  return {
-    rows: row.subject.rows,
-    values: Object.fromEntries((sent?.rows ?? []).map((r) => [r.id, r.value])),
-  };
+  const sent = text !== undefined ? (parseApproval(text)?.rows ?? []) : [];
+  const values = Object.fromEntries(sent.map((r) => [r.id, r.value]));
+  if (row === undefined) {
+    // A request that cannot be found is not known to be granted, so nothing says it was.
+    const rows = sent.map((r) => r.id);
+    return rows.length > 0 ? { now: "waits", rows, values } : undefined;
+  }
+  const { rows } = row.subject;
+  const state = agreementApprovalState(row, Date.now());
+  if (state === "consumed") return { now: "granted", rows, values };
+  // One that was granted and not written yet waits too: the harness does not have it.
+  const waits = state === "pending" || state === "granted";
+  return { now: waits ? "waits" : "ended", rows, values };
 }
+
+/** The rows a harness has while nothing waits for its owner: the ones its creator may set alone. */
+function rowsWithoutOwner(root: string, head: SessionHead, plan: GenerationPlan): AgreementRow[] {
+  const safe = plannedGeneration(root, head, false);
+  return projectAgreement("plan" in safe ? safe.plan.yaml : plan.yaml);
+}
+
+/** The rows about a project's checks: shown for a harness that works on one. */
+const CHECK_ROWS: readonly string[] = ["checks", "local-checks"];
 
 function agreementView(
   root: string,
@@ -325,10 +394,18 @@ function agreementView(
   sources: readonly SourceRow[],
 ): CreationAgreementView {
   const asked = askedOwner(root, head);
-  const rows = asked === undefined ? plan.chosen : withValues(plan.chosen, asked.values);
+  const ended = asked?.now === "ended";
+  const rows = ended
+    ? rowsWithoutOwner(root, head, plan)
+    : asked === undefined
+      ? plan.chosen
+      : withValues(plan.chosen, asked.values);
+  const value = (id: string) => rows.find((r) => r.id === id)?.value ?? null;
+  // With no repository and no tool that uses one, there is nothing here to check.
+  const shown = aboutProject(rows) ? rows : rows.filter((r) => !CHECK_ROWS.includes(r.id));
   return {
     rev: readAgreement(root, head.crs).rev,
-    rows: rows.map((r) => ({
+    rows: shown.map((r) => ({
       id: r.id,
       label: r.label,
       control: r.control,
@@ -338,10 +415,13 @@ function agreementView(
       paths: r.paths,
       owner: r.owner,
     })),
-    pending: asked?.rows ?? plan.pending,
+    pending: asked === undefined ? plan.pending : asked.now === "waits" ? asked.rows : [],
+    ...(ended ? { notApproved: asked.rows } : {}),
     footer: AGREEMENT_FOOTER,
-    checks: plan.checks.required,
-    checksOnThisComputer: plan.checks.onThisComputer,
+    checks: ended ? requiredChecks(value("checks")) : plan.checks.required,
+    checksOnThisComputer: ended
+      ? value("local-checks") === "this-computer"
+      : plan.checks.onThisComputer,
     suggestedChecks: suggestedChecks(plan.checks, claims, sources),
   };
 }
@@ -351,7 +431,7 @@ export function costLabel(usdMicros: number | null): string {
   return usdMicros === null ? COST_UNKNOWN : `$${(usdMicros / 1_000_000).toFixed(2)}`;
 }
 
-/** The folder the harness is in, or the one it was started in; `null` once it is gone. */
+/** The folder the harness is in, or the one it was started in; `null` once it is gone or let go. */
 function folderOf(root: string, head: SessionHead, removed: boolean): string | null {
   return startedFolder(root, head.crs) ?? (removed ? null : (head.harness?.dir ?? null));
 }
@@ -385,6 +465,15 @@ export function sessionView(
       ? undefined
       : plannedGeneration(root, head, viewer.owner);
   const plan = planned !== undefined && "plan" in planned ? planned.plan : undefined;
+  const drafts = {
+    answers: answers.value,
+    agreement: readAgreement(root, crs).value,
+    intent: intent.value,
+  };
+  const agreed =
+    plan !== undefined && head.state === "open"
+      ? agreedOverAnswers(root, head, drafts, plan.chosen)
+      : () => undefined;
   // Once the harness is made there is nothing left here to put right.
   const problem =
     planned !== undefined && "problem" in planned && head.state === "open" ? planned.problem : null;
@@ -409,7 +498,9 @@ export function sessionView(
     questions:
       head.outcome === null
         ? []
-        : outcomeOf(head.outcome).questionnaire.map((q) => questionView(q, answers.value)),
+        : outcomeOf(head.outcome).questionnaire.map((q) =>
+            questionView(q, answers.value, agreed(q.id)),
+          ),
     missing: unanswered(root, head, answers.value).map((q) => q.id),
     problem,
     claims: claimViews(claims, sources),
@@ -424,9 +515,9 @@ export function sessionView(
     folder: viewer.managesRegistry ? folderOf(root, head, removed) : null,
     made: cleanupPlan(root, crs).length,
     removed,
-    kept: removed
-      ? cleanupKept(root, crs).map(({ item, why }) => resourceView(item, viewer, why))
-      : [],
+    kept: (removed ? cleanupKept(root, crs) : leftBehind(root, crs)).map(({ item, why }) =>
+      resourceView(item, viewer, why),
+    ),
     approval: head.approval ?? null,
     note: viewer.managesRegistry ? null : (opts.hidden?.note ?? null),
     ...(!viewer.managesRegistry && opts.hidden !== undefined ? { needs: opts.hidden.needs } : {}),

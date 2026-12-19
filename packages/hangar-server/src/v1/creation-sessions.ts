@@ -89,7 +89,13 @@ import { placeholderIssues } from "../spec-edit";
 import type { RefResolver, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { fleetSnapshot } from "./lists";
-import { type Submitted, acceptedAnswer, replayedCommand, submitCommand } from "./submit";
+import {
+  type Submitted,
+  acceptedAnswer,
+  refusedBefore,
+  replayedCommand,
+  submitCommand,
+} from "./submit";
 
 /** Where Home keeps its creation sessions. */
 export const creationRootOf = (hangarRoot: string): string => join(hangarRoot, "creation");
@@ -222,23 +228,15 @@ type ActOptions = {
 
 /** A repeat of a command: what it answered, or the refusal it was given the first time. */
 function repeated(ctx: V1Context, crs: string | undefined, replay: Submitted<unknown>) {
-  if (replay.receipt.state === "rejected") {
-    throw new V1Error({
-      status: 409,
-      code: "conflict",
-      reason: "command_rejected",
-      message:
-        "This was refused when it was first sent, so nothing was done. Send it again as new.",
-      details: { receipt: replay.receipt },
-    });
-  }
+  if (replay.receipt.state === "rejected") throw refusedBefore(replay.receipt);
   return acceptedAnswer(replay, replayExtra(ctx, crs ?? startedIn(replay.receipt)));
 }
 
 /**
  * Run one change as a receipted command: a refusal of the engine ends the receipt rejected
- * and is answered in its own words, with the receipt beside it. A busy session is refused
- * before there is a receipt.
+ * and is answered in its own words, with the receipt beside it. A session found busy before
+ * the command starts is refused with no receipt, and says when to try again: the same request
+ * may be sent as it was. One that became busy after has a receipt, so it is sent as new.
  */
 async function act(
   ctx: V1Context,
@@ -300,7 +298,7 @@ async function act(
   if (submitted.replayed) return repeated(ctx, crs, submitted);
   const value = submitted.value;
   if (value !== undefined && "refused" in value) {
-    const { input } = value.refused;
+    const { retryAfterMs: _asItWas, ...input } = value.refused.input;
     throw new V1Error({
       ...input,
       details: { ...(input.details ?? {}), receipt: submitted.receipt },
@@ -325,6 +323,7 @@ function modelOf(ctx: V1Context): string | null {
 const catalog: V1Handler = async (ctx) => {
   const { managesRegistry } = viewerOf(ctx);
   const places = ctx.deps.creationPlaces;
+  const offer = await places?.templates?.().catch(() => undefined);
   const gated = gateOnboarding(
     {
       harnessCount: 0,
@@ -348,7 +347,8 @@ const catalog: V1Handler = async (ctx) => {
       ...catalogView(),
       reflection: reflectionView(modelOf(ctx)),
       demo: gated.demo,
-      registry: (await places?.templates?.().catch(() => [])) ?? [],
+      registry: offer?.templates ?? [],
+      registryReason: offer?.reason ?? null,
       scanRootCount: gated.scanRootCount,
       note: gated.note,
       ...(gated.needs !== undefined ? { needs: gated.needs } : {}),
@@ -622,9 +622,10 @@ const generate: V1Handler = async (ctx) => {
       seesFolders: viewer.managesRegistry,
       registry: ctx.deps.registry,
       check: (yaml) => placeholderIssues(undefined, yaml),
-      fileApproval: ({ harnessDir, bindingDigest, ...subject }) =>
+      fileApproval: ({ harnessDir, bindingDigest, applied, ...subject }) =>
         fileAgreementApproval(harnessDir, {
           subject,
+          applied,
           bindingDigest,
           proposedBy: receipt.actor,
           now: ctx.deps.now(),

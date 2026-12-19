@@ -2,7 +2,7 @@
  * A session as a person reads it: who may see it, what is hidden from whom, and that a
  * source, a made file or a cost is never shown as something it is not.
  */
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, onTestFinished, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +14,8 @@ import {
   readAgreementApprovals,
 } from "@crewhaus/control-records";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
-import { shapeTemplate } from "./catalog";
+import { projectAgreement } from "./agreement";
+import { OUTCOMES, SHAPE_TEMPLATES, shapeTemplate } from "./catalog";
 import { generateHarness } from "./generation";
 import { runCreationJob } from "./session/jobs";
 import { addToTray, answerQuestion, editAgreement } from "./session/steps";
@@ -304,7 +305,8 @@ describe("what waits for the owner", () => {
   const DEC = "dec_01m9d71tf97bs89yc8be9e9zsg";
   const DIGEST = `sha256:${"a".repeat(64)}`;
 
-  test("is what was asked, whoever looks, with the values that were sent", async () => {
+  /** A setup whose creator's choices went to the owner, and the request to move on. */
+  const askedFor = async () => {
     const root = home();
     const { crs } = opened(root, { outcome: "maintain-project" });
     for (const [question, text] of Object.entries({
@@ -367,6 +369,11 @@ describe("what waits for the owner", () => {
     };
     const wanted = (filed as { subject: { rows: string[] } }).subject.rows;
     expect(wanted.length).toBeGreaterThan(0);
+    return { root, crs, dir, move, shown, wanted };
+  };
+
+  test("is what was asked, whoever looks, with the values that were sent", async () => {
+    const { root, crs, move, shown, wanted } = await askedFor();
     const values = (owner: boolean) =>
       shown(owner)
         .rows.filter((r) => wanted.includes(r.id))
@@ -385,11 +392,104 @@ describe("what waits for the owner", () => {
     await move("granted", { ...by, decidedVia: "home" });
     expect(shown(true).pending).toEqual(wanted);
     await move("consumed", { consumedAt: new Date().toISOString() });
-    for (const owner of [true, false]) expect(shown(owner).pending).toEqual([]);
+    for (const owner of [true, false]) {
+      expect([shown(owner).pending, shown(owner).notApproved]).toEqual([[], undefined]);
+      expect(values(owner)).toEqual(
+        wanted.map((id) => sent.rows.find((r) => r.id === id)?.value ?? null),
+      );
+    }
+  }, 20_000);
+
+  for (const [ending, state, over] of [
+    ["denied", "denied", { decision: "deny", decidedByPrincipal: ANA, decidedVia: "home" }],
+    ["expired", null, {}],
+    ["superseded", "superseded", { supersededReason: "re-asked" }],
+  ] as const) {
+    test(`once it is ${ending}, the settings are the ones the harness was made with`, async () => {
+      const { dir, move, shown, wanted } = await askedFor();
+      if (state !== null) {
+        const at = "decision" in over ? { decidedAt: new Date().toISOString() } : {};
+        await move(state, { ...over, ...at });
+      }
+      const later = Date.now() + (state === null ? 2 * 86_400_000 : 0);
+      const clock = spyOn(Date, "now").mockReturnValue(later);
+      onTestFinished(() => clock.mockRestore());
+      const made = projectAgreement(readFileSync(join(dir, "crewhaus.yaml"), "utf8"));
+      for (const owner of [true, false]) {
+        const agreement = shown(owner);
+        expect([agreement.pending, agreement.notApproved]).toEqual([[], wanted]);
+        expect(agreement.rows.map((r) => [r.id, r.value])).toEqual(
+          made.map((r) => [r.id, r.value]),
+        );
+        expect([agreement.checks, agreement.checksOnThisComputer]).toEqual([[], false]);
+      }
+    }, 20_000);
+  }
+
+  test("a request that cannot be found is not shown as granted", async () => {
+    const { dir, shown, wanted } = await askedFor();
+    rmSync(join(dir, ".crewhaus"), { recursive: true });
+    for (const owner of [true, false]) expect(shown(owner).pending).toEqual(wanted);
   }, 20_000);
 });
 
+describe("the rows about a project's checks", () => {
+  const rowIds = (over: Partial<OpenOptions>): string[] => {
+    const root = home();
+    const { crs } = opened(root, over);
+    for (const [question, text] of Object.entries({
+      purpose: "Help out.",
+      topic: "Widgets.",
+      task: "Summarise.",
+      repo: "acme/widgets",
+    })) {
+      try {
+        answerQuestion(root, crs, question, { text });
+      } catch {} // Each outcome asks some of these.
+    }
+    const view = sessionView(root, crs, viewer({ managesHome: true }), { model: null });
+    return (view.agreement?.rows ?? []).map((r) => r.id);
+  };
+
+  test("are there for a harness that maintains a project, and for no other outcome or shape", () => {
+    for (const { id } of OUTCOMES) {
+      const ids = rowIds({ outcome: id });
+      expect([id, ids.length > 0]).toEqual([id, true]);
+      const checks = ids.filter((row) => row === "checks" || row === "local-checks");
+      expect([id, checks]).toEqual([
+        id,
+        id === "maintain-project" ? ["checks", "local-checks"] : [],
+      ]);
+    }
+    for (const { id } of SHAPE_TEMPLATES) {
+      const ids = rowIds({ outcome: "something-else", template: id });
+      expect([id, ids.length > 0, ids.includes("checks"), ids.includes("local-checks")]).toEqual([
+        id,
+        true,
+        false,
+        false,
+      ]);
+    }
+  });
+});
+
 describe("a session in a list", () => {
+  test("whose answers cannot be read has no name, and is refused when it is opened", () => {
+    const root = home();
+    const { crs } = opened(root, { outcome: "something-else" });
+    answerQuestion(root, crs, "purpose", { text: "Help out." });
+    const file = join(sessionPaths(root, crs).drafts, "answers.json");
+    for (const broken of ["{", "[]", '{"rev":1}']) {
+      writeFileSync(file, broken);
+      expect(sessionSummary(root, readSession(root, crs).head, viewer()).name).toBeNull();
+      expect(() => sessionView(root, crs, viewer(), { model: null })).toThrow(
+        "This setup's answers cannot be read now.",
+      );
+      expect(() => answerQuestion(root, crs, "name", { text: "x" })).toThrow("cannot be read now");
+      expect(readFileSync(file, "utf8")).toBe(broken);
+    }
+  });
+
   test("is named by its repository until the person names it, and never by a folder", () => {
     const root = home();
     const { crs } = opened(root, { outcome: "maintain-project" });

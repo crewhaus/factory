@@ -4,7 +4,7 @@
  * handler answers a body and a status; the router masks every answer at its one exit.
  */
 import type { DeviceRequests } from "@crewhaus/access-control";
-import type { OperationRow, ReceiptVia } from "@crewhaus/control-contract";
+import type { CreationCatalogAnswer, OperationRow, ReceiptVia } from "@crewhaus/control-contract";
 import type { LeaseProbe } from "@crewhaus/control-records";
 import type { ApiRunCapacity, ControlService, Projection } from "@crewhaus/control-service";
 import type { ControlClient, ControlTarget } from "@crewhaus/gateway-protocol/control-client";
@@ -122,10 +122,11 @@ export type V1Deps = {
     readonly demo: () => DemoAvailability;
     /** The folder new harnesses go in when nobody names one. */
     readonly harnessParent?: string;
-    /** The signed templates Home may offer; none when their signatures cannot be checked. */
-    readonly templates?: () => Promise<
-      readonly { readonly name: string; readonly version: string; readonly description: string }[]
-    >;
+    /** The signed templates Home may offer, and why a registry it is told of offers none. */
+    readonly templates?: () => Promise<{
+      readonly templates: CreationCatalogAnswer["registry"];
+      readonly reason: string | null;
+    }>;
   };
   /** Stop the job a run Home started is running in; `false` when Home holds none for it. */
   readonly stopRunJob?: (entry: HangarHarnessEntry, runId: string) => Promise<boolean>;

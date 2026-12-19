@@ -203,6 +203,18 @@ export type SignedTemplate = {
   readonly description: string;
 };
 
+/** What a registry offers, and why there is none when one is named and offers nothing. */
+export type TemplateOffer = {
+  readonly templates: readonly SignedTemplate[];
+  readonly reason: string | null;
+};
+
+const NO_TEMPLATE = {
+  key: "None can be checked here: no publisher's key is set up. Add one with CREWHAUS_PLUGIN_TRUST_ANCHORS.",
+  read: "The registry could not be read. Try again in a moment.",
+  signed: "It has none signed by a publisher you trust.",
+} as const;
+
 export const TEMPLATE_REGISTRY_ENV = "CREWHAUS_TEMPLATE_REGISTRY";
 
 const CATALOG_MAX_TEMPLATES = 50;
@@ -218,8 +230,9 @@ const CATALOG_FETCHES = 8;
  * own listing only says which names to ask for.
  *
  * With no registry named or no key to check with, nothing is asked and nothing is offered. A
- * registry that fails offers nothing, and one that is slow what was checked in time. An answer
- * is kept for ten minutes, so opening a page again asks nothing.
+ * registry that fails offers nothing, and one that is slow what was checked in time. One that
+ * is named and offers nothing says why. The answer of a read that finished is kept for ten
+ * minutes, so opening a page again asks nothing; after one that did not, the next open asks.
  *
  * First consumers: Home's `creation.catalog`, and `crewhaus create catalog`.
  */
@@ -231,14 +244,12 @@ export function signedTemplates(
     readonly now?: () => number;
     readonly waitMs?: number;
   } = {},
-): () => Promise<readonly SignedTemplate[]> {
+): () => Promise<TemplateOffer> {
   const now = opts.now ?? Date.now;
-  let kept:
-    | { readonly until: number; readonly answer: Promise<readonly SignedTemplate[]> }
-    | undefined;
+  let kept: { readonly until: number; readonly answer: Promise<TemplateOffer> } | undefined;
   return async () => {
     const ref = env[TEMPLATE_REGISTRY_ENV];
-    if (ref === undefined || ref === "") return [];
+    if (ref === undefined || ref === "") return { templates: [], reason: null };
     if (kept !== undefined && kept.until > now()) return kept.answer;
     let publicKeys: readonly string[];
     try {
@@ -251,20 +262,28 @@ export function signedTemplates(
         }),
       );
     } catch {
-      return [];
+      return { templates: [], reason: NO_TEMPLATE.key };
     }
-    const answer = readSignedTemplates(ref, publicKeys, opts);
+    const reading = readSignedTemplates(ref, publicKeys, opts);
+    const answer = reading.then(({ finished, templates }): TemplateOffer => {
+      if (!finished && kept?.answer === answer) kept = undefined;
+      const none = finished ? NO_TEMPLATE.signed : NO_TEMPLATE.read;
+      return { templates, reason: templates.length > 0 ? null : none };
+    });
     kept = { until: now() + CATALOG_KEPT_MS, answer };
     return answer;
   };
 }
 
-/** One read of the registry, over when it is done or when its time is up. Never rejects. */
+/**
+ * One read of the registry, over when it is done or when its time is up; `finished` says
+ * which, and that it did not fail. Never rejects.
+ */
 async function readSignedTemplates(
   ref: string,
   publicKeys: readonly string[],
   opts: { readonly fetchImpl?: typeof fetch; readonly waitMs?: number },
-): Promise<readonly SignedTemplate[]> {
+): Promise<{ readonly finished: boolean; readonly templates: readonly SignedTemplate[] }> {
   const stop = new AbortController();
   const found = new Map<number, SignedTemplate>();
   const ask = opts.fetchImpl ?? fetch;
@@ -272,7 +291,7 @@ async function readSignedTemplates(
   const read = async (): Promise<void> => {
     const at = resolveRegistryRef(ref, "template");
     // Opening a folder that is not there would make it, and this only looks.
-    if (at.kind === "local" && !existsSync(at.dir)) return;
+    if (at.kind === "local" && !existsSync(at.dir)) throw new Error("there is no such folder");
     const { TEMPLATE_NAME_RE, templateKind, verifyingRegistry } = await import(
       "@crewhaus/template-registry"
     );
@@ -299,14 +318,18 @@ async function readSignedTemplates(
     await Promise.all(Array.from({ length: CATALOG_FETCHES }, take));
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeUp = new Promise<void>((done) => {
-    timer = setTimeout(done, opts.waitMs ?? CATALOG_WAIT_MS);
+  const timeUp = new Promise<false>((done) => {
+    timer = setTimeout(() => done(false), opts.waitMs ?? CATALOG_WAIT_MS);
   });
-  await Promise.race([read().catch(() => {}), timeUp]);
+  const whole = read().then(
+    () => true,
+    () => false,
+  );
+  const finished = await Promise.race([whole, timeUp]);
   clearTimeout(timer);
-  const answer = [...found].sort(([a], [b]) => a - b).map(([, template]) => template);
+  const templates = [...found].sort(([a], [b]) => a - b).map(([, template]) => template);
   stop.abort();
-  return answer;
+  return { finished, templates };
 }
 
 /**

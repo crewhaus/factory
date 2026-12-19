@@ -188,7 +188,8 @@ export const CLI_VERBS = deepFreeze({
  *
  * `{crs}` is a creation session's id and `{csrc}` one source in its tray. `{outcome}` is what
  * the person wants help with, `{question}` one of its questions and `{answer}` the person's
- * answer to it: one line of their own words, never starting like a flag. `{preset}` is how
+ * answer to it: one line of their own words, never starting like a flag, and empty where
+ * nothing is an answer. `{preset}` is how
  * much the harness does on its own. `{draft}` is a kept spec draft's id. `{folderName}` is the
  * name of a harness's folder, typed to remove it: one name, never a path.
  *
@@ -272,7 +273,7 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{outcome}": new RegExp(`^(?:${CREATION_OUTCOMES.join("|")})$`),
   "{question}": CREATION_QUESTION_RE,
   // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing control characters is the point
-  "{answer}": /^[^\x00-\x1f\x7f-][^\x00-\x1f\x7f]{0,1999}$/,
+  "{answer}": /^(?:[^\x00-\x1f\x7f-][^\x00-\x1f\x7f]{0,1999})?$/,
   "{preset}": new RegExp(`^(?:${AGREEMENT_PRESETS.join("|")})$`),
   "{draft}": SPEC_DRAFT_ID_RE,
   // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing control characters is the point

@@ -12,14 +12,17 @@
  * no longer make is removed. Every file is looked at before the first is written, so a file
  * a person edited stops the generate with nothing changed.
  *
- * Nothing is written or removed through a link: the folder is the one it was recorded as.
+ * Nothing is written or removed through a link: the folder is the one it was recorded as. A
+ * place that cannot be looked at or made a folder in is refused as any other folder is, and
+ * the session is not tied to it.
  *
  * Nothing here grants a role, merges, deploys or delegates. A creator who is not an owner
  * gets the owner's rows at their safest value, and the values they chose go to the owner as
  * one approval.
  */
 import {
-  existsSync,
+  constants,
+  accessSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -41,10 +44,13 @@ import { type GenerationPlan, planOrProblem, unanswered } from "./plan";
 import { readDrafts } from "./session/drafts";
 import {
   type SETUP_WRITERS,
+  cannotRead,
   fileDigest,
+  isFileError,
   isRealFolder,
   isThere,
   linkBetween,
+  neverMade,
   removeEmptyParents,
   startedFolder,
 } from "./session/harness-folder";
@@ -53,6 +59,7 @@ import {
   SessionError,
   type SessionHead,
   digestOf,
+  isHeld,
   moveSession,
   ownsBytes,
   readApprovalSnapshot,
@@ -85,8 +92,12 @@ export function dryRun(yaml: string): readonly GenerateIssue[] {
 }
 
 /** Files the owner's approval of the rows a creator chose. Asking twice for one binding answers one id. */
+/**
+ * Ask the owner, and answer the decision's id. `applied` says the spec on disk already holds
+ * what is asked for, because an owner granted it: only then does a spent grant answer again.
+ */
 export type FileApproval = (
-  input: ApprovalRef & { readonly harnessDir: string },
+  input: ApprovalRef & { readonly harnessDir: string; readonly applied: boolean },
 ) => Promise<string>;
 
 export type GenerateOptions = {
@@ -142,18 +153,45 @@ export type GenerateAnswer =
       readonly issues: readonly GenerateIssue[];
     };
 
+/** Said when the file system takes no new folder at a place: what it answered is no help. */
+const NO_FOLDER_THERE = "A folder cannot be made there. Pick another one.";
+
+/** What `look` finds of the folder that was picked, or the refusal of that folder. */
+function ofFolder<T>(look: () => T): T {
+  try {
+    return look();
+  } catch (err) {
+    if (!isFileError(err)) throw err;
+    throw new SessionError("invalid", NO_FOLDER_THERE, "dir");
+  }
+}
+
+/** Whether a path leads to something: through a link, and not to one that leads nowhere. */
+function leadsSomewhere(path: string): boolean {
+  try {
+    realpathSync(path);
+    return true;
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw err;
+  }
+}
+
 /** A path through its real parents: the nearest folder that exists, then the rest as given. */
 function realTarget(path: string): string {
   const abs = resolve(path);
-  const rest: string[] = [];
-  let at = abs;
-  while (!existsSync(at)) {
-    const up = dirname(at);
-    if (up === at) return abs;
-    rest.unshift(basename(at));
-    at = up;
-  }
-  return rest.reduce((dir, name) => join(dir, name), realpathSync(at));
+  return ofFolder(() => {
+    const rest: string[] = [];
+    let at = abs;
+    while (!leadsSomewhere(at)) {
+      const up = dirname(at);
+      if (up === at) return abs;
+      rest.unshift(basename(at));
+      at = up;
+    }
+    return rest.reduce((dir, name) => join(dir, name), realpathSync(at));
+  });
 }
 
 /** A full path, as a person gives one. */
@@ -185,21 +223,32 @@ export type FolderProblem = {
   readonly message: string;
 };
 
+/** The longest path a harness's own files take below its folder, less than this. */
+const ROOM_FOR_FILES = join(".crewhaus", "x".repeat(120));
+
 /** What at `dir` keeps a new harness out: a folder is used only while it is empty. */
 function occupied(dir: string): FolderProblem | undefined {
+  return ofFolder(() => occupiedNow(dir));
+}
+
+function occupiedNow(dir: string): FolderProblem | undefined {
   let at = dir;
   while (!isThere(at) && dirname(at) !== at) at = dirname(at);
   if (!lstatSync(at).isDirectory()) {
     return { code: "file", message: "There is a file where the harness goes." };
   }
-  if (at !== dir) return undefined;
-  let held: readonly string[];
+  // A path with no room left for the files that go in it is refused here, not half way.
+  isThere(join(dir, ROOM_FOR_FILES));
+  let held: readonly string[] = [];
   try {
-    held = readdirSync(dir);
+    if (at === dir) held = readdirSync(dir);
   } catch {
     return { code: "not_allowed", message: "That folder cannot be read. Pick another one." };
   }
-  if (held.length === 0) return undefined;
+  if (held.length === 0) {
+    accessSync(at, constants.W_OK | constants.X_OK);
+    return undefined;
+  }
   return isThere(join(dir, SPEC_FILE))
     ? {
         code: "spec",
@@ -253,6 +302,10 @@ function targetDir(root: string, crs: string, opts: GenerateOptions): string {
   return requireOwnFolder(root, dir);
 }
 
+/** What a person does when the folder a setup started in can no longer be used. */
+const elsewhere = (crs: string): string =>
+  `Clean up with crewhaus create cleanup ${crs}, then pick another folder.`;
+
 const conflict = (message: string, field?: "dir"): GenerateAnswer => ({
   ok: false,
   code: "exists",
@@ -260,7 +313,8 @@ const conflict = (message: string, field?: "dir"): GenerateAnswer => ({
   issues: [{ path: [], message, code: "exists" }],
 });
 
-const REPLACED = "The folder this setup started in was replaced.";
+const replaced = (crs: string): string =>
+  `The folder this setup started in was replaced. ${elsewhere(crs)}`;
 
 /**
  * The spec on disk when an owner already granted exactly what is asked for now: the same
@@ -268,8 +322,10 @@ const REPLACED = "The folder this setup started in was replaced.";
  */
 function grantedSpec(root: string, crs: string, path: string, asked: string): string | undefined {
   const sent = readApprovalSnapshot(root, crs);
-  const row = readResources(root, crs).find((r) => r.kind === "spec-file" && r.path === path);
-  if (sent.state !== "present" || sent.text !== asked || row?.state === "removed") return undefined;
+  const row = readResources(root, crs).find(
+    (r) => r.kind === "spec-file" && r.path === path && isHeld(r),
+  );
+  if (sent.state !== "present" || sent.text !== asked) return undefined;
   if (!ownsBytes(row, fileDigest(path))) return undefined;
   const text = readFileSync(path, "utf8");
   return approvalEdits(root, approvalRefOf(asked) as ApprovalRef, text).state === "applied"
@@ -282,6 +338,20 @@ function grantedSpec(root: string, crs: string, path: string, asked: string): st
  * `before` names. Whether it was written.
  */
 async function writeOwnFile(
+  dir: string,
+  file: { readonly kind: string; readonly path: string; readonly text: string },
+  before: string | undefined,
+  opts: GenerateOptions,
+): Promise<boolean> {
+  try {
+    return await writeInFolder(dir, file, before, opts);
+  } catch (err) {
+    if (!isFileError(err)) throw err;
+    return false;
+  }
+}
+
+async function writeInFolder(
   dir: string,
   file: { readonly kind: string; readonly path: string; readonly text: string },
   before: string | undefined,
@@ -375,24 +445,47 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
     return conflict(message, field);
   };
   const ledgered = (kind: string, path: string) =>
-    readResources(root, crs).find(
-      (r) => r.kind === kind && r.path === path && r.state !== "removed",
-    );
+    readResources(root, crs).find((r) => r.kind === kind && r.path === path && isHeld(r));
   const seam = (kind: string) => opts.afterResource?.(kind);
 
   // The folder. One that was there before is the person's: it is used only while it is empty.
   const started = startedFolder(root, crs) !== undefined;
-  if (started && realTarget(dir) !== dir) return stop(REPLACED);
-  const full = started ? undefined : occupied(dir);
-  if (full !== undefined) return stop(full.message, "dir");
+  try {
+    if (started && realTarget(dir) !== dir) return stop(replaced(crs));
+    const full = started ? undefined : occupied(dir);
+    if (full !== undefined) return stop(full.message, "dir");
+    if (isThere(dir) && !lstatSync(dir).isDirectory()) return stop(replaced(crs));
+  } catch (err) {
+    if (started && (isFileError(err) || err instanceof SessionError)) {
+      return stop(`The folder this setup started in cannot be read now. ${elsewhere(crs)}`);
+    }
+    if (err instanceof SessionError) return stop(err.message, "dir");
+    throw err;
+  }
+  for (const row of readResources(root, crs)) {
+    // Another folder that was only about to be made is not the session's any more.
+    if (neverMade(row) && row.path !== dir) {
+      recordResource(root, crs, {
+        kind: "harness-dir",
+        path: row.path as string,
+        state: "removed",
+      });
+    }
+  }
   if (!isThere(dir)) {
     recordResource(root, crs, { kind: "harness-dir", path: dir, state: "created" });
     seam("harness-dir:created");
-    mkdirSync(dir, { recursive: true });
+    try {
+      mkdirSync(dir, { recursive: true });
+    } catch (err) {
+      if (!isFileError(err)) throw err;
+      recordResource(root, crs, { kind: "harness-dir", path: dir, state: "removed" });
+      return started
+        ? stop(`The folder this setup started in cannot be made again. ${elsewhere(crs)}`)
+        : stop(NO_FOLDER_THERE, "dir");
+    }
     recordResource(root, crs, { kind: "harness-dir", path: dir, state: "finished" });
     seam("harness-dir:finished");
-  } else if (!lstatSync(dir).isDirectory()) {
-    return stop(REPLACED);
   }
 
   const asks = plan.pending.length > 0 && opts.fileApproval !== undefined;
@@ -407,31 +500,43 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
   const paths = new Set(files.map((file) => join(dir, file.path)));
   const stale = readResources(root, crs).filter(
     (r): r is ResourceRow & { readonly path: string } =>
-      r.state !== "removed" &&
+      isHeld(r) &&
       (r.kind === "eval-file" || r.kind === "knowledge-file") &&
       r.path !== undefined &&
       isBelow(dir, r.path) &&
       !paths.has(r.path),
   );
-  for (const file of [...files, ...stale.map((r) => ({ ...r, path: relative(dir, r.path) }))]) {
+  /** Why a file cannot be written over, or `undefined`: only the session's own ever is. */
+  const inTheWay = (file: { readonly kind: string; readonly path: string }): string | undefined => {
     const path = join(dir, file.path);
-    if (linkBetween(dir, path)) return stop(`A folder on the way to ${file.path} is a link.`);
-    if (!isThere(path)) continue;
+    if (linkBetween(dir, path)) return `A folder on the way to ${file.path} is a link.`;
+    if (!isThere(path)) return undefined;
     const row = ledgered(file.kind, path);
+    if (ownsBytes(row, fileDigest(path))) return undefined;
+    if (cannotRead(path)) return `${file.path} cannot be read now.`;
     // A row with nothing behind it: the session stopped before it wrote this one.
     const never = row?.state === "created" && row.replaces === undefined;
-    const ours = ownsBytes(row, fileDigest(path));
-    if (!ours && (row === undefined || never)) {
-      return stop(`${file.path} is already there and is not the one this setup wrote.`);
+    return row === undefined || never
+      ? `${file.path} is already there and is not the one this setup wrote.`
+      : `${file.path} was changed after this setup wrote it. A cleanup keeps your change.`;
+  };
+  for (const file of [...files, ...stale.map((r) => ({ ...r, path: relative(dir, r.path) }))]) {
+    let why: string | undefined;
+    try {
+      why = inTheWay(file);
+    } catch (err) {
+      if (!isFileError(err)) throw err;
+      why = `${file.path} cannot be read now.`;
     }
-    if (!ours) {
-      return stop(
-        `${file.path} was changed after this setup wrote it. Keep your change and remove the rest with crewhaus create cleanup ${crs}, then start again.`,
-      );
-    }
+    if (why !== undefined) return stop(`${why} ${elsewhere(crs)}`);
   }
   for (const { kind, path } of stale) {
-    if (isThere(path)) unlinkSync(path);
+    try {
+      if (isThere(path)) unlinkSync(path);
+    } catch (err) {
+      if (!isFileError(err)) throw err;
+      return stop(`${relative(dir, path)} could not be removed. ${elsewhere(crs)}`);
+    }
     removeEmptyParents(dir, path);
     recordResource(root, crs, { kind, path, state: "removed" });
   }
@@ -446,7 +551,7 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
       recordResource(root, crs, { kind: file.kind, path, sha256, ...replaces, state: "created" });
       seam(`${file.kind}:created`);
       if (!(await writeOwnFile(dir, file, there, opts))) {
-        return stop(`${file.path} could not be written there.`);
+        return stop(`${file.path} could not be written there. ${elsewhere(crs)}`);
       }
     }
     recordResource(root, crs, { kind: file.kind, path, sha256, state: "finished" });
@@ -480,6 +585,7 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
     decision = await opts.fileApproval({
       ...(approvalRefOf(asked) as ApprovalRef),
       harnessDir: dir,
+      applied: granted !== undefined,
     });
     seam("approval:filed");
   } else {

@@ -127,7 +127,15 @@ export type StepRow = {
   readonly ref?: string;
 };
 
-export type ResourceState = "created" | "finished" | "removed";
+/**
+ * `released` is a thing of the harness that a confirmed cleanup had to leave: it stays where
+ * it is, the session still names it, and the session no longer starts or writes there.
+ */
+export type ResourceState = "created" | "finished" | "removed" | "released";
+
+/** Whether a thing is the session's to go on with: made, and neither removed nor let go. */
+export const isHeld = ({ state }: Pick<ResourceRow, "state">): boolean =>
+  state === "created" || state === "finished";
 
 /**
  * One thing a session made: a folder or file by path, a record by id. A file's row carries
@@ -146,6 +154,8 @@ export type ResourceRow = {
    * either one, and either one is the session's.
    */
   readonly replaces?: string;
+  /** A folder that was there before the session, named only because records in it stayed. */
+  readonly own?: true;
   readonly state: ResourceState;
 };
 
@@ -939,7 +949,7 @@ export function recordResource(
   const known = readResources(root, crs).some(
     (r) => r.kind === row.kind && r.id === row.id && r.path === row.path && r.state !== "removed",
   );
-  if (row.state !== "removed" && !known) {
+  if (isHeld(row) && !known) {
     stateProblem(readSession(root, crs).head.state, "live");
   }
   appendLine(sessionPaths(root, crs).resources, { ...row, at: row.at ?? new Date().toISOString() });
@@ -963,13 +973,29 @@ export type DraftName = (typeof DRAFT_NAMES)[number];
 
 export type Draft<T> = { readonly rev: number; readonly value: T };
 
-/** A draft as it stands, or revision 0 with `fallback` when none was written. */
+/** Said when a saved draft is there and cannot be read: never taken for one nobody wrote. */
+const DRAFT_UNREADABLE = "This setup's answers cannot be read now.";
+
+/**
+ * A draft as it stands, or revision 0 with `fallback` when none was written. One that is
+ * there and cannot be read is refused, so nothing is made from, or saved over, it.
+ */
 export function readDraft<T>(root: string, crs: string, name: DraftName, fallback: T): Draft<T> {
+  const file = readTextFile(join(sessionPaths(root, crs).drafts, `${name}.json`));
+  if (file.state === "absent") return { rev: 0, value: fallback };
+  const draft = file.state === "present" ? draftIn<T>(file.text) : undefined;
+  if (draft === undefined) throw new SessionError("unavailable", DRAFT_UNREADABLE);
+  return draft;
+}
+
+function draftIn<T>(text: string): Draft<T> | undefined {
   try {
-    const text = readFileSync(join(sessionPaths(root, crs).drafts, `${name}.json`), "utf8");
-    return JSON.parse(text) as Draft<T>;
+    const held = JSON.parse(text) as Partial<Draft<T>> | null;
+    const whole =
+      Number.isInteger(held?.rev) && typeof held?.value === "object" && held.value !== null;
+    return whole ? (held as Draft<T>) : undefined;
   } catch {
-    return { rev: 0, value: fallback };
+    return undefined;
   }
 }
 

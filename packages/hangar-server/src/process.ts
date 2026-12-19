@@ -40,6 +40,7 @@
  *     supervisor holds no pid.
  */
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { readModelConnection } from "@crewhaus/access-control";
 import { type LeaseHolder, type LeaseOptions, withMutatingLease } from "@crewhaus/control-records";
@@ -50,6 +51,7 @@ import {
   recordDesired,
   runRowOf,
 } from "@crewhaus/control-service";
+import { sessionHolder } from "@crewhaus/creation-engine/session";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import {
   type HangarHarnessEntry,
@@ -61,6 +63,7 @@ import {
   type BinResolverDeps,
   type Clock,
   DEFAULT_JOB_CONCURRENCY,
+  DEFAULT_JOB_STOP_GRACE_MS,
   type DaemonRunfile,
   type HarnessJob,
   type HarnessSubmitInput,
@@ -280,8 +283,9 @@ export type HomeJobQueue = Omit<JobQueue, "submit"> & {
    */
   submitWorkspace(input: Omit<WorkspaceSubmitInput, "argv" | "scope" | "mutating">): JobRecord;
   /**
-   * Stop a creation session's jobs: what is queued never starts, and what runs is signalled.
-   * Resolves once each has ended, or after {@link CANCEL_WAIT_MS}.
+   * Stop a creation session's jobs: what is queued never starts, and what runs is signalled,
+   * a job an earlier Home left running among them. Resolves once each has ended, or after
+   * {@link CANCEL_WAIT_MS}.
    */
   cancelWorkspace(crs: string): Promise<void>;
   /** Throw the refusal {@link HomeJobQueue.submit} would for these fields, enqueuing nothing.
@@ -492,6 +496,9 @@ export type WorkspaceJobHost = {
  */
 export const CANCEL_WAIT_MS = 10_000;
 
+/** How often a cancel looks whether a job an earlier Home left running has ended. */
+const LEFT_LOOK_MS = 100;
+
 /** The most of a failed creation job's last line Home keeps as its reason. */
 const WORKSPACE_REASON_CAP = 300;
 
@@ -694,6 +701,29 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
     );
     if (refused !== undefined) throw new JobRefusedError(refused);
   };
+  /**
+   * The job an earlier Home started for this session and left running, by its process: the
+   * session's lease names it as a Home job on this computer, and the process there now is the
+   * one that took the lease. One that cannot be told for it is never signalled.
+   */
+  const leftRunning = (crs: string): number | undefined => {
+    const holder = sessionHolder(join(options.hangarRoot, "creation"), crs, ops);
+    if (holder?.homeJob !== true || holder.host !== hostname()) return undefined;
+    if (holder.pid === process.pid || holder.startedAtMs === undefined) return undefined;
+    // `sessionHolder` passed over a process that started at another time; none is no proof.
+    return ops.startTimeMs(holder.pid) === undefined ? undefined : holder.pid;
+  };
+  /** Signal it, force it once its grace is over, and wait as for any job. */
+  const stopLeft = async (pid: number): Promise<void> => {
+    ops.terminate(pid);
+    for (let waited = 0; waited < CANCEL_WAIT_MS; waited += LEFT_LOOK_MS) {
+      if (ops.isAlive(pid) === false) return;
+      if (waited === DEFAULT_JOB_STOP_GRACE_MS) ops.forceKill(pid);
+      await new Promise<void>((resolve) => {
+        clock.setTimeout(resolve, LEFT_LOOK_MS);
+      });
+    }
+  };
   const jobs: HomeJobQueue = {
     ...queue,
     check,
@@ -708,6 +738,8 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
       });
       await Promise.race([ended, enough]);
       clock.clearTimeout(timer);
+      const left = leftRunning(crs);
+      if (left !== undefined && own.every((job) => job.state !== "running")) await stopLeft(left);
     },
     submit: ({ acknowledge, ...input }) => {
       check({

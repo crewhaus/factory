@@ -81,6 +81,7 @@ import {
   applySpecEdits,
   diffSpecYaml,
   escalationFor,
+  isBoundedTree,
   isCredentialKey,
   isOptimizable,
   protectedBarChange,
@@ -612,8 +613,8 @@ export const UNREADABLE_SPEC_REFUSAL =
 
 /**
  * What a spec change needs of the caller, or that it cannot be told. A text that does not
- * parse, holds a key twice, holds more than one document or is no set of settings is
- * `unreadable`, never "nothing changes". `escalations` are the confirmations the change
+ * parse, holds a key twice, holds more than one document, holds itself or is no set of
+ * settings is `unreadable`, never "nothing changes". `escalations` are the confirmations the change
  * asks for: a rename, a raise of spending, a loosened protected bar.
  */
 export type SecurityNeed =
@@ -625,11 +626,14 @@ export type SecurityNeed =
     }
   | { readonly state: "unreadable"; readonly which: "before" | "after" };
 
-/** A spec's settings, or `undefined` for a text that has none to read. An empty one sets nothing. */
+/**
+ * A spec's settings, or `undefined` for a text that has none to read: one that holds itself,
+ * or unfolds past what can be compared, is not read either. An empty one sets nothing.
+ */
 function settingsOf(text: string): Record<string, unknown> | undefined {
   const tree = parsedTree(text)?.tree;
   if (tree === null) return {};
-  return isPlainObject(tree) ? tree : undefined;
+  return isPlainObject(tree) && isBoundedTree(tree) ? tree : undefined;
 }
 
 /**

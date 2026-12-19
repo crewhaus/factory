@@ -627,14 +627,22 @@ export function seedFor(shape: string): string {
 /** The research tools a continuous research harness carries, by their spec keys. */
 export const RESEARCH_TOOLS = Object.freeze(["webSearch", "webFetch", "read", "write"] as const);
 
-/** The tools a project harness carries: read the checkout, change it, open pull requests. */
+/**
+ * The tools a project harness carries: suggest work, open a copy of the project for a piece
+ * that was accepted, change it, run its checks, and publish it as a pull request. Publishing
+ * is what holds the checks and the acceptance check: no other tool here opens one.
+ */
 export const PROJECT_TOOLS = Object.freeze([
   "read",
   "write",
   "edit",
   "bash",
-  "prCreate",
-  "prComment",
+  "workList",
+  "workGet",
+  "workPropose",
+  "workspaceOpen",
+  "workspaceCheck",
+  "workspacePublish",
 ] as const);
 
 /** The binding name a generated project harness gives its repository. */
@@ -692,7 +700,7 @@ export function instructionsFor(
     case "maintain-project":
       lines.push(
         "You maintain one software project.",
-        "Propose each change as a pull request, and run the project's checks before you propose it.",
+        "Suggest each piece of work as a work item. Once a person accepts it, open a workspace for it, make the change there, run the project's checks, then publish it as a pull request.",
       );
       break;
     case "research-topic":

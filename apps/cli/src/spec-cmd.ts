@@ -264,13 +264,7 @@ async function editLines(
             ? await commitSpecText(write, text, "cli.spec")
             : await commitSpecBatch(write, "cli.spec");
         if (answer["ok"] !== true) {
-          return done(
-            new SpecCmdError(
-              String(answer["reason"] ?? "the spec does not accept that change"),
-              "invalid",
-              issueLines(answer["issues"]),
-            ),
-          );
+          return done(notAccepted(String(answer["reason"] ?? NOT_ACCEPTED), answer["issues"]));
         }
         return { settle: { state: "succeeded" as const }, value: { answer } };
       } catch (err) {
@@ -331,12 +325,29 @@ function replacement(path: string): string {
   return readFileSync(path, "utf8");
 }
 
-function issueLines(issues: unknown): string[] {
-  if (!Array.isArray(issues)) return [];
-  return issues.slice(0, 20).map((issue: { path?: unknown; message?: unknown }) => {
-    const at = Array.isArray(issue.path) ? issue.path.join(".") : "";
-    return `${at === "" ? "spec" : at}: ${String(issue.message ?? "")}`;
-  });
+const NOT_ACCEPTED = "the spec does not accept that change";
+
+/**
+ * A change the spec refused, each thing said once: the reason alone, or that it was refused
+ * and then every setting at fault with what is wrong there. The editor's reason is those
+ * same messages in one line, so it is not repeated above them.
+ */
+function notAccepted(reason: string, issues: unknown, code: ErrorCode = "invalid"): SpecCmdError {
+  const rows = (Array.isArray(issues) ? issues : [])
+    .slice(0, 20)
+    .map((issue: { path?: unknown; message?: unknown }) => ({
+      at: Array.isArray(issue.path) ? issue.path.join(".") : "",
+      message: String(issue.message ?? ""),
+    }));
+  if (rows.length === 0) return new SpecCmdError(reason, code);
+  const lead = rows.some((row) => reason.includes(row.message)) ? NOT_ACCEPTED : reason;
+  return new SpecCmdError(
+    lead,
+    code,
+    rows
+      .filter((row) => row.message !== lead)
+      .map((row) => `${row.at === "" ? "spec" : row.at}: ${row.message}`),
+  );
 }
 
 /** A refusal of the editor's, as a terminal says it: what happened, and what to type next. */
@@ -369,5 +380,5 @@ function refusedAs(
       err.message === UNREADABLE_SPEC_REFUSAL ? [UNREADABLE_SPEC_REFUSAL] : [],
     );
   }
-  return new SpecCmdError(err.message, code, issueLines(body["issues"]));
+  return notAccepted(err.message, body["issues"], code);
 }
