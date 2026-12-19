@@ -6,13 +6,32 @@
  * names; and an issue is adopted with every field at `source`.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import type { BoundaryResult, TrustOrigin } from "@crewhaus/boundary-classifier";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { readConnectionBindings } from "@crewhaus/control-records";
+import { projectDirOf, readConnectionBindings } from "@crewhaus/control-records";
+import { openBudgetLedger } from "@crewhaus/control-records/budget";
+import { ensureHarnessIdentity } from "@crewhaus/control-service";
+import { INSTRUMENT_FIELDS } from "@crewhaus/eval-report";
+import { createRunContext, noteBudgetPeriod } from "@crewhaus/run-context";
+import { createProjectTools } from "@crewhaus/tool-project";
+import {
+  COMPARED_INSTRUMENT_FIELDS,
+  isoWeekOf,
+  projectStore,
+} from "@crewhaus/tool-project/repo-discovery";
 import { createWorkTools } from "@crewhaus/tool-work";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import { writeBindings } from "../../../tool-work/src/workspace/bindings";
@@ -257,6 +276,268 @@ describe("the project record", () => {
     const none = await home.call("GET", `/api/v1/harnesses/${h.id}/project/reports/2026-W01`);
     expect(problemsOf("projectReportAnswer", none.body)).toEqual([]);
     expect(none.body).toMatchObject({ present: false, usage: { present: false } });
+  });
+});
+
+/** Every file under a directory with its bytes' digest: what "nothing changed" compares. */
+function tree(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (at: string) => {
+    for (const name of readdirSync(at)) {
+      const path = join(at, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else out[relative(dir, path)] = createHash("sha256").update(readFileSync(path)).digest("hex");
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+const project = (id: string, path: string) => `/api/v1/harnesses/${id}/project/${path}`;
+const get = (path: string, secret?: string) =>
+  home.call("GET", path, secret !== undefined ? { secret } : {});
+
+describe("when it was checked, and what is the same", () => {
+  test(
+    "a binding says when a check last went well, and two sources with one text name the first",
+    async () => {
+      const k = await home.harness("project-times", { specExtra: "tools: [read]" });
+      const site = realpathSync(mkdtempSync(join(tmpdir(), "project-contract-site-")));
+      writeFileSync(join(site, "README.md"), "# Same text\n");
+      writeFileSync(join(site, "AGENTS.md"), "# Same text\n");
+      const added = await addRepo({ provider: "local", path: site });
+      const con = added.body["connection"] as string;
+      await home.call("POST", `/api/v1/harnesses/${k.id}/connections`, {
+        body: { name: "site", connection: con, scope: "read" },
+      });
+      const list = async () => {
+        const answer = await get(project(k.id, "sources"));
+        expect(problemsOf("projectSourceList", answer.body)).toEqual([]);
+        return answer.body;
+      };
+      const fresh = await list();
+      expect(fresh).toMatchObject({
+        readAt: null,
+        usage: { present: false, note: "Usage unknown: no usage data is connected" },
+        bindings: [{ name: "site", lastOkAt: null }],
+      });
+      const discover = () =>
+        home.call("POST", project(k.id, "discover"), { body: {}, headers: key() });
+      await discover();
+      const read = await list();
+      expect(read["readAt"]).toEqual(expect.any(String));
+      const [binding] = read["bindings"] as Array<Record<string, unknown>>;
+      expect(binding).toMatchObject({ sync: "ok", lastOkAt: expect.any(String) });
+      const rows = read["items"] as Array<Record<string, unknown>>;
+      expect(rows).toHaveLength(2);
+      const first = rows.find((r) => r["sameAs"] === null);
+      const copy = rows.find((r) => r["sameAs"] !== null);
+      expect(copy?.["sameAs"]).toBe(first?.["id"]);
+      const one = await get(project(k.id, `sources/${copy?.["id"]}`));
+      expect(one.body["source"]).toMatchObject({ sameAs: first?.["id"] });
+      // The folder goes: the check fails, and the time of the last good one stays.
+      rmSync(site, { recursive: true, force: true });
+      await discover();
+      const [gone] = (await list())["bindings"] as Array<Record<string, unknown>>;
+      expect(gone).toMatchObject({
+        sync: "failed",
+        why: "The folder is not the one that was added",
+        lastOkAt: binding?.["lastOkAt"],
+      });
+    },
+    SLOW,
+  );
+});
+
+describe("the usage file", () => {
+  test("connect, read and disconnect; its path reaches only who may change it, and a service does neither", async () => {
+    const k = await home.harness("project-usage", { specExtra: "tools: [read]" });
+    const feed = realpathSync(mkdtempSync(join(tmpdir(), "project-contract-feed-")));
+    const path = join(feed, "usage.jsonl");
+    writeFileSync(
+      path,
+      `${JSON.stringify({ event: "report exported", count: 3, date: "2026-11-24", user_id: "u-planted-9" })}\n`,
+    );
+    const usage = project(k.id, "usage");
+    const none = await get(usage);
+    expect(problemsOf("projectUsageAnswer", none.body)).toEqual([]);
+    expect(none.body).toMatchObject({
+      present: false,
+      note: "Usage unknown: no usage data is connected",
+      verb: `crewhaus project usage connect --harness ${k.id}`,
+    });
+    const refusals: Array<[unknown, string | undefined, number]> = [
+      [{ path: "usage.jsonl" }, undefined, 400],
+      [{ path: feed }, undefined, 400],
+      [{ path: join(k.dir, "crewhaus.yaml") }, undefined, 400],
+    ];
+    const maintainer = await home.member("Uma", "maintainer", { scope: `harness:${k.id}` });
+    refusals.push([{ path }, maintainer.secret, 403]);
+    const service = await home.service("usage-service", [k.id], {
+      permissions: ["h.settings.write"],
+    });
+    refusals.push([{ path }, service.secret, 403]);
+    for (const [body, secret, status] of refusals) {
+      const refused = await home.call("POST", usage, {
+        body,
+        headers: key(),
+        ...(secret !== undefined ? { secret } : {}),
+      });
+      expect(refused.status).toBe(status);
+      expect(JSON.stringify(refused.body)).not.toContain(feed);
+    }
+    expect((await get(usage)).body["present"]).toBe(false);
+    const connected = await home.call("POST", usage, { body: { path }, headers: key() });
+    expect(connected.status).toBe(200);
+    expect(problemsOf("projectCommandAnswer", connected.body)).toEqual([]);
+    expect((await get(usage)).body).toMatchObject({
+      present: false,
+      note: "Usage unknown: the usage file has not been read",
+      verb: `crewhaus project discover --harness ${k.id}`,
+      format: "jsonl",
+      path,
+    });
+    await home.call("POST", project(k.id, "discover"), { body: {}, headers: key() });
+    const read = await get(usage);
+    expect(problemsOf("projectUsageAnswer", read.body)).toEqual([]);
+    expect(read.body).toMatchObject({
+      present: true,
+      note: "Observed: 3 events, newest 2026-11-24",
+      verb: null,
+      read: {
+        state: "ok",
+        events: 3,
+        omitted: [{ reason: "private-field", name: "user_id", count: 1 }],
+      },
+    });
+    const viewer = await home.member("Una", "viewer", { scope: `harness:${k.id}` });
+    const seen = await get(usage, viewer.secret);
+    expect(seen.body).toMatchObject({ present: true, hidden: ["path"] });
+    expect(JSON.stringify(seen.body)).not.toContain(feed);
+    for (const answer of [read.body, seen.body, (await get(project(k.id, "sources"))).body]) {
+      expect(JSON.stringify(answer)).not.toContain("u-planted-9");
+    }
+    const off = await home.call("DELETE", usage, { body: {} });
+    expect(off.body["receipt"]).toMatchObject({ state: "succeeded" });
+    expect((await get(usage)).body["present"]).toBe(false);
+    rmSync(feed, { recursive: true, force: true });
+  });
+});
+
+describe("the weekly report", () => {
+  const MONTH = { every: "month", usdMicros: 50_000_000 } as const;
+
+  /** A harness whose own tool wrote this week's report over a spend ledger. */
+  async function reported(name: string, calls: readonly (number | null)[], summary?: string) {
+    const k = await home.harness(name, { specExtra: "tools: [read]" });
+    // A harness that has run has its id on file, and its report links to it.
+    expect(ensureHarnessIdentity(k.dir, k.id)).toMatchObject({ ok: true, id: k.id });
+    const ledger = openBudgetLedger(k.dir, MONTH);
+    for (const [i, usdMicros] of calls.entries()) {
+      await ledger.reserve({ id: `call-${i}`, usdMicros: usdMicros ?? 0 });
+      await ledger.settle({ id: `call-${i}`, usdMicros });
+    }
+    const run = createRunContext();
+    noteBudgetPeriod(run, MONTH);
+    const tool = createProjectTools({ harnessDir: k.dir }).projectReport;
+    const text = String(
+      await tool.execute(summary !== undefined ? { summary } : {}, { runContext: run }),
+    );
+    return { ...k, text, week: isoWeekOf(Date.now()) };
+  }
+
+  test("a report is served with its sections; without content access, with neither text nor sections", async () => {
+    const k = await reported("report-priced", [2_500_000], "A calm week.");
+    const read = await get(project(k.id, `reports/${k.week}`));
+    expect(problemsOf("projectReportAnswer", read.body)).toEqual([]);
+    expect(read.body).toMatchObject({ present: true, text: k.text, note: null, verb: null });
+    const sections = read.body["sections"] as Array<Record<string, unknown>>;
+    expect(sections.map((s) => s["by"])).toEqual([
+      ...sections.slice(0, -1).map(() => "records"),
+      "harness",
+    ]);
+    const spend = sections.find((s) => s["id"] === "spend");
+    expect(spend?.["lines"]).toEqual([
+      {
+        text: expect.stringContaining("$2.50 spent so far of $50.00"),
+        refs: [{ scope: "home", kind: "harness", id: k.id, label: "This harness" }],
+      },
+    ]);
+    const service = await home.service("report-reader", [k.id], { contentRead: false });
+    const blind = await get(project(k.id, `reports/${k.week}`), service.secret);
+    expect(problemsOf("projectReportAnswer", blind.body)).toEqual([]);
+    expect(blind.body).toMatchObject({ present: true, hidden: ["content"] });
+    expect(blind.body).not.toHaveProperty("text");
+    expect(blind.body).not.toHaveProperty("sections");
+    expect(JSON.stringify(blind.body)).not.toContain("calm week");
+  });
+
+  test("a call nothing could price makes the cost unknown", async () => {
+    const k = await reported("report-unpriced", [null, 1_000_000]);
+    const read = await get(project(k.id, `reports/${k.week}`));
+    expect(read.body["text"]).toContain("Cost unknown (1 call could not be priced)");
+  });
+
+  test("a stored link Home does not resolve is dropped; a report stored as text has no sections", async () => {
+    const k = await reported("report-tampered", [2_500_000]);
+    const file = join(k.dir, projectDirOf(k.dir), "reports", `${k.week}.json`);
+    const stored = JSON.parse(readFileSync(file, "utf8"));
+    const spend = stored.sections.find((s: { id: string }) => s.id === "spend");
+    const good = spend.lines[0].refs[0];
+    expect(good).toMatchObject({ scope: "home", kind: "harness", id: k.id });
+    spend.lines[0].refs = [
+      { ...good, kind: "javascript" },
+      { ...good, id: "../../x" },
+      good,
+      { ...good, scope: "harness" },
+    ];
+    writeFileSync(file, JSON.stringify(stored));
+    const sections = async () =>
+      (await get(project(k.id, `reports/${k.week}`))).body["sections"] as Array<{
+        id: string;
+        lines: Array<{ refs: unknown[] }>;
+      }> | null;
+    expect((await sections())?.find((s) => s.id === "spend")?.lines[0]?.refs).toEqual([good]);
+    rmSync(file);
+    expect(await sections()).toBeNull();
+    expect((await get(project(k.id, `reports/${k.week}`))).body["text"]).toBe(k.text);
+  });
+
+  test("no report names the command that shows one; a week that is no week names none", async () => {
+    const k = await home.harness("report-absent", { specExtra: "tools: [read]" });
+    const one = await get(project(k.id, "reports/2026-W48"));
+    expect(problemsOf("projectReportAnswer", one.body)).toEqual([]);
+    expect(one.body).toMatchObject({
+      present: false,
+      note: "No report for that week. The harness writes one with its ProjectReport tool; this command shows what it would say",
+      verb: `crewhaus project report --week 2026-W48 --preview --harness ${k.id}`,
+    });
+    const list = await get(project(k.id, "reports"));
+    expect(problemsOf("projectReportsAnswer", list.body)).toEqual([]);
+    expect(list.body).toMatchObject({
+      present: false,
+      verb: `crewhaus project report --preview --harness ${k.id}`,
+    });
+    const odd = await get(project(k.id, "reports/last-week"));
+    expect(odd.body["present"] === false ? odd.body["verb"] : null).toBeNull();
+  });
+
+  test("two runs compare in a report by the instrument fields the eval reports compare by", () => {
+    expect([...COMPARED_INSTRUMENT_FIELDS].sort()).toEqual([...INSTRUMENT_FIELDS].sort());
+  });
+
+  test("no read changes a byte of the harness", async () => {
+    const k = await reported("report-read-only", [1_000_000], "Words.");
+    await projectStore(k.dir).record(
+      { included: [], omitted: [], excerpts: [] },
+      { by: "sys:runtime" },
+    );
+    const before = tree(k.dir);
+    for (const path of ["sources", "usage", "outcomes", "reports", `reports/${k.week}`]) {
+      const answer = await get(project(k.id, path));
+      expect(`${path} ${answer.status}`).toBe(`${path} 200`);
+    }
+    expect(tree(k.dir)).toEqual(before);
   });
 });
 

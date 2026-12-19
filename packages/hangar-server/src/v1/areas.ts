@@ -42,6 +42,7 @@ import { HOME_INSPECTION } from "./inspect";
 import { HOME_INTEGRATIONS } from "./integrations";
 import { CORE_REF_RESOLVERS, META_HANDLERS } from "./meta";
 import { PROJECT_HANDLERS, PROJECT_REF_RESOLVERS } from "./project";
+import { PROJECT_STREAM_SOURCE } from "./project-events";
 import { HOME_QUALITY } from "./quality";
 import { RULE_HANDLERS } from "./rules";
 import { RUN_HANDLERS } from "./runs";
@@ -92,6 +93,7 @@ export const HOME_CREATION: HomeAreaRuntime = {
   area: "creation",
   handlers: { ...CREATION_HANDLERS, ...PROJECT_HANDLERS },
   refResolvers: PROJECT_REF_RESOLVERS,
+  streamSources: [PROJECT_STREAM_SOURCE],
 };
 
 export const HOME_AREAS: readonly HomeAreaRuntime[] = [

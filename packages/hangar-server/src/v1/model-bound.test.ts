@@ -138,6 +138,7 @@ describe("every free-text request field says whether it reaches a model", () => 
         (f) => `work.update.${f} ${write}`,
       ),
       `work.decline.note ${write}`,
+      `work.declineReason.note ${write}`,
     ]);
   });
 });

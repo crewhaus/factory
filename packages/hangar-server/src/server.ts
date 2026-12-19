@@ -180,6 +180,7 @@ import {
 import { mayMoveBars } from "./bars";
 import { budgetUsedRatio } from "./budget";
 import { bundleFreshness } from "./bundle-freshness";
+import { connectionEventsProjection } from "./connection-events";
 import {
   DEFAULT_HANGAR_PORT,
   HANGAR_SERVER_VERSION,
@@ -4041,6 +4042,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         pluginsDir,
         liveHarnesses: () => liveHarnesses().map((h) => ({ id: h.id, dir: h.dir })),
       }) as HomeProjection<unknown>,
+      connectionEventsProjection() as HomeProjection<unknown>,
     ],
     advisorItems:
       opts.advisorItems ??
