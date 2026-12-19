@@ -597,6 +597,11 @@ export const harnessRegister: RegisteredTool = buildTool({
     }
 
     if (action === "remove") {
+      // The registry refuses this too; asked first, so the preview says what the call would do.
+      const held = registry.heldBy(selectedId);
+      if (held !== undefined) {
+        return refusal(tool, "refused", held, { ...base, entry: selected, ...warned() });
+      }
       if (dryRun) {
         return json({
           ...base,

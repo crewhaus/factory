@@ -37,6 +37,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
@@ -57,6 +58,7 @@ import {
   sleepSync,
   sortDoc,
 } from "./doc.js";
+import { HOME_ACCESS_REL, type RecordedAccess, readRecordedAccess } from "./github-access.js";
 import { readHarnessIdentityFile } from "./identity.js";
 import type {
   GroupDef,
@@ -84,8 +86,8 @@ export type OpenHangarRegistryOptions = {
   /** Internal test seam: invoked after every document read inside the
    *  read-merge-write loop (used to exercise the concurrent-writer retry). */
   readonly hooks?: { readonly afterRead?: () => void };
-  /** Home's root, for the id map a re-keyed row is recorded in. Default:
-   *  `CREWHAUS_HANGAR_ROOT`, else `<registry root>/hangar`. */
+  /** Home's root, for the id map a re-keyed row is recorded in and the GitHub access Home
+   *  records for a row's id. Default: `CREWHAUS_HANGAR_ROOT`, else `<registry root>/hangar`. */
   readonly hangarRoot?: string;
 };
 
@@ -117,6 +119,31 @@ export function isAdopted(entry: HangarHarnessEntry, adoptionSince: string | und
  */
 export function runsOwnCode(entry: HangarHarnessEntry): boolean {
   return isWellFormedHome(entry.home);
+}
+
+/**
+ * A row stays as it is while Home records GitHub access for its id. The message names the
+ * bindings and the command that ends them.
+ */
+export class HarnessHeldError extends Error {
+  override readonly name = "HarnessHeldError";
+}
+
+/**
+ * The row of the harness at `dir`: the one under that spelling, else the one whose folder is
+ * the same place, so a link to a harness's folder is not a second harness.
+ */
+function rowAt(rows: readonly HangarHarnessEntry[], dir: string): HangarHarnessEntry | undefined {
+  const real = (path: string): string | undefined => {
+    try {
+      return realpathSync(path);
+    } catch {
+      return undefined;
+    }
+  };
+  const exact = rows.find((e) => e.dir === dir);
+  const place = exact === undefined ? real(dir) : undefined;
+  return exact ?? (place !== undefined ? rows.find((e) => real(e.dir) === place) : undefined);
 }
 
 /** A spec name as a slug: lower-kebab, letters and digits. */
@@ -216,16 +243,24 @@ export type HangarRegistry = {
    *  registry root degrades to the computed, un-persisted view (reported
    *  via `onWarn`) — a read surface never fails on a persist error. */
   list(opts?: ListOptions): HangarHarnessEntry[];
-  /** Look up by absolute dir or `hrn_` id; liveness is recomputed for the
-   *  returned entry but nothing is persisted. */
+  /** Look up by absolute dir (or a link to it) or `hrn_` id; liveness is recomputed for
+   *  the returned entry but nothing is persisted. */
   get(dirOrId: string): HangarHarnessEntry | undefined;
-  /** Upsert keyed by absolute dir. New entries mint a stable id; refreshes
-   *  keep `id`/`registeredAt`/`origin` and the user-managed fields
-   *  (groups/tags/pinned/notes), refresh `lastSeen` and any descriptive
-   *  fields provided, and clear `missingSince`. */
+  /** Upsert keyed by absolute dir; a link to a listed directory refreshes its row. New
+   *  entries mint a stable id; refreshes keep `registeredAt`/`origin` and the user-managed
+   *  fields (groups/tags/pinned/notes), refresh `lastSeen` and any descriptive fields
+   *  provided, and clear `missingSince`. A row takes the id its harness's own file names,
+   *  when no row holds it and Home records GitHub access under neither id; otherwise it
+   *  keeps its own, and `onWarn` says why when that access is the reason. */
   upsert(fields: UpsertFields): HangarHarnessEntry;
-  /** Remove the registry row only — the directory is never touched. */
+  /** Remove the registry row only — the directory is never touched. Throws
+   *  {@link HarnessHeldError} while Home records GitHub access for the row's id. */
   remove(dirOrId: string): boolean;
+  /** Why this harness keeps its id and its place on the list, in words: the GitHub access
+   *  Home records for it, and the command that ends it. `undefined` when there is none. A
+   *  directory no row lists is asked about by the id its own file names, unless that is
+   *  another row's. Reads only. */
+  heldBy(dirOrId: string): string | undefined;
   /** Point an entry at a new dir (same id), clearing `missingSince`.
    *  Throws if `newDir` is already registered to a different entry. */
   relocate(id: string, newDir: string): HangarHarnessEntry | undefined;
@@ -350,6 +385,45 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
   const onWarn = opts.onWarn ?? (() => {});
   const afterRead = opts.hooks?.afterRead;
 
+  const explicitHome = env["CREWHAUS_HANGAR_ROOT"];
+  const homeRoot =
+    opts.hangarRoot ??
+    (explicitHome !== undefined && explicitHome !== ""
+      ? resolve(explicitHome)
+      : join(root, "hangar"));
+  // What Home records counts at this registry's own default place too: a variable the
+  // environment of one command names can add a root, and never takes that one away.
+  const homeRoots = [...new Set([homeRoot, join(root, "hangar")])];
+
+  /** The GitHub access Home records for `id`: the first root that says anything but none. */
+  const accessOf = (id: string): RecordedAccess => {
+    for (const at of homeRoots) {
+      const access = readRecordedAccess(at, id);
+      if (access.state !== "none") return access;
+    }
+    return { state: "none" };
+  };
+
+  /**
+   * Why the harness `id` keeps its id and its row, or `undefined`. `target` is how the
+   * command that ends the access names it; without one, that command runs in its folder.
+   */
+  const holdOn = (id: string, target?: string): string | undefined => {
+    const access = accessOf(id);
+    if (access.state === "none") return undefined;
+    const keeps = `Harness ${id} keeps its id and its place on Home's list`;
+    if (access.state === "unreadable") {
+      return `${keeps}: Home's record of GitHub access (${HOME_ACCESS_REL}) cannot be read. Repair it first.`;
+    }
+    const one = access.names.length === 1;
+    const command = `crewhaus repo unbind ${one ? access.names[0] : "<name>"}${
+      target !== undefined ? ` --harness ${target}` : ", run in its folder"
+    }`;
+    return `${keeps}: Home has GitHub access on record for it (${access.names.join(", ")}). End ${
+      one ? "it" : "each"
+    } first: ${command}`;
+  };
+
   const nowIso = (): string => new Date(now()).toISOString();
 
   // Ids minted for a dir stay stable within this handle even before they
@@ -464,7 +538,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
   const findEntry = (doc: HangarRegistryDoc, dirOrId: string): HangarHarnessEntry | undefined =>
     HARNESS_ID_RE.test(dirOrId)
       ? doc.harnesses.find((e) => e.id === dirOrId)
-      : doc.harnesses.find((e) => e.dir === resolve(dirOrId));
+      : rowAt(doc.harnesses, resolve(dirOrId));
 
   const replaceEntry = (doc: HangarRegistryDoc, entry: HangarHarnessEntry): HangarRegistryDoc => ({
     ...doc,
@@ -561,19 +635,27 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     // The harness's own id, when it carries one: read once, never written here.
     const own = readHarnessIdentityFile(dir);
     let rekeyed: { readonly from: string; readonly to: string } | undefined;
+    let kept: string | undefined;
     const { result, wrote } = mutate<HangarHarnessEntry>(
       (state) => {
         rekeyed = undefined;
-        const existing = state.doc.harnesses.find((e) => e.dir === dir);
+        kept = undefined;
+        const existing = rowAt(state.doc.harnesses, dir);
         const holder =
           own === undefined ? undefined : state.doc.harnesses.find((e) => e.id === own.id);
         let entry: HangarHarnessEntry;
         if (existing !== undefined) {
-          // A row whose harness names an id no row holds takes that id.
-          const id =
-            own !== undefined && own.id !== existing.id && holder === undefined
-              ? own.id
-              : existing.id;
+          // A row whose harness names an id no row holds takes that id. What Home records
+          // for a harness is under its id, and the harness writes its own file: while there
+          // is GitHub access under either id, the row keeps the one it has.
+          let { id } = existing;
+          if (own !== undefined && own.id !== existing.id && holder === undefined) {
+            kept = holdOn(existing.id, existing.id);
+            if (kept === undefined && accessOf(own.id).state !== "none") {
+              kept = `Harness ${existing.id} keeps its id: Home has GitHub access on record for ${own.id}, the id its own file names. To give it an id of its own, run crewhaus harness fork on its folder.`;
+            }
+            if (kept === undefined) id = own.id;
+          }
           if (id !== existing.id) rekeyed = { from: existing.id, to: id };
           entry = {
             ...existing,
@@ -626,7 +708,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
         return {
           doc: {
             ...state.doc,
-            harnesses: [...state.doc.harnesses.filter((e) => e.dir !== dir), entry],
+            harnesses: [...state.doc.harnesses.filter((e) => e.dir !== entry.dir), entry],
           },
           result: entry,
           write: true,
@@ -635,8 +717,9 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
       { stampIso },
     );
     if (wrote && rekeyed !== undefined) {
-      recordIdMap({ at: stampIso, from: rekeyed.from, to: rekeyed.to, dir });
+      recordIdMap({ at: stampIso, from: rekeyed.from, to: rekeyed.to, dir: result.dir });
     }
+    if (kept !== undefined) onWarn(`harness-registry: ${kept}`);
     if (wrote) watchmeRefresh(result);
     return result;
   };
@@ -648,11 +731,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     readonly to: string;
     readonly dir: string;
   }): void => {
-    const explicit = env["CREWHAUS_HANGAR_ROOT"];
-    const hangarRoot =
-      opts.hangarRoot ??
-      (explicit !== undefined && explicit !== "" ? resolve(explicit) : join(root, "hangar"));
-    const controlDir = join(hangarRoot, "control");
+    const controlDir = join(homeRoot, "control");
     try {
       mkdirSync(controlDir, { recursive: true, mode: 0o700 });
       if (lstatSync(controlDir).isSymbolicLink()) throw new Error(`${controlDir} is a link`);
@@ -718,6 +797,8 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     const { result, wrote } = mutate<HangarHarnessEntry | undefined>((state) => {
       const entry = findEntry(state.doc, dirOrId);
       if (entry === undefined) return { doc: state.doc, result: undefined, write: false };
+      const held = holdOn(entry.id, entry.id);
+      if (held !== undefined) throw new HarnessHeldError(held);
       return {
         doc: { ...state.doc, harnesses: state.doc.harnesses.filter((e) => e.id !== entry.id) },
         result: entry,
@@ -729,6 +810,17 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     return wrote && result !== undefined;
   };
 
+  const heldBy = (dirOrId: string): string | undefined => {
+    const { doc } = read();
+    const entry = findEntry(doc, dirOrId);
+    if (entry !== undefined) return holdOn(entry.id, entry.id);
+    if (HARNESS_ID_RE.test(dirOrId)) return holdOn(dirOrId);
+    const own = readHarnessIdentityFile(resolve(dirOrId));
+    return own === undefined || doc.harnesses.some((e) => e.id === own.id)
+      ? undefined
+      : holdOn(own.id);
+  };
+
   const relocate = (id: string, newDir: string): HangarHarnessEntry | undefined => {
     const dir = resolve(newDir);
     const stampIso = nowIso();
@@ -736,7 +828,10 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     const { result, wrote } = mutate<HangarHarnessEntry | undefined>((state) => {
       const entry = state.doc.harnesses.find((e) => e.id === id);
       if (entry === undefined) return { doc: state.doc, result: undefined, write: false };
-      const conflict = state.doc.harnesses.find((e) => e.dir === dir && e.id !== id);
+      const conflict = rowAt(
+        state.doc.harnesses.filter((e) => e.id !== id),
+        dir,
+      );
       if (conflict !== undefined) {
         throw new Error(
           `harness-registry: cannot relocate ${id} to ${dir} — already registered as ${conflict.id}`,
@@ -1027,6 +1122,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     get,
     upsert,
     remove,
+    heldBy,
     relocate,
     setGroups: (dirOrId, groups) => patchEntry(dirOrId, (e) => ({ ...e, groups: [...groups] })),
     setGroupOrder: (dirOrId, group, order) =>

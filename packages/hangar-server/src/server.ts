@@ -111,6 +111,7 @@ import {
   HARNESS_ID_RE,
   type HangarHarnessEntry,
   type HangarRegistry,
+  HarnessHeldError,
   openHangarRegistry,
   runsOwnCode,
 } from "@crewhaus/harness-registry";
@@ -715,6 +716,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   }
   const registry: HangarRegistry = openHangarRegistry({
     ...(opts.registryRoot !== undefined ? { root: opts.registryRoot } : {}),
+    hangarRoot,
     env,
     now,
     onWarn,
@@ -3492,7 +3494,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
             ),
           );
         }
-        if (method === "DELETE") return json({ removed: registry.remove(entry.id) });
+        if (method === "DELETE") {
+          try {
+            return json({ removed: registry.remove(entry.id) });
+          } catch (err) {
+            if (err instanceof HarnessHeldError) throw new HttpError(409, err.message);
+            throw err;
+          }
+        }
         throw new HttpError(405, "method not allowed");
       }
       return handleHarnessSub(req, url, entry, rest.slice(1));

@@ -3,11 +3,12 @@
  * access, and that binding again, unbinding and retiring each end the token Home issued.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
 import {
   changeConnections,
+  connectionBindingsFileOf,
   controlPaths,
   foldStates,
   readHomeInstallationBindings,
@@ -204,6 +205,46 @@ describe("a harness bound through a GitHub App", () => {
       SLOW,
     );
   }
+
+  test(
+    "with access on record, the harness keeps its id and its row, whatever its own file names",
+    async () => {
+      await refresh();
+      const own = join(h.dir, controlPaths(h.dir).harnessIdentityFile);
+      const copy = join(h.dir, connectionBindingsFileOf(h.dir));
+      const bindings = readFileSync(copy, "utf8");
+      const name = (id: string) => writeFileSync(own, JSON.stringify({ v: 1, id, createdAt: "t" }));
+      const register = async () => {
+        const res = await home.call("POST", "/api/harnesses", { body: { dir: h.dir } });
+        return (res.body["entry"] as { id: string }).id;
+      };
+      const drop = () => home.call("DELETE", `/api/h/${h.id}`);
+      mkdirSync(dirname(own), { recursive: true });
+      name("hrn_00000000000000c7");
+      expect(await register()).toBe(h.id);
+      const held = await drop();
+      expect(held.status).toBe(409);
+      expect(held.body["error"]).toContain("(app)");
+      expect(held.body["error"]).toContain(`crewhaus repo unbind app --harness ${h.id}`);
+
+      const token = fake.issuedTokens().at(-1)?.token as string;
+      expect((await unbind()).body["receipt"]).toMatchObject({ state: "succeeded" });
+      expect(bindingOf()).toBeUndefined();
+      expect(fake.revokedTokens()).toContain(token);
+      // Then the next registration takes the id its file names, and back; nothing is issued.
+      expect(await register()).toBe("hrn_00000000000000c7");
+      name(h.id);
+      writeFileSync(copy, bindings);
+      expect(await register()).toBe(h.id);
+      const issued = fake.issuedTokens().length;
+      await post(`/api/v1/harnesses/${h.id}/github/refresh`);
+      expect(fake.issuedTokens()).toHaveLength(issued);
+      expect((await drop()).body).toMatchObject({ removed: true });
+      expect(await register()).toBe(h.id);
+      expect((await bindAt("propose")).body["receipt"]).toMatchObject({ state: "succeeded" });
+    },
+    SLOW,
+  );
 
   test(
     "whoever may read the harness may read the receipt of a change to its bindings, and no one else",

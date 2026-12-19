@@ -37,7 +37,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { HOME_ACCESS_REL, openHangarRegistry } from "@crewhaus/harness-registry";
 import { hashSpecSource } from "@crewhaus/harness-supervisor";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import {
@@ -447,6 +447,22 @@ test("HarnessRegister removes only the row, and only with dryRun:false", async (
   expect(readRegistry().harnesses.length).toBe(0);
   // The row went; the harness did not.
   expect(existsSync(path.join(tmp, "h1", "crewhaus.yaml"))).toBe(true);
+});
+
+test("HarnessRegister does not remove a row Home records GitHub access for, and says so in a preview too", async () => {
+  harness("h1");
+  const created = await call(harnessRegister, { action: "register", dir: "h1", dryRun: false });
+  const id = String(at(created, "entry", "id"));
+  const file = path.join(process.env["CREWHAUS_HANGAR_ROOT"] as string, HOME_ACCESS_REL);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ v: 1, rev: 1, bindings: { [id]: { app: {} } } }));
+  for (const dryRun of [true, false]) {
+    const r = await call(harnessRegister, { action: "remove", id, dryRun });
+    expect(r["status"]).toBe("refused");
+    expect(r["code"]).toBe("refused");
+    expect(String(r["reason"])).toContain(`crewhaus repo unbind app --harness ${id}`);
+  }
+  expect(readRegistry().harnesses.length).toBe(1);
 });
 
 // A row outside the workspace, the normal case for a machine-wide registry.

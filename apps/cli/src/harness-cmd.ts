@@ -258,8 +258,12 @@ function positiveInt(flag: string, raw: string): number {
 // Shared plumbing
 // ---------------------------------------------------------------------------
 
-function openRegistry(opts: HarnessCommandOptions): HangarRegistry {
+function openRegistry(
+  opts: HarnessCommandOptions,
+  onWarn: (message: string) => void,
+): HangarRegistry {
   return openHangarRegistry({
+    onWarn,
     ...(opts.env !== undefined ? { env: opts.env } : {}),
     ...(opts.now !== undefined ? { now: opts.now } : {}),
   });
@@ -616,6 +620,9 @@ function harnessFork(reg: HangarRegistry, argv: readonly string[]): HarnessComma
   if (!existsSync(dir) || !statSync(dir).isDirectory()) {
     throw new Error(`harness fork: no directory at ${dir}`);
   }
+  // A new id is a new harness to Home, so what it records under the old one is ended first.
+  const held = reg.heldBy(dir);
+  if (held !== undefined) throw new Error(`harness fork: ${held}`);
   const before = readHarnessIdentity(dir);
   const id = `hrn_${randomBytes(8).toString("hex")}`;
   const written = writeHarnessIdentity(dir, { id, createdAt: new Date().toISOString() });
@@ -1104,14 +1111,20 @@ export async function runHarnessCommand(
   ) {
     return { lines: HARNESS_USAGE_LINES, exitCode: 0 };
   }
-  const reg = openRegistry(opts);
+  const warnings: string[] = [];
+  const reg = openRegistry(opts, (message) => warnings.push(message));
+  // A verb that registers a harness says what the registry had to say of it.
+  const registered = (out: HarnessCommandResult): HarnessCommandResult => ({
+    ...out,
+    lines: [...out.lines, ...warnings.map((message) => `⚠ ${message}`)],
+  });
   switch (verb) {
     case "list":
       return harnessList(reg, rest);
     case "show":
       return await harnessShow(reg, rest);
     case "add":
-      return harnessAdd(reg, rest);
+      return registered(harnessAdd(reg, rest));
     case "remove":
       return harnessRemove(reg, rest);
     case "relocate":
@@ -1123,13 +1136,13 @@ export async function runHarnessCommand(
     case "pin":
       return harnessPin(reg, rest);
     case "scan":
-      return harnessScan(reg, rest, opts);
+      return registered(harnessScan(reg, rest, opts));
     case "preflight":
       return await harnessPreflight(reg, rest, opts);
     case "adopt":
-      return await harnessAdopt(reg, rest, opts);
+      return registered(await harnessAdopt(reg, rest, opts));
     case "fork":
-      return harnessFork(reg, rest);
+      return registered(harnessFork(reg, rest));
     case "capabilities":
       return harnessCapabilities(reg, rest);
     default:

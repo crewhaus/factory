@@ -1059,9 +1059,13 @@ function bindingStands(
   );
 }
 
-/** A write of Home's binding record; `undone` when the write alongside it was not made. */
+/**
+ * A write of Home's binding record, with the binding the named one `was` until then, read
+ * under the same lock; `undone` when the write alongside it was not made.
+ */
 export type HomeBindingWrite =
-  | SubjectsWrite
+  | { readonly ok: true; readonly rev: number; readonly was?: HomeInstallationBinding }
+  | Extract<SubjectsWrite, { readonly ok: false }>
   | { readonly ok: false; readonly code: "undone"; readonly reason: string };
 
 /**
@@ -1134,7 +1138,8 @@ export async function writeHomeInstallationBinding(
             },
           };
         }
-        const there = change.name === undefined ? bindings[change.harness] : own[change.name];
+        const was = change.name === undefined ? undefined : own[change.name];
+        const there = change.name === undefined ? bindings[change.harness] : was;
         const writes = change.binding !== null || there !== undefined;
         if (change.name === undefined) {
           Reflect.deleteProperty(bindings, change.harness);
@@ -1151,10 +1156,11 @@ export async function writeHomeInstallationBinding(
             return { done: { ok: false, code: "unavailable", reason: written.reason } };
           }
         }
-        if (alongside === undefined) return { done: { ok: true, rev: next } };
+        const made = { ok: true as const, rev: next, ...(was !== undefined ? { was } : {}) };
+        if (alongside === undefined) return { done: made };
         let reason = "The write that goes with it was not made.";
         try {
-          if ((await alongside()).ok) return { done: { ok: true, rev: next } };
+          if ((await alongside()).ok) return { done: made };
         } catch (err) {
           reason = (err as Error).message;
         }

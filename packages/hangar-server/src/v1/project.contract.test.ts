@@ -150,7 +150,7 @@ describe("connections", () => {
       expect(removed.status).toBe(409);
       expect(errorOf(removed.body)).toMatchObject({
         reason: "connection_bound",
-        verb: "crewhaus repo unbind",
+        verb: `crewhaus repo unbind app --harness ${h.id}`,
       });
     },
     SLOW,

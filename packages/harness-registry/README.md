@@ -61,12 +61,20 @@ computed view un-persisted rather than failing the read.
 `{ path, disabled, list, get, upsert, remove, relocate, setGroups, setTags,
 setPinned, setNotes, listGroups, addGroup, updateGroup, removeGroup,
 reorderGroups, listScanRoots, addScanRoot, updateScanRoot, removeScanRoot,
-registerHook, seedFromWatchme }`.
+registerHook, seedFromWatchme, heldBy }`.
 
-- `upsert` is keyed by absolute dir: new entries mint an id; refreshes keep
-  `id`/`registeredAt`/`origin` and the user-managed fields
+- `upsert` is keyed by absolute dir, and a link to a listed directory
+  refreshes that row: new entries mint an id; refreshes keep
+  `registeredAt`/`origin` and the user-managed fields
   (groups/tags/pinned/notes are **never clobbered** by a refresh), update
   `lastSeen` plus any descriptive fields provided, and clear `missingSince`.
+- A harness with GitHub access keeps its id and its row. A row takes the id
+  its harness's own `harness.json` names only while Home records GitHub access
+  (`<hangarRoot>/connections/installation-bindings.json`) under neither id;
+  otherwise it keeps its own, and `onWarn` says so with the command that ends
+  the access. `remove` throws `HarnessHeldError` for such a row, and
+  `heldBy(dirOrId)` answers the same sentence, or `undefined`. A record that
+  cannot be read counts as access.
 - `relocate(id, newDir)` points an entry at a new directory under the same
   id (it throws if `newDir` already belongs to another entry).
 - `registerHook({ dir, specName?, target?, originDetail })` — and the
