@@ -229,6 +229,7 @@ import { APPROVERS_UNSYNCED, homeApproverReader, homeListInPlace } from "./home-
 import { allowedHosts, hostAllowed, misdirected } from "./host-allowlist";
 import { HttpError, errResponse, json } from "./http";
 import { createIngress } from "./ingress";
+import { homeObserver } from "./knowledge-observe";
 import {
   HOME_SOCKET,
   PROXY_SOCKET,
@@ -300,7 +301,13 @@ import {
   restartAfterReboot,
   writeRecoveryReport,
 } from "./reboot-recovery";
-import { commandFields, createReceipts, currentCommand, noteNeed } from "./receipts";
+import {
+  changesKnowledge,
+  commandFields,
+  createReceipts,
+  currentCommand,
+  noteNeed,
+} from "./receipts";
 import { type ReviewHarness, adjudicateReview, isReviewVerdict, reviewInbox } from "./review";
 import { type HarnessRollup, openRollupCache } from "./rollups";
 import { type RequestMatch, matchRequest } from "./route-match";
@@ -360,6 +367,7 @@ import {
 import { harnessAttentionOf } from "./v1/attention";
 import { scopedNamer } from "./v1/decided-by";
 import { decisionView } from "./v1/decisions";
+import { indexedNow } from "./v1/knowledge-index-sweep";
 import { createV1Router, daemonStateOf } from "./v1/router";
 import { marksToInherit } from "./v1/runs";
 import type { StreamTimings } from "./v1/stream";
@@ -722,15 +730,31 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     now,
     domains: homeAccess.domains,
   });
+  const liveDirOfHarness = (hrn: string): string | undefined => {
+    const entry = registry.get(hrn);
+    return entry !== undefined && entry.missingSince === null && existsSync(entry.dir)
+      ? entry.dir
+      : undefined;
+  };
+  /** After a change to what a harness knows: what its receipt says of search. */
+  const knowledgeIndexed = (entry: { readonly id: string; readonly dir: string }) =>
+    indexedNow({
+      hangarRoot,
+      harness: { id: entry.id, dir: entry.dir },
+      now: now(),
+      warn: onWarn,
+    });
   const controlService = wireControl(
     {
       hangarRoot,
       approvers,
-      harnessDirOf: (hrn) => {
-        const entry = registry.get(hrn);
-        return entry !== undefined && entry.missingSince === null && existsSync(entry.dir)
-          ? entry.dir
+      harnessDirOf: liveDirOfHarness,
+      observeExternal: homeObserver({ hangarRoot, harnessDirOf: liveDirOfHarness }),
+      jobEffects: async (receipt, dir) => {
+        const entry = changesKnowledge(receipt.kind)
+          ? registry.list().find((e) => e.dir === dir)
           : undefined;
+        return entry === undefined ? [] : [await knowledgeIndexed(entry)];
       },
       harnessDirs: () => liveHarnesses().map((h) => h.dir),
       supervisorFor: (dir) => {
@@ -3656,6 +3680,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     control: controlService,
     harness: (id) => registry.get(id),
     scrubFor: (dir) => (dir === undefined ? fleetScrub() : harnessScrub(dir)),
+    indexEffect: knowledgeIndexed,
     // The receipt's actor is the signed-in principal; Home's own key and a Home with
     // sign-in turned off leave it to the head's own user, which is the owner.
     actorOf: () => {

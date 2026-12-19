@@ -7,7 +7,7 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
-  keyedDigest,
+  personalItemDigest,
   readDigestKey,
   readTouchedSessions,
   touchedUndetermined,
@@ -18,9 +18,6 @@ import { openForReadSync, resolveContained } from "@crewhaus/tool-safety/fs";
 
 /** Which conversations used a person's profile: asked one id at a time. */
 export type TouchedSet = { readonly has: (session: string) => boolean };
-
-/** The label of a personal row's handle. Stored handles join forever: a pin. */
-export const PERSONAL_ITEM_LABEL = "personal-item";
 
 /** What an answer could not cover, and why: a code, and how many times. */
 export type CoverageNote = {
@@ -172,7 +169,7 @@ export class HarnessRead {
     );
     const key = await this.handleKey;
     if (key === undefined) return undefined;
-    return `${shape}${(await keyedDigest(key, PERSONAL_ITEM_LABEL, [localId])).slice(0, 16)}`;
+    return `${shape}${await personalItemDigest(key, localId)}`;
   }
 
   note(code: CoverageNote["code"], store: string, message: string): void {

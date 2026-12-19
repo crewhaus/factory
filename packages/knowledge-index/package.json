@@ -7,7 +7,8 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./erasure": "./src/erasure.ts"
+    "./erasure": "./src/erasure.ts",
+    "./push-redactor": "./src/push-redactor.ts"
   },
   "scripts": {
     "test": "bun test src"
@@ -17,9 +18,12 @@
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/dataset-registry": "workspace:*",
+    "@crewhaus/dream-engine": "workspace:*",
     "@crewhaus/eval-grader": "workspace:*",
+    "@crewhaus/grader-safety-classifiers": "workspace:*",
     "@crewhaus/harness-lifecycle": "workspace:*",
     "@crewhaus/memory-store": "workspace:*",
+    "@crewhaus/pii-redactor": "workspace:*",
     "@crewhaus/session-store": "workspace:*",
     "@crewhaus/spec-patch": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*",

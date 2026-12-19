@@ -40,8 +40,8 @@ afterEach(async () => {
   while (servers.length > 0) await (servers.pop() as TestServer).stop();
 });
 
-function boot(): TestServer {
-  const t = bootTestServer({ now: () => NOW });
+function boot(options: Parameters<typeof bootTestServer>[0] = {}): TestServer {
+  const t = bootTestServer({ now: () => NOW, ...options });
   servers.push(t);
   return t;
 }
@@ -720,6 +720,87 @@ describe("learning panel", () => {
     expect(body["declared"]).toBe(false);
     expect(String(body["note"])).toContain("learning:");
   });
+});
+
+describe("what a change to a harness's knowledge records", () => {
+  type Receipt = {
+    readonly id: string;
+    readonly state: string;
+    readonly effects: readonly { readonly kind: string; readonly status: string }[];
+  };
+  const last = (receipt: Receipt | undefined) => receipt?.effects.at(-1);
+
+  test("each of these says whether search shows it, and the store names the command", async () => {
+    let finish: (answer: { exitCode?: number }) => void = () => undefined;
+    const ended = new Promise<{ exitCode?: number }>((resolve) => {
+      finish = resolve;
+    });
+    const t = boot({ runJob: () => ended });
+    const dir = fabricHarness(t, "fabric", { learning: false });
+    const id = await register(t, dir);
+    const send = async (method: string, path: string, body: unknown): Promise<Receipt> => {
+      const res = await t.api(`/api/h/${id}/memory/${path}`, {
+        method,
+        body: JSON.stringify(body),
+      });
+      expect([path, res.status, res.body["ok"]]).toEqual([path, 200, true]);
+      return res.body["receipt"] as Receipt;
+    };
+    const state = createContinuityStore({
+      specName: "fabric",
+      rootDir: join(dir, ".crewhaus", "state"),
+    });
+    await state.writeFocus("The refund policy");
+    const { ts } = await state.clear("focus");
+
+    const forgot = await send("POST", "facts/fabric/forget", {
+      factId: "mem_0000000000000001",
+      reason: "stale",
+      confirm: true,
+    });
+    const facts = readFileSync(join(dir, ".crewhaus", "memories", "fabric.jsonl"), "utf8");
+    const tombstone = JSON.parse(facts.trim().split("\n").at(-1) ?? "") as Record<string, unknown>;
+    expect(tombstone).toMatchObject({ target: "mem_0000000000000001", cmd: forgot.id });
+    expect(String(tombstone?.["by"])).toMatch(/^(?:prn_[0-9A-Z]{26}|local:#[0-9a-f]{64})$/);
+
+    const wrote = await send("PUT", "wiki/notes", {
+      title: "Notes",
+      body: "# Notes\nfirst\n",
+      expectedVersion: 0,
+    });
+    const article = join(dir, ".crewhaus", "wiki", "fabric", "articles", "notes.md");
+    expect(readFileSync(article, "utf8")).toContain(wrote.id);
+
+    const done: [string, Receipt][] = [
+      ["forget", forgot],
+      ["write", wrote],
+      ["sweep", await send("POST", "facts/fabric/sweep", { dryRun: false })],
+      ["signals", await send("POST", "wiki/notes/signals", { verified: true })],
+      ["archive", await send("POST", "wiki/notes/archive", { archived: true, confirm: true })],
+      ["restore", await send("POST", "continuity/restore", { stamp: ts, confirm: true })],
+    ];
+    for (const [name, receipt] of done) {
+      expect([name, receipt.state, last(receipt)]).toMatchObject([
+        name,
+        "succeeded",
+        { kind: "index", status: "done" },
+      ]);
+    }
+
+    // One that a job carries out says it when the job ends.
+    const queued = await send("POST", "knowledge/sync", { direction: "pull", dryRun: false });
+    expect(queued.effects.some((effect) => effect.kind === "index")).toBe(false);
+    finish({ exitCode: 0 });
+    await t.server.processes.jobs.idle();
+    await Bun.sleep(0);
+    await t.server.controlService.jobs.idle();
+    const settled = t.server.controlService.commands.get({ harness: dir }, queued.id);
+    expect(settled?.state).toBe("succeeded");
+    expect(settled?.effects.map((effect) => [effect.kind, effect.status])).toEqual([
+      ["job", "done"],
+      ["index", "done"],
+    ]);
+  }, 60_000);
 });
 
 describe("knowledge sync", () => {

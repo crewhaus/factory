@@ -16,6 +16,7 @@
     { "path": "../harness-registry" },
     { "path": "../harness-supervisor" },
     { "path": "../ir" },
+    { "path": "../memory-store" },
     { "path": "../permission-engine" },
     { "path": "../run-context" },
     { "path": "../run-inspect" },
@@ -26,7 +27,8 @@
     { "path": "../tool-executor" },
     { "path": "../tool-safety" },
     { "path": "../tool-registry-manifest" },
-    { "path": "../tool-work" }
+    { "path": "../tool-work" },
+    { "path": "../wiki-store" }
   ],
   "include": ["src/**/*"]
 }

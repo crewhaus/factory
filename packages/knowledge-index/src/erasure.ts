@@ -67,6 +67,7 @@ import { NOT_PERSONAL, type SpecStore, loadSpecFacts, specStores } from "./adapt
 import { sessionEvidence, storePlaces, storeRoots } from "./adapters/types";
 import { HarnessRead, relOf } from "./context";
 import { knowledgeIndexEffect } from "./effect";
+import { factByHandle } from "./places";
 import { KNOWLEDGE_PROJECTION, Shard, deleteShard } from "./shard";
 
 // ---------------------------------------------------------------------------
@@ -235,19 +236,6 @@ function factsIn(part: Part, at: SpecStore, read: HarnessRead): Set<string> {
   return entry.ids;
 }
 
-/** The fact a personal row's handle stands for, among this store's facts; none when no key. */
-async function byHandle(
-  read: HarnessRead,
-  facts: Awaited<ReturnType<typeof loadSpecFacts>>,
-  handle: string,
-): Promise<string | undefined> {
-  if (!/^mem_[0-9a-f]{16}$/.test(handle)) return undefined;
-  for (const id of facts.chainOf.keys()) {
-    if ((await read.personalHandle(id, "mem_")) === handle) return id;
-  }
-  return undefined;
-}
-
 /**
  * The content hashes a fact may be shared under: as it is, masked, and as it was pulled. Each
  * is computed from what the fact says; a hash a record states about itself is never taken on
@@ -403,7 +391,7 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
         ? undefined
         : facts.chainOf.has(parts.localId)
           ? parts.localId
-          : await byHandle(read, facts, parts.localId);
+          : await factByHandle(read, facts, parts.localId);
     const chain = localId === undefined ? undefined : facts?.chainOf.get(localId);
     if (parts !== undefined && parts.store !== "facts") {
       refusals.push({ item, reason: NOT_PERSONAL });
@@ -1003,6 +991,8 @@ export type ExecuteErasureOptions = {
   readonly refreshIndex?: (harness: ErasedHarness) => Promise<void>;
   /** Who did it: a principal, else the local user, stored as a keyed digest. */
   readonly actor?: { readonly principal?: string; readonly local?: string };
+  /** The command (`cmd_…`) this carries out, which the record names. */
+  readonly cmd?: string;
 };
 
 /** The content-free record of one erasure. */
@@ -1011,6 +1001,7 @@ export type ErasureReceipt = {
   readonly id: string;
   readonly at: string;
   readonly by?: string;
+  readonly cmd?: string;
   readonly counts: Readonly<Record<string, number>>;
   readonly residue: readonly ErasureResidue[];
   readonly effects: readonly ReceiptEffect[];
@@ -1105,6 +1096,7 @@ export async function executeErasure(
     id: `erasure_${randomBytes(16).toString("hex")}`,
     at: (request.now?.() ?? new Date()).toISOString(),
     ...(by !== undefined ? { by } : {}),
+    ...(opts.cmd !== undefined ? { cmd: opts.cmd } : {}),
     counts,
     residue: inv.residue,
     effects,
@@ -1152,7 +1144,7 @@ export async function factItemId(
     // A fact by its own id, or a row of personal data by its handle.
     const own = facts.chainOf.has(factId)
       ? factId
-      : (await byHandle(read, facts, factId)) !== undefined
+      : (await factByHandle(read, facts, factId)) !== undefined
         ? factId
         : undefined;
     if (own === undefined) continue;

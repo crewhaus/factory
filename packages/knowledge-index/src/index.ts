@@ -48,7 +48,16 @@ export {
   registerSearchProvider,
   searchProviders,
 } from "./providers";
+export {
+  type FactPlace,
+  type StoreAddress,
+  articlePlace,
+  factPlace,
+  recordedFactId,
+  workingPlaces,
+} from "./places";
 export { type ParsedQuery, kindsOf, parseQuery } from "./query";
+export { type RetireAnswer, retireLesson } from "./retire";
 export {
   type SearchAnswer,
   type SearchHarness,

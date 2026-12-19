@@ -97,7 +97,7 @@
  */
 import { parseEnvText } from "./env-file";
 import type { M3Context, M3Handler } from "./m3";
-import { maskText } from "./mask";
+import { MASK_MARK, countMaskMarks, maskText } from "./mask";
 import { resolveInside } from "./safety";
 import { hasIndentedKey, keyedScalar } from "./spec-lines";
 import { readSpecFile } from "./spec-read";
@@ -807,23 +807,6 @@ function keyMetadata(row: unknown): Extra {
 /** A body field that must be a plain object, or `{}`. */
 function objectField(body: Readonly<Record<string, unknown>>, key: string): Extra {
   return asRecord(body[key]);
-}
-
-/**
- * What value-shape masking leaves behind (`MASKED_TOKEN` in
- * `@crewhaus/spec-patch`, which does not re-export it).
- *
- * It matters on the WRITE side: every article this module serves has been
- * through `maskText`, so text that came from a console editor may carry a
- * mark where a real span used to be. Persisting it replaces what it hid.
- */
-const MASK_MARK = "***";
-
-/** How many mask marks a document carries. Comparing the incoming count with
- *  the stored one is what separates "the operator wrote three asterisks" from
- *  "the masked view is being written back". */
-function countMaskMarks(text: string): number {
-  return text.split(MASK_MARK).length - 1;
 }
 
 /** Article free text is masked by hand as well as by `maskDeep`: prose is

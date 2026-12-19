@@ -65,6 +65,8 @@ export type KnowledgePassOptions = {
   readonly only?: string;
   /** How many indexes to build. Default {@link PASS_BUILDS}. */
   readonly budget?: number;
+  /** Build every index the pass looks at, moved or not. */
+  readonly force?: boolean;
   readonly warn: (message: string) => void;
   /** Test seam: what builds an index. */
   readonly build?: typeof buildShard;
@@ -200,6 +202,7 @@ export async function knowledgePass(opts: KnowledgePassOptions): Promise<Knowled
         ...(thredz !== undefined ? { thredz } : {}),
       };
       need = needOf(opts, new HarnessRead(options), harness.dir);
+      if (opts.force === true) need = { ...need, build: true };
       if (need.build) {
         if (budget <= 0) {
           if (need.drop) drop(harness);

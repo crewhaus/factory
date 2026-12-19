@@ -284,6 +284,9 @@ export function createRecover(
                 probe: core.probe,
                 now: core.now,
                 hangarRoot: core.hangarRoot,
+                ...(core.observeExternal !== undefined
+                  ? { observeExternal: core.observeExternal }
+                  : {}),
               });
 
         if (receipt.state === "accepted") {

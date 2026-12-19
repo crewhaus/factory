@@ -1,6 +1,7 @@
 /**
  * One door. Each store's `./erasure` subpath deletes, and only this package's erasure module may
- * import one; the door itself is imported by the CLI's command and by the person erasure alone.
+ * import one; the door itself is imported by the CLI's command, by Home's knowledge writes
+ * (which show a dry run first) and by the person erasure alone.
  * The person erasure (`@crewhaus/people-service/erasure`) drives the door for what a person's
  * conversations left, and removes the conversations themselves through session-store's
  * `purgeSessions`, which the door never runs: it is the one other importer of a store's purge.
@@ -92,7 +93,11 @@ describe("the one erasure door", () => {
         .filter((hit) => hit.to === DOOR)
         .map((hit) => hit.file)
         .sort(),
-    ).toEqual(["apps/cli/src/knowledge-cmd.ts", "packages/people-service/src/erasure.ts"]);
+    ).toEqual([
+      "apps/cli/src/knowledge-cmd.ts",
+      "packages/hangar-server/src/v1/knowledge-writes.ts",
+      "packages/people-service/src/erasure.ts",
+    ]);
     expect(hits.filter((hit) => hit.to === PERSON).map((hit) => hit.file)).toEqual([
       "apps/cli/src/people-runtime.ts",
     ]);

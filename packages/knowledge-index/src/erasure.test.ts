@@ -882,6 +882,14 @@ describe("the receipt", () => {
     expect(receipt.by).toBe(await storedLocalActor(key.hmac, actor));
   });
 
+  test("names the command it was carried out for, when there is one", async () => {
+    const s = await scene();
+    const cmd = `cmd_${"0".repeat(26)}`;
+    const { receipt } = await run(s.request, { cmd });
+    expect(receipt.cmd).toBe(cmd);
+    expect(receipts(s.dir)).toMatchObject([{ cmd }]);
+  });
+
   test("a principal is named as it is, and nobody is nobody", async () => {
     const named = await scene();
     expect(

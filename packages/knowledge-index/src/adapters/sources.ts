@@ -90,9 +90,9 @@ export const sessionsAdapter: KnowledgeAdapter = {
 // Lessons
 // ---------------------------------------------------------------------------
 
-const LESSONS_FILE = "LESSONS.md";
-const LESSONS_MARKER = "<!-- crewhaus:lessons -->";
-const LESSONS_DIR = relOf(".crewhaus", "lessons");
+export const LESSONS_FILE = "LESSONS.md";
+export const LESSONS_MARKER = "<!-- crewhaus:lessons -->";
+export const LESSONS_DIR = relOf(".crewhaus", "lessons");
 const LESSON_ID_RE = /^l[0-9a-f]{16}$/;
 
 /** One lesson as `crewhaus lessons update` writes it. */

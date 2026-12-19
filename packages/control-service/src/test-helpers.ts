@@ -133,6 +133,7 @@ export function rig(
     readonly approvers?: (harnessDir: string) => ApproverRead;
     readonly audit?: AuditSinkFor;
     readonly registeredHarnesses?: ControlDeps["registeredHarnesses"];
+    readonly observeExternal?: ControlDeps["observeExternal"];
   } = {},
 ): Rig {
   const hangarRoot = options.hangarRoot ?? tempDir("control-service-home-");
@@ -162,6 +163,9 @@ export function rig(
       ...(options.audit !== undefined ? { audit: options.audit } : {}),
       ...(options.registeredHarnesses !== undefined
         ? { registeredHarnesses: options.registeredHarnesses }
+        : {}),
+      ...(options.observeExternal !== undefined
+        ? { observeExternal: options.observeExternal }
         : {}),
     },
     {

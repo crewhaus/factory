@@ -272,7 +272,16 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
       return;
     }
     const next = nextFor(receipt, job, patch, previous);
-    if (next !== undefined) await commands.move(ledger, receipt.state, next);
+    if (next === undefined) return;
+    const more =
+      next.state === "succeeded"
+        ? await core.jobEffects?.(receipt, job.harnessDir).catch(() => undefined)
+        : undefined;
+    await commands.move(
+      ledger,
+      receipt.state,
+      more === undefined ? next : { ...next, effects: [...next.effects, ...more] },
+    );
   };
 
   return {

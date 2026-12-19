@@ -68,6 +68,7 @@ import {
 } from "@crewhaus/continuity-store";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import { createMemoryStore } from "@crewhaus/memory-store";
+import { currentCommand } from "./command-context";
 import {
   MAX_FACT_FILE_BYTES,
   MAX_MEMORY_ITEMS,
@@ -706,7 +707,7 @@ function factStore(ctx: M3Context, spec: string): ReturnType<typeof createMemory
  * `POST /api/h/:id/memory/facts/:spec/forget` — supersede a fact.
  *
  * Body: `{ factId, reason, confirm: true }`. Writes a `superseded` tombstone
- * through the memory store with `reason` recorded. NEVER removes the
+ * through the memory store with `reason`, the person and the command recorded. NEVER removes the
  * original line — the fold is what makes it disappear from the live view.
  *
  * `factId` must be an id. The store ALSO accepts free text (it then forgets
@@ -727,7 +728,14 @@ export const memoryForget: M3Handler = async (ctx) => {
   const store = factStore(ctx, spec);
   let forgotten: ReadonlyArray<{ id: string; text: string }>;
   try {
-    forgotten = (await store.forget(factId, { reason })).map((e) => ({
+    const by = await ctx.storedActor?.();
+    const cmd = currentCommand()?.commandId;
+    const forget = {
+      reason,
+      ...(by !== undefined ? { by } : {}),
+      ...(cmd !== undefined ? { cmd } : {}),
+    };
+    forgotten = (await store.forget(factId, forget)).map((e) => ({
       id: e.id,
       text: maskText(e.text),
     }));

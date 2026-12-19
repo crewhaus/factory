@@ -34,6 +34,7 @@ import {
   readOptions,
   revisionOfItem,
 } from "./knowledge-shared";
+import { KNOWLEDGE_WRITE_HANDLERS } from "./knowledge-writes";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
 import { hrefOf } from "./meta";
 import { entryOf, harnessOf, liveDirOf } from "./resolve";
@@ -228,6 +229,6 @@ export const KNOWLEDGE_HANDLERS: Readonly<Record<string, V1Handler>> = {
 export const HOME_KNOWLEDGE: HomeAreaRuntime = {
   area: "knowledge",
   sweeps: [KNOWLEDGE_INDEX_SWEEP],
-  handlers: { ...KNOWLEDGE_HANDLERS, ...SEARCH_HANDLERS },
+  handlers: { ...KNOWLEDGE_HANDLERS, ...KNOWLEDGE_WRITE_HANDLERS, ...SEARCH_HANDLERS },
   refResolvers: { knowledge: resolveKnowledge },
 };

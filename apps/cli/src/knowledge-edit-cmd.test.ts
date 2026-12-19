@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
 import { type ParsedArgs, parseArgs } from "@crewhaus/infra-utils";
+import { retireLesson } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import * as SCHEMAS from "./arg-schemas";
@@ -318,6 +319,29 @@ describe("lessons retire and update provenance", () => {
     const retired = readRetiredLessons(cwd);
     const fresh = lessons.filter((l) => !retired.has(lessonId(l)));
     expect(mergeLessons(after.lessons, fresh).map((l) => l.text)).toEqual(["Watch out: Y."]);
+  });
+
+  test("Home retires a lesson to the same file and the same record", async () => {
+    const files = (dir: string) => [
+      readFileSync(join(dir, "LESSONS.md"), "utf8"),
+      readFileSync(join(dir, ".crewhaus", "lessons", "retired.jsonl"), "utf8"),
+    ];
+    const other = mkdtempSync(join(tmpdir(), "crewhaus-knowledge-edit-"));
+    try {
+      for (const each of lessons) {
+        for (const dir of [cwd, other]) {
+          writeFileSync(join(dir, "LESSONS.md"), renderLessonsMd(lessons, "# My notes"));
+          rmSync(join(dir, ".crewhaus"), { recursive: true, force: true });
+        }
+        const id = lessonId(each);
+        await runLessonsRetire(lessonArgs(["retire", id, "--reason", "it was wrong"]), io());
+        const at = NOW.toISOString();
+        expect(retireLesson(other, id, { at, reason: "it was wrong" })).toEqual({ ok: true });
+        expect(files(other)).toEqual(files(cwd));
+      }
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
   });
 
   test("an unknown lesson id is refused, listing the ids there are", async () => {

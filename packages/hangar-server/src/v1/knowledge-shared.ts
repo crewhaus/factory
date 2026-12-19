@@ -108,7 +108,7 @@ const LOCAL_WIKI_OFFERS: ReadonlySet<string> = new Set(["revise", "archive", "ro
 export function offersFor(
   ctx: V1Context,
   at: Pick<KnowledgeAt, "entry" | "dir">,
-): (item: KnowledgeItem) => KnowledgeItem {
+): <T extends Pick<KnowledgeItem, "ref" | "operations">>(item: T) => T {
   const held = new Map<string, boolean>();
   const may = (permission: string): boolean => {
     let answer = held.get(permission);
