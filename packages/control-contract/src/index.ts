@@ -768,6 +768,7 @@ export {
   formatRef,
   formatResumeScope,
   isGrantScope,
+  LANE_ID_RE,
   isLaneId,
   isRef,
   isStoredActor,

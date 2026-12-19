@@ -120,6 +120,7 @@ describe("the stripping printer for run views removes the same set", () => {
 
 /** Every module that prints what a record holds, and so takes its printer from one place. */
 const SAFE_OUTPUT_MODULES = [
+  "api-cmd.ts",
   "approvals-cli.ts",
   "approvals-cmd.ts",
   "budget-cmd.ts",
@@ -136,6 +137,7 @@ const SAFE_OUTPUT_MODULES = [
   "mcp-doctor.ts",
   "memory-cli.ts",
   "permissions-authority-cmd.ts",
+  "remote-twin.ts",
   "runs-cmd.ts",
   "runs-inspect.ts",
   "security-digest.ts",

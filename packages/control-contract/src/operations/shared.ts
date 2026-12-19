@@ -64,6 +64,7 @@ export const TWINS = {
   runsShow: { argv: ["runs", "show", "{run}", "--harness", "{hrn}"] },
   runsCancel: { argv: ["runs", "cancel", "{run}", "--harness", "{hrn}"] },
   runsRetry: { argv: ["runs", "retry", "{run}", "--harness", "{hrn}"] },
+  daemonWake: { argv: ["daemon", "wake", "{hrn}", "--lane", "{lane}"] },
 } as const;
 
 export const NO_VERB = "The CLI has no command for this.";

@@ -79,6 +79,12 @@ export type PauseRequest = {
   readonly quiet?: boolean;
 };
 
+/** Wake one of a daemon's timer lanes now. */
+export type WakeRequest = {
+  /** `heartbeat`, `schedule` or `schedule:<name>`. */
+  readonly lane: string;
+};
+
 export type RetireRequest = {
   /** Defaults to `true`: nothing happens until a caller says otherwise. */
   readonly dryRun?: boolean;

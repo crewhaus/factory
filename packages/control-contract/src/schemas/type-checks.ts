@@ -120,6 +120,7 @@ export type SchemaTypeChecks = [
   Expect<Same<z.infer<typeof S.memberRemoved>, T.MemberRemoved>>,
   Expect<Same<z.infer<typeof S.noBody>, undefined>>,
   Expect<Same<z.infer<typeof S.pauseRequest>, T.PauseRequest>>,
+  Expect<Same<z.infer<typeof S.wakeRequest>, T.WakeRequest>>,
   Expect<Same<z.infer<typeof S.refResolved>, T.RefResolved>>,
   Expect<Same<z.input<typeof S.retireRequest>, T.RetireRequest>>,
   Expect<Same<z.infer<typeof S.retireResponse>, T.RetireResponse>>,

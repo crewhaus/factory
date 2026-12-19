@@ -151,6 +151,7 @@ describe("the work twins", () => {
     declineReason: "duplicate",
     correctionScope: "similar",
     workSource: "continuity-goal:goal-0003",
+    wiRev: "7",
   };
 
   test("every new placeholder round-trips through renderTwin and parseTwin", () => {
@@ -172,8 +173,22 @@ describe("the work twins", () => {
       "{declineReason}",
       "{correctionScope}",
       "{workSource}",
+      "{wiRev}",
     ]) {
       expect(Object.hasOwn(TWIN_PLACEHOLDERS, token)).toBe(true);
+    }
+  });
+
+  test("an edit, an acceptance and a reopening expect the integer revision read", () => {
+    for (const id of ["work.update", "work.accept", "work.reopen"]) {
+      const twin = WORK_ROWS.find((op) => op.id === id)?.cliTwin;
+      if (twin === null || twin === undefined) throw new Error(`${id}: no twin`);
+      expect(renderTwin(twin, { ...params, wiRev: `sha256:${"ab".repeat(32)}` })).toEqual({
+        invalid: ["wiRev"],
+      });
+      const rendered = renderTwin(twin, params);
+      if (!("argv" in rendered)) throw new Error(`${id}: ${JSON.stringify(rendered)}`);
+      expect(rendered.argv.slice(3, 5)).toEqual(["--expect", "7"]);
     }
   });
 

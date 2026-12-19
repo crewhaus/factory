@@ -38,6 +38,7 @@ import {
   SESSION_ID_RE,
 } from "./ids.js";
 import { KNOWLEDGE_ID_PATTERN } from "./knowledge.js";
+import { LANE_ID_RE } from "./refs.js";
 import { deepFreeze } from "./util.js";
 
 export type { CliTwin } from "./areas/types.js";
@@ -45,7 +46,18 @@ export type { CliTwin } from "./areas/types.js";
 /** Only the verbs a twin uses. */
 export const CLI_VERBS = deepFreeze({
   harness: ["list", "show"],
-  daemon: ["start", "stop", "restart", "drain", "pause", "resume", "disable", "enable", "status"],
+  daemon: [
+    "start",
+    "stop",
+    "restart",
+    "drain",
+    "pause",
+    "resume",
+    "disable",
+    "enable",
+    "status",
+    "wake",
+  ],
   approvals: ["show", "grant", "deny", "supersede", "defer", "rules", "revoke"],
   deploy: ["activate", "list", "approve"],
   access: ["members", "tokens", "revoke", "unlink"],
@@ -171,6 +183,11 @@ export const CLI_VERBS = deepFreeze({
  *
  * `{item}` is the id of something a harness knows, `{fact}` a fact's own id and `{lesson}` a
  * lesson's, and `{stamp}` names a snapshot in the working memory's trash.
+ *
+ * `{lane}` is a daemon's timer lane: `heartbeat`, `schedule` or `schedule:<name>`, the one
+ * lane grammar. `{wiRev}` is a work item's revision, the positive integer a person read it
+ * at and an edit, an acceptance or a reopening expects: not `{rev}`, which is a content
+ * revision.
  */
 export const TWIN_PLACEHOLDERS = deepFreeze({
   "{hrn}": HARNESS_ID_RE,
@@ -233,6 +250,8 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{scope}": new RegExp(`^(?:${CONNECTION_SCOPES.join("|")})$`),
   "{repoSlug}": REPO_SLUG_RE,
   "{week}": ISO_WEEK_RE,
+  "{lane}": LANE_ID_RE,
+  "{wiRev}": /^[1-9][0-9]{0,8}$/,
   "{sink}": new RegExp(`^(?:${NOTIFICATION_SINK_NAMES.join("|")})$`),
   "{item}": new RegExp(`^${KNOWLEDGE_ID_PATTERN}$`),
   "{fact}": /^mem_[0-9a-f]{16}$/,

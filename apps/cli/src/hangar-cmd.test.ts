@@ -95,6 +95,12 @@ const LOCK: HangarLock = {
   url: "http://127.0.0.1:4200",
 };
 
+/** A computer booted a day before {@link LOCK}, whose pid started a second before it. */
+const BOOTED_BEFORE_LOCK = {
+  bootTimeMs: () => Date.parse("2026-08-02T00:00:00.000Z"),
+  processStartMs: () => Date.parse("2026-08-02T23:59:59.000Z"),
+};
+
 // ---------------------------------------------------------------------------
 // Lock helpers
 // ---------------------------------------------------------------------------
@@ -762,7 +768,12 @@ describe("hangar status / open", () => {
     mkdirSync(ws.hangarRoot, { recursive: true });
     writeFileSync(join(ws.hangarRoot, "token"), "tok-abc123\n");
     // Nothing is listening on this port, so no link can be minted.
-    writeHangarLock(ws.hangarRoot, { ...LOCK, pid: process.pid, url: "http://127.0.0.1:4321" });
+    writeHangarLock(ws.hangarRoot, {
+      ...LOCK,
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+      url: "http://127.0.0.1:4321",
+    });
     const opened: string[] = [];
     const out = await runHangarCommand(["open"], {
       env: ws.env,
@@ -787,6 +798,7 @@ describe("hangar status / open", () => {
       writeHangarLock(ws.hangarRoot, {
         ...LOCK,
         pid: process.pid,
+        startedAt: new Date().toISOString(),
         port: server.port,
         url: server.url,
       });
@@ -823,6 +835,7 @@ describe("hangar status / open", () => {
       writeHangarLock(ws.hangarRoot, {
         ...LOCK,
         pid: process.pid,
+        startedAt: new Date().toISOString(),
         port: server.port,
         url: server.url,
       });
@@ -853,6 +866,7 @@ describe("hangar status / open", () => {
       writeHangarLock(ws.hangarRoot, {
         ...LOCK,
         pid: process.pid,
+        startedAt: new Date().toISOString(),
         port: server.port,
         url: server.url,
       });
@@ -1564,6 +1578,7 @@ describe("hangar and the installed service", () => {
     const out = await runHangarCommand([], {
       env: ws.env,
       isPidAlive: () => true,
+      ...BOOTED_BEFORE_LOCK,
       openBrowser: (url) => opened.push(url),
       startServer: () => {
         booted = true;
@@ -1752,4 +1767,191 @@ describe("the service's question at a terminal", () => {
     typed.write("y\n");
     expect(await third).toBe(true);
   });
+});
+
+describe("hangar open: where Home's key goes to mint a sign-in link", () => {
+  // A key-shaped value built from parts: never a real credential.
+  const KEY = ["hk", "_", "w".repeat(40)].join("");
+  const STARTED = "2026-12-01T10:00:00.000Z";
+  const CURRENT = {
+    isPidAlive: () => true,
+    bootTimeMs: () => Date.parse("2026-12-01T09:00:00.000Z"),
+    processStartMs: () => Date.parse("2026-12-01T09:59:59.000Z"),
+  };
+  const MINTED = `/boot/${"ab".repeat(32)}`;
+
+  /** A listener on loopback that counts every request carrying the key: where a fetch
+   *  that ignores the injected one would land. */
+  const recorder = () => {
+    let keyed = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) => {
+        if (req.headers.get("authorization") === `Bearer ${KEY}`) keyed++;
+        return Response.json({ bootPath: MINTED });
+      },
+    });
+    return { port: server.port as number, keyed: () => keyed, stop: () => server.stop(true) };
+  };
+
+  /** The injected fetch: records each request carrying the key, and mints a link. */
+  const injected = () => {
+    const seen: { url: string; method: string }[] = [];
+    const fake = async (input: string | URL | Request, init?: RequestInit) => {
+      if (new Headers(init?.headers).get("authorization") === `Bearer ${KEY}`) {
+        seen.push({ url: String(input), method: String(init?.method) });
+      }
+      return Response.json({ bootPath: MINTED });
+    };
+    return { seen, fetch: fake as unknown as typeof fetch };
+  };
+
+  const homeAt = (url: string, port: number, startedAt = STARTED): Workspace => {
+    const ws = newWorkspace();
+    mkdirSync(ws.hangarRoot, { recursive: true, mode: 0o700 });
+    writeFileSync(join(ws.hangarRoot, "token"), `${KEY}\n`, { mode: 0o600 });
+    writeHangarLock(ws.hangarRoot, { pid: 4242, startedAt, port, url });
+    return ws;
+  };
+
+  test("linux with no home.sock: nothing carries the key, and the bare address opens", async () => {
+    const rec = recorder();
+    try {
+      const ws = homeAt(`http://127.0.0.1:${rec.port}`, rec.port);
+      const wire = injected();
+      const opened: string[] = [];
+      const out = await runHangarCommand(["open"], {
+        env: ws.env,
+        ...CURRENT,
+        platform: "linux",
+        fetch: wire.fetch,
+        openBrowser: (url) => opened.push(url),
+      });
+      expect(out.exitCode).toBe(0);
+      expect(wire.seen).toEqual([]);
+      expect(rec.keyed()).toBe(0);
+      expect(opened).toEqual([`http://127.0.0.1:${rec.port}`]);
+    } finally {
+      rec.stop();
+    }
+  });
+
+  test("win32 with a lock at a LAN address: nothing carries the key", async () => {
+    const rec = recorder();
+    try {
+      const ws = homeAt(`http://192.168.1.20:${rec.port}`, rec.port);
+      const wire = injected();
+      const opened: string[] = [];
+      const out = await runHangarCommand(["open"], {
+        env: ws.env,
+        ...CURRENT,
+        platform: "win32",
+        fetch: wire.fetch,
+        openBrowser: (url) => opened.push(url),
+      });
+      expect(out.exitCode).toBe(0);
+      expect(wire.seen).toEqual([]);
+      expect(rec.keyed()).toBe(0);
+      expect(opened).toEqual([`http://127.0.0.1:${rec.port}`]);
+    } finally {
+      rec.stop();
+    }
+  });
+
+  test("win32 at 127.0.0.1 mints once, and opens the minted link", async () => {
+    const rec = recorder();
+    try {
+      const base = `http://127.0.0.1:${rec.port}`;
+      const ws = homeAt(base, rec.port);
+      const wire = injected();
+      const opened: string[] = [];
+      const out = await runHangarCommand(["open"], {
+        env: ws.env,
+        ...CURRENT,
+        platform: "win32",
+        fetch: wire.fetch,
+        openBrowser: (url) => opened.push(url),
+      });
+      expect(out.exitCode).toBe(0);
+      expect(wire.seen).toEqual([{ url: `${base}/api/boot-ticket`, method: "POST" }]);
+      expect(rec.keyed()).toBe(0);
+      expect(opened).toEqual([`${base}${MINTED}`]);
+    } finally {
+      rec.stop();
+    }
+  });
+
+  test("a lock from before this boot, from a later process, or with no start time is not running", async () => {
+    const rec = recorder();
+    try {
+      const base = `http://127.0.0.1:${rec.port}`;
+      const cases = [
+        { startedAt: STARTED, bootTimeMs: () => Date.parse("2026-12-01T10:00:05.000Z") },
+        { startedAt: STARTED, processStartMs: () => Date.parse("2026-12-01T10:00:02.001Z") },
+        { startedAt: "not a time" },
+      ];
+      for (const c of cases) {
+        const ws = homeAt(base, rec.port, c.startedAt);
+        const wire = injected();
+        const opened: string[] = [];
+        const { startedAt: _, ...probes } = c;
+        const out = await runHangarCommand(["open"], {
+          env: ws.env,
+          ...CURRENT,
+          ...probes,
+          platform: "win32",
+          fetch: wire.fetch,
+          openBrowser: (url) => opened.push(url),
+        });
+        expect(out.exitCode).toBe(1);
+        expect(out.lines[0]).toContain("not running");
+        expect(wire.seen).toEqual([]);
+        expect(opened).toEqual([]);
+      }
+      expect(rec.keyed()).toBe(0);
+    } finally {
+      rec.stop();
+    }
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "a home.sock that is a link to a socket, or a regular file, gets no key",
+    async () => {
+      // A short directory: a unix socket's path is capped near 104 bytes on macOS.
+      const dir = mkdtempSync(join(tmpdir(), "chs-"));
+      TMP_ROOTS.push(dir);
+      let connections = 0;
+      const listener = Bun.listen({
+        unix: join(dir, "real.sock"),
+        socket: {
+          open: (socket) => {
+            connections++;
+            socket.end();
+          },
+          data: () => {},
+        },
+      });
+      try {
+        for (const plant of ["link", "file"] as const) {
+          const ws = homeAt("http://127.0.0.1:4200", 4200);
+          const sock = join(ws.hangarRoot, "home.sock");
+          if (plant === "link") symlinkSync(join(dir, "real.sock"), sock);
+          else writeFileSync(sock, "");
+          const wire = injected();
+          const out = await runHangarCommand(["open"], {
+            env: ws.env,
+            ...CURRENT,
+            fetch: wire.fetch,
+            openBrowser: () => undefined,
+          });
+          expect(`${plant} ${out.exitCode}`).toBe(`${plant} 0`);
+          expect(wire.seen).toEqual([]);
+        }
+        expect(connections).toBe(0);
+      } finally {
+        listener.stop(true);
+      }
+    },
+  );
 });

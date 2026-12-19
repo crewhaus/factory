@@ -433,6 +433,7 @@ export function usageText(): string {
     "  api <operation> [--param k=v]... [--body-file F|-] [--query k=v]... [--server URL] [--json]",
     "                                       call one operation of Home's API by its id",
     "  login --server <url> [--read-only] [--allow-http]   sign in to a Home elsewhere with a code",
+    "  <verb> ... --server <url> [--allow-http] [--idempotency-key K]   run a verb on that Home",
     "  logout [--server <url>]              end that sign-in: the token is revoked and deleted",
     "  commands list --harness <h> [--limit n] [--json] | show <cmd_> [--harness <h>] [--json]",
     "                                       the receipts changes are recorded under",
