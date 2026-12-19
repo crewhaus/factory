@@ -169,6 +169,7 @@ describe("what the package exports", () => {
         "appendTouchedRow",
         "claimedLog",
         "clearWorkspaceBindings",
+        "commandsLedgerOf",
         "createDelegationReader",
         "delegationLogLedger",
         "delegationLogLineOf",

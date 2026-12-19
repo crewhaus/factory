@@ -385,6 +385,7 @@ describe("the server's twins, by import", () => {
       outcome: "maintain-project",
       question: "result",
       answer: "yes",
+      folderName: "steward",
       preset: "prepare",
       draft: "20261201T101112Z-0123abcd",
     };
@@ -451,6 +452,7 @@ describe("the server's twins, by import", () => {
         ...CREATE,
         outcome: "recurring-work",
         answer: "every-weekday",
+        folderName: "my-harness",
         preset: "observe",
         scope: "propose",
         declineReason: "needs-evidence",

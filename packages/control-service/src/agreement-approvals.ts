@@ -76,6 +76,9 @@ export const GRANT_KEPT =
 export const GRANT_NOT_READ =
   "Nothing was decided: the settings cannot be read now. Try again once the folder can be read.";
 
+/** Why a request was superseded when its setup's settings changed before anyone decided. */
+const RE_ASKED = "re-asked";
+
 const changed = (row: AgreementApprovalRow, next: Partial<AgreementApprovalRow>) => ({
   ...row,
   ...next,
@@ -87,9 +90,37 @@ const latest = (harnessDir: string, id: string): AgreementApprovalRow | undefine
 };
 
 /**
+ * Take back every request of one setup that still waits, but for the one with `except`'s
+ * binding: each ends `superseded`, reason `re-asked`. Nothing a person decided is touched.
+ *
+ * First consumers: {@link fileAgreementApproval}, and a generate whose settings need nobody.
+ */
+export async function withdrawAgreementApprovals(
+  harnessDir: string,
+  input: { readonly crs: string; readonly now: number; readonly except?: string },
+): Promise<void> {
+  const read = readAgreementApprovals(harnessDir);
+  if (read.state !== "present") return;
+  for (const row of read.rows) {
+    if (row.state !== "pending" || row.subject.crs !== input.crs) continue;
+    if (row.bindingDigest === input.except) continue;
+    const next = changed(row, {
+      state: "superseded",
+      supersededAt: new Date(input.now).toISOString(),
+      supersededReason: RE_ASKED,
+    });
+    const cas = await casAppend(decisionsLedger(harnessDir), row.id, "pending", next);
+    if (!cas.ok) {
+      throw new Error(`control-service: the earlier request was not taken back: ${cas.reason}`);
+    }
+  }
+}
+
+/**
  * Ask the owner for what a creator chose. The same choices for the same spec are one
  * decision, however often they are sent: an earlier one answers its own id, whatever came
- * of it.
+ * of it, unless it was taken back for other choices since. Other choices for the same setup
+ * take back the request that waits, so an owner is asked for one thing.
  *
  * First consumers: Home's `creation.generate` and `crewhaus create generate`.
  */
@@ -108,8 +139,15 @@ export async function fileAgreementApproval(
   }
   const same =
     read.state === "present"
-      ? read.rows.find((r) => r.bindingDigest === input.bindingDigest)
+      ? read.rows.find(
+          (r) => r.bindingDigest === input.bindingDigest && r.supersededReason !== RE_ASKED,
+        )
       : undefined;
+  await withdrawAgreementApprovals(harnessDir, {
+    crs: input.subject.crs,
+    now: input.now,
+    except: input.bindingDigest,
+  });
   if (same !== undefined) return same.id;
   const id = mintId("dec", { now: input.now });
   const { crs, specRev, rows, rowsDigest } = input.subject;

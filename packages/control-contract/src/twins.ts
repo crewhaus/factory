@@ -189,7 +189,8 @@ export const CLI_VERBS = deepFreeze({
  * `{crs}` is a creation session's id and `{csrc}` one source in its tray. `{outcome}` is what
  * the person wants help with, `{question}` one of its questions and `{answer}` the person's
  * answer to it: one line of their own words, never starting like a flag. `{preset}` is how
- * much the harness does on its own. `{draft}` is a kept spec draft's id.
+ * much the harness does on its own. `{draft}` is a kept spec draft's id. `{folderName}` is the
+ * name of a harness's folder, typed to remove it: one name, never a path.
  *
  * `{revocationTarget}` is what a revocation names: a grant's, an invite's or a token's id, or a
  * member's or service's `prn_` id.
@@ -274,6 +275,8 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{answer}": /^[^\x00-\x1f\x7f-][^\x00-\x1f\x7f]{0,1999}$/,
   "{preset}": new RegExp(`^(?:${AGREEMENT_PRESETS.join("|")})$`),
   "{draft}": SPEC_DRAFT_ID_RE,
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing control characters is the point
+  "{folderName}": /^[^\x00-\x1f\x7f/\\-][^\x00-\x1f\x7f/\\]{0,254}$/,
   "{lane}": LANE_ID_RE,
   "{wiRev}": /^[1-9][0-9]{0,8}$/,
   "{sink}": new RegExp(`^(?:${NOTIFICATION_SINK_NAMES.join("|")})$`),

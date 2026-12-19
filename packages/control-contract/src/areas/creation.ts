@@ -867,7 +867,7 @@ export type CreationSummary = {
   readonly mine: boolean;
   /** The first step that is not done; `null` when none is left here. */
   readonly next: CreationStep | null;
-  /** The harness it made, once it is registered. */
+  /** The harness it made, once it is registered; `null` again once a cleanup removed it. */
   readonly harness: string | null;
 };
 
@@ -992,8 +992,15 @@ export type CreationSessionView = CreationSummary & {
     readonly capUsdMicros: number;
     readonly label: string;
   };
-  /** The harness's folder, for a caller who may see folders on Home's computer. */
+  /**
+   * The harness's folder, or the one it was started in, for a caller who may see folders on
+   * Home's computer.
+   */
   readonly folder: string | null;
+  /** How many of the things it made a cleanup could still remove now. */
+  readonly made: number;
+  /** Whether a cleanup took its harness: the spec file or the registry entry. */
+  readonly removed: boolean;
   /** The decision that asks the owner for what the creator chose. */
   readonly approval: string | null;
   /** Why folders are not shown; `null` when they are. */
@@ -1056,7 +1063,7 @@ export type CreationCleanupRequest = {
   readonly dryRun?: boolean;
   /** The things to remove, by id. Absent: everything the session made. */
   readonly resources?: readonly string[];
-  /** The harness folder's name, typed. */
+  /** The harness folder's name, typed: needed for anything the dry run shows a name on. */
   readonly confirmName?: string;
 };
 
@@ -1065,7 +1072,7 @@ export type CreationResourceView = {
   readonly kind: CreationResourceKind;
   /** What it is, for a person: a path, a name or an id. `null` when it names a hidden folder. */
   readonly label: string | null;
-  /** The name to type before a folder is removed. */
+  /** The name to type before the harness, its folder or a file in it is removed. */
   readonly confirmName?: string;
   /** Why it stays, for something a cleanup did not remove. */
   readonly kept?: string;
@@ -1157,7 +1164,9 @@ const CREATE_TWINS = {
   generate: { argv: ["create", "generate", "{crs}"] },
   resume: { argv: ["create", "resume", "{crs}"] },
   cancel: { argv: ["create", "cancel", "{crs}"] },
-  cleanup: { argv: ["create", "cleanup", "{crs}", "--yes"] },
+  cleanup: {
+    argv: ["create", "cleanup", "{crs}", "--yes", "--confirm-name", "{folderName}"],
+  },
   specRev: { argv: ["spec", "rev", "--harness", "{hrn}"] },
   specDrafts: { argv: ["spec", "drafts", "--harness", "{hrn}"] },
   specDraft: { argv: ["spec", "drafts", "{draft}", "--harness", "{hrn}"] },

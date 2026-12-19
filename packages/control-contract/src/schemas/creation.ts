@@ -483,6 +483,8 @@ export const creationSessionView = z
       .object({ usdMicros: count.nullable(), capUsdMicros: count, label: z.string() })
       .passthrough(),
     folder: z.string().nullable(),
+    made: count,
+    removed: z.boolean(),
     approval: ulidOf("dec").nullable(),
     note: z.string().nullable(),
     needs: z.string().optional(),

@@ -8,29 +8,34 @@
  * first step that is not done, for the caller to retry.
  *
  * Cleanup removes only what the session's resource ledger names, and a file only while its
- * bytes are the ones the session wrote: a file a person has edited stays. A harness folder is
- * removed only when a person types its name, and only once it is empty.
+ * bytes are the ones the session wrote: a file a person has edited stays, and so does the
+ * registry entry of the harness it is the spec of. It takes the files first, then the folder,
+ * then the entry. Anything that is the harness's needs the folder's name typed and, once the
+ * harness was registered, someone who may remove it; and it is never removed while it runs.
+ * The folder goes only when nothing but this setup's own records is left in it.
  */
-import {
-  existsSync,
-  lstatSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  rmdirSync,
-  unlinkSync,
-} from "node:fs";
-import { basename, dirname } from "node:path";
+import { existsSync, rmSync, unlinkSync } from "node:fs";
+import { basename } from "node:path";
 import type { CreationResourceKind } from "@crewhaus/control-contract";
 import { isBelow } from "../contained";
 import { REFLECTION_RELEASED } from "../release";
+import {
+  fileDigest,
+  folderKept,
+  harnessFolders,
+  isRealFolder,
+  isThere,
+  linkBetween,
+  removeEmptyParents,
+  removeHarnessFolder,
+} from "./harness-folder";
 import { unread } from "./sources";
 import {
   type LeaseOptions,
   type ResourceRow,
   SessionError,
   type SessionHead,
-  digestOf,
+  ownsBytes,
   readResources,
   readSession,
   readSources,
@@ -48,18 +53,10 @@ export type Reconciler = {
   readonly observe: (resource: ResourceRow) => Observed | Promise<Observed>;
 };
 
-/** The digest of a plain file's bytes, or `undefined` when it is not one this can read. */
-export function fileDigest(path: string): string | undefined {
-  try {
-    return lstatSync(path).isFile() ? digestOf(readFileSync(path)) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * The default reconcilers: a folder is there or not, and a file is the session's own only
- * while its bytes are the ones the session set out to write. A registry entry needs the
+ * while its bytes are the ones the session set out to write, or the ones it was putting them
+ * in place of. A registry entry needs the
  * registry.
  */
 export function pathReconcilers(): Reconciler[] {
@@ -71,7 +68,7 @@ export function pathReconcilers(): Reconciler[] {
     kind,
     observe: (r) => {
       if (r.path === undefined || !existsSync(r.path)) return "absent";
-      return r.sha256 !== undefined && fileDigest(r.path) === r.sha256 ? "present" : "partial";
+      return ownsBytes(r, fileDigest(r.path)) ? "present" : "partial";
     },
   });
   return [
@@ -156,8 +153,15 @@ export async function resume(
         const reconciler = reconcilers.find((r) => r.kind === resource.kind);
         const seen = reconciler === undefined ? "absent" : await reconciler.observe(resource);
         if (seen === "present") {
-          const { at: _at, ...row } = resource;
-          recordResource(root, crs, { ...row, state: "finished" });
+          const { at: _at, replaces, ...row } = resource;
+          // A stop before the new bytes were written: the file still holds the ones before.
+          const held = replaces !== undefined ? fileDigest(resource.path ?? "") : undefined;
+          const sha256 = held ?? row.sha256;
+          recordResource(root, crs, {
+            ...row,
+            ...(sha256 !== undefined ? { sha256 } : {}),
+            state: "finished",
+          });
           reused.push(resource);
         } else {
           absent.push(resource);
@@ -174,57 +178,175 @@ export type CleanupItem = {
   readonly kind: CreationResourceKind;
   readonly id?: string;
   readonly path?: string;
-  /** A harness folder: the name a person types to remove it. */
+  /** The harness, its folder or a file in it: the folder's name, which a person types. */
   readonly confirmName?: string;
 };
 
-/** What a cleanup would remove: only what the ledger names, newest first. Pure. */
-export function cleanupPlan(root: string, crs: string): readonly CleanupItem[] {
-  return readResources(root, crs)
+type Kept = { readonly item: CleanupItem; readonly why: string };
+
+/** Files first, then the folder they are in, then the registry entry that shows it. */
+const TURN: Partial<Record<CreationResourceKind, number>> = {
+  "harness-dir": 1,
+  "registry-entry": 2,
+};
+
+const HARNESS_FILES: ReadonlySet<CreationResourceKind> = new Set([
+  "spec-file",
+  "eval-file",
+  "knowledge-file",
+]);
+
+/** The harness folder an item is, names or is in; `undefined` for a thing of the session's. */
+function folderOf(item: CleanupItem, folders: readonly string[]): string | undefined {
+  const { kind, path } = item;
+  if (path === undefined) return undefined;
+  if (kind === "harness-dir" || kind === "registry-entry") return path;
+  return HARNESS_FILES.has(kind) ? folders.find((dir) => isBelow(dir, path)) : undefined;
+}
+
+/**
+ * Everything the session made and has not removed, in the order a cleanup takes it. Pure:
+ * some of it may have to stay, and {@link cleanupPlan} says what can go.
+ */
+export function madeItems(root: string, crs: string): readonly CleanupItem[] {
+  const rows = readResources(root, crs);
+  const folders = harnessFolders(rows);
+  return rows
     .filter((r) => r.state !== "removed")
     .reverse()
-    .map((r) => ({
-      kind: r.kind,
-      ...(r.id !== undefined ? { id: r.id } : {}),
-      ...(r.path !== undefined ? { path: r.path } : {}),
-      ...(r.kind === "harness-dir" && r.path !== undefined
-        ? { confirmName: basename(r.path) }
-        : {}),
-    }));
+    .sort((a, b) => (TURN[a.kind] ?? 0) - (TURN[b.kind] ?? 0))
+    .map((r) => {
+      const item = {
+        kind: r.kind,
+        ...(r.id !== undefined ? { id: r.id } : {}),
+        ...(r.path !== undefined ? { path: r.path } : {}),
+      };
+      const folder = folderOf(item, folders);
+      return { ...item, ...(folder !== undefined ? { confirmName: basename(folder) } : {}) };
+    });
 }
+
+const LINKED = "a folder on the way to it is a link";
+const EDITED = "it was edited after the session wrote it";
+
+/** Why one thing stays, once the paths in `gone` are removed; `undefined` when it can go. */
+function keptFor(
+  root: string,
+  crs: string,
+  item: CleanupItem,
+  gone: ReadonlySet<string>,
+): string | undefined {
+  const rows = readResources(root, crs);
+  const { kind, path } = item;
+  switch (kind) {
+    case "connection":
+      return "a connection is removed from its own screen";
+    case "clone":
+      // A clone lives in the session's own work folder; anything else is not removed.
+      return path !== undefined && isBelow(sessionPaths(root, crs).dir, path)
+        ? undefined
+        : "it is not in the session's folder";
+    case "upload":
+    case "spec-file":
+    case "eval-file":
+    case "knowledge-file": {
+      if (path === undefined) return "it is not in the session's folder";
+      const top =
+        kind === "upload" ? sessionPaths(root, crs).dir : folderOf(item, harnessFolders(rows));
+      if (top === undefined) return "it is not in the session's folder";
+      if (kind !== "upload" && isThere(top) && !isRealFolder(top)) return LINKED;
+      if (linkBetween(top, path)) return LINKED;
+      if (!isThere(path)) return undefined;
+      const row = rows.find((r) => r.kind === kind && r.path === path);
+      return ownsBytes(row, fileDigest(path)) ? undefined : EDITED;
+    }
+    case "harness-dir":
+      if (path === undefined || !isThere(path)) return undefined;
+      return isRealFolder(path) ? folderKept(path, crs, rows, gone) : LINKED;
+    case "registry-entry": {
+      const spec = rows.find(
+        (r) => r.kind === "spec-file" && r.state !== "removed" && r.path !== undefined,
+      );
+      const at = spec?.path;
+      if (at === undefined || path === undefined || !isBelow(path, at)) return undefined;
+      if (gone.has(at) || !isThere(at)) return undefined;
+      return ownsBytes(spec, fileDigest(at))
+        ? "its spec is still there"
+        : "its spec was changed and kept";
+    }
+  }
+}
+
+/** What would go, in order, and what would stay and why, with only `items` asked for. Pure. */
+function judged(
+  root: string,
+  crs: string,
+  items: readonly CleanupItem[],
+): { readonly go: readonly CleanupItem[]; readonly kept: readonly Kept[] } {
+  const gone = new Set<string>();
+  const go: CleanupItem[] = [];
+  const kept: Kept[] = [];
+  for (const item of items) {
+    const why = keptFor(root, crs, item, gone);
+    if (why !== undefined) {
+      kept.push({ item, why });
+      continue;
+    }
+    if (item.path !== undefined && item.kind !== "registry-entry") gone.add(item.path);
+    go.push(item);
+  }
+  return { go, kept };
+}
+
+/** What a cleanup would remove now: only what the ledger names and can go, in order. Pure. */
+export function cleanupPlan(root: string, crs: string): readonly CleanupItem[] {
+  return judged(root, crs, madeItems(root, crs)).go;
+}
+
+/** Whether a cleanup took the harness: its spec or its registry entry. Pure. */
+export function harnessRemoved(root: string, crs: string): boolean {
+  return readResources(root, crs).some(
+    (r) => (r.kind === "spec-file" || r.kind === "registry-entry") && r.state === "removed",
+  );
+}
+
+/** What the head that asks knows of the harness a cleanup would remove. */
+export type HarnessChecks = {
+  /** Whether the folder's harness is in the registry now. */
+  readonly registered: (dir: string) => boolean;
+  /** Whether the caller may remove that harness: what removing it from Home asks for. */
+  readonly mayRemove: (harness: {
+    readonly dir: string;
+    readonly id: string | null;
+  }) => boolean | Promise<boolean>;
+  readonly running: (dir: string) => boolean | Promise<boolean>;
+};
 
 export type CleanupOptions = {
   /** `true` removes; anything else answers what would be removed. */
   readonly confirm?: boolean;
-  /** A harness folder's name, typed: the folder is removed only when it matches. */
+  /** The harness folder's name, typed: what is the harness's goes only when it matches. */
   readonly confirmName?: string;
   /** Removes a registry entry by its harness folder or id. */
   readonly unregister?: (key: string) => void | Promise<void>;
+  /** Without it, nothing of a harness that was ever registered is removed. */
+  readonly harness?: HarnessChecks;
 };
 
 export type CleanupAnswer = {
   readonly dryRun: boolean;
   readonly removed: readonly CleanupItem[];
-  readonly kept: readonly { readonly item: CleanupItem; readonly why: string }[];
+  readonly kept: readonly Kept[];
 };
 
-/** Remove the empty folders between a removed file and the harness folder, never the folder itself. */
-function removeEmptyParents(path: string, harnessDirs: readonly string[]): void {
-  const top = harnessDirs.find((dir) => isBelow(dir, path));
-  if (top === undefined) return;
-  for (let dir = dirname(path); isBelow(top, dir); dir = dirname(dir)) {
-    try {
-      rmdirSync(dir);
-    } catch {
-      return;
-    }
-  }
-}
+/** Who may remove a harness this session made, in the words both heads answer. */
+export const ONLY_OWNER_REMOVES = "Only this harness's owner can remove it.";
 
 /**
  * Remove what `plan` lists. A dry run unless `confirm` is `true`. A file goes only while its
- * bytes are the ones the session wrote. A harness folder needs its name typed, and is removed
- * only once it is empty: what the session did not make stays.
+ * bytes are the ones the session wrote, the folder only when nothing but this setup's own
+ * records is left in it, and the registry entry only once the spec is gone. A plan that
+ * leaves out nothing that can go is answered with everything that stays, too.
  */
 export async function cleanup(
   root: string,
@@ -237,103 +359,113 @@ export async function cleanup(
   );
 }
 
+/** Refuse a cleanup of the harness that this caller, this moment or this name does not allow. */
+async function checkHarness(
+  root: string,
+  crs: string,
+  asked: readonly CleanupItem[],
+  named: readonly CleanupItem[],
+  opts: CleanupOptions,
+): Promise<void> {
+  const rows = readResources(root, crs);
+  const folders = harnessFolders(rows);
+  const touched = new Set(
+    asked.map((item) => folderOf(item, folders)).filter((dir) => dir !== undefined),
+  );
+  const { harness } = readSession(root, crs).head;
+  for (const dir of touched) {
+    const id = harness?.dir === dir ? harness.id : null;
+    const registered =
+      id !== null ||
+      rows.some((r) => r.kind === "registry-entry" && r.path === dir && r.state !== "created") ||
+      (opts.harness?.registered(dir) ?? rows.some((r) => r.kind === "registry-entry"));
+    if (registered && (await opts.harness?.mayRemove({ dir, id })) !== true) {
+      throw new SessionError("forbidden", ONLY_OWNER_REMOVES);
+    }
+  }
+  const unnamed = named.find(
+    (item) => item.confirmName !== undefined && item.confirmName !== opts.confirmName,
+  );
+  if (unnamed !== undefined) {
+    throw new SessionError(
+      "invalid",
+      `Type the folder's name (${unnamed.confirmName}) to remove it.`,
+    );
+  }
+  for (const dir of touched) {
+    if (existsSync(dir) && (await opts.harness?.running(dir)) === true) {
+      throw new SessionError("conflict", "It is running. Stop it first.");
+    }
+  }
+}
+
 async function cleanupUnderLease(
   root: string,
   crs: string,
   plan: readonly CleanupItem[],
   opts: CleanupOptions,
 ): Promise<CleanupAnswer> {
-  const rows = readResources(root, crs);
-  const harnessDirs = [
-    ...rows.filter((r) => r.kind === "harness-dir").map((r) => r.path as string),
-    ...rows.filter((r) => r.kind === "spec-file").map((r) => dirname(r.path as string)),
-  ];
-  const ledgered = cleanupPlan(root, crs);
-  const known = (item: CleanupItem) =>
-    ledgered.some((l) => l.kind === item.kind && l.id === item.id && l.path === item.path);
-  const unknown = plan.find((item) => !known(item));
-  if (unknown !== undefined) {
+  const made = madeItems(root, crs);
+  const asks = (item: CleanupItem) =>
+    plan.some((p) => p.kind === item.kind && p.id === item.id && p.path === item.path);
+  if (plan.length > made.filter(asks).length) {
     throw new SessionError("invalid", "A cleanup removes only what the session made.");
   }
-  // A dry run removes nothing, so it lists a folder before anyone types its name.
-  if (opts.confirm !== true) return { dryRun: true, removed: [...plan], kept: [] };
-  const folder = plan.find((item) => item.kind === "harness-dir");
-  if (folder !== undefined && opts.confirmName !== folder.confirmName) {
-    throw new SessionError(
-      "invalid",
-      `Type the folder's name (${folder.confirmName}) to remove it.`,
-    );
-  }
+  const whole = judged(root, crs, made).go.every(asks);
+  const items = whole ? made : made.filter(asks);
+  const { go, kept: stays } = judged(root, crs, items);
+  // A dry run removes nothing, so it lists the harness before anyone types its name.
+  if (opts.confirm !== true) return { dryRun: true, removed: go, kept: stays };
+  // Asked for by itself, a thing needs its name even when it would have to stay.
+  await checkHarness(root, crs, items, whole ? go : items, opts);
   const removed: CleanupItem[] = [];
-  const kept: { item: CleanupItem; why: string }[] = [];
-  const sessionFolder = sessionPaths(root, crs).dir;
-  for (const item of plan) {
-    const mark = () => {
+  const kept: Kept[] = [];
+  for (const item of items) {
+    try {
+      // Looked at again here: what came before it in this cleanup is gone by now.
+      const why = keptFor(root, crs, item, new Set()) ?? (await remove(root, crs, item, opts));
+      if (why !== undefined) {
+        kept.push({ item, why });
+        continue;
+      }
       recordResource(root, crs, {
         kind: item.kind,
         ...(item.id !== undefined ? { id: item.id } : { path: item.path as string }),
         state: "removed",
       });
       removed.push(item);
-    };
-    try {
-      switch (item.kind) {
-        case "registry-entry": {
-          if (opts.unregister === undefined) {
-            kept.push({ item, why: "the registry is not reachable here" });
-            break;
-          }
-          await opts.unregister((item.path ?? item.id) as string);
-          mark();
-          break;
-        }
-        case "spec-file":
-        case "eval-file":
-        case "knowledge-file":
-        case "upload": {
-          const path = item.path as string;
-          if (existsSync(path)) {
-            const wrote = rows.find((r) => r.kind === item.kind && r.path === path)?.sha256;
-            if (wrote === undefined || fileDigest(path) !== wrote) {
-              kept.push({ item, why: "it was edited after the session wrote it" });
-              break;
-            }
-            unlinkSync(path);
-            if (item.kind !== "upload") removeEmptyParents(path, harnessDirs);
-          }
-          mark();
-          break;
-        }
-        case "clone": {
-          // A clone lives in the session's own work folder; anything else is not removed.
-          if (item.path === undefined || !isBelow(sessionFolder, item.path)) {
-            kept.push({ item, why: "it is not in the session's folder" });
-            break;
-          }
-          rmSync(item.path, { recursive: true, force: true });
-          mark();
-          break;
-        }
-        case "harness-dir": {
-          if (item.path === undefined || !existsSync(item.path)) {
-            mark();
-            break;
-          }
-          if (readdirSync(item.path).length > 0) {
-            kept.push({ item, why: "it holds files this session did not make" });
-            break;
-          }
-          rmdirSync(item.path);
-          mark();
-          break;
-        }
-        case "connection":
-          kept.push({ item, why: "a connection is removed from its own screen" });
-          break;
-      }
     } catch {
       kept.push({ item, why: "it could not be removed" });
     }
   }
   return { dryRun: false, removed, kept };
+}
+
+/** Remove one thing that can go. Answers why it stayed after all, or `undefined`. */
+async function remove(
+  root: string,
+  crs: string,
+  item: CleanupItem,
+  opts: CleanupOptions,
+): Promise<string | undefined> {
+  const path = item.path as string;
+  switch (item.kind) {
+    case "registry-entry":
+      if (opts.unregister === undefined) return "the registry is not reachable here";
+      await opts.unregister(item.path ?? (item.id as string));
+      return undefined;
+    case "clone":
+      rmSync(path, { recursive: true, force: true });
+      return undefined;
+    case "harness-dir":
+      return isThere(path) ? removeHarnessFolder(path, crs, readResources(root, crs)) : undefined;
+    case "connection":
+      return undefined;
+    default: {
+      if (isThere(path)) unlinkSync(path);
+      const top = folderOf(item, harnessFolders(readResources(root, crs)));
+      if (top !== undefined) removeEmptyParents(top, path);
+      return undefined;
+    }
+  }
 }

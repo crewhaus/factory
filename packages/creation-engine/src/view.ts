@@ -32,7 +32,8 @@ import { type GenerationPlan, type PlanProblem, planOrProblem, unanswered } from
 import { COST_UNKNOWN } from "./reflect";
 import { REFLECTION_RELEASED } from "./release";
 import { readAgreement, readAnswers, readIntent } from "./session/drafts";
-import { type CleanupItem, nextStep } from "./session/resume";
+import { startedFolder } from "./session/harness-folder";
+import { type CleanupItem, cleanupPlan, harnessRemoved, nextStep } from "./session/resume";
 import { understanding } from "./session/steps";
 import {
   SessionError,
@@ -93,7 +94,7 @@ export function sessionSummary(
     createdAt: head.createdAt,
     mine: startedBy(head, viewer),
     next: nextStep(root, head.crs, head),
-    harness: head.harness?.id ?? null,
+    harness: harnessRemoved(root, head.crs) ? null : (head.harness?.id ?? null),
   };
 }
 
@@ -301,6 +302,11 @@ export function costLabel(usdMicros: number | null): string {
   return usdMicros === null ? COST_UNKNOWN : `$${(usdMicros / 1_000_000).toFixed(2)}`;
 }
 
+/** The folder the harness is in, or the one it was started in; `null` once it is gone. */
+function folderOf(root: string, head: SessionHead, removed: boolean): string | null {
+  return startedFolder(root, head.crs) ?? (removed ? null : (head.harness?.dir ?? null));
+}
+
 /** One session, whole, as its owner reads it. The caller checked {@link maySeeSession}. */
 export function sessionView(
   root: string,
@@ -333,6 +339,7 @@ export function sessionView(
   // Once the harness is made there is nothing left here to put right.
   const problem =
     planned !== undefined && "problem" in planned && head.state === "open" ? planned.problem : null;
+  const removed = harnessRemoved(root, crs);
   return {
     ...sessionSummary(root, head, viewer),
     rev: head.rev,
@@ -365,7 +372,9 @@ export function sessionView(
       capUsdMicros: head.cost.capUsdMicros,
       label: costLabel(head.cost.usdMicros),
     },
-    folder: viewer.managesRegistry ? (head.harness?.dir ?? null) : null,
+    folder: viewer.managesRegistry ? folderOf(root, head, removed) : null,
+    made: cleanupPlan(root, crs).length,
+    removed,
     approval: head.approval ?? null,
     note: viewer.managesRegistry ? null : (opts.hidden?.note ?? null),
     ...(!viewer.managesRegistry && opts.hidden !== undefined ? { needs: opts.hidden.needs } : {}),

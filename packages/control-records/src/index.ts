@@ -10,6 +10,7 @@ export {
   type RecordSource,
   type RecordsAt,
   attentionActionsLedger,
+  commandsLedgerOf,
   controlPaths,
   harnessLedger,
   runsLedger,

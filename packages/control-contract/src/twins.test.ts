@@ -89,6 +89,7 @@ const CREATION = {
   outcome: "maintain-project",
   question: "cadence",
   answer: "weekly",
+  folderName: "steward",
   preset: "prepare",
   draft: "20261218T000000Z-0a1b2c3d",
 };
@@ -348,6 +349,7 @@ test("the placeholders, pinned, with empty flags", () => {
     "{answer}",
     "{preset}",
     "{draft}",
+    "{folderName}",
     "{lane}",
     "{wiRev}",
     "{sink}",
@@ -369,6 +371,10 @@ test("the creation placeholders take an id, a closed name or one line of answer,
   expect(refused("{answer}", ["weekly", "acme/widgets", "$50", "Keep it fresh."])).toHaveLength(4);
   expect(refused("{preset}", ["", "mature", "autonomous"])).toEqual([]);
   expect(refused("{draft}", ["", "../x", "d_1"])).toEqual([]);
+  expect(refused("{folderName}", ["", "--yes", "a/b", "a\\b", "a\nb", "x".repeat(256)])).toEqual(
+    [],
+  );
+  expect(refused("{folderName}", ["steward", "My harness", ".notes"])).toHaveLength(3);
 });
 
 test("{lane} is the one lane grammar: it agrees with isLaneId", () => {

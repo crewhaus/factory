@@ -6,6 +6,7 @@
  */
 export * from "./connections";
 export * from "./drafts";
+export * from "./harness-folder";
 export { htmlText, scanHtml } from "./html-text";
 export * from "./init";
 export * from "./jobs";

@@ -38,6 +38,7 @@ export const CREATE_COPY = Object.freeze({
   next: "Build and rehearse arrive with the next update. Finish now with the CLI:",
   compile: "crewhaus compile crewhaus.yaml -o dist",
   cancelled: "This setup was cancelled.",
+  removed: "This harness was removed.",
   busy: (what) => `Working: ${what}`,
   unreadable: "Not done: ",
 });
@@ -265,8 +266,17 @@ export function budgetOf(text) {
 /** What the summary says about a harness's state. Pure. */
 export function summaryModel(session) {
   const made = typeof session?.harness === "string" ? session.harness : null;
+  // One that was being set up when its files were removed can still be made again.
+  const removed = session?.removed === true && session.state !== "open";
   return {
-    state: session?.state === "cancelled" ? "cancelled" : made === null ? "ready" : "made",
+    state:
+      session?.state === "cancelled"
+        ? "cancelled"
+        : removed
+          ? "removed"
+          : made === null
+            ? "ready"
+            : "made",
     harness: made,
     folder: typeof session?.folder === "string" ? session.folder : null,
     waiting: typeof session?.approval === "string",
@@ -1027,25 +1037,32 @@ export async function renderCreate(root, ctx) {
     clear(slot);
     if (plan === null) return;
     const made = list(plan.removed);
+    const keptRows = (items) =>
+      el(
+        "ul",
+        {},
+        list(items).map((item) => el("li", {}, [...madeRow(item), `: ${String(item.kept ?? "")}`])),
+      );
     if (made.length === 0) {
       slot.appendChild(el("p", { text: "There is nothing left to remove." }));
+      if (list(plan.kept).length > 0) slot.appendChild(keptRows(plan.kept));
       return;
     }
-    const folder = made.find((item) => typeof item.confirmName === "string");
+    const named = made.find((item) => typeof item.confirmName === "string");
     const typed =
-      folder === undefined
+      named === undefined
         ? null
         : field(
-            `Type ${folder.confirmName} to remove its folder too`,
+            `Type ${named.confirmName} to remove it`,
             el("input", { class: "input", type: "text", autocomplete: "off" }),
-            "Leave it empty to keep the folder.",
+            "That is the name of the harness's folder.",
           );
     const run = async () => {
       const name = typed?.input.value.trim() ?? "";
-      if (name !== "" && name !== folder.confirmName) {
+      if (typed !== null && name !== named.confirmName) {
         return typed.fail("That is not the folder's name.");
       }
-      const ids = made.filter((m) => m !== folder || name !== "").map((m) => m.id);
+      const ids = made.map((m) => m.id);
       const answer = await act("creation.cleanup", {
         params: params(),
         body: { dryRun: false, resources: ids, ...(name !== "" ? { confirmName: name } : {}) },
@@ -1055,13 +1072,7 @@ export async function renderCreate(root, ctx) {
       clear(slot);
       const line = kept.length === 0 ? "Removed." : "Removed, except for:";
       slot.appendChild(el("p", { tabindex: "-1", text: line }));
-      slot.appendChild(
-        el(
-          "ul",
-          {},
-          kept.map((item) => el("li", {}, [...madeRow(item), `: ${String(item.kept ?? "")}`])),
-        ),
-      );
+      slot.appendChild(keptRows(kept));
       slot.firstChild.focus();
       announce(line);
     };
@@ -1075,6 +1086,7 @@ export async function renderCreate(root, ctx) {
       ),
       typed?.node ?? null,
       el("p", { class: "muted", text: "Files you changed or added are kept." }),
+      list(plan.kept).length === 0 ? null : keptRows(plan.kept),
       el("button", { class: "btn btn-danger", type: "button", text: "Remove these", onClick: run }),
     ]) {
       if (node !== null) slot.appendChild(node);
@@ -1086,8 +1098,8 @@ export async function renderCreate(root, ctx) {
     const model = summaryModel(session);
     const slot = el("div");
     const undoIt = button("Remove what it made…", undo(slot));
-    if (model.state === "cancelled") {
-      draw("summary", CREATE_COPY.cancelled, [undoIt, slot], moved);
+    if (model.state === "cancelled" || model.state === "removed") {
+      draw("summary", CREATE_COPY[model.state], [undoIt, slot], moved);
       return;
     }
     if (model.state === "made") {

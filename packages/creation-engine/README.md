@@ -14,6 +14,11 @@ One way to create a harness. `crewhaus init`, `crewhaus create` and Home all cre
 Settings come only from choices a person made. Reflection writes claims and questions, never settings. What a person
 writes is classified as operator text, and fetched pages and uploads as source material, before any model sees them.
 
+A file is a session's own while it holds the bytes the session recorded. An interrupted generate replaces its own files
+when the answers change, and stops at one a person edited. Cleanup removes only the session's own files, then the folder
+when nothing but that setup's records is left in it, then the registry entry. Once a harness is registered, only someone
+who may remove it can clean it up, with the folder's name typed, and never while it runs.
+
 Nothing here is imported by an emitter or by a compiled harness bundle.
 
 Module brief: [`module-briefs/337-creation-engine.md`](https://github.com/crewhaus/docs/blob/main/module-briefs/337-creation-engine.md).

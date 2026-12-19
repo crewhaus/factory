@@ -14,17 +14,19 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
+import { type LocalIdentity, ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import { readAgreementApprovals } from "@crewhaus/control-records";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
-import { OUTCOMES } from "@crewhaus/creation-engine";
+import { OUTCOMES, generateHarness } from "@crewhaus/creation-engine";
 import { sessionPaths } from "@crewhaus/creation-engine/session";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { createProcessOps, writeRunfile } from "@crewhaus/harness-supervisor";
 import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { AGENT_TOOL_ENV, runApprovalsCommand } from "./approvals-cmd";
@@ -53,13 +55,13 @@ function world() {
     HOME: hangarRoot,
   };
   // A new control service for every command, as a new terminal has.
-  const control = (): ControlService =>
+  const control = (identity: LocalIdentity = IDENTITY): ControlService =>
     wireControl(
       {
         hangarRoot,
         supervisorFor: () => undefined,
         drainRequest: () => async () => undefined,
-        identity: IDENTITY,
+        identity,
         probe: { isAlive: () => true, startTimeMs: () => Date.now() - 1000 },
       },
       { mode: "direct", areas: AREA_RUNTIMES },
@@ -71,6 +73,24 @@ function world() {
     receipts: () => control().commands.list("workspace", { limit: 100 }).items,
     create: (argv: readonly string[], extra: Record<string, string> = {}) =>
       runCreateCommand(argv, { env: { ...env, ...extra }, cwd: work, control, identity: IDENTITY }),
+    /** The same command typed by someone else, or in another folder. */
+    as: (
+      argv: readonly string[],
+      { identity = IDENTITY, cwd = work }: { identity?: LocalIdentity; cwd?: string },
+    ) => runCreateCommand(argv, { env, cwd, control: () => control(identity), identity }),
+    /** Generate in `dir` until the named moment, where the process stops. */
+    stopAt: async (crs: string, moment: string, dir: string) => {
+      const run = generateHarness(join(hangarRoot, "creation"), crs, {
+        dir,
+        owner: true,
+        registry: openHangarRegistry({ env }),
+        check: () => [],
+        afterResource: (kind) => {
+          if (kind === moment) throw new Error("crashed");
+        },
+      });
+      await expect(run).rejects.toThrow("crashed");
+    },
   };
 }
 
@@ -343,6 +363,143 @@ describe("crewhaus create", () => {
     expect(cleaned.exitCode).toBe(0);
     expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(false);
     expect(readFileSync(join(dir, "mine.txt"), "utf8")).toBe("mine");
+  }, 60_000);
+
+  test("a setup goes on in the folder it started in, from wherever it is run", async () => {
+    const w = world();
+    const crs = await ready(w);
+    const dir = join(w.work, "chosen");
+    await w.stopAt(crs, "spec-file:finished", dir);
+    const shown = async () => (await w.create(["show", crs])).lines;
+    expect(await shown()).toContain(`  Folder: ${dir}`);
+    const other = await w.create(["generate", crs, "--dir", "elsewhere"]);
+    expect([other.exitCode, other.lines]).toEqual([
+      EXIT_FOR_ERROR.conflict,
+      [
+        `create generate: This setup already started in ${dir}. Leave the folder out to go on there.`,
+      ],
+    ]);
+    const elsewhere = tmp("create-cmd-elsewhere-");
+    expect(await w.as(["generate", crs], { cwd: elsewhere })).toMatchObject({ exitCode: 0 });
+    expect([readdirSync(elsewhere), readdirSync(w.work)]).toEqual([[], ["chosen"]]);
+    expect(await shown()).toContain(`  Folder: ${dir}`);
+    expect(
+      openHangarRegistry({ env: w.env })
+        .list()
+        .map((e) => e.dir),
+    ).toEqual([dir]);
+  }, 60_000);
+
+  test("a file changed since a stop is kept, and what to do next is said once", async () => {
+    const w = world();
+    const crs = await ready(w);
+    const dir = join(w.work, "helper");
+    await w.stopAt(crs, "registry-entry:created", dir);
+    writeFileSync(join(dir, "eval", "graders.yaml"), "# mine\n");
+    const got = await w.create(["generate", crs]);
+    expect([got.exitCode, got.lines]).toEqual([
+      EXIT_FOR_ERROR.conflict,
+      [
+        `create generate: eval/graders.yaml was changed after this setup wrote it. Keep your change and remove the rest with crewhaus create cleanup ${crs}, then start again.`,
+      ],
+    ]);
+    const cleaned = await w.create(["cleanup", crs, "--yes", "--confirm-name", "helper"]);
+    expect(cleaned.exitCode).toBe(0);
+    expect(readFileSync(join(dir, "eval", "graders.yaml"), "utf8")).toBe("# mine\n");
+    expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(false);
+  }, 60_000);
+
+  const filesIn = (dir: string) =>
+    (readdirSync(dir, { recursive: true }) as string[])
+      .filter((path) => statSync(join(dir, path)).isFile())
+      .sort();
+
+  test("only a harness's owner cleans one up, by name, not while it runs, and then it goes whole", async () => {
+    const w = world();
+    const owner = { username: "ana", hostname: "laptop" } as const;
+    const set = await ensureAccessSetUp(w.hangarRoot, { localActor: localActorOf(owner) });
+    if (!set.ok) throw new Error(set.reason);
+    const crs = crsOf((await w.create(["start", "--outcome", "maintain-project"])).lines);
+    for (const [question, answer] of Object.entries({
+      name: "steward",
+      purpose: "Keep the dependencies fresh.",
+      repo: "acme/widgets",
+      checks: "bun test",
+    })) {
+      await w.create(["answer", crs, question, answer]);
+    }
+    expect((await w.create(["generate", crs])).exitCode).toBe(0);
+    const dir = join(w.work, "steward");
+    const asked = readAgreementApprovals(dir);
+    expect(asked.state === "present" && asked.rows.map((r) => r.state)).toEqual(["pending"]);
+    const files = filesIn(dir);
+    const clean = ["cleanup", crs, "--yes", "--confirm-name", "steward"];
+    const refused = await w.create(clean);
+    expect([refused.exitCode, refused.lines]).toEqual([
+      EXIT_FOR_ERROR.forbidden,
+      ["create cleanup: Only this harness's owner can remove it."],
+    ]);
+    const unnamed = await w.as(clean.slice(0, 3), { identity: owner });
+    expect(unnamed.lines).toEqual([
+      "create cleanup: Type the folder's name (steward) to remove it.",
+    ]);
+    writeRunfile(dir, {
+      v: 1,
+      pid: process.pid,
+      pidStartTimeMs: createProcessOps().startTimeMs(process.pid) ?? Date.now(),
+      argvFingerprint: "held",
+      controlPort: 41_802,
+      entry: "daemon.ts",
+      bundleDir: join(dir, "dist"),
+      runId: "run_00000000000000a1",
+      startedAt: new Date().toISOString(),
+      managerVersion: "0.0.0",
+    });
+    const running = await w.as(clean, { identity: owner });
+    expect([running.exitCode, running.lines]).toEqual([
+      EXIT_FOR_ERROR.conflict,
+      ["create cleanup: It is running. Stop it first."],
+    ]);
+    rmSync(join(dir, ".crewhaus", "run", "daemon.json"));
+    expect(filesIn(dir)).toEqual(files);
+
+    const done = await w.as(clean, { identity: owner });
+    expect(done).toMatchObject({ exitCode: 0 });
+    expect(done.lines.join("\n")).not.toContain("kept:");
+    expect([existsSync(dir), openHangarRegistry({ env: w.env }).list()]).toEqual([false, []]);
+    const shown = (await w.create(["show", crs])).lines;
+    expect(shown).toContain("  This harness was removed.");
+    expect(shown.join("\n")).not.toContain("Folder:");
+    const again = JSON.parse((await w.create(["show", crs, "--json"])).lines.join("\n"));
+    expect(again.session).toMatchObject({ harness: null, made: 0, removed: true });
+  }, 60_000);
+
+  test("a harness nobody used goes whole; one with a file or a history keeps its folder and says why", async () => {
+    for (const [plant, why] of [
+      [undefined, undefined],
+      ["notes.txt", "it holds files this setup did not make"],
+      [".crewhaus/sessions/one.jsonl", "it holds this harness's history"],
+    ] as const) {
+      const w = world();
+      const crs = await ready(w);
+      await w.create(["generate", crs]);
+      const dir = join(w.work, "note-helper");
+      if (plant !== undefined) {
+        mkdirSync(join(dir, plant, ".."), { recursive: true });
+        writeFileSync(join(dir, plant), "{}\n");
+      }
+      const plan = (await w.create(["cleanup", crs])).lines.join("\n");
+      expect(plan.includes("This would stay:")).toBe(why !== undefined);
+      if (why !== undefined) expect(plan).toContain(`${dir}  kept: ${why}`);
+      const done = await w.create(["cleanup", crs, "--yes", "--confirm-name", "note-helper"]);
+      expect(done.exitCode).toBe(0);
+      expect(existsSync(dir)).toBe(why !== undefined);
+      if (plant !== undefined) expect(existsSync(join(dir, plant))).toBe(true);
+      else {
+        const next = await ready(w);
+        expect((await w.create(["generate", next])).exitCode).toBe(0);
+      }
+    }
   }, 60_000);
 
   test("a folder, a link and a file are told apart, and their names print escaped", async () => {

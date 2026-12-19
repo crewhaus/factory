@@ -60,6 +60,8 @@ const session = (over: Record<string, unknown> = {}) => ({
   state: "open",
   harness: null,
   folder: null,
+  made: 0,
+  removed: false,
   approval: null,
   steps: [{ step: "discover", state: "pending" }],
   sources: [],
@@ -238,6 +240,10 @@ describe("what it says", () => {
     });
     expect(summaryModel(made)).toMatchObject({ state: "made", waiting: true });
     expect(summaryModel({ ...made, state: "cancelled" }).state).toBe("cancelled");
+    const gone = { harness: null, removed: true };
+    expect(summaryModel({ ...made, ...gone }).state).toBe("removed");
+    // One cleaned up before it was finished can still be made.
+    expect(summaryModel({ ...made, ...gone, state: "open" }).state).toBe("ready");
   });
 });
 

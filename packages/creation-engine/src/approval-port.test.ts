@@ -10,6 +10,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,8 +19,17 @@ import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { type ApprovalRef, approvalSettings } from "./approval";
 import { agreementCommitPort } from "./approval-port";
 import { type GenerateIssue, generateHarness } from "./generation";
+import { cleanupPlan } from "./session/resume";
 import { answerQuestion } from "./session/steps";
-import { openSession, sessionPaths, writeApprovalSnapshot } from "./session/store";
+import {
+  digestOf,
+  moveSession,
+  openSession,
+  readResources,
+  sessionPaths,
+  underLease,
+  writeApprovalSnapshot,
+} from "./session/store";
 
 const ROOTS: string[] = [];
 const temp = (name: string): string => {
@@ -150,6 +160,53 @@ describe("what an approval writes", () => {
     },
     20_000,
   );
+});
+
+describe("whose file the spec is after a grant", () => {
+  const ownRow = (h: Awaited<ReturnType<typeof asked>>) =>
+    readResources(h.root, h.crs).find((r) => r.kind === "spec-file");
+  const specGoes = (h: Awaited<ReturnType<typeof asked>>) =>
+    cleanupPlan(h.root, h.crs).some((item) => item.kind === "spec-file");
+
+  test("the setup's own, however far the commit got before it stopped", async () => {
+    for (const seam of ["afterRecord", "afterCommit"] as const) {
+      const h = await asked(`owned-${seam}`);
+      const before = h.text();
+      const stopped = agreementCommitPort({
+        hangarRoot: h.hangarRoot,
+        writer: "home.creation",
+        check: () => [],
+        [seam]: () => {
+          throw new Error("crashed");
+        },
+      });
+      await stopped.commit(h.dir, h.row).catch(() => undefined);
+      expect(h.text() === before).toBe(seam === "afterRecord");
+      expect([ownRow(h)?.state, specGoes(h)]).toEqual(["created", true]);
+      // A link to the folder is the same folder.
+      const alias = join(temp(`${seam}-alias`), "steward");
+      symlinkSync(h.dir, alias);
+      expect(await portOf(h.hangarRoot).commit(alias, h.row)).toEqual({ state: "applied" });
+      expect(h.text()).not.toBe(before);
+      expect(ownRow(h)).toMatchObject({ state: "finished", sha256: digestOf(h.text()) });
+      expect(specGoes(h)).toBe(true);
+      writeFileSync(h.spec, `${h.text()}# a person's own note\n`);
+      expect(specGoes(h)).toBe(false);
+    }
+  }, 20_000);
+
+  test("a setup that is busy keeps the approval for the next try, and a cancelled one still takes it", async () => {
+    const h = await asked("busy");
+    const before = h.text();
+    const port = portOf(h.hangarRoot);
+    await underLease(h.root, h.crs, { what: "cleaning up", state: "any" }, async () => {
+      expect(await port.commit(h.dir, h.row)).toMatchObject({ state: "unwritable" });
+    });
+    expect(h.text()).toBe(before);
+    moveSession(h.root, h.crs, "cancelled");
+    expect(await port.commit(h.dir, h.row)).toEqual({ state: "applied" });
+    expect(ownRow(h)).toMatchObject({ state: "finished", sha256: digestOf(h.text()) });
+  }, 20_000);
 });
 
 describe("what an owner is asked to approve", () => {

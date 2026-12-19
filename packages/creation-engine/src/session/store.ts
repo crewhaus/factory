@@ -135,8 +135,22 @@ export type ResourceRow = {
   readonly id?: string;
   readonly path?: string;
   readonly sha256?: string;
+  /**
+   * The digest of the session's own earlier bytes that this row's are put in place of. The
+   * row is written before the file is, so until it is recorded finished the file may hold
+   * either one, and either one is the session's.
+   */
+  readonly replaces?: string;
   readonly state: ResourceState;
 };
+
+/** Whether a file with these bytes is the one this row says the session wrote. */
+export function ownsBytes(
+  row: Pick<ResourceRow, "sha256" | "replaces"> | undefined,
+  sha256: string | undefined,
+): boolean {
+  return sha256 !== undefined && (row?.sha256 === sha256 || row?.replaces === sha256);
+}
 
 /** The sha256 a resource row records for a file's bytes. */
 export function digestOf(bytes: string | Uint8Array): string {
@@ -163,6 +177,7 @@ export class SessionError extends Error {
     | "illegal"
     | "busy"
     | "unavailable"
+    | "forbidden"
     | "too_large";
   constructor(code: SessionError["code"], message: string) {
     super(message);
@@ -799,7 +814,13 @@ export function recordResource(
   if ((row.id === undefined) === (row.path === undefined)) {
     throw new SessionError("invalid", "A resource is named by an id or by a path.");
   }
-  if (row.state !== "removed") stateProblem(readSession(root, crs).head.state, "live");
+  // A cancelled session makes nothing new. A row about a thing it already made may follow.
+  const known = readResources(root, crs).some(
+    (r) => r.kind === row.kind && r.id === row.id && r.path === row.path && r.state !== "removed",
+  );
+  if (row.state !== "removed" && !known) {
+    stateProblem(readSession(root, crs).head.state, "live");
+  }
   appendLine(sessionPaths(root, crs).resources, { ...row, at: row.at ?? new Date().toISOString() });
 }
 

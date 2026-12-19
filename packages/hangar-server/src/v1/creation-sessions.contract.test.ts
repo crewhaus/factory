@@ -14,7 +14,10 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { request } from "node:http";
@@ -24,11 +27,16 @@ import {
   CREATION_UPLOAD_MAX_BYTES,
   FILE_NAME_HEADER,
   IDEMPOTENCY_HEADER,
+  mintId,
 } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { agreementRevisionsFileOf, readAgreementApprovals } from "@crewhaus/control-records";
+import { fileAgreementApproval } from "@crewhaus/control-service";
+import { generateHarness } from "@crewhaus/creation-engine";
 import { readSources, sessionPaths } from "@crewhaus/creation-engine/session";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { writeRunfile } from "@crewhaus/harness-supervisor";
+import { specRev } from "@crewhaus/spec-patch/commit";
 import { bearer } from "../__test__/browser";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { REGISTRY_PATHS_NOTE } from "../onboarding";
@@ -666,4 +674,384 @@ describe("leaving it, and coming back", () => {
     expect(got.status).toBe(200);
     expect(got.body["retry"]).toBe("context");
   });
+});
+
+describe("the folder a setup starts in, and cleaning it up", () => {
+  const PROJECT = {
+    purpose: "Keep the dependencies fresh.",
+    repo: "acme/widgets",
+    checks: "bun test",
+  };
+  const ready = async (name: string, secret?: string) => {
+    const who = secret !== undefined ? { secret } : {};
+    const crs = await started({ body: { outcome: "maintain-project" }, ...who });
+    await answered(crs, { name, ...PROJECT }, secret);
+    return crs;
+  };
+  const generated = async (crs: string, body: object = {}, secret?: string) => {
+    const got = await post(`/${crs}/generate`, {
+      body,
+      ...(secret !== undefined ? { secret } : {}),
+    });
+    expect({ status: got.status, error: got.body["error"] }).toEqual({
+      status: 200,
+      error: undefined,
+    });
+    return got.body as { readonly harness: string; readonly decision?: string };
+  };
+  type Row = { id: string; kind: string; confirmName?: string; kept?: string };
+  const rowsOf = (body: Record<string, unknown>, field: "removed" | "kept") =>
+    (body[field] as Row[]).map((r) => (field === "kept" ? [r.kind, r.kept] : r.kind));
+  const clean = (crs: string, body: object, secret?: string) =>
+    post(`/${crs}/cleanup`, { body, ...(secret !== undefined ? { secret } : {}) });
+  const inMade = (name: string) => join(parent, "made", name);
+  const resolve = (harness: string, decision: string, choice: "grant" | "deny") =>
+    home.call("POST", `/api/v1/decisions/${harness}/decision/${decision}/resolve`, {
+      body: { choice },
+      headers: key(),
+    });
+  const registry = () =>
+    openHangarRegistry({
+      root: home.t.registryRoot,
+      watchmeRoot: join(home.t.hangarRoot, "watchme"),
+      env: {},
+    });
+  /** Every file in a folder. Home makes an empty one for logs when it looks at a harness. */
+  const filesIn = (dir: string) =>
+    (readdirSync(dir, { recursive: true }) as string[])
+      .filter((path) => statSync(join(dir, path)).isFile())
+      .sort();
+  /** Generate in `dir` as a terminal does, and stop at `moment`. */
+  const stopAt = async (crs: string, moment: string, dir: string, owner = true) => {
+    const run = generateHarness(creationRootOf(home.t.hangarRoot), crs, {
+      dir,
+      owner,
+      registry: registry(),
+      check: () => [],
+      fileApproval: ({ harnessDir, bindingDigest, ...subject }) =>
+        fileAgreementApproval(harnessDir, {
+          subject,
+          bindingDigest,
+          proposedBy: mintId("prn"),
+          now: Date.now(),
+        }),
+      afterResource: (kind) => {
+        if (kind === moment) throw new Error("crashed");
+      },
+    });
+    await expect(run).rejects.toThrow("crashed");
+  };
+
+  test(
+    "a generate started in a folder a person named goes on there when none is named",
+    async () => {
+      const crs = await ready("placed");
+      const dir = join(parent, "elsewhere", "chosen");
+      await stopAt(crs, "spec-file:finished", dir);
+      expect(await sessionOf(crs)).toMatchObject({ folder: dir, harness: null });
+      const other = await post(`/${crs}/generate`, { body: { dir: inMade("placed") } });
+      expect([other.status, errorOf(other.body)["message"]]).toEqual([
+        409,
+        `This setup already started in ${dir}. Leave the folder out to go on there.`,
+      ]);
+      const { harness } = await generated(crs);
+      expect(await sessionOf(crs)).toMatchObject({ folder: dir, harness, removed: false });
+      expect(existsSync(inMade("placed"))).toBe(false);
+      const entries = registry()
+        .list()
+        .filter((e) => e.specName === "placed");
+      expect(entries.map((e) => [e.id, e.dir])).toEqual([[harness, dir]]);
+      expect(readdirSync(join(parent, "elsewhere"))).toEqual(["chosen"]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a file a person changed stops the next generate, in the engine's own words",
+    async () => {
+      const crs = await ready("touched");
+      const dir = inMade("touched");
+      await stopAt(crs, "registry-entry:created", dir);
+      const spec = join(dir, "crewhaus.yaml");
+      const mine = `${readFileSync(spec, "utf8")}# mine\n`;
+      writeFileSync(spec, mine);
+      const got = await post(`/${crs}/generate`);
+      expect([got.status, errorOf(got.body)["message"]]).toEqual([
+        409,
+        `crewhaus.yaml was changed after this setup wrote it. Keep your change and remove the rest with crewhaus create cleanup ${crs}, then start again.`,
+      ]);
+      expect(readFileSync(spec, "utf8")).toBe(mine);
+      const taken = await ready("taken");
+      mkdirSync(inMade("taken"), { recursive: true });
+      writeFileSync(join(inMade("taken"), "notes.txt"), "mine");
+      expect(errorOf((await post(`/${taken}/generate`)).body)["message"]).toBe(
+        "That folder already has files in it. Pick an empty one.",
+      );
+    },
+    SLOW,
+  );
+
+  test(
+    "settings changed after the owner was asked are one request, for what they are now",
+    async () => {
+      const crs = await ready("asked-again", maintainer);
+      const dir = inMade("asked-again");
+      await stopAt(crs, "approval:filed", dir, false);
+      const requests = () => {
+        const read = readAgreementApprovals(dir);
+        return read.state === "present" ? read.rows : [];
+      };
+      const [first] = requests();
+      await answered(crs, { purpose: "Keep the docs in step." }, maintainer);
+      const { harness, decision } = await generated(crs, {}, maintainer);
+      const spec = join(dir, "crewhaus.yaml");
+      expect(readFileSync(spec, "utf8")).toContain("Keep the docs in step.");
+      expect(requests().map((r) => [r.id, r.state, r.supersededReason])).toEqual([
+        [first?.id as string, "superseded", "re-asked"],
+        [decision as string, "pending", undefined],
+      ]);
+      expect(requests()[1]?.subject.specRev).toBe(specRev(readFileSync(spec, "utf8")));
+      await home.sync();
+      expect((await resolve(harness, decision as string, "grant")).status).toBe(200);
+    },
+    SLOW,
+  );
+
+  test(
+    "only who may remove a harness cleans one up, with its name typed, and not while it runs",
+    async () => {
+      const crs = await ready("guarded", maintainer);
+      const dir = inMade("guarded");
+      const { harness } = await generated(crs, {}, maintainer);
+      await home.sync();
+      const before = filesIn(dir);
+      const dry = await clean(crs, {}, maintainer);
+      const made = dry.body["removed"] as Row[];
+      expect(made.map((r) => [r.kind, r.confirmName])).toEqual([
+        ["eval-file", "guarded"],
+        ["eval-file", "guarded"],
+        ["spec-file", "guarded"],
+        ["harness-dir", "guarded"],
+        ["registry-entry", "guarded"],
+      ]);
+      expect((await sessionOf(crs))["made"]).toBe(made.length);
+      const files = made.filter((r) => r.kind !== "harness-dir").map((r) => r.id);
+      for (const body of [
+        { dryRun: false, resources: files },
+        { dryRun: false, confirmName: "guarded" },
+        ...made.map((r) => ({ dryRun: false, resources: [r.id], confirmName: "guarded" })),
+      ]) {
+        const got = await clean(crs, body, maintainer);
+        expect([got.status, errorOf(got.body)["code"], errorOf(got.body)["message"]]).toEqual([
+          403,
+          "forbidden",
+          "Only this harness's owner can remove it.",
+        ]);
+      }
+      for (const resources of [files, ...made.map((r) => [r.id])]) {
+        for (const name of [{}, { confirmName: "other" }]) {
+          const got = await clean(crs, { dryRun: false, resources, ...name });
+          expect([got.status, errorOf(got.body)["message"]]).toEqual([
+            400,
+            "Type the folder's name (guarded) to remove it.",
+          ]);
+        }
+      }
+      const ops = home.t.ops;
+      if (ops === undefined) throw new Error("no process table");
+      const { pid } = ops.spawn({
+        argv: ["bun", "daemon.ts"],
+        cwd: dir,
+        env: {},
+        stdio: { mode: "ignore" },
+      } as never);
+      const runfile = join(dir, ".crewhaus", "run", "daemon.json");
+      writeRunfile(dir, {
+        v: 1,
+        pid,
+        pidStartTimeMs: ops.startTimeMs(pid) as number,
+        argvFingerprint: "held",
+        controlPort: 41_802,
+        entry: "daemon.ts",
+        bundleDir: join(dir, "dist"),
+        runId: "run_00000000000000a1",
+        startedAt: new Date().toISOString(),
+        managerVersion: "0.0.0",
+      });
+      const running = await clean(crs, { dryRun: false, confirmName: "guarded" });
+      expect([running.status, errorOf(running.body)["message"]]).toEqual([
+        409,
+        "It is running. Stop it first.",
+      ]);
+      ops.last()?.exit(0);
+      rmSync(runfile);
+      expect(filesIn(dir)).toEqual(before);
+      expect((await home.call("GET", `/api/v1/harnesses/${harness}`)).status).toBe(200);
+
+      const done = await clean(crs, { dryRun: false, confirmName: "guarded" });
+      expect([done.status, rowsOf(done.body, "kept"), existsSync(dir)]).toEqual([200, [], false]);
+      expect(await sessionOf(crs)).toMatchObject({
+        harness: null,
+        folder: null,
+        made: 0,
+        removed: true,
+      });
+      expect((await home.call("GET", `/api/v1/harnesses/${harness}`)).status).toBe(404);
+      const listed = (await read("")).body["items"] as { id: string; harness: string | null }[];
+      expect(listed.find((s) => s.id === crs)?.harness).toBeNull();
+    },
+    SLOW,
+  );
+
+  test(
+    "a setup that registered nothing is cleaned up by whoever started it",
+    async () => {
+      const crs = await ready("unregistered", maintainer);
+      const dir = inMade("unregistered");
+      await stopAt(crs, "eval-file:finished", dir);
+      const got = await clean(crs, { dryRun: false, confirmName: "unregistered" }, maintainer);
+      expect([got.status, rowsOf(got.body, "kept"), existsSync(dir)]).toEqual([200, [], false]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a spec a person changed keeps the harness in Home",
+    async () => {
+      const crs = await ready("edited-since");
+      const dir = inMade("edited-since");
+      const { harness } = await generated(crs);
+      writeFileSync(
+        join(dir, "crewhaus.yaml"),
+        `${readFileSync(join(dir, "crewhaus.yaml"))}# me\n`,
+      );
+      const kept = [
+        ["spec-file", "it was edited after the session wrote it"],
+        ["harness-dir", "a file this setup wrote is still in it"],
+        ["registry-entry", "its spec was changed and kept"],
+      ];
+      expect(rowsOf((await clean(crs, {})).body, "kept")).toEqual(kept);
+      const done = await clean(crs, { dryRun: false, confirmName: "edited-since" });
+      expect(rowsOf(done.body, "removed")).toEqual(["eval-file", "eval-file"]);
+      expect(rowsOf(done.body, "kept")).toEqual(kept);
+      expect((await home.call("GET", `/api/v1/harnesses/${harness}`)).status).toBe(200);
+      expect(await sessionOf(crs)).toMatchObject({ harness, removed: false, made: 0 });
+    },
+    SLOW,
+  );
+
+  for (const who of ["the owner", "a member whose request waits", "a member who was refused"]) {
+    test(
+      `a harness nobody used goes whole, made by ${who}, and its name is free again`,
+      async () => {
+        const name = `untouched-${who.length}`;
+        const dir = inMade(name);
+        const secret = who === "the owner" ? undefined : maintainer;
+        const crs = await ready(name, secret);
+        const { harness, decision } = await generated(crs, {}, secret);
+        await home.sync();
+        if (who.endsWith("refused")) {
+          const inbox = await home.call("GET", `/api/v1/attention?harness=${harness}`);
+          const item = (inbox.body["items"] as Record<string, unknown>[]).find((row) =>
+            JSON.stringify(row["source"]).includes(decision as string),
+          );
+          const att = String(item?.["ref"]).split("/").at(-1);
+          const denied = await home.call(
+            "POST",
+            `/api/v1/harnesses/${harness}/attention/${att}/resolve`,
+            { body: { choice: "deny" }, headers: key() },
+          );
+          expect(denied.status).toBe(200);
+        }
+        const records = join(dir, ".crewhaus", "run", "control");
+        expect(readdirSync(records)).toContain("commands");
+        expect(rowsOf((await clean(crs, {})).body, "kept")).toEqual([]);
+        const done = await clean(crs, { dryRun: false, confirmName: name });
+        expect([rowsOf(done.body, "kept"), existsSync(dir)]).toEqual([[], false]);
+        await generated(await ready(name));
+        expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "a folder with anything else in it stays, and the list says why before anything is removed",
+    async () => {
+      const plants: Record<string, [(dir: string, id: string, dec: string) => unknown, string]> = {
+        "a person's file": [
+          (dir) => writeFileSync(join(dir, "notes.txt"), "mine"),
+          "it holds files this setup did not make",
+        ],
+        "a run": [
+          (dir) => {
+            mkdirSync(join(dir, ".crewhaus", "sessions"), { recursive: true });
+            writeFileSync(join(dir, ".crewhaus", "sessions", "one.jsonl"), "{}\n");
+          },
+          "it holds this harness's history",
+        ],
+        "a granted request": [
+          async (_dir, id, dec) => {
+            await home.sync();
+            expect((await resolve(id, dec, "grant")).status).toBe(200);
+          },
+          "it holds this harness's history",
+        ],
+        "a link in place of its records": [
+          (dir) => {
+            const records = join(dir, ".crewhaus", "run", "control");
+            renameSync(records, join(parent, "records-elsewhere"));
+            symlinkSync(join(parent, "records-elsewhere"), records);
+          },
+          "it holds files this setup did not make",
+        ],
+      };
+      for (const [index, [what, [plant, why]]] of Object.entries(plants).entries()) {
+        const name = `kept-${index}`;
+        const dir = inMade(name);
+        const crs = await ready(name, maintainer);
+        const { harness, decision } = await generated(crs, {}, maintainer);
+        await plant(dir, harness, decision as string);
+        const dry = await clean(crs, {});
+        expect([what, rowsOf(dry.body, "kept")]).toEqual([what, [["harness-dir", why]]]);
+        expect(rowsOf(dry.body, "removed")).not.toContain("harness-dir");
+        const done = await clean(crs, { dryRun: false, confirmName: name });
+        expect([what, rowsOf(done.body, "kept")]).toEqual([what, [["harness-dir", why]]]);
+        // Everything else went: a grant's spec is the setup's own file too.
+        expect(rowsOf(done.body, "removed")).toEqual([
+          "eval-file",
+          "eval-file",
+          "spec-file",
+          "registry-entry",
+        ]);
+        expect(existsSync(dir)).toBe(true);
+        expect(await sessionOf(crs)).toMatchObject({ made: 0, removed: true, folder: dir });
+      }
+      expect(readFileSync(join(inMade("kept-0"), "notes.txt"), "utf8")).toBe("mine");
+      expect(readdirSync(join(parent, "records-elsewhere"))).toContain("commands");
+    },
+    SLOW,
+  );
+
+  test(
+    "a spec a person changed after the owner approved it is kept, and so is its entry",
+    async () => {
+      const crs = await ready("approved-edited", maintainer);
+      const dir = inMade("approved-edited");
+      const { harness, decision } = await generated(crs, {}, maintainer);
+      await home.sync();
+      expect((await resolve(harness, decision as string, "grant")).status).toBe(200);
+      const spec = join(dir, "crewhaus.yaml");
+      const mine = `${readFileSync(spec, "utf8")}# mine\n`;
+      writeFileSync(spec, mine);
+      const done = await clean(crs, { dryRun: false, confirmName: "approved-edited" });
+      expect(rowsOf(done.body, "kept")).toContainEqual([
+        "registry-entry",
+        "its spec was changed and kept",
+      ]);
+      expect(readFileSync(spec, "utf8")).toBe(mine);
+      expect((await home.call("GET", `/api/v1/harnesses/${harness}`)).status).toBe(200);
+    },
+    SLOW,
+  );
 });

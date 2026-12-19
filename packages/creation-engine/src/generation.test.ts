@@ -6,11 +6,14 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { agreementRevisionsFileOf } from "@crewhaus/control-records";
 import { SampleSchema } from "@crewhaus/eval-dataset";
 import { parseGradersConfig } from "@crewhaus/eval-grader";
@@ -22,6 +25,7 @@ import { parse as parseYaml } from "yaml";
 import { projectAgreement } from "./agreement";
 import { agreementRowsOf, registerAgreementRevisionsHook } from "./agreement-revisions";
 import { type ApprovalRef, approvalEdits } from "./approval";
+import { agreementCommitPort } from "./approval-port";
 import {
   type Answers,
   OUTCOMES,
@@ -33,8 +37,15 @@ import {
 import { type GenerateIssue, dryRun, generateHarness, harnessFolderFor } from "./generation";
 import { placesIn, valueAt } from "./places";
 import { heldForOwner, planGeneration } from "./plan";
+import { startedFolder } from "./session/harness-folder";
 import { runCreationJob } from "./session/jobs";
-import { cleanup, cleanupPlan } from "./session/resume";
+import {
+  type HarnessChecks,
+  cleanup,
+  cleanupPlan,
+  pathReconcilers,
+  resume,
+} from "./session/resume";
 import {
   addToTray,
   answerQuestion,
@@ -51,6 +62,7 @@ import {
   readApprovalSnapshot,
   readResources,
   readSession,
+  readSources,
   writeApprovalSnapshot,
 } from "./session/store";
 
@@ -72,6 +84,12 @@ const frozenText = (root: string, crs: string): string => {
   const frozen = readApprovalSnapshot(root, crs);
   if (frozen.state !== "present") throw new Error(`the frozen settings are ${frozen.state}`);
   return frozen.text;
+};
+/** A head whose caller may remove the harness, while it does not run. */
+const MAY: HarnessChecks = {
+  registered: () => true,
+  mayRemove: () => true,
+  running: () => false,
 };
 /** The placeholder check, where a test is not about it. */
 const check = () => [];
@@ -235,11 +253,24 @@ describe("generation", () => {
       confirm: true,
       confirmName: "steward",
       unregister: () => {},
+      harness: MAY,
     });
     expect(done.kept.map((k) => [k.item.kind, k.why])).toEqual([
       ["spec-file", "it was edited after the session wrote it"],
-      ["harness-dir", "it holds files this session did not make"],
+      ["harness-dir", "a file this setup wrote is still in it"],
+      ["registry-entry", "its spec was changed and kept"],
     ]);
+    // Asked for the entry alone, it stays with the spec it shows.
+    const entry = { kind: "registry-entry", path: dir } as const;
+    const alone = await cleanup(root, head.crs, [entry], {
+      confirm: true,
+      confirmName: "steward",
+      unregister: () => {
+        throw new Error("the entry was removed");
+      },
+      harness: MAY,
+    });
+    expect(alone.removed).toEqual([]);
     expect(readFileSync(spec, "utf8")).toBe(mine);
   });
 
@@ -254,7 +285,14 @@ describe("generation", () => {
     );
     const plan = cleanupPlan(root, head.crs);
     expect(plan.map((i) => i.kind)).not.toContain("registry-entry");
-    await cleanup(root, head.crs, plan, { confirm: true, unregister: (k) => registry.remove(k) });
+    await cleanup(root, head.crs, plan, {
+      confirm: true,
+      confirmName: basename(dir),
+      unregister: (k) => {
+        registry.remove(k);
+      },
+      harness: MAY,
+    });
     expect(registry.list().map((e) => e.dir)).toEqual([dir]);
   });
 
@@ -774,6 +812,190 @@ describe("generation", () => {
     expect(new Set(asked).size).toBe(1);
     expect(readSession(root, head.crs).head.approval).toBe("dec_01m9d71tf97bs89yc8be9e9zsg");
   });
+
+  /** Generate until the named moment, where the process stops. */
+  const stopAt = async (root: string, crs: string, moment: string, opts: object) => {
+    const run = generateHarness(root, crs, {
+      owner: true,
+      registry: registryAt(root),
+      check,
+      ...opts,
+      afterResource: (kind) => {
+        if (kind === moment) throw new Error("crashed");
+      },
+    });
+    await expect(run).rejects.toThrow("crashed");
+  };
+
+  test("an answer changed after a stop is in the spec and the eval files, and nothing is made twice", async () => {
+    const root = home("changed-answer");
+    const { crs } = maintainSession(root);
+    const dir = join(temp("harnesses"), "steward");
+    const registry = registryAt(root);
+    const opts = { owner: true, registry, check };
+    await stopAt(root, crs, "registry-entry:finished", { dir, registry });
+    const text = (file: string) => readFileSync(join(dir, file), "utf8");
+    const changed = "Keep the docs in step with the code.";
+    expect(text("eval/dataset.jsonl")).not.toContain(changed);
+    answerQuestion(root, crs, "purpose", { text: changed });
+    answerQuestion(root, crs, "name", { text: "curator" });
+    // Stopped again between saying what is written and writing it, twice over.
+    for (const moment of ["spec-file:created", "eval-file:created"]) {
+      await stopAt(root, crs, moment, { registry });
+    }
+    expect((await resume(root, crs, pathReconcilers())).absent).toEqual([]);
+    const done = await generateHarness(root, crs, opts);
+    expect(done).toMatchObject({ ok: true, harness: { dir } });
+    for (const file of ["crewhaus.yaml", "eval/dataset.jsonl"])
+      expect(text(file)).toContain(changed);
+    expect(registry.list().map((e) => [e.dir, e.specName])).toEqual([[dir, "curator"]]);
+    for (const row of readResources(root, crs)) {
+      expect([row.kind, row.state, row.replaces]).toEqual([row.kind, "finished", undefined]);
+      if (row.sha256 !== undefined)
+        expect(digestOf(readFileSync(row.path as string))).toBe(row.sha256);
+    }
+    // What replacing its own spec left in the folder is the setup's too.
+    const gone = await cleanup(root, crs, cleanupPlan(root, crs), {
+      confirm: true,
+      confirmName: "steward",
+      unregister: (k) => {
+        registry.remove(k);
+      },
+      harness: MAY,
+    });
+    expect([gone.kept, existsSync(dir)]).toEqual([[], false]);
+  }, 20_000);
+
+  test("a file a person changed stops the next generate, which then writes nothing at all", async () => {
+    for (const file of ["crewhaus.yaml", "eval/graders.yaml"]) {
+      const root = home("changed-file");
+      const { crs } = maintainSession(root);
+      const dir = join(temp("harnesses"), "steward");
+      await stopAt(root, crs, "registry-entry:created", { dir });
+      writeFileSync(join(dir, file), `${readFileSync(join(dir, file), "utf8")}# mine\n`);
+      const before = ["crewhaus.yaml", "eval/graders.yaml", "eval/dataset.jsonl"].map((f) =>
+        readFileSync(join(dir, f), "utf8"),
+      );
+      answerQuestion(root, crs, "purpose", { text: "Something else entirely." });
+      const got = await generateHarness(root, crs, {
+        owner: true,
+        registry: registryAt(root),
+        check,
+      });
+      expect(got.ok ? "made" : [got.code, got.issues[0]?.message]).toEqual([
+        "exists",
+        `${file} was changed after this setup wrote it. Keep your change and remove the rest with crewhaus create cleanup ${crs}, then start again.`,
+      ]);
+      expect(
+        ["crewhaus.yaml", "eval/graders.yaml", "eval/dataset.jsonl"].map((f) =>
+          readFileSync(join(dir, f), "utf8"),
+        ),
+      ).toEqual(before);
+    }
+  }, 20_000);
+
+  test("a background file whose source was left out since is removed", async () => {
+    const root = home("left-out-since");
+    const { crs } = maintainSession(root);
+    const dir = join(temp("harnesses"), "steward");
+    const bytes = new TextEncoder().encode("# Rules\n\nOnly patch releases.\n");
+    uploadToTray(root, crs, { name: "rules.md", bytes });
+    const [source] = readSources(root, crs);
+    await runCreationJob(root, crs, "discover", { env: {}, by: "sys:creation" });
+    await stopAt(root, crs, "registry-entry:created", { dir });
+    expect(readdirSync(join(dir, "knowledge"))).toHaveLength(1);
+    leaveOut(root, crs, source?.id as string);
+    const opts = { owner: true, registry: registryAt(root), check };
+    expect((await generateHarness(root, crs, opts)).ok).toBe(true);
+    expect(existsSync(join(dir, "knowledge"))).toBe(false);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).not.toContain("knowledge/");
+  }, 20_000);
+
+  test("nothing is written through a link put in the folder, or in place of it", async () => {
+    for (const planted of ["eval", "knowledge"]) {
+      const root = home(`link-${planted}`);
+      const { crs } = maintainSession(root);
+      const dir = join(temp("harnesses"), "steward");
+      uploadToTray(root, crs, {
+        name: "rules.md",
+        bytes: new TextEncoder().encode("Only patch releases.\n"),
+      });
+      await runCreationJob(root, crs, "discover", { env: {}, by: "sys:creation" });
+      await stopAt(root, crs, "spec-file:finished", { dir });
+      const other = temp("elsewhere");
+      symlinkSync(other, join(dir, planted));
+      const opts = { owner: true, registry: registryAt(root), check };
+      const got = await generateHarness(root, crs, opts);
+      expect(got.ok ? "" : got.issues[0]?.message).toMatch(
+        new RegExp(`^A folder on the way to ${planted}/.* is a link\\.$`),
+      );
+      expect(readdirSync(other)).toEqual([]);
+
+      unlinkSync(join(dir, planted));
+      const moved = join(temp("moved"), "steward");
+      renameSync(dir, moved);
+      symlinkSync(moved, dir);
+      const before = readdirSync(moved, { recursive: true });
+      for (const at of [{}, { dir }]) {
+        const swapped = await generateHarness(root, crs, { ...opts, ...at });
+        expect(swapped.ok ? "" : swapped.issues[0]?.message).toBe(
+          "The folder this setup started in was replaced.",
+        );
+      }
+      expect(readdirSync(moved, { recursive: true })).toEqual(before);
+    }
+  }, 20_000);
+
+  test("a setup goes on in the folder it started in, and another one is refused with where that is", async () => {
+    const root = home("started");
+    const { crs } = maintainSession(root);
+    const dir = join(temp("harnesses"), "steward");
+    expect(startedFolder(root, crs)).toBeUndefined();
+    await stopAt(root, crs, "spec-file:finished", { dir });
+    expect(startedFolder(root, crs)).toBe(dir);
+    const opts = { owner: true, registry: registryAt(root), check };
+    const other = { dir: join(temp("other"), "steward") };
+    const refusal = (more: object) =>
+      generateHarness(root, crs, { ...opts, ...other, ...more }).then(
+        () => "made",
+        (err: Error) => err.message,
+      );
+    expect(await refusal({ seesFolders: true })).toBe(
+      `This setup already started in ${dir}. Leave the folder out to go on there.`,
+    );
+    expect(await refusal({})).toBe(
+      "This setup already started in another folder. Leave the folder out to go on there.",
+    );
+    expect(await generateHarness(root, crs, opts)).toMatchObject({ ok: true, harness: { dir } });
+    expect(existsSync(other.dir)).toBe(false);
+  }, 20_000);
+
+  test("what an owner granted before a stopped generate went on is kept", async () => {
+    const root = home("granted-before");
+    const { crs } = maintainSession(root);
+    const dir = join(temp("harnesses"), "steward");
+    const asked: ApprovalRef[] = [];
+    const opts = {
+      owner: false,
+      registry: registryAt(root),
+      check,
+      fileApproval: async (input: ApprovalRef) => {
+        asked.push(input);
+        return "dec_01m9d71tf97bs89yc8be9e9zsg";
+      },
+    };
+    await stopAt(root, crs, "approval:filed", { ...opts, dir });
+    const port = agreementCommitPort({
+      hangarRoot: join(root, ".."),
+      writer: "home.creation",
+      check,
+    });
+    const row = { subject: asked[0] as ApprovalRef };
+    expect(await port.commit(dir, row)).toEqual({ state: "applied" });
+    const granted = readFileSync(join(dir, "crewhaus.yaml"), "utf8");
+    expect((await generateHarness(root, crs, opts)).ok).toBe(true);
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(granted);
+  }, 20_000);
 
   test("of two at once, one runs and the other is told the session is busy", async () => {
     const root = home("two");

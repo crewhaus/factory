@@ -70,6 +70,7 @@ export const WRITER_IDS = Object.freeze([
   "home.builder",
   "home.wizard",
   "home.creation",
+  "cli.create",
   "cli.lint",
   "cli.optimize",
   "cli.flywheel",

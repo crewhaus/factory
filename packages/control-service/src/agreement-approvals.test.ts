@@ -23,6 +23,7 @@ import {
   fileAgreementApproval,
   finishAgreementApprovals,
   mayApproveAgreement,
+  withdrawAgreementApprovals,
 } from "./agreement-approvals";
 import type { DecisionActor } from "./decisions";
 import { IDENTITY, NOW, plantProjection, removeTempDirs, rig } from "./test-helpers";
@@ -118,6 +119,48 @@ describe("an owner's approval of what a creator chose", () => {
     expect(r.spec.commits).toBe(1);
     // The other readers of the ledger pass over it.
     expect(readProposals(r.harness)).toMatchObject({ rows: [], anomalies: [] });
+  });
+
+  test("one setup has one request waiting: the latest, and never another setup's", async () => {
+    const r = setUp();
+    const [b, c] = ["b", "c"].map((x) => `sha256:${x.repeat(64)}`) as [string, string];
+    const states = () => {
+      const read = readAgreementApprovals(r.harness);
+      return read.state === "present"
+        ? read.rows.map((x) => [x.id, x.state, x.supersededReason])
+        : [];
+    };
+    const other = await fileAgreementApproval(r.harness, {
+      subject: { ...subject, crs: mintId("crs") },
+      bindingDigest: c,
+      proposedBy: CREATOR,
+      now: NOW,
+    });
+    const first = await ask(r.harness);
+    expect(await ask(r.harness)).toBe(first);
+    const second = await ask(r.harness, b);
+    // Changed back: the first was taken back, so it is asked anew.
+    const third = await ask(r.harness);
+    expect(third).not.toBe(first);
+    expect(states()).toEqual([
+      [other, "pending", undefined],
+      [first, "superseded", "re-asked"],
+      [second, "superseded", "re-asked"],
+      [third, "pending", undefined],
+    ]);
+    expect((await r.decide(second, as(r.owner))).outcome).toBe("already-decided");
+    await withdrawAgreementApprovals(r.harness, { crs: subject.crs, now: NOW });
+    expect(states().map(([, state]) => state)).toEqual([
+      "pending",
+      "superseded",
+      "superseded",
+      "superseded",
+    ]);
+    // What an owner decided is never taken back.
+    const last = await ask(r.harness);
+    await r.decide(last, as(r.owner), "deny");
+    await ask(r.harness, b);
+    expect(rowOf(r.harness, last).state).toBe("denied");
   });
 
   test("anyone who is not an owner is refused, and nothing is written", async () => {

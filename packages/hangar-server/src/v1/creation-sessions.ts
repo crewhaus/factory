@@ -26,7 +26,11 @@ import {
   isId,
   mintId,
 } from "@crewhaus/control-contract";
-import { fileAgreementApproval, outcomeOf } from "@crewhaus/control-service";
+import {
+  fileAgreementApproval,
+  outcomeOf,
+  withdrawAgreementApprovals,
+} from "@crewhaus/control-service";
 import {
   REFLECTION_RELEASED,
   type SessionViewer,
@@ -45,6 +49,7 @@ import {
 } from "@crewhaus/creation-engine";
 import {
   type AgreementDraft,
+  type HarnessChecks,
   SessionError,
   type SessionHead,
   type SourceAdd,
@@ -52,12 +57,12 @@ import {
   answerQuestion,
   cancelSession,
   cleanup,
-  cleanupPlan,
   connectionSource,
   editAgreement,
   editIntent,
   leaveOut,
   listSessions,
+  madeItems,
   openSession,
   pathReconcilers,
   readSession,
@@ -66,8 +71,10 @@ import {
   resume,
   runCreationJob,
   sessionExists,
+  startedFolder,
   uploadToTray,
 } from "@crewhaus/creation-engine/session";
+import { createProcessOps, observeRunfile } from "@crewhaus/harness-supervisor";
 import { type RequestAccess, currentRequestAccess, isOwnerCaller } from "../access";
 import { REGISTRY_MANAGE, REGISTRY_PATHS_NOTE, gateOnboarding } from "../onboarding";
 import { placeholderIssues } from "../spec-edit";
@@ -154,6 +161,7 @@ const REFUSALS: Readonly<
   not_found: { status: 404, code: "not_found" },
   invalid: { status: 400, code: "invalid" },
   too_large: { status: 413, code: "invalid" },
+  forbidden: { status: 403, code: "forbidden" },
   conflict: { status: 409, code: "conflict" },
   illegal: { status: 409, code: "conflict" },
   busy: { status: 503, code: "unavailable" },
@@ -553,10 +561,14 @@ const agree: V1Handler = async (ctx) => {
   }));
 };
 
-/** The folder a new harness goes in: the one asked for, or one named for it in Home's folder. */
+/**
+ * The folder a new harness goes in: the one asked for, or one named for it in Home's folder. A
+ * session that already started in one keeps it, so it names none.
+ */
 function folderFor(ctx: V1Context, head: SessionHead, owner: boolean): string | undefined {
   const asked = (ctx.body as CreationGenerateRequest).dir;
   if (asked !== undefined) return asked;
+  if (startedFolder(rootOf(ctx), head.crs) !== undefined) return undefined;
   const parent = ctx.deps.creationPlaces?.harnessParent;
   const planned = plannedGeneration(rootOf(ctx), head, owner);
   return parent === undefined || !("plan" in planned)
@@ -571,6 +583,7 @@ const generate: V1Handler = async (ctx) => {
     const made = await generateHarness(rootOf(ctx), crs, {
       ...(dir !== undefined ? { dir } : {}),
       owner: viewer.owner,
+      seesFolders: viewer.managesRegistry,
       registry: ctx.deps.registry,
       check: (yaml) => placeholderIssues(undefined, yaml),
       fileApproval: ({ harnessDir, bindingDigest, ...subject }) =>
@@ -580,6 +593,8 @@ const generate: V1Handler = async (ctx) => {
           proposedBy: receipt.actor,
           now: ctx.deps.now(),
         }),
+      withdrawApproval: ({ crs, harnessDir }) =>
+        withdrawAgreementApprovals(harnessDir, { crs, now: ctx.deps.now() }),
       cmd: receipt.id,
     });
     if (!made.ok) {
@@ -588,10 +603,7 @@ const generate: V1Handler = async (ctx) => {
         status: made.code === "exists" ? 409 : 422,
         code: made.code === "exists" ? "conflict" : "invalid",
         reason: made.code === "exists" ? "spec_exists" : made.code,
-        message:
-          made.code === "exists"
-            ? "That folder already holds a harness. Pick another one."
-            : (first?.message ?? "These answers do not make a valid harness yet."),
+        message: first?.message ?? "These answers do not make a valid harness yet.",
         details: { issues: made.issues },
       });
     }
@@ -652,16 +664,40 @@ const cancel: V1Handler = async (ctx) => {
   });
 };
 
+/**
+ * What a cleanup asks before it removes a harness: removing one here is its owner's, as it is
+ * from the harness's own page, and never while it runs.
+ */
+function harnessChecks(ctx: V1Context, viewer: SessionViewer): HarnessChecks {
+  const entryOf = (dir: string) => ctx.deps.registry.get(dir);
+  return {
+    registered: (dir) => entryOf(dir) !== undefined,
+    mayRemove: ({ dir, id }) => {
+      const harness = entryOf(dir)?.id ?? id;
+      return harness === null
+        ? viewer.owner
+        : ctx.access.authorize("h.registry.admin", { harness }).allow;
+    },
+    running: async (dir) => {
+      const entry = entryOf(dir);
+      if (entry === undefined) return observeRunfile(dir, createProcessOps()).state === "live";
+      const state = await ctx.deps.observedDaemonState(entry);
+      return state === "running" || state === "starting" || state === "draining";
+    },
+  };
+}
+
 const cleanUp: V1Handler = async (ctx) => {
   const { crs, viewer } = sessionOf(ctx);
   const { dryRun = true, resources, confirmName } = ctx.body as CreationCleanupRequest;
-  const plan = cleanupPlan(rootOf(ctx), crs).filter(
+  const plan = madeItems(rootOf(ctx), crs).filter(
     (item) => resources === undefined || resources.includes(resourceId(item)),
   );
   return act(ctx, crs, async () => {
     const done = await cleanup(rootOf(ctx), crs, plan, {
       confirm: !dryRun,
       ...(confirmName !== undefined ? { confirmName } : {}),
+      harness: harnessChecks(ctx, viewer),
       unregister: (named) => {
         const entry = ctx.deps.registry.get(named);
         if (entry !== undefined) ctx.deps.registry.remove(entry.id);

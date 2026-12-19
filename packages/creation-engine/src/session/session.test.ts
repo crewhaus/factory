@@ -6,12 +6,15 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   CREATION_STEP_MACHINE,
   CREATION_STEP_STATES,
@@ -25,7 +28,15 @@ import { planGeneration } from "../plan";
 import { readAgreement, readIntent } from "./drafts";
 import { recordInitSession } from "./init";
 import { runCreationJob } from "./jobs";
-import { cleanup, cleanupPlan, pathReconcilers, registryReconciler, resume } from "./resume";
+import {
+  type HarnessChecks,
+  cleanup,
+  cleanupPlan,
+  harnessRemoved,
+  pathReconcilers,
+  registryReconciler,
+  resume,
+} from "./resume";
 import { addToTray, answerQuestion, editAgreement, editIntent, uploadToTray } from "./steps";
 import {
   SessionError,
@@ -55,6 +66,13 @@ afterAll(() => {
   for (const dir of ROOTS) rmSync(dir, { recursive: true, force: true });
 });
 afterEach(() => _setAfterStepAppendForTest(undefined));
+
+/** A head whose caller may remove the harness, while it does not run. */
+const MAY: HarnessChecks = {
+  registered: () => true,
+  mayRemove: () => true,
+  running: () => false,
+};
 
 /** A Home's creation folder: the sessions live under it, and nothing a person picks does. */
 const home = (name: string): string => join(temp(name), "creation");
@@ -558,18 +576,23 @@ describe("cleanup", () => {
     writeFileSync(join(dir, "notes.txt"), "mine");
 
     const plan = cleanupPlan(root, head.crs);
-    expect(plan.map((i) => i.kind)).toEqual([
-      "registry-entry",
-      "eval-file",
-      "eval-file",
-      "spec-file",
-      "harness-dir",
+    expect(plan.map((i) => [i.kind, i.confirmName])).toEqual([
+      ["eval-file", "helper"],
+      ["eval-file", "helper"],
+      ["spec-file", "helper"],
+      ["registry-entry", "helper"],
     ]);
-    await expect(cleanup(root, head.crs, plan, { confirm: true })).rejects.toThrow(
-      "Type the folder's name",
-    );
-    const dry = await cleanup(root, head.crs, plan, { confirmName: "helper" });
-    expect(dry.dryRun).toBe(true);
+    // Each thing of the harness needs the name, however few are asked for.
+    for (const item of plan) {
+      await expect(
+        cleanup(root, head.crs, [item], { confirm: true, harness: MAY }),
+      ).rejects.toThrow("Type the folder's name (helper) to remove it.");
+    }
+    const dry = await cleanup(root, head.crs, plan);
+    expect(dry).toMatchObject({ dryRun: true, removed: plan });
+    expect(dry.kept.map((k) => [k.item.kind, k.why])).toEqual([
+      ["harness-dir", "it holds files this setup did not make"],
+    ]);
     expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
 
     const done = await cleanup(root, head.crs, plan, {
@@ -578,19 +601,98 @@ describe("cleanup", () => {
       unregister: (key) => {
         registry.remove(key);
       },
+      harness: MAY,
     });
     expect(done.removed.map((i) => i.kind)).toEqual([
-      "registry-entry",
       "eval-file",
       "eval-file",
       "spec-file",
+      "registry-entry",
     ]);
+    expect(cleanupPlan(root, head.crs)).toEqual([]);
     expect(existsSync(join(dir, "eval"))).toBe(false);
     expect(done.kept.map((k) => k.item.kind)).toEqual(["harness-dir"]);
     expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(false);
     expect(readFileSync(join(dir, "notes.txt"), "utf8")).toBe("mine");
     expect(registry.list()).toHaveLength(0);
   });
+
+  /** A harness made and registered, in a Home of its own. */
+  const made = async (name: string) => {
+    const root = home(name);
+    const { crs } = open(root);
+    answerQuestion(root, crs, "name", { text: "helper" });
+    answerQuestion(root, crs, "purpose", { text: "Answer questions." });
+    const registry = openHangarRegistry({
+      root: join(root, "..", "registry"),
+      watchmeRoot: join(root, "..", "watchme"),
+      env: {},
+    });
+    const dir = join(temp(`${name}-harness`), "helper");
+    const got = await generateHarness(root, crs, { dir, owner: true, registry, check });
+    expect(got.ok).toBe(true);
+    const unregister = (key: string) => {
+      registry.remove(key);
+    };
+    const clean = (harness?: Partial<HarnessChecks>) =>
+      cleanup(root, crs, cleanupPlan(root, crs), {
+        confirm: true,
+        confirmName: "helper",
+        unregister,
+        ...(harness !== undefined ? { harness: { ...MAY, ...harness } } : {}),
+      });
+    return { root, crs, registry, dir, clean };
+  };
+
+  test("a registered harness goes only for who may remove it, and not while it runs", async () => {
+    const h = await made("guarded");
+    const before = readdirSync(h.dir, { recursive: true });
+    for (const checks of [undefined, { mayRemove: () => false }]) {
+      await expect(h.clean(checks)).rejects.toMatchObject({
+        code: "forbidden",
+        message: "Only this harness's owner can remove it.",
+      });
+    }
+    await expect(h.clean({ running: () => true })).rejects.toMatchObject({
+      code: "conflict",
+      message: "It is running. Stop it first.",
+    });
+    expect(readdirSync(h.dir, { recursive: true })).toEqual(before);
+    expect(h.registry.list()).toHaveLength(1);
+    expect((await h.clean({})).kept).toEqual([]);
+    expect([existsSync(h.dir), h.registry.list()]).toEqual([false, []]);
+    expect(harnessRemoved(h.root, h.crs)).toBe(true);
+  }, 20_000);
+
+  test("nothing is removed through a link, in the harness folder or in place of it", async () => {
+    const h = await made("linked");
+    const other = temp("elsewhere");
+    for (const file of readdirSync(join(h.dir, "eval"))) {
+      writeFileSync(join(other, file), readFileSync(join(h.dir, "eval", file)));
+    }
+    const files = readdirSync(other).sort();
+    expect(files.length).toBeGreaterThan(0);
+    rmSync(join(h.dir, "eval"), { recursive: true });
+    symlinkSync(other, join(h.dir, "eval"));
+    const whole = join(temp("moved"), "helper");
+    renameSync(h.dir, whole);
+    symlinkSync(whole, h.dir);
+    const all = await h.clean({});
+    expect(all.removed).toEqual([]);
+    expect(new Set(all.kept.slice(0, 4).map((k) => k.why))).toEqual(
+      new Set(["a folder on the way to it is a link"]),
+    );
+    expect(existsSync(join(whole, "crewhaus.yaml"))).toBe(true);
+    unlinkSync(h.dir);
+    renameSync(whole, h.dir);
+    const some = await h.clean({});
+    expect(some.kept.map((k) => [k.item.kind, k.why])).toEqual([
+      ["eval-file", "a folder on the way to it is a link"],
+      ["eval-file", "a folder on the way to it is a link"],
+      ["harness-dir", "it holds files this setup did not make"],
+    ]);
+    expect(readdirSync(other).sort()).toEqual(files);
+  }, 20_000);
 
   test("refuses anything the ledger does not name", async () => {
     const root = home("unknown");
@@ -640,6 +742,7 @@ describe("what crewhaus init records", () => {
     const edited = temp("init-edited");
     const one = record(edited);
     writeFileSync(join(edited, "crewhaus.yaml"), "name: mine\n");
+    expect(cleanupPlan(root, one)).toEqual([]);
     const kept = await cleanup(root, one, cleanupPlan(root, one), { confirm: true });
     expect(kept.removed).toEqual([]);
     expect(kept.kept.map((k) => k.why)).toEqual(["it was edited after the session wrote it"]);
@@ -649,7 +752,7 @@ describe("what crewhaus init records", () => {
     const two = record(plain);
     const plan = cleanupPlan(root, two);
     expect(plan.map((i) => i.kind)).toEqual(["spec-file"]);
-    await cleanup(root, two, plan, { confirm: true });
+    await cleanup(root, two, plan, { confirm: true, confirmName: basename(plain) });
     expect(existsSync(join(plain, "crewhaus.yaml"))).toBe(false);
     expect(existsSync(plain)).toBe(true);
   });

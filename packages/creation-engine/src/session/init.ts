@@ -7,12 +7,13 @@
  * Synchronous, because init is. It never fails init: a record that cannot be written is a
  * warning, and the spec's bytes are untouched either way.
  */
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { join, relative, sep } from "node:path";
 import type { CreationOutcome } from "@crewhaus/control-contract";
 import { mintId } from "@crewhaus/control-contract";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
+import { isUnder } from "../contained";
 import {
   type SessionFrom,
   digestOf,
@@ -65,7 +66,13 @@ export type MadeHarness = {
  * First consumers: {@link recordInitSession}, and Home's demo install.
  */
 export function recordMadeHarness(root: string, made: MadeHarness): string {
-  const { dir, id } = made.harness;
+  const { dir: given, id } = made.harness;
+  // Named by its real path, as a generated one is: a cleanup goes through no link.
+  const dir = existsSync(given) ? realpathSync(given) : given;
+  const files = made.files.map((file) => ({
+    ...file,
+    path: isUnder(given, file.path) ? join(dir, relative(given, file.path)) : file.path,
+  }));
   const crs = mintId("crs");
   openSession({
     root,
@@ -79,7 +86,7 @@ export function recordMadeHarness(root: string, made: MadeHarness): string {
   });
   const finished = { state: "finished" } as const;
   if (made.madeDir) recordResource(root, crs, { kind: "harness-dir", path: dir, ...finished });
-  for (const file of made.files) recordResource(root, crs, { ...file, ...finished });
+  for (const file of files) recordResource(root, crs, { ...file, ...finished });
   if (id !== null) recordResource(root, crs, { kind: "registry-entry", path: dir, ...finished });
   const move = made.cmd !== undefined ? { cmd: made.cmd } : {};
   transition(root, crs, "generate", "working", move);

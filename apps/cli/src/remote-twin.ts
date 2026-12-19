@@ -181,7 +181,24 @@ const BODY_FIELDS: Readonly<Record<string, { readonly field: string; readonly nu
   usd: { field: "usd", number: true },
   outcome: { field: "outcome" },
   answer: { field: "answer" },
+  folderName: { field: "confirmName" },
 };
+
+/**
+ * A shorter line a twin also answers to, whose missing words Home asks for when it needs
+ * them: a cleanup names the harness's folder only when something in it is the harness's.
+ */
+const SHORT_TWINS: Readonly<Record<string, CliTwin>> = {
+  "creation.cleanup": { argv: ["create", "cleanup", "{crs}", "--yes"] },
+};
+
+/** What this command line fills in a row's twin, or in its shorter form; `null` for neither. */
+function paramsOf(row: OperationRow, argv: readonly string[]): ReturnType<typeof parseTwin> {
+  const short = SHORT_TWINS[row.id];
+  return (
+    parseTwin(row.cliTwin as CliTwin, argv) ?? (short !== undefined ? parseTwin(short, argv) : null)
+  );
+}
 
 /** What a twin's command means beyond its params: the local verb's own fixed choices. */
 const FIXED_BODY: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
@@ -223,7 +240,7 @@ export function matchingRows(argv: readonly string[]): OperationRow[] {
     (row) =>
       row.cliTwin !== null &&
       !Object.hasOwn(SHARED_TWINS, row.id) &&
-      parseTwin(row.cliTwin, argv) !== null,
+      paramsOf(row as OperationRow, argv) !== null,
   ) as OperationRow[];
 }
 
@@ -517,7 +534,7 @@ export async function runRemoteTwin(
     );
   }
   const row = rows[0] as OperationRow;
-  const parsed = parseTwin(row.cliTwin as CliTwin, words);
+  const parsed = paramsOf(row, words);
   const request =
     parsed === null ? { problem: "it does not parse" } : requestFor(row, parsed.params);
   const unsupported =

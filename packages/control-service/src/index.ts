@@ -11,6 +11,7 @@ export {
   type AgreementApply,
   type AgreementApprovalPort,
   fileAgreementApproval,
+  withdrawAgreementApprovals,
   finishAgreementApprovals,
   mayApproveAgreement,
 } from "./agreement-approvals";

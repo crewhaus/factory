@@ -40,6 +40,7 @@ import {
   currentLocalIdentity,
   fileAgreementApproval,
   outcomeOf,
+  withdrawAgreementApprovals,
 } from "@crewhaus/control-service";
 import {
   REFLECTION_RELEASED,
@@ -66,12 +67,12 @@ import {
   answerQuestion,
   cancelSession,
   cleanup,
-  cleanupPlan,
   connectionSource,
   connectionTo,
   editAgreement,
   leaveOut,
   listSessions,
+  madeItems,
   openSession,
   pathReconcilers,
   readSession,
@@ -79,6 +80,7 @@ import {
   resume,
   runCreationJob,
   sessionExists,
+  startedFolder,
   uploadToTray,
 } from "@crewhaus/creation-engine/session";
 import { placeholderIssues } from "@crewhaus/hangar-server/spec-commit";
@@ -89,8 +91,10 @@ import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { creationDeps, jobLine } from "./create-job";
 import { directControl } from "./daemon-cmd";
 import { type FamilyArgs, parseFamilyArgs as parseArgs } from "./family-args";
-import { homeOwnerCheck } from "./owner-check";
+import { homeOwnerCheck, specOwnerCheck } from "./owner-check";
 import { jsonOut } from "./printable";
+import { daemonIsLive } from "./retire-cmd";
+import { shellQuote } from "./schedule-generate";
 import type { CliFamily } from "./verbs";
 
 const COMMON = { json: "boolean" } as const;
@@ -166,6 +170,7 @@ const SESSION_CODES: Readonly<Record<SessionError["code"], ErrorCode>> = {
   not_found: "not_found",
   invalid: "invalid",
   too_large: "invalid",
+  forbidden: "forbidden",
   conflict: "conflict",
   illegal: "conflict",
   busy: "unavailable",
@@ -238,6 +243,7 @@ type Context = {
   /** Where the sessions are. */
   readonly root: string;
   readonly viewer: SessionViewer;
+  readonly identity: LocalIdentity;
   readonly control: () => ControlService;
   readonly now: () => number;
 };
@@ -266,6 +272,7 @@ function contextOf(
       managesRegistry: true,
       owner: owner.ok,
     },
+    identity,
     control: () => deps.control?.() ?? directControl({ env, identity }),
     now: deps.now ?? Date.now,
   };
@@ -494,7 +501,8 @@ function showLines(cx: Context): CreateOutput {
   const lines = [
     `${view.id}  ${view.state}  ${view.outcome ?? view.template ?? "(from init)"}`,
     ...(view.busy !== null ? [`  working now: ${view.busy}`] : []),
-    ...(view.folder !== null ? [`  folder: ${view.folder}`] : []),
+    ...(view.folder !== null ? [`  Folder: ${view.folder}`] : []),
+    ...(view.removed ? ["  This harness was removed."] : []),
   ];
   if (view.sources.length > 0) {
     lines.push("", "Sources");
@@ -728,16 +736,20 @@ async function generate(cx: Context): Promise<CreateOutput> {
   const { head } = readSession(cx.root, crs);
   const asked = cx.args.values.get("dir")?.[0];
   const planned = plannedGeneration(cx.root, head, cx.viewer.owner);
+  // A session that already started in a folder keeps it, wherever this is run from.
+  const started = startedFolder(cx.root, crs) !== undefined;
   const dir =
     asked !== undefined
       ? resolve(cx.cwd, asked)
-      : "plan" in planned
+      : !started && "plan" in planned
         ? harnessFolderFor(cx.cwd, plannedName(planned.plan))
         : undefined;
   return act(cx, "creation.generate", crs, {}, async (receipt) => {
     const made = await generateHarness(cx.root, crs, {
       ...(dir !== undefined ? { dir } : {}),
       owner: cx.viewer.owner,
+      seesFolders: true,
+      writer: "cli.create",
       registry: openHangarRegistry({ env: cx.env }),
       check: (yaml) => placeholderIssues(undefined, yaml),
       fileApproval: ({ harnessDir, bindingDigest, ...subject }) =>
@@ -747,6 +759,8 @@ async function generate(cx: Context): Promise<CreateOutput> {
           proposedBy: receipt.actor,
           now: cx.now(),
         }),
+      withdrawApproval: ({ crs, harnessDir }) =>
+        withdrawAgreementApprovals(harnessDir, { crs, now: cx.now() }),
       cmd: receipt.id,
     });
     if (!made.ok) {
@@ -754,7 +768,7 @@ async function generate(cx: Context): Promise<CreateOutput> {
         refused: made.code === "exists" ? "conflict" : "invalid",
         lines:
           made.code === "exists"
-            ? ["create generate: that folder already holds a harness; pick another with --dir"]
+            ? made.issues.map((i) => `create generate: ${i.message}`)
             : [
                 "create generate: these answers do not make a valid harness yet",
                 ...made.issues.map(
@@ -787,15 +801,20 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
   const crs = sessionArg(cx);
   const only = cx.args.values.get("only");
   const name = cx.args.values.get("confirm-name")?.[0];
-  const plan = cleanupPlan(cx.root, crs).filter(
+  const plan = madeItems(cx.root, crs).filter(
     (item) => only === undefined || only.includes(resourceId(item)),
   );
-  const folder = plan.find((item) => item.kind === "harness-dir")?.confirmName;
   return act(cx, "creation.cleanup", crs, {}, async () => {
     const registry = openHangarRegistry({ env: cx.env });
     const done = await cleanup(cx.root, crs, plan, {
       confirm: cx.args.booleans.has("yes"),
       ...(name !== undefined ? { confirmName: name } : {}),
+      harness: {
+        registered: (dir) => registry.get(dir) !== undefined,
+        mayRemove: ({ dir }) =>
+          specOwnerCheck(dir, { env: cx.env, identity: cx.identity, control: cx.control() }).ok,
+        running: (dir) => daemonIsLive(dir, { env: cx.env }),
+      },
       unregister: (named) => {
         const entry = registry.get(named);
         if (entry !== undefined) registry.remove(entry.id);
@@ -803,20 +822,20 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
     });
     const row = (item: (typeof plan)[number]) =>
       `  ${resourceId(item)}  ${item.path ?? item.id ?? ""}`;
+    const kept = done.kept.map(({ item, why }) => `${row(item)}  kept: ${why}`);
+    const typed = done.removed.find((item) => item.confirmName !== undefined)?.confirmName;
+    const picked = (only ?? []).map((id) => ` --only ${id}`).join("");
     return {
-      lines: done.dryRun
-        ? plan.length === 0
-          ? ["This session has nothing to remove."]
+      lines: !done.dryRun
+        ? [`Removed ${done.removed.length}.`, ...done.removed.map(row), ...kept]
+        : done.removed.length === 0
+          ? ["This session has nothing to remove.", ...kept]
           : [
               "This would remove:",
-              ...plan.map(row),
-              `Remove them with: crewhaus create cleanup ${crs} --yes${folder !== undefined ? ` --confirm-name ${folder}` : ""}`,
-            ]
-        : [
-            `Removed ${done.removed.length}.`,
-            ...done.removed.map(row),
-            ...done.kept.map(({ item, why }) => `${row(item)}  kept: ${why}`),
-          ],
+              ...done.removed.map(row),
+              ...(kept.length > 0 ? ["This would stay:", ...kept] : []),
+              `Remove them with: crewhaus create cleanup ${crs} --yes${picked}${typed !== undefined ? ` --confirm-name ${shellQuote(typed)}` : ""}`,
+            ],
       extra: {
         session: crs,
         dryRun: done.dryRun,

@@ -107,6 +107,8 @@ const SESSION = {
   reflection: REFLECTION,
   cost: { usdMicros: 0, capUsdMicros: 500_000, label: "$0.00" },
   folder: null,
+  made: 1,
+  removed: false,
   approval: null,
   note: null,
 } as const;

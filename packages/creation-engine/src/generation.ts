@@ -7,31 +7,55 @@
  * placeholder, wherever a person's words go; the dry run (a compile that writes nothing); the
  * folder; the spec, its eval files and the background files; the registry entry; the owner's
  * approval. A file that is already there is never replaced and never taken for the session's
- * own: only a file this session recorded, still holding the bytes it recorded, is.
+ * own: only a file this session recorded, still holding the bytes it recorded, is. Such a
+ * file follows the answers: one that changed is put in place of the one before, and one they
+ * no longer make is removed. Every file is looked at before the first is written, so a file
+ * a person edited stops the generate with nothing changed.
+ *
+ * Nothing is written or removed through a link: the folder is the one it was recorded as.
  *
  * Nothing here grants a role, merges, deploys or delegates. A creator who is not an owner
  * gets the owner's rows at their safest value, and the values they chose go to the owner as
  * one approval.
  */
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  unlinkSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { compile } from "@crewhaus/compiler";
 import type { HangarHarnessEntry, UpsertFields } from "@crewhaus/harness-registry";
 import { parseSpec } from "@crewhaus/spec";
-import { createSpecFile } from "@crewhaus/spec-patch/commit";
-import { writeFileSafe } from "@crewhaus/tool-safety/fs";
+import { commitSpec, createSpecFile, specRev } from "@crewhaus/spec-patch/commit";
+import { ensureDirContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { stringify as toYaml } from "yaml";
-import { type ApprovalRef, approvalRefOf, approvalText } from "./approval";
-import { isUnder } from "./contained";
+import { type ApprovalRef, approvalEdits, approvalRefOf, approvalText } from "./approval";
+import { isBelow, isUnder } from "./contained";
 import { type GenerationPlan, planOrProblem, unanswered } from "./plan";
 import { readDrafts } from "./session/drafts";
-import { fileDigest } from "./session/resume";
 import {
+  type SETUP_WRITERS,
+  fileDigest,
+  isRealFolder,
+  isThere,
+  linkBetween,
+  removeEmptyParents,
+  startedFolder,
+} from "./session/harness-folder";
+import {
+  type ResourceRow,
   SessionError,
   type SessionHead,
   digestOf,
   moveSession,
+  ownsBytes,
+  readApprovalSnapshot,
   readResources,
   readSession,
   recordResource,
@@ -71,6 +95,10 @@ export type GenerateOptions = {
    * already started one keeps it, and may leave this out.
    */
   readonly dir?: string;
+  /** Whether the caller may see folders on this computer, so a refusal may name one. */
+  readonly seesFolders?: boolean;
+  /** Who a replaced spec is recorded as written by. */
+  readonly writer?: (typeof SETUP_WRITERS)[number];
   /** Whether the caller is a Home owner: an owner's rows are written as chosen. */
   readonly owner: boolean;
   /** The registry the new harness is entered in. */
@@ -85,6 +113,11 @@ export type GenerateOptions = {
   readonly check: (yaml: string) => readonly GenerateIssue[];
   /** Asks the owner. Without it, a creator whose choices need an owner is refused. */
   readonly fileApproval?: FileApproval;
+  /** Takes back what this session asked the owner for, when its settings need nobody now. */
+  readonly withdrawApproval?: (asked: {
+    readonly crs: string;
+    readonly harnessDir: string;
+  }) => Promise<void>;
   readonly cmd?: string;
   /** A test seam: runs after each resource is recorded. */
   readonly afterResource?: (kind: string) => void;
@@ -125,16 +158,9 @@ function realTarget(path: string): string {
  * Where the harness goes, checked: an absolute path that is not a filesystem root, the home
  * folder, or anywhere among Home's own records. A session that started one folder keeps it.
  */
-function targetDir(root: string, crs: string, given: string | undefined): string {
-  const started = readResources(root, crs).find(
-    (r) => (r.kind === "harness-dir" || r.kind === "spec-file") && r.state !== "removed",
-  );
-  const before =
-    started === undefined
-      ? undefined
-      : started.kind === "harness-dir"
-        ? (started.path as string)
-        : dirname(started.path as string);
+function targetDir(root: string, crs: string, opts: GenerateOptions): string {
+  const given = opts.dir;
+  const before = startedFolder(root, crs);
   if (given === undefined) {
     if (before === undefined) throw new SessionError("invalid", "Say where the harness goes.");
     return before;
@@ -142,11 +168,13 @@ function targetDir(root: string, crs: string, given: string | undefined): string
   if (!isAbsolute(given) || given.includes("\u0000")) {
     throw new SessionError("invalid", "Give the harness folder's full path.");
   }
+  if (resolve(given) === before) return before;
   const dir = realTarget(given);
   if (before !== undefined && dir !== before) {
+    const where = opts.seesFolders === true ? before : "another folder";
     throw new SessionError(
       "conflict",
-      "This session already started its harness in another folder.",
+      `This setup already started in ${where}. Leave the folder out to go on there.`,
     );
   }
   if (dirname(dir) === dir || dir === realTarget(homedir())) {
@@ -164,6 +192,56 @@ const conflict = (message: string): GenerateAnswer => ({
   code: "exists",
   issues: [{ path: [], message, code: "exists" }],
 });
+
+const REPLACED = "The folder this setup started in was replaced.";
+
+/**
+ * The spec on disk when an owner already granted exactly what is asked for now: the same
+ * settings for the same spec. It is kept, since writing the plan's would undo the grant.
+ */
+function grantedSpec(root: string, crs: string, path: string, asked: string): string | undefined {
+  const sent = readApprovalSnapshot(root, crs);
+  const row = readResources(root, crs).find((r) => r.kind === "spec-file" && r.path === path);
+  if (sent.state !== "present" || sent.text !== asked || row?.state === "removed") return undefined;
+  if (!ownsBytes(row, fileDigest(path))) return undefined;
+  const text = readFileSync(path, "utf8");
+  return approvalEdits(root, approvalRefOf(asked) as ApprovalRef, text).state === "applied"
+    ? text
+    : undefined;
+}
+
+/**
+ * Write one of the session's files inside its folder: create-only, or in place of the bytes
+ * `before` names. Whether it was written.
+ */
+async function writeOwnFile(
+  dir: string,
+  file: { readonly kind: string; readonly path: string; readonly text: string },
+  before: string | undefined,
+  opts: GenerateOptions,
+): Promise<boolean> {
+  const path = join(dir, file.path);
+  if (!isRealFolder(dir) || linkBetween(dir, path)) return false;
+  if (file.kind === "spec-file") {
+    if (before === undefined) return (opts.createSpecFile ?? createSpecFile)(path, file.text).ok;
+    const held = readFileSync(path, "utf8");
+    if (digestOf(held) !== before) return false;
+    const done = await commitSpec(
+      { specPath: path },
+      { kind: "text", text: file.text },
+      {
+        expectedRev: specRev(held),
+        writer: opts.writer ?? "home.creation",
+        actor: { kind: "person" },
+      },
+    );
+    return done.ok;
+  }
+  const folder = ensureDirContained(dir, dirname(file.path), { symlinks: "refuse" });
+  if (!folder.ok || fileDigest(path) !== before) return false;
+  return writeFileSafe(dir, file.path, file.text, { overwrite: before !== undefined, mode: 0o644 })
+    .ok;
+}
 
 /** Every word a person gave the session, as one document for the placeholder check. */
 function inputsDocument(root: string, crs: string): string {
@@ -198,7 +276,7 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
     return { ok: false, code: "invalid", issues: [{ path, message, code: "invalid" }] };
   }
   const { plan } = planned;
-  const dir = targetDir(root, crs, opts.dir);
+  const dir = targetDir(root, crs, opts);
   for (const text of new Set([plan.yaml, plan.chosenYaml])) {
     const held = opts.check(text);
     if (held.length > 0) return { ok: false, code: "edit_rejected", issues: held };
@@ -229,67 +307,97 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
   const seam = (kind: string) => opts.afterResource?.(kind);
 
   // The folder. One that was there before is the person's: it is used only while it is empty.
-  if (!existsSync(dir)) {
+  const started = startedFolder(root, crs) !== undefined;
+  if (started && realTarget(dir) !== dir) return stop(REPLACED);
+  if (!isThere(dir)) {
     recordResource(root, crs, { kind: "harness-dir", path: dir, state: "created" });
     seam("harness-dir:created");
     mkdirSync(dir, { recursive: true });
     recordResource(root, crs, { kind: "harness-dir", path: dir, state: "finished" });
     seam("harness-dir:finished");
   } else {
-    const ours = readResources(root, crs).some(
-      (r) => r.state !== "removed" && r.path !== undefined && isUnder(dir, r.path),
-    );
-    if (!lstatSync(dir).isDirectory()) return stop("There is a file where the harness goes.");
-    if (!ours && readdirSync(dir).length > 0) {
+    if (!lstatSync(dir).isDirectory()) {
+      return stop(started ? REPLACED : "There is a file where the harness goes.");
+    }
+    if (!started && readdirSync(dir).length > 0) {
       return stop(
-        existsSync(join(dir, SPEC_FILE))
+        isThere(join(dir, SPEC_FILE))
           ? "That folder already has a harness in it. Pick another folder."
           : "That folder already has files in it. Pick an empty one.",
       );
     }
   }
 
+  const asks = plan.pending.length > 0 && opts.fileApproval !== undefined;
+  const asked = asks ? approvalText(crs, plan.yaml, plan.pending, plan.chosen) : undefined;
   const specFile = join(dir, SPEC_FILE);
-  const files = [{ kind: "spec-file" as const, path: SPEC_FILE, text: plan.yaml }, ...plan.files];
+  const granted = asked !== undefined ? grantedSpec(root, crs, specFile, asked) : undefined;
+  const files = [
+    { kind: "spec-file" as const, path: SPEC_FILE, text: granted ?? plan.yaml },
+    ...plan.files,
+  ];
+  // Look at every file first: one a person changed stops this before anything is written.
+  const paths = new Set(files.map((file) => join(dir, file.path)));
+  const stale = readResources(root, crs).filter(
+    (r): r is ResourceRow & { readonly path: string } =>
+      r.state !== "removed" &&
+      (r.kind === "eval-file" || r.kind === "knowledge-file") &&
+      r.path !== undefined &&
+      isBelow(dir, r.path) &&
+      !paths.has(r.path),
+  );
+  for (const file of [...files, ...stale.map((r) => ({ ...r, path: relative(dir, r.path) }))]) {
+    const path = join(dir, file.path);
+    if (linkBetween(dir, path)) return stop(`A folder on the way to ${file.path} is a link.`);
+    if (!isThere(path)) continue;
+    const row = ledgered(file.kind, path);
+    // A row with nothing behind it: the session stopped before it wrote this one.
+    const never = row?.state === "created" && row.replaces === undefined;
+    const ours = ownsBytes(row, fileDigest(path));
+    if (!ours && (row === undefined || never)) {
+      return stop(`${file.path} is already there and is not the one this setup wrote.`);
+    }
+    if (!ours) {
+      return stop(
+        `${file.path} was changed after this setup wrote it. Keep your change and remove the rest with crewhaus create cleanup ${crs}, then start again.`,
+      );
+    }
+  }
+  for (const { kind, path } of stale) {
+    if (isThere(path)) unlinkSync(path);
+    removeEmptyParents(dir, path);
+    recordResource(root, crs, { kind, path, state: "removed" });
+  }
   for (const file of files) {
     const path = join(dir, file.path);
     const sha256 = digestOf(file.text);
     const row = ledgered(file.kind, path);
-    if (existsSync(path)) {
-      if (row?.sha256 !== sha256 || fileDigest(path) !== sha256) {
-        return stop(`${file.path} is already there and is not the one this setup wrote.`);
-      }
-    } else {
-      recordResource(root, crs, { kind: file.kind, path, sha256, state: "created" });
+    const there = fileDigest(path);
+    if (there === sha256 && row?.state === "finished" && row.sha256 === sha256) continue;
+    if (there !== sha256) {
+      const replaces = there !== undefined ? { replaces: there } : {};
+      recordResource(root, crs, { kind: file.kind, path, sha256, ...replaces, state: "created" });
       seam(`${file.kind}:created`);
-      if (file.kind === "spec-file") {
-        const made = (opts.createSpecFile ?? createSpecFile)(path, file.text);
-        if (!made.ok) return stop(`${file.path} could not be written there.`);
-      } else {
-        mkdirSync(dirname(path), { recursive: true });
-        const made = writeFileSafe(dirname(path), basename(path), file.text, {
-          overwrite: false,
-          mode: 0o644,
-        });
-        if (!made.ok) return stop(`${file.path} could not be written there.`);
+      if (!(await writeOwnFile(dir, file, there, opts))) {
+        return stop(`${file.path} could not be written there.`);
       }
     }
-    if (row?.state !== "finished" || row.sha256 !== sha256) {
-      recordResource(root, crs, { kind: file.kind, path, sha256, state: "finished" });
-      seam(`${file.kind}:finished`);
-    }
+    recordResource(root, crs, { kind: file.kind, path, sha256, state: "finished" });
+    seam(`${file.kind}:finished`);
   }
 
   // The registry entry. A folder that was registered before this session keeps its entry.
   const entered = ledgered("registry-entry", dir);
   let entry = opts.registry.get(dir);
-  if (entry === undefined || entered?.state === "created") {
-    if (entry === undefined) {
+  const { name: specName } = parseSpec(plan.yaml) as unknown as { name: string };
+  const follows = entry?.specName === specName && entry.target === plan.shape;
+  if (entry === undefined || entered?.state === "created" || (entered && !follows)) {
+    if (entry === undefined || (entered !== undefined && !follows)) {
       recordResource(root, crs, { kind: "registry-entry", path: dir, state: "created" });
       seam("registry-entry:created");
       entry = opts.registry.upsert({
         dir,
-        specName: (parseSpec(plan.yaml) as unknown as { name: string }).name,
+        specName,
         target: plan.shape,
         origin: "manual",
         originDetail: "creation",
@@ -300,14 +408,15 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
   }
 
   let decision: string | undefined;
-  if (plan.pending.length > 0 && opts.fileApproval !== undefined) {
-    const text = approvalText(crs, plan.yaml, plan.pending, plan.chosen);
-    writeApprovalSnapshot(root, crs, text);
+  if (asked !== undefined && opts.fileApproval !== undefined) {
+    writeApprovalSnapshot(root, crs, asked);
     decision = await opts.fileApproval({
-      ...(approvalRefOf(text) as ApprovalRef),
+      ...(approvalRefOf(asked) as ApprovalRef),
       harnessDir: dir,
     });
     seam("approval:filed");
+  } else {
+    await opts.withdrawApproval?.({ crs, harnessDir: dir });
   }
   const harness = { id: entry.id, dir };
   updateHead(root, crs, { harness, ...(decision !== undefined ? { approval: decision } : {}) });

@@ -519,6 +519,7 @@ describe("every twin maps to exactly one request", () => {
       outcome: "maintain-project",
       question: "cadence",
       answer: "weekly",
+      folderName: "steward",
       preset: "prepare",
     },
     {
@@ -547,6 +548,7 @@ describe("every twin maps to exactly one request", () => {
       outcome: "something-else",
       question: "reads-strangers",
       answer: "yes",
+      folderName: "My harness",
       preset: "observe",
     },
   ];
@@ -592,8 +594,23 @@ describe("every twin maps to exactly one request", () => {
   test("cleaning a session up deletes, as --yes says", () => {
     const cleanup = OPERATIONS.find((row) => row.id === "creation.cleanup");
     if (cleanup === undefined) throw new Error("no creation.cleanup");
-    const request = requestFor(cleanup, { crs: BASE.crs });
-    expect("problem" in request ? request.problem : request.body).toEqual({ dryRun: false });
+    for (const [given, sent] of [
+      [{}, {}],
+      [{ folderName: "steward" }, { confirmName: "steward" }],
+    ]) {
+      const request = requestFor(cleanup, { crs: BASE.crs, ...given });
+      expect("problem" in request ? request.problem : request.body).toEqual({
+        dryRun: false,
+        ...sent,
+      });
+    }
+    const words = ["create", "cleanup", BASE.crs, "--yes"];
+    for (const line of [words, [...words, "--confirm-name", "steward"]]) {
+      expect(matchingRows(line).map((row) => row.id)).toEqual(["creation.cleanup"]);
+    }
+    // Without --yes it only lists, and a path is no name.
+    expect(matchingRows(words.slice(0, 3))).toEqual([]);
+    expect(matchingRows([...words, "--confirm-name", "a/b"])).toEqual([]);
   });
 
   test("an acceptance's revision is the one given, as a number", () => {
