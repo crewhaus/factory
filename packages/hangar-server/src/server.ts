@@ -265,6 +265,7 @@ import {
   gateOnboarding,
   gateScanRoots,
   installStarter,
+  recordStarter,
   suggestScanRoots,
 } from "./onboarding";
 import {
@@ -2171,6 +2172,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       warn: onWarn,
       hangarRoot,
       pluginsDir,
+      registry,
     };
     let result: unknown;
     try {
@@ -3148,6 +3150,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       }
       const starter = requireString(body, "starter");
       const destDir = requireAbsoluteDir(body["dir"], "dir");
+      const madeDir = !existsSync(destDir);
       let install: ReturnType<typeof installStarter>;
       try {
         install = installStarter({ demosDir: availability.source, starter, destDir });
@@ -3169,7 +3172,22 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         originDetail: "demo",
       });
       settings.update({ onboarding: { completedAt: new Date(now()).toISOString() } });
-      return json({ ok: true, entry, install }, 201);
+      let crs: string | undefined;
+      try {
+        const command = currentCommand();
+        crs = recordStarter(hangarRoot, install, {
+          id: entry.id,
+          madeDir,
+          createdBy: command?.by ?? null,
+          ...(command !== undefined ? { cmd: command.commandId } : {}),
+          now: () => new Date(now()),
+        });
+      } catch (err) {
+        onWarn(
+          `hangar-server: the demo install was not recorded: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return json({ ok: true, entry, install, ...(crs !== undefined ? { crs } : {}) }, 201);
     }
 
     if (head === "search" && rest.length === 0) {

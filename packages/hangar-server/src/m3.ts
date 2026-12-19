@@ -107,7 +107,7 @@
  * never applying it. Apply is always a separate, explicit gesture that goes
  * back through the spec write path above.
  */
-import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
+import type { HangarHarnessEntry, HangarRegistry } from "@crewhaus/harness-registry";
 import type { JobRecord } from "@crewhaus/harness-supervisor";
 import type { PortChecker } from "@crewhaus/preflight";
 import { type CallerVerdict, TAB_ONLY_MESSAGE, permissionMessage } from "./access";
@@ -211,6 +211,8 @@ export type M3Context = {
   readonly hangarRoot?: string;
   /** Where installed plugins live. */
   readonly pluginsDir?: string;
+  /** The registry a new harness is entered in. A handler reads harnesses through `harnesses`. */
+  readonly registry?: Pick<HangarRegistry, "get" | "upsert">;
 };
 
 /** A route body. Return a plain value (masked + JSON-encoded for you) or a

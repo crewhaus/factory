@@ -241,6 +241,7 @@ describe("GET /api/onboarding and POST /api/onboarding/demo", () => {
       expect(view.status).toBe(200);
       expect(view.body["firstBoot"]).toBe(true);
       expect((view.body["demo"] as { available: boolean }).available).toBe(false);
+      expect(view.body["create"]).toEqual({ href: "#/harnesses/new" });
 
       const attempt = await t.api("/api/onboarding/demo", {
         method: "POST",
@@ -276,6 +277,20 @@ describe("GET /api/onboarding and POST /api/onboarding/demo", () => {
       expect(rows.some((r) => r.dir === dest)).toBe(true);
       // Onboarding is now marked complete, so the console stops leading with it.
       expect((await t.api("/api/onboarding")).body["completedAt"]).not.toBeNull();
+
+      // The install is a creation session: listed, and undone file by file.
+      const crs = installed.body["crs"] as string;
+      const plan = await t.api(`/api/v1/creation/${crs}/cleanup`, {
+        method: "POST",
+        headers: { "idempotency-key": "demo-plan" },
+        body: JSON.stringify({ dryRun: true }),
+      });
+      const text = JSON.stringify(plan.body);
+      expect(plan.status, text).toBeLessThan(300);
+      for (const kind of ["harness-dir", "spec-file", "registry-entry"]) {
+        expect(text).toContain(`"${kind}"`);
+      }
+      expect((installed.body["entry"] as { originDetail: string }).originDetail).toBe("demo");
 
       // A second install into the same directory refuses rather than merging.
       const again = await t.api("/api/onboarding/demo", {

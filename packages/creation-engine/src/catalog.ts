@@ -274,6 +274,9 @@ const AGENT_ANSWERS = {
   instructions: ["agent", "instructions"],
 } as const;
 
+/** What a harness made from any shape gets on disk: its spec, and a first set of checks. */
+const SCAFFOLDS = [SPEC_FILE, "eval/dataset.jsonl", "eval/graders.yaml"];
+
 const MODEL_LINE = `  model: ${DEFAULT_NEW_HARNESS_MODEL}`;
 
 export const SHAPE_TEMPLATES: readonly ShapeTemplate[] = deepFreeze([
@@ -282,7 +285,7 @@ export const SHAPE_TEMPLATES: readonly ShapeTemplate[] = deepFreeze([
     title: "Single agent (CLI)",
     target: "cli",
     summary: "One agent with instructions and tools, run from a terminal or compiled to a bundle.",
-    scaffolds: [SPEC_FILE],
+    scaffolds: SCAFFOLDS,
     seed: [
       "name: my-agent",
       "target: cli",
@@ -299,7 +302,7 @@ export const SHAPE_TEMPLATES: readonly ShapeTemplate[] = deepFreeze([
     title: "Chat bot (channel)",
     target: "channel",
     summary: "A long-running daemon that answers in a chat channel, keyed by thread.",
-    scaffolds: [SPEC_FILE],
+    scaffolds: SCAFFOLDS,
     seed: [
       "name: my-bot",
       "target: channel",
@@ -322,7 +325,7 @@ export const SHAPE_TEMPLATES: readonly ShapeTemplate[] = deepFreeze([
     title: "Sequential workflow",
     target: "workflow",
     summary: "Named steps that run in order, each with its own instructions.",
-    scaffolds: [SPEC_FILE],
+    scaffolds: SCAFFOLDS,
     seed: [
       "name: my-workflow",
       "target: workflow",
@@ -340,7 +343,7 @@ export const SHAPE_TEMPLATES: readonly ShapeTemplate[] = deepFreeze([
     title: "Branching graph",
     target: "graph",
     summary: "Nodes and edges with an entry node — the shape for conditional routing.",
-    scaffolds: [SPEC_FILE],
+    scaffolds: SCAFFOLDS,
     seed: [
       "name: my-graph",
       "target: graph",
@@ -359,7 +362,7 @@ export const SHAPE_TEMPLATES: readonly ShapeTemplate[] = deepFreeze([
     title: "Multi-role crew",
     target: "crew",
     summary: "Several named roles sharing one loop, entered through a lead role.",
-    scaffolds: [SPEC_FILE],
+    scaffolds: SCAFFOLDS,
     seed: [
       "name: my-crew",
       "target: crew",

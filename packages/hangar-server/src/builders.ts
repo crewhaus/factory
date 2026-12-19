@@ -12,10 +12,10 @@
  *
  * What IS implemented here, and why it is not a second implementation:
  *
- *   wizard   → a template's SEED spec is a literal document in this module,
- *              and the operator's answers reach it through `applySpecEdits`
- *              — the same atomic, re-validating writer every other spec
- *              write goes through. No YAML is templated from user input.
+ *   wizard   → a template's SEED spec is the creation catalog's, and the
+ *              operator's answers reach it through the creation engine, which
+ *              generates the harness in a session Home lists and can undo. No
+ *              YAML is templated from user input.
  *   mcp      → connector writes are spec edits on `mcp_servers:`, applied by
  *              `applySpecEdits` behind the human-owned gate. The connector
  *              list is read leniently so a spec that does not validate (the
@@ -42,8 +42,10 @@
  * renders the spec it would write and touches nothing.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { catalog, generateHarness, specFromTemplate } from "@crewhaus/creation-engine";
+import { openSession, saveAnswers } from "@crewhaus/creation-engine/session";
 import {
   type GradersConfig,
   GradersEditsSchema,
@@ -52,10 +54,11 @@ import {
   loosening,
   parseGradersConfig,
 } from "@crewhaus/eval-grader";
-import { applySpecEdits, isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
-import { createSpecFile, parseYamlOnly } from "@crewhaus/spec-patch/commit";
+import { isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
+import { parseYamlOnly } from "@crewhaus/spec-patch/commit";
 import { currentRequestAccess } from "./access";
 import { barsRefusal, mayMoveBars } from "./bars";
+import { currentCommand } from "./command-context";
 import { MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
 import { HttpError } from "./http";
 import { readTextCapped } from "./jsonl";
@@ -64,6 +67,7 @@ import { maskSpecYaml, maskText } from "./mask";
 import {
   SPEC_SECURITY_PERMISSION,
   commitSpecEdits,
+  placeholderIssues,
   previewHomeEdits,
   readSpecFile,
   requireEditable,
@@ -100,130 +104,10 @@ function hashOf(text: string): string {
 // ---------------------------------------------------------------------------
 
 /**
- * One template: a minimal, VALID seed spec for a shape, plus the closed map
- * from an answer key to the spec path that answer writes.
- *
- * The seed is a literal here rather than a string built from the request,
- * and every answer lands through `applySpecEdits` — so the wizard cannot
- * write a field the map does not name, and cannot produce a spec that fails
- * validation without the write being refused.
+ * The shapes the gallery offers: the creation catalog's own, so this screen, a creation
+ * session and the CLI start from the same seeds and the same model.
  */
-export type WizardTemplate = {
-  readonly id: string;
-  readonly title: string;
-  readonly target: string;
-  readonly summary: string;
-  /** What a harness made from this template gets on disk. */
-  readonly scaffolds: readonly string[];
-  readonly seed: string;
-  /** answer key → spec path. Anything else in `answers` is refused. */
-  readonly answers: Readonly<Record<string, readonly string[]>>;
-};
-
-const AGENT_ANSWERS = {
-  name: ["name"],
-  model: ["agent", "model"],
-  instructions: ["agent", "instructions"],
-} as const;
-
-export const WIZARD_TEMPLATES: readonly WizardTemplate[] = [
-  {
-    id: "cli",
-    title: "Single agent (CLI)",
-    target: "cli",
-    summary: "One agent with instructions and tools, run from a terminal or compiled to a bundle.",
-    scaffolds: [SPEC_FILE],
-    seed: [
-      "name: my-agent",
-      "target: cli",
-      "agent:",
-      "  model: anthropic/claude-sonnet-4",
-      "  instructions: |",
-      "    You are a helpful assistant. Answer briefly.",
-      "",
-    ].join("\n"),
-    answers: AGENT_ANSWERS,
-  },
-  {
-    id: "channel",
-    title: "Chat bot (channel)",
-    target: "channel",
-    summary: "A long-running daemon that answers in a chat channel, keyed by thread.",
-    scaffolds: [SPEC_FILE],
-    seed: [
-      "name: my-bot",
-      "target: channel",
-      "agent:",
-      "  model: anthropic/claude-sonnet-4",
-      "  instructions: |",
-      "    You answer questions in chat. Be brief.",
-      "channels:",
-      "  slack:",
-      "    botToken: $SLACK_BOT_TOKEN",
-      "    signingSecret: $SLACK_SIGNING_SECRET",
-      "routing:",
-      "  sessionKey: thread",
-      "",
-    ].join("\n"),
-    answers: AGENT_ANSWERS,
-  },
-  {
-    id: "workflow",
-    title: "Sequential workflow",
-    target: "workflow",
-    summary: "Named steps that run in order, each with its own instructions.",
-    scaffolds: [SPEC_FILE],
-    seed: [
-      "name: my-workflow",
-      "target: workflow",
-      "model: anthropic/claude-sonnet-4",
-      "steps:",
-      "  - name: draft",
-      "    instructions: |",
-      "      Draft an answer to the request.",
-      "",
-    ].join("\n"),
-    answers: { name: ["name"], model: ["model"] },
-  },
-  {
-    id: "graph",
-    title: "Branching graph",
-    target: "graph",
-    summary: "Nodes and edges with an entry node — the shape for conditional routing.",
-    scaffolds: [SPEC_FILE],
-    seed: [
-      "name: my-graph",
-      "target: graph",
-      "model: anthropic/claude-sonnet-4",
-      "entry: start",
-      "nodes:",
-      "  start:",
-      "    instructions: |",
-      "      Answer the request.",
-      "",
-    ].join("\n"),
-    answers: { name: ["name"], model: ["model"] },
-  },
-  {
-    id: "crew",
-    title: "Multi-role crew",
-    target: "crew",
-    summary: "Several named roles sharing one loop, entered through a lead role.",
-    scaffolds: [SPEC_FILE],
-    seed: [
-      "name: my-crew",
-      "target: crew",
-      "model: anthropic/claude-sonnet-4",
-      "entry: researcher",
-      "roles:",
-      "  researcher:",
-      "    instructions: |",
-      "      Research the question and report back.",
-      "",
-    ].join("\n"),
-    answers: { name: ["name"], model: ["model"] },
-  },
-];
+export const WIZARD_TEMPLATES = catalog().shapes;
 
 const TEMPLATE_NOTE =
   "these are the seed shapes this build ships; the full starter catalog lives with `crewhaus init`";
@@ -250,8 +134,8 @@ export const wizardTemplates: M3Handler = () => ({
       answer,
       path: path.join("."),
     })),
-    // Served verbatim, and deliberately so: a seed is a literal in THIS
-    // module (never data off a disk), and `maskSpecYaml` is a line scanner
+    // Served verbatim, and deliberately so: a seed is a literal in the creation
+    // catalog (never data off a disk), and `maskSpecYaml` is a line scanner
     // that redacts by key name — it turns `sessionKey: thread` into
     // `[redacted]`, which YAML then reads as a one-item list. A corrupted
     // preview would be a worse answer than an unmasked constant. The seeds
@@ -261,18 +145,19 @@ export const wizardTemplates: M3Handler = () => ({
 });
 
 /**
- * `POST /api/builders/spec` — materialize a new harness from wizard answers.
+ * `POST /api/builders/spec` — generate a new harness from wizard answers, in a creation
+ * session of its own (`crs` in the answer): its questions and agreement can be read there,
+ * and what it made can be undone there.
  *
  * Body: `{ dir, template, answers, dryRun?, confirmName? }`. `dir` is
  * absolute and validated like `POST /api/harnesses` validates one. DRY RUN
  * IS THE DEFAULT: the first call renders the spec and touches nothing, and
  * only `{"dryRun": false}` plus the typed spec name writes it.
  *
- * The manager registers nothing itself — the answer names the registration
- * route so the Library picks the new harness up on the console's next call.
- * `scaffold-evals` is offered next, never done implicitly.
+ * The folder must not exist yet, or be empty. The harness is entered in the Library; the
+ * answer still names the registration route, which changes nothing about an entered one.
  */
-export const wizardCreate: M3Handler = (ctx) => {
+export const wizardCreate: M3Handler = async (ctx) => {
   const rawDir = ctx.body["dir"];
   if (typeof rawDir !== "string" || rawDir === "") throw new HttpError(400, 'missing "dir"');
   if (rawDir.includes("\0")) throw new HttpError(400, '"dir" is not a path');
@@ -293,10 +178,9 @@ export const wizardCreate: M3Handler = (ctx) => {
   if (rawAnswers !== undefined && !isPlainObject(rawAnswers)) {
     throw new HttpError(400, '"answers" must be an object');
   }
-  const edits: Array<{ path: readonly string[]; value: unknown }> = [];
+  const answers: Record<string, string> = {};
   for (const [key, value] of Object.entries(rawAnswers ?? {})) {
-    const path = template.answers[key];
-    if (path === undefined) {
+    if (!Object.hasOwn(template.answers, key)) {
       throw new HttpError(
         400,
         `template "${template.id}" has no answer "${key}" (it takes: ${Object.keys(template.answers).join(", ")})`,
@@ -305,18 +189,20 @@ export const wizardCreate: M3Handler = (ctx) => {
     if (typeof value !== "string" || value === "") {
       throw new HttpError(400, `answer "${key}" must be a non-empty string`);
     }
-    edits.push({ path, value });
+    answers[key] = value;
   }
 
   let yaml: string;
   try {
-    yaml = applySpecEdits(template.seed, edits).yaml;
+    yaml = specFromTemplate(template, null, answers).yaml;
   } catch (err) {
     return refusal("invalid_answers", maskText(err instanceof Error ? err.message : String(err)), {
       template: template.id,
       target: template.target,
     });
   }
+  const [hidden] = placeholderIssues(undefined, yaml);
+  if (hidden !== undefined) return refusal("edit_rejected", hidden.message, { dir });
   const specPath = `${dir}/${SPEC_FILE}`;
   const dirExists = existsSync(dir);
   const specExists = existsSync(specPath);
@@ -330,7 +216,7 @@ export const wizardCreate: M3Handler = (ctx) => {
       target: template.target,
       dirExists,
       specExists,
-      willCreate: specExists ? [] : [SPEC_FILE],
+      willCreate: specExists ? [] : template.scaffolds,
       yaml: maskSpecYaml(yaml),
       // The name the operator has to type to turn this plan into files.
       confirmName: readSeedName(yaml),
@@ -347,41 +233,68 @@ export const wizardCreate: M3Handler = (ctx) => {
     });
   }
   requireTypedConfirm(ctx.body, readSeedName(yaml));
-  if (dirExists && !statSync(dir).isDirectory()) {
-    throw new HttpError(400, '"dir" exists and is not a directory');
+  if (dirExists) {
+    if (!statSync(dir).isDirectory()) {
+      throw new HttpError(400, '"dir" exists and is not a directory');
+    }
+    if (readdirSync(dir).length > 0) {
+      return refusal("not_empty", "that folder already has files in it — pick an empty one", {
+        dir,
+      });
+    }
   }
-  // Create-only: a spec that appeared since the check above is never replaced.
-  let created: ReturnType<typeof createSpecFile>;
+  const { hangarRoot, registry } = ctx;
+  if (hangarRoot === undefined || registry === undefined) {
+    throw new HttpError(503, "Home keeps no creation sessions here");
+  }
+  const root = join(hangarRoot, "creation");
+  const command = currentCommand();
+  const cmd = command !== undefined ? { cmd: command.commandId } : {};
+  let crs: string;
+  let made: Awaited<ReturnType<typeof generateHarness>>;
   try {
-    mkdirSync(dir, { recursive: true });
-    created = createSpecFile(specPath, yaml);
+    crs = openSession({
+      root,
+      outcome: null,
+      template: template.id,
+      createdBy: command?.by ?? null,
+      from: "wizard",
+      ...cmd,
+      now: () => new Date(ctx.now()),
+    }).crs;
+    saveAnswers(root, crs, answers);
+    made = await generateHarness(root, crs, {
+      dir,
+      // Nothing here differs from the template's own settings, so nothing waits for an owner.
+      owner: false,
+      registry,
+      check: (text) => placeholderIssues(undefined, text),
+      ...cmd,
+    });
   } catch (err) {
     return refusal("not_writable", maskText(err instanceof Error ? err.message : String(err)), {
       dir,
     });
   }
-  if (!created.ok) {
-    return created.code === "exists"
-      ? refusal("spec_exists", `${specPath} already exists — the wizard never overwrites one`, {
-          dir,
-          verb: "crewhaus init",
-        })
-      : refusal("not_writable", maskText(created.reason), { dir });
+  if (!made.ok) {
+    const reason = maskText(made.issues[0]?.message ?? "the harness could not be made");
+    return made.code === "exists"
+      ? refusal("spec_exists", reason, { dir, crs, verb: "crewhaus init" })
+      : refusal(made.code, reason, { dir, crs });
   }
   return {
     ok: true,
     dryRun: false,
     created: true,
-    dir,
+    dir: made.harness.dir,
     template: template.id,
     target: template.target,
-    files: [SPEC_FILE],
-    yaml: maskSpecYaml(yaml),
-    // The manager's registry is not reachable from a route handler, so the
-    // console completes the flow with the registration route it already has.
-    registerWith: { route: "addHarness", dir },
+    files: [SPEC_FILE, ...made.plan.files.map((file) => file.path)],
+    yaml: maskSpecYaml(made.plan.yaml),
+    registerWith: { route: "addHarness", dir: made.harness.dir },
     next: { scaffoldEvals: "crewhaus scaffold-evals" },
-    note: "the harness exists on disk; register it to see it in the Library",
+    note: "the harness is made and in the Library",
+    crs,
   };
 };
 

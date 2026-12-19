@@ -25,6 +25,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1570,9 +1571,23 @@ describe("builders", () => {
       );
       expect(made.body["created"]).toBe(true);
       expect(readFileSync(join(target, "crewhaus.yaml"), "utf8")).toContain("name: made-by-wizard");
-      // The registry is not reachable from a handler: the answer says how the
-      // console finishes the job rather than pretending it is registered.
+      // The route that enters a harness in the Library is still named.
       expect((made.body["registerWith"] as { route: string }).route).toBe("addHarness");
+      // It was made in a creation session, with a first set of checks beside it, and it is in
+      // the Library already.
+      expect(made.body["files"]).toEqual([
+        "crewhaus.yaml",
+        "eval/dataset.jsonl",
+        "eval/graders.yaml",
+      ]);
+      for (const file of made.body["files"] as string[]) {
+        expect(existsSync(join(target, file))).toBe(true);
+      }
+      const session = await t.api(`/api/v1/creation/${made.body["crs"]}`);
+      expect(session.status).toBe(200);
+      expect(JSON.stringify(session.body)).toContain('"generated"');
+      const rows = (await t.api("/api/harnesses")).body["harnesses"] as Array<{ dir: string }>;
+      expect(rows.filter((r) => r.dir === made.body["dir"])).toHaveLength(1);
 
       // Second write refuses rather than overwriting somebody's spec.
       const again = await t.api(
@@ -1586,6 +1601,27 @@ describe("builders", () => {
         }),
       );
       expect(again.body["code"]).toBe("spec_exists");
+
+      // A folder with somebody's files in it is left as it is, and so is a hidden value's
+      // placeholder pasted into an answer.
+      const busy = join(t.workspace, "busy");
+      mkdirSync(busy);
+      writeFileSync(join(busy, "notes.txt"), "mine");
+      const into = await t.api(
+        "/api/builders/spec",
+        post({ dir: busy, template: "cli", answers: {}, dryRun: false, confirmName: "my-agent" }),
+      );
+      expect(into.body["code"]).toBe("not_empty");
+      expect(readdirSync(busy)).toEqual(["notes.txt"]);
+      const hidden = await t.api(
+        "/api/builders/spec",
+        post({
+          dir: join(t.workspace, "hidden"),
+          template: "cli",
+          answers: { instructions: "Sign in with [redacted]." },
+        }),
+      );
+      expect(hidden.body["code"]).toBe("edit_rejected");
     } finally {
       await t.stop();
     }

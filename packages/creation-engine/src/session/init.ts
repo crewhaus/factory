@@ -13,7 +13,14 @@ import { join, sep } from "node:path";
 import type { CreationOutcome } from "@crewhaus/control-contract";
 import { mintId } from "@crewhaus/control-contract";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
-import { digestOf, moveSession, openSession, recordResource, transition } from "./store";
+import {
+  type SessionFrom,
+  digestOf,
+  moveSession,
+  openSession,
+  recordResource,
+  transition,
+} from "./store";
 
 /** The temp roots a default root never records: the suite's own scaffolds live there. */
 function inTempRoot(dir: string): boolean {
@@ -30,6 +37,55 @@ function inTempRoot(dir: string): boolean {
     // the literal spellings still guard
   }
   return [...roots].some((t) => dir === t || dir.startsWith(`${t}${sep}`));
+}
+
+/** A harness something else already wrote, as the session that lists it. */
+export type MadeHarness = {
+  readonly from: SessionFrom;
+  readonly createdBy: string | null;
+  readonly credential?: string;
+  readonly cmd?: string;
+  readonly outcome?: CreationOutcome | null;
+  /** `id` is its registry entry's, when it was entered for the first time. */
+  readonly harness: { readonly id: string | null; readonly dir: string };
+  /** Whether the folder was made too. One that was already there is never the session's. */
+  readonly madeDir: boolean;
+  readonly files: readonly {
+    readonly kind: "spec-file" | "eval-file" | "knowledge-file";
+    readonly path: string;
+    readonly sha256: string;
+  }[];
+  readonly now?: () => Date;
+};
+
+/**
+ * Record a harness that is already on disk as a generated session, so it is listed and can be
+ * cleaned up like one a session made. Writes nothing in the harness.
+ *
+ * First consumers: {@link recordInitSession}, and Home's demo install.
+ */
+export function recordMadeHarness(root: string, made: MadeHarness): string {
+  const { dir, id } = made.harness;
+  const crs = mintId("crs");
+  openSession({
+    root,
+    crs,
+    outcome: made.outcome ?? null,
+    createdBy: made.createdBy,
+    ...(made.credential !== undefined ? { credential: made.credential } : {}),
+    from: made.from,
+    ...(made.cmd !== undefined ? { cmd: made.cmd } : {}),
+    ...(made.now !== undefined ? { now: made.now } : {}),
+  });
+  const finished = { state: "finished" } as const;
+  if (made.madeDir) recordResource(root, crs, { kind: "harness-dir", path: dir, ...finished });
+  for (const file of made.files) recordResource(root, crs, { ...file, ...finished });
+  if (id !== null) recordResource(root, crs, { kind: "registry-entry", path: dir, ...finished });
+  const move = made.cmd !== undefined ? { cmd: made.cmd } : {};
+  transition(root, crs, "generate", "working", move);
+  transition(root, crs, "generate", "succeeded", move);
+  moveSession(root, crs, "generated", { harness: { id, dir } });
+  return crs;
 }
 
 export type InitRecord =
@@ -70,28 +126,17 @@ export function recordInitSession(fields: {
     (env["CREWHAUS_HANGAR_ROOT"] ?? "") !== "" || (env["CREWHAUS_REGISTRY_ROOT"] ?? "") !== "";
   if (!explicit && inTempRoot(dir)) return { recorded: false, why: "temporary" };
   try {
-    const root = join(resolveHangarRoot(env), "creation");
-    const crs = mintId("crs");
-    openSession({
-      root,
-      crs,
-      outcome: fields.outcome ?? null,
-      createdBy: null,
+    const crs = recordMadeHarness(join(resolveHangarRoot(env), "creation"), {
       from: "init",
+      createdBy: null,
+      outcome: fields.outcome ?? null,
+      harness: { id: null, dir },
+      madeDir: fields.madeDir,
+      files: [
+        { kind: "spec-file", path: join(dir, fields.specFile), sha256: digestOf(fields.specText) },
+      ],
       ...(fields.now !== undefined ? { now: fields.now } : {}),
     });
-    if (fields.madeDir) {
-      recordResource(root, crs, { kind: "harness-dir", path: dir, state: "finished" });
-    }
-    recordResource(root, crs, {
-      kind: "spec-file",
-      path: join(dir, fields.specFile),
-      sha256: digestOf(fields.specText),
-      state: "finished",
-    });
-    transition(root, crs, "generate", "working");
-    transition(root, crs, "generate", "succeeded");
-    moveSession(root, crs, "generated", { harness: { id: null, dir } });
     return { recorded: true, crs };
   } catch (err) {
     return { recorded: false, why: "failed", reason: (err as Error).message.slice(0, 200) };
