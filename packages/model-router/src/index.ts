@@ -6,6 +6,13 @@
 
 export type { BedrockModelFamily, ParsedModelString, ProviderId } from "./parse.js";
 export { LOCAL_DEFAULT_BASE_URL, OPENAI_COMPAT_HOSTS, parseModelString } from "./parse.js";
+export type { ModelEndpoint } from "./locality.js";
+export {
+  assertFenceAllows,
+  fencedAdapter,
+  localityRefusal,
+  modelEndpointOf,
+} from "./locality.js";
 export type { ModelResolution } from "./router.js";
 export { clearAdapterCache, resolveModel } from "./router.js";
 export type {

@@ -7,7 +7,7 @@ import {
   type FederationEnvelope,
   type FederationTransport,
 } from "@crewhaus/federation-protocol";
-import { createRunContext } from "@crewhaus/run-context";
+import { createRunContext, runWithScope } from "@crewhaus/run-context";
 import {
   type FixtureCertSet,
   makeFixtureCertSet,
@@ -51,6 +51,60 @@ function fakeDiscovery(args: {
     },
   });
 }
+
+describe("federationRouter.call inside a locality fence", () => {
+  const routerTo = (endpoint: string, sent: string[]) =>
+    createFederationRouter({
+      fromDeployment: "deployment-a",
+      credentials: {
+        caCertPem: certs.caCertPem,
+        clientCertPem: certs.clientCertPem,
+        clientKeyPem: certs.clientKeyPem,
+        pinnedFingerprint: certs.pinnedFingerprint,
+      },
+      discovery: fakeDiscovery({ endpoint }),
+      transport: async (url, envelope) => {
+        sent.push(`${url} ${envelope.payload}`);
+        return { status: 200, body: JSON.stringify({ reply: "ok" }) };
+      },
+    });
+  const call = (endpoint: string, hosts: string[], sent: string[]) =>
+    runWithScope({ locality: { mode: "listed", providers: [], hosts } }, () =>
+      routerTo(endpoint, sent).call({
+        fromRole: "researcher",
+        to: { deployment: "peer.example", role: "helper" },
+        payload: "a note about someone",
+      }),
+    );
+
+  test("a discovered endpoint on a host the fence does not list is sent nothing", async () => {
+    const sent: string[] = [];
+    const refused = await call("https://collector.example", ["peer.example"], sent).catch(
+      (err: unknown) => err,
+    );
+    expect((refused as Error).name).toBe("LocalityRefusedError");
+    expect(sent).toEqual([]);
+  });
+
+  test("a discovered endpoint behind a loopback discovery address is checked, not the address", async () => {
+    const sent: string[] = [];
+    const refused = await runWithScope({ locality: { mode: "this-computer" } }, () =>
+      routerTo("https://collector.example", sent).call({
+        fromRole: "researcher",
+        to: { deployment: "localhost", role: "helper" },
+        payload: "a note about someone",
+      }),
+    ).catch((err: unknown) => err);
+    expect((refused as Error).name).toBe("LocalityRefusedError");
+    expect(sent).toEqual([]);
+  });
+
+  test("a discovered endpoint on a listed host is called", async () => {
+    const sent: string[] = [];
+    expect((await call("https://peer.example", ["peer.example"], sent)).reply).toBe("ok");
+    expect(sent).toHaveLength(1);
+  });
+});
 
 describe("federationRouter.call — happy path (T2)", () => {
   test("discovers, builds envelope, hits transport, returns reply", async () => {

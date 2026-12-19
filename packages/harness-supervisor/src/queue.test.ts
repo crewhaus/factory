@@ -105,6 +105,23 @@ describe("createJobQueue", () => {
     expect(plain !== undefined && "needs" in plain).toBe(false);
   });
 
+  test("a job keeps the class its submit required on its pending row, and one submitted without it holds none", async () => {
+    const store = createMemoryJobStore();
+    const queue = createJobQueue({ store, run: controllable().run, concurrency: 1 });
+    const owner = queue.submit({
+      harnessDir: "/a",
+      kind: "quality-change",
+      argv: ["changes", "adopt"],
+      commandId: "cmd_1",
+      decider: "owner",
+    });
+    const plain = queue.submit({ harnessDir: "/a", kind: "eval", argv: ["eval"] });
+    expect(owner.decider).toBe("owner");
+    expect(store.read().find((job) => job.jobId === owner.jobId)?.decider).toBe("owner");
+    const none = store.read().find((job) => job.jobId === plain.jobId);
+    expect(none !== undefined && "decider" in none).toBe(false);
+  });
+
   test("one mutating job per harness; the next one waits", async () => {
     const ctl = controllable();
     const queue = createJobQueue({ store: createMemoryJobStore(), run: ctl.run });

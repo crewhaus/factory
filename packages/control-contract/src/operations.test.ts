@@ -1101,6 +1101,7 @@ describe("path params", () => {
         "run",
         "psn",
         "pcl",
+        "pgr",
         "plugin",
         "action",
         "call",

@@ -116,6 +116,13 @@ import { requirePermission, requireTypedConfirm } from "./m3";
 import { type TextScrubber, maskDeep, maskKeyedText } from "./mask";
 import { executionShown, runShownOf, sessionWithheld } from "./people-marks";
 import { spawnEnvScrubber } from "./runs";
+import {
+  peopleTouchedIn,
+  peopleWithheld,
+  peopleWithheldMessage,
+  reachableSessionRoot,
+  sessionOfFile,
+} from "./sessions";
 
 /** The closed set of named stores the inspector browses. Anything outside it
  *  falls to the generic raw browser (which applies the same exclusions). */
@@ -1541,6 +1548,23 @@ function refuseWithheldRecords(ctx: M3Context, segments: readonly string[], path
 }
 
 /**
+ * Refuse a session file of a conversation that used private profile notes (or of any
+ * conversation, when that can't be told) with 403 `people_withheld`, as the sessions
+ * routes do.
+ */
+function refusePeopleWithheld(ctx: M3Context, path: string): void {
+  if (ctx.harnessDir === null) return;
+  const session = sessionOfFile(ctx.harnessDir, realOr(path));
+  if (session === undefined) return;
+  const reach = reachableSessionRoot(ctx.harnessDir);
+  if (!reach.reachable) return;
+  const touched = peopleTouchedIn(ctx.harnessDir, reach.root);
+  if (peopleWithheld(touched, session)) {
+    throw new HttpError(403, peopleWithheldMessage(touched), { reason: "people_withheld" });
+  }
+}
+
+/**
  * `GET /api/h/:id/inspect/raw` — the generic raw browser.
  *
  * `?path=` is harness-relative and resolved through the same containment
@@ -1600,6 +1624,7 @@ export const inspectRaw: M3Handler = (ctx) => {
   }
   // The place it resolves to is checked too: a link to an excluded file is that file.
   refuseExcluded(ctx, segments, path);
+  refusePeopleWithheld(ctx, path);
   const stat = statOr(path);
   if (stat === undefined) {
     return {

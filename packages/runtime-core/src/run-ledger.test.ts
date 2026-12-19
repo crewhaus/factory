@@ -214,6 +214,8 @@ function rowsAt(root: string, { anomalies = 0 }: { readonly anomalies?: number }
   }
   rows.reverse();
   for (const row of rows) {
+    // A mark row (`recordRunSensitivity`) moves no run, and is no run row.
+    if (row["mark"] !== undefined) continue;
     const parsed = runSchema.safeParse(row);
     expect(parsed.success ? "valid" : JSON.stringify(parsed.error.issues)).toBe("valid");
   }
@@ -1113,4 +1115,66 @@ await runChatLoop({
     expect(rows[1]?.["id"]).toBe(rows[0]?.["id"]);
     expect(rows[1]?.["cost"]).toBeDefined();
   }, 30_000); // a child bun process loads the whole runtime: slow by construction on CI
+});
+
+describe("a sensitivity mark after the row that decides", () => {
+  const mark = (ledger: string, id: string): void => {
+    const written = append(runLedgerAt(ledger), {
+      id,
+      at: new Date().toISOString(),
+      mark: "sensitivity",
+      peopleProjection: [`home/person/${mintId("psn")}`],
+    });
+    expect(written.ok).toBe(true);
+  };
+
+  test("a queued root marked after queuing is still accepted", async () => {
+    const ledger = tempDir("ledger");
+    const root = mintRunId();
+    const execution = executionId();
+    plantRoot(ledger, root, execution);
+    mark(ledger, root);
+    process.env["CREWHAUS_RUN_ID"] = root;
+    process.env["CREWHAUS_EXECUTION_ID"] = execution;
+    const ctx = createRunContext();
+    await loop({ ledger, runContext: ctx });
+    const rows = rowsAt(ledger);
+    expect(rowsOf(rows, root).map((r) => r["state"])).toEqual([
+      "queued",
+      "preparing",
+      undefined,
+      "running",
+    ]);
+    expect(rowsOf(rows, ctx.runId)[0]).toMatchObject({ state: "running", parent: root });
+  });
+
+  test("a parked child marked after its waiting row is still the one a resumed root continues", async () => {
+    const ledger = tempDir("ledger");
+    const root = mintRunId();
+    const child = mintRunId();
+    const execution = executionId();
+    const at = new Date().toISOString();
+    for (const state of ["running", "waiting-for-approval"]) {
+      expect(
+        append(runLedgerAt(ledger), {
+          id: child,
+          state,
+          at,
+          parent: root,
+          trigger: { kind: "cli" },
+        }).ok,
+      ).toBe(true);
+    }
+    mark(ledger, child);
+    plantRoot(ledger, root, execution);
+    process.env["CREWHAUS_RUN_ID"] = root;
+    process.env["CREWHAUS_EXECUTION_ID"] = execution;
+    const ctx = createRunContext();
+    await loop({ ledger, runContext: ctx });
+    expect(rowsOf(rowsAt(ledger), ctx.runId)[0]).toMatchObject({
+      state: "running",
+      parent: root,
+      continues: child,
+    });
+  });
 });

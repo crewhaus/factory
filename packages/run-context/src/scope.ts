@@ -49,7 +49,18 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { CANONICAL_RUN_ID_RE, type Trigger } from "@crewhaus/control-contract";
+import { type LocalityFence, intersectFences } from "./hosts";
 import type { TrustOrigin } from "./index";
+
+export {
+  type FenceEndpoint,
+  type LocalityFence,
+  fenceCovers,
+  fenceRefusal,
+  hostOfUrl,
+  intersectFences,
+  isLoopbackHost,
+} from "./hosts";
 
 /** Run input a library classified and kept, waiting for the run's first context. */
 export type InboundContent = {
@@ -96,7 +107,20 @@ export type RunScope = {
    * only when this names that grant's approval.
    */
   readonly redrives?: string;
+  /**
+   * Where the run's model calls may go, armed by a conversation that uses a
+   * person's profile notes under a grant that limits them. Read with
+   * {@link currentLocality}; every model resolution and every request made
+   * inside the scope checks it. A nested scope that names none keeps it; one
+   * that names its own gets what both allow ({@link intersectFences}).
+   */
+  readonly locality?: LocalityFence;
 };
+
+/** The locality fence the current scope arms, or `undefined` with none. */
+export function currentLocality(): LocalityFence | undefined {
+  return ambient().getStore()?.run?.locality;
+}
 
 /** Shared and mutable, like {@link InboundSlot}: the first context takes it. */
 type ContinuesSlot = { readonly id: string; taken: boolean };
@@ -105,7 +129,14 @@ type ContinuesSlot = { readonly id: string; taken: boolean };
  * Shared and mutable: the first context with no id of its own takes `id`. `fits` is
  * whether `id` is a canonical run id; one that is not is dropped, warned about once.
  */
-type RunIdSlot = { readonly id: string; readonly fits: boolean; taken: boolean; warned: boolean };
+type RunIdSlot = {
+  readonly id: string;
+  readonly fits: boolean;
+  taken: boolean;
+  warned: boolean;
+  /** The profile-note lineage every context of this run shares, made on first ask. */
+  people?: Map<string, "people">;
+};
 
 type RunFields = {
   readonly resumeScope?: string;
@@ -115,6 +146,7 @@ type RunFields = {
   readonly subject?: string;
   readonly runId?: RunIdSlot;
   readonly redrives?: string;
+  readonly locality?: LocalityFence;
 };
 
 type AmbientStore = { readonly inbound?: InboundSlot; readonly run?: RunFields };
@@ -172,6 +204,10 @@ export function runWithScope<T>(scope: RunScope, fn: () => T): T {
     ...(scope.continues !== undefined ? { continues: { id: scope.continues, taken: false } } : {}),
     ...(scope.subject !== undefined ? { subject: scope.subject } : {}),
     ...(scope.redrives !== undefined ? { redrives: scope.redrives } : {}),
+    // A nested fence only ever narrows the one around it.
+    ...(scope.locality !== undefined
+      ? { locality: intersectFences(outer?.locality, scope.locality) }
+      : {}),
     ...(scope.runId !== undefined
       ? {
           runId: {
@@ -238,6 +274,18 @@ export type ScopeRunId =
   /** The scope named an id that is not one: dropped, warned about by this caller. */
   | { readonly dropped: true }
   | Record<string, never>;
+
+/**
+ * The profile-note lineage the scope's run shares among its contexts: the run's own and
+ * the children created inside its scope. Absent with no scope run id. Read by
+ * `createRunContext` for a context with no `runId` or `parent` of its own.
+ */
+export function scopePeopleLineage(): Map<string, "people"> | undefined {
+  const slot = ambient().getStore()?.run?.runId;
+  if (slot === undefined || !slot.fits) return undefined;
+  slot.people ??= new Map();
+  return slot.people;
+}
 
 /**
  * The scope's run id for a context created with neither a `runId` nor a `parent`: the

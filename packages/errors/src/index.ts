@@ -117,6 +117,25 @@ export class AdapterError extends CrewhausError {
   }
 }
 
+/** The fixed notice a conversation shows when a call is refused by its locality fence. */
+export const LOCALITY_REFUSED_NOTICE =
+  "This conversation uses private profile notes, and that service isn't one they may be sent to. Nothing was sent.";
+
+/**
+ * A model call, an embedding request or a peer call refused before it was
+ * sent, because the conversation uses a person's profile notes and the
+ * endpoint is not one their grant allows. Carries the provider and host it
+ * would have reached, never a note.
+ */
+export class LocalityRefusedError extends RuntimeError {
+  override readonly name = "LocalityRefusedError";
+  readonly endpoint: string;
+  constructor(endpoint: string, reason: string) {
+    super(`refused before sending: ${reason}`);
+    this.endpoint = endpoint;
+  }
+}
+
 /**
  * Section 17 — missing or invalid credentials for a model provider. Surfaces
  * with a setup hint pointing at the relevant env var.
@@ -177,6 +196,11 @@ export type FailureClass =
    *  verdict was malicious, or the text was too long for the check to read. A
    *  one-shot job refused at its seed exits `EXIT_CODES.input_blocked` (41). */
   | "input_blocked"
+  /** 0.9.0 — a model call in a conversation that uses a person's profile notes
+   *  would have reached a service the person's grant does not allow (a remote
+   *  model when the notes must stay on this computer, or a service the grant
+   *  does not list). Refused before the request is sent; the turn ends. */
+  | "locality_refused"
   | "mcp_boot"
   | "context_overflow"
   | "spec"
@@ -253,6 +277,9 @@ export const EXIT_CODES = {
   /** 0.9.0 — the prompt-injection check refused a one-shot job's input at its
    *  seed, before any model call. A retry meets the same verdict. */
   input_blocked: 41,
+  /** 0.9.0 — a model call was refused before it was sent: the conversation uses a
+   *  person's profile notes, and the model's service is not one their grant allows. */
+  locality_refused: 42,
   /** 0.9.0 control band (50-56): a refusal from the control plane, before or
    *  instead of the work. Not signed in, or the credential was refused. */
   not_signed_in: 50,
@@ -362,6 +389,14 @@ export function toFailureReport(err: unknown): FailureReport {
   // with its own exit code (21), not the generic catch-all. Duck-typed on
   // the stable `code` field so a realm-split copy of this package still
   // classifies.
+  if (err instanceof Error && err.name === "LocalityRefusedError") {
+    return {
+      class: "locality_refused",
+      title: LOCALITY_REFUSED_NOTICE,
+      detail,
+      exitCode: EXIT_CODES.locality_refused,
+    };
+  }
   const code = (err as { code?: unknown } | null)?.code;
   if (err instanceof Error && code === "config") {
     return {

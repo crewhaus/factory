@@ -15,7 +15,30 @@ export {
   keyFileOf,
   probeKeychain,
 } from "./custody";
-export { DOMAIN, KEY_HEX_RE, hexOf, sha256Hex } from "./crypto";
+export {
+  DOMAIN,
+  KEY_HEX_RE,
+  type Sealed,
+  bytesOf,
+  hexOf,
+  hmacHex,
+  openJson,
+  randomKey,
+  sealJson,
+  sha256Hex,
+} from "./crypto";
+export {
+  HARNESS_KEY_ENV,
+  type HarnessKeyContext,
+  type HarnessKeys,
+  deriveBytes,
+  environmentHarnessKey,
+  harnessKeyFileOf,
+  harnessKeys,
+  indexAad,
+  packAad,
+  readHarnessKey,
+} from "./harness-key";
 export { DIR_MODE, FILE_MODE, VaultError, type VaultErrorCode, within } from "./files";
 export { type RootRefusal, rootRefusal } from "./root";
 export {
@@ -29,6 +52,8 @@ export {
   type ErasureReach,
   type ErasureRow,
   type ExportRow,
+  type GrantProcessingRecord,
+  type GrantRecord,
   type IndexRow,
   type Inventory,
   type OpenVaultOptions,

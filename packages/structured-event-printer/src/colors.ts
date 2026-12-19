@@ -22,6 +22,7 @@ const PALETTE: Record<TraceEventKind, string> = {
   // Loop contract 0.4 (Batch E, G19) — active-context curator pre-pass. Same
   // green family as compaction_fired: it's a context-management event.
   curate: "\x1b[32m", // green
+  people_context: "\x1b[32m", // green: context bookkeeping, like curate
   // v0.3.0 Goal 1 — boot-time prompt-cache marker rotation bookkeeping.
   cache_rotation: "\x1b[2m", // dim — routine housekeeping
   permission_decision: "\x1b[33m",

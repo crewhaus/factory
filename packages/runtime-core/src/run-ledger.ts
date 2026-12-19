@@ -325,7 +325,9 @@ function opensRunningRow(
 }
 
 /**
- * The keyed digest of who the run serves, for its `running` row: of
+ * The keyed digest of who the run serves, for its `running` row: the people
+ * seam's `subjectRef` when it gives one (keyed under the person's own
+ * `subject:<hrn>` key, so erasing the person leaves it unlinkable), else of
  * `opts.subject`, else of the ambient scope's subject (run-context's
  * `currentSubject`), under the harness's subject key (`subjectRefOf`). Made
  * only when this loop appends the `running` row, so a loop that records no
@@ -338,7 +340,14 @@ export async function runSubjectRef(args: {
   /** The harness root the loop's settings load reads, when it names one. */
   readonly harnessRoot: string | null | undefined;
   readonly persistSession: boolean;
+  /** The people seam's pseudonym for the person the conversation serves, when it gives one. */
+  readonly seamRef?: string;
 }): Promise<string | undefined> {
+  if (args.seamRef !== undefined) {
+    return opensRunningRow(args.runContext, args.opts, args.persistSession)
+      ? args.seamRef
+      : undefined;
+  }
   const subject = args.opts.subject ?? currentSubject();
   if (subject === undefined || subject === "") return undefined;
   if (!opensRunningRow(args.runContext, args.opts, args.persistSession)) return undefined;

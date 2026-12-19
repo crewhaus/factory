@@ -335,6 +335,7 @@ describe("the server's twins, by import", () => {
     const PEOPLE = {
       psn: mintId("psn"),
       pcl: mintId("pcl"),
+      pgr: mintId("pgr"),
       kind: "audience",
       area: "communication",
     };
@@ -410,6 +411,7 @@ describe("the server's twins, by import", () => {
         call: "2",
         sess: "sess_00000000000000a1",
         lane: "heartbeat",
+        sink: "in-app",
       },
       {
         hrn: "hrn_0123456789abcdef",
@@ -445,6 +447,7 @@ describe("the server's twins, by import", () => {
         sess: "sess_0123456789abcdef",
         wiRev: "12",
         lane: "schedule:discovery",
+        sink: "email",
       },
     ];
     const twins = [
@@ -814,10 +817,12 @@ describe("what a running Home serves", () => {
     expect(bodies).toBeGreaterThanOrEqual(240);
     expect(found.length).toBeGreaterThanOrEqual(140);
     expect(new Set(found).size).toBeGreaterThanOrEqual(50);
-    // The notifications read has no equivalent yet, and says so with null.
+    // The notifications read names `crewhaus notify status`, and the command runs.
     const notifications = await home.api("/api/notifications");
     expect(notifications.status).toBe(200);
-    expect((notifications.body as Record<string, unknown>)["cliTwin"]).toBeNull();
+    const notifyTwin = (notifications.body as Record<string, unknown>)["cliTwin"];
+    expect(notifyTwin).toBe("crewhaus notify status");
+    expectRunnable("GET /api/notifications", notifyTwin as string);
   }, 60_000); // some 280 reads against a live server; slow on a loaded runner
 
   test("every verb the memory reads answer with, empty or filled", async () => {

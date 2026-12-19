@@ -13,8 +13,9 @@
  *   decided on.
  * - **The gates**, each fail-closed and bound to that revision: `scope` (this harness's own
  *   pull request, within the ceiling's limits and the limits of the rule that covers it,
- *   touching no protected path, the built-in ones always among them, matched without regard
- *   to case), `host` (the host says it is clean, with a successful check rollup),
+ *   touching no protected path (the built-in ones, every path a check's words select, and the
+ *   files that define how a check runs, always among them), matched under the full case
+ *   fold), `host` (the host says it is clean, with a successful check rollup),
  *   `acceptance` (the acceptance verdict for exactly the published commit), `held_out` (the
  *   declared and held-out checks, run by Home on the merge result in a throwaway export)
  *   and `one_at_a_time` (no earlier merge into the same base still waits for its first
@@ -67,7 +68,7 @@ import {
 } from "@crewhaus/control-records";
 import { rollupConclusion } from "@crewhaus/deployment-controller/approval-gate";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
-import { BUILTIN_PROTECTED_PATHS } from "@crewhaus/ir";
+import { BUILTIN_PROTECTED_PATHS, judgePathsOf, protectedPathMatches } from "@crewhaus/ir";
 import {
   type FoldedAttempt,
   type WorkActor,
@@ -429,21 +430,6 @@ function liveMergeTerms(harnessDir: string): DelegationTerms[] {
     .map((rule) => rule.terms);
 }
 
-/**
- * Whether a path matches a glob, `**` across directories, without regard to case or
- * Unicode normalisation: on a case-insensitive file system `.CrewHaus/settings.json` is
- * `.crewhaus/settings.json`. A glob that cannot be compiled matches everything.
- */
-export function protectedPathMatches(glob: string, path: string): boolean {
-  try {
-    return new Bun.Glob(glob.normalize("NFC").toLowerCase()).match(
-      path.normalize("NFC").toLowerCase(),
-    );
-  } catch {
-    return true;
-  }
-}
-
 // ---------------------------------------------------------------------------
 // The action
 // ---------------------------------------------------------------------------
@@ -524,8 +510,13 @@ export function createMergeAction(deps: MergeDeps = {}): {
       }
       const paths = new Set(files.files.map((f) => f.path));
       const lines = files.files.reduce((n, f) => n + f.additions + f.deletions, 0);
-      // The built-in paths always, whatever the record lists, then the ceiling's own.
-      const always = [...BUILTIN_PROTECTED_PATHS, ...ceiling.protectedPaths];
+      // The built-in paths and every path that decides how this merge is judged, derived
+      // here from the checks themselves, whatever the record lists; then the ceiling's own.
+      const judged = judgePathsOf({
+        checks: item.binding.checks,
+        heldOut: ceiling.heldOutChecks,
+      }).paths;
+      const always = [...BUILTIN_PROTECTED_PATHS, ...judged, ...ceiling.protectedPaths];
       let reason: "over_limit" | "protected_path" = "over_limit";
       for (const terms of covering) {
         const scope = terms.scope ?? {};
@@ -980,6 +971,51 @@ export function createMergeAction(deps: MergeDeps = {}): {
     return runMerge(ctx, row, "person");
   };
 
+  /**
+   * One read of an opened revert's readiness, on the head `openRevert` verified: `ready`
+   * only while the pull request is open, unmerged, on the binding's base, still at exactly
+   * that head, clean on the host, and every check on that head read and passed. `stop`
+   * when a person takes it from here (the head or base moved, it closed, the host will not
+   * merge it, or a check failed); `wait` when the host has not said yet.
+   */
+  const revertReadiness = async (
+    engine: WorkspaceEngine,
+    item: MergeItem,
+    opened: { readonly pr: number; readonly headSha: string },
+  ): Promise<"ready" | "stop" | "wait"> => {
+    const read = await engine
+      .withHost(item.wi, "read", async (c, repo) => {
+        const pull = await getPull(c, repo, opened.pr);
+        if (!pull.ok || !("pull" in pull)) return undefined;
+        const p = pull.pull;
+        if (
+          p.state !== "open" ||
+          p.merged ||
+          p.baseRef !== item.binding.base ||
+          p.headSha !== opened.headSha
+        ) {
+          return "moved" as const;
+        }
+        const on = await commitChecks(c, repo, opened.headSha);
+        return { pull: p, rollup: on.ok ? rollupConclusion(on.checks) : "pending" };
+      })
+      .catch(() => undefined);
+    const state = read === undefined || isProblem(read) ? undefined : read;
+    if (state === "moved") return "stop";
+    if (state?.pull.mergeableState === "clean" && state.rollup === "success") return "ready";
+    // The host will not merge it, or one of its checks failed.
+    if (
+      state !== undefined &&
+      (state.rollup === "failure" ||
+        (state.pull.mergeableState !== undefined &&
+          state.pull.mergeableState !== "unknown" &&
+          state.pull.mergeableState !== "clean"))
+    ) {
+      return "stop";
+    }
+    return "wait";
+  };
+
   /** Open the revert of a merge, and merge it when the host says it is ready. */
   const runRevert = async (
     ctx: ExecutorContext,
@@ -1008,29 +1044,12 @@ export function createMergeAction(deps: MergeDeps = {}): {
     // revert restores a state that was accepted before, so it runs no held-out checks.
     let ready = false;
     for (let tries = 0; tries < 3; tries += 1) {
-      const read = await engine
-        .withHost(item.wi, "read", async (c, repo) => {
-          const pull = await getPull(c, repo, opened.pr);
-          if (!pull.ok || !("pull" in pull)) return undefined;
-          const on = await commitChecks(c, repo, pull.pull.headSha);
-          return { pull: pull.pull, rollup: on.ok ? rollupConclusion(on.checks) : "pending" };
-        })
-        .catch(() => undefined);
-      const state = read === undefined || isProblem(read) ? undefined : read;
-      if (state?.pull.mergeableState === "clean" && state.rollup === "success") {
+      const said = await revertReadiness(engine, item, opened);
+      if (said === "ready") {
         ready = true;
         break;
       }
-      // The host will not merge it, or one of its checks failed: a person takes it from here.
-      if (
-        state !== undefined &&
-        (state.rollup === "failure" ||
-          (state.pull.mergeableState !== undefined &&
-            state.pull.mergeableState !== "unknown" &&
-            state.pull.mergeableState !== "clean"))
-      ) {
-        break;
-      }
+      if (said === "stop") break;
       await sleep(2000);
     }
     if (!ready) {
@@ -1089,13 +1108,11 @@ export function createMergeAction(deps: MergeDeps = {}): {
     }
     const item = mergeItemOf(ctx.harnessDir, ctx.receipt.target);
     if (item === undefined) return { state: "rejected", outcome: outcomeOf("not_found") };
-    const outcome = readOutcomes(ctx.harnessDir).get(item.wi);
-    let mergeSha =
-      outcome?.pr === item.pr && outcome.state === "merged" ? outcome.mergeSha : undefined;
-    if (mergeSha === undefined) {
-      const facts = await hostFactsOf(engineFor(ctx.harnessDir), item);
-      if (!isProblem(facts) && facts.pull.merged) mergeSha = facts.pull.mergeSha;
-    }
+    // The commit reverted is the one the host says the pull request merged at.
+    const facts = await hostFactsOf(engineFor(ctx.harnessDir), item);
+    if (isRetargeted(facts)) return { state: "rejected", outcome: outcomeOf("conflict") };
+    if (isProblem(facts)) return { state: "rejected", outcome: outcomeOf("unavailable") };
+    const mergeSha = facts.pull.merged ? facts.pull.mergeSha : undefined;
     if (mergeSha === undefined) return { state: "rejected", outcome: outcomeOf("conflict") };
     return runRevert(ctx, item, mergeSha);
   };

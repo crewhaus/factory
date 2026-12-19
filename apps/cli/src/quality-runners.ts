@@ -38,8 +38,9 @@ import { runSpecDirOf } from "./surface-disclosure";
 import { importToolPackage, loadBuiltinTools } from "./tool-packages";
 import { cliVersion } from "./version";
 
-function cliIr(specYaml: string) {
-  const ir = lower(parseSpec(specYaml));
+/** A cli spec's IR; `specFile` is the path the spec is read from, when the agent runs. */
+function cliIr(specYaml: string, specFile?: string) {
+  const ir = lower(parseSpec(specYaml), specFile !== undefined ? { specFile } : {});
   if (ir.target !== "cli") {
     throw new Error(`a change is checked on a target: cli spec (got "${ir.target}")`);
   }
@@ -160,12 +161,14 @@ export function qualityRunners(opts: QualityRunnersOptions): CheckRunners {
   const version = cliVersion();
   const evalsDir = opts.evalsDir ?? join(opts.harnessDir, ".crewhaus", "evals");
   const specDir = runSpecDirOf(resolve(opts.harnessDir, opts.spec ?? "crewhaus.yaml"));
+  // The file the checked agent runs beside: the spec's own name is part of the agreement.
+  const specFile = resolve(opts.harnessDir, opts.spec ?? "crewhaus.yaml");
   const compiledForNames = parseGradersConfig(opts.gradersYaml).compiled;
   const usd = (micros: number | undefined): number | undefined =>
     micros !== undefined ? micros / 1_000_000 : undefined;
   return {
     async evalSpec(args) {
-      const ir = cliIr(args.specYaml);
+      const ir = cliIr(args.specYaml, specFile);
       const { compiled, config } = parseGradersConfig(args.gradersYaml);
       const graderRegistry = await graderRegistryForCompiled(compiled, { pricing });
       return runEvalCore({

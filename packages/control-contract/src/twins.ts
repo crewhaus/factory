@@ -9,6 +9,7 @@ import {
   ATTENTION_ID_RE,
   DISMISS_REASONS,
   ENVIRONMENT_NAME_RE,
+  NOTIFICATION_SINK_NAMES,
   SPEC_NAME_RE,
   SPEC_VERSION_RE,
 } from "./areas/attention.js";
@@ -72,6 +73,9 @@ export const CLI_VERBS = deepFreeze({
     "export",
     "activity",
     "erase",
+    "grant",
+    "grants",
+    "revoke",
   ],
   changes: ["check", "adopt", "decline", "withdraw", "rollback", "list", "show"],
   datasets: ["holdout", "list", "uses"],
@@ -94,6 +98,7 @@ export const CLI_VERBS = deepFreeze({
     "reopen",
     "acknowledge",
   ],
+  notify: ["status", "test", "digest"],
   work: [
     "list",
     "show",
@@ -123,7 +128,8 @@ export const CLI_VERBS = deepFreeze({
  * `{hrn}` is a harness id, never a slug. `{dir}` is a directory D whose
  * `D/.crewhaus/sessions` holds the decision, so a moved session root shows no twin.
  * It is non-empty, has no control character and no leading `-`, so it can never
- * read as a flag. `{psn}` and `{pcl}` are a profile's and a note's ids, `{kind}` a
+ * read as a flag. `{psn}`, `{pcl}` and `{pgr}` are a profile's, a note's and a profile
+ * grant's ids, `{kind}` a
  * profile kind, `{area}` a note's area and `{verdict}` a review that needs no
  * further argument. `{supersedeReason}` is one of the reasons a person may give to
  * supersede a decision, and `{rule}` a standing rule's id. `{chg}` is a change
@@ -163,6 +169,9 @@ export const CLI_VERBS = deepFreeze({
  * `{revocationTarget}` is what a revocation names: a grant's, an invite's or a token's id, or a
  * member's or service's `prn_` id.
  *
+ * `{sink}` is where a notice goes: one of the closed sink names (`in-app`, `os`, `webhook`,
+ * `email`, `slack`).
+ *
  * `{action}` is a step of a run to explain (`tool:`, `answer:`, `model:` or `turn:` and its
  * 16-hex span id), `{call}` a model call's number or `all`, and `{sess}` a session's id.
  *
@@ -180,6 +189,7 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{dep}": DEPLOYMENT_ID_RE,
   "{psn}": /^psn_[0-9a-hjkmnp-tv-z]{26}$/,
   "{pcl}": /^pcl_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{pgr}": /^pgr_[0-9a-hjkmnp-tv-z]{26}$/,
   "{kind}": /^(?:personal|audience|synthetic)$/,
   "{area}": /^[a-z][a-z0-9-]{0,39}$/,
   "{verdict}": /^(?:keep|reject|reopen)$/,
@@ -233,6 +243,7 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{week}": ISO_WEEK_RE,
   "{lane}": LANE_ID_RE,
   "{wiRev}": /^[1-9][0-9]{0,8}$/,
+  "{sink}": new RegExp(`^(?:${NOTIFICATION_SINK_NAMES.join("|")})$`),
 });
 
 export type TwinParams = Readonly<Record<string, string>>;

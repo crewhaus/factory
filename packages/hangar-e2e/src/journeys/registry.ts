@@ -28,6 +28,10 @@ import { navigation } from "./navigation.journey";
 import { operatorControls } from "./operator-controls.journey";
 import { pluginGrant } from "./plugin-grant.journey";
 import { pluginPane } from "./plugin-pane.journey";
+import { qualityFindProblem } from "./quality-find-problem.journey";
+import { qualityObserveEnforce } from "./quality-observe-enforce.journey";
+import { qualityProofEvidence } from "./quality-proof-evidence.journey";
+import { qualityStale } from "./quality-stale.journey";
 import { roles } from "./roles.journey";
 import { runThenConsole } from "./run-then-console.journey";
 import { sessionSelfTest } from "./session-self-test.journey";
@@ -80,4 +84,8 @@ export const JOURNEYS: readonly Journey[] = [
   inspectEvalProof,
   interruptedRetry,
   whereItRuns,
+  qualityFindProblem,
+  qualityObserveEnforce,
+  qualityProofEvidence,
+  qualityStale,
 ];

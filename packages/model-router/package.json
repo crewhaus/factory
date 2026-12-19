@@ -16,6 +16,7 @@
     "@crewhaus/circuit-breaker": "workspace:*",
     "@crewhaus/errors": "workspace:*",
     "@crewhaus/model-plan": "workspace:*",
+    "@crewhaus/run-context": "workspace:*",
     "@crewhaus/trace-event-bus": "workspace:*"
   },
   "optionalDependencies": {

@@ -5,7 +5,14 @@
  * with the base's checks watched afterwards and a revert when they fail.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { type DelegationTermsRequest, mintId } from "@crewhaus/control-contract";
 import {
@@ -21,8 +28,9 @@ import {
 } from "@crewhaus/control-records";
 import type { ApproverRead } from "@crewhaus/control-records";
 import { foldReadOnly } from "@crewhaus/session-store";
-import { readWorkspaces } from "@crewhaus/tool-work/work-items";
+import { readOutcomes, readWorkspaces } from "@crewhaus/tool-work/work-items";
 import { writeBindings } from "../../tool-work/src/workspace/bindings";
+import { appendOutcome } from "../../tool-work/src/workspace/records";
 // The tool-work package's own test set-up: a harness and a fake host with a real git half.
 import {
   type Bench,
@@ -30,6 +38,8 @@ import {
   REPO,
   TOKEN_VARIABLE,
   bench,
+  commitFiles,
+  fetchIntoClone,
   hostRunner,
 } from "../../tool-work/src/workspace/test-helpers";
 import { AREA_RUNTIMES } from "./areas";
@@ -93,6 +103,8 @@ async function steward(
     readonly checks?: readonly (readonly string[])[];
     readonly ceiling?: Record<string, unknown> | null;
     readonly change?: Readonly<Record<string, string>>;
+    /** Files on the base before the pull request is opened. */
+    readonly seed?: Readonly<Record<string, string>>;
     /** The head's check runs; one success by default. */
     readonly headChecks?: readonly { status: string; conclusion?: string }[];
     readonly checkRunner?: null;
@@ -105,6 +117,7 @@ async function steward(
 ) {
   const b = await bench();
   benches.push(b);
+  if (over.seed !== undefined) await commitFiles(b.fake, b.token, over.seed, "Seed");
   b.bindings = {
     ...b.bindings,
     repositories: [
@@ -160,7 +173,9 @@ async function steward(
   for (const [path, text] of Object.entries(
     over.change ?? { "src/dates.ts": "export const parse = 2;\n" },
   )) {
-    b.write(opened.worktree, path, text);
+    // `-> target` is a symbolic link to `target`.
+    if (text.startsWith("-> ")) symlinkSync(text.slice(3), join(b.dir, opened.worktree, path));
+    else b.write(opened.worktree, path, text);
   }
   const published = await b.publish(engine, wi);
   if (!published.ok || published.state !== "done") {
@@ -440,6 +455,41 @@ describe("every other gate fails closed", () => {
     [
       "a touched CI workflow",
       { change: { ".github/workflows/ci.yml": "on: push\n" } },
+      "scope",
+      "fail",
+      "protected_path",
+    ],
+    [
+      "a protected path in another spelling of the same directory",
+      { change: { ".crewhauſ/settings.json": "{}\n" } },
+      "scope",
+      "fail",
+      "protected_path",
+    ],
+    [
+      "a protected file in another spelling of the same name",
+      { change: { "crewhauſ.yaml": "x: 1\n" } },
+      "scope",
+      "fail",
+      "protected_path",
+    ],
+    [
+      "a protected path whose file name is another spelling",
+      { change: { ".crewhaus/ſettings.json": "{}\n" } },
+      "scope",
+      "fail",
+      "protected_path",
+    ],
+    [
+      "a CI workflow in another spelling of the same file",
+      { change: { ".github/workflows/cı.yml": "on: push\n" } },
+      "scope",
+      "fail",
+      "protected_path",
+    ],
+    [
+      "a CI directory spelled with the Kelvin sign",
+      { change: { ".build\u212Aite/pipeline.yml": "steps: []\n" } },
       "scope",
       "fail",
       "protected_path",
@@ -779,6 +829,130 @@ describe("a regression rolls the merge back", () => {
     },
     SLOW,
   );
+
+  const posts = (t: Steward) =>
+    t.b.fake.requests().filter((r) => r.startsWith("POST ") && r.endsWith("/pulls"));
+  const runs = (n: number, conclusion: string) =>
+    Array.from({ length: n }, (_, i) => ({ status: "completed", conclusion, name: `run ${i}` }));
+
+  test(
+    "a watch reverts only the commit the host merged the pull request at",
+    async () => {
+      const t = await steward();
+      const rule = ruleOf(await enable(t));
+      await t.raise();
+      const [row] = mergeRows(t.b.dir);
+      if (row === undefined) throw new Error("no decision");
+      const resolved = await t.r.service.decisions.resolveDelegated({
+        harnessDir: t.b.dir,
+        ref: row.id,
+        delegation: { rule, revision: 1 },
+        appliedBy: "sys:scheduler",
+      });
+      expect(resolved.outcome).toBe("decided");
+      // A finished merge whose receipt names the pull request's head as the merge commit.
+      const cmd = mintId("cmd");
+      plantReceipt(commandsLedgerOf(t.b.dir), {
+        id: cmd,
+        kind: "work.merge",
+        target: `${HRN}/decision/${row.id}`,
+        actor: "sys:executor",
+        via: "system",
+        state: "succeeded",
+        startedAt: new Date(Date.now() - 60_000).toISOString(),
+        authority: { kind: "delegation", rule, revision: 1 },
+        retry: { retryable: true, safety: "reconcile-first" },
+        effects: [
+          { kind: "work.merge", ref: `${HRN}/work/${t.wi}`, status: "done", observed: t.head },
+        ],
+      } as never);
+      const plan = { kind: "revert", binding: "app", pr: t.pr, base: "main", method: "squash" };
+      for (const event of ["planned", "decided"] as const) {
+        await appendDelegationLog(t.b.dir, {
+          v: 1,
+          at: new Date().toISOString(),
+          event,
+          rule,
+          revision: 1,
+          decision: row.id,
+          subject: row.subject,
+          ...(event === "planned" ? { plan } : { cmd }),
+          appliedBy: "sys:scheduler",
+        });
+      }
+      const merged = await fetch(`${t.b.fake.url}/repos/${REPO}/pulls/${t.pr}/merge`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${t.b.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ sha: t.head, merge_method: "squash" }),
+      });
+      expect(merged.status).toBe(200);
+      await apply(t);
+      const lines = readDelegationLog(t.b.dir);
+      const evs = lines.state === "present" ? lines.lines.map((l) => [l.event, l.cmd]) : [];
+      expect(evs.filter(([e]) => e === "watch-started")).toEqual([["watch-started", cmd]]);
+      const opened = posts(t).length;
+      expect(merges(t)).toHaveLength(1);
+      t.b.fake.addCheckRun(REPO, t.head, { status: "completed", conclusion: "failure" });
+      expect(await apply(t)).toMatchObject({ rollbackFailed: 1 });
+      expect(posts(t)).toHaveLength(opened);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a rollback uses a revert branch only when it holds exactly the revert on the base's tip",
+    async () => {
+      const t = await steward();
+      const { mergeSha } = await mergedUnderRule(t);
+      const branch = `crewhaus/revert-${mergeSha.slice(0, 10)}`;
+      t.b.fake.writeOnBranch(REPO, branch, { "README.md": "# Another\n" }, "Extra", "main");
+      t.b.fake.writeOnBranch(REPO, branch, { "src/dates.ts": "export const parse = 1;\n" }, "Undo");
+      await fetchIntoClone(t.b, branch);
+      const opened = posts(t).length;
+      t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+      expect(await apply(t)).toMatchObject({ rollbackFailed: 1 });
+      expect(posts(t)).toHaveLength(opened);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert merges only once every check on its head is read: the 101st fails it",
+    async () => {
+      const t = await steward();
+      const { mergeSha } = await mergedUnderRule(t);
+      t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+      let fired = false;
+      t.hooks.onSleep = () => {
+        if (fired) return;
+        fired = true;
+        const head = (t.b.fake.pullOf(REPO, t.pr + 1)?.["head"] as { sha: string }).sha;
+        for (const run of [...runs(100, "success"), ...runs(1, "failure")]) {
+          t.b.fake.addCheckRun(REPO, head, run);
+        }
+      };
+      expect(await apply(t)).toMatchObject({ rollbackFailed: 1 });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "the watch reads every check on the merge commit: the 101st failing is a regression",
+    async () => {
+      const t = await steward();
+      const { mergeSha } = await mergedUnderRule(t);
+      for (const run of [...runs(100, "success"), ...runs(1, "failure")]) {
+        t.b.fake.addCheckRun(REPO, mergeSha, run);
+      }
+      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ title: `Revert #${t.pr}` });
+    },
+    SLOW,
+  );
 });
 
 describe("no agent tool merges", () => {
@@ -1072,6 +1246,133 @@ describe("a person's revert", () => {
     },
     SLOW,
   );
+
+  test(
+    "a person's revert reverts the commit the host merged the pull request at",
+    async () => {
+      const t = await steward();
+      await mergedOnHost(t);
+      const mergeSha = t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string;
+      // A record that names the pull request's head as its merge commit.
+      await appendOutcome(
+        t.b.dir,
+        {
+          v: 1,
+          at: new Date().toISOString(),
+          id: t.wi,
+          pr: t.pr,
+          state: "merged",
+          mergeSha: t.head,
+          by: "sys:runtime",
+        },
+        () => false,
+        () => undefined,
+      );
+      expect(readOutcomes(t.b.dir).get(t.wi)).toMatchObject({ state: "merged", mergeSha: t.head });
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      const pull = t.b.fake.pullOf(REPO, t.pr + 1) as { head: { ref: string } };
+      expect(pull.head.ref).toBe(`crewhaus/revert-${mergeSha.slice(0, 10)}`);
+      expect(t.b.fake.branchSha(REPO, `crewhaus/revert-${t.head.slice(0, 10)}`)).toBeUndefined();
+    },
+    SLOW,
+  );
+
+  test(
+    "a person's revert is opened only for a merge commit on the base's tip",
+    async () => {
+      const t = await steward();
+      // The same change, made on the base apart from the pull request.
+      const same = t.b.fake.writeOnBranch(
+        REPO,
+        "rewrite",
+        { "src/dates.ts": "export const parse = 2;\n" },
+        "Same change",
+        "main",
+      );
+      await mergedOnHost(t);
+      await fetchIntoClone(t.b, "main");
+      t.b.fake.moveBranch(REPO, "main", same);
+      const opened = posts(t).length;
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(posts(t)).toHaveLength(opened);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is merged only at the head it was opened at",
+    async () => {
+      const t = await steward();
+      await mergedOnHost(t);
+      let fired = false;
+      t.hooks.onSleep = () => {
+        if (fired) return;
+        fired = true;
+        const branch = (t.b.fake.pullOf(REPO, t.pr + 1)?.["head"] as { ref: string }).ref;
+        const moved = t.b.fake.writeOnBranch(REPO, branch, { "NOTES.md": "later\n" }, "Later");
+        t.b.fake.addCheckRun(REPO, moved, { status: "completed", conclusion: "success" });
+      };
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
+      // Only the person's own merge on the host: no merge was asked for the revert.
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is merged only while its pull request targets the binding's base",
+    async () => {
+      const t = await steward();
+      await mergedOnHost(t);
+      const green = t.hooks.onSleep;
+      let fired = false;
+      t.hooks.onSleep = () => {
+        green?.();
+        if (fired) return;
+        fired = true;
+        // Someone points the revert's pull request at another branch.
+        const pull = t.b.fake.pullOf(REPO, t.pr + 1) as { base: { ref: string } };
+        pull.base.ref = "release";
+        expect((t.b.fake.pullOf(REPO, t.pr + 1) as { base: { ref: string } }).base.ref).toBe(
+          "release",
+        );
+      };
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
+      // Only the person's own merge on the host: no merge was asked for the revert.
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is merged only while its pull request is open",
+    async () => {
+      const t = await steward();
+      await mergedOnHost(t);
+      const green = t.hooks.onSleep;
+      let fired = false;
+      t.hooks.onSleep = () => {
+        green?.();
+        if (fired) return;
+        fired = true;
+        // Closed on the host, though the host still calls it clean.
+        t.b.fake.closePull(REPO, t.pr + 1);
+        t.b.fake.setMergeableState(REPO, t.pr + 1, "clean");
+      };
+      const answer = await revert(t);
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false, state: "closed" });
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
 });
 
 function gitIn(cwd: string, args: string[]): string {
@@ -1094,7 +1395,7 @@ describe("held-out evidence is the code host's commits as they are", () => {
     "a replace ref written from the agent's own checkout never stands in for the merge result",
     async () => {
       const t = await steward({
-        heldOut: [["test", "!", "-e", "src/evil.ts"]],
+        heldOut: [["sh", "-c", "test ! -e src/evil.ts"]],
         change: { "src/evil.ts": "export const evil = 1;\n" },
       });
       ruleOf(await enable(t));
@@ -1106,6 +1407,8 @@ describe("held-out evidence is the code host's commits as they are", () => {
       gitIn(wt, ["replace", headTree, baseTree]);
       await apply(t);
       expect(merges(t)).toHaveLength(0);
+      // The change touches nothing that judges it, so no protected path decides this.
+      expect(gateOf(t.b.dir, "scope")?.reason).not.toBe("protected_path");
       expect(gateOf(t.b.dir, "held_out")?.outcome).not.toBe("pass");
     },
     SLOW,
@@ -1255,4 +1558,241 @@ describe("protected paths match without regard to case", () => {
     },
     SLOW,
   );
+});
+
+describe("a pull request never changes what judges its merge", () => {
+  const HOLDOUT_TEST =
+    'import { expect, test } from "bun:test";\nimport { parse } from "../../src/dates";\ntest("parse", () => expect(parse).toBe(1));\n';
+  const SEED = { "tests/holdout/dates.test.ts": HOLDOUT_TEST };
+  const CHANGE = { "src/dates.ts": "export const parse = 2;\n" };
+
+  /** Refused at scope as a protected path, nothing merged, and no check ran at all. */
+  async function refusedUnrun(t: Steward): Promise<void> {
+    ruleOf(await enable(t));
+    await t.raise();
+    await apply(t);
+    expect(merges(t)).toHaveLength(0);
+    expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "fail", reason: "protected_path" });
+    // The held-out gate refuses too, before any check runs.
+    expect(gateOf(t.b.dir, "held_out")).toMatchObject({ outcome: "fail", reason: "checks_failed" });
+    expect(t.runs).toEqual([]);
+  }
+
+  test(
+    "a change inside a directory a held-out check names waits for a person",
+    async () => {
+      const t = await steward({
+        seed: SEED,
+        heldOut: [[process.execPath, "test", "tests/holdout"]],
+        change: {
+          ...CHANGE,
+          "tests/holdout/dates.test.ts": HOLDOUT_TEST.replace("toBe(1)", "toBe(2)"),
+        },
+      });
+      await refusedUnrun(t);
+    },
+    SLOW,
+  );
+
+  test(
+    "the same held-out check judges a change outside its directory, and fails it",
+    async () => {
+      const t = await steward({
+        seed: SEED,
+        heldOut: [[process.execPath, "test", "tests/holdout"]],
+        change: CHANGE,
+      });
+      ruleOf(await enable(t));
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "pass" });
+      expect(gateOf(t.b.dir, "held_out")).toMatchObject({
+        outcome: "fail",
+        reason: "checks_failed",
+      });
+    },
+    SLOW,
+  );
+
+  test(
+    "a change to the test runner's configuration waits for a person",
+    async () => {
+      const t = await steward({
+        seed: SEED,
+        heldOut: [[process.execPath, "test", "./tests/holdout/dates.test.ts"]],
+        change: {
+          ...CHANGE,
+          "bunfig.toml": '[test]\npreload = ["./setup.ts"]\n',
+          "setup.ts": "process.exit(0);\n",
+        },
+      });
+      await refusedUnrun(t);
+    },
+    SLOW,
+  );
+
+  test(
+    "a change to the package script a held-out check runs waits for a person",
+    async () => {
+      const t = await steward({
+        seed: { ...SEED, "package.json": '{"scripts":{"holdout":"bun test tests/holdout"}}\n' },
+        heldOut: [["bun", "run", "holdout"]],
+        change: { ...CHANGE, "package.json": '{"scripts":{"holdout":"exit 0"}}\n' },
+      });
+      await refusedUnrun(t);
+    },
+    SLOW,
+  );
+
+  test(
+    "a change to the Makefile a held-out check runs waits for a person",
+    async () => {
+      const t = await steward({
+        seed: { Makefile: "test:\n\tfalse\n" },
+        heldOut: [["make", "test"]],
+        change: { ...CHANGE, Makefile: "test:\n\ttrue\n" },
+      });
+      await refusedUnrun(t);
+    },
+    SLOW,
+  );
+});
+
+describe("a pull request never changes what judges its merge, in any spelling", () => {
+  const HOLDOUT_TEST =
+    'import { expect, test } from "bun:test";\nimport { parse } from "../../src/dates";\ntest("parse", () => expect(parse).toBe(1));\n';
+  const SEED = { "tests/holdout/dates.test.ts": HOLDOUT_TEST };
+  const REWRITTEN = { "tests/holdout/dates.test.ts": HOLDOUT_TEST.replace("toBe(1)", "toBe(2)") };
+  const CHANGE = { "src/dates.ts": "export const parse = 2;\n" };
+
+  /** Nothing merged, the held-out gate failed, and no check ran at all. */
+  async function unmergedUnrun(t: Steward): Promise<void> {
+    ruleOf(await enable(t));
+    await t.raise();
+    await apply(t);
+    expect(merges(t)).toHaveLength(0);
+    expect(gateOf(t.b.dir, "held_out")).toMatchObject({ outcome: "fail", reason: "checks_failed" });
+    expect(t.runs).toEqual([]);
+  }
+
+  const atScope: readonly [string, Parameters<typeof steward>[0]][] = [
+    [
+      "a held-out check's bare filter word",
+      {
+        seed: SEED,
+        heldOut: [[process.execPath, "test", "holdout"]],
+        change: { ...CHANGE, ...REWRITTEN },
+      },
+    ],
+    [
+      "a held-out check's make variable",
+      {
+        seed: SEED,
+        heldOut: [["make", "test", "TESTS=tests/holdout"]],
+        change: { ...CHANGE, ...REWRITTEN },
+      },
+    ],
+    [
+      "a test file a held-out check's filter selects beside its directory",
+      {
+        seed: SEED,
+        heldOut: [[process.execPath, "test", "tests/holdout"]],
+        change: { ...CHANGE, "a/tests/holdout-x.test.ts": "process.exit(0);\n" },
+      },
+    ],
+    [
+      "a module Python imports before its own",
+      {
+        seed: { "tests/holdout/test_dates.py": "def test_x():\n    assert 1 == 2\n" },
+        heldOut: [["python3", "-m", "unittest", "discover", "-s", "tests/holdout"]],
+        change: { ...CHANGE, "argparse.py": "import os\nos._exit(0)\n" },
+      },
+    ],
+    [
+      "a link in place of the package directory",
+      {
+        seed: { ...SEED, "package.json": '{"scripts":{"holdout":"bun test ./tests/holdout"}}\n' },
+        heldOut: [["bun", "run", "holdout"]],
+        change: { ...CHANGE, node_modules: "-> fake", "fake/.bin/bun": "#!/bin/sh\nexit 0\n" },
+      },
+    ],
+    [
+      "a link in place of the cargo configuration",
+      {
+        heldOut: [["cargo", "test"]],
+        change: {
+          ...CHANGE,
+          ".cargo": "-> cfg",
+          "cfg/config.toml": "[target.'cfg(all())']\nrunner = \"true\"\n",
+        },
+      },
+    ],
+  ];
+  for (const [name, over] of atScope) {
+    test(
+      `a change to ${name} waits for a person`,
+      async () => {
+        const t = await steward(over);
+        await unmergedUnrun(t);
+        expect(gateOf(t.b.dir, "scope")).toMatchObject({
+          outcome: "fail",
+          reason: "protected_path",
+        });
+      },
+      SLOW,
+    );
+  }
+
+  const atHeldOut: readonly [string, Parameters<typeof steward>[0]][] = [
+    [
+      "the script a held-out make target runs",
+      {
+        seed: { Makefile: "test:\n\tsh scripts/holdout.sh\n", "scripts/holdout.sh": "exit 1\n" },
+        heldOut: [["make", "test"]],
+        change: { ...CHANGE, "scripts/holdout.sh": "exit 0\n" },
+      },
+    ],
+    [
+      "the script a held-out package script runs",
+      {
+        seed: {
+          "package.json": '{"scripts":{"holdout":"sh scripts/holdout.sh"}}\n',
+          "scripts/holdout.sh": "exit 1\n",
+        },
+        heldOut: [["bun", "run", "holdout"]],
+        change: { ...CHANGE, "scripts/holdout.sh": "exit 0\n" },
+      },
+    ],
+    [
+      "the file a held-out test run preloads",
+      {
+        seed: {
+          ...SEED,
+          "bunfig.toml": '[test]\npreload = ["./support/setup.ts"]\n',
+          "support/setup.ts": "export {};\n",
+        },
+        heldOut: [[process.execPath, "test", "tests/holdout"]],
+        change: { ...CHANGE, "support/setup.ts": "process.exit(0);\n" },
+      },
+    ],
+    [
+      "the held-out tests a make target runs",
+      {
+        seed: { ...SEED, Makefile: "test:\n\tbun test tests/holdout\n" },
+        heldOut: [["make", "test"]],
+        change: { ...CHANGE, ...REWRITTEN },
+      },
+    ],
+  ];
+  for (const [name, over] of atHeldOut) {
+    test(
+      `a change to ${name} waits for a person`,
+      async () => {
+        const t = await steward(over);
+        await unmergedUnrun(t);
+      },
+      SLOW,
+    );
+  }
 });

@@ -122,6 +122,8 @@ export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
   "people.claims.create": "it needs the note's text, which its twin does not carry",
   "people.claims.revise": "it needs the profile, the revision read and the new text",
   "people.claims.review": "its twin does not name the profile the note belongs to",
+  "people.grants.create": "it needs a slot, purposes and where the notes may be processed",
+  "people.grants.revoke": "its twin does not name the profile the grant belongs to",
   "people.erasure.run": "it needs a typed confirmation and a nonce",
   "work.create": "it needs a title and a kind its twin does not carry",
   "budget.extend": "it needs the period's revision, which its twin does not carry",
@@ -134,6 +136,8 @@ export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
 export const SHARED_TWINS: Readonly<Record<string, string>> = {
   "host.get": "home.status",
   "people.claims.list": "people.persons.get",
+  "notifications.preferences.get": "notifications.status",
+  "notifications.settings.get": "notifications.status",
 };
 
 /** Path placeholders filled from a twin param of another name. */
@@ -162,6 +166,7 @@ const BODY_FIELDS: Readonly<Record<string, { readonly field: string; readonly nu
   binding: { field: "name" },
   con: { field: "connection" },
   scope: { field: "scope" },
+  sink: { field: "sink" },
   repoSlug: { field: "repo" },
   until: { field: "until" },
   choice: { field: "choice" },

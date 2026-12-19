@@ -462,6 +462,7 @@ describe("every twin maps to exactly one request", () => {
     evalRun: "run_0123456789abcdef",
     criterion: "dates-local",
     grt: mintId("grt"),
+    pgr: mintId("pgr"),
     inv: mintId("inv"),
     crd: mintId("crd"),
     lnk: mintId("lnk"),
@@ -509,6 +510,7 @@ describe("every twin maps to exactly one request", () => {
       call: "2",
       lane: "heartbeat",
       wiRev: "4",
+      sink: "in-app",
     },
     {
       ...BASE,
@@ -532,6 +534,7 @@ describe("every twin maps to exactly one request", () => {
       call: "all",
       lane: "schedule:discovery",
       wiRev: "12",
+      sink: "email",
     },
   ];
 
@@ -569,7 +572,7 @@ describe("every twin maps to exactly one request", () => {
       }
     }
     expect([...failing].sort()).toEqual(Object.keys(REMOTE_UNSUPPORTED).sort());
-    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(40);
+    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(42);
     expect(mapped).toBeGreaterThanOrEqual(2 * 80);
   });
 

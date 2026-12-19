@@ -114,7 +114,7 @@ describe("retire with the sessions folder outside the harness", () => {
       observed: "sessions folder outside the harness",
     });
     expect([...treeBytes(moved)]).toEqual(before);
-    const store = createPendingApprovalStore({ rootDir: moved });
+    const store = createPendingApprovalStore({ rootDir: moved, now: () => new Date(NOW) });
     expect((await store.list()).map((r) => r.id)).toEqual([parked.id]);
   });
 

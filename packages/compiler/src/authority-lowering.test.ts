@@ -401,3 +401,74 @@ describe("the cf-worker gate", () => {
     expect(refused).toBeUndefined();
   });
 });
+
+describe("the files a spec names for itself", () => {
+  const EXAM =
+    "memory:\n  wiki:\n    enabled: true\nlearning:\n  domain: coffee\n  exam: { dataset: ./eval/x.jsonl, graders: exam/graders.yaml }\n";
+  const PREPARE = "permissions:\n  authority:\n    preset: prepare\n";
+  const filesOf = (yaml: string, extra: { readonly specFile?: string } = {}) =>
+    compile(yaml, { ...opts, ...extra }).files.map((f) => [f.path, f.content]);
+
+  test("a spec with learning.exam and no agreement lowers and compiles the same with or without a spec file", () => {
+    const yaml = cli("[read, write]", EXAM);
+    const bare = lower(parseSpec(yaml), opts);
+    const named = lower(parseSpec(yaml), { ...opts, specFile: "agent.yaml" });
+    expect(JSON.stringify(named)).toBe(JSON.stringify(bare));
+    expect(filesOf(yaml, { specFile: "agent.yaml" })).toEqual(filesOf(yaml));
+    expect((bare as unknown as { permissions: Permissions }).permissions).not.toHaveProperty(
+      "decisionPolicy",
+    );
+  }, 20_000); // Compiles a spec twice.
+
+  test("an agreement with no exam, MCP server or spec name carries no setupFiles", () => {
+    const p = permissionsOf(AUTHORITY_CLI);
+    expect(p.decisionPolicy).not.toHaveProperty("setupFiles");
+    const literal = decisionPolicyLiteral(lower(parseSpec(AUTHORITY_CLI), opts) as never);
+    expect(literal).not.toHaveProperty("setupFiles");
+  });
+
+  test("with an agreement and learning.exam, a writer asks before changing the exam files", () => {
+    const p = permissionsOf(cli("[read, write, edit]", `${EXAM}${PREPARE}`));
+    expect(p.rules).toContainEqual({ type: "alwaysAsk", pattern: "Write(eval/x.jsonl)" });
+    expect(p.rules).toContainEqual({ type: "alwaysAsk", pattern: "Edit(exam/graders.yaml)" });
+    expect(p.decisionPolicy?.["setupFiles"]).toEqual(["eval/x.jsonl", "exam/graders.yaml"]);
+    const ir = lower(parseSpec(cli("[read, write, edit]", `${EXAM}${PREPARE}`)), opts);
+    expect(decisionPolicyLiteral(ir as never)?.setupFiles).toEqual([
+      "eval/x.jsonl",
+      "exam/graders.yaml",
+    ]);
+  });
+
+  test("an exam path that leaves the spec's directory carries nothing", () => {
+    const away =
+      "memory:\n  wiki:\n    enabled: true\nlearning:\n  domain: coffee\n  exam: { dataset: ../away/x.jsonl, graders: ../away/g.yaml }\n";
+    const p = permissionsOf(cli("[write]", `${away}${PREPARE}`));
+    expect(p.decisionPolicy).not.toHaveProperty("setupFiles");
+  });
+
+  test("a spec under another name asks before a writer changes its own file", () => {
+    const yaml = cli("[write, edit]", PREPARE);
+    const named = (
+      lower(parseSpec(yaml), { ...opts, specFile: "agent.yaml" }) as unknown as {
+        permissions: Permissions;
+      }
+    ).permissions;
+    expect(named.rules).toContainEqual({ type: "alwaysAsk", pattern: "Write(agent.yaml)" });
+    expect(named.rules).toContainEqual({ type: "alwaysAsk", pattern: "Edit(agent.yaml)" });
+    expect(named.decisionPolicy?.["setupFiles"]).toEqual(["agent.yaml"]);
+    const nested = (
+      lower(parseSpec(yaml), { ...opts, specFile: "/work/harness/agent.yaml" }) as unknown as {
+        permissions: Permissions;
+      }
+    ).permissions;
+    expect(nested.decisionPolicy?.["setupFiles"]).toEqual(["agent.yaml"]);
+  });
+
+  test("the default spec names, and no spec file, compile to the same bytes", () => {
+    const yaml = cli("[write, edit]", PREPARE);
+    const plain = filesOf(yaml);
+    expect(filesOf(yaml, { specFile: "crewhaus.yaml" })).toEqual(plain);
+    expect(filesOf(yaml, { specFile: "dir/crewhaus.yml" })).toEqual(plain);
+    expect(filesOf(yaml, { specFile: "agent.yaml" })).not.toEqual(plain);
+  }, 20_000); // Compiles a spec four times.
+});

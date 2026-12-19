@@ -156,6 +156,9 @@ export const V1_NOT_SERVED: Readonly<Record<string, string>> = {
   "people.exports.preview": "People profiles are not served through the API yet.",
   "people.exports.create": "People profiles are not served through the API yet.",
   "people.activity.list": "People profiles are not served through the API yet.",
+  "people.grants.list": "People profiles are not served through the API yet.",
+  "people.grants.create": "People profiles are not served through the API yet.",
+  "people.grants.revoke": "People profiles are not served through the API yet.",
   "people.erasure.plan": "People profiles are not served through the API yet.",
   "people.erasure.run": "People profiles are not served through the API yet.",
 };

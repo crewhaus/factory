@@ -886,17 +886,14 @@ describe("every job route carries what it checked into the job's start-time chec
       "creds-ops.ts credentialsSetAcross",
     ]);
     // The calls with options the guard reads and clears: spec paths and a message only.
+    // (The graders route's loosening asks `mayMoveBars`, which names its harness itself.)
     expect(
       hits(
         /\brequirePermission\s*\(/g,
         (src, masked, open) =>
           argSpans(src, masked, open)[2] !== undefined && !namesOrHidesATarget(src, masked, open),
       ),
-    ).toEqual([
-      "builders.ts graderWrite",
-      "inspect.ts settingsWrite",
-      "spec-edit.ts requireSpecEditAuthority",
-    ]);
+    ).toEqual(["inspect.ts settingsWrite", "spec-edit.ts requireSpecEditAuthority"]);
     // `requirePermission` used any way but a direct call (an alias, a value passed on):
     // none outside its own import lines.
     expect(
@@ -916,8 +913,11 @@ describe("every job route carries what it checked into the job's start-time chec
     // bare, through `.call`/`.bind`, or defined): the reviewed places only. Each is the access
     // library's own import and call, a type's member, or a context that defines `authorize`
     // for the code it calls (the server's request context, the advisor sweep's deny-all
-    // context, Home's access views, and the Quality section's baseline pin, a v1 operation,
-    // handing the pin its owner check). The walk fails any job route that reaches one.
+    // context, Home's access views, the Quality section's baseline pin, a v1 operation,
+    // handing the pin its owner check, and Home's notifications, which ask whether each
+    // person may read a harness before telling them about it, and whether a person manages
+    // Home's settings before they may test Home's shared webhook). The walk fails any job
+    // route that reaches one.
     expect(places(authorizeOutsideMemberCalls)).toEqual([
       "access.ts (top level)",
       "access.ts (top level)",
@@ -927,18 +927,25 @@ describe("every job route carries what it checked into the job's start-time chec
       "actions.ts pinBaseline",
       "advisor.ts advisorSweepItems",
       "m3.ts (top level)",
+      "notification-ports.ts (top level)",
+      "notification-ports.ts createHomeNotifications",
+      "notification-ports.ts createHomeNotifications",
       "server.ts startHangarServer",
       "server.ts startHangarServer",
       "v1/quality.ts pin",
     ]);
     // The server's own access plumbing (the choke point, the request context and the
-    // per-harness visibility probe) and the v1 operations, which are not job rows, authorize
-    // by other names, outside any M3 handler.
+    // per-harness visibility probe), the one rule for the owner's moves on a harness's bars
+    // and its refusal (`bars.ts`, asked with the request's own authority for the harness it
+    // names), and the v1 operations, which are not job rows, authorize by other names,
+    // outside any M3 handler.
     expect(
       [...new Set(hits(/\b(?:access\??|context)\.authorize\s*(?:\?\.\s*)?\(/g, () => true))].sort(),
     ).toEqual(
       [
         "access.ts requestAllows",
+        "bars.ts barsRefusal",
+        "bars.ts mayMoveBars",
         "server.ts startHangarServer",
         "v1/access-ops.ts manages",
         "v1/attention-acts.ts requireOn",
@@ -954,12 +961,10 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/home.ts seesHostPaths",
         "v1/meta.ts me",
         "v1/meta.ts resolvePrincipal",
+        "v1/notifications.ts manages",
         "v1/project.ts callerOf",
         "v1/project.ts connectionViews",
         "v1/quality.ts create",
-        "v1/quality.ts criteriaSave",
-        "v1/quality.ts mayMoveBars",
-        "v1/quality.ts pin",
         "v1/quality.ts proofGet",
         "v1/runs.ts create",
         "v1/runs.ts requireContentForFrom",

@@ -13,6 +13,7 @@
     "test": "bun test src"
   },
   "dependencies": {
+    "@crewhaus/boundary-classifier": "workspace:*",
     "@crewhaus/control-contract": "workspace:*",
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/data-retention-engine": "workspace:*",

@@ -26,6 +26,13 @@ export {
 } from "./merges";
 export { type AuthorityRead, readAuthority } from "./authority-read";
 export {
+  type ChangeDecideClass,
+  type DecideAtClassInput,
+  homeRootOf,
+  isChangeDecideClass,
+  mayDecideAtClass,
+} from "./decide-class";
+export {
   type AppliedFallback,
   type FallbackOptions,
   type FallbackPass,

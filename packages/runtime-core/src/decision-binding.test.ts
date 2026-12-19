@@ -31,6 +31,7 @@ import {
   lineageOf,
   runWithScope,
   tagContent,
+  tagPeopleContent,
 } from "@crewhaus/run-context";
 import {
   type ConsumeAnswer,
@@ -821,6 +822,34 @@ describe("a call a rule allows, under a grant only the egress check needed", () 
     expect(ruled.events.some((e) => e.kind === "approval_requested")).toBe(false);
     expect(recordOf(granted.id)?.supersededBy).toBeUndefined();
     expect(recordOf(granted.id)?.consumedAt).toBeUndefined();
+  });
+
+  test("a granted call carrying a person's profile note is still refused at egress", async () => {
+    const sent: string[] = [];
+    process.env["CREWHAUS_SPEC_HASH"] = "spec-one";
+    const granted = await grantedSend(sent);
+    const ctx = createRunContext({ sessionId: granted.sessionId });
+    tagPeopleContent(ctx, [LINE]);
+    const resumed = await loop({ tools: [sendOut(sent)], script: send, ctx });
+    expect(resumed.caught).toBeUndefined();
+    expect(sent).toEqual([]);
+    expect(resultsText(resumed.requests)).toContain("[egress denied]");
+  });
+
+  test("the same granted call carrying a tool's text goes out as approved", async () => {
+    const sent: string[] = [];
+    process.env["CREWHAUS_SPEC_HASH"] = "spec-one";
+    const granted = await grantedSend(sent);
+    const ctx = createRunContext({ sessionId: granted.sessionId });
+    tagContent(ctx, LINE, "tool");
+    const resumed = await loop({
+      tools: [sendOut(sent)],
+      script: send,
+      ctx,
+      extra: { resolveSinkScope: () => "external-dynamic" },
+    });
+    expect(resumed.caught).toBeUndefined();
+    expect(sent).toEqual([LINE]);
   });
 
   test("with egress that passes, the call runs under its rule and reads no grant", async () => {
