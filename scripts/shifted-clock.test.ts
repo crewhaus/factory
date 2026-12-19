@@ -257,6 +257,15 @@ describe("the guard", () => {
     });
     expect(await check(another, 0, [listed])).toEqual(["src/other.test.ts: another: failed"]);
 
+    // Bun names this file by its whole path.
+    const moves = pkg({
+      "lock.test.ts": FAILS.replace(
+        "expect(1)",
+        `process.chdir(${JSON.stringify(ROOT)}); expect(1)`,
+      ),
+    });
+    expect(await check(moves, 0, [listed])).toEqual([]);
+
     const twice = pkg({
       "each.test.ts": `import { expect, test } from "bun:test";
         test.each([1, 2])("case %s", (n) => { expect(n).toBe(0); });`,

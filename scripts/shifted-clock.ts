@@ -11,7 +11,7 @@
  */
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 
 const ROOT = dirname(import.meta.dir);
 const PRELOAD = join(ROOT, "scripts", "shifted-clock-preload.ts");
@@ -245,8 +245,12 @@ const attribute = (tag: string, name: string): string =>
   decode(new RegExp(`\\s${name}="([^"]*)"`).exec(tag)?.[1] ?? "");
 const nameOf = (file: string, test: string): string => `${file}: ${test}`;
 
-/** The files and the failed tests of bun's own JUnit report; a suite inside a suite is a describe. */
-function readReport(xml: string): Report {
+/**
+ * The files and the failed tests of bun's own JUnit report for `dir`. A suite inside a suite
+ * is a describe. Bun names a file from the folder the process is in when the test ends, so a
+ * file whose tests change folder is named by its whole path.
+ */
+function readReport(xml: string, dir: string): Report {
   const files = new Set<string>();
   const failed: string[] = [];
   const suites: string[] = [];
@@ -258,7 +262,8 @@ function readReport(xml: string): Report {
       if (closing !== "") suites.pop();
       else if (!tag.endsWith("/>")) suites.push(attribute(tag, "name"));
     } else if (closing === "" && kind === "testcase") {
-      const file = attribute(tag, "file").replaceAll("\\", "/");
+      const named = attribute(tag, "file");
+      const file = (isAbsolute(named) ? relative(dir, named) : named).replaceAll("\\", "/");
       files.add(file);
       current = nameOf(file, [...suites.slice(1), attribute(tag, "name")].join(" > "));
     } else if (closing === "") failed.push(current);
@@ -309,7 +314,7 @@ export async function checkPackage(
     try {
       xml = readFileSync(report, "utf8");
     } catch {}
-    const { files, failed } = readReport(xml);
+    const { files, failed } = readReport(xml, realpathSync(dir));
     if (files.size === 0) return [`no test reported a result (exit code ${code})`];
 
     const problems: string[] = [];
