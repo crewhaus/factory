@@ -15,6 +15,7 @@ import type { Caller, HomeAccess, RequestAccess } from "../access";
 import type { TextScrubber } from "../mask";
 import type { HomeNotificationsService } from "../notification-ports";
 import type { ThredzTasksRead } from "../thredz";
+import type { ThredzPort } from "../thredz-index";
 import type { StreamSourceDecl } from "./event-map";
 import type { StreamPlan, StreamTimings } from "./stream";
 
@@ -144,6 +145,11 @@ export type V1Deps = {
    * Thredz workspace is read, and both answer that Home cannot reach one.
    */
   readonly thredzTasks?: (entry: HangarHarnessEntry) => Promise<ThredzTasksRead>;
+  /**
+   * A harness's Thredz workspace: its keys, the names Home holds, and whether they are in
+   * search. Absent: the `knowledge.*` operations reach no Thredz.
+   */
+  readonly thredz?: ThredzPort;
   /** What Home last read of a harness's Thredz names. Asks nothing of the network. */
   readonly knowledgeThredz?: (harness: {
     readonly id: string;

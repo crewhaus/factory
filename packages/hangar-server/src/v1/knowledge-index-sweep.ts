@@ -295,3 +295,16 @@ export const KNOWLEDGE_INDEX_SWEEP: Sweep<HomePorts> = {
     });
   },
 };
+
+/**
+ * The names kept in harnesses' Thredz workspaces: looked at every half minute, and asked for
+ * when they are due. The asking is started and not waited for, so a workspace that does not
+ * answer holds up no other sweep; the next pass of the index finds what came back.
+ */
+export const THREDZ_NAMES_SWEEP: Sweep<HomePorts> = {
+  name: "knowledge-thredz-names",
+  everyMs: 30_000,
+  run: ({ home }) => {
+    void home.refreshThredzNames?.(home.liveHarnesses());
+  },
+};

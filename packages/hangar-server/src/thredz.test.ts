@@ -239,6 +239,50 @@ describe("the `thredz:` block scan", () => {
     });
   });
 
+  test("a role's fields are the role's, above the block's own or below them", () => {
+    const roles = [
+      "  roles:",
+      "    writer:",
+      "      api_key: $WRITER_VALUE",
+      "      space: drafts",
+      "      visibility: shared",
+      "    # the one that reads",
+      "    reader:",
+      "      api_key: $READER_VALUE",
+      "    one-line: { api_key: $OTHER_VALUE }",
+    ];
+    const own = ["  api_key: $CREW_VALUE", "  space: desk"];
+    for (const lines of [
+      [...roles, ...own],
+      [...own, ...roles],
+    ]) {
+      const config = scanThredzBlock(["thredz:", ...lines, "memory:", "  recall: true"].join("\n"));
+      expect(config).toMatchObject({
+        envName: "CREW_VALUE",
+        space: "desk",
+        defaultVisibility: "private",
+      });
+      expect(config.roles).toEqual({
+        writer: {
+          envName: "WRITER_VALUE",
+          inlineKey: false,
+          baseUrl: null,
+          space: "drafts",
+          visibility: "shared",
+        },
+        reader: {
+          envName: "READER_VALUE",
+          inlineKey: false,
+          baseUrl: null,
+          space: null,
+          visibility: null,
+        },
+      });
+    }
+    // With no key of its own, the block has none: a role's is never taken for it.
+    expect(scanThredzBlock(["thredz:", ...roles].join("\n")).envName).toBeNull();
+  });
+
   test("a LITERAL api_key is flagged rather than resolved", () => {
     const config = scanThredzBlock("thredz:\n  api_key: not-a-var-reference\n");
     expect(config.inlineKey).toBe(true);
@@ -1076,10 +1120,60 @@ describe("operational surfaces", () => {
     });
     expect(traverse["ok"]).toBe(true);
     expect(traverse["depth"]).toBe(2);
+    expect(traverse["rows"]).toEqual([]);
     const sent = (workspace.calls.at(-1) as StubCall).body as Record<string, unknown>;
     expect(sent["startId"]).toBe("rec_1");
     expect(sent["startType"]).toBe("record");
     expect(sent["direction"]).toBe("both");
+  });
+
+  test("a schema's fields and a traversal's edges are also given in words", async () => {
+    const workspace = stub({
+      "GET /schemas": {
+        status: 200,
+        body: {
+          schemas: [
+            {
+              type: "deal",
+              fields: {
+                stage: { type: "string", required: true, enum: ["open", "won"] },
+                size: { type: "number", min: 1, max: 9 },
+                note: {},
+              },
+            },
+          ],
+        },
+      },
+      "POST /traverse": {
+        status: 200,
+        body: {
+          nodes: [{ id: "g1", title: "Ship it" }, { id: "t1" }],
+          edges: [
+            { sourceId: "t1", destinationId: "g1", type: "informs", title: null },
+            { sourceId: "g1", destinationId: "r9", type: "informs", title: "blocks" },
+            { type: "informs" },
+          ],
+        },
+      },
+    });
+    const t = boot();
+    const id = await register(t, wiredHarness(workspace.base, { key: TEST_KEY }));
+    const schemas = (await get(t, `/api/h/${id}/thredz/schemas`))["schemas"] as {
+      type: string;
+      readable: unknown;
+    }[];
+    expect(schemas[0]?.type).toBe("deal");
+    expect(schemas[0]?.readable).toEqual([
+      { field: "stage", type: "string", required: true, constraint: "one of open, won" },
+      { field: "size", type: "number", required: false, constraint: "at least 1, at most 9" },
+      { field: "note", type: "any", required: false, constraint: null },
+    ]);
+    const walked = await send(t, "POST", `/api/h/${id}/thredz/traverse`, { start: "t1" });
+    expect((walked["edges"] as unknown[]).length).toBe(3);
+    expect(walked["rows"]).toEqual([
+      { from: "t1", relation: "informs", to: "Ship it" },
+      { from: "Ship it", relation: "blocks", to: "r9" },
+    ]);
   });
 
   test("the study queue is counted off the knowledge-gap tag", async () => {

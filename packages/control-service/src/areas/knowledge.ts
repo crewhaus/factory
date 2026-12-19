@@ -36,8 +36,8 @@ import { resolveInside } from "@crewhaus/harness-supervisor";
 import { type MemoryListItem, type MemoryStore, createMemoryStore } from "@crewhaus/memory-store";
 import { openForReadSync } from "@crewhaus/tool-safety/fs";
 import { type WikiArticle, type WikiStore, createWikiStore } from "@crewhaus/wiki-store";
+import { askedRequest, harnessNames } from "../asked";
 import type { AreaRuntime, ReconcileContext, Reconciler, Reconciliation } from "../executor";
-import { fingerprintOf } from "../idempotency";
 import { readLedgerKey } from "../ledgers";
 import { ledgerNames } from "./delegation";
 
@@ -92,7 +92,7 @@ type Request = {
   readonly body: Readonly<Record<string, unknown>>;
 };
 
-/** The first of these requests that is the one a receipt stands for. */
+/** The first of these requests that is the one a receipt of this harness stands for. */
 async function asked<T extends Request>(
   receipt: CommandReceipt,
   ctx: ReconcileContext,
@@ -101,26 +101,27 @@ async function asked<T extends Request>(
 ): Promise<T | undefined> {
   const { harnessDir, hangarRoot } = ctx;
   if (harnessDir === undefined || hangarRoot === undefined) return undefined;
-  const key = await readLedgerKey({ harness: harnessDir }, hangarRoot);
-  if (key.state !== "present") return undefined;
-  // A request names its harness by its id or by its short name.
-  const names = [harness];
   const entry = openHangarRegistry({ root: hangarRoot }).get(harness);
-  if (entry !== undefined) names.push(entry.slug ?? slugOf(entry.specName));
-  for (const request of requests) {
-    for (const h of names) {
-      for (const item of request.item ?? [undefined]) {
-        const fingerprint = await fingerprintOf(key.hmac, {
-          kind: receipt.kind,
-          target: receipt.target,
-          params: { h, ...(item !== undefined ? { item } : {}) },
-          body: request.body,
-        });
-        if (fingerprint === receipt.fingerprint) return request;
+  const names = harnessNames(
+    harness,
+    entry === undefined ? undefined : (entry.slug ?? slugOf(entry.specName)),
+  );
+  const every = function* () {
+    for (const request of requests) {
+      for (const h of names) {
+        for (const item of request.item ?? [undefined]) {
+          const params = { h, ...(item !== undefined ? { item } : {}) };
+          yield { request, params, body: request.body };
+        }
       }
     }
-  }
-  return undefined;
+  };
+  const found = await askedRequest(
+    receipt,
+    { ledger: { harness: harnessDir }, hangarRoot },
+    every(),
+  );
+  return found?.request;
 }
 
 // ---------------------------------------------------------------------------

@@ -14,7 +14,7 @@ import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { type HarnessReadOptions, type ReadItem, readItem } from "@crewhaus/knowledge-index";
 import { permissionMessage } from "../access";
 import { runCounts } from "../search-providers";
-import { wikiAuthorityOf } from "../store-layout";
+import { type WikiAuthority, wikiAuthorityOf } from "../store-layout";
 import type { V1Context } from "./context";
 import { V1Error } from "./errors";
 import { harnessOf, liveDirOr409 } from "./resolve";
@@ -91,7 +91,10 @@ const OFFER_NEEDS: Readonly<Record<string, string>> = {
   revise: "h.memory.write",
   archive: "h.memory.write",
   rollback: "h.memory.write",
+  signals: "h.memory.write",
   trash: "h.memory.write",
+  "revise-fields": "h.memory.write",
+  "save-to-thredz": "h.memory.write",
   clear: "h.memory.write",
   restore: "h.memory.write",
   retire: "h.feedback.write",
@@ -101,6 +104,17 @@ const OFFER_NEEDS: Readonly<Record<string, string>> = {
 /** What a local article offers only where the harness's own wiki is the local one. */
 const LOCAL_WIKI_OFFERS: ReadonlySet<string> = new Set(["revise", "archive", "rollback"]);
 
+/** A local article of a harness that keeps its wiki in Thredz can be sent there, unless it is personal. */
+function savedOffer(
+  { ref, category }: Pick<KnowledgeItem, "ref" | "category">,
+  authority: () => WikiAuthority,
+): KnowledgeItem["operations"] {
+  const mayBeSent = ref.store === "wiki" && ref.backend === "local" && ref.partition === undefined;
+  return mayBeSent && category !== "person" && authority() === "thredz"
+    ? [{ op: "save-to-thredz", supported: true, cliTwin: null }]
+    : [];
+}
+
 /**
  * What one request may offer on an item: each thing with the permission it needs, and the
  * reason when this caller, or this harness, cannot do it.
@@ -108,7 +122,7 @@ const LOCAL_WIKI_OFFERS: ReadonlySet<string> = new Set(["revise", "archive", "ro
 export function offersFor(
   ctx: V1Context,
   at: Pick<KnowledgeAt, "entry" | "dir">,
-): <T extends Pick<KnowledgeItem, "ref" | "operations">>(item: T) => T {
+): <T extends Pick<KnowledgeItem, "ref" | "operations" | "category">>(item: T) => T {
   const held = new Map<string, boolean>();
   const may = (permission: string): boolean => {
     let answer = held.get(permission);
@@ -118,10 +132,14 @@ export function offersFor(
     }
     return answer;
   };
-  let authority: ReturnType<typeof wikiAuthorityOf> | undefined;
+  let kept: WikiAuthority | undefined;
+  const wikiAt = (): WikiAuthority => {
+    kept ??= wikiAuthorityOf(at.dir);
+    return kept;
+  };
   return (item) => ({
     ...item,
-    operations: item.operations.map((offer) => {
+    operations: [...item.operations, ...savedOffer(item, wikiAt)].map((offer) => {
       const needs = OFFER_NEEDS[offer.op];
       if (needs === undefined) return offer;
       const no = (reason: string) => ({
@@ -133,7 +151,7 @@ export function offersFor(
       });
       if (!offer.supported) return { ...offer, needs };
       if (item.ref.store === "wiki" && item.ref.backend === "local") {
-        authority ??= wikiAuthorityOf(at.dir);
+        const authority = wikiAt();
         if (authority !== "local" && LOCAL_WIKI_OFFERS.has(offer.op)) {
           return no(
             authority === "thredz"

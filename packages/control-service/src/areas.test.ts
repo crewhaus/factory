@@ -44,6 +44,7 @@ describe("the composition", () => {
       "core",
       "creation",
       "delegation",
+      "knowledge",
       "runtime",
     ]);
     expect(Object.keys(CORE_RUNTIME.executors ?? {}).sort()).toEqual([
@@ -300,7 +301,6 @@ describe("areas.ts keeps one guarded placeholder per area", () => {
     "HOME",
     "INSPECTION",
     "INTEGRATIONS",
-    "KNOWLEDGE",
     "PEOPLE",
     "QUALITY",
     "VERIFICATION",
@@ -308,7 +308,7 @@ describe("areas.ts keeps one guarded placeholder per area", () => {
   // A Windows checkout may carry CRLF line ends.
   const lines = readFileSync(join(import.meta.dir, "areas.ts"), "utf8").split(/\r?\n/);
 
-  test("nine commented imports and nine commented list entries, each between blank lines", () => {
+  test("eight commented imports and eight commented list entries, each between blank lines", () => {
     const imports = lines
       .map((line, at) => ({ line, at }))
       .filter(({ line }) =>
@@ -317,8 +317,8 @@ describe("areas.ts keeps one guarded placeholder per area", () => {
     const entries = lines
       .map((line, at) => ({ line, at }))
       .filter(({ line }) => /^ {2}\/\/ [A-Z]+_RUNTIME,$/.test(line));
-    expect(imports).toHaveLength(9);
-    expect(entries).toHaveLength(9);
+    expect(imports).toHaveLength(8);
+    expect(entries).toHaveLength(8);
     expect(imports.map(({ line }) => line.split(" ")[3])).toEqual(AREAS.map((a) => `${a}_RUNTIME`));
     expect(entries.map(({ line }) => line.trim().slice(3, -1))).toEqual(
       AREAS.map((a) => `${a}_RUNTIME`),

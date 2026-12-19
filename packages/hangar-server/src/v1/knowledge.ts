@@ -19,13 +19,15 @@ import {
 } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { foldUsage, readHistory, readItem, readItems, whyOf } from "@crewhaus/knowledge-index";
-import { backendsOf } from "../knowledge-backends";
+import { backendsOf, fallbacksOf } from "../knowledge-backends";
 import { peopleMarksOf } from "../people-marks";
+import { liveSpecName, wikiAuthorityOf } from "../store-layout";
 import type { HomeAreaRuntime } from "./areas";
-import type { RefResolver, V1Handler } from "./context";
+import type { RefResolver, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
-import { KNOWLEDGE_INDEX_SWEEP } from "./knowledge-index-sweep";
+import { KNOWLEDGE_INDEX_SWEEP, THREDZ_NAMES_SWEEP } from "./knowledge-index-sweep";
 import {
+  type KnowledgeAt,
   atOf,
   itemAt,
   itemNotFound,
@@ -34,6 +36,7 @@ import {
   readOptions,
   revisionOfItem,
 } from "./knowledge-shared";
+import { thredzHandlers } from "./knowledge-thredz";
 import { KNOWLEDGE_WRITE_HANDLERS } from "./knowledge-writes";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
 import { hrefOf } from "./meta";
@@ -53,9 +56,42 @@ const summary: V1Handler = async (ctx) => {
     thredz: read.thredz,
     notes: read.notes,
     ...(read.truncated !== undefined ? { truncated: read.truncated } : {}),
+    ...(await savedHere(ctx, at)),
   };
   return { status: 200, body, scrubDir: at.dir };
 };
+
+/** The most articles the summary lists as saved here. */
+const SAVED_HERE_MAX = 100;
+
+/**
+ * On a harness that keeps its wiki in Thredz: the articles of its spec written here since a
+ * run first could not reach Thredz. Personal ones are left out; they stay here.
+ */
+async function savedHere(
+  ctx: V1Context,
+  at: KnowledgeAt,
+): Promise<Pick<KnowledgeSummary, "savedHere">> {
+  if (wikiAuthorityOf(at.dir) !== "thredz") return {};
+  const spec = liveSpecName(at.dir);
+  const since = fallbacksOf(at.dir).find((row) => row.tier === "wiki" && row.spec === spec)?.at;
+  if (since === undefined) return {};
+  const { items } = await readItems({
+    ...readOptions(ctx, at),
+    filter: { stores: ["wiki"], backend: "local" },
+    limit: Number.POSITIVE_INFINITY,
+  });
+  const offers = offersFor(ctx, at);
+  const from = Date.parse(since);
+  const kept = items.filter(
+    (item) =>
+      item.ref.spec === spec &&
+      item.ref.partition === undefined &&
+      item.category !== "person" &&
+      Date.parse(item.updatedAt ?? "") >= from,
+  );
+  return { savedHere: { since, items: kept.slice(0, SAVED_HERE_MAX).map(offers) } };
+}
 
 /** The query fields that choose which items a list holds. */
 const FILTERS = ["type", "status", "scope", "backend", "tag"] as const;
@@ -228,7 +264,12 @@ export const KNOWLEDGE_HANDLERS: Readonly<Record<string, V1Handler>> = {
 /** The knowledge area's entry. */
 export const HOME_KNOWLEDGE: HomeAreaRuntime = {
   area: "knowledge",
-  sweeps: [KNOWLEDGE_INDEX_SWEEP],
-  handlers: { ...KNOWLEDGE_HANDLERS, ...KNOWLEDGE_WRITE_HANDLERS, ...SEARCH_HANDLERS },
+  sweeps: [KNOWLEDGE_INDEX_SWEEP, THREDZ_NAMES_SWEEP],
+  handlers: {
+    ...KNOWLEDGE_HANDLERS,
+    ...KNOWLEDGE_WRITE_HANDLERS,
+    ...thredzHandlers(KNOWLEDGE_WRITE_HANDLERS),
+    ...SEARCH_HANDLERS,
+  },
   refResolvers: { knowledge: resolveKnowledge },
 };

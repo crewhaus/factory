@@ -7,6 +7,7 @@
  */
 import type { KnowledgeBackendView } from "@crewhaus/control-contract";
 import { controlPaths } from "@crewhaus/control-records";
+import { Shard } from "@crewhaus/knowledge-index";
 import { readTextCapped } from "./jsonl";
 import { resolveInside } from "./safety";
 import { liveSpecName, readHarnessSpec, wikiAuthorityOf } from "./store-layout";
@@ -86,4 +87,20 @@ export function backendsOf(dir: string): readonly KnowledgeBackendView[] {
         )
       : { tier: "goals", backend: "local", message: "Goals are kept on this computer." },
   ];
+}
+
+/**
+ * How many articles a harness keeps in Thredz, as its search index last listed them: `null`
+ * when no index lists them, so a count is never a guess and never asks the network.
+ *
+ * First consumer: the harness Overview's count.
+ */
+export function thredzArticlesIndexed(hangarRoot: string, hrn: string, dir: string): number | null {
+  const shard = Shard.open(hangarRoot, hrn, dir);
+  if (shard === undefined || shard.meta.thredz === "off") return null;
+  if (shard.meta.truncated || shard.meta.notes.some((note) => note.store === "thredz")) return null;
+  const rows = shard.items();
+  return rows === undefined
+    ? null
+    : rows.filter(({ item }) => item.ref.store === "wiki" && item.ref.backend === "thredz").length;
 }

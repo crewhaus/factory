@@ -52,6 +52,13 @@ export type HomePorts = {
   knowledgeThredz?(harness: { readonly id: string; readonly dir: string }):
     | ThredzSource
     | undefined;
+  /**
+   * Ask the Thredz workspaces of these harnesses for the names that are due. Absent: none is
+   * asked.
+   */
+  refreshThredzNames?(
+    harnesses: ReadonlyArray<{ readonly id: string; readonly dir: string }>,
+  ): Promise<void>;
   /** Every registered harness with the groups it is in now, for the approver lists. */
   accessHarnesses(): readonly AccessHarness[];
   /** Attach a daemon this Home does not hold (a no-op without a runfile, or with a pid held). */
