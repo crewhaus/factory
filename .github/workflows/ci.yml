@@ -188,7 +188,7 @@ jobs:
           echo "::group::What failed"
           awk '
             { pkg = ($2 == "test:") ? $1 " " : ""; text = pkg ? substr($0, length(pkg) + 7) : $0 }
-            /\(fail\)/ { print; found = 1; next }
+            /\(fail\)/ && text !~ /^\((pass|skip|todo)\)/ { print; found = 1; next }
             text ~ /^::group::/ { title[pkg] = substr(text, 10) }
             text ~ /^::(end)?group::/ { left[pkg] = 0 }
             text ~ /^# Unhandled error between tests/ { print pkg title[pkg]; left[pkg] = 12; found = 1 }

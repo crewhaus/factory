@@ -332,6 +332,16 @@ exit 1`);
     expect(whatFailed(run("exit 1").out)).toEqual(["(no test reported a failure)"]);
   });
 
+  test("a test that did not fail is not named, whatever its own name says", () => {
+    const { out } = run(`cat <<'LOG'
+@x/a test: (pass) zero reads as (fail)
+@x/a test: (skip) zero reads as (fail)
+(todo) zero reads as (fail)
+LOG
+exit 1`);
+    expect(whatFailed(out)).toEqual(["(no test reported a failure)"]);
+  });
+
   test("a part stopped by a signal is red", () => {
     expect(run("kill -9 $$").code).toBe(1);
   });
