@@ -140,7 +140,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
-      # Every part runs to its end, so one push shows everything that fails.
+      # Every part runs to its end, so one push shows every part's failing tests.
       fail-fast: false
       matrix:
         include:
@@ -172,9 +172,13 @@ jobs:
         # prints `<pkg> test: Exited with code 1` inline, the moment that package
         # finishes, and no summary, so a red job's log ends on whichever package was
         # slowest and green. The failing one is thousands of lines up, past what the
-        # Actions logs API will hand back. So reprint the failed tests, the files that
-        # threw while loading (bun gives those no "(fail)" line), and the end of each
-        # failing package's output, where they can be read.
+        # Actions logs API will hand back. So reprint the failed tests, the test files
+        # that did not load, and the end of each failing package's output, where they
+        # can be read.
+        #
+        # A file that did not load has no "(fail)" line. bun names it only in the title of
+        # the log group its error is in, and `--filter` mixes the packages' lines, so the
+        # title is kept for each package.
         run: |
           set -o pipefail
           log="${RUNNER_TEMP}/test-output.log"
@@ -182,10 +186,15 @@ jobs:
             exit 0
           fi
           echo "::group::What failed"
-          grep -F "(fail)" "$log" || echo "(no test reported a failure)"
-          # bun names the file two lines above the error, as the title of a log group.
-          grep -F -B 2 -A 12 "Unhandled error between tests" "$log" \
-            | sed -e '/^::e/d' -e 's/^::group:://' || true
+          awk '
+            { pkg = ($2 == "test:") ? $1 " " : ""; text = pkg ? substr($0, length(pkg) + 7) : $0 }
+            /\(fail\)/ { print; found = 1; next }
+            text ~ /^::group::/ { title[pkg] = substr(text, 10) }
+            text ~ /^::(end)?group::/ { left[pkg] = 0 }
+            text ~ /^# Unhandled error between tests/ { print pkg title[pkg]; left[pkg] = 12; found = 1 }
+            left[pkg] > 0 && text !~ /^::/ { print pkg text; left[pkg]-- }
+            END { if (!found) print "(no test reported a failure)" }
+          ' "$log"
           echo "::endgroup::"
           for pkg in $(grep -oE "^[^ ]+ test: Exited with code [1-9]" "$log" | awk '{print $1}' | sort -u); do
             echo "::group::${pkg} — last 80 lines"

@@ -106,13 +106,18 @@ describe("the parts together are what `bun run test` runs", () => {
     expect(cli.scripts?.["test"]).toBe("bun test src");
   });
 
-  test("the root script's selectors cover every package that has tests, and each finds one", () => {
+  test("every package that has tests has a `test` script, and the root script's selectors find them all", () => {
     expect(manifest().workspaces).toEqual(["packages/*", "apps/*"]);
-    const tested = (manifest().workspaces ?? [])
+    const packages = (manifest().workspaces ?? [])
       .flatMap((glob) => [...new Bun.Glob(`${glob}/package.json`).scanSync({ cwd: ROOT })])
-      .map((path) => manifest(dirname(path)))
-      .filter((m) => m.scripts?.["test"] !== undefined)
-      .map((m) => m.name);
+      .map((path) => ({ at: dirname(path), ...manifest(dirname(path)) }));
+    const tested = packages.filter((m) => m.scripts?.["test"] !== undefined).map((m) => m.name);
+    const unrun = packages.filter(
+      (m) =>
+        !tested.includes(m.name) &&
+        !new Bun.Glob("src/**/*.test.{ts,tsx}").scanSync({ cwd: join(ROOT, m.at) }).next().done,
+    );
+    expect(unrun.map((m) => m.at)).toEqual([]);
     const selectors = (filters(rootTest.replace(/ && bun test scripts$/, "")) ?? []).map(
       (selector) => ({ selector, glob: new Bun.Glob(selector) }),
     );
@@ -267,6 +272,12 @@ describe("a `tests` part's own script", () => {
     return { code: done.exitCode, out: `${done.stdout}` };
   };
 
+  /** The lines of the log's "What failed" group, and nothing of the groups after it. */
+  const whatFailed = (out: string): string[] => {
+    const lines = out.slice(out.indexOf("::group::What failed\n")).split("\n");
+    return lines.slice(1, lines.indexOf("::endgroup::"));
+  };
+
   test("a green part is green", () => {
     const { code, out } = run("echo '(pass) a > b'");
     expect(code).toBe(0);
@@ -278,9 +289,8 @@ describe("a `tests` part's own script", () => {
       "echo '@x/a test: (fail) a > b'; echo '@x/a test: Exited with code 1'; seq 200; exit 1",
     );
     expect(code).toBe(1);
-    const end = out.slice(out.indexOf("::group::What failed"));
-    expect(end).toContain("@x/a test: (fail) a > b");
-    expect(end).toContain("::group::@x/a — last 80 lines");
+    expect(whatFailed(out)).toEqual(["@x/a test: (fail) a > b"]);
+    expect(out).toContain("::group::@x/a — last 80 lines\n@x/a test: (fail) a > b\n");
   });
 
   test("a file that did not load is named too, the way bun prints it on GitHub", () => {
@@ -290,11 +300,36 @@ describe("a `tests` part's own script", () => {
       `cd "${dir}"; "${process.execPath}" test broken.test.ts; code=$?; seq 200; exit $code`,
     );
     expect(code).toBe(1);
-    const end = out.slice(out.indexOf("::group::What failed")).split("\n");
-    expect(end).toContain("broken.test.ts:");
-    expect(end.join("\n")).toContain("'gone'");
+    const named = whatFailed(out);
+    expect(named.slice(0, 2)).toEqual(["broken.test.ts:", "# Unhandled error between tests"]);
+    expect(named.join("\n")).toContain("'gone'");
     // A reprinted command would act again: a group inside this one, and the annotation twice.
-    expect(end.filter((line) => line.startsWith("::error"))).toEqual([]);
+    expect(named.filter((line) => line.startsWith("::"))).toEqual([]);
+  });
+
+  test("with several packages' lines mixed, such a file is named with its own package", () => {
+    const { out } = run(`cat <<'LOG'
+@x/a test: ::group::src/bad.test.ts:
+@x/b test: ::group::src/good.test.ts:
+@x/a test: 
+@x/b test: (pass) fine
+@x/a test: # Unhandled error between tests
+@x/b test: ::endgroup::
+@x/a test: error: boom
+@x/a test: ::error title=error: boom::
+@x/a test: ::group::src/next.test.ts:
+@x/a test: (pass) next
+LOG
+exit 1`);
+    expect(whatFailed(out)).toEqual([
+      "@x/a src/bad.test.ts:",
+      "@x/a # Unhandled error between tests",
+      "@x/a error: boom",
+    ]);
+  });
+
+  test("a red part whose log names no test says so", () => {
+    expect(whatFailed(run("exit 1").out)).toEqual(["(no test reported a failure)"]);
   });
 
   test("a part stopped by a signal is red", () => {
