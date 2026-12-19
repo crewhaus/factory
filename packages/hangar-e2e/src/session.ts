@@ -69,7 +69,10 @@ export type Session = {
   failures(): readonly SessionFailure[];
   /** Requests and JS modules seen since the session opened. Report only. */
   counts(): { readonly requests: number; readonly jsModules: number };
-  /** Go to a hash route and wait for it to settle. */
+  /**
+   * Go to a hash route and wait for it to settle. A route the page is on already is not
+   * drawn again; `freshVisit` in `journeys/a11y-states.ts` does that.
+   */
   visit(route: string): Promise<void>;
   /** Throw, naming every failure with its route and reason, if there are any. */
   assertClean(): void;
@@ -166,7 +169,7 @@ const JOIN_ANSWER_MS = 30_000;
 const JOIN_SCREEN_LEAVES_MS = 10_000;
 
 /** A refusal's own words, read from a non-200 answer: never the request, never a 200's body. */
-async function refusalWords(response: Response): Promise<string> {
+export async function refusalWords(response: Response): Promise<string> {
   try {
     const body = (await response.json()) as Record<string, unknown>;
     const error =
