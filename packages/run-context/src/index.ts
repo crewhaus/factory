@@ -22,6 +22,7 @@ import {
 } from "./scope";
 import { trimToken } from "./token-trim";
 
+export { type RunBudgetPeriod, budgetPeriodOfRun, noteBudgetPeriod } from "./budget-period";
 export {
   type ResumeScope,
   type Trigger,
