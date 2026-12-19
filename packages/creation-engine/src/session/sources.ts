@@ -9,7 +9,7 @@
  * creates a project store; a harness does not exist yet.
  */
 import { realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import {
   type ConnectionCredentialRef,
   PROJECT_OMISSION_REASONS,
@@ -32,7 +32,8 @@ import {
 } from "@crewhaus/tool-project/repo-discovery";
 import type { GitPort } from "@crewhaus/tool-work/workspace";
 import { cloneReader } from "@crewhaus/tool-work/workspace";
-import { fromExcluded } from "../claims";
+import { isUnder } from "../contained";
+import { isFolder, keptExcerpts, sourceOf } from "../source-of";
 import { htmlText } from "./html-text";
 import {
   type ExcerptRow,
@@ -71,10 +72,11 @@ export type SourceAdd =
   | { readonly kind: "path"; readonly path: string }
   | { readonly kind: "url"; readonly url: string };
 
-const inside = (parent: string, path: string): boolean => {
-  const rel = relative(parent, path);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-};
+/** Whether a real folder holds Home's own records, or sits among them. */
+function amongRecords(root: string, real: string): boolean {
+  const home = realpathSync(dirname(root));
+  return isUnder(home, real) || isUnder(real, home);
+}
 
 /**
  * A folder a person may add: an absolute path to a real folder that neither holds Home's own
@@ -85,17 +87,30 @@ function localFolder(root: string, path: string): string {
     throw new SessionError("invalid", "Give the folder's full path.");
   }
   let real: string;
-  let home: string;
+  let records: boolean;
   try {
     real = realpathSync(path);
-    home = realpathSync(dirname(root));
+    records = amongRecords(root, real);
   } catch {
     throw new SessionError("invalid", "That folder cannot be read.");
   }
-  if (inside(home, real) || inside(real, home)) {
+  if (records) {
     throw new SessionError("invalid", "That folder holds Home's own records. Pick another one.");
   }
   return real;
+}
+
+/**
+ * Why a folder that was added is not read now, or `undefined`. Asked again right before every
+ * read: the path has to be the folder that was added, and still hold none of Home's records.
+ */
+function folderProblem(root: string, target: string): "unreadable" | "outside-root" | undefined {
+  try {
+    const real = realpathSync(target);
+    return real !== target || amongRecords(root, real) ? "outside-root" : undefined;
+  } catch {
+    return "unreadable";
+  }
 }
 
 /**
@@ -183,11 +198,11 @@ export function addSource(root: string, crs: string, add: SourceAdd, now?: () =>
 
 /**
  * Leave a source out, by its id: it is never read again, and what was stored from it goes,
- * so nothing it said is sent or shown.
+ * so nothing it said is sent or shown, whichever source it was read through.
  */
 export function excludeSource(root: string, crs: string, id: string): SourceRow {
   let found: SourceRow | undefined;
-  updateSources(root, crs, (rows) =>
+  const sources = updateSources(root, crs, (rows) =>
     rows.map((r) => {
       if (r.id !== id) return r;
       const { read: _read, ...rest } = r;
@@ -198,10 +213,9 @@ export function excludeSource(root: string, crs: string, id: string): SourceRow 
   if (found === undefined) {
     throw new SessionError("not_found", "That source is not in this session.");
   }
-  const { ref } = found;
-  const kept = readExcerpts(root, crs);
-  const rest = kept.filter((e) => !fromExcluded(e.ref, [ref]));
-  if (rest.length < kept.length) writeExcerpts(root, crs, rest);
+  const stored = readExcerpts(root, crs);
+  const rest = keptExcerpts(stored, sources);
+  if (rest.length < stored.length) writeExcerpts(root, crs, rest);
   return found;
 }
 
@@ -318,7 +332,8 @@ const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
  * Read every included source that has not been read yet, check it, and store what may be
  * sent. What each read found goes on the source's own row, so a link that was unreachable is
  * tried again next time, one already read is not, and a source a person left out is never
- * requested.
+ * requested. A file that belongs to another source in the tray is not opened here: that
+ * source reads it, or a person left it out.
  */
 export async function discoverSources(
   root: string,
@@ -340,26 +355,49 @@ export async function discoverSources(
     ...(binding !== undefined ? { binding } : {}),
     ...(deps.classify !== undefined ? { classify: deps.classify } : {}),
   });
-  const take = (source: SourceRow, collected: Collected) => {
+  /** The policy one repository or folder is read with: only what belongs to it is opened. */
+  const policyOf = (source: SourceRow) => {
+    const seen = { elsewhere: false };
+    const excluded = (_kind: unknown, ref: string) => {
+      const owner = sourceOf({ ref: innerRef(source, ref) }, sources);
+      if (owner?.id === source.id) return false;
+      if (owner?.included === true) seen.elsewhere = true;
+      return true;
+    };
+    return { seen, policy: { ...policyFor(source.binding), excluded } };
+  };
+  const take = (source: SourceRow, collected: Collected, seen: { readonly elsewhere: boolean }) => {
     const rows = collected.excerpts.map((e) => excerptRowOf(e, innerRef(source, e.ref)));
     if (collected.included.length === 0) {
-      leftOut(source, collected.omitted[0]?.reason ?? "unreadable");
-      return;
+      const why = collected.omitted.find((o) => o.reason !== "excluded")?.reason;
+      // Every file of it belongs to other sources that are read: there is no problem to show.
+      if (why !== undefined || !seen.elsewhere) {
+        leftOut(source, why ?? collected.omitted[0]?.reason ?? "unreadable");
+        return;
+      }
     }
     made.push(...rows);
     found.set(source.id, { state: "read", at });
   };
   for (const source of due) {
+    // The same thing added twice and left out once: it is not asked for.
+    if (sourceOf(source, sources)?.included !== true) {
+      leftOut(source, "excluded");
+      continue;
+    }
     if (source.kind === "upload") continue;
-    if (source.kind === "path" || source.name === "local") {
+    const { seen, policy } = policyOf(source);
+    if (isFolder(source)) {
       if (deps.mayReadFolders !== true) {
         leftOut(source, "outside-root");
         continue;
       }
-      take(
-        source,
-        await collectRepository({ kind: "folder", root: source.target }, policyFor(source.binding)),
-      );
+      const problem = folderProblem(root, source.target);
+      if (problem !== undefined) {
+        leftOut(source, problem);
+        continue;
+      }
+      take(source, await collectRepository({ kind: "folder", root: source.target }, policy), seen);
     } else if (source.kind === "repo") {
       const credential = deps.credentialOf?.(source.connection as string) ?? { ok: true as const };
       if (!credential.ok) {
@@ -412,8 +450,9 @@ export async function discoverSources(
             }),
             sha,
           },
-          policyFor(name),
+          policy,
         ),
+        seen,
       );
     } else {
       const read = await (deps.fetchLink ?? guardedGet)(source.target, {
@@ -456,11 +495,14 @@ export async function discoverSources(
       else leftOut(u, left.reason ?? "unreadable");
     }
   }
-  const reread = due.map((s) => s.ref);
-  writeExcerpts(root, crs, [
-    ...readExcerpts(root, crs).filter((row) => !fromExcluded(row.ref, reread)),
-    ...made,
-  ]);
+  // What is stored is decided by the tray as it is now, whichever source read it.
+  const tray = readSources(root, crs);
+  const reread = new Set(due.map((s) => s.id));
+  const before = readExcerpts(root, crs).filter((row) => {
+    const owner = sourceOf(row, tray);
+    return owner !== undefined && !reread.has(owner.id);
+  });
+  writeExcerpts(root, crs, keptExcerpts([...before, ...made], tray));
   const next = updateSources(root, crs, (rows) =>
     rows.map((r) => {
       const read = found.get(r.id);

@@ -64,6 +64,7 @@ import {
   readSession,
   readSources,
 } from "./session/store";
+import { sourceOf } from "./source-of";
 
 /** One file generated beside the spec, at a path inside the harness. */
 export type GeneratedFile = {
@@ -213,13 +214,15 @@ const KNOWLEDGE_LINE = `Background material is in the ${KNOWLEDGE_DIR} folder. R
  * text only, each marked as source material. A repository is not copied; it has its own clone.
  */
 function knowledgeFiles(root: string, crs: string): GeneratedFile[] {
-  const excerpts = readExcerpts(root, crs);
+  const sources = readSources(root, crs);
+  const excerpts = readExcerpts(root, crs)
+    .filter((e) => e.state === "included")
+    .map((e) => ({ ...e, source: sourceOf(e, sources)?.id }));
   const files: GeneratedFile[] = [];
-  for (const source of readSources(root, crs)) {
-    if (!source.included || source.kind === "repo" || source.read?.state !== "read") continue;
+  for (const source of sources) {
+    if (!source.included || source.kind === "repo") continue;
     const parts = excerpts
-      .filter((e) => e.ref === source.ref || e.ref.startsWith(`${source.ref}/`))
-      .filter((e) => e.state === "included")
+      .filter((e) => e.source === source.id)
       .map((e) =>
         e.chunks
           .filter((c) => c.verdict !== "redacted")

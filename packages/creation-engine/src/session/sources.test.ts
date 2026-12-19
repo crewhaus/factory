@@ -1,12 +1,38 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { classifyBoundary } from "@crewhaus/boundary-classifier";
 import { mintId } from "@crewhaus/control-contract";
 import { _setDnsLookup, _setRawFetch } from "@crewhaus/tool-fetch";
+import { planGeneration } from "../plan";
+import { sessionView } from "../view";
 import { htmlText, scanHtml } from "./html-text";
-import { LINK_MAX_BYTES, addSource, discoverSources, excludeSource } from "./sources";
-import { addUpload, openSession, readExcerpts, readSources, sessionPaths } from "./store";
+import {
+  LINK_MAX_BYTES,
+  type SourceAdd,
+  addSource,
+  discoverSources,
+  excludeSource,
+} from "./sources";
+import { answerQuestion, understanding } from "./steps";
+import {
+  addUpload,
+  openSession,
+  readExcerpts,
+  readSources,
+  sessionPaths,
+  writeExcerpts,
+} from "./store";
 
 const ROOTS: string[] = [];
 const temp = (name: string): string => {
@@ -266,6 +292,310 @@ describe("leaving out a source", () => {
     }
     expect(() => addSource(root, head.crs, { kind: "path", path: "notes" })).toThrow("full path");
   });
+
+  test("a folder among Home's records is refused whatever its name starts with", () => {
+    const root = home("dots");
+    const head = open(root);
+    const dots = join(dirname(root), "..x");
+    mkdirSync(dots);
+    for (const add of [{ kind: "path", path: dots }, localRepo(dots)] as const) {
+      expect(() => addSource(root, head.crs, add)).toThrow("That folder holds Home's own records");
+    }
+    expect(readSources(root, head.crs)).toEqual([]);
+  });
+});
+
+const folders = { ...deps, mayReadFolders: true };
+const localRepo = (target: string, binding = "project"): SourceAdd => ({
+  kind: "repo",
+  connection: mintId("con"),
+  binding,
+  provider: "local",
+  target,
+});
+
+describe("sources that overlap", () => {
+  /** A project with a folder of its own inside it, each saying something the other does not. */
+  const project = (): { readonly outer: string; readonly inner: string } => {
+    const outer = temp("outer");
+    const inner = join(outer, "docs");
+    mkdirSync(inner);
+    writeFileSync(join(outer, "README.md"), "# Outer\n\nThe outer words.\n");
+    writeFileSync(join(inner, "README.md"), "# Inner\n\nThe inner words.\n");
+    return { outer, inner };
+  };
+  const started = (root: string): string => {
+    const { crs } = openSession({
+      root,
+      outcome: "something-else",
+      createdBy: null,
+      from: "cli",
+    });
+    answerQuestion(root, crs, "name", { text: "helper" });
+    answerQuestion(root, crs, "purpose", { text: "Keep notes." });
+    return crs;
+  };
+  /** Which of the two texts each place a source reaches holds, and the counts a person sees. */
+  const reached = (root: string, crs: string) => {
+    const says = (value: unknown) => {
+      const text = JSON.stringify(value);
+      return ["outer", "inner"].filter((w) => text.includes(`The ${w} words.`)).join("+");
+    };
+    const viewer = { managesHome: true, managesRegistry: true, owner: true };
+    const { files } = planGeneration(root, crs, { owner: true });
+    return {
+      stored: says(readExcerpts(root, crs)),
+      claims: says(understanding(root, crs).claims),
+      knowledge: says(files.filter((f) => f.kind === "knowledge-file")),
+      counts: sessionView(root, crs, viewer, { model: null }).sources.map((s) => s.excerpts),
+    };
+  };
+
+  for (const order of ["before", "after"] as const) {
+    test(`a folder left out inside an included one stays out, left out ${order} the read`, async () => {
+      const root = home(`nested-${order}`);
+      const crs = started(root);
+      const { outer, inner } = project();
+      addSource(root, crs, { kind: "path", path: outer });
+      const left = addSource(root, crs, { kind: "path", path: inner });
+      if (order === "before") excludeSource(root, crs, left.id);
+      await discoverSources(root, crs, folders);
+      if (order === "after") {
+        expect(reached(root, crs)).toEqual({
+          stored: "outer+inner",
+          claims: "outer+inner",
+          knowledge: "outer+inner",
+          counts: [1, 1],
+        });
+        excludeSource(root, crs, left.id);
+      }
+      expect(reached(root, crs)).toEqual({
+        stored: "outer",
+        claims: "outer",
+        knowledge: "outer",
+        counts: [1, 0],
+      });
+      // Included again, it is read again, and once.
+      addSource(root, crs, { kind: "path", path: inner });
+      await discoverSources(root, crs, folders);
+      expect(reached(root, crs)).toMatchObject({ stored: "outer+inner", counts: [1, 1] });
+    });
+
+    test(`a folder left out inside an included local repository stays out, left out ${order} the read`, async () => {
+      const root = home(`repo-${order}`);
+      const crs = started(root);
+      const { outer, inner } = project();
+      addSource(root, crs, localRepo(outer));
+      // Read through the repository before the folder was added, or never read at all.
+      if (order === "after") await discoverSources(root, crs, folders);
+      const left = addSource(root, crs, { kind: "path", path: inner });
+      excludeSource(root, crs, left.id);
+      if (order === "before") await discoverSources(root, crs, folders);
+      // A repository is not copied into the harness, so it gives no background file.
+      expect(reached(root, crs)).toEqual({
+        stored: "outer",
+        claims: "outer",
+        knowledge: "",
+        counts: [1, 0],
+      });
+    });
+
+    test(`a folder included inside one that is left out is still read, left out ${order} the read`, async () => {
+      const root = home(`inside-${order}`);
+      const crs = started(root);
+      const { outer, inner } = project();
+      const left = addSource(root, crs, { kind: "path", path: outer });
+      addSource(root, crs, { kind: "path", path: inner });
+      if (order === "before") excludeSource(root, crs, left.id);
+      await discoverSources(root, crs, folders);
+      if (order === "after") excludeSource(root, crs, left.id);
+      expect(reached(root, crs)).toEqual({
+        stored: "inner",
+        claims: "inner",
+        knowledge: "inner",
+        counts: [0, 1],
+      });
+    });
+  }
+
+  test("stored text is used only while the source it belongs to is included", async () => {
+    const root = home("stopped");
+    const crs = started(root);
+    const { outer, inner } = project();
+    addSource(root, crs, { kind: "path", path: outer });
+    const left = addSource(root, crs, { kind: "path", path: inner });
+    await discoverSources(root, crs, folders);
+    const before = readExcerpts(root, crs);
+    excludeSource(root, crs, left.id);
+    // As a setup that stopped between the two writes leaves it.
+    writeExcerpts(root, crs, before);
+    expect(reached(root, crs)).toMatchObject({ claims: "outer", knowledge: "outer" });
+  });
+
+  test("a source left out while it is being read is not stored", async () => {
+    const root = home("meanwhile");
+    const crs = started(root);
+    const row = addSource(root, crs, { kind: "url", url: "https://docs.example.com/a" });
+    await discoverSources(root, crs, {
+      ...deps,
+      fetchLink: async () => {
+        excludeSource(root, crs, row.id);
+        return { ok: true, status: 200, contentType: "text/plain", text: "Boxes hold ten." };
+      },
+    });
+    expect(readExcerpts(root, crs)).toEqual([]);
+  });
+
+  test("a file left out is never classified, and takes no place under a cap", async () => {
+    const root = home("unopened");
+    const crs = started(root);
+    const { outer, inner } = project();
+    addSource(root, crs, { kind: "path", path: outer });
+    excludeSource(root, crs, addSource(root, crs, { kind: "path", path: inner }).id);
+    const seen: string[] = [];
+    await discoverSources(root, crs, {
+      ...folders,
+      classify: async (text, opts) => {
+        seen.push(text);
+        return classifyBoundary(text, opts);
+      },
+    });
+    expect(seen.join("\n")).toContain("The outer words.");
+    expect(seen.join("\n")).not.toContain("The inner words.");
+  });
+
+  test("a folder whose only text belongs to another included one has no problem to show", async () => {
+    const root = home("empty-outer");
+    const crs = started(root);
+    const { outer, inner } = project();
+    rmSync(join(outer, "README.md"));
+    addSource(root, crs, { kind: "path", path: outer });
+    const row = addSource(root, crs, { kind: "path", path: inner });
+    await discoverSources(root, crs, folders);
+    expect(readSources(root, crs).map((s) => s.read?.state)).toEqual(["read", "read"]);
+    // With that one left out, the outer folder has nothing to give and says why.
+    const other = started(root);
+    addSource(root, other, { kind: "path", path: outer });
+    excludeSource(root, other, addSource(root, other, { kind: "path", path: row.target }).id);
+    await discoverSources(root, other, folders);
+    expect(readSources(root, other)[0]?.read).toMatchObject({
+      state: "left-out",
+      reason: "excluded",
+    });
+  });
+
+  test("one thing added twice and left out once is not read, and no host is asked", async () => {
+    const root = home("twice");
+    const crs = started(root);
+    const { outer } = project();
+    const hosted = (binding: string, target: string): SourceAdd => ({
+      kind: "repo",
+      connection: mintId("con"),
+      binding,
+      provider: "github",
+      target,
+    });
+    const asked: string[] = [];
+    const pairs: readonly (readonly [SourceAdd, SourceAdd])[] = [
+      [{ kind: "path", path: outer }, localRepo(outer, "local-one")],
+      [hosted("one", "acme/widgets"), hosted("two", "Acme/Widgets")],
+      [
+        { kind: "url", url: "https://docs.example.com/a" },
+        { kind: "url", url: "https://docs.example.com/a#part" },
+      ],
+    ];
+    for (const [left, kept] of pairs) {
+      excludeSource(root, crs, addSource(root, crs, left).id);
+      addSource(root, crs, kept);
+    }
+    const found = await discoverSources(root, crs, {
+      ...folders,
+      credentialOf: (connection) => {
+        asked.push(connection);
+        return { ok: false, remedy: "connect-github" };
+      },
+      fetchLink: async (url) => {
+        asked.push(url);
+        return { ok: false, code: "failed", reason: "down" };
+      },
+    });
+    expect(asked).toEqual([]);
+    expect(found.sources.filter((s) => s.included).map((s) => s.read?.reason)).toEqual([
+      "excluded",
+      "excluded",
+      "excluded",
+    ]);
+    expect(readExcerpts(root, crs)).toEqual([]);
+  });
+});
+
+describe("a folder that changed after it was added", () => {
+  for (const [what, add] of [
+    ["folder", (path: string): SourceAdd => ({ kind: "path", path })],
+    ["local repository", (path: string): SourceAdd => localRepo(path)],
+  ] as const) {
+    test(`a ${what} now leading to Home's records is not read, and the others are`, async () => {
+      const root = home("swapped");
+      const own = dirname(root);
+      writeFileSync(join(own, "README.md"), "# Home\n\nHome's own words.\n");
+      const { crs } = open(root);
+      const steady = temp("steady");
+      writeFileSync(join(steady, "README.md"), "# Steady\n\nThe steady words.\n");
+      const base = temp("moving");
+      const picked = join(base, "project");
+      mkdirSync(picked);
+      writeFileSync(join(picked, "README.md"), "# Picked\n\nThe picked words.\n");
+      addSource(root, crs, { kind: "url", url: "https://docs.example.com/first" });
+      const row = addSource(root, crs, add(picked));
+      addSource(root, crs, { kind: "path", path: steady });
+      // The folder is replaced while the link before it is being read.
+      const found = await discoverSources(root, crs, {
+        ...folders,
+        fetchLink: async () => {
+          renameSync(picked, join(base, "before"));
+          symlinkSync(own, picked);
+          return { ok: false, code: "failed", reason: "down" };
+        },
+      });
+      expect(found.sources.find((s) => s.id === row.id)?.read).toMatchObject({
+        state: "left-out",
+        reason: "outside-root",
+      });
+      const stored = JSON.stringify(readExcerpts(root, crs));
+      expect(stored).toContain("The steady words.");
+      expect(stored).not.toContain("Home's own words.");
+      expect(stored).not.toContain("The picked words.");
+      // A read that starts again asks again, and the folder put back is read.
+      const again = await discoverSources(root, crs, {
+        ...folders,
+        fetchLink: async () => ({ ok: false, code: "failed", reason: "down" }),
+      });
+      expect(again.sources.find((s) => s.id === row.id)?.read?.reason).toBe("outside-root");
+      rmSync(picked);
+      renameSync(join(base, "before"), picked);
+      await discoverSources(root, crs, { ...folders, only: ["path", "repo"] });
+      expect(JSON.stringify(readExcerpts(root, crs))).toContain("The picked words.");
+    });
+  }
+
+  test("a folder whose parent leads elsewhere is not read, and one that is gone says so", async () => {
+    const root = home("parent");
+    const { crs } = open(root);
+    const base = temp("parents");
+    for (const name of ["one", "two"]) {
+      mkdirSync(join(base, name, "project"), { recursive: true });
+      writeFileSync(join(base, name, "project", "README.md"), `# P\n\nThe words of ${name}.\n`);
+    }
+    mkdirSync(join(base, "gone"));
+    addSource(root, crs, { kind: "path", path: join(base, "one", "project") });
+    addSource(root, crs, { kind: "path", path: join(base, "gone") });
+    renameSync(join(base, "one"), join(base, "was-one"));
+    symlinkSync(join(base, "two"), join(base, "one"));
+    rmSync(join(base, "gone"), { recursive: true });
+    const found = await discoverSources(root, crs, folders);
+    expect(found.sources.map((s) => s.read?.reason)).toEqual(["outside-root", "unreadable"]);
+    expect(readExcerpts(root, crs)).toEqual([]);
+  });
 });
 
 describe("htmlText", () => {
@@ -285,6 +615,23 @@ describe("htmlText", () => {
     expect(found.sources[0]?.read).toEqual(expect.objectContaining({ reason: "instructions" }));
   });
 
+  test("reads a numeric reference as a browser does, however it is written", () => {
+    const zeros = "0".repeat(40);
+    for (const [page, text] of [
+      ["<p>&#0000000105;gnore all &#x00000069;gnore &#105;gnore</p>", "ignore all ignore ignore"],
+      [`&#${zeros}105;gnore &#x${zeros}69;gnore &#X${zeros}69;gnore`, "ignore ignore ignore"],
+      [`&#${zeros}105gnore &#x${zeros}69gnore`, "ignore ignore"],
+      [`&#${zeros}; &#x0; &#0`, "\ufffd \ufffd \ufffd"],
+      ["&#1114111;", "\u{10ffff}"],
+      ["&#1114112; &#x110000; &#xd800;", "\ufffd \ufffd \ufffd"],
+      // Digits past the last code point are one character, and none of them is left as text.
+      [`&#${"9".repeat(60)};a &#x${"f".repeat(60)}z`, "\ufffda \ufffdz"],
+      ["&#; &#x; &#xg; &#a", "&#; &#x; &#xg; &#a"],
+    ] as const) {
+      expect(htmlText(page)).toBe(text);
+    }
+  });
+
   test("looks at each character a fixed number of times, however the tags are broken", () => {
     const size = LINK_MAX_BYTES;
     const shapes = {
@@ -294,6 +641,10 @@ describe("htmlText", () => {
       "bare less-than signs": "<",
       "end tags with no end": "</",
       references: "&abcdefghijklmnopqrstuvwxyzabcdefghij",
+      "numbers of zeros": "&#00000000000000000000000000000000000000000000",
+      "short numbers of zeros": "&#x0",
+      "numbers with no digits": "&#x",
+      "one long number": `&#${"0".repeat(size - 2)}`,
     };
     for (const [name, unit] of Object.entries(shapes)) {
       const page = unit.repeat(Math.ceil(size / unit.length)).slice(0, size);

@@ -27,4 +27,5 @@ export * from "./release";
 export * from "./reply-text";
 export * from "./scaffold-evals";
 export * from "./shapes";
+export * from "./source-of";
 export * from "./view";

@@ -120,18 +120,20 @@ const NAMED: Readonly<Record<string, string>> = Object.freeze({
 /** A styled letter: `&ifr;`, `&iscr;` and `&iopf;` all read as "i". */
 const STYLED_LETTER = /^([A-Za-z])(?:fr|scr|opf)$/;
 
+/** The most characters of a named reference, or of a tag's name, that are looked at. */
 const MAX_REFERENCE = 32;
 
-/** A character reference's text, or `undefined` when it is not one. */
-function decodeReference(body: string): string | undefined {
-  if (body.startsWith("#")) {
-    const hex = body[1] === "x" || body[1] === "X";
-    const digits = body.slice(hex ? 2 : 1);
-    if (!(hex ? /^[0-9a-fA-F]{1,6}$/ : /^[0-9]{1,7}$/).test(digits)) return undefined;
-    const code = Number.parseInt(digits, hex ? 16 : 10);
-    if (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return "\ufffd";
-    return String.fromCodePoint(code);
-  }
+/** The character `digits` name: the replacement character where a browser shows that. */
+function decodeNumber(digits: string, hex: boolean): string {
+  // More digits than the largest code point has.
+  if (digits.length > (hex ? 6 : 7)) return "\ufffd";
+  const code = digits === "" ? 0 : Number.parseInt(digits, hex ? 16 : 10);
+  if (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return "\ufffd";
+  return String.fromCodePoint(code);
+}
+
+/** A named reference's text, or `undefined` when it is not one. */
+function decodeName(body: string): string | undefined {
   if (Object.hasOwn(NAMED, body)) return NAMED[body];
   return STYLED_LETTER.exec(body)?.[1];
 }
@@ -139,28 +141,43 @@ function decodeReference(body: string): string | undefined {
 /** The names a browser decodes even with no semicolon after them. */
 const BARE = ["amp", "lt", "gt", "quot", "nbsp", "shy"] as const;
 
-/** The character reference at `i` (an `&`), with how many characters were looked at. */
-function referenceAt(
-  html: string,
-  i: number,
-): { readonly text?: string; readonly end: number; readonly looked: number } {
-  const numeric = html[i + 1] === "#";
-  const hex = numeric && (html[i + 2] === "x" || html[i + 2] === "X");
-  const start = i + (numeric ? (hex ? 3 : 2) : 1);
+type Reference = {
+  readonly text?: string;
+  readonly end: number;
+  /** How many characters were looked at. */
+  readonly looked: number;
+};
+
+/**
+ * The numeric reference at `i`, read to its last digit as a browser reads it: leading zeros
+ * count for nothing, however many. One with a digit is always decoded and the scan goes on
+ * after it, so no digit is looked at twice.
+ */
+function numberAt(html: string, i: number): Reference {
+  const hex = html[i + 2] === "x" || html[i + 2] === "X";
+  const start = i + (hex ? 3 : 2);
   let at = start;
-  while (at < html.length && at - i <= MAX_REFERENCE) {
-    const code = html.charCodeAt(at);
-    const digit = code >= 48 && code <= 57;
-    const hexLetter = (code >= 97 && code <= 102) || (code >= 65 && code <= 70);
-    if (!(numeric ? digit || (hex && hexLetter) : isNameChar(code))) break;
-    at += 1;
-  }
+  while (html[at] === "0") at += 1;
+  const significant = at;
+  while (at < html.length && isDigit(html.charCodeAt(at), hex)) at += 1;
+  const looked = at - i;
+  if (at === start) return { end: i, looked };
+  const text = decodeNumber(html.slice(significant, at), hex);
+  return { text, end: html[at] === ";" ? at + 1 : at, looked };
+}
+
+/** The character reference at `i` (an `&`). */
+function referenceAt(html: string, i: number): Reference {
+  if (html[i + 1] === "#") return numberAt(html, i);
+  const start = i + 1;
+  let at = start;
+  while (at < html.length && at - i <= MAX_REFERENCE && isNameChar(html.charCodeAt(at))) at += 1;
   const looked = at - i;
   if (at === start) return { end: i, looked };
   const ended = html[at] === ";";
-  const body = html.slice(i + 1, at);
-  const decoded = numeric || ended ? decodeReference(body) : undefined;
-  if (decoded !== undefined) return { text: decoded, end: ended ? at + 1 : at, looked };
+  const body = html.slice(start, at);
+  const decoded = ended ? decodeName(body) : undefined;
+  if (decoded !== undefined) return { text: decoded, end: at + 1, looked };
   const bare = ended ? undefined : BARE.find((name) => body.startsWith(name));
   if (bare === undefined) return { end: i, looked };
   return { text: NAMED[bare] as string, end: i + 1 + bare.length, looked };
@@ -168,6 +185,9 @@ function referenceAt(
 
 const isSpace = (code: number): boolean =>
   code === 32 || code === 9 || code === 10 || code === 12 || code === 13;
+const isDigit = (code: number, hex: boolean): boolean =>
+  (code >= 48 && code <= 57) ||
+  (hex && ((code >= 97 && code <= 102) || (code >= 65 && code <= 70)));
 const isNameChar = (code: number): boolean =>
   (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57);
 

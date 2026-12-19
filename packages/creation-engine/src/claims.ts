@@ -53,17 +53,6 @@ export type ExcerptLike = {
   }[];
 };
 
-/**
- * Whether `ref` comes from a source a person left out. A file read from a repository or a
- * folder is `<the source's ref>/<file>`, so leaving out the source leaves out every file in it.
- */
-export function fromExcluded(ref: string, excluded: Iterable<string>): boolean {
-  for (const source of excluded) {
-    if (ref === source || ref.startsWith(`${source}/`)) return true;
-  }
-  return false;
-}
-
 const idOf = (...parts: readonly string[]): string =>
   `clm_${createHash("sha256").update(parts.join("\u0000")).digest("hex").slice(0, 16)}`;
 
@@ -210,8 +199,8 @@ export function extractProjectClaims(excerpts: readonly ExcerptLike[]): Claim[] 
         kind: "project",
         text:
           fact === "contributing"
-            ? `It has contributing guidelines (${excerpt.ref}).`
-            : `It has instructions for coding agents (${excerpt.ref}).`,
+            ? `It has contributing guidelines (${baseName(excerpt.ref)}).`
+            : `It has instructions for coding agents (${baseName(excerpt.ref)}).`,
         quote: first,
         source: excerpt.ref,
         span: at(Math.max(0, offset), first.length),

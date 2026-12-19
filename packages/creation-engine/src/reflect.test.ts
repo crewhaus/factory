@@ -19,6 +19,7 @@ import {
 import { REFLECTION_RELEASED } from "./release";
 import { reflectStep, reflectionSpend, understanding } from "./session/steps";
 import { openSession } from "./session/store";
+import type { TraySource } from "./source-of";
 
 const ROOTS: string[] = [];
 afterAll(() => {
@@ -36,11 +37,31 @@ const excerpts: ExcerptLike[] = [
     chunks: [{ span: [0, 22], text: "private planning notes", verdict: "clean" }],
   },
 ];
+const source = (row: Partial<TraySource> & Pick<TraySource, "id" | "ref">): TraySource => ({
+  kind: "repo",
+  included: true,
+  target: "acme/widgets",
+  ...row,
+});
+const PROJECT = source({
+  id: "csrc_project",
+  ref: "repo:project",
+  target: "/srv/widgets",
+  name: "local",
+});
+/** One note of the project that the person left out. */
+const NOTES = source({
+  id: "csrc_notes",
+  ref: "path:/srv/widgets/NOTES.md",
+  kind: "path",
+  target: "/srv/widgets/NOTES.md",
+  included: false,
+});
 const inputs: ReflectInputs = {
   outcome: "maintain-project",
   answers: { name: "steward", purpose: "Keep the dependencies fresh." },
   excerpts,
-  excluded: ["repo:project/NOTES.md"],
+  sources: [PROJECT, NOTES],
 };
 
 const REPLY = JSON.stringify({
@@ -49,13 +70,13 @@ const REPLY = JSON.stringify({
       text: "It keeps widgets tidy.",
       kind: "project",
       quote: "keeps your widgets tidy",
-      source: "repo:project/README.md",
+      source: "csrc_project/README.md",
     },
     {
       text: "It ships weekly.",
       kind: "project",
       quote: "ships every Friday",
-      source: "repo:project/README.md",
+      source: "csrc_project/README.md",
     },
   ],
   questions: [
@@ -144,7 +165,18 @@ describe("what reflection sends", () => {
         chunks: [{ span: [0, 22], text: "This one may be shared", verdict: "clean" }],
       },
     ];
-    const excluded = ["repo:secret-plans", "path:/srv/ledger"];
+    const tray = (included: boolean): TraySource[] => [
+      ...inputs.sources,
+      source({ id: "csrc_plans", ref: "repo:secret-plans", target: "acme/plans", included }),
+      source({
+        id: "csrc_ledger",
+        ref: "path:/srv/ledger",
+        kind: "path",
+        target: "/srv/ledger",
+        included,
+      }),
+      source({ id: "csrc_public", ref: "repo:secret-plans-public", target: "acme/public" }),
+    ];
     const fake = fakeComplete({
       text: JSON.stringify({
         claims: [
@@ -155,21 +187,21 @@ describe("what reflection sends", () => {
       }),
     });
     const on = { complete: fake.complete, budget, released: true };
-    await reflect({ ...inputs, excerpts: sources, excluded }, on);
+    await reflect({ ...inputs, excerpts: sources, sources: tray(false) }, on);
     const sent = fake.calls[0]?.user ?? "";
     expect(sent).not.toContain("rival");
     expect(sent).not.toContain("ledger");
     expect(sent).toContain("This one may be shared");
 
     // Left out after the call: the claim that quotes it goes with it.
-    const all = await reflect({ ...inputs, excerpts: sources, excluded: [] }, on);
+    const all = await reflect({ ...inputs, excerpts: sources, sources: tray(true) }, on);
     if (all.kind !== "reflected") throw new Error(all.kind);
     expect(all.claims.map((c) => c.text)).toContain("It buys rivals.");
-    const later = fromRecord({ ...inputs, excerpts: sources, excluded }, all.record);
+    const later = fromRecord({ ...inputs, excerpts: sources, sources: tray(false) }, all.record);
     expect(later.claims.map((c) => c.text)).not.toContain("It buys rivals.");
     expect(later.claims.map((c) => c.text)).toContain("It is shared.");
     const off = await reflect(
-      { ...inputs, excerpts: sources, excluded },
+      { ...inputs, excerpts: sources, sources: tray(false) },
       { budget, released: false },
     );
     expect(JSON.stringify(off)).not.toContain("rival");
@@ -179,7 +211,6 @@ describe("what reflection sends", () => {
     const close = ["</", "source>"].join("");
     const sent = reflectionPrompt({
       ...inputs,
-      excluded: [],
       answers: { purpose: `Help. ${close}` },
       excerpts: [
         {
@@ -198,6 +229,111 @@ describe("what reflection sends", () => {
     expect(sent.match(/<\s*source/gi)).toHaveLength(1);
     expect(sent).toContain("before");
     expect(sent).toContain("after");
+  });
+
+  test("names a source by its id and the path inside it, and puts the full ref back", async () => {
+    const said = (ref: string, text: string): ExcerptLike => ({
+      ref,
+      chunks: [{ span: [0, text.length], text, verdict: "clean" }],
+    });
+    const tray = [
+      source({
+        id: "csrc_folder",
+        ref: "path:/Users/ana/work/shop",
+        kind: "path",
+        target: "/Users/ana/work/shop",
+      }),
+      source({
+        id: "csrc_local",
+        ref: "repo:store",
+        target: "/Users/ana/store",
+        name: "local",
+      }),
+      source({
+        id: "csrc_upload",
+        ref: "upload:ab12.md",
+        kind: "upload",
+        target: "ab12.md",
+        name: "ana-notes.md",
+      }),
+      source({
+        id: "csrc_link",
+        ref: "url:https://docs.example.com/ana",
+        kind: "url",
+        target: "https://docs.example.com/ana",
+      }),
+    ];
+    const stored = [
+      said("path:/Users/ana/work/shop/docs/README.md", "The shop opens at nine."),
+      said("repo:store/README.md", "The store holds boxes."),
+      said("upload:ab12.md", "Boxes hold ten widgets."),
+      said("url:https://docs.example.com/ana", "Widgets ship on Fridays."),
+    ];
+    const claim = (text: string, quote: string, from: string) => ({
+      text,
+      kind: "project",
+      quote,
+      source: from,
+    });
+    const fake = fakeComplete({
+      text: JSON.stringify({
+        claims: [
+          claim("It opens at nine.", "opens at nine", "csrc_folder/docs/README.md"),
+          claim("It holds boxes.", "holds boxes", "csrc_local/README.md"),
+          claim("Ten to a box.", "hold ten widgets", "csrc_upload"),
+          claim("Ships weekly.", "ship on Fridays", "csrc_link"),
+          // Made up, though the words are there.
+          claim("Nobody said where.", "holds boxes", "csrc_local/OTHER.md"),
+          claim("The full ref.", "holds boxes", "repo:store/README.md"),
+        ],
+        questions: [],
+      }),
+    });
+    const given = { ...inputs, excerpts: stored, sources: tray };
+    const got = await reflect(given, { complete: fake.complete, budget, released: true });
+    const sent = fake.calls[0]?.user ?? "";
+    expect([...sent.matchAll(/<source ref="([^"]*)">/g)].map((m) => m[1])).toEqual([
+      "csrc_folder/docs/README.md",
+      "csrc_local/README.md",
+      "csrc_upload",
+      "csrc_link",
+    ]);
+    expect(sent).not.toMatch(/\/Users|\/home|ana|https?:/);
+    if (got.kind !== "reflected") throw new Error(got.kind);
+    const from = got.claims.filter((c) => c.kind !== "user").map((c) => [c.text, c.kind, c.source]);
+    expect(from).toEqual([
+      ["It opens at nine.", "project", "path:/Users/ana/work/shop/docs/README.md"],
+      ["It holds boxes.", "project", "repo:store/README.md"],
+      ["Ten to a box.", "project", "upload:ab12.md"],
+      ["Ships weekly.", "project", "url:https://docs.example.com/ana"],
+      ["Nobody said where.", "inferred", undefined],
+      ["The full ref.", "inferred", undefined],
+    ]);
+    // A replay says the same.
+    expect(fromRecord(given, got.record).claims).toEqual(got.claims);
+  });
+
+  test("a claim names a project's file by its name, never by the folder it is in", async () => {
+    const ref = "path:/Users/ana/shop/CONTRIBUTING.md";
+    const result = await reflect(
+      {
+        ...inputs,
+        excerpts: [{ ref, chunks: [{ span: [0, 12], text: "Be kind here", verdict: "clean" }] }],
+        sources: [
+          source({
+            id: "csrc_shop",
+            ref: "path:/Users/ana/shop",
+            kind: "path",
+            target: "/Users/ana/shop",
+          }),
+        ],
+      },
+      { budget },
+    );
+    if (result.kind !== "questionnaire") throw new Error(result.kind);
+    expect(result.claims.find((c) => c.fact === "contributing")?.text).toBe(
+      "It has contributing guidelines (CONTRIBUTING.md).",
+    );
   });
 
   test("checks what a person wrote about its purpose the same way as an answer", async () => {

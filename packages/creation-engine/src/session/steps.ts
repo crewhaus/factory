@@ -246,7 +246,7 @@ export function editIntent(
   });
 }
 
-/** The person's words, the stored excerpts and the sources they left out. */
+/** The person's words, the stored excerpts and the sources they came from. */
 function reflectInputs(
   root: string,
   crs: string,
@@ -258,9 +258,7 @@ function reflectInputs(
     answers,
     intent: readIntent(root, crs).value as Readonly<Record<string, string | readonly string[]>>,
     excerpts: readExcerpts(root, crs),
-    excluded: readSources(root, crs)
-      .filter((s) => !s.included)
-      .map((s) => s.ref),
+    sources: readSources(root, crs),
   };
 }
 

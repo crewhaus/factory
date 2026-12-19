@@ -27,7 +27,7 @@ import { parseSpec } from "@crewhaus/spec";
 import { AGREEMENT_FOOTER, uniqueCommands, withValues } from "./agreement";
 import { parseApproval } from "./approval";
 import { type Answers, type Question, catalog, normalAnswer, outcomeOf } from "./catalog";
-import { type Claim, PROVENANCE_LABELS, fromExcluded } from "./claims";
+import { type Claim, PROVENANCE_LABELS } from "./claims";
 import { type GenerationPlan, type PlanProblem, planOrProblem, unanswered } from "./plan";
 import { COST_UNKNOWN } from "./reflect";
 import { REFLECTION_RELEASED } from "./release";
@@ -45,6 +45,7 @@ import {
   readSources,
   sessionHolder,
 } from "./session/store";
+import { isFolder, sourceOf } from "./source-of";
 
 /** Who is asking, as the head that answers decided it. */
 export type SessionViewer = {
@@ -157,13 +158,15 @@ export function reflectionView(
 /** A source's name as its kind is shown: a folder only to who may see folders. */
 function targetOf(row: SourceRow, viewer: SessionViewer): string | null {
   if (row.kind === "upload") return row.name ?? "file";
-  const folder = row.kind === "path" || row.name === "local";
-  return folder && !viewer.managesRegistry ? null : row.target;
+  return isFolder(row) && !viewer.managesRegistry ? null : row.target;
 }
 
 function sourceViews(root: string, crs: string, viewer: SessionViewer): CreationSourceView[] {
-  const kept = readExcerpts(root, crs).filter((e) => e.state === "included");
-  return readSources(root, crs).map((row) => ({
+  const sources = readSources(root, crs);
+  const kept = readExcerpts(root, crs)
+    .filter((e) => e.state === "included")
+    .map((e) => sourceOf(e, sources)?.id);
+  return sources.map((row) => ({
     id: row.id,
     kind: row.kind,
     target: targetOf(row, viewer),
@@ -172,14 +175,14 @@ function sourceViews(root: string, crs: string, viewer: SessionViewer): Creation
       ? { read: row.read.state === "read" ? ("read" as const) : ("omitted" as const) }
       : {}),
     ...(row.read?.reason !== undefined ? { reason: row.read.reason } : {}),
-    excerpts: kept.filter((e) => fromExcluded(e.ref, [row.ref])).length,
+    excerpts: kept.filter((id) => id === row.id).length,
   }));
 }
 
 /** A claim names its source by path or link; a reader gets the source's own id instead. */
 function sourceIdOf(claim: Claim, sources: readonly SourceRow[]): string | undefined {
   const { source } = claim;
-  return source === undefined ? undefined : sources.find((s) => fromExcluded(source, [s.ref]))?.id;
+  return source === undefined ? undefined : sourceOf({ ref: source }, sources)?.id;
 }
 
 function claimViews(claims: readonly Claim[], sources: readonly SourceRow[]): CreationClaimView[] {

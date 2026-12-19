@@ -15,7 +15,7 @@
  */
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { compile } from "@crewhaus/compiler";
 import type { HangarHarnessEntry, UpsertFields } from "@crewhaus/harness-registry";
 import { parseSpec } from "@crewhaus/spec";
@@ -23,6 +23,7 @@ import { createSpecFile } from "@crewhaus/spec-patch/commit";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { stringify as toYaml } from "yaml";
 import { type ApprovalRef, approvalRefOf, approvalText } from "./approval";
+import { isUnder } from "./contained";
 import { type GenerationPlan, planOrProblem, unanswered } from "./plan";
 import { readDrafts } from "./session/drafts";
 import { fileDigest } from "./session/resume";
@@ -106,11 +107,6 @@ export type GenerateAnswer =
       readonly issues: readonly GenerateIssue[];
     };
 
-const isInside = (parent: string, path: string): boolean => {
-  const rel = relative(parent, path);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-};
-
 /** A path through its real parents: the nearest folder that exists, then the rest as given. */
 function realTarget(path: string): string {
   const abs = resolve(path);
@@ -157,7 +153,7 @@ function targetDir(root: string, crs: string, given: string | undefined): string
     throw new SessionError("invalid", "Pick a folder of its own for the harness.");
   }
   const home = realTarget(dirname(root));
-  if (isInside(home, dir) || isInside(dir, home)) {
+  if (isUnder(home, dir) || isUnder(dir, home)) {
     throw new SessionError("invalid", "That folder holds Home's own records. Pick another one.");
   }
   return dir;
@@ -241,7 +237,7 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
     seam("harness-dir:finished");
   } else {
     const ours = readResources(root, crs).some(
-      (r) => r.state !== "removed" && r.path !== undefined && isInside(dir, r.path),
+      (r) => r.state !== "removed" && r.path !== undefined && isUnder(dir, r.path),
     );
     if (!lstatSync(dir).isDirectory()) return stop("There is a file where the harness goes.");
     if (!ours && readdirSync(dir).length > 0) {

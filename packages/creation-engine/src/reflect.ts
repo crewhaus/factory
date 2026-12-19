@@ -32,13 +32,13 @@ import {
   type ExcerptLike,
   type ProposedQuestion,
   extractProjectClaims,
-  fromExcluded,
   selectQuestions,
   userClaim,
   verifyProvenance,
 } from "./claims";
 import { REFLECTION_RELEASED } from "./release";
 import { firstObjectSpan } from "./reply-text";
+import { type TraySource, keptExcerpts, shortRef, sourceOf } from "./source-of";
 
 /** A session's default spend cap for reflection: fifty cents. */
 export const DEFAULT_REFLECTION_CAP_USD_MICROS = 500_000;
@@ -78,10 +78,10 @@ export type ReflectInputs = {
   readonly answers: Answers;
   /** What the person wrote about the harness's purpose, by field. */
   readonly intent?: Readonly<Record<string, string | readonly string[]>>;
-  /** Every stored excerpt; an excluded one is left out before anything is sent. */
+  /** Every stored excerpt; one whose source is not included is left out before anything is sent. */
   readonly excerpts: readonly ExcerptLike[];
-  /** The sources a person left out, by ref: everything read from one is left out with it. */
-  readonly excluded?: readonly string[];
+  /** The source tray: an excerpt is sent under its source's id, never under a path or a link. */
+  readonly sources: readonly TraySource[];
 };
 
 export type ReflectOptions = {
@@ -192,7 +192,6 @@ function intentEntries(inputs: ReflectInputs): (readonly [string, string])[] {
 /** The user message: the outcome, its question ids, the answers and the tagged sources. */
 export function reflectionPrompt(inputs: ReflectInputs): string {
   const outcome = outcomeOf(inputs.outcome);
-  const excluded = inputs.excluded ?? [];
   const lines = [
     `Outcome: ${outcome.title}`,
     `Question ids: ${outcome.questionnaire.map((q) => q.id).join(", ")}`,
@@ -201,21 +200,24 @@ export function reflectionPrompt(inputs: ReflectInputs): string {
     ...intentEntries(inputs).map(([k, v]) => `- ${k}: ${insideSource(v)}`),
     "",
   ];
-  for (const excerpt of inputs.excerpts) {
-    if (fromExcluded(excerpt.ref, excluded) || excerpt.state === "omitted") continue;
-    const kept = excerpt.chunks.filter((c) => c.verdict !== "redacted");
-    if (kept.length === 0) continue;
-    lines.push(`<source ref=${refAttribute(excerpt.ref)}>`);
-    lines.push(insideSource(kept.map((c) => c.text).join("")));
+  for (const { name, text } of sentSources(inputs)) {
+    lines.push(`<source ref=${refAttribute(name)}>`);
+    lines.push(insideSource(text));
     lines.push("</source>");
   }
   return lines.join("\n");
 }
 
-/** The excerpts of the sources a person kept. */
-function keptExcerpts(inputs: ReflectInputs): readonly ExcerptLike[] {
-  const excluded = inputs.excluded ?? [];
-  return inputs.excerpts.filter((e) => !fromExcluded(e.ref, excluded));
+/** What is sent of the stored excerpts: each one's short name, its full ref and its checked text. */
+function sentSources(
+  inputs: ReflectInputs,
+): { readonly name: string; readonly ref: string; readonly text: string }[] {
+  return keptExcerpts(inputs.excerpts, inputs.sources).flatMap((excerpt) => {
+    const name = shortRef(excerpt, inputs.sources);
+    const kept = excerpt.chunks.filter((c) => c.verdict !== "redacted");
+    if (name === undefined || excerpt.state === "omitted" || kept.length === 0) return [];
+    return [{ name, ref: excerpt.ref, text: kept.map((c) => c.text).join("") }];
+  });
 }
 
 /** The outcome's question-to-field map, by question id. */
@@ -228,7 +230,7 @@ export function questionnaireResult(
   inputs: ReflectInputs,
   reason: string,
 ): Extract<ReflectResult, { kind: "questionnaire" }> {
-  const excerpts = keptExcerpts(inputs);
+  const excerpts = keptExcerpts(inputs.excerpts, inputs.sources);
   const outcome = outcomeOf(inputs.outcome);
   const claims = [
     ...Object.entries(inputs.answers)
@@ -333,12 +335,27 @@ export async function reflect(inputs: ReflectInputs, opts: ReflectOptions): Prom
   return { kind: "reflected", ...fromRecord(inputs, record), record };
 }
 
-/** The reply with each quoted claim's source filled in, so a source left out later takes its claims with it. */
+/**
+ * The reply with each claim's short name put back to the source's full ref, and a quoted
+ * claim that names none given the one it quotes, so a source left out later takes its claims
+ * with it. A claim naming a source that was not sent is the model's own: it keeps no quote.
+ */
 function placed(inputs: ReflectInputs, reply: ReflectionReply): ReflectionReply {
-  const found = verifyProvenance(claimsOf(reply), keptExcerpts(inputs));
+  const refs = new Map(sentSources(inputs).map((s) => [s.name, s.ref]));
+  const claims = reply.claims.map((claim) => {
+    if (claim.source === undefined) return claim;
+    const source = refs.get(claim.source);
+    return source === undefined
+      ? { text: claim.text, kind: "inferred" as const }
+      : { ...claim, source };
+  });
+  const found = verifyProvenance(
+    claimsOf({ ...reply, claims }),
+    keptExcerpts(inputs.excerpts, inputs.sources),
+  );
   return {
     ...reply,
-    claims: reply.claims.map((c, i) => {
+    claims: claims.map((c, i) => {
       const source = found[i]?.source;
       return c.kind === "project" && source !== undefined ? { ...c, source } : c;
     }),
@@ -368,15 +385,14 @@ export function fromRecord(
     const { claims, questions } = questionnaireResult(inputs, "");
     return { claims, questions };
   }
-  const excluded = inputs.excluded ?? [];
   const modelClaims = claimsOf(record.response).filter(
-    (c) => c.source === undefined || !fromExcluded(c.source, excluded),
+    (c) => c.source === undefined || sourceOf({ ref: c.source }, inputs.sources)?.included === true,
   );
   const claims = [
     ...Object.entries(inputs.answers)
       .filter(([, v]) => v !== "unknown" && v.trim() !== "")
       .map(([k, v]) => userClaim(k, v)),
-    ...verifyProvenance(modelClaims, keptExcerpts(inputs)),
+    ...verifyProvenance(modelClaims, keptExcerpts(inputs.excerpts, inputs.sources)),
   ];
   const { queue } = selectQuestions(
     record.response.questions.filter((q) => inputs.answers[q.id] === undefined),

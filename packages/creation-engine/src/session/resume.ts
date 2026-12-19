@@ -20,8 +20,9 @@ import {
   rmdirSync,
   unlinkSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname } from "node:path";
 import type { CreationResourceKind } from "@crewhaus/control-contract";
+import { isBelow } from "../contained";
 import { REFLECTION_RELEASED } from "../release";
 import { unread } from "./sources";
 import {
@@ -207,16 +208,11 @@ export type CleanupAnswer = {
   readonly kept: readonly { readonly item: CleanupItem; readonly why: string }[];
 };
 
-const within = (root: string, path: string): boolean => {
-  const rel = relative(resolve(root), resolve(path));
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-};
-
 /** Remove the empty folders between a removed file and the harness folder, never the folder itself. */
 function removeEmptyParents(path: string, harnessDirs: readonly string[]): void {
-  const top = harnessDirs.find((dir) => within(dir, path));
+  const top = harnessDirs.find((dir) => isBelow(dir, path));
   if (top === undefined) return;
-  for (let dir = dirname(path); within(top, dir); dir = dirname(dir)) {
+  for (let dir = dirname(path); isBelow(top, dir); dir = dirname(dir)) {
     try {
       rmdirSync(dir);
     } catch {
@@ -310,7 +306,7 @@ async function cleanupUnderLease(
         }
         case "clone": {
           // A clone lives in the session's own work folder; anything else is not removed.
-          if (item.path === undefined || !within(sessionFolder, item.path)) {
+          if (item.path === undefined || !isBelow(sessionFolder, item.path)) {
             kept.push({ item, why: "it is not in the session's folder" });
             break;
           }
