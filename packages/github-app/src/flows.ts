@@ -215,7 +215,10 @@ export function pendingConversions(hangarRoot: string): readonly TakenFlow[] {
   });
 }
 
-/** Remove expired, untaken flow records. Answers how many went. */
+/**
+ * Remove expired flow records, and taken ones past their hour that stored no conversion: one
+ * that did is {@link pendingConversions}' to finish. Answers how many went.
+ */
 export function sweepFlows(hangarRoot: string, now: number): number {
   let names: string[];
   try {
@@ -225,9 +228,10 @@ export function sweepFlows(hangarRoot: string, now: number): number {
   }
   let gone = 0;
   for (const name of names) {
-    if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
+    if (!/^[0-9a-f]{64}\.(?:json|taken)$/.test(name)) continue;
     const path = join(hangarRoot, FLOWS_DIR, name);
     const flow = readFlow(path);
+    if (flow?.converted !== undefined) continue;
     if (flow === undefined || Date.parse(flow.expiresAt) <= now) {
       try {
         unlinkSync(path);

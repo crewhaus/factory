@@ -31,6 +31,7 @@ import {
   writeHarnessIdentity,
 } from "@crewhaus/control-records";
 import { commandsLedgerOf, retireSteps, workspaceCommandsLedger } from "@crewhaus/control-service";
+import { refreshLeases } from "@crewhaus/github-app";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { ProcessOps, SpawnedProcess } from "@crewhaus/harness-supervisor";
 import { openVault } from "@crewhaus/people/vault";
@@ -40,6 +41,8 @@ import {
   generateApprovalId,
   hashApprovalInput,
 } from "@crewhaus/session-store";
+import { seedHome } from "../../../packages/github-app/src/test-helpers";
+import { fakeGitHub } from "../../../packages/service-fakes/src/index";
 import { directControl, harnessIdOf, runDaemonCommand } from "./daemon-cmd";
 import { type HeavyRetireSteps, retireCommand } from "./retire-cmd";
 
@@ -177,10 +180,12 @@ function setUp(
       cwd?: string;
       includePeople?: boolean;
       opts?: Parameters<typeof retireCommand>[0]["opts"];
+      github?: Parameters<typeof retireCommand>[0]["github"];
     } = {},
   ) =>
     retireCommand({
       ...(run.includePeople !== undefined ? { includePeople: run.includePeople } : {}),
+      ...(run.github !== undefined ? { github: run.github } : {}),
       harnessDir: run.harnessDir ?? dir,
       specName: "concierge",
       archiveDir: join(root, "archive"),
@@ -716,4 +721,24 @@ describe("a retire's disable outranks an earlier enable that never finished", ()
     expect(settled?.state).toBe("unknown");
     expect(settled?.record["outcome"]).toMatchObject({ code: "interrupted" });
   });
+});
+
+describe("a retired harness's GitHub access", () => {
+  test("the token Home issued is ended, and a dry run names it and ends nothing", async () => {
+    const s = setUp();
+    const fake = fakeGitHub();
+    try {
+      const seeded = await seedHome(fake, {
+        at: { hangarRoot: s.hangarRoot, harnessDir: s.dir, harness: s.row.id },
+      });
+      await refreshLeases({ ...seeded, harnesses: [{ id: s.row.id, dir: s.dir }] });
+      const dry = await s.retire({ dryRun: true, github: seeded.ports });
+      expect(dry.lines.join("\n")).toContain("app");
+      expect(fake.revokedTokens()).toEqual([]);
+      expect((await s.retire({ github: seeded.ports })).exitCode).toBe(0);
+      expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+    } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
 });

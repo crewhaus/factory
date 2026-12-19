@@ -114,7 +114,7 @@ describe("a connection's credential goes only to its own server", () => {
     });
     // The git context drops the connection's variable from children whichever server is asked.
     expect(chosen.credentialEnv).toBe(VARIABLE);
-    expect(await chosen.provider({ origin: "https://api.github.com", repo: REPO })).toEqual({
+    expect(await chosen.provider({ origins: ["https://api.github.com"], repo: REPO })).toEqual({
       ok: true,
       token: own,
     });
@@ -124,7 +124,7 @@ describe("a connection's credential goes only to its own server", () => {
       "https://ghe.example.com/api/v3",
       "http://127.0.0.1:9",
     ]) {
-      const answer = await chosen.provider({ origin, repo: REPO });
+      const answer = await chosen.provider({ origins: [origin], repo: REPO });
       expect(answer).toEqual({ ok: true, token: build });
     }
   });
@@ -141,7 +141,7 @@ describe("a connection's credential goes only to its own server", () => {
       purpose: "propose",
     });
     const answer = await chosen.provider({
-      origin: "https://ghe.example.com/api/v3",
+      origins: ["https://ghe.example.com/api/v3"],
       repo: REPO,
     });
     expect(answer).toMatchObject({ ok: false, code: "credential_unavailable" });
@@ -159,11 +159,37 @@ describe("a connection's credential goes only to its own server", () => {
       repo: REPO,
       purpose: "read",
     });
-    expect(await chosen.provider({ origin: "https://ghe.example.com/api/v3", repo: REPO })).toEqual(
-      { ok: true, token: own },
-    );
-    const github = await chosen.provider({ origin: "https://api.github.com", repo: REPO });
+    expect(
+      await chosen.provider({ origins: ["https://ghe.example.com/api/v3"], repo: REPO }),
+    ).toEqual({ ok: true, token: own });
+    const github = await chosen.provider({ origins: ["https://api.github.com"], repo: REPO });
     expect(github.ok).toBe(false);
+  });
+});
+
+describe("a step that sends one credential to two origins names both", () => {
+  test("an API of the connection's server and a git origin of another is another server, both ways round", async () => {
+    const harnessDir = temp("credential-pair-");
+    await bindApp(harnessDir);
+    const own = secret();
+    const build = secret();
+    const ask = (...origins: string[]) =>
+      connectionCredential(harnessDir, "app", {
+        tokenEnv: "BUILD_HOST",
+        env: { [VARIABLE]: own, BUILD_HOST: build },
+        repo: REPO,
+        purpose: "propose",
+      }).provider({ origins, repo: REPO });
+    expect(await ask("https://api.github.com", "https://github.com")).toEqual({
+      ok: true,
+      token: own,
+    });
+    for (const mixed of [
+      ["https://api.github.com", "https://ghe.example.com"],
+      ["https://ghe.example.com", "https://github.com"],
+    ]) {
+      expect(await ask(...mixed)).toEqual({ ok: true, token: build });
+    }
   });
 });
 
@@ -185,7 +211,7 @@ describe("a removed connection lends no credential", () => {
         purpose: "read",
         hangarRoot,
       });
-      const answer = await chosen.provider({ origin: "https://api.github.com", repo: REPO });
+      const answer = await chosen.provider({ origins: ["https://api.github.com"], repo: REPO });
       expect(answer).toEqual({
         ok: false,
         code: "credential_unavailable",
@@ -209,7 +235,7 @@ describe("a removed connection lends no credential", () => {
       purpose: "read",
       hangarRoot,
     });
-    expect(await chosen.provider({ origin: "https://api.github.com", repo: REPO })).toEqual({
+    expect(await chosen.provider({ origins: ["https://api.github.com"], repo: REPO })).toEqual({
       ok: true,
       token: own,
     });

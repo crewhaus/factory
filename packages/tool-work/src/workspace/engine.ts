@@ -748,7 +748,11 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
       });
     }
     const provider = deps.provider ?? defaultProvider(binding.name, binding.repo, purpose);
-    const credential = await provider({ origin: apiOrigin.origin, repo: binding.repo });
+    // One token goes to both origins, so it is asked for with both.
+    const credential = await provider({
+      origins: [apiOrigin.origin, gitOrigin.origin],
+      repo: binding.repo,
+    });
     if (!credential.ok) return refuse(credential.code, credential.message);
     return {
       origin: gitOrigin.origin,

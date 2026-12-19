@@ -289,7 +289,7 @@ function issueReader(
         ...hangarRootField(harnessDir, deps),
       }).provider;
     const server = declared?.server ?? deps.server ?? GITHUB_SERVER;
-    const credential = await provider({ origin: server.api, repo });
+    const credential = await provider({ origins: [server.api], repo });
     if (!credential.ok) return { problem: credential.message };
     try {
       const answer = await withPullsCall(
@@ -431,7 +431,9 @@ function merge(parts: readonly Collected[]): Collected {
  * Discover this harness's project: sync and collect each bound repository (or the one named
  * `only`), read the issues a person picks now (`<binding>#<n>`, at most 20) and those picked
  * or adopted before, and record it all. A harness with no binding is refused, naming the
- * command that binds one.
+ * command that binds one. A binding whose connection was removed is never read: it is its
+ * own row of the answer, with the reason, and the others go on; named by `only` or by a
+ * picked issue, it is refused.
  */
 export async function discoverProject(
   harnessDir: string,
@@ -446,7 +448,10 @@ export async function discoverProject(
     .filter((n) => deps.only === undefined || n === deps.only)
     .sort();
   const hangarRoot = homeRootOf(harnessDir, deps);
-  const gone = names.find((n) => bindingConnectionRemoved(harnessDir, n, hangarRoot));
+  const removed = new Set(names.filter((n) => bindingConnectionRemoved(harnessDir, n, hangarRoot)));
+  const gone = [...removed].find(
+    (n) => n === deps.only || deps.issues?.some((pick) => pick.startsWith(`${n}#`)) === true,
+  );
   if (gone !== undefined) {
     return {
       ok: false,
@@ -485,6 +490,21 @@ export async function discoverProject(
   const outcomes: BindingOutcome[] = [];
   for (const name of names) {
     const binding = read.file.bindings[name] as ConnectionBinding;
+    const failed = (why: string): void => {
+      outcomes.push({ name, provider: binding.provider, sync: "failed", why });
+      const unreadable: ManifestEntry = {
+        kind: "file",
+        binding: name,
+        ref: "(the repository)",
+        reason: "unreadable",
+        words: "could not be read",
+      };
+      parts.push({ included: [], omitted: [unreadable], excerpts: [] });
+    };
+    if (removed.has(name)) {
+      failed(removedConnectionMessage(name));
+      continue;
+    }
     const policy = {
       binding: name,
       values,
@@ -509,15 +529,7 @@ export async function discoverProject(
       ...(deps.actor.cmd !== undefined ? { cmd: deps.actor.cmd } : {}),
     });
     if (!synced.ok) {
-      outcomes.push({ name, provider: "github", sync: "failed", why: synced.message });
-      const unreadable: ManifestEntry = {
-        kind: "file",
-        binding: name,
-        ref: "(the repository)",
-        reason: "unreadable",
-        words: "could not be read",
-      };
-      parts.push({ included: [], omitted: [unreadable], excerpts: [] });
+      failed(synced.message);
       continue;
     }
     outcomes.push({ name, provider: "github", sync: "ok" });

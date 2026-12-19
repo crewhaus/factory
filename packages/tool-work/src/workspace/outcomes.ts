@@ -426,7 +426,7 @@ async function hostOf(
         purpose: "read",
         ...hangarRootOf(harnessDir, deps),
       }).provider;
-    const credential = await provider({ origin: origin.origin, repo: binding.repo });
+    const credential = await provider({ origins: [origin.origin], repo: binding.repo });
     if (!credential.ok) return { problem: credential.message };
     return { api: origin.origin, loopback: origin.loopback, token: credential.token, repo };
   } catch (err) {

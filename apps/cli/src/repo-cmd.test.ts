@@ -5,23 +5,34 @@
  * change refuses under an agent's tool.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import {
   append,
   readConnectionBindings,
+  readHomeInstallationBindings,
   writeConnectionBindings,
   writeHarnessIdentity,
 } from "@crewhaus/control-records";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
+import { refreshLeases } from "@crewhaus/github-app";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { readLease } from "@crewhaus/tool-codehost/credentials";
 import { outcomesLedger } from "@crewhaus/tool-work/work-items";
+import {
+  REVOKE,
+  interrupting,
+  removeRoots,
+  seedHome,
+  timeOf,
+} from "../../../packages/github-app/src/test-helpers";
+import { fakeGitHub } from "../../../packages/service-fakes/src/index";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runProjectCommand } from "./project-cmd";
-import { runRepoCommand } from "./repo-cmd";
+import { type RepoDeps, runRepoCommand } from "./repo-cmd";
 
 const HRN = "hrn_00000000000000e2";
 const IDENTITY = { username: "sam", hostname: "laptop" } as const;
@@ -56,9 +67,9 @@ function world() {
     CREWHAUS_HANGAR_ROOT: hangarRoot,
     HOME: hangarRoot,
   };
-  const deps = (extra: Record<string, string> = {}) => ({
+  const deps = (extra: Record<string, string> = {}, cwd = harness) => ({
     env: { ...env, ...extra },
-    cwd: harness,
+    cwd,
     control: () => service,
   });
   return {
@@ -67,6 +78,9 @@ function world() {
     env,
     repo: (argv: readonly string[], extra: Record<string, string> = {}) =>
       runRepoCommand(argv, deps(extra)),
+    /** In `cwd`, with GitHub reached as `github` says. */
+    repoIn: (cwd: string, argv: readonly string[], github: RepoDeps["github"] = {}) =>
+      runRepoCommand([...argv, "--harness", cwd], { ...deps({}, cwd), github }),
     project: (argv: readonly string[], extra: Record<string, string> = {}) =>
       runProjectCommand([...argv, "--harness", harness], deps(extra)),
   };
@@ -150,6 +164,71 @@ describe("crewhaus repo", () => {
     expect(unreadable.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
     expect(unreadable.lines.join("\n")).toContain("crewhaus harness relocate|remove");
   });
+
+  test("through a GitHub App: an unlisted folder and a copy are refused by name, and the original's record stays", async () => {
+    const w = world();
+    const fake = fakeGitHub();
+    try {
+      const seeded = await seedHome(fake, {
+        at: { hangarRoot: w.hangarRoot, harnessDir: w.harness, harness: HRN },
+      });
+      const { con } = seeded.repo;
+      // Home does not list the folder yet, though it carries an id.
+      const unlisted = await w.repoIn(w.harness, ["bind", "app", con, "--scope", "read"]);
+      expect(unlisted.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
+      expect(unlisted.lines.join("\n")).toContain("try: crewhaus harness add");
+      expect(openHangarRegistry({ env: w.env }).upsert({ dir: w.harness }).id).toBe(HRN);
+      const listed = { id: HRN, dir: w.harness };
+      expect(await refreshLeases({ ...seeded, harnesses: [listed] })).toMatchObject({ minted: 1 });
+      const copy = tmp("repo-cmd-copy-");
+      cpSync(w.harness, copy, { recursive: true });
+      const before = readHomeInstallationBindings(w.hangarRoot);
+      expect(before).toMatchObject({ bindings: { [HRN]: { app: { scope: "propose" } } } });
+      for (const argv of [
+        ["bind", "app", con, "--scope", "read"],
+        ["unbind", "app"],
+      ]) {
+        const refused = await w.repoIn(copy, argv, seeded.ports);
+        expect(refused.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
+        expect(refused.lines.join("\n")).toContain("a copy of a harness Home lists elsewhere");
+        expect(refused.lines.join("\n")).toContain(`try: crewhaus harness add ${copy}`);
+      }
+      expect(readHomeInstallationBindings(w.hangarRoot)).toEqual(before);
+      expect(fake.revokedTokens()).toEqual([]);
+      expect(readLease(w.harness, "app").state).toBe("present");
+      // Where Home lists it, unbinding ends the token.
+      expect((await w.repoIn(w.harness, ["unbind", "app"], seeded.ports)).exitCode).toBe(0);
+      expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+    } finally {
+      await fake.stop();
+      removeRoots();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("an unbind GitHub did not confirm says so, and until when the token is valid", async () => {
+    const w = world();
+    const fake = fakeGitHub();
+    try {
+      const seeded = await seedHome(fake, {
+        at: { hangarRoot: w.hangarRoot, harnessDir: w.harness, harness: HRN },
+      });
+      openHangarRegistry({ env: w.env }).upsert({ dir: w.harness });
+      await refreshLeases({ ...seeded, harnesses: [{ id: HRN, dir: w.harness }] });
+      const { home } = interrupting(seeded, {
+        match: REVOKE,
+        answer: () => new Response(null, { status: 503 }),
+      });
+      const out = await w.repoIn(w.harness, ["unbind", "app"], home.ports);
+      expect(out.exitCode).toBe(0);
+      expect(out.lines.slice(0, 2)).toEqual([
+        "Unbound app",
+        `  GitHub did not confirm that app's token is over. It is valid until ${timeOf(fake.issuedTokens()[0])}.`,
+      ]);
+    } finally {
+      await fake.stop();
+      removeRoots();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
 
   test("every change refuses under an agent's tool, and writes nothing", async () => {
     const w = world();

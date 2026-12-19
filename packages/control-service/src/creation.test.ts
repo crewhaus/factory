@@ -3,7 +3,15 @@
  * the build check on a binding, and what a retire ends.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, realpathSync, statSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
@@ -17,7 +25,20 @@ import {
   readSubjects,
   writeSubjects,
 } from "@crewhaus/control-records";
+import { refreshLeases } from "@crewhaus/github-app";
+import { readLease } from "@crewhaus/tool-codehost/credentials";
 import { writeBindings } from "@crewhaus/tool-work/workspace";
+// The GitHub App package's own test set-up: a Home with a connected app and a fake GitHub.
+import {
+  type Interrupt,
+  REVOKE,
+  type TestHome,
+  interrupting,
+  removeRoots,
+  seedHome,
+  timeOf,
+} from "../../github-app/src/test-helpers";
+import { fakeGitHub } from "../../service-fakes/src/index";
 import { AREA_RUNTIMES, compositionProblems } from "./areas";
 import {
   CREATION_RUNTIME,
@@ -27,6 +48,7 @@ import {
   REPOSITORY_BINDINGS_REVOKER,
   projectCommands,
 } from "./areas/creation";
+import { unfinishedLines } from "./areas/lease-effects";
 import { NOW, type Rig, removeTempDirs, rig } from "./test-helpers";
 
 afterEach(removeTempDirs);
@@ -76,6 +98,16 @@ async function submit(
     receipt: answer.receipt,
     ...(answer.value !== undefined ? { value: answer.value as Record<string, unknown> } : {}),
   };
+}
+
+async function addFolder(r: Rig, path: string): Promise<string> {
+  const added = await submit(
+    r,
+    "connections.repositories.add",
+    projectCommands().add(homeOf(r), MANAGER, { provider: "local", path }),
+    "workspace",
+  );
+  return added.value?.["connection"] as string;
 }
 
 const BUILD_BINDING = {
@@ -158,8 +190,8 @@ describe("connections", () => {
     expect(busy.verb).toBe("crewhaus repo unbind");
 
     expect(
-      (await submit(r, "connections.unbind", work.unbind(head, "widgets", r.hangarRoot), "harness"))
-        .receipt?.state,
+      (await submit(r, "connections.unbind", work.unbind(home, head, "widgets"), "harness")).receipt
+        ?.state,
     ).toBe("succeeded");
     const removed = await submit(
       r,
@@ -480,6 +512,67 @@ describe("use-grants, removal everywhere, and each credential's own server", () 
       field: "name",
     });
     expect(readConnectionBindings(r.harness).state).toBe("absent");
+    // The API the app is on and another server's git is a mismatch too: the token reaches both.
+    for (const server of [
+      { api: "https://api.github.com", git: "https://ghe.example.com" },
+      { api: "https://ghe.example.com", git: "https://github.com" },
+    ]) {
+      writeBindings(r.harness, {
+        v: 1,
+        repositories: [{ ...BUILD_BINDING, repo: "acme/widgets", server }],
+      });
+      const mixed = work.bind(homeOf(r), head, MANAGER, {
+        name: "app",
+        connection: con,
+        scope: "read",
+      });
+      expect(!mixed.ok && mixed.refusal.reason).toBe("connection_mismatch");
+    }
+    expect(readHomeInstallationBindings(r.hangarRoot).state).toBe("absent");
+  });
+
+  test("a repository with its own variable is refused where only the build's git server differs, and can be added again for another server", async () => {
+    const r = rig();
+    const work = projectCommands();
+    const own = (apiOrigin?: string) =>
+      submit(
+        r,
+        "connections.repositories.add",
+        work.add(homeOf(r), MANAGER, {
+          provider: "github",
+          repo: "acme/widgets",
+          credentialRef: { kind: "env", name: "ACME_HOST" },
+          ...(apiOrigin !== undefined ? { apiOrigin } : {}),
+        }),
+        "workspace",
+      );
+    const con = (await own()).value?.["connection"] as string;
+    writeBindings(r.harness, {
+      v: 1,
+      repositories: [
+        {
+          ...BUILD_BINDING,
+          repo: "acme/widgets",
+          server: { api: "https://api.github.com", git: "https://ghe.example.com" },
+        },
+      ],
+    });
+    const head = { harnessDir: r.harness, harness: HRN };
+    const plan = work.bind(homeOf(r), head, MANAGER, {
+      name: "app",
+      connection: con,
+      scope: "propose",
+    });
+    expect(!plan.ok && plan.refusal).toMatchObject({
+      reason: "connection_mismatch",
+      message: expect.stringContaining("git from https://ghe.example.com"),
+    });
+    // The same owner/name on another server is another repository; on its own server it is not.
+    const there = await own("https://ghe.example.com");
+    expect(there.receipt?.state).toBe("succeeded");
+    expect(there.value?.["connection"]).not.toBe(con);
+    expect((await own("https://ghe.example.com")).refusal).toBe("conflict already_connected");
+    expect((await own("https://api.github.com")).refusal).toBe("conflict already_connected");
   });
 
   test("binding an installation's repository records it on Home's side, at its scope; unbinding drops the record", async () => {
@@ -524,59 +617,11 @@ describe("use-grants, removal everywhere, and each credential's own server", () 
     const unbound = await submit(
       r,
       "connections.unbind",
-      projectCommands().unbind(head, "app", r.hangarRoot),
+      projectCommands().unbind(homeOf(r), head, "app"),
       "harness",
     );
     expect(unbound.receipt?.state).toBe("succeeded");
     expect(record()).toBeUndefined();
-  });
-
-  test("unbinding an installation binding releases its lease", async () => {
-    const r = rig();
-    const con = await addRepo(r, "acme/widgets");
-    const head = { harnessDir: r.harness, harness: HRN };
-    await submit(
-      r,
-      "connections.bind",
-      projectCommands().bind(homeOf(r), head, MANAGER, {
-        name: "widgets",
-        connection: con,
-        scope: "read",
-      }),
-      "harness",
-    );
-    // Rewrite the binding as an installation's, as a GitHub App connection binds.
-    const read = readConnectionBindings(r.harness);
-    if (read.state !== "present") throw new Error("no binding");
-    const { writeConnectionBindings } = await import("@crewhaus/control-records");
-    await writeConnectionBindings(
-      r.harness,
-      {
-        set: "widgets",
-        binding: {
-          ...(read.file.bindings["widgets"] as NonNullable<(typeof read.file.bindings)["widgets"]>),
-          credentialRef: { kind: "installation", connection: mintId("con"), repoId: 7 },
-        },
-      },
-      { expectedRev: read.file.rev },
-    );
-    const released: string[] = [];
-    const work = projectCommands({
-      releaseLease: async (_head, name) => {
-        released.push(name);
-        return { revoked: false, deleted: true };
-      },
-    });
-    const done = await submit(
-      r,
-      "connections.unbind",
-      work.unbind(head, "widgets", r.hangarRoot),
-      "harness",
-    );
-    expect(released).toEqual(["widgets"]);
-    expect(done.receipt?.effects).toContainEqual(
-      expect.objectContaining({ kind: "lease", status: "failed" }),
-    );
   });
 });
 
@@ -626,4 +671,269 @@ describe("the creation area's runtime", () => {
     expect(read.state === "present" && read.file.bindings).toEqual({});
     expect(REPOSITORY_BINDINGS_REVOKER.connections).toBe(false);
   });
+});
+
+/** A test that makes a whole Home, an app's key included, and asks a loopback GitHub. */
+const slow = (name: string, body: () => Promise<void>): void => test(name, body, 20_000);
+
+describe("a binding through a GitHub App, and the token Home issued for it", () => {
+  type Extra = Parameters<typeof seedHome>[1];
+  type World = {
+    readonly home: TestHome;
+    readonly fake: ReturnType<typeof fakeGitHub>;
+    readonly r: Rig;
+    readonly work: ReturnType<typeof projectCommands>;
+    readonly head: { readonly harnessDir: string; readonly harness: string };
+    /** Run one change to the bindings as a command. */
+    readonly change: (kind: string, plan: ProjectPlan) => ReturnType<typeof submit>;
+    readonly refresh: () => ReturnType<typeof refreshLeases>;
+    readonly recorded: () => unknown;
+    readonly bound: () => unknown;
+  };
+
+  async function on(body: (w: World) => Promise<void>, extra: Extra = {}, stopAt?: Interrupt) {
+    const fake = fakeGitHub();
+    try {
+      const seeded = await seedHome(fake, extra);
+      const home = stopAt === undefined ? seeded : interrupting(seeded, stopAt).home;
+      const r = rig({ hangarRoot: home.hangarRoot, harness: home.harnessDir });
+      await body({
+        home,
+        fake,
+        r,
+        work: projectCommands({ github: { secrets: home.secrets, ports: home.ports } }),
+        head: { harnessDir: r.harness, harness: HRN },
+        change: (kind, plan) => submit(r, kind, plan, "harness"),
+        refresh: () =>
+          refreshLeases({ ...seeded, harnesses: [{ id: HRN, dir: r.harness }], force: true }),
+        recorded: () => {
+          const read = readHomeInstallationBindings(r.hangarRoot);
+          if (read.state === "unreadable") throw new Error(read.reason);
+          return read.state === "present" ? read.bindings[HRN] : undefined;
+        },
+        bound: () => {
+          const read = readConnectionBindings(r.harness);
+          if (read.state === "unreadable") throw new Error(read.reason);
+          return read.state === "present" ? read.file.bindings : undefined;
+        },
+      });
+    } finally {
+      await fake.stop();
+      removeRoots();
+    }
+  }
+  const bindAt = (w: World, scope: "read" | "propose", name = "app", connection?: string) =>
+    w.work.bind(homeOf(w.r), w.head, MANAGER, {
+      name,
+      connection: connection ?? w.home.repo.con,
+      scope,
+    });
+  const rewrite = (w: World, change: (bindings: Record<string, unknown>) => void) => {
+    const file = join(w.r.harness, connectionBindingsFileOf(w.r.harness));
+    const read = JSON.parse(readFileSync(file, "utf8"));
+    change(read.bindings);
+    writeFileSync(file, JSON.stringify(read));
+  };
+
+  for (const [from, to] of [
+    ["propose", "read"],
+    ["read", "propose"],
+  ] as const) {
+    slow(`binding at ${to} what was bound at ${from} ends the old token in the same command`, () =>
+      on(
+        async (w) => {
+          await w.refresh();
+          const old = w.fake.issuedTokens()[0]?.token as string;
+          const done = await w.change("connections.bind", bindAt(w, to));
+          expect(done.receipt?.state).toBe("succeeded");
+          expect(done.receipt?.effects).toContainEqual({
+            kind: "lease",
+            ref: `home/harness/${HRN}`,
+            status: "done",
+            observed: "app",
+          });
+          expect(w.fake.revokedTokens()).toEqual([old]);
+          expect(readLease(w.r.harness, "app")).toEqual({ state: "absent" });
+          await w.refresh();
+          const next = Object.values(w.fake.issuedTokens()[1]?.permissions ?? {});
+          expect(next.includes("write")).toBe(to === "propose");
+        },
+        { scope: from },
+      ),
+    );
+  }
+
+  for (const [what, change] of [
+    [
+      "no longer names it",
+      (b: Record<string, unknown>) => {
+        Reflect.deleteProperty(b, "app");
+      },
+    ],
+    [
+      "says it has a variable",
+      (b: Record<string, unknown>) => {
+        (b["app"] as Record<string, unknown>)["credentialRef"] = { kind: "env", name: "ACME_HOST" };
+      },
+    ],
+  ] as const) {
+    slow(`unbinding goes by Home's record when the harness's file ${what}`, () =>
+      on(async (w) => {
+        await w.refresh();
+        rewrite(w, change);
+        const done = await w.change(
+          "connections.unbind",
+          w.work.unbind(homeOf(w.r), w.head, "app"),
+        );
+        expect(done.receipt?.state).toBe("succeeded");
+        expect(w.fake.revokedTokens()).toEqual([w.fake.issuedTokens()[0]?.token as string]);
+        expect(w.recorded()).toBeUndefined();
+        expect(w.bound()).toEqual({});
+        expect(readLease(w.r.harness, "app")).toEqual({ state: "absent" });
+      }),
+    );
+  }
+
+  slow("an unbind GitHub did not answer says the token stays valid, and until when", () =>
+    on(
+      async (w) => {
+        await w.refresh();
+        const done = await w.change(
+          "connections.unbind",
+          w.work.unbind(homeOf(w.r), w.head, "app"),
+        );
+        expect(done.receipt?.state).toBe("succeeded");
+        const note = `GitHub did not confirm that app's token is over. It is valid until ${timeOf(w.fake.issuedTokens()[0])}.`;
+        expect(unfinishedLines(done.receipt?.effects)).toEqual([note]);
+        expect(w.recorded()).toBeUndefined();
+        expect(readLease(w.r.harness, "app")).toEqual({ state: "absent" });
+      },
+      {},
+      { match: REVOKE, answer: () => new Response(null, { status: 503 }) },
+    ),
+  );
+
+  slow("a head with no GitHub never calls a token over", () =>
+    on(async (w) => {
+      await w.refresh();
+      const done = await w.change(
+        "connections.unbind",
+        projectCommands().unbind(homeOf(w.r), w.head, "app"),
+      );
+      expect(unfinishedLines(done.receipt?.effects)[0]).toContain("It is valid until");
+      expect(w.fake.revokedTokens()).toEqual([]);
+    }),
+  );
+
+  slow(
+    "a rebind that lost to another change is rejected, and leaves both records as they were",
+    () =>
+      on(
+        async (w) => {
+          await w.refresh();
+          const plan = bindAt(w, "propose");
+          const local = realpathSync(mkdtempSync(join(tmpdir(), "creation-folder-")));
+          const folder = await addFolder(w.r, local);
+          const won = await w.change("connections.bind", bindAt(w, "read", "notes", folder));
+          expect(won.receipt?.state).toBe("succeeded");
+          const before = [w.recorded(), w.bound()];
+          const lost = await w.change("connections.bind", plan);
+          expect(lost.receipt?.state).toBe("rejected");
+          expect([w.recorded(), w.bound()]).toEqual(before);
+          expect(w.recorded()).toMatchObject({ app: { scope: "read" } });
+          expect(w.fake.revokedTokens()).toEqual([]);
+          expect(readLease(w.r.harness, "app").state).toBe("present");
+        },
+        { scope: "read" },
+      ),
+  );
+
+  slow("of two first binds of one name one wins, and both records hold it", () =>
+    on(
+      async (w) => {
+        const [one, two] = w.home.extraRepos.map((repo) => bindAt(w, "read", "second", repo.con));
+        if (one === undefined || two === undefined) throw new Error("two repositories are seeded");
+        const states = (
+          await Promise.all([w.change("connections.bind", one), w.change("connections.bind", two)])
+        ).map((d) => d.receipt?.state);
+        expect(states.toSorted()).toEqual(["rejected", "succeeded"]);
+        const winner = w.home.extraRepos[states.indexOf("succeeded")]?.con as string;
+        expect(w.recorded()).toMatchObject({ second: { connection: winner } });
+        expect(w.bound()).toMatchObject({ second: { connection: winner } });
+      },
+      { extraRepos: ["acme/gears", "acme/cogs"] },
+    ),
+  );
+
+  slow("a first bind that fails leaves no record on Home's side", () =>
+    on(
+      async (w) => {
+        const plan = bindAt(w, "read", "second", w.home.extraRepos[0]?.con);
+        // Someone else's change lands between the plan and the write.
+        expect(
+          (await w.change("connections.unbind", w.work.unbind(homeOf(w.r), w.head, "app"))).receipt
+            ?.state,
+        ).toBe("succeeded");
+        expect((await w.change("connections.bind", plan)).receipt?.state).toBe("rejected");
+        expect(w.recorded()).toBeUndefined();
+        expect(w.bound()).toEqual({});
+      },
+      { extraRepos: ["acme/gears"] },
+    ),
+  );
+
+  slow("in a folder Home does not list under that id, nothing of Home's changes", () =>
+    on(async (w) => {
+      await w.refresh();
+      const copy = realpathSync(mkdtempSync(join(tmpdir(), "creation-copy-")));
+      cpSync(w.r.harness, copy, { recursive: true });
+      const head = { harnessDir: copy, harness: HRN };
+      const bind = w.work.bind(homeOf(w.r), head, MANAGER, {
+        name: "app",
+        connection: w.home.repo.con,
+        scope: "read",
+      });
+      expect(!bind.ok && bind.refusal).toMatchObject({
+        code: "precondition_failed",
+        reason: "harness_unregistered",
+        verb: "crewhaus harness add",
+      });
+      const before = w.recorded();
+      const unbind = await w.change("connections.unbind", w.work.unbind(homeOf(w.r), head, "app"));
+      expect(unbind.receipt?.state).toBe("succeeded");
+      expect(w.recorded()).toEqual(before);
+      expect(w.fake.revokedTokens()).toEqual([]);
+      expect(readLease(w.r.harness, "app").state).toBe("present");
+      expect(readLease(copy, "app")).toEqual({ state: "absent" });
+    }),
+  );
+
+  slow(
+    "a connection Home's record still binds is not removed, though the harness's file is empty",
+    () =>
+      on(async (w) => {
+        rewrite(w, (b) => {
+          Reflect.deleteProperty(b, "app");
+        });
+        const plan = w.work.remove(homeOf(w.r), MANAGER, w.home.repo.con);
+        expect(!plan.ok && plan.refusal.reason).toBe("connection_bound");
+      }),
+  );
+
+  slow(
+    "a sync that failed leaves the connection unreachable, and the next refresh still mints",
+    () =>
+      on(async (w) => {
+        const work = projectCommands({
+          sync: async () => ({ ok: false, code: "unavailable", message: "no answer" }),
+        });
+        const done = await w.change("connections.sync", work.sync(homeOf(w.r), w.head, "app"));
+        expect(done.receipt?.state).toBe("failed");
+        const fold = foldConnections(w.r.hangarRoot);
+        expect(fold.ok && fold.connections.find((c) => c.id === w.home.repo.con)?.state).toBe(
+          "unreachable",
+        );
+        expect(await w.refresh()).toMatchObject({ minted: 1, failed: [] });
+      }),
+  );
 });

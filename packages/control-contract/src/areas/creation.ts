@@ -130,6 +130,20 @@ export const CONNECTION_KIND_ENTRY = deepFreeze({
   "github-installation": "pending",
 } as const satisfies Record<ConnectionKind, ConnectionState>);
 
+/** The states a connection of each kind can be in: the machine's moves, narrowed per kind. */
+export const CONNECTION_KIND_STATES = deepFreeze({
+  repository: ["pending", "connected", "unreachable", "removed"],
+  "github-app": ["creating", "connected", "failed", "removed"],
+  "github-installation": [
+    "pending",
+    "waiting",
+    "connected",
+    "suspended",
+    "needs-permissions",
+    "removed",
+  ],
+} as const satisfies Record<ConnectionKind, readonly ConnectionState[]>);
+
 /** Where a repository lives: a code host, or a folder on Home's computer (read in place). */
 export const CONNECTION_PROVIDERS = deepFreeze(["github", "local"] as const);
 export type ConnectionProvider = (typeof CONNECTION_PROVIDERS)[number];
@@ -563,7 +577,8 @@ const ALL_OPERATOR = <const S extends readonly string[]>(states: S) =>
  * back from GitHub, then `connected` (or `failed`); an installation an organization's owners
  * must approve is `waiting`; an installation GitHub suspends, or whose app asks for
  * permissions its owner has not accepted, is `suspended` or `needs-permissions` until it is
- * `connected` again. Each kind's first line is its own entry (`CONNECTION_KIND_ENTRY`).
+ * `connected` again. Each kind's first line is its own entry (`CONNECTION_KIND_ENTRY`), and
+ * a kind moves only between its own states (`CONNECTION_KIND_STATES`).
  */
 export const CONNECTION_MACHINE = {
   states: [...CONNECTION_STATES],

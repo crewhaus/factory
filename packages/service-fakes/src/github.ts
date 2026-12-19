@@ -160,6 +160,10 @@ export type FakeGitHub = FakeService & {
   ): number;
   /** Remove an installation, as uninstalling on GitHub does. */
   uninstall(installationId: number): void;
+  /** Change which repositories an installation covers, as its owner does on GitHub. */
+  coverRepositories(installationId: number, repos: readonly string[]): void;
+  /** Rename a repository: it keeps its numeric id, and its installations keep covering it. */
+  renameRepository(from: string, to: string): void;
   /** GitHub's numeric id of a repository. */
   repoId(fullName: string): number;
   /** Every installation token issued, in order. */
@@ -978,6 +982,20 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       return app.install(appId, installOpts);
     },
     uninstall: (id) => app.uninstall(id),
+    coverRepositories: (id, covered) => {
+      for (const fullName of covered) {
+        addRepo(fullName);
+        repoIdOf(fullName);
+      }
+      app.cover(id, () => covered);
+    },
+    renameRepository: (from, to) => {
+      const id = repoIdOf(from);
+      addRepo(to);
+      repoIds.delete(from);
+      repoIds.set(to, id);
+      app.cover(undefined, (covered) => covered.map((name) => (name === from ? to : name)));
+    },
     repoId: (fullName) => repoIdOf(fullName),
     issuedTokens: () => app.issued(),
     revokedTokens: () => app.revoked(),
@@ -1154,6 +1172,13 @@ function createAppState(now: () => number) {
     },
     uninstall(id: number): void {
       installations.delete(id);
+    },
+    /** Rewrite what one installation covers, or every installation when `id` is omitted. */
+    cover(id: number | undefined, change: (repos: readonly string[]) => readonly string[]): void {
+      for (const [key, one] of installations) {
+        if (id !== undefined && key !== id) continue;
+        installations.set(key, { ...one, repos: [...change(one.repos)] });
+      }
     },
     issued: (): readonly FakeInstallationToken[] => [...issued],
     revoked: (): readonly string[] => [...revoked],

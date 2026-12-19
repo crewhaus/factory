@@ -95,11 +95,12 @@ const PLANTED_FILES = (scripts: Record<string, string>) => ({
   ".gitattributes": "* filter=planted diff=planted\n",
 });
 
-async function bound(b: Bench, over: Record<string, unknown> = {}) {
+async function bound(b: Bench, over: Record<string, unknown> = {}, name = "app") {
+  const read = readConnectionBindings(b.dir);
   const wrote = await writeConnectionBindings(
     b.dir,
     {
-      set: "app",
+      set: name,
       binding: {
         connection: mintId("con"),
         kind: "repository",
@@ -114,7 +115,7 @@ async function bound(b: Bench, over: Record<string, unknown> = {}) {
         ...over,
       },
     },
-    { expectedRev: 0 },
+    { expectedRev: read.state === "present" ? read.file.rev : 0 },
   );
   if (!wrote.ok) throw new Error(wrote.reason);
 }
@@ -395,7 +396,7 @@ describe("GitHub's own origins", () => {
 });
 
 /** A Home at its own root whose log holds `con` added and then removed. */
-async function homeWithRemoved(con: string): Promise<string> {
+async function homeWithRemoved(con: string, live: string): Promise<string> {
   const root = tempDir("tool-project-home-");
   const added = await appendConnection(root, {
     v: 1,
@@ -422,6 +423,18 @@ async function homeWithRemoved(con: string): Promise<string> {
     }),
   );
   if (!gone.ok) throw new Error(gone.reason);
+  const folder = await appendConnection(root, {
+    v: 1,
+    at: new Date().toISOString(),
+    id: live,
+    event: "added",
+    state: "pending",
+    kind: "repository",
+    provider: "local",
+    owner: mintId("prn"),
+    subjectDigest: await connectionSubjectDigest(root, "local", "/notes"),
+  });
+  if (!folder.ok) throw new Error(folder.reason);
   return root;
 }
 
@@ -433,7 +446,8 @@ describe("a removed connection lends no credential", () => {
       open.push(b);
       const con = mintId("con");
       await bound(b, { connection: con });
-      const hangarRoot = await homeWithRemoved(con);
+      const live = mintId("con");
+      const hangarRoot = await homeWithRemoved(con, live);
       let reads = 0;
       // The harness's own files name another registry root: Home's root still decides.
       const env = new Proxy(
@@ -458,13 +472,41 @@ describe("a removed connection lends no credential", () => {
       });
       expect(synced).toMatchObject({ ok: false, code: "precondition_failed" });
       expect(synced.ok === false && synced.message).toContain("connection was removed");
-      const discovered = await discoverProject(b.dir, { env, actor: ACTOR, hangarRoot, ...host });
-      expect(discovered).toMatchObject({
-        ok: false,
-        code: "precondition_failed",
-        reason: "connection_removed",
-      });
+      const ask = { env, actor: ACTOR, hangarRoot, ...host };
+      for (const named of [{ only: "app" }, { issues: ["app#3"] }]) {
+        expect(await discoverProject(b.dir, { ...ask, ...named })).toMatchObject({
+          ok: false,
+          code: "precondition_failed",
+          reason: "connection_removed",
+        });
+      }
       expect(reads).toBe(0);
+      // Named by nothing, it is its own row with the reason, and the folder beside it is read.
+      const folder = tempDir("tool-project-folder-");
+      writeFileSync(join(folder, "README.md"), "# Kept beside it\n");
+      await bound(
+        b,
+        {
+          connection: live,
+          provider: "local",
+          path: folder,
+          repo: undefined,
+          credentialRef: undefined,
+          apiOrigin: undefined,
+        },
+        "notes",
+      );
+      const discovered = await discoverProject(b.dir, ask);
+      expect(discovered.ok && discovered.bindings).toEqual([
+        {
+          name: "app",
+          provider: "github",
+          sync: "failed",
+          why: expect.stringContaining("connection was removed"),
+        },
+        { name: "notes", provider: "local", sync: "not-needed" },
+      ]);
+      expect(discovered.ok && discovered.included).toBeGreaterThan(0);
       expect(b.fake.requests().length).toBe(before);
       const read = readConnectionBindings(b.dir);
       expect(read.state === "present" && read.file.bindings["app"]?.sync).toBeUndefined();

@@ -14,16 +14,27 @@ none), and gives a harness a token for one repository that lasts at most an hour
 - **Leases.** `refreshLeases` mints an installation token per binding, narrowed to that one
   repository and to the binding's scope, and writes it under the harness
   (`.crewhaus/run/control/keys/codehost/<binding>.json`, 0600). The bundle side reads leases
-  through `@crewhaus/tool-codehost/credentials`. `releaseLease` revokes and deletes one.
+  through `@crewhaus/tool-codehost/credentials`.
+- **Home's record of them.** Home keeps every lease's token that has not expired in its own
+  secret store, beside the app's key, recorded by harness and binding in
+  `connections/github-tokens.json` (0600, no token in it). Everything about a lease is decided
+  from Home's own records; the file under the harness is what the harness reads. A new token
+  replaces the old one and the old one is revoked. A bind that changes the scope, the
+  connection or the repository ends the old token in the same command, and unbinding, retiring
+  and disconnecting end it whatever the harness's file says. A token that arrives after its
+  binding ended is revoked and written nowhere. `endLeases` sends a revoke only to the server
+  of the app's own record, and calls a token ended only when GitHub confirmed it; any other is
+  named with the time it stays valid until, and is asked for again until then.
 - **Webhooks.** `verifyGithubSignature` checks `X-Hub-Signature-256`; `parseDelivery` reads
   structure only; `githubConsumers` dispatches a delivery to registered consumers.
 - **Flows.** `startFlow` returns a single-use state whose digest only is stored for an hour;
   `takeFlow` uses it once, for its purpose and Host.
-
 - **Home.** `createAppRecord`, `completeConversion` and `storeConverted` record an app as
   it is created; `syncApp` keeps its installations and their repositories in step with
-  GitHub; `removeInstallation` and `disconnectApp` revoke every lease under them and remove
-  the records and the app's secrets.
+  GitHub, once each however many syncs run; `settleConversions` finishes an app whose key was
+  stored and whose record was not, or deletes that key when the app is gone; `disconnectApp`
+  removes the records, ends every token under them and deletes the app's secrets, naming any
+  secret the store kept.
 
 Every request goes to the GitHub server the owner connected, through
 `assertCodehostOrigin`, with redirects refused, a 30-second deadline and capped bodies.

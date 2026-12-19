@@ -35,7 +35,6 @@ import {
   type ProjectPorts,
   projectCommands,
 } from "@crewhaus/control-service";
-import { releaseLease } from "@crewhaus/github-app";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import {
@@ -89,8 +88,13 @@ function portsFor(dir: string, hangarRoot: string): ProjectPorts {
       const answer = await projectStore(head.harnessDir).exclude(src, excluded, actor);
       return answer.ok ? { ok: true } : { ok: false, code: answer.code, message: answer.reason };
     },
-    releaseLease: (head, name) => releaseLease(head.harnessDir, name, {}),
   };
+}
+
+/** GitHub and Home's secret store, for the tokens a change to a binding ends. */
+function githubPorts(ctx: V1Context): ProjectPorts {
+  const github = ctx.deps.github;
+  return github !== undefined ? { github: { secrets: github.secrets, ports: github.ports } } : {};
 }
 
 function homeOf(ctx: V1Context): ConnectionHome {
@@ -234,7 +238,8 @@ const connectionsRemove: V1Handler = async (ctx) =>
   receipted(
     ctx,
     { target: `home/connection/${ctx.params["con"] ?? ""}`, ledger: "workspace" },
-    () => projectCommands().remove(homeOf(ctx), callerOf(ctx), ctx.params["con"] ?? ""),
+    () =>
+      projectCommands(githubPorts(ctx)).remove(homeOf(ctx), callerOf(ctx), ctx.params["con"] ?? ""),
   );
 
 function onHarness(ctx: V1Context) {
@@ -252,7 +257,7 @@ function onHarness(ctx: V1Context) {
 const connectionsBind: V1Handler = async (ctx) => {
   const h = onHarness(ctx);
   return receipted(ctx, h, () =>
-    projectCommands().bind(
+    projectCommands(githubPorts(ctx)).bind(
       homeOf(ctx),
       headFor(ctx, h.entry, h.dir),
       callerOf(ctx),
@@ -264,10 +269,10 @@ const connectionsBind: V1Handler = async (ctx) => {
 const connectionsUnbind: V1Handler = async (ctx) => {
   const h = onHarness(ctx);
   return receipted(ctx, h, () =>
-    projectCommands(portsFor(h.dir, ctx.deps.hangarRoot)).unbind(
+    projectCommands(githubPorts(ctx)).unbind(
+      homeOf(ctx),
       headFor(ctx, h.entry, h.dir),
       ctx.params["name"] ?? "",
-      ctx.deps.hangarRoot,
     ),
   );
 };

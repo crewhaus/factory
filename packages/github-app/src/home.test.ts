@@ -1,126 +1,437 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { leasePathOf } from "@crewhaus/tool-codehost/credentials";
+import { mintId } from "@crewhaus/control-contract";
+import {
+  appendConnection,
+  connectionBindingsFileOf,
+  connectionLineFrom,
+  readSubjects,
+} from "@crewhaus/control-records";
+import { leasePathOf, readLease } from "@crewhaus/tool-codehost/credentials";
 import { fakeGitHub } from "service-fakes";
 import { convertManifest } from "./api";
+import { noteFlow, startFlow, sweepFlows, takeFlow } from "./flows";
 import {
   completeConversion,
   connectionsById,
   createAppRecord,
   disconnectApp,
+  recordWaiting,
+  settleConversions,
   storeConverted,
   subjectOfCon,
   syncApp,
 } from "./home";
 import { refreshLeases } from "./leases";
 import { PRESETS } from "./manifest";
-import { configuredOf } from "./secrets";
-import { OWNER, removeRoots, seedHome } from "./test-helpers";
+import { configuredOf, storeAppSecrets } from "./secrets";
+import {
+  HARNESS_ID,
+  OWNER,
+  REVOKE,
+  type TestHome,
+  interrupting,
+  removeRoots,
+  seedHome,
+  timeOf,
+} from "./test-helpers";
 
 afterAll(removeRoots);
+
+/** A test that makes a whole Home, an app's key included, and asks a loopback GitHub. */
+const slow = (name: string, body: () => Promise<void>): void => test(name, body, 20_000);
 
 const T0 = Date.parse("2026-12-09T12:00:00.000Z");
 
 describe("Home's side of its GitHub App", () => {
-  test("an app record starts creating and becomes connected once its conversion is stored, twice safely", async () => {
-    const fake = fakeGitHub({ now: () => T0 });
+  slow(
+    "an app record starts creating and becomes connected once its conversion is stored, twice safely",
+    async () => {
+      const fake = fakeGitHub({ now: () => T0 });
+      try {
+        const seeded = await seedHome(fake, { now: () => T0 });
+        const home = {
+          hangarRoot: seeded.hangarRoot,
+          secrets: seeded.secrets,
+          ports: seeded.ports,
+        };
+        const made = await createAppRecord(home, {
+          owner: OWNER,
+          host: "github.com",
+          org: "widgets-inc",
+          access: "read",
+          issuesWrite: false,
+          webhooks: false,
+        });
+        expect(made.ok).toBe(true);
+        if (!made.ok) return;
+        expect(made.name).toBe("CrewHaus for widgets-inc");
+        const before = connectionsById(home.hangarRoot);
+        expect(typeof before !== "string" && before.get(made.con)?.state).toBe("creating");
+        const code = fake.submitManifest(
+          { name: made.name, default_permissions: PRESETS.read },
+          { login: "widgets-inc", type: "Organization" },
+        );
+        const app = await convertManifest(home.ports, home.ports.serverFor("github.com"), code);
+        await storeConverted(home, app);
+        expect(await configuredOf(home.secrets, app.id)).toEqual({
+          pem: true,
+          webhook: true,
+          client: true,
+        });
+        const answer = {
+          id: app.id,
+          slug: app.slug,
+          ownerId: app.owner.id,
+          ownerLogin: app.owner.login,
+          ownerType: app.owner.type,
+        };
+        expect(await completeConversion(home, made.con, answer)).toEqual({ ok: true });
+        expect(await completeConversion(home, made.con, answer)).toEqual({ ok: true });
+        const after = connectionsById(home.hangarRoot);
+        const record = typeof after === "string" ? undefined : after.get(made.con);
+        expect(record?.state).toBe("connected");
+        expect(record?.appId).toBe(app.id);
+        expect(record?.accountType).toBe("organization");
+        expect(subjectOfCon(home.hangarRoot, made.con)?.slug).toBe(app.slug);
+      } finally {
+        await fake.stop();
+      }
+    },
+  );
+
+  slow(
+    "a sync records a new installation's repositories, and an uninstall removes the installation",
+    async () => {
+      const fake = fakeGitHub({ now: () => T0 });
+      try {
+        const seeded = await seedHome(fake, { now: () => T0 });
+        const home = {
+          hangarRoot: seeded.hangarRoot,
+          secrets: seeded.secrets,
+          ports: seeded.ports,
+        };
+        const second = fake.install(seeded.app.appId, { account: "acme", repos: ["acme/gears"] });
+        const first = await syncApp(home, seeded.app.con);
+        expect(first.problem).toBeUndefined();
+        expect(first.installations).toBe(2);
+        const byId = connectionsById(home.hangarRoot);
+        const all = typeof byId === "string" ? [] : [...byId.values()];
+        const inst = all.find(
+          (c) => c.kind === "github-installation" && c.installationId === second,
+        );
+        expect(inst?.state).toBe("connected");
+        expect(all.some((c) => c.kind === "repository" && c.installation === inst?.id)).toBe(true);
+        fake.uninstall(second);
+        expect((await syncApp(home, seeded.app.con)).problem).toBeUndefined();
+        const again = connectionsById(home.hangarRoot);
+        const gone = typeof again === "string" ? undefined : again.get(inst?.id ?? "");
+        expect(gone?.state).toBe("removed");
+      } finally {
+        await fake.stop();
+      }
+    },
+  );
+
+  slow(
+    "a disconnect revokes and deletes every lease, removes the records and forgets the secrets",
+    async () => {
+      const fake = fakeGitHub({ now: () => T0 });
+      try {
+        const seeded = await seedHome(fake, { now: () => T0 });
+        const home = {
+          hangarRoot: seeded.hangarRoot,
+          secrets: seeded.secrets,
+          ports: seeded.ports,
+        };
+        const harnesses = [{ id: "hrn_0123456789abcdef", dir: seeded.harnessDir }];
+        const minted = await refreshLeases({ ...home, harnesses });
+        expect(minted.minted).toBe(1);
+        const lease = join(seeded.harnessDir, leasePathOf("app"));
+        expect(existsSync(lease)).toBe(true);
+        const done = await disconnectApp(home, seeded.app.con, harnesses);
+        expect(done.ok).toBe(true);
+        expect(done.leases.left).toEqual([]);
+        expect(done.leases.ended.map((t) => t.binding)).toEqual(["app"]);
+        expect(done.secretsLeft).toBeUndefined();
+        expect(existsSync(lease)).toBe(false);
+        expect(fake.revokedTokens().length).toBeGreaterThanOrEqual(1);
+        const byId = connectionsById(home.hangarRoot);
+        const records = typeof byId === "string" ? [] : [...byId.values()];
+        expect(records.every((c) => c.state === "removed")).toBe(true);
+        expect(await configuredOf(home.secrets, seeded.app.appId)).toEqual({
+          pem: false,
+          webhook: false,
+          client: false,
+        });
+      } finally {
+        await fake.stop();
+      }
+    },
+  );
+});
+
+describe("Home's records follow GitHub, once", () => {
+  async function on(
+    body: (home: TestHome, fake: ReturnType<typeof fakeGitHub>) => Promise<void>,
+  ): Promise<void> {
+    const fake = fakeGitHub();
     try {
-      const seeded = await seedHome(fake, { now: () => T0 });
-      const home = { hangarRoot: seeded.hangarRoot, secrets: seeded.secrets, ports: seeded.ports };
-      const made = await createAppRecord(home, {
-        owner: OWNER,
-        host: "github.com",
-        org: "widgets-inc",
-        access: "read",
-        issuesWrite: false,
-        webhooks: false,
-      });
-      expect(made.ok).toBe(true);
-      if (!made.ok) return;
-      expect(made.name).toBe("CrewHaus for widgets-inc");
-      const before = connectionsById(home.hangarRoot);
-      expect(typeof before !== "string" && before.get(made.con)?.state).toBe("creating");
-      const code = fake.submitManifest(
-        { name: made.name, default_permissions: PRESETS.read },
-        { login: "widgets-inc", type: "Organization" },
+      await body(await seedHome(fake), fake);
+    } finally {
+      await fake.stop();
+    }
+  }
+  const folders = (home: TestHome) => [{ id: HARNESS_ID, dir: home.harnessDir }];
+  const refresh = (home: TestHome, force = false) =>
+    refreshLeases({ ...home, harnesses: folders(home), force });
+  const records = (home: TestHome) => {
+    const byId = connectionsById(home.hangarRoot);
+    if (typeof byId === "string") throw new Error(byId);
+    return byId;
+  };
+
+  slow("a repository whose sync failed still mints", () =>
+    on(async (home) => {
+      const record = records(home).get(home.repo.con);
+      if (record === undefined) throw new Error("not recorded");
+      const moved = await appendConnection(
+        home.hangarRoot,
+        connectionLineFrom(record, {
+          event: "state",
+          state: "unreachable",
+          at: new Date().toISOString(),
+        }),
       );
-      const app = await convertManifest(home.ports, home.ports.server, code);
-      await storeConverted(home, app);
-      expect(await configuredOf(home.secrets, app.id)).toEqual({
-        pem: true,
-        webhook: true,
-        client: true,
+      expect(moved).toEqual({ ok: true });
+      expect(await refresh(home)).toMatchObject({ minted: 1, failed: [] });
+    }),
+  );
+
+  slow(
+    "a repository taken out of the installation and put back is connected again, and mints",
+    () =>
+      on(async (home, fake) => {
+        const state = () => records(home).get(home.repo.con)?.state;
+        fake.coverRepositories(home.installation.id, ["acme/other"]);
+        await syncApp(home, home.app.con);
+        expect(state()).toBe("unreachable");
+        // GitHub itself refuses a repository the installation does not cover.
+        expect((await refresh(home)).failed[0]?.why).toContain("GitHub refused a token");
+        fake.coverRepositories(home.installation.id, ["acme/other", home.repo.fullName]);
+        await syncApp(home, home.app.con);
+        expect(state()).toBe("connected");
+        expect(await refresh(home)).toMatchObject({ minted: 1, failed: [] });
+      }),
+  );
+
+  slow(
+    "a renamed repository keeps its connection and takes its new name; what was bound is bound again first",
+    () =>
+      on(async (home, fake) => {
+        fake.renameRepository(home.repo.fullName, "acme/renamed");
+        await syncApp(home, home.app.con);
+        expect(subjectOfCon(home.hangarRoot, home.repo.con)).toMatchObject({
+          label: "acme/renamed",
+          repo: "acme/renamed",
+        });
+        const mine = [...records(home).values()].filter((c) => c.repoId === home.repo.id);
+        expect(mine.map((c) => c.id)).toEqual([home.repo.con]);
+        expect((await refresh(home)).failed[0]?.why).toContain(
+          `crewhaus repo bind app ${home.repo.con}`,
+        );
+      }),
+  );
+
+  slow("two syncs at once record a new installation and its repositories once", () =>
+    on(async (home, fake) => {
+      const added = fake.install(home.app.appId, {
+        account: "acme",
+        repos: ["acme/gears", "acme/cogs"],
       });
-      const answer = {
-        id: app.id,
-        slug: app.slug,
-        ownerId: app.owner.id,
-        ownerLogin: app.owner.login,
-        ownerType: app.owner.type,
+      const answers = await Promise.all([
+        syncApp(home, home.app.con),
+        syncApp(home, home.app.con),
+        syncApp(home, home.app.con),
+      ]);
+      expect(answers.map((a) => a.problem)).toEqual([undefined, undefined, undefined]);
+      const all = [...records(home).values()];
+      const installs = all.filter((c) => c.installationId === added);
+      expect(installs.map((c) => c.state)).toEqual(["connected"]);
+      const names = all
+        .filter((c) => c.kind === "repository" && c.installation === installs[0]?.id)
+        .map((c) => subjectOfCon(home.hangarRoot, c.id)?.repo);
+      expect(names.sort()).toEqual(["acme/cogs", "acme/gears"]);
+    }),
+  );
+
+  slow("however many repositories are new, one sync writes their names once", () =>
+    on(async (home, fake) => {
+      const revOf = () => {
+        const subjects = readSubjects(home.hangarRoot);
+        return subjects.state === "present" ? subjects.rev : 0;
       };
-      expect(await completeConversion(home, made.con, answer)).toEqual({ ok: true });
-      expect(await completeConversion(home, made.con, answer)).toEqual({ ok: true });
-      const after = connectionsById(home.hangarRoot);
-      const record = typeof after === "string" ? undefined : after.get(made.con);
-      expect(record?.state).toBe("connected");
-      expect(record?.appId).toBe(app.id);
-      expect(record?.accountType).toBe("organization");
-      expect(subjectOfCon(home.hangarRoot, made.con)?.slug).toBe(app.slug);
-    } finally {
-      await fake.stop();
-    }
-  });
+      const before = revOf();
+      const many = Array.from({ length: 12 }, (_, i) => `acme/part-${i}`);
+      fake.coverRepositories(home.installation.id, [home.repo.fullName, ...many]);
+      expect(await syncApp(home, home.app.con)).toMatchObject({ repositories: 13 });
+      expect(revOf()).toBe(before + 1);
+      const names = [...records(home).values()]
+        .filter((c) => c.kind === "repository")
+        .map((c) => subjectOfCon(home.hangarRoot, c.id)?.repo);
+      expect(names.sort()).toEqual([home.repo.fullName, ...many].sort());
+    }),
+  );
 
-  test("a sync records a new installation's repositories, and an uninstall removes the installation", async () => {
-    const fake = fakeGitHub({ now: () => T0 });
-    try {
-      const seeded = await seedHome(fake, { now: () => T0 });
-      const home = { hangarRoot: seeded.hangarRoot, secrets: seeded.secrets, ports: seeded.ports };
-      const second = fake.install(seeded.app.appId, { account: "acme", repos: ["acme/gears"] });
-      const first = await syncApp(home, seeded.app.con);
-      expect(first.problem).toBeUndefined();
-      expect(first.installations).toBe(2);
-      const byId = connectionsById(home.hangarRoot);
-      const all = typeof byId === "string" ? [] : [...byId.values()];
-      const inst = all.find((c) => c.kind === "github-installation" && c.installationId === second);
-      expect(inst?.state).toBe("connected");
-      expect(all.some((c) => c.kind === "repository" && c.installation === inst?.id)).toBe(true);
-      fake.uninstall(second);
-      expect((await syncApp(home, seeded.app.con)).problem).toBeUndefined();
-      const again = connectionsById(home.hangarRoot);
-      const gone = typeof again === "string" ? undefined : again.get(inst?.id ?? "");
-      expect(gone?.state).toBe("removed");
-    } finally {
-      await fake.stop();
-    }
-  });
+  slow("two requests for an owner's approval at once record one waiting installation", () =>
+    on(async (home) => {
+      const [a, b] = await Promise.all([
+        recordWaiting(home, home.app.con, OWNER),
+        recordWaiting(home, home.app.con, OWNER),
+      ]);
+      expect(a).toBe(b as string);
+      expect([...records(home).values()].filter((c) => c.state === "waiting")).toHaveLength(1);
+    }),
+  );
 
-  test("a disconnect revokes and deletes every lease, removes the records and forgets the secrets", async () => {
-    const fake = fakeGitHub({ now: () => T0 });
-    try {
-      const seeded = await seedHome(fake, { now: () => T0 });
-      const home = { hangarRoot: seeded.hangarRoot, secrets: seeded.secrets, ports: seeded.ports };
-      const harnesses = [{ id: "hrn_0123456789abcdef", dir: seeded.harnessDir }];
-      const minted = await refreshLeases({ ...home, harnesses });
-      expect(minted.minted).toBe(1);
-      const lease = join(seeded.harnessDir, leasePathOf("app"));
-      expect(existsSync(lease)).toBe(true);
-      const done = await disconnectApp(home, seeded.app.con, harnesses);
-      expect(done.ok).toBe(true);
-      expect(done.leasesFailed).toBe(0);
-      expect(existsSync(lease)).toBe(false);
-      expect(fake.revokedTokens().length).toBeGreaterThanOrEqual(1);
-      const byId = connectionsById(home.hangarRoot);
-      const records = typeof byId === "string" ? [] : [...byId.values()];
-      expect(records.every((c) => c.state === "removed")).toBe(true);
-      expect(await configuredOf(home.secrets, seeded.app.appId)).toEqual({
-        pem: false,
-        webhook: false,
-        client: false,
+  slow("an uninstall ends the tokens under the installation", () =>
+    on(async (home, fake) => {
+      await refresh(home);
+      const token = fake.issuedTokens()[0]?.token as string;
+      fake.uninstall(home.installation.id);
+      const answer = await syncApp(home, home.app.con, undefined, folders(home));
+      expect(answer).toMatchObject({ left: [] });
+      expect(records(home).get(home.repo.con)?.state).toBe("removed");
+      expect(fake.revokedTokens()).toContain(token);
+      expect(readLease(home.harnessDir, "app")).toEqual({ state: "absent" });
+    }),
+  );
+
+  slow("a disconnect works from Home's record when the harness's own files name nothing", () =>
+    on(async (home, fake) => {
+      await refresh(home);
+      writeFileSync(join(home.harnessDir, connectionBindingsFileOf(home.harnessDir)), "");
+      const done = await disconnectApp(home, home.app.con, folders(home));
+      expect(done.leases.ended.map((t) => t.binding)).toEqual(["app"]);
+      expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+      expect(existsSync(join(home.harnessDir, leasePathOf("app")))).toBe(false);
+    }),
+  );
+
+  slow("a disconnect names each token GitHub did not confirm, and each secret the store kept", () =>
+    on(async (seeded, fake) => {
+      await refresh(seeded);
+      const { home } = interrupting(seeded, {
+        match: REVOKE,
+        answer: () => new Response(null, { status: 500 }),
       });
-    } finally {
-      await fake.stop();
-    }
-  });
+      const secrets = {
+        ...home.secrets,
+        delete: (name: string) =>
+          name.endsWith(".pem")
+            ? Promise.reject(new Error("the store is locked"))
+            : home.secrets.delete(name),
+      };
+      const done = await disconnectApp({ ...home, secrets }, home.app.con, folders(home));
+      expect(done.ok).toBe(true);
+      expect(done.leases.ended).toEqual([]);
+      expect(done.leases.left.map((t) => [t.binding, t.until])).toEqual([
+        ["app", timeOf(fake.issuedTokens()[0])],
+      ]);
+      expect(done.secretsLeft).toBe("Home's secret store did not delete the app's key.");
+    }),
+  );
+
+  /** An app still `creating` whose conversion stored its secrets and got no further. */
+  async function halfConverted(home: TestHome, id: number): Promise<string> {
+    const made = await createAppRecord(home, {
+      owner: OWNER,
+      host: "github.com",
+      access: "read",
+      issuesWrite: false,
+      webhooks: false,
+    });
+    if (!made.ok) throw new Error(made.reason);
+    const host = "127.0.0.1:7777";
+    const { state, browser } = startFlow(home.hangarRoot, {
+      purpose: "manifest",
+      principal: OWNER,
+      host,
+      connection: made.con,
+    });
+    const taken = takeFlow(home.hangarRoot, state, {
+      purpose: "manifest",
+      host,
+      browser,
+      now: Date.now,
+    });
+    if (taken === undefined) throw new Error("not taken");
+    await storeAppSecrets(home.secrets, id, {
+      pem: "p",
+      webhook: "w",
+      clientId: "c",
+      clientSecret: "s",
+    });
+    noteFlow(home.hangarRoot, taken.digest, { ...taken.flow, converted: { id } });
+    return made.con;
+  }
+  const NONE = { pem: false, webhook: false, client: false };
+  const flows = (home: TestHome) => readdirSync(join(home.hangarRoot, "connections", "flows"));
+
+  slow("disconnecting an app whose conversion did not finish deletes the secrets it stored", () =>
+    on(async (home) => {
+      const con = await halfConverted(home, 4242);
+      expect(await configuredOf(home.secrets, 4242)).toMatchObject({ pem: true });
+      expect((await disconnectApp(home, con, [])).ok).toBe(true);
+      expect(await configuredOf(home.secrets, 4242)).toEqual(NONE);
+      expect(flows(home)).toEqual([]);
+      // Another app's secrets are its own.
+      expect(await configuredOf(home.secrets, home.app.appId)).toMatchObject({ pem: true });
+    }),
+  );
+
+  slow(
+    "the sweep completes a conversion left open, and deletes one's secrets when its app is gone",
+    () =>
+      on(async (home) => {
+        const live = await halfConverted(home, 5151);
+        const gone = await halfConverted(home, 6161);
+        const record = records(home).get(gone);
+        if (record === undefined) throw new Error("not recorded");
+        await appendConnection(
+          home.hangarRoot,
+          connectionLineFrom(record, {
+            event: "removed",
+            state: "removed",
+            at: new Date().toISOString(),
+          }),
+        );
+        expect(await settleConversions(home)).toEqual([]);
+        expect(records(home).get(live)).toMatchObject({ state: "connected", appId: 5151 });
+        expect(await configuredOf(home.secrets, 5151)).toMatchObject({ pem: true });
+        expect(await configuredOf(home.secrets, 6161)).toEqual(NONE);
+        expect(flows(home)).toEqual([]);
+      }),
+  );
+
+  slow(
+    "a taken flow past its hour goes when it stored nothing, and stays when it stored secrets",
+    () =>
+      on(async (home) => {
+        await halfConverted(home, 7171);
+        const host = "127.0.0.1:7777";
+        const { state, browser } = startFlow(home.hangarRoot, {
+          purpose: "manifest",
+          principal: OWNER,
+          host,
+          connection: mintId("con"),
+        });
+        takeFlow(home.hangarRoot, state, { purpose: "manifest", host, browser, now: Date.now });
+        expect(flows(home)).toHaveLength(2);
+        expect(sweepFlows(home.hangarRoot, Date.now())).toBe(0);
+        expect(sweepFlows(home.hangarRoot, Date.now() + 2 * 60 * 60 * 1000)).toBe(1);
+        expect(flows(home)).toHaveLength(1);
+      }),
+  );
 });

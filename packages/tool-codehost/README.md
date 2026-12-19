@@ -191,7 +191,9 @@ A tool that overstates its coverage is worse than one that is narrow and says so
 - **`@crewhaus/tool-codehost/credentials`** — `CredentialProvider` and its default,
   `tokenEnvProvider` (the variable `tool_config.codehost.token_env` names; a missing one answers
   `credential_unavailable` naming that key, never a value), and `assertCodehostOrigin`, the SSRF
-  check for a code host origin. A loopback host, `http:` included, is admitted only when the
+  check for a code host origin. A caller names every origin it will send the token to, and
+  `serverHolds` is the one answer to whether they all belong to the server a credential was
+  added for (its API origin and its git origin). A loopback host, `http:` included, is admitted only when the
   caller passes `allowLoopback` because a spec declared that host private; RFC1918, link-local and
   CGNAT addresses are refused whatever it says. No tool sets it, and no environment variable can.
 

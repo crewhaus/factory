@@ -206,7 +206,7 @@ export type GithubBoundView = {
   readonly repo: string;
   /** When its current access ends; null when it has none. */
   readonly leaseUntil: string | null;
-  /** Why it has no access now, in words; null when it has. */
+  /** Why it has no access now: `absent`, `unreadable` or `expired`; null when it has. */
   readonly why: string | null;
   readonly verb: string | null;
 };

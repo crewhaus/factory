@@ -311,7 +311,7 @@ async function installationToken(
     harnessDir: process.cwd(),
     binding,
     needs: row.needs,
-  })({ origin, repo: `${input.owner}/${input.repo}` });
+  })({ origins: [origin], repo: `${input.owner}/${input.repo}` });
   return answer.ok ? { ok: true, token: answer.token } : { ok: false, message: answer.message };
 }
 

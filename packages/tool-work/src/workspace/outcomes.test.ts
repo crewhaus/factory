@@ -10,7 +10,7 @@ import {
 import { writeBindings } from "./bindings";
 import { ENDED_WATCH_MS, type SyncDeps, applyPullEvent, syncOutcomes } from "./outcomes";
 import { appendOutcome } from "./records";
-import { type Bench, HARNESS, PERSON, REPO, bench } from "./test-helpers";
+import { type Bench, HARNESS, PERSON, REPO, bench, connectApp } from "./test-helpers";
 
 const benches: Bench[] = [];
 afterEach(async () => {
@@ -86,6 +86,24 @@ describe("the pull request tracker", () => {
       expect(readOutcomes(t.b.dir).get(t.wi)).toMatchObject({ state: "merged" });
       expect(readOutcomes(t.b.dir).get(t.wi)?.changed).toBeUndefined();
       expect(t.status()).toBe("merged");
+    },
+    SLOW,
+  );
+
+  test(
+    "a pull request of a removed connection is not read: no request, and the reason",
+    async () => {
+      const t = await delivered();
+      const { hangarRoot, remove } = await connectApp(t.b, "variable");
+      const sync = () => syncOutcomes(t.b.dir, { now: t.now, env: t.b.env, hangarRoot });
+      expect(await sync()).toMatchObject({ checked: 1, wrote: 1 });
+      await remove();
+      t.later();
+      const asked = t.b.fake.requests().length;
+      const answer = await sync();
+      expect(answer).toMatchObject({ wrote: 0, moved: 0 });
+      expect(answer.problem).toContain("connection was removed");
+      expect(t.b.fake.requests().length).toBe(asked);
     },
     SLOW,
   );

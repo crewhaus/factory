@@ -40,6 +40,7 @@ import {
 } from "@crewhaus/control-records";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { containedSessionRoot, expireOpenApprovals } from "@crewhaus/session-store";
+import { type GithubAccessPorts, unfinishedLines } from "./areas/lease-effects";
 import type { Reconciler, RetireRevoker } from "./executor";
 import { applyOperatorControl } from "./operator-controls";
 import { revokeStandingRule } from "./rules";
@@ -89,6 +90,8 @@ export type RetireStepsOptions = {
   readonly probe?: LeaseProbe;
   /** Every area's revokers, in composition order (`retireRevokers(AREA_RUNTIMES)`). */
   readonly revokers?: readonly RetireRevoker[];
+  /** GitHub and Home's secret store, for the tokens Home issued to the harness. */
+  readonly github?: GithubAccessPorts;
   /**
    * Where the harness's tool approvals are parked. Omitted, it is the harness's own
    * session root when that lies inside the harness; `null` says it lies outside the
@@ -339,6 +342,7 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
         actor: receipt.actor,
         now: options.now(),
         cmd: receipt.id,
+        ...(options.github !== undefined ? { github: options.github } : {}),
       };
       const failed: string[] = [];
       // Revokers that ended something, and whether one of them ended a connection.
@@ -352,7 +356,9 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
             acted += 1;
             if (revoker.connections === true) connections = true;
           }
-          if (done.some((e) => e.status === "failed")) failed.push(revoker.name);
+          if (done.some((e) => e.status === "failed")) {
+            failed.push([revoker.name, ...unfinishedLines(done)].join(": "));
+          }
         } catch (err) {
           effect({ kind: `retire.${revoker.name}`, status: "failed" });
           failed.push(`${revoker.name}: ${messageOf(err)}`);

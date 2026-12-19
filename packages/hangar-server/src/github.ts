@@ -16,7 +16,6 @@
  */
 import { randomBytes } from "node:crypto";
 import type { ReceiptEffect } from "@crewhaus/control-contract";
-import { readConnectionBindings } from "@crewhaus/control-records";
 import {
   type GithubHome,
   type GithubPorts,
@@ -26,10 +25,12 @@ import {
   completeConversion,
   connectionsById,
   convertManifest,
+  endLeases,
   exchangeUserCode,
   finishFlow,
   flowCookieOf,
   getUser,
+  hasLeaseWork,
   noteFlow,
   parseDelivery,
   pendingConversions,
@@ -39,6 +40,7 @@ import {
   refreshLeases,
   revokeUserToken,
   serverFor,
+  settleConversions,
   storeConverted,
   subjectOfCon,
   sweepFlows,
@@ -58,6 +60,8 @@ export type GithubServing = {
   readonly secrets: () => Promise<Secrets>;
   readonly ports: GithubPorts & { readonly serverFor?: (host: string) => GithubServer };
   readonly now: () => number;
+  /** Every folder Home lists, archived entries included: where an ended lease's file is. */
+  readonly registered?: () => readonly LeaseHarness[];
   /** Home's public address for webhooks, when the owner set one (`crewhaus hangar expose`). */
   readonly publicUrl?: string;
   /** Link a person's GitHub id to them, as GitHub verified it. */
@@ -147,7 +151,12 @@ export function githubReceiver(serving: GithubServing): Receiver {
       const effects: ReceiptEffect[] = [];
       const problems: string[] = [];
       for (const app of apps) {
-        const answer = await syncApp(home, app.id, delivery.receipt.id);
+        const answer = await syncApp(
+          home,
+          app.id,
+          delivery.receipt.id,
+          serving.registered?.() ?? [],
+        );
         effects.push({
           kind: "sync",
           ref: `home/connection/${app.id}`,
@@ -353,7 +362,7 @@ export async function githubCallback(
           ? failed("the request could not be recorded.")
           : done("GitHub asked the organization's owners to approve");
       }
-      const answer = await syncApp(home, flow.connection);
+      const answer = await syncApp(home, flow.connection, undefined, serving.registered?.() ?? []);
       return answer.problem === undefined ? done("GitHub is connected") : failed(answer.problem);
     }
     // A person linking their own GitHub account.
@@ -394,29 +403,28 @@ export async function githubCallback(
 // Sweeps
 // ---------------------------------------------------------------------------
 
-/** Every harness's installation leases, minted again before they run out. */
+/**
+ * Every harness's leases, kept in step with Home's records: a token those records no longer
+ * bear out is ended, one GitHub has not confirmed over yet is revoked again, and a lease is
+ * minted again before it runs out.
+ */
 export function githubLeaseSweep(serving: GithubServing): Sweep<HomePorts> {
   return {
     name: "github-leases",
     everyMs: 5 * 60_000,
     async run(ctx) {
       sweepFlows(serving.hangarRoot, ctx.now);
-      // Only a harness with a binding through an installation holds a lease; Home's secret
-      // store is opened only when one does.
-      const harnesses: readonly LeaseHarness[] = ctx.home.liveHarnesses().filter((h) => {
-        const read = readConnectionBindings(h.dir);
-        return (
-          read.state === "present" &&
-          Object.values(read.file.bindings).some((b) => b.credentialRef?.kind === "installation")
-        );
-      });
-      if (harnesses.length === 0) return;
-      const answer = await refreshLeases({
+      // Home's records say whether there is a lease to keep or a token to end, and its
+      // secret store is opened only then.
+      if (!hasLeaseWork(serving.hangarRoot)) return;
+      const home = {
         hangarRoot: serving.hangarRoot,
-        harnesses,
-        secrets: await serving.secrets(),
+        secrets: serving.secrets,
         ports: serving.ports,
-      });
+      };
+      const over = await endLeases(home, {}, serving.registered?.() ?? []);
+      if (over.problem !== undefined) ctx.warn(`github leases: ${over.problem}`);
+      const answer = await refreshLeases({ ...home, harnesses: ctx.home.liveHarnesses() });
       for (const f of answer.failed) ctx.warn(`github lease ${f.binding}: ${f.why}`);
     },
   };
@@ -424,7 +432,8 @@ export function githubLeaseSweep(serving: GithubServing): Sweep<HomePorts> {
 
 /**
  * What GitHub does not tell Home by webhook, found by asking: a conversion whose key was
- * stored but whose app record was not completed is completed; an app that receives no
+ * stored but whose app record was not completed is completed, or its secrets deleted when
+ * the app was disconnected meanwhile; an app that receives no
  * webhooks, or has an installation waiting for an owner's approval, is synced.
  */
 export function githubInstallationsSweep(serving: GithubServing): Sweep<HomePorts> {
@@ -451,14 +460,11 @@ export function githubInstallationsSweep(serving: GithubServing): Sweep<HomePort
       // Home's secret store is opened only when there is something to do.
       if (pending.length === 0 && polled.length === 0) return;
       const home = await githubHomeOf(serving);
-      for (const { flow, digest } of pending) {
-        if (flow.connection === undefined || flow.converted === undefined) continue;
-        const completed = await completeConversion(home, flow.connection, flow.converted);
-        if (completed.ok) finishFlow(serving.hangarRoot, digest);
-        else ctx.warn(`github app ${flow.connection}: ${completed.reason ?? "not completed"}`);
+      for (const open of await settleConversions(home)) {
+        ctx.warn(`github app ${open.connection}: ${open.why}`);
       }
       for (const app of polled) {
-        const answer = await syncApp(home, app.id);
+        const answer = await syncApp(home, app.id, undefined, serving.registered?.() ?? []);
         if (answer.problem !== undefined) ctx.warn(`github app ${app.id}: ${answer.problem}`);
       }
     },

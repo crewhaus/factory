@@ -1,0 +1,103 @@
+/**
+ * A harness bound through a GitHub App, over the API: what `github.status` says of its
+ * access, and that binding again, unbinding and retiring each end the token Home issued.
+ */
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
+import { leasePathOf } from "@crewhaus/tool-codehost/credentials";
+import { type FakeGitHub, fakeGitHub } from "service-fakes";
+import { type TestHome, removeRoots, seedHome } from "../../../github-app/src/test-helpers";
+import { type V1Home, v1Home } from "../__test__/v1-home";
+
+const SLOW = 60_000; // a whole Home boots, and each step asks a loopback GitHub
+
+let home: V1Home;
+let fake: FakeGitHub;
+let h: { id: string; dir: string };
+let seeded: TestHome;
+
+beforeAll(async () => {
+  fake = fakeGitHub();
+  const server = { web: fake.url, api: fake.url };
+  home = await v1Home({ github: { ports: { allowLoopback: true, serverFor: () => server } } });
+  h = await home.harness("through-an-app");
+  seeded = await seedHome(fake, {
+    at: { hangarRoot: home.t.hangarRoot, harnessDir: h.dir, harness: h.id },
+  });
+}, SLOW);
+
+afterAll(async () => {
+  await home?.t.stop();
+  await fake?.stop();
+  removeRoots();
+});
+
+let keys = 0;
+const post = (path: string, body: unknown = {}) =>
+  home.call("POST", path, { body, headers: { [IDEMPOTENCY_HEADER]: `github-${++keys}` } });
+const refresh = async (): Promise<string> => {
+  const done = await post(`/api/v1/harnesses/${h.id}/github/refresh`);
+  expect(done.body["receipt"]).toMatchObject({ state: "succeeded" });
+  return fake.issuedTokens().at(-1)?.token as string;
+};
+const access = async () => {
+  const status = await home.call("GET", "/api/v1/connections/github");
+  return (status.body["bound"] as Array<Record<string, unknown>>)[0];
+};
+const file = () => join(h.dir, leasePathOf("app"));
+
+describe("a harness bound through a GitHub App", () => {
+  test(
+    "status says why it has no access: absent, unreadable or expired; then that it has",
+    async () => {
+      const verb = `crewhaus github refresh --harness ${h.id}`;
+      expect(await access()).toMatchObject({ leaseUntil: null, why: "absent", verb });
+      mkdirSync(dirname(file()), { recursive: true });
+      writeFileSync(file(), "{");
+      expect(await access()).toMatchObject({ leaseUntil: null, why: "unreadable", verb });
+      await refresh();
+      const now = await access();
+      expect(now).toMatchObject({ why: null, verb: null });
+      const lease = await Bun.file(file()).json();
+      expect(now?.["leaseUntil"]).toBe(lease.expiresAt);
+      writeFileSync(file(), JSON.stringify({ ...lease, expiresAt: lease.issuedAt }));
+      expect(await access()).toMatchObject({ leaseUntil: lease.issuedAt, why: "expired", verb });
+      rmSync(file());
+    },
+    SLOW,
+  );
+
+  test(
+    "binding it to read, unbinding it and retiring the harness each end the token it had",
+    async () => {
+      const bind = (scope: string) =>
+        post(`/api/v1/harnesses/${h.id}/connections`, {
+          name: "app",
+          connection: seeded.repo.con,
+          scope,
+        });
+      const first = await refresh();
+      expect((await bind("read")).body["receipt"]).toMatchObject({ state: "succeeded" });
+      expect(fake.revokedTokens()).toContain(first);
+      const second = await refresh();
+      const unbound = await home.call("DELETE", `/api/v1/harnesses/${h.id}/connections/app`, {
+        headers: { [IDEMPOTENCY_HEADER]: `github-${++keys}` },
+      });
+      expect(unbound.body["receipt"]).toMatchObject({ state: "succeeded" });
+      expect(fake.revokedTokens()).toContain(second);
+      expect((await bind("propose")).body["receipt"]).toMatchObject({ state: "succeeded" });
+      const third = await refresh();
+      const path = `/api/v1/harnesses/${h.id}/controls/retire`;
+      const plan = await home.call("POST", path, { body: {} });
+      const retired = await home.call("POST", path, {
+        body: { dryRun: false, confirmName: "through-an-app", nonce: plan.body["nonce"] },
+      });
+      expect(JSON.stringify(retired.body)).toContain("retire.github-lease");
+      expect(fake.revokedTokens()).toContain(third);
+      expect(await Bun.file(file()).exists()).toBe(false);
+    },
+    SLOW,
+  );
+});

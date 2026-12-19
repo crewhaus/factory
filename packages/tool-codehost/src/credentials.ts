@@ -2,8 +2,8 @@
  * `@crewhaus/tool-codehost/credentials`: where a caller outside the tools gets a code host
  * token, and the check a code host's origin passes before anything dials it.
  *
- * - {@link CredentialProvider} answers a token for one origin and repository, or
- *   `credential_unavailable` saying what to set. {@link tokenEnvProvider} reads the
+ * - {@link CredentialProvider} answers a token for one repository and every origin the
+ *   caller will send it to, or `credential_unavailable` saying what to set. {@link tokenEnvProvider} reads the
  *   environment variable a spec names (`tool_config.codehost.token_env`); the variable's
  *   NAME is configuration, its value never is.
  * - {@link assertCodehostOrigin} is the tools' own SSRF check (`assertNotSsrf`): an
@@ -13,8 +13,10 @@
  *   CGNAT addresses are refused whatever it says.
  * - A **lease** is a short-lived installation token Home writes for one binding
  *   ({@link leasePathOf}); {@link leaseCredentialProvider} lends it only for its own
- *   repository, its own API origin and the permissions it holds, and refuses before any
- *   request otherwise. This module only reads leases; `@crewhaus/github-app` writes them.
+ *   repository, its own server and the permissions it holds, and refuses before any
+ *   request otherwise.
+ * - A credential belongs to one **server**: an API origin and the git origin beside it.
+ *   {@link serverHolds} is the one answer to whether a step stays on that server. This module only reads leases; `@crewhaus/github-app` writes them.
  */
 import {
   constants,
@@ -32,6 +34,8 @@ export { INSTALLATION_KEY, LEASE_BINDING_RE };
 
 /** Why a credential was refused, when it is one of the known reasons. */
 export type CredentialRefusalWhy =
+  | "absent"
+  | "unreadable"
   | "expired"
   | "permission_missing"
   | "repository_not_granted"
@@ -62,9 +66,48 @@ export function githubApiBaseOf(host: string): string {
   return host === "github.com" ? GITHUB_SERVER.api : `https://${host}/api/v3`;
 }
 
-/** A token for `origin` (the API origin) and `repo` (`owner/name`). */
+function originOf(raw: string): string | undefined {
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The two origins of the server whose API answers at `api` (an origin, or a whole API
+ * base): GitHub's API and github.com, or for any other server the one origin that serves
+ * both. `undefined` when `api` is not a URL.
+ */
+export function codehostServerOf(
+  api: string,
+): { readonly api: string; readonly git: string } | undefined {
+  const origin = originOf(api);
+  if (origin === undefined) return undefined;
+  const github = originOf(GITHUB_SERVER.api);
+  return { api: origin, git: origin === github ? GITHUB_SERVER.git : origin };
+}
+
+/**
+ * Whether every one of `origins` (each an origin, or a URL under one) belongs to the server
+ * whose API answers at `api`. A credential is lent, and a binding is made, only when this
+ * holds; a step that names no origin holds nothing.
+ */
+export function serverHolds(api: string, origins: readonly string[]): boolean {
+  const server = codehostServerOf(api);
+  if (server === undefined || origins.length === 0) return false;
+  return origins.every((raw) => {
+    const origin = originOf(raw);
+    return origin !== undefined && (origin === server.api || origin === server.git);
+  });
+}
+
+/**
+ * A token for `repo` (`owner/name`), sent to `origins` and nowhere else: a caller names
+ * every origin the credential will reach, the git one included.
+ */
 export type CredentialProvider = (query: {
-  readonly origin: string;
+  readonly origins: readonly string[];
   readonly repo: string;
 }) => Promise<CredentialAnswer>;
 
@@ -336,18 +379,31 @@ function levelMeets(held: LeaseLevel | undefined, wanted: LeaseLevel): boolean {
   return held === "write" || (held === "read" && wanted === "read");
 }
 
-function originOf(raw: string): string | undefined {
-  try {
-    return new URL(raw).origin;
-  } catch {
-    return undefined;
+/**
+ * Why `binding` has no GitHub access to lend, in the words every surface uses: it was never
+ * issued, its file cannot be read, or it ran out. `undefined` while it stands.
+ */
+export function leaseProblem(
+  read: LeaseRead,
+  now: number,
+): { readonly why: "absent" | "unreadable" | "expired"; readonly says: string } | undefined {
+  if (read.state === "absent") return { why: "absent", says: "has not been issued yet" };
+  if (read.state === "unreadable") {
+    return { why: "unreadable", says: `could not be read: ${read.reason.replace(/\.$/, "")}` };
   }
+  return Date.parse(read.lease.expiresAt) - LEASE_MARGIN_MS <= now
+    ? { why: "expired", says: "expired" }
+    : undefined;
 }
+
+/** The permissions binding a repository for proposals adds to what a read binding holds. */
+const PROPOSE_ADDS: ReadonlySet<string> = new Set(["contents:write", "pull_requests:write"]);
 
 /**
  * A provider over `binding`'s lease. It reads the lease on each query and answers its
- * token only for the lease's own repository and API origin, while it lasts, and when it
- * holds every permission in `needs`. Every refusal comes before any request.
+ * token only for the lease's own repository and server ({@link serverHolds}), while it
+ * lasts, and when it holds every permission in `needs`. Every refusal comes before any
+ * request.
  */
 export function leaseCredentialProvider(opts: {
   readonly harnessDir: string;
@@ -358,12 +414,13 @@ export function leaseCredentialProvider(opts: {
   return async (query) => {
     const read = readLease(opts.harnessDir, opts.binding);
     const now = (opts.now ?? Date.now)();
-    if (read.state !== "present" || Date.parse(read.lease.expiresAt) - LEASE_MARGIN_MS <= now) {
+    const problem = leaseProblem(read, now);
+    if (problem !== undefined || read.state !== "present") {
       return {
         ok: false,
         code: "credential_unavailable",
-        why: "expired",
-        message: `GitHub access for ${opts.binding} expired. Run: ${refreshVerb(opts.harnessDir)}`,
+        why: problem?.why ?? "absent",
+        message: `GitHub access for ${opts.binding} ${problem?.says ?? "has not been issued yet"}. Run: ${refreshVerb(opts.harnessDir)}`,
       };
     }
     const lease = read.lease;
@@ -375,8 +432,7 @@ export function leaseCredentialProvider(opts: {
         message: `${opts.binding}'s GitHub access is for ${lease.repo} only.`,
       };
     }
-    const asked = originOf(query.origin);
-    if (asked === undefined || asked !== originOf(lease.apiBase)) {
+    if (!serverHolds(lease.apiBase, query.origins)) {
       return {
         ok: false,
         code: "credential_unavailable",
@@ -391,7 +447,11 @@ export function leaseCredentialProvider(opts: {
           ok: false,
           code: "credential_unavailable",
           why: "permission_missing",
-          message: `This needs the GitHub permission ${permission}: ${level}, which ${opts.binding}'s app does not grant.`,
+          message: `This needs ${permission}: ${level}, which ${opts.binding}'s access does not include.${
+            PROPOSE_ADDS.has(need)
+              ? ` If it is bound to read, bind it for proposals: crewhaus repo bind ${opts.binding} ${lease.connection} --scope propose`
+              : ""
+          }`,
         };
       }
     }

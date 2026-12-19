@@ -19,7 +19,7 @@ import {
   flowCookie,
   subjectOfCon,
 } from "@crewhaus/github-app";
-import { readLease } from "@crewhaus/tool-codehost/credentials";
+import { leaseProblem, readLease } from "@crewhaus/tool-codehost/credentials";
 import type { GithubServing } from "../github";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -215,15 +215,14 @@ const status: V1Handler = async (ctx) => {
         break;
       }
       const lease = readLease(dir, name);
-      const until = lease.state === "present" ? lease.lease.expiresAt : null;
-      const fresh = until !== null && Date.parse(until) > ctx.deps.now();
+      const problem = leaseProblem(lease, ctx.deps.now());
       bound.push({
         harness: entry.id,
         binding: name,
         repo: b.repo ?? "",
-        leaseUntil: until,
-        why: fresh ? null : lease.state === "unreadable" ? "unreadable" : "expired",
-        verb: fresh ? null : `crewhaus github refresh --harness ${entry.id}`,
+        leaseUntil: lease.state === "present" ? lease.lease.expiresAt : null,
+        why: problem?.why ?? null,
+        verb: problem === undefined ? null : `crewhaus github refresh --harness ${entry.id}`,
       });
     }
   }

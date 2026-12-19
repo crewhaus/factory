@@ -39,6 +39,7 @@ export {
   takeFlow,
 } from "./flows";
 export {
+  type DisconnectAnswer,
   type GithubHome,
   type SyncAnswer,
   appNameFor,
@@ -47,24 +48,30 @@ export {
   createAppRecord,
   disconnectApp,
   recordWaiting,
-  removeInstallation,
-  serverFor,
+  secretsLeftWords,
+  settleConversions,
   storeConverted,
   subjectOfCon,
   syncApp,
 } from "./home";
 export { GithubKeyError, appJwt, importAppKey, pkcs1ToPkcs8 } from "./jwt";
+export { type IssuedRead, type IssuedToken, readIssued } from "./issued";
 export {
-  type InstallationChain,
+  type EndedLease,
   LEASE_REFRESH_MS,
   type LeaseHarness,
+  type LeaseHome,
+  type LeaseScope,
+  type LeasesEnded,
+  type MintAnswer,
   type RefreshAnswer,
   deleteLease,
-  installationChain,
+  endLeases,
+  hasLeaseWork,
   leasePermissions,
+  leasedBindings,
   mintLease,
   refreshLeases,
-  releaseLease,
   writeLease,
 } from "./leases";
 export {
@@ -80,6 +87,8 @@ export {
   formTarget,
   installUrl,
   presetPermissions,
+  repositorySubject,
+  serverFor,
   serverOf,
 } from "./manifest";
 export {

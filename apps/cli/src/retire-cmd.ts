@@ -20,6 +20,7 @@ import { join } from "node:path";
 import type { ReceiptEffect } from "@crewhaus/control-contract";
 import {
   AREA_RUNTIMES,
+  type GithubAccessPorts,
   type RetireItem,
   outcomeOf,
   retireRevokers,
@@ -41,6 +42,7 @@ import {
   systemClock,
   verifyRunfile,
 } from "@crewhaus/harness-supervisor";
+import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { containedSessionRoot } from "@crewhaus/session-store";
 import {
   type DaemonCommandOptions,
@@ -51,6 +53,7 @@ import {
   supervisorFor,
 } from "./daemon-cmd";
 import { recordRetainedCopy } from "./people-retained";
+import { githubAccess } from "./repo-cmd";
 import {
   peopleArtifactsIn,
   peopleArtifactsOf,
@@ -83,6 +86,10 @@ export type RetireCommandOptions = {
   readonly heavy: HeavyRetireSteps;
   /** The seams the daemon verbs take: env, process ops, clock, fetch, identity. */
   readonly opts?: DaemonCommandOptions;
+  /** This computer's keychain, where Home keeps the tokens it issued; absent, its files. */
+  readonly keychain?: KeychainPort;
+  /** How GitHub is reached; injected in tests, which point it at a fake. */
+  readonly github?: GithubAccessPorts["ports"];
 };
 
 /**
@@ -151,6 +158,7 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
     const planned = await revoker.plan({
       harnessDir: o.harnessDir,
       ...(harnessId !== undefined ? { harnessId } : {}),
+      hangarRoot: resolveHangarRoot(env),
       actor: "",
       now: now(),
     });
@@ -236,6 +244,7 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
         now,
         probe: ops,
         revokers,
+        github: githubAccess(resolveHangarRoot(env), o.keychain, o.github),
         sessionRoot: containedSessionRoot(o.harnessDir, loadEnvChain(o.harnessDir).vars) ?? null,
         ...(registry !== undefined ? { registry } : {}),
         holder: { pid: process.pid, host: hostname() },

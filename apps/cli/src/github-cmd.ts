@@ -12,6 +12,7 @@ import {
   type GithubCommandHome,
   type ProjectPlan,
   githubCommands,
+  unfinishedLines,
 } from "@crewhaus/control-service";
 import { connectionsById, subjectOfCon } from "@crewhaus/github-app";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
@@ -52,6 +53,8 @@ export type GithubCmdDeps = {
   readonly now?: () => number;
   /** This computer's keychain; absent, Home's 0600 secret files are used. */
   readonly keychain?: KeychainPort;
+  /** How GitHub is reached; injected in tests, which point it at a fake. */
+  readonly github?: GithubCommandHome["ports"];
 };
 
 export type GithubOutput = { readonly lines: readonly string[]; readonly exitCode: number };
@@ -181,7 +184,7 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
       hangarRoot,
       deps.keychain !== undefined ? { keychain: deps.keychain } : {},
     ),
-    ports: {},
+    ports: deps.github ?? {},
     ...(deps.now !== undefined ? { now: deps.now } : {}),
     harnesses: live,
     registered,
@@ -253,5 +256,10 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
     };
   }
   const next = typeof value?.["next"] === "string" ? [value["next"] as string] : [];
-  return { lines: [`${label}: done`, ...next, `  receipt ${receipt.id}`], exitCode: 0 };
+  // What GitHub or the secret store did not confirm is named before anything else.
+  const open = unfinishedLines(receipt.effects).map((line) => `  ${line}`);
+  return {
+    lines: [`${label}: done`, ...open, ...next, `  receipt ${receipt.id}`],
+    exitCode: 0,
+  };
 }

@@ -3,6 +3,16 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { refreshLeases } from "@crewhaus/github-app";
+import {
+  HARNESS_ID,
+  REVOKE,
+  interrupting,
+  removeRoots,
+  seedHome,
+  timeOf,
+} from "../../../packages/github-app/src/test-helpers";
+import { fakeGitHub } from "../../../packages/service-fakes/src/index";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runGithubCommand } from "./github-cmd";
 
@@ -65,4 +75,27 @@ describe("crewhaus github", () => {
     });
     expect(out.exitCode).not.toBe(0);
   });
+
+  test("a disconnect names each token GitHub did not confirm, and until when it is valid", async () => {
+    const fake = fakeGitHub();
+    try {
+      const seeded = await seedHome(fake);
+      await refreshLeases({ ...seeded, harnesses: [{ id: HARNESS_ID, dir: seeded.harnessDir }] });
+      const { home } = interrupting(seeded, {
+        match: REVOKE,
+        answer: () => new Response(null, { status: 503 }),
+      });
+      const out = await runGithubCommand(
+        ["disconnect", home.app.con, "--confirm", "CrewHaus for acme"],
+        { env: { ...env(), CREWHAUS_HANGAR_ROOT: home.hangarRoot }, github: home.ports },
+      );
+      expect(out.exitCode).toBe(0);
+      expect(out.lines[1]).toBe(
+        `  GitHub did not confirm that app's token is over. It is valid until ${timeOf(fake.issuedTokens()[0])}.`,
+      );
+    } finally {
+      await fake.stop();
+      removeRoots();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
 });

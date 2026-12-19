@@ -149,9 +149,9 @@ describe("installation mode", () => {
     const provider = leaseCredentialProvider({ harnessDir: dir, binding: "app" });
     // An Enterprise Server's API base carries a path; the origin is what is compared.
     expect(
-      await provider({ origin: "https://ghe.example.com", repo: "acme/widget" }),
+      await provider({ origins: ["https://ghe.example.com"], repo: "acme/widget" }),
     ).toMatchObject({ ok: true });
-    expect(await provider({ origin: GITHUB_SERVER.api, repo: "acme/widget" })).toMatchObject({
+    expect(await provider({ origins: [GITHUB_SERVER.api], repo: "acme/widget" })).toMatchObject({
       ok: false,
       why: "other_server",
     });
@@ -163,8 +163,72 @@ describe("installation mode", () => {
     mkdirSync(join(dir, LEASE_DIR), { recursive: true });
     symlinkSync(outside, join(dir, leasePathOf("app")));
     expect(readLease(dir, "app").state).toBe("unreadable");
-    expect(await run(prList, { owner: "acme", repo: "widget" })).toContain("expired");
+    expect(await run(prList, { owner: "acme", repo: "widget" })).toContain(
+      "could not be read: A lease is a file. Run: crewhaus github refresh --harness",
+    );
     expect(requests).toEqual([]);
+  });
+
+  test("a lease never issued, one that cannot be read and one that ran out are told apart", async () => {
+    const provider = leaseCredentialProvider({ harnessDir: dir, binding: "app", now: () => NOW });
+    const ask = () => provider({ origins: [origin], repo: "acme/widget" });
+    expect(await ask()).toMatchObject({
+      why: "absent",
+      message: `GitHub access for app has not been issued yet. Run: crewhaus github refresh --harness ${dir}`,
+    });
+    mkdirSync(join(dir, LEASE_DIR), { recursive: true });
+    writeFileSync(join(dir, leasePathOf("app")), "{");
+    expect(await ask()).toMatchObject({
+      why: "unreadable",
+      message: `GitHub access for app could not be read: The lease is not one this version reads. Run: crewhaus github refresh --harness ${dir}`,
+    });
+    plant(lease({ expiresAt: new Date(NOW).toISOString() }));
+    expect(await ask()).toMatchObject({
+      why: "expired",
+      message: `GitHub access for app expired. Run: crewhaus github refresh --harness ${dir}`,
+    });
+  });
+
+  test("a lease is lent for its server's API and git together, and for no mix of servers", async () => {
+    const provider = leaseCredentialProvider({ harnessDir: dir, binding: "app", now: () => NOW });
+    const ask = (...origins: string[]) => provider({ origins, repo: "acme/widget" });
+    plant(lease({ apiBase: GITHUB_SERVER.api, host: "github.com" }));
+    expect(await ask(GITHUB_SERVER.api, GITHUB_SERVER.git)).toMatchObject({ ok: true });
+    for (const origins of [
+      [GITHUB_SERVER.api, "https://other.example"],
+      ["https://other.example", GITHUB_SERVER.git],
+      [GITHUB_SERVER.api, "https://github.com.other.example"],
+      [GITHUB_SERVER.api, "http://github.com"],
+      [GITHUB_SERVER.api, "https://github.com:8443"],
+      [GITHUB_SERVER.api, "not a url"],
+      [],
+    ]) {
+      expect(await ask(...origins)).toMatchObject({ ok: false, why: "other_server" });
+    }
+    plant(lease({ apiBase: "https://ghe.example.com/api/v3", host: "ghe.example.com" }));
+    expect(await ask("https://ghe.example.com", "https://ghe.example.com")).toMatchObject({
+      ok: true,
+    });
+    expect(await ask("https://ghe.example.com", GITHUB_SERVER.git)).toMatchObject({
+      why: "other_server",
+    });
+  });
+
+  test("a missing write permission names the command that binds for proposals; a missing read one does not", async () => {
+    plant(lease());
+    const need = (needs: Parameters<typeof leaseCredentialProvider>[0]["needs"]) =>
+      leaseCredentialProvider({ harnessDir: dir, binding: "app", now: () => NOW, needs })({
+        origins: [origin],
+        repo: "acme/widget",
+      });
+    expect(await need(["pull_requests:write"])).toMatchObject({
+      why: "permission_missing",
+      message: `This needs pull_requests: write, which app's access does not include. If it is bound to read, bind it for proposals: crewhaus repo bind app ${lease().connection} --scope propose`,
+    });
+    expect(await need(["checks:read"])).toMatchObject({
+      why: "permission_missing",
+      message: "This needs checks: read, which app's access does not include.",
+    });
   });
 
   test("the provider's refusals say why, on a fake clock", async () => {
@@ -175,7 +239,7 @@ describe("installation mode", () => {
         binding: "app",
         needs: ["contents:write"],
         now: () => ms,
-      })({ origin, repo: "acme/widget" });
+      })({ origins: [origin], repo: "acme/widget" });
     expect(await at(NOW + 31 * 60 * 1000)).toMatchObject({ ok: false, why: "expired" });
     expect(await at(NOW)).toMatchObject({ ok: false, why: "permission_missing" });
   });

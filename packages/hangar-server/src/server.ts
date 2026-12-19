@@ -673,6 +673,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     },
     ports: opts.github?.ports ?? {},
     now,
+    registered: () => registry.list().map((e) => ({ id: e.id, dir: e.dir })),
     ...(ownerSettings.ingress !== undefined ? { publicUrl: ownerSettings.ingress.publicUrl } : {}),
     linkSelf: async (principal, subject) => {
       const done = await openAccess(hangarRoot, { now }).linkSelf({ principal }, subject, {

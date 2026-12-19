@@ -8,6 +8,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
+import { writeHomeInstallationBinding } from "@crewhaus/control-records";
 import { wireControl } from "@crewhaus/control-service";
 import {
   FLOW_COOKIE,
@@ -26,11 +27,18 @@ import {
 } from "@crewhaus/github-app";
 import type { Secrets } from "@crewhaus/secrets-manager";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
-import { type TestHome, removeRoots, seedHome } from "../../github-app/src/test-helpers";
+import {
+  HARNESS_ID,
+  type TestHome,
+  rebindAt,
+  removeRoots,
+  seedHome,
+} from "../../github-app/src/test-helpers";
 import {
   type GithubServing,
   githubCallback,
   githubInstallationsSweep,
+  githubLeaseSweep,
   githubReceiver,
 } from "./github";
 import { createIngress } from "./ingress";
@@ -367,7 +375,7 @@ describe("the installations sweep", () => {
         { name: created.name, default_permissions: PRESETS.read },
         { login: "acme" },
       );
-      const app = await convertManifest(home.ports, home.ports.server, code);
+      const app = await convertManifest(home.ports, home.ports.serverFor("github.com"), code);
       await storeConverted(githubHome, app);
       noteFlow(home.hangarRoot, taken.digest, {
         ...taken.flow,
@@ -406,4 +414,57 @@ describe("the installations sweep", () => {
       await fake.stop();
     }
   });
+});
+
+describe("the leases sweep", () => {
+  test("mints what a binding may have, ends what it may not, and opens no secret store for nothing", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const listed = [{ id: HARNESS_ID, dir: home.harnessDir }];
+      let opened = 0;
+      const serving: GithubServing = {
+        ...servingOf(home, undefined),
+        secrets: async () => {
+          opened += 1;
+          return home.secrets;
+        },
+        registered: () => listed,
+      };
+      const warned: string[] = [];
+      const run = () =>
+        githubLeaseSweep(serving).run({
+          now: Date.now(),
+          jobs: {} as never,
+          home: { liveHarnesses: () => listed } as never,
+          warn: (m) => warned.push(m),
+        });
+      await run();
+      expect(fake.issuedTokens()).toHaveLength(1);
+      await run();
+      expect(fake.issuedTokens()).toHaveLength(1);
+      // Bound to read since: the token that could write ends, and the next cannot.
+      await rebindAt(home, "read");
+      await run();
+      const [wrote, reads] = fake.issuedTokens();
+      expect(fake.revokedTokens()).toEqual([wrote?.token as string]);
+      expect(Object.values(reads?.permissions ?? {})).not.toContain("write");
+      expect(warned).toEqual([]);
+      // Nothing is bound any more: the last token ends, and then there is nothing to open.
+      await writeHomeInstallationBinding(home.hangarRoot, {
+        harness: HARNESS_ID,
+        name: "app",
+        binding: null,
+      });
+      await run();
+      expect(fake.revokedTokens()).toHaveLength(2);
+      const before = opened;
+      await run();
+      expect(opened).toBe(before);
+      // The harness's own file still names the binding, and is told what to do.
+      expect(warned.every((m) => m.includes("Home has no record of this binding"))).toBe(true);
+    } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
 });

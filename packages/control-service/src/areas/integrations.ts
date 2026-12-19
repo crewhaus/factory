@@ -5,8 +5,6 @@
  * the receipt is written. Text owners type (an organization's name, the confirm name) is
  * checked against a closed grammar and never reaches a model.
  */
-import { readdirSync, realpathSync } from "node:fs";
-import { join } from "node:path";
 import type { GithubAppStartRequest, ReceiptEffect } from "@crewhaus/control-contract";
 import {
   connectionsLedger,
@@ -21,29 +19,33 @@ import {
   buildManifest,
   connectionsById,
   createAppRecord,
+  deleteLease,
   disconnectApp,
+  endLeases,
   formTarget,
   importAppKey,
   installUrl,
+  leasedBindings,
   readClient,
+  readIssued,
   refreshLeases,
-  releaseLease,
   serverFor,
   startFlow,
   subjectOfCon,
   syncApp,
 } from "@crewhaus/github-app";
-import { LEASE_BINDING_RE, LEASE_DIR } from "@crewhaus/tool-codehost/credentials";
 import type { AreaRuntime, Reconciler, RetireRevoker } from "../executor";
 import { outcomeOf } from "../refusal";
 import type { ProjectCommandRefusal, ProjectPlan } from "./creation";
 import { ledgerNames } from "./delegation";
+import { NO_GITHUB, leaseEffects, leftEffects } from "./lease-effects";
+import { sameFolder } from "./same-folder";
 
 /** Home, for the GitHub commands: its records, its secret store, and every harness it knows. */
 export type GithubCommandHome = GithubHome & {
   /** The live harnesses Home knows: whose leases are minted. */
   readonly harnesses: () => readonly LeaseHarness[];
-  /** Every registry entry, archived ones included: whose leases a disconnect revokes. */
+  /** Every registry entry, archived ones included: the folders ended leases are deleted from. */
   readonly registered: () => readonly LeaseHarness[];
   /** Home's own address, where GitHub sends people back. */
   readonly homeOrigin: string;
@@ -56,14 +58,6 @@ export type GithubCommandHome = GithubHome & {
     readonly state: string;
   }) => string;
 };
-
-function sameFolder(a: string, b: string): boolean {
-  try {
-    return realpathSync(a) === realpathSync(b);
-  } catch {
-    return false;
-  }
-}
 
 function refused(
   code: ProjectCommandRefusal["code"],
@@ -226,12 +220,15 @@ export function githubCommands() {
       return {
         ok: true,
         effect: async (receipt) => {
-          const answer = await syncApp(home, appCon, receipt.id);
+          const answer = await syncApp(home, appCon, receipt.id, home.registered());
           if (answer.problem !== undefined) return failed(answer.problem);
           return {
             settle: {
               state: "succeeded",
-              effects: [{ kind: "sync", ref: ref(appCon), status: "done" }],
+              effects: [
+                { kind: "sync", ref: ref(appCon), status: "done" },
+                ...leftEffects(answer.left),
+              ],
             },
             value: { connection: appCon },
           };
@@ -256,12 +253,19 @@ export function githubCommands() {
       const read = readConnectionBindings(harness.dir);
       if (read.state === "unreadable")
         return refused("unavailable", "bindings_unreadable", read.reason);
-      const names =
-        read.state === "present"
-          ? Object.entries(read.file.bindings)
-              .filter(([, b]) => b.credentialRef?.kind === "installation")
-              .map(([n]) => n)
-          : [];
+      const recorded = readHomeInstallationBindings(home.hangarRoot);
+      if (recorded.state === "unreadable")
+        return refused("unavailable", "bindings_unreadable", recorded.reason);
+      const names = [
+        ...new Set([
+          ...(recorded.state === "present" ? Object.keys(recorded.bindings[harness.id] ?? {}) : []),
+          ...(read.state === "present"
+            ? Object.entries(read.file.bindings)
+                .filter(([, b]) => b.credentialRef?.kind === "installation")
+                .map(([n]) => n)
+            : []),
+        ]),
+      ].sort();
       if (names.length === 0) {
         return refused(
           "unsupported",
@@ -282,11 +286,17 @@ export function githubCommands() {
             ports: home.ports,
             force: true,
           });
-          const effects: ReceiptEffect[] = names.map((name) => ({
-            kind: "lease",
-            status: answer.failed.some((f) => f.binding === name) ? "failed" : "done",
-            observed: name,
-          }));
+          const effects: ReceiptEffect[] = [
+            ...names.map(
+              (name): ReceiptEffect => ({
+                kind: "lease",
+                status: answer.failed.some((f) => f.binding === name) ? "failed" : "done",
+                observed: name,
+              }),
+            ),
+            // The tokens these replaced, where GitHub did not confirm they are over.
+            ...leftEffects(answer.left, "lease.replaced"),
+          ];
           if (answer.failed.length > 0) {
             return {
               settle: { state: "failed", outcome: outcomeOf("unavailable"), effects },
@@ -353,8 +363,12 @@ export function githubCommands() {
               state: "succeeded",
               effects: [
                 { kind: "connection", ref: ref(con), status: "done" },
-                ...(done.leasesFailed > 0
-                  ? [{ kind: "lease", status: "failed" as const, observed: `${done.leasesFailed}` }]
+                ...leaseEffects({
+                  ...done.leases,
+                  ...(done.reason !== undefined ? { problem: done.reason } : {}),
+                }),
+                ...(done.secretsLeft !== undefined
+                  ? [{ kind: "secret", status: "failed" as const, note: done.secretsLeft }]
                   : []),
               ],
             },
@@ -442,67 +456,65 @@ const onConnections: Reconciler = (receipt, { hangarRoot }) =>
     ? "done"
     : "unknown";
 
-/** The bindings a harness holds a lease for, from the lease files themselves. */
-function leasedBindings(harnessDir: string): readonly string[] {
-  let names: string[];
-  try {
-    names = readdirSync(join(harnessDir, LEASE_DIR));
-  } catch {
-    return [];
-  }
-  return names
-    .filter((n) => n.endsWith(".json"))
-    .map((n) => n.slice(0, -".json".length))
-    .filter((n) => LEASE_BINDING_RE.test(n))
-    .sort();
-}
+/** A retire's GitHub effects: its tokens are the harness's, so each is named by its binding. */
+const RETIRE_LEASE = "retire.github-lease";
 
 /**
  * Ends a retired harness's GitHub access: Home's record of its installation bindings is
- * dropped, and every lease it holds is revoked on GitHub and deleted. It reads the lease
- * files, not the bindings, so it does not depend on which revoker runs first. The
- * connections stay Home's.
+ * dropped, every token Home issued to it is ended, and its lease files are deleted. Which
+ * tokens those are is Home's record, whatever the harness's own files say. The connections
+ * stay Home's.
  */
 export const GITHUB_LEASES_REVOKER: RetireRevoker = {
   name: "github-leases",
   connections: true,
-  async plan({ harnessDir }) {
-    return leasedBindings(harnessDir).map((name) => ({
-      kind: "github-lease",
-      status: "planned" as const,
-      note: name,
-    }));
+  async plan({ harnessDir, harnessId, hangarRoot }) {
+    const issued = hangarRoot !== undefined ? readIssued(hangarRoot) : undefined;
+    const named = new Set([
+      ...leasedBindings(harnessDir),
+      ...(issued?.state === "read" && harnessId !== undefined
+        ? issued.tokens.filter((t) => t.harness === harnessId).map((t) => t.binding)
+        : []),
+    ]);
+    return [...named]
+      .sort()
+      .map((name) => ({ kind: "github-lease", status: "planned" as const, note: name }));
   },
-  async revoke({ harnessDir, harnessId, hangarRoot }) {
+  async revoke({ harnessDir, harnessId, hangarRoot, github }) {
     const out: ReceiptEffect[] = [];
-    // Home's own record of the harness's installation bindings goes first: nothing is
-    // minted for a retired harness from here on.
-    const recorded =
-      hangarRoot !== undefined && harnessId !== undefined
-        ? readHomeInstallationBindings(hangarRoot)
-        : undefined;
-    if (
-      hangarRoot !== undefined &&
-      harnessId !== undefined &&
-      (recorded?.state === "unreadable" ||
-        (recorded?.state === "present" && recorded.bindings[harnessId] !== undefined))
-    ) {
-      const dropped = await writeHomeInstallationBinding(hangarRoot, {
-        harness: harnessId,
-        binding: null,
-      });
-      out.push({
-        kind: "retire.github-bindings",
-        status: dropped.ok ? "done" : "failed",
-        observed: harnessId,
-      });
+    if (hangarRoot !== undefined && harnessId !== undefined) {
+      // Home's own record of the harness's installation bindings goes first: nothing is
+      // minted for a retired harness from here on.
+      const recorded = readHomeInstallationBindings(hangarRoot);
+      if (
+        recorded.state === "unreadable" ||
+        (recorded.state === "present" && recorded.bindings[harnessId] !== undefined)
+      ) {
+        const dropped = await writeHomeInstallationBinding(hangarRoot, {
+          harness: harnessId,
+          binding: null,
+        });
+        out.push({
+          kind: "retire.github-bindings",
+          status: dropped.ok ? "done" : "failed",
+          observed: harnessId,
+        });
+      }
+      const over = await endLeases(
+        { hangarRoot, ...(github ?? NO_GITHUB) },
+        { harness: harnessId, all: true },
+        [{ id: harnessId, dir: harnessDir }],
+      );
+      out.push(...leaseEffects(over, RETIRE_LEASE));
     }
+    // A file Home has no token on record for opens nothing Home issued; it goes too.
     for (const name of leasedBindings(harnessDir)) {
-      const got = await releaseLease(harnessDir, name, {});
+      if (deleteLease(harnessDir, name)) continue;
       out.push({
-        kind: "retire.github-lease",
-        status: got.revoked === false || !got.deleted ? "failed" : "done",
+        kind: RETIRE_LEASE,
+        status: "failed",
         observed: name,
+        note: `${name}'s lease file could not be deleted.`,
       });
     }
     return out;

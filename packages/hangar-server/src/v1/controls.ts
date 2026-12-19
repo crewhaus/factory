@@ -280,6 +280,9 @@ const retire: V1Handler = async (ctx) => {
         stopDaemon: () => ctx.deps.stopDaemon(entry),
         now: ctx.deps.now,
         revokers: retireRevokers(AREA_RUNTIMES),
+        ...(ctx.deps.github !== undefined
+          ? { github: { secrets: ctx.deps.github.secrets, ports: ctx.deps.github.ports } }
+          : {}),
         sessionRoot: containedSessionRoot(dir, readHarnessEnvFiles(dir).vars) ?? null,
         registry: ctx.deps.registry,
         holder: { pid: process.pid },

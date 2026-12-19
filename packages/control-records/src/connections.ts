@@ -17,12 +17,14 @@
  * Every field name here reads as plain data to the masker: no value is a credential, and a
  * credential is named by the variable that holds it, never by its value.
  */
+import { unlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
   CONNECTION_BINDING_RE as BINDING_NAME_RE,
   CONNECTION_API_ORIGIN_RE,
   CONNECTION_KINDS,
   CONNECTION_KIND_ENTRY,
+  CONNECTION_KIND_STATES,
   CONNECTION_MACHINE,
   CONNECTION_PROVIDERS,
   CONNECTION_SCOPES,
@@ -313,7 +315,8 @@ export function connectionLineProblem(line: ConnectionLine): string | undefined 
 
 /**
  * Whether the machine takes `to` after `from` for a connection of `kind`: a first line is
- * `added` in its kind's entry state, and a later one a listed move of the same kind.
+ * `added` in its kind's entry state, and a later one a listed move of the same kind, to a
+ * state that kind has.
  */
 function allowedLine(
   current: { readonly state: string; readonly kind: unknown } | undefined,
@@ -326,6 +329,7 @@ function allowedLine(
   // A record with no kind is a repository's: the log held only those before kinds existed.
   const kind = typeof current.kind === "string" ? current.kind : "repository";
   if (kind !== line.kind) return false;
+  if (!(CONNECTION_KIND_STATES[line.kind] as readonly string[]).includes(line.state)) return false;
   const moves = (CONNECTION_MACHINE.transitions as Readonly<Record<string, readonly string[]>>)[
     current.state
   ];
@@ -342,42 +346,104 @@ export async function appendConnection(
   hangarRoot: string,
   line: ConnectionLine,
 ): Promise<ConnectionWrite> {
-  const problem = connectionLineProblem(line);
-  if (problem !== undefined) return { ok: false, code: "invalid", reason: problem };
+  const done = await changeConnections(hangarRoot, (held) => held.append(line));
+  return done.ok ? done.value : done;
+}
+
+/** Home's connections while their log is held: what a change is decided from, and made with. */
+export type HeldConnections = {
+  /** Every connection, every kind, removed included, with this change's own lines applied. */
+  readonly records: ReadonlyMap<string, ConnectionRecord>;
+  /** What each connection names, with this change's own names applied. */
+  readonly subjects: ReadonlyMap<string, ConnectionSubject>;
+  /** Take one line, when the machine allows it from the state it has here. */
+  readonly append: (line: ConnectionLine) => ConnectionWrite;
+  /** Set what a connection names, or remove it. */
+  readonly name: (con: string, subject: ConnectionSubject | null) => void;
+};
+
+/**
+ * Read Home's connections and change them as one step, under the log's lock: `change` sees
+ * the records as they are now, so two callers that find the same thing missing record it
+ * once. What it names is written first, then every line it took, after one fold. Nothing is
+ * written when `change` throws, or when a subject it names cannot be.
+ *
+ * First consumers: {@link appendConnection}, and `@crewhaus/github-app`'s sync and disconnect.
+ */
+export async function changeConnections<T>(
+  hangarRoot: string,
+  change: (held: HeldConnections) => T,
+): Promise<
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly code: "unavailable"; readonly reason: string }
+> {
   const ledger = connectionsLedger(hangarRoot);
+  const unavailable = (reason: string) => ({
+    done: { ok: false as const, code: "unavailable" as const, reason },
+  });
   try {
-    const answer = await withLedgerLock(
-      ledger,
-      (lockedAppend): { readonly done: ConnectionWrite } => {
-        const fold = foldStates(ledger);
-        if (!fold.ok) return { done: { ok: false, code: "unavailable", reason: fold.reason } };
-        const object = fold.objects.get(line.id);
-        const current =
-          object === undefined
-            ? undefined
-            : { state: object.state ?? "", kind: object.record["kind"] };
-        if (!allowedLine(current, line)) {
-          return {
-            done: {
+    const answer = await withLedgerLock(ledger, (lockedAppend) => {
+      const fold = foldStates(ledger);
+      if (!fold.ok) return unavailable(fold.reason);
+      const states = new Map<string, { readonly state: string; readonly kind: unknown }>();
+      const records = new Map<string, ConnectionRecord>();
+      for (const object of fold.objects.values()) {
+        states.set(object.id, { state: object.state ?? "", kind: object.record["kind"] });
+        const record = recordOf(object.id, object.record);
+        if (record !== undefined) records.set(object.id, record);
+      }
+      const read = readSubjects(hangarRoot);
+      const subjects = new Map<string, ConnectionSubject>(
+        read.state === "present" ? Object.entries(read.subjects) : [],
+      );
+      const lines: ConnectionLine[] = [];
+      let named = false;
+      const value = change({
+        records,
+        subjects,
+        append: (line) => {
+          const problem = connectionLineProblem(line);
+          if (problem !== undefined) return { ok: false, code: "invalid", reason: problem };
+          const current = states.get(line.id);
+          if (!allowedLine(current, line)) {
+            return {
               ok: false,
               code: "conflict",
               reason: `A connection that is ${current?.state ?? "not there"} cannot be ${line.state}.`,
-            },
-          };
+            };
+          }
+          lines.push(line);
+          states.set(line.id, { state: line.state, kind: line.kind });
+          const record = recordOf(line.id, line);
+          if (record !== undefined) records.set(line.id, record);
+          return { ok: true };
+        },
+        name: (con, subject) => {
+          named = true;
+          if (subject === null) subjects.delete(con);
+          else subjects.set(con, subject);
+        },
+      });
+      if (named) {
+        if (read.state === "unreadable") {
+          return unavailable(`${read.reason}; it was left as it is: repair or remove it by hand`);
         }
+        const wrote = storeSubjects(
+          hangarRoot,
+          (read.state === "present" ? read.rev : 0) + 1,
+          Object.fromEntries(subjects),
+        );
+        if (!wrote.ok) return unavailable(wrote.reason);
+      }
+      for (const line of lines) {
         const written = lockedAppend(line);
-        return {
-          done: written.ok
-            ? { ok: true }
-            : { ok: false, code: "unavailable", reason: written.reason },
-        };
-      },
-    );
-    return "done" in answer
-      ? answer.done
-      : { ok: false, code: "unavailable", reason: answer.reason };
+        if (!written.ok) return unavailable(written.reason);
+      }
+      return { done: { ok: true as const, value } };
+    });
+    return "done" in answer ? answer.done : unavailable(answer.reason).done;
   } catch (err) {
-    return { ok: false, code: "unavailable", reason: (err as Error).message };
+    return unavailable((err as Error).message).done;
   }
 }
 
@@ -610,6 +676,20 @@ export function readSubjects(hangarRoot: string): SubjectsRead {
   return { state: "present", rev: rev as number, subjects: out };
 }
 
+/** Write the subjects whole at `rev`, `0600`. The caller holds the log's lock. */
+function storeSubjects(
+  hangarRoot: string,
+  rev: number,
+  subjects: Readonly<Record<string, ConnectionSubject>>,
+) {
+  return writeFileSafe(
+    hangarRoot,
+    SUBJECTS_FILE,
+    `${JSON.stringify({ v: 1, rev, subjects }, null, 2)}\n`,
+    { overwrite: true, mode: 0o600 },
+  );
+}
+
 export type SubjectsWrite =
   | { readonly ok: true; readonly rev: number }
   | {
@@ -666,12 +746,7 @@ export async function writeSubjects(
         if (change.subject === null) Reflect.deleteProperty(subjects, change.con);
         else subjects[change.con] = change.subject;
         const next = rev + 1;
-        const written = writeFileSafe(
-          hangarRoot,
-          SUBJECTS_FILE,
-          `${JSON.stringify({ v: 1, rev: next, subjects }, null, 2)}\n`,
-          { overwrite: true, mode: 0o600 },
-        );
+        const written = storeSubjects(hangarRoot, next, subjects);
         return {
           done: written.ok
             ? { ok: true, rev: next }
@@ -901,11 +976,34 @@ export function readHomeInstallationBindings(hangarRoot: string): HomeInstallati
   return { state: "present", rev: rev as number, bindings: out };
 }
 
+/** Write Home's binding record whole at `rev`, `0600`. The caller holds the log's lock. */
+function storeHomeBindings(
+  hangarRoot: string,
+  rev: number,
+  bindings: Readonly<Record<string, Readonly<Record<string, HomeInstallationBinding>>>>,
+) {
+  return writeFileSafe(
+    hangarRoot,
+    HOME_BINDINGS_FILE,
+    `${JSON.stringify({ v: 1, rev, bindings }, null, 2)}\n`,
+    { overwrite: true, createParents: true, mode: 0o600 },
+  );
+}
+
+/** A write of Home's binding record; `undone` when the write alongside it was not made. */
+export type HomeBindingWrite =
+  | SubjectsWrite
+  | { readonly ok: false; readonly code: "undone"; readonly reason: string };
+
 /**
  * Record, replace or drop Home's copy of one installation binding (`binding: null` drops
  * it), or every binding of a harness (`name` omitted, `binding: null`), under the
- * connection log's lock. An unreadable file is never written. Ids, names and scopes only,
- * `0600`.
+ * connection log's lock. An unreadable file is never written, and dropping what is not
+ * there writes nothing. Ids, names and scopes only, `0600`.
+ *
+ * `alongside` is the write that goes with it, the harness's own binding file: it runs while
+ * the lock is still held, and when it answers not ok, or throws, Home's record is put back
+ * as it was and the answer is `undone`.
  *
  * First consumers: control-service's bind, unbind and retire.
  */
@@ -916,7 +1014,8 @@ export async function writeHomeInstallationBinding(
     readonly name?: string;
     readonly binding: HomeInstallationBinding | null;
   },
-): Promise<SubjectsWrite> {
+  alongside?: () => Promise<{ readonly ok: boolean }>,
+): Promise<HomeBindingWrite> {
   if (change.harness === "" || (change.name !== undefined && !BINDING_NAME_RE.test(change.name))) {
     return { ok: false, code: "unavailable", reason: "a binding names its harness and its name" };
   }
@@ -929,7 +1028,7 @@ export async function writeHomeInstallationBinding(
   try {
     const answer = await withLedgerLock(
       connectionsLedger(hangarRoot),
-      (): { readonly done: SubjectsWrite } => {
+      async (): Promise<{ readonly done: HomeBindingWrite }> => {
         const read = readHomeInstallationBindings(hangarRoot);
         if (read.state === "unreadable") {
           return {
@@ -946,6 +1045,8 @@ export async function writeHomeInstallationBinding(
           for (const [h, named] of Object.entries(read.bindings)) bindings[h] = { ...named };
         }
         const own = bindings[change.harness] ?? {};
+        const there = change.name === undefined ? bindings[change.harness] : own[change.name];
+        const writes = change.binding !== null || there !== undefined;
         if (change.name === undefined) {
           Reflect.deleteProperty(bindings, change.harness);
         } else {
@@ -954,17 +1055,39 @@ export async function writeHomeInstallationBinding(
           if (Object.keys(own).length === 0) Reflect.deleteProperty(bindings, change.harness);
           else bindings[change.harness] = own;
         }
-        const next = rev + 1;
-        const written = writeFileSafe(
-          hangarRoot,
-          HOME_BINDINGS_FILE,
-          `${JSON.stringify({ v: 1, rev: next, bindings }, null, 2)}\n`,
-          { overwrite: true, createParents: true, mode: 0o600 },
-        );
+        const next = writes ? rev + 1 : rev;
+        if (writes) {
+          const written = storeHomeBindings(hangarRoot, next, bindings);
+          if (!written.ok) {
+            return { done: { ok: false, code: "unavailable", reason: written.reason } };
+          }
+        }
+        if (alongside === undefined) return { done: { ok: true, rev: next } };
+        let reason = "The write that goes with it was not made.";
+        try {
+          if ((await alongside()).ok) return { done: { ok: true, rev: next } };
+        } catch (err) {
+          reason = (err as Error).message;
+        }
+        if (!writes) return { done: { ok: false, code: "undone", reason } };
+        let back: { readonly ok: boolean; readonly reason?: string };
+        try {
+          if (read.state === "present") back = storeHomeBindings(hangarRoot, rev, read.bindings);
+          else {
+            unlinkSync(join(hangarRoot, HOME_BINDINGS_FILE));
+            back = { ok: true };
+          }
+        } catch (err) {
+          back = { ok: false, reason: (err as Error).message };
+        }
         return {
-          done: written.ok
-            ? { ok: true, rev: next }
-            : { ok: false, code: "unavailable", reason: written.reason },
+          done: back.ok
+            ? { ok: false, code: "undone", reason }
+            : {
+                ok: false,
+                code: "unavailable",
+                reason: `Home's record of this binding could not be put back: ${back.reason ?? "not written"}`,
+              },
         };
       },
     );

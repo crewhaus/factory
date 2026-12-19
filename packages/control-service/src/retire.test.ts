@@ -14,12 +14,24 @@ import {
   append,
   foldStates,
   publishClaim,
+  readHomeInstallationBindings,
   readOperatorRecord,
   readStandingRules,
   runsLedger,
 } from "@crewhaus/control-records";
+import { refreshLeases } from "@crewhaus/github-app";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createPendingApprovalStore } from "@crewhaus/session-store";
+import { leasePathOf } from "@crewhaus/tool-codehost/credentials";
+import {
+  HARNESS_ID,
+  REVOKE,
+  interrupting,
+  removeRoots,
+  seedHome,
+  timeOf,
+} from "../../github-app/src/test-helpers";
+import { fakeGitHub } from "../../service-fakes/src/index";
 import { AREA_RUNTIMES, retireRevokers } from "./areas";
 import type { RetireRevoker } from "./executor";
 import { LIFECYCLE_FILE, reconcileRetire, retireSteps } from "./retire";
@@ -390,4 +402,56 @@ describe("retire's own steps", () => {
     expect(s.registry.get(s.row.id)?.archived).toBeUndefined();
     expect(s.registry.get(other.id)?.archived).toBeUndefined();
   });
+});
+
+describe("retiring a harness Home issued a GitHub token to", () => {
+  for (const confirmed of [true, false]) {
+    const end = confirmed
+      ? "one revoke request, no lease file and no binding on Home's side"
+      : "a token GitHub did not confirm over fails the step, naming it and its time";
+    test(end, async () => {
+      const fake = fakeGitHub();
+      try {
+        const seeded = await seedHome(fake);
+        await refreshLeases({ ...seeded, harnesses: [{ id: HARNESS_ID, dir: seeded.harnessDir }] });
+        const { home } = interrupting(seeded, {
+          match: REVOKE,
+          ...(confirmed ? {} : { answer: () => new Response(null, { status: 502 }) }),
+        });
+        const steps = retireSteps({
+          harnessDir: home.harnessDir,
+          harnessId: HARNESS_ID,
+          hangarRoot: home.hangarRoot,
+          receipt: retireReceipt(),
+          stop: false,
+          now: () => NOW,
+          probe: fakeProbe(),
+          holder: { pid: 1, host: "h" },
+          revokers: retireRevokers(AREA_RUNTIMES),
+          github: { secrets: home.secrets, ports: home.ports },
+        });
+        const lease = join(home.harnessDir, leasePathOf("app"));
+        expect(existsSync(lease)).toBe(true);
+        const answer = await steps.revokeConnections();
+        const revokes = fake.requests().filter((r) => r === "DELETE /installation/token");
+        expect(existsSync(lease)).toBe(false);
+        const left = readHomeInstallationBindings(home.hangarRoot);
+        if (left.state === "unreadable") throw new Error(left.reason);
+        expect(left.state === "present" ? left.bindings[HARNESS_ID] : undefined).toBeUndefined();
+        if (confirmed) {
+          expect(answer).toMatchObject({ ok: true });
+          expect(revokes).toHaveLength(1);
+          expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+        } else {
+          expect(answer).toMatchObject({ ok: false });
+          expect(JSON.stringify(answer)).toContain(
+            `It is valid until ${timeOf(fake.issuedTokens()[0])}.`,
+          );
+        }
+      } finally {
+        await fake.stop();
+        removeRoots();
+      }
+    }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+  }
 });

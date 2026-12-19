@@ -69,15 +69,18 @@ export async function configuredOf(
   return { pem: await has("pem"), webhook: await has("webhook"), client: await has("client") };
 }
 
-/** Delete an app's three secrets; answers how many were there. */
-export async function deleteAppSecrets(secrets: Secrets, appId: number): Promise<number> {
-  let gone = 0;
+/** Delete an app's three secrets; answers the ones the store would not delete. */
+export async function deleteAppSecrets(
+  secrets: Secrets,
+  appId: number,
+): Promise<readonly AppSecretKind[]> {
+  const left: AppSecretKind[] = [];
   for (const kind of ["pem", "webhook", "client"] as const) {
     try {
-      if (await secrets.delete(appSecretName(appId, kind))) gone += 1;
+      await secrets.delete(appSecretName(appId, kind));
     } catch {
-      // A store that cannot delete keeps it; the count says so.
+      left.push(kind);
     }
   }
-  return gone;
+  return left;
 }

@@ -7,9 +7,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
+  type ConnectionBinding,
   type ConnectionLine,
   appendConnection,
   connectionSubjectDigest,
+  readConnectionBindings,
   writeConnectionBindings,
   writeHomeInstallationBinding,
   writeSubjects,
@@ -40,7 +42,6 @@ export type TestHome = {
   readonly harnessDir: string;
   readonly secrets: Secrets;
   readonly ports: GithubPorts & {
-    readonly server: GithubServer;
     readonly serverFor: (host: string) => GithubServer;
   };
   readonly app: { readonly con: string; readonly appId: number; readonly webhookSecret: string };
@@ -68,6 +69,65 @@ async function line(
   };
 }
 
+/** What a fetch to the fake may be made to do, for one kind of request. */
+export type Interrupt = {
+  readonly match: (method: string, path: string) => boolean;
+  /** Answer this instead of asking the fake. */
+  readonly answer?: () => Response;
+  /** Run this once the fake has answered, before the caller sees the answer. */
+  readonly after?: () => Promise<void>;
+};
+
+/** The seeded Home with one kind of request interrupted, until `stop` is called. */
+export function interrupting(home: TestHome, what: Interrupt) {
+  let on = true;
+  const ports = {
+    ...home.ports,
+    fetch: async (input: string, init: RequestInit): Promise<Response> => {
+      const hit = on && what.match(init.method ?? "GET", new URL(input).pathname);
+      if (hit && what.answer !== undefined) return what.answer();
+      const answered = await fetch(input, init);
+      if (hit && what.after !== undefined) await what.after();
+      return answered;
+    },
+  };
+  return {
+    home: { ...home, ports } as TestHome,
+    stop: () => {
+      on = false;
+    },
+  };
+}
+
+/** When a token the fake issued runs out, as GitHub writes it. */
+export const timeOf = (issued: { readonly expiresAt: number } | undefined): string =>
+  new Date(issued?.expiresAt ?? Number.NaN).toISOString();
+
+export const REVOKE = (method: string, path: string): boolean =>
+  method === "DELETE" && path === "/installation/token";
+export const MINT = (method: string, path: string): boolean =>
+  method === "POST" && path.endsWith("/access_tokens");
+
+/** The seeded binding, recorded again on both sides at `scope`, as a person's bind does. */
+export async function rebindAt(home: TestHome, scope: "read" | "propose"): Promise<void> {
+  const read = readConnectionBindings(home.harnessDir);
+  if (read.state !== "present") throw new Error("no bindings");
+  const { con, id, fullName } = home.repo;
+  await writeHomeInstallationBinding(home.hangarRoot, {
+    harness: HARNESS_ID,
+    name: "app",
+    binding: { connection: con, repoId: id, repo: fullName, scope },
+  });
+  await writeConnectionBindings(
+    home.harnessDir,
+    {
+      set: "app",
+      binding: { ...(read.file.bindings["app"] as ConnectionBinding), scope },
+    },
+    { expectedRev: read.file.rev },
+  );
+}
+
 /** Seed the Home: `access` is the app's preset, `scope` the binding's. */
 export async function seedHome(
   fake: FakeGitHub,
@@ -75,17 +135,23 @@ export async function seedHome(
     readonly access?: "read" | "propose";
     readonly scope?: "read" | "propose";
     readonly now?: () => number;
+    /** A Home and a harness it lists already; a fresh pair by default. */
+    readonly at?: {
+      readonly hangarRoot: string;
+      readonly harnessDir: string;
+      readonly harness: string;
+    };
     /** More repositories the installation covers, each with its own connection, unbound. */
     readonly extraRepos?: readonly string[];
   } = {},
 ): Promise<TestHome> {
-  const hangarRoot = tempRoot("github-home-");
-  const harnessDir = tempRoot("github-harness-");
+  const hangarRoot = opts.at?.hangarRoot ?? tempRoot("github-home-");
+  const harnessDir = opts.at?.harnessDir ?? tempRoot("github-harness-");
+  const harness = opts.at?.harness ?? HARNESS_ID;
   const secrets = await createHomeSecrets(hangarRoot);
   const server = { web: fake.url, api: fake.url };
   const ports = {
     allowLoopback: true,
-    server,
     // Every host is the fake: a test never reaches a real GitHub.
     serverFor: () => server,
     ...(opts.now !== undefined ? { now: opts.now } : {}),
@@ -194,7 +260,7 @@ export async function seedHome(
   }
   // What a person's bind records on Home's side.
   await writeHomeInstallationBinding(hangarRoot, {
-    harness: HARNESS_ID,
+    harness,
     name: "app",
     binding: { connection: repoCon, repoId, repo: fullName, scope: opts.scope ?? "propose" },
   });

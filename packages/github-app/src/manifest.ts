@@ -45,9 +45,27 @@ export function apiBaseOf(host: string): string {
   return githubApiBaseOf(host);
 }
 
+/**
+ * What a hosted repository's connection is found by: `owner/name` on github.com, and its
+ * server's origin before it anywhere else, so one name on two servers is two repositories.
+ */
+export function repositorySubject(repo: string, api?: string): string {
+  const github = new URL(githubApiBaseOf("github.com")).origin;
+  const origin = api === undefined ? github : new URL(api).origin;
+  return origin === github ? repo : `${origin}/${repo}`;
+}
+
 /** The web and API bases of `host`. */
 export function serverOf(host: string): GithubServer {
   return { web: `https://${host}`, api: apiBaseOf(host) };
+}
+
+/** The server a Home's ports name for `host`; GitHub's own or an Enterprise Server's by default. */
+export function serverFor(
+  home: { readonly ports: { readonly serverFor?: (host: string) => GithubServer } },
+  host: string,
+): GithubServer {
+  return home.ports.serverFor?.(host) ?? serverOf(host);
 }
 
 /** Where the manifest form posts: the account's or the organization's new-app page. */

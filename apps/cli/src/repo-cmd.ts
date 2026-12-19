@@ -23,18 +23,20 @@ import {
   type ErrorCode,
   REPO_SLUG_RE,
 } from "@crewhaus/control-contract";
-import { foldConnections, readSubjects } from "@crewhaus/control-records";
+import { foldConnections, readHarnessIdentity, readSubjects } from "@crewhaus/control-records";
 import {
   type ConnectionHome,
   type ControlService,
+  type GithubAccessPorts,
   type ProjectPlan,
   ensureHarnessIdentity,
   projectCommands,
+  unfinishedLines,
 } from "@crewhaus/control-service";
-import { releaseLease } from "@crewhaus/github-app";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { terminalSafe } from "@crewhaus/run-inspect";
+import { type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
 import { syncBinding } from "@crewhaus/tool-project/repo-discovery";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
@@ -73,6 +75,10 @@ export type RepoDeps = {
   readonly cwd?: string;
   readonly control?: () => ControlService;
   readonly now?: () => number;
+  /** This computer's keychain; absent, Home's 0600 secret files are used. */
+  readonly keychain?: KeychainPort;
+  /** How GitHub is reached; injected in tests, which point it at a fake. */
+  readonly github?: GithubAccessPorts["ports"];
 };
 
 export type RepoOutput = { readonly lines: readonly string[]; readonly exitCode: number };
@@ -260,6 +266,8 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
   const home = homeOf(env, deps.cwd ?? process.cwd(), deps.now);
   const control = (): ControlService => deps.control?.() ?? directControl(opts);
   const caller = { by: "", managesRegistry: true };
+  // A change to a binding may end a token Home issued; its store is opened only then.
+  const github = githubAccess(home.hangarRoot, deps.keychain, deps.github);
 
   if (verb === "list") return connectionLines(home, json);
   if (verb === "show") {
@@ -305,12 +313,22 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
       plan = await projectCommands().add(home, caller, body as never);
     } else {
       target = `home/connection/${arg}`;
-      plan = projectCommands().remove(home, caller, arg);
+      plan = projectCommands({ github }).remove(home, caller, arg);
     }
   } else {
     const harness = resolveHarness(args.values.get("harness")?.[0], opts);
     const dir = harness.dir;
-    const id = harnessIdOf(dir, opts) ?? ensureIdentity(dir);
+    const id = harnessIdOf(dir, opts) ?? (copied(dir) ? undefined : ensureIdentity(dir));
+    if (id === undefined) {
+      // A copy of a listed harness carries that harness's id, whose bindings are not its own.
+      return {
+        lines: [
+          `${label}: this folder is a copy of a harness Home lists elsewhere, and has no id of its own yet`,
+          `  try: crewhaus harness add ${terminalSafe(dir)}`,
+        ],
+        exitCode: EXIT_FOR_ERROR.precondition_failed,
+      };
+    }
     const head = {
       harnessDir: dir,
       harness: id,
@@ -335,11 +353,9 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
         scope: scope as ConnectionScope,
         ...(base !== undefined ? { base } : {}),
       };
-      plan = projectCommands().bind(home, head, caller, body as never);
+      plan = projectCommands({ github }).bind(home, head, caller, body as never);
     } else if (verb === "unbind") {
-      plan = projectCommands({
-        releaseLease: (h, n) => releaseLease(h.harnessDir, n, {}),
-      }).unbind(head, name, home.hangarRoot);
+      plan = projectCommands({ github }).unbind(home, head, name);
     } else {
       const harnessEnv = loadEnvChain(dir).vars;
       plan = projectCommands({
@@ -403,7 +419,34 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
     grant: `${terminalSafe(args.positional[1] ?? "")} may bind ${terminalSafe(args.positional[0] ?? "")}`,
     ungrant: `${terminalSafe(args.positional[1] ?? "")} lost its use-grant on ${terminalSafe(args.positional[0] ?? "")}`,
   };
-  return { lines: [done[verb], `  receipt ${receipt.id}`], exitCode: 0 };
+  return {
+    lines: [
+      done[verb],
+      ...unfinishedLines(receipt.effects).map((line) => `  ${terminalSafe(line)}`),
+      `  receipt ${receipt.id}`,
+    ],
+    exitCode: 0,
+  };
+}
+
+/** Home's secret store and GitHub, for a command that ends a token Home issued. */
+export function githubAccess(
+  hangarRoot: string,
+  keychain?: KeychainPort,
+  ports: GithubAccessPorts["ports"] = {},
+): GithubAccessPorts {
+  return {
+    secrets: () => createHomeSecrets(hangarRoot, keychain !== undefined ? { keychain } : {}),
+    ports,
+  };
+}
+
+/**
+ * Whether a folder {@link harnessIdOf} gives no id still carries one: that id is the
+ * harness's Home lists at another folder.
+ */
+function copied(harnessDir: string): boolean {
+  return readHarnessIdentity(harnessDir).state === "present";
 }
 
 function ensureIdentity(harnessDir: string): string {

@@ -1,13 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { MACHINES, mintId } from "@crewhaus/control-contract";
+import { CONNECTION_KINDS, MACHINES, mintId } from "@crewhaus/control-contract";
 import { isCredentialKey } from "@crewhaus/spec-patch";
 import {
   CONNECTION_BINDING_RE,
   type ConnectionBinding,
   type ConnectionLine,
   appendConnection,
+  changeConnections,
   connectionBindingsFileOf,
   connectionLineFrom,
   connectionStanding,
@@ -16,9 +17,11 @@ import {
   holdsConnectionGrant,
   readConnectionBindings,
   readConnectionGrants,
+  readHomeInstallationBindings,
   readSubjects,
   writeConnectionBindings,
   writeConnectionGrants,
+  writeHomeInstallationBinding,
   writeSubjects,
 } from "./connections";
 import { removeTempDirs, tempDir } from "./test-helpers";
@@ -305,6 +308,62 @@ describe("connection kinds", () => {
     });
   });
 
+  test("each kind moves only between its own states, though the machine has the move for another", async () => {
+    const root = tempDir();
+    const app = mintId("con");
+    const installation = mintId("con");
+    const own = {
+      repository: { id: mintId("con"), kind: "repository", state: "pending" },
+      "github-app": {
+        id: app,
+        kind: "github-app",
+        state: "creating",
+        access: "read",
+        issuesWrite: false,
+        webhooks: false,
+      },
+      "github-installation": {
+        id: installation,
+        kind: "github-installation",
+        state: "pending",
+        app,
+        selection: "all",
+        permissions: {},
+        installationId: 7,
+      },
+    } as const;
+    for (const first of Object.values(own)) {
+      expect(await appendConnection(root, await line(root, first))).toEqual({ ok: true });
+    }
+    const connected = { event: "state", state: "connected" } as const;
+    for (const first of Object.values(own)) {
+      const moved = { ...first, ...connected, ...(first.id === app ? { appId: 42 } : {}) };
+      expect(await appendConnection(root, await line(root, moved))).toEqual({ ok: true });
+    }
+    const kindOf = { ...own, "github-app": { ...own["github-app"], appId: 42 } };
+    for (const [kind, state] of [
+      ["repository", "suspended"],
+      ["repository", "needs-permissions"],
+      ["github-app", "unreachable"],
+      ["github-app", "suspended"],
+      ["github-installation", "unreachable"],
+    ] as const) {
+      // The machine alone has this move: another kind makes it.
+      expect(MACHINES.connection.transitions.connected as readonly string[]).toContain(state);
+      const answer = await appendConnection(
+        root,
+        await line(root, { ...kindOf[kind], event: "state", state }),
+      );
+      expect(answer).toMatchObject({ ok: false, code: "conflict" });
+    }
+    const fold = foldConnections(root, { kinds: CONNECTION_KINDS });
+    expect(fold.ok && fold.connections.map((c) => c.state)).toEqual([
+      "connected",
+      "connected",
+      "connected",
+    ]);
+  });
+
   test("a created app names its number, and an installation its app", async () => {
     const root = tempDir();
     const appId = mintId("con");
@@ -472,5 +531,50 @@ describe("use-grants", () => {
     const write = await writeConnectionGrants(root, { con, member, granted: true }, 0);
     expect(write.ok).toBe(false);
     expect(readFileSync(file, "utf8")).toBe("{broken");
+  });
+});
+
+describe("several changes in one step", () => {
+  test("each line sees the one before it, and the names are written once, first", async () => {
+    const root = tempDir();
+    const ids = [mintId("con"), mintId("con"), mintId("con")];
+    const lines = await Promise.all(ids.map((id) => line(root, { id })));
+    const done = await changeConnections(root, (held) => {
+      const answers = lines.map((l) => {
+        held.name(l.id, { label: SLUG, repo: SLUG });
+        return held.append(l).ok && held.append({ ...l, event: "state", state: "connected" }).ok;
+      });
+      const twice = held.append(lines[0] as ConnectionLine);
+      return { answers, twice: twice.ok, states: ids.map((id) => held.records.get(id)?.state) };
+    });
+    expect(done).toEqual({
+      ok: true,
+      value: {
+        answers: [true, true, true],
+        twice: false,
+        states: ["connected", "connected", "connected"],
+      },
+    });
+    expect(readSubjects(root)).toMatchObject({ state: "present", rev: 1 });
+    const fold = foldConnections(root);
+    expect(fold.ok && fold.connections.map((c) => c.id).toSorted()).toEqual(ids.toSorted());
+  });
+
+  test("Home's record of a binding is put back, byte for byte, when the step beside it fails", async () => {
+    const root = tempDir();
+    const at = { harness: "hrn_0123456789abcdef", name: "app" };
+    const bound = { connection: mintId("con"), repoId: 7, repo: SLUG, scope: "read" } as const;
+    const fails = async () => ({ ok: false as const });
+    const first = await writeHomeInstallationBinding(root, { ...at, binding: bound }, fails);
+    expect(first).toMatchObject({ ok: false, code: "undone" });
+    expect(readHomeInstallationBindings(root).state).toBe("absent");
+    expect((await writeHomeInstallationBinding(root, { ...at, binding: bound })).ok).toBe(true);
+    const file = join(root, "connections", "installation-bindings.json");
+    const before = readFileSync(file, "utf8");
+    for (const binding of [null, { ...bound, scope: "propose" as const }]) {
+      const undone = await writeHomeInstallationBinding(root, { ...at, binding }, fails);
+      expect(undone).toMatchObject({ ok: false, code: "undone" });
+      expect(readFileSync(file, "utf8")).toBe(before);
+    }
   });
 });

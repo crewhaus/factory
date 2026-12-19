@@ -28,6 +28,7 @@ import type {
 } from "@crewhaus/control-contract/delegation";
 import { type ApproverRead, type LeaseProbe, holderProvablyDead } from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
+import type { GithubAccessPorts } from "./areas/lease-effects";
 import type { Outcome } from "./refusal";
 
 /**
@@ -139,6 +140,8 @@ export type RetireRevokerContext = {
   readonly now: number;
   /** The retire's receipt, which a revoker's own records name. */
   readonly cmd?: string;
+  /** GitHub and Home's secret store, for the tokens Home issued to the harness. */
+  readonly github?: GithubAccessPorts;
 };
 
 /** One thing a revoker will end, as a retire's plan lists it. */
