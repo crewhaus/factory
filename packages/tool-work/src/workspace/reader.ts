@@ -224,6 +224,8 @@ export function cloneReader(
     readonly tokenEnv?: string;
     /** Other credential variables (a connection's): never in a child's environment either. */
     readonly credentialEnvs?: readonly string[];
+    /** Ends every git call this reader makes. */
+    readonly signal?: AbortSignal;
   } = {},
 ): CloneReader {
   const repoDir = join(harnessDir, bindingDirOf(binding), "repo");
@@ -237,6 +239,7 @@ export function cloneReader(
     ...(opts.tokenEnv !== undefined ? { tokenEnv: opts.tokenEnv } : {}),
     ...(drop.length > 0 ? { credentialEnvs: drop.sort() } : {}),
   };
+  const until = opts.signal !== undefined ? { signal: opts.signal } : {};
   const commitOk = (sha: string): boolean => SHA_RE.test(sha);
   let checked: { readonly problem: string | undefined } | undefined;
   const problem = (): string | undefined => {
@@ -250,6 +253,7 @@ export function cloneReader(
       if (!commitOk(sha)) return bad("a tree is read at a full commit SHA");
       const done = await git(ctx, {
         repoDir,
+        ...until,
         args: ["ls-tree", "-r", "-l", "-z", "--full-tree", sha],
         maxOutputChars: TREE_MAX_CHARS,
       });
@@ -267,6 +271,7 @@ export function cloneReader(
       }
       const listed = await git(ctx, {
         repoDir,
+        ...until,
         args: ["ls-tree", "-l", "-z", "--full-tree", sha, "--", path],
       });
       const entry =
@@ -284,6 +289,7 @@ export function cloneReader(
       }
       const done = await git(ctx, {
         repoDir,
+        ...until,
         args: ["cat-file", "blob", entry.sha],
         maxOutputChars: maxBytes + 1,
       });
@@ -300,6 +306,7 @@ export function cloneReader(
       const count = Math.max(1, Math.min(Math.trunc(n), 1000));
       const done = await git(ctx, {
         repoDir,
+        ...until,
         args: [
           "log",
           "--no-notes",
