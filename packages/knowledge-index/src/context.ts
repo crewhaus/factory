@@ -40,6 +40,8 @@ export type CoverageNote = {
 /** A Thredz workspace, read through a client the caller supplies. */
 export type ThredzSource = {
   readonly state: "live" | "cached";
+  /** What the rows were read at, in the caller's words: another mark means other rows. */
+  readonly mark?: string;
   list(): Promise<{
     readonly wiki?: readonly ThredzRow[];
     readonly records?: readonly ThredzRow[];
@@ -68,6 +70,8 @@ export type HarnessReadOptions = {
   /** Where customers' stores are kept, when the deployment moved them. Default `.crewhaus/tenants`. */
   readonly tenantsRoot?: string;
   readonly thredz?: ThredzSource;
+  /** Home's root, for a search provider whose rows Home folds under it. Never opened here. */
+  readonly hangarRoot?: string;
   /** How long a session log is kept, in days. Default: the harness's own policy, else 30. */
   readonly sessionMaxAgeDays?: number;
 };
@@ -85,6 +89,7 @@ export class HarnessRead {
   readonly now: () => Date;
   readonly tenantsRoot: string;
   readonly thredz: ThredzSource | undefined;
+  readonly hangarRoot: string | undefined;
   readonly sessionMaxAgeDays: number;
   private readonly noted: Map<string, CoverageNote>;
 
@@ -94,6 +99,7 @@ export class HarnessRead {
     this.now = opts.now ?? (() => new Date());
     this.tenantsRoot = opts.tenantsRoot ?? join(".crewhaus", "tenants");
     this.thredz = opts.thredz;
+    this.hangarRoot = opts.hangarRoot;
     this.noted = new Map();
     this.name = opts.harnessName ?? harnessSpecName(opts.harnessDir) ?? "harness";
     this.sessionMaxAgeDays = opts.sessionMaxAgeDays ?? this.policyDays();

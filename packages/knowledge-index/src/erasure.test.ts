@@ -1104,7 +1104,10 @@ describe("the rest of the door", () => {
     });
     expect(list.items.some((item) => item.category === "person")).toBe(false);
     expect(
-      await readItem({ harnessDir: s.dir, hrn: HRN, now }, `facts~bot~-~${s.second}`),
+      await readItem(
+        { harnessDir: s.dir, hrn: HRN, now, canReadContent: true },
+        `facts~bot~-~${s.second}`,
+      ),
     ).toBeUndefined();
   });
 });

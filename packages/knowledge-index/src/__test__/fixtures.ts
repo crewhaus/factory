@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { createContinuityStore, moveToTrash } from "@crewhaus/continuity-store";
 import { mintId } from "@crewhaus/control-contract";
 import type { KnowledgeItem } from "@crewhaus/control-contract/knowledge";
+import { appendTouchedRow } from "@crewhaus/control-records";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import { createWikiStore } from "@crewhaus/wiki-store";
@@ -80,6 +81,21 @@ export function session(dir: string, id: string, at = new Date("2026-10-20T00:00
   for (const suffix of ["jsonl", "json"]) {
     utimesSync(join(dir, ".crewhaus", "sessions", `${id}.${suffix}`), at, at);
   }
+}
+
+/** Record that a conversation used a person's profile. */
+export async function touchedSession(dir: string, id: string): Promise<void> {
+  const ok = await appendTouchedRow(dir, {
+    at: NOW.toISOString(),
+    session: id,
+    grant: mintId("pgr"),
+    rev: 1,
+    slot: "person",
+    purpose: "support",
+    domains: ["work"],
+    claims: 1,
+  });
+  if (!ok) throw new Error("no touched row was written");
 }
 
 export const GRADERS = `combine: all

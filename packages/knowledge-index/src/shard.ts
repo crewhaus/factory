@@ -34,9 +34,16 @@ import { type InvertedIndex, buildIndex, isInvertedIndex } from "@crewhaus/tool-
 import { changedAdapters, foldItems, sourceMarks } from "./adapters";
 import { type CoverageNote, HarnessRead, type HarnessReadOptions } from "./context";
 import type { FoldedItem } from "./model";
-import { type IndexedDoc, type SearchDoc, indexedRow, rowsOf, searchProviders } from "./providers";
+import {
+  type IndexedDoc,
+  type SearchDoc,
+  indexedRow,
+  providerMarks,
+  rowsOf,
+  searchProviders,
+} from "./providers";
 import { masked } from "./text";
-import { foldUsage } from "./usage";
+import { type StoredUse, foldUsage } from "./usage";
 
 /** The projection's name under `cache/index/`, beside its nudge markers. */
 export const KNOWLEDGE_PROJECTION = "knowledge";
@@ -52,13 +59,6 @@ const META_MAX_BYTES = 8 * 1024 * 1024;
 
 /** An item as the index stores it: freshness is the reader's, usage is `usage.json`'s. */
 export type StoredItem = Omit<KnowledgeItem, "freshness" | "usage">;
-
-/** How often an item was used, and by how many runs that saw an older version. */
-export type StoredUse = {
-  readonly runs: number;
-  readonly lastUsedAt?: string;
-  readonly older?: number;
-};
 
 /** One row of `items.jsonl`. */
 export type ItemRow = {
@@ -86,6 +86,8 @@ export type ShardMeta = {
   readonly asOf: string;
   /** `adapter → path → size:mtime` of what the index was built from. */
   readonly marks: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** The same for the search providers whose rows are in it, by kind. */
+  readonly providers?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly items: number;
   readonly docs: number;
   /** Past the cap: the index does not list everything. */
@@ -196,6 +198,7 @@ export type ShardContent = {
   readonly docs: readonly IndexedDoc[];
   readonly usage: ShardUsage;
   readonly marks: ShardMeta["marks"];
+  readonly providers: NonNullable<ShardMeta["providers"]>;
   readonly notes: readonly CoverageNote[];
   readonly truncated: boolean;
   readonly thredz: ShardMeta["thredz"];
@@ -209,6 +212,7 @@ export async function shardContent(
   // The marks first: a store that changes while it is folded is noticed at the next read.
   const read = new HarnessRead(opts);
   const marks = sourceMarks(read);
+  const providers = providerMarks(read);
   const fold = await foldItems(read);
   const truncated = fold.items.length > cap;
   const items = fold.items.slice(0, cap);
@@ -216,13 +220,8 @@ export async function shardContent(
   const used: Record<string, StoredUse> = {};
   for (const folded of items) {
     if (folded.item.category === "person") continue;
-    const { runs, lastUsedAt, olderRuns } = await usage.usageOf(folded);
-    if (runs === 0) continue;
-    used[folded.item.id] = {
-      runs,
-      ...(lastUsedAt !== undefined ? { lastUsedAt } : {}),
-      ...(olderRuns.length > 0 ? { older: olderRuns.length } : {}),
-    };
+    const use = await usage.storedUseOf(folded);
+    if (use !== undefined) used[folded.item.id] = use;
   }
   const docs: IndexedDoc[] = items.flatMap((folded) => {
     const doc = itemDoc(folded, read.hrn);
@@ -238,6 +237,7 @@ export async function shardContent(
     docs,
     usage: { v: 1, recorded: usage.recorded, items: used },
     marks,
+    providers,
     notes: read.notes(),
     truncated,
     thredz: opts.thredz?.state ?? "off",
@@ -297,6 +297,7 @@ export async function buildShard(
     name: read.name,
     asOf: read.now().toISOString(),
     marks: content.marks,
+    providers: content.providers,
     items: content.rows.length,
     docs: content.docs.length,
     truncated: content.truncated,
@@ -521,5 +522,20 @@ export class Shard {
   /** The adapters whose stores changed since it was built: a few `stat`s, no file opened. */
   changed(read: HarnessRead): ReadonlySet<string> {
     return changedAdapters(this.meta.marks, read);
+  }
+
+  /**
+   * The search providers whose sources changed since it was built, by kind. Kept apart from
+   * {@link changed}: a run that starts makes a search row old, and nothing the harness knows.
+   * An index that does not say what its providers read counts each of them as changed.
+   */
+  changedProviders(read: HarnessRead): ReadonlySet<string> {
+    const before = this.meta.providers ?? {};
+    const now = Object.entries(providerMarks(read));
+    return new Set(
+      now
+        .filter(([kind, marks]) => JSON.stringify(before[kind]) !== JSON.stringify(marks))
+        .map(([kind]) => kind),
+    );
   }
 }

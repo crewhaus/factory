@@ -6,6 +6,7 @@
  */
 import { SESSION_ID_RE } from "@crewhaus/control-contract";
 import type { SearchHit, SearchKind } from "@crewhaus/control-contract/search";
+import { controlPaths } from "@crewhaus/control-records";
 import { parseGradersConfig } from "@crewhaus/eval-grader";
 import {
   contentOf,
@@ -46,6 +47,11 @@ export type SearchProvider = {
    * and gives no `contentTitle` or `body`.
    */
   list(read: HarnessRead, ctx: { readonly canReadContent: boolean }): Promise<readonly SearchRow[]>;
+  /**
+   * `path → size:mtime` of what the rows were made from, as an adapter answers it: a few
+   * `stat`s, no file opened. Absent for rows that are made from no file.
+   */
+  marks?(read: HarnessRead): Readonly<Record<string, string>>;
 };
 
 /** A row as a search index holds it: masked, with its names apart from its content. */
@@ -100,6 +106,10 @@ export function indexedRow(row: SearchRow): IndexedDoc {
   };
 }
 
+/** The marks of these paths under the harness. */
+const marksOf = (read: HarnessRead, rels: readonly string[]): Readonly<Record<string, string>> =>
+  Object.fromEntries(rels.map((rel) => [rel, read.sourceMark(rel)]));
+
 const harnesses: SearchProvider = {
   kind: "harness",
   async list(read) {
@@ -114,11 +124,15 @@ const harnesses: SearchProvider = {
   },
 };
 
+const SESSIONS_REL = relOf(".crewhaus", "sessions");
+
 /** Session names by a raw listing: the session store's own `list()` evicts, and a read never does. */
 const sessions: SearchProvider = {
   kind: "session",
+  // A session's metadata is replaced by a rename into the directory, so its time says it all.
+  marks: (read) => marksOf(read, [SESSIONS_REL]),
   async list(read) {
-    const dir = relOf(".crewhaus", "sessions");
+    const dir = SESSIONS_REL;
     const out: SearchRow[] = [];
     for (const name of read.names(dir, "files", "sessions")) {
       const id = name.endsWith(".json") ? name.slice(0, -".json".length) : "";
@@ -142,6 +156,11 @@ const sessions: SearchProvider = {
 
 const work: SearchProvider = {
   kind: "work",
+  marks(read) {
+    const log = relOf(controlPaths(read.dir).controlDir, "work");
+    const segments = read.names(log, "files", "work").filter((name) => name.endsWith(".jsonl"));
+    return marksOf(read, [log, ...segments.map((name) => relOf(log, name))]);
+  },
   async list(read, ctx) {
     const fold = foldWork(read.dir);
     if (!fold.ok) {
@@ -193,6 +212,7 @@ function gradersOf(read: HarnessRead) {
 
 const criteria: SearchProvider = {
   kind: "criterion",
+  marks: (read) => marksOf(read, [GRADERS_REL]),
   async list(read) {
     return (gradersOf(read)?.criteria ?? []).map((criterion) => ({
       kind: "criterion" as const,
@@ -216,6 +236,7 @@ const criteria: SearchProvider = {
 
 const graders: SearchProvider = {
   kind: "grader",
+  marks: (read) => marksOf(read, [GRADERS_REL]),
   async list(read) {
     return (gradersOf(read)?.graders ?? []).map((grader) => ({
       kind: "grader" as const,
@@ -249,6 +270,21 @@ export function _resetSearchProvidersForTest(): void {
 /** Every registered provider, by kind. */
 export function searchProviders(): readonly SearchProvider[] {
   return [...registry.values()].sort((a, b) => (a.kind < b.kind ? -1 : 1));
+}
+
+/** The marks of every provider that has some, by kind. */
+export function providerMarks(
+  read: HarnessRead,
+): Readonly<Record<string, Readonly<Record<string, string>>>> {
+  const out: Record<string, Readonly<Record<string, string>>> = {};
+  for (const provider of searchProviders()) {
+    const marks = provider.marks?.(read);
+    if (marks === undefined) continue;
+    out[provider.kind] = Object.fromEntries(
+      Object.entries(marks).sort(([a], [b]) => (a < b ? -1 : 1)),
+    );
+  }
+  return out;
 }
 
 /** The kinds whose rows are names only: what a harness without a shard is searched by. */

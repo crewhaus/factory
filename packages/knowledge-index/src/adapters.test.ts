@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, renameSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { isKnowledgeStore, parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
+import { ensureDigestKey } from "@crewhaus/control-records";
 import { isMemoryEntryId } from "@crewhaus/memory-store";
 import {
   GONE_SESS,
@@ -18,6 +19,7 @@ import {
   seedTenant,
   state,
   tempDir,
+  touchedSession,
   wiki,
   write,
   writeJson,
@@ -31,12 +33,16 @@ import {
   sourceMarks,
 } from "./adapters";
 import { HarnessRead, type ThredzSource } from "./context";
-import { readHistory, readItem } from "./items";
+import { type ReadItem, readHistory, readItem } from "./items";
+import { whyOf } from "./why";
 
 afterAll(removeTempDirs);
 
 const readOf = (dir: string, over: Partial<ConstructorParameters<typeof HarnessRead>[0]> = {}) =>
   new HarnessRead({ harnessDir: dir, hrn: HRN, now, ...over });
+
+/** A reader who may read what the harness knows. */
+const reader = (dir: string) => ({ harnessDir: dir, hrn: HRN, now, canReadContent: true });
 
 async function rows(dir: string, adapter: string, names: Readonly<Record<string, string>> = {}) {
   const found = ADAPTERS.find((a) => a.name === adapter);
@@ -67,8 +73,7 @@ describe("one golden per adapter", () => {
   test("facts: what each links to, and when its evidence goes", async () => {
     const dir = tempDir();
     const ids = await seedHarness(dir);
-    const read = async (id: string) =>
-      (await readItem({ harnessDir: dir, hrn: HRN, now }, `facts~bot~-~${id}`))?.item;
+    const read = async (id: string) => (await readItem(reader(dir), `facts~bot~-~${id}`))?.item;
     expect(await read(ids.right)).toMatchObject({
       correctionOf: `facts~bot~-~${ids.wrong}`,
       supersedes: `facts~bot~-~${ids.wrong}`,
@@ -86,7 +91,7 @@ describe("one golden per adapter", () => {
     // Its own time passed: a reader is told so, whatever the files said when folded.
     expect((await read(ids.passing))?.lifecycle).toBe("live");
     const later = await readItem(
-      { harnessDir: dir, hrn: HRN, now: () => new Date(NOW.getTime() + 2000) },
+      { ...reader(dir), now: () => new Date(NOW.getTime() + 2000) },
       `facts~bot~-~${ids.passing}`,
     );
     expect(later?.item.lifecycle).toBe("expired");
@@ -96,8 +101,7 @@ describe("one golden per adapter", () => {
     const dir = tempDir();
     const ids = await seedHarness(dir);
     const evidence = async () =>
-      (await readItem({ harnessDir: dir, hrn: HRN, now }, `facts~bot~-~${ids.refunds}`))?.item
-        .evidence;
+      (await readItem(reader(dir), `facts~bot~-~${ids.refunds}`))?.item.evidence;
     writeJson(dir, join(".crewhaus", "retention.json"), { sessions: { maxAgeDays: 7 } });
     expect(await evidence()).toEqual({ status: "available", evictsAt: "2026-10-27T00:00:00.000Z" });
     writeJson(dir, join(".crewhaus", "retention.json"), { pins: [SESS] });
@@ -111,8 +115,7 @@ describe("one golden per adapter", () => {
       "wiki~bot~-~billing-faq | live | published | spec | operator | document | not-recorded | Billing FAQ",
       "wiki~bot~-~old-news | archived | archived | spec | unknown | unknown | not-recorded | Old news",
     ]);
-    const item = (await readItem({ harnessDir: dir, hrn: HRN, now }, "wiki~bot~-~billing-faq"))
-      ?.item;
+    const item = (await readItem(reader(dir), "wiki~bot~-~billing-faq"))?.item;
     expect(item).toMatchObject({
       version: 2,
       versions: 2,
@@ -456,10 +459,7 @@ describe("history", () => {
   test("a fact's chain, oldest first, with what was said, when it was replaced and when it was archived", async () => {
     const dir = tempDir();
     const ids = await seedHarness(dir);
-    const history = await readHistory(
-      { harnessDir: dir, hrn: HRN, now },
-      `facts~bot~-~${ids.right}`,
-    );
+    const history = await readHistory(reader(dir), `facts~bot~-~${ids.right}`);
     expect(history.map((h) => [h.what, h.id, h.body ?? h.reason ?? ""])).toEqual([
       ["created", `facts~bot~-~${ids.wrong}`, "The office opens at 8"],
       ["superseded", `facts~bot~-~${ids.wrong}`, "checked the door"],
@@ -471,23 +471,155 @@ describe("history", () => {
   test("an article's versions, with their authors", async () => {
     const dir = tempDir();
     await seedHarness(dir);
-    const history = await readHistory({ harnessDir: dir, hrn: HRN, now }, "wiki~bot~-~billing-faq");
+    const history = await readHistory(reader(dir), "wiki~bot~-~billing-faq");
     expect(history.map((h) => [h.version, h.author?.kind, h.body])).toEqual([
       [1, "agent", "Refund windows are thirty days long."],
       [2, "operator", "Refund windows are forty days long."],
     ]);
   });
 
+  test("a reader who may not read content gets none of it", async () => {
+    const dir = tempDir();
+    const ids = await seedHarness(dir);
+    for (const id of [`facts~bot~-~${ids.right}`, "wiki~bot~-~billing-faq"]) {
+      expect((await readHistory(reader(dir), id)).length).toBeGreaterThan(1);
+      expect(await readHistory({ ...reader(dir), canReadContent: false }, id)).toEqual([]);
+    }
+  });
+
+  test("a personal fact has none: not by its own id, its handle or its correction's id", async () => {
+    const dir = tempDir();
+    const planted = marker("chain");
+    const facts = memories(dir);
+    const { id: first } = await facts.remember(`${planted} likes mornings`);
+    const { successor } = await facts.supersede(first, `${planted} likes evenings`, {
+      reason: "asked",
+    });
+    const { id: other } = await facts.remember("The office opens at 9");
+    // The mark is on the correction alone; what it corrected says the same of the same person.
+    await facts.annotate(successor.id, { category: "person" });
+    await ensureDigestKey(dir);
+    const handles = (await foldItems(readOf(dir))).items
+      .filter(({ item }) => item.category === "person")
+      .map(({ item }) => item.id);
+    expect(handles.length).toBe(2);
+    for (const id of [first, successor.id].map((raw) => `facts~bot~-~${raw}`)) {
+      expect(await readHistory(reader(dir), id)).toEqual([]);
+    }
+    for (const id of handles) expect(await readHistory(reader(dir), id)).toEqual([]);
+    expect((await readHistory(reader(dir), `facts~bot~-~${other}`)).length).toBe(1);
+  });
+
+  test("what was written in a conversation that used a person's profile is left out of it", async () => {
+    const dir = tempDir();
+    const planted = marker("profile");
+    const facts = memories(dir);
+    const { id: first } = await facts.remember(`${planted} pays late`, [], {
+      provenance: { sessionId: SESS },
+    });
+    const { successor } = await facts.supersede(first, "Invoices are due in thirty days", {
+      reason: "kept general",
+      author: { kind: "operator", via: "cli" },
+    });
+    const articles = wiki(dir);
+    await articles.write({
+      slug: "terms",
+      title: "Terms",
+      body: `${planted} pays late`,
+      createdBy: { sessionId: SESS },
+    });
+    await articles.write({
+      slug: "terms",
+      title: "Terms",
+      body: "Thirty days.",
+      expectedVersion: 1,
+      author: { kind: "operator", via: "cli" },
+    });
+    const ids = [`facts~bot~-~${successor.id}`, "wiki~bot~-~terms"];
+    for (const id of ids) {
+      expect(JSON.stringify(await readHistory(reader(dir), id))).toContain(planted);
+    }
+    await touchedSession(dir, SESS);
+    for (const id of ids) {
+      const history = await readHistory(reader(dir), id);
+      expect(history.length).toBe(1);
+      expect(JSON.stringify(history)).not.toContain(planted);
+    }
+  });
+
   test("a store that keeps none answers none", async () => {
     const dir = tempDir();
     await seedHarness(dir);
     for (const id of ["goals~bot~-~goal-0001", `sessions~-~-~${SESS}`, "not an id"]) {
-      expect(await readHistory({ harnessDir: dir, hrn: HRN, now }, id)).toEqual([]);
+      expect(await readHistory(reader(dir), id)).toEqual([]);
     }
   });
 });
 
+describe("a row of personal data answers by its handle only", () => {
+  test("its own id is an id nothing here has, and its handle shows no text to anyone", async () => {
+    const dir = tempDir();
+    const planted = marker("person");
+    const { id } = await memories(dir).remember(`${planted} likes calls at noon`, [planted], {
+      provenance: { sessionId: SESS },
+    });
+    const raw = `facts~bot~-~${id}`;
+    expect((await readItem(reader(dir), raw))?.body).toContain(planted);
+    await memories(dir).annotate(id, { category: "person" });
+    await ensureDigestKey(dir);
+    const [row] = (await foldItems(readOf(dir))).items;
+    const handle = row?.item.id ?? "";
+    expect(handle).not.toBe(raw);
+    for (const canReadContent of [true, false]) {
+      const read = { ...reader(dir), canReadContent };
+      expect(await readItem(read, raw)).toBeUndefined();
+      expect(await readItem(read, "facts~bot~-~mem_ffffffffffffffff")).toBeUndefined();
+      const item = await readItem(read, handle);
+      expect(item?.item).toMatchObject({ id: handle, title: "Personal data", tags: [] });
+      expect(item?.item.operations.map((op) => op.op)).toEqual(["erase"]);
+      expect(whyOf(item as ReadItem).why).toBe(
+        "This is personal data, so where it came from isn't shown.",
+      );
+      const text = JSON.stringify(item);
+      for (const said of [planted, id, SESS]) expect(text).not.toContain(said);
+    }
+    expect([...(await currentItems(readOf(dir), [raw, handle])).keys()]).toEqual([handle]);
+  });
+
+  test("without content permission an item has its name and no text, and a fact is not there", async () => {
+    const dir = tempDir();
+    const ids = await seedHarness(dir);
+    const named = { ...reader(dir), canReadContent: false };
+    const article = await readItem(named, "wiki~bot~-~billing-faq");
+    expect(article?.item.title).toBe("Billing FAQ");
+    expect([article?.text, article?.body, article?.item.preview]).toEqual([
+      "",
+      undefined,
+      undefined,
+    ]);
+    expect(JSON.stringify(article)).not.toContain("forty days");
+    expect(await readItem(named, `facts~bot~-~${ids.refunds}`)).toBeUndefined();
+  });
+});
+
 describe("a changed store is noticed by its own adapter alone", () => {
+  test("Thredz by the stamp its rows were read at, and only by a reader that has one", () => {
+    const dir = tempDir();
+    const source = (mark?: string): ThredzSource => ({
+      state: "cached",
+      ...(mark !== undefined ? { mark } : {}),
+      list: async () => ({}),
+    });
+    const before = sourceMarks(readOf(dir, { thredz: source("one") }));
+    const changed = (over: Parameters<typeof readOf>[1]) => [
+      ...changedAdapters(before, readOf(dir, over)),
+    ];
+    expect(changed({ thredz: source("one") })).toEqual([]);
+    expect(changed({ thredz: source("two") })).toEqual(["thredz"]);
+    expect(changed({ thredz: source() })).toEqual([]);
+    expect(changed({})).toEqual([]);
+  });
+
   const edits: readonly (readonly [
     string,
     (dir: string, ids: Awaited<ReturnType<typeof seedHarness>>) => Promise<unknown> | unknown,

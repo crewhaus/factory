@@ -31,6 +31,7 @@ export {
   type ItemFilter,
   type ItemsRead,
   type LookedUp,
+  type ReadItem,
   type ReadItemsOptions,
   idOfRecordRef,
   lookup,
@@ -77,3 +78,4 @@ export {
   foldUsage,
   itemDigest,
 } from "./usage";
+export { type WhyItem, whyOf } from "./why";

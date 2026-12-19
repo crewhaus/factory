@@ -56,6 +56,13 @@ export type ItemUsage = KnowledgeUsage & {
   readonly olderRuns: readonly string[];
 };
 
+/** How often an item was used, and by how many runs that saw an older version. */
+export type StoredUse = {
+  readonly runs: number;
+  readonly lastUsedAt?: string;
+  readonly older?: number;
+};
+
 /** A decision made in a run that used an item. */
 export type RunDecision = {
   readonly decision: string;
@@ -228,6 +235,17 @@ export class UsageFold {
       recorded: true,
       uses,
       olderRuns: [...older].sort(),
+    };
+  }
+
+  /** An item's uses as an index keeps them, or `undefined` for one no run used. */
+  async storedUseOf(folded: Pick<FoldedItem, "item" | "record">): Promise<StoredUse | undefined> {
+    const { runs, lastUsedAt, olderRuns } = await this.usageOf(folded);
+    if (runs === 0) return undefined;
+    return {
+      runs,
+      ...(lastUsedAt !== undefined ? { lastUsedAt } : {}),
+      ...(olderRuns.length > 0 ? { older: olderRuns.length } : {}),
     };
   }
 

@@ -12,7 +12,7 @@ import type { ListTruncated } from "@crewhaus/control-contract";
 import { KNOWLEDGE_LIFECYCLES } from "@crewhaus/control-contract/knowledge";
 import type { SearchHit, SearchPage } from "@crewhaus/control-contract/search";
 import { queryTerms, searchIndex, snippet } from "@crewhaus/tool-state/bm25";
-import { currentItems } from "./adapters";
+import { currentItems, readAgainWith } from "./adapters";
 import { HarnessRead, type HarnessReadOptions, type ThredzSource } from "./context";
 import { truncatedNote } from "./items";
 import {
@@ -362,7 +362,7 @@ async function withFreshness(
   for (const [source, matches] of bySource) {
     if (source.shard === undefined) continue;
     const read = new HarnessRead(readOptions(source.harness, opts));
-    const changed = source.shard.changed(read);
+    const changed = readAgainWith(source.shard.changed(read));
     if (changed.size === 0) continue;
     const affected = matches.filter(
       ({ doc }) =>

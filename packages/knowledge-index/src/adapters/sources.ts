@@ -478,6 +478,7 @@ export const thredzAdapter: KnowledgeAdapter = {
     }
     return out;
   },
-  marks: () => ({}),
+  marks: (read): Readonly<Record<string, string>> =>
+    read.thredz?.mark !== undefined ? { thredz: read.thredz.mark } : {},
   current: (read, ids) => pick(thredzAdapter, read, ids),
 };
