@@ -9,13 +9,15 @@
  * | `SourceGet` | yes | no | internal | one source's stored excerpts, at most 32 KiB |
  * | `ProjectMap` | yes | no | internal | each repository's map: directories, languages, manifests, tests, docs |
  * | `OutcomesRefresh` | no | no | external · network | asks the code host about delivered pull requests, then counts by outcome |
- * | `ProjectReport` | no | no | internal | writes this week's (or last week's) report and returns it |
+ * | `ProjectReport` | no | no | internal | writes this week's (or last week's) report, with the harness's own summary when it gives one, and returns it |
  *
  * Text that came from a project is classified at TrustOrigin `source` inside each read tool,
  * row by row and then side by side, and tagged into the run's lineage when it is kept; the
  * tools opt out of the runtime's own pass (`classifyOutput: false`), so nothing is checked
  * twice. A suspicious excerpt is kept with a warning line. `SourcesRefresh` hands back no
- * text at all. No tool takes a path: sources are named by id.
+ * text at all. A summary the harness writes is its own words: it is classified at `memory`
+ * before it is stored, and again when the report is returned. No tool takes a path: sources
+ * are named by id.
  */
 import { resolve } from "node:path";
 import {
@@ -25,7 +27,8 @@ import {
   classifyBoundary,
 } from "@crewhaus/boundary-classifier";
 import { PROJECT_SOURCE_KINDS, PROJECT_SOURCE_STATES, isId } from "@crewhaus/control-contract";
-import { type RunContext, tagContent } from "@crewhaus/run-context";
+import { appendProjectEvents, readHarnessIdentity } from "@crewhaus/control-records";
+import { type RunContext, budgetPeriodOfRun, tagContent } from "@crewhaus/run-context";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
@@ -33,10 +36,13 @@ import { assertHarnessCwd, syncOutcomes } from "@crewhaus/tool-work/workspace";
 import { z } from "zod";
 import {
   type DiscoverDeps,
+  type ProjectStore,
+  buildReport,
   discoverProject,
   isoWeekOf,
   projectStore,
-  renderReport,
+  reportSectionText,
+  reportText,
 } from "./repo-discovery/index";
 
 export class ProjectToolError extends Error {
@@ -78,20 +84,22 @@ type Row = {
 };
 
 /**
- * Classify each row at `source`, then the kept rows side by side. A row that comes back
- * malicious is the redaction notice; a side-by-side verdict redacts every row. Kept text is
- * tagged at `source`. The answer also says which rows warned.
+ * Classify each row at `origin` (`source` unless the caller says), then the kept rows side by
+ * side. A row that comes back malicious is the redaction notice; a side-by-side verdict
+ * redacts every row. Kept text is tagged at the same origin. The answer also says which rows
+ * warned.
  */
 async function classifyRows(
   rows: readonly Row[],
   classify: Classify,
   rc: RunContext | undefined,
+  origin: TrustOrigin = ORIGIN,
 ): Promise<{ readonly text: ReadonlyMap<string, string>; readonly warned: ReadonlySet<string> }> {
   const out = new Map<string, string>();
   const warned = new Set<string>();
   const kept: Row[] = [];
   for (const row of rows) {
-    const verdict = await classify(row.text, { origin: ORIGIN });
+    const verdict = await classify(row.text, { origin });
     if (verdict.action === "redact") {
       out.set(row.key, verdict.redacted ?? buildRedactionNotice(verdict.verdict.hits));
     } else {
@@ -101,7 +109,7 @@ async function classifyRows(
   }
   if (kept.length > 1) {
     const together = kept.map((r, i) => (i === 0 ? "" : (r.glue ?? "\n")) + r.text).join("");
-    const joined = await classify(together, { origin: ORIGIN });
+    const joined = await classify(together, { origin });
     if (joined.action === "redact") {
       const notice = joined.redacted ?? buildRedactionNotice(joined.verdict.hits);
       for (const r of kept) out.set(r.key, notice);
@@ -110,9 +118,42 @@ async function classifyRows(
   for (const row of kept) {
     if (out.has(row.key)) continue;
     out.set(row.key, row.text);
-    if (rc !== undefined && row.text !== "") tagContent(rc, row.text, ORIGIN);
+    if (rc !== undefined && row.text !== "") tagContent(rc, row.text, origin);
   }
   return { text: out, warned };
+}
+
+/** The most of its own words a harness adds to one report. */
+const SUMMARY_MAX_CHARS = 2000;
+
+/**
+ * Keep a harness's summary of a week, checked at `memory` before anything is written: its
+ * words, without control characters. Answers what to say when it was not kept.
+ */
+async function keepSummary(
+  store: ProjectStore,
+  week: string,
+  given: string,
+  deps: {
+    readonly classify: Classify;
+    readonly now: () => number;
+    readonly rc: RunContext | undefined;
+  },
+): Promise<string | undefined> {
+  const notKept = (why: string): string => `The summary was not kept: ${why}.`;
+  const text = given
+    .replace(/\r\n?/g, "\n")
+    .replace(/(?!\n)[\p{Cc}\p{Cf}\u2028\u2029]/gu, "")
+    .trim();
+  if (text === "") return notKept("it has no text");
+  const verdict = await deps.classify(text, { origin: "memory" });
+  if (verdict.action === "redact") return notKept("it looked like it may hold instructions");
+  const wrote = store.writeSummary(week, {
+    at: new Date(deps.now()).toISOString(),
+    ...(deps.rc !== undefined ? { run: deps.rc.runId } : {}),
+    text,
+  });
+  return wrote.ok ? undefined : notKept(wrote.reason);
 }
 
 const sourceField = z.string().min(1).max(64).describe("A project source, src_….");
@@ -168,6 +209,21 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
           `${answer.message}${answer.verb !== undefined ? ` A person runs: ${answer.verb}` : ""}`,
         );
       }
+      // A log that cannot be written loses Home's live update, never what was read.
+      await appendProjectEvents(
+        dir,
+        [
+          {
+            type: "project.discovered",
+            counts: {
+              included: answer.included,
+              omitted: answer.omitted,
+              sources: answer.sources,
+            },
+          },
+        ],
+        { now },
+      );
       return JSON.stringify({
         included: answer.included,
         omitted: answer.omitted,
@@ -409,29 +465,66 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
   const projectReport = buildTool({
     name: "ProjectReport",
     description:
-      "Write this week's project report (or last week's) from the project record, the work log and the spend records, and return it: what changed, how delivered pull requests ended, declined proposals, spend, and what waits for a person. Every line names its source.",
+      "Write this week's project report (or last week's) from the project record, the work log and the spend records, and return it: what changed, how delivered pull requests ended, declined proposals, how evaluation runs compare, spend, and what waits for a person. Every line names its source. A summary you give is added last, under \"Written by the harness\", as your words and not as a checked fact.",
     inputSchema: z
-      .object({ week: z.enum(["current", "previous"]).optional().describe("default current") })
+      .object({
+        week: z.enum(["current", "previous"]).optional().describe("default current"),
+        summary: z
+          .string()
+          .min(1)
+          .max(SUMMARY_MAX_CHARS)
+          .optional()
+          .describe(
+            "Your own short summary of the week. It replaces the week's earlier one; without it the earlier one stays.",
+          ),
+      })
       .strict(),
     readOnly: false,
     destructive: false,
     scope: "internal",
-    // It writes only this week's report, at a name the store fixes: no argument picks where.
+    // It writes only this week's report, at names the store fixes: no argument picks where.
     operativeArgs: [],
     classifyOutput: false,
     execute: async (input, ctx) => {
       const dir = dirOf();
       const at = now() - (input.week === "previous" ? 7 * 86_400_000 : 0);
       const week = isoWeekOf(at);
-      const text = renderReport(dir, week, { now });
-      const wrote = projectStore(dir, { now }).writeReport(week, text);
+      const store = projectStore(dir, { now });
+      const rc = runContextOf(ctx);
+      const kept =
+        input.summary === undefined
+          ? undefined
+          : await keepSummary(store, week, input.summary, { classify, now, rc });
+      const period = budgetPeriodOfRun(rc);
+      const identity = readHarnessIdentity(dir);
+      const model = buildReport(dir, week, {
+        now,
+        budget: period === undefined ? { kind: "none" } : { kind: "period", def: period },
+        ...(identity.state === "present" ? { harness: identity.identity.id } : {}),
+      });
+      const wrote = store.writeReport(model, reportText(model));
       if (!wrote.ok) throw new ProjectToolError(`The report could not be written: ${wrote.reason}`);
-      const lines = text.split("\n");
-      const rows = lines
-        .map((t, i) => ({ key: String(i), text: t }))
-        .filter((r) => r.text.trim() !== "");
-      const checked = await classifyRows(rows, classify, runContextOf(ctx));
-      return lines.map((t, i) => checked.text.get(String(i)) ?? t).join("\n");
+      // A log that cannot be written loses Home's live update, never the report.
+      await appendProjectEvents(dir, [{ type: "project.report", week }], { now });
+      const check = async (text: string, origin: TrustOrigin): Promise<string> => {
+        const lines = text.split("\n");
+        const rows = lines
+          .map((t, i) => ({ key: String(i), text: t }))
+          .filter((r) => r.text.trim() !== "");
+        const checked = await classifyRows(rows, classify, rc, origin);
+        return lines.map((t, i) => checked.text.get(String(i)) ?? t).join("\n");
+      };
+      const records = model.sections.filter((section) => section.by === "records");
+      const out = [
+        ...(kept !== undefined ? [`${kept}\n`] : []),
+        await check(reportText({ ...model, sections: records }), ORIGIN),
+      ];
+      for (const section of model.sections) {
+        if (section.by === "harness") {
+          out.push(`${await check(reportSectionText(section), "memory")}\n`);
+        }
+      }
+      return out.join("\n");
     },
   });
 

@@ -8,10 +8,20 @@
  * A binding the build also declares in `repositories:` syncs as the build declares it (its
  * base and host); any other hosted binding syncs against GitHub's own API and git origins,
  * on the base its connection records, or the remote's default branch, read once and
- * recorded. A local folder is read in place and never synced.
+ * recorded. A local folder is read in place and never synced, and only while it is the
+ * folder that was added.
+ *
+ * One deadline covers a whole discovery: every git call, issue read and check is given it and
+ * none can outlast it. What was read by then is recorded; a repository that was not is left
+ * out, and its sync says the check took too long. The harness's usage file, when a person
+ * connected one, is read last, under the same deadline.
  */
 import type { ConnectionBinding } from "@crewhaus/control-records";
-import { readConnectionBindings, writeConnectionBindings } from "@crewhaus/control-records";
+import {
+  readConnectionBindings,
+  readProjectUsage,
+  writeConnectionBindings,
+} from "@crewhaus/control-records";
 import type { CredentialProvider } from "@crewhaus/tool-codehost/credentials";
 import { getIssue } from "@crewhaus/tool-codehost/issues";
 import { parseRepoName, withPullsCall } from "@crewhaus/tool-codehost/pulls";
@@ -36,9 +46,13 @@ import {
   type ProjectMapData,
   collectIssues,
   collectRepository,
+  omission,
 } from "./collect";
-import type { RepositoryCaps } from "./rules";
+import { withinSignal } from "./deadline";
+import { sameFolder } from "./identity";
+import { DISCOVER_DEADLINE_MS, type RepositoryCaps } from "./rules";
 import { type ProjectActor, projectStore } from "./store";
+import { collectUsage } from "./usage";
 
 /**
  * GitHub's own API and git origins: what a binding the build does not declare is reached
@@ -48,6 +62,11 @@ export const GITHUB_SERVER = Object.freeze({
   api: "https://api.github.com",
   git: "https://github.com",
 });
+
+/** Why a check did not finish. Home words it from this exact text. */
+const TOOK_TOO_LONG = "The check took too long";
+/** Why a folder was not read. Home words it from this exact text. */
+const NOT_THE_FOLDER = "The folder is not the one that was added";
 
 /** The longest one issue read may take. */
 const ISSUE_TIMEOUT_MS = 30_000;
@@ -70,6 +89,8 @@ export type DiscoverDeps = HostDeps & {
   readonly classify?: Classify;
   readonly caps?: Partial<RepositoryCaps>;
   readonly now?: () => number;
+  /** The whole discovery's deadline; {@link DISCOVER_DEADLINE_MS} from its start by default. */
+  readonly deadlineSignal?: AbortSignal;
 };
 
 export type DiscoverRefusal = {
@@ -171,7 +192,9 @@ export type SyncResult =
 
 /**
  * Bring one hosted binding's managed clone up to date with its base, and record the result
- * on the binding (`syncedAt`, `headSha`, `sync`, `why`, and a base learned from the remote).
+ * on the binding (`syncedAt`, `headSha`, `sync`, `why`, the last time a check went well, and
+ * a base learned from the remote). A sync its signal ends is recorded failed, and stays so
+ * whatever the engine answers afterwards.
  */
 export async function syncBinding(
   harnessDir: string,
@@ -209,12 +232,25 @@ export async function syncBinding(
     now,
   });
   const target = syncBindingOf(name, binding, declared, deps);
-  let answer: Awaited<ReturnType<typeof engine.sync>>;
+  type Answer =
+    | Awaited<ReturnType<typeof engine.sync>>
+    | {
+        readonly ok: false;
+        readonly code: string;
+        readonly message: string;
+        readonly why?: string;
+      };
+  let answer: Answer;
   try {
-    answer = await engine.sync(target, {
-      actor: deps.actor,
-      ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
-    });
+    answer = await withinSignal<Answer, Answer>(
+      deps.signal,
+      () =>
+        engine.sync(target, {
+          actor: deps.actor,
+          ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
+        }),
+      () => ({ ok: false, code: "unavailable", message: TOOK_TOO_LONG }),
+    );
   } catch (err) {
     answer = { ok: false, code: "unsupported_host", message: (err as Error).message };
   }
@@ -237,6 +273,7 @@ export async function syncBinding(
   const builtDeclares = declared?.repositories.some((r) => r.name === name) === true;
   await recordSync(harnessDir, name, {
     syncedAt: at,
+    okAt: at,
     headSha: answer.baseSha,
     sync: "ok",
     clone: `.crewhaus/workspaces/${name}`,
@@ -419,11 +456,15 @@ export async function discoverProject(
   if (read.state === "unreadable") {
     return { ok: false, code: "unavailable", reason: "bindings_unreadable", message: read.reason };
   }
-  if (read.state === "absent" || Object.keys(read.file.bindings).length === 0) return NO_BINDING;
-  const names = Object.keys(read.file.bindings)
+  const bindings = read.state === "present" ? read.file.bindings : {};
+  // A harness with a usage file and no repository still has something to read.
+  if (Object.keys(bindings).length === 0 && readProjectUsage(harnessDir).state !== "present") {
+    return NO_BINDING;
+  }
+  const names = Object.keys(bindings)
     .filter((n) => deps.only === undefined || n === deps.only)
     .sort();
-  if (names.length === 0) {
+  if (names.length === 0 && deps.only !== undefined) {
     return {
       ok: false,
       code: "not_found",
@@ -434,7 +475,7 @@ export async function discoverProject(
   const picks = new Map<string, number[]>();
   for (const pick of deps.issues ?? []) {
     const m = /^([a-z][a-z0-9-]{0,39})#([1-9][0-9]{0,9})$/.exec(pick);
-    if (m === null || read.file.bindings[m[1] as string] === undefined) {
+    if (m === null || bindings[m[1] as string] === undefined) {
       return {
         ok: false,
         code: "invalid",
@@ -444,56 +485,79 @@ export async function discoverProject(
     }
     picks.set(m[1] as string, [...(picks.get(m[1] as string) ?? []), Number(m[2])]);
   }
-  const store = projectStore(harnessDir, deps.now !== undefined ? { now: deps.now } : {});
+  const now = deps.now ?? Date.now;
+  const store = projectStore(harnessDir, { now });
+  const signal = AbortSignal.any([
+    deps.deadlineSignal ?? AbortSignal.timeout(DISCOVER_DEADLINE_MS),
+    ...(deps.signal !== undefined ? [deps.signal] : []),
+  ]);
   const values = credentialValues(deps.env);
   const declared = declaredBindings(harnessDir);
   const isExcluded = await store.exclusions();
   const parts: Collected[] = [];
   const maps: Record<string, ProjectMapData> = {};
   const outcomes: BindingOutcome[] = [];
+  const cmd = deps.actor.cmd !== undefined ? { syncCmd: deps.actor.cmd } : {};
   for (const name of names) {
-    const binding = read.file.bindings[name] as ConnectionBinding;
+    const binding = bindings[name] as ConnectionBinding;
     const policy = {
       binding: name,
       values,
+      signal,
       ...(deps.classify !== undefined ? { classify: deps.classify } : {}),
       ...(deps.caps !== undefined ? { caps: deps.caps } : {}),
       excluded: (kind: Parameters<typeof store.isExcluded>[0]["kind"], ref: string) =>
         isExcluded({ kind, binding: name, ref }),
     };
     if (binding.provider === "local") {
-      const collected = await collectRepository(
-        { kind: "folder", root: binding.path as string },
-        policy,
-      );
+      const folder = binding.path as string;
+      const failed = async (why: string): Promise<void> => {
+        const at = new Date(now()).toISOString();
+        await recordSync(harnessDir, name, { syncedAt: at, sync: "failed", why, ...cmd });
+        outcomes.push({ name, provider: "local", sync: "failed", why });
+      };
+      const collected = sameFolder(folder)
+        ? await collectRepository({ kind: "folder", root: folder }, policy)
+        : undefined;
+      // Asked again now that it was read: what was read of any other folder is not kept.
+      if (collected === undefined || !sameFolder(folder)) {
+        const left = omission({ kind: "file", binding: name, ref: "(the folder)" }, "outside-root");
+        parts.push({ included: [], omitted: [left], excerpts: [] });
+        await failed(NOT_THE_FOLDER);
+        continue;
+      }
       parts.push(collected);
+      if (collected.timedOut) {
+        await failed(TOOK_TOO_LONG);
+        continue;
+      }
       maps[name] = collected.map;
+      const at = new Date(now()).toISOString();
+      await recordSync(harnessDir, name, { syncedAt: at, okAt: at, sync: "ok", ...cmd });
       outcomes.push({ name, provider: "local", sync: "not-needed" });
       continue;
     }
     const synced = await syncBinding(harnessDir, name, {
       ...deps,
+      signal,
       actor: { by: deps.actor.by, via: "system", role: "system" },
       ...(deps.actor.cmd !== undefined ? { cmd: deps.actor.cmd } : {}),
     });
     if (!synced.ok) {
       outcomes.push({ name, provider: "github", sync: "failed", why: synced.message });
-      const unreadable: ManifestEntry = {
-        kind: "file",
-        binding: name,
-        ref: "(the repository)",
-        reason: "unreadable",
-        words: "could not be read",
-      };
-      parts.push({ included: [], omitted: [unreadable], excerpts: [] });
+      const left: ManifestEntry = omission(
+        { kind: "file", binding: name, ref: "(the repository)" },
+        synced.message === TOOK_TOO_LONG ? "timed-out" : "unreadable",
+      );
+      parts.push({ included: [], omitted: [left], excerpts: [] });
       continue;
     }
-    outcomes.push({ name, provider: "github", sync: "ok" });
     const collected = await collectRepository(
       {
         kind: "clone",
         reader: cloneReader(harnessDir, name, {
           ...(deps.git !== undefined ? { git: deps.git } : {}),
+          signal,
           // The build's token variable is dropped from every child, like a connection's.
           ...(declaredBindings(harnessDir)?.tokenEnv !== undefined
             ? { tokenEnv: declaredBindings(harnessDir)?.tokenEnv as string }
@@ -504,7 +568,8 @@ export async function discoverProject(
       policy,
     );
     parts.push(collected);
-    maps[name] = collected.map;
+    let timedOut = collected.timedOut;
+    if (!timedOut) maps[name] = collected.map;
     const repo = binding.repo as string;
     // Adopted issues first, then this discovery's picks, then earlier picks newest first:
     // the cap leaves out the oldest picks, never an adoption or what a person just picked.
@@ -515,14 +580,30 @@ export async function discoverProject(
     ];
     if (numbers.length > 0) {
       const built = declared?.repositories.find((r) => r.name === name);
-      parts.push(
-        await collectIssues(name, numbers, {
-          ...policy,
-          read: issueReader(harnessDir, repo, name, built, declared?.tokenEnv, deps),
-        }),
-      );
+      const read = issueReader(harnessDir, repo, name, built, declared?.tokenEnv, {
+        ...deps,
+        signal,
+      });
+      const issues = await collectIssues(name, numbers, { ...policy, read });
+      parts.push(issues);
+      timedOut ||= issues.timedOut;
     }
+    if (timedOut) {
+      // The clone is current, so its last good check stands; reading it was cut short.
+      const at = new Date(now()).toISOString();
+      await recordSync(harnessDir, name, { syncedAt: at, sync: "failed", why: TOOK_TOO_LONG });
+      outcomes.push({ name, provider: "github", sync: "failed", why: TOOK_TOO_LONG });
+    } else outcomes.push({ name, provider: "github", sync: "ok" });
   }
+  const usage = await collectUsage(harnessDir, {
+    now,
+    values,
+    signal,
+    ...(deps.classify !== undefined ? { classify: deps.classify } : {}),
+    excluded: (kind, ref) => isExcluded({ kind, ref }),
+  });
+  if (usage !== undefined) parts.push(usage.collected);
+  // Recording runs whether or not the deadline passed: what was read by then is kept.
   const merged = merge(parts);
   const recorded = await store.record(merged, deps.actor);
   if (!recorded.ok) {
@@ -532,6 +613,13 @@ export async function discoverProject(
       reason: "record_unwritable",
       message: recorded.reason,
     };
+  }
+  await usage?.keep();
+  // A repository whose files were not listed this time keeps the map it had.
+  const earlier = store.map()?.maps ?? {};
+  for (const name of Object.keys(bindings)) {
+    const before = earlier[name];
+    if (maps[name] === undefined && before !== undefined) maps[name] = before;
   }
   store.writeMap(maps);
   for (const [name, numbers] of picks) store.addPicks(name, numbers);

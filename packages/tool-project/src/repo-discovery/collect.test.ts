@@ -7,6 +7,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  opendirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -445,5 +446,160 @@ describe("issues", () => {
     expect(asked).toEqual([2, 3]);
     expect(got.included.map((e) => e.ref)).toEqual(["#2", "#3"]);
     expect(got.omitted).toEqual([expect.objectContaining({ ref: "#1", reason: "excluded" })]);
+  });
+});
+
+describe("one cap and one signal bound a whole folder", () => {
+  /** Opens real directories, counting every entry handed out and every directory opened. */
+  function counting() {
+    const seen = { entries: 0, opened: 0 };
+    const openDir = (path: string) => {
+      const dir = opendirSync(path);
+      seen.opened += 1;
+      return {
+        readSync: () => {
+          const entry = dir.readSync();
+          if (entry !== null) seen.entries += 1;
+          return entry;
+        },
+        closeSync: () => dir.closeSync(),
+      };
+    };
+    return { seen, openDir };
+  }
+
+  /** A folder of `n` directories, each empty, that exists only as its answers. */
+  function emptyDirectories(n: number) {
+    const seen = { entries: 0 };
+    const openDir = () => {
+      let i = 0;
+      return {
+        readSync: () => {
+          if (i >= n) return null;
+          i += 1;
+          seen.entries += 1;
+          return { name: `dir-${String(i).padStart(6, "0")}` };
+        },
+        closeSync: () => undefined,
+      };
+    };
+    return { seen, openDir };
+  }
+
+  test("a folder of 50,000 empty directories is read to the cap, and the rest is one line", async () => {
+    const root = folder();
+    const { seen, openDir } = emptyDirectories(50_000);
+    const got = await collectRepository(
+      { kind: "folder", root },
+      { caps: { treeEntries: 100 }, openDir },
+    );
+    // The entry that proves there are more is the only one read past the cap.
+    expect(seen.entries).toBe(101);
+    expect(got.omitted).toEqual([
+      expect.objectContaining({ ref: "(the rest of the tree)", reason: "cap-reached" }),
+    ]);
+    expect(got.included).toEqual([]);
+    expect(got.timedOut).toBe(false);
+  });
+
+  test("real directories, the names skipped and files all count toward the same cap", async () => {
+    const root = folder();
+    for (let i = 0; i < 6; i += 1) mkdirSync(join(root, `empty-${i}`));
+    mkdirSync(join(root, ".git", "objects"), { recursive: true });
+    write(root, { "README.md": "# App\n", "src/a.ts": "a", "src/b.ts": "b" });
+    // Nine at the top, then the six empty directories and the two files in src.
+    const all = counting();
+    const whole = await collectRepository({ kind: "folder", root }, { openDir: all.openDir });
+    expect(whole.omitted.some((e) => e.reason === "cap-reached")).toBe(false);
+    expect(all.seen.entries).toBe(11);
+    const cut = counting();
+    const got = await collectRepository(
+      { kind: "folder", root },
+      { caps: { treeEntries: 10 }, openDir: cut.openDir },
+    );
+    expect(cut.seen.entries).toBeLessThanOrEqual(11);
+    expect(got.omitted).toContainEqual(
+      expect.objectContaining({ ref: "(the rest of the tree)", reason: "cap-reached" }),
+    );
+    expect(got.included.map((e) => e.ref)).toEqual(["README.md"]);
+  });
+
+  test("one directory of many files stops at the cap too", async () => {
+    const root = folder();
+    write(root, Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`f${i}.txt`, "x"])));
+    const { seen, openDir } = counting();
+    const got = await collectRepository(
+      { kind: "folder", root },
+      { caps: { treeEntries: 10 }, openDir },
+    );
+    expect(seen.entries).toBe(11);
+    expect(got.omitted).toContainEqual(
+      expect.objectContaining({ ref: "(the rest of the tree)", reason: "cap-reached" }),
+    );
+  });
+
+  test("a signal that ends the walk keeps no half of a tree", async () => {
+    const root = folder();
+    write(root, { "README.md": "# App\n", "docs/guide.md": "Read me.\n" });
+    const ended = new AbortController();
+    const { seen, openDir } = counting();
+    const got = await collectRepository(
+      { kind: "folder", root },
+      {
+        signal: ended.signal,
+        openDir: (path) => {
+          ended.abort();
+          return openDir(path);
+        },
+      },
+    );
+    expect(seen.opened).toBe(1);
+    expect(got).toMatchObject({ included: [], excerpts: [], timedOut: true });
+    expect(got.omitted).toEqual([
+      expect.objectContaining({ ref: "(the folder)", reason: "timed-out" }),
+    ]);
+  });
+
+  test("a signal between files keeps what was read, and one line says how many were not", async () => {
+    const root = folder();
+    write(root, { "CONTRIBUTING.md": "One.\n", "README.md": "Two.\n", "SECURITY.md": "Three.\n" });
+    const ended = new AbortController();
+    const { classify } = spy();
+    const got = await collectRepository(
+      { kind: "folder", root },
+      {
+        signal: ended.signal,
+        classify: async (text, opts) => {
+          if (text.includes("Two.")) ended.abort();
+          return classify(text, opts);
+        },
+      },
+    );
+    expect(got.included.map((e) => e.ref)).toEqual(["CONTRIBUTING.md"]);
+    expect(got.excerpts.map((e) => e.ref)).toEqual(["CONTRIBUTING.md"]);
+    expect(got.omitted.filter((e) => e.reason === "timed-out")).toEqual([
+      expect.objectContaining({ ref: "(the rest of the files)", count: 2 }),
+      expect.objectContaining({ ref: "(the history)" }),
+    ]);
+    expect(got.timedOut).toBe(true);
+  });
+
+  test("an issue read that never answers is left behind with every issue after it", async () => {
+    const ended = new AbortController();
+    const asked: number[] = [];
+    const got = await collectIssues("app", [1, 2, 3], {
+      signal: ended.signal,
+      read: async (n) => {
+        asked.push(n);
+        if (n === 1) return { number: 1, title: "Dates", body: "Parse them." } as never;
+        ended.abort();
+        return new Promise(() => undefined);
+      },
+    });
+    expect(asked).toEqual([1, 2]);
+    expect(got.included.map((e) => e.ref)).toEqual(["#1"]);
+    expect(got.omitted).toEqual([
+      expect.objectContaining({ ref: "(the rest of the issues)", reason: "timed-out", count: 2 }),
+    ]);
   });
 });

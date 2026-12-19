@@ -8,13 +8,14 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { projectDirOf } from "@crewhaus/control-records";
 import type { Collected } from "./collect";
-import { projectStore } from "./store";
+import { REPORT_MODEL_MAX_BYTES, projectStore } from "./store";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -100,5 +101,159 @@ describe("the project store", () => {
       ok: false,
       code: "not_found",
     });
+  });
+});
+
+describe("sources that hold the same text", () => {
+  const entry = (kind: "file" | "commit", ref: string, text: string | undefined) => ({
+    included: text === undefined ? [] : [{ kind, binding: "app", ref }],
+    omitted:
+      text === undefined
+        ? [{ kind, binding: "app", ref, reason: "too-large" as const, words: "x" }]
+        : [],
+    excerpts:
+      text === undefined
+        ? []
+        : [
+            {
+              kind,
+              binding: "app",
+              ref,
+              title: ref,
+              state: "included" as const,
+              chunks: [{ span: [0, text.length] as const, text, verdict: "clean" as const }],
+              suspicious: 0,
+              digestText: text,
+            },
+          ],
+  });
+
+  test("each names the earliest; a source with no text and a commit's subject name none", async () => {
+    const dir = harness();
+    const store = projectStore(dir);
+    const record = async (given: Collected) => {
+      const before = new Set(store.sources({ cap: 200 }).rows.map((r) => r.id));
+      expect((await store.record(given, ACTOR)).ok).toBe(true);
+      const id = store.sources({ cap: 200 }).rows.find((r) => !before.has(r.id))?.id;
+      if (id === undefined) throw new Error("nothing new was recorded");
+      return id;
+    };
+    const first = await record(entry("file", "README.md", TEXT));
+    const other = await record(entry("file", "docs/other.md", "Something else."));
+    const second = await record(entry("file", "docs/copy.md", TEXT));
+    const third = await record(entry("file", "docs/copy-2.md", TEXT));
+    await record(entry("file", "big-1.md", undefined));
+    await record(entry("file", "big-2.md", undefined));
+    await record(entry("commit", "a".repeat(40), "Fix the dates"));
+    await record(entry("commit", "b".repeat(40), "Fix the dates"));
+    expect([...store.duplicates()].sort()).toEqual(
+      [
+        [second, first],
+        [third, first],
+      ].sort(),
+    );
+    expect(store.duplicates().has(other)).toBe(false);
+    // Recorded again, the first one stays the first: what it came before did not change.
+    await store.record(entry("file", "README.md", TEXT), ACTOR);
+    expect(store.duplicates().get(second)).toBe(first);
+    // Once it says something else, the copies are copies of the next one.
+    await store.record(entry("file", "README.md", "Rewritten."), ACTOR);
+    expect([...store.duplicates()]).toEqual([[third, second]]);
+  });
+});
+
+describe("a stored report", () => {
+  const WEEK = "2026-W48";
+  const src = mintId("src");
+  const model = {
+    v: 1 as const,
+    week: WEEK,
+    sections: [
+      {
+        id: "changed" as const,
+        heading: "What changed",
+        by: "records" as const,
+        lines: [
+          {
+            text: "New file: README.md",
+            refs: [
+              { scope: "harness" as const, kind: "source" as const, id: src, label: "Source" },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const fileOf = (dir: string) => join(dir, projectDirOf(dir), "reports", `${WEEK}.json`);
+
+  test("its sections come back as written, and one stored as text only has none", () => {
+    const dir = harness();
+    const store = projectStore(dir);
+    expect(store.reportModel(WEEK)).toBeUndefined();
+    expect(store.writeReport(model, "# text\n").ok).toBe(true);
+    expect(store.reportModel(WEEK)).toEqual(model);
+    expect(store.report(WEEK)).toBe("# text\n");
+    rmSync(fileOf(dir));
+    expect(store.report(WEEK)).toBe("# text\n");
+    expect(store.reportModel(WEEK)).toBeUndefined();
+  });
+
+  test("a link Home does not resolve is dropped, and who wrote a section follows from which it is", () => {
+    const dir = harness();
+    const store = projectStore(dir);
+    store.writeReport(model, "# text\n");
+    const ref = (over: Record<string, unknown>) => ({
+      scope: "harness",
+      kind: "source",
+      id: src,
+      label: "Source",
+      ...over,
+    });
+    const tampered = {
+      ...model,
+      sections: [
+        {
+          ...model.sections[0],
+          lines: [
+            {
+              text: "New file: README.md",
+              refs: [
+                ref({ id: "../../x" }),
+                ref({ kind: "javascript" }),
+                ref({ kind: "__proto__" }),
+                ref({ scope: "home" }),
+                ref({ kind: "harness", id: "hrn_0123456789abcdef" }),
+                ref({ label: "" }),
+                ref({ label: "x".repeat(81) }),
+                null,
+                ref({ extra: "carried" }),
+              ],
+            },
+          ],
+        },
+        { id: "unknown", heading: "Made up", by: "records", lines: [] },
+        { id: "summary", heading: "Words", by: "records", lines: [{ text: "ours", refs: [] }] },
+      ],
+    };
+    writeFileSync(fileOf(dir), JSON.stringify(tampered));
+    expect(store.reportModel(WEEK)).toEqual({
+      ...model,
+      sections: [
+        ...model.sections,
+        { id: "summary", heading: "Words", by: "harness", lines: [{ text: "ours", refs: [] }] },
+      ],
+    });
+    for (const bad of [
+      "{",
+      "[]",
+      JSON.stringify({ ...model, v: 2 }),
+      JSON.stringify({ ...model, week: "2026-W47" }),
+      JSON.stringify({ ...model, sections: [{ id: "changed", heading: "x", lines: [{}] }] }),
+      JSON.stringify({ ...model, pad: "x".repeat(REPORT_MODEL_MAX_BYTES) }),
+    ]) {
+      writeFileSync(fileOf(dir), bad);
+      expect(store.reportModel(WEEK)).toBeUndefined();
+      expect(store.report(WEEK)).toBe("# text\n");
+    }
   });
 });

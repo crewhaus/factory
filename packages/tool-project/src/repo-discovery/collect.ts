@@ -13,10 +13,13 @@
  *   source side by side, as the one contiguous text they cut: a malicious one makes the whole source the redaction notice, left
  *   out as `instructions`; a suspicious one is kept and marked. No run exists here, so there
  *   is no lineage to tag; the read tools tag what they hand a model.
+ * - **Bounded as a whole.** One cap counts every directory entry a folder's walk visits, and
+ *   one signal ends a collection wherever it is: what was read by then is kept, and what was
+ *   not reached is one line of the manifest, never a source.
  * - **Secrets stay out.** A file named like a credential or a key is never read; a chunk
  *   holding a credential's shape, or a value this harness holds, leaves its source out.
  */
-import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import { lstatSync, opendirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import {
   type BoundaryResult,
@@ -31,6 +34,7 @@ import { alternateLeadingOut, linkLeadingOut, runGit } from "@crewhaus/tool-git/
 import { isCredentialFileName, openForReadSync } from "@crewhaus/tool-safety/fs";
 import type { CloneReader, CommitSubject } from "@crewhaus/tool-work/workspace";
 import { secretIn } from "@crewhaus/tool-work/workspace";
+import { withinSignal } from "./deadline";
 import { registerProjectReaders } from "./parsers";
 import {
   DOCUMENT_CAPS,
@@ -62,6 +66,16 @@ export type CollectPolicy = {
   readonly classify?: Classify;
   /** Credential values this harness holds: a chunk holding one is left out. */
   readonly values?: readonly string[];
+  /** Ends the collection: what was not read by then is left out as `timed-out`. */
+  readonly signal?: AbortSignal;
+  /** Opens a folder's directory, for a test; `opendirSync` by default. */
+  readonly openDir?: OpenDir;
+};
+
+/** One directory, read an entry at a time. */
+export type OpenDir = (path: string) => {
+  readSync(): { readonly name: string } | null;
+  closeSync(): void;
 };
 
 /** One stored excerpt: where it sits in its source, its text, and the check's verdict. */
@@ -202,8 +216,11 @@ async function screen(
   return { title, chunks, redacted: false, suspicious };
 }
 
-/** A source's manifest line and excerpt, from its text. */
-async function sourceOf(
+/**
+ * A source's manifest line and excerpt, from its text: every collector in this package goes
+ * through it, so every text is checked for a secret and classified before it is kept.
+ */
+export async function sourceOf(
   base: {
     readonly kind: ProjectSourceKind;
     readonly binding?: string;
@@ -248,7 +265,7 @@ async function sourceOf(
   };
 }
 
-function omission(
+export function omission(
   where: Pick<ManifestEntry, "kind" | "binding" | "ref">,
   reason: ProjectOmissionReason,
   count?: number,
@@ -270,23 +287,58 @@ type Entry = {
 
 const SKIPPED_DIRS: ReadonlySet<string> = new Set([".git"]);
 
-/** A folder's entries, never following a link, at most `cap`. */
-function walkFolder(root: string, cap: number): { entries: Entry[]; truncated: boolean } {
+/**
+ * A folder's entries, never following a link. `cap` bounds every directory entry the walk
+ * visits: files, directories and the names it skips alike. A directory is read an entry at a
+ * time and never past what is left of the cap, and what was read of it is visited in name
+ * order.
+ */
+function walkFolder(
+  root: string,
+  cap: number,
+  opts: { readonly open?: OpenDir; readonly signal?: AbortSignal } = {},
+): { entries: Entry[]; truncated: boolean; timedOut: boolean } {
+  const open: OpenDir = opts.open ?? ((path) => opendirSync(path));
   const entries: Entry[] = [];
+  let visited = 0;
   let truncated = false;
-  const walk = (rel: string): void => {
-    if (truncated) return;
-    let names: string[];
+  let timedOut = false;
+  const namesOf = (path: string): string[] => {
+    const names: string[] = [];
+    let dir: ReturnType<OpenDir>;
     try {
-      names = readdirSync(join(root, rel)).sort();
+      dir = open(path);
     } catch {
+      return names;
+    }
+    try {
+      for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+        if (visited >= cap) {
+          truncated = true;
+          break;
+        }
+        visited += 1;
+        names.push(entry.name);
+      }
+    } catch {
+      // What was read of it before it failed is still visited.
+    } finally {
+      try {
+        dir.closeSync();
+      } catch {
+        // Already closed.
+      }
+    }
+    return names.sort();
+  };
+  const walk = (rel: string): void => {
+    if (truncated || timedOut) return;
+    if (opts.signal?.aborted === true) {
+      timedOut = true;
       return;
     }
-    for (const name of names) {
-      if (entries.length >= cap) {
-        truncated = true;
-        return;
-      }
+    for (const name of namesOf(join(root, rel))) {
+      if (timedOut) return;
       const path = rel === "" ? name : `${rel}/${name}`;
       let st: ReturnType<typeof lstatSync>;
       try {
@@ -302,7 +354,7 @@ function walkFolder(root: string, cap: number): { entries: Entry[]; truncated: b
     }
   };
   walk("");
-  return { entries, truncated };
+  return { entries, truncated, timedOut };
 }
 
 /** An extension the map counts as a language: a dot and up to 16 plain characters. */
@@ -407,6 +459,7 @@ function folderGitDir(root: string): { readonly gitDir?: string; readonly outsid
 async function folderCommits(
   root: string,
   n: number,
+  signal?: AbortSignal,
 ): Promise<{ readonly commits: CommitSubject[]; readonly outside: boolean }> {
   const own = folderGitDir(root);
   if (own.outside) return { commits: [], outside: true };
@@ -425,6 +478,7 @@ async function folderCommits(
       cwd: root,
       timeoutMs: 30_000,
       readOnly: true,
+      ...(signal !== undefined ? { signal } : {}),
       env: {
         GIT_DIR: own.gitDir,
         GIT_WORK_TREE: root,
@@ -452,7 +506,8 @@ async function folderCommits(
 export async function collectRepository(
   tree: CollectTree,
   policy: CollectPolicy = {},
-): Promise<RepositoryCollected> {
+): Promise<RepositoryCollected & { readonly timedOut: boolean }> {
+  const { signal } = policy;
   const caps = lowered(REPOSITORY_CAPS, policy.caps);
   const binding = policy.binding;
   const where = (ref: string, kind: ProjectSourceKind = "file") => ({
@@ -467,10 +522,16 @@ export async function collectRepository(
   let truncated: boolean;
   let root: string | undefined;
   if (tree.kind === "clone") {
-    const listed = await tree.reader.listTree(tree.sha, { cap: caps.treeEntries });
-    if (!listed.ok) {
-      omitted.push(omission(where("(the repository)"), "unreadable"));
-      return { included, omitted, excerpts, map: mapOf([], false) };
+    const { reader, sha } = tree;
+    const listed = await withinSignal(
+      signal,
+      () => reader.listTree(sha, { cap: caps.treeEntries }),
+      () => undefined,
+    );
+    if (listed?.ok !== true) {
+      const timedOut = listed === undefined;
+      omitted.push(omission(where("(the repository)"), timedOut ? "timed-out" : "unreadable"));
+      return { included, omitted, excerpts, map: mapOf([], false), timedOut };
     }
     entries = listed.entries
       .filter((e) => e.type !== "tree")
@@ -490,11 +551,19 @@ export async function collectRepository(
       root = realpathSync(tree.root);
     } catch {
       omitted.push(omission(where("(the folder)"), "unreadable"));
-      return { included, omitted, excerpts, map: mapOf([], false) };
+      return { included, omitted, excerpts, map: mapOf([], false), timedOut: false };
     }
-    const walked = walkFolder(root, caps.treeEntries);
+    const walked = walkFolder(root, caps.treeEntries, {
+      ...(policy.openDir !== undefined ? { open: policy.openDir } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+    });
     entries = walked.entries;
     truncated = walked.truncated;
+    if (walked.timedOut) {
+      // Half a tree is no map of it: nothing of it is kept, and every source it holds stays.
+      omitted.push(omission(where("(the folder)"), "timed-out"));
+      return { included, omitted, excerpts, map: mapOf([], false), timedOut: true };
+    }
   }
   if (truncated) omitted.push(omission(where("(the rest of the tree)"), "cap-reached"));
 
@@ -521,8 +590,14 @@ export async function collectRepository(
 
   let files = 0;
   let bytes = 0;
-  for (const { entry, rule } of candidates) {
+  let timedOut = false;
+  for (const [i, { entry, rule }] of candidates.entries()) {
     const at = where(entry.path);
+    if (signal?.aborted === true) {
+      timedOut = true;
+      omitted.push(omission(where("(the rest of the files)"), "timed-out", candidates.length - i));
+      break;
+    }
     if ((await policy.excluded?.("file", entry.path)) === true) {
       omitted.push(omission(at, "excluded"));
       continue;
@@ -538,7 +613,19 @@ export async function collectRepository(
     }
     let text: string;
     if (tree.kind === "clone") {
-      const read = await tree.reader.readBlob(tree.sha, entry.path, caps.fileBytes);
+      const { reader, sha } = tree;
+      const read = await withinSignal(
+        signal,
+        () => reader.readBlob(sha, entry.path, caps.fileBytes),
+        () => undefined,
+      );
+      if (read === undefined) {
+        timedOut = true;
+        omitted.push(
+          omission(where("(the rest of the files)"), "timed-out", candidates.length - i),
+        );
+        break;
+      }
       if (!read.ok) {
         omitted.push(omission(at, read.code === "too_large" ? "too-large" : "unreadable"));
         continue;
@@ -569,36 +656,63 @@ export async function collectRepository(
       omitted.push(omission(at, "binary"));
       continue;
     }
-    const made = await sourceOf({ ...at, title: entry.path, rule }, text, caps, policy);
+    const made = await withinSignal(
+      signal,
+      () => sourceOf({ ...at, title: entry.path, rule }, text, caps, policy),
+      () => undefined,
+    );
+    if (made === undefined) {
+      timedOut = true;
+      omitted.push(omission(where("(the rest of the files)"), "timed-out", candidates.length - i));
+      break;
+    }
     (made.entry.reason === undefined ? included : omitted).push(made.entry);
     if (made.excerpt !== undefined) excerpts.push(made.excerpt);
   }
 
-  let commits: Awaited<ReturnType<CloneReader["commitSubjects"]>>;
-  if (tree.kind === "clone") commits = await tree.reader.commitSubjects(tree.sha, caps.commits);
-  else {
-    const local = await folderCommits(root as string, caps.commits);
-    if (local.outside) omitted.push(omission(where("(the history)", "commit"), "outside-root"));
-    commits = { ok: true as const, commits: local.commits };
-  }
-  if (commits.ok) {
-    for (const commit of commits.commits.slice(0, caps.commits)) {
+  const readCommits = async (): Promise<Awaited<ReturnType<CloneReader["commitSubjects"]>>> => {
+    if (tree.kind === "clone") return tree.reader.commitSubjects(tree.sha, caps.commits);
+    const local = await folderCommits(root as string, caps.commits, signal);
+    if (local.outside && signal?.aborted !== true) {
+      omitted.push(omission(where("(the history)", "commit"), "outside-root"));
+    }
+    return { ok: true as const, commits: local.commits };
+  };
+  const commits = timedOut ? undefined : await withinSignal(signal, readCommits, () => undefined);
+  if (commits === undefined) {
+    timedOut = true;
+    omitted.push(omission(where("(the history)", "commit"), "timed-out"));
+  } else if (commits.ok) {
+    const subjects = commits.commits.slice(0, caps.commits);
+    for (const [i, commit] of subjects.entries()) {
       const at = where(commit.sha, "commit");
       if ((await policy.excluded?.("commit", commit.sha)) === true) {
         omitted.push(omission(at, "excluded"));
         continue;
       }
-      const made = await sourceOf(
-        { ...at, title: commit.subject, happenedAt: commit.at, rule: "commit subject" },
-        commit.subject,
-        caps,
-        policy,
+      const made = await withinSignal(
+        signal,
+        () =>
+          sourceOf(
+            { ...at, title: commit.subject, happenedAt: commit.at, rule: "commit subject" },
+            commit.subject,
+            caps,
+            policy,
+          ),
+        () => undefined,
       );
+      if (made === undefined) {
+        timedOut = true;
+        omitted.push(
+          omission(where("(the rest of the commits)", "commit"), "timed-out", subjects.length - i),
+        );
+        break;
+      }
       (made.entry.reason === undefined ? included : omitted).push(made.entry);
       if (made.excerpt !== undefined) excerpts.push(made.excerpt);
     }
   }
-  return { included, omitted, excerpts, map: mapOf(entries, truncated) };
+  return { included, omitted, excerpts, map: mapOf(entries, truncated), timedOut };
 }
 
 /** One issue as a reader answers it. */
@@ -622,7 +736,8 @@ export async function collectIssues(
   deps: CollectPolicy & {
     readonly read: (number: number) => Promise<IssueRead | { readonly problem: string }>;
   },
-): Promise<Collected> {
+): Promise<Collected & { readonly timedOut: boolean }> {
+  const { signal } = deps;
   const caps = lowered(REPOSITORY_CAPS, deps.caps);
   const included: ManifestEntry[] = [];
   const omitted: ManifestEntry[] = [];
@@ -631,8 +746,14 @@ export async function collectIssues(
   // Only an issue this collection asks the code host for takes a place under the cap: one a
   // person excluded takes none.
   let reads = 0;
-  for (const number of unique) {
+  let timedOut = false;
+  for (const [i, number] of unique.entries()) {
     const at = { kind: "issue" as const, binding, ref: `#${number}` };
+    const late = (): void => {
+      timedOut = true;
+      const rest = { kind: "issue" as const, binding, ref: "(the rest of the issues)" };
+      omitted.push(omission(rest, "timed-out", unique.length - i));
+    };
     if ((await deps.excluded?.("issue", at.ref)) === true) {
       omitted.push(omission(at, "excluded"));
       continue;
@@ -642,7 +763,15 @@ export async function collectIssues(
       continue;
     }
     reads += 1;
-    const read = await deps.read(number);
+    const read = await withinSignal(
+      signal,
+      () => deps.read(number),
+      () => undefined,
+    );
+    if (read === undefined) {
+      late();
+      break;
+    }
     if ("problem" in read) {
       omitted.push(omission(at, "unreadable"));
       continue;
@@ -651,23 +780,32 @@ export async function collectIssues(
     if (Buffer.byteLength(text) > caps.issueBytes) {
       text = Buffer.from(text).subarray(0, caps.issueBytes).toString("utf8").replace(/�+$/, "");
     }
-    const made = await sourceOf(
-      {
-        ...at,
-        title: read.title,
-        ...((read.updatedAt ?? read.createdAt) !== undefined
-          ? { happenedAt: (read.updatedAt ?? read.createdAt) as string }
-          : {}),
-        rule: "picked issue",
-      },
-      text,
-      caps,
-      deps,
+    const made = await withinSignal(
+      signal,
+      () =>
+        sourceOf(
+          {
+            ...at,
+            title: read.title,
+            ...((read.updatedAt ?? read.createdAt) !== undefined
+              ? { happenedAt: (read.updatedAt ?? read.createdAt) as string }
+              : {}),
+            rule: "picked issue",
+          },
+          text,
+          caps,
+          deps,
+        ),
+      () => undefined,
     );
+    if (made === undefined) {
+      late();
+      break;
+    }
     (made.entry.reason === undefined ? included : omitted).push(made.entry);
     if (made.excerpt !== undefined) excerpts.push(made.excerpt);
   }
-  return { included, omitted, excerpts };
+  return { included, omitted, excerpts, timedOut };
 }
 
 /**

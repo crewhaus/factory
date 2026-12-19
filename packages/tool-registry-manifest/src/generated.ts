@@ -6671,7 +6671,7 @@ export const TOOL_REGISTRY: Readonly<Record<string, RegistryEntry>> = {
     key: "projectReport",
     name: "ProjectReport",
     description:
-      "Write this week's project report (or last week's) from the project record, the work log and the spend records, and return it: what changed, how delivered pull requests ended, declined proposals, spend, and what waits for a person. Every line names its source.",
+      "Write this week's project report (or last week's) from the project record, the work log and the spend records, and return it: what changed, how delivered pull requests ended, declined proposals, how evaluation runs compare, spend, and what waits for a person. Every line names its source. A summary you give is added last, under \"Written by the harness\", as your words and not as a checked fact.",
     readOnly: false,
     destructive: false,
     scope: "internal",

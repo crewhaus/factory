@@ -1,0 +1,396 @@
+/**
+ * What bounds a discovery: one deadline over every repository and issue, a folder read only
+ * while it is the one that was added, and a person's exclusion that holds for the life of
+ * the harness.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
+import {
+  type ConnectionBinding,
+  ensureDigestKey,
+  projectDirOf,
+  readConnectionBindings,
+  rotateDigestKey,
+  writeConnectionBindings,
+} from "@crewhaus/control-records";
+import { runGit } from "@crewhaus/tool-git/run";
+import {
+  type Bench,
+  REPO,
+  TOKEN_VARIABLE,
+  bench,
+} from "../../../tool-work/src/workspace/test-helpers";
+import { type DiscoverDeps, discoverProject } from "./discover";
+import { isoWeekOf, renderReport } from "./report";
+import { projectStore } from "./store";
+
+type GitPort = NonNullable<DiscoverDeps["git"]>;
+
+const open: Bench[] = [];
+const dirs: string[] = [];
+afterEach(async () => {
+  for (const b of open.splice(0)) await b.stop();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+// Each test against the fake host spawns git many times; CI's runners are far slower than a laptop.
+const SLOW = 60_000;
+const ACTOR = { by: mintId("prn") };
+
+function tempDir(prefix: string): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  dirs.push(dir);
+  return dir;
+}
+
+async function bind(harness: string, name: string, over: Partial<ConnectionBinding>) {
+  const before = readConnectionBindings(harness);
+  const wrote = await writeConnectionBindings(
+    harness,
+    {
+      set: name,
+      binding: {
+        connection: mintId("con"),
+        kind: "repository",
+        provider: "local",
+        scope: "read",
+        boundAt: "2026-11-01T00:00:00.000Z",
+        boundBy: ACTOR.by,
+        ...over,
+      },
+    },
+    { expectedRev: before.state === "present" ? before.file.rev : 0 },
+  );
+  if (!wrote.ok) throw new Error(wrote.reason);
+}
+
+const onHost = {
+  provider: "github",
+  repo: REPO,
+  credentialRef: { kind: "env", name: TOKEN_VARIABLE },
+} as const;
+
+function bindingOf(harness: string, name: string): ConnectionBinding | undefined {
+  const read = readConnectionBindings(harness);
+  return read.state === "present" ? read.file.bindings[name] : undefined;
+}
+
+const depsFor = (b: Bench) => ({
+  env: b.env,
+  actor: ACTOR,
+  server: { api: b.fake.url, git: b.fake.url },
+  allowPrivateTarget: true as const,
+});
+
+/** Everything the project record holds, names and contents, as one text. */
+function projectText(harness: string): string {
+  const root = join(harness, projectDirOf(harness));
+  if (!existsSync(root)) return "";
+  const out: string[] = [];
+  for (const rel of readdirSync(root, { recursive: true, withFileTypes: true })) {
+    out.push(rel.name);
+    if (rel.isFile()) out.push(readFileSync(join(rel.parentPath, rel.name), "utf8"));
+  }
+  return out.join("\n");
+}
+
+const rowsOf = (harness: string) =>
+  projectStore(harness)
+    .sources({ cap: 200 })
+    .rows.map((r) => ({ ...r, ref: projectStore(harness).body(r.id)?.ref }));
+
+/** The newest manifest's left-out lines. */
+function leftOut(harness: string) {
+  return (projectStore(harness).manifest()?.omitted ?? []).map((e) => [e.binding, e.ref, e.reason]);
+}
+
+describe("one deadline bounds a whole discovery", () => {
+  /**
+   * Real git until it fetches, which waits for `release`. `signals` is what each step was
+   * given, but for the short local ones that ask git's version and the clone's own settings.
+   */
+  function stuckGit(onFetch: () => void) {
+    const signals: (AbortSignal | undefined)[] = [];
+    let release: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const seen = { inFlight: 0, calls: 0 };
+    const run: GitPort = async (args, opts) => {
+      if (!args.includes("--version") && !args.includes("--name-only")) signals.push(opts.signal);
+      seen.calls += 1;
+      seen.inFlight += 1;
+      try {
+        if (args.includes("fetch")) {
+          onFetch();
+          await released;
+        }
+        // It never looks at the signal: an answer comes whatever the discovery did.
+        const { signal: _ignored, ...rest } = opts;
+        return await runGit(args, rest);
+      } finally {
+        seen.inFlight -= 1;
+      }
+    };
+    /** Let the fetch answer, and wait until nothing it started is still running. */
+    const settle = async (): Promise<void> => {
+      const before = seen.calls;
+      release();
+      for (let quiet = 0; quiet < 50; ) {
+        const calls = seen.calls;
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        quiet = seen.inFlight === 0 && seen.calls === calls ? quiet + 1 : 0;
+      }
+      // The fetch answered, so the engine went on to its next step.
+      expect(seen.calls).toBeGreaterThan(before);
+    };
+    return { run, signals, settle };
+  }
+
+  for (const which of ["deadlineSignal", "signal"] as const) {
+    test(
+      `a git that never answers ends with the ${which}: failed, the rest recorded, and nothing it says later counts`,
+      async () => {
+        const b = await bench();
+        open.push(b);
+        const folder = tempDir("tool-project-alpha-");
+        writeFileSync(join(folder, "README.md"), "# Alpha\n");
+        await bind(b.dir, "alpha", { path: folder });
+        await bind(b.dir, "app", onHost);
+        const first = await discoverProject(b.dir, depsFor(b));
+        expect(first).toMatchObject({
+          ok: true,
+          bindings: [
+            { name: "alpha", sync: "not-needed" },
+            { name: "app", sync: "ok" },
+          ],
+        });
+        const okAt = bindingOf(b.dir, "app")?.okAt;
+        expect(okAt).toBeDefined();
+        const before = rowsOf(b.dir).filter((r) => r.binding === "app");
+        expect(before.map((r) => r.ref)).toContain("README.md");
+
+        writeFileSync(join(folder, "CONTRIBUTING.md"), "Open a pull request.\n");
+        const ended = new AbortController();
+        const git = stuckGit(() => ended.abort());
+        const answer = await discoverProject(b.dir, {
+          ...depsFor(b),
+          git: git.run,
+          [which]: ended.signal,
+        });
+        expect(answer).toMatchObject({
+          ok: true,
+          bindings: [
+            { name: "alpha", sync: "not-needed" },
+            { name: "app", sync: "failed", why: "The check took too long" },
+          ],
+        });
+        // Alone, or combined with the other, the signal reached every call.
+        expect(git.signals.length).toBeGreaterThan(0);
+        for (const signal of git.signals) expect(signal?.aborted).toBe(true);
+        expect(leftOut(b.dir)).toContainEqual(["app", "(the repository)", "timed-out"]);
+        expect(rowsOf(b.dir).filter((r) => r.binding === "app")).toEqual(before);
+        expect(rowsOf(b.dir).map((r) => r.ref)).toContain("CONTRIBUTING.md");
+        expect(projectStore(b.dir).map()?.maps).toHaveProperty("app");
+
+        await git.settle();
+        expect(bindingOf(b.dir, "app")).toMatchObject({
+          sync: "failed",
+          why: "The check took too long",
+          okAt,
+        });
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "an issue read that never answers: its repository's files are kept, the issues are left out",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      await bind(b.dir, "app", onHost);
+      const ended = new AbortController();
+      const asked: string[] = [];
+      const silent = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(req) {
+          asked.push(new URL(req.url).pathname);
+          ended.abort();
+          return new Promise<Response>(() => undefined);
+        },
+      });
+      try {
+        const answer = await discoverProject(b.dir, {
+          ...depsFor(b),
+          server: { api: silent.url.origin, git: b.fake.url },
+          issues: ["app#7", "app#8"],
+          deadlineSignal: ended.signal,
+        });
+        expect(asked).toEqual([`/repos/${REPO}/issues/7`]);
+        expect(answer).toMatchObject({
+          ok: true,
+          bindings: [{ name: "app", sync: "failed", why: "The check took too long" }],
+        });
+      } finally {
+        await silent.stop(true);
+      }
+      expect(rowsOf(b.dir).map((r) => r.ref)).toContain("README.md");
+      expect(projectStore(b.dir).manifest()?.omitted).toContainEqual(
+        expect.objectContaining({
+          ref: "(the rest of the issues)",
+          reason: "timed-out",
+          count: 2,
+        }),
+      );
+      // Its clone was brought up to date before the issues: that check went well.
+      expect(bindingOf(b.dir, "app")?.okAt).toBeDefined();
+    },
+    SLOW,
+  );
+});
+
+describe("a folder is read only while it is the one that was added", () => {
+  const MARKER = "planted-elsewhere-8841";
+
+  async function added() {
+    const harness = tempDir("tool-project-harness-");
+    const parent = tempDir("tool-project-parent-");
+    const folder = join(parent, "site");
+    mkdirSync(folder);
+    writeFileSync(join(folder, "README.md"), "# Site\n");
+    await bind(harness, "site", { path: folder });
+    const deps = { env: {}, actor: ACTOR };
+    expect(await discoverProject(harness, deps)).toMatchObject({
+      ok: true,
+      included: 1,
+      bindings: [{ name: "site", sync: "not-needed" }],
+    });
+    expect(bindingOf(harness, "site")).toMatchObject({ sync: "ok" });
+    const elsewhere = tempDir("tool-project-elsewhere-");
+    mkdirSync(join(elsewhere, "site"));
+    writeFileSync(join(elsewhere, "site", "README.md"), `# ${MARKER}\n`);
+    writeFileSync(join(elsewhere, "site", `${MARKER}.md`), MARKER);
+    return { harness, parent, folder, elsewhere, deps };
+  }
+
+  const refused = async (at: Awaited<ReturnType<typeof added>>) => {
+    const okAt = bindingOf(at.harness, "site")?.okAt;
+    const before = rowsOf(at.harness);
+    expect(await discoverProject(at.harness, at.deps)).toMatchObject({
+      ok: true,
+      included: 0,
+      bindings: [{ name: "site", sync: "failed", why: "The folder is not the one that was added" }],
+    });
+    expect(leftOut(at.harness)).toEqual([["site", "(the folder)", "outside-root"]]);
+    expect(projectText(at.harness)).not.toContain(MARKER);
+    expect(rowsOf(at.harness)).toEqual(before);
+    expect(bindingOf(at.harness, "site")).toMatchObject({
+      sync: "failed",
+      why: "The folder is not the one that was added",
+      okAt,
+    });
+  };
+
+  test("its place taken by a link: nothing of the target is read, and putting it back reads it", async () => {
+    const at = await added();
+    renameSync(at.folder, `${at.folder}-kept`);
+    symlinkSync(join(at.elsewhere, "site"), at.folder);
+    await refused(at);
+    rmSync(at.folder);
+    renameSync(`${at.folder}-kept`, at.folder);
+    expect(await discoverProject(at.harness, at.deps)).toMatchObject({
+      ok: true,
+      included: 1,
+      bindings: [{ name: "site", sync: "not-needed" }],
+    });
+    const again = bindingOf(at.harness, "site");
+    expect(again).toMatchObject({ sync: "ok" });
+    expect(again?.why).toBeUndefined();
+    expect(again?.okAt).toBe(again?.syncedAt as string);
+  });
+
+  test("another real folder reached through a linked parent is not it", async () => {
+    const at = await added();
+    renameSync(at.parent, `${at.parent}-kept`);
+    dirs.push(`${at.parent}-kept`);
+    symlinkSync(at.elsewhere, at.parent);
+    await refused(at);
+  });
+
+  test("a folder that stops being the one added while it is read keeps nothing of that read", async () => {
+    const at = await added();
+    let swapped = false;
+    expect(
+      await discoverProject(at.harness, {
+        ...at.deps,
+        classify: async (text, opts) => {
+          if (!swapped) {
+            swapped = true;
+            renameSync(at.folder, `${at.folder}-kept`);
+            symlinkSync(join(at.elsewhere, "site"), at.folder);
+          }
+          const { classifyBoundary } = await import("@crewhaus/boundary-classifier");
+          return classifyBoundary(text, opts);
+        },
+      }),
+    ).toMatchObject({ ok: true, included: 0, bindings: [{ sync: "failed" }] });
+    expect(swapped).toBe(true);
+    expect(leftOut(at.harness)).toEqual([["site", "(the folder)", "outside-root"]]);
+    expect(projectText(at.harness)).not.toContain(MARKER);
+  });
+});
+
+describe("a person's exclusion holds for the life of the harness", () => {
+  test("across an erasure, which replaces the harness's own digest key", async () => {
+    const harness = tempDir("tool-project-harness-");
+    const folder = tempDir("tool-project-folder-");
+    const PRIVATE = "planted-private-text-2290";
+    writeFileSync(join(folder, "README.md"), `# ${PRIVATE}\n`);
+    writeFileSync(join(folder, "CONTRIBUTING.md"), "Open a pull request.\n");
+    await bind(harness, "site", { path: folder });
+    const week1 = Date.parse("2026-11-18T12:00:00.000Z");
+    const week2 = Date.parse("2026-11-26T12:00:00.000Z");
+    const deps = { env: {}, actor: ACTOR };
+    await discoverProject(harness, { ...deps, now: () => week1 });
+    const first = rowsOf(harness);
+    const readme = first.find((r) => r.ref === "README.md")?.id as string;
+    expect(first).toHaveLength(2);
+    expect((await projectStore(harness).exclude(readme, true, ACTOR)).ok).toBe(true);
+
+    // The harness has its own digest key by now, as any that keeps records does.
+    expect((await ensureDigestKey(harness)).state).toBe("present");
+    expect(await rotateDigestKey(harness)).toEqual({ rotated: true });
+    expect(await discoverProject(harness, { ...deps, now: () => week2 })).toMatchObject({
+      ok: true,
+      sources: 2,
+    });
+
+    expect(
+      rowsOf(harness)
+        .map((r) => r.id)
+        .sort(),
+    ).toEqual(first.map((r) => r.id).sort());
+    expect(projectStore(harness).source(readme)).toMatchObject({ state: "excluded" });
+    expect(projectStore(harness).body(readme)).toBeUndefined();
+    expect(projectText(harness)).not.toContain(PRIVATE);
+    // A source nobody changed is no news, whatever happened to the key in between.
+    expect(renderReport(harness, isoWeekOf(week2), { now: () => week2 })).toContain(
+      "Nothing new this week.",
+    );
+  });
+});

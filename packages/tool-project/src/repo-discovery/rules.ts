@@ -23,6 +23,25 @@ export const REPOSITORY_CAPS = Object.freeze({
   chunkChars: 8_000,
 });
 
+/**
+ * The longest one discovery runs, every repository and issue together. It is longer than one
+ * local and one network git step together, so a first clone of a large repository can finish.
+ */
+export const DISCOVER_DEADLINE_MS = 10 * 60_000;
+
+/** What one read of a usage file takes, and keeps. */
+export const USAGE_CAPS = Object.freeze({
+  fileBytes: 1024 * 1024,
+  rows: 20_000,
+  /** Event names one harness keeps. */
+  events: 100,
+  versionsPerEvent: 20,
+  /** Names of left-out fields one read lists; the rest are counted together. */
+  fieldNames: 50,
+});
+
+export type UsageCaps = { readonly [K in keyof typeof USAGE_CAPS]: number };
+
 export type DocumentCaps = { readonly [K in keyof typeof DOCUMENT_CAPS]: number };
 export type RepositoryCaps = { readonly [K in keyof typeof REPOSITORY_CAPS]: number };
 
@@ -54,6 +73,8 @@ export const OMISSION_WORDS: Readonly<Record<ProjectOmissionReason, string>> = O
   excluded: "was excluded by a person",
   instructions: "looked like instructions to an AI",
   unreadable: "could not be read",
+  "timed-out": "was not reached before discovery ran out of time",
+  "private-field": "is not an event name, count, date or version, so it was not kept",
 });
 
 /** The package manifests discovery reads, by file name. */
