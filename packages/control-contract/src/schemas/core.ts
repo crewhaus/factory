@@ -590,6 +590,12 @@ export const decision = z
             specHash: z.string().regex(SPEC_REVISION_RE),
           })
           .passthrough(),
+        z
+          .object({
+            crs: z.string().regex(/^crs_[0-9a-hjkmnp-tv-z]{26}$/),
+            rows: z.array(z.string().min(1)),
+          })
+          .passthrough(),
       ])
       .optional(),
   })

@@ -13,8 +13,8 @@
  *
  * Only an owner decides, in person: never a service credential, and no delegation rule
  * covers the kind. Where the harness has no approver list yet, as a new one has none, Home's
- * own owner is the one who decides, and only a Home with no access records at all takes the
- * local user as its owner.
+ * own owner is the one who decides. A Home that records no owner is decided for by its local
+ * user or its own key, and never by a person it names.
  */
 import type { LocalIdentity } from "@crewhaus/access-control";
 import { loadAccessSnapshot } from "@crewhaus/access-control";
@@ -133,9 +133,10 @@ export type AgreementJudge = {
 
 /**
  * Whether this person is the owner such a decision waits for. A harness with an approver
- * list asks that list. One with none asks Home's access records, whose owner decides; with
- * no access records at all there is one person, and they do. Records that cannot be read
- * let nobody decide.
+ * list asks that list. One with none asks Home's access records, whose owner decides. While
+ * those name no owner, because there are none or they hold no owner, only a caller no
+ * principal names decides: the local user, or Home's own key. A named person never does by
+ * this rule, whoever asked. Records that cannot be read let nobody decide.
  */
 export function mayApproveAgreement(
   harnessDir: string,
@@ -153,7 +154,9 @@ export function mayApproveAgreement(
     return false;
   }
   const owner = records.state === "present" ? records.snapshot.owner : undefined;
-  if (read.state === "absent" && records.state !== "unreadable" && owner === undefined) return true;
+  if (read.state === "absent" && records.state !== "unreadable" && owner === undefined) {
+    return who.principal === undefined;
+  }
   return mayDecideAtClass({
     read,
     who,

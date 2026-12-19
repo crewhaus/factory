@@ -3,6 +3,9 @@
  * settings once, and a stale one writes nothing.
  */
 import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { ensureAccessSetUp, loadAccessSnapshot } from "@crewhaus/access-control";
 import { mintId } from "@crewhaus/control-contract";
 import {
   type AgreementApprovalRow,
@@ -153,6 +156,53 @@ describe("an owner's approval of what a creator chose", () => {
       false,
     );
   });
+
+  for (const records of ["none", "half made", "holding no grant"] as const) {
+    test(`with no list and no owner on record (${records}), no named person decides and Home's own key does`, async () => {
+      const unclaimed = async () => {
+        const { spec, port } = fakeSpec();
+        const r = rig({ agreements: port });
+        const access = join(r.hangarRoot, "access");
+        if (records === "half made") mkdirSync(access, { recursive: true, mode: 0o700 });
+        if (records === "holding no grant") {
+          await ensureAccessSetUp(r.hangarRoot, {
+            localActor: `local:${IDENTITY.username}@${IDENTITY.hostname}`,
+          });
+          const grants = readdirSync(access).filter((name) => name.startsWith("grants"));
+          expect(grants.length).toBeGreaterThan(0);
+          for (const name of grants) rmSync(join(access, name), { recursive: true });
+        }
+        const read = loadAccessSnapshot(r.hangarRoot);
+        expect(read.state === "present" ? read.snapshot.owner : undefined).toBeUndefined();
+        return { ...r, spec };
+      };
+      for (const [actor, outcome, commits, state] of [
+        [as(CREATOR), "forbidden", 0, "pending"],
+        [as(mintId("prn")), "forbidden", 0, "pending"],
+        // Home's own key is named by its label until an owner is on record.
+        [as("sam@laptop"), "decided", 1, "consumed"],
+        // A local user the records still name is a named person like any other.
+        ...(records === "holding no grant"
+          ? ([[LOCAL, "forbidden", 0, "pending"]] as const)
+          : ([[LOCAL, "decided", 1, "consumed"]] as const)),
+      ] as const) {
+        const r = await unclaimed();
+        const ref = await ask(r.harness);
+        const answer = await r.service.decisions.resolve({
+          harnessDir: r.harness,
+          ref,
+          choice: "grant",
+          actor,
+          via: "home",
+        });
+        expect([answer.outcome, r.spec.commits, rowOf(r.harness, ref).state]).toEqual([
+          outcome,
+          commits,
+          state,
+        ]);
+      }
+    });
+  }
 
   test("the same choices for the same spec are asked once", async () => {
     const r = setUp();
