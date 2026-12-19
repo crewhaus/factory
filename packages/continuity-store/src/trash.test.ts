@@ -312,6 +312,20 @@ describe("what is cleared can be put back", () => {
       cmd: "cmd_one",
     });
     expect(await listTrash(tmp)).toEqual([]);
+
+    // A link where the record goes is neither written through nor read.
+    const theirs = join(outside, "theirs.jsonl");
+    writeFileSync(theirs, '{"cmd":"cmd_three"}\n');
+    rmSync(join(tmp, "trash", "restored.jsonl"));
+    symlinkSync(theirs, join(tmp, "trash", "restored.jsonl"));
+    rmSync(join(tmp, "state"), { recursive: true });
+    await restoreFromTrash(await cleared(), tmp, { cmd: "cmd_four", now: fixedNow });
+    expect(existsSync(join(tmp, "state", "bot", "focus.md"))).toBe(true);
+    expect(readFileSync(theirs, "utf8")).toBe('{"cmd":"cmd_three"}\n');
+    expect([await restoredBy("cmd_three", tmp), await restoredBy("cmd_four", tmp)]).toEqual([
+      false,
+      false,
+    ]);
   });
 });
 

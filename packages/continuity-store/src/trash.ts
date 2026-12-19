@@ -12,9 +12,10 @@
  * story later without re-deriving the layout.
  */
 import { existsSync } from "node:fs";
-import { appendFile, lstat, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
+import { appendContained } from "@crewhaus/tool-safety/fs";
 
 /**
  * Why the trash did not do what was asked: there is no such snapshot, something stands where
@@ -38,7 +39,7 @@ export const TRASH_DIR_NAME = "trash";
 /** Where working memory is kept, beside the trash: the one thing a snapshot holds. */
 const STATE_DIR_NAME = "state";
 /** Beside the snapshots: which command put one back, and when. It holds nothing of what it held. */
-const RESTORED_FILE = "restored.jsonl";
+const RESTORED_REL = join(TRASH_DIR_NAME, "restored.jsonl");
 /** What an operating system leaves in a folder it was shown: no snapshot's own. */
 const DROPPING_REGEX = /^(?:\.DS_Store|Thumbs\.db|desktop\.ini|\._.*)$/i;
 
@@ -327,28 +328,18 @@ export async function restoreFromTrash(
   if (opts.cmd !== undefined) {
     const at = (opts.now?.() ?? new Date()).toISOString();
     const row = JSON.stringify({ v: 1, at, snapshot: ts, cmd: opts.cmd });
-    try {
-      if (await isOwnFileOrAbsent(restoredFile(root))) {
-        await appendFile(restoredFile(root), `${row}\n`, { mode: 0o600 });
-      }
-    } catch {
-      // The files are back. What is lost is only the word that this command did it.
-    }
+    // The files are back. If this can't be written, a link at its place for one, what is lost
+    // is only the word that this command did it.
+    appendContained(root, RESTORED_REL, `${row}\n`, { mode: 0o600, leafSymlink: "refuse" });
   }
   await rm(trashDir, { recursive: true, force: true });
   return { ts, restored };
 }
 
-const restoredFile = (root: string): string => join(root, TRASH_DIR_NAME, RESTORED_FILE);
-
-async function isOwnFileOrAbsent(path: string): Promise<boolean> {
-  return !(await isThere(path)) || (await lstat(path)).isFile();
-}
-
 /** Whether command `cmd` put a snapshot back, as its restore recorded it. Reads only. */
 export async function restoredBy(cmd: string, crewhausDir: string): Promise<boolean> {
   const root = resolve(crewhausDir);
-  const file = restoredFile(root);
+  const file = join(root, RESTORED_REL);
   if (!(await isOwnFolder(join(root, TRASH_DIR_NAME)))) return false;
   if (!(await isThere(file)) || !(await lstat(file)).isFile()) return false;
   return (await readFile(file, "utf8")).split("\n").some((line) => {
