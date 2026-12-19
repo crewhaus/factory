@@ -267,7 +267,7 @@ describe.skipIf(process.platform === "win32")(
 
         await expectHybridUnknown(t, id);
 
-        // Nor does search, by name, by its index or by a row an older index still held.
+        // Nor does search: not by name, and not by its index.
         const found = async () => {
           const body = { q: SESS };
           const res = await t.api("/api/v1/search", { method: "POST", body: JSON.stringify(body) });

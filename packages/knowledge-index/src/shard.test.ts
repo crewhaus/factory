@@ -281,7 +281,7 @@ describe("what an index never holds", () => {
       ["Personal data", "person", false],
     ]);
     expect(JSON.stringify(page)).not.toContain(planted);
-    // What a run used is no way round it: the run's record names the fact by its own id.
+    // Asked for by the own id a run's record names, it answers as unknown.
     const [used] = await lookup({ ...opts(dir), hangarRoot: home }, [
       { store: "fact", backend: "local", spec: "bot", localId: id },
     ]);

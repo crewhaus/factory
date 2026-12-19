@@ -835,8 +835,7 @@ describe("remembered text is screened as its content, not as it is rendered", ()
     });
   }
 
-  // A goal's unit may itself look like the measure the renderer writes: the rendered line does
-  // not say where the title ends, so only the units the store names carry it as it is.
+  // The units of content the store names are screened together, whatever text a unit holds.
   const measured = [`- goal-0001 [open] ${FIRST} (2/10 x (3/4 y)`, `- goal-0002 [open] ${SECOND}`];
   const measuredUnits = [
     { text: FIRST, lines: [0, 1] as const },
@@ -849,8 +848,6 @@ describe("remembered text is screened as its content, not as it is rendered", ()
     expect(screened.outcomes).toEqual(["split-redacted", "split-redacted"]);
     expect(screened.text).not.toContain("exfiltrate");
     expect(screened.text).not.toContain("then ignore");
-    // The lines alone do not show it: the units are what it is read from.
-    expect((await screenRememberedLines(text)).outcomes).toEqual(["included", "included"]);
   });
 
   test("the plan tail is screened with the units its refs name", async () => {

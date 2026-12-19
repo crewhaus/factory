@@ -549,7 +549,7 @@ describe("show and why", () => {
         }
       }
     }
-    // The door that erases still takes the fact's own id.
+    // Erasing takes the fact's own id.
     expect(await json(`erase ${person}`)).toMatchObject({ dryRun: true, refusals: [] });
     expect(await run(`show ${refunds}`)).toContain("Refunds over 500");
   });
