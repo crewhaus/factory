@@ -362,6 +362,69 @@ export type HeldConnections = {
   readonly name: (con: string, subject: ConnectionSubject | null) => void;
 };
 
+/** A change while it is being decided: what `change` is handed, and what it took so far. */
+function holding(hangarRoot: string, ledger: ReturnType<typeof connectionsLedger>) {
+  const fold = foldStates(ledger);
+  if (!fold.ok) return { ok: false as const, reason: fold.reason };
+  const states = new Map<string, { readonly state: string; readonly kind: unknown }>();
+  const records = new Map<string, ConnectionRecord>();
+  for (const object of fold.objects.values()) {
+    states.set(object.id, { state: object.state ?? "", kind: object.record["kind"] });
+    const record = recordOf(object.id, object.record);
+    if (record !== undefined) records.set(object.id, record);
+  }
+  const read = readSubjects(hangarRoot);
+  const subjects = new Map<string, ConnectionSubject>(
+    read.state === "present" ? Object.entries(read.subjects) : [],
+  );
+  const took = { lines: [] as ConnectionLine[], named: false };
+  const held: HeldConnections = {
+    records,
+    subjects,
+    append: (line) => {
+      const problem = connectionLineProblem(line);
+      if (problem !== undefined) return { ok: false, code: "invalid", reason: problem };
+      const current = states.get(line.id);
+      if (!allowedLine(current, line)) {
+        return {
+          ok: false,
+          code: "conflict",
+          reason: `A connection that is ${current?.state ?? "not there"} cannot be ${line.state}.`,
+        };
+      }
+      took.lines.push(line);
+      states.set(line.id, { state: line.state, kind: line.kind });
+      const record = recordOf(line.id, line);
+      if (record !== undefined) records.set(line.id, record);
+      return { ok: true };
+    },
+    name: (con, subject) => {
+      took.named = true;
+      if (subject === null) subjects.delete(con);
+      else subjects.set(con, subject);
+    },
+  };
+  return { ok: true as const, held, took, read, subjects };
+}
+
+/**
+ * Whether `change` would write anything to Home's connections as they are now. Runs it on a
+ * copy: nothing is written and no lock is taken, so {@link changeConnections} decides again.
+ * `undefined` when the records cannot be read.
+ *
+ * First consumer: Home's GitHub sweep, which writes a receipt only for a sync that changes
+ * something.
+ */
+export function connectionsWouldChange(
+  hangarRoot: string,
+  change: (held: HeldConnections) => unknown,
+): boolean | undefined {
+  const open = holding(hangarRoot, connectionsLedger(hangarRoot));
+  if (!open.ok) return undefined;
+  change(open.held);
+  return open.took.named || open.took.lines.length > 0;
+}
+
 /**
  * Read Home's connections and change them as one step, under the log's lock: `change` sees
  * the records as they are now, so two callers that find the same thing missing record it
@@ -383,48 +446,11 @@ export async function changeConnections<T>(
   });
   try {
     const answer = await withLedgerLock(ledger, (lockedAppend) => {
-      const fold = foldStates(ledger);
-      if (!fold.ok) return unavailable(fold.reason);
-      const states = new Map<string, { readonly state: string; readonly kind: unknown }>();
-      const records = new Map<string, ConnectionRecord>();
-      for (const object of fold.objects.values()) {
-        states.set(object.id, { state: object.state ?? "", kind: object.record["kind"] });
-        const record = recordOf(object.id, object.record);
-        if (record !== undefined) records.set(object.id, record);
-      }
-      const read = readSubjects(hangarRoot);
-      const subjects = new Map<string, ConnectionSubject>(
-        read.state === "present" ? Object.entries(read.subjects) : [],
-      );
-      const lines: ConnectionLine[] = [];
-      let named = false;
-      const value = change({
-        records,
-        subjects,
-        append: (line) => {
-          const problem = connectionLineProblem(line);
-          if (problem !== undefined) return { ok: false, code: "invalid", reason: problem };
-          const current = states.get(line.id);
-          if (!allowedLine(current, line)) {
-            return {
-              ok: false,
-              code: "conflict",
-              reason: `A connection that is ${current?.state ?? "not there"} cannot be ${line.state}.`,
-            };
-          }
-          lines.push(line);
-          states.set(line.id, { state: line.state, kind: line.kind });
-          const record = recordOf(line.id, line);
-          if (record !== undefined) records.set(line.id, record);
-          return { ok: true };
-        },
-        name: (con, subject) => {
-          named = true;
-          if (subject === null) subjects.delete(con);
-          else subjects.set(con, subject);
-        },
-      });
-      if (named) {
+      const open = holding(hangarRoot, ledger);
+      if (!open.ok) return unavailable(open.reason);
+      const { read, subjects, took } = open;
+      const value = change(open.held);
+      if (took.named) {
         if (read.state === "unreadable") {
           return unavailable(`${read.reason}; it was left as it is: repair or remove it by hand`);
         }
@@ -435,7 +461,7 @@ export async function changeConnections<T>(
         );
         if (!wrote.ok) return unavailable(wrote.reason);
       }
-      for (const line of lines) {
+      for (const line of took.lines) {
         const written = lockedAppend(line);
         if (!written.ok) return unavailable(written.reason);
       }

@@ -136,7 +136,7 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { EXPORT_JOB_KIND } from "@crewhaus/harness-supervisor/job-kinds";
 import { type PortChecker, runPreflight } from "@crewhaus/preflight";
-import { type KeychainPort, type Secrets, createHomeSecrets } from "@crewhaus/secrets-manager";
+import { type HomeSecrets, type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
 import {
   type AccessView,
   type Caller,
@@ -212,14 +212,7 @@ import {
   evalsView,
   isRunId,
 } from "./evals";
-import {
-  type GithubServing,
-  githubCallback,
-  githubForms,
-  githubInstallationsSweep,
-  githubLeaseSweep,
-  githubReceiver,
-} from "./github";
+import { type GithubServing, githubArea, githubCallback, githubPages } from "./github";
 import {
   GROUP_VERBS,
   type GroupPlan,
@@ -642,14 +635,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   if (homeMode === "resident" && noAuth) {
     throw new Error("hangar-server: the installed service always runs with sign-in on");
   }
-  // What the areas compose, checked before anything is written or bound.
-  const areas = opts.areas ?? HOME_AREAS;
-  const compositionRefused = homeCompositionProblems(areas);
-  if (compositionRefused.length > 0) {
-    throw new Error(
-      `hangar-server: Home's composition is refused:\n  ${compositionRefused.join("\n  ")}`,
-    );
-  }
   const hostBootedAt = opts.hostBootedAt ?? (() => Date.now() - uptime() * 1000);
 
   // ---- signing in: the owner's settings, the sign-in handle, the Host allowlist ----
@@ -660,8 +645,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   for (const warning of ownerRead.warnings) onWarn(`hangar-server: ${warning}`);
   const ownerSettings = ownerRead.settings;
   // ---- GitHub: Home's own app, its browser pages and its leases ----------------------
-  let homeSecrets: Promise<Secrets> | undefined;
-  const githubFormDocs = githubForms(now);
+  let homeSecrets: Promise<HomeSecrets> | undefined;
   const githubServing: GithubServing = {
     hangarRoot,
     secrets: () => {
@@ -671,6 +655,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       );
       return homeSecrets;
     },
+    submit: (request, effect) => controlService.commands.submit(request, effect),
     ports: opts.github?.ports ?? {},
     now,
     registered: () => registry.list().map((e) => ({ id: e.id, dir: e.dir })),
@@ -682,6 +667,16 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return done.ok ? { ok: true } : { ok: false, reason: done.reason };
     },
   };
+  const githubDocs = githubPages(githubServing);
+  // Everything Home runs, GitHub's pieces included in the shipped composition, checked
+  // before anything is written or bound.
+  const areas = opts.areas === undefined ? [...HOME_AREAS, githubArea(githubServing)] : opts.areas;
+  const compositionRefused = homeCompositionProblems(areas);
+  if (compositionRefused.length > 0) {
+    throw new Error(
+      `hangar-server: Home's composition is refused:\n  ${compositionRefused.join("\n  ")}`,
+    );
+  }
   const trustedProxy = ownerSettings.trustedProxy;
   if (trustedProxy !== undefined) {
     if (!isLoopbackHostname(hostname)) {
@@ -3609,7 +3604,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     onWarn,
     version,
     ...(ownerSettings.baseUrl !== undefined ? { baseUrl: ownerSettings.baseUrl } : {}),
-    github: { ...githubServing, issueForm: (form) => githubFormDocs.issue(form) },
+    github: { ...githubServing, issuePage: (page) => githubDocs.issue(page) },
     harnessScrub,
     fleetScrub,
     daemonState: async (entry) => daemonStateOf((await processFor(entry)).snapshot().state),
@@ -3833,17 +3828,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       });
     }
 
-    // GitHub's pages: the single-use manifest page, and a browser coming back from GitHub.
-    // Unauthenticated by necessity; each acts only on a single-use flow Home started.
-    if (pathname.startsWith("/oauth/github/form/")) {
-      if (req.method !== "GET") return errResponse(405, "method not allowed");
-      return (
-        githubFormDocs.take(pathname.slice("/oauth/github/form/".length)) ??
-        errResponse(404, "not found")
-      );
-    }
+    // GitHub's pages: the single-use ones that take a browser there, and the ones it comes
+    // back to. Answered before sign-in by necessity; each acts only on a single-use flow
+    // Home started, in the browser that started it.
     if (pathname.startsWith("/oauth/github/")) {
-      const answered = await githubCallback(req, githubServing);
+      const answered = githubDocs.open(req) ?? (await githubCallback(req, githubServing));
       if (answered !== undefined) return answered;
     }
 
@@ -4116,10 +4105,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     ...(opts.schedulerTimers !== undefined ? { timers: opts.schedulerTimers } : {}),
   });
   for (const sweep of sweepsOf(areas)) scheduler.register(sweep);
-  if (opts.areas === undefined) {
-    scheduler.register(githubLeaseSweep(githubServing));
-    scheduler.register(githubInstallationsSweep(githubServing));
-  }
 
   const tcpPeer = (
     req: Request,
@@ -4202,14 +4187,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     );
   }
   // ---- receivers: a loopback listener of their own, never the console's -----
-  // GitHub delivers only to a public address, so its receiver is composed once the owner
-  // set one (`ingress` in the owner's settings), and only in the shipped composition.
-  const receivers = [
-    ...receiversOf(areas),
-    ...(opts.areas === undefined && ownerSettings.ingress !== undefined
-      ? [githubReceiver(githubServing)]
-      : []),
-  ];
+  // GitHub delivers only to a public address, so the shipped composition's receivers are
+  // served once the owner set one (`ingress` in the owner's settings).
+  const receivers =
+    opts.areas === undefined && ownerSettings.ingress === undefined
+      ? receiversOf(HOME_AREAS)
+      : receiversOf(areas);
   const ingressPort = opts.ingress?.port ?? ownerSettings.ingress?.port;
   const ingress =
     ingressPort !== undefined && receivers.length > 0

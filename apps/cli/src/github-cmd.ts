@@ -2,8 +2,9 @@
  * `crewhaus github` — Home's own GitHub App (#522): see it, keep it in step with GitHub,
  * mint a harness's one-hour repository tokens, and disconnect it. Creating the app and
  * picking its repositories need a browser sign-in on Home's GitHub page, which this
- * version of Home does not have: `connect` and `install` say so and exit `unsupported`. The verbs run through the same control service Home uses, so they
- * work with Home stopped, and they are a person's: an agent's tool cannot run the writes.
+ * version of Home does not have: `connect` and `install` say so and exit `unsupported`. The
+ * verbs run through the same control service Home uses, so they work with Home stopped, and
+ * they are a person's: an agent's tool cannot run the writes.
  */
 import { existsSync } from "node:fs";
 import { EXIT_FOR_ERROR, type ErrorCode } from "@crewhaus/control-contract";
@@ -26,6 +27,7 @@ import {
   resolveHarness,
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
+import { needsGithubPage } from "./github-page";
 import { jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
@@ -151,15 +153,9 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
   const json = args.booleans.has("json");
   const hangarRoot = resolveHangarRoot(env);
   if (verb === "status") return statusLines(hangarRoot, json);
-  if (verb === "connect" || verb === "install") {
-    return {
-      lines: [
-        verb === "connect"
-          ? `${label}: creating Home's GitHub App needs a browser sign-in on Home's GitHub page, which this version of Home does not have.`
-          : `${label}: picking the app's repositories needs a browser sign-in on Home's GitHub page, which this version of Home does not have.`,
-      ],
-      exitCode: EXIT_FOR_ERROR.unsupported,
-    };
+  const needsPage = needsGithubPage(["github", verb]);
+  if (needsPage !== undefined) {
+    return { lines: [needsPage], exitCode: EXIT_FOR_ERROR.unsupported };
   }
   const opts: DaemonCommandOptions = {
     ...(deps.env !== undefined ? { env: deps.env } : {}),

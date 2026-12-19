@@ -27,11 +27,16 @@ none), and gives a harness a token for one repository that lasts at most an hour
   named with the time it stays valid until, and is asked for again until then.
 - **Webhooks.** `verifyGithubSignature` checks `X-Hub-Signature-256`; `parseDelivery` reads
   structure only; `githubConsumers` dispatches a delivery to registered consumers.
-- **Flows.** `startFlow` returns a single-use state whose digest only is stored for an hour;
-  `takeFlow` uses it once, for its purpose and Host.
+- **Flows.** `startFlow` returns a single-use state, stored as a digest for an hour, and a
+  value for a cookie of the flow's own in the browser that started it (`flowCookie`,
+  HttpOnly). `takeFlow` uses the state once, for its purpose and Host, and only with that
+  browser's cookie. Home answers a path of its own rather than GitHub's address, so the state
+  is in no answer, receipt or log.
 - **Home.** `createAppRecord`, `completeConversion` and `storeConverted` record an app as
   it is created; `syncApp` keeps its installations and their repositories in step with
-  GitHub, once each however many syncs run; `settleConversions` finishes an app whose key was
+  GitHub, once each however many syncs run (`seeApp` asks, `recordApp` writes, and
+  `seenIsNew` says whether there is anything to write); `uncreatedApps` names the apps whose
+  flow is over with nothing created, for `endUncreatedApp`; `settleConversions` finishes an app whose key was
   stored and whose record was not, or deletes that key when the app is gone; `disconnectApp`
   removes the records, ends every token under them and deletes the app's secrets, naming any
   secret the store kept.

@@ -2,14 +2,14 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mintId } from "@crewhaus/control-contract";
+import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
 import {
   appendConnection,
   connectionSubjectDigest,
   writeSubjects,
 } from "@crewhaus/control-records";
 import { createHomeSecrets } from "@crewhaus/secrets-manager";
-import { type GithubCommandHome, githubCommands } from "./areas/integrations";
+import { type GithubCommandHome, type GithubPage, githubCommands } from "./areas/integrations";
 
 const made: string[] = [];
 const temp = (p: string) => {
@@ -95,8 +95,38 @@ describe("the GitHub commands, refused before a receipt", () => {
   });
 
   test("linking an account needs the app's client secret in Home's store", async () => {
-    const { h } = await home();
+    const { h } = await home({ issuePage: () => "/oauth/github/go/x" });
     const plan = await githubCommands().linkStart(h, mintId("prn"), undefined);
     expect(!plan.ok && plan.refusal.reason).toBe("secret_missing");
+  });
+
+  test("a flow starts only where Home serves its pages, and answers its page's path alone", async () => {
+    const without = await home();
+    const commands = githubCommands();
+    const prn = mintId("prn");
+    for (const plan of [
+      await commands.installStart(without.h, prn, without.con),
+      await commands.linkStart(without.h, prn, undefined),
+    ]) {
+      expect(!plan.ok && plan.refusal.reason).toBe("not_served");
+    }
+    const pages: GithubPage[] = [];
+    const { h } = await home({
+      issuePage: (page) => {
+        pages.push(page);
+        return "/oauth/github/form/abc";
+      },
+    });
+    const plan = await commands.start(h, prn, {
+      account: "personal",
+      access: "read",
+      issuesWrite: false,
+    });
+    if (!plan.ok) throw new Error(plan.refusal.message);
+    const { value } = await plan.effect({ id: mintId("cmd") } as CommandReceipt);
+    expect(value).toMatchObject({ formUrl: "/oauth/github/form/abc" });
+    const state = new URL(pages[0]?.target ?? "").searchParams.get("state") as string;
+    expect(state.length).toBeGreaterThan(40);
+    expect(JSON.stringify(value)).not.toContain(state);
   });
 });

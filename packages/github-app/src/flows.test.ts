@@ -4,10 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeGitHub } from "service-fakes";
 import {
-  FLOW_COOKIE,
   clearFlowCookie,
   flowCookie,
+  flowCookieName,
   flowCookieOf,
+  flowDigestOf,
+  flowIsOpenFor,
+  returnFlow,
   startFlow,
   takeFlow,
 } from "./flows";
@@ -94,15 +97,58 @@ describe("flow states", () => {
     expect(takeFlow(home, mine.state, at(mine.browser))?.flow.principal).toBe(flow.principal);
   });
 
-  test("the cookie is HttpOnly, SameSite=Lax, sent only to the callbacks, for the hour, Secure under https", () => {
-    const value = "a".repeat(43);
-    expect(flowCookie(value, true)).toBe(
-      `${FLOW_COOKIE}=${value}; HttpOnly; SameSite=Lax; Secure; Path=/oauth/github/; Max-Age=3600`,
+  test("a flow's cookie is its own: HttpOnly, SameSite=Lax, sent only to the flow's pages, for the hour, Secure under https", () => {
+    const { digest, browser } = startFlow(root(), flow, () => NOW);
+    const name = flowCookieName(digest);
+    expect(name).toBe(`crewhaus_github_flow_${digest.slice(0, 16)}`);
+    expect(flowCookie({ digest, browser }, true)).toBe(
+      `${name}=${browser}; HttpOnly; SameSite=Lax; Secure; Path=/oauth/github/; Max-Age=3600`,
     );
-    expect(flowCookie(value, false)).not.toContain("Secure");
-    expect(clearFlowCookie(false)).toContain("Max-Age=0");
-    expect(flowCookieOf(`other=1; ${FLOW_COOKIE}=${value}`)).toBe(value);
-    expect(flowCookieOf(`${FLOW_COOKIE}=short`)).toBeUndefined();
-    expect(flowCookieOf(null)).toBeUndefined();
+    expect(flowCookie({ digest, browser }, false)).not.toContain("Secure");
+    expect(clearFlowCookie(digest, false)).toStartWith(`${name}=; `);
+    expect(clearFlowCookie(digest, false)).toContain("Max-Age=0");
+    expect(flowCookieOf(`other=1; ${name}=${browser}`, digest)).toBe(browser);
+    expect(flowCookieOf(`${name}=short`, digest)).toBeUndefined();
+    expect(flowCookieOf(null, digest)).toBeUndefined();
+  });
+
+  test("two flows started in one browser each keep their own cookie, and each is taken by its own", () => {
+    const home = root();
+    const flows = [startFlow(home, flow, () => NOW), startFlow(home, flow, () => NOW)];
+    const jar = flows.map((f) => `${flowCookieName(f.digest)}=${f.browser}`).join("; ");
+    for (const { state, digest } of flows) {
+      expect(flowDigestOf(state)).toBe(digest);
+      const taken = takeFlow(home, state, {
+        purpose: "manifest",
+        host: flow.host,
+        browser: flowCookieOf(jar, digest),
+        now: () => NOW,
+      });
+      expect(taken?.digest).toBe(digest);
+    }
+  });
+
+  test("a flow is open only for the browser that started it, until it is taken or its hour is past", () => {
+    const home = root();
+    const mine = startFlow(home, flow, () => NOW);
+    const other = startFlow(home, flow, () => NOW);
+    const jar = (f: typeof mine) => `${flowCookieName(mine.digest)}=${f.browser}`;
+    expect(flowIsOpenFor(home, mine.digest, null, NOW)).toBe(false);
+    expect(flowIsOpenFor(home, mine.digest, jar(other), NOW)).toBe(false);
+    expect(flowIsOpenFor(home, mine.digest, jar(mine), NOW + 61 * 60 * 1000)).toBe(false);
+    expect(flowIsOpenFor(home, mine.digest, jar(mine), NOW)).toBe(true);
+    const take = () =>
+      takeFlow(home, mine.state, {
+        purpose: "manifest",
+        host: flow.host,
+        browser: mine.browser,
+        now: () => NOW,
+      });
+    expect(take()).toBeDefined();
+    expect(flowIsOpenFor(home, mine.digest, jar(mine), NOW)).toBe(false);
+    // Put back, it can be taken once more.
+    expect(returnFlow(home, mine.digest)).toBe(true);
+    expect(take()).toBeDefined();
+    expect(take()).toBeUndefined();
   });
 });

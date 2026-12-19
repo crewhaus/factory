@@ -6,16 +6,17 @@
  *
  * - The command line is matched against the operation table's twins with `parseTwin`, and
  *   the request is built from the twin's params through one closed table: nothing from the
- *   command line reaches a request any other way. A twin whose params cannot fill its
- *   request is listed in {@link REMOTE_UNSUPPORTED} and answered with the `crewhaus api`
- *   call that does it.
+ *   command line reaches a request any other way. A twin that does not run against a Home
+ *   elsewhere is listed in {@link REMOTE_UNSUPPORTED} and answered with why, and with what
+ *   does it.
  * - Each command is exactly one request. A command that writes a receipt carries an
  *   `Idempotency-Key`, the one given with `--idempotency-key` or a fresh one, and goes
  *   through the control service's client head (`wireClientControl`), which carries nothing
  *   out on this computer. A read sends no key.
  * - What Home answers is printed at this module's one exit, with every display control
  *   escaped (`./printable`): its words and the twin it names on a refusal, `Done`,
- *   `Accepted` or `Not done` with the receipt's id, or the body of a read.
+ *   `Accepted` or `Not done` with the receipt's id, what went wrong and what to do next, or
+ *   the body of a read.
  * - `--dir` names a folder on this computer and is refused. A Home that cannot be reached
  *   is named, with the same command to run on Home's computer.
  *
@@ -55,6 +56,7 @@ import {
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { closestOperations } from "./api-cmd";
+import { needsGithubPage } from "./github-page";
 import { exitLines } from "./printable";
 import {
   SERVER_ENV,
@@ -81,10 +83,36 @@ export type RemoteTwinResult = {
 };
 
 /**
- * Rows a twin matches whose request the twin's params cannot fill, each with why. Each is
- * answered `unsupported` with the `crewhaus api` call that does it.
+ * Why a personal token never carries a permission, whatever its member holds. This command
+ * and `crewhaus api` send that token, so a row asking for one runs on Home's computer.
+ */
+export const ON_HOMES_COMPUTER: Readonly<Record<string, string>> = {
+  "home.settings.manage": "it changes Home's settings, which is done on Home's computer",
+  "home.access.manage": "it manages who can use Home, which is done on Home's computer",
+};
+
+const SETTINGS = ON_HOMES_COMPUTER["home.settings.manage"] as string;
+const ACCESS = ON_HOMES_COMPUTER["home.access.manage"] as string;
+
+/**
+ * Rows a twin matches that do not run against a Home elsewhere, each with why: the twin's
+ * params cannot fill the request, or the row is done on Home's computer
+ * ({@link ON_HOMES_COMPUTER}). Each is answered `unsupported`; the first kind with the
+ * `crewhaus api` call that does it.
  */
 export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
+  "github.disconnect": SETTINGS,
+  "plugins.revoke": SETTINGS,
+  "people.vault.setup": SETTINGS,
+  "people.vault.get": SETTINGS,
+  "access.members.list": ACCESS,
+  "access.members.remove": ACCESS,
+  "access.tokens.list": ACCESS,
+  "access.tokens.revoke": ACCESS,
+  "access.invites.revoke": ACCESS,
+  "access.grants.revoke": ACCESS,
+  "access.links.revoke": ACCESS,
+  "access.revocations.preview": ACCESS,
   "decisions.get": "its twin names a folder on Home's computer with --dir",
   "decisions.resolve": "its twin names a folder on Home's computer with --dir",
   "decisions.supersede": "its twin names a folder on Home's computer with --dir",
@@ -117,7 +145,6 @@ export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
   "quality.changes.decline": "its twin does not name the harness",
   "quality.changes.withdraw": "its twin does not name the harness",
   "quality.changes.rollback": "its twin does not name the harness",
-  "people.vault.setup": "it needs a custody choice its twin does not carry",
   "people.persons.create": "it needs a label its twin does not carry",
   "people.claims.create": "it needs the note's text, which its twin does not carry",
   "people.claims.revise": "it needs the profile, the revision read and the new text",
@@ -398,15 +425,23 @@ function receiptLines(
   receipt: CommandReceipt,
   origin: string,
 ): { readonly lines: string[]; readonly exitCode: number } {
+  const text = (field: string): string[] =>
+    typeof body[field] === "string" && body[field] !== "" ? [`  ${body[field]}`] : [];
   const lines = typeof body["line"] === "string" ? [body["line"]] : [];
   const { id, state } = receipt;
   const outcome = receipt.outcome;
-  if (state === "succeeded") return { lines: [...lines, `Done (${id})`], exitCode: 0 };
+  if (state === "succeeded") {
+    return {
+      lines: [...lines, `Done (${id})`, ...text("problem"), ...text("next")],
+      exitCode: 0,
+    };
+  }
   if (state === "accepted" || state === "running") {
     return {
       lines: [
         ...lines,
         `Accepted (${id}): follow it with crewhaus commands show ${id} --server ${origin}`,
+        ...text("next"),
       ],
       exitCode: 0,
     };
@@ -415,6 +450,8 @@ function receiptLines(
     ...lines,
     `Not done (${id})`,
     ...(typeof outcome?.message === "string" ? [`  ${outcome.message}`] : []),
+    ...(body["problem"] !== outcome?.message ? text("problem") : []),
+    ...text("next"),
   ];
   if (state === "rejected") {
     return {
@@ -469,6 +506,8 @@ export async function runRemoteTwin(
     );
   }
 
+  const needsPage = needsGithubPage(flags.rest);
+  if (needsPage !== undefined) return done([needsPage], EXIT_FOR_ERROR.unsupported);
   const rows = matchingRows(flags.rest);
   if (rows.length !== 1) {
     const [noun, verb] = flags.rest;
@@ -507,7 +546,9 @@ export async function runRemoteTwin(
     return done(
       [
         `${local} has no remote form: ${unsupported ?? "its request cannot be built"}.`,
-        `  try: crewhaus api ${row.id} --server ${origin}`,
+        ...(Object.hasOwn(ON_HOMES_COMPUTER, row.permission)
+          ? []
+          : [`  try: crewhaus api ${row.id} --server ${origin}`]),
         `  On Home's computer: ${local}`,
       ],
       EXIT_FOR_ERROR.unsupported,

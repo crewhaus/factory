@@ -473,7 +473,8 @@ export {
   GITHUB_LEASES_REVOKER,
   type GithubCommandHome,
   type GithubCommands,
+  type GithubPage,
   INTEGRATIONS_RUNTIME,
   githubCommands,
 } from "./areas/integrations";
-export { type GithubAccessPorts, unfinishedLines } from "./areas/lease-effects";
+export { type GithubAccessPorts, leftEffects, unfinishedLines } from "./areas/lease-effects";

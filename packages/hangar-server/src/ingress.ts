@@ -130,6 +130,8 @@ export type IngressDelivery = {
   /** Where its text comes from: `classified` was classified as this. */
   readonly origin: TrustOrigin;
   readonly receivedAt: string;
+  /** The path it was sent to, which a receiver with several addresses tells them apart by. */
+  readonly path: string;
   /** The first 32 hex of the delivery id's sha256: what was claimed. */
   readonly deliveryDigest: string;
   readonly headers: Headers;
@@ -776,6 +778,7 @@ export function createIngress(deps: {
           provider: receiver.provider,
           origin: receiver.origin,
           receivedAt,
+          path: new URL(req.url).pathname,
           deliveryDigest: digest,
           headers: req.headers,
           body: raw,

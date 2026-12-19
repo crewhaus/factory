@@ -16,7 +16,7 @@ import {
   writeHomeInstallationBinding,
   writeSubjects,
 } from "@crewhaus/control-records";
-import { type Secrets, createHomeSecrets } from "@crewhaus/secrets-manager";
+import { type HomeSecrets, createHomeSecrets } from "@crewhaus/secrets-manager";
 import type { FakeGitHub } from "service-fakes";
 import { type GithubPorts, convertManifest } from "./api";
 import { type GithubServer, PRESETS } from "./manifest";
@@ -40,7 +40,7 @@ export function removeRoots(): void {
 export type TestHome = {
   readonly hangarRoot: string;
   readonly harnessDir: string;
-  readonly secrets: Secrets;
+  readonly secrets: HomeSecrets;
   readonly ports: GithubPorts & {
     readonly serverFor: (host: string) => GithubServer;
   };

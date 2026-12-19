@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
-import { refreshLeases } from "@crewhaus/github-app";
+import { connectionsById, refreshLeases } from "@crewhaus/github-app";
 import {
   HARNESS_ID,
   REVOKE,
@@ -69,12 +69,30 @@ describe("crewhaus github", () => {
     }
   });
 
-  test("disconnect without the app's name typed is refused before anything is written", async () => {
-    const out = await runGithubCommand(["disconnect", "con_01hzx3k8m2v7q9w4r6t1y5z0ab"], {
-      env: env(),
-    });
-    expect(out.exitCode).not.toBe(0);
-  });
+  test("disconnect without the app's name typed exactly is refused, and the app stays", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const state = () => {
+        const byId = connectionsById(home.hangarRoot);
+        return typeof byId === "string" ? byId : byId.get(home.app.con)?.state;
+      };
+      const asked = fake.requests().length;
+      for (const typed of [[], ["--confirm", "CrewHaus for acm"]]) {
+        const out = await runGithubCommand(["disconnect", home.app.con, ...typed], {
+          env: { ...env(), CREWHAUS_HANGAR_ROOT: home.hangarRoot },
+          github: home.ports,
+        });
+        expect(out.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+        expect(out.lines.join("\n")).toContain("Type the app's name exactly");
+        expect(state()).toBe("connected");
+      }
+      expect(fake.requests().length).toBe(asked);
+    } finally {
+      await fake.stop();
+      removeRoots();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
 
   test("a disconnect names each token GitHub did not confirm, and until when it is valid", async () => {
     const fake = fakeGitHub();

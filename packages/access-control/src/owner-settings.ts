@@ -35,7 +35,7 @@ export type OwnerSettings = {
   readonly baseUrl?: string;
   /**
    * `ingress`: Home's public address for webhooks (https only) and the loopback port its
-   * ingress listener binds, set by `crewhaus hangar expose`.
+   * ingress listener binds, as the owner writes them in `settings.json`.
    */
   readonly ingress?: { readonly publicUrl: string; readonly port: number };
 };

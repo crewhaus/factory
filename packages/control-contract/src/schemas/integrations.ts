@@ -99,11 +99,17 @@ export const githubAppStartRequest = z
     }
   });
 
+/** A page Home keeps for one GitHub flow, as a path on Home. */
+const githubPagePath = (page: "form" | "go") =>
+  z.string().regex(new RegExp(`^/oauth/github/${page}/[0-9a-f]{48}$`));
+
 export const githubAppStartAnswer = z
-  .object({ receipt: commandReceipt, connection: z.string(), formUrl: z.string() })
+  .object({ receipt: commandReceipt, connection: z.string(), formUrl: githubPagePath("form") })
   .passthrough();
 
-export const githubUrlAnswer = z.object({ receipt: commandReceipt, url: z.string() }).passthrough();
+export const githubUrlAnswer = z
+  .object({ receipt: commandReceipt, url: githubPagePath("go") })
+  .passthrough();
 
 export const githubReplaceKeyRequest = z
   .object({ privateKey: z.string().min(1).max(16_384) })

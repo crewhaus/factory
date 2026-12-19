@@ -13,6 +13,7 @@ import {
   writeHomeInstallationBinding,
 } from "@crewhaus/control-records";
 import {
+  type FlowBinding,
   type GithubHome,
   type LeaseHarness,
   appSecretName,
@@ -51,13 +52,40 @@ export type GithubCommandHome = GithubHome & {
   readonly homeOrigin: string;
   /** Home's public address for GitHub's webhooks, when the owner set one. */
   readonly publicUrl?: string;
-  /** Keep a single-use form document for the manifest; answers where it is served. */
-  readonly issueForm?: (form: {
-    readonly target: string;
-    readonly manifest: string;
-    readonly state: string;
-  }) => string;
+  /** Keep a page for one flow; answers its path on Home. Absent: this head serves no pages. */
+  readonly issuePage?: (page: GithubPage) => string;
 };
+
+/**
+ * A page Home keeps for one flow, served once and only to the browser that started it: it
+ * posts `manifest` to `target` on GitHub, or, with no manifest, sends the browser to
+ * `target`. `target` carries the flow's state, so it is never answered, recorded or logged:
+ * a command answers the page's path on Home instead.
+ */
+export type GithubPage = {
+  /** The flow's digest: which browser may open the page. */
+  readonly flow: string;
+  readonly target: string;
+  readonly manifest?: string;
+};
+
+/** What starting a flow hands back: the page to open, and what ties the flow to the browser. */
+const startedFlow = (
+  issuePage: (page: GithubPage) => string,
+  flow: FlowBinding,
+  page: Omit<GithubPage, "flow">,
+): { readonly path: string; readonly browserBinding: FlowBinding } => ({
+  path: issuePage({ ...page, flow: flow.digest }),
+  browserBinding: { digest: flow.digest, browser: flow.browser },
+});
+
+const noPages = () =>
+  refused(
+    "unsupported",
+    "not_served",
+    "Connecting GitHub needs Home's browser pages: run crewhaus hangar.",
+    { verb: "crewhaus hangar" },
+  );
 
 function refused(
   code: ProjectCommandRefusal["code"],
@@ -102,18 +130,9 @@ export function githubCommands() {
       by: string,
       body: GithubAppStartRequest,
     ): Promise<ProjectPlan> {
-      if (home.issueForm === undefined) {
-        return refused(
-          "unsupported",
-          "not_served",
-          "Connecting GitHub needs Home's browser pages: run crewhaus hangar.",
-          {
-            verb: "crewhaus hangar",
-          },
-        );
-      }
+      const issuePage = home.issuePage;
+      if (issuePage === undefined) return noPages();
       const host = body.host ?? "github.com";
-      const issueForm = home.issueForm;
       return {
         ok: true,
         effect: async (receipt) => {
@@ -127,7 +146,7 @@ export function githubCommands() {
             cmd: receipt.id,
           });
           if (!created.ok) return failed(created.reason);
-          const { state, browser } = startFlow(
+          const flow = startFlow(
             home.hangarRoot,
             {
               purpose: "manifest",
@@ -145,24 +164,25 @@ export function githubCommands() {
             ...(home.publicUrl !== undefined ? { publicUrl: home.publicUrl } : {}),
             con: created.con,
           });
-          const formUrl = issueForm({
-            target: `${formTarget({ ...(body.org !== undefined ? { org: body.org } : {}), host })}?state=${state}`,
+          const { path, browserBinding } = startedFlow(issuePage, flow, {
+            target: `${formTarget({ ...(body.org !== undefined ? { org: body.org } : {}), host })}?state=${flow.state}`,
             manifest: JSON.stringify(manifest),
-            state,
           });
           return {
             settle: {
               state: "succeeded",
               effects: [{ kind: "connection", ref: ref(created.con), status: "done" }],
             },
-            value: { connection: created.con, formUrl, browserBinding: browser },
+            value: { connection: created.con, formUrl: path, browserBinding },
           };
         },
       };
     },
 
-    /** `github.installations.start`: where a person picks the repositories the app reaches. */
+    /** `github.installations.start`: the way to where a person picks the app's repositories. */
     installStart(home: GithubCommandHome, by: string, con: string): ProjectPlan {
+      const issuePage = home.issuePage;
+      if (issuePage === undefined) return noPages();
       const app = appOf(home, con);
       if ("code" in app) return { ok: false, refusal: app };
       const subject = subjectOfCon(home.hangarRoot, con);
@@ -177,7 +197,7 @@ export function githubCommands() {
       return {
         ok: true,
         effect: async () => {
-          const { state, browser } = startFlow(
+          const flow = startFlow(
             home.hangarRoot,
             {
               purpose: "setup",
@@ -187,13 +207,12 @@ export function githubCommands() {
             },
             home.now,
           );
+          const { path, browserBinding } = startedFlow(issuePage, flow, {
+            target: `${installUrl({ host: subject.host ?? "github.com", slug })}?state=${flow.state}`,
+          });
           return {
             settle: { state: "succeeded", effects: [] },
-            value: {
-              connection: con,
-              url: `${installUrl({ host: subject.host ?? "github.com", slug })}?state=${state}`,
-              browserBinding: browser,
-            },
+            value: { connection: con, url: path, browserBinding },
           };
         },
       };
@@ -383,12 +402,14 @@ export function githubCommands() {
       };
     },
 
-    /** `me.links.github.start`: GitHub's sign-in page for linking the caller's account. */
+    /** `me.links.github.start`: the way to GitHub's sign-in, for linking the caller's account. */
     async linkStart(
       home: GithubCommandHome,
       by: string,
       appCon: string | undefined,
     ): Promise<ProjectPlan> {
+      const issuePage = home.issuePage;
+      if (issuePage === undefined) return noPages();
       const byId = connectionsById(home.hangarRoot);
       if (typeof byId === "string") return refused("unavailable", "log_unreadable", byId);
       const app =
@@ -420,7 +441,7 @@ export function githubCommands() {
         ok: true,
         effect: async () => {
           const host = subjectOfCon(home.hangarRoot, appId)?.host ?? "github.com";
-          const { state, browser } = startFlow(
+          const flow = startFlow(
             home.hangarRoot,
             {
               purpose: "user",
@@ -433,15 +454,15 @@ export function githubCommands() {
           const web = serverFor(home, host).web;
           const query = new URLSearchParams({
             client_id: client.clientId,
-            state,
+            state: flow.state,
             redirect_uri: `${new URL(home.homeOrigin).origin}/oauth/github/user`,
+          });
+          const { path, browserBinding } = startedFlow(issuePage, flow, {
+            target: `${web}/login/oauth/authorize?${query.toString()}`,
           });
           return {
             settle: { state: "succeeded", effects: [] },
-            value: {
-              url: `${web}/login/oauth/authorize?${query.toString()}`,
-              browserBinding: browser,
-            },
+            value: { url: path, browserBinding },
           };
         },
       };
@@ -526,6 +547,7 @@ export const INTEGRATIONS_RUNTIME: AreaRuntime = {
   reconcilers: {
     "github.installations.sync": onConnections,
     "github.disconnect": onConnections,
+    "github.callback": onConnections,
   },
   unsupervised: [
     "github.apps.start",
@@ -534,6 +556,7 @@ export const INTEGRATIONS_RUNTIME: AreaRuntime = {
     "github.leases.refresh",
     "github.apps.key.replace",
     "github.disconnect",
+    "github.callback",
     "me.links.github.start",
   ],
   retireRevokers: [GITHUB_LEASES_REVOKER],

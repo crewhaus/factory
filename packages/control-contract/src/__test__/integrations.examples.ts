@@ -39,11 +39,11 @@ export const EXAMPLES = {
   githubAppStartAnswer: {
     receipt: RECEIPT,
     connection: CON,
-    formUrl: "/oauth/github/form/abcdefghijklmnopqrstuvwxyz012345",
+    formUrl: `/oauth/github/form/${"0a".repeat(24)}`,
   },
   githubUrlAnswer: {
     receipt: RECEIPT,
-    url: "https://github.com/apps/crewhaus-for-acme/installations/new",
+    url: `/oauth/github/go/${"0a".repeat(24)}`,
   },
   githubReplaceKeyRequest: { privateKey: "pem text" },
   githubDisconnectRequest: { confirmName: "CrewHaus for acme" },

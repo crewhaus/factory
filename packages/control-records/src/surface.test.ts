@@ -266,6 +266,7 @@ describe("what the package exports", () => {
         "CONNECTION_SUBJECT_LABEL",
         "appendConnection",
         "changeConnections",
+        "connectionsWouldChange",
         "connectionBindingsFileOf",
         "connectionLineFrom",
         "connectionLineProblem",

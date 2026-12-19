@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
@@ -17,11 +17,16 @@ import {
   connectionsById,
   createAppRecord,
   disconnectApp,
+  endUncreatedApp,
+  recordApp,
   recordWaiting,
+  seeApp,
+  seenIsNew,
   settleConversions,
   storeConverted,
   subjectOfCon,
   syncApp,
+  uncreatedApps,
 } from "./home";
 import { refreshLeases } from "./leases";
 import { PRESETS } from "./manifest";
@@ -433,5 +438,51 @@ describe("Home's records follow GitHub, once", () => {
         expect(sweepFlows(home.hangarRoot, Date.now() + 2 * 60 * 60 * 1000)).toBe(1);
         expect(flows(home)).toHaveLength(1);
       }),
+  );
+
+  slow("an app no flow can create any more is ended; one that stored its secrets is not", () =>
+    on(async (home) => {
+      const made = await createAppRecord(home, {
+        owner: OWNER,
+        host: "github.com",
+        access: "read",
+        issuesWrite: false,
+        webhooks: false,
+      });
+      if (!made.ok) throw new Error(made.reason);
+      const stored = await halfConverted(home, 8181);
+      const hour = 60 * 60 * 1000;
+      // Its flow may still be open, or its callback at work.
+      expect(uncreatedApps(home.hangarRoot, Date.now() + hour)).toEqual([]);
+      expect(uncreatedApps(home.hangarRoot, Date.now() + 3 * hour)).toEqual([made.con]);
+      const cmd = mintId("cmd");
+      expect(await endUncreatedApp(home, made.con, cmd)).toEqual({ ok: true });
+      expect(records(home).get(made.con)).toMatchObject({ state: "removed" });
+      const log = readFileSync(join(home.hangarRoot, "connections", "000001.jsonl"), "utf8");
+      expect(log).toContain(`"cmd":"${cmd}"`);
+      expect(records(home).get(stored)?.state).toBe("creating");
+      // An app that is connected is never ended this way.
+      expect(await endUncreatedApp(home, home.app.con)).toEqual({ ok: true });
+      expect(records(home).get(home.app.con)?.state).toBe("connected");
+    }),
+  );
+
+  slow("what GitHub answers is new only when recording it would change Home's records", () =>
+    on(async (home, fake) => {
+      await syncApp(home, home.app.con);
+      const see = async () => {
+        const asked = await seeApp(home, home.app.con);
+        if ("problem" in asked) throw new Error(asked.problem);
+        return asked.seen;
+      };
+      expect(seenIsNew(home, await see())).toBe(false);
+      fake.coverRepositories(home.installation.id, [home.repo.fullName, "acme/more"]);
+      const seen = await see();
+      expect(seenIsNew(home, seen)).toBe(true);
+      const count = records(home).size;
+      expect(await recordApp(home, seen)).toMatchObject({ repositories: 2, left: [] });
+      expect(records(home).size).toBe(count + 1);
+      expect(seenIsNew(home, seen)).toBe(false);
+    }),
   );
 });

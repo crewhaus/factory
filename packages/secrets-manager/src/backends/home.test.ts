@@ -1,7 +1,7 @@
 /**
  * Home's secret store: the keychain when it round-trips, else owner-only files under
- * `<hangarRoot>/secrets/`, and `backendId` says which. A file write lands through a name
- * of its own, never through whatever sits at a predictable one.
+ * `<hangarRoot>/secrets/`, and `storeOf` says which. Reading never writes. A write never goes
+ * through a link.
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import {
@@ -62,10 +62,10 @@ describe("createHomeSecrets", () => {
     const root = tempRoot();
     const keychain = fakeKeychain();
     const secrets = await createHomeSecrets(root, { keychain: keychain.port });
-    expect(secrets.backendId).toBe("keychain");
-    // The probe left nothing behind.
-    expect(keychain.entries.size).toBe(0);
     await secrets.rotate("github-app.1.webhook", { newValue: "value-one" });
+    expect(await secrets.storeOf("github-app.1.webhook")).toBe("keychain");
+    // The probe left nothing behind.
+    expect(keychain.entries.size).toBe(1);
     expect(await secrets.get("github-app.1.webhook")).toBe("value-one");
     const [key] = [...keychain.entries.keys()];
     expect(key?.startsWith(`${HOME_KEYCHAIN_SERVICE}|`)).toBe(true);
@@ -75,6 +75,37 @@ describe("createHomeSecrets", () => {
     expect(await secrets.delete("github-app.1.webhook")).toBe(true);
     expect(keychain.entries.size).toBe(0);
     await expect(secrets.get("github-app.1.webhook")).rejects.toThrow("not found");
+  });
+
+  test("opening the store and reading from it write nothing to the keychain", async () => {
+    const root = tempRoot();
+    const keychain = fakeKeychain();
+    const first = await createHomeSecrets(root, { keychain: keychain.port });
+    await first.rotate("github-app.1.pem", { newValue: "the key" });
+    keychain.calls.length = 0;
+    const secrets = await createHomeSecrets(root, { keychain: keychain.port });
+    expect(await secrets.get("github-app.1.pem")).toBe("the key");
+    expect(await secrets.storeOf("github-app.1.pem")).toBe("keychain");
+    expect(await secrets.storeOf("github-app.1.client")).toBeUndefined();
+    await expect(secrets.get("github-app.1.client")).rejects.toThrow("not found");
+    expect(keychain.calls.length).toBeGreaterThan(0);
+    expect(keychain.calls.filter((c) => !c.startsWith("get "))).toEqual([]);
+    expect(existsSync(join(root, "secrets"))).toBe(false);
+  });
+
+  test("a secret kept in a file is read from it, and storing it in the keychain removes the file", async () => {
+    const root = tempRoot();
+    await (await createHomeSecrets(root)).rotate("github-app.1.pem", { newValue: "in a file" });
+    const keychain = fakeKeychain();
+    const secrets = await createHomeSecrets(root, { keychain: keychain.port });
+    expect(await secrets.storeOf("github-app.1.pem")).toBe("file");
+    expect(await secrets.get("github-app.1.pem")).toBe("in a file");
+    await secrets.rotate("github-app.1.pem", { newValue: "in the keychain" });
+    expect(await secrets.storeOf("github-app.1.pem")).toBe("keychain");
+    expect(await secrets.get("github-app.1.pem")).toBe("in the keychain");
+    expect(readdirSync(join(root, "secrets"))).toEqual([]);
+    expect(await secrets.delete("github-app.1.pem")).toBe(true);
+    expect(await secrets.storeOf("github-app.1.pem")).toBeUndefined();
   });
 
   test("two Homes on one computer keep their keychain entries apart", async () => {
@@ -95,8 +126,8 @@ describe("createHomeSecrets", () => {
         root,
         keychain === undefined ? {} : { keychain: keychain },
       );
-      expect(secrets.backendId).toBe("file");
       await secrets.rotate("github-app.7.pem", { newValue: "pem-bytes" });
+      expect(await secrets.storeOf("github-app.7.pem")).toBe("file");
       const dir = join(root, "secrets");
       if (process.platform !== "win32") {
         expect(modeOf(dir)).toBe(0o700);
@@ -108,7 +139,7 @@ describe("createHomeSecrets", () => {
     });
   }
 
-  test("a link at the old fixed temp name is never written through, and no temp file is left", async () => {
+  test("a write never goes through a link and leaves no temp file", async () => {
     const root = tempRoot();
     const outside = tempRoot();
     const target = join(outside, "victim.txt");

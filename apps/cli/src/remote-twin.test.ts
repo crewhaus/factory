@@ -8,8 +8,10 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { authorize, loadAccessSnapshot, openDeviceRequests } from "@crewhaus/access-control";
 import {
   type CliTwin,
+  EXIT_FOR_ERROR,
   OPERATIONS,
   PROTOCOL_ID,
   attIdFromDigest,
@@ -31,8 +33,10 @@ import { type V1Home, v1Home } from "../../../packages/hangar-server/src/__test_
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { runApiCommand } from "./api-cmd";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { runGithubCommand } from "./github-cmd";
 import { type SecretsStore, remoteStore } from "./remote-homes";
 import {
+  ON_HOMES_COMPUTER,
   REMOTE_UNSUPPORTED,
   SHARED_TWINS,
   matchingRows,
@@ -144,6 +148,64 @@ describe("a twinned verb with --server", () => {
       );
       expect(JSON.parse(json?.lines.join("\n") ?? "")).toEqual(answer);
     }
+  });
+
+  test("what to do next and what went wrong are printed wherever Home's answer carries them", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const run = (body: unknown) =>
+      runRemoteTwin(["daemon", "pause", HRN, "--server", FAKE], {
+        ...home,
+        fetch: fakeHome(() => Response.json(body)).fetch,
+      });
+    const line = "Paused new work; the daemon confirmed";
+    const next = "Run crewhaus repo bind app to finish.";
+    const problem = "GitHub refused a token (404).";
+    const done = await run(receiptBody("succeeded", { next }));
+    expect(done?.lines).toEqual([line, `Done (${CMD})`, `  ${next}`]);
+    const accepted = await run(receiptBody("accepted", { next }));
+    expect(accepted?.lines.slice(2)).toEqual([`  ${next}`]);
+    const failed = receiptBody("failed", { problem });
+    const outcome = { code: "unavailable", message: "It did not finish." };
+    const not = await run({ ...failed, receipt: { ...failed.receipt, outcome } });
+    expect(not?.exitCode).toBe(52);
+    expect(not?.lines).toEqual([line, `Not done (${CMD})`, "  It did not finish.", `  ${problem}`]);
+    // Said once when the outcome is the same sentence.
+    const same = await run({
+      ...failed,
+      receipt: { ...failed.receipt, outcome: { code: "unavailable", message: problem } },
+    });
+    expect(same?.lines).toEqual([line, `Not done (${CMD})`, `  ${problem}`]);
+  });
+
+  test("github connect and install say the same against a Home elsewhere as they do here", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json({}));
+    for (const verb of ["connect", "install"]) {
+      const here = await runGithubCommand([verb], { env: home.env });
+      const there = await runRemoteTwin(["github", verb, "--server", FAKE], {
+        ...home,
+        fetch: fake.fetch,
+      });
+      expect(there?.lines).toEqual([...here.lines]);
+      expect(there?.lines.join("\n")).toContain("this version of Home does not have");
+      expect(there?.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
+    }
+    expect(fake.seen).toEqual([]);
+  });
+
+  test("a command only Home's computer may run says so, and suggests no call that would be refused", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const fake = fakeHome(() => Response.json({}));
+    const con = mintId("con");
+    const argv = ["github", "disconnect", con, "--confirm", "CrewHaus for acme"];
+    const out = await runRemoteTwin([...argv, "--server", FAKE], { ...home, fetch: fake.fetch });
+    const local = `crewhaus ${argv.join(" ")}`;
+    expect(out?.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
+    expect(out?.lines).toEqual([
+      `${local} has no remote form: it changes Home's settings, which is done on Home's computer.`,
+      `  On Home's computer: ${local}`,
+    ]);
+    expect(fake.seen).toEqual([]);
   });
 
   test("the guard prints and exits, and the local verb never runs", async () => {
@@ -572,8 +634,20 @@ describe("every twin maps to exactly one request", () => {
         mapped++;
       }
     }
-    expect([...failing].sort()).toEqual(Object.keys(REMOTE_UNSUPPORTED).sort());
-    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(42);
+    // The others are the rows a personal token never carries the permission for.
+    const atHome = OPERATIONS.filter(
+      (row) =>
+        row.cliTwin !== null &&
+        !Object.hasOwn(SHARED_TWINS, row.id) &&
+        Object.hasOwn(ON_HOMES_COMPUTER, row.permission),
+    ).map((row) => row.id);
+    for (const id of atHome) {
+      expect(Object.values(ON_HOMES_COMPUTER)).toContain(REMOTE_UNSUPPORTED[id] ?? `${id}: none`);
+    }
+    expect(Object.keys(REMOTE_UNSUPPORTED).sort()).toEqual(
+      [...new Set([...failing, ...atHome])].sort(),
+    );
+    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(53);
     expect(mapped).toBeGreaterThanOrEqual(2 * 80);
   });
 
@@ -607,6 +681,32 @@ describe("against a test Home", () => {
   }, 60_000);
   afterAll(async () => {
     await home?.t.stop();
+  });
+
+  test("a personal token is refused each permission listed as only for Home's computer, whatever its member holds", async () => {
+    // The owner, who holds everything, with a personal token of their own.
+    const devices = openDeviceRequests(home.t.hangarRoot);
+    const start = await devices.start({ requestedFrom: { via: "home" } });
+    if (!start.ok) throw new Error(start.reason);
+    await devices.decide({ caller: home.owner, code: start.userCode, choice: "allow" });
+    const polled = await devices.poll(start.pollRef);
+    if (!polled.ok || polled.state !== "allowed") throw new Error("no personal token");
+    const credential = polled.token.id;
+    const read = loadAccessSnapshot(home.t.hangarRoot);
+    if (read.state !== "present") throw new Error(read.state);
+    const may = (permission: string, how: { readonly credential?: string } = {}) =>
+      authorize(
+        read.snapshot,
+        { principal: home.owner, ...how },
+        permission,
+        { scope: "home" },
+        { now: Date.now() },
+      ).allow;
+    for (const permission of Object.keys(ON_HOMES_COMPUTER)) {
+      const answers = `${permission} ${may(permission)} ${may(permission, { credential })}`;
+      expect(answers).toBe(`${permission} true false`);
+    }
+    expect(may("home.registry.manage", { credential })).toBe(true);
   });
 
   test("a viewer's daemon pause is refused 51 with Home's words", async () => {

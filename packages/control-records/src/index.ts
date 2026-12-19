@@ -184,6 +184,7 @@ export {
   type SubjectsWrite,
   appendConnection,
   changeConnections,
+  connectionsWouldChange,
   connectionBindingsFileOf,
   connectionLineFrom,
   connectionLineProblem,

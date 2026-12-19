@@ -329,7 +329,7 @@ describe("adopting an issue", () => {
 
 describe("a removed connection", () => {
   test(
-    "Home's sync refuses a binding whose connection its own log holds as removed, whatever the harness's files name, and asks the host nothing",
+    "Home's sync and its discovery refuse a binding whose connection its own log holds as removed, whatever the harness's files name, and asks the host nothing",
     async () => {
       const other = await home.harness("project-removed", { specExtra: "tools: [read]" });
       writeBindings(other.dir, b.bindings);
@@ -374,6 +374,12 @@ describe("a removed connection", () => {
       });
       expect(JSON.stringify(sync.body)).toContain("connection was removed");
       expect(sync.body["receipt"]).not.toMatchObject({ state: "succeeded" });
+      const discover = await home.call("POST", `/api/v1/harnesses/${other.id}/project/discover`, {
+        body: { issues: ["app#3"] },
+        headers: key(),
+      });
+      expect(JSON.stringify(discover.body)).toContain("connection was removed");
+      expect(discover.body["receipt"]).not.toMatchObject({ state: "succeeded" });
       expect(b.fake.requests().length).toBe(before);
     },
     SLOW,

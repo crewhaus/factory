@@ -2,9 +2,10 @@
  * Flow states: a person leaves Home for GitHub carrying a random state and comes back with
  * it once. Only the state's SHA-256 is stored (`connections/flows/<digest>.json`, 0600, an
  * hour), bound to its purpose, the person, the Host they started from and the browser they
- * started in: starting a flow also answers a second random value for an HttpOnly cookie,
- * and only its SHA-256 is kept. A state is taken only alongside its own browser's cookie,
- * and taking it is an exclusive rename, so a state works once.
+ * started in: starting a flow also answers a second random value for an HttpOnly cookie of
+ * the flow's own, and only its SHA-256 is kept. A state is taken only alongside its own
+ * browser's cookie, and taking it is an exclusive rename, so a state works once. Flows
+ * started side by side in one browser each keep their own cookie, so each can finish.
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, renameSync, unlinkSync } from "node:fs";
@@ -16,29 +17,43 @@ export type FlowPurpose = (typeof FLOW_PURPOSES)[number];
 
 export const FLOW_TTL_MS = 60 * 60 * 1000;
 
-/** The cookie that ties a flow to the browser that started it, and where it is sent. */
+/** Where a flow's cookie is sent, and what its name starts with ({@link flowCookieName}). */
 export const FLOW_COOKIE = "crewhaus_github_flow";
 export const FLOW_COOKIE_PATH = "/oauth/github/";
 
+const digestOf = (value: string): string => createHash("sha256").update(value).digest("hex");
+
+/** What names a flow on disk and in its cookie: its state's SHA-256, never the state. */
+export const flowDigestOf = digestOf;
+
+/** The cookie that ties one flow to the browser that started it: named by the flow's digest. */
+export function flowCookieName(digest: string): string {
+  return `${FLOW_COOKIE}_${digest.slice(0, 16)}`;
+}
+
+/** A started flow as its browser is told of it: which flow, and the cookie's value. */
+export type FlowBinding = { readonly digest: string; readonly browser: string };
+
 /**
- * The `Set-Cookie` value that hands `browser` to the browser starting a flow: HttpOnly,
+ * The `Set-Cookie` value that ties a flow to the browser starting it: HttpOnly,
  * SameSite=Lax (GitHub sends the person back with a top-level GET), Secure under https,
- * sent only to the callback pages, for the flow's hour.
+ * sent only to the flow's own pages, for the flow's hour.
  */
-export function flowCookie(browser: string, secure: boolean): string {
-  return `${FLOW_COOKIE}=${browser}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}; Path=${FLOW_COOKIE_PATH}; Max-Age=${FLOW_TTL_MS / 1000}`;
+export function flowCookie(flow: FlowBinding, secure: boolean): string {
+  return `${flowCookieName(flow.digest)}=${flow.browser}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}; Path=${FLOW_COOKIE_PATH}; Max-Age=${FLOW_TTL_MS / 1000}`;
 }
 
-/** The `Set-Cookie` value that clears the flow cookie once a flow is taken. */
-export function clearFlowCookie(secure: boolean): string {
-  return `${FLOW_COOKIE}=; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}; Path=${FLOW_COOKIE_PATH}; Max-Age=0`;
+/** The `Set-Cookie` value that clears one flow's cookie once that flow is over. */
+export function clearFlowCookie(digest: string, secure: boolean): string {
+  return `${flowCookieName(digest)}=; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}; Path=${FLOW_COOKIE_PATH}; Max-Age=0`;
 }
 
-/** The flow cookie a request carries, when it carries one well formed. */
-export function flowCookieOf(cookieHeader: string | null): string | undefined {
+/** The cookie value a request carries for one flow, when it carries one well formed. */
+export function flowCookieOf(cookieHeader: string | null, digest: string): string | undefined {
+  const name = flowCookieName(digest);
   for (const part of (cookieHeader ?? "").split(";")) {
     const at = part.indexOf("=");
-    if (at < 0 || part.slice(0, at).trim() !== FLOW_COOKIE) continue;
+    if (at < 0 || part.slice(0, at).trim() !== name) continue;
     const value = part.slice(at + 1).trim();
     if (/^[A-Za-z0-9_-]{43}$/.test(value)) return value;
   }
@@ -66,11 +81,9 @@ export type Flow = {
   };
 };
 
-const digestOf = (state: string): string => createHash("sha256").update(state).digest("hex");
-
 /**
- * Start a flow: answers the state to send to GitHub and the value for the starting
- * browser's cookie ({@link flowCookie}). Only their digests are written.
+ * Start a flow: answers the state to send to GitHub, and the flow's digest with the value
+ * for the starting browser's cookie ({@link flowCookie}). Only digests are written.
  */
 export function startFlow(
   hangarRoot: string,
@@ -81,8 +94,9 @@ export function startFlow(
     readonly connection?: string;
   },
   now: () => number = Date.now,
-): { readonly state: string; readonly browser: string } {
+): FlowBinding & { readonly state: string } {
   const state = randomBytes(32).toString("base64url");
+  const digest = digestOf(state);
   const browser = randomBytes(32).toString("base64url");
   const body: Flow = {
     v: 1,
@@ -93,18 +107,13 @@ export function startFlow(
     browserDigest: digestOf(browser),
     expiresAt: new Date(now() + FLOW_TTL_MS).toISOString(),
   };
-  const wrote = writeFileSafe(
-    hangarRoot,
-    `${FLOWS_DIR}/${digestOf(state)}.json`,
-    JSON.stringify(body),
-    {
-      overwrite: false,
-      createParents: true,
-      mode: 0o600,
-    },
-  );
+  const wrote = writeFileSafe(hangarRoot, `${FLOWS_DIR}/${digest}.json`, JSON.stringify(body), {
+    overwrite: false,
+    createParents: true,
+    mode: 0o600,
+  });
   if (!wrote.ok) throw new Error(wrote.reason);
-  return { state, browser };
+  return { state, digest, browser };
 }
 
 /** A taken flow, and the digest that names its record while it finishes. */
@@ -133,10 +142,27 @@ function sameBrowser(flow: Flow, browser: string): boolean {
 }
 
 /**
+ * Whether the browser sending `cookieHeader` started the flow `digest`, and the flow is
+ * still open: not used, and not past its hour. Reads only.
+ */
+export function flowIsOpenFor(
+  hangarRoot: string,
+  digest: string,
+  cookieHeader: string | null,
+  now: number,
+): boolean {
+  const browser = flowCookieOf(cookieHeader, digest);
+  if (browser === undefined) return false;
+  const flow = readFlow(join(hangarRoot, FLOWS_DIR, `${digest}.json`));
+  return flow !== undefined && sameBrowser(flow, browser) && Date.parse(flow.expiresAt) > now;
+}
+
+/**
  * Use a state once, only from the browser that started it. A request without that
  * browser's cookie answers `undefined` and leaves the flow as it is. A replayed, expired,
  * foreign-Host or wrong-purpose state answers `undefined` and is consumed, so a state is
- * never tried twice.
+ * never tried twice. The caller ends a taken flow with {@link finishFlow}, or puts back one
+ * it did nothing with ({@link returnFlow}).
  */
 export function takeFlow(
   hangarRoot: string,
@@ -167,7 +193,7 @@ export function takeFlow(
     flow.purpose === expect.purpose &&
     flow.host === expect.host &&
     Date.parse(flow.expiresAt) > expect.now();
-  if (!ok || flow.purpose !== "manifest") {
+  if (!ok) {
     try {
       unlinkSync(taken);
     } catch {
@@ -184,6 +210,20 @@ export function noteFlow(hangarRoot: string, digest: string, flow: Flow): boolea
     mode: 0o600,
   });
   return wrote.ok;
+}
+
+/**
+ * Put back a taken flow that nothing was done with, so the same browser can come back with
+ * its state. Answers whether it is open again.
+ */
+export function returnFlow(hangarRoot: string, digest: string): boolean {
+  const dir = join(hangarRoot, FLOWS_DIR);
+  try {
+    renameSync(join(dir, `${digest}.taken`), join(dir, `${digest}.json`));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Finish a taken flow: its record goes. */
@@ -216,7 +256,7 @@ export function pendingConversions(hangarRoot: string): readonly TakenFlow[] {
 }
 
 /**
- * Remove expired flow records, and taken ones past their hour that stored no conversion: one
+ * Remove expired flow records, and taken ones past their hour that stored no secrets: one
  * that did is {@link pendingConversions}' to finish. Answers how many went.
  */
 export function sweepFlows(hangarRoot: string, now: number): number {

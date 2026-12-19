@@ -82,7 +82,7 @@ export type AppManifest = {
   readonly public: false;
   readonly redirect_url: string;
   readonly setup_url: string;
-  readonly setup_on_update: true;
+  readonly setup_on_update: false;
   readonly callback_urls: readonly string[];
   readonly request_oauth_on_install: false;
   readonly default_permissions: Permissions;
@@ -109,7 +109,9 @@ export function buildManifest(opts: {
     public: false as const,
     redirect_url: `${home}/oauth/github/manifest`,
     setup_url: `${home}/oauth/github/setup`,
-    setup_on_update: true as const,
+    // GitHub sends a person here only from a flow Home started: Home reads a later change of
+    // the app's repositories by itself.
+    setup_on_update: false as const,
     callback_urls: [`${home}/oauth/github/user`],
     request_oauth_on_install: false as const,
     default_permissions: presetPermissions(opts.access, opts.issuesWrite),

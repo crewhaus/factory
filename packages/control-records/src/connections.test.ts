@@ -13,6 +13,7 @@ import {
   connectionLineFrom,
   connectionStanding,
   connectionSubjectDigest,
+  connectionsWouldChange,
   foldConnections,
   holdsConnectionGrant,
   readConnectionBindings,
@@ -558,6 +559,19 @@ describe("several changes in one step", () => {
     expect(readSubjects(root)).toMatchObject({ state: "present", rev: 1 });
     const fold = foldConnections(root);
     expect(fold.ok && fold.connections.map((c) => c.id).toSorted()).toEqual(ids.toSorted());
+  });
+
+  test("what a change would write is told without writing it", async () => {
+    const root = tempDir();
+    const added = await line(root, { id: mintId("con") });
+    expect(connectionsWouldChange(root, (held) => held.append(added))).toBe(true);
+    expect(connectionsWouldChange(root, (held) => held.name(added.id, { label: SLUG }))).toBe(true);
+    expect(foldConnections(root)).toMatchObject({ ok: true, connections: [] });
+    expect(readSubjects(root)).toMatchObject({ state: "absent" });
+    await appendConnection(root, added);
+    // A line the records do not take is not a change.
+    expect(connectionsWouldChange(root, (held) => held.append(added))).toBe(false);
+    expect(connectionsWouldChange(root, () => undefined)).toBe(false);
   });
 
   test("Home's record of a binding is put back, byte for byte, when the step beside it fails", async () => {

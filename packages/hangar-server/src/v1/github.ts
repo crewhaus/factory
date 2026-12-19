@@ -3,16 +3,24 @@
  * person's own `me.links.github.start`. Reads fold the connection records and the
  * harnesses' bindings and write nothing; never a key or secret, only whether the store
  * holds one. Every change is a receipted command whose effect is control-service's.
+ *
+ * The three operations that start a flow answer a path on Home, which opens once and only in
+ * this browser; the address on GitHub it leads to holds the flow's state and is never
+ * answered. GitHub sends the person back to the address Home calls its own, so a flow starts
+ * only there.
  */
 import { type GithubAppStartRequest, isId } from "@crewhaus/control-contract";
 import { readConnectionBindings } from "@crewhaus/control-records";
 import {
   type GithubCommandHome,
+  type GithubPage,
   type ProjectCommandRefusal,
   type ProjectPlan,
   githubCommands,
 } from "@crewhaus/control-service";
 import {
+  type FlowBinding,
+  appSecretName,
   appSettingsUrl,
   configuredOf,
   connectionsById,
@@ -29,11 +37,35 @@ import { refusalError } from "./work-shared";
 
 /** What Home lends the GitHub operations; absent, they answer 501. */
 export type GithubDeps = GithubServing & {
-  /** Keep a single-use manifest page; answers its path on Home's own address. */
-  readonly issueForm: (form: { readonly target: string; readonly manifest: string }) => string;
+  /** Keep a page that takes a browser to GitHub; answers its path on Home. */
+  readonly issuePage: (page: GithubPage) => string;
 };
 
 const BOUND_CAP = 200;
+
+/** Home's own address: the owner's, when they set one, or the one this request came to. */
+const homeOriginOf = (ctx: V1Context): string => ctx.deps.baseUrl ?? ctx.url.origin;
+
+/**
+ * Refuse to start a flow from another address than the one GitHub sends the person back to:
+ * the browser keeps the flow's cookie for the address it is on, so the way back could not
+ * finish.
+ */
+function startedAtHome(ctx: V1Context): void {
+  const { baseUrl } = ctx.deps;
+  if (baseUrl === undefined) return;
+  const home = new URL(baseUrl);
+  const host = (ctx.req.headers.get("host") ?? ctx.url.host).toLowerCase();
+  const origin = ctx.req.headers.get("origin");
+  if (host === home.host && (origin === null || origin === home.origin)) return;
+  throw new V1Error({
+    status: 409,
+    code: "precondition_failed",
+    reason: "other_address",
+    message: `GitHub sends you back to Home at ${home.origin}. Open Home there to do this.`,
+    remedy: `Open ${home.origin}`,
+  });
+}
 
 function servingOf(ctx: V1Context): GithubDeps {
   const github = ctx.deps.github;
@@ -50,7 +82,6 @@ function servingOf(ctx: V1Context): GithubDeps {
 
 async function homeOf(ctx: V1Context): Promise<GithubCommandHome> {
   const github = servingOf(ctx);
-  const origin = ctx.deps.baseUrl ?? ctx.url.origin;
   const harnesses = () =>
     ctx.deps.registry
       .list()
@@ -70,9 +101,9 @@ async function homeOf(ctx: V1Context): Promise<GithubCommandHome> {
         const dir = liveDirOf(e);
         return dir === undefined ? [] : [{ id: e.id, dir }];
       }),
-    homeOrigin: origin,
+    homeOrigin: homeOriginOf(ctx),
     ...(github.publicUrl !== undefined ? { publicUrl: github.publicUrl } : {}),
-    issueForm: (form) => `${origin}${github.issueForm(form)}`,
+    issuePage: github.issuePage,
   };
 }
 
@@ -103,14 +134,25 @@ async function receipted(
   const answer = acceptedAnswer(submitted, extra);
   // A flow GitHub sends the person back from is tied to this browser by a cookie, never
   // by anything in the body.
-  const browser = value["browserBinding"];
-  if (typeof browser !== "string") return answer;
-  const secure = new URL(ctx.deps.baseUrl ?? ctx.url.origin).protocol === "https:";
+  const flow = value["browserBinding"] as FlowBinding | undefined;
+  if (flow === undefined) return answer;
+  const secure = new URL(homeOriginOf(ctx)).protocol === "https:";
   return {
     ...answer,
-    headers: { ...(answer.headers ?? {}), "set-cookie": flowCookie(browser, secure) },
+    headers: { ...(answer.headers ?? {}), "set-cookie": flowCookie(flow, secure) },
   };
 }
+
+/** A command that starts a flow GitHub sends the person back from: {@link startedAtHome}. */
+const startsFlow = (
+  ctx: V1Context,
+  command: { readonly target?: string },
+  plan: () => ProjectPlan | Promise<ProjectPlan>,
+) =>
+  receipted(ctx, { ...command, ledger: "workspace" }, () => {
+    startedAtHome(ctx);
+    return plan();
+  });
 
 const conParam = (ctx: V1Context) => {
   const con = ctx.params["con"] ?? "";
@@ -157,9 +199,14 @@ const status: V1Handler = async (ctx) => {
   if (appRecords.length === 0) return { status: 200, body: empty };
   const secrets = await github.secrets();
   const apps = [];
+  // The weaker place is said when any app's key is kept there.
+  let store: "keychain" | "file" | null = null;
   for (const app of appRecords) {
     const subject = subjectOfCon(ctx.deps.hangarRoot, app.id);
     const host = subject?.host ?? "github.com";
+    if (app.appId !== undefined && store !== "file") {
+      store = (await secrets.storeOf(appSecretName(app.appId, "pem"))) ?? store;
+    }
     apps.push({
       connection: app.id,
       state: app.state,
@@ -230,9 +277,11 @@ const status: V1Handler = async (ctx) => {
     status: 200,
     body: {
       present: true,
-      note: null,
+      note: canSee
+        ? null
+        : "You need permission to manage Home's registry to see which harnesses use this.",
       verb: null,
-      store: secrets.backendId === "file" ? "file" : "keychain",
+      store,
       apps,
       bound,
       truncated,
@@ -242,7 +291,7 @@ const status: V1Handler = async (ctx) => {
 
 const appsStart: V1Handler = async (ctx) => {
   const home = await homeOf(ctx);
-  return receipted(ctx, { ledger: "workspace" }, () =>
+  return startsFlow(ctx, {}, () =>
     githubCommands().start(home, ctx.actor ?? "", ctx.body as unknown as GithubAppStartRequest),
   );
 };
@@ -250,7 +299,7 @@ const appsStart: V1Handler = async (ctx) => {
 const installationsStart: V1Handler = async (ctx) => {
   const con = conParam(ctx);
   const home = await homeOf(ctx);
-  return receipted(ctx, { target: `home/connection/${con}`, ledger: "workspace" }, () =>
+  return startsFlow(ctx, { target: `home/connection/${con}` }, () =>
     githubCommands().installStart(home, ctx.actor ?? "", con),
   );
 };
@@ -291,9 +340,7 @@ const disconnect: V1Handler = async (ctx) => {
 const linkStart: V1Handler = async (ctx) => {
   const home = await homeOf(ctx);
   const app = typeof ctx.body["app"] === "string" ? (ctx.body["app"] as string) : undefined;
-  return receipted(ctx, { ledger: "workspace" }, () =>
-    githubCommands().linkStart(home, ctx.actor ?? "", app),
-  );
+  return startsFlow(ctx, {}, () => githubCommands().linkStart(home, ctx.actor ?? "", app));
 };
 
 export const GITHUB_HANDLERS: Readonly<Record<string, V1Handler>> = {

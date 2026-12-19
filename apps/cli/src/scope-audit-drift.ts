@@ -327,6 +327,14 @@ export const BOUNDARY_SITES: ReadonlyArray<BoundarySite> = [
     pending:
       "the verifier (grader rationale) reply path is classified by the 0.6.0 cascade PR (9c); until it lands this is a drift watch, not a failure",
   },
+  // Inbound deliveries (chat, GitHub): the one listener classifies each body at its
+  // receiver's origin right before handing it to the receiver.
+  {
+    name: "hangar-ingress",
+    path: "packages/hangar-server/src/ingress.ts",
+    anchor: "receiver.handle({ ...unclassified, classified }",
+    window: 400,
+  },
   // Run input at TrustOrigin "api": managed `runs.create` / `runs.continue`
   // input is classified in the envelope path before the run's handler, and
   // kept text tags the run's first context through run-context's inbound

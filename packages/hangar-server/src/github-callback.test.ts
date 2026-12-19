@@ -2,34 +2,40 @@
  * GitHub's callbacks against `fakeGitHub`: a flow completes only in the browser that
  * started it, a person's GitHub token is revoked whatever happens and kept nowhere, a
  * conversion stores the app's secrets before its record moves and trades its code once,
- * and the callbacks are served on Home's own door, never on the webhook door.
+ * every change to Home's records is made under a receipt of the person who started the flow
+ * (or the scheduler's, for a sweep), and the callbacks are served on Home's own door, never on the webhook door.
  */
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { mintId } from "@crewhaus/control-contract";
-import { writeHomeInstallationBinding } from "@crewhaus/control-records";
-import { wireControl } from "@crewhaus/control-service";
+import { type ReceiptEffect, mintId } from "@crewhaus/control-contract";
+import * as records from "@crewhaus/control-records";
+import { foldStates, writeHomeInstallationBinding } from "@crewhaus/control-records";
+import { unfinishedLines, wireControl, workspaceCommandsLedger } from "@crewhaus/control-service";
 import {
-  FLOW_COOKIE,
+  type FlowBinding,
   PRESETS,
   configuredOf,
   connectionsById,
   convertManifest,
   createAppRecord,
+  flowCookieName,
   noteFlow,
   pendingConversions,
   readClient,
   recordWaiting,
+  refreshLeases,
   startFlow,
   storeConverted,
   takeFlow,
 } from "@crewhaus/github-app";
-import type { Secrets } from "@crewhaus/secrets-manager";
+import type { HomeSecrets } from "@crewhaus/secrets-manager";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
 import {
   HARNESS_ID,
+  REVOKE,
   type TestHome,
+  interrupting,
   rebindAt,
   removeRoots,
   seedHome,
@@ -49,12 +55,36 @@ const HOST = "127.0.0.1:7777";
 
 type Linked = { principal: string; subject: string };
 
+/** Home's own control service, writing receipts under this Home's root. */
+const controlOf = (hangarRoot: string) =>
+  wireControl(
+    {
+      hangarRoot,
+      supervisorFor: () => undefined,
+      drainRequest: () => async () => undefined,
+      identity: { username: "sam", hostname: "laptop" },
+      now: Date.now,
+      hostBootedAt: () => Date.now() - 86_400_000,
+      probe: { isAlive: () => true, startTimeMs: () => undefined },
+    },
+    { mode: "server" },
+  );
+
+/** Home's workspace receipts, oldest first. */
+function receiptsOf(home: TestHome): readonly Record<string, unknown>[] {
+  const fold = foldStates(workspaceCommandsLedger(home.hangarRoot));
+  if (!fold.ok) throw new Error(fold.reason);
+  return [...fold.objects.values()].map((o) => o.record as Record<string, unknown>);
+}
+
 function servingOf(
   home: TestHome,
   linkSelf: GithubServing["linkSelf"],
-  secrets: Secrets = home.secrets,
+  secrets: HomeSecrets = home.secrets,
 ): GithubServing {
+  const control = controlOf(home.hangarRoot);
   return {
+    submit: (request, effect) => control.commands.submit(request, effect),
     hangarRoot: home.hangarRoot,
     secrets: async () => secrets,
     ports: home.ports,
@@ -63,11 +93,11 @@ function servingOf(
   };
 }
 
-function back(purpose: string, query: Record<string, string>, cookie?: string): Request {
+function back(purpose: string, query: Record<string, string>, flow?: FlowBinding): Request {
   return new Request(`http://${HOST}/oauth/github/${purpose}?${new URLSearchParams(query)}`, {
     headers: {
       host: HOST,
-      ...(cookie !== undefined ? { cookie: `${FLOW_COOKIE}=${cookie}` } : {}),
+      ...(flow !== undefined ? { cookie: `${flowCookieName(flow.digest)}=${flow.browser}` } : {}),
     },
   });
 }
@@ -84,6 +114,21 @@ function everything(dir: string): string {
     })
     .join("\n");
 }
+
+/** Run the installations sweep once; answers what it warned. */
+async function sweep(serving: GithubServing, now = Date.now()): Promise<readonly string[]> {
+  const warned: string[] = [];
+  await githubInstallationsSweep(serving).run({
+    now,
+    jobs: {} as never,
+    home: {} as never,
+    warn: (m) => warned.push(m),
+  });
+  return warned;
+}
+
+/** Home's connection log as it is on disk: each line names the command it was written under. */
+const recordedUnder = (home: TestHome): string => everything(join(home.hangarRoot, "connections"));
 
 const userCalls = (fake: FakeGitHub) =>
   fake.requests().filter((r) => r.includes("/login/oauth/access_token") || / \/user\b/.test(r));
@@ -117,7 +162,7 @@ describe("a person linking their GitHub account", () => {
         host: HOST,
         connection: home.app.con,
       });
-      for (const cookie of [undefined, other.browser]) {
+      for (const cookie of [undefined, other, { ...mine, browser: other.browser }]) {
         const answer = await githubCallback(
           back("user", { state: mine.state, code: mine.code }, cookie),
           serving,
@@ -144,7 +189,7 @@ describe("a person linking their GitHub account", () => {
       });
       const flow = await userFlow(fake, home, principal);
       const answer = await githubCallback(
-        back("user", { state: flow.state, code: flow.code }, flow.browser),
+        back("user", { state: flow.state, code: flow.code }, flow),
         serving,
       );
       expect(answer?.status).toBe(200);
@@ -152,7 +197,17 @@ describe("a person linking their GitHub account", () => {
       expect(page).toContain("<h1>Your GitHub account is linked</h1>");
       expect(page).toContain('<html lang="en">');
       expect(page).not.toContain("<script");
+      // Only this flow's cookie is cleared: another flow of this browser's goes on.
+      expect(answer?.headers.get("set-cookie")).toStartWith(`${flowCookieName(flow.digest)}=;`);
       expect(answer?.headers.get("set-cookie")).toContain("Max-Age=0");
+      expect(receiptsOf(home)).toMatchObject([
+        {
+          kind: "github.callback",
+          actor: principal,
+          state: "succeeded",
+          effects: [{ kind: "link", status: "done" }],
+        },
+      ]);
       expect(links).toEqual([{ principal, subject: "github:9001" }]);
       const revoked = fake.revokedUserTokens();
       expect(revoked).toHaveLength(1);
@@ -162,7 +217,7 @@ describe("a person linking their GitHub account", () => {
       expect(everything(home.harnessDir)).not.toContain(token);
       // The state works once.
       const again = await githubCallback(
-        back("user", { state: flow.state, code: flow.code }, flow.browser),
+        back("user", { state: flow.state, code: flow.code }, flow),
         serving,
       );
       expect(again?.status).toBe(400);
@@ -181,13 +236,11 @@ describe("a person linking their GitHub account", () => {
       }));
       const flow = await userFlow(fake, home, mintId("prn"));
       const answer = await githubCallback(
-        back("user", { state: flow.state, code: flow.code }, flow.browser),
+        back("user", { state: flow.state, code: flow.code }, flow),
         serving,
       );
       expect(answer?.status).toBe(502);
-      expect(await answer?.text()).toContain(
-        "GitHub did not finish: that GitHub account is linked to someone else.",
-      );
+      expect(await answer?.text()).toContain("that GitHub account is linked to someone else.");
       expect(fake.revokedUserTokens()).toHaveLength(1);
     } finally {
       await fake.stop();
@@ -228,9 +281,10 @@ describe("registering the app", () => {
       const serving = servingOf(home, undefined, watched);
       const conversions = () => fake.requests().filter((r) => r.includes("/conversions")).length;
       const before = conversions();
+      const principal = mintId("prn");
       const flow = startFlow(home.hangarRoot, {
         purpose: "manifest",
-        principal: mintId("prn"),
+        principal,
         host: HOST,
         connection: created.con,
       });
@@ -239,19 +293,27 @@ describe("registering the app", () => {
         { login: "acme" },
       );
       const answer = await githubCallback(
-        back("manifest", { state: flow.state, code }, flow.browser),
+        back("manifest", { state: flow.state, code }, flow),
         serving,
       );
       expect(answer?.status).toBe(200);
-      expect(await answer?.text()).toContain("<h1>GitHub is connected</h1>");
+      expect(await answer?.text()).toContain("<h1>Your GitHub App is created</h1>");
       expect(statesAtStore.length).toBeGreaterThan(0);
       expect(statesAtStore.every((s) => s === "creating")).toBe(true);
       const byId = connectionsById(home.hangarRoot);
       const app = typeof byId === "string" ? undefined : byId.get(created.con);
       expect(app?.state).toBe("connected");
+      const [receipt] = receiptsOf(home);
+      expect(receipt).toMatchObject({
+        kind: "github.callback",
+        actor: principal,
+        target: `home/connection/${created.con}`,
+        state: "succeeded",
+      });
+      expect(recordedUnder(home)).toContain(receipt?.["id"] as string);
       expect(await configuredOf(home.secrets, app?.appId as number)).toMatchObject({ pem: true });
       const replay = await githubCallback(
-        back("manifest", { state: flow.state, code }, flow.browser),
+        back("manifest", { state: flow.state, code }, flow),
         serving,
       );
       expect(replay?.status).toBe(400);
@@ -260,6 +322,156 @@ describe("registering the app", () => {
       await fake.stop();
     }
   });
+
+  /** An app's record as `github.apps.start` leaves it, and its flow. */
+  async function started(home: TestHome, fake: FakeGitHub) {
+    const created = await createAppRecord(
+      { hangarRoot: home.hangarRoot, secrets: home.secrets, ports: home.ports },
+      {
+        owner: mintId("prn"),
+        host: "github.com",
+        access: "read",
+        issuesWrite: false,
+        webhooks: true,
+      },
+    );
+    if (!created.ok) throw new Error(created.reason);
+    const flow = startFlow(home.hangarRoot, {
+      purpose: "manifest",
+      principal: mintId("prn"),
+      host: HOST,
+      connection: created.con,
+    });
+    const code = fake.submitManifest(
+      { name: created.name, default_permissions: PRESETS.read },
+      { login: "acme" },
+    );
+    return { con: created.con, flow, code };
+  }
+  const recordOf = (home: TestHome, con: string) => {
+    const byId = connectionsById(home.hangarRoot);
+    if (typeof byId === "string") throw new Error(byId);
+    return byId.get(con);
+  };
+
+  test("when GitHub hands over no app, or its key cannot be stored, the app's record ends and nothing is kept", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const refused = await started(home, fake);
+      const answer = await githubCallback(
+        back("manifest", { state: refused.flow.state, code: "not-a-code" }, refused.flow),
+        servingOf(home, undefined),
+      );
+      expect(answer?.status).toBe(502);
+      const page = (await answer?.text()) ?? "";
+      expect(page).toContain("<h1>GitHub did not hand over the app</h1>");
+      expect(page).toContain("delete it there first");
+      expect(recordOf(home, refused.con)?.state).toBe("removed");
+
+      const unkept = await started(home, fake);
+      const locked = {
+        ...home.secrets,
+        rotate: (name: string, opts?: { newValue?: string }) =>
+          name.endsWith(".pem")
+            ? home.secrets.rotate(name, opts)
+            : Promise.reject(new Error("the store is locked")),
+      };
+      const apps = fake.apps().length;
+      const second = await githubCallback(
+        back("manifest", { state: unkept.flow.state, code: unkept.code }, unkept.flow),
+        servingOf(home, undefined, locked),
+      );
+      expect(second?.status).toBe(502);
+      expect(await second?.text()).toContain("<h1>Home could not store the app's key</h1>");
+      expect(recordOf(home, unkept.con)?.state).toBe("removed");
+      const made = fake.apps().slice(apps)[0]?.id as number;
+      expect(await configuredOf(home.secrets, made)).toMatchObject({ pem: false });
+      expect(pendingConversions(home.hangarRoot)).toEqual([]);
+      expect(readdirSync(join(home.hangarRoot, "connections", "flows"))).toEqual([]);
+      expect(receiptsOf(home).map((r) => [r["kind"], r["state"]])).toEqual([
+        ["github.callback", "failed"],
+        ["github.callback", "failed"],
+      ]);
+    } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("a record that could not be written is completed by the next sweep, and the code is traded once", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const { con, flow, code } = await started(home, fake);
+      // The write of the app's record fails once: after its key is stored, before its line.
+      const realAppend = records.changeConnections;
+      let failures = 0;
+      const failing = spyOn(records, "changeConnections").mockImplementation((async (
+        ...args: Parameters<typeof realAppend>
+      ) => {
+        if (failures === 0) {
+          failures += 1;
+          return { ok: false, code: "unavailable", reason: "the disk is full" };
+        }
+        return realAppend(...args);
+      }) as typeof realAppend);
+      const conversions = () => fake.requests().filter((r) => r.includes("/conversions")).length;
+      const before = conversions();
+      const serving = servingOf(home, undefined);
+      try {
+        const answer = await githubCallback(
+          back("manifest", { state: flow.state, code }, flow),
+          serving,
+        );
+        expect(failures).toBe(1);
+        expect(answer?.status).toBe(502);
+        const page = (await answer?.text()) ?? "";
+        expect(page).toContain("Home has not recorded it yet");
+        expect(page).not.toContain("the disk is full");
+      } finally {
+        failing.mockRestore();
+      }
+      expect(recordOf(home, con)?.state).toBe("creating");
+      expect(pendingConversions(home.hangarRoot)).toHaveLength(1);
+      await sweep(serving);
+      expect(recordOf(home, con)?.state).toBe("connected");
+      expect(pendingConversions(home.hangarRoot)).toEqual([]);
+      expect(conversions() - before).toBe(1);
+      expect(receiptsOf(home).map((r) => [r["actor"], r["state"]])).toEqual([
+        [expect.any(String), "failed"],
+        ["sys:scheduler", "succeeded"],
+      ]);
+      expect(recordedUnder(home)).toContain(receiptsOf(home)[1]?.["id"] as string);
+    } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("when no receipt can be written nothing is done, and the same link works again", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const { con, flow, code } = await started(home, fake);
+      const serving = servingOf(home, undefined);
+      const asked = fake.requests().length;
+      const request = () => back("manifest", { state: flow.state, code }, flow);
+      const busy = await githubCallback(request(), {
+        ...serving,
+        submit: async () => ({
+          ok: false,
+          refusal: { code: "unavailable", message: "the log is busy" },
+        }),
+      });
+      expect(busy?.status).toBe(503);
+      expect(await busy?.text()).toContain("Reload this page");
+      expect(busy?.headers.get("set-cookie")).toBeNull();
+      expect(fake.requests().length).toBe(asked);
+      expect((await githubCallback(request(), serving))?.status).toBe(200);
+      expect(recordOf(home, con)?.state).toBe("connected");
+    } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
 });
 
 describe("installing the app", () => {
@@ -275,7 +487,7 @@ describe("installing the app", () => {
         connection: home.app.con,
       });
       const answer = await githubCallback(
-        back("setup", { state: installed.state, setup_action: "install" }, installed.browser),
+        back("setup", { state: installed.state, setup_action: "install" }, installed),
         serving,
       );
       expect(answer?.status).toBe(200);
@@ -288,7 +500,7 @@ describe("installing the app", () => {
         connection: home.app.con,
       });
       const asked = await githubCallback(
-        back("setup", { state: requested.state, setup_action: "request" }, requested.browser),
+        back("setup", { state: requested.state, setup_action: "request" }, requested),
         serving,
       );
       expect(asked?.status).toBe(200);
@@ -300,6 +512,12 @@ describe("installing the app", () => {
               (c) => c.kind === "github-installation" && c.state === "waiting",
             );
       expect(waiting).toHaveLength(1);
+      const receipts = receiptsOf(home);
+      expect(receipts.map((r) => [r["kind"], r["state"]])).toEqual([
+        ["github.callback", "succeeded"],
+        ["github.callback", "succeeded"],
+      ]);
+      expect(recordedUnder(home)).toContain(receipts[1]?.["id"] as string);
     } finally {
       await fake.stop();
     }
@@ -313,18 +531,7 @@ describe("the webhook door", () => {
       const home = await seedHome(fake);
       const serving = servingOf(home, async () => ({ ok: true }));
       const flow = await userFlow(fake, home, mintId("prn"));
-      const control = wireControl(
-        {
-          hangarRoot: home.hangarRoot,
-          supervisorFor: () => undefined,
-          drainRequest: () => async () => undefined,
-          identity: { username: "sam", hostname: "laptop" },
-          now: Date.now,
-          hostBootedAt: () => Date.now() - 86_400_000,
-          probe: { isAlive: () => true, startTimeMs: () => undefined },
-        },
-        { mode: "server" },
-      );
+      const control = controlOf(home.hangarRoot);
       const ingress = createIngress({
         hangarRoot: home.hangarRoot,
         receivers: [githubReceiver(serving)],
@@ -333,7 +540,7 @@ describe("the webhook door", () => {
         onWarn: () => undefined,
       });
       const answer = await ingress.fetch(
-        back("user", { state: flow.state, code: flow.code }, flow.browser),
+        back("user", { state: flow.state, code: flow.code }, flow),
       );
       expect(answer.status).toBe(404);
       expect(userCalls(fake)).toEqual([]);
@@ -391,15 +598,8 @@ describe("the installations sweep", () => {
       // An installation an owner approved since it was requested.
       expect(await recordWaiting(githubHome, home.app.con, mintId("prn"))).toBeDefined();
       fake.install(home.app.appId, { account: "acme-two", repos: ["acme-two/tools"] });
-      const warned: string[] = [];
       const listsBefore = fake.requests().filter((r) => r.includes("/app/installations")).length;
-      await githubInstallationsSweep(servingOf(home, undefined)).run({
-        now: Date.now(),
-        jobs: {} as never,
-        home: {} as never,
-        warn: (m) => warned.push(m),
-      });
-      expect(warned).toEqual([]);
+      expect(await sweep(servingOf(home, undefined))).toEqual([]);
       const byId = connectionsById(home.hangarRoot);
       if (typeof byId === "string") throw new Error(byId);
       expect(byId.get(created.con)?.state).toBe("connected");
@@ -410,10 +610,89 @@ describe("the installations sweep", () => {
       expect(
         fake.requests().filter((r) => r.includes("/app/installations")).length,
       ).toBeGreaterThan(listsBefore);
+      // Each change is one command of the scheduler's, on the app it is about.
+      expect(receiptsOf(home).map((r) => [r["kind"], r["actor"], r["target"], r["state"]])).toEqual(
+        [
+          ["github.callback", "sys:scheduler", `home/connection/${created.con}`, "succeeded"],
+          [
+            "github.installations.sync",
+            "sys:scheduler",
+            `home/connection/${home.app.con}`,
+            "succeeded",
+          ],
+        ],
+      );
     } finally {
       await fake.stop();
     }
   });
+
+  test("ends an app that was never created, and writes no receipt when GitHub's answer changes nothing", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const githubHome = { hangarRoot: home.hangarRoot, secrets: home.secrets, ports: home.ports };
+      const serving = servingOf(home, undefined);
+      // An app with no webhooks, so each sweep asks GitHub about it.
+      const polled = await createAppRecord(githubHome, {
+        owner: mintId("prn"),
+        host: "github.com",
+        access: "read",
+        issuesWrite: false,
+        webhooks: false,
+      });
+      if (!polled.ok) throw new Error(polled.reason);
+      const stateOf = (con: string) => {
+        const byId = connectionsById(home.hangarRoot);
+        return typeof byId === "string" ? byId : byId.get(con)?.state;
+      };
+      const HOURS = 60 * 60 * 1000;
+      expect(await sweep(serving, Date.now() + HOURS)).toEqual([]);
+      expect(stateOf(polled.con)).toBe("creating");
+      expect(receiptsOf(home)).toEqual([]);
+      expect(await sweep(serving, Date.now() + 3 * HOURS)).toEqual([]);
+      expect(stateOf(polled.con)).toBe("removed");
+      expect(receiptsOf(home)).toMatchObject([
+        { kind: "github.disconnect", actor: "sys:scheduler", state: "succeeded" },
+      ]);
+
+      await recordWaiting(githubHome, home.app.con, mintId("prn"));
+      const asked = () => fake.requests().filter((r) => r.includes("/app/installations")).length;
+      const before = asked();
+      await sweep(serving);
+      const settled = receiptsOf(home).length;
+      const once = asked();
+      expect(once).toBeGreaterThan(before);
+      await sweep(serving);
+      expect(asked()).toBeGreaterThan(once);
+      expect(receiptsOf(home)).toHaveLength(settled);
+    } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("names in its receipt a token GitHub did not confirm is over, when an installation is gone", async () => {
+    const fake = fakeGitHub();
+    try {
+      const seeded = await seedHome(fake);
+      const listed = [{ id: HARNESS_ID, dir: seeded.harnessDir }];
+      await refreshLeases({ ...seeded, harnesses: listed });
+      await recordWaiting(seeded, seeded.app.con, mintId("prn"));
+      fake.uninstall(seeded.installation.id);
+      const { home } = interrupting(seeded, {
+        match: REVOKE,
+        answer: () => new Response(null, { status: 503 }),
+      });
+      await sweep({ ...servingOf(home, undefined), registered: () => listed });
+      const [receipt] = receiptsOf(home);
+      expect(receipt).toMatchObject({ kind: "github.installations.sync", state: "succeeded" });
+      const effects = receipt?.["effects"] as ReceiptEffect[];
+      expect(effects[0]).toMatchObject({ kind: "sync", status: "done" });
+      expect(unfinishedLines(effects)).toHaveLength(1);
+    } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
 });
 
 describe("the leases sweep", () => {

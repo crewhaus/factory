@@ -78,6 +78,13 @@ describe("the route table", () => {
     expect(OFF_MAP_OUTSIDE_API.map((route) => `${route.method} ${route.path}`)).toEqual([
       "GET /healthz",
       "GET /boot/:nonce",
+      "GET /pane/:nonce",
+      "GET /invite",
+      "GET /oauth/github/form/:nonce",
+      "GET /oauth/github/go/:nonce",
+      "GET /oauth/github/manifest",
+      "GET /oauth/github/setup",
+      "GET /oauth/github/user",
     ]);
   });
 

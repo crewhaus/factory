@@ -11,6 +11,10 @@ import { join } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import {
   append,
+  appendConnection,
+  connectionLineFrom,
+  connectionSubjectDigest,
+  foldConnections,
   readConnectionBindings,
   readHomeInstallationBindings,
   writeConnectionBindings,
@@ -29,6 +33,12 @@ import {
   timeOf,
 } from "../../../packages/github-app/src/test-helpers";
 import { fakeGitHub } from "../../../packages/service-fakes/src/index";
+import { writeBindings } from "../../../packages/tool-work/src/workspace/bindings";
+import {
+  REPO,
+  TOKEN_VARIABLE,
+  bench,
+} from "../../../packages/tool-work/src/workspace/test-helpers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runProjectCommand } from "./project-cmd";
@@ -229,6 +239,79 @@ describe("crewhaus repo", () => {
       removeRoots();
     }
   }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("sync and project discover refuse a connection Home's log holds as removed, and ask the host nothing", async () => {
+    const w = world();
+    const b = await bench(w.harness);
+    const { fake } = b;
+    try {
+      const con = mintId("con");
+      const line = {
+        v: 1 as const,
+        at: "2026-12-09T12:00:00.000Z",
+        id: con,
+        event: "added" as const,
+        state: "pending" as const,
+        kind: "repository" as const,
+        provider: "github" as const,
+        owner: mintId("prn"),
+        subjectDigest: await connectionSubjectDigest(w.hangarRoot, "github", REPO),
+        credentialRef: { kind: "env" as const, name: TOKEN_VARIABLE },
+      };
+      expect(await appendConnection(w.hangarRoot, line)).toEqual({ ok: true });
+      const bound = await writeConnectionBindings(
+        w.harness,
+        {
+          set: "app",
+          binding: {
+            connection: con,
+            kind: "repository",
+            provider: "github",
+            scope: "read",
+            repo: REPO,
+            apiOrigin: fake.url,
+            credentialRef: line.credentialRef,
+            boundAt: line.at,
+            boundBy: line.owner,
+          },
+        },
+        { expectedRev: 0 },
+      );
+      expect(bound.ok).toBe(true);
+      writeBindings(w.harness, b.bindings);
+      // The harness's own files name another registry root; Home's root still decides.
+      writeFileSync(
+        join(w.harness, ".env"),
+        `${TOKEN_VARIABLE}=${b.token}\nCREWHAUS_REGISTRY_ROOT=${join(w.hangarRoot, "elsewhere")}\n`,
+        { mode: 0o600 },
+      );
+      const sync = () => w.repo(["sync", "app", "--harness", w.harness]);
+      const discover = () => w.project(["discover", "--issue", "app#3"]);
+      // While it stands, each asks the host.
+      for (const run of [sync, discover]) {
+        const before = fake.requests().length;
+        await run();
+        expect(fake.requests().length).toBeGreaterThan(before);
+      }
+      const fold = foldConnections(w.hangarRoot);
+      const record = fold.ok ? fold.connections.find((c) => c.id === con) : undefined;
+      if (record === undefined) throw new Error("the connection is not in Home's log");
+      const gone = connectionLineFrom(record, {
+        event: "removed",
+        state: "removed",
+        at: new Date().toISOString(),
+      });
+      expect(await appendConnection(w.hangarRoot, gone)).toEqual({ ok: true });
+      const asked = fake.requests().length;
+      for (const run of [sync, discover]) {
+        const out = await run();
+        expect(out.lines.join("\n")).toContain("connection was removed");
+        expect(fake.requests().length).toBe(asked);
+      }
+    } finally {
+      await b.stop();
+    }
+  }, 20_000); // Two whole discoveries against a loopback host.
 
   test("every change refuses under an agent's tool, and writes nothing", async () => {
     const w = world();

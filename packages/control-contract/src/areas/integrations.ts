@@ -141,14 +141,22 @@ export type GithubAppStartRequest = {
   readonly issuesWrite: boolean;
 };
 
-/** `github.apps.start`: the app's connection, and the single-use page that posts it to GitHub. */
+/**
+ * `github.apps.start`: the app's connection, and the path on Home of the page that posts it
+ * to GitHub. The page opens once, only in the browser that started it. A repeated request
+ * is answered with its receipt alone.
+ */
 export type GithubAppStartAnswer = {
   readonly receipt: CommandReceipt;
   readonly connection: string;
   readonly formUrl: string;
 };
 
-/** An answer that sends a browser to GitHub: `github.installations.start`, `me.links.github.start`. */
+/**
+ * An answer that sends a browser to GitHub (`github.installations.start`,
+ * `me.links.github.start`): a path on Home that opens once, only in the browser that started
+ * it. A repeated request is answered with its receipt alone.
+ */
 export type GithubUrlAnswer = {
   readonly receipt: CommandReceipt;
   readonly url: string;
@@ -191,7 +199,7 @@ export type GithubAppView = {
   readonly accountType: GithubAccount;
   readonly access: GithubAccess;
   readonly issuesWrite: boolean;
-  /** How Home hears of changes: GitHub's webhooks, or a check every ten minutes. */
+  /** How Home hears of changes: GitHub's webhooks, or a check every fifteen minutes. */
   readonly updates: "webhooks" | "polling";
   readonly configured: GithubConfigured;
   /** Where its owner manages the app on GitHub. */

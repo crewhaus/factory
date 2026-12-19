@@ -111,7 +111,7 @@ export type ProjectCommandRefusal = {
 export type ProjectCommandValue = {
   readonly connection?: string;
   readonly problem?: string;
-  /** Where a person continues on GitHub: the form document, or GitHub's own page. */
+  /** Where a person continues to GitHub: the path of a page on Home that opens once. */
   readonly formUrl?: string;
   readonly url?: string;
   /** What a person does next, in words. */

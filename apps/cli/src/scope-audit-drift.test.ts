@@ -594,6 +594,18 @@ describe("compaction boundary site", () => {
   });
 });
 
+describe("the inbound delivery boundary site", () => {
+  test("holds against this tree, and fails when a body reaches a receiver unclassified", () => {
+    const row = BOUNDARY_SITES.find((s) => s.name === "hangar-ingress");
+    if (row === undefined) throw new Error("site hangar-ingress missing");
+    const source = readFileSync(join(import.meta.dir, "..", "..", "..", row.path), "utf8");
+    expect(auditBoundarySite(row, source).map((f) => f.pass)).toEqual([true]);
+    const without = source.replace("await classifyBoundary(", "await passedAlong(");
+    expect(without).not.toBe(source);
+    expect(auditBoundarySite(row, without).map((f) => f.pass)).toEqual([false]);
+  });
+});
+
 describe("project source boundary sites", () => {
   const repoRoot = join(import.meta.dir, "..", "..", "..");
   const site = (name: string) => {

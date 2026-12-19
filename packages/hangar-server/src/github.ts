@@ -1,34 +1,51 @@
 /**
  * Home's side of its GitHub App (#522): the webhook receiver on the ingress listener, the
- * browser pages GitHub sends a person back to (`/oauth/github/<purpose>`), the single-use
- * page that posts an app's manifest to GitHub, and the sweep that keeps harness leases
- * fresh.
+ * pages a person goes to GitHub through (`/oauth/github/form/…`, `/oauth/github/go/…`) and
+ * comes back to (`/oauth/github/<purpose>`), and the sweeps that keep harness leases and
+ * Home's records fresh.
  *
- * - A delivery is accepted only under the app's own webhook secret, and only its structure
- *   is read here: an installation change starts a sync of the app, nothing else. Text in a
- *   delivery never reaches a model from this module.
- * - A callback acts only on a flow Home started, from the browser that started it (an
- *   HttpOnly cookie set when it started) and at the same Host, at most once, before it
- *   expires; anything it records is recorded for the person who started it. GitHub's codes
- *   are traded once and dropped; a person's GitHub token is revoked as soon as their id is
- *   read. The person is answered with a small page that says how it went.
- * - The manifest page carries no script and only allows a form to post to GitHub's server.
+ * - A delivery is accepted only under the app's own webhook secret, for an app that receives
+ *   webhooks, and only its structure is read here: an installation change starts a sync of
+ *   the app it was sent to, nothing else. Text in a delivery never reaches a model from this
+ *   module.
+ * - Starting a flow answers a path on Home. The page there opens once, only in the browser
+ *   that started the flow (an HttpOnly cookie set when it started), and takes it to GitHub
+ *   with the flow's state: no answer, receipt or log holds a state.
+ * - A callback acts only on a flow Home started, from the browser that started it and at the
+ *   same Host, at most once, before it expires. Its work runs as one `github.callback`
+ *   command whose actor is the person who started it. GitHub's codes are traded once and
+ *   dropped; a person's GitHub token is revoked as soon as their id is read.
+ * - Every page, refusals included, is one small page with no script that says what to do
+ *   next and links back to Home. A page with a form may post it only to GitHub's server.
  */
 import { randomBytes } from "node:crypto";
 import type { ReceiptEffect } from "@crewhaus/control-contract";
 import {
+  type ControlService,
+  type GithubPage,
+  leftEffects,
+  outcomeOf,
+} from "@crewhaus/control-service";
+import {
+  type Flow,
+  type FlowPurpose,
   type GithubHome,
   type GithubPorts,
   type GithubServer,
   type LeaseHarness,
+  type SyncAnswer,
   clearFlowCookie,
   completeConversion,
   connectionsById,
   convertManifest,
+  deleteAppSecrets,
   endLeases,
+  endUncreatedApp,
   exchangeUserCode,
   finishFlow,
   flowCookieOf,
+  flowDigestOf,
+  flowIsOpenFor,
   getUser,
   hasLeaseWork,
   noteFlow,
@@ -36,9 +53,13 @@ import {
   pendingConversions,
   readAppSecret,
   readClient,
+  recordApp,
   recordWaiting,
   refreshLeases,
+  returnFlow,
   revokeUserToken,
+  seeApp,
+  seenIsNew,
   serverFor,
   settleConversions,
   storeConverted,
@@ -46,23 +67,27 @@ import {
   sweepFlows,
   syncApp,
   takeFlow,
+  uncreatedApps,
   verifyGithubSignature,
 } from "@crewhaus/github-app";
-import type { Secrets } from "@crewhaus/secrets-manager";
+import type { HomeSecrets } from "@crewhaus/secrets-manager";
 import type { Receiver } from "./ingress";
 import type { Sweep } from "./scheduler-host";
 import type { HomePorts } from "./sweeps";
+import type { HomeAreaRuntime } from "./v1/areas";
 
 /** What Home lends its GitHub pieces. */
 export type GithubServing = {
   readonly hangarRoot: string;
   /** Home's secret store, opened once on first use. */
-  readonly secrets: () => Promise<Secrets>;
+  readonly secrets: () => Promise<HomeSecrets>;
+  /** Home's control service: every change here is made under one of its commands. */
+  readonly submit: ControlService["commands"]["submit"];
   readonly ports: GithubPorts & { readonly serverFor?: (host: string) => GithubServer };
   readonly now: () => number;
   /** Every folder Home lists, archived entries included: where an ended lease's file is. */
   readonly registered?: () => readonly LeaseHarness[];
-  /** Home's public address for webhooks, when the owner set one (`crewhaus hangar expose`). */
+  /** Home's public address for webhooks, when the owner's `ingress` settings name one. */
   readonly publicUrl?: string;
   /** Link a person's GitHub id to them, as GitHub verified it. */
   readonly linkSelf?: (
@@ -82,16 +107,23 @@ export async function githubHomeOf(serving: GithubServing): Promise<GithubHome> 
 
 const CON_RE = /^con_[0-9a-hjkmnp-tv-z]{26}$/;
 
-/** The app a delivery's path names (`/hooks/github/<con>`), when it is a live one. */
-function appOfDelivery(req: Request, hangarRoot: string) {
-  const con = new URL(req.url).pathname.split("/").filter((s) => s !== "")[2] ?? "";
-  if (!CON_RE.test(con)) return undefined;
+/** The connection a delivery's path names: `/hooks/github/<con>`. */
+function conOfPath(path: string): string | undefined {
+  const con = path.split("/").filter((s) => s !== "")[2] ?? "";
+  return CON_RE.test(con) ? con : undefined;
+}
+
+/** The app a delivery's path names, when it is a live one that receives webhooks. */
+function appOfDelivery(path: string, hangarRoot: string) {
+  const con = conOfPath(path);
+  if (con === undefined) return undefined;
   const byId = connectionsById(hangarRoot);
   if (typeof byId === "string") return undefined;
   const app = byId.get(con);
   return app !== undefined &&
     app.kind === "github-app" &&
     app.state !== "removed" &&
+    app.webhooks === true &&
     app.appId !== undefined
     ? { con, appId: app.appId }
     : undefined;
@@ -112,7 +144,7 @@ export function githubReceiver(serving: GithubServing): Receiver {
     kind: "github.delivery",
     origin: "source",
     async verify(req, raw) {
-      const app = appOfDelivery(req, serving.hangarRoot);
+      const app = appOfDelivery(new URL(req.url).pathname, serving.hangarRoot);
       if (app === undefined) return false;
       const secret = await readAppSecret(await serving.secrets(), app.appId, "webhook");
       return (
@@ -121,9 +153,9 @@ export function githubReceiver(serving: GithubServing): Receiver {
       );
     },
     dedupeRef(req) {
-      const con = new URL(req.url).pathname.split("/").filter((s) => s !== "")[2] ?? "";
+      const con = conOfPath(new URL(req.url).pathname);
       const delivery = req.headers.get("x-github-delivery") ?? "";
-      return CON_RE.test(con) && /^[A-Za-z0-9-]{1,100}$/.test(delivery)
+      return con !== undefined && /^[A-Za-z0-9-]{1,100}$/.test(delivery)
         ? `${con}:${delivery}`
         : undefined;
     },
@@ -131,110 +163,159 @@ export function githubReceiver(serving: GithubServing): Receiver {
       const parsed = parseDelivery(delivery.headers, delivery.body);
       if (parsed === undefined) return { state: "succeeded", effects: [] };
       if (!SYNC_EVENTS.has(parsed.event)) return { state: "succeeded", effects: [] };
-      const byId = connectionsById(serving.hangarRoot);
-      if (typeof byId === "string") return { state: "succeeded", effects: [] };
-      const all = [...byId.values()];
-      const known = all.find(
-        (i) =>
-          i.kind === "github-installation" &&
-          parsed.installationId !== undefined &&
-          i.installationId === parsed.installationId,
+      // The delivery is the app's its path names: its secret signed it.
+      const app = appOfDelivery(delivery.path, serving.hangarRoot);
+      if (app === undefined) return { state: "succeeded", effects: [] };
+      const answer = await syncApp(
+        await githubHomeOf(serving),
+        app.con,
+        delivery.receipt.id,
+        serving.registered?.() ?? [],
       );
-      // A new installation is not on record yet: every live app is asked.
-      const apps = all.filter(
-        (c) =>
-          c.kind === "github-app" &&
-          c.state === "connected" &&
-          (known === undefined || c.id === known.app),
-      );
-      const home = await githubHomeOf(serving);
-      const effects: ReceiptEffect[] = [];
-      const problems: string[] = [];
-      for (const app of apps) {
-        const answer = await syncApp(
-          home,
-          app.id,
-          delivery.receipt.id,
-          serving.registered?.() ?? [],
-        );
-        effects.push({
-          kind: "sync",
-          ref: `home/connection/${app.id}`,
-          status: answer.problem === undefined ? "done" : "failed",
-        });
-        if (answer.problem !== undefined) problems.push(answer.problem);
-      }
-      return problems.length === 0
-        ? { state: "succeeded", effects }
+      const ref = `home/connection/${app.con}`;
+      return answer.problem === undefined
+        ? {
+            state: "succeeded",
+            effects: [{ kind: "sync", ref, status: "done" }, ...leftEffects(answer.left)],
+          }
         : {
             state: "failed",
-            outcome: { code: "unavailable", message: problems.join("; ") },
-            effects,
+            outcome: { code: "unavailable", message: answer.problem },
+            effects: [{ kind: "sync", ref, status: "failed" }],
           };
     },
   };
 }
+
 // ---------------------------------------------------------------------------
-// The manifest page
+// The one page every flow answers with
 // ---------------------------------------------------------------------------
 
-const FORM_TTL_MS = 10 * 60_000;
-
-const escapeAttr = (s: string) =>
+const escapeHtml = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-/** The single-use page that posts an app's manifest to GitHub, and its policy. */
-export function manifestDocument(form: { readonly target: string; readonly manifest: string }): {
-  readonly doc: string;
-  readonly csp: string;
-} {
-  const origin = new URL(form.target).origin;
+type FlowPage = {
+  readonly status: number;
+  readonly heading: string;
+  /** What to do next, in one or two sentences. */
+  readonly next: string;
+  /** A form that takes the person on to GitHub: its only field, and where it posts. */
+  readonly form?: { readonly target: string; readonly manifest: string };
+  /** The `Set-Cookie` value that clears a finished flow's cookie. */
+  readonly clear?: string;
+};
+
+/** A page of a GitHub flow: a heading, what to do next, and the way back to Home. No script. */
+export function flowPage(page: FlowPage): Response {
+  const { form } = page;
+  const formAction = form === undefined ? "'none'" : new URL(form.target).origin;
   const doc = `<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Create your GitHub App</title></head>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(page.heading)}</title>
+</head>
 <body>
 <main>
-<h1>Create your GitHub App</h1>
-<p>GitHub asks you to confirm the app's name and permissions. Home keeps its key on this computer.</p>
-<form method="post" action="${escapeAttr(form.target)}">
-<input type="hidden" name="manifest" value="${escapeAttr(form.manifest)}">
-<button type="submit">Continue on GitHub</button>
+<h1>${escapeHtml(page.heading)}</h1>
+<p>${escapeHtml(page.next)}</p>
+${
+  form === undefined
+    ? ""
+    : `<form method="post" action="${escapeHtml(form.target)}">
+<input type="hidden" name="manifest" value="${escapeHtml(form.manifest)}">
+<button type="submit">Continue to GitHub</button>
 </form>
+`
+}<p><a href="/">Back to Home</a></p>
 </main>
 </body>
 </html>
 `;
-  return {
-    doc,
-    csp: `default-src 'none'; form-action ${origin}; base-uri 'none'; frame-ancestors 'none'`,
-  };
+  return new Response(doc, {
+    status: page.status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": `default-src 'none'; form-action ${formAction}; base-uri 'none'; frame-ancestors 'none'`,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      ...(page.clear !== undefined ? { "set-cookie": page.clear } : {}),
+    },
+  });
 }
 
-/** Single-use form pages, served at `/oauth/github/form/<nonce>`. */
-export function githubForms(now: () => number) {
-  const docs = new Map<
-    string,
-    { readonly doc: string; readonly csp: string; readonly expiry: number }
-  >();
+/** A link that cannot be used here: nothing was done, and no cookie is cleared. */
+const spent = (): Response =>
+  flowPage({
+    status: 400,
+    heading: "This link cannot be used",
+    next: "It was already used, has expired, or was started in another browser. Open Home and start again. If you changed the app on GitHub, there is nothing to do here: Home reads the change by itself.",
+  });
+
+const notGet = (): Response =>
+  flowPage({
+    status: 405,
+    heading: "This link cannot be used",
+    next: "Open Home and start again.",
+  });
+
+// ---------------------------------------------------------------------------
+// The way to GitHub
+// ---------------------------------------------------------------------------
+
+const PAGE_TTL_MS = 10 * 60_000;
+
+const FLOW_PAGE_RE = /^\/oauth\/github\/(form|go)\/([0-9a-f]{48})$/;
+
+/**
+ * The pages that take a browser to GitHub, kept in memory for ten minutes:
+ * `/oauth/github/form/<nonce>` posts a new app's manifest, `/oauth/github/go/<nonce>`
+ * redirects. Each is served once, and only to the browser that started its flow; another
+ * browser is refused and the page is kept. Each page's path is hexadecimal, so no part of it
+ * reads as a credential.
+ */
+export function githubPages(serving: Pick<GithubServing, "hangarRoot" | "now">) {
+  const pages = new Map<string, GithubPage & { readonly expiry: number }>();
   return {
-    issue(form: { readonly target: string; readonly manifest: string }): string {
-      for (const [k, v] of docs) if (v.expiry <= now()) docs.delete(k);
-      const nonce = randomBytes(24).toString("base64url");
-      docs.set(nonce, { ...manifestDocument(form), expiry: now() + FORM_TTL_MS });
-      return `/oauth/github/form/${nonce}`;
+    /** Keep a page; answers its path on Home. */
+    issue(page: GithubPage): string {
+      for (const [path, kept] of pages) if (kept.expiry <= serving.now()) pages.delete(path);
+      const kind = page.manifest === undefined ? "go" : "form";
+      const path = `/oauth/github/${kind}/${randomBytes(24).toString("hex")}`;
+      pages.set(path, { ...page, expiry: serving.now() + PAGE_TTL_MS });
+      return path;
     },
-    take(nonce: string): Response | undefined {
-      const entry = docs.get(nonce);
-      docs.delete(nonce);
-      if (entry === undefined || entry.expiry <= now()) return undefined;
-      return new Response(entry.doc, {
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "content-security-policy": entry.csp,
-          "cache-control": "no-store",
-          "x-content-type-options": "nosniff",
-          "referrer-policy": "no-referrer",
-        },
+    /** Answer a request for a page; `undefined` for a path that is not one. */
+    open(req: Request): Response | undefined {
+      const { pathname } = new URL(req.url);
+      if (!/^\/oauth\/github\/(?:form|go)\//.test(pathname)) return undefined;
+      if (req.method !== "GET") return notGet();
+      const page = FLOW_PAGE_RE.test(pathname) ? pages.get(pathname) : undefined;
+      if (
+        page === undefined ||
+        page.expiry <= serving.now() ||
+        !flowIsOpenFor(serving.hangarRoot, page.flow, req.headers.get("cookie"), serving.now())
+      ) {
+        return spent();
+      }
+      pages.delete(pathname);
+      if (page.manifest === undefined) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: page.target,
+            "cache-control": "no-store",
+            "referrer-policy": "no-referrer",
+          },
+        });
+      }
+      return flowPage({
+        status: 200,
+        heading: "Create your GitHub App",
+        next: "GitHub asks you to confirm the app's name and permissions. Home keeps its key on this computer.",
+        form: { target: page.target, manifest: page.manifest },
       });
     },
   };
@@ -244,63 +325,179 @@ export function githubForms(now: () => number) {
 // The callbacks
 // ---------------------------------------------------------------------------
 
-const RESULT_CSP =
-  "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/** How a callback's work ended: what the person reads, and what its receipt says was done. */
+type Ended = {
+  readonly ok: boolean;
+  readonly heading: string;
+  readonly next: string;
+  readonly effects: readonly ReceiptEffect[];
+};
 
-function escapeText(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const START_AGAIN = "Nothing was connected. Open Home and start again.";
+
+/** A browser back from GitHub with a new app: trade its code, keep its key, record it. */
+async function appCreated(
+  home: GithubHome,
+  taken: { readonly flow: Flow; readonly digest: string },
+  code: string,
+  cmd: string,
+): Promise<Ended> {
+  const { flow, digest } = taken;
+  const con = flow.connection as string;
+  const effect = (status: "done" | "failed"): ReceiptEffect[] => [
+    { kind: "connection", ref: `home/connection/${con}`, status },
+  ];
+  const ended = async (heading: string, next: string): Promise<Ended> => {
+    // Nothing can create this app any more; its sweep ends the record when this cannot.
+    await endUncreatedApp(home, con, cmd);
+    return { ok: false, heading, next, effects: effect("failed") };
+  };
+  let app: Awaited<ReturnType<typeof convertManifest>>;
+  try {
+    app = await convertManifest(
+      home.ports,
+      serverFor(home, subjectOfCon(home.hangarRoot, con)?.host ?? "github.com"),
+      code,
+    );
+  } catch {
+    return ended(
+      "GitHub did not hand over the app",
+      "Open Home and start again. If GitHub already lists the app, delete it there first.",
+    );
+  }
+  const converted = {
+    id: app.id,
+    slug: app.slug,
+    ownerId: app.owner.id,
+    ownerLogin: app.owner.login,
+    ownerType: app.owner.type,
+  };
+  // The key is kept before anything else; once it is, the flow's record keeps GitHub's
+  // numbers, so Home's GitHub sweep completes the app record if this request does not.
+  try {
+    await storeConverted(home, app);
+    noteFlow(home.hangarRoot, digest, { ...flow, converted });
+  } catch {
+    await deleteAppSecrets(home.secrets, app.id);
+    return ended(
+      "Home could not store the app's key",
+      "Delete the app on GitHub, then open Home and start again.",
+    );
+  }
+  const completed = await completeConversion(home, con, converted, cmd);
+  if (!completed.ok) {
+    return {
+      ok: false,
+      heading: "The app is created, and Home has not recorded it yet",
+      next: "Home stored its key and tries again by itself within fifteen minutes.",
+      effects: effect("failed"),
+    };
+  }
+  finishFlow(home.hangarRoot, digest);
+  return {
+    ok: true,
+    heading: "Your GitHub App is created",
+    next: "Open Home to choose the repositories it may use.",
+    effects: effect("done"),
+  };
 }
 
-/**
- * What a person sees when GitHub sends them back: a small page that says how it went and
- * links back to Home. It carries no script, and clears the flow's cookie.
- */
-export function resultPage(
-  outcome:
-    | { readonly ok: true; readonly title: string }
-    | { readonly ok: false; readonly reason: string },
-  secure: boolean,
-): Response {
-  const heading = outcome.ok ? outcome.title : `GitHub did not finish: ${outcome.reason}`;
-  const doc = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeText(heading)}</title>
-</head>
-<body>
-<main>
-<h1>${escapeText(heading)}</h1>
-<p><a href="/">Back to Home</a></p>
-</main>
-</body>
-</html>
-`;
-  return new Response(doc, {
-    status: outcome.ok ? 200 : 502,
-    headers: {
-      "content-type": "text/html; charset=utf-8",
-      "content-security-policy": RESULT_CSP,
-      "cache-control": "no-store",
-      "x-content-type-options": "nosniff",
-      "referrer-policy": "no-referrer",
-      "set-cookie": clearFlowCookie(secure),
-    },
-  });
+/** A browser back from picking an app's repositories: sync it, or record that it waits. */
+async function appInstalled(
+  home: GithubHome,
+  flow: Flow,
+  requested: boolean,
+  cmd: string,
+  harnesses: readonly LeaseHarness[],
+): Promise<Ended> {
+  const con = flow.connection as string;
+  const ref = `home/connection/${con}`;
+  // An organization member without the right to install asks its owners instead: Home
+  // records the request as waiting, and its GitHub sweep picks the installation up.
+  if (requested) {
+    const waiting = await recordWaiting(home, con, flow.principal, cmd);
+    return waiting === undefined
+      ? {
+          ok: false,
+          heading: "Home could not record the request",
+          next: "The organization's owners were still asked. Open Home and start again.",
+          effects: [{ kind: "connection", ref, status: "failed" }],
+        }
+      : {
+          ok: true,
+          heading: "GitHub asked the organization's owners to approve",
+          next: "Home connects the repositories once they do. There is nothing else to do here.",
+          effects: [{ kind: "connection", ref: `home/connection/${waiting}`, status: "done" }],
+        };
+  }
+  const answer = await syncApp(home, con, cmd, harnesses);
+  return answer.problem === undefined
+    ? {
+        ok: true,
+        heading: "GitHub is connected",
+        next: "Open Home to use the repositories you chose.",
+        effects: [{ kind: "sync", ref, status: "done" }, ...leftEffects(answer.left)],
+      }
+    : {
+        ok: false,
+        heading: "Home could not read your repositories yet",
+        next: `${answer.problem} Your choice on GitHub is kept. Open Home and sync GitHub again.`,
+        effects: [{ kind: "sync", ref, status: "failed" }],
+      };
 }
 
-const refused = () =>
-  new Response("This link was already used, has expired, or was not started here.", {
-    status: 400,
-    headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+/** A person back from signing in to GitHub: link their account, as GitHub verified it. */
+async function accountLinked(
+  home: GithubHome,
+  serving: GithubServing,
+  flow: Flow,
+  code: string,
+): Promise<Ended> {
+  const failed = (next: string): Ended => ({
+    ok: false,
+    heading: "Your GitHub account was not linked",
+    next,
+    effects: [{ kind: "link", status: "failed" }],
   });
+  const again = "Open Home and start again.";
+  const byId = connectionsById(home.hangarRoot);
+  const app = typeof byId === "string" ? undefined : byId.get(flow.connection as string);
+  if (app?.appId === undefined || app.state !== "connected" || serving.linkSelf === undefined) {
+    return failed("This Home has no GitHub App to link accounts with.");
+  }
+  const client = await readClient(home.secrets, app.appId);
+  if (client === undefined) return failed("The app's client secret is not in Home's store.");
+  const server = serverFor(home, subjectOfCon(home.hangarRoot, app.id)?.host ?? "github.com");
+  let linked: { readonly ok: boolean; readonly reason?: string };
+  try {
+    const token = await exchangeUserCode(home.ports, server, { ...client, code });
+    try {
+      const user = await getUser(home.ports, server, token);
+      linked = await serving.linkSelf(flow.principal, `github:${user.id}`);
+    } finally {
+      await revokeUserToken(home.ports, server, { ...client, token });
+    }
+  } catch {
+    return failed(`GitHub could not be reached, or refused the sign-in. ${again}`);
+  }
+  return linked.ok
+    ? {
+        ok: true,
+        heading: "Your GitHub account is linked",
+        next: "There is nothing else to do here.",
+        effects: [{ kind: "link", status: "done" }],
+      }
+    : failed(linked.reason ?? again);
+}
+
+const PURPOSES: ReadonlySet<string> = new Set<FlowPurpose>(["manifest", "setup", "user"]);
 
 /**
  * A browser coming back from GitHub, at `/oauth/github/<purpose>`: answers `undefined` for
  * a path that is not one. Nothing is exchanged with GitHub, and nothing is recorded, unless
  * the request carries the state of a flow this Home started, from the browser that started
- * it (its flow cookie), at the same Host.
+ * it (its flow cookie), at the same Host. A taken flow's work runs once its `github.callback`
+ * receipt is written; when it cannot be, nothing is done and the link works again.
  */
 export async function githubCallback(
   req: Request,
@@ -308,96 +505,82 @@ export async function githubCallback(
 ): Promise<Response | undefined> {
   const url = new URL(req.url);
   const purpose = url.pathname.slice("/oauth/github/".length);
-  if (purpose !== "manifest" && purpose !== "setup" && purpose !== "user") return undefined;
-  if (req.method !== "GET") return new Response("method not allowed", { status: 405 });
+  if (!PURPOSES.has(purpose)) return undefined;
+  if (req.method !== "GET") return notGet();
   const state = url.searchParams.get("state") ?? "";
-  const host = req.headers.get("host") ?? url.host;
-  const browser = flowCookieOf(req.headers.get("cookie"));
-  if (browser === undefined) return refused();
   const taken = takeFlow(serving.hangarRoot, state, {
-    purpose,
-    host,
-    browser,
+    purpose: purpose as FlowPurpose,
+    host: req.headers.get("host") ?? url.host,
+    browser: flowCookieOf(req.headers.get("cookie"), flowDigestOf(state)),
     now: serving.now,
   });
-  if (taken === undefined) return refused();
+  if (taken === undefined) return spent();
   const { flow, digest } = taken;
-  const secure = url.protocol === "https:";
-  const done = (title: string) => resultPage({ ok: true, title }, secure);
-  const failed = (reason: string) => resultPage({ ok: false, reason }, secure);
-  const home = await githubHomeOf(serving);
+  const con = flow.connection;
+  const code = url.searchParams.get("code") ?? "";
+  let begun = false;
+  let ended: Ended = {
+    ok: false,
+    heading: "Home could not finish this",
+    next: START_AGAIN,
+    effects: [],
+  };
+  const work = async (cmd: string): Promise<Ended> => {
+    if (con === undefined) return ended;
+    const home = await githubHomeOf(serving);
+    if (purpose === "manifest") return appCreated(home, taken, code, cmd);
+    if (purpose === "user") return accountLinked(home, serving, flow, code);
+    const requested = url.searchParams.get("setup_action") === "request";
+    return appInstalled(home, flow, requested, cmd, serving.registered?.() ?? []);
+  };
   try {
-    if (purpose === "manifest") {
-      const con = flow.connection;
-      const code = url.searchParams.get("code") ?? "";
-      if (con === undefined) return failed("Home has no app record for this.");
-      const app = await convertManifest(
-        serving.ports,
-        serverFor(home, subjectOfCon(serving.hangarRoot, con)?.host ?? "github.com"),
-        code,
-      );
-      // The key is kept before anything else; once it is, the flow's record keeps GitHub's
-      // numbers, so Home's GitHub sweep completes the app record if this request does not.
-      await storeConverted(home, app);
-      const converted = {
-        id: app.id,
-        slug: app.slug,
-        ownerId: app.owner.id,
-        ownerLogin: app.owner.login,
-        ownerType: app.owner.type,
-      };
-      noteFlow(serving.hangarRoot, digest, { ...flow, converted });
-      const completed = await completeConversion(home, con, converted);
-      if (!completed.ok) return failed(completed.reason ?? "the app could not be recorded.");
-      finishFlow(serving.hangarRoot, digest);
-      return done("GitHub is connected");
-    }
-    if (purpose === "setup") {
-      if (flow.connection === undefined) return failed("Home has no app record for this.");
-      // An organization member without the right to install asks its owners instead:
-      // Home records the request as waiting, and its GitHub sweep picks the installation up.
-      if (url.searchParams.get("setup_action") === "request") {
-        const waiting = await recordWaiting(home, flow.connection, flow.principal);
-        return waiting === undefined
-          ? failed("the request could not be recorded.")
-          : done("GitHub asked the organization's owners to approve");
-      }
-      const answer = await syncApp(home, flow.connection, undefined, serving.registered?.() ?? []);
-      return answer.problem === undefined ? done("GitHub is connected") : failed(answer.problem);
-    }
-    // A person linking their own GitHub account.
-    const appCon = flow.connection;
-    const byId = connectionsById(serving.hangarRoot);
-    const app = typeof byId === "string" || appCon === undefined ? undefined : byId.get(appCon);
-    if (app === undefined || app.appId === undefined || serving.linkSelf === undefined) {
-      return failed("this Home cannot link GitHub accounts.");
-    }
-    const client = await readClient(home.secrets, app.appId);
-    if (client === undefined) return failed("the app's client secret is not in Home's store.");
-    const server = serverFor(home, subjectOfCon(serving.hangarRoot, app.id)?.host ?? "github.com");
-    const token = await exchangeUserCode(serving.ports, server, {
-      clientId: client.clientId,
-      clientSecret: client.clientSecret,
-      code: url.searchParams.get("code") ?? "",
-    });
-    let linked: { readonly ok: boolean; readonly reason?: string } = { ok: false };
-    try {
-      const user = await getUser(serving.ports, server, token);
-      linked = await serving.linkSelf(flow.principal, `github:${user.id}`);
-    } finally {
-      await revokeUserToken(serving.ports, server, {
-        clientId: client.clientId,
-        clientSecret: client.clientSecret,
-        token,
-      });
-    }
-    return linked.ok
-      ? done("Your GitHub account is linked")
-      : failed(linked.reason ?? "the account could not be linked.");
+    await serving.submit(
+      {
+        kind: "github.callback",
+        // A Home with sign-in turned off has no principal: its own OS user stands in.
+        ...(flow.principal !== "" ? { actor: flow.principal } : {}),
+        ...(con !== undefined ? { target: `home/connection/${con}` } : {}),
+        ledger: "workspace",
+        via: "home",
+        body: { purpose },
+      },
+      async (receipt) => {
+        begun = true;
+        ended = await work(receipt.id);
+        return {
+          settle: ended.ok
+            ? { state: "succeeded", effects: ended.effects }
+            : { state: "failed", outcome: outcomeOf("unavailable"), effects: ended.effects },
+          value: undefined,
+        };
+      },
+    );
   } catch {
-    return failed("GitHub could not be reached, or refused the request.");
+    // Said below: nothing was begun, or `ended` says how far it got.
   }
+  if (!begun) {
+    returnFlow(serving.hangarRoot, digest);
+    return flowPage({
+      status: 503,
+      heading: "Home could not start this",
+      next: "Nothing was changed. Reload this page to try again.",
+    });
+  }
+  // A new app's flow ends itself, or stays for the sweep that completes its record.
+  if (purpose !== "manifest" || pendingFlow(serving.hangarRoot, digest) === false) {
+    finishFlow(serving.hangarRoot, digest);
+  }
+  return flowPage({
+    status: ended.ok ? 200 : 502,
+    heading: ended.heading,
+    next: ended.next,
+    clear: clearFlowCookie(digest, url.protocol === "https:"),
+  });
 }
+
+/** Whether a taken flow stored an app's secrets and its record is still to be completed. */
+const pendingFlow = (hangarRoot: string, digest: string): boolean =>
+  pendingConversions(hangarRoot).some((open) => open.digest === digest);
 
 // ---------------------------------------------------------------------------
 // Sweeps
@@ -433,8 +616,10 @@ export function githubLeaseSweep(serving: GithubServing): Sweep<HomePorts> {
 /**
  * What GitHub does not tell Home by webhook, found by asking: a conversion whose key was
  * stored but whose app record was not completed is completed, or its secrets deleted when
- * the app was disconnected meanwhile; an app that receives no
- * webhooks, or has an installation waiting for an owner's approval, is synced.
+ * the app was disconnected meanwhile; an app that was never created is removed once its flow
+ * is over; an app that receives no webhooks, or has an installation waiting for an owner's
+ * approval, is synced. Each change to Home's records is a command of the scheduler's; an
+ * answer from GitHub that changes nothing writes no receipt.
  */
 export function githubInstallationsSweep(serving: GithubServing): Sweep<HomePorts> {
   return {
@@ -442,6 +627,46 @@ export function githubInstallationsSweep(serving: GithubServing): Sweep<HomePort
     everyMs: 15 * 60_000,
     async run(ctx) {
       const pending = pendingConversions(serving.hangarRoot);
+      // One command of the scheduler's on one connection; answers what its work answered.
+      type Done = {
+        readonly ok: boolean;
+        readonly reason?: string;
+        readonly left?: SyncAnswer["left"];
+      };
+      const command = async (
+        kind: "github.callback" | "github.installations.sync" | "github.disconnect",
+        con: string,
+        work: (cmd: string) => Promise<Done>,
+      ): Promise<Done> => {
+        let did: Done | undefined;
+        const answer = await serving.submit(
+          {
+            kind,
+            actor: "sys:scheduler",
+            target: `home/connection/${con}`,
+            ledger: "workspace",
+            via: "home",
+          },
+          async (receipt) => {
+            did = await work(receipt.id);
+            const effects: ReceiptEffect[] = [
+              {
+                kind: kind === "github.installations.sync" ? "sync" : "connection",
+                ref: `home/connection/${con}`,
+                status: did.ok ? "done" : "failed",
+              },
+              ...leftEffects(did.left ?? []),
+            ];
+            return {
+              settle: did.ok
+                ? { state: "succeeded", effects }
+                : { state: "failed", outcome: outcomeOf("unavailable"), effects },
+              value: undefined,
+            };
+          },
+        );
+        return did ?? { ok: false, reason: answer.ok ? "not done" : answer.refusal.message };
+      };
       const byId = connectionsById(serving.hangarRoot);
       if (typeof byId === "string") {
         ctx.warn(`github installations: ${byId}`);
@@ -457,16 +682,54 @@ export function githubInstallationsSweep(serving: GithubServing): Sweep<HomePort
               (i) => i.kind === "github-installation" && i.app === app.id && i.state === "waiting",
             )),
       );
+      const uncreated = uncreatedApps(serving.hangarRoot, ctx.now);
       // Home's secret store is opened only when there is something to do.
-      if (pending.length === 0 && polled.length === 0) return;
+      if (uncreated.length === 0 && pending.length === 0 && polled.length === 0) return;
       const home = await githubHomeOf(serving);
-      for (const open of await settleConversions(home)) {
-        ctx.warn(`github app ${open.connection}: ${open.why}`);
+      for (const con of uncreated) {
+        const done = await command("github.disconnect", con, (cmd) =>
+          endUncreatedApp(home, con, cmd),
+        );
+        if (!done.ok) ctx.warn(`github app ${con}: ${done.reason}`);
       }
+      const unsettled = await settleConversions(home, (con, complete) =>
+        command("github.callback", con, complete),
+      );
+      for (const open of unsettled) ctx.warn(`github app ${open.connection}: ${open.why}`);
       for (const app of polled) {
-        const answer = await syncApp(home, app.id, undefined, serving.registered?.() ?? []);
-        if (answer.problem !== undefined) ctx.warn(`github app ${app.id}: ${answer.problem}`);
+        const asked = await seeApp(home, app.id);
+        if ("problem" in asked) {
+          ctx.warn(`github app ${app.id}: ${asked.problem}`);
+          continue;
+        }
+        if (!seenIsNew(home, asked.seen)) continue;
+        const done = await command("github.installations.sync", app.id, async (cmd) => {
+          const { problem, left } = await recordApp(
+            home,
+            asked.seen,
+            cmd,
+            serving.registered?.() ?? [],
+          );
+          return {
+            ok: problem === undefined,
+            left,
+            ...(problem !== undefined ? { reason: problem } : {}),
+          };
+        });
+        if (!done.ok) ctx.warn(`github app ${app.id}: ${done.reason}`);
       }
     },
+  };
+}
+
+/**
+ * GitHub's own pieces of the integrations area, made where Home starts because they hold
+ * what Home lends them: composed and checked with every area's.
+ */
+export function githubArea(serving: GithubServing): HomeAreaRuntime {
+  return {
+    area: "integrations",
+    sweeps: [githubLeaseSweep(serving), githubInstallationsSweep(serving)],
+    receivers: [githubReceiver(serving)],
   };
 }

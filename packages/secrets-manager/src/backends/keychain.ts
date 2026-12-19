@@ -8,9 +8,11 @@
  * each other's secrets. The OS store cannot list its entries, so this backend has no
  * `list()`.
  *
- * `createHomeSecrets` picks Home's store: the keychain when a probe value round-trips
- * through it, else a file per secret under `<hangarRoot>/secrets/` (directory 0700,
- * files 0600). `backendId` says which, so a view can say the weaker one plainly.
+ * `createHomeSecrets` keeps Home's secrets in the keychain when a probe value round-trips
+ * through it, else in a file per secret under `<hangarRoot>/secrets/` (directory 0700,
+ * files 0600). The probe writes to the keychain, so it runs before the first secret is
+ * stored or removed and never for a read. `storeOf` says where a secret is, so a view can
+ * say the weaker one plainly.
  */
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -124,21 +126,80 @@ async function roundTrips(backend: SecretsBackend): Promise<boolean> {
   }
 }
 
+/** Where Home keeps one secret. */
+export type HomeSecretStore = "keychain" | "file";
+
+/** Home's secret store. */
+export type HomeSecrets = Secrets & {
+  /** Where the named secret is kept, or `undefined` when it is in neither place. Reads only. */
+  readonly storeOf: (name: string) => Promise<HomeSecretStore | undefined>;
+};
+
 /**
  * Home's secret store: the OS keychain when `keychain` is given and a probe round-trips
  * through it, else one 0600 file per secret under `<hangarRoot>/secrets/`.
+ *
+ * The probe runs once, before the first secret is stored or removed: opening the store and
+ * reading from it write nothing to the keychain. Storing a secret in the keychain removes
+ * its file, so a file that is there holds the newest value, and it is read first.
  */
 export async function createHomeSecrets(
   hangarRoot: string,
   opts: { readonly keychain?: KeychainPort } = {},
-): Promise<Secrets> {
-  if (opts.keychain !== undefined) {
-    const keychain = createKeychainBackend({
-      service: HOME_KEYCHAIN_SERVICE,
-      store: opts.keychain,
-      namespace: rootNamespace(hangarRoot),
+): Promise<HomeSecrets> {
+  const files = createFileBackend({ rootDir: join(hangarRoot, "secrets") });
+  if (opts.keychain === undefined) {
+    return Object.assign(createSecrets({ backend: files }), {
+      storeOf: async (name: string) => ((await holds(files, name)) ? ("file" as const) : undefined),
     });
-    if (await roundTrips(keychain)) return createSecrets({ backend: keychain });
   }
-  return createSecrets({ backend: createFileBackend({ rootDir: join(hangarRoot, "secrets") }) });
+  const keychain = createKeychainBackend({
+    service: HOME_KEYCHAIN_SERVICE,
+    store: opts.keychain,
+    namespace: rootNamespace(hangarRoot),
+  });
+  let probed: Promise<boolean> | undefined;
+  const usable = (): Promise<boolean> => {
+    probed ??= roundTrips(keychain);
+    return probed;
+  };
+  const backend: SecretsBackend = {
+    id: "keychain",
+    async get(name) {
+      try {
+        return await files.get(name);
+      } catch (err) {
+        // A file that is there and cannot be read is not passed over for an older value.
+        if (!(err instanceof SecretsError)) throw err;
+        return keychain.get(name);
+      }
+    },
+    async rotate(name, rotateOpts) {
+      if (!(await usable())) return files.rotate(name, rotateOpts);
+      const value = await keychain.rotate(name, rotateOpts);
+      await files.delete?.(name);
+      return value;
+    },
+    async delete(name) {
+      const kept = (await usable()) && (await keychain.delete?.(name)) === true;
+      return (await files.delete?.(name)) === true || kept;
+    },
+  };
+  return Object.assign(createSecrets({ backend }), {
+    storeOf: async (name: string) =>
+      (await holds(files, name))
+        ? ("file" as const)
+        : (await holds(keychain, name))
+          ? ("keychain" as const)
+          : undefined,
+  });
+}
+
+async function holds(backend: SecretsBackend, name: string): Promise<boolean> {
+  try {
+    await backend.get(name);
+    return true;
+  } catch {
+    return false;
+  }
 }

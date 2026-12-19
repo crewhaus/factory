@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
+import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { leasePathOf } from "@crewhaus/tool-codehost/credentials";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
 import { type TestHome, removeRoots, seedHome } from "../../../github-app/src/test-helpers";
@@ -21,7 +22,10 @@ let seeded: TestHome;
 beforeAll(async () => {
   fake = fakeGitHub();
   const server = { web: fake.url, api: fake.url };
-  home = await v1Home({ github: { ports: { allowLoopback: true, serverFor: () => server } } });
+  home = await v1Home({
+    github: { ports: { allowLoopback: true, serverFor: () => server } },
+    keychain,
+  });
   h = await home.harness("through-an-app");
   seeded = await seedHome(fake, {
     at: { hangarRoot: home.t.hangarRoot, harnessDir: h.dir, harness: h.id },
@@ -33,6 +37,21 @@ afterAll(async () => {
   await fake?.stop();
   removeRoots();
 });
+
+/** This computer's keychain, for the test: what it holds, and each call that writes to it. */
+const held = new Map<string, string>();
+const keychainWrites: string[] = [];
+const keychain: KeychainPort = {
+  get: async ({ name }) => held.get(name) ?? null,
+  set: async ({ name, value }) => {
+    keychainWrites.push(`set ${name}`);
+    held.set(name, value);
+  },
+  delete: async ({ name }) => {
+    keychainWrites.push(`delete ${name}`);
+    return held.delete(name);
+  },
+};
 
 let keys = 0;
 const post = (path: string, body: unknown = {}) =>
@@ -49,6 +68,31 @@ const access = async () => {
 const file = () => join(h.dir, leasePathOf("app"));
 
 describe("a harness bound through a GitHub App", () => {
+  test(
+    "reading the status writes nothing to the keychain, and says where the app's key is",
+    async () => {
+      const read = await home.call("GET", "/api/v1/connections/github");
+      expect(read.body).toMatchObject({ present: true, store: "file", note: null });
+      expect((read.body["bound"] as unknown[]).length).toBe(1);
+      expect(keychainWrites).toEqual([]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a member who cannot manage the registry is told why no harness is listed",
+    async () => {
+      const viewer = await home.member("Viv", "viewer");
+      const read = await home.call("GET", "/api/v1/connections/github", { secret: viewer.secret });
+      expect(read.body).toMatchObject({
+        present: true,
+        note: "You need permission to manage Home's registry to see which harnesses use this.",
+        bound: [],
+      });
+    },
+    SLOW,
+  );
+
   test(
     "status says why it has no access: absent, unreadable or expired; then that it has",
     async () => {

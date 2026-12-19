@@ -183,6 +183,8 @@ export function createSecrets(opts: CreateSecretsOptions): Secrets {
 export { createEnvVarBackend, createFileBackend, createVaultBackend };
 export {
   HOME_KEYCHAIN_SERVICE,
+  type HomeSecretStore,
+  type HomeSecrets,
   type KeychainPort,
   createHomeSecrets,
   createKeychainBackend,
