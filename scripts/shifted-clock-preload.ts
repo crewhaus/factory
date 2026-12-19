@@ -10,12 +10,18 @@
  * same clock, also when the caller gives it an environment of its own. A caller that sets
  * `SHIFT_DAYS` itself decides for that process.
  *
- * What stays on the real clock: file times, `performance`, workers, `git` and every other
- * program that is not Bun, and a `Bun.$` command given its own `.env()`. So a live lock or a
- * file just written looks `SHIFT_DAYS` old here, and a test about either can fail although
- * no date in it has expired.
+ * A file's times move too where they are read or set through `fs.promises`.
+ *
+ * What stays on the real clock: file times through every other call (`statSync`,
+ * `utimesSync`, `FileHandle.stat`), because Bun binds a named import from `node:fs` before a
+ * preload can replace it; `performance`; workers; `git` and every other program that is not
+ * Bun; and a `Bun.$` command given its own `.env()`. So a file just written looks
+ * `SHIFT_DAYS` old to a synchronous reader, one dated with `utimesSync` looks `SHIFT_DAYS`
+ * newer to an asynchronous one, and a test about either can fail although no date in it has
+ * expired.
  */
 import childProcess from "node:child_process";
+import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
 
@@ -43,6 +49,33 @@ function shiftedDate(Real: DateConstructor, offset: number): DateConstructor {
   Shifted.now = () => realNow() + offset;
   Real.prototype.constructor = Shifted;
   return Shifted;
+}
+
+/** Put the file times that `fs.promises` reads and sets on the moved clock. */
+function shiftFileTimes(offset: number): void {
+  const files = fs.promises as unknown as Record<string, AnyFunction>;
+  for (const name of ["stat", "lstat"]) {
+    const real = files[name] as AnyFunction;
+    files[name] = async (...args) => {
+      const stats = (await real(...args)) as Record<string, number | bigint | undefined>;
+      for (const time of ["atime", "mtime", "ctime", "birthtime"]) {
+        // The `Date` of each is made from its `Ms` when it is read. Only bigint stats have `Ns`.
+        const ms = stats[`${time}Ms`];
+        const ns = stats[`${time}Ns`];
+        if (typeof ms === "number") stats[`${time}Ms`] = ms + offset;
+        if (typeof ms === "bigint") stats[`${time}Ms`] = ms + BigInt(offset);
+        if (typeof ns === "bigint") stats[`${time}Ns`] = ns + BigInt(offset) * 1_000_000n;
+      }
+      return stats;
+    };
+  }
+  // Seconds, as a number or a string, or a date.
+  const back = (time: number | string | Date) =>
+    time instanceof Date ? new Date(time.getTime() - offset) : Number(time) - offset / 1000;
+  for (const name of ["utimes", "lutimes"]) {
+    const real = files[name] as AnyFunction;
+    files[name] = (path, atime, mtime) => real(path, back(atime), back(mtime));
+  }
 }
 
 /** Give every process this one starts the same preload and the same shift. */
@@ -104,7 +137,7 @@ const once = globalThis as { [LOADED]?: true };
 if (once[LOADED] === undefined) {
   once[LOADED] = true;
   const shift = process.env["SHIFT_DAYS"] ?? "";
-  const offset = shift.trim() === "" ? Number.NaN : Number(shift) * DAY_MS;
+  const offset = shift.trim() === "" ? Number.NaN : Math.round(Number(shift) * DAY_MS);
   if (Number.isNaN(new Date(Date.now() + offset).getTime())) {
     throw new Error(`SHIFT_DAYS must be a number of days, not ${JSON.stringify(shift)}`);
   }
@@ -113,5 +146,6 @@ if (once[LOADED] === undefined) {
     throw new Error(`the shifted clock cannot run from a path with a space: ${import.meta.path}`);
   }
   globalThis.Date = shiftedDate(Date, offset);
+  shiftFileTimes(offset);
   carryToChildren(`--preload=${import.meta.path}`, shift);
 }

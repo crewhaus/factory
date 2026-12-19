@@ -1,5 +1,5 @@
 /**
- * Runs the packages that keep dated records with the clock days ahead, to find a test that
+ * Runs eight packages that keep dated records with the clock days ahead, to find a test that
  * will start failing on a later date before it does.
  *
  *   bun scripts/shifted-clock.ts [days=45] [package directory…]
@@ -11,12 +11,16 @@
  */
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { dirname, join } from "node:path";
 
 const ROOT = dirname(import.meta.dir);
 const PRELOAD = join(ROOT, "scripts", "shifted-clock-preload.ts");
 
-/** The packages whose records have a lifetime. */
+/**
+ * Eight packages that keep records with a lifetime. Others do too, or test against these
+ * packages' records (runtime-core, channel-adapter-base, people-service and more), and are
+ * not run here: a pass says nothing about them.
+ */
 export const PACKAGES = [
   "packages/session-store",
   "packages/control-records",
@@ -38,64 +42,67 @@ export type FileException = {
 /** One expected failure: `test` is every describe and the test's name, joined by " > ". */
 export type Artifact = FileException & { readonly test: string };
 
-const FILE_TIME = "the code compares a file's time, which did not move, with the clock";
-const LIVE_LOCK = "a moved clock makes the live lock this test holds look old";
+const BACKDATED =
+  "the test dates a file by the moved clock with utimesSync, which stays on the real one";
+const LIVE_LOCK =
+  "the live lock this test holds looks old to statSync, which stays on the real clock";
 const REAL_CLOCK = "the operating system says when a process started, on the real clock";
 const PRELOAD_SEEN = "the test lists the child's whole environment, where the preload is";
 
 /**
  * The tests that fail on Linux, where the job runs, only because this run moves one clock
  * and not the others. A test that fails twice under one name has two rows. A test that an
- * expired date fails never belongs here.
+ * expired date fails never belongs here. A listed test fails already, so this run cannot say
+ * whether it also holds a date that expires: keep the list short.
  */
 export const ARTIFACTS: readonly Artifact[] = [
   {
     package: "packages/session-store",
-    file: "src/first-decision.test.ts",
-    test: "the first decision wins > a sweep holding the lock: a park waits for it, and is not lost to the rewrite",
-    why: LIVE_LOCK,
-  },
-  {
-    package: "packages/session-store",
-    file: "src/hybrid-fields-060.test.ts",
-    test: "session-store — pin / models are additive > a malformed pin or models on disk is dropped on load, never fatal",
-    why: FILE_TIME,
+    file: "src/index.test.ts",
+    test: "evictExpiredSessions onBeforeEvict hook (#57) > a throwing hook never blocks eviction",
+    why: BACKDATED,
   },
   {
     package: "packages/session-store",
     file: "src/index.test.ts",
-    test: "session-store — evictExpiredSessions (standalone TTL pass) > does not read or parse survivors (malformed survivor is untouched)",
-    why: FILE_TIME,
+    test: "evictExpiredSessions onBeforeEvict hook (#57) > fires the hook for each evicted session BEFORE unlinking",
+    why: BACKDATED,
   },
   {
     package: "packages/session-store",
     file: "src/index.test.ts",
     test: "session-store — evictExpiredSessions (standalone TTL pass) > evicts expired sessions (file + sibling log) and returns their ids",
-    why: FILE_TIME,
+    why: BACKDATED,
+  },
+  {
+    package: "packages/session-store",
+    file: "src/index.test.ts",
+    test: "session-store — evictExpiredSessions (standalone TTL pass) > honours custom ttlDays and the now seam",
+    why: BACKDATED,
   },
   {
     package: "packages/session-store",
     file: "src/index.test.ts",
     test: "session-store — list and TTL eviction > T3 — backdating an mtime to >30 days evicts the file and its event log",
-    why: FILE_TIME,
+    why: BACKDATED,
   },
   {
     package: "packages/session-store",
     file: "src/index.test.ts",
-    test: "session-store — list and TTL eviction > list is best-effort: a malformed surviving file is skipped, not fatal",
-    why: FILE_TIME,
+    test: "session-store — list and TTL eviction > custom ttlDays is honoured",
+    why: BACKDATED,
   },
   {
     package: "packages/session-store",
     file: "src/index.test.ts",
-    test: "session-store — list and TTL eviction > list skips files that do not match the sess_ id format",
-    why: FILE_TIME,
+    test: "session-store — list and TTL eviction > list()-time eviction also unlinks the .events.jsonl watchme trace sibling",
+    why: BACKDATED,
   },
   {
     package: "packages/session-store",
     file: "src/index.test.ts",
-    test: "session-store — list stat() TOCTOU race (ENOENT skip) > a file vanishing between readdir and stat is skipped, not fatal",
-    why: FILE_TIME,
+    test: "session-store — list stat() TOCTOU race (ENOENT skip) > eviction swallows unlink rejections (best-effort .catch arrows)",
+    why: BACKDATED,
   },
   {
     package: "packages/control-records",
@@ -104,28 +111,10 @@ export const ARTIFACTS: readonly Artifact[] = [
     why: REAL_CLOCK,
   },
   {
-    package: "packages/control-records",
-    file: "src/ledger.test.ts",
-    test: "one claim winner under an injected lock steal (brief 324) > a stolen lock really does let both run: without it the second writer would wait",
-    why: LIVE_LOCK,
-  },
-  {
-    package: "packages/access-control",
-    file: "src/sign-in.test.ts",
-    test: "joining from an invite > a busy access lock refuses the accept as retryable and spends nothing; the same code then joins",
-    why: LIVE_LOCK,
-  },
-  {
     package: "packages/hangar-server",
     file: "src/schedulers.test.ts",
     test: "bundle freshness (F-5) > a pre-F-5 bundle falls back to mtimes and LABELS the answer approximate",
-    why: FILE_TIME,
-  },
-  {
-    package: "packages/hangar-server",
-    file: "src/sign-in-routes.test.ts",
-    test: "joining from an invite > with the access lock busy, a join answers 503 retryable and spends nothing; the code then joins",
-    why: LIVE_LOCK,
+    why: BACKDATED,
   },
   {
     package: "packages/hangar-server",
@@ -141,87 +130,27 @@ export const ARTIFACTS: readonly Artifact[] = [
   },
   {
     package: "apps/cli",
-    file: "src/eval-bridge-smoke.test.ts",
-    test: "eval bridge smoke — channel (channel-resume-turn) > both a history-less and a history-carrying sample run through the REAL runTurn",
-    why: FILE_TIME,
+    file: "src/index.test.ts",
+    test: "crewhaus retention (item 35) > a real sweep deletes expired sessions, keeps audit day files, and appends verifiable evidence",
+    why: BACKDATED,
   },
   {
     package: "apps/cli",
-    file: "src/init-conversation.test.ts",
-    test: "runConversationalInterview — resume > an interrupted interview resumes: ledger-seeded first assistant message, replayed history, no duplicate questions",
-    why: FILE_TIME,
+    file: "src/index.test.ts",
+    test: "crewhaus retention (item 35) > purge --dry-run via the CLI leaves files intact and appends no evidence (F1 BLOCKER)",
+    why: BACKDATED,
   },
   {
     package: "apps/cli",
-    file: "src/init-conversation.test.ts",
-    test: "runConversationalInterview — terminal failure mid-interview > a funding failure surfaces the classified FailureReport + saved-interview hint, and --resume completes the interview",
-    why: FILE_TIME,
-  },
-  {
-    package: "apps/cli",
-    file: "src/lineage-real-tools.test.ts",
-    test: "a run's own record, against the tools that write under a directory > JournalAppend refuses a stream that resolves into it, through runChatLoop",
-    why: FILE_TIME,
-  },
-  {
-    package: "apps/cli",
-    file: "src/lineage-real-tools.test.ts",
-    test: "a value on a NAME=value line, as a real tool prints it > GitDiff's patch: a send of the value after a resume is refused",
-    why: FILE_TIME,
-  },
-  {
-    package: "apps/cli",
-    file: "src/lineage-real-tools.test.ts",
-    test: "a value on a NAME=value line, as a real tool prints it > GitShow's file at a ref: a send of the value after a resume is refused",
-    why: FILE_TIME,
-  },
-  {
-    package: "apps/cli",
-    file: "src/lineage-real-tools.test.ts",
-    test: "a value on a NAME=value line, as a real tool prints it > GitShow's patch: a send of the value after a resume is refused",
-    why: FILE_TIME,
-  },
-  {
-    package: "apps/cli",
-    file: "src/lineage-real-tools.test.ts",
-    test: "a value on a NAME=value line, as a real tool prints it > Grep's path:line: form: a send of the value after a resume is refused",
-    why: FILE_TIME,
-  },
-  {
-    package: "apps/cli",
-    file: "src/lineage-real-tools.test.ts",
-    test: "a value on a NAME=value line, as a real tool prints it > Read of a commented-out line: a send of the value after a resume is refused",
-    why: FILE_TIME,
-  },
-  {
-    package: "apps/cli",
-    file: "src/lineage-real-tools.test.ts",
-    test: "a value on a NAME=value line, as a real tool prints it > Read of minified JSON: a send of the value after a resume is refused",
-    why: FILE_TIME,
-  },
-  {
-    package: "apps/cli",
-    file: "src/run-approvals-e2e.test.ts",
-    test: "the documented park → grant → resume round trip > `runs resume` accepts --ask-mode and forwards it to the resumed run",
-    why: FILE_TIME,
-  },
-  {
-    package: "apps/cli",
-    file: "src/run-approvals-e2e.test.ts",
-    test: "the documented park → grant → resume round trip > a granted approval is consumed on the next run and the tool actually executes",
-    why: FILE_TIME,
-  },
-  {
-    package: "apps/cli",
-    file: "src/runs.test.ts",
-    test: "resolveRunsResumeTarget > the resumed loop's running row continues the parked run and was started by a resume",
-    why: FILE_TIME,
+    file: "src/index.test.ts",
+    test: "crewhaus retention (item 35) > sweep --dry-run reports the would-delete set without deleting or appending evidence",
+    why: BACKDATED,
   },
   {
     package: "apps/cli",
     file: "src/sessions-cli.test.ts",
-    test: "crewhaus sessions summarize (#57) > --evicted leaves a fresh session (and its transcript) untouched",
-    why: FILE_TIME,
+    test: "crewhaus sessions summarize (#57) > --evicted: indexes the session BEFORE unlinking it",
+    why: BACKDATED,
   },
   {
     package: "apps/cli",
@@ -246,11 +175,21 @@ const attribute = (tag: string, name: string): string =>
 const nameOf = (file: string, test: string): string => `${file}: ${test}`;
 
 /**
- * The files and the failed tests of bun's own JUnit report for `dir`. A suite inside a suite
- * is a describe. Bun names a file from the folder the process is in when the test ends, so a
- * file whose tests change folder is named by its whole path.
+ * The files and the failed tests of bun's own JUnit report for the test files `present` in
+ * `dir`. A suite inside a suite is a describe. Bun names a file from the folder the process is
+ * in when the test ends: by its whole path, or from a folder above it by the end of that path.
  */
-function readReport(xml: string, dir: string): Report {
+function readReport(xml: string, dir: string, present: ReadonlySet<string>): Report {
+  const root = dir.replaceAll("\\", "/");
+  const fileOf = (named: string): string => {
+    const name = named.replaceAll("\\", "/");
+    if (present.has(name)) return name;
+    const same = [...present].filter((file) => {
+      const path = `${root}/${file}`;
+      return path === name || path.endsWith(`/${name}`);
+    });
+    return same.length === 1 ? (same[0] as string) : name;
+  };
   const files = new Set<string>();
   const failed: string[] = [];
   const suites: string[] = [];
@@ -262,8 +201,7 @@ function readReport(xml: string, dir: string): Report {
       if (closing !== "") suites.pop();
       else if (!tag.endsWith("/>")) suites.push(attribute(tag, "name"));
     } else if (closing === "" && kind === "testcase") {
-      const named = attribute(tag, "file");
-      const file = (isAbsolute(named) ? relative(dir, named) : named).replaceAll("\\", "/");
+      const file = fileOf(attribute(tag, "file"));
       files.add(file);
       current = nameOf(file, [...suites.slice(1), attribute(tag, "name")].join(" > "));
     } else if (closing === "") failed.push(current);
@@ -275,6 +213,42 @@ function tally(names: readonly string[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
   return counts;
+}
+
+/**
+ * What bun's closing count says went wrong outside any test. The report leaves that out: a
+ * describe that throws while its file loads is not in it, nor are its tests.
+ */
+export function errorsOutsideTests(printed: string): string[] {
+  const count = [
+    ...Bun.stripANSI(printed).matchAll(/^ \d+ pass\n((?: .*\n)*)Ran \d+ tests? across /gm),
+  ].at(-1)?.[1];
+  if (count === undefined) return ["bun's closing count of errors was not found"];
+  const errors = /^ (\d+) errors?$/m.exec(count)?.[1];
+  return errors === undefined ? [] : [`errors outside any test: ${errors} (see the log)`];
+}
+
+/** Pass `stream` on if asked to, until it or the process ends, and return the end of it. */
+async function followOutput(
+  stream: ReadableStream<Uint8Array>,
+  exited: Promise<unknown>,
+  show: boolean,
+): Promise<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let end = "";
+  const toEnd = (async () => {
+    for (let next = await reader.read(); !next.done; next = await reader.read()) {
+      if (show) process.stderr.write(next.value);
+      end = (end + decoder.decode(next.value, { stream: true })).slice(-16_384);
+    }
+  })();
+  await exited;
+  // What the process wrote is in the pipe by now, but a process that a test left running can
+  // hold the pipe open for as long as it likes.
+  await Promise.race([toEnd, Bun.sleep(2_000)]);
+  await reader.cancel();
+  return end;
 }
 
 /** Run one package's tests `shift` days ahead and say everything that is wrong with the result. */
@@ -306,15 +280,21 @@ export async function checkPackage(
         env: { ...process.env, SHIFT_DAYS: String(shift), BUN_OPTIONS: `--preload=${PRELOAD}` },
         stdin: "ignore",
         stdout: output,
-        stderr: output,
+        stderr: "pipe",
       },
     );
+    const printed = await followOutput(proc.stderr, proc.exited, output === "inherit");
     const code = await proc.exited;
     let xml = "";
     try {
       xml = readFileSync(report, "utf8");
     } catch {}
-    const { files, failed } = readReport(xml, realpathSync(dir));
+    const present = new Set(
+      [...new Bun.Glob("src/**/*.test.{ts,tsx}").scanSync({ cwd: dir, dot: true })].map((path) =>
+        path.replaceAll("\\", "/"),
+      ),
+    );
+    const { files, failed } = readReport(xml, realpathSync(dir), present);
     if (files.size === 0) return [`no test reported a result (exit code ${code})`];
 
     const problems: string[] = [];
@@ -329,13 +309,15 @@ export async function checkPackage(
     }
 
     const silent = new Set(withoutTests.map((f) => f.file));
-    for (const path of new Bun.Glob("src/**/*.test.{ts,tsx}").scanSync({ cwd: dir, dot: true })) {
-      const file = path.replaceAll("\\", "/");
+    for (const file of present) {
       if (!files.has(file) && !silent.delete(file)) {
         problems.push(`${file}: is not in the report, so it did not load or registered no test`);
       }
     }
     for (const file of silent) problems.push(`${file}: is listed as without tests and is not`);
+
+    // The exit code cannot show these where an artifact is listed: there it is never 0.
+    problems.push(...errorsOutsideTests(printed));
 
     if (code !== 0 && failed.length === 0 && problems.length === 0) {
       problems.push(`exit code ${code}, and the report shows no failure`);

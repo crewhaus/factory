@@ -7,7 +7,13 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ARTIFACTS, PACKAGES, WITHOUT_TESTS, checkPackage } from "./shifted-clock";
+import {
+  ARTIFACTS,
+  PACKAGES,
+  WITHOUT_TESTS,
+  checkPackage,
+  errorsOutsideTests,
+} from "./shifted-clock";
 
 const ROOT = dirname(import.meta.dir);
 const PRELOAD = join(ROOT, "scripts", "shifted-clock-preload.ts");
@@ -74,7 +80,48 @@ describe("the preload", () => {
       name: "Date",
       length: 7,
     });
-  });
+  }, 20_000); // starts a Bun process
+
+  test("moves a file's times through fs.promises, read and set, and not through the sync calls", () => {
+    const file = script(
+      "files.ts",
+      `import { statSync, writeFileSync } from "node:fs";
+       import { lstat, lutimes, stat, utimes } from "node:fs/promises";
+       const path = import.meta.path + ".txt";
+       writeFileSync(path, "");
+       const days = (ms: number) => Math.round((ms - Date.now()) / ${DAY_MS});
+       const big = await stat(path, { bigint: true });
+       const out: Record<string, unknown> = {
+         sync: days(statSync(path).mtimeMs),
+         big: [days(Number(big.mtimeMs)), days(Number(big.mtimeNs / 1_000_000n)), days(big.mtime.getTime())],
+       };
+       const read = await stat(path);
+       for (const t of ["atime", "mtime", "ctime", "birthtime"] as const)
+         out[t] = [days(read[\`\${t}Ms\`]), days(read[t].getTime())];
+       const old = Date.now() - 31 * ${DAY_MS};
+       const set = [new Date(old), old / 1000, String(old / 1000)];
+       out.utimes = [];
+       for (const t of set) { await utimes(path, t, t); (out.utimes as number[]).push(days((await lstat(path)).mtimeMs)); }
+       await utimes(path, new Date(), new Date());
+       await lutimes(path, new Date(old), new Date(old));
+       out.lutimes = days((await lstat(path)).mtimeMs);
+       out.missing = await stat(path + ".no").catch((e) => e.code);
+       console.log(JSON.stringify(out));`,
+    );
+    const got = run(file, { SHIFT_DAYS: "45", BUN_OPTIONS: options });
+    expect(got.err).toBe("");
+    expect(JSON.parse(got.out)).toEqual({
+      sync: -45,
+      atime: [0, 0],
+      mtime: [0, 0],
+      ctime: [0, 0],
+      birthtime: [0, 0],
+      big: [0, 0, 0],
+      utimes: [-31, -31, -31],
+      lutimes: -31,
+      missing: "ENOENT",
+    });
+  }, 20_000); // starts a Bun process
 
   // Starts sixteen Bun processes, one after another.
   test("every child runs at the same shift, whatever environment it is given", () => {
@@ -157,15 +204,21 @@ describe("the preload", () => {
     expect(got.out.trim().split("\n")).toEqual(["45", `--smol ${options}`]);
   }, 20_000); // two Bun processes, one inside the other
 
-  test.each(["abc", "", " ", "Infinity", "1e99"])("refuses SHIFT_DAYS=%p", (shift) => {
-    const got = run(script("refused.ts", `console.log("ran");`), {
-      SHIFT_DAYS: shift,
-      BUN_OPTIONS: options,
-    });
-    expect(got.err).toContain(`SHIFT_DAYS must be a number of days, not ${JSON.stringify(shift)}`);
-    expect(got.out).toBe("");
-    expect(got.code).not.toBe(0);
-  });
+  test.each(["abc", "", " ", "Infinity", "1e99"])(
+    "refuses SHIFT_DAYS=%p",
+    (shift) => {
+      const got = run(script("refused.ts", `console.log("ran");`), {
+        SHIFT_DAYS: shift,
+        BUN_OPTIONS: options,
+      });
+      expect(got.err).toContain(
+        `SHIFT_DAYS must be a number of days, not ${JSON.stringify(shift)}`,
+      );
+      expect(got.out).toBe("");
+      expect(got.code).not.toBe(0);
+    },
+    20_000,
+  ); // starts a Bun process
 });
 
 describe("the guard", () => {
@@ -257,14 +310,17 @@ describe("the guard", () => {
     });
     expect(await check(another, 0, [listed])).toEqual(["src/other.test.ts: another: failed"]);
 
-    // Bun names this file by its whole path.
-    const moves = pkg({
-      "lock.test.ts": FAILS.replace(
-        "expect(1)",
-        `process.chdir(${JSON.stringify(ROOT)}); expect(1)`,
-      ),
-    });
-    expect(await check(moves, 0, [listed])).toEqual([]);
+    // Bun names this file by its whole path, from the folder above the package by
+    // "pkg-n/src/lock.test.ts", and from its own folder by "lock.test.ts".
+    for (const folder of [ROOT, scratch, "src"]) {
+      const moves = pkg({
+        "lock.test.ts": FAILS.replace(
+          "expect(1)",
+          `process.chdir(${JSON.stringify(folder)}); expect(1)`,
+        ),
+      });
+      expect(await check(moves, 0, [listed])).toEqual([]);
+    }
 
     const twice = pkg({
       "each.test.ts": `import { expect, test } from "bun:test";
@@ -280,11 +336,13 @@ describe("the guard", () => {
     const broken = `import "./missing"; ${PASSES}`;
     const notLoaded =
       "src/broken.test.ts: is not in the report, so it did not load or registered no test";
+    const oneError = "errors outside any test: 1 (see the log)";
     expect(await check(pkg({ "ok.test.ts": PASSES, "broken.test.ts": broken }), 0)).toEqual([
       notLoaded,
+      oneError,
     ]);
     const beside = pkg({ "lock.test.ts": FAILS, "broken.test.ts": broken });
-    expect(await check(beside, 0, [listed])).toEqual([notLoaded]);
+    expect(await check(beside, 0, [listed])).toEqual([notLoaded, oneError]);
     const died = pkg({
       "ok.test.ts": PASSES,
       "quits.test.ts": `import { test } from "bun:test"; test("quits", () => { process.exit(0); });`,
@@ -299,6 +357,62 @@ describe("the guard", () => {
         output: "ignore",
       }),
     ).toEqual(["src/ok.test.ts: is listed as without tests and is not"]);
+  }, 60_000);
+
+  test("a describe that throws once its date has passed is an error, also beside an artifact", async () => {
+    // Bun's report names neither the describe nor its test, only the file's other test.
+    const dated = (how: string) => `import { describe, test } from "bun:test";
+      test("fine", () => {});
+      describe("dated", ${how}() => {
+        if (Date.now() > ${Date.now() + 10 * DAY_MS}) throw new Error("expired");
+        test("never runs", () => {});
+      });`;
+    const dir = pkg({
+      "lock.test.ts": FAILS,
+      "dated.test.ts": dated(""),
+      "later.test.ts": dated("async "),
+    });
+    expect(await check(dir, 0, [listed])).toEqual([]);
+    expect(await check(dir, 45, [listed])).toEqual(["errors outside any test: 2 (see the log)"]);
+  }, 60_000);
+
+  test("a count of errors that cannot be found is not a count of none", () => {
+    const count = (errors: string) =>
+      ` 2 pass\n 1 fail\n${errors} 3 expect() calls\nRan 3 tests across 2 files. [9ms]\n`;
+    expect(errorsOutsideTests(count(""))).toEqual([]);
+    expect(errorsOutsideTests(count(" 12 errors\n"))).toEqual([
+      "errors outside any test: 12 (see the log)",
+    ]);
+    // As bun colours it.
+    expect(errorsOutsideTests(count(" \x1b[0m\x1b[31m1 error\x1b[0m\n"))).toEqual([
+      "errors outside any test: 1 (see the log)",
+    ]);
+    for (const printed of ["", count("").replace("pass", "passed"), count("").replace("Ran", "")]) {
+      expect(errorsOutsideTests(printed)).toEqual(["bun's closing count of errors was not found"]);
+    }
+  });
+
+  test("what a test prints is not the count, and a process it leaves running holds nothing up", async () => {
+    const dir = pkg({
+      "lock.test.ts": FAILS,
+      "left.test.ts": `import { test } from "bun:test";
+        test("leaves a process", () => {
+          console.error(" 1 pass\\n 7 errors\\nRan 1 test across 1 file.");
+          const left = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 120_000)"], {
+            stdio: ["ignore", "ignore", "inherit"],
+          });
+          left.unref();
+          require("node:fs").writeFileSync(import.meta.dir + "/pid", String(left.pid));
+        });`,
+    });
+    try {
+      expect(await check(dir, 0, [listed])).toEqual([]);
+      // Still running, so it was not its end that let the check finish.
+      const pid = Number(readFileSync(join(dir, "src", "pid"), "utf8"));
+      expect(process.kill(pid, "SIGKILL")).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, 60_000);
 
   test("every exception names a test file of a package it runs, and no hook", () => {

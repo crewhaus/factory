@@ -1,8 +1,8 @@
 name: Shifted clock
 
-# The packages that keep dated records, tested with the clock 45 days ahead
-# (scripts/shifted-clock.ts), so a test that depends on the day it runs is found before
-# that day.
+# Eight packages that keep dated records, tested with the clock 45 days ahead
+# (scripts/shifted-clock.ts names them), so a test of theirs that depends on the day it runs
+# is found before that day. Other packages keep dated records too and are not run here.
 #
 # A red run usually means: a test writes a record at a fixed date and has it read on the
 # real clock, and will start failing for everyone within 45 days. Fix the test: pass its
@@ -46,5 +46,5 @@ jobs:
       # The tests find here the dist/ they find in `ci`.
       - name: Build
         run: bun run typecheck
-      - name: Run the packages with dated records, 45 days ahead
+      - name: Run eight packages with dated records, 45 days ahead
         run: bun scripts/shifted-clock.ts 45
