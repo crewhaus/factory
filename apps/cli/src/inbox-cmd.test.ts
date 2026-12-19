@@ -69,11 +69,11 @@ function harness(name: string): { id: string; dir: string } {
   return { id: entry.id, dir };
 }
 
-/** One pending request, through the store's own writer. */
-async function park(dir: string, input: unknown): Promise<string> {
+/** One pending request, through the store's own writer, created ten minutes before `now`. */
+async function park(dir: string, input: unknown, now: number = NOW): Promise<string> {
   const store = createPendingApprovalStore({
     rootDir: join(dir, ".crewhaus", "sessions"),
-    now: () => new Date(NOW - 600_000),
+    now: () => new Date(now - 600_000),
   });
   const id = generateApprovalId();
   await store.persist({
@@ -81,10 +81,10 @@ async function park(dir: string, input: unknown): Promise<string> {
     toolName: "SendMessage",
     inputHash: hashApprovalInput("SendMessage", input),
     input,
-    runId: mintRunId({ now: NOW - 600_000 }),
+    runId: mintRunId({ now: now - 600_000 }),
     sessionId: `sess_${"a".repeat(16)}`,
     surface: "daemon",
-    createdAt: new Date(NOW - 600_000).toISOString(),
+    createdAt: new Date(now - 600_000).toISOString(),
   } as never);
   return id;
 }
@@ -355,7 +355,8 @@ describe("crewhaus inbox", () => {
 
   test("through the binary's dispatch, reading touches nothing either", async () => {
     const a = harness("alpha");
-    await park(a.dir, { text: "x" });
+    // The binary reads the store's 30-day window on the real clock.
+    await park(a.dir, { text: "x" }, Date.now());
     failRun(a.dir);
     // Bun keeps its own cache under HOME; the harnesses and Home's records are what count.
     const records = () => ({

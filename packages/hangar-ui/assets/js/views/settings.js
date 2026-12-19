@@ -182,12 +182,15 @@ export function modelLines(answer) {
 /** Read only here: naming where a key is kept is the owner's, from the terminal. */
 function modelCard(answer) {
   const { text, note } = modelLines(answer);
-  const command = "crewhaus create model set <provider>/<model>";
+  const command = "crewhaus create model set <model>";
   return el("div", { class: "card" }, [
     el("h2", { class: "card-title", text: "Model for setting up harnesses" }),
     el("p", {}, [el("code", { text })]),
     note === null ? null : el("p", { class: "muted", text: note }),
-    el("p", { class: "muted", text: "The owner changes it from a terminal:" }),
+    el("p", {
+      class: "muted",
+      text: "The owner changes it from a terminal, naming the provider and the model, such as anthropic/claude-sonnet-5:",
+    }),
     el("div", { class: "twin" }, [
       el("code", { class: "twin-cmd", tabindex: "0", text: command }),
       copyBtn(command),

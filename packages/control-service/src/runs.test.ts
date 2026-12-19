@@ -170,7 +170,9 @@ async function parkedRun(
   const dir = join(r.harness, controlPaths(r.harness).inputsDir);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, `${runId}.txt`), "Summarise the report.", { mode: 0o600 });
+  // Parked on the real clock: a cancel and a resume read the store's 30-day window with it.
   const approval = await park(r.harness, "Bash", { command: "ls" }, {
+    createdAt: new Date().toISOString(),
     runId: child,
     sessionId: PARKED_SESSION,
     binding: { runId: child, resumeScope: `run:${runId}` },
@@ -904,7 +906,12 @@ describe("cancelling a parked job run with no daemon", () => {
   test("the run it continues is withdrawn too", async () => {
     const r = rig();
     const earlier = mintRunId();
-    const before = await park(r.harness, "Bash", { command: "pwd" }, { runId: earlier });
+    const before = await park(
+      r.harness,
+      "Bash",
+      { command: "pwd" },
+      { runId: earlier, createdAt: new Date().toISOString() },
+    );
     const { runId } = await parkedRun(r, {}, { continues: earlier });
     const plan = await runAdapterFor("cli").cancelRun({
       harnessDir: r.harness,

@@ -16,6 +16,7 @@ import {
   LEASE_REF_ENV,
   MODEL_KEY_VARIABLES,
   QUALITY_CHANGE_JOB_KIND,
+  REMOTE_SERVER_ENV,
   RESERVED_ENV_NAMES,
   RUNS_RESUME_JOB_KIND,
   WORKSPACE_JOB_KINDS,
@@ -214,6 +215,7 @@ describe("the names CrewHaus sets for the commands it starts", () => {
       "CREWHAUS_HOME_JOB_OWNER",
       "CREWHAUS_INTAKE_PAUSE_IGNORED",
       "CREWHAUS_LEASE_REF",
+      "CREWHAUS_SERVER",
     ]);
     for (const name of [
       HOME_JOB_ENV,
@@ -221,6 +223,7 @@ describe("the names CrewHaus sets for the commands it starts", () => {
       HOME_JOB_DECIDER_ENV,
       LEASE_REF_ENV,
       INTAKE_PAUSE_IGNORED_ENV,
+      REMOTE_SERVER_ENV,
     ]) {
       expect(RESERVED_ENV_NAMES.has(name)).toBe(true);
     }

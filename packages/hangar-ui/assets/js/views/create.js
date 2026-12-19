@@ -759,7 +759,7 @@ export async function renderCreate(root, ctx) {
           : el("p", { class: "muted", text: CREATE_COPY.noModel }),
         reading ? null : button(waiting ? "Read these" : "Go on", go, true),
         footer([
-          twin(`crewhaus create add ${state.crs} <folder, link or file>`),
+          twin(`crewhaus create add ${state.crs} <folder-link-or-file>`),
           twin(`crewhaus create discover ${state.crs}`),
         ]),
       ],

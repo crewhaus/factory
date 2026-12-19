@@ -10,7 +10,8 @@ import { foldStates, readStandingRules } from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 
-const STAMP = "2026-11-11T00:00:00.000Z";
+/** Home reads the approval store's 30-day window on the real clock, so requests park now. */
+const PARKED_AT = new Date().toISOString();
 const GRANTED = "appr_00000000000000b1";
 const SUPERSEDED = "appr_00000000000000b2";
 const PENDING = "appr_00000000000000b3";
@@ -26,7 +27,7 @@ const approval = (id: string, file: string) => ({
   runId: "run_00000000000000b0",
   sessionId: "sess_00000000000000bb",
   surface: "daemon",
-  createdAt: STAMP,
+  createdAt: PARKED_AT,
 });
 
 const ruleReceipts = (dir: string) => {

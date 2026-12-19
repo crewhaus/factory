@@ -180,6 +180,29 @@ describe("crewhaus runs cancel, of a parked run with no daemon", () => {
   });
 });
 
+describe("crewhaus runs cancel, of a running job with no Home here", () => {
+  test("is refused unavailable, and names the twin that cancels it through Home", async () => {
+    const runId = mintRunId();
+    plant({ id: runId, state: "queued", by: "sys:reconcile", cmd: mintId("cmd") });
+    plant({ id: runId, state: "preparing", execution: "run_00000000000000ab" });
+    plant({ id: runId, state: "running", execution: "run_00000000000000ab" });
+    const control = directControl({ env, cwd: dir });
+    const out = await runRunsCommand(["cancel", runId, "--harness", dir], {
+      env,
+      cwd: dir,
+      control: () => control,
+      home: () => ({}),
+    });
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
+    const harness = /--harness (hrn_[0-9a-f]{16}) --server <home>$/.exec(out.lines.at(-1) ?? "");
+    expect(out.lines.at(-1)).toBe(
+      `  try: crewhaus runs cancel ${runId} --harness ${harness?.[1]} --server <home>`,
+    );
+    expect(harness).not.toBeNull();
+    expect(statesOf(runId).at(-1)).toBe("running");
+  });
+});
+
 describe("crewhaus runs list, show and create", () => {
   test("list and show read the ledger, content-free; create starts one job through the head", async () => {
     const starts: ApiRunInput[] = [];

@@ -28,6 +28,8 @@ const schemaOf = (id: string) => (SCHEMAS as unknown as Readonly<Record<string, 
 
 const APPR = "appr_00000000000000a1";
 const STAMP = "2026-11-11T00:00:00.000Z";
+/** Home reads the approval store's 30-day window on the real clock, so requests park now. */
+const PARKED_AT = new Date().toISOString();
 
 let home: V1Home;
 let a: { id: string; dir: string };
@@ -64,7 +66,7 @@ beforeAll(async () => {
           runId: "run_00000000000000a0",
           sessionId: "sess_00000000000000aa",
           surface: "daemon",
-          createdAt: STAMP,
+          createdAt: PARKED_AT,
         },
       ],
     },
@@ -297,6 +299,10 @@ describe("every served operation answers its row's shape", () => {
       "controls.disable": { path: `/api/v1/harnesses/${a.id}/controls/disable`, body: {} },
       "controls.enable": { path: `/api/v1/harnesses/${a.id}/controls/enable`, body: {} },
       "controls.drain": { path: `/api/v1/harnesses/${a.id}/controls/drain`, body: {} },
+      "controls.wake": {
+        path: `/api/v1/harnesses/${a.id}/controls/wake`,
+        body: { lane: "heartbeat" },
+      },
       "controls.stop": { path: `/api/v1/harnesses/${a.id}/controls/stop`, body: {} },
       "controls.start": { path: `/api/v1/harnesses/${a.id}/controls/start`, body: {} },
       "controls.restart": { path: `/api/v1/harnesses/${a.id}/controls/restart`, body: {} },
@@ -497,7 +503,7 @@ describe("a standing rule made from a call that carries a credential", () => {
           runId: "run_00000000000000c0",
           sessionId: "sess_00000000000000cc",
           surface: "daemon",
-          createdAt: STAMP,
+          createdAt: PARKED_AT,
         },
       ],
     });

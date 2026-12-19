@@ -214,8 +214,8 @@ describe("the checker", () => {
         pins++;
       }
     }
-    expect(Object.keys(REQUIRED).length).toBe(86);
-    expect(pins).toBe(132);
+    expect(Object.keys(REQUIRED).length).toBe(90);
+    expect(pins).toBe(139);
   });
 
   test("a requirement it is given is applied, and a key it is not given is not", () => {
@@ -369,6 +369,7 @@ describe("the server's twins, by import", () => {
       wi: mintId("wi"),
       belowWi: mintId("wi"),
       workSource: "continuity-goal:goal-0001",
+      wiRev: "4",
     };
     const PROJECT = {
       con: mintId("con"),
@@ -420,6 +421,7 @@ describe("the server's twins, by import", () => {
         action: "tool:0000000000000104",
         call: "2",
         sess: "sess_00000000000000a1",
+        lane: "heartbeat",
         sink: "in-app",
       },
       {
@@ -458,6 +460,8 @@ describe("the server's twins, by import", () => {
         action: "answer:00000000000001ff",
         call: "all",
         sess: "sess_0123456789abcdef",
+        wiRev: "12",
+        lane: "schedule:discovery",
         sink: "email",
       },
     ];
