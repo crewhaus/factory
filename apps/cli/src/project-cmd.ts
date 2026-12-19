@@ -22,6 +22,7 @@ import {
   type ErrorCode,
   ISO_WEEK_RE,
   type ProjectOutcome,
+  type ProjectUnreadView,
 } from "@crewhaus/control-contract";
 import {
   type ConnectionBinding,
@@ -45,6 +46,7 @@ import {
   isoWeekOf,
   projectStore,
   renderReport,
+  usageLeftOut,
   usageNote,
 } from "@crewhaus/tool-project/repo-discovery";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
@@ -247,6 +249,8 @@ async function runVerb(
       const read = store.sources({ cap: 200 });
       const duplicates = store.duplicates();
       const usage = usageNote(dir);
+      const unread = store.unread();
+      const readAt = store.manifest()?.at ?? null;
       const bound = readConnectionBindings(dir);
       const bindings = bound.state === "present" ? Object.entries(bound.file.bindings) : [];
       if (json) {
@@ -255,8 +259,9 @@ async function runVerb(
             jsonOut({
               ...read,
               rows: read.rows.map((r) => ({ ...r, sameAs: duplicates.get(r.id) ?? null })),
+              unread,
               usage,
-              readAt: store.manifest()?.at ?? null,
+              readAt,
             }),
           ],
           exitCode: 0,
@@ -272,11 +277,14 @@ async function runVerb(
         const anything = bindings.length > 0 || readProjectUsage(dir).state === "present";
         return {
           lines: [
-            anything
-              ? `Not discovered yet. Read the bound repositories with: crewhaus project discover${onHarness}`
-              : "No repository is connected to this harness. Bind one with: crewhaus repo bind <name> <con>",
+            !anything
+              ? "No repository is connected to this harness. Bind one with: crewhaus repo bind <name> <con>"
+              : readAt === null
+                ? `Not discovered yet. Read the bound repositories with: crewhaus project discover${onHarness}`
+                : `The last discovery, at ${terminalSafe(readAt)}, kept no source. Read again with: crewhaus project discover${onHarness}`,
             ...connections,
             `${usage.note}.`,
+            ...unread.map(unreadLine),
           ],
           exitCode: 0,
         };
@@ -300,6 +308,7 @@ async function runVerb(
             ];
           }),
           ...(read.truncated ? [`(${read.total - read.rows.length} more)`] : []),
+          ...unread.map(unreadLine),
         ],
         exitCode: 0,
       };
@@ -499,6 +508,13 @@ async function runVerb(
   return { lines: [done[kind] ?? "Done", `  receipt ${receipt.id}`], exitCode: 0 };
 }
 
+/** One part the last discovery did not read, and why. */
+function unreadLine(line: ProjectUnreadView): string {
+  const of = line.binding !== undefined ? ` of ${terminalSafe(line.binding)}` : "";
+  const count = line.count !== undefined ? ` (${line.count})` : "";
+  return `Not read: ${line.part}${of}${count}: it ${OMISSION_WORDS[line.reason]}`;
+}
+
 /** When a source's thing happened, where that is known, and when it was read. */
 function timesOf(line: { readonly happenedAt?: string; readonly seenAt: string }): string {
   return `happened ${terminalSafe(line.happenedAt ?? "not known")}  seen ${terminalSafe(line.seenAt)}`;
@@ -538,15 +554,7 @@ function usageRead(dir: string, json: boolean, onHarness: string): ProjectOutput
       `${note.note}.`,
       ...(file !== undefined ? [`  file ${terminalSafe(file.path)}`] : []),
       ...(file?.read !== undefined ? [`  read ${terminalSafe(file.read.at)}`] : []),
-      ...(file?.read?.omitted ?? []).map((line) => {
-        const name =
-          line.name !== undefined
-            ? terminalSafe(line.name)
-            : line.reason === "private-field"
-              ? "a field with an unusual name"
-              : "rows";
-        return `  left out ${name}, ${line.count} ${line.count === 1 ? "time" : "times"}: ${OMISSION_WORDS[line.reason]}`;
-      }),
+      ...usageLeftOut(file?.read?.omitted ?? []).map((line) => `  ${terminalSafe(line)}`),
       ...(next !== undefined ? [next] : []),
     ],
     exitCode: 0,

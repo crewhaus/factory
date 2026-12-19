@@ -15,7 +15,9 @@ import {
   PROJECT_REPORT_SECTIONS,
   PROJECT_SOURCE_KINDS,
   PROJECT_SOURCE_STATES,
+  PROJECT_UNREAD_PARTS,
   PROJECT_USAGE_FORMATS,
+  PROJECT_USAGE_PARTS,
   REPO_SLUG_RE,
   isProjectReportTarget,
 } from "../areas/creation.js";
@@ -216,9 +218,10 @@ const projectUsageRead = z
     omitted: z.array(
       z
         .object({
+          of: oneOf(PROJECT_USAGE_PARTS),
           reason: oneOf(PROJECT_OMISSION_REASONS),
           name: z.string().optional(),
-          count: count,
+          count: count.optional(),
         })
         .passthrough(),
     ),
@@ -249,9 +252,19 @@ export const projectChunkView = z
   })
   .passthrough();
 
+const projectUnreadView = z
+  .object({
+    binding: z.string().optional(),
+    part: oneOf(PROJECT_UNREAD_PARTS),
+    reason: oneOf(PROJECT_OMISSION_REASONS),
+    count: count.optional(),
+  })
+  .passthrough();
+
 export const projectSourceList = listEnvelope.extend({
   items: z.array(projectSourceView),
   bindings: z.array(repositoryBindingView),
+  unread: z.array(projectUnreadView),
   usage: usageNote,
   readAt: timestamp.nullable(),
   present: z.boolean(),

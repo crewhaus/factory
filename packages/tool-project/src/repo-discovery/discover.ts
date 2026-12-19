@@ -11,8 +11,9 @@
  * recorded. A local folder is read in place and never synced, and only while it is the
  * folder that was added.
  *
- * One deadline covers a whole discovery: every git call, issue read and check is given it and
- * none can outlast it. What was read by then is recorded; a repository that was not is left
+ * One deadline covers a whole discovery: every git call, issue read and check is given it,
+ * and it is asked about between any two directories, files and commits of a folder. What was
+ * read by then is recorded; a repository that was not is left
  * out, and its sync says the check took too long. The harness's usage file, when a person
  * connected one, is read last, under the same deadline.
  */
@@ -49,7 +50,7 @@ import {
   omission,
 } from "./collect";
 import { withinSignal } from "./deadline";
-import { sameFolder } from "./identity";
+import { askedWithin, sameFolder } from "./identity";
 import { DISCOVER_DEADLINE_MS, type RepositoryCaps } from "./rules";
 import { type ProjectActor, projectStore } from "./store";
 import { collectUsage } from "./usage";
@@ -67,6 +68,9 @@ export const GITHUB_SERVER = Object.freeze({
 const TOOK_TOO_LONG = "The check took too long";
 /** Why a folder was not read. Home words it from this exact text. */
 const NOT_THE_FOLDER = "The folder is not the one that was added";
+
+/** How long a folder may take to say it is still the one that was added, once it was read. */
+const IDENTITY_MS = 5_000;
 
 /** The longest one issue read may take. */
 const ISSUE_TIMEOUT_MS = 30_000;
@@ -506,6 +510,7 @@ export async function discoverProject(
       signal,
       ...(deps.classify !== undefined ? { classify: deps.classify } : {}),
       ...(deps.caps !== undefined ? { caps: deps.caps } : {}),
+      ...(deps.git !== undefined ? { git: deps.git } : {}),
       excluded: (kind: Parameters<typeof store.isExcluded>[0]["kind"], ref: string) =>
         isExcluded({ kind, binding: name, ref }),
     };
@@ -516,14 +521,21 @@ export async function discoverProject(
         await recordSync(harnessDir, name, { syncedAt: at, sync: "failed", why, ...cmd });
         outcomes.push({ name, provider: "local", sync: "failed", why });
       };
-      const collected = sameFolder(folder)
-        ? await collectRepository({ kind: "folder", root: folder }, policy)
-        : undefined;
-      // Asked again now that it was read: what was read of any other folder is not kept.
-      if (collected === undefined || !sameFolder(folder)) {
-        const left = omission({ kind: "file", binding: name, ref: "(the folder)" }, "outside-root");
+      const none = async (reason: "outside-root" | "timed-out"): Promise<void> => {
+        const left = omission({ kind: "file", binding: name, ref: "(the folder)" }, reason);
         parts.push({ included: [], omitted: [left], excerpts: [] });
-        await failed(NOT_THE_FOLDER);
+        await failed(reason === "timed-out" ? TOOK_TOO_LONG : NOT_THE_FOLDER);
+      };
+      const before = await askedWithin(signal, folder, sameFolder);
+      if (before !== true) {
+        await none(before === undefined ? "timed-out" : "outside-root");
+        continue;
+      }
+      const collected = await collectRepository({ kind: "folder", root: folder }, policy);
+      // Asked again now that it was read: what was read of any other folder is not kept.
+      const after = await askedWithin(AbortSignal.timeout(IDENTITY_MS), folder, sameFolder);
+      if (collected.elsewhere || after !== true) {
+        await none(!collected.elsewhere && after === undefined ? "timed-out" : "outside-root");
         continue;
       }
       parts.push(collected);

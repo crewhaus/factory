@@ -8,7 +8,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import {
   foldConnections,
   readConnectionBindings,
@@ -18,6 +18,7 @@ import {
 } from "@crewhaus/control-records";
 import { openBudgetLedger } from "@crewhaus/control-records/budget";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
+import { discoverProject } from "@crewhaus/tool-project/repo-discovery";
 import { v1Home } from "../../../packages/hangar-server/src/__test__/v1-home";
 import { shellWords } from "./__test__/twin-check";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
@@ -155,6 +156,43 @@ describe("crewhaus project sources", () => {
   });
 });
 
+describe("what a discovery did not read", () => {
+  const ACTOR = { by: mintId("prn") };
+
+  test("a part past a cap is listed after the sources, in words and in the JSON", async () => {
+    const w = world();
+    const folder = tmp("project-cmd-wide-");
+    for (const name of ["README.md", "a.txt", "b.txt", "c.txt"]) {
+      writeFileSync(join(folder, name), "x\n");
+    }
+    await bound(w, folder);
+    await discoverProject(w.harness, { env: {}, actor: ACTOR, caps: { treeEntries: 2 } });
+    const out = await w.project(["sources"]);
+    expect(text(out)).toMatch(/^src_/m);
+    expect(out.lines.at(-1)).toBe(
+      "Not read: the rest of the tree of notes: it came after discovery read as much as it reads at once",
+    );
+    expect(JSON.parse(text(await w.project(["sources", "--json"])))["unread"]).toEqual([
+      { binding: "notes", part: "the rest of the tree", reason: "cap-reached" },
+    ]);
+  });
+
+  test("a discovery that ran out of time is not one that never ran", async () => {
+    const w = world();
+    const folder = tmp("project-cmd-late-");
+    writeFileSync(join(folder, "README.md"), "x\n");
+    await bound(w, folder);
+    expect((await w.project(["sources"])).lines[0]).toStartWith("Not discovered yet.");
+    const ended = AbortSignal.abort();
+    await discoverProject(w.harness, { env: {}, actor: ACTOR, deadlineSignal: ended });
+    const out = await w.project(["sources"]);
+    expect(out.lines[0]).toMatch(/^The last discovery, at \d{4}-.+, kept no source\. Read again/);
+    expect(out.lines.at(-1)).toBe(
+      "Not read: the folder of notes: it was not reached before discovery ran out of time",
+    );
+  });
+});
+
 describe("crewhaus project usage", () => {
   test("connect a file by a relative path, read it, and disconnect it", async () => {
     const w = world();
@@ -179,8 +217,8 @@ describe("crewhaus project usage", () => {
     expect((await w.project(["discover"])).exitCode).toBe(0);
     const read = await w.project(["usage"]);
     expect(read.lines[0]).toBe("Observed: 4 events, newest 2026-11-24.");
-    expect(text(read)).toContain(
-      "left out email, 1 time: is not an event name, count, date or version, so it was not kept",
+    expect(read.lines).toContain(
+      "  Left out: 1 field that is not an event name, count, date or version (email)",
     );
     const sources = text(await w.project(["sources"]));
     expect(sources).toContain("report exported");

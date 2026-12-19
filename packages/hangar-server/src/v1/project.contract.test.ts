@@ -19,7 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { BoundaryResult, TrustOrigin } from "@crewhaus/boundary-classifier";
-import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
+import { IDEMPOTENCY_HEADER, mintId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { projectDirOf, readConnectionBindings } from "@crewhaus/control-records";
 import { openBudgetLedger } from "@crewhaus/control-records/budget";
@@ -29,6 +29,7 @@ import { createRunContext, noteBudgetPeriod } from "@crewhaus/run-context";
 import { createProjectTools } from "@crewhaus/tool-project";
 import {
   COMPARED_INSTRUMENT_FIELDS,
+  discoverProject,
   isoWeekOf,
   projectStore,
 } from "@crewhaus/tool-project/repo-discovery";
@@ -297,6 +298,45 @@ const project = (id: string, path: string) => `/api/v1/harnesses/${id}/project/$
 const get = (path: string, secret?: string) =>
   home.call("GET", path, secret !== undefined ? { secret } : {});
 
+describe("what the last discovery did not read", () => {
+  test("is listed with its binding and why, and one that kept nothing is not one that never ran", async () => {
+    const k = await home.harness("project-unread", { specExtra: "tools: [read]" });
+    const site = realpathSync(mkdtempSync(join(tmpdir(), "project-contract-wide-")));
+    try {
+      for (const name of ["README.md", "a.txt", "b.txt", "c.txt"]) {
+        writeFileSync(join(site, name), "x\n");
+      }
+      const added = await addRepo({ provider: "local", path: site });
+      await home.call("POST", `/api/v1/harnesses/${k.id}/connections`, {
+        body: { name: "site", connection: added.body["connection"], scope: "read" },
+      });
+      const list = async () => {
+        const answer = await get(project(k.id, "sources"));
+        expect(problemsOf("projectSourceList", answer.body)).toEqual([]);
+        return answer.body;
+      };
+      const deps = { env: {}, actor: { by: mintId("prn") } };
+      expect(await list()).toMatchObject({ unread: [], note: "Not discovered yet", readAt: null });
+      await discoverProject(k.dir, { ...deps, deadlineSignal: AbortSignal.abort() });
+      expect(await list()).toMatchObject({
+        items: [],
+        unread: [{ binding: "site", part: "the folder", reason: "timed-out" }],
+        bindings: [{ name: "site", sync: "failed", why: "The check took too long" }],
+        note: "The last discovery kept no source",
+        readAt: expect.any(String),
+      });
+      await discoverProject(k.dir, { ...deps, caps: { treeEntries: 2 } });
+      const capped = await list();
+      expect(capped["items"]).not.toEqual([]);
+      expect(capped["unread"]).toEqual([
+        { binding: "site", part: "the rest of the tree", reason: "cap-reached" },
+      ]);
+    } finally {
+      rmSync(site, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("when it was checked, and what is the same", () => {
   test(
     "a binding says when a check last went well, and two sources with one text name the first",
@@ -407,7 +447,7 @@ describe("the usage file", () => {
       read: {
         state: "ok",
         events: 3,
-        omitted: [{ reason: "private-field", name: "user_id", count: 1 }],
+        omitted: [{ of: "field", reason: "private-field", name: "user_id", count: 1 }],
       },
     });
     const viewer = await home.member("Una", "viewer", { scope: `harness:${k.id}` });

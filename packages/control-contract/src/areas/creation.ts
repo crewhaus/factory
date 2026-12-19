@@ -139,6 +139,21 @@ export const PROJECT_OMISSION_REASONS = deepFreeze([
 ] as const);
 export type ProjectOmissionReason = (typeof PROJECT_OMISSION_REASONS)[number];
 
+/**
+ * What a discovery can leave unread as a whole, in words: a repository, or the rest of one
+ * past a cap or the deadline. None of them names anything in the project.
+ */
+export const PROJECT_UNREAD_PARTS = deepFreeze([
+  "the repository",
+  "the folder",
+  "the history",
+  "the rest of the tree",
+  "the rest of the files",
+  "the rest of the issues",
+  "the rest of the commits",
+] as const);
+export type ProjectUnreadPart = (typeof PROJECT_UNREAD_PARTS)[number];
+
 /** How a delivered pull request ended, as the outcome tracker recorded it. */
 export const PROJECT_OUTCOMES = deepFreeze([
   "open",
@@ -173,6 +188,10 @@ export type ProjectReportRefKind = (typeof PROJECT_REPORT_REF_KINDS)[number];
 /** The kinds of usage file a person can connect, by its name's ending. */
 export const PROJECT_USAGE_FORMATS = deepFreeze(["jsonl", "csv"] as const);
 export type ProjectUsageFormat = (typeof PROJECT_USAGE_FORMATS)[number];
+
+/** What a line of a usage read's left-out list is about: fields, rows, event names or the file. */
+export const PROJECT_USAGE_PARTS = deepFreeze(["field", "row", "event", "file"] as const);
+export type ProjectUsagePart = (typeof PROJECT_USAGE_PARTS)[number];
 
 /** Where a connection's credential comes from: the NAME of a variable in the harness's env. */
 export type ConnectionCredentialRef = { readonly kind: "env"; readonly name: string };
@@ -256,11 +275,16 @@ export type ProjectSourceView = {
 /** Whether usage is known for a harness, and the one sentence that says so. */
 export type ProjectUsageNote = { readonly present: boolean; readonly note: string | null };
 
-/** What the last read of a usage file left out: a reason, a plain field name, a count. */
+/**
+ * What the last read of a usage file left out. `name` is a dropped field's plain name, or,
+ * for a row, the field it was dropped for. `count` is how many; the end of a file larger than
+ * one read takes has none, since nobody counted its rows.
+ */
 export type ProjectUsageOmission = {
+  readonly of: ProjectUsagePart;
   readonly reason: ProjectOmissionReason;
   readonly name?: string;
-  readonly count: number;
+  readonly count?: number;
 };
 
 /** The last read of a usage file. `okAt` is the last one that went well. */
@@ -321,9 +345,20 @@ export type ProjectOutcomesAnswer = {
   readonly truncated: boolean;
 };
 
+/** One part of a binding the last discovery did not read, and why. It names no content. */
+export type ProjectUnreadView = {
+  readonly binding?: string;
+  readonly part: ProjectUnreadPart;
+  readonly reason: ProjectOmissionReason;
+  /** How many files, issues or commits it stands for, where that is known. */
+  readonly count?: number;
+};
+
 /** `project.sources.list`: the sources, the harness's bindings, and why the list is empty. */
 export type ProjectSourceList = ListEnvelope<ProjectSourceView> & {
   readonly bindings: readonly RepositoryBindingView[];
+  /** What the last discovery did not read, beside the sources it left out one by one. */
+  readonly unread: readonly ProjectUnreadView[];
   readonly usage: ProjectUsageNote;
   /** When the project was last read; `null` before the first time. */
   readonly readAt: string | null;

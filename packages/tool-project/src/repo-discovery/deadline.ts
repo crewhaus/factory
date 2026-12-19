@@ -1,5 +1,5 @@
 /**
- * One deadline over many awaited steps. A step that does not answer is left behind when the
+ * One deadline over many awaited steps, and over the work between them. A step that does not answer is left behind when the
  * signal aborts, so no port, however it treats the signal it was given, can hold its caller.
  */
 
@@ -31,4 +31,13 @@ export async function withinSignal<T, L>(
   } finally {
     if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
   }
+}
+
+/**
+ * Let everything else that waits run once: a timer that is due, a caller that aborts, Home's
+ * other requests. A deadline's timer fires only when the event loop turns, so a loop that
+ * asks whether it has passed takes a turn first.
+ */
+export function turn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }

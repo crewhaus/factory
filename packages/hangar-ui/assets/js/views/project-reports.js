@@ -17,7 +17,7 @@ import { hrefHarness, hrefInspect, refShape } from "../router.js";
 import { emptyFor } from "../ui/empty.js";
 import { call } from "../v1.js";
 import { cliTwin } from "./control.js";
-import { dayWords, livePage } from "./project-live.js";
+import { dayWords, errorFor, livePage, reader } from "./project-live.js";
 
 /** The words the screen says, in one place. */
 export const REPORTS_COPY = Object.freeze({
@@ -120,28 +120,17 @@ export function reportsWant(event) {
   return event === "project.report";
 }
 
-function errorFor(answer) {
-  return emptyFor({
-    cause: answer.status === 403 ? "no-access" : "connection-failed",
-    subject: "Home",
-    ...(text(answer.error?.message) !== null ? { detail: answer.error.message } : {}),
-  });
-}
-
-/** What to draw; a read that failed once the page is drawn changes nothing. */
-function reader(id, params) {
-  let drawn = false;
-  return async () => {
+const readerOf = (id, params) =>
+  reader(async () => {
     const answer = await call(id, { params });
-    if (!answer.ok && drawn) return null;
-    drawn = true;
-    return answer;
-  };
-}
+    return answer.ok
+      ? { body: answer.body }
+      : { error: { status: answer.status, message: answer.error?.message } };
+  });
 
-function drawReports(host, answer, ctx) {
-  if (!answer.ok) {
-    host.appendChild(errorFor(answer));
+function drawReports(host, answer, ctx, page) {
+  if (answer.error !== undefined) {
+    host.appendChild(errorFor(answer.error, page));
     return;
   }
   const model = reportsModel(answer.body, ctx.id);
@@ -191,9 +180,9 @@ function reportSection(section) {
   ]);
 }
 
-function drawReport(host, answer, ctx) {
-  if (!answer.ok) {
-    host.appendChild(errorFor(answer));
+function drawReport(host, answer, ctx, page) {
+  if (answer.error !== undefined) {
+    host.appendChild(errorFor(answer.error, page));
     return;
   }
   const model = reportModel(answer.body, ctx.id);
@@ -242,11 +231,11 @@ export async function renderReports(root, ctx) {
     wants: reportsWant,
     words: REPORTS_COPY,
     read: one
-      ? reader("project.reports.get", { h: ctx.id, week })
-      : reader("project.reports.list", { h: ctx.id }),
+      ? readerOf("project.reports.get", { h: ctx.id, week })
+      : readerOf("project.reports.list", { h: ctx.id }),
     draw: one
-      ? (host, answer) => drawReport(host, answer, ctx)
-      : (host, answer) => drawReports(host, answer, ctx),
+      ? (host, answer, live) => drawReport(host, answer, ctx, live)
+      : (host, answer, live) => drawReports(host, answer, ctx, live),
   });
   await page.show();
   return undefined;

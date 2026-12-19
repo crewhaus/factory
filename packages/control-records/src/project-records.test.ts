@@ -164,7 +164,10 @@ describe("the usage file record", () => {
     state: "ok" as const,
     events: 12,
     newest: "2026-11-25",
-    omitted: [{ reason: "private-field" as const, name: "user_id", count: 3 }],
+    omitted: [
+      { of: "field" as const, reason: "private-field" as const, name: "user_id", count: 3 },
+      { of: "file" as const, reason: "cap-reached" as const },
+    ],
     ...over,
   });
 
@@ -269,7 +272,31 @@ describe("the usage file record", () => {
       [{ v: 1, ...file({ boundBy: "planted-value-9" }) }, "boundBy"],
       [{ v: 1, ...file(), read: { ...found(), okAt: AT, events: -1 } }, "read.events"],
       [
-        { v: 1, ...file(), read: { ...found(), okAt: AT, omitted: [{ reason: "x", count: 1 }] } },
+        {
+          v: 1,
+          ...file(),
+          read: { ...found(), okAt: AT, omitted: [{ of: "row", reason: "x", count: 1 }] },
+        },
+        "read.omitted",
+      ],
+      [
+        {
+          v: 1,
+          ...file(),
+          read: { ...found(), okAt: AT, omitted: [{ of: "x", reason: "unreadable", count: 1 }] },
+        },
+        "read.omitted",
+      ],
+      [
+        {
+          v: 1,
+          ...file(),
+          read: {
+            ...found(),
+            okAt: AT,
+            omitted: [{ of: "row", reason: "unreadable", count: "1" }],
+          },
+        },
         "read.omitted",
       ],
     ] as const) {

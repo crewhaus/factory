@@ -7,7 +7,7 @@
  *   what was dropped from the file. A count of events is never worded as people or demand.
  * - Sources: each with two times, when the thing happened and when the harness saw it. A
  *   thing whose date nobody knows says so. Sources with the same text fold under the first.
- * - Left out: what discovery did not keep, grouped by why.
+ * - Left out: what discovery did not keep and what it did not reach, grouped by why.
  *
  * A source's page (`#/h/<id>/work/sources/<src>`) adds its excerpts, as text, for a reader
  * who may see content, and leaves it out or takes it back. Every action shows its CLI twin.
@@ -21,7 +21,7 @@ import { emptyFor } from "../ui/empty.js";
 import { announce } from "../ui/live.js";
 import { call, createAction } from "../v1.js";
 import { cliTwin } from "./control.js";
-import { howLong, livePage, timeNode, whenModel } from "./project-live.js";
+import { errorFor, howLong, livePage, reader, timeNode, whenModel } from "./project-live.js";
 
 /** The words the screen says, in one place. */
 export const SOURCES_COPY = Object.freeze({
@@ -118,8 +118,11 @@ const listOf = (value) => (Array.isArray(value) ? value : []);
 const text = (value) => (typeof value === "string" && value !== "" ? value : null);
 const counted = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-/** One connection: what it is, when it was checked, and a badge when it could not be. */
-function connectionRow(b, now, hrn) {
+/**
+ * One connection: what it is, when it was checked, and a badge when it could not be. `partly`
+ * says the last discovery did not read all of it.
+ */
+function connectionRow(b, now, hrn, partly) {
   const name = String(b?.name ?? "");
   const local = b?.provider === "local";
   const failed = b?.sync === "failed";
@@ -141,6 +144,7 @@ function connectionRow(b, now, hrn) {
     // A folder is read where it is, each time the project is read: there is nothing to check.
     state: failed ? null : local ? "Read in place" : checked === null ? "Not checked yet" : null,
     checked: failed || local ? null : checked,
+    partly: partly && !failed,
     check: local
       ? null
       : { name, twin: `crewhaus repo sync ${name} --harness ${hrn}`, focus: `check-${name}` },
@@ -176,25 +180,56 @@ function folded(rows) {
   return [...groups.values()].map(([row, ...copies]) => ({ ...row, copies }));
 }
 
-/** What the last read of the usage file dropped, in words. Names and counts, never a value. */
+/**
+ * What the last read of the usage file left out, a sentence each. Names and counts, never a
+ * value. The CLI says the same from the same list.
+ */
 export function usageDropped(read) {
   const lines = listOf(read?.omitted);
-  const fields = lines.filter((l) => l?.reason === "private-field");
+  const fields = lines.filter((l) => l?.of === "field");
   const out = [];
   if (fields.length > 0) {
     const names = fields.map((l) => text(l?.name) ?? "a field with an unusual name");
-    const what =
-      fields.length === 1
-        ? "1 field that is not an event name, count, date or version"
-        : `${fields.length} fields that are not event names, counts, dates or versions`;
-    out.push(`${what} (${names.join(", ")})`);
+    const what = counted(
+      fields.length,
+      "field that is not an event name, count, date or version",
+      "fields that are not event names, counts, dates or versions",
+    );
+    out.push(`Left out: ${what} (${names.join(", ")})`);
   }
   for (const line of lines) {
-    if (line?.reason === "private-field") continue;
     const count = Number.isSafeInteger(line?.count) ? line.count : 1;
-    out.push(`${counted(count, "row: it", "rows: each")} ${omissionWords(line?.reason)}`);
+    if (line?.of === "file") {
+      out.push("The file is larger than Home reads, so its last part was not counted");
+    } else if (line?.of === "row" && line.reason === "private-field") {
+      const name = line.name === "version" ? "version" : "event name";
+      out.push(`Left out: ${counted(count, "row", "rows")} whose ${name} looks like an identifier`);
+    } else if (line?.of !== "field") {
+      const [one, many] = line?.of === "event" ? ["event name", "event names"] : ["row", "rows"];
+      const what = counted(count, `${one}: it`, `${many}: each`);
+      out.push(`Left out: ${what} ${omissionWords(line?.reason)}`);
+    }
   }
   return out;
+}
+
+/** One part discovery did not read: "The rest of the files (2) · app". */
+function unreadRow(line) {
+  const part = text(line?.part) ?? "a part of the project";
+  return {
+    text: `${part.charAt(0).toUpperCase()}${part.slice(1)}${
+      Number.isSafeInteger(line?.count) ? ` (${line.count})` : ""
+    }`,
+    binding: text(line?.binding),
+  };
+}
+
+/** "2 sources: each is a link", "Part of the project: it was not reached …", or both. */
+function leftSummary(reason, rows, parts) {
+  const words = omissionWords(reason);
+  if (parts.length === 0) return `${counted(rows.length, "source: it", "sources: each")} ${words}`;
+  if (rows.length === 0) return `Part of the project: it ${words}`;
+  return `${counted(rows.length, "source", "sources")} and part of the project: each ${words}`;
 }
 
 /** The usage section: the one sentence, what was dropped, and what a person may do. */
@@ -225,12 +260,28 @@ export function sourcesModel(answer, now, { usage = null, can = {}, hrn = "" } =
   const items = listOf(answer?.items);
   const kept = items.filter((s) => s?.state === "included");
   const left = new Map();
+  const groupOf = (reason) => {
+    const group = left.get(reason) ?? { rows: [], parts: [] };
+    left.set(reason, group);
+    return group;
+  };
   for (const s of items) {
     if (s?.state === "included") continue;
     const reason = s?.state === "excluded" ? "excluded" : String(s?.reason ?? "unreadable");
-    left.set(reason, [...(left.get(reason) ?? []), sourceRow(s, now, hrn)]);
+    groupOf(reason).rows.push(sourceRow(s, now, hrn));
   }
-  const connections = listOf(answer?.bindings).map((b) => connectionRow(b, now, hrn));
+  const unread = listOf(answer?.unread);
+  for (const line of unread)
+    groupOf(String(line?.reason ?? "unreadable")).parts.push(unreadRow(line));
+  const connections = listOf(answer?.bindings).map((b) =>
+    connectionRow(
+      b,
+      now,
+      hrn,
+      unread.some((line) => line?.binding === b?.name),
+    ),
+  );
+  const readBefore = whenModel(answer?.readAt, now);
   // Something to read: a repository, a folder or a usage file.
   const something = connections.length > 0 || text(usage?.boundAt) !== null;
   const readable = something && can?.["h.job.run"] === true;
@@ -238,14 +289,15 @@ export function sourcesModel(answer, now, { usage = null, can = {}, hrn = "" } =
     hidden: items.some((s) => listOf(s?.hidden).includes("content")),
     connections,
     usage: usageModel(answer?.usage, usage, can, hrn),
-    readAt: whenModel(answer?.readAt, now),
+    readAt: readBefore,
     read: readable ? { twin: `crewhaus project discover --harness ${hrn}` } : null,
     mayCheck: can?.["h.connection.manage"] === true,
     rows: folded(kept.map((s) => ({ row: sourceRow(s, now, hrn), sameAs: text(s?.sameAs) }))),
-    left: [...left].map(([reason, rows]) => ({
+    left: [...left].map(([reason, { rows, parts }]) => ({
       reason,
-      summary: `${counted(rows.length, "source: it", "sources: each")} ${omissionWords(reason)}`,
+      summary: leftSummary(reason, rows, parts),
       rows,
+      parts,
     })),
     truncated: text(answer?.truncated?.reason),
     empty:
@@ -255,7 +307,11 @@ export function sourcesModel(answer, now, { usage = null, can = {}, hrn = "" } =
             cause: "no-data",
             message: `${text(answer?.note) ?? "Nothing was read yet"}.`,
             detail: something
-              ? "Read the project to see what the harness knows about it."
+              ? readBefore === null
+                ? "Read the project to see what the harness knows about it."
+                : unread.length > 0
+                  ? "What it did not read is listed below, with why."
+                  : "It keeps documents, manifests, commits and issues, and found none."
               : "Connect a repository so the harness can read what the project says.",
             // The button above does it; the command beside it says the same.
             verb: readable ? null : text(answer?.verb),
@@ -331,10 +387,11 @@ const drafts = new Map();
 const opened = new Set();
 
 /**
- * A button that runs one operation: busy while it runs, says how it went beside it, and
- * draws the page again with focus where the reader left it.
+ * A button that runs one operation: busy while it runs, says how it went beside it, and has
+ * the page drawn again without taking the reader from where they are. `sentIt(body)` hears
+ * that it went well.
  */
-function actionRow({
+export function actionRow({
   op,
   params,
   body,
@@ -346,8 +403,16 @@ function actionRow({
   twin,
   named = null,
   primary,
+  sentIt,
 }) {
-  const status = el("span", { class: "muted", role: "status", dataset: { status: focus } });
+  // Drawn again while it runs, it still says so, and still cannot be pressed twice.
+  const words = page.running(focus);
+  const status = el("span", {
+    class: "muted",
+    role: "status",
+    dataset: { status: focus },
+    text: words,
+  });
   const at = (name) => `[data-${name}="${focus}"]`;
   const button = el(
     "button",
@@ -355,28 +420,31 @@ function actionRow({
       class: primary === true ? "btn btn-primary" : "btn",
       type: "button",
       dataset: { focus },
+      // Held with aria-disabled, never `disabled`: that would drop the reader's focus.
+      "aria-disabled": words === null ? null : "true",
     },
     [label, named === null ? null : el("span", { class: "sr-only", text: `: ${named}` })],
   );
   button.addEventListener("click", async () => {
+    if (page.running(focus) !== null) return;
     const sent = typeof body === "function" ? body(status) : body;
     if (sent === null) return;
-    button.disabled = true;
-    if (busy !== undefined) status.textContent = busy;
+    page.began(focus, busy);
+    button.setAttribute("aria-disabled", "true");
+    status.textContent = busy ?? "";
     const answer = await createAction(op, { params }).run({ body: sent ?? {} });
-    button.disabled = false;
     const unmade = ["failed", "rejected", "cancelled"].includes(answer.body?.receipt?.state);
     const problem = text(answer.body?.problem);
-    if (answer.ok && !unmade) {
-      announce(done);
-      await page.refresh({ focus: at("focus") });
-      return;
-    }
-    const words = SOURCES_COPY.notDone(problem ?? answer.error?.message);
+    const made = answer.ok && !unmade;
+    const said = made ? done : SOURCES_COPY.notDone(problem ?? answer.error?.message);
+    if (made) sentIt?.(sent);
+    const here = page.find(at("focus")) ?? button;
+    here.removeAttribute("aria-disabled");
+    (page.find(at("status")) ?? status).textContent = said;
+    announce(said);
     // One that ran and failed still changed what the page says, so it is drawn again.
-    if (answer.ok) await page.refresh({ focus: at("focus") });
-    (page.find?.(at("status")) ?? status).textContent = words;
-    announce(words);
+    await page.ended(focus, { redraw: answer.ok, from: here, focus: at("focus") });
+    if (!made) (page.find(at("status")) ?? status).textContent = said;
   });
   return el("div", { class: "project-action" }, [button, " ", status, cliTwin(twin)]);
 }
@@ -454,6 +522,7 @@ function connectionsSection(model, ctx, page) {
           }),
           c.badge !== null ? [" ", statusBadge(c.badge.tone, c.badge.text)] : null,
           c.state !== null ? ` · ${c.state}` : null,
+          c.partly ? " · Not all of it was read" : null,
           c.checked !== null ? [" · ", timeNode("Checked", c.checked, "")] : null,
           c.check !== null && model.mayCheck
             ? actionRow({
@@ -482,7 +551,7 @@ function usageSection(model, ctx, page) {
       el(
         "ul",
         {},
-        usage.dropped.map((line) => el("li", { text: `Left out: ${line}` })),
+        usage.dropped.map((line) => el("li", { text: line })),
       ),
     );
   }
@@ -525,12 +594,10 @@ function usageSection(model, ctx, page) {
         done: SOURCES_COPY.connected,
         focus: "usage-connect",
         twin: usage.connect.twin,
-        page: {
-          refresh: (opts) => {
-            drafts.delete(key);
-            return page.refresh(opts);
-          },
-          find: page.find,
+        page,
+        // What was typed since it was sent is still the reader's.
+        sentIt: ({ path }) => {
+          if (field.value.trim() === path) drafts.delete(key);
         },
       }),
     );
@@ -567,11 +634,17 @@ function leftSection(model) {
       const id = `left-${group.reason}`;
       const fold = collapsible(
         group.summary,
-        el(
-          "ul",
-          { class: "project-rows" },
-          group.rows.map((row) => el("li", { class: "project-row" }, sourceLine(row))),
-        ),
+        el("ul", { class: "project-rows" }, [
+          ...group.parts.map((part) =>
+            el("li", { class: "project-row" }, [
+              part.text,
+              part.binding === null
+                ? null
+                : el("span", { class: "muted", text: ` · ${part.binding}` }),
+            ]),
+          ),
+          ...group.rows.map((row) => el("li", { class: "project-row" }, sourceLine(row))),
+        ]),
         opened.has(id),
       );
       fold.addEventListener("toggle", () => keepOpen(id, fold.open));
@@ -582,7 +655,7 @@ function leftSection(model) {
 
 function drawSources(host, answer, ctx, page) {
   if (answer.error !== undefined) {
-    host.appendChild(errorFor(answer.error));
+    host.appendChild(errorFor(answer.error, page));
     return;
   }
   const model = sourcesModel(answer.list, Date.now(), {
@@ -627,25 +700,6 @@ function drawSources(host, answer, ctx, page) {
     leftSection(model),
   ];
   for (const part of parts) if (part !== null) host.appendChild(part);
-}
-
-function errorFor({ status, message }) {
-  return emptyFor({
-    cause: status === 403 ? "no-access" : "connection-failed",
-    subject: "Home",
-    ...(typeof message === "string" ? { detail: message } : {}),
-  });
-}
-
-/** Read what a page draws; an answer that failed once the page is drawn changes nothing. */
-function reader(load) {
-  let drawn = false;
-  return async () => {
-    const answer = await load();
-    if (answer.error !== undefined && drawn) return null;
-    drawn = true;
-    return answer;
-  };
 }
 
 const errorOf = (answer) => ({
@@ -716,7 +770,7 @@ export async function renderSource(root, ctx, src) {
 function drawSource(host, answer, { ctx, src, heading, page }) {
   if (answer.error !== undefined) {
     if (answer.error.status === 404) host.appendChild(el("p", { text: SOURCES_COPY.missing }));
-    else host.appendChild(errorFor(answer.error));
+    else host.appendChild(errorFor(answer.error, page));
     return;
   }
   const model = sourceModel(answer.one, Date.now(), { can: answer.can, hrn: ctx.id });

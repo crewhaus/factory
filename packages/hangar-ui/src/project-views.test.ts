@@ -14,6 +14,7 @@ import {
   PROJECT_SOURCE_KINDS,
 } from "../../control-contract/src/areas/creation";
 import { OMISSION_WORDS as RECORD_WORDS } from "../../tool-project/src/repo-discovery/rules";
+import { usageLeftOut } from "../../tool-project/src/repo-discovery/usage";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import * as router from "../assets/js/router.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
@@ -22,11 +23,15 @@ import { CAPTURE_TOKENS } from "../assets/js/sections/index.js";
 import { WORK } from "../assets/js/sections/work.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { emptyModel } from "../assets/js/ui/empty.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { resetDiscovery } from "../assets/js/v1.js";
 import {
   changeOf,
+  errorFor,
   howLong,
   keyOf,
   livePage,
+  reader,
   whenModel,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/project-live.js";
@@ -44,6 +49,7 @@ import {
   KIND_WORDS,
   OMISSION_WORDS,
   SOURCES_COPY,
+  actionRow,
   copiesWords,
   failureWords,
   sourceModel,
@@ -95,6 +101,7 @@ const binding = (over: Record<string, unknown> = {}) => ({
 const answer = (over: Record<string, unknown> = {}) => ({
   items: [],
   bindings: [binding()],
+  unread: [],
   usage: { present: false, note: "Usage unknown: no usage data is connected" },
   readAt: ago(HOUR),
   present: true,
@@ -290,7 +297,7 @@ describe("the list", () => {
     });
     expect(none.read).toBeNull();
     const verb = `crewhaus project discover --harness ${HRN}`;
-    const unread = answer({ note: "Not discovered yet", verb });
+    const unread = answer({ note: "Not discovered yet", verb, readAt: null });
     // A caller who may read it gets the button, with the command beside it; another the command.
     expect(sourcesModel(unread, NOW, { hrn: HRN, can: ALL })).toMatchObject({
       read: { twin: verb },
@@ -303,29 +310,91 @@ describe("the list", () => {
       sourcesModel(answer({ bindings: [] }), NOW, { hrn: HRN, can: ALL, usage }).read,
     ).not.toBeNull();
   });
+
+  test("what discovery did not read is shown with what it left out, and on its connection", () => {
+    const unread = [
+      { binding: "app", part: "the rest of the files", reason: "timed-out", count: 2 },
+      { binding: "app", part: "the rest of the tree", reason: "cap-reached" },
+      { binding: "app", part: "the history", reason: "cap-reached" },
+    ];
+    const model = sourcesModel(
+      answer({
+        items: [source(1, { state: "omitted", reason: "cap-reached" })],
+        bindings: [
+          binding(),
+          binding({ name: "whole" }),
+          binding({ name: "gone", sync: "failed", why: "Moved", lastOkAt: null }),
+        ],
+        unread: [...unread, { binding: "gone", part: "the folder", reason: "outside-root" }],
+      }),
+      NOW,
+      { hrn: HRN },
+    );
+    const shown = model.left.map(
+      (g: { summary: string; parts: { text: string; binding: string }[] }) => [
+        g.summary,
+        ...g.parts.map((p) => `${p.text} · ${p.binding}`),
+      ],
+    );
+    expect(shown).toContainEqual([
+      `1 source and part of the project: each ${RECORD_WORDS["cap-reached"]}`,
+      "The rest of the tree · app",
+      "The history · app",
+    ]);
+    expect(shown).toContainEqual([
+      `Part of the project: it ${RECORD_WORDS["timed-out"]}`,
+      "The rest of the files (2) · app",
+    ]);
+    // One that could not be checked already says so.
+    expect(model.connections.map((c: { partly: boolean }) => c.partly)).toEqual([
+      true,
+      false,
+      false,
+    ]);
+  });
+
+  test("an empty list says whether the project was ever read", () => {
+    const detail = (over: Record<string, unknown>) =>
+      sourcesModel(answer(over), NOW, { hrn: HRN }).empty.detail;
+    expect(detail({ readAt: null })).toContain("Read the project");
+    expect(detail({})).toContain("found none");
+    const unread = [{ binding: "app", part: "the folder", reason: "timed-out" }];
+    expect(detail({ unread })).toBe("What it did not read is listed below, with why.");
+  });
 });
 
 describe("usage", () => {
   const note = { present: true, note: "Observed: 12 events, newest 2026-11-24" };
 
   test("the one sentence, and what was dropped by name and count, never as people", () => {
-    const dropped = usageDropped({
-      omitted: [
-        { reason: "private-field", name: "user_id", count: 12 },
-        { reason: "private-field", name: "email", count: 12 },
-        { reason: "private-field", count: 2 },
-        { reason: "unreadable", count: 2 },
-        { reason: "cap-reached", count: 1 },
-      ],
-    });
+    const omitted = [
+      { of: "file", reason: "cap-reached" },
+      { of: "field", reason: "private-field", name: "user_id", count: 12 },
+      { of: "field", reason: "private-field", name: "email", count: 12 },
+      { of: "field", reason: "private-field", count: 2 },
+      { of: "row", reason: "private-field", name: "event", count: 7 },
+      { of: "row", reason: "private-field", name: "version", count: 1 },
+      { of: "row", reason: "unreadable", count: 2 },
+      { of: "row", reason: "cap-reached", count: 1 },
+      { of: "event", reason: "excluded", count: 1 },
+    ] as const;
+    const dropped = usageDropped({ omitted });
     expect(dropped).toEqual([
-      "3 fields that are not event names, counts, dates or versions (user_id, email, a field with an unusual name)",
-      "2 rows: each could not be read",
-      "1 row: it came after discovery read as much as it reads at once",
+      "Left out: 3 fields that are not event names, counts, dates or versions (user_id, email, a field with an unusual name)",
+      "The file is larger than Home reads, so its last part was not counted",
+      "Left out: 7 rows whose event name looks like an identifier",
+      "Left out: 1 row whose version looks like an identifier",
+      "Left out: 2 rows: each could not be read",
+      "Left out: 1 row: it came after discovery read as much as it reads at once",
+      "Left out: 1 event name: it was excluded by a person",
     ]);
-    expect(
-      usageDropped({ omitted: [{ reason: "private-field", name: "email", count: 1 }] }),
-    ).toEqual(["1 field that is not an event name, count, date or version (email)"]);
+    // The same words the CLI prints.
+    expect(dropped).toEqual(usageLeftOut(omitted));
+    const one = [{ of: "field", reason: "private-field", name: "email", count: 1 }] as const;
+    expect(usageDropped({ omitted: one })).toEqual([
+      "Left out: 1 field that is not an event name, count, date or version (email)",
+    ]);
+    expect(usageDropped({ omitted: one })).toEqual(usageLeftOut(one));
     expect(usageDropped(undefined)).toEqual([]);
     const words = JSON.stringify([SOURCES_COPY, dropped, usageModel(note, null, ALL, HRN)]);
     for (const claim of [/\busers\b/i, /customers/i, /people use/i, /demand/i]) {
@@ -558,7 +627,7 @@ describe("the modules", () => {
       for (const banned of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"]) {
         expect(`${name}: ${text.includes(banned)}`).toBe(`${name}: false`);
       }
-      for (const [, id] of text.matchAll(/(?:call|reader)\("([a-z.A-Z]+)"|op: "([a-z.A-Z]+)"/g)) {
+      for (const [, id] of text.matchAll(/(?:call|readerOf)\("([a-z.A-Z]+)"|op: "([a-z.A-Z]+)"/g)) {
         if (id === undefined) continue;
         used += 1;
         expect(`${id}: ${declared.has(id)}`).toBe(`${id}: true`);
@@ -608,6 +677,12 @@ class FakeNode {
   setAttribute(name: string, value: string): void {
     this.attrs[name] = value;
   }
+  getAttribute(name: string): string | null {
+    return this.attrs[name] ?? null;
+  }
+  removeAttribute(name: string): void {
+    delete this.attrs[name];
+  }
   addEventListener(name: string, fn: () => void): void {
     this.listeners[name] = [...(this.listeners[name] ?? []), fn];
   }
@@ -638,9 +713,9 @@ class FakeNode {
     return [];
   }
   querySelector(selector: string): FakeNode | null {
-    const name = /^\[data-focus="(.+)"\]$/.exec(selector)?.[1];
+    const [, key = "", name] = /^\[data-(focus|status)="(.+)"\]$/.exec(selector) ?? [];
     for (const child of this.children) {
-      if (child.dataset["focus"] === name) return child;
+      if (name !== undefined && child.dataset[key] === name) return child;
       const inner = child.querySelector(selector);
       if (inner !== null) return inner;
     }
@@ -648,6 +723,10 @@ class FakeNode {
   }
   focus(): void {
     FakeNode.active = this;
+  }
+  async click(): Promise<void> {
+    for (const fn of this.listeners["click"] ?? []) fn();
+    for (let i = 0; i < 40; i++) await Promise.resolve();
   }
   button(): FakeNode | null {
     if (this.tag === "button") return this;
@@ -687,7 +766,7 @@ describe("a page that keeps itself current", () => {
   });
 
   /** A page over `state`, which a test changes; each read waits until it is let go. */
-  function world() {
+  function world(drawPage?: (host: FakeNode, text: string, page: unknown) => void) {
     const state = { text: "one", reads: 0, drawn: [] as string[] };
     const waiting: (() => void)[] = [];
     let hold = false;
@@ -710,8 +789,12 @@ describe("a page that keeps itself current", () => {
         if (hold) await new Promise<void>((go) => waiting.push(go));
         return { text, snapshotAt: state.reads };
       },
-      draw: (host: FakeNode, given: { text: string }) => {
+      draw: (host: FakeNode, given: { text: string }, live: unknown) => {
         state.drawn.push(given.text);
+        if (drawPage !== undefined) {
+          drawPage(host, given.text, live);
+          return;
+        }
         const button = host.appendChild(new FakeNode("button"));
         button.dataset["focus"] = "check";
         button.textContent = given.text;
@@ -813,6 +896,192 @@ describe("a page that keeps itself current", () => {
     await w.send("connection.synced");
     expect(w.state.drawn).toEqual(["one", "two"]);
     expect(w.notice().textContent).toBe("");
+  });
+
+  test("with focus on the offer's own button, another event leaves it there", async () => {
+    const w = world();
+    await w.page.show();
+    w.body.button()?.focus();
+    w.state.text = "two";
+    await w.send("connection.synced");
+    const show = w.notice().button();
+    show?.focus();
+    w.state.text = "three";
+    await w.send("connection.synced");
+    expect(w.state.drawn).toEqual(["one"]);
+    expect(w.notice().button()).toBe(show);
+    expect(FakeNode.active).toBe(show as FakeNode);
+    await show?.click();
+    expect(w.state.drawn).toEqual(["one", "three"]);
+  });
+
+  describe("an action under way", () => {
+    const realFetch = globalThis.fetch;
+    const answers: ((status: number, body: unknown) => Promise<void>)[] = [];
+    let sends = 0;
+    beforeAll(() => {
+      resetDiscovery();
+      const table = {
+        operations: [{ id: "project.discover", method: "POST", path: "/api/v1/discover" }],
+      };
+      const reply = (status: number, body: unknown) =>
+        ({ ok: status < 400, status, json: async () => body }) as Response;
+      globalThis.fetch = (async (path: string) => {
+        if (path === "/api/v1") return reply(200, table);
+        sends += 1;
+        return new Promise<Response>((go) => {
+          answers.push(async (status, body) => {
+            go(reply(status, body));
+            for (let i = 0; i < 40; i++) await Promise.resolve();
+          });
+        });
+      }) as unknown as typeof fetch;
+    });
+    afterAll(() => {
+      globalThis.fetch = realFetch;
+      resetDiscovery();
+    });
+
+    /** A page that draws the state's text, one action and a field beside it. */
+    function acting() {
+      FakeNode.active = null;
+      sends = 0;
+      const w = world((host, text, page) => {
+        host.appendChild(new FakeNode("p")).textContent = text;
+        host.appendChild(
+          actionRow({
+            op: "project.discover",
+            params: {},
+            label: "Read the project",
+            busy: "Reading…",
+            done: "Read.",
+            focus: "read",
+            page,
+            twin: null,
+          }),
+        );
+        host.appendChild(new FakeNode("input"));
+      });
+      const at = (selector: string) => w.body.querySelector(selector) as FakeNode;
+      return {
+        ...w,
+        button: () => at('[data-focus="read"]'),
+        status: () => at('[data-status="read"]').textContent,
+        field: () => w.body.children[2] as FakeNode,
+      };
+    }
+    const DONE = { receipt: { state: "succeeded" } };
+
+    test("keeps its button focusable, says it is busy and cannot be started twice", async () => {
+      const w = acting();
+      await w.page.show();
+      const button = w.button();
+      button.focus();
+      await button.click();
+      expect(button.getAttribute("aria-disabled")).toBe("true");
+      expect(button.attrs["disabled"]).toBeUndefined();
+      expect((button as unknown as { disabled?: boolean }).disabled).toBeUndefined();
+      expect(w.status()).toBe("Reading…");
+      await button.click();
+      expect(sends).toBe(1);
+      w.state.text = "two";
+      await answers.shift()?.(200, DONE);
+      // Drawn again, and the reader is on the same button of the new page.
+      expect(w.state.drawn).toEqual(["one", "two"]);
+      expect(w.button()).not.toBe(button);
+      expect(FakeNode.active).toBe(w.button());
+      expect(w.button().getAttribute("aria-disabled")).toBeNull();
+    });
+
+    test("an event that comes meanwhile draws nothing until it ends", async () => {
+      const w = acting();
+      await w.page.show();
+      await w.button().click();
+      w.state.text = "two";
+      await w.send("project.discovered");
+      expect(w.state.drawn).toEqual(["one"]);
+      expect(w.status()).toBe("Reading…");
+      await answers.shift()?.(200, DONE);
+      expect(w.state.drawn).toEqual(["one", "two"]);
+    });
+
+    test("one that is refused says why, and the event it held back is shown then", async () => {
+      const w = acting();
+      await w.page.show();
+      await w.button().click();
+      await w.send("project.discovered");
+      w.state.text = "two";
+      await answers.shift()?.(409, {
+        error: { code: "conflict", message: "Another one is running." },
+      });
+      expect(w.state.drawn).toEqual(["one", "two"]);
+      expect(w.status()).toContain("Another one is running.");
+    });
+
+    test("a reader who moved to a field meanwhile keeps the field, and is offered the change", async () => {
+      const w = acting();
+      await w.page.show();
+      w.button().focus();
+      await w.button().click();
+      const field = w.field() as FakeNode & { value?: string };
+      field.focus();
+      field.value = "/srv/exports/usage.csv";
+      w.state.text = "two";
+      await answers.shift()?.(200, DONE);
+      expect(w.state.drawn).toEqual(["one"]);
+      expect(w.field()).toBe(field);
+      expect(FakeNode.active).toBe(field);
+      expect(field.value).toBe("/srv/exports/usage.csv");
+      expect(w.status()).toBe("Read.");
+      expect(w.notice().textContent).toBe("Sources changed. Show them");
+    });
+
+    test("while two run, the page is drawn when the last one ends", async () => {
+      const w = acting();
+      await w.page.show();
+      w.page.began("other", "Checking…");
+      await w.button().click();
+      w.state.text = "two";
+      await answers.shift()?.(200, DONE);
+      expect(w.state.drawn).toEqual(["one"]);
+      await w.page.ended("other", { redraw: false });
+      expect(w.state.drawn).toEqual(["one", "two"]);
+    });
+  });
+
+  test("a first read that failed says which way, and Retry reads again", async () => {
+    let retried = 0;
+    const page = {
+      refresh: () => {
+        retried += 1;
+      },
+    };
+    const drawn = (status: number, message?: string): FakeNode =>
+      errorFor({ status, message }, page);
+    for (const status of [0, 500, 503]) {
+      const node = drawn(status, "It broke.");
+      expect(node.attrs["data-cause"]).toBe("connection-failed");
+      expect(node.textContent).toBe("Can't reach Home right now.It broke.Retry");
+      await node.button()?.click();
+    }
+    expect(retried).toBe(3);
+    const refused = drawn(409, "The harness folder is missing.");
+    expect(refused.attrs["data-cause"]).toBe("unreachable");
+    expect(refused.textContent).toBe("The harness folder is missing.Retry");
+    await refused.button()?.click();
+    expect(retried).toBe(4);
+    const denied = drawn(403, "Ask an owner.");
+    expect(denied.attrs["data-cause"]).toBe("no-access");
+    expect(denied.button()).toBeNull();
+  });
+
+  test("a read that fails again is shown until one works, and after that changes nothing", async () => {
+    const answers = [{ error: 1 }, { error: 2 }, { body: 3 }, { error: 4 }];
+    const read = reader(async () => answers.shift());
+    expect(await read()).toEqual({ error: 1 });
+    expect(await read()).toEqual({ error: 2 });
+    expect(await read()).toEqual({ body: 3 });
+    expect(await read()).toBeNull();
   });
 
   test("the stream closes with the page, and a page that is gone is not drawn", async () => {

@@ -22,6 +22,7 @@ import {
   ISO_WEEK_RE,
   PROJECT_OMISSION_REASONS,
   PROJECT_USAGE_FORMATS,
+  PROJECT_USAGE_PARTS,
   type ProjectUsageFormat,
   type ProjectUsageRead,
   isId,
@@ -258,8 +259,9 @@ function readProblem(raw: unknown): string | undefined {
     if (
       typeof o !== "object" ||
       o === null ||
+      !(PROJECT_USAGE_PARTS as readonly unknown[]).includes(o["of"]) ||
       !(PROJECT_OMISSION_REASONS as readonly unknown[]).includes(o["reason"]) ||
-      !Number.isSafeInteger(o["count"]) ||
+      (o["count"] !== undefined && !Number.isSafeInteger(o["count"])) ||
       (o["name"] !== undefined && typeof o["name"] !== "string")
     ) {
       return "read.omitted";

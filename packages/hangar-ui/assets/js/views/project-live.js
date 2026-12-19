@@ -4,8 +4,9 @@
  *
  * `livePage` reads its page again when the harness's stream names an event the page shows,
  * and draws only what changed. It never redraws under a reader's focus or over something
- * half typed: it says the page changed and offers it instead. One refresh answers a burst of
- * events, and is announced once, politely. Nothing here scrolls.
+ * half typed, or while an action of the page is running: it says the page changed and offers
+ * it instead. One refresh answers a burst of events, and is announced once, politely. Nothing
+ * here scrolls.
  *
  * The words are pure functions, so the tests read them with a fixed clock and no DOM.
  */
@@ -13,6 +14,7 @@
 import { clear, el } from "../dom.js";
 import { openRunStream } from "../runview/stream.js";
 import { holdsDraft } from "../ui/draft.js";
+import { emptyFor } from "../ui/empty.js";
 import { announce } from "../ui/live.js";
 import { fmtRelativeTime, parseTs } from "../util.js";
 
@@ -98,11 +100,49 @@ export function changeOf({ shown, next, held }) {
 }
 
 /**
+ * Why a page's first read gave nothing, with a button that reads again. Home is out of reach
+ * only when it gave no answer or failed itself; any other answer says its own reason.
+ */
+export function errorFor({ status, message }, page) {
+  const said = typeof message === "string" && message !== "" ? message : null;
+  if (status === 403) {
+    return emptyFor({ cause: "no-access", ...(said === null ? {} : { detail: said }) });
+  }
+  const again = { action: "Retry", onAction: () => void page.refresh() };
+  if (said !== null && status >= 400 && status < 500) {
+    return emptyFor({ cause: "unreachable", message: said, ...again });
+  }
+  return emptyFor({
+    cause: "connection-failed",
+    subject: "Home",
+    ...(said === null ? {} : { detail: said }),
+    ...again,
+  });
+}
+
+/** What a page draws, read again each time; once it has been drawn, a failed read changes nothing. */
+export function reader(load) {
+  let drawn = false;
+  return async () => {
+    const answer = await load();
+    if (answer.error === undefined) drawn = true;
+    else if (drawn) return null;
+    return answer;
+  };
+}
+
+/**
  * Show one page and keep it current. `read()` answers what to draw, or null when Home gave
  * nothing new to show; `draw(body, answer, page)` draws it. `wants(event)` picks the events
  * that can change it. Answers `{show, refresh, find}`: `refresh({focus})` is for what the
  * reader asked for, so it draws at once and puts focus on `focus` (a selector), else the
  * heading.
+ *
+ * An action of the page calls `began(name, words)` and then `ended(name, {redraw, from,
+ * focus})`. While one runs nothing is redrawn, so what it says stays in front of the reader;
+ * the events that came meanwhile are answered by one read when the last one ends. An action
+ * that ended draws at once, as `refresh` does, only where the reader still is: on `from`, its
+ * button, or nowhere. A reader who has moved on is offered the change like any other.
  */
 export function livePage({ ctx, heading, body, read, draw, wants, words, stream = openRunStream }) {
   const notice = el("div", { class: "project-notice" });
@@ -113,6 +153,9 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
   let again = false;
   let asked = 0;
   let drawn = 0;
+  let missed = false;
+  const actions = new Map();
+  const active = () => (typeof document === "undefined" ? null : (document.activeElement ?? null));
   const gone = () => ctx.signal?.aborted === true || !body.isConnected;
   const paint = (turn, answer) => {
     // A read that began before the one on screen is older than it.
@@ -140,6 +183,10 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
     announce(words.changed);
   };
   const changed = async () => {
+    if (actions.size > 0) {
+      missed = true;
+      return;
+    }
     if (running) {
       again = true;
       return;
@@ -153,7 +200,12 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
         const answer = await read();
         if (gone()) return;
         if (answer === null) continue;
-        const what = changeOf({ shown, next: keyOf(answer), held: holdsDraft(body) });
+        if (actions.size > 0) {
+          missed = true;
+          continue;
+        }
+        const held = holdsDraft(body) || notice.contains(active());
+        const what = changeOf({ shown, next: keyOf(answer), held });
         if (what === "offer") offer();
         if (what === "draw") {
           paint(turn, answer);
@@ -177,6 +229,21 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
       const target = focus === null ? null : body.querySelector(focus);
       (target ?? heading).focus();
     },
+    began(name, words = "") {
+      actions.set(name, words);
+    },
+    async ended(name, { redraw, from = null, focus = null }) {
+      actions.delete(name);
+      if (redraw) missed = true;
+      if (!missed || actions.size > 0 || gone()) return;
+      missed = false;
+      const at = active();
+      if (redraw && (at === null || at === from || at === document.body)) {
+        await page.refresh({ focus });
+      } else await changed();
+    },
+    /** What the action called `name` says while it runs, or null when it is not running. */
+    running: (name) => actions.get(name) ?? null,
     /** A node of the page as it is drawn now: a redraw replaces every one. */
     find: (selector) => body.querySelector(selector),
   };

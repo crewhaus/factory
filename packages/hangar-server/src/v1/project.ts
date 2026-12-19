@@ -354,6 +354,7 @@ const sourcesList: V1Handler = async (ctx) => {
         items: [],
         snapshotAt: snapshotCursor("rows", []),
         bindings: [],
+        unread: [],
         present: false,
         note: "The harness folder is missing.",
         verb: null,
@@ -368,6 +369,8 @@ const sourcesList: V1Handler = async (ctx) => {
   const read = store.sources({ cap: LIST_CAP });
   const duplicates = store.duplicates();
   const content = ctx.access.canReadContent(entry.id);
+  // The last discovery's own time: a project can have been read and hold no source.
+  const readAt = store.manifest()?.at ?? null;
   const note =
     bindings.length === 0 && read.total === 0 && readProjectUsage(dir).state !== "present"
       ? {
@@ -378,7 +381,7 @@ const sourcesList: V1Handler = async (ctx) => {
       : read.total === 0
         ? {
             present: false,
-            note: "Not discovered yet",
+            note: readAt === null ? "Not discovered yet" : "The last discovery kept no source",
             verb: `crewhaus project discover --harness ${entry.id}`,
           }
         : { present: true, note: null, verb: null };
@@ -388,9 +391,10 @@ const sourcesList: V1Handler = async (ctx) => {
       items: read.rows.map((line) => sourceView(dir, line, content, duplicates)),
       snapshotAt: snapshotCursor("rows", []),
       bindings,
+      unread: store.unread(),
       ...note,
       usage: usageNote(dir),
-      readAt: store.manifest()?.at ?? null,
+      readAt,
       ...(read.truncated
         ? {
             truncated: {

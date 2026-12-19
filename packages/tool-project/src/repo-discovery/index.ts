@@ -74,4 +74,4 @@ export {
   type SourcesRead,
   projectStore,
 } from "./store";
-export { usageNote } from "./usage";
+export { usageLeftOut, usageNote } from "./usage";

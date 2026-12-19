@@ -24,13 +24,16 @@ import { rmSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import {
   ISO_WEEK_RE,
+  PROJECT_OMISSION_REASONS,
   PROJECT_REPORT_SECTIONS,
+  PROJECT_UNREAD_PARTS,
   type ProjectOmissionReason,
   type ProjectReportRef,
   type ProjectReportSection,
   type ProjectReportSectionId,
   type ProjectSourceKind,
   type ProjectSourceState,
+  type ProjectUnreadView,
   isId,
   isProjectReportTarget,
   mintId,
@@ -508,6 +511,27 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
       return raw?.v === 1 && Array.isArray(raw.included) && Array.isArray(raw.omitted)
         ? raw
         : undefined;
+    },
+
+    /**
+     * What the last discovery did not read of each binding as a whole: the rest of a tree past
+     * a cap, a folder that was not there. These are lines of the manifest and no source, so
+     * the list of sources does not hold them. The usage file's are on its own read.
+     */
+    unread(): readonly ProjectUnreadView[] {
+      const out: ProjectUnreadView[] = [];
+      for (const line of this.manifest()?.omitted ?? []) {
+        const part = PROJECT_UNREAD_PARTS.find((p) => line.ref === `(${p})`);
+        const reason = PROJECT_OMISSION_REASONS.find((r) => line.reason === r);
+        if (part === undefined || reason === undefined) continue;
+        out.push({
+          ...(typeof line.binding === "string" ? { binding: line.binding } : {}),
+          part,
+          reason,
+          ...(Number.isSafeInteger(line.count) ? { count: line.count as number } : {}),
+        });
+      }
+      return out;
     },
 
     /** The map of each bound repository, by binding name. */
