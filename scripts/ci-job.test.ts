@@ -1,22 +1,29 @@
 /**
- * The `ci` check: the one the ruleset requires for the types, the lint, every test and
- * the tarballs. Its parts run side by side, so a package no part tests, or a part the
- * check does not wait for, would leave `ci` green over less than it stands for. So the
- * parts are held to what `bun run test` runs, and the check's own script is executed.
+ * The `ci` check: the one the ruleset requires for the types, the lint, everything
+ * `bun run test` runs and the tarballs. Its parts run side by side, so a package no part
+ * tests, a part the check does not wait for, or a step that may fail quietly would leave
+ * `ci` green over less than it stands for. So the parts are held to what `bun run test`
+ * runs and that to the packages there are, the commands are held word for word, and the
+ * scripts that decide are executed.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 const ROOT = dirname(import.meta.dir);
 
-type Step = { name?: string; uses?: string; run?: string; env?: Record<string, string> };
-type Job = {
+/** The keys that can excuse, skip or rewrite a step, whole or in part. */
+type Excuses = { if?: string; "continue-on-error"?: boolean; shell?: string; defaults?: unknown };
+type Step = Excuses & {
+  name?: string;
+  uses?: string;
+  run?: string;
+  env?: Record<string, string>;
+};
+type Job = Excuses & {
   name?: string;
   needs?: string | string[];
-  if?: string;
-  "continue-on-error"?: boolean;
   strategy?: {
     "fail-fast"?: boolean;
     matrix?: { include?: { part?: string; run?: string }[] };
@@ -26,7 +33,7 @@ type Job = {
 
 const workflow = Bun.YAML.parse(
   readFileSync(join(ROOT, ".github", "workflows", "ci.yml"), "utf8"),
-) as { jobs: Record<string, Job> };
+) as { defaults?: unknown; jobs: Record<string, Job> };
 
 function job(id: string): Job {
   const found = workflow.jobs[id];
@@ -34,11 +41,11 @@ function job(id: string): Job {
   return found;
 }
 
-const manifest = (...path: string[]) =>
-  JSON.parse(readFileSync(join(ROOT, ...path, "package.json"), "utf8")) as {
-    name: string;
-    scripts: Record<string, string>;
-  };
+type Manifest = { name: string; workspaces?: string[]; scripts?: Record<string, string> };
+const manifest = (...path: string[]): Manifest =>
+  JSON.parse(readFileSync(join(ROOT, ...path, "package.json"), "utf8")) as Manifest;
+const needsOf = (id: string): string[] =>
+  job(id).needs === undefined ? [] : ([job(id).needs].flat() as string[]);
 
 /** The selectors of a `bun --filter 'x' … test` command, or nothing if it is another command. */
 function filters(command: string): string[] | undefined {
@@ -84,7 +91,7 @@ function partProblems(rootTest: string, cliName: string, parts: readonly string[
 }
 
 describe("the parts together are what `bun run test` runs", () => {
-  const rootTest = manifest().scripts["test"] ?? "";
+  const rootTest = manifest().scripts?.["test"] ?? "";
   const cli = manifest("apps", "cli");
   const parts = (job("tests").strategy?.matrix?.include ?? []).map((p) => p.run ?? "");
 
@@ -96,7 +103,23 @@ describe("the parts together are what `bun run test` runs", () => {
   });
 
   test("the command line's tests are one `bun test`, which is what --shard divides", () => {
-    expect(cli.scripts["test"]).toBe("bun test src");
+    expect(cli.scripts?.["test"]).toBe("bun test src");
+  });
+
+  test("the root script's selectors cover every package that has tests, and each finds one", () => {
+    expect(manifest().workspaces).toEqual(["packages/*", "apps/*"]);
+    const tested = (manifest().workspaces ?? [])
+      .flatMap((glob) => [...new Bun.Glob(`${glob}/package.json`).scanSync({ cwd: ROOT })])
+      .map((path) => manifest(dirname(path)))
+      .filter((m) => m.scripts?.["test"] !== undefined)
+      .map((m) => m.name);
+    const selectors = (filters(rootTest.replace(/ && bun test scripts$/, "")) ?? []).map(
+      (selector) => ({ selector, glob: new Bun.Glob(selector) }),
+    );
+    expect(tested.length).toBeGreaterThan(100);
+    // `bun --filter` says nothing about a selector that finds no package beside one that does.
+    expect(tested.filter((name) => !selectors.some((s) => s.glob.match(name)))).toEqual([]);
+    expect(selectors.filter((s) => !tested.some((name) => s.glob.match(name)))).toEqual([]);
   });
 
   test("the repository's own tests run once, in `checks`", () => {
@@ -183,25 +206,93 @@ describe("--shard deals every file to exactly one part", () => {
   }, 20_000);
 });
 
-describe("the order inside `checks`", () => {
-  const runs = job("checks").steps.map((s) => s.run ?? s.uses ?? "");
-  const at = (needle: string): number => {
-    const found = runs.flatMap((run, i) => (run.includes(needle) ? [i] : []));
-    expect(found).toHaveLength(1);
-    return found[0] as number;
-  };
+describe("the commands, word for word", () => {
+  const lines = (id: string): string[] =>
+    job(id).steps.flatMap((s) => s.run?.trim().split("\n") ?? [`uses ${s.uses?.split("@")[0]}`]);
 
-  test("the types are built before anything reads dist/, and the tests run on the runner's own Node", () => {
-    expect(at("bun run typecheck")).toBeLessThan(at("bun test scripts"));
-    expect(at("bun test scripts")).toBeLessThan(at("actions/setup-node@"));
+  test("`checks`, in this order", () => {
+    // The types come first, because they build the dist/ the rest reads. The tests run
+    // before setup-node, on the runner's own Node. release-prep rewrites every
+    // package.json, so only the two steps about the tarballs come after it.
+    expect(lines("checks")).toEqual([
+      "uses actions/checkout",
+      "uses oven-sh/setup-bun",
+      "bun install --frozen-lockfile",
+      "bun run typecheck",
+      "bun test scripts",
+      "bun run lint",
+      "uses actions/setup-node",
+      "npm install -g npm@^11.15.0",
+      "npm --version",
+      "bun scripts/release-prep.ts --version 0.0.0-ci --for-publish",
+      "bun scripts/publish-workspace.ts --dry-run --no-registry",
+      "bun scripts/node-load-smoke.ts",
+    ]);
   });
 
-  test("the step that rewrites every package.json comes after all that reads them", () => {
-    const rewrite = at("scripts/release-prep.ts");
-    for (const reader of ["bun test scripts", "bun run lint", "bun run typecheck"]) {
-      expect(at(reader)).toBeLessThan(rewrite);
-    }
-    expect(rewrite).toBeLessThan(at("scripts/node-load-smoke.ts"));
+  test("a `tests` part builds before it tests", () => {
+    expect(lines("tests").slice(0, 4)).toEqual([
+      "uses actions/checkout",
+      "uses oven-sh/setup-bun",
+      "bun install --frozen-lockfile",
+      "bun run typecheck",
+    ]);
+    expect(job("tests").steps).toHaveLength(5);
+  });
+
+  test("the root scripts behind them", () => {
+    expect(manifest().scripts?.["typecheck"]).toBe("tsc -b");
+    expect(manifest().scripts?.["lint"]).toBe("biome check .");
+  });
+});
+
+describe("a `tests` part's own script", () => {
+  const step = job("tests").steps.find((s) => s.name === "Test");
+  const dir = mkdtempSync(join(tmpdir(), "ci-test-step-"));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  /** Run it the way the runner does, with `part` in place of the part's command. */
+  const run = (part: string) => {
+    const path = join(dir, "part");
+    writeFileSync(path, `#!/bin/bash\n${part}\n`);
+    chmodSync(path, 0o755);
+    const done = Bun.spawnSync(
+      ["bash", "-e", "-c", (step?.run ?? "").replace("${{ matrix.run }}", path)],
+      {
+        env: { PATH: process.env["PATH"] ?? "", RUNNER_TEMP: dir },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    return { code: done.exitCode, out: `${done.stdout}` };
+  };
+
+  test("a green part is green", () => {
+    const { code, out } = run("echo '(pass) a > b'");
+    expect(code).toBe(0);
+    expect(out).toBe("(pass) a > b\n");
+  });
+
+  test("a red part is red, and names the failed test and its package again at the end", () => {
+    const { code, out } = run(
+      "echo '@x/a test: (fail) a > b'; echo '@x/a test: Exited with code 1'; seq 200; exit 1",
+    );
+    expect(code).toBe(1);
+    const end = out.slice(out.indexOf("::group::What failed"));
+    expect(end).toContain("@x/a test: (fail) a > b");
+    expect(end).toContain("::group::@x/a — last 80 lines");
+  });
+
+  test("a file that threw while loading is named too", () => {
+    const { code, out } = run(
+      "echo '# Unhandled error between tests'; echo 'error: no such export'; seq 200; exit 1",
+    );
+    expect(code).toBe(1);
+    expect(out.slice(out.indexOf("::group::What failed"))).toContain("error: no such export");
+  });
+
+  test("a part stopped by a signal is red", () => {
+    expect(run("kill -9 $$").code).toBe(1);
   });
 });
 
@@ -216,15 +307,33 @@ describe("the check itself", () => {
   });
 
   test("it waits for both parts and runs whatever happened to them", () => {
-    expect([aggregate.needs].flat().sort()).toEqual(["checks", "tests"]);
+    expect(needsOf("ci").sort()).toEqual(["checks", "tests"]);
     // A skipped required check reads as success, so this job may never be skipped.
     expect(aggregate.if).toBe("always()");
     expect(aggregate.steps).toHaveLength(1);
-    for (const id of ["checks", "tests"]) {
-      // Either would turn a red part into a green result.
-      expect(job(id)["continue-on-error"]).toBeUndefined();
-      expect(job(id).if).toBeUndefined();
+  });
+
+  test("no step and no job may fail quietly, be skipped, or run in another shell", () => {
+    expect(workflow.defaults).toBeUndefined();
+    let looked = 0;
+    for (const id of ["ci", "checks", "tests", "windows-supervision"]) {
+      const { steps, ...own } = job(id);
+      for (const at of [own, ...steps]) {
+        for (const key of ["continue-on-error", "if", "shell", "defaults"] as const) {
+          looked += 1;
+          const allowed = id === "ci" && at === own && key === "if" ? "always()" : undefined;
+          expect([id, at.name, key, at[key]]).toEqual([id, at.name, key, allowed]);
+        }
+      }
     }
+    expect(looked).toBeGreaterThan(60);
+  });
+
+  test("every job is one a check waits for, or one that reports by itself", () => {
+    // A new job lands in one of these on purpose: in the needs of `ci` or `ui-e2e`, or here.
+    const byItself = ["windows-supervision", "windows-tools"];
+    const known = ["ci", ...needsOf("ci"), "ui-e2e", ...needsOf("ui-e2e"), ...byItself];
+    expect(Object.keys(workflow.jobs).sort()).toEqual(known.sort());
   });
 
   test("it reads results from its environment, not interpolated into the script", () => {
@@ -261,9 +370,9 @@ describe("the check itself", () => {
   );
 });
 
-test("every action is pinned to a commit, and no part takes a secret", () => {
+test("every action is pinned to a commit, and no job takes a secret", () => {
   let uses = 0;
-  for (const id of ["ci", "checks", "tests", "windows-supervision"]) {
+  for (const id of Object.keys(workflow.jobs)) {
     expect(JSON.stringify(job(id))).not.toContain("secrets.");
     for (const step of job(id).steps) {
       if (step.uses === undefined) continue;
@@ -272,5 +381,5 @@ test("every action is pinned to a commit, and no part takes a secret", () => {
     }
   }
   // A guard over no steps would hold for anything.
-  expect(uses).toBeGreaterThan(5);
+  expect(uses).toBeGreaterThan(15);
 });

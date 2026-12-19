@@ -57,7 +57,7 @@ function windowsGateProblems(
         `@crewhaus/${name} is on the Windows control-plane list, but windows-supervision does not test it`,
       );
     }
-    if (!packageExists(name)) problems.push(`packages/${name} does not exist`);
+    if (!packageExists(name)) problems.push(`packages/${name} is not @crewhaus/${name}`);
   }
   for (const name of filtered) {
     if (!list.includes(name)) {
@@ -69,7 +69,12 @@ function windowsGateProblems(
   return problems;
 }
 
-const exists = (name: string) => existsSync(join(ROOT, "packages", name, "package.json"));
+/** Whether `packages/<name>` is the package the filter selects: the filter goes by the manifest's name. */
+const exists = (name: string): boolean => {
+  const path = join(ROOT, "packages", name, "package.json");
+  if (!existsSync(path)) return false;
+  return (JSON.parse(readFileSync(path, "utf8")) as { name?: string }).name === `@crewhaus/${name}`;
+};
 
 describe("the windows-supervision job tests the control-plane list", () => {
   const ci = Bun.YAML.parse(
@@ -111,7 +116,7 @@ describe("the windows-supervision job tests the control-plane list", () => {
     const run = "bun --filter '@crewhaus/a' --filter '@crewhaus/b' test";
     expect(windowsGateProblems(run, ["a", "gone"], (n) => n === "a")).toEqual([
       "@crewhaus/gone is on the Windows control-plane list, but windows-supervision does not test it",
-      "packages/gone does not exist",
+      "packages/gone is not @crewhaus/gone",
       "windows-supervision tests @crewhaus/b, which the control-plane list does not name",
     ]);
   });

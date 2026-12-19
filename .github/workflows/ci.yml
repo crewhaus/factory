@@ -26,17 +26,20 @@ concurrency:
 
 jobs:
   # The check the ruleset requires; never rename it. It stands for the types, the
-  # lint, every test and the tarballs, which run side by side in `checks` and `tests`
-  # because every merge waits for this check. A part that was skipped or cancelled
-  # checked nothing, so only "success" counts. scripts/ci-job.test.ts holds the parts
-  # to what `bun run test` runs, and runs the script below.
+  # lint, everything `bun run test` runs and the tarballs, which run side by side in
+  # `checks` and `tests` because every merge waits for this check. A part that was
+  # skipped or cancelled checked nothing, so only "success" counts.
+  # scripts/ci-job.test.ts holds the parts to what `bun run test` runs, and runs the
+  # script below. The browser journeys (`ui-e2e`) and the Windows jobs report by
+  # themselves.
   #
-  # Two things hold for every job in this file:
+  # Two things hold for the jobs in this file:
   #
-  # It has a bound. A wedged test runner (bun 1.4.0 idled until GitHub's 6 h default)
-  # holds a release too: release.yml's build waits on every job of this workflow.
+  # Every one has a bound. A wedged test runner (bun 1.4.0 idled until GitHub's 6 h
+  # default) holds a release too: release.yml's build waits on every job of this
+  # workflow.
   #
-  # Its Bun is pinned, not floated, and pinned to the supported floor
+  # Every Bun a job installs is pinned, not floated, and pinned to the supported floor
   # (apps/cli/src/bun-floor.ts; scripts/bun-floor.test.ts holds every pin equal to it),
   # so these jobs are what proves the floor before a tag.
   # - bun 1.4.0 (released 2026-08-19) wedges the tests on ubuntu-latest: every package
@@ -169,16 +172,18 @@ jobs:
         # prints `<pkg> test: Exited with code 1` inline, the moment that package
         # finishes, and no summary, so a red job's log ends on whichever package was
         # slowest and green. The failing one is thousands of lines up, past what the
-        # Actions logs API will hand back. So reprint the failed tests, and the end of
-        # each failing package's output, where they can be read.
+        # Actions logs API will hand back. So reprint the failed tests, the files that
+        # threw while loading (bun gives those no "(fail)" line), and the end of each
+        # failing package's output, where they can be read.
         run: |
           set -o pipefail
           log="${RUNNER_TEMP}/test-output.log"
           if ${{ matrix.run }} 2>&1 | tee "$log"; then
             exit 0
           fi
-          echo "::group::Tests that failed"
-          grep -F "(fail)" "$log" || echo "(no test did: see the end of the output above)"
+          echo "::group::What failed"
+          grep -F "(fail)" "$log" || echo "(no test reported a failure)"
+          grep -F -A 12 "Unhandled error between tests" "$log" || true
           echo "::endgroup::"
           for pkg in $(grep -oE "^[^ ]+ test: Exited with code [1-9]" "$log" | awk '{print $1}' | sort -u); do
             echo "::group::${pkg} — last 80 lines"
@@ -187,7 +192,7 @@ jobs:
           done
           exit 1
 
-  # HM-188 — the harness manager's process layer, executed on Windows.
+  # The harness manager's process layer, executed on Windows.
   #
   # `createWindowsProcessOps` (PowerShell `Get-Process` for liveness and start
   # time, `taskkill /T` for the tree) shipped with the process layer but had
@@ -198,9 +203,9 @@ jobs:
   # a channel daemon — and Windows binaries ship through Scoop and winget, so
   # there are real users behind the gap. This job closes it.
   #
-  # Scoped to the packages that own supervision rather than `bun run test`:
-  # the rest of the repo is platform-agnostic, and a second full matrix would
-  # buy minutes of runtime for no new signal.
+  # Scoped to the packages that own supervision or take file locks, rather than
+  # `bun run test`: the rest of the repo is platform-agnostic, and a second full
+  # matrix would buy minutes of runtime for no new signal.
   #
   # Two runners, because the server depends on the control service and `--filter`
   # runs a package's tests only after its dependencies'. scripts/windows-gate.test.ts
@@ -211,15 +216,16 @@ jobs:
   # merge and every release. Its first run found six real bugs (path handling,
   # not the predicted spawn problem; two of them containment checks using
   # `startsWith(root + "/")`, which never matches on Windows because `resolve`
-  # yields `D:\a\b\c`). Those are fixed and both suites are green here, so the
-  # reason for the exemption is gone: from now on a Windows regression stops
-  # the merge, exactly like a POSIX one. The win32 "unverified" notice was
-  # deleted in the same change — it was a statement about CI, and CI can now
-  # make the statement itself.
+  # yields `D:\a\b\c`). Those are fixed and the suites are green here, so the
+  # reason for the exemption is gone: a Windows regression turns this job red
+  # and stops a release. It does not stop a merge by itself, because the ruleset
+  # requires `ci` and not this job. The win32 "unverified" notice was deleted in
+  # the same change — it was a statement about CI, and CI can now make the
+  # statement itself.
   windows-supervision:
     name: ${{ matrix.name }}
     runs-on: windows-latest
-    # A green run takes under 10 min; see `ci` for why every job has a bound.
+    # A green run takes about 10 min; see `ci` for why every job has a bound.
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -242,8 +248,8 @@ jobs:
       - name: Test the process layer + the manager server
         run: bun ${{ matrix.filters }} test
 
-  # reliability#7 — the tool packages that shell out to OS programs, on
-  # Windows. `ci` runs them on ubuntu only, while tool-desktop ships
+  # The tool packages that shell out to OS programs, on Windows. `ci` runs
+  # them on ubuntu only, while tool-desktop ships
   # PowerShell backends its own comments marked DOCUMENTED, NOT RECORDED;
   # that is how 0.7.0 shipped a printer probe that cut "Microsoft Print to
   # PDF" to "Microsoft". tool-desktop's windows-recording.test.ts runs the
