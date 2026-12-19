@@ -325,8 +325,11 @@ export function feedModel(feed, hrn, workspaces = []) {
   };
 }
 
-/** A ref to one line of a conversation, whole: anything else is text and never a link. */
-const SESSION_REF_RE = /^session:(sess_[0-9a-f]{16})#[1-9][0-9]{0,8}$/;
+/**
+ * A ref to one line of a conversation, whole: anything else is text and never a link. Home
+ * reads the id when the link is opened; this only tells its shape.
+ */
+const SESSION_REF_RE = /^session:(sess_\w{16})#[1-9]\d{0,8}$/;
 
 /**
  * The words an observed piece of evidence quotes, whether they were found in the message it
