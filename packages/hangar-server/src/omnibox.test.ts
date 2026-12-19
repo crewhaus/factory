@@ -553,6 +553,22 @@ describe("one caller's answer", () => {
     _resetKnowledgePassesForTest();
     const home = await v1Home();
     try {
+      const aboutSomeone = async (dir: string, session: string): Promise<void> => {
+        const run = mintRunId();
+        const written = append(runsLedger(dir), {
+          id: run,
+          state: "running",
+          at: new Date().toISOString(),
+          trigger: { kind: "api" },
+          session,
+        });
+        if (!written.ok) throw new Error(written.reason);
+        expect(
+          await recordRunSensitivity(dir, run, {
+            peopleProjection: [`home/person/${mintId("psn")}`],
+          }),
+        ).toEqual({ ok: true });
+      };
       const make = async (name: string) => {
         const h = await home.harness(name, {
           sessions: [
@@ -560,20 +576,7 @@ describe("one caller's answer", () => {
             { id: PEOPLE, name: "Pat's leave" },
           ],
         });
-        const people = mintRunId();
-        const written = append(runsLedger(h.dir), {
-          id: people,
-          state: "running",
-          at: new Date().toISOString(),
-          trigger: { kind: "api" },
-          session: PEOPLE,
-        });
-        if (!written.ok) throw new Error(written.reason);
-        expect(
-          await recordRunSensitivity(h.dir, people, {
-            peopleProjection: [`home/person/${mintId("psn")}`],
-          }),
-        ).toEqual({ ok: true });
+        await aboutSomeone(h.dir, PEOPLE);
         const at = { specName: name, now: () => new Date() };
         const store = createMemoryStore({ ...at, rootDir: join(h.dir, ".crewhaus", "memories") });
         const old = await store.remember("Visits end at four");
@@ -676,6 +679,13 @@ describe("one caller's answer", () => {
         ["session", "Visiting hours"],
         ["wiki", "Visitors"],
       ]);
+
+      // A mark newer than the index is kept too, with no pass since.
+      const size = (await ask("")).size;
+      await aboutSomeone(indexed.dir, SEEN);
+      expect(rows(await ask(SEEN), indexed)).toEqual([]);
+      expect(rows(await ask("visiting"), indexed)).toEqual([]);
+      expect((await ask("")).size).toBe(size - 1);
     } finally {
       await home.t.stop();
       _resetKnowledgePassesForTest();

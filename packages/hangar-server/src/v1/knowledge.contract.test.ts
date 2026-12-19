@@ -630,7 +630,12 @@ describe("erasing personal data", () => {
 
   test("a wrong name, another digest and a harness that is not yours each refuse the whole of it", async () => {
     const { digest } = (await planned()).body as { digest: string };
-    const only = await home.member("eraser", "maintainer", { scope: `harness:${h.id}` });
+    const below = await home.member("eraser", "maintainer", { scope: `harness:${h.id}` });
+    // This one may erase here, and not in the harness that holds the copy.
+    const only = await home.service("eraser-here", [h.id], {
+      permissions: ["home.read", "h.retention.manage"],
+      contentRead: true,
+    });
     const before = [treeOf(h.dir), treeOf(other.dir)];
     const body = { items: [handle], digest, confirmName: "erase-w" };
     const name = await send(`${K(h)}/erase`, { ...body, confirmName: "erase" });
@@ -638,11 +643,12 @@ describe("erasing personal data", () => {
     const moved = await send(`${K(h)}/erase`, { ...body, digest: "0".repeat(64) });
     expect([moved.status, errorOf(moved)["code"]]).toEqual([412, "precondition_failed"]);
     expect((errorOf(moved)["current"] as { digest: string }).digest).toBe(digest);
+    expect((await send(`${K(h)}/erase`, body, { secret: below.secret })).status).toBe(403);
     for (const res of [
       await send(`${K(h)}/erase`, body, { secret: only.secret }),
       await planned(only.secret),
     ]) {
-      expect(res.status).toBe(403);
+      expect([res.status, errorOf(res)["reason"]]).toEqual([403, "reaches_another_harness"]);
       expect(JSON.stringify(res.body)).not.toContain("erase-o");
       expect(JSON.stringify(res.body)).not.toContain(other.id);
     }
