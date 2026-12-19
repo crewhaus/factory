@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
 import {
   type CancellableChild,
   type JobRunContext,
@@ -10,6 +11,7 @@ import {
   createJobQueue,
   createMemoryJobStore,
   isReadOnlyJob,
+  isWorkspaceJob,
   processOpsChild,
 } from "./queue";
 import { createFakeClock, createFakeProcessOps } from "./testkit";
@@ -246,8 +248,11 @@ describe("createJobQueue", () => {
     const dir = tempDir();
     const path = join(dir, "jobs.jsonl");
     const store = createFileJobStore(path);
-    store.append({ jobId: "job_a", state: "pending" });
-    writeFileSync(path, `${'{"jobId":"job_a","state":"pending"}'}\n{"jobId":"job_b"`);
+    store.append({ jobId: "job_a", harnessDir: "/h", state: "pending" });
+    writeFileSync(
+      path,
+      `${'{"jobId":"job_a","harnessDir":"/h","state":"pending"}'}\n{"jobId":"job_b"`,
+    );
     // The read below sees the torn line, not only the appended one.
     expect(readFileSync(path, "utf8").endsWith('\n{"jobId":"job_b"')).toBe(true);
     expect(store.read().map((j) => j.jobId)).toEqual(["job_a"]);
@@ -548,5 +553,69 @@ describe("a job carries the command it runs for", () => {
     const job = queue.submit({ harnessDir: "/a", kind: "doctor", argv: ["doctor"] });
     expect(Object.keys(job)).not.toContain("commandId");
     expect(Object.keys(job)).not.toContain("by");
+  });
+});
+
+describe("a job that works in a creation session", () => {
+  const workspace = (crs: string) => ({
+    scope: "workspace" as const,
+    crs,
+    kind: "creation-discover",
+    argv: ["create", "_job", "discover", crs],
+  });
+
+  test("one session runs one job at a time; another session and a harness run beside it", async () => {
+    const c = controllable();
+    const store = createFileJobStore(join(tempDir(), "jobs.jsonl"));
+    const q = createJobQueue({ store, run: c.run });
+    const [a, b] = [mintId("crs"), mintId("crs")];
+    const first = q.submit(workspace(a));
+    const second = q.submit(workspace(a));
+    const other = q.submit(workspace(b));
+    const harness = q.submit({ harnessDir: "/h", kind: "compile", argv: ["compile"] });
+    expect(c.started).toEqual([first.jobId, other.jobId, harness.jobId]);
+    c.finish(first.jobId);
+    await tick();
+    expect(c.started).toContain(second.jobId);
+    const row = store.read().find((job) => job.jobId === first.jobId);
+    expect(row).toMatchObject({ scope: "workspace", crs: a, state: "done" });
+    expect(row !== undefined && isWorkspaceJob(row) && row.harnessDir).toBeUndefined();
+    for (const id of [second.jobId, other.jobId, harness.jobId]) c.finish(id);
+    await q.idle();
+  });
+
+  test("a row that is neither a harness job nor a session's is refused, and read past", () => {
+    const path = join(tempDir(), "jobs.jsonl");
+    const store = createFileJobStore(path);
+    const base = {
+      jobId: "job_bad",
+      kind: "eval",
+      argv: ["eval"],
+      mutating: true,
+      state: "pending",
+      enqueuedAt: "2026-01-01T00:00:00.000Z",
+    } as const;
+    const crs = mintId("crs");
+    for (const bad of [
+      {},
+      { harnessDir: "" },
+      { harnessDir: "/h", crs },
+      { scope: "workspace" },
+      { scope: "workspace", crs: "crs_../../etc" },
+      { scope: "workspace", crs, harnessDir: "/h" },
+    ] as const) {
+      const row = { ...base, ...bad } as Parameters<typeof store.append>[0];
+      expect(() => store.append(row)).toThrow("harness-supervisor:");
+      expect(() => createMemoryJobStore().append(row)).toThrow("harness-supervisor:");
+    }
+    const rows = [
+      { ...base, jobId: "job_none" },
+      { ...base, jobId: "job_both", scope: "workspace", crs, harnessDir: "/h" },
+      // A row written before jobs had a scope is a harness's.
+      { ...base, jobId: "job_old", harnessDir: "/h" },
+    ];
+    writeFileSync(path, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+    expect(store.read().map((job) => job.jobId)).toEqual(["job_old"]);
+    expect(store.read().map(isWorkspaceJob)).toEqual([false]);
   });
 });

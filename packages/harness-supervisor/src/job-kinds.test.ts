@@ -5,6 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
 import {
   EXPORT_JOB_KIND,
   HOME_JOB_DECIDER_ENV,
@@ -13,9 +14,11 @@ import {
   JOB_KINDS,
   JobArgumentError,
   LEASE_REF_ENV,
+  MODEL_KEY_VARIABLES,
   QUALITY_CHANGE_JOB_KIND,
   RESERVED_ENV_NAMES,
   RUNS_RESUME_JOB_KIND,
+  WORKSPACE_JOB_KINDS,
   exportHarnessArgv,
   homeJobEnv,
   isJobKind,
@@ -23,6 +26,8 @@ import {
   jobArgv,
   qualityChangeArgv,
   runsResumeArgv,
+  workspaceJobArgv,
+  workspaceJobEnv,
 } from "./job-kinds";
 import { INTAKE_PAUSE_IGNORED_ENV } from "./supervisor";
 
@@ -257,5 +262,55 @@ describe("the names CrewHaus sets for the commands it starts", () => {
       expect(env[HOME_JOB_DECIDER_ENV]).toBe(decider);
       expect(env[LEASE_REF_ENV]).toBe(ref);
     }
+  });
+});
+
+describe("a creation session's jobs", () => {
+  const crs = mintId("crs");
+
+  test("each kind is one fixed word and the session's id", () => {
+    expect(WORKSPACE_JOB_KINDS.map((kind) => workspaceJobArgv(kind, crs))).toEqual([
+      ["create", "_job", "discover", crs],
+      ["create", "_job", "fetch", crs],
+      ["create", "_job", "reflect", crs],
+    ]);
+    for (const kind of WORKSPACE_JOB_KINDS) expect(isJobKind(kind)).toBe(false);
+  });
+
+  test("an id outside the grammar, and a kind outside the list, never reach a command line", () => {
+    const control = String.fromCharCode(10);
+    for (const bad of [
+      "..",
+      "a/b",
+      "--help",
+      `${crs}${control}x`,
+      `${crs}/..`,
+      "",
+      crs.slice(0, -1),
+    ]) {
+      expect(() => workspaceJobArgv("creation-discover", bad)).toThrow(JobArgumentError);
+    }
+    for (const bad of ["discover", "creation-", "eval", "creation-generate"]) {
+      expect(() => workspaceJobArgv(bad as never, crs)).toThrow(JobArgumentError);
+    }
+  });
+
+  test("only the reflection job holds the model key, and only the one the owner named", () => {
+    const fake = (name: string) => ["not", "a", "key", name].join("-");
+    const env = {
+      PATH: "/bin",
+      HOME_MODEL: fake("home"),
+      [HOME_JOB_OWNER_ENV]: "1",
+      ...Object.fromEntries(MODEL_KEY_VARIABLES.map((name) => [name, fake(name)])),
+    };
+    const keysIn = (kind: string, keyVariable?: string) => {
+      const out = workspaceJobEnv({ kind }, env, keyVariable);
+      expect([out["PATH"], out[HOME_JOB_ENV], out[HOME_JOB_OWNER_ENV]]).toEqual(["/bin", "1", ""]);
+      return [...MODEL_KEY_VARIABLES, "HOME_MODEL"].filter((name) => (out[name] ?? "") !== "");
+    };
+    expect(keysIn("creation-discover", "HOME_MODEL")).toEqual([]);
+    expect(keysIn("creation-fetch", "ANTHROPIC_API_KEY")).toEqual(["HOME_MODEL"]);
+    expect(keysIn("creation-reflect", "HOME_MODEL")).toEqual(["HOME_MODEL"]);
+    expect(keysIn("creation-reflect", "OPENAI_API_KEY")).toEqual(["OPENAI_API_KEY", "HOME_MODEL"]);
   });
 });

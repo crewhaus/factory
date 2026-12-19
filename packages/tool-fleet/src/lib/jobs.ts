@@ -155,6 +155,8 @@ export function filterJobs(
   const dirs = filter.harnessDirs === undefined ? undefined : new Set(filter.harnessDirs);
   const unparsedTimestamps: string[] = [];
   const kept = records.filter((record) => {
+    // A job that works in one person's creation session is that person's to see, in Home.
+    if (record.harnessDir === undefined) return false;
     if (filter.jobId !== undefined && record.jobId !== filter.jobId) return false;
     if (dirs !== undefined && !dirs.has(record.harnessDir)) return false;
     if (filter.harnessId !== undefined && record.harnessId !== filter.harnessId) return false;
@@ -195,7 +197,7 @@ export function sortJobs(records: readonly JobRecord[]): JobRecord[] {
 export function jobView(record: JobRecord): Record<string, unknown> {
   return {
     jobId: renderText(record.jobId, 200),
-    harnessDir: renderStorePath(record.harnessDir),
+    harnessDir: renderStorePath(record.harnessDir ?? ""),
     ...(record.harnessId !== undefined ? { harnessId: renderText(record.harnessId, 100) } : {}),
     kind: renderText(record.kind, 100),
     state: record.state,

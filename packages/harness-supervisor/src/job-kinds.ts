@@ -11,7 +11,7 @@
  * one release.
  */
 import { isAbsolute } from "node:path";
-import { GRAPH_CHECKPOINT_ID_RE, GRAPH_RUN_ID_RE } from "@crewhaus/control-contract";
+import { GRAPH_CHECKPOINT_ID_RE, GRAPH_RUN_ID_RE, isId } from "@crewhaus/control-contract";
 
 /** Job kinds the M2 action faces submit. Anything else is a 400. */
 export const JOB_KINDS = ["doctor", "compile", "eval", "dream-run"] as const;
@@ -201,6 +201,77 @@ export function qualityChangeArgv(job: QualityChangeJob): string[] {
     ];
   }
   return ["changes", "rollback", job.chg, "--expect", job.expect];
+}
+
+/**
+ * The jobs a creation session runs: reading its sources, its links and what the person
+ * gave it. They work under Home's root, not in a harness, and run no agent tools. Like the
+ * export, none is one of {@link JOB_KINDS}: only the creation operations queue them.
+ */
+export const WORKSPACE_JOB_KINDS = [
+  "creation-discover",
+  "creation-fetch",
+  "creation-reflect",
+] as const;
+
+export type WorkspaceJobKind = (typeof WORKSPACE_JOB_KINDS)[number];
+
+export function isWorkspaceJobKind(value: string): value is WorkspaceJobKind {
+  return (WORKSPACE_JOB_KINDS as readonly string[]).includes(value);
+}
+
+/** The argv a creation job runs: one of three words and a creation session id. */
+export function workspaceJobArgv(kind: WorkspaceJobKind, crs: string): string[] {
+  if (typeof kind !== "string" || !isWorkspaceJobKind(kind)) {
+    throw new JobArgumentError("create: the job is creation-discover, -fetch or -reflect");
+  }
+  if (!isId("crs", crs)) {
+    throw new JobArgumentError("create: the session must be a creation session id");
+  }
+  return ["create", "_job", kind.slice("creation-".length), crs];
+}
+
+/** The environment names a model provider's credential is read from, by the model router. */
+export const MODEL_KEY_VARIABLES = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "AZURE_OPENAI_API_KEY",
+  "CEREBRAS_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "FIREWORKS_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "TOGETHER_API_KEY",
+  "XAI_API_KEY",
+] as const;
+
+/**
+ * The environment a creation job runs in: Home's own, with Home's job names laid over it
+ * ({@link homeJobEnv}) and every model key blank, except the one Home's model connection
+ * names for a reflection job. A name is blanked rather than left out, so no file can fill it.
+ */
+export function workspaceJobEnv(
+  job: { readonly kind: string; readonly needs?: readonly string[] },
+  env: Readonly<Record<string, string | undefined>>,
+  keyVariable?: string,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) if (value !== undefined) out[name] = value;
+  for (const name of [
+    ...MODEL_KEY_VARIABLES,
+    ...(keyVariable !== undefined ? [keyVariable] : []),
+  ]) {
+    if (job.kind === "creation-reflect" && name === keyVariable) continue;
+    out[name] = "";
+  }
+  return {
+    ...out,
+    ...homeJobEnv({ ...(job.needs !== undefined ? { needs: job.needs } : {}) }, undefined),
+  };
 }
 
 /** The env name a job's command reads to run under the mutating lease its parent holds. */

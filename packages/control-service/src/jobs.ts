@@ -89,7 +89,8 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
     commandId: string,
   ): { readonly ledger: Ledger; readonly receipt: CommandReceipt } | undefined => {
     for (const ledger of [
-      commandsLedgerOf(job.harnessDir),
+      // A job that names no harness works in Home's own records: only its ledger holds it.
+      ...(job.harnessDir !== undefined ? [commandsLedgerOf(job.harnessDir)] : []),
       workspaceCommandsLedger(core.hangarRoot),
     ]) {
       const receipt = commands.get(ledger, commandId);
@@ -124,7 +125,8 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
    */
   const holdsClass = (job: JobRecord, receipt: CommandReceipt): boolean => {
     const requiredClass = job.decider;
-    if (!isChangeDecideClass(requiredClass)) return false;
+    // A class is held over a harness: a job that names none never carries one.
+    if (!isChangeDecideClass(requiredClass) || job.harnessDir === undefined) return false;
     return mayDecideAtClass({
       read: core.approvers(job.harnessDir),
       who: principalOfActor({ kind: "principal", principal: receipt.actor }, core.hangarRoot),
