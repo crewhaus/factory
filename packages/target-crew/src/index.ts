@@ -613,6 +613,7 @@ function __pickNextRole(reply: string, lastRole: string): string {
       instructions: ${escapeJsonString(classifierInstructions)},
       sessionName: ${escapeJsonString(`${ir.name} (llm-router)`)},
       sessionTarget: "crew",
+      seedSource: "crew",
       ...(sessionRootDir !== undefined ? { sessionRootDir } : {}),
       singleTurn: true,
       installSigintHandler: false,

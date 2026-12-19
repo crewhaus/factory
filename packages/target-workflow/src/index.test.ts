@@ -854,6 +854,13 @@ describe("emitWorkflow — judge gate steps (loop contract 0.4, G02)", () => {
       'content: __nudge === "" ? __step1Input : __step1Input + "\\n\\n" + __nudge,',
     );
     expect(c).toContain('priorOutput = await __runStep1("");');
+    // A retry's seed is labelled the workflow's; the first attempt's carries no label.
+    const label = '    ...(__nudge === "" ? {} : { seedSource: "workflow" as const }),\n';
+    expect(c.split(label)).toHaveLength(2);
+    expect(c).toContain(`      },\n    ],\n${label}`);
+    expect(() => parseTs(c)).not.toThrow();
+    // A workflow without judges labels no seed.
+    expect(emitWorkflow(TWO_STEP_IR).files[0]?.content ?? "").not.toContain("seedSource");
     // The un-gated step 3 keeps the plain call shape.
     expect(c).toContain('instructions: "Format and publish.",');
     expect(c).not.toContain("__runStep3");
