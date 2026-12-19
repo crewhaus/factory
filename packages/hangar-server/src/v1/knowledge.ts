@@ -141,18 +141,24 @@ const itemsList: V1Handler = async (ctx) => {
       offset,
       limit,
     });
-  const tailOf = (epoch: string): string =>
+  // The total is part of it: what this caller may see can change while the items do not.
+  const tailOf = ({ epoch, total }: Awaited<ReturnType<typeof page>>): string =>
     createHash("sha256")
       .update(
-        canonicalJson([epoch, at.content, asked.map((name) => [name, ctx.query[name] ?? ""])]),
+        canonicalJson([
+          epoch,
+          total,
+          at.content,
+          asked.map((name) => [name, ctx.query[name] ?? ""]),
+        ]),
       )
       .digest("hex")
       .slice(0, 8);
   const start = before?.off ?? 0;
   let read = await page(start);
   // A place in other rows is a place in none of these: start again.
-  if (start > 0 && before?.tail !== tailOf(read.epoch)) read = await page(0);
-  const tail = tailOf(read.epoch);
+  if (start > 0 && before?.tail !== tailOf(read)) read = await page(0);
+  const tail = tailOf(read);
   return {
     status: 200,
     body: {

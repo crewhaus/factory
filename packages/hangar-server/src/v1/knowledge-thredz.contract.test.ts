@@ -29,6 +29,8 @@ type Receipt = {
 /** Not credentials: words joined at runtime. */
 const CREW = ["crew", "fixture", "value"].join("-");
 const WRITER = ["writer", "fixture", "value"].join("-");
+/** In Home's own environment, and in no harness's .env until a test puts it there. */
+const HOME_ONLY = ["home", "only", "value"].join("-");
 const RECORD = "665f1c2e9b1d4a0012abcde0";
 const SESSION = "sess_00000000000000d1";
 
@@ -39,7 +41,10 @@ const open: FakeThredz[] = [];
 
 beforeAll(async () => {
   _resetKnowledgePassesForTest();
-  home = await v1Home({ now: () => Date.now() + shift });
+  home = await v1Home({
+    now: () => Date.now() + shift,
+    env: { HOME_ONLY_VALUE: HOME_ONLY, THREDZ_API_KEY: HOME_ONLY },
+  });
 }, 120_000);
 afterAll(async () => {
   await home?.t.stop();
@@ -579,6 +584,43 @@ describe("after a run could not reach Thredz", () => {
   }, 60_000);
 });
 
+describe("a key a harness does not hold itself", () => {
+  test("is never used, whatever the spec names: not on a tick, not for a person's change", async () => {
+    workspace({ workspace: { articles: [{ slug: "hours", space: "desk" }] } });
+    const spec = (name: string, key: readonly string[]) =>
+      home.harness(name, {
+        specExtra: ["thredz:", ...key, `  base_url: ${fake.baseUrl}`, "  space: desk"].join("\n"),
+        envLines: [`OTHER_VALUE=${CREW}`],
+      });
+    const own = await spec("home-key", ["  api_key: $HOME_ONLY_VALUE"]);
+    const unnamed = await spec("default-key", []);
+    await later(20 * 60_000);
+    for (const h of [own, unnamed]) {
+      const status = await home.call("GET", `${K(h)}/thredz`);
+      const [crew] = status.body["identities"] as Record<string, unknown>[];
+      expect(crew).toMatchObject({
+        identity: "crew",
+        reachable: false,
+        note: expect.stringContaining("not in the harness's own .env"),
+      });
+      expect(status.body["index"]).toEqual({ enabled: true, state: "off" });
+      expect(JSON.stringify(status.body)).not.toContain(HOME_ONLY);
+      const res = await send(item(h, "wiki~-~c.desk~hours", "revise"), {
+        body: "Open at nine.",
+        expectVersion: 1,
+      });
+      expect([res.status, errorOf(res)["reason"]]).toEqual([409, "no_thredz_access"]);
+    }
+    expect(fake.calls()).toEqual([]);
+
+    // The same value, once it is the harness's own.
+    writeFileSync(join(own.dir, ".env"), `HOME_ONLY_VALUE=${HOME_ONLY}\n`);
+    await later(60_000);
+    for (let n = 0; n < 400 && fake.calls().length === 0; n += 1) await Bun.sleep(5);
+    expect(fake.calls()[0]).toMatchObject({ method: "GET", path: "/wiki/articles" });
+  }, 60_000);
+});
+
 describe("what Home knows of a workspace", () => {
   let h: Harness;
   const countOf = async (): Promise<unknown> =>
@@ -640,7 +682,8 @@ describe("what Home knows of a workspace", () => {
       false,
       false,
     ]);
-    expect(identities[2]?.note).toContain("not set");
+    expect(identities[2]?.note).toContain("not in the harness's own .env");
+    expect([identities[0]?.note, identities[1]?.note]).toEqual([undefined, undefined]);
     expect(body["index"]).toMatchObject({ enabled: true });
   });
 

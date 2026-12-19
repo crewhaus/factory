@@ -3,9 +3,12 @@
  * records, each by id, name, version and state. Search and the item lists read them from here,
  * and only Home's own sweep asks Thredz for them.
  *
- * - Kept in memory only, and never a body: a name, an id, its tags and when it changed.
+ * - Asked for only with a key the harness's own `.env` holds ({@link thredzIdentities}).
+ * - Kept in memory only, and never a body: a name, an id, its tags and when it changed, each
+ *   cut to a length. A row whose id no item can have is left out.
  * - One key is asked for at most {@link NAMES_MAX} rows in {@link NAMES_EVERY_MS}, however many
- *   harnesses, roles and spaces use it.
+ *   harnesses, roles and spaces use it. A page past {@link PAGE_MAX_BYTES} is a reading that
+ *   failed.
  * - When Thredz says to wait, Home waits as long as it says. What was read before stays, said
  *   to be `cached`. A workspace that never answered is an error for whoever lists it, never an
  *   empty list.
@@ -15,7 +18,7 @@ import { createHash } from "node:crypto";
 import { canonicalJson } from "@crewhaus/control-contract";
 import type { ThredzRow, ThredzSource } from "@crewhaus/knowledge-index";
 import {
-  type SessionContext,
+  type OwnContext,
   type ThredzIdentity,
   type ThredzSession,
   type UpstreamResult,
@@ -25,6 +28,7 @@ import {
   stringField,
   thredzIdentities,
 } from "./thredz";
+import { thredzItemId } from "./thredz-items";
 
 /** How many rows one key is asked for in one reading. */
 export const NAMES_MAX = 250;
@@ -36,6 +40,16 @@ export const NAMES_RETRY_MS = 2 * 60_000;
 const ARTICLES_MAX = 200;
 /** The most rows Thredz gives in one page. */
 const PAGE = 100;
+/** The most pages one list is read in, however few rows each one has. */
+const PAGES_MAX = 10;
+/** The most bytes of one page. */
+export const PAGE_MAX_BYTES = 2 * 1024 * 1024;
+/** The most identities of one harness whose names are read: the crew's, then roles in order. */
+export const IDENTITIES_MAX = 32;
+/** The longest name, state, tag and date kept of a row, and how many tags. */
+export const TITLE_MAX = 300;
+const WORD_MAX = 64;
+const TAGS_MAX = 32;
 
 export type NamedHarness = { readonly id: string; readonly dir: string };
 
@@ -72,7 +86,7 @@ export type ThredzNames = {
 /** A harness's Thredz workspace, as Home's own operations reach it. */
 export type ThredzPort = {
   /** What a harness's keys are resolved from. */
-  readonly contextOf: (harness: NamedHarness) => SessionContext;
+  readonly contextOf: (harness: NamedHarness) => OwnContext;
   readonly names: ThredzNames;
   /** Home's setting: whether the names kept in Thredz are in search. */
   readonly indexed: () => boolean;
@@ -82,18 +96,25 @@ export type ThredzPort = {
 export type ThredzNamesDeps = {
   /** Home's setting, asked on every call. */
   readonly enabled: () => boolean;
-  /** A harness's files, contained, and its environment. */
-  readonly contextOf: (harness: NamedHarness) => SessionContext;
+  /** A harness's files, contained. */
+  readonly contextOf: (harness: NamedHarness) => OwnContext;
   readonly now: () => number;
   readonly call?: typeof callThredz;
 };
 
 type Rows = { readonly wiki: readonly ThredzRow[]; readonly records: readonly ThredzRow[] };
 
+/** The rows of one list, and a digest of them, made once when they land. */
+type Listed = { readonly rows: readonly ThredzRow[]; readonly mark: string };
+
+const markOf = (value: unknown): string =>
+  createHash("sha256").update(canonicalJson(value)).digest("hex").slice(0, 16);
+const listedOf = (rows: readonly ThredzRow[]): Listed => ({ rows, mark: markOf(rows) });
+
 /** One reading with one key: its articles by space asked for, and its records. */
 type Reading = {
-  readonly spaces: Map<string, readonly ThredzRow[]>;
-  records: readonly ThredzRow[];
+  readonly spaces: Map<string, Listed>;
+  records: Listed;
   /** When it was read. Absent until Thredz answered once. */
   asOf?: number;
   /** The last attempt did not read everything it asked for. */
@@ -103,6 +124,8 @@ type Reading = {
 };
 
 type Used = { readonly reading: Reading; readonly space: string; readonly role?: string };
+/** `whole`: every identity the harness has is in `uses`. */
+type Kept = { readonly dir: string; readonly uses: readonly Used[]; readonly whole: boolean };
 
 const NO_SPACE = "";
 
@@ -111,18 +134,24 @@ function credentialOf(session: ThredzSession): string {
   return createHash("sha256").update(`${session.baseUrl}\n${session.key}`).digest("hex");
 }
 
+/** A text as long as it may be kept, and a copy of its own: a piece of a page holds the page. */
+const clip = (text: string, max: number): string =>
+  text.length <= max ? text : Buffer.from(text.slice(0, max)).toString("utf8");
+
+const wordIn = (value: unknown): string | null => {
+  const word = stringField(value);
+  return word === null ? null : clip(word, WORD_MAX);
+};
+
 function articleRow(raw: unknown): ThredzRow | undefined {
   const row = asRecord(raw);
   const id = stringField(row["slug"]);
   // Thredz's own public pages are not this harness's knowledge.
   if (id === null || row["visibility"] === "public") return undefined;
-  return { ...rowOf(row, id), ...spaceOf(row), ...versionOf(row) };
-}
-
-const spaceOf = (row: Record<string, unknown>): { readonly space?: string } => {
   const space = stringField(row["spaceSlug"]);
-  return space === null ? {} : { space };
-};
+  if (thredzItemId("wiki", { space }, id) === undefined) return undefined;
+  return { ...rowOf(row, id), ...(space !== null ? { space } : {}), ...versionOf(row) };
+}
 
 const versionOf = (row: Record<string, unknown>): { readonly version?: number } =>
   typeof row["version"] === "number" ? { version: row["version"] } : {};
@@ -130,18 +159,18 @@ const versionOf = (row: Record<string, unknown>): { readonly version?: number } 
 function recordRow(raw: unknown): ThredzRow | undefined {
   const row = asRecord(raw);
   const id = stringField(row["_id"]) ?? stringField(row["id"]);
-  return id === null ? undefined : rowOf(row, id);
+  return id === null || thredzItemId("records", {}, id) === undefined ? undefined : rowOf(row, id);
 }
 
 function rowOf(row: Record<string, unknown>, id: string): ThredzRow {
-  const updatedAt = stringField(row["updatedAt"]);
-  const status = stringField(row["status"]);
+  const updatedAt = wordIn(row["updatedAt"]);
+  const status = wordIn(row["status"]);
   const tags = Array.isArray(row["tags"])
-    ? row["tags"].filter((tag): tag is string => typeof tag === "string")
+    ? row["tags"].slice(0, TAGS_MAX).flatMap((tag) => wordIn(tag) ?? [])
     : [];
   return {
     id,
-    title: stringField(row["title"]) ?? id,
+    title: clip(stringField(row["title"]) ?? id, TITLE_MAX),
     ...(updatedAt !== null ? { updatedAt } : {}),
     ...(status !== null ? { status } : {}),
     ...(tags.length > 0 ? { tags } : {}),
@@ -160,10 +189,13 @@ function waitOf(result: UpstreamResult, now: number): number {
 export function createThredzNames(deps: ThredzNamesDeps): ThredzNames {
   const call = deps.call ?? callThredz;
   const readings = new Map<string, Reading>();
-  const harnesses = new Map<string, { readonly dir: string; readonly uses: readonly Used[] }>();
+  const harnesses = new Map<string, Kept>();
   let asking: Promise<void> | undefined;
 
-  /** Read one list to its end, or to `max` rows. `undefined` when Thredz did not answer it. */
+  /**
+   * Read one list to its end, or to `max` rows, keeping of each row only its name. The
+   * refusal when Thredz did not answer a page.
+   */
   async function pages(
     session: ThredzSession,
     max: number,
@@ -172,24 +204,30 @@ export function createThredzNames(deps: ThredzNamesDeps): ThredzNames {
       cursor: string | undefined,
       n: number,
     ) => { path: string; query: Record<string, unknown> },
-    rowsIn: (data: unknown) => readonly unknown[],
-  ): Promise<readonly unknown[] | UpstreamResult> {
-    const rows: unknown[] = [];
+    list: string,
+    rowIn: (raw: unknown) => ThredzRow | undefined,
+  ): Promise<{ readonly rows: readonly ThredzRow[]; readonly count: number } | UpstreamResult> {
+    const rows: ThredzRow[] = [];
+    let count = 0;
     let cursor: string | undefined;
-    for (let n = 1; rows.length < max; n += 1) {
-      const limit = Math.min(PAGE, max - rows.length);
+    for (let n = 1; count < max && n <= PAGES_MAX; n += 1) {
+      const limit = Math.min(PAGE, max - count);
       const { path, query } = page(limit, cursor, n);
-      const result = await call(session, "GET", path, { query });
+      const result = await call(session, "GET", path, { query, maxBytes: PAGE_MAX_BYTES });
       if (!result.ok) return result;
-      const got = rowsIn(result.data).slice(0, limit);
-      rows.push(...got);
+      const got = arrayFrom(result.data, list).slice(0, limit);
+      count += got.length;
+      for (const raw of got) {
+        const row = rowIn(raw);
+        if (row !== undefined) rows.push(row);
+      }
       const body = asRecord(result.data);
       cursor = stringField(body["cursor"]) ?? undefined;
       const pageCount = asRecord(body["pagination"])["pages"];
       const more = cursor !== undefined || (typeof pageCount === "number" && pageCount > n);
       if (got.length === 0 || !more) break;
     }
-    return rows;
+    return { rows, count };
   }
 
   /** One reading with one key: the articles of each space it is used for, then its records. */
@@ -204,11 +242,11 @@ export function createThredzNames(deps: ThredzNamesDeps): ThredzNames {
       reading.failed = true;
       reading.next = deps.now() + waitOf(result, deps.now());
     };
-    const wiki = new Map<string, readonly ThredzRow[]>();
+    const wiki = new Map<string, Listed>();
     for (const space of spaces) {
       const max = Math.min(left, ARTICLES_MAX - (NAMES_MAX - left));
       if (max <= 0) break;
-      const rows = await pages(
+      const read = await pages(
         session,
         max,
         (limit, cursor) => ({
@@ -221,46 +259,49 @@ export function createThredzNames(deps: ThredzNamesDeps): ThredzNames {
             space,
           },
         }),
-        (data) => arrayFrom(data, "articles"),
+        "articles",
+        articleRow,
       );
-      if (!Array.isArray(rows)) return refused(rows as UpstreamResult);
-      left -= rows.length;
-      wiki.set(
-        space,
-        rows.flatMap((row) => articleRow(row) ?? []),
-      );
+      if (!("rows" in read)) return refused(read);
+      left -= read.count;
+      wiki.set(space, listedOf(read.rows));
     }
     const records =
       left <= 0
-        ? []
+        ? { rows: [] }
         : await pages(
             session,
             left,
             (limit, _cursor, page) => ({ path: "/records", query: { limit, page } }),
-            (data) => arrayFrom(data, "records"),
+            "records",
+            recordRow,
           );
-    if (!Array.isArray(records)) return refused(records as UpstreamResult);
+    if (!("rows" in records)) return refused(records);
     reading.spaces.clear();
-    for (const [space, rows] of wiki) reading.spaces.set(space, rows);
-    reading.records = records.flatMap((row) => recordRow(row) ?? []);
+    for (const [space, listed] of wiki) reading.spaces.set(space, listed);
+    reading.records = listedOf(records.rows);
     reading.asOf = at;
     reading.failed = false;
     reading.next = at + NAMES_EVERY_MS;
   }
 
-  const usesOf = (harness: NamedHarness): readonly Used[] | undefined => {
+  const keptOf = (harness: NamedHarness): Kept | undefined => {
     const kept = harnesses.get(harness.id);
-    return deps.enabled() && kept?.dir === harness.dir ? kept.uses : undefined;
+    return deps.enabled() && kept?.dir === harness.dir ? kept : undefined;
   };
 
-  const stateOf = (uses: readonly Used[]): { readonly state: "live" | "cached"; asOf?: string } => {
+  const stateOf = ({
+    uses,
+    whole: all,
+  }: Kept): { readonly state: "live" | "cached"; asOf?: string } => {
     const read = uses.map(({ reading }) => reading);
     const oldest = read.reduce<number | undefined>(
       (least, { asOf }) =>
         asOf === undefined ? least : least === undefined ? asOf : Math.min(least, asOf),
       undefined,
     );
-    const whole = uses.every(({ reading, space }) => !reading.failed && reading.spaces.has(space));
+    const whole =
+      all && uses.every(({ reading, space }) => !reading.failed && reading.spaces.has(space));
     return {
       state: whole ? "live" : "cached",
       ...(oldest !== undefined ? { asOf: new Date(oldest).toISOString() } : {}),
@@ -274,19 +315,19 @@ export function createThredzNames(deps: ThredzNamesDeps): ThredzNames {
     // A role that uses the crew's key sees what the crew sees: each thing is the crew's, once.
     const seen = new Map<Reading, Set<string>>();
     for (const { reading, space, role } of uses) {
-      if (reading.asOf === undefined) throw new Error("Thredz did not answer yet");
+      if (reading.asOf === undefined) throw new Error("Thredz could not be reached.");
       const own = role !== undefined ? { role } : {};
       const before = seen.get(reading);
       const articles = before ?? new Set<string>();
       seen.set(reading, articles);
-      for (const row of reading.spaces.get(space) ?? []) {
+      for (const row of reading.spaces.get(space)?.rows ?? []) {
         const at = `${row.space ?? NO_SPACE}/${row.id}`;
         if (articles.has(at)) continue;
         articles.add(at);
         wiki.push({ ...row, ...own });
       }
       if (before !== undefined) continue;
-      for (const row of reading.records) records.push({ ...row, ...own });
+      for (const row of reading.records.rows) records.push({ ...row, ...own });
     }
     return { wiki, records };
   };
@@ -310,13 +351,14 @@ export function createThredzNames(deps: ThredzNamesDeps): ThredzNames {
         // A harness that cannot be read has no names here.
       }
       const uses: Used[] = [];
-      for (const { session, space = NO_SPACE, role } of identities) {
+      const own = identities.filter(({ session }) => session !== null);
+      for (const { session, space = NO_SPACE, role } of own.slice(0, IDENTITIES_MAX)) {
         if (session === null) continue;
         const credential = credentialOf(session);
         used.add(credential);
         let reading = readings.get(credential);
         if (reading === undefined) {
-          reading = { spaces: new Map(), records: [], failed: false, next: 0 };
+          reading = { spaces: new Map(), records: listedOf([]), failed: false, next: 0 };
           readings.set(credential, reading);
         }
         uses.push({ reading, space, ...(role !== undefined ? { role } : {}) });
@@ -324,8 +366,9 @@ export function createThredzNames(deps: ThredzNamesDeps): ThredzNames {
         if (!asked.spaces.includes(space)) asked.spaces.push(space);
         due.set(reading, asked);
       }
-      if (uses.length > 0) harnesses.set(harness.id, { dir: harness.dir, uses });
-      else harnesses.delete(harness.id);
+      if (uses.length > 0) {
+        harnesses.set(harness.id, { dir: harness.dir, uses, whole: own.length <= uses.length });
+      } else harnesses.delete(harness.id);
     }
     for (const credential of readings.keys()) {
       if (!used.has(credential)) readings.delete(credential);
@@ -346,32 +389,27 @@ export function createThredzNames(deps: ThredzNamesDeps): ThredzNames {
 
   return {
     of(harness) {
-      const uses = usesOf(harness);
-      if (uses === undefined) return undefined;
-      const { state } = stateOf(uses);
-      let rows: Rows | undefined;
-      try {
-        rows = rowsOf(uses);
-      } catch {
-        rows = undefined;
-      }
-      const mark = createHash("sha256")
-        .update(canonicalJson([state, rows ?? null]))
-        .digest("hex")
-        .slice(0, 16);
-      return {
+      const kept = keptOf(harness);
+      if (kept === undefined) return undefined;
+      const { state } = stateOf(kept);
+      const seen = [...new Set(kept.uses.map(({ reading }) => reading))];
+      // Asked for on every pass of the index: the rows themselves are not gone through here.
+      const mark = markOf([
         state,
-        mark,
-        list: async () => {
-          if (rows === undefined) throw new Error("Thredz could not be reached.");
-          return rows;
-        },
-      };
+        kept.uses.map(({ reading, space, role }) => [
+          role ?? null,
+          seen.indexOf(reading),
+          reading.asOf !== undefined,
+          reading.spaces.get(space)?.mark ?? null,
+          reading.records.mark,
+        ]),
+      ]);
+      return { state, mark, list: async () => rowsOf(kept.uses) };
     },
 
     state(harness) {
-      const uses = usesOf(harness);
-      return uses === undefined ? { state: "off" } : stateOf(uses);
+      const kept = keptOf(harness);
+      return kept === undefined ? { state: "off" } : stateOf(kept);
     },
 
     wrote(session, { store, space, id }, now) {
@@ -386,12 +424,12 @@ export function createThredzNames(deps: ThredzNamesDeps): ThredzNames {
       };
       if (store === "records") {
         const row = now === undefined ? undefined : recordRow(now);
-        reading.records = put(reading.records, row, true);
+        reading.records = listedOf(put(reading.records.rows, row, true));
         return true;
       }
       const row = now === undefined ? undefined : articleRow(now);
-      for (const [asked, rows] of reading.spaces) {
-        reading.spaces.set(asked, put(rows, row, asked === (space ?? NO_SPACE)));
+      for (const [asked, { rows }] of reading.spaces) {
+        reading.spaces.set(asked, listedOf(put(rows, row, asked === (space ?? NO_SPACE))));
       }
       return true;
     },

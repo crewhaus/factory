@@ -12,6 +12,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -242,6 +243,42 @@ describe("facts", () => {
     const other = await send(path, { reason: "something else" }, opts);
     expect(other.status).toBe(422);
   });
+
+  test("a harness's first command, sent again, answers its one receipt, named by a handle", async () => {
+    const bodies = {
+      correct: { text: "The office opens at nine", reason: "read the sign" },
+      forget: { reason: "it moved" },
+      "keep-evidence": {},
+    };
+    for (const [verb, body] of Object.entries(bodies)) {
+      const name = `first-${verb}`;
+      const fresh = await home.harness(name, {
+        sessions: [{ id: SESSION, name: "hours", updatedAt: new Date().toISOString(), log: [{}] }],
+      });
+      const fact = await memory(fresh, name).remember("The office opens at eight", [], {
+        provenance: { sessionId: SESSION },
+      });
+      const path = itemPath(fresh, factId(name, fact.id), verb);
+      const key = join(fresh.dir, ".crewhaus", "run", "digest.key");
+      // One that is refused makes no key, and no other file.
+      const before = treeOf(fresh.dir);
+      const unknown = itemPath(fresh, factId(name, "mem_00000000000000ff"), verb);
+      expect([verb, (await send(unknown, body)).status]).toEqual([verb, 404]);
+      expect(treeOf(fresh.dir)).toEqual(before);
+      expect([verb, existsSync(key)]).toEqual([verb, false]);
+
+      const opts = { headers: { "idempotency-key": `first-${verb}` } };
+      const first = await send(path, body, opts);
+      const again = await send(path, body, opts);
+      expect([verb, first.status, again.status]).toEqual([verb, 200, 200]);
+      expect(receiptOf(again).id).toBe(receiptOf(first).id);
+      expect(again.headers.get("idempotent-replayed")).toBe("true");
+      expect(receiptOf(first).target).toStartWith(`${fresh.id}/knowledge/facts~`);
+      expect(receiptOf(first).target).not.toContain(fact.id);
+      expect(JSON.stringify(ledgerOf(fresh))).not.toContain(fact.id);
+      expect(ledgerOf(fresh)).toHaveLength(1);
+    }
+  }, 60_000);
 
   test("read-only mode refuses every write and lets a search through", async () => {
     const on = await home.call("PUT", "/api/read-only", { body: { enabled: true } });
@@ -565,6 +602,45 @@ describe("working memory", () => {
     expect(readFileSync(focus, "utf8")).toContain("Something newer");
     const gone = await send(`${K(h)}/working/restore`, { stamp });
     expect([gone.status, errorOf(gone)["reason"]]).toEqual([404, "trash_unknown"]);
+  });
+
+  test("a trash kept elsewhere is none, and a restore puts back working memory only", async () => {
+    const own = await home.harness("state-links");
+    const root = join(own.dir, ".crewhaus");
+    const stamp = "2026-12-01T00-00-00";
+    const restore = async () => {
+      const res = await send(`${K(own)}/working/restore`, { stamp });
+      return [res.status, errorOf(res)["reason"]];
+    };
+    const elsewhere = join(home.t.workspace, "kept-elsewhere");
+    const focus = join(elsewhere, stamp, "state", "state-links", "focus.md");
+    mkdirSync(join(focus, ".."), { recursive: true });
+    writeFileSync(focus, "Not this harness's");
+    const placed = join(root, "state", "state-links", "focus.md");
+
+    symlinkSync(elsewhere, join(root, "trash"));
+    expect(await restore()).toEqual([404, "trash_unknown"]);
+    rmSync(join(root, "trash"));
+    mkdirSync(join(root, "trash"));
+    symlinkSync(join(elsewhere, stamp), join(root, "trash", stamp));
+    expect(await restore()).toEqual([404, "trash_unknown"]);
+    rmSync(join(root, "trash", stamp));
+
+    const rules = join(root, "run", "control", "standing-rules.jsonl");
+    const held = join(root, "trash", stamp);
+    for (const rel of ["state/state-links/focus.md", "run/control/standing-rules.jsonl"]) {
+      mkdirSync(join(held, rel, ".."), { recursive: true });
+      writeFileSync(join(held, rel), "{}\n");
+    }
+    expect(await restore()).toEqual([409, "not_restorable"]);
+    expect([existsSync(placed), existsSync(rules), existsSync(focus)]).toEqual([
+      false,
+      false,
+      true,
+    ]);
+    rmSync(join(held, "run"), { recursive: true });
+    expect((await send(`${K(own)}/working/restore`, { stamp })).status).toBe(200);
+    expect(readFileSync(placed, "utf8")).toBe("{}\n");
   });
 
   test("nothing to clear is said, and a harness with several specs asks which", async () => {

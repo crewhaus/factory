@@ -35,6 +35,19 @@ import type { ThredzSource } from "@crewhaus/knowledge-index";
 import { sweepInboundRecords } from "./ingress";
 import type { Sweep } from "./scheduler-host";
 
+/**
+ * The harnesses whose knowledge Home keeps up with: registered, not retired, and their folder
+ * is there. Every harness that is there, where Home does not say which are registered.
+ */
+export function knownHarnesses(
+  home: Pick<HomePorts, "liveHarnesses" | "registeredHarnesses">,
+): ReturnType<HomePorts["liveHarnesses"]> {
+  const registered = home.registeredHarnesses?.();
+  if (registered === undefined) return home.liveHarnesses();
+  const kept = new Set(registered);
+  return home.liveHarnesses().filter(({ id }) => kept.has(id));
+}
+
 /** What Home lends its sweeps. */
 export type HomePorts = {
   readonly hangarRoot: string;

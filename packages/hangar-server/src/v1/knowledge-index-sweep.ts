@@ -38,7 +38,7 @@ import {
 } from "@crewhaus/knowledge-index";
 import type { Sweep } from "../scheduler-host";
 import { registerHomeSearchProviders, runCounts } from "../search-providers";
-import type { HomePorts } from "../sweeps";
+import { type HomePorts, knownHarnesses } from "../sweeps";
 
 /** How many indexes one pass builds. */
 export const PASS_BUILDS = 4;
@@ -51,7 +51,7 @@ export type IndexedHarness = { readonly id: string; readonly dir: string };
 
 export type KnowledgePassOptions = {
   readonly hangarRoot: string;
-  /** Every registered harness whose folder is there. */
+  /** Every harness whose folder is there. One that is not in `registered` is passed over. */
   readonly harnesses: readonly IndexedHarness[];
   /**
    * Every harness that may have an index: registered and not retired, its folder there or
@@ -172,8 +172,13 @@ function buildOnce(
  * One pass over the harnesses, or over the one `only` names. It never throws: a harness that
  * cannot be indexed is warned about, and the rest are looked at.
  */
-export async function knowledgePass(opts: KnowledgePassOptions): Promise<KnowledgePassReport> {
+export async function knowledgePass(given: KnowledgePassOptions): Promise<KnowledgePassReport> {
   registerHomeSearchProviders();
+  const kept = given.registered === undefined ? undefined : new Set(given.registered);
+  const opts =
+    kept === undefined
+      ? given
+      : { ...given, harnesses: given.harnesses.filter(({ id }) => kept.has(id)) };
   const built: string[] = [];
   const dropped: string[] = [];
   const failed: string[] = [];
@@ -227,8 +232,7 @@ export async function knowledgePass(opts: KnowledgePassOptions): Promise<Knowled
     }
   }
 
-  if (opts.only === undefined && opts.registered !== undefined) {
-    const kept = new Set(opts.registered);
+  if (opts.only === undefined && kept !== undefined) {
     for (const id of indexedHarnesses(opts.hangarRoot)) {
       if (kept.has(id)) continue;
       try {
@@ -241,20 +245,36 @@ export async function knowledgePass(opts: KnowledgePassOptions): Promise<Knowled
   return { built, dropped, failed };
 }
 
+/** What a receipt says of search for a harness that is retired. */
+const RETIRED: ReceiptEffect = {
+  kind: "index",
+  status: "skipped",
+  note: "A retired harness is not in Home's search.",
+};
+
 /**
  * After a write to one harness's stores: bring its index up to date, waiting no longer than
  * `waitMs`, and answer what the write's receipt says of search. A build that fails, or takes
- * longer, leaves the write as it is.
+ * longer, leaves the write as it is. A retired harness has no index, so none is built.
  */
 export async function indexedNow(
   opts: Omit<KnowledgePassOptions, "only" | "budget" | "harnesses"> & {
     readonly harness: IndexedHarness;
+    readonly retired: boolean;
     readonly waitMs?: number;
     /** Test seam: the wait itself. */
     readonly timeUp?: () => Promise<void>;
   },
 ): Promise<ReceiptEffect> {
-  const { harness, waitMs = WRITE_WAIT_MS, timeUp, ...rest } = opts;
+  const { harness, retired, waitMs = WRITE_WAIT_MS, timeUp, ...rest } = opts;
+  if (retired) {
+    try {
+      deleteShard(rest.hangarRoot, harness.id);
+    } catch {
+      rest.warn(`the search index of ${harness.id} could not be removed`);
+    }
+    return RETIRED;
+  }
   nudgeKnowledge(harness.id);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const wait =
@@ -305,6 +325,6 @@ export const THREDZ_NAMES_SWEEP: Sweep<HomePorts> = {
   name: "knowledge-thredz-names",
   everyMs: 30_000,
   run: ({ home }) => {
-    void home.refreshThredzNames?.(home.liveHarnesses());
+    void home.refreshThredzNames?.(knownHarnesses(home));
   },
 };

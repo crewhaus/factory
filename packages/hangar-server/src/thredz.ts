@@ -95,6 +95,7 @@
  * (messages, article bodies) additionally passes `maskText`, because
  * key-based redaction cannot see into prose.
  */
+import { isLoopbackAddress } from "@crewhaus/access-control";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import { currentCommand } from "./command-context";
 import { parseEnvText } from "./env-file";
@@ -362,6 +363,11 @@ export type ThredzSession = {
   readonly key: string;
   readonly baseUrl: string;
   readonly defaultVisibility: "private" | "shared";
+  /**
+   * The session of a {@link ThredzIdentity}. Its calls follow no redirect, and read an answer
+   * only up to a bound.
+   */
+  readonly bounded?: true;
 };
 
 type Session = ThredzSession;
@@ -382,9 +388,12 @@ type Resolution = {
 /** What resolving a harness's Thredz session reads: its files, contained, and its environment. */
 export type SessionContext = Pick<M3Context, "contain" | "env">;
 
+/** What resolving a harness's own identities reads: its files, contained, and nothing else. */
+export type OwnContext = Pick<SessionContext, "contain">;
+
 /** Read one harness-relative text file through the containment helper. Every
  *  read goes through it per FILE: a listed name can be a symlink out. */
-function readContained(ctx: SessionContext, segments: readonly string[]): string | undefined {
+function readContained(ctx: OwnContext, segments: readonly string[]): string | undefined {
   let path: string;
   try {
     path = ctx.contain(segments);
@@ -397,7 +406,7 @@ function readContained(ctx: SessionContext, segments: readonly string[]): string
 
 /** The harness's own `.env` chain, values included — read to answer "does
  *  this harness carry the key ITSELF", never to serialize anything. */
-function harnessEnvVars(ctx: SessionContext): Record<string, string> {
+function harnessEnvVars(ctx: OwnContext): Record<string, string> {
   const vars: Record<string, string> = {};
   for (const name of [".env", ".env.local"]) {
     const text = readContained(ctx, [name]);
@@ -445,7 +454,7 @@ export function resolveHarnessSession(ctx: SessionContext): Resolution {
   if (ignoresThredz(yamlText)) {
     return { config, session: null, note: RESEARCH_NOTE, keySource: null, backend: "local" };
   }
-  return { config, ...crewSession(ctx, config), backend: "thredz" };
+  return { config, ...crewSession(ctx, config, sessionFrom), backend: "thredz" };
 }
 
 type Resolved = Pick<Resolution, "session" | "note" | "keySource">;
@@ -491,12 +500,67 @@ function sessionFrom(
   };
 }
 
+/** Whether a key may be sent to an address: over https, or to this computer. */
+function mayCarryKey(baseUrl: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    return false;
+  }
+  const host = url.hostname.replace(/^\[(.*)\]$/, "$1");
+  return (
+    url.protocol === "https:" ||
+    (url.protocol === "http:" && (host === "localhost" || isLoopbackAddress(host)))
+  );
+}
+
+/**
+ * The session of one of a harness's own identities: its key is the value the harness's own
+ * `.env` or `.env.local` gives the name in the spec, and no value from anywhere else.
+ */
+function ownSession(
+  ctx: OwnContext,
+  ref: Pick<ThredzRoleConfig, "envName" | "inlineKey">,
+  at: Omit<ThredzSession, "key">,
+): Resolved {
+  if (ref.inlineKey) {
+    return {
+      session: null,
+      note: "Its key is written in the spec. Move it to the harness's .env and name it there.",
+      keySource: "spec-literal",
+    };
+  }
+  const vars = harnessEnvVars(ctx);
+  const envName = ref.envName ?? "THREDZ_API_KEY";
+  const value = Object.hasOwn(vars, envName) ? vars[envName] : undefined;
+  if (value === undefined || value === "") {
+    return {
+      session: null,
+      note: "Its key is not in the harness's own .env, so Home doesn't use it, and its names are not in search.",
+      keySource: null,
+    };
+  }
+  if (!mayCarryKey(at.baseUrl)) {
+    return {
+      session: null,
+      note: "Its address is not https, so Home sends no key there, and its names are not in search.",
+      keySource: "harness-env",
+    };
+  }
+  return { session: { key: value, ...at, bounded: true }, note: null, keySource: "harness-env" };
+}
+
 /** Whether the block has a key of its own. A crew may give one to each role and none to itself. */
 function hasCrewKey(config: ThredzSpecConfig): boolean {
   return config.envName !== null || config.inlineKey || Object.keys(config.roles).length === 0;
 }
 
-function crewSession(ctx: SessionContext, config: ThredzSpecConfig): Resolved {
+function crewSession<C extends OwnContext>(
+  ctx: C,
+  config: ThredzSpecConfig,
+  resolve: (ctx: C, ref: ThredzSpecConfig, at: Omit<ThredzSession, "key">) => Resolved,
+): Resolved {
   if (!hasCrewKey(config)) {
     return {
       session: null,
@@ -505,7 +569,7 @@ function crewSession(ctx: SessionContext, config: ThredzSpecConfig): Resolved {
     };
   }
   const { baseUrl, defaultVisibility } = config;
-  return sessionFrom(ctx, config, { baseUrl, defaultVisibility });
+  return resolve(ctx, config, { baseUrl, defaultVisibility });
 }
 
 /** One key a harness uses with Thredz: the crew's own, or a role's. */
@@ -520,13 +584,13 @@ export type ThredzIdentity = Resolved & {
 export type ThredzWhich = { readonly role?: string; readonly space?: string | null };
 
 function identityOf(
-  ctx: SessionContext,
+  ctx: OwnContext,
   config: ThredzSpecConfig,
   which: ThredzWhich,
 ): ThredzIdentity | undefined {
   if (which.role === undefined) {
     const space = (which.space === undefined ? config.space : which.space) ?? undefined;
-    return { ...crewSession(ctx, config), ...(space !== undefined ? { space } : {}) };
+    return { ...crewSession(ctx, config, ownSession), ...(space !== undefined ? { space } : {}) };
   }
   if (!Object.hasOwn(config.roles, which.role)) return undefined;
   const own = config.roles[which.role] as ThredzRoleConfig;
@@ -535,7 +599,7 @@ function identityOf(
   const space =
     (which.space === undefined ? (own.space ?? config.space) : which.space) ?? undefined;
   return {
-    ...sessionFrom(ctx, ref, {
+    ...ownSession(ctx, ref, {
       baseUrl: own.baseUrl ?? config.baseUrl,
       defaultVisibility: own.visibility ?? config.defaultVisibility,
     }),
@@ -546,7 +610,7 @@ function identityOf(
 
 /** The harness's block, when it keeps its knowledge in Thredz; else why it does not. */
 function thredzBlockOf(
-  ctx: SessionContext,
+  ctx: OwnContext,
 ): { readonly config: ThredzSpecConfig } | { readonly note: string } {
   const yamlText = readContained(ctx, ["crewhaus.yaml"]);
   if (yamlText === undefined) return { note: "This harness's spec can't be read." };
@@ -559,12 +623,15 @@ function thredzBlockOf(
 
 /**
  * The key one item of a harness is read and written with: the crew's, or the named role's,
- * for the space the item is in. `undefined` when the harness has no such identity. The
- * rules are {@link resolveHarnessSession}'s: the spec decides, a value comes from the
- * harness's own environment only, and none is ever part of an answer.
+ * for the space the item is in. `undefined` when the harness has no such identity.
+ *
+ * The spec names the key and the address. The key's value comes only from the harness's own
+ * `.env` or `.env.local`: never from Home's environment, whatever name the spec gives. It is
+ * sent only over https or to this computer, and is never part of an answer. Home's own
+ * readings of names, its look for a lost answer and a person's changes all use this rule.
  */
 export function resolveThredzIdentity(
-  ctx: SessionContext,
+  ctx: OwnContext,
   which: ThredzWhich = {},
 ): ThredzIdentity | undefined {
   const block = thredzBlockOf(ctx);
@@ -573,7 +640,7 @@ export function resolveThredzIdentity(
 
 /** Every key a harness uses with Thredz, the crew's first; or why it uses none. */
 export function thredzIdentities(
-  ctx: SessionContext,
+  ctx: OwnContext,
 ):
   | { readonly declared: true; readonly identities: readonly ThredzIdentity[] }
   | { readonly declared: false; readonly note: string } {
@@ -639,7 +706,33 @@ type CallOptions = {
   /** Extra request headers (`Idempotency-Key`), never credentials. */
   readonly headers?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
+  /** The most bytes of an answer a bounded session reads. Default {@link ANSWER_MAX_BYTES}. */
+  readonly maxBytes?: number;
 };
+
+/** The most bytes of one answer a bounded session reads. */
+export const ANSWER_MAX_BYTES = 8 * 1024 * 1024;
+
+/** A body's text, or `undefined` when it is longer than `max` bytes or did not arrive whole. */
+async function textUpTo(res: Response, max: number): Promise<string | undefined> {
+  const reader = res.body?.getReader();
+  if (reader === undefined) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks).toString("utf8");
+      size += value.byteLength;
+      if (size > max) return undefined;
+      chunks.push(value);
+    }
+  } catch {
+    return undefined;
+  } finally {
+    void reader.cancel().catch(() => undefined);
+  }
+}
 
 /** The host of a base URL, for error text. A host is not a secret; a key is,
  *  and no code path here puts one in a URL. */
@@ -678,7 +771,9 @@ function displayBase(baseUrl: string): string {
  * The key rides the `Authorization` header (plus the compat `x-api-key` the
  * published client sends) and NEVER the URL. Every call carries a timeout;
  * a transport failure becomes `status: 0` rather than a thrown 500, so the
- * screen degrades to "unreachable" instead of breaking.
+ * screen degrades to "unreachable" instead of breaking. A bounded session's
+ * call follows no redirect, and an answer past its bound is one that never
+ * came: `status: 0`, or the refusal's own status.
  */
 export async function callThredz(
   session: Session,
@@ -720,6 +815,7 @@ export async function callThredz(
       method,
       headers,
       ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+      ...(session.bounded === true ? { redirect: "manual" as const } : {}),
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
@@ -739,7 +835,15 @@ export async function callThredz(
       retryAfter: null,
     };
   }
-  const text = await res.text().catch(() => "");
+  const retryAfter = res.headers.get("retry-after");
+  const text =
+    session.bounded === true
+      ? await textUpTo(res, opts.maxBytes ?? ANSWER_MAX_BYTES)
+      : await res.text().catch(() => "");
+  if (text === undefined) {
+    const message = `${hostOf(session.baseUrl)} gave no answer that Home could read whole`;
+    return { ok: false, status: res.ok ? 0 : res.status, data: { message }, retryAfter };
+  }
   let data: unknown = text === "" ? null : text;
   if (text !== "") {
     try {
@@ -748,7 +852,7 @@ export async function callThredz(
       // A non-JSON body (an HTML error page from a proxy) stays as text.
     }
   }
-  return { ok: res.ok, status: res.status, data, retryAfter: res.headers.get("retry-after") };
+  return { ok: res.ok, status: res.status, data, retryAfter };
 }
 
 // ---------------------------------------------------------------------------

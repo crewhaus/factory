@@ -14,7 +14,7 @@ import {
 import { writeIndexRecord } from "@crewhaus/control-records";
 import { type ConflictHarness, conflictMarksOf, conflictsOf } from "../knowledge-conflicts";
 import type { Sweep } from "../scheduler-host";
-import type { HomePorts } from "../sweeps";
+import { type HomePorts, knownHarnesses } from "../sweeps";
 
 /** How often the sweep runs. */
 export const CONFLICT_SWEEP_EVERY_MS = 60_000;
@@ -81,7 +81,7 @@ export const KNOWLEDGE_CONFLICTS_SWEEP: Sweep<HomePorts> = {
     const { hangarRoot } = home;
     const turnOf = ({ id }: ConflictHarness): number => turns.get(keyOf(hangarRoot, id)) ?? -1;
     let budget = CONFLICT_SWEEP_PER_TICK;
-    for (const harness of [...home.liveHarnesses()].sort((a, b) => turnOf(a) - turnOf(b))) {
+    for (const harness of [...knownHarnesses(home)].sort((a, b) => turnOf(a) - turnOf(b))) {
       if (budget === 0) return;
       const key = keyOf(hangarRoot, harness.id);
       try {

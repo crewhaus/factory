@@ -11,8 +11,14 @@ import {
   unversionedKnowledgeId,
 } from "@crewhaus/control-contract/knowledge";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
-import { type HarnessReadOptions, type ReadItem, readItem } from "@crewhaus/knowledge-index";
+import {
+  type HarnessReadOptions,
+  type ItemReader,
+  type ReadItem,
+  readItem,
+} from "@crewhaus/knowledge-index";
 import { permissionMessage } from "../access";
+import { HarnessGate } from "../search-gate";
 import { runCounts } from "../search-providers";
 import { type WikiAuthority, wikiAuthorityOf } from "../store-layout";
 import type { V1Context } from "./context";
@@ -45,12 +51,21 @@ export function knowledgeAt(ctx: V1Context): KnowledgeAt {
   return atOf(ctx, entry, liveDirOr409(entry));
 }
 
-/** How one request reads a harness's stores. */
+/** What this caller may see of one harness beside reading it. Opens nothing until asked. */
+export function shownTo(ctx: V1Context, at: Pick<KnowledgeAt, "entry" | "dir">): HarnessGate {
+  return new HarnessGate(ctx.deps, ctx.access, { hrn: at.entry.id, dir: at.dir });
+}
+
+/**
+ * How one request reads a harness's stores. What a conversation keeps of its own is left out
+ * of every list, count and answer for a caller who may not read that conversation.
+ */
 export function readOptions(
   ctx: V1Context,
   at: Pick<KnowledgeAt, "entry" | "dir" | "content">,
-): HarnessReadOptions & { readonly hangarRoot: string; readonly canReadContent: boolean } {
+): HarnessReadOptions & ItemReader & { readonly hangarRoot: string } {
   const harness = { id: at.entry.id, dir: at.dir };
+  const shown = shownTo(ctx, at);
   const thredz = ctx.deps.knowledgeThredz?.(harness);
   return {
     harnessDir: at.dir,
@@ -61,6 +76,7 @@ export function readOptions(
     countsRun: runCounts(ctx.deps.hangarRoot, harness, ctx.deps.now()),
     ...(thredz !== undefined ? { thredz } : {}),
     canReadContent: at.content,
+    allowItem: (id) => shown.item(id),
   };
 }
 

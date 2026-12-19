@@ -9,7 +9,7 @@ import { canonicalJson } from "@crewhaus/control-contract";
 import { type KnowledgeIdParts, formatKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import { keyedDigest } from "@crewhaus/control-records";
 import {
-  type SessionContext,
+  type OwnContext,
   type ThredzIdentity,
   type ThredzSession,
   type ThredzWhich,
@@ -71,7 +71,7 @@ export function placeIn(
 
 /** The place an item id names, or why the harness has no key for it. */
 export function placeOf(
-  ctx: SessionContext,
+  ctx: OwnContext,
   parts: KnowledgeIdParts,
 ): ThredzPlace | "no-such-item" | "no-credential" {
   const which = thredzWhichOf(parts);

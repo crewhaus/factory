@@ -49,6 +49,7 @@ export {
   type ItemsRead,
   type LookedUp,
   type ReadItem,
+  type ItemReader,
   type ReadItemsOptions,
   idOfRecordRef,
   lookup,

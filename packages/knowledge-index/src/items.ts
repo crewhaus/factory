@@ -62,17 +62,27 @@ export type ItemsRead = {
   readonly epoch: string;
 };
 
-export type ReadItemsOptions = HarnessReadOptions & {
-  /** Home's root; without one the harness is folded in memory. */
-  readonly hangarRoot?: string;
+/** Who reads: what of an item they may see, and which items are there for them at all. */
+export type ItemReader = {
   readonly canReadContent: boolean;
-  readonly filter?: ItemFilter;
-  /** Where the page starts. */
-  readonly offset?: number;
-  readonly limit?: number;
-  /** Test seam: how many items an index lists. */
-  readonly cap?: number;
+  /**
+   * Whether an item, by its id, may be known to this reader. One that may not is in no list
+   * and no count, and answers as one that is not there. Absent: every item may.
+   */
+  readonly allowItem?: (id: string) => boolean;
 };
+
+export type ReadItemsOptions = HarnessReadOptions &
+  ItemReader & {
+    /** Home's root; without one the harness is folded in memory. */
+    readonly hangarRoot?: string;
+    readonly filter?: ItemFilter;
+    /** Where the page starts. */
+    readonly offset?: number;
+    readonly limit?: number;
+    /** Test seam: how many items an index lists. */
+    readonly cap?: number;
+  };
 
 export const ITEMS_LIMIT_DEFAULT = 50;
 
@@ -225,7 +235,10 @@ export async function readItems(opts: ReadItemsOptions): Promise<ItemsRead> {
   const { rows, folded, freshness, epoch, usageRecorded, truncated, notes, thredz } =
     await currentRows(opts, read);
   const kept = rows.filter(
-    (row) => (opts.canReadContent || !row.contentOnly) && matches(row, filter, now),
+    (row) =>
+      (opts.canReadContent || !row.contentOnly) &&
+      matches(row, filter, now) &&
+      opts.allowItem?.(row.item.id) !== false,
   );
   const stores: Partial<Record<KnowledgeStore, number>> = {};
   for (const { item } of kept) stores[item.ref.store] = (stores[item.ref.store] ?? 0) + 1;
@@ -284,9 +297,10 @@ export type ReadItem = FoldedItem & { readonly freshness: KnowledgeItem["freshne
  * there, as it is in no list for that reader.
  */
 export async function readItem(
-  opts: HarnessReadOptions & { readonly canReadContent: boolean },
+  opts: HarnessReadOptions & ItemReader,
   id: string,
 ): Promise<ReadItem | undefined> {
+  if (opts.allowItem?.(id) === false) return undefined;
   const read = new HarnessRead(opts);
   const folded = (await currentItems(read, [id])).get(id);
   if (folded === undefined) return undefined;
@@ -313,10 +327,11 @@ export async function readItem(
  * row of personal data, and for an id that is not here.
  */
 export async function readHistory(
-  opts: HarnessReadOptions & { readonly canReadContent: boolean },
+  opts: HarnessReadOptions & ItemReader,
   id: string,
 ): Promise<readonly KnowledgeHistoryEntry[]> {
-  return opts.canReadContent ? itemHistory(new HarnessRead(opts), id) : [];
+  if (!opts.canReadContent || opts.allowItem?.(id) === false) return [];
+  return itemHistory(new HarnessRead(opts), id);
 }
 
 /** An item a run used, as it is now. */

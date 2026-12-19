@@ -14,6 +14,8 @@ import {
   NAMES_MAX,
   NAMES_RETRY_MS,
   type NamedHarness,
+  PAGE_MAX_BYTES,
+  TITLE_MAX,
   createThredzNames,
 } from "./thredz-index";
 
@@ -40,19 +42,26 @@ function start(opts: FakeThredzOptions = {}): FakeThredz {
   return fake;
 }
 
-const ENV = { CREW_VALUE: CREW, WRITER_VALUE: WRITER, READER_VALUE: READER };
+const KEYS = { CREW_VALUE: CREW, WRITER_VALUE: WRITER, READER_VALUE: READER };
 
-function harness(id: string, spec: readonly string[]): NamedHarness {
+function harness(
+  id: string,
+  spec: readonly string[],
+  keys: Readonly<Record<string, string>> = KEYS,
+): NamedHarness {
   const root = mkdtempSync(join(tmpdir(), "thredz-names-"));
   roots.push(root);
   const dir = join(root, id);
   mkdirSync(dir);
   writeFileSync(join(dir, "crewhaus.yaml"), `${spec.join("\n")}\n`);
+  const lines = Object.entries(keys).map(([name, value]) => `${name}=${value}\n`);
+  writeFileSync(join(dir, ".env"), lines.join(""));
   return { id, dir };
 }
 
 const contextOf = ({ dir }: { readonly dir: string }): SessionContext => ({
-  env: ENV,
+  // Home's own environment has a value for every name too. No identity may use one.
+  env: { CREW_VALUE: READER, WRITER_VALUE: READER, READER_VALUE: READER, THREDZ_API_KEY: READER },
   contain: (segments) => join(dir, ...segments),
 });
 
@@ -185,6 +194,163 @@ describe("whose key, and which space", () => {
     expect(names.of(at)).toBeUndefined();
     expect(names.state(at)).toEqual({ state: "off" });
     expect(fake.calls()).toEqual([]);
+  });
+});
+
+describe("which key may be used, and where it is sent", () => {
+  const sessionsOf = (at: NamedHarness) => {
+    const found = thredzIdentities(contextOf(at));
+    return found.declared
+      ? found.identities.map(({ role, session, note, keySource }) => ({
+          who: role ?? "crew",
+          usable: session !== null,
+          note,
+          keySource,
+        }))
+      : [];
+  };
+
+  test("only a value in the harness's own .env: a name Home alone has a value for asks nothing", async () => {
+    const fake = start({ workspace: { articles: [{ slug: "one" }] } });
+    const names = createThredzNames({ enabled: () => true, contextOf, now: clock().now });
+    const at = harness("hrn_0000000000000001", SIMPLE(fake), { OTHER_VALUE: "x" });
+    await names.refresh([at]);
+    expect(fake.calls()).toEqual([]);
+    expect(names.state(at)).toEqual({ state: "off" });
+    expect(sessionsOf(at)).toEqual([
+      {
+        who: "crew",
+        usable: false,
+        keySource: null,
+        note: expect.stringContaining("not in the harness's own .env"),
+      },
+    ]);
+    // The same name, with a value of the harness's own.
+    writeFileSync(join(at.dir, ".env.local"), `CREW_VALUE=${CREW}\n`);
+    await names.refresh([at]);
+    expect(fake.calls().map((call) => call.keyLabel)).toEqual(["crew", "crew"]);
+    expect(names.state(at).state).toBe("live");
+  });
+
+  test("the default name is the harness's own too, and so is each role's", async () => {
+    const fake = start();
+    const usable = (spec: readonly string[], keys: Record<string, string>) =>
+      sessionsOf(harness("hrn_0000000000000001", spec, keys)).map((each) => [
+        each.who,
+        each.usable,
+      ]);
+    const unnamed = SIMPLE(fake).filter((line) => line !== "  api_key: $CREW_VALUE");
+    expect(usable(unnamed, {})).toEqual([["crew", false]]);
+    expect(usable(unnamed, { THREDZ_API_KEY: CREW })).toEqual([["crew", true]]);
+    expect(usable(CREW_SPEC(fake), { WRITER_VALUE: WRITER })).toEqual([
+      ["crew", false],
+      ["writer", true],
+      ["reader", false],
+    ]);
+  });
+
+  test("only over https, or to this computer", () => {
+    const at = (url: string) =>
+      sessionsOf(
+        harness("hrn_0000000000000001", [
+          "name: simple",
+          "target: cli",
+          "thredz:",
+          "  api_key: $CREW_VALUE",
+          `  base_url: ${url}`,
+        ]),
+      ).map(({ usable }) => usable);
+    for (const [url, usable] of [
+      ["https://thredz.example/api", true],
+      ["http://127.0.0.1:4000/api", true],
+      ["http://localhost:4000/api", true],
+      ["http://[::1]:4000/api", true],
+      ["http://thredz.example/api", false],
+      ["http://localhost.thredz.example/api", false],
+      ["http://127.0.0.1@thredz.example/api", false],
+      ["ftp://thredz.example/api", false],
+      ["thredz.example/api", false],
+    ] as const) {
+      expect([url, at(url)]).toEqual([url, [usable]]);
+    }
+  });
+
+  test("a redirect is not followed", async () => {
+    const elsewhere = start();
+    const fake = start();
+    fake.route("GET /wiki/articles", {
+      status: 302,
+      body: {},
+      headers: { location: `${elsewhere.baseUrl}/wiki/articles` },
+    });
+    const at = harness("hrn_0000000000000001", SIMPLE(fake));
+    const names = createThredzNames({ enabled: () => true, contextOf, now: clock().now });
+    await names.refresh([at]);
+    expect(fake.calls()).toHaveLength(1);
+    expect(elsewhere.calls()).toEqual([]);
+    expect(names.state(at)).toEqual({ state: "cached" });
+  });
+});
+
+describe("how much is kept of an answer", () => {
+  const reading = async (wiki: unknown, records: unknown[] = []) => {
+    const fake = start();
+    fake.route("GET /wiki/articles", { status: 200, body: wiki });
+    fake.route("GET /records", { status: 200, body: { records } });
+    const at = harness("hrn_0000000000000001", SIMPLE(fake));
+    const names = createThredzNames({ enabled: () => true, contextOf, now: clock().now });
+    await names.refresh([at]);
+    return { fake, at, names };
+  };
+
+  test("an answer past the bound is one that never came", async () => {
+    const { fake, at, names } = await reading({
+      articles: [{ slug: "one", title: "x".repeat(PAGE_MAX_BYTES) }],
+    });
+    expect(names.state(at)).toEqual({ state: "cached" });
+    await expect(names.of(at)?.list() as Promise<unknown>).rejects.toThrow("could not be reached");
+    expect(fake.calls()).toHaveLength(1);
+  });
+
+  test("a name, a state and a tag are cut to a length, and a row no item can name is left out", async () => {
+    const long = "y".repeat(5000);
+    const { at, names } = await reading(
+      {
+        articles: [
+          { slug: "one", title: long, status: long, tags: Array(100).fill(long), updatedAt: long },
+          { slug: "s".repeat(5000), title: "Too long an id" },
+          { slug: "two/../three", title: "Not an id" },
+          { slug: "four", title: "Four", spaceSlug: "s".repeat(5000) },
+        ],
+      },
+      [
+        { id: "rec1", title: long },
+        { id: "r".repeat(5000), title: "Too long an id" },
+      ],
+    );
+    const rows = await names.of(at)?.list();
+    expect(rows?.wiki?.map((row) => row.id)).toEqual(["one"]);
+    expect(rows?.records?.map((row) => row.id)).toEqual(["rec1"]);
+    expect(rows?.wiki?.[0]?.title).toBe("y".repeat(TITLE_MAX));
+    expect(JSON.stringify(rows).length).toBeLessThan(4000);
+  });
+
+  test("a list that never ends is read in a bounded number of pages", async () => {
+    const { fake } = await reading({ articles: [{ slug: "one" }], cursor: "again" });
+    const pages = fake.calls().filter((call) => call.path === "/wiki/articles");
+    expect(pages).toHaveLength(10);
+  });
+
+  test("its mark is the same until what is kept changes", async () => {
+    const { at, names } = await reading({ articles: [{ slug: "one", title: "One" }] });
+    const mark = names.of(at)?.mark;
+    expect(names.of(at)?.mark).toBe(mark as string);
+    const session = resolveThredzIdentity(contextOf(at))?.session;
+    if (session === null || session === undefined) throw new Error("no session");
+    names.wrote(session, { store: "wiki", id: "one" }, { slug: "one", title: "Two" });
+    expect(names.of(at)?.mark).not.toBe(mark);
+    names.wrote(session, { store: "wiki", id: "one" }, { slug: "one", title: "One" });
+    expect(names.of(at)?.mark).toBe(mark as string);
   });
 });
 

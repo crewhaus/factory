@@ -1,14 +1,18 @@
-import { parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
 /**
- * What one caller may find beyond reading a harness: a search asks it of each row before the
- * row is ranked, counted or cut. Home's search index holds nothing that is about a person
- * (`search-providers.ts`), so this covers a mark newer than the index.
+ * What one caller may find beyond reading a harness: a search and every knowledge read ask it
+ * of each row before the row is ranked, counted, cut or answered. Home's search index holds
+ * nothing that is about a person (`search-providers.ts`), so for a search this covers a mark
+ * newer than the index.
  *
  * A conversation, a run and a decision are each kept by the rule of the list that serves them,
- * from one read of the harness's records each, made the first time it is needed.
+ * from one read of the harness's records each, made the first time it is needed. What a
+ * conversation keeps of its own, its summary and its working memory, goes with it
+ * ({@link conversationOf}). A fact, an article or a lesson is the harness's: it goes by its own
+ * mark, whatever conversation it was learned in, so a person can find it to correct or mark it.
  *
- * First consumers: `search.query`, and Home's earlier search route.
+ * First consumers: `search.query`, Home's earlier search route, and the `knowledge.*` reads.
  */
+import { parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import { readActionDecisions, readDeployQuorums } from "@crewhaus/control-records";
 import type { SearchDoc } from "@crewhaus/knowledge-index";
 import type { RequestAccess } from "./access";
@@ -31,8 +35,15 @@ type DecisionAbout = {
   readonly session?: string;
 };
 
+/** The conversation an item is kept for: its summary, or its own working memory. */
+export function conversationOf(item: string): string | undefined {
+  const parts = parseKnowledgeId(item);
+  if (parts?.store === "sessions") return parts.localId;
+  return parts?.partition?.startsWith("s.") ? parts.partition.slice(2) : undefined;
+}
+
 /** One harness's records, as one caller may see them. */
-class HarnessGate {
+export class HarnessGate {
   private marks: PeopleMarks | undefined;
   private touched: PeopleTouchedRead | undefined;
   private decisions: Map<string, DecisionAbout> | undefined;
@@ -66,6 +77,12 @@ class HarnessGate {
     if (peopleWithheld(this.touched, id)) return false;
     if (evicted && this.runs.mayMissRuns) return false;
     return this.runs.runsOfSession(id).every((run) => this.runs.shown(run));
+  }
+
+  /** A thing the harness knows, by its item id. */
+  item(id: string): boolean {
+    const conversation = conversationOf(id);
+    return conversation === undefined || this.session(conversation, true);
   }
 
   decision(id: string): boolean {
@@ -115,19 +132,12 @@ export function searchGate(
         return gate.run(idOf(doc));
       case "session":
         return gate.session(idOf(doc), false);
-      case "sessions":
-        return gate.session(localIdOf(doc), true);
       case "decision":
         return gate.decision(idOf(doc));
       default:
-        return true;
+        return doc.item === undefined || gate.item(doc.item);
     }
   };
 }
 
 const idOf = (doc: SearchedRow): string => doc.ref.slice(doc.ref.lastIndexOf("/") + 1);
-
-/** A knowledge item's own id: the end of its item id. */
-function localIdOf(doc: SearchedRow): string {
-  return parseKnowledgeId(doc.item ?? "")?.localId ?? "";
-}

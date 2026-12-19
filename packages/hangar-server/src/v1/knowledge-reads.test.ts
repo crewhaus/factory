@@ -280,6 +280,141 @@ describe("one item", () => {
   });
 });
 
+describe("what a conversation keeps of its own", () => {
+  const PEOPLE = "sess_00000000000000b2";
+  const WORDS = ["CANARY", "peoplewords", "6122"].join("");
+  const SUMMARY = `sessions~-~-~${PEOPLE}`;
+  const FOCUS = `focus~talks~s.${PEOPLE}~focus`;
+  let own: { id: string; dir: string };
+  let base: string;
+  let learned: string;
+  const run = mintRunId();
+  beforeAll(async () => {
+    own = await home.harness("talks", {
+      sessions: [
+        { id: SESSION, name: "plain talk", updatedAt: new Date().toISOString() },
+        { id: PEOPLE, name: `talk ${WORDS}`, updatedAt: new Date().toISOString() },
+      ],
+    });
+    base = `/api/v1/harnesses/${own.id}/knowledge`;
+    for (const id of [SESSION, PEOPLE]) {
+      await createContinuityStore({
+        specName: "talks",
+        rootDir: join(own.dir, ".crewhaus", "state"),
+        scope: { kind: "session", sessionId: id },
+      }).writeFocus(`Focus ${id === PEOPLE ? WORDS : "plain"}`);
+      const summaries = join(own.dir, ".crewhaus", "sessions-index");
+      mkdirSync(summaries, { recursive: true });
+      writeFileSync(
+        join(summaries, `${id}.json`),
+        JSON.stringify({
+          schemaVersion: 1,
+          sessionId: id,
+          turnCount: 2,
+          toolsUsed: [],
+          ratings: { positive: 0, negative: 0 },
+          outcome: id === PEOPLE ? `Granted ${WORDS}` : "Granted",
+          keyFacts: [],
+          hadError: false,
+          summarizedAt: "2026-12-01T01:00:00.000Z",
+        }),
+      );
+    }
+    const fact = await createMemoryStore({
+      specName: "talks",
+      rootDir: join(own.dir, ".crewhaus", "memories"),
+    }).remember("Refunds over fifty need a manager", [], { provenance: { sessionId: PEOPLE } });
+    learned = `facts~talks~-~${fact.id}`;
+    append(runsLedger(own.dir), {
+      id: run,
+      state: "running",
+      at: "2026-12-01T00:00:00.000Z",
+      trigger: { kind: "api" },
+      session: PEOPLE,
+    });
+    await knowledgePass({
+      hangarRoot: home.t.hangarRoot,
+      harnesses: [own],
+      now: Date.now(),
+      warn: () => {},
+    });
+  }, 60_000);
+
+  const list = async () => {
+    const res = await get("knowledge.items.list", `${base}/items?limit=100`);
+    return { ...res.body, rows: res.body["items"] as Row[] } as Record<string, unknown> & {
+      rows: Row[];
+    };
+  };
+  const search = async () =>
+    (await home.call("POST", "/api/v1/search", { body: { q: WORDS } })).body;
+
+  test("goes with it: marked as about a person, neither is in any list, count, answer or search", async () => {
+    const before = await list();
+    const its = before.rows.filter((row) => row.id.includes(PEOPLE)).map((row) => row.id);
+    expect(its.sort()).toEqual([FOCUS, SUMMARY]);
+    expect((await search())["total"]).toBeGreaterThan(0);
+    for (const id of its) {
+      expect([id, (await home.call("GET", `${base}/items/${id}`)).status]).toEqual([id, 200]);
+    }
+
+    expect(
+      await recordRunSensitivity(own.dir, run, {
+        peopleProjection: [`home/person/${mintId("psn")}`],
+      }),
+    ).toEqual({ ok: true });
+
+    // No pass since: the index still lists both.
+    const after = await list();
+    expect(after.rows.map((row) => row.id)).toEqual(
+      before.rows.map((row) => row.id).filter((id) => !its.includes(id)),
+    );
+    expect(after["total"]).toBe((before["total"] as number) - its.length);
+    const count = (answer: Record<string, unknown>, store: string) =>
+      (answer["stores"] as Record<string, number>)[store] ?? 0;
+    for (const store of ["sessions", "focus"]) {
+      expect([store, count(after, store)]).toEqual([store, count(before, store) - 1]);
+    }
+    for (const id of its) {
+      const nothing = id.replace(PEOPLE, "sess_00000000000000bf");
+      for (const path of [
+        (item: string) => `${base}/items/${item}`,
+        (item: string) => `${base}/items/${item}/history`,
+        (item: string) => `${base}/items/${item}/why`,
+        (item: string) => `${base}/items/${item}/usage`,
+        (item: string) => `/api/v1/refs/${own.id}/knowledge/${item}`,
+      ]) {
+        const [held, none] = [
+          await home.call("GET", path(id)),
+          await home.call("GET", path(nothing)),
+        ];
+        expect([path(id), held.status]).toEqual([path(id), 404]);
+        expect(JSON.stringify(held.body)).toBe(JSON.stringify(none.body));
+      }
+    }
+    expect(await search()).toMatchObject({ items: [], total: 0 });
+    const summary = await get("knowledge.summary", base);
+    expect((summary.body["stores"] as Record<string, number>)["sessions"]).toBe(1);
+    // Its working memory can't be planned for either: a plan names its files.
+    const plan = await home.call("POST", `${base}/working/plan`, {
+      body: { scope: "focus", session: PEOPLE },
+    });
+    expect((plan.body["error"] as Record<string, unknown>)["reason"]).toBe("nothing_to_clear");
+  });
+
+  test("a fact learned in it goes by its own mark, and the other conversation stays", async () => {
+    const { rows } = await list();
+    expect(rows.map((row) => row.id)).toEqual(
+      expect.arrayContaining([
+        learned,
+        `sessions~-~-~${SESSION}`,
+        `focus~talks~s.${SESSION}~focus`,
+      ]),
+    );
+    expect((await home.call("GET", `${base}/items/${learned}`)).status).toBe(200);
+  });
+});
+
 describe("which runs used an item", () => {
   test("a run about a person is left out and said to be, never counted", async () => {
     const own = await home.harness("usage", {});

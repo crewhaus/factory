@@ -643,7 +643,6 @@ async function digestsOf(
 
 const KEY_FROM: Readonly<Record<string, string>> = {
   "harness-env": "The harness's .env",
-  "manager-env": "Home's environment",
   "spec-literal": "The spec",
 };
 
@@ -684,7 +683,7 @@ const status: V1Handler = async (ctx) => {
     ...(found.declared ? {} : { note: found.note }),
     identities: await Promise.all(
       identities.map(async (identity) => {
-        const { role, space, keySource } = identity;
+        const { role, space, keySource, note } = identity;
         const can = await probeOf(identity);
         const from = keySource === null ? undefined : KEY_FROM[keySource];
         return {
@@ -692,14 +691,7 @@ const status: V1Handler = async (ctx) => {
           ...(space !== undefined ? { space } : {}),
           ...(from !== undefined ? { source: from } : {}),
           reachable: can?.reachable === true,
-          ...(can === undefined
-            ? {
-                note:
-                  keySource === "spec-literal"
-                    ? "Its key is written in the spec. Move it to the harness's .env and name it there."
-                    : "Its key is not set in the harness's environment.",
-              }
-            : {}),
+          ...(note !== null ? { note } : {}),
           objects: capabilitiesOf(can),
         };
       }),

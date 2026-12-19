@@ -30,11 +30,13 @@ import {
   buildShard,
 } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
+import { knownHarnesses } from "../sweeps";
 import {
   KNOWLEDGE_INDEX_SWEEP,
   type KnowledgePassOptions,
   PASS_BUILDS,
   PROVIDERS_EVERY_MS,
+  THREDZ_NAMES_SWEEP,
   _resetKnowledgePassesForTest,
   indexedNow,
   knowledgePass,
@@ -107,6 +109,61 @@ const textOf = (id: string): string =>
     .map((file) => file.text)
     .join("\n")
     .toLowerCase();
+
+describe("a retired harness has no index", () => {
+  test("its folder is still there, and no pass builds one or leaves one", async () => {
+    const [kept, retired] = [harness(1), harness(2)];
+    await facts(retired.dir).remember("The office opens at nine", []);
+    expect((await pass([kept, retired])).built).toEqual([kept.id, retired.id]);
+    const registered = [kept.id];
+    expect(await pass([kept, retired], { registered })).toMatchObject({
+      built: [],
+      dropped: [retired.id],
+    });
+    for (let n = 0; n < 2; n += 1) {
+      expect(await pass([kept, retired], { registered })).toMatchObject({ built: [], dropped: [] });
+      expect(existsSync(shardDir(retired.id))).toBe(false);
+    }
+    expect(existsSync(shardDir(kept.id))).toBe(true);
+  });
+
+  test("a write to it builds none, removes one that is there, and its receipt says why", async () => {
+    const h = harness(1);
+    await pass([h]);
+    expect(existsSync(shardDir(h.id))).toBe(true);
+    const of = (retired: boolean) =>
+      indexedNow({
+        hangarRoot,
+        harness: h,
+        retired,
+        now: NOW,
+        warn: (message) => warned.push(message),
+      });
+    expect(await of(true)).toEqual({
+      kind: "index",
+      status: "skipped",
+      note: "A retired harness is not in Home's search.",
+    });
+    expect(existsSync(shardDir(h.id))).toBe(false);
+    expect(await of(false)).toMatchObject({ kind: "index", status: "done" });
+  });
+
+  test("the sweeps that read beside the index visit only the harnesses that keep one", () => {
+    const [kept, retired] = [harness(1), harness(2)];
+    const liveHarnesses = () => [kept, retired];
+    expect(knownHarnesses({ liveHarnesses, registeredHarnesses: () => [kept.id] })).toEqual([kept]);
+    expect(knownHarnesses({ liveHarnesses })).toEqual([kept, retired]);
+    const asked: unknown[] = [];
+    const home = {
+      hangarRoot,
+      liveHarnesses,
+      registeredHarnesses: () => [kept.id],
+      refreshThredzNames: async (live: unknown) => void asked.push(live),
+    };
+    THREDZ_NAMES_SWEEP.run({ home, now: NOW } as never);
+    expect(asked).toEqual([[kept]]);
+  });
+});
 
 describe("an index holds nothing of what is personal now", () => {
   test("a fact marked personal leaves no words in any index file after the next pass", async () => {
@@ -285,7 +342,14 @@ describe("which harnesses have an index", () => {
 
 describe("a write says whether search shows it", () => {
   const now = (h: { id: string; dir: string }, over: object = {}) =>
-    indexedNow({ hangarRoot, harness: h, now: NOW, warn: (m) => warned.push(m), ...over });
+    indexedNow({
+      hangarRoot,
+      harness: h,
+      retired: false,
+      now: NOW,
+      warn: (m) => warned.push(m),
+      ...over,
+    });
 
   test("done once the index holds the stores as they are", async () => {
     const h = harness(1);

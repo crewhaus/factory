@@ -770,6 +770,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     indexedNow({
       hangarRoot,
       harness: { id: entry.id, dir: entry.dir },
+      retired: registry.get(entry.id)?.archived !== undefined,
       now: now(),
       warn: onWarn,
       thredzOf: thredzNames.of,

@@ -15,15 +15,15 @@
  *   stored is refused.
  * - Every receipt ends with the `index` effect: whether search shows the change yet.
  */
-import { existsSync, realpathSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   ContinuityClearConflictError,
   type ContinuityStore,
   TRASH_PURGE_AFTER_MS,
   TrashError,
   createContinuityStore,
-  listTrash,
+  planRestore,
   restoreFromTrash,
 } from "@crewhaus/continuity-store";
 import type {
@@ -91,6 +91,7 @@ import {
   knowledgeAt,
   offersFor,
   readOptions,
+  shownTo,
 } from "./knowledge-shared";
 import { liveDirOf } from "./resolve";
 import { acceptedAnswer, replayedCommand, submitCommand } from "./submit";
@@ -135,6 +136,7 @@ export function indexEffectOf(
   return indexedNow({
     hangarRoot: ctx.deps.hangarRoot,
     harness: { id: at.entry.id, dir: at.dir },
+    retired: at.entry.archived !== undefined,
     now: ctx.deps.now(),
     warn: ctx.deps.onWarn,
     ...(ctx.deps.knowledgeThredz !== undefined ? { thredzOf: ctx.deps.knowledgeThredz } : {}),
@@ -153,7 +155,12 @@ export async function change(
   ctx: V1Context,
   at: KnowledgeAt,
   opts: {
-    readonly target: string;
+    /**
+     * What the receipt names. A fact's name is made with the harness's digest key
+     * ({@link factTarget}), so it is a function: asked once to look for a repeat, and again
+     * once the key is there.
+     */
+    readonly target: string | (() => Promise<string>);
     readonly ledger?: LedgerChoice;
     readonly onHarness?: string;
     readonly plan: () => Promise<PlannedChange>;
@@ -161,13 +168,19 @@ export async function change(
     readonly indexed?: false;
   },
 ): Promise<V1BodyAnswer> {
-  const { target, ledger = at.ledger, onHarness, plan, indexed } = opts;
-  const command = { target, ledger, ...(onHarness !== undefined ? { onHarness } : {}) };
-  const replay = await replayedCommand(ctx, command);
+  const { target: named, ledger = at.ledger, onHarness, plan, indexed } = opts;
+  const targetNow = async (): Promise<string> => (typeof named === "string" ? named : named());
+  const command = { ledger, ...(onHarness !== undefined ? { onHarness } : {}) };
+  const replay = await replayedCommand(ctx, { ...command, target: await targetNow() });
   if (replay !== undefined) return acceptedAnswer(replay, {}, at.scrubDir);
   const act = await plan();
+  // A harness's first command makes its key. It is made here, after every refusal and before
+  // the receipt is named, so a repeat of that command finds the name it was given.
+  if (typeof named !== "string") await ensureDigestKey(at.dir);
+  const target = await targetNow();
   const submitted = await submitCommand<Refused | Did>(ctx, {
     ...command,
+    target,
     effect: async (receipt) => {
       let did: Changed;
       try {
@@ -286,14 +299,14 @@ async function liveOnly<T>(place: FactPlace, act: () => Promise<T>): Promise<T> 
 const factStore = (ctx: V1Context, place: StoreAddress) =>
   createMemoryStore({ specName: place.specName, rootDir: place.rootDir, now: clock(ctx) });
 
-async function factTarget(ctx: V1Context, at: KnowledgeAt): Promise<string> {
-  return targetOf(at, await recordedFactId(readOptions(ctx, at), itemIdOf(ctx)));
-}
+/** A fact as a receipt names it: by its handle, which only the harness's digest key makes. */
+const factTarget = (ctx: V1Context, at: KnowledgeAt) => async (): Promise<string> =>
+  targetOf(at, await recordedFactId(readOptions(ctx, at), itemIdOf(ctx)));
 
 const correct: V1Handler = async (ctx) => {
   const at = knowledgeAt(ctx);
   return change(ctx, at, {
-    target: await factTarget(ctx, at),
+    target: factTarget(ctx, at),
     plan: async () => {
       const fact = await factOf(ctx, at, "correct");
       const { place } = fact;
@@ -325,7 +338,7 @@ const correct: V1Handler = async (ctx) => {
 const forget: V1Handler = async (ctx) => {
   const at = knowledgeAt(ctx);
   return change(ctx, at, {
-    target: await factTarget(ctx, at),
+    target: factTarget(ctx, at),
     plan: async () => {
       const fact = await factOf(ctx, at, "forget");
       const { place } = fact;
@@ -359,7 +372,7 @@ const mark: V1Handler = async (ctx) => {
     }
   }
   return change(ctx, at, {
-    target: await factTarget(ctx, at),
+    target: factTarget(ctx, at),
     plan: async () => {
       const { place, found } = await factOf(ctx, at, "mark");
       if (found.item.lifecycle === "archived") {
@@ -618,7 +631,7 @@ const retire: V1Handler = async (ctx) => {
 const keepEvidence: V1Handler = async (ctx) => {
   const at = knowledgeAt(ctx);
   return change(ctx, at, {
-    target: await factTarget(ctx, at),
+    target: factTarget(ctx, at),
     plan: async () => {
       const { item } = await itemAt(ctx, at);
       const session = item.ref.store === "sessions" ? item.ref.localId : item.origin.session;
@@ -660,14 +673,17 @@ function workingOf(ctx: V1Context, at: KnowledgeAt): ContinuityStore {
   if (spec !== undefined) place = places.find((each) => each.specName === spec);
   else if (places.length === 1) place = places[0];
   else place = places.find((each) => each.specName === live);
+  const nothing = () => conflict("nothing_to_clear", "There is no working memory here to clear.");
   if (place === undefined) {
     throw spec === undefined && places.length > 1
       ? invalid(
           "which_spec",
           `More than one spec has working memory here: ${places.map((each) => each.specName).join(", ")}. Say which.`,
         )
-      : conflict("nothing_to_clear", "There is no working memory here to clear.");
+      : nothing();
   }
+  // A plan's file is named after its title, so a conversation this caller may not read has none.
+  if (session !== undefined && !shownTo(ctx, at).session(session, true)) throw nothing();
   return createContinuityStore({
     specName: place.specName,
     rootDir: place.rootDir,
@@ -724,6 +740,12 @@ const workingClear: V1Handler = async (ctx) => {
           if (err instanceof ContinuityClearConflictError) {
             throw changedSinceListed(await planOf(ctx, store));
           }
+          if (err instanceof TrashError) {
+            throw conflict(
+              "no_trash",
+              "This harness's trash can't take anything, so nothing was moved.",
+            );
+          }
           throw err;
         }
       };
@@ -731,11 +753,37 @@ const workingClear: V1Handler = async (ctx) => {
   });
 };
 
-const occupied = (): V1Error =>
-  conflict(
-    "would_overwrite",
-    "Something was written in its place since then. Clear that first, then restore this.",
-  );
+/** What the trash answers for a snapshot it does not put back. */
+function notRestored({ reason }: TrashError): V1Error {
+  switch (reason) {
+    case "occupied":
+      return conflict(
+        "would_overwrite",
+        "Something was written in its place since then. Clear that first, then restore this.",
+      );
+    case "unsafe":
+      return conflict(
+        "not_restorable",
+        "This holds something besides working memory, or its place here is a link. Nothing was restored.",
+      );
+    case "unknown":
+      return new V1Error({
+        status: 404,
+        code: "not_found",
+        reason: "trash_unknown",
+        message: "The trash has nothing by that stamp. What is cleared stays there for 7 days.",
+      });
+  }
+}
+
+/** What the trash does, its refusals in this module's words. */
+async function fromTrash<T>(act: () => Promise<T>): Promise<T> {
+  try {
+    return await act();
+  } catch (err) {
+    throw err instanceof TrashError ? notRestored(err) : err;
+  }
+}
 
 const workingRestore: V1Handler = async (ctx) => {
   const at = knowledgeAt(ctx);
@@ -744,30 +792,17 @@ const workingRestore: V1Handler = async (ctx) => {
     target: at.target,
     plan: async () => {
       const root = resolveInside(at.dir, [".crewhaus"]);
-      const snapshot =
-        root === undefined ? undefined : (await listTrash(root)).find(({ ts }) => ts === stamp);
-      if (root === undefined || snapshot === undefined) {
-        throw new V1Error({
-          status: 404,
-          code: "not_found",
-          reason: "trash_unknown",
-          message: "The trash has nothing by that stamp. What is cleared stays there for 7 days.",
-        });
-      }
-      if (snapshot.files.some((file) => existsSync(join(root, file)))) throw occupied();
-      return async () => {
-        try {
+      if (root === undefined) throw notRestored(new TrashError("no trash here", "unknown"));
+      await fromTrash(() => planRestore(stamp, root));
+      return () =>
+        fromTrash(async () => {
           const { restored } = await restoreFromTrash(stamp, root);
           return {
             effects: [
               { kind: "working-memory", status: "done", note: `${restored.length} restored` },
             ],
           };
-        } catch (err) {
-          if (err instanceof TrashError) throw occupied();
-          throw err;
-        }
-      };
+        });
     },
   });
 };
@@ -902,6 +937,7 @@ const erase: V1Handler = async (ctx) => {
             await indexedNow({
               hangarRoot: ctx.deps.hangarRoot,
               harness: { id: hrn, dir },
+              retired: ctx.deps.registry.get(hrn)?.archived !== undefined,
               now: ctx.deps.now(),
               warn: ctx.deps.onWarn,
               ...(ctx.deps.knowledgeThredz !== undefined
@@ -938,26 +974,31 @@ const reindex: V1Handler = async (ctx) => {
     ledger: "workspace",
     onHarness: at.dir,
     indexed: false,
-    plan: async () => async () => {
-      const { failed } = await knowledgePass({
-        hangarRoot: ctx.deps.hangarRoot,
-        harnesses: [harness],
-        only: harness.id,
-        budget: 1,
-        force: true,
-        now: ctx.deps.now(),
-        warn: ctx.deps.onWarn,
-        ...(ctx.deps.knowledgeThredz !== undefined ? { thredzOf: ctx.deps.knowledgeThredz } : {}),
-      });
-      return {
-        failed: failed.length > 0,
-        effects: [
-          knowledgeIndexEffect({
-            hangarRoot: ctx.deps.hangarRoot,
-            hrn: harness.id,
-            harnessDir: harness.dir,
-          }),
-        ],
+    plan: async () => {
+      if (at.entry.archived !== undefined) {
+        throw conflict("retired", "This harness is retired, so it is not in Home's search.");
+      }
+      return async () => {
+        const { failed } = await knowledgePass({
+          hangarRoot: ctx.deps.hangarRoot,
+          harnesses: [harness],
+          only: harness.id,
+          budget: 1,
+          force: true,
+          now: ctx.deps.now(),
+          warn: ctx.deps.onWarn,
+          ...(ctx.deps.knowledgeThredz !== undefined ? { thredzOf: ctx.deps.knowledgeThredz } : {}),
+        });
+        return {
+          failed: failed.length > 0,
+          effects: [
+            knowledgeIndexEffect({
+              hangarRoot: ctx.deps.hangarRoot,
+              hrn: harness.id,
+              harnessDir: harness.dir,
+            }),
+          ],
+        };
       };
     },
   });
