@@ -241,6 +241,15 @@ describe("every served operation answers its row's shape", () => {
       "project.outcomes.list": { path: `/api/v1/harnesses/${a.id}/project/outcomes` },
       "project.reports.list": { path: `/api/v1/harnesses/${a.id}/project/reports` },
       "project.reports.get": { path: `/api/v1/harnesses/${a.id}/project/reports/2026-W48` },
+      "project.usage.get": { path: `/api/v1/harnesses/${a.id}/project/usage` },
+      "project.usage.connect": {
+        path: `/api/v1/harnesses/${a.id}/project/usage`,
+        body: { path: "/nowhere/usage.jsonl" },
+      },
+      "project.usage.disconnect": {
+        path: `/api/v1/harnesses/${a.id}/project/usage`,
+        body: {},
+      },
       "deployments.list": { path: `/api/v1/harnesses/${a.id}/deployments` },
       "deployments.get": { path: `/api/v1/harnesses/${a.id}/deployments/${dep}` },
       "deployments.activate": {
