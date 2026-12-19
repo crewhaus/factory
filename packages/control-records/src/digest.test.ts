@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { isStoredActor } from "@crewhaus/control-contract";
 import {
   LOCAL_ACTOR_LABEL,
+  PERSONAL_ITEM_LABEL,
   RUN_SUBJECT_LABEL,
   ensureDigestKey,
   keyedDigest,
+  personalItemDigest,
   readDigestKey,
   rotateDigestKey,
   storedLocalActor,
@@ -211,6 +213,18 @@ describe("a key file named by the caller", () => {
     expect(ensured.state).toBe("unreadable");
     expect(existsSync(join(root, "..", "outside.key"))).toBe(false);
   });
+});
+
+test("a personal item's handle is pinned: its label, and its 16 hex under a fixed key", async () => {
+  expect(PERSONAL_ITEM_LABEL).toBe("personal-item");
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new Uint8Array(32).fill(1),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  expect(await personalItemDigest(key, "mem_0123456789abcdef")).toBe("ae12f8dbfd42b569");
 });
 
 describe("storedLocalActor", () => {

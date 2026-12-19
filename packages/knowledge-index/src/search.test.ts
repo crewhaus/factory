@@ -1,20 +1,25 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { symlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
   HRN,
   NOW,
   OTHER_SESS,
+  SESS,
   marker,
   memories,
   now,
   removeTempDirs,
   seedHarness,
   seedTenant,
+  session,
   tempDir,
   wiki,
   write,
   writeJson,
 } from "./__test__/fixtures";
+import { sessionEvidence } from "./adapters/types";
+import { HarnessRead } from "./context";
 import { _resetSearchProvidersForTest, registerSearchProvider, searchProviders } from "./providers";
 import { STILL_BUILDING, type SearchOptions, search } from "./search";
 import { _setShardTapForTest, buildShard } from "./shard";
@@ -501,6 +506,41 @@ describe("ranked by the caller's own rule", () => {
     expect(answer.items.length).toBeGreaterThan(0);
   });
 });
+
+test.skipIf(process.platform === "win32")(
+  "a sessions folder that belongs to a harness nested in this one names no conversation",
+  async () => {
+    const dir = tempDir();
+    const inner = join(dir, "inner");
+    write(dir, "crewhaus.yaml", "name: outer\ntarget: cli\n");
+    write(inner, "crewhaus.yaml", "name: inner\ntarget: cli\n");
+    session(inner, SESS);
+    const find = async (at: string) => {
+      const answer = await search({
+        q: "type:session",
+        harnesses: [{ hrn: HRN, dir: at, name: "desk" }],
+        canRead: all,
+        canReadContent: all,
+        now,
+        foldMissing: true,
+      });
+      return answer.items.map((hit) => hit.ref);
+    };
+    const read = () => new HarnessRead({ harnessDir: dir, hrn: HRN, now });
+    expect(sessionEvidence(read(), ".crewhaus", SESS).status).toBe("evicted");
+    write(dir, ".crewhaus/keep", "");
+    symlinkSync(join(inner, ".crewhaus", "sessions"), join(dir, ".crewhaus", "sessions"));
+    expect(await find(inner)).toEqual([`${HRN}/session/${SESS}`]);
+    expect(await find(dir)).toEqual([]);
+    const here = read();
+    expect(here.sessionsRel()).toBeUndefined();
+    expect(here.notes().map((note) => [note.code, note.store])).toContainEqual([
+      "outside-harness",
+      "sessions",
+    ]);
+    expect(sessionEvidence(here, ".crewhaus", SESS).status).toBe("evicted");
+  },
+);
 
 describe("search providers", () => {
   test("an area adds its own kind, and one that fails empties no other answer", async () => {

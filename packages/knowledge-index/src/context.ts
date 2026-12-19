@@ -13,7 +13,7 @@ import {
   touchedUndetermined,
 } from "@crewhaus/control-records";
 import { harnessSpecName } from "@crewhaus/harness-lifecycle/knowledge-sync";
-import { DEFAULT_TTL_DAYS } from "@crewhaus/session-store";
+import { DEFAULT_TTL_DAYS, containedSessionRoot } from "@crewhaus/session-store";
 import { openForReadSync, resolveContained } from "@crewhaus/tool-safety/fs";
 
 /** Which conversations used a person's profile: asked one id at a time. */
@@ -77,6 +77,9 @@ export type HarnessReadOptions = {
 
 /** The id a harness that was never registered is read under; it is never written. */
 export const UNREGISTERED_HRN = "hrn_0000000000000000";
+
+/** Where a harness keeps its sessions. */
+export const SESSIONS_REL = ".crewhaus/sessions";
 
 /** Files past this are left out with a note rather than buffered. */
 const READ_MAX_BYTES = 64 * 1024 * 1024;
@@ -153,6 +156,28 @@ export class HarnessRead {
       }
     }
     return this.touched;
+  }
+
+  private sessions: { readonly rel: string | undefined } | undefined;
+
+  /**
+   * The harness's own sessions folder, or `undefined`, with a note, when the folder there
+   * belongs to something else once every link is followed: outside the harness, or inside
+   * another harness nested in it.
+   */
+  sessionsRel(): string | undefined {
+    if (this.sessions === undefined) {
+      const own = containedSessionRoot(this.dir, {}) !== undefined;
+      if (!own) {
+        this.note(
+          "outside-harness",
+          "sessions",
+          "The sessions folder here does not belong to this harness.",
+        );
+      }
+      this.sessions = { rel: own ? SESSIONS_REL : undefined };
+    }
+    return this.sessions.rel;
   }
 
   private handleKey: Promise<CryptoKey | undefined> | undefined;

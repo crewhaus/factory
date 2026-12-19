@@ -16,7 +16,7 @@ import {
   viewContext,
 } from "@crewhaus/tool-work/work-items";
 import type { HarnessRead } from "./context";
-import { relOf } from "./context";
+import { SESSIONS_REL, relOf } from "./context";
 import { masked, previewOf, tagsOf, titleOf } from "./text";
 
 /** One thing a provider found, before it is masked. */
@@ -124,16 +124,15 @@ const harnesses: SearchProvider = {
   },
 };
 
-const SESSIONS_REL = relOf(".crewhaus", "sessions");
-
 /** Session names by a raw listing: the session store's own `list()` evicts, and a read never does. */
 const sessions: SearchProvider = {
   kind: "session",
   // A session's metadata is replaced by a rename into the directory, so its time says it all.
   marks: (read) => marksOf(read, [SESSIONS_REL, controlPaths(read.dir).peopleTouchedFile]),
   async list(read) {
-    const dir = SESSIONS_REL;
+    const dir = read.sessionsRel();
     const out: SearchRow[] = [];
+    if (dir === undefined) return out;
     for (const name of read.names(dir, "files", "sessions")) {
       const id = name.endsWith(".json") ? name.slice(0, -".json".length) : "";
       // A conversation that used a person's profile is named nowhere.

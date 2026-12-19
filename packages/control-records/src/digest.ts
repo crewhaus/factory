@@ -179,7 +179,11 @@ export const LOCAL_ACTOR_LABEL = "local-actor";
  */
 export const PERSONAL_ITEM_LABEL = "personal-item";
 
-/** 16 hex that stand for one item of a store, under the harness's digest key. */
+/**
+ * 16 hex that stand for one item of a store, under the harness's digest key.
+ *
+ * First consumers: the knowledge index, and the knowledge commands' reconcilers.
+ */
 export async function personalItemDigest(key: CryptoKey, localId: string): Promise<string> {
   return (await keyedDigest(key, PERSONAL_ITEM_LABEL, [localId])).slice(0, 16);
 }

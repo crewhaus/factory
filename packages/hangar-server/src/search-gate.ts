@@ -18,7 +18,7 @@ import {
   type PeopleTouchedRead,
   peopleTouchedIn,
   peopleWithheld,
-  resolveSessionRoot,
+  reachableSessionRoot,
 } from "./sessions";
 import { peopleReleased } from "./v1/decisions";
 
@@ -56,7 +56,13 @@ class HarnessGate {
   /** `evicted`: what stands for a conversation whose transcript may be gone (its summary). */
   session(id: string, evicted: boolean): boolean {
     const { dir } = this.harness;
-    this.touched ??= peopleTouchedIn(dir, resolveSessionRoot(dir).root);
+    if (this.touched === undefined) {
+      const at = reachableSessionRoot(dir);
+      // With no sessions folder of its own, whom a conversation is about can't be told.
+      this.touched = at.reachable
+        ? peopleTouchedIn(dir, at.root)
+        : { touched: new Set(), undetermined: true };
+    }
     if (peopleWithheld(this.touched, id)) return false;
     if (evicted && this.runs.mayMissRuns) return false;
     return this.runs.runsOfSession(id).every((run) => this.runs.shown(run));

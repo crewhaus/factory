@@ -23,7 +23,7 @@ import {
   listTrash,
   parseTrashTimestamp,
 } from "@crewhaus/continuity-store";
-import { type CommandReceipt, parseRef } from "@crewhaus/control-contract";
+import { type CommandReceipt, SESSION_ID_PATTERN, parseRef } from "@crewhaus/control-contract";
 import { type KnowledgeIdParts, parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import {
   controlPaths,
@@ -348,7 +348,7 @@ function filesOf(trash: string, { ts, files }: TrashSnapshot): readonly ClearPla
   });
 }
 
-const STATE_FILE_RE = /^state\/([^/]+)\/(?:sessions\/(sess_[0-9a-f]{16})\/)?/;
+const STATE_FILE_RE = new RegExp(`^state/([^/]+)/(?:sessions/(${SESSION_ID_PATTERN})/)?`);
 
 const cleared: Reconciler = async (receipt, ctx) => {
   const { harnessDir } = ctx;

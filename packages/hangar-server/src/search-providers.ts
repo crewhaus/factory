@@ -111,7 +111,9 @@ export function runCounts(
 /** A conversation's name, when its record gives it one. */
 function sessionNameOf(read: HarnessRead, names: Map<string, string | undefined>, id: string) {
   if (!names.has(id)) {
-    names.set(id, text(read.json(`.crewhaus/sessions/${id}.json`, "sessions")?.["name"]));
+    const dir = read.sessionsRel();
+    const record = dir === undefined ? undefined : read.json(`${dir}/${id}.json`, "sessions");
+    names.set(id, text(record?.["name"]));
   }
   return names.get(id);
 }

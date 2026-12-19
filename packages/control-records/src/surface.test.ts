@@ -219,6 +219,8 @@ describe("what the package exports", () => {
         "listClaims",
         "logComplete",
         "LOCAL_ACTOR_LABEL",
+        "PERSONAL_ITEM_LABEL",
+        "personalItemDigest",
         "PROPOSAL_TTL_MS",
         "RUN_SUBJECT_LABEL",
         "SEGMENT_UNREADABLE",
