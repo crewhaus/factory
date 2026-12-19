@@ -15,6 +15,7 @@ import { getSession, recoverSession } from "./api.js";
 import { reportReach } from "./ui/connectivity.js";
 
 const PROTOCOL = "crewhaus.hangar.v1";
+const FILE_NAME_HEADER = "CrewHaus-File-Name";
 const KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 let table = null;
@@ -164,6 +165,11 @@ async function attempt(id, opts, fetchImpl) {
   const query = new URLSearchParams(opts.query ?? {}).toString();
   const extra = {};
   if (opts.body !== undefined) extra["content-type"] = "application/json";
+  // A file goes as its own bytes, with its name in a header: never as JSON.
+  if (opts.file !== undefined) {
+    extra["content-type"] = "application/octet-stream";
+    extra[FILE_NAME_HEADER] = encodeURIComponent(opts.file.name);
+  }
   if (opts.idempotencyKey !== undefined) extra["Idempotency-Key"] = opts.idempotencyKey;
   let res;
   try {
@@ -171,6 +177,7 @@ async function attempt(id, opts, fetchImpl) {
       method: operation.method,
       headers: headersFor(extra),
       ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+      ...(opts.file !== undefined ? { body: opts.file } : {}),
     });
   } catch {
     reportReach(false);

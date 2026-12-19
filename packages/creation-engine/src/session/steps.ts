@@ -222,11 +222,19 @@ export function editAgreement(
     throw new SessionError("invalid", "That row is not one you set here.");
   }
   return underLease(root, crs, { what: "saving the agreement" }, () => {
+    // What the edit does not name keeps its value; a row set to `null` is unset.
+    const kept = readAgreement(root, crs).value;
+    const rows = { ...kept.rows, ...draft.rows };
+    const merged: AgreementDraft = {
+      ...kept,
+      ...draft,
+      ...(Object.keys(rows).length > 0 ? { rows } : {}),
+    };
     const wrote = writeDraft(
       root,
       crs,
       "agreement",
-      draft,
+      merged,
       opts.expectedRev !== undefined ? { expectedRev: opts.expectedRev } : {},
     );
     finishStep(root, crs, "agreement", opts);

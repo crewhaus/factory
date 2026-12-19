@@ -187,7 +187,7 @@ describe("ROUTE_TEMPLATES", () => {
     const fleetTemplates = ROUTE_TEMPLATES.filter((t) => !t.startsWith("#/h/"));
     const harnessTemplates = ROUTE_TEMPLATES.filter((t) => t.startsWith("#/h/"));
     // The device sign-in page is a fleet address of its own; Spend, Hosts and Access follow.
-    expect(fleetTemplates.length).toBe(22);
+    expect(fleetTemplates.length).toBe(23);
     // Setup › Delegations is the twenty-eighth; Work › Work items and an item's page
     // follow, then Setup › Access, then Setup › Authority, then Quality's Criteria,
     // Graders and Proof evidence. One run's proof evidence is reached from the Proof

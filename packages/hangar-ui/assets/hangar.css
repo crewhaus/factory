@@ -3276,3 +3276,61 @@ dialog.inspector-full .modal-title {
 .recovery-status:empty {
   display: none;
 }
+
+/* New harness (#/harnesses/new) */
+.create-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin: 0 0 12px;
+  padding-left: 20px;
+}
+.create-steps[hidden] {
+  display: none;
+}
+.create-steps [aria-current="step"] {
+  font-weight: 600;
+}
+.create-page {
+  max-width: 48rem;
+}
+.create-page > * + * {
+  margin-top: 14px;
+}
+.create-page .field > * {
+  max-width: 100%;
+}
+.create-page code,
+.create-page blockquote {
+  overflow-wrap: anywhere;
+}
+.create-page blockquote {
+  margin: 4px 0 4px 12px;
+  color: var(--ink-2);
+}
+.create-choices,
+.create-sources {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.create-choices {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+}
+.create-sources li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.create-add {
+  display: grid;
+  gap: 12px;
+}
+.create-foot {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+}

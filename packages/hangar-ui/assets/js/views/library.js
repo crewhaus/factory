@@ -25,7 +25,7 @@ import {
   withTip,
 } from "../dom.js";
 import { actionBar } from "../inspect/actions.js";
-import { hrefGlobal, hrefHarness } from "../router.js";
+import { hrefFleet, hrefGlobal, hrefHarness } from "../router.js";
 import { shapeAccentVars, shapeLabel } from "../shapes.js";
 import { procStatePill } from "../supervision.js";
 import { libraryChip } from "../ui/badges.js";
@@ -306,7 +306,7 @@ function draw(root, rows, groups, opts = {}) {
   if (rows.length === 0) {
     main.appendChild(
       emptyState(
-        "No harnesses registered yet. Add one, or scan a folder above.",
+        "No harnesses registered yet. Make a new one, add one, or scan a folder above.",
         "crewhaus harness add <dir>",
       ),
     );
@@ -553,6 +553,7 @@ function renderToolbar(reload) {
   );
   const bar = el("div", { class: "toolbar" }, [
     search,
+    el("a", { class: "btn", href: hrefFleet("harnesses", "new"), text: "New harness" }),
     addBtn,
     findBtn,
     rootBtn,

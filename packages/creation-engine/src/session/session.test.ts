@@ -23,7 +23,14 @@ import { generateHarness } from "../generation";
 import { recordInitSession } from "./init";
 import { runCreationJob } from "./jobs";
 import { cleanup, cleanupPlan, pathReconcilers, registryReconciler, resume } from "./resume";
-import { addToTray, answerQuestion, editAgreement, editIntent, uploadToTray } from "./steps";
+import {
+  addToTray,
+  answerQuestion,
+  editAgreement,
+  editIntent,
+  readAgreement,
+  uploadToTray,
+} from "./steps";
 import {
   SessionError,
   type SessionFs,
@@ -379,6 +386,24 @@ describe("after the harness is generated, or the session is cancelled", () => {
       expect(readFileSync(join(root, head.crs, "session.json"), "utf8")).toBe(before);
       expect(readSources(root, head.crs)).toEqual([]);
     }
+  });
+});
+
+describe("the agreement", () => {
+  test("an edit keeps what it does not name, and a row set to nothing is unset", () => {
+    const root = home("agreement-merge");
+    const { crs } = open(root);
+    editAgreement(root, crs, { preset: "observe", rows: { budget: 35 } });
+    editAgreement(root, crs, { checks: [["bun", "test"]] });
+    editAgreement(root, crs, { rows: { schedule: null } });
+    expect(readAgreement(root, crs)).toMatchObject({
+      rev: 3,
+      value: {
+        preset: "observe",
+        checks: [["bun", "test"]],
+        rows: { budget: 35, schedule: null },
+      },
+    });
   });
 });
 
