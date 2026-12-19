@@ -257,9 +257,9 @@ describe("a `tests` part's own script", () => {
     writeFileSync(path, `#!/bin/bash\n${part}\n`);
     chmodSync(path, 0o755);
     const done = Bun.spawnSync(
-      ["bash", "-e", "-c", (step?.run ?? "").replace("${{ matrix.run }}", path)],
+      ["bash", "-e", "-c", (step?.run ?? "").replace("${{ matrix.run }}", `"${path}"`)],
       {
-        env: { PATH: process.env["PATH"] ?? "", RUNNER_TEMP: dir },
+        env: { PATH: process.env["PATH"] ?? "", RUNNER_TEMP: dir, GITHUB_ACTIONS: "true" },
         stdout: "pipe",
         stderr: "pipe",
       },
@@ -283,12 +283,18 @@ describe("a `tests` part's own script", () => {
     expect(end).toContain("::group::@x/a — last 80 lines");
   });
 
-  test("a file that threw while loading is named too", () => {
+  test("a file that did not load is named too, the way bun prints it on GitHub", () => {
+    // The error names the module at fault, never the test file, so the name has to come from bun's own line.
+    writeFileSync(join(dir, "broken.test.ts"), 'import { gone } from "node:path";\ngone();\n');
     const { code, out } = run(
-      "echo '# Unhandled error between tests'; echo 'error: no such export'; seq 200; exit 1",
+      `cd "${dir}"; "${process.execPath}" test broken.test.ts; code=$?; seq 200; exit $code`,
     );
     expect(code).toBe(1);
-    expect(out.slice(out.indexOf("::group::What failed"))).toContain("error: no such export");
+    const end = out.slice(out.indexOf("::group::What failed")).split("\n");
+    expect(end).toContain("broken.test.ts:");
+    expect(end.join("\n")).toContain("'gone'");
+    // A reprinted command would act again: a group inside this one, and the annotation twice.
+    expect(end.filter((line) => line.startsWith("::error"))).toEqual([]);
   });
 
   test("a part stopped by a signal is red", () => {

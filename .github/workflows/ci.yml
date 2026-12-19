@@ -183,7 +183,9 @@ jobs:
           fi
           echo "::group::What failed"
           grep -F "(fail)" "$log" || echo "(no test reported a failure)"
-          grep -F -A 12 "Unhandled error between tests" "$log" || true
+          # bun names the file two lines above the error, as the title of a log group.
+          grep -F -B 2 -A 12 "Unhandled error between tests" "$log" \
+            | sed -e '/^::e/d' -e 's/^::group:://' || true
           echo "::endgroup::"
           for pkg in $(grep -oE "^[^ ]+ test: Exited with code [1-9]" "$log" | awk '{print $1}' | sort -u); do
             echo "::group::${pkg} — last 80 lines"
