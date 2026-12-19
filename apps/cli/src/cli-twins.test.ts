@@ -377,6 +377,12 @@ describe("the server's twins, by import", () => {
       repoSlug: "acme/widgets",
       week: "2026-W48",
     };
+    const KNOWN = {
+      item: "facts~support~-~mem_0123456789abcdef",
+      fact: "mem_0123456789abcdef",
+      lesson: "l0123456789abcdef",
+      stamp: "2026-11-07T10-20-30",
+    };
     const SAMPLES = [
       {
         hrn: "hrn_0123456789abcdef",
@@ -402,6 +408,7 @@ describe("the server's twins, by import", () => {
         graphDecision: "approve",
         ...WORK,
         ...PROJECT,
+        ...KNOWN,
         declineReason: "not-now",
         correctionScope: "item",
         usd: "50",
@@ -435,6 +442,7 @@ describe("the server's twins, by import", () => {
         graphDecision: "reject",
         ...WORK,
         ...PROJECT,
+        ...KNOWN,
         scope: "propose",
         declineReason: "needs-evidence",
         correctionScope: "all",

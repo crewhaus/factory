@@ -20,7 +20,7 @@ import { INSPECTION_SCHEMAS } from "./inspection.js";
 
 import { INTEGRATIONS_SCHEMAS } from "./integrations.js";
 
-// import { KNOWLEDGE_SCHEMAS } from "./knowledge.js";
+import { KNOWLEDGE_SCHEMAS } from "./knowledge.js";
 
 import { PEOPLE_SCHEMAS } from "./people.js";
 
@@ -47,7 +47,7 @@ export const AREA_SCHEMAS: readonly Readonly<Record<string, z.ZodTypeAny>>[] = [
 
   INTEGRATIONS_SCHEMAS,
 
-  // KNOWLEDGE_SCHEMAS,
+  KNOWLEDGE_SCHEMAS,
 
   PEOPLE_SCHEMAS,
 
