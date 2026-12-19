@@ -175,7 +175,8 @@ export type WorkStatus = (typeof WORK_STATUSES)[number];
  * The closed key set of a work log line. A line holds ids, keyed digests, states, codes
  * from closed lists, numbers and times: never a title, a goal, a URL or issue text. A key
  * is added here on purpose, and its test changes with it. `claim` and `repaired` are
- * written by the ledger's exactly-once append and its repair.
+ * written by the ledger's exactly-once append and its repair. `evidence` is a place in the
+ * assessment's evidence list: the one entry an owner's accept rule checked.
  */
 export const WORK_LOG_KEYS = deepFreeze([
   "v",
@@ -203,6 +204,7 @@ export const WORK_LOG_KEYS = deepFreeze([
   "delivered",
   "claim",
   "repaired",
+  "evidence",
 ] as const);
 
 export type WorkLogKey = (typeof WORK_LOG_KEYS)[number];
@@ -324,13 +326,34 @@ export type WorkHistoryView = {
   readonly outcome?: WorkCloseOutcome;
   readonly reasonCode?: string;
   readonly scope?: CorrectionScope;
+  /** The rule of the owner's that decided it, when one did. */
+  readonly rule?: string;
+};
+
+/**
+ * One piece of evidence as a reader sees it. `found` is there only when the owner's accept
+ * rule looked for this entry's quote in the message its `ref` names, and it was there.
+ */
+export type WorkEvidenceView = WorkEvidence & { readonly found?: true };
+
+export type WorkAssessmentView = Omit<WorkAssessment, "evidence"> & {
+  readonly evidence: readonly WorkEvidenceView[];
+};
+
+/**
+ * Whether a person was asked why a pull request was declined: `ask` while nobody answered,
+ * then the reason, or that they skipped it.
+ */
+export type WorkDeclineReasonView = {
+  readonly state: "ask" | "answered" | "skipped";
+  readonly reason?: DeclineReason;
 };
 
 /** An item's content, for a caller who may read it. */
 export type WorkContentView = {
   readonly goal?: string;
   readonly acceptance?: readonly string[];
-  readonly assessment?: WorkAssessment;
+  readonly assessment?: WorkAssessmentView;
   readonly notes?: readonly WorkNoteView[];
   readonly source?: { readonly kind: WorkSourceKind; readonly ref?: string; readonly url?: string };
   readonly delivered?: readonly { readonly kind: WorkDeliveryKind; readonly ref: string }[];
@@ -342,6 +365,8 @@ export type WorkItemDetail = {
   readonly content?: WorkContentView;
   readonly hidden?: readonly "content"[];
   readonly history: readonly WorkHistoryView[];
+  /** `null` unless the item closed because its pull request was closed without merging. */
+  readonly declineReason: WorkDeclineReasonView | null;
   readonly truncated?: { readonly reason: string; readonly verb?: string };
 };
 
@@ -465,6 +490,12 @@ export type WorkDeclineRequest = {
   readonly supersededBy?: string;
 };
 
+/** Why a declined pull request was declined, as a person says it, or that they skip the question. */
+export type WorkDeclineReasonRequest = {
+  readonly reason: DeclineReason | "skipped";
+  readonly note?: string;
+};
+
 /** A ranking correction: move this item ahead of `below`, as far as `scope` reaches. */
 export type WorkRankRequest = {
   readonly below: string;
@@ -495,6 +526,9 @@ const TWINS = {
   accept: { argv: ["work", "accept", "{wi}", "--expect", "{wiRev}", "--harness", "{hrn}"] },
   decline: {
     argv: ["work", "decline", "{wi}", "--reason", "{declineReason}", "--harness", "{hrn}"],
+  },
+  declineReason: {
+    argv: ["work", "decline-reason", "{wi}", "--reason", "{declineReason}", "--harness", "{hrn}"],
   },
   cancel: { argv: ["work", "cancel", "{wi}", "--harness", "{hrn}"] },
   reopen: { argv: ["work", "reopen", "{wi}", "--expect", "{wiRev}", "--harness", "{hrn}"] },
@@ -631,6 +665,19 @@ export const WORK_OPERATIONS = [
   },
   {
     ...HARNESS_COMMAND,
+    id: "work.declineReason",
+    method: "POST",
+    path: `${ITEM}/decline-reason`,
+    permission: "h.run.submit",
+    request: "workDeclineReasonRequest",
+    response: "workAnswer",
+    cliTwin: TWINS.declineReason,
+    qualifiers: ["human-only"],
+    modelBound: { note: WRITTEN },
+    ref: WORK_REF,
+  },
+  {
+    ...HARNESS_COMMAND,
     id: "work.reopen",
     method: "POST",
     path: `${ITEM}/reopen`,
@@ -711,6 +758,7 @@ export const WORK_COMMAND_KINDS = [
   kind("work.update", "h.run.submit", false, TWINS.edit),
   kind("work.accept", "h.run.submit", true, TWINS.accept),
   kind("work.decline", "h.run.submit", true, TWINS.decline),
+  kind("work.declineReason", "h.run.submit", true, TWINS.declineReason),
   kind("work.reopen", "h.run.submit", true, TWINS.reopen),
   kind("work.cancel", "h.control", true, TWINS.cancel),
   kind("work.rank", "h.run.submit", true, TWINS.rank),

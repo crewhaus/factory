@@ -24,6 +24,7 @@ const BINDING = {
   base: "main",
   boundAt: AT,
   syncedAt: AT,
+  lastOkAt: AT,
   headSha: "a".repeat(40),
   sync: "ok",
 } as const;
@@ -37,6 +38,15 @@ const SOURCE = {
   suspicious: 0,
   title: "README.md",
   ref: "README.md",
+  sameAs: null,
+} as const;
+const USAGE = { present: false, note: "Usage unknown: no usage data is connected" } as const;
+const REF = { scope: "harness", kind: "source", id: SOURCE.id, label: "Source" } as const;
+const SECTION = {
+  id: "changed",
+  heading: "What changed",
+  by: "records",
+  lines: [{ text: "New file: README.md", refs: [REF] }],
 } as const;
 const CHUNK = { span: [0, 12], text: "Widgets docs", verdict: "clean" } as const;
 
@@ -55,6 +65,8 @@ export const EXAMPLES = {
     items: [SOURCE],
     snapshotAt: CURSOR,
     bindings: [BINDING],
+    usage: USAGE,
+    readAt: AT,
     present: true,
     note: null,
     verb: null,
@@ -83,8 +95,29 @@ export const EXAMPLES = {
     note: null,
     verb: null,
     text: "# Week 2026-W48",
-    usage: { present: false, note: "Usage unknown: no usage data is connected" },
+    sections: [SECTION],
+    usage: USAGE,
   },
+  projectReportRef: REF,
+  projectReportSection: SECTION,
+  projectUsageAnswer: {
+    harness: HRN,
+    present: true,
+    note: "Observed: 12 events, newest 2026-11-27",
+    verb: null,
+    format: "csv",
+    boundAt: AT,
+    path: "/srv/exports/usage.csv",
+    read: {
+      at: AT,
+      okAt: AT,
+      state: "ok",
+      events: 12,
+      newest: "2026-11-27",
+      omitted: [{ reason: "private-field", name: "visitor", count: 12 }],
+    },
+  },
+  projectUsageConnectRequest: { path: "/srv/exports/usage.csv" },
   projectCommandAnswer: { receipt: RECEIPT, connection: CONNECTION.id },
   specSchemaView: {
     harness: "hrn_0123456789abcdef",

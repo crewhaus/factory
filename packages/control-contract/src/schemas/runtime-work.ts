@@ -128,6 +128,17 @@ export const workDeclineRequest = z
   })
   .strict();
 
+export const workDeclineReasonRequest = z
+  .object({
+    reason: z.union([oneOf(DECLINE_REASONS), z.literal("skipped")]),
+    note: note.optional(),
+  })
+  .strict()
+  .refine((body) => body.reason !== "skipped" || body.note === undefined, {
+    message: "A skipped question takes no note.",
+    path: ["note"],
+  });
+
 export const workRankRequest = z
   .object({ below: workItemId, scope: oneOf(CORRECTION_SCOPES) })
   .strict();
@@ -189,7 +200,11 @@ const contentView = z
   .object({
     goal: z.string().optional(),
     acceptance: z.array(z.string()).optional(),
-    assessment: workAssessment.optional(),
+    assessment: workAssessment
+      .extend({
+        evidence: z.array(workEvidence.extend({ found: z.literal(true).optional() })).max(50),
+      })
+      .optional(),
     notes: z
       .array(
         z
@@ -222,6 +237,14 @@ const historyLine = z
     outcome: oneOf(WORK_CLOSE_OUTCOMES).optional(),
     reasonCode: z.string().optional(),
     scope: oneOf(CORRECTION_SCOPES).optional(),
+    rule: z.string().optional(),
+  })
+  .passthrough();
+
+const declineReasonView = z
+  .object({
+    state: z.enum(["ask", "answered", "skipped"]),
+    reason: oneOf(DECLINE_REASONS).optional(),
   })
   .passthrough();
 
@@ -231,6 +254,7 @@ export const workItemDetail = z
     content: contentView.optional(),
     hidden: z.array(z.literal("content")).optional(),
     history: z.array(historyLine),
+    declineReason: declineReasonView.nullable(),
     truncated: listTruncated.optional(),
   })
   .passthrough();
@@ -304,6 +328,7 @@ export const WORK_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   workAssessment,
   workCreateRequest,
   workCreateSpec,
+  workDeclineReasonRequest,
   workDeclineRequest,
   workEvidence,
   workFeed,

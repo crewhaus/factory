@@ -23,6 +23,10 @@ export type CreationSchemaTypeChecks = [
   Expect<Same<z.infer<typeof S.projectSourceAnswer>, T.ProjectSourceAnswer>>,
   Expect<Same<z.infer<typeof S.projectOutcomesAnswer>, T.ProjectOutcomesAnswer>>,
   Expect<Same<z.infer<typeof S.projectReportsAnswer>, T.ProjectReportsAnswer>>,
+  Expect<Same<z.infer<typeof S.projectReportRef>, T.ProjectReportRef>>,
+  Expect<Same<z.infer<typeof S.projectReportSection>, T.ProjectReportSection>>,
   Expect<Same<z.infer<typeof S.projectReportAnswer>, T.ProjectReportAnswer>>,
+  Expect<Same<z.infer<typeof S.projectUsageAnswer>, T.ProjectUsageAnswer>>,
+  Expect<Same<z.infer<typeof S.projectUsageConnectRequest>, T.ProjectUsageConnectRequest>>,
   Expect<Same<z.infer<typeof S.projectCommandAnswer>, T.ProjectCommandAnswer>>,
 ];

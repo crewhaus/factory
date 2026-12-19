@@ -114,12 +114,13 @@ export const CLI_VERBS = deepFreeze({
     "publish",
     "merge",
     "revert",
+    "decline-reason",
   ],
   workspace: ["list", "show"],
   budget: ["show", "history", "extend"],
   hangar: ["status"],
   repo: ["list", "show", "add", "remove", "bind", "unbind", "sync"],
-  project: ["discover", "sources", "exclude", "outcomes", "reports", "report"],
+  project: ["discover", "sources", "exclude", "outcomes", "reports", "report", "usage"],
 } as const);
 
 /**

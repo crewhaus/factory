@@ -1280,6 +1280,9 @@ describe("the creation area's rows", () => {
       "project.outcomes.list",
       "project.reports.list",
       "project.reports.get",
+      "project.usage.get",
+      "project.usage.connect",
+      "project.usage.disconnect",
     ]);
     // Not one of the core's own rows: the core's pins do not move.
     expect(CORE.some((o) => o.id === "specs.schema")).toBe(false);
