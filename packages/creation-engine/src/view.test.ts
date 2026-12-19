@@ -3,10 +3,11 @@
  * source, a made file or a cost is never shown as something it is not.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { addToTray, answerQuestion } from "./session/steps";
+import { runCreationJob } from "./session/jobs";
+import { addToTray, answerQuestion, editAgreement } from "./session/steps";
 import {
   type OpenOptions,
   type SessionHead,
@@ -135,6 +136,85 @@ describe("what a session shows", () => {
     // It can be put right: the answer that repairs it is saved.
     answerQuestion(root, crs, "budget", { text: "$20" });
     expect(read().problem).toBeNull();
+  });
+
+  test("the checks shown are the ones that count now, and every other known one is a suggestion", async () => {
+    const folder = realpathSync(mkdtempSync(join(tmpdir(), "creation-view-project-")));
+    ROOTS.push(folder);
+    writeFileSync(
+      join(folder, "package.json"),
+      JSON.stringify({ name: "widgets", scripts: { test: "vitest run" } }),
+    );
+    const maintaining = async (repo = "acme/widgets") => {
+      const root = home();
+      const { crs } = opened(root, { outcome: "maintain-project" });
+      const source = addToTray(root, crs, { kind: "path", path: folder }, {});
+      await runCreationJob(root, crs, "discover", {
+        env: {},
+        by: "sys:creation",
+        mayReadFolders: true,
+      });
+      if (repo !== "") answerQuestion(root, crs, "repo", { text: repo });
+      const checks = () => {
+        const { agreement } = sessionView(root, crs, viewer(), { model: null });
+        return {
+          required: agreement?.checks,
+          here: agreement?.checksOnThisComputer,
+          suggested: agreement?.suggestedChecks,
+        };
+      };
+      return {
+        root,
+        crs,
+        checks,
+        vitest: { argv: ["vitest", "run"], from: "project", source: source.id },
+      };
+    };
+
+    // With no repository yet, what the person said is kept as they said it.
+    for (const repo of ["acme/widgets", ""]) {
+      const { root, crs, checks, vitest } = await maintaining(repo);
+      expect(checks()).toEqual({ required: [], here: false, suggested: [vitest] } as never);
+      answerQuestion(root, crs, "checks", { answer: "npm test" });
+      answerQuestion(root, crs, "local-checks", { answer: "yes" });
+      const npm = ["npm", "test"];
+      expect(checks()).toEqual({ required: [npm], here: true, suggested: [vitest] } as never);
+
+      // Left out and saved, a check can still be picked again; so can one only named once.
+      editAgreement(root, crs, { checks: [["make", "lint"], npm] });
+      editAgreement(root, crs, { checks: [], checksOnThisComputer: false });
+      expect(checks()).toEqual({
+        required: [],
+        here: false,
+        suggested: [{ argv: npm, from: "you" }, { argv: ["make", "lint"], from: "you" }, vitest],
+      } as never);
+      editAgreement(root, crs, { checks: [["vitest", "run"]] });
+      expect(checks().required).toEqual([["vitest", "run"]]);
+      answerQuestion(root, crs, "checks", { answer: "" });
+      expect(checks().suggested).not.toContainEqual(vitest);
+    }
+  }, 20_000);
+
+  test("the last word on the checks counts, whether it was a row or a tick", () => {
+    const root = home();
+    const { crs } = opened(root, { outcome: "maintain-project" });
+    answerQuestion(root, crs, "repo", { text: "acme/widgets" });
+    const binding = { host: "github", repo: "acme/widgets", base: "trunk" };
+    editAgreement(root, crs, {
+      rows: {
+        checks: { project: { ...binding, checks: [["npm", "test"]] } },
+        "local-checks": "this-computer",
+      },
+    });
+    const shown = () => sessionView(root, crs, viewer(), { model: null }).agreement;
+    expect([shown()?.checks, shown()?.checksOnThisComputer]).toEqual([[["npm", "test"]], true]);
+    editAgreement(root, crs, { checks: [], checksOnThisComputer: false });
+    expect([shown()?.checks, shown()?.checksOnThisComputer]).toEqual([[], false]);
+    expect(shown()?.suggestedChecks).toEqual([]);
+    // The rest of the row is as it was set.
+    expect(shown()?.rows.find((r) => r.id === "checks")?.value).toEqual({
+      project: { ...binding, pull_requests: { require: ["acceptance"] } },
+    });
   });
 
   test("a session that has picked nothing to make has no problem to show", () => {

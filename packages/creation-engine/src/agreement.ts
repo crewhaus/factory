@@ -2,8 +2,9 @@
  * The agreement a person reads before a harness is generated: what it may do
  * on its own, what it asks first, and what it may spend, one row at a time.
  *
- * Each row has a control, a consequence line computed from the same settings
- * the runtime reads, and the spec paths it writes. The view is two-way: a
+ * Each row has a control, a consequence in plain words computed from the same
+ * settings the runtime reads, those settings as details, and the spec paths it
+ * writes. The view is two-way: a
  * spec reads back as rows ({@link projectAgreement}) and rows write a spec
  * ({@link agreementToEdits}); a setting this view does not know is shown as
  * written and kept, never dropped.
@@ -20,8 +21,23 @@ import {
   type Preset,
   SHIP_ROW,
 } from "@crewhaus/permission-engine/authority";
-import type { SpecEdit } from "@crewhaus/spec-patch";
+import {
+  type SpecEdit,
+  escalationFor,
+  isCredentialKey,
+  maskCredentialTokens,
+  securityChangesBetween,
+} from "@crewhaus/spec-patch";
 import { parse as parseYaml } from "yaml";
+import {
+  destinationWords,
+  joined,
+  scheduleDetails,
+  scheduleWords,
+  toolWords,
+  toolsGranted,
+} from "./agreement-words";
+import { type SpecPath, placesIn, toolListsIn, valueAt } from "./places";
 
 /** The footer every agreement view shows. */
 export const AGREEMENT_FOOTER = "Saved as a draft. Nothing runs yet.";
@@ -52,10 +68,16 @@ export type AgreementRow = {
   readonly control: AgreementControl;
   /** The value the row writes; `null` writes nothing (the setting is absent). */
   readonly value: unknown;
+  /** What the value means, in plain words: no cron line, tool name or raw setting. */
   readonly consequence: string;
+  /** The same thing as the spec has it: the cron lines, the tool names, the setting itself. */
+  readonly details: readonly string[];
   /** The spec paths it reads and writes, dotted. */
   readonly paths: readonly string[];
-  /** Whether only an owner sets it beyond its safest value. */
+  /**
+   * Whether only an owner sets it beyond its safest value. The spending limit is not one:
+   * lowering it is anyone's, and raising or removing it waits for the owner.
+   */
   readonly owner: boolean;
 };
 
@@ -69,23 +91,6 @@ function docOf(spec: string | Doc): Doc {
   return isObject(parsed) ? parsed : {};
 }
 
-function at(doc: Doc, path: readonly string[]): unknown {
-  let node: unknown = doc;
-  for (const seg of path) {
-    if (!isObject(node)) return undefined;
-    node = node[seg];
-  }
-  return node;
-}
-
-/** The shapes that keep their tool list under `agent`. Every other one keeps it at the top. */
-const AGENT_TOOLS_SHAPES = new Set<unknown>(["channel", "managed", "eval"]);
-
-/** Where a shape keeps its tool list. */
-function toolsPath(doc: Doc): readonly string[] {
-  return AGENT_TOOLS_SHAPES.has(doc["target"]) ? ["agent", "tools"] : ["tools"];
-}
-
 const sorted = (v: unknown): unknown =>
   isObject(v)
     ? Object.fromEntries(
@@ -97,8 +102,115 @@ const sorted = (v: unknown): unknown =>
       ? v.map(sorted)
       : v;
 
-/** The consequence line of one row, from its value. */
-export function consequences(row: Pick<AgreementRow, "id" | "value">): string {
+/** What a row's words depend on beside its own value. */
+export type Around = {
+  /** The preset, which decides whether a named place needs a policy of its own. */
+  readonly preset?: unknown;
+  /** Whether any repository has a check to run; left out where that is not known. */
+  readonly hasChecks?: boolean;
+};
+
+const strings = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+
+/** A repository's checks, and what has to pass before it gets a pull request. */
+function gatesOf(binding: unknown): {
+  readonly checks: readonly (readonly string[])[];
+  readonly required: boolean;
+  readonly acceptance: boolean;
+} {
+  const raw = valueAt(binding, ["checks"]);
+  const checks = Array.isArray(raw) ? raw.map(strings).filter((argv) => argv.length > 0) : [];
+  const require = valueAt(binding, ["pull_requests", "require"]);
+  // With no `require`, the runtime asks for the checks there are, and the acceptance check.
+  const needs = Array.isArray(require) ? strings(require) : ["checks", "acceptance"];
+  return {
+    checks,
+    required: checks.length > 0 && needs.includes("checks"),
+    acceptance: needs.includes("acceptance"),
+  };
+}
+
+const bindingsOf = (repositories: unknown): [string, unknown][] =>
+  isObject(repositories) ? Object.entries(repositories) : [];
+
+/** Commands, each once, in the order they were first named. */
+export function uniqueCommands(commands: readonly (readonly string[])[]): (readonly string[])[] {
+  return [...new Map(commands.map((argv) => [JSON.stringify(argv), argv])).values()];
+}
+
+/**
+ * `repositories` with exactly these checks required. A check stays with the repository that
+ * has it, and a new one goes to the first.
+ */
+export function withChecks(
+  repositories: unknown,
+  commands: readonly (readonly string[])[],
+): Readonly<Record<string, unknown>> {
+  const asked = uniqueCommands(commands.filter((argv) => argv.length > 0));
+  const named = (argv: readonly string[]) => JSON.stringify(argv);
+  const bindings = bindingsOf(repositories).map(
+    ([name, b]) => [name, isObject(b) ? b : {}, gatesOf(b).checks.map(named)] as const,
+  );
+  const held = new Set(bindings.flatMap(([, , own]) => own));
+  return Object.fromEntries(
+    bindings.map(([name, binding, own], i) => {
+      const mine = asked.filter(
+        (argv) => own.includes(named(argv)) || (i === 0 && !held.has(named(argv))),
+      );
+      const { checks: _, pull_requests: pulls, ...rest } = binding;
+      const gate = gateBy(mine);
+      const pull_requests = { ...(isObject(pulls) ? pulls : {}), ...gate.pull_requests };
+      return [name, { ...rest, ...gate, pull_requests }];
+    }),
+  );
+}
+
+/** The checks a project has to pass now, over every repository bound. */
+export function requiredChecks(repositories: unknown): (readonly string[])[] {
+  return bindingsOf(repositories).flatMap(([, binding]) => {
+    const { checks, required } = gatesOf(binding);
+    return required ? checks : [];
+  });
+}
+
+function checksWords(repositories: unknown): string {
+  const bindings = bindingsOf(repositories);
+  if (bindings.length === 0) {
+    return "No repository yet: name one before it can maintain a project";
+  }
+  return bindings
+    .map(([, binding]) => {
+      const { checks, required, acceptance } = gatesOf(binding);
+      const repo = String(valueAt(binding, ["repo"]) ?? "the repository");
+      if (!required) {
+        return acceptance
+          ? `Checks are not required: opens a pull request on ${repo} after the acceptance check passes`
+          : `Opens a pull request on ${repo} with nothing checked first`;
+      }
+      const gates = [
+        ...checks.map((c) => c.join(" ")),
+        ...(acceptance ? ["the acceptance check"] : []),
+      ];
+      const pass = gates.length === 1 ? "passes" : "pass";
+      return `Opens a pull request on ${repo} only after ${joined(gates)} ${pass}`;
+    })
+    .join("; ");
+}
+
+/** Where `publish` lets a harness publish with nobody asked. The preset decides when it has no policy. */
+function publishesAlone(publish: unknown, preset: unknown): string[] {
+  const own = valueAt(publish, ["policy"]);
+  const policy =
+    own ??
+    (typeof preset === "string" && Object.hasOwn(PRESETS, preset)
+      ? PRESETS[preset as Preset].classes.publish
+      : undefined);
+  return policy === "auto" ? strings(valueAt(publish, ["destinations"])) : [];
+}
+
+/** The consequence of one row, in plain words, from its value. */
+export function consequences(row: Pick<AgreementRow, "id" | "value">, around: Around = {}): string {
   const v = row.value;
   switch (row.id) {
     case "preset":
@@ -106,47 +218,31 @@ export function consequences(row: Pick<AgreementRow, "id" | "value">): string {
         ? PRESETS[v as Preset].describe
         : "No agreement: the harness's own rules decide";
     case "publish": {
-      const p = isObject(v) ? v : {};
-      const dest = Array.isArray(p["destinations"]) ? (p["destinations"] as string[]) : [];
-      if (p["policy"] === "auto" && dest.length > 0) {
-        return `Publishes on its own only to ${dest.join(", ")}; anything else asks first`;
-      }
-      return "Asks before it publishes anything";
+      const places = publishesAlone(v, around.preset);
+      return places.length > 0
+        ? `Publishes on its own only to ${joined(places.map(destinationWords))}; anything else asks first`
+        : "Asks before it publishes anything";
     }
-    case "checks": {
-      const bindings = isObject(v) ? Object.values(v) : [];
-      if (bindings.length === 0) return "No repository is bound";
-      return bindings
-        .map((b) => {
-          const binding = isObject(b) ? b : {};
-          const checks = Array.isArray(binding["checks"]) ? (binding["checks"] as string[][]) : [];
-          const require = at(binding, ["pull_requests", "require"]);
-          const needs = Array.isArray(require) ? (require as string[]) : [];
-          const repo = String(binding["repo"] ?? "the repository");
-          if (needs.includes("checks") && checks.length > 0) {
-            return `Opens a pull request on ${repo} only after ${checks.map((c) => c.join(" ")).join(", ")} and the acceptance check pass`;
-          }
-          return `Checks are not required: opens a pull request on ${repo} after the acceptance check passes`;
-        })
-        .join("; ");
-    }
+    case "checks":
+      return checksWords(v);
     case "local-checks":
-      return v === "this-computer" ? LOCAL_CHECKS_LINE : "Runs your project's checks in a sandbox";
+      if (v === "this-computer") return LOCAL_CHECKS_LINE;
+      return around.hasChecks === false
+        ? "There are no checks to run"
+        : "Runs your project's checks in a sandbox";
     case "ship":
       return `${SHIP_ROW.merge}. ${SHIP_ROW.spend}.`;
     case "budget":
       return typeof v === "number"
         ? `Stops when it has spent $${v.toFixed(2)} in model costs`
         : "No spending limit is set";
-    case "schedule": {
-      const lanes = Array.isArray(v) ? (v as Doc[]) : isObject(v) ? [v] : [];
-      if (lanes.length === 0) return "Runs only when someone asks it to";
-      return `Runs on its own: ${lanes.map((l) => `${String(l["name"] ?? "schedule")} (${String(l["cron"] ?? l["every"] ?? "")})`).join(", ")}`;
-    }
-    case "tools": {
-      const list = Array.isArray(v) ? (v as string[]) : [];
-      return list.length === 0 ? "Uses no tools" : `Can use: ${list.join(", ")}`;
-    }
+    case "schedule":
+      return scheduleWords(v);
+    case "tools":
+      // An object is a tool setting this view could not place: never "no tools".
+      return isObject(v)
+        ? "Its tools are kept exactly as the spec has them; see the details"
+        : toolWords(strings(v));
     case "intent": {
       const purpose = isObject(v) ? v["purpose"] : undefined;
       return typeof purpose === "string"
@@ -154,8 +250,49 @@ export function consequences(row: Pick<AgreementRow, "id" | "value">): string {
         : "No purpose is written down";
     }
     default:
-      return `Shown as written: ${JSON.stringify(sorted(v))}`;
+      return "Kept exactly as the spec has it; see the details";
   }
+}
+
+/** A setting as the spec has it, on one line, with anything that names a credential hidden. */
+function asWritten(path: string, value: unknown): string {
+  const text =
+    typeof value === "string"
+      ? value
+      : JSON.stringify(sorted(value), (key, inner) =>
+          isCredentialKey(key) && inner !== null ? "[redacted]" : inner,
+        );
+  return `${path}: ${maskCredentialTokens(text)}`;
+}
+
+/** The settings behind a row's words, one line each; none for a setting that is absent. */
+function detailsOf(row: Pick<AgreementRow, "id" | "value" | "paths">): string[] {
+  const { value } = row;
+  if (value === null || value === undefined) return [];
+  switch (row.id) {
+    case "schedule":
+      return scheduleDetails(value);
+    case "tools":
+      return isObject(value)
+        ? Object.entries(value).map(([path, list]) => asWritten(path, list))
+        : toolsGranted(strings(value));
+    case "checks":
+      return bindingsOf(value).map(([name, b]) => asWritten(`repositories.${name}`, b));
+    default:
+      return row.paths.slice(0, 1).map((path) => asWritten(path, value));
+  }
+}
+
+type Undescribed = Omit<AgreementRow, "consequence" | "details">;
+
+/** Rows with their words and details worked out, each from its value and the rows beside it. */
+function described(rows: readonly Undescribed[]): AgreementRow[] {
+  const value = (id: AgreementRowId) => rows.find((r) => r.id === id)?.value;
+  const around: Around = {
+    preset: value("preset"),
+    hasChecks: bindingsOf(value("checks")).some(([, b]) => gatesOf(b).checks.length > 0),
+  };
+  return rows.map((r) => ({ ...r, consequence: consequences(r, around), details: detailsOf(r) }));
 }
 
 function row(
@@ -165,8 +302,38 @@ function row(
   value: unknown,
   paths: readonly string[],
   owner: boolean,
-): AgreementRow {
-  return { id, label, control, value, consequence: consequences({ id, value }), paths, owner };
+): Undescribed {
+  return { id, label, control, value, paths, owner };
+}
+
+/** The label of every setting the rows do not have words for. */
+const AS_WRITTEN_LABEL = "A setting kept as written";
+
+const dotted = (path: SpecPath): string => path.join(".");
+
+/**
+ * The tools row, from every list the shape has. One list can be set here. Several (one per
+ * step, node or role) are shown together and changed in the spec, and so is a list in a
+ * shape the table does not know, which is shown where it was found.
+ */
+function toolsRow(doc: Doc): Undescribed {
+  const places = placesIn(doc);
+  if (places === undefined) {
+    const found = toolListsIn(doc);
+    const value = Object.fromEntries(found.map((path) => [dotted(path), valueAt(doc, path)]));
+    return row("tools", "Tools", { kind: "fixed" }, value, found.map(dotted), true);
+  }
+  const lists = places.tools.map((path) => valueAt(doc, path)).filter(Array.isArray);
+  const [only] = lists;
+  // Each list is read alone, so what one step leaves out never hides what another has.
+  const value =
+    only === undefined
+      ? null
+      : places.oneList
+        ? [...only]
+        : [...new Set(lists.flatMap((list) => toolsGranted(strings(list))))];
+  const control: AgreementControl = { kind: places.oneList ? "list" : "fixed" };
+  return row("tools", "Tools", control, value, places.tools.map(dotted), true);
 }
 
 const AUTHORITY_KNOWN = new Set(["preset", "classes"]);
@@ -179,12 +346,12 @@ const CLASSES_KNOWN = new Set(["research", "draft", "publish", "ship", "govern"]
  */
 export function projectAgreement(spec: string | Doc): AgreementRow[] {
   const doc = docOf(spec);
-  const authority = at(doc, ["permissions", "authority"]);
+  const authority = valueAt(doc, ["permissions", "authority"]);
   const auth = isObject(authority) ? authority : {};
   const classes = isObject(auth["classes"]) ? (auth["classes"] as Doc) : {};
   const publish = isObject(classes["publish"]) ? (classes["publish"] as Doc) : undefined;
   const draft = isObject(classes["draft"]) ? (classes["draft"] as Doc) : {};
-  const rows: AgreementRow[] = [
+  const rows: Undescribed[] = [
     row(
       "preset",
       "How much it does on its own",
@@ -211,7 +378,7 @@ export function projectAgreement(spec: string | Doc): AgreementRow[] {
     ),
     row(
       "local-checks",
-      LOCAL_CHECKS_LINE,
+      "Where the checks run",
       { kind: "confirm", line: LOCAL_CHECKS_LINE },
       draft["checks_on"] === "this-computer" ? "this-computer" : null,
       ["permissions.authority.classes.draft.checks_on"],
@@ -222,7 +389,7 @@ export function projectAgreement(spec: string | Doc): AgreementRow[] {
       "budget",
       "Spending limit",
       { kind: "number", unit: "usd" },
-      typeof at(doc, ["budget", "usd"]) === "number" ? at(doc, ["budget", "usd"]) : null,
+      typeof valueAt(doc, ["budget", "usd"]) === "number" ? valueAt(doc, ["budget", "usd"]) : null,
       ["budget.usd"],
       false,
     ),
@@ -234,14 +401,7 @@ export function projectAgreement(spec: string | Doc): AgreementRow[] {
       ["schedule"],
       false,
     ),
-    row(
-      "tools",
-      "Tools",
-      { kind: "list" },
-      Array.isArray(at(doc, toolsPath(doc))) ? [...(at(doc, toolsPath(doc)) as string[])] : null,
-      [toolsPath(doc).join(".")],
-      true,
-    ),
+    toolsRow(doc),
     row(
       "intent",
       "What it is for",
@@ -258,7 +418,7 @@ export function projectAgreement(spec: string | Doc): AgreementRow[] {
     rows.push(
       row(
         `as-written:permissions.${key}`,
-        `permissions.${key}`,
+        AS_WRITTEN_LABEL,
         { kind: "fixed" },
         sorted(permissions[key]),
         [`permissions.${key}`],
@@ -271,7 +431,7 @@ export function projectAgreement(spec: string | Doc): AgreementRow[] {
     rows.push(
       row(
         `as-written:permissions.authority.${key}`,
-        `permissions.authority.${key}`,
+        AS_WRITTEN_LABEL,
         { kind: "fixed" },
         sorted(auth[key]),
         [`permissions.authority.${key}`],
@@ -286,7 +446,7 @@ export function projectAgreement(spec: string | Doc): AgreementRow[] {
       rows.push(
         row(
           `as-written:permissions.authority.classes.${key}`,
-          `permissions.authority.classes.${key}`,
+          AS_WRITTEN_LABEL,
           { kind: "fixed" },
           sorted(value),
           [`permissions.authority.classes.${key}`],
@@ -302,7 +462,7 @@ export function projectAgreement(spec: string | Doc): AgreementRow[] {
       rows.push(
         row(
           "as-written:permissions.authority.classes.draft",
-          "permissions.authority.classes.draft",
+          AS_WRITTEN_LABEL,
           { kind: "fixed" },
           sorted(rest),
           ["permissions.authority.classes.draft"],
@@ -311,7 +471,7 @@ export function projectAgreement(spec: string | Doc): AgreementRow[] {
       );
     }
   }
-  return rows;
+  return described(rows);
 }
 
 const split = (dotted: string): string[] => dotted.split(".");
@@ -330,7 +490,8 @@ export function agreementToEdits(rows: readonly AgreementRow[]): SpecEdit[] {
   const draft: Doc = {};
   const AUTH = "as-written:permissions.authority.";
   for (const r of rows) {
-    if (r.id === "ship") continue;
+    // A tool list in several places is changed in the spec, never from here.
+    if (r.id === "ship" || (r.id === "tools" && r.control.kind === "fixed")) continue;
     if (r.id === "preset") {
       if (r.value !== null) authority["preset"] = r.value;
     } else if (r.id === "publish") {
@@ -365,19 +526,13 @@ export function agreementToEdits(rows: readonly AgreementRow[]): SpecEdit[] {
   return edits;
 }
 
-/** `rows` with the values a person set put in, each with its consequence worked out again. */
+/** `rows` with the values a person set put in, each with its words worked out again. */
 export function withValues(
   rows: readonly AgreementRow[],
   values: Readonly<Partial<Record<string, unknown>>>,
 ): AgreementRow[] {
-  return rows.map((r) =>
-    Object.hasOwn(values, r.id)
-      ? {
-          ...r,
-          value: values[r.id] ?? null,
-          consequence: consequences({ id: r.id, value: values[r.id] ?? null }),
-        }
-      : r,
+  return described(
+    rows.map((r) => (Object.hasOwn(values, r.id) ? { ...r, value: values[r.id] ?? null } : r)),
   );
 }
 
@@ -397,6 +552,16 @@ export type ProjectAgreementFacts = {
   /** Whether the owner confirmed {@link LOCAL_CHECKS_LINE}. */
   readonly checksOnThisComputer: boolean;
 };
+
+/** A binding's settings that ask for these checks, and always for the acceptance check. */
+export function gateBy(checks: readonly (readonly string[])[]): {
+  readonly checks?: readonly (readonly string[])[];
+  readonly pull_requests: { readonly require: readonly string[] };
+} {
+  return checks.length > 0
+    ? { checks, pull_requests: { require: ["checks", "acceptance"] } }
+    : { pull_requests: { require: ["acceptance"] } };
+}
 
 /**
  * The recommended project agreement as edits: Prepare, publishing on its own only to the
@@ -422,45 +587,67 @@ export function recommendedProjectAgreement(facts: ProjectAgreementFacts): SpecE
         [facts.binding]: {
           host: "github",
           repo: facts.repo,
-          ...(checks.length > 0 ? { checks } : {}),
-          pull_requests: { require: checks.length > 0 ? ["checks", "acceptance"] : ["acceptance"] },
+          ...gateBy(checks),
         },
       },
     },
   ];
 }
 
+/** Whether one of two dotted paths is the other, or holds it. */
+const overlaps = (a: string, b: string): boolean =>
+  a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
+
+/** Every setting two specs differ in that only an owner may change, as dotted paths. */
+function ownersChanges(before: Doc, after: Doc): string[] {
+  return [
+    ...securityChangesBetween(before, after),
+    ...escalationFor(before, after)
+      .filter((e) => e.needs === "h.spec.edit.security")
+      .flatMap((e) => e.paths),
+  ];
+}
+
 /**
- * The safest value of each owner row: what a spec holds until an owner approves more.
- * `seed` is what the template and the answers alone make. A tool list, the checks before a
- * pull request and a setting shown as written are safe as the seed has them, so any change
- * to one waits for the owner.
+ * The edits that put what a creator chose back to what they may set alone, and the rows that
+ * wait for an owner. `baseline` is the spec the same session makes with nothing of an owner's
+ * chosen: see `planGeneration`.
+ *
+ * A row waits when its value is not its safe one and it is an owner's row, or it changes a
+ * setting the spec editor asks an owner for. So a higher or removed spending limit waits and
+ * a lower one does not, by the editor's own rule.
  */
 export function safeOwnerEdits(
-  rows: readonly AgreementRow[],
-  seed: readonly AgreementRow[],
+  chosen: string | Doc,
+  baseline: string | Doc,
 ): {
   readonly edits: SpecEdit[];
   readonly pending: readonly AgreementRowId[];
 } {
+  const [before, after] = [docOf(baseline), docOf(chosen)];
+  const rows = projectAgreement(after);
+  const seed = projectAgreement(before);
+  const changed = ownersChanges(before, after);
   const pending: AgreementRowId[] = [];
-  // A setting only the seed has is put back: taking a rule away is a change too.
+  // A setting only the baseline has is put back: taking a rule away is a change too.
   const removed = seed
     .filter((s) => s.id.startsWith("as-written:") && !rows.some((r) => r.id === s.id))
     .map((s) => ({ ...s, value: null }));
-  const safeRows = [...rows, ...removed].map((r) => {
-    if (!r.owner) return r;
-    const safe = safeValueOf(r, seed);
-    if (JSON.stringify(sorted(safe)) === JSON.stringify(sorted(r.value))) return r;
+  const safe: Record<string, unknown> = {};
+  const all = [...rows, ...removed];
+  for (const r of all) {
+    const value = safeValueOf(r, seed);
+    if (JSON.stringify(sorted(value)) === JSON.stringify(sorted(r.value))) continue;
+    if (!r.owner && !r.paths.some((p) => changed.some((c) => overlaps(p, c)))) continue;
     pending.push(r.id);
-    return { ...r, value: safe, consequence: consequences({ id: r.id, value: safe }) };
-  });
-  return { edits: agreementToEdits(safeRows), pending };
+    safe[r.id] = value;
+  }
+  return { edits: agreementToEdits(withValues(all, safe)), pending };
 }
 
 /**
- * The safest value an owner row takes: Observe, no destinations, no local checks, no intent,
- * and for the rest what the seed has.
+ * The safest value a row takes: Observe, no destinations, no local checks, no intent, and
+ * for the rest what the baseline has.
  */
 function safeValueOf(r: AgreementRow, seed: readonly AgreementRow[]): unknown {
   switch (r.id) {
@@ -474,4 +661,27 @@ function safeValueOf(r: AgreementRow, seed: readonly AgreementRow[]): unknown {
     default:
       return seed.find((s) => s.id === r.id)?.value ?? null;
   }
+}
+
+/** A spec without its agreement, when that is the safest one or there is none left. */
+function besideSafeAgreement(doc: Doc): Doc {
+  const permissions = doc["permissions"];
+  if (!isObject(permissions)) return doc;
+  const { authority, ...others } = permissions;
+  const safest = JSON.stringify(authority) === JSON.stringify({ preset: "observe" });
+  if (authority !== undefined && !safest) return doc;
+  const { permissions: _, ...rest } = doc;
+  return Object.keys(others).length > 0 ? { ...rest, permissions: others } : rest;
+}
+
+/**
+ * What a spec about to be written for a creator still changes that only an owner may, as
+ * dotted paths. Empty when every such setting is held: the agreement at its safest, and
+ * everything beside it as the baseline has it.
+ */
+export function ownersChangesLeft(
+  written: string | Doc,
+  baseline: string | Doc,
+): readonly string[] {
+  return ownersChanges(docOf(baseline), besideSafeAgreement(docOf(written)));
 }

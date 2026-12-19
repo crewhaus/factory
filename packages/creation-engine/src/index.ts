@@ -20,6 +20,7 @@ export * from "./catalog";
 export * from "./claims";
 export * from "./generation";
 export * from "./model";
+export * from "./places";
 export * from "./plan";
 export * from "./reflect";
 export * from "./release";

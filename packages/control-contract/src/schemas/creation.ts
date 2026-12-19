@@ -395,6 +395,7 @@ const agreementView = z
           control: z.record(z.unknown()),
           value: z.unknown(),
           consequence: z.string(),
+          details: z.array(z.string()),
           paths: z.array(z.string()),
           owner: z.boolean(),
         })
@@ -404,6 +405,15 @@ const agreementView = z
     footer: z.string(),
     checks: z.array(z.array(z.string())),
     checksOnThisComputer: z.boolean(),
+    suggestedChecks: z.array(
+      z
+        .object({
+          argv: z.array(z.string()),
+          from: z.enum(["you", "project"]),
+          source: z.string().optional(),
+        })
+        .passthrough(),
+    ),
   })
   .passthrough();
 

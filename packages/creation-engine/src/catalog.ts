@@ -16,7 +16,10 @@
  */
 import { SPEC_NAME_RE, isCheckCommand } from "@crewhaus/spec";
 import { type SpecEdit, applySpecEdits } from "@crewhaus/spec-patch";
+import { parse as parseYaml } from "yaml";
+import { gateBy } from "./agreement";
 import { DEFAULT_NEW_HARNESS_MODEL, DEFAULT_TENANT_BUDGET } from "./model";
+import { placesIn, valueAt } from "./places";
 
 const SPEC_FILE = "crewhaus.yaml";
 
@@ -684,7 +687,6 @@ export function instructionsFor(
   answers: Answers,
   intent: IntentDraft = {},
 ): string {
-  const purpose = purposeOf(answers, intent);
   const lines: string[] = [];
   switch (outcome) {
     case "maintain-project":
@@ -706,6 +708,13 @@ export function instructionsFor(
       lines.push("You are a helpful assistant.");
       break;
   }
+  return `${[...lines, ...personLines(answers, intent)].join("\n")}\n`;
+}
+
+/** What the person said the harness is for, as lines for its instructions. */
+function personLines(answers: Answers, intent: IntentDraft): string[] {
+  const purpose = purposeOf(answers, intent);
+  const lines: string[] = [];
   if (purpose !== "") lines.push(`The person you work for asked for this: ${purpose}`);
   const listed = (items: readonly string[] | undefined) => (items ?? []).map((l) => l.trim());
   const serves = listed(intent.serves);
@@ -714,7 +723,7 @@ export function instructionsFor(
   if (serves.length > 0) lines.push(`It is for: ${serves.join("; ")}`);
   if (outcomes.length > 0) lines.push(`A good result: ${outcomes.join("; ")}`);
   if (excludes.length > 0) lines.push(`Do not do this: ${excludes.join("; ")}`);
-  return `${lines.join("\n")}\n`;
+  return lines;
 }
 
 function laneInstructions(lane: string, outcome: OutcomeId): string {
@@ -812,10 +821,7 @@ export function answersToEdits(
           [PROJECT_BINDING]: {
             host: "github",
             repo,
-            ...(checks.length > 0 ? { checks: [checks] } : {}),
-            pull_requests: {
-              require: checks.length > 0 ? ["checks", "acceptance"] : ["acceptance"],
-            },
+            ...gateBy(checks.length > 0 ? [checks] : []),
           },
         },
       });
@@ -869,7 +875,8 @@ export function startProblem(
 /**
  * The spec a picked shape and its answers make: the shape's own seed, with the name, model
  * and instructions its form asks for, and for "something else" the purpose and the spending
- * limit too.
+ * limit too. A shape of steps, nodes or roles gets the purpose in the first one's
+ * instructions, after its own.
  */
 export function specFromTemplate(
   template: ShapeTemplate,
@@ -884,9 +891,15 @@ export function specFromTemplate(
       if (value !== undefined && value !== "") edits.push({ path, value });
     }
   } else {
+    const seed = parseYaml(template.seed) as Record<string, unknown>;
+    const first = placesIn(seed)?.instructions[0] ?? ["agent", "instructions"];
     for (const edit of answersToEdits(outcome, answers, intent)) {
-      if (edit.path[0] === "agent" && template.answers["instructions"] === undefined) continue;
-      edits.push(edit);
+      if (edit.path[0] !== "agent" || first[0] === "agent") edits.push(edit);
+    }
+    const said = personLines(answers, intent);
+    if (first[0] !== "agent" && said.length > 0) {
+      const own = String(valueAt(seed, first) ?? "").trimEnd();
+      edits.push({ path: first, value: `${[own, ...said].join("\n")}\n` });
     }
     const model = answers["model"];
     const path = template.answers["model"];

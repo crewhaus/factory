@@ -1546,6 +1546,30 @@ describe("builders", () => {
     }
   });
 
+  test("the wizard makes a harness from every answer its template takes", async () => {
+    const { WIZARD_TEMPLATES } = await import("./builders");
+    const t = boot();
+    try {
+      const given: Record<string, string> = {
+        name: "all-answers",
+        model: "anthropic/claude-opus-5",
+        instructions: "Keep notes.",
+      };
+      for (const { id, answers: takes } of WIZARD_TEMPLATES) {
+        const answers = Object.fromEntries(Object.keys(takes).map((key) => [key, given[key]]));
+        const dir = join(t.workspace, `every-${id}`);
+        const made = await t.api(
+          "/api/builders/spec",
+          post({ dir, template: id, answers, dryRun: false, confirmName: "all-answers" }),
+        );
+        expect([id, made.body["created"]]).toEqual([id, true]);
+        expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toContain(given["model"]);
+      }
+    } finally {
+      await t.stop();
+    }
+  }, 20_000);
+
   test("the wizard dry-runs by default and writes only on the typed confirmation", async () => {
     const t = boot();
     try {

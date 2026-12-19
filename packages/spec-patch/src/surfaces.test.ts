@@ -8,6 +8,7 @@ import {
   SECURITY_SURFACES,
   SURFACE_WILDCARD,
   escalationFor,
+  securityChangesBetween,
   surfaceFor,
 } from "./surfaces";
 
@@ -35,6 +36,26 @@ mcp_servers:
   files:
     command: bunx
 `;
+
+describe("securityChangesBetween", () => {
+  const changed = (before: string, after: string) =>
+    securityChangesBetween(parse(before), parse(after)).sort();
+
+  test("names every place on a surface that differs, and nothing for an answer's quality", () => {
+    expect(changed(SPEC, SPEC)).toEqual([]);
+    expect(changed(SPEC, SPEC.replace("You help.", "You help kindly."))).toEqual([]);
+    expect(changed(SPEC, SPEC.replace("allow: [Read]", "allow: [Read, Bash]"))).toEqual([
+      "permissions.allow.1",
+    ]);
+  });
+
+  test("a block added or removed counts with every setting inside it", () => {
+    const more = `${SPEC}hooks:\n  pre_tool: [./check.sh]\n`;
+    const paths = ["hooks", "hooks.pre_tool", "hooks.pre_tool.0"];
+    expect(changed(SPEC, more)).toEqual(paths);
+    expect(changed(more, SPEC)).toEqual(paths);
+  });
+});
 
 describe("surfaceDigests", () => {
   test("one digest per row present; rows the spec does not use are left out", () => {

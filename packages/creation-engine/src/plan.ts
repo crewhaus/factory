@@ -21,11 +21,14 @@ import {
   type AgreementRow,
   type AgreementRowId,
   agreementToEdits,
+  ownersChangesLeft,
   projectAgreement,
   recommendedProjectAgreement,
+  requiredChecks,
   safeOwnerEdits,
   withValues,
 } from "./agreement";
+import { toolsGranted } from "./agreement-words";
 import {
   AnswerError,
   type Answers,
@@ -33,22 +36,24 @@ import {
   CHECK_PROBLEM,
   type IntentDraft,
   MAX_PURPOSE_CHARS,
+  type OutcomeId,
   PROJECT_BINDING,
   type Question,
   UNKNOWN,
   argvOf,
   missingAnswers,
+  outcomeOf,
   purposeOf,
   shapeTemplate,
   specFromAnswers,
   specFromTemplate,
   usableAnswers,
 } from "./catalog";
+import { placesIn, valueAt } from "./places";
 import {
-  ScaffoldEvalsError,
+  type ScaffoldInfo,
   buildScaffoldGraders,
   buildScaffoldSamples,
-  extractScaffoldInfo,
   templateSampleInputs,
 } from "./scaffold-evals";
 import { type AgreementDraft, type Drafts, type EditableRow, readDrafts } from "./session/drafts";
@@ -98,6 +103,15 @@ export type GenerationPlan = {
   readonly chosen: readonly AgreementRow[];
   /** The spec with every choice in it: what the placeholder check reads for held rows. */
   readonly chosenYaml: string;
+  readonly checks: ChosenChecks;
+};
+
+/** The project's checks as the person has them now: the rows they set, else what they answered. */
+export type ChosenChecks = {
+  readonly required: readonly (readonly string[])[];
+  readonly onThisComputer: boolean;
+  /** Every command the person named at some point, required now or not. */
+  readonly named: readonly (readonly string[])[];
 };
 
 /** Why a plan cannot be made: the question to go back to, when one is at fault, and what to say. */
@@ -131,6 +145,39 @@ export function unanswered(root: string, head: SessionHead, answers: Answers): r
   );
 }
 
+/** The checks the draft has, else the ones the answers give. */
+function draftedChecks(
+  answers: Answers,
+  draft: AgreementDraft,
+): { readonly checks: readonly (readonly string[])[]; readonly onThisComputer: boolean } {
+  const answered = argvOf(answers["checks"] === UNKNOWN ? "" : (answers["checks"] ?? ""));
+  return {
+    checks: draft.checks ?? (answered.length > 0 ? [answered] : []),
+    onThisComputer: draft.checksOnThisComputer ?? answers["local-checks"] === "yes",
+  };
+}
+
+/** What the planned rows require; with no repository to require it of, what the person chose. */
+function chosenChecks(
+  chosen: readonly AgreementRow[],
+  answers: Answers,
+  draft: AgreementDraft,
+): ChosenChecks {
+  const value = (id: AgreementRowId) => chosen.find((r) => r.id === id)?.value ?? null;
+  const drafted = draftedChecks(answers, draft);
+  const bound = value("checks") !== null;
+  const answered = draftedChecks(answers, {}).checks;
+  const required = bound ? requiredChecks(value("checks")) : drafted.checks;
+  return {
+    required,
+    onThisComputer:
+      bound || draft.rows?.["local-checks"] !== undefined
+        ? value("local-checks") === "this-computer"
+        : drafted.onThisComputer,
+    named: [...answered, ...(draft.named ?? []), ...(draft.checks ?? []), ...required],
+  };
+}
+
 /** The edits a session's agreement draft makes, before the rows a person set one by one. */
 function agreementEdits(answers: Answers, draft: AgreementDraft, outcome: string): SpecEdit[] {
   const preset: SpecEdit[] =
@@ -144,13 +191,13 @@ function agreementEdits(answers: Answers, draft: AgreementDraft, outcome: string
       ? preset
       : [{ path: ["permissions", "authority", "preset"], value: "prepare" }];
   }
-  const answered = argvOf(answers["checks"] === UNKNOWN ? "" : (answers["checks"] ?? ""));
+  const { checks, onThisComputer } = draftedChecks(answers, draft);
   return [
     ...recommendedProjectAgreement({
       binding: PROJECT_BINDING,
       repo,
-      checks: draft.checks ?? (answered.length > 0 ? [answered] : []),
-      checksOnThisComputer: draft.checksOnThisComputer ?? answers["local-checks"] === "yes",
+      checks,
+      checksOnThisComputer: onThisComputer,
     }),
     ...preset,
   ];
@@ -198,6 +245,24 @@ const GRADERS_HEADER = [
   "# model. Add graders that check what a good answer holds.",
 ] as const;
 
+/** What the examples are made from: everything the spec's agents, steps, nodes or roles are told. */
+function scaffoldInfoOf(yaml: string): ScaffoldInfo {
+  const spec = parseSpec(yaml) as unknown as Record<string, unknown>;
+  const places = placesIn(spec);
+  const told = (places?.instructions ?? []).map((path) => String(valueAt(spec, path)).trimEnd());
+  const tools = (places?.tools ?? []).flatMap((path) => {
+    const list = valueAt(spec, path);
+    return Array.isArray(list) ? toolsGranted(list as string[]) : [];
+  });
+  return {
+    name: String(spec["name"]),
+    target: String(spec["target"]),
+    instructions: told.join("\n"),
+    tools: [...new Set(tools)],
+    hasFeedback: spec["feedback"] !== undefined,
+  };
+}
+
 /** The examples dataset and its graders, worked out from the spec alone. */
 function evalFiles(
   yaml: string,
@@ -208,23 +273,12 @@ function evalFiles(
     input: purpose === "" ? "Say what you can do." : purpose,
     metadata: { tags: ["rehearsal"] },
   };
-  let examples: ReturnType<typeof buildScaffoldSamples> = [];
-  let graders = "";
-  try {
-    const info = extractScaffoldInfo(yaml);
-    examples = buildScaffoldSamples(info, templateSampleInputs(info, EXAMPLES), "template");
-    graders = gradersConfigToYaml(buildScaffoldGraders(info, { online: false }), GRADERS_HEADER);
-  } catch (err) {
-    // A shape with no instructions of its own (a crew, a graph) starts with the rehearsal only.
-    if (!(err instanceof ScaffoldEvalsError)) throw err;
-    graders = gradersConfigToYaml(
-      buildScaffoldGraders(
-        { name: "", target: "", instructions: "", tools: [], hasFeedback: false },
-        { online: false },
-      ),
-      GRADERS_HEADER,
-    );
-  }
+  const info = scaffoldInfoOf(yaml);
+  const examples = buildScaffoldSamples(info, templateSampleInputs(info, EXAMPLES), "template");
+  const graders = gradersConfigToYaml(
+    buildScaffoldGraders(info, { online: false }),
+    GRADERS_HEADER,
+  );
   return {
     evals: { rehearsal, examples },
     files: [
@@ -238,20 +292,17 @@ function evalFiles(
   };
 }
 
-/** Point the harness at its background files, and let it read them. */
+/** Point the harness's agent, or its first step, node or role, at the background files. */
 function withKnowledge(yaml: string): string {
-  const agent = (parseSpec(yaml) as unknown as { agent?: { instructions?: string } }).agent;
-  if (agent?.instructions === undefined) return yaml;
-  const tools = projectAgreement(yaml).find((r) => r.id === "tools");
-  const list = Array.isArray(tools?.value) ? (tools.value as string[]) : [];
+  const spec = parseSpec(yaml) as unknown as Record<string, unknown>;
+  const places = placesIn(spec);
+  const [told, tools] = [places?.instructions[0], places?.tools[0]];
+  if (told === undefined || tools === undefined) return yaml;
+  const given = valueAt(spec, tools);
+  const list = Array.isArray(given) ? (given as string[]) : [];
   return applySpecEdits(yaml, [
-    {
-      path: ["agent", "instructions"],
-      value: `${agent.instructions.trimEnd()}\n${KNOWLEDGE_LINE}\n`,
-    },
-    ...(list.includes("read")
-      ? []
-      : [{ path: (tools?.paths[0] as string).split("."), value: [...list, "read"] }]),
+    { path: told, value: `${String(valueAt(spec, told)).trimEnd()}\n${KNOWLEDGE_LINE}\n` },
+    ...(toolsGranted(list).includes("read") ? [] : [{ path: tools, value: [...list, "read"] }]),
   ]).yaml;
 }
 
@@ -290,6 +341,10 @@ const ROW_PROBLEMS: Readonly<Record<EditableRow, string>> = Object.freeze({
   intent: `Say what it is for in up to ${MAX_PURPOSE_CHARS} characters, with up to 8 short lines for each part.`,
 });
 
+/** Said when a shape has no one list of tools to set. */
+const TOOLS_IN_THE_SPEC =
+  "Each part of this kind of harness has its own tools. Change them in its spec once it is made.";
+
 /** Why a harness of this shape cannot use one of these tools, or `undefined`. */
 function toolProblem(selectors: readonly string[], shape: string): string | undefined {
   for (const name of expandToolSelectors(selectors).tools) {
@@ -326,6 +381,9 @@ function withRows(yaml: string, values: AgreementDraft["rows"] & object, shape: 
     throw new SettingError(`${rows.find((r) => r.id === id)?.label ?? id}: ${why}`);
   };
   const { tools } = values;
+  if (tools !== undefined && rows.find((r) => r.id === "tools")?.control.kind === "fixed") {
+    refuse("tools", TOOLS_IN_THE_SPEC);
+  }
   if (Array.isArray(tools) && tools.every((t) => typeof t === "string")) {
     let why: string | undefined;
     try {
@@ -353,12 +411,42 @@ function checkAgreement(draft: AgreementDraft): void {
   }
 }
 
+/** The answers a creator's own choice decides: none that ranks as authority or budget. */
+function withoutOwnersAnswers(outcome: OutcomeId | null, answers: Answers): Answers {
+  if (outcome === null) return answers;
+  const owners = outcomeOf(outcome)
+    .questionnaire.filter((q) => q.class === "authority" || q.class === "budget")
+    .map((q) => q.id);
+  return Object.fromEntries(Object.entries(answers).filter(([id]) => !owners.includes(id)));
+}
+
+/**
+ * The spec a creator who is not an owner gets: `chosenYaml` with every row that waits for the
+ * owner put back to what `baselineYaml` has, and those rows' names. Throws when a setting
+ * only an owner may change is still there: one no row holds is never written unasked.
+ */
+export function heldForOwner(
+  chosenYaml: string,
+  baselineYaml: string,
+): { readonly yaml: string; readonly pending: readonly AgreementRowId[] } {
+  const { edits, pending } = safeOwnerEdits(chosenYaml, baselineYaml);
+  const yaml = pending.length > 0 ? applySpecEdits(chosenYaml, edits).yaml : chosenYaml;
+  if (ownersChangesLeft(yaml, baselineYaml).length > 0) {
+    throw new SessionError(
+      "unavailable",
+      "These settings need an owner, and there is no way to ask one for them here.",
+    );
+  }
+  return { yaml, pending };
+}
+
 /**
  * What a session would generate: the spec, the files beside it and the deployment plan.
  *
  * The template's or the outcome's seed, then the answers, then what the person said it is
- * for, then the agreement, then each row they set. `seed` is the first three alone: what an
- * owner's row is compared with for a creator who is not one. Deterministic; writes nothing.
+ * for, then the agreement, then each row they set. A creator who is not an owner gets the
+ * rows that wait at what the baseline has: the same plan with no answer about authority or
+ * spending, no agreement and no stated intent. Deterministic; writes nothing.
  * `drafts` are the ones to plan: the saved ones when none are given. Throws what
  * {@link planOrProblem} puts in words when they make no working harness.
  */
@@ -380,16 +468,18 @@ export function planGeneration(
   if (head.template !== undefined && template === undefined) {
     throw new SessionError("invalid", "There is no shape with that name.");
   }
-  const start = (): { readonly yaml: string; readonly shape: string } => {
-    if (template !== undefined) return specFromTemplate(template, head.outcome, answers, intent);
-    if (head.outcome === null) {
+  const knowledge = knowledgeFiles(root, crs);
+  const seedFrom = (given: Answers): { readonly yaml: string; readonly shape: string } => {
+    if (template === undefined && head.outcome === null) {
       throw new SessionError("invalid", "Pick what you want help with first.");
     }
-    return specFromAnswers(head.outcome, answers, [], intent);
+    const { yaml, shape } =
+      template !== undefined
+        ? specFromTemplate(template, head.outcome, given, intent)
+        : specFromAnswers(head.outcome as OutcomeId, given, [], intent);
+    return { yaml: knowledge.length > 0 ? withKnowledge(yaml) : yaml, shape };
   };
-  const { yaml: plain, shape } = start();
-  const knowledge = knowledgeFiles(root, crs);
-  const seed = knowledge.length > 0 ? withKnowledge(plain) : plain;
+  const { yaml: seed, shape } = seedFrom(answers);
 
   const agreed = agreementEdits(answers, draft, head.outcome ?? "");
   let chosenYaml = agreed.length > 0 ? applySpecEdits(seed, agreed).yaml : seed;
@@ -400,9 +490,11 @@ export function planGeneration(
   let yaml = chosenYaml;
   let pending: readonly AgreementRowId[] = [];
   if (!opts.owner) {
-    const safe = safeOwnerEdits(chosen, projectAgreement(seed));
-    pending = safe.pending;
-    if (safe.pending.length > 0) yaml = applySpecEdits(yaml, safe.edits).yaml;
+    const base = seedFrom(withoutOwnersAnswers(head.outcome, answers)).yaml;
+    ({ yaml, pending } = heldForOwner(
+      chosenYaml,
+      applySpecEdits(base, [{ path: ["intent"] }]).yaml,
+    ));
   }
   const { evals, files } = evalFiles(yaml, purposeOf(answers, intent));
   const longRunning = shape === "managed" || shape === "channel";
@@ -412,6 +504,7 @@ export function planGeneration(
     pending,
     chosen,
     chosenYaml,
+    checks: chosenChecks(chosen, answers, draft),
     evals,
     files: [...files, ...knowledge],
     deployment: {

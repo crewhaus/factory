@@ -287,6 +287,51 @@ export function surfaceFor(segments: readonly string[]): SecuritySurface | undef
   return SECURITY_SURFACES.find((surface) => surfaceMatches(surface, segments));
 }
 
+const isContainer = (value: unknown): value is Record<string, unknown> | unknown[] =>
+  typeof value === "object" && value !== null;
+
+/** A container's entries, a list's indexes as their own segments. */
+function entriesOf(value: Record<string, unknown> | unknown[]): Array<[string, unknown]> {
+  return Array.isArray(value)
+    ? value.map((item, index): [string, unknown] => [String(index), item])
+    : Object.entries(value);
+}
+
+/**
+ * Every place two parsed specs differ that a security surface covers, as dotted paths.
+ * Where a value is added, removed or replaced by one of another shape, every path inside
+ * it counts, and the place itself (a whole step, node or role is a surface of its own).
+ *
+ * First consumers: Home's spec editor, which asks for the security edit permission, and the
+ * creation engine, which holds a creator's choice until an owner approves it.
+ */
+export function securityChangesBetween(before: unknown, after: unknown): string[] {
+  const found = new Set<string>();
+  const mark = (path: readonly string[]): void => {
+    if (path.length > 0 && surfaceFor(path) !== undefined) found.add(path.join("."));
+  };
+  const markAll = (value: unknown, path: readonly string[]): void => {
+    mark(path);
+    if (isContainer(value)) {
+      for (const [key, inner] of entriesOf(value)) markAll(inner, [...path, key]);
+    }
+  };
+  const walk = (a: unknown, b: unknown, path: readonly string[]): void => {
+    if (Object.is(a, b)) return;
+    if (isContainer(a) && isContainer(b) && Array.isArray(a) === Array.isArray(b)) {
+      const keys = new Set([...entriesOf(a).map(([k]) => k), ...entriesOf(b).map(([k]) => k)]);
+      const at = (value: Record<string, unknown> | unknown[], key: string): unknown =>
+        Array.isArray(value) ? value[Number(key)] : value[key];
+      for (const key of keys) walk(at(a, key), at(b, key), [...path, key]);
+      return;
+    }
+    markAll(a, path);
+    markAll(b, path);
+  };
+  walk(before, after, []);
+  return [...found];
+}
+
 // ---------------------------------------------------------------------------
 // escalations: the changes that need the owner's typed confirmation
 // ---------------------------------------------------------------------------

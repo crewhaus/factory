@@ -84,6 +84,7 @@ const SESSION = {
         control: { kind: "number", unit: "usd" },
         value: 20,
         consequence: "It stops at $20.",
+        details: ["budget.usd: 20"],
         paths: ["budget.usd"],
         owner: true,
       },
@@ -92,6 +93,7 @@ const SESSION = {
     footer: "Saved as a draft. Nothing runs yet.",
     checks: [["bun", "test"]],
     checksOnThisComputer: false,
+    suggestedChecks: [{ argv: ["bun", "lint"], from: "project" }],
   },
   deployment: {
     host: "this-computer",

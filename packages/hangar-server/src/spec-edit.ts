@@ -68,7 +68,6 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import { type Spec, parseSpec, specJsonSchema } from "@crewhaus/spec";
 import { autoRegisterSpecVersion } from "@crewhaus/spec-changelog/spec-changelog";
@@ -84,6 +83,7 @@ import {
   isCredentialKey,
   isOptimizable,
   protectedBarChange,
+  securityChangesBetween,
   specHasPath,
   surfaceFor,
   surfaceMatchesFrom,
@@ -592,6 +592,9 @@ export type HomeCommitOptions = {
 /** A commit refused for a reason about the WORLD (the 200 typed envelope). */
 export type HomeCommitRefusal = { readonly refused: Record<string, unknown> };
 
+/** The rule every door asks: where two specs differ on a security surface. */
+export { securityChangesBetween };
+
 /** The permission a spec change on a security surface, or one that can raise spending, needs. */
 export const SPEC_SECURITY_PERMISSION = "h.spec.edit.security";
 
@@ -630,51 +633,6 @@ export function securityPathsOf(
     for (const path of securityChangesOf(before, after)) paths.add(path);
   }
   return [...paths];
-}
-
-const isContainer = (value: unknown): value is Record<string, unknown> | unknown[] =>
-  typeof value === "object" && value !== null;
-
-/** A container's entries, a list's indexes as their own segments. */
-function entriesOf(value: Record<string, unknown> | unknown[]): Array<[string, unknown]> {
-  return Array.isArray(value)
-    ? value.map((item, index): [string, unknown] => [String(index), item])
-    : Object.entries(value);
-}
-
-/**
- * Every place two parsed specs differ that a security surface covers, as dotted paths.
- * Where a value is added, removed or replaced by one of another shape, every path inside
- * it counts, and the place itself (a whole step, node or role is a surface of its own).
- *
- * First consumers: {@link securityPathsOf}, and the in-lock check in
- * {@link commitHomeEdits}.
- */
-export function securityChangesBetween(before: unknown, after: unknown): string[] {
-  const found = new Set<string>();
-  const mark = (path: readonly string[]): void => {
-    if (path.length > 0 && surfaceFor(path) !== undefined) found.add(path.join("."));
-  };
-  const markAll = (value: unknown, path: readonly string[]): void => {
-    mark(path);
-    if (isContainer(value)) {
-      for (const [key, inner] of entriesOf(value)) markAll(inner, [...path, key]);
-    }
-  };
-  const walk = (a: unknown, b: unknown, path: readonly string[]): void => {
-    if (isDeepStrictEqual(a, b)) return;
-    if (isContainer(a) && isContainer(b) && Array.isArray(a) === Array.isArray(b)) {
-      const keys = new Set([...entriesOf(a).map(([k]) => k), ...entriesOf(b).map(([k]) => k)]);
-      const at = (value: Record<string, unknown> | unknown[], key: string): unknown =>
-        Array.isArray(value) ? value[Number(key)] : value[key];
-      for (const key of keys) walk(at(a, key), at(b, key), [...path, key]);
-      return;
-    }
-    markAll(a, path);
-    markAll(b, path);
-  };
-  walk(before, after, []);
-  return [...found];
 }
 
 /** {@link securityChangesBetween} over two spec texts; empty when either does not parse. */

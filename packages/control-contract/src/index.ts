@@ -477,6 +477,7 @@ export {
   type CreationShapeView,
   type CreationSourceRequest,
   type CreationSourceView,
+  type CreationSuggestedCheckView,
   type CreationStartRequest,
   type CreationStepView,
   type CreationSummary,

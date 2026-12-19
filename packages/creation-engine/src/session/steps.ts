@@ -5,6 +5,7 @@
  * session takes no more changes.
  */
 import type { CreationOutcome, CreationStep } from "@crewhaus/control-contract";
+import { uniqueCommands, withChecks } from "../agreement";
 import { type Answers, type IntentDraft, UNKNOWN, outcomeOf, readAnswer } from "../catalog";
 import type { Claim } from "../claims";
 import { checkEdit, intentProblem } from "../plan";
@@ -20,6 +21,7 @@ import {
 import {
   type AgreementDraft,
   EDITABLE_ROWS,
+  type EditableRow,
   readAgreement,
   readAnswers,
   readIntent,
@@ -172,6 +174,25 @@ function checkedAnswer(head: SessionHead, question: string, answer: GivenAnswer)
   return read.value;
 }
 
+/** How many commands a session remembers, beside the ones it requires now. */
+const MAX_NAMED_CHECKS = 20;
+
+/**
+ * The rows kept from before, with a setting this edit names by its own field taken from it:
+ * the checks and where they run each have a row and a field, and the last one said counts.
+ */
+function lastWord(
+  rows: AgreementDraft["rows"],
+  { checks, checksOnThisComputer }: AgreementDraft,
+): NonNullable<AgreementDraft["rows"]> {
+  const next: Partial<Record<EditableRow, unknown>> = { ...rows };
+  if (checksOnThisComputer !== undefined) Reflect.deleteProperty(next, "local-checks");
+  if (checks !== undefined && next.checks !== null && typeof next.checks === "object") {
+    next.checks = withChecks(next.checks, checks);
+  }
+  return next;
+}
+
 /** Set what a person agreed to. Merging and deploying are never among the rows. */
 export function editAgreement(
   root: string,
@@ -187,11 +208,13 @@ export function editAgreement(
   }
   return underLease(root, crs, { what: "saving the agreement" }, () => {
     // What the edit does not name keeps its value; a row set to `null` is unset.
-    const kept = readAgreement(root, crs).value;
-    const rows = { ...kept.rows, ...draft.rows };
+    const { rows: keptRows, ...kept } = readAgreement(root, crs).value;
+    const rows = { ...lastWord(keptRows, draft), ...draft.rows };
+    const named = uniqueCommands([...(kept.named ?? []), ...(kept.checks ?? [])]);
     const merged: AgreementDraft = {
       ...kept,
       ...draft,
+      ...(named.length > 0 ? { named: named.slice(-MAX_NAMED_CHECKS) } : {}),
       ...(Object.keys(rows).length > 0 ? { rows } : {}),
     };
     checkEdit(root, crs, { agreement: merged });

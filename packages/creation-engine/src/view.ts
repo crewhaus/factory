@@ -19,11 +19,12 @@ import type {
   CreationSessionView,
   CreationShapeView,
   CreationSourceView,
+  CreationSuggestedCheckView,
   CreationSummary,
 } from "@crewhaus/control-contract";
 import { parseSpec } from "@crewhaus/spec";
-import { AGREEMENT_FOOTER } from "./agreement";
-import { type Answers, type Question, catalog, outcomeOf } from "./catalog";
+import { AGREEMENT_FOOTER, uniqueCommands } from "./agreement";
+import { type Answers, type Question, catalog, normalAnswer, outcomeOf } from "./catalog";
 import { type Claim, PROVENANCE_LABELS, fromExcluded } from "./claims";
 import { type GenerationPlan, type PlanProblem, planOrProblem, unanswered } from "./plan";
 import { COST_UNKNOWN } from "./reflect";
@@ -32,6 +33,7 @@ import { readAgreement, readAnswers, readIntent } from "./session/drafts";
 import { type CleanupItem, nextStep } from "./session/resume";
 import { understanding } from "./session/steps";
 import {
+  SessionError,
   type SessionHead,
   type SourceRow,
   digestOf,
@@ -171,20 +173,22 @@ function sourceViews(root: string, crs: string, viewer: SessionViewer): Creation
   }));
 }
 
+/** A claim names its source by path or link; a reader gets the source's own id instead. */
+function sourceIdOf(claim: Claim, sources: readonly SourceRow[]): string | undefined {
+  const { source } = claim;
+  return source === undefined ? undefined : sources.find((s) => fromExcluded(source, [s.ref]))?.id;
+}
+
 function claimViews(claims: readonly Claim[], sources: readonly SourceRow[]): CreationClaimView[] {
   return claims.map((claim) => {
-    // A claim names its source by path or link; a reader gets the source's own id instead.
-    const from =
-      claim.source === undefined
-        ? undefined
-        : sources.find((s) => fromExcluded(claim.source as string, [s.ref]));
+    const from = sourceIdOf(claim, sources);
     return {
       id: claim.id,
       kind: claim.kind,
       label: PROVENANCE_LABELS[claim.kind],
       text: claim.text,
       ...(claim.quote !== undefined ? { quote: claim.quote } : {}),
-      ...(from !== undefined ? { source: from.id } : {}),
+      ...(from !== undefined ? { source: from } : {}),
     };
   });
 }
@@ -195,7 +199,39 @@ export function plannedGeneration(
   head: SessionHead,
   owner: boolean,
 ): { readonly plan: GenerationPlan } | { readonly problem: PlanProblem } {
-  return planOrProblem(root, head.crs, { owner });
+  try {
+    return planOrProblem(root, head.crs, { owner });
+  } catch (err) {
+    // Settings nobody can be asked about stop a generate; a read says so and shows the rest.
+    if (!(err instanceof SessionError) || err.code !== "unavailable") throw err;
+    return { problem: { question: null, message: err.message } };
+  }
+}
+
+/**
+ * The checks known but not required now: the person's own commands first, then the ones read
+ * from the project, each once and with where it came from.
+ */
+function suggestedChecks(
+  { required, named }: GenerationPlan["checks"],
+  claims: readonly Claim[],
+  sources: readonly SourceRow[],
+): CreationSuggestedCheckView[] {
+  const left = (known: readonly (readonly string[])[], argv: readonly string[]) =>
+    !known.some((k) => JSON.stringify(k) === JSON.stringify(argv));
+  const yours = uniqueCommands(named).filter((argv) => left(required, argv));
+  const found = new Map<string, CreationSuggestedCheckView>();
+  for (const claim of claims) {
+    const { argv } = claim;
+    // Only a command that can be picked: a script's shell line is not one.
+    if (argv === undefined || "problem" in normalAnswer("checks", argv.join(" "))) continue;
+    if (!left([...required, ...yours], argv)) continue;
+    const key = JSON.stringify(argv);
+    const source = sourceIdOf(claim, sources);
+    if (found.has(key)) continue;
+    found.set(key, { argv, from: "project", ...(source !== undefined ? { source } : {}) });
+  }
+  return [...yours.map((argv) => ({ argv, from: "you" as const })), ...found.values()];
 }
 
 function agreementView(
@@ -203,24 +239,25 @@ function agreementView(
   crs: string,
   plan: GenerationPlan,
   claims: readonly Claim[],
+  sources: readonly SourceRow[],
 ): CreationAgreementView {
-  const draft = readAgreement(root, crs);
-  const found = claims.flatMap((c) => (c.argv !== undefined ? [c.argv] : []));
   return {
-    rev: draft.rev,
+    rev: readAgreement(root, crs).rev,
     rows: plan.chosen.map((r) => ({
       id: r.id,
       label: r.label,
       control: r.control,
       value: r.value,
       consequence: r.consequence,
+      details: r.details,
       paths: r.paths,
       owner: r.owner,
     })),
     pending: plan.pending,
     footer: AGREEMENT_FOOTER,
-    checks: draft.value.checks ?? found,
-    checksOnThisComputer: draft.value.checksOnThisComputer ?? false,
+    checks: plan.checks.required,
+    checksOnThisComputer: plan.checks.onThisComputer,
+    suggestedChecks: suggestedChecks(plan.checks, claims, sources),
   };
 }
 
@@ -285,7 +322,7 @@ export function sessionView(
     missing: unanswered(root, head, answers.value).map((q) => q.id),
     problem,
     claims: claimViews(claims, sources),
-    agreement: plan === undefined ? null : agreementView(root, crs, plan, claims),
+    agreement: plan === undefined ? null : agreementView(root, crs, plan, claims, sources),
     deployment: plan?.deployment ?? null,
     reflection: reflectionView(opts.model, opts.released),
     cost: {

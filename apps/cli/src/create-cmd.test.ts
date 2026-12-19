@@ -166,6 +166,37 @@ describe("crewhaus create", () => {
     );
   }, 60_000);
 
+  test("what it may do is printed in words, and as settings only under --json", async () => {
+    const w = world();
+    const crs = crsOf((await w.create(["start", "--outcome", "maintain-project"])).lines);
+    for (const [question, answer] of [
+      ["purpose", "Keep the dependencies fresh."],
+      ["repo", "acme/widgets"],
+      ["checks", "bun test"],
+    ] as const) {
+      await w.create(["answer", crs, question, answer]);
+    }
+    const said = [
+      "  Open pull requests and post updates: Publishes on its own only to acme/widgets on GitHub; anything else asks first",
+      "  Checks before a pull request: Opens a pull request on acme/widgets only after bun test and the acceptance check pass",
+      "  Where the checks run: Runs your project's checks in a sandbox",
+      "  Spending limit: Stops when it has spent $20.00 in model costs",
+      "  When it runs on its own: Reads the project every day at 08:00 UTC and writes a report every Monday at 09:00 UTC",
+      "  Tools: Can read and change files, run commands, and open and comment on pull requests",
+    ];
+    for (const args of [
+      ["agree", crs, "--preset", "prepare"],
+      ["show", crs],
+    ]) {
+      const { lines } = await w.create(args);
+      for (const line of said) expect(lines).toContain(line);
+      expect(lines.join("\n")).not.toMatch(/[{}[\]]|0 8 \* \* \*|prCreate|github:/);
+    }
+    const raw = (await w.create(["show", crs, "--json"])).lines.join("\n");
+    expect(raw).toContain("github:acme/widgets");
+    expect(raw).toContain("0 8 * * *");
+  }, 60_000);
+
   test("someone who is not Home's owner gets the safer settings, and only the owner approves the rest", async () => {
     const w = world();
     const owner = { username: "ana", hostname: "laptop" } as const;

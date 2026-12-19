@@ -197,11 +197,14 @@ export function agreementModel(agreement) {
     rev: Number(agreement?.rev ?? 0),
     footer: String(agreement?.footer ?? ""),
     checks: list(agreement?.checks).map((argv) => list(argv).map(String)),
+    // Known and not required now: drawn unticked, so one left out can be picked again.
+    suggested: list(agreement?.suggestedChecks).map((check) => list(check?.argv).map(String)),
     checksHere: agreement?.checksOnThisComputer === true,
     waitsForOwner: pending.size > 0,
     rows: rows.map((row) => ({
       id: String(row.id),
       label: String(row.label),
+      tick: String(row.control?.line ?? row.label),
       control: controls[row.id] ?? (row.id === "checks" ? "checks" : "shown"),
       value: row.value ?? null,
       consequence: String(row.consequence ?? ""),
@@ -220,7 +223,7 @@ export function agreementEdit(model, form) {
   return {
     expectedRev: model.rev,
     ...(has("preset") && form.preset !== null ? { preset: form.preset } : {}),
-    ...(model.checks.length > 0 ? { checks: form.checks } : {}),
+    ...(model.checks.length + model.suggested.length > 0 ? { checks: form.checks } : {}),
     ...(has("checks-here") ? { checksOnThisComputer: form.checksHere } : {}),
     ...(has("budget") ? { rows: { budget: form.budget } } : {}),
   };
@@ -946,9 +949,13 @@ export async function renderCreate(root, ctx) {
       id: "create-checks-here",
       checked: model.checksHere,
     });
-    const checks = model.checks.map((argv, i) => ({
+    const checks = [...model.checks, ...model.suggested].map((argv, i) => ({
       argv,
-      box: el("input", { type: "checkbox", id: `create-check-${i}`, checked: true }),
+      box: el("input", {
+        type: "checkbox",
+        id: `create-check-${i}`,
+        checked: i < model.checks.length,
+      }),
     }));
     const save = async () => {
       const usd = budgetOf(limit.input.value);
@@ -976,7 +983,7 @@ export async function renderCreate(root, ctx) {
               el("legend", { text: "Before it opens a pull request, these have to pass" }),
               ...checks.map(({ argv, box }) => tickRow(box, el("code", { text: argv.join(" ") }))),
             ]),
-        here === undefined ? null : tickRow(local, here.label),
+        here === undefined ? null : tickRow(local, here.tick),
         budget === undefined ? null : limit.node,
         el(
           "ul",

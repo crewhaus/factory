@@ -893,11 +893,22 @@ export type AgreementRowView = {
   readonly label: string;
   readonly control: Readonly<Record<string, unknown>>;
   readonly value?: unknown;
+  /** What it means, in plain words. */
   readonly consequence: string;
+  /** The same as the spec has it: the cron lines, the tool names, the setting itself. */
+  readonly details: readonly string[];
   /** The spec settings it writes. */
   readonly paths: readonly string[];
   /** Whether only an owner sets it beyond its safest value. */
   readonly owner: boolean;
+};
+
+/** A check that is known and not required now, with who named it. */
+export type CreationSuggestedCheckView = {
+  readonly argv: readonly string[];
+  readonly from: "you" | "project";
+  /** The source it was read from, by id. */
+  readonly source?: string;
 };
 
 export type CreationAgreementView = {
@@ -906,9 +917,12 @@ export type CreationAgreementView = {
   /** The rows that wait for the owner's approval if the caller generates. */
   readonly pending: readonly string[];
   readonly footer: string;
-  /** Checks a person may confirm, each as the command it runs. */
+  /** The checks required now, each as the command it runs. */
   readonly checks: readonly (readonly string[])[];
+  /** Whether those checks may run on this computer, outside a sandbox. */
   readonly checksOnThisComputer: boolean;
+  /** The other checks a person may require: their own, and the ones their project has. */
+  readonly suggestedChecks: readonly CreationSuggestedCheckView[];
 };
 
 /** How the generated harness would run. Credentials are named, never shown. */

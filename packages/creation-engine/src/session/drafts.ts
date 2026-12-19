@@ -31,6 +31,8 @@ export type AgreementDraft = {
   readonly checksOnThisComputer?: boolean;
   /** Checks the person confirmed, each an argv list. */
   readonly checks?: readonly (readonly string[])[];
+  /** Commands the person confirmed before and has since left out, so each can be picked again. */
+  readonly named?: readonly (readonly string[])[];
   /** Rows a person set, by row id: each in the form the agreement view shows it in. */
   readonly rows?: Readonly<Partial<Record<EditableRow, unknown>>>;
 };

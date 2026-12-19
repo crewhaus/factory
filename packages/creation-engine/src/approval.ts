@@ -126,6 +126,7 @@ export function approvalEdits(
       control: { kind: "fixed" },
       value: r.value,
       consequence: "",
+      details: [],
       paths: [r.id.slice("as-written:".length)],
       owner: true,
     }));

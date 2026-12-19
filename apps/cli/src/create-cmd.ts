@@ -28,6 +28,7 @@ import {
 import {
   AGREEMENT_PRESETS,
   type CommandReceipt,
+  type CreationAgreementView,
   EXIT_FOR_ERROR,
   type ErrorCode,
   REPO_SLUG_RE,
@@ -478,8 +479,13 @@ function nextCommand(crs: string, step: string): string {
   }
 }
 
-const shown = (value: unknown): string =>
-  typeof value === "string" ? value : value === null ? "none" : JSON.stringify(value);
+/** The agreement in words, one line a setting. The settings themselves are under `--json`. */
+function agreementLines(agreement: CreationAgreementView): string[] {
+  return agreement.rows.map((row) => {
+    const waits = agreement.pending.includes(row.id) ? " (an owner approves this)" : "";
+    return `  ${row.label}: ${row.consequence}${waits}`;
+  });
+}
 
 function showLines(cx: Context): CreateOutput {
   const crs = sessionArg(cx);
@@ -515,11 +521,7 @@ function showLines(cx: Context): CreateOutput {
     for (const c of view.claims) lines.push(`  ${c.label}: ${c.text}`);
   }
   if (view.agreement !== null) {
-    lines.push("", "What it may do");
-    for (const row of view.agreement.rows) {
-      const waits = view.agreement.pending.includes(row.id) ? "  (an owner approves this)" : "";
-      lines.push(`  ${row.label}: ${shown(row.value)}${waits}`);
-    }
+    lines.push("", "What it may do", ...agreementLines(view.agreement));
     lines.push(`  ${view.agreement.footer}`);
   }
   if (view.missing.length > 0) lines.push("", `Still needed: ${view.missing.join(", ")}`);
@@ -713,8 +715,7 @@ function agree(cx: Context): Promise<CreateOutput> {
     const { agreement } = sessionView(cx.root, crs, cx.viewer, { model: null });
     return {
       lines: [
-        ...(agreement?.rows.map((row) => `  ${row.label}: ${shown(row.value)}`) ?? []),
-        ...(agreement !== null ? [agreement.footer] : ["Saved."]),
+        ...(agreement !== null ? [...agreementLines(agreement), agreement.footer] : ["Saved."]),
         `  next: crewhaus create generate ${crs}`,
       ],
       extra: { session: crs, rev },

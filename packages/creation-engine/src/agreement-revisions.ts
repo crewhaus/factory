@@ -42,10 +42,19 @@ export function agreementRowOf(field: string): AgreementRowId | undefined {
       return "schedule";
     case "tools":
       return "tools";
+    case "steps":
+    case "nodes":
+    case "roles":
+      // A whole step, node or role brings its tools with it.
+      return rest.length === 0 || rest.includes("tools") ? "tools" : undefined;
     case "intent":
       return "intent";
     case "agent":
-      return sub === "tools" || sub === undefined ? "tools" : undefined;
+      return sub === undefined ||
+        sub === "tools" ||
+        (sub === "sub_agents" && rest.includes("tools"))
+        ? "tools"
+        : undefined;
     default:
       return undefined;
   }

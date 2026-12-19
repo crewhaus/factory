@@ -277,6 +277,10 @@ describe("what it sends", () => {
       checksOnThisComputer: true,
       rows: { budget: 35 },
     });
+    // A check that is known and not required can be picked, so the form sends its ticks too.
+    const suggested = { ...agreement, checks: [], suggestedChecks: [{ argv: ["npm", "test"] }] };
+    expect(agreementModel(suggested).suggested).toEqual([["npm", "test"]]);
+    expect(agreementEdit(agreementModel(suggested), form)).toHaveProperty("checks", []);
     const bare = agreementModel({ ...agreement, rows: [row("tools", ["Read"])], checks: [] });
     expect(agreementEdit(bare, form)).toEqual({ expectedRev: 3 });
     // No preset chosen is not the same as the safest one: it is left as it is.

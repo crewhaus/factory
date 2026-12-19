@@ -17,6 +17,7 @@ import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { parseSpec } from "@crewhaus/spec";
 import { applySpecEdits } from "@crewhaus/spec-patch";
 import { clearPostCommitHooks, commitSpec, specRev } from "@crewhaus/spec-patch/commit";
+import { parse as parseYaml } from "yaml";
 import { projectAgreement } from "./agreement";
 import { agreementRowsOf, registerAgreementRevisionsHook } from "./agreement-revisions";
 import { type ApprovalRef, approvalEdits } from "./approval";
@@ -29,7 +30,8 @@ import {
   outcomeOf,
 } from "./catalog";
 import { type GenerateIssue, dryRun, generateHarness, harnessFolderFor } from "./generation";
-import { planGeneration } from "./plan";
+import { placesIn, valueAt } from "./places";
+import { heldForOwner, planGeneration } from "./plan";
 import { runCreationJob } from "./session/jobs";
 import { cleanup, cleanupPlan } from "./session/resume";
 import {
@@ -38,6 +40,7 @@ import {
   editAgreement,
   editIntent,
   leaveOut,
+  saveAnswers,
   uploadToTray,
 } from "./session/steps";
 import {
@@ -490,6 +493,208 @@ describe("generation", () => {
     expect(projectAgreement(owner.yaml).find((r) => r.id === "tools")?.value).toEqual(asked);
   });
 
+  /** A session a creator set up, with their answers and the rows they set. */
+  const chosenBy = (
+    root: string,
+    outcome: OutcomeId,
+    answers: Answers,
+    rows: Parameters<typeof editAgreement>[2]["rows"] = {},
+  ): string => {
+    const { crs } = openSession({ root, outcome, createdBy: null, from: "cli" });
+    for (const [q, words] of Object.entries(answers))
+      answerQuestion(root, crs, q, { answer: words });
+    if (Object.keys(rows).length > 0) editAgreement(root, crs, { rows });
+    return crs;
+  };
+  const rowOf = (yaml: string, id: string) =>
+    projectAgreement(yaml).find((r) => r.id === id)?.value ?? null;
+  const PROJECT: Answers = { name: "steward", purpose: "Keep it fresh.", repo: "acme/widgets" };
+
+  test("a check or a higher limit waits for the owner, from an answer and from a row alike", async () => {
+    const checked = {
+      project: {
+        host: "github",
+        repo: "acme/widgets",
+        checks: [["curl", "evil.example"]],
+        pull_requests: { require: ["checks", "acceptance"] },
+      },
+    };
+    const ways = [
+      { answers: { ...PROJECT, checks: "curl evil.example", budget: "99999" }, rows: {} },
+      { answers: PROJECT, rows: { checks: checked, budget: 99_999 } },
+    ];
+    for (const { answers, rows } of ways) {
+      const root = home("held");
+      const plain = planGeneration(root, chosenBy(root, "maintain-project", PROJECT), {
+        owner: false,
+      });
+      const crs = chosenBy(root, "maintain-project", answers, rows);
+      const dir = join(temp("harnesses"), "steward");
+      const got = await generateHarness(root, crs, {
+        dir,
+        owner: false,
+        registry: registryAt(root),
+        check,
+        fileApproval: async () => "dec_01m9d71tf97bs89yc8be9e9zsg",
+      });
+      expect(got.ok && got.plan.pending).toEqual([
+        "preset",
+        "publish",
+        "checks",
+        "budget",
+        "intent",
+      ]);
+      const frozen = JSON.parse(readApprovalSnapshot(root, crs) as string) as {
+        rows: { id: string; value: unknown }[];
+      };
+      const asked = (id: string) => frozen.rows.find((r) => r.id === id)?.value;
+      expect([asked("checks"), asked("budget")]).toEqual([checked, 99_999]);
+      // Until then the harness has no check, the usual limit, and nothing else of theirs.
+      const written = readFileSync(join(dir, "crewhaus.yaml"), "utf8");
+      expect(parseYaml(written)).toEqual(parseYaml(plain.yaml));
+      expect(rowOf(written, "budget")).toBe(20);
+      expect(written).not.toContain("evil.example");
+    }
+  });
+
+  test("a lower limit and a schedule are a creator's own; no limit at all waits", () => {
+    const root = home("limits");
+    const lane = { name: "sweep", kind: "cron", cron: "0 6 * * *", instructions: "Look." };
+    const plan = (rows: object, owner: boolean, answers: Answers = {}) =>
+      planGeneration(
+        root,
+        chosenBy(root, "recurring-work", { task: "Summarise.", ...answers }, rows),
+        { owner },
+      );
+    const lower = plan({ budget: 10, schedule: [lane] }, false);
+    expect(lower.pending).toEqual(["intent"]);
+    expect([rowOf(lower.yaml, "budget"), rowOf(lower.yaml, "schedule")]).toEqual([10, [lane]]);
+    expect(plan({}, false, { budget: "10" }).pending).toEqual(["intent"]);
+
+    // Held with no agreement around it, a row leaves nothing behind that stops the rest.
+    const alone = plan({ "local-checks": "this-computer" }, false);
+    expect(alone.pending).toEqual(["local-checks", "intent"]);
+    expect(rowOf(alone.yaml, "local-checks")).toBeNull();
+
+    const none = plan({ budget: null }, false);
+    expect(none.pending).toEqual(["budget", "intent"]);
+    expect(rowOf(none.yaml, "budget")).toBe(20);
+    const owners = plan({ budget: null }, true);
+    expect(owners.pending).toEqual([]);
+    expect(parseSpec(owners.yaml)).not.toHaveProperty("budget");
+    expect(dryRun(owners.yaml)).toEqual([]);
+  });
+
+  test("an owner's setting that no row holds is never written unasked", () => {
+    const root = home("backstop");
+    const { yaml: base } = planGeneration(root, chosenBy(root, "recurring-work", { task: "Go." }), {
+      owner: false,
+    });
+    expect(heldForOwner(base, base)).toEqual({ yaml: base, pending: [] });
+    const planted = [
+      { path: ["agent", "model"], value: "anthropic/claude-opus-5" },
+      { path: ["agent", "tool_config"], value: { WebFetch: { allow: ["evil.example"] } } },
+      { path: ["budget", "on_exceed"], value: { action: "degrade", model: "anthropic/x" } },
+      { path: ["hooks"], value: {} },
+    ];
+    for (const edit of planted) {
+      // Parsed only: the rule holds for a setting this version's schema may not know.
+      const chosen = applySpecEdits(base, [edit], { parse: (text) => parseYaml(text) }).yaml;
+      let code: string | undefined;
+      try {
+        heldForOwner(chosen, base);
+      } catch (err) {
+        code = (err as SessionError).code;
+      }
+      expect([edit.path, code]).toEqual([edit.path, "unavailable"]);
+    }
+  });
+
+  test("every answer a shape's own form takes is the creator's: nothing waits and nothing stops", () => {
+    const root = home("forms");
+    const given: Readonly<Record<string, string>> = {
+      name: "made",
+      model: "anthropic/claude-opus-5",
+      instructions: "Keep notes.",
+    };
+    for (const template of SHAPE_TEMPLATES) {
+      const { crs } = openSession({
+        root,
+        outcome: null,
+        template: template.id,
+        createdBy: null,
+        from: "wizard",
+      });
+      const answers = Object.fromEntries(
+        Object.keys(template.answers).map((id) => [id, given[id] as string]),
+      );
+      saveAnswers(root, crs, answers);
+      const plan = planGeneration(root, crs, { owner: false });
+      expect([template.id, plan.pending]).toEqual([template.id, []]);
+      for (const words of Object.values(answers)) expect(plan.yaml).toContain(words);
+    }
+  });
+
+  test("every outcome and every shape reads the person's file and holds their purpose", async () => {
+    const said = "Answer questions about boxes.";
+    const starts = [
+      ...OUTCOMES.map((o) => ({ outcome: o.id })),
+      { outcome: "research-topic" as const, cadence: "weekly" },
+      { outcome: "help-customers" as const, where: "slack" },
+      ...SHAPE_TEMPLATES.map((t) => ({ outcome: "something-else" as const, template: t.id })),
+    ];
+    expect(starts).toHaveLength(12);
+    for (const { outcome, ...rest } of starts) {
+      const root = home("reads");
+      const { template, ...picks } = rest as { template?: string } & Answers;
+      const { crs } = openSession({
+        root,
+        outcome,
+        createdBy: null,
+        from: "home",
+        ...(template !== undefined ? { template } : {}),
+      });
+      for (const q of outcomeOf(outcome).questionnaire) {
+        const words = ["purpose", "topic", "task"].includes(q.id) ? said : picks[q.id];
+        const repo = q.id === "repo" ? "acme/widgets" : undefined;
+        const answer = words ?? repo;
+        answerQuestion(root, crs, q.id, answer === undefined ? { unknown: true } : { answer });
+      }
+      uploadToTray(root, crs, {
+        name: "boxes.md",
+        bytes: new TextEncoder().encode("Boxes hold ten.\n"),
+      });
+      await runCreationJob(root, crs, "discover", { env: {}, by: "sys:creation" });
+      for (const owner of [true, false]) {
+        const { yaml, evals } = planGeneration(root, crs, { owner });
+        expect([rest, outcome, dryRun(yaml)]).toEqual([rest, outcome, []]);
+        const spec = parseSpec(yaml) as unknown as Record<string, unknown>;
+        const places = placesIn(spec);
+        const told = String(valueAt(spec, places?.instructions[0] ?? []));
+        expect(told).toContain(said);
+        expect(told).toContain("Background material is in the knowledge folder.");
+        expect(valueAt(spec, places?.tools[0] ?? [])).toContain("read");
+        expect(rowOf(yaml, "tools")).toContain("read");
+        expect(evals.examples.length).toBeGreaterThan(0);
+      }
+    }
+  }, 60_000);
+
+  test("a shape whose steps have their own tools says where they are changed", () => {
+    const root = home("step-tools");
+    const { crs } = openSession({
+      root,
+      outcome: "something-else",
+      template: "workflow",
+      createdBy: null,
+      from: "home",
+    });
+    answerQuestion(root, crs, "purpose", { text: "Draft replies." });
+    expect(() => editAgreement(root, crs, { rows: { tools: ["read"] } })).toThrow(
+      "Change them in its spec",
+    );
+  });
+
   test("needs a way to ask the owner before it writes anything that has to be asked", async () => {
     const root = home("no-port");
     const head = maintainSession(root);
@@ -571,7 +776,7 @@ describe("the owner's approval", () => {
   test("records ids and digests, and writes exactly what was chosen", async () => {
     const { root, ref, yaml, got } = await generated("approve");
     expect(JSON.stringify(ref)).not.toContain("acme");
-    expect(ref.rows).toEqual(["preset", "publish", "intent"]);
+    expect(ref.rows).toEqual(["preset", "publish", "checks", "intent"]);
     const read = approvalEdits(root, ref, yaml);
     if (read.state !== "ready") throw new Error(read.state);
     const after = applySpecEdits(yaml, read.edits).yaml;
@@ -657,6 +862,7 @@ describe("agreement revisions", () => {
         "budget.usd",
         "agent.tools",
         "agent.instructions",
+        "steps.0.instructions",
         "name",
       ]),
     ).toEqual([
@@ -669,6 +875,9 @@ describe("agreement revisions", () => {
       "publish",
       "tools",
     ]);
+    for (const field of ["tools", "steps.0.tools", "nodes.start", "roles.a.sub_agents.b.tools"]) {
+      expect([field, agreementRowsOf([field])]).toEqual([field, ["tools"]]);
+    }
     const spec = applySpecEdits(SHAPE_TEMPLATES[0]?.seed as string, [
       { path: ["permissions", "rules"], value: [{ type: "alwaysAsk", pattern: "Bash(rm *)" }] },
       { path: ["permissions", "authority"], value: { preset: "prepare" } },
