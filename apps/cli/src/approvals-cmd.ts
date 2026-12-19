@@ -60,6 +60,7 @@ import {
 } from "@crewhaus/control-service";
 import type { ApprovalSetting, ApprovalSettings } from "@crewhaus/creation-engine";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
+import { AGENT_TOOL_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import type { ParsedArgs } from "@crewhaus/infra-utils";
 import { emptyRuleSet, evaluate } from "@crewhaus/permission-engine";
 import { adoptCommandOf, readChange } from "@crewhaus/quality-service";
@@ -90,7 +91,7 @@ export { displayPattern } from "./printable";
 const SESSIONS_SUBDIR = join(".crewhaus", "sessions");
 
 /** The variable a tool's child carries; under it, nothing is decided. */
-export const AGENT_TOOL_ENV = "CREWHAUS_AGENT_TOOL";
+export { AGENT_TOOL_ENV };
 
 /** What a command started by an agent's tool is told. */
 export const AGENT_TOOL_REFUSAL =

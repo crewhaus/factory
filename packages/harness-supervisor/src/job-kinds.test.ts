@@ -3,11 +3,14 @@
  * line, and so the one place a mistake becomes an injection.
  */
 import { describe, expect, test } from "bun:test";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
+  AGENT_TOOL_ENV,
   EXPORT_JOB_KIND,
+  HOME_JOB_COMMAND_ENV,
   HOME_JOB_DECIDER_ENV,
   HOME_JOB_ENV,
   HOME_JOB_OWNER_ENV,
@@ -207,10 +210,11 @@ describe("the quality change job", () => {
 });
 
 describe("the names CrewHaus sets for the commands it starts", () => {
-  test("exactly six names, each the constant its owner reads", () => {
+  test("exactly these names, each the constant its owner reads", () => {
     expect([...RESERVED_ENV_NAMES].sort()).toEqual([
       "CREWHAUS_AGENT_TOOL",
       "CREWHAUS_HOME_JOB",
+      "CREWHAUS_HOME_JOB_COMMAND",
       "CREWHAUS_HOME_JOB_DECIDER",
       "CREWHAUS_HOME_JOB_OWNER",
       "CREWHAUS_INTAKE_PAUSE_IGNORED",
@@ -221,6 +225,8 @@ describe("the names CrewHaus sets for the commands it starts", () => {
       HOME_JOB_ENV,
       HOME_JOB_OWNER_ENV,
       HOME_JOB_DECIDER_ENV,
+      HOME_JOB_COMMAND_ENV,
+      AGENT_TOOL_ENV,
       LEASE_REF_ENV,
       INTAKE_PAUSE_IGNORED_ENV,
       REMOTE_SERVER_ENV,
@@ -258,13 +264,34 @@ describe("the names CrewHaus sets for the commands it starts", () => {
     for (const [job, lease, owner, decider, ref] of shapes) {
       const env = homeJobEnv(job, lease);
       expect(Object.keys(env).sort()).toEqual(
-        [HOME_JOB_ENV, HOME_JOB_OWNER_ENV, HOME_JOB_DECIDER_ENV, LEASE_REF_ENV].sort(),
+        [
+          HOME_JOB_ENV,
+          HOME_JOB_OWNER_ENV,
+          HOME_JOB_DECIDER_ENV,
+          HOME_JOB_COMMAND_ENV,
+          LEASE_REF_ENV,
+        ].sort(),
       );
       expect(env[HOME_JOB_ENV]).toBe("1");
       expect(env[HOME_JOB_OWNER_ENV]).toBe(owner);
       expect(env[HOME_JOB_DECIDER_ENV]).toBe(decider);
       expect(env[LEASE_REF_ENV]).toBe(ref);
     }
+  });
+});
+
+describe("the receipt a job carries out", () => {
+  test("is told to its command by its id, and nothing else is", () => {
+    const cmd = mintId("cmd");
+    expect(homeJobEnv({ commandId: cmd }, undefined)[HOME_JOB_COMMAND_ENV]).toBe(cmd);
+    expect(homeJobEnv({}, undefined)[HOME_JOB_COMMAND_ENV]).toBe("");
+    for (const other of ["", "cmd_x", mintId("dec"), `${cmd}\n`]) {
+      expect(homeJobEnv({ commandId: other }, undefined)[HOME_JOB_COMMAND_ENV]).toBe("");
+    }
+    const job = { kind: "creation-discover", commandId: cmd };
+    const env = { [HOME_JOB_COMMAND_ENV]: mintId("cmd") };
+    expect(workspaceJobEnv(job, env)[HOME_JOB_COMMAND_ENV]).toBe(cmd);
+    expect(workspaceJobEnv({ kind: "creation-discover" }, env)[HOME_JOB_COMMAND_ENV]).toBe("");
   });
 });
 
@@ -298,14 +325,38 @@ describe("a creation session's jobs", () => {
     }
   });
 
-  test("every key the model router reads is one of them, so a new provider's key is blanked too", async () => {
-    const { OPENAI_COMPAT_HOSTS } = (await import(
-      join(import.meta.dir, "..", "..", "model-router", "src", "parse.ts")
-    )) as { OPENAI_COMPAT_HOSTS: Record<string, { readonly apiKeyEnv: string }> };
-    const read = Object.values(OPENAI_COMPAT_HOSTS).map((host) => host.apiKeyEnv);
-    expect(read.length).toBeGreaterThan(5);
+  const PACKAGES = join(import.meta.dir, "..", "..");
+
+  test("the model credentials are exactly the ones the model router names", async () => {
+    const { MODEL_CREDENTIAL_VARIABLES } = (await import(
+      join(PACKAGES, "model-router", "src", "parse.ts")
+    )) as { MODEL_CREDENTIAL_VARIABLES: readonly string[] };
+    expect([...MODEL_KEY_VARIABLES].sort()).toEqual(
+      [...MODEL_CREDENTIAL_VARIABLES].sort() as never,
+    );
+  });
+
+  test("no adapter's source names a credential variable that is not one of them", () => {
+    const adapters = readdirSync(PACKAGES).filter(
+      (name) => name.startsWith("adapter-") && existsSync(join(PACKAGES, name, "src")),
+    );
+    expect(adapters.length).toBeGreaterThan(3);
+    const named = new Set<string>();
+    for (const pkg of ["model-router", ...adapters]) {
+      for (const file of readdirSync(join(PACKAGES, pkg, "src"), { recursive: true })) {
+        const path = String(file);
+        if (!path.endsWith(".ts") || path.endsWith(".test.ts")) continue;
+        const text = readFileSync(join(PACKAGES, pkg, "src", path), "utf8");
+        for (const [name] of text.matchAll(
+          /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:KEY|TOKEN|SECRET|CREDENTIALS)\b/g,
+        )) {
+          named.add(name);
+        }
+      }
+    }
+    expect(named.has("ANTHROPIC_API_KEY")).toBe(true);
     const known: readonly string[] = MODEL_KEY_VARIABLES;
-    expect(read.filter((name) => !known.includes(name))).toEqual([]);
+    expect([...named].filter((name) => !known.includes(name))).toEqual([]);
   });
 
   test("only the reflection job holds the model key, and only the one the owner named", () => {
@@ -322,6 +373,9 @@ describe("a creation session's jobs", () => {
       return [...MODEL_KEY_VARIABLES, "HOME_MODEL"].filter((name) => (out[name] ?? "") !== "");
     };
     expect(keysIn("creation-discover", "HOME_MODEL")).toEqual([]);
+    const blank = workspaceJobEnv({ kind: "creation-discover" }, env, "HOME_MODEL");
+    // Blank and not absent, so no file the command reads can fill one in.
+    expect([...MODEL_KEY_VARIABLES, "HOME_MODEL"].filter((name) => blank[name] !== "")).toEqual([]);
     expect(keysIn("creation-fetch", "ANTHROPIC_API_KEY")).toEqual(["HOME_MODEL"]);
     expect(keysIn("creation-reflect", "HOME_MODEL")).toEqual(["HOME_MODEL"]);
     expect(keysIn("creation-reflect", "OPENAI_API_KEY")).toEqual(["OPENAI_API_KEY", "HOME_MODEL"]);

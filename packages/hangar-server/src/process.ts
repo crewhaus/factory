@@ -279,6 +279,11 @@ export type HomeJobQueue = Omit<JobQueue, "submit"> & {
    * alone. It names no harness, so none of the harness checks apply to it.
    */
   submitWorkspace(input: Omit<WorkspaceSubmitInput, "argv" | "scope" | "mutating">): JobRecord;
+  /**
+   * Stop a creation session's jobs: what is queued never starts, and what runs is signalled.
+   * Resolves once each has ended, or after {@link CANCEL_WAIT_MS}.
+   */
+  cancelWorkspace(crs: string): Promise<void>;
   /** Throw the refusal {@link HomeJobQueue.submit} would for these fields, enqueuing nothing.
    *  Without `argv`, the job's verb is not known yet, so only the checks every job gets run. */
   check(
@@ -481,6 +486,12 @@ export type WorkspaceJobHost = {
   readonly env: () => Readonly<Record<string, string | undefined>>;
 };
 
+/**
+ * How long a cancel waits for a creation job to end: longer than the grace a child that
+ * ignores its signal gets before it is ended.
+ */
+export const CANCEL_WAIT_MS = 10_000;
+
 /** The most of a failed creation job's last line Home keeps as its reason. */
 const WORKSPACE_REASON_CAP = 300;
 
@@ -494,7 +505,8 @@ async function runWorkspaceChild(
   host: WorkspaceJobHost | undefined,
   job: WorkspaceJob,
   ctx: JobRunContext,
-): Promise<{ exitCode?: number; error?: string }> {
+): ReturnType<JobRunner> {
+  if (ctx.isCancelled()) return { cancelled: true };
   const bin = host?.bin();
   if (host === undefined || bin === undefined || bin.length === 0) {
     return { error: "no `crewhaus` command to run this job with" };
@@ -554,7 +566,8 @@ async function runJobChild(
   job: HarnessJob,
   ctx: JobRunContext,
   leaseRef: string | undefined,
-): Promise<{ exitCode?: number; error?: string }> {
+): ReturnType<JobRunner> {
+  if (ctx.isCancelled()) return { cancelled: true };
   const logFile = runLogPath(job.harnessDir, job.jobId.replace(/^job_/, "run_"));
   // One environment for the job's command and its postCompile hook. Home's own names
   // (homeJobEnv) are laid over everything as the caller's stamps, in the one spelling
@@ -684,6 +697,18 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
   const jobs: HomeJobQueue = {
     ...queue,
     check,
+    cancelWorkspace: async (crs) => {
+      // What waits is dropped first, so nothing takes the running one's place.
+      const own = [...queue.pending(), ...queue.running()].filter((job) => job.crs === crs);
+      const ended = Promise.all(own.map((job) => queue.ended(job.jobId)));
+      for (const job of own) queue.cancel(job.jobId);
+      let timer: unknown;
+      const enough = new Promise<void>((resolve) => {
+        timer = clock.setTimeout(resolve, CANCEL_WAIT_MS);
+      });
+      await Promise.race([ended, enough]);
+      clock.clearTimeout(timer);
+    },
     submit: ({ acknowledge, ...input }) => {
       check({
         harnessDir: input.harnessDir,

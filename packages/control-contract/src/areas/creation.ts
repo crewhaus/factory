@@ -1450,6 +1450,15 @@ export const CREATION_COMMAND_KINDS = [
   sessionKind("creation.cancel", CREATE_TWINS.cancel),
   sessionKind("creation.cleanup", CREATE_TWINS.cleanup, { idempotent: false }),
   {
+    id: "creation.model.set",
+    permission: "home.settings.manage",
+    // Set again after the owner changed it, it would undo what they set since.
+    idempotent: false,
+    effect: "local",
+    cliTwin: null,
+    noRowReason: "Home never writes the owner's settings; crewhaus create model submits this.",
+  },
+  {
     id: "specs.commit",
     permission: "h.spec.edit",
     // The revision it was made from refuses a second write.
@@ -1510,7 +1519,11 @@ export const CREATION_MODULE = {
     // One source in a creation session's tray. Its path or link is never in an id.
     { prefix: "csrc", grammar: "ulid" },
   ],
-  refKinds: [{ kind: "source", scope: "harness", ids: [{ prefix: "src", grammar: "ulid" }] }],
+  refKinds: [
+    { kind: "source", scope: "harness", ids: [{ prefix: "src", grammar: "ulid" }] },
+    // One block of Home's own settings that its owner sets, by the block's name.
+    { kind: "settings", scope: "home", ids: [{ pattern: "model" }] },
+  ],
   eventFamilies: [...PROJECT_EVENT_FAMILIES, ...CREATION_EVENT_FAMILIES],
   machines: {
     connection: CONNECTION_MACHINE,

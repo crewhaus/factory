@@ -953,6 +953,7 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/attention.ts youOf",
         "v1/authority.ts get",
         "v1/budget.ts get",
+        "v1/creation-sessions.ts harnessChecks",
         "v1/creation-sessions.ts sessionViewerOf",
         "v1/decisions.ts decisionCommand",
         "v1/decisions.ts idsShownTo",

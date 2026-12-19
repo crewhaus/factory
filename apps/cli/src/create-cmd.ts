@@ -21,6 +21,7 @@ import { basename, join, resolve } from "node:path";
 import {
   type LocalIdentity,
   MODEL_CONNECTION_PROVIDERS,
+  type ModelConnection,
   modelConnectionOf,
   readModelConnection,
   writeOwnerBlock,
@@ -32,14 +33,19 @@ import {
   EXIT_FOR_ERROR,
   type ErrorCode,
   REPO_SLUG_RE,
+  type ReceiptEffect,
   isId,
   mintId,
 } from "@crewhaus/control-contract";
 import {
   type ControlService,
+  MODEL_SETTINGS_REF,
+  MODEL_SET_KIND,
   currentLocalIdentity,
   fileAgreementApproval,
+  modelSetBody,
   outcomeOf,
+  recordGeneratedOnHarness,
   withdrawAgreementApprovals,
 } from "@crewhaus/control-service";
 import {
@@ -61,10 +67,12 @@ import {
 import {
   type AgreementDraft,
   SessionError,
+  type SessionHolder,
   type SourceAdd,
   UPLOAD_CAPS,
   addToTray,
   answerQuestion,
+  busyForCancel,
   cancelSession,
   cleanup,
   connectionSource,
@@ -79,7 +87,9 @@ import {
   registryReconciler,
   resume,
   runCreationJob,
+  sessionBusy,
   sessionExists,
+  sessionHolder,
   startedFolder,
   uploadToTray,
 } from "@crewhaus/creation-engine/session";
@@ -87,8 +97,7 @@ import { placeholderIssues } from "@crewhaus/hangar-server/spec-commit";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { terminalSafe } from "@crewhaus/run-inspect";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
-import { creationDeps, jobLine } from "./create-job";
+import { agentToolRefusal, creationDeps, jobLine } from "./create-job";
 import { directControl } from "./daemon-cmd";
 import { type FamilyArgs, parseFamilyArgs as parseArgs } from "./family-args";
 import { homeOwnerCheck, specOwnerCheck } from "./owner-check";
@@ -173,7 +182,7 @@ const SESSION_CODES: Readonly<Record<SessionError["code"], ErrorCode>> = {
   forbidden: "forbidden",
   conflict: "conflict",
   illegal: "conflict",
-  busy: "unavailable",
+  busy: "conflict",
   unavailable: "unavailable",
 };
 
@@ -202,15 +211,10 @@ async function commandLines(argv: readonly string[], deps: CreateDeps): Promise<
   const rest = argv.slice(1);
   const args = parseArgs(label, rest, CLI_FAMILY.sub[verb].flags);
   const env = deps.env ?? process.env;
-  const agentTool = env[AGENT_TOOL_ENV];
   const writes =
     verb === "model" ? args.positional.length > 0 || args.booleans.has("clear") : !READS.has(verb);
-  if (writes && agentTool !== undefined && agentTool !== "") {
-    return {
-      lines: [`create ${verb}: this command was started by an agent's tool; a person does this`],
-      exitCode: EXIT_FOR_ERROR.forbidden,
-    };
-  }
+  const byTool = writes ? agentToolRefusal(verb, env) : undefined;
+  if (byTool !== undefined) return byTool;
   try {
     return await runVerb(verb, args, env, deps);
   } catch (err) {
@@ -299,26 +303,42 @@ type Made = {
   /** What the record shows under --json, beside the receipt. */
   readonly extra?: Readonly<Record<string, unknown>>;
   readonly lines: readonly string[];
+  /** What its receipt says it did. */
+  readonly effects?: readonly ReceiptEffect[];
 };
 type Ended = Made | { readonly refused: ErrorCode; readonly lines: readonly string[] };
 
-/** One change as a receipted command in Home's ledger, whatever it answers. */
+/**
+ * One change to a session as a receipted command in Home's ledger. A session another command
+ * is changing refuses it before there is a receipt.
+ */
 async function act(
   cx: Context,
   kind: string,
   crs: string | undefined,
   body: Readonly<Record<string, unknown>>,
   run: (receipt: CommandReceipt) => Ended | Promise<Ended>,
+  busy: (holder: SessionHolder) => SessionError = sessionBusy,
 ): Promise<CreateOutput> {
-  const answer = await cx.control().commands.submit<Ended>(
-    {
-      kind,
-      ...(crs !== undefined ? { target: `home/creation/${crs}` } : {}),
-      ledger: "workspace",
-      via: "cli",
-      body,
-    },
-    async (receipt) => {
+  const holder = crs !== undefined ? sessionHolder(cx.root, crs) : undefined;
+  if (holder !== undefined) throw busy(holder);
+  const target = crs !== undefined ? `home/creation/${crs}` : undefined;
+  return receipted(cx, { kind, body, ...(target !== undefined ? { target } : {}) }, run);
+}
+
+/** Run one change under a receipt in Home's ledger, whatever it answers. */
+async function receipted(
+  cx: Context,
+  command: {
+    readonly kind: string;
+    readonly target?: string;
+    readonly body: Readonly<Record<string, unknown>>;
+  },
+  run: (receipt: CommandReceipt) => Ended | Promise<Ended>,
+): Promise<CreateOutput> {
+  const answer = await cx
+    .control()
+    .commands.submit<Ended>({ ...command, ledger: "workspace", via: "cli" }, async (receipt) => {
       let value: Ended;
       try {
         value = await run(receipt);
@@ -330,11 +350,13 @@ async function act(
         settle:
           "refused" in value
             ? { state: "rejected" as const, outcome: outcomeOf(value.refused) }
-            : { state: "succeeded" as const },
+            : {
+                state: "succeeded" as const,
+                ...(value.effects !== undefined ? { effects: value.effects } : {}),
+              },
         value,
       };
-    },
-  );
+    });
   if (!answer.ok) {
     return {
       lines: [`create ${cx.verb}: ${answer.refusal.message}`],
@@ -371,8 +393,8 @@ async function runVerb(
       const crs = sessionArg(cx);
       const csrc = cx.args.positional[1];
       if (csrc === undefined) throw new CreateCmdError("name the source to leave out, csrc_…");
-      return act(cx, "creation.sources.exclude", crs, { source: csrc }, () => {
-        const { id } = leaveOut(cx.root, crs, csrc);
+      return act(cx, "creation.sources.exclude", crs, { source: csrc }, (receipt) => {
+        const { id } = leaveOut(cx.root, crs, csrc, { cmd: receipt.id });
         return {
           lines: [`Left out ${id}: it is not read or sent anywhere.`],
           extra: { source: id },
@@ -390,11 +412,10 @@ async function runVerb(
       return generate(cx);
     case "resume": {
       const crs = sessionArg(cx);
-      return act(cx, "creation.resume", crs, {}, async () => {
-        const { head, retry } = await resume(cx.root, crs, [
-          ...pathReconcilers(),
-          registryReconciler(openHangarRegistry({ env: cx.env })),
-        ]);
+      return act(cx, "creation.resume", crs, {}, async (receipt) => {
+        const registry = openHangarRegistry({ env: cx.env });
+        const looks = [...pathReconcilers(), registryReconciler(registry)];
+        const { head, retry } = await resume(cx.root, crs, looks, { cmd: receipt.id });
         return {
           lines: [
             `${crs} is ${head.state}.`,
@@ -406,13 +427,22 @@ async function runVerb(
     }
     case "cancel": {
       const crs = sessionArg(cx);
-      return act(cx, "creation.cancel", crs, {}, (receipt) => {
+      const close = (receipt: CommandReceipt): Made => {
         cancelSession(cx.root, crs, { cmd: receipt.id });
         return {
           lines: [`Closed ${crs}. What it made is kept: crewhaus create cleanup ${crs}`],
           extra: { session: crs },
         };
-      });
+      };
+      // Only Home can stop a job it runs.
+      const busy = (holder: SessionHolder) =>
+        holder.homeJob === true
+          ? new SessionError(
+              "busy",
+              `Home is reading this setup's sources. Cancel it there, or run: crewhaus api creation.cancel --param crs=${crs}`,
+            )
+          : busyForCancel(holder);
+      return act(cx, "creation.cancel", crs, {}, close, busy);
     }
     case "cleanup":
       return cleanUp(cx);
@@ -682,13 +712,9 @@ function answer(cx: Context): Promise<CreateOutput> {
   if (question === undefined || unknown === words.length > 0) {
     throw new CreateCmdError("name the question and your answer, or --unknown");
   }
-  return act(cx, "creation.answer", crs, { question }, () => {
-    const { rev } = answerQuestion(
-      cx.root,
-      crs,
-      question,
-      unknown ? { unknown: true } : { answer: words.join(" ") },
-    );
+  return act(cx, "creation.answer", crs, { question }, (receipt) => {
+    const given = unknown ? { unknown: true } : { answer: words.join(" ") };
+    const { rev } = answerQuestion(cx.root, crs, question, given, { cmd: receipt.id });
     const { missing } = sessionView(cx.root, crs, cx.viewer, { model: null });
     return {
       lines: [
@@ -777,6 +803,11 @@ async function generate(cx: Context): Promise<CreateOutput> {
               ],
       };
     }
+    await recordGeneratedOnHarness(
+      cx.control().commands,
+      { crs, harness: made.harness, receipt, via: "cli" },
+      (reason) => process.stderr.write(`[create] ${terminalSafe(reason)}\n`),
+    );
     return {
       lines: [
         `Made ${made.harness.dir}`,
@@ -804,9 +835,10 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
   const plan = madeItems(cx.root, crs).filter(
     (item) => only === undefined || only.includes(resourceId(item)),
   );
-  return act(cx, "creation.cleanup", crs, {}, async () => {
+  return act(cx, "creation.cleanup", crs, {}, async (receipt) => {
     const registry = openHangarRegistry({ env: cx.env });
     const done = await cleanup(cx.root, crs, plan, {
+      cmd: receipt.id,
       confirm: cx.args.booleans.has("yes"),
       ...(name !== undefined ? { confirmName: name } : {}),
       harness: {
@@ -850,7 +882,27 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
 // Home's own model
 // ---------------------------------------------------------------------------
 
-function model(cx: Context): CreateOutput {
+/** Set or clear Home's model connection. Its receipt names the provider, the model and the variable. */
+function saveModel(
+  cx: Context,
+  connection: ModelConnection | undefined,
+  lines: readonly string[],
+): Promise<CreateOutput> {
+  const body = modelSetBody(connection);
+  return receipted(cx, { kind: MODEL_SET_KIND, target: MODEL_SETTINGS_REF, body }, () => {
+    writeOwnerBlock(cx.hangarRoot, "model", connection);
+    const observed =
+      connection === undefined
+        ? "cleared"
+        : `${connection.provider}/${connection.model}, key from ${connection.keyVariable}`;
+    return {
+      lines,
+      effects: [{ kind: "settings", ref: MODEL_SETTINGS_REF, status: "done", observed }],
+    };
+  });
+}
+
+function model(cx: Context): CreateOutput | Promise<CreateOutput> {
   const [action, name, ...extra] = cx.args.positional;
   const clear = cx.args.booleans.has("clear");
   if (action === undefined && !clear) {
@@ -871,12 +923,11 @@ function model(cx: Context): CreateOutput {
       exitCode: 0,
     };
   }
-  const owner = homeOwnerCheck(cx.env);
+  const owner = homeOwnerCheck(cx.env, { identity: cx.identity });
   if (!owner.ok) throw new CreateCmdError(owner.reason, "forbidden");
   if (clear) {
     if (action !== undefined) throw new CreateCmdError("--clear takes nothing else");
-    writeOwnerBlock(cx.hangarRoot, "model", undefined);
-    return { lines: ["Home has no model connection now."], exitCode: 0 };
+    return saveModel(cx, undefined, ["Home has no model connection now."]);
   }
   const slash = name?.indexOf("/") ?? -1;
   if (action !== "set" || name === undefined || slash < 1 || extra.length > 0) {
@@ -903,12 +954,8 @@ function model(cx: Context): CreateOutput {
   if (RESERVED_ENV_NAMES.has(held) || held.startsWith("CREWHAUS_")) {
     throw new CreateCmdError("that name is one CrewHaus sets itself; name your key's own variable");
   }
-  writeOwnerBlock(cx.hangarRoot, "model", checked.connection);
-  return {
-    lines: [
-      `Home asks ${provider}/${checked.connection.model}.`,
-      `  Its key is read from ${checked.connection.keyVariable} in Home's own environment, each time.`,
-    ],
-    exitCode: 0,
-  };
+  return saveModel(cx, checked.connection, [
+    `Home asks ${provider}/${checked.connection.model}.`,
+    `  Its key is read from ${checked.connection.keyVariable} in Home's own environment, each time.`,
+  ]);
 }

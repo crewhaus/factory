@@ -97,6 +97,16 @@ export const OWNER_DECIDED_PERMISSION = "h.spec.edit.security";
  */
 export const HOME_JOB_DECIDER_ENV = "CREWHAUS_HOME_JOB_DECIDER";
 
+/**
+ * Set beside {@link HOME_JOB_ENV} on every command Home runs as a job: the id (`cmd_…`) of the
+ * receipt the job carries out, or `""` when it carries none. A command records its finished
+ * work under this id only.
+ */
+export const HOME_JOB_COMMAND_ENV = "CREWHAUS_HOME_JOB_COMMAND";
+
+/** Set, to anything, on every command an agent's tool starts. */
+export const AGENT_TOOL_ENV = "CREWHAUS_AGENT_TOOL";
+
 /** The classes a job can carry for the person who asked. */
 export type HomeJobDecider = "maintainer" | "owner";
 
@@ -231,16 +241,31 @@ export function workspaceJobArgv(kind: WorkspaceJobKind, crs: string): string[] 
   return ["create", "_job", kind.slice("creation-".length), crs];
 }
 
-/** The environment names a model provider's credential is read from, by the model router. */
+/**
+ * The environment names a model provider's credential is taken from: the model router's
+ * `MODEL_CREDENTIAL_VARIABLES`, copied as plain data because this package loads no adapter. A
+ * test holds the two equal.
+ */
 export const MODEL_KEY_VARIABLES = [
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+  "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+  "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+  "AWS_PROFILE",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_WEB_IDENTITY_TOKEN_FILE",
   "AZURE_OPENAI_API_KEY",
   "CEREBRAS_API_KEY",
+  "CREWHAUS_LOCAL_API_KEY",
   "DEEPSEEK_API_KEY",
   "FIREWORKS_API_KEY",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
   "GROQ_API_KEY",
   "MISTRAL_API_KEY",
   "OPENAI_API_KEY",
@@ -255,7 +280,11 @@ export const MODEL_KEY_VARIABLES = [
  * names for a reflection job. A name is blanked rather than left out, so no file can fill it.
  */
 export function workspaceJobEnv(
-  job: { readonly kind: string; readonly needs?: readonly string[] },
+  job: {
+    readonly kind: string;
+    readonly needs?: readonly string[];
+    readonly commandId?: string;
+  },
   env: Readonly<Record<string, string | undefined>>,
   keyVariable?: string,
 ): Record<string, string> {
@@ -270,7 +299,14 @@ export function workspaceJobEnv(
   }
   return {
     ...out,
-    ...homeJobEnv({ ...(job.needs !== undefined ? { needs: job.needs } : {}) }, undefined),
+    // No creation job carries a class or a harness's lease.
+    ...homeJobEnv(
+      {
+        ...(job.needs !== undefined ? { needs: job.needs } : {}),
+        ...(job.commandId !== undefined ? { commandId: job.commandId } : {}),
+      },
+      undefined,
+    ),
   };
 }
 
@@ -296,7 +332,8 @@ export const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   HOME_JOB_ENV,
   HOME_JOB_OWNER_ENV,
   HOME_JOB_DECIDER_ENV,
-  "CREWHAUS_AGENT_TOOL",
+  HOME_JOB_COMMAND_ENV,
+  AGENT_TOOL_ENV,
   LEASE_REF_ENV,
   "CREWHAUS_INTAKE_PAUSE_IGNORED",
   REMOTE_SERVER_ENV,
@@ -320,13 +357,18 @@ export function isReservedEnvName(
  * the job's environment: {@link HOME_JOB_ENV} is `"1"`; {@link HOME_JOB_OWNER_ENV} is `"1"`
  * only for a job that carries {@link OWNER_DECIDED_PERMISSION} and `""` for every other
  * job; {@link HOME_JOB_DECIDER_ENV} is the class the job carries, `"maintainer"` or
- * `"owner"`, and `""` for a job that carries none; {@link LEASE_REF_ENV} is the lease the
- * job holds, or `""` when it holds none. Each name is always present, so a command never
+ * `"owner"`, and `""` for a job that carries none; {@link HOME_JOB_COMMAND_ENV} is the
+ * receipt the job carries out, or `""` when it carries none; {@link LEASE_REF_ENV} is the lease
+ * the job holds, or `""` when it holds none. Each name is always present, so a command never
  * takes it from an env file. Only a job whose start Home allowed reaches a command, so the
  * class it carries is one Home decided again for the person who asked.
  */
 export function homeJobEnv(
-  job: { readonly needs?: readonly string[]; readonly decider?: string },
+  job: {
+    readonly needs?: readonly string[];
+    readonly decider?: string;
+    readonly commandId?: string;
+  },
   leaseRef: string | undefined,
 ): Record<string, string> {
   return {
@@ -334,6 +376,8 @@ export function homeJobEnv(
     [HOME_JOB_OWNER_ENV]: job.needs?.includes(OWNER_DECIDED_PERMISSION) === true ? "1" : "",
     [HOME_JOB_DECIDER_ENV]:
       job.decider === "maintainer" || job.decider === "owner" ? job.decider : "",
+    [HOME_JOB_COMMAND_ENV]:
+      job.commandId !== undefined && isId("cmd", job.commandId) ? job.commandId : "",
     [LEASE_REF_ENV]: leaseRef ?? "",
   };
 }

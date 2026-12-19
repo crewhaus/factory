@@ -224,8 +224,8 @@ export type JobRunContext = {
    *  has already swept the queue is signalled immediately, so a job that
    *  spawns during that window is stopped rather than orphaned. */
   register(child: CancellableChild): void;
-  /** True once this job has been signalled by `cancel()` or by shutdown —
-   *  for a runner that wants to stop polling and return early. */
+  /** True once this job has been cancelled, or stopped by shutdown, for a runner
+   *  that wants to stop polling and return early, or not to spawn at all. */
   isCancelled(): boolean;
 };
 
@@ -328,13 +328,22 @@ export type JobQueue = {
    * Cancel a job. A PENDING job is dropped and recorded `cancelled`. A
    * RUNNING job's child is signalled through the SIGTERM → grace → SIGKILL
    * ladder and recorded `cancelled` (with `forced: true` when the grace
-   * expired) once the runner returns.
+   * expired) once the runner returns. One whose child is not registered yet is
+   * marked, and its child is signalled the moment it registers.
    *
-   * False means nothing was done — an unknown id, or a running job whose
-   * runner never registered a child. Reporting `true` there would claim a
-   * cancellation that never reached anything.
+   * False means nothing was dropped or signalled: an unknown id, a job that already
+   * ended, or one that is only marked so far. Reporting `true` there would claim a
+   * cancellation that has not reached anything. A marked job whose runner returns
+   * without ever registering a child had nothing to stop, so its row says how it
+   * really ended. {@link JobQueue.ended} says when the row is final.
    */
   cancel(jobId: string): boolean;
+  /**
+   * Resolves when this job's row is final: `done`, `failed` or `cancelled`. At once
+   * for a job this queue neither holds nor runs. A job a shutdown left open never
+   * gets a final row here, so this resolves when its runner returns.
+   */
+  ended(jobId: string): Promise<void>;
   /**
    * Manager shutdown: signal every running job's child and wait for the
    * runners to return, bounded by `deadlineMs`.
@@ -409,8 +418,16 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
   /** The harnesses and sessions a mutating job holds (see {@link heldKey}). */
   const held = new Set<string>();
   const idleWaiters: Array<() => void> = [];
+  /** Who waits for one job's row to be final, by job id (see {@link JobQueue.ended}). */
+  const endWaiters = new Map<string, Array<() => void>>();
   /** Latched by `terminateRunning()`: nothing new starts after that. */
   let shuttingDown = false;
+
+  const finished = (jobId: string): void => {
+    const waiting = endWaiters.get(jobId) ?? [];
+    endWaiters.delete(jobId);
+    for (const done of waiting) done();
+  };
 
   const settle = (): void => {
     if (queued.length === 0 && active.size === 0) {
@@ -506,10 +523,14 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
       // Deliberately no terminal append. The row stays `running`, and the
       // next manager's `restore()` reopens it as `interrupted` — never
       // re-runs it. See `terminateRunning()`.
+      finished(job.jobId);
       settle();
       return;
     }
-    if (entry.cancelled || outcome.cancelled === true) {
+    // A cancel that never had a child to signal stopped nothing: the runner's own
+    // answer says how the job ended.
+    const stopped = entry.cancelled && entry.child !== undefined;
+    if (stopped || outcome.cancelled === true) {
       options.store.append({
         jobId: job.jobId,
         state: "cancelled",
@@ -517,6 +538,7 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
         ...(entry.forced ? { forced: true } : {}),
         ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
       });
+      finished(job.jobId);
       pump();
       return;
     }
@@ -528,6 +550,7 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
       ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
     });
+    finished(job.jobId);
     pump();
   };
 
@@ -605,17 +628,25 @@ export function createJobQueue(options: JobQueueOptions): JobQueue {
           state: "cancelled",
           endedAt: new Date(now()).toISOString(),
         });
+        finished(jobId);
         settle();
         return true;
       }
       const entry = active.get(jobId);
-      // A running job whose runner never handed us a child cannot be
-      // reached. Saying so is the honest answer; `true` here is how "cancel"
-      // came to mean "removed a row from a list" while the process ran on.
-      if (entry === undefined || entry.child === undefined) return false;
+      if (entry === undefined) return false;
+      // With no child yet this only marks the job, and says so: `register` signals
+      // the child, and a runner that spawns nothing reports its own end.
       entry.cancelled = true;
       signalChild(entry, stopGraceMs);
-      return true;
+      return entry.child !== undefined;
+    },
+    ended: (jobId) => {
+      if (!active.has(jobId) && !queued.some((job) => job.jobId === jobId)) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        endWaiters.set(jobId, [...(endWaiters.get(jobId) ?? []), resolve]);
+      });
     },
     terminateRunning: async (stopOptions = {}) => {
       shuttingDown = true;

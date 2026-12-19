@@ -7,6 +7,8 @@
  *   answers the same 404 as one that does not exist.
  * - Every change is one receipted command in Home's own ledger. Discovery, and reading with a
  *   model, run as jobs that end the receipt; everything else ends with the answer.
+ * - A session that another command is changing answers 409 `session_busy` before anything is
+ *   recorded, so the same request, key and all, runs once that command is done.
  * - A place on Home's computer (a folder, the demo checkout, how many folders Home looks in)
  *   reaches only a caller who manages Home's harnesses.
  * - Nothing a model or a source said is ever a setting here: generation is the engine's.
@@ -29,6 +31,7 @@ import {
 import {
   fileAgreementApproval,
   outcomeOf,
+  recordGeneratedOnHarness,
   withdrawAgreementApprovals,
 } from "@crewhaus/control-service";
 import {
@@ -52,9 +55,11 @@ import {
   type HarnessChecks,
   SessionError,
   type SessionHead,
+  type SessionHolder,
   type SourceAdd,
   addToTray,
   answerQuestion,
+  busyForCancel,
   cancelSession,
   cleanup,
   connectionSource,
@@ -70,7 +75,9 @@ import {
   registryReconciler,
   resume,
   runCreationJob,
+  sessionBusy,
   sessionExists,
+  sessionHolder,
   startedFolder,
   uploadToTray,
 } from "@crewhaus/creation-engine/session";
@@ -81,7 +88,7 @@ import { placeholderIssues } from "../spec-edit";
 import type { RefResolver, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { fleetSnapshot } from "./lists";
-import { acceptedAnswer, replayedCommand, submitCommand } from "./submit";
+import { type Submitted, acceptedAnswer, replayedCommand, submitCommand } from "./submit";
 
 /** Where Home keeps its creation sessions. */
 export const creationRootOf = (hangarRoot: string): string => join(hangarRoot, "creation");
@@ -164,7 +171,7 @@ const REFUSALS: Readonly<
   forbidden: { status: 403, code: "forbidden" },
   conflict: { status: 409, code: "conflict" },
   illegal: { status: 409, code: "conflict" },
-  busy: { status: 503, code: "unavailable" },
+  busy: { status: 409, code: "conflict" },
   unavailable: { status: 503, code: "unavailable" },
 };
 
@@ -204,25 +211,48 @@ function startedIn(receipt: CommandReceipt): string | undefined {
   return ref?.startsWith("home/creation/") ? ref.slice("home/creation/".length) : undefined;
 }
 
+type ActOptions = {
+  /** A job ends the receipt, so this leaves it open. */
+  readonly open?: boolean;
+  /** Why the command holding the session stops this one; `undefined` when it does not. */
+  readonly busy?: (holder: SessionHolder) => SessionError | undefined;
+};
+
+/** A repeat of a command: what it answered, or the refusal it was given the first time. */
+function repeated(ctx: V1Context, crs: string | undefined, replay: Submitted<unknown>) {
+  if (replay.receipt.state === "rejected") {
+    throw new V1Error({
+      status: 409,
+      code: "conflict",
+      reason: "command_rejected",
+      message:
+        "This was refused when it was first sent, so nothing was done. Send it again as new.",
+      details: { receipt: replay.receipt },
+    });
+  }
+  return acceptedAnswer(replay, replayExtra(ctx, crs ?? startedIn(replay.receipt)));
+}
+
 /**
  * Run one change as a receipted command: a refusal of the engine ends the receipt rejected
- * and is answered in its own words, with the receipt beside it.
+ * and is answered in its own words, with the receipt beside it. A busy session is refused
+ * before there is a receipt.
  */
 async function act(
   ctx: V1Context,
   crs: string | undefined,
   run: (receipt: CommandReceipt) => Extra | Promise<Extra>,
-  /** A job ends the receipt, so this leaves it open. */
-  open = false,
+  { open = false, busy = sessionBusy }: ActOptions = {},
 ) {
   const command = {
     ...(crs !== undefined ? { target: refOf(crs) } : {}),
     ledger: "workspace" as const,
   };
   const replay = await replayedCommand(ctx, command);
-  if (replay !== undefined) {
-    return acceptedAnswer(replay, replayExtra(ctx, crs ?? startedIn(replay.receipt)));
-  }
+  if (replay !== undefined) return repeated(ctx, crs, replay);
+  const holder = crs !== undefined ? sessionHolder(rootOf(ctx), crs) : undefined;
+  const held = holder !== undefined ? busy(holder) : undefined;
+  if (held !== undefined) throw sessionRefusal(held);
   const submitted = await submitCommand<Ended>(ctx, {
     ...command,
     effect: async (receipt) => {
@@ -264,6 +294,8 @@ async function act(
       }
     },
   });
+  // The same key, sent twice at once: the other one is the command.
+  if (submitted.replayed) return repeated(ctx, crs, submitted);
   const value = submitted.value;
   if (value !== undefined && "refused" in value) {
     const { input } = value.refused;
@@ -442,8 +474,8 @@ const addSource: V1Handler = async (ctx) => {
 
 const excludeSource: V1Handler = async (ctx) => {
   const { crs } = sessionOf(ctx);
-  return act(ctx, crs, () => ({
-    source: leaveOut(rootOf(ctx), crs, ctx.params["csrc"] ?? "").id,
+  return act(ctx, crs, (receipt) => ({
+    source: leaveOut(rootOf(ctx), crs, ctx.params["csrc"] ?? "", { cmd: receipt.id }).id,
   }));
 };
 
@@ -491,7 +523,7 @@ function queued(
       }
       return {};
     },
-    true,
+    { open: true },
   );
 }
 
@@ -530,7 +562,9 @@ const reflect: V1Handler = async (ctx) => {
 const editIntentHandler: V1Handler = async (ctx) => {
   const { crs } = sessionOf(ctx);
   const { expectedRev, edits } = ctx.body as CreationIntentRequest;
-  return act(ctx, crs, () => ({ rev: editIntent(rootOf(ctx), crs, edits, { expectedRev }).rev }));
+  return act(ctx, crs, (receipt) => ({
+    rev: editIntent(rootOf(ctx), crs, edits, { expectedRev, cmd: receipt.id }).rev,
+  }));
 };
 
 const answer: V1Handler = async (ctx) => {
@@ -545,8 +579,8 @@ const answer: V1Handler = async (ctx) => {
       message: "Give one of answer, choice, text or unknown.",
     });
   }
-  return act(ctx, crs, () => ({
-    rev: answerQuestion(rootOf(ctx), crs, ctx.params["q"] ?? "", body).rev,
+  return act(ctx, crs, (receipt) => ({
+    rev: answerQuestion(rootOf(ctx), crs, ctx.params["q"] ?? "", body, { cmd: receipt.id }).rev,
   }));
 };
 
@@ -607,7 +641,17 @@ const generate: V1Handler = async (ctx) => {
         details: { issues: made.issues },
       });
     }
-    await recordOnHarness(ctx, crs, made.harness, receipt);
+    await recordGeneratedOnHarness(
+      ctx.deps.control.commands,
+      {
+        crs,
+        harness: made.harness,
+        receipt,
+        via: ctx.via,
+        ...(ctx.actor !== undefined ? { actor: ctx.actor } : {}),
+      },
+      (reason) => ctx.deps.onWarn(`hangar-server: ${reason}`),
+    );
     return {
       harness: made.harness.id,
       ...(made.decision !== undefined ? { decision: made.decision } : {}),
@@ -615,53 +659,31 @@ const generate: V1Handler = async (ctx) => {
   });
 };
 
-/**
- * The same command in the new harness's own history, so what made it is found there too. It is
- * already made: a ledger that cannot be written warns and changes nothing.
- */
-async function recordOnHarness(
-  ctx: V1Context,
-  crs: string,
-  harness: { readonly id: string; readonly dir: string },
-  receipt: CommandReceipt,
-): Promise<void> {
-  try {
-    await ctx.deps.control.commands.submit(
-      {
-        kind: "creation.generate",
-        ...(ctx.actor !== undefined ? { actor: ctx.actor } : {}),
-        target: `home/harness/${harness.id}`,
-        ledger: { harness: harness.dir },
-        via: ctx.via,
-        body: { from: receipt.id },
-        params: { crs },
-      },
-      async () => ({ settle: { state: "succeeded" }, value: undefined }),
-    );
-  } catch (err) {
-    ctx.deps.onWarn(
-      `hangar-server: the new harness's history was not written: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-}
-
 const resumeSession: V1Handler = async (ctx) => {
   const { crs } = sessionOf(ctx);
-  return act(ctx, crs, async () => {
-    const plan = await resume(rootOf(ctx), crs, [
-      ...pathReconcilers(),
-      registryReconciler(ctx.deps.registry),
-    ]);
+  return act(ctx, crs, async (receipt) => {
+    const looks = [...pathReconcilers(), registryReconciler(ctx.deps.registry)];
+    const plan = await resume(rootOf(ctx), crs, looks, { cmd: receipt.id });
     return { retry: plan.retry };
   });
 };
 
+/**
+ * Cancelling stops the session's own jobs first, and waits for them to end. What Home did not
+ * start, a command in a terminal, is never stopped from here.
+ */
 const cancel: V1Handler = async (ctx) => {
   const { crs } = sessionOf(ctx);
-  return act(ctx, crs, (receipt) => {
-    cancelSession(rootOf(ctx), crs, { cmd: receipt.id });
-    return {};
-  });
+  return act(
+    ctx,
+    crs,
+    async (receipt) => {
+      await ctx.deps.cancelWorkspaceJobs?.(crs);
+      cancelSession(rootOf(ctx), crs, { cmd: receipt.id });
+      return {};
+    },
+    { busy: (holder) => (holder.homeJob === true ? undefined : busyForCancel(holder)) },
+  );
 };
 
 /**
@@ -693,8 +715,9 @@ const cleanUp: V1Handler = async (ctx) => {
   const plan = madeItems(rootOf(ctx), crs).filter(
     (item) => resources === undefined || resources.includes(resourceId(item)),
   );
-  return act(ctx, crs, async () => {
+  return act(ctx, crs, async (receipt) => {
     const done = await cleanup(rootOf(ctx), crs, plan, {
+      cmd: receipt.id,
       confirm: !dryRun,
       ...(confirmName !== undefined ? { confirmName } : {}),
       harness: harnessChecks(ctx, viewer),

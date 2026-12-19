@@ -4,10 +4,11 @@
  * and runs no agent: nothing here loads a runtime, a harness's tools, its memory or its
  * skills. A person never types it; `crewhaus create discover` does the same work.
  *
- * Only Home's job runner starts it, so it refuses without the marker Home sets.
+ * Only Home's job runner starts it, so it refuses without the marker Home sets, and first of
+ * all when an agent's tool started it.
  */
 import { join } from "node:path";
-import { isId } from "@crewhaus/control-contract";
+import { EXIT_FOR_ERROR, isId } from "@crewhaus/control-contract";
 import {
   type CreationJobSuffix,
   type JobAnswer,
@@ -17,7 +18,11 @@ import {
   runCreationJob,
 } from "@crewhaus/creation-engine/session";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
-import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import {
+  AGENT_TOOL_ENV,
+  HOME_JOB_COMMAND_ENV,
+  HOME_JOB_ENV,
+} from "@crewhaus/harness-supervisor/job-kinds";
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -43,11 +48,22 @@ export function jobLine(answer: JobAnswer): string {
 
 export type CreateJobOutput = { readonly lines: readonly string[]; readonly exitCode: number };
 
+/** What a command that changes a session answers when an agent's tool started it. */
+export function agentToolRefusal(verb: string, env: Env): CreateJobOutput | undefined {
+  if ((env[AGENT_TOOL_ENV] ?? "") === "") return undefined;
+  return {
+    lines: [`create ${verb}: this command was started by an agent's tool; a person does this`],
+    exitCode: EXIT_FOR_ERROR.forbidden,
+  };
+}
+
 export async function runCreateJob(
   argv: readonly string[],
   deps: { readonly env?: Env } = {},
 ): Promise<CreateJobOutput> {
   const env = deps.env ?? process.env;
+  const byTool = agentToolRefusal("_job", env);
+  if (byTool !== undefined) return byTool;
   if (env[HOME_JOB_ENV] !== "1") {
     return {
       lines: ["create _job: Home runs this for you; use `crewhaus create discover <session>`"],
@@ -60,6 +76,7 @@ export async function runCreateJob(
     return { lines: ["create _job: the job is not one Home starts"], exitCode: 1 };
   }
   const hangarRoot = resolveHangarRoot(env);
+  const cmd = env[HOME_JOB_COMMAND_ENV];
   let answer: JobAnswer;
   try {
     const complete =
@@ -69,6 +86,8 @@ export async function runCreateJob(
     answer = await runCreationJob(join(hangarRoot, "creation"), crs, step, {
       ...creationDeps(hangarRoot, crs, env),
       ...(complete !== undefined ? { complete } : {}),
+      ...(isId("cmd", cmd) ? { cmd: cmd as string } : {}),
+      homeJob: true,
     });
   } catch (err) {
     return { lines: [err instanceof Error ? err.message : String(err)], exitCode: 1 };

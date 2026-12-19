@@ -356,6 +356,77 @@ describe("cancelling a RUNNING job", () => {
     expect(store.read()[0]?.state).toBe("done");
   });
 
+  test("a cancel before the child is registered stops it the moment it is", async () => {
+    const ctl = childRunner();
+    const store = createMemoryJobStore();
+    let spawn: () => void = () => {};
+    const ready = new Promise<void>((resolve) => {
+      spawn = resolve;
+    });
+    const queue = createJobQueue({
+      store,
+      clock: createFakeClock(),
+      run: async (job, ctx) => {
+        await ready;
+        expect(ctx.isCancelled()).toBe(true);
+        return ctl.run(job, ctx);
+      },
+    });
+    const job = queue.submit({ harnessDir: "/a", kind: "eval", argv: [] });
+    queue.cancel(job.jobId);
+    expect(ctl.signals).toEqual([]);
+    spawn();
+    await queue.ended(job.jobId);
+    expect(ctl.signals).toEqual(["SIGTERM"]);
+    expect(store.read()[0]?.state).toBe("cancelled");
+  });
+
+  test("ended resolves once the row is final, however the job ends", async () => {
+    const clock = createFakeClock();
+    const store = createMemoryJobStore();
+    const stubborn = childRunner({ ignoreTerm: true });
+    const queue = createJobQueue({
+      store,
+      clock,
+      stopGraceMs: 500,
+      concurrency: 2,
+      run: async (job, ctx) => {
+        if (job.kind === "fine") return { exitCode: 0 };
+        if (job.kind === "broken") return { exitCode: 3 };
+        if (job.kind === "throws") throw new Error("no");
+        return stubborn.run(job, ctx);
+      },
+    });
+    const at = (jobId: string) => store.read().find((row) => row.jobId === jobId)?.state;
+    for (const [kind, state] of [
+      ["fine", "done"],
+      ["broken", "failed"],
+      ["throws", "failed"],
+    ] as const) {
+      const job = queue.submit({ harnessDir: "/a", kind, argv: [] });
+      expect(at(job.jobId)).toBe("running");
+      await Promise.all([queue.ended(job.jobId), queue.ended(job.jobId)]);
+      expect([kind, at(job.jobId)]).toEqual([kind, state]);
+      // One that already ended, and one nobody queued, are waited for no longer.
+      await queue.ended(job.jobId);
+    }
+    await queue.ended("job_nope");
+    const held = queue.submit({ harnessDir: "/a", kind: "held", argv: [] });
+    const waiting = queue.submit({ harnessDir: "/a", kind: "fine", argv: [] });
+    const dropped = queue.ended(waiting.jobId);
+    queue.cancel(waiting.jobId);
+    await dropped;
+    expect(at(waiting.jobId)).toBe("cancelled");
+    // The child ignores the first signal: the second one ends it.
+    const stopped = queue.ended(held.jobId);
+    queue.cancel(held.jobId);
+    expect(at(held.jobId)).toBe("running");
+    clock.advance(500);
+    await stopped;
+    expect(stubborn.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(at(held.jobId)).toBe("cancelled");
+  });
+
   test("a second cancel does not re-signal or re-arm the escalation", async () => {
     const clock = createFakeClock();
     const ctl = childRunner({ ignoreTerm: true });

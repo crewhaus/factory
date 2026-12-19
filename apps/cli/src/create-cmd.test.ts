@@ -17,16 +17,17 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { type LocalIdentity, ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import { readAgreementApprovals } from "@crewhaus/control-records";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
 import { OUTCOMES, generateHarness } from "@crewhaus/creation-engine";
-import { sessionPaths } from "@crewhaus/creation-engine/session";
+import { readFinishedCommands, readSession, sessionPaths } from "@crewhaus/creation-engine/session";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createProcessOps, writeRunfile } from "@crewhaus/harness-supervisor";
+import { workspaceJobEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { AGENT_TOOL_ENV, runApprovalsCommand } from "./approvals-cmd";
@@ -71,6 +72,21 @@ function world() {
     work,
     env,
     receipts: () => control().commands.list("workspace", { limit: 100 }).items,
+    /** The receipts in a harness's own history. */
+    receiptsOf: (harness: string) => control().commands.list({ harness }, { limit: 100 }).items,
+    /** Another process's command holds the session: this test's own parent, which is alive. */
+    hold: (crs: string, homeJob: boolean) =>
+      writeFileSync(
+        sessionPaths(join(hangarRoot, "creation"), crs).lease,
+        JSON.stringify({
+          pid: process.ppid,
+          host: hostname(),
+          what: "reading your sources",
+          at: "",
+          token: "t",
+          ...(homeJob ? { homeJob } : {}),
+        }),
+      ),
     create: (argv: readonly string[], extra: Record<string, string> = {}) =>
       runCreateCommand(argv, { env: { ...env, ...extra }, cwd: work, control, identity: IDENTITY }),
     /** The same command typed by someone else, or in another folder. */
@@ -93,6 +109,13 @@ function world() {
     },
   };
 }
+
+/** Every file under a folder, in order. */
+const filesUnder = (root: string): string[] =>
+  readdirSync(root, { recursive: true })
+    .map((name) => join(root, String(name)))
+    .filter((path) => statSync(path).isFile())
+    .sort();
 
 const crsOf = (lines: readonly string[]) =>
   /\b(crs_[0-9a-z]{26})\b/.exec(lines.join("\n"))?.[1] ?? "";
@@ -343,6 +366,65 @@ describe("crewhaus create", () => {
     expect(rows).toContain("creation.answer rejected");
   }, 60_000);
 
+  test("a busy session is a conflict that writes no receipt, and a cancel says who can stop it", async () => {
+    const w = world();
+    const crs = await ready(w);
+    const before = w.receipts().length;
+    const said = async (argv: readonly string[]) => {
+      const out = await w.create(argv);
+      expect([argv[0], out.exitCode]).toEqual([argv[0], EXIT_FOR_ERROR.conflict]);
+      return out.lines.join("\n");
+    };
+    w.hold(crs, false);
+    for (const argv of [
+      ["generate", crs],
+      ["answer", crs, "name", "other"],
+      ["discover", crs],
+    ]) {
+      expect(await said(argv)).toBe(
+        `create ${argv[0]}: This setup is busy: reading your sources. Try again when it is done.`,
+      );
+    }
+    expect(await said(["cancel", crs])).toBe(
+      "create cancel: This setup is busy: reading your sources. Wait for it, or stop it there, then cancel.",
+    );
+    w.hold(crs, true);
+    expect(await said(["cancel", crs])).toBe(
+      `create cancel: Home is reading this setup's sources. Cancel it there, or run: crewhaus api creation.cancel --param crs=${crs}`,
+    );
+    expect(w.receipts()).toHaveLength(before);
+    expect(readSession(join(w.hangarRoot, "creation"), crs).head.state).toBe("open");
+  }, 60_000);
+
+  test("every change the session made names its receipt there, and what made a harness is in its history too", async () => {
+    const w = world();
+    const crs = await ready(w);
+    writeFileSync(join(w.work, "notes.txt"), "Notes.");
+    const csrc =
+      /csrc_[0-9a-z]+/.exec((await w.create(["add", crs, "notes.txt"])).lines[0] ?? "")?.[0] ?? "";
+    await w.create(["add", crs, "https://docs.example.com/a"]);
+    for (const argv of [
+      ["exclude", crs, csrc],
+      ["reflect", crs],
+      ["resume", crs],
+      ["generate", crs],
+      ["cleanup", crs],
+      ["cancel", crs],
+    ]) {
+      const out = await w.create(argv);
+      expect([argv[0], out.exitCode]).toEqual([argv[0], 0]);
+    }
+    const root = join(w.hangarRoot, "creation");
+    const finished = readFinishedCommands(root, crs).map((row) => `${row.cmd} ${row.kind}`);
+    const done = w.receipts().filter((r) => r.state === "succeeded");
+    expect(finished.sort()).toEqual(done.map((r) => `${r.id} ${r.kind}`).sort());
+    expect(new Set(done.map((r) => r.kind)).size).toBe(11);
+    const dir = readSession(root, crs).head.harness?.dir ?? "";
+    expect(w.receiptsOf(dir).map((r) => [r.kind, r.state, r.target])).toEqual([
+      ["creation.generate", "succeeded", `home/harness/${harnessIdOf(dir, { env: w.env })}`],
+    ]);
+  }, 60_000);
+
   test("a session whose maker stopped is resumed, cancelled, and cleaned up only when told", async () => {
     const w = world();
     const crs = await ready(w);
@@ -544,6 +626,18 @@ describe("crewhaus create", () => {
       const out = await w.create(argv, tool);
       expect([argv[0], out.exitCode]).toEqual([argv[0], EXIT_FOR_ERROR.forbidden]);
     }
+    // A tool that also says it is Home's job is still a tool.
+    const root = join(w.hangarRoot, "creation");
+    const bytes = () => filesUnder(root).map((path) => [path, readFileSync(path, "utf8")]);
+    const before = bytes();
+    for (const step of ["discover", "fetch", "reflect"]) {
+      const env = { ...w.env, ...tool, CREWHAUS_HOME_JOB: "1" };
+      expect(await runCreateJob([step, crs], { env })).toEqual({
+        lines: ["create _job: this command was started by an agent's tool; a person does this"],
+        exitCode: EXIT_FOR_ERROR.forbidden,
+      });
+    }
+    expect(bytes()).toEqual(before);
     expect((await w.create(["show", crs], tool)).exitCode).toBe(0);
     expect((await w.create(["list"], tool)).lines).toHaveLength(1);
     expect((await w.create(["model"])).lines[0]).toContain("no model connection");
@@ -577,6 +671,46 @@ describe("crewhaus create", () => {
     expect((await w.create(["model"])).lines[0]).toContain("no model connection");
   }, 60_000);
 
+  test("setting or clearing Home's model leaves one receipt with three names and no value, and only its owner may", async () => {
+    const w = world();
+    await ensureAccessSetUp(w.hangarRoot, { localActor: localActorOf(IDENTITY) });
+    const value = ["not", "a", "real", "value", "0".repeat(12)].join("-");
+    const set = await w.create(["model", "set", "openai/gpt-5", "--key-variable", "HOME_MODEL"], {
+      HOME_MODEL: value,
+    });
+    expect(set.exitCode).toBe(0);
+    const [first, ...none] = w.receipts();
+    expect(none).toEqual([]);
+    expect(first).toMatchObject({
+      kind: "creation.model.set",
+      state: "succeeded",
+      target: "home/settings/model",
+    });
+    expect(set.lines.join("\n")).toContain(`receipt ${first?.id}`);
+    const said = JSON.stringify(first?.effects);
+    for (const name of ["openai", "gpt-5", "HOME_MODEL"]) expect(said).toContain(name);
+    const settings = () => readFileSync(join(w.hangarRoot, "settings.json"), "utf8");
+    const before = settings();
+    for (const argv of [
+      ["model", "set", "anthropic/claude-sonnet-5"],
+      ["model", "--clear"],
+    ]) {
+      const out = await w.as(argv, { identity: { username: "kim", hostname: "laptop" } });
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    }
+    expect(settings()).toBe(before);
+    expect(w.receipts()).toHaveLength(1);
+    expect((await w.create(["model", "--clear"])).exitCode).toBe(0);
+    expect(w.receipts().map((r) => `${r.kind} ${r.state}`)).toEqual([
+      "creation.model.set succeeded",
+      "creation.model.set succeeded",
+    ]);
+    expect((await w.create(["model"])).lines[0]).toContain("no model connection");
+    for (const path of filesUnder(w.hangarRoot)) {
+      expect([path, readFileSync(path, "utf8").includes(value)]).toEqual([path, false]);
+    }
+  }, 60_000);
+
   test("a session that is not here, and a verb that is not one, are refused", async () => {
     const w = world();
     const out = await w.create(["show", mintId("crs")]);
@@ -598,6 +732,35 @@ describe("crewhaus create _job", () => {
     const ran = await runCreateJob(["discover", crs], { env: job });
     expect(ran.exitCode).toBe(0);
     expect(ran.lines).toHaveLength(1);
+  }, 60_000);
+
+  test("leaves its receipt in the session, from the name Home tells it and no other", async () => {
+    const w = world();
+    const crs = crsOf((await w.create(["start", "--outcome", "something-else"])).lines);
+    writeFileSync(join(w.work, "notes.txt"), "Notes.");
+    await w.create(["add", crs, "notes.txt"]);
+    const root = join(w.hangarRoot, "creation");
+    const finished = () =>
+      readFinishedCommands(root, crs)
+        .filter((row) => row.kind === "creation.discover")
+        .map((row) => row.cmd);
+    const job = { kind: "creation-discover" } as const;
+    const none = await runCreateJob(["discover", crs], { env: workspaceJobEnv(job, w.env) });
+    expect([none.exitCode, finished()]).toEqual([0, []]);
+    const other = { ...workspaceJobEnv(job, w.env), CREWHAUS_HOME_JOB_COMMAND: "someone" };
+    await w.create(["add", crs, "https://docs.example.invalid/a"]);
+    expect([(await runCreateJob(["discover", crs], { env: other })).exitCode, finished()]).toEqual([
+      0,
+      [],
+    ]);
+    const commandId = mintId("cmd");
+    writeFileSync(join(w.work, "more.txt"), "More.");
+    await w.create(["add", crs, "more.txt"]);
+    const env = workspaceJobEnv({ ...job, commandId }, w.env);
+    expect([(await runCreateJob(["discover", crs], { env })).exitCode, finished()]).toEqual([
+      0,
+      [commandId],
+    ]);
   }, 60_000);
 
   test("the job's command loads no agent loop, model, compiler, memory or skill", () => {

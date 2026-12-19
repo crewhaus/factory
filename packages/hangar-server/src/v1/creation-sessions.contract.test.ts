@@ -21,21 +21,32 @@ import {
   writeFileSync,
 } from "node:fs";
 import { request } from "node:http";
-import { homedir, tmpdir } from "node:os";
+import { homedir, hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CREATION_UPLOAD_MAX_BYTES,
+  type CommandReceipt,
   FILE_NAME_HEADER,
   IDEMPOTENCY_HEADER,
   mintId,
 } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { agreementRevisionsFileOf, readAgreementApprovals } from "@crewhaus/control-records";
-import { fileAgreementApproval } from "@crewhaus/control-service";
+import { CREATION_RUNTIME, fileAgreementApproval } from "@crewhaus/control-service";
 import { generateHarness } from "@crewhaus/creation-engine";
-import { readSources, sessionPaths } from "@crewhaus/creation-engine/session";
+import {
+  answerQuestion,
+  editAgreement,
+  openSession,
+  readFinishedCommands,
+  readSession,
+  readSources,
+  sessionHolder,
+  sessionPaths,
+  underLease,
+} from "@crewhaus/creation-engine/session";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
-import { writeRunfile } from "@crewhaus/harness-supervisor";
+import { type JobRunner, writeRunfile } from "@crewhaus/harness-supervisor";
 import { specRev } from "@crewhaus/spec-patch/commit";
 import { bearer } from "../__test__/browser";
 import { type V1Home, v1Home } from "../__test__/v1-home";
@@ -674,6 +685,251 @@ describe("leaving it, and coming back", () => {
     expect(got.status).toBe(200);
     expect(got.body["retry"]).toBe("context");
   });
+});
+
+/** Another process's command holds the session: this test's own parent, which is alive. */
+const hold = (root: string, crs: string, what: string) =>
+  writeFileSync(
+    sessionPaths(root, crs).lease,
+    JSON.stringify({ pid: process.ppid, host: hostname(), what, at: "", token: "t" }),
+  );
+const letGo = (root: string, crs: string) => rmSync(sessionPaths(root, crs).lease);
+
+/** Every receipt in Home's own ledger, as it is kept. */
+const receiptsIn = (hangarRoot: string): string => {
+  const dir = join(hangarRoot, "control", "commands");
+  return readdirSync(dir)
+    .filter((name) => name.endsWith(".jsonl"))
+    .sort()
+    .map((name) => readFileSync(join(dir, name), "utf8"))
+    .join("");
+};
+
+describe("one command at a time", () => {
+  test(
+    "a busy setup is a conflict that leaves nothing behind, so the same request runs once it is done",
+    async () => {
+      const crs = await started();
+      await answered(crs, { name: "waited", purpose: "Keep my notes in order." });
+      expect(
+        (await post(`/${crs}/sources`, { body: { url: "https://docs.example.com/a" } })).status,
+      ).toBe(200);
+      const root = creationRootOf(home.t.hangarRoot);
+      hold(root, crs, "reading your sources");
+      const before = receiptsIn(home.t.hangarRoot);
+      const headers = key();
+      for (const path of [`/${crs}/generate`, `/${crs}/discover`]) {
+        const got = await post(path, path.endsWith("generate") ? { headers } : {});
+        expect([path, got.status, errorOf(got.body)["code"]]).toEqual([path, 409, "conflict"]);
+        expect(errorOf(got.body)).toMatchObject({
+          reason: "session_busy",
+          message: "This setup is busy: reading your sources. Try again when it is done.",
+          retryAfterMs: 2_000,
+        });
+        expect(problemsOf("errorEnvelope", got.body)).toEqual([]);
+      }
+      expect(receiptsIn(home.t.hangarRoot)).toBe(before);
+      letGo(root, crs);
+      const made = await post(`/${crs}/generate`, { headers });
+      expect([made.status, typeof made.body["harness"]]).toEqual([200, "string"]);
+    },
+    SLOW,
+  );
+
+  test("a refused command sent again is a conflict with its receipt, never done", async () => {
+    const crs = await started();
+    const headers = key();
+    const ask = () =>
+      post(`/${crs}/questions/nothing-asks-this/answer`, { body: { text: "x" }, headers });
+    const first = await ask();
+    expect(first.status).toBe(404);
+    const refused = (errorOf(first.body)["details"] as { receipt: { id: string } }).receipt;
+    const again = await ask();
+    expect(again.status).toBe(409);
+    expect(errorOf(again.body)).toMatchObject({
+      code: "conflict",
+      reason: "command_rejected",
+      details: { receipt: { id: refused.id, state: "rejected" } },
+    });
+  });
+
+  test(
+    "of two generates at once, one makes the harness and the other is a conflict",
+    async () => {
+      const crs = await started();
+      await answered(crs, { name: "only-one", purpose: "Keep my notes in order." });
+      const both = await Promise.all([post(`/${crs}/generate`), post(`/${crs}/generate`)]);
+      expect(both.map((got) => got.status).sort()).toEqual([200, 409]);
+      const made = openHangarRegistry({ root: home.t.registryRoot, env: {} })
+        .list()
+        .filter((entry) => entry.dir === join(parent, "made", "only-one"));
+      expect(made).toHaveLength(1);
+    },
+    SLOW,
+  );
+});
+
+describe("cancelling while Home reads", () => {
+  test(
+    "stops the job that runs, drops the one that waits, and closes the setup",
+    async () => {
+      const signals: string[] = [];
+      const ran: string[] = [];
+      let root = "";
+      let goOn: () => void = () => {};
+      const queuedBoth = new Promise<void>((resolve) => {
+        goOn = resolve;
+      });
+      let reading: () => void = () => {};
+      const held = new Promise<void>((resolve) => {
+        reading = resolve;
+      });
+      // A child that holds the session as the real one does, until it is told to stop.
+      const runJob: JobRunner = async (job, ctx) => {
+        ran.push(job.commandId ?? "");
+        await queuedBoth;
+        const lease = { what: "reading your sources", homeJob: true };
+        return underLease(root, job.crs as string, lease, () => {
+          return new Promise<{ exitCode: number }>((resolve) => {
+            const stop = (signal: string) => () => {
+              signals.push(signal);
+              resolve({ exitCode: 143 });
+            };
+            ctx.register({ terminate: stop("SIGTERM"), forceKill: stop("SIGKILL") });
+            reading();
+          });
+        });
+      };
+      const own = await v1Home({ runJob });
+      try {
+        root = creationRootOf(own.t.hangarRoot);
+        const send = (path: string, body: unknown = {}) =>
+          own.call("POST", `/api/v1/creation${path}`, { body, headers: key() });
+        const crs = (await send("", { outcome: "something-else" })).body["session"] as string;
+        await send(`/${crs}/sources`, { url: "https://docs.example.com/a" });
+        const jobs = [await send(`/${crs}/discover`), await send(`/${crs}/discover`)];
+        expect(jobs.map((got) => got.status)).toEqual([202, 202]);
+        const ids = jobs.map((got) => (got.body["receipt"] as { id: string }).id);
+        goOn();
+        await held;
+        expect(sessionHolder(root, crs)?.homeJob).toBe(true);
+        const closed = await send(`/${crs}/cancel`);
+        expect([closed.status, closed.body["error"]]).toEqual([200, undefined]);
+        expect(signals).toEqual(["SIGTERM"]);
+        expect(ran).toEqual([ids[0] as string]);
+        const ends = await Promise.all(
+          ids.map(async (id) => {
+            const got = await own.call("GET", `/api/v1/commands/${id}`);
+            const { state, outcome } = got.body as {
+              state: string;
+              outcome?: { code: string };
+            };
+            return [state, outcome?.code];
+          }),
+        );
+        expect(ends).toEqual([
+          ["failed", "cancelled"],
+          ["cancelled", "cancelled"],
+        ]);
+        expect(readSession(root, crs).head.state).toBe("cancelled");
+        const cancelled = (closed.body["receipt"] as { id: string }).id;
+        expect(readFinishedCommands(root, crs).map((row) => row.cmd)).toContain(cancelled);
+      } finally {
+        goOn();
+        await own.t.stop();
+      }
+    },
+    SLOW,
+  );
+
+  test("never stops what Home did not start: it says what is running, and the setup stays open", async () => {
+    const crs = await started();
+    const root = creationRootOf(home.t.hangarRoot);
+    hold(root, crs, "generating the harness");
+    const before = receiptsIn(home.t.hangarRoot);
+    const got = await post(`/${crs}/cancel`);
+    expect(got.status).toBe(409);
+    expect(errorOf(got.body)).toMatchObject({
+      reason: "session_busy",
+      message:
+        "This setup is busy: generating the harness. Wait for it, or stop it there, then cancel.",
+    });
+    expect(receiptsIn(home.t.hangarRoot)).toBe(before);
+    expect(readSession(root, crs).head.state).toBe("open");
+    letGo(root, crs);
+    expect((await post(`/${crs}/cancel`)).status).toBe(200);
+  });
+});
+
+/** Every moment a generate can stop at once it has written something down. */
+const STOPS = [
+  "harness-dir:created",
+  "harness-dir:finished",
+  "spec-file:created",
+  "spec-file:finished",
+  "eval-file:created",
+  "eval-file:finished",
+  "registry-entry:created",
+  "registry-entry:finished",
+  "approval:filed",
+] as const;
+
+describe("a generate that stopped part way", () => {
+  test(
+    "is never called done, wherever it stopped, and is once it finished",
+    async () => {
+      const hangarRoot = join(parent, "stopped-home");
+      const root = creationRootOf(hangarRoot);
+      const registry = openHangarRegistry({ root: join(hangarRoot, "registry"), env: {} });
+      const seen: string[] = [];
+      const run = async (stop?: string) => {
+        const { crs } = openSession({
+          root,
+          outcome: "maintain-project",
+          createdBy: null,
+          from: "cli",
+        });
+        const words = {
+          name: "steward",
+          purpose: "Keep it fresh.",
+          repo: "acme/widgets",
+          checks: "bun test",
+        };
+        for (const [q, text] of Object.entries(words)) answerQuestion(root, crs, q, { text });
+        editAgreement(root, crs, { preset: "operate" });
+        const id = mintId("cmd");
+        const made = generateHarness(root, crs, {
+          dir: join(parent, "stopped", stop?.replace(":", "-") ?? "finished"),
+          // Not the owner, so the owner is asked too.
+          owner: false,
+          registry,
+          check: () => [],
+          fileApproval: async () => mintId("dec"),
+          cmd: id,
+          afterResource: (moment) => {
+            seen.push(moment);
+            if (moment === stop) throw new Error("stopped");
+          },
+        });
+        if (stop === undefined) expect((await made).ok).toBe(true);
+        else await expect(made).rejects.toThrow("stopped");
+        const receipt = { id, kind: "creation.generate", target: `home/creation/${crs}` };
+        return CREATION_RUNTIME.reconcilers?.["creation.generate"]?.(
+          receipt as CommandReceipt,
+          {
+            hangarRoot,
+            now: Date.now(),
+          } as never,
+        );
+      };
+      for (const stop of STOPS) expect([stop, await run(stop)]).toEqual([stop, "unknown"]);
+      seen.length = 0;
+      expect(await run()).toBe("done");
+      // The list above is every moment there is.
+      expect([...new Set(seen)].sort()).toEqual([...STOPS].sort());
+    },
+    SLOW,
+  );
 });
 
 describe("the folder a setup starts in, and cleaning it up", () => {

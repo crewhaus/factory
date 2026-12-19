@@ -135,6 +135,8 @@ export {
   CREATION_RUNTIME,
   type ConnectionCaller,
   type ConnectionHome,
+  MODEL_SETTINGS_REF,
+  MODEL_SET_KIND,
   PROJECT_NOT_SERVED,
   type PortAnswer,
   type ProjectCommandRefusal,
@@ -144,7 +146,9 @@ export {
   type ProjectPlan,
   type ProjectPorts,
   REPOSITORY_BINDINGS_REVOKER,
+  modelSetBody,
   projectCommands,
+  recordGeneratedOnHarness,
 } from "./areas/creation";
 export { DELEGATION_RUNTIME } from "./areas/delegation";
 export {

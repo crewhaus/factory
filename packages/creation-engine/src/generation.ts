@@ -258,7 +258,14 @@ export async function generateHarness(
   crs: string,
   opts: GenerateOptions,
 ): Promise<GenerateAnswer> {
-  return underLease(root, crs, { what: "generating the harness" }, () => generate(root, crs, opts));
+  const command = {
+    kind: "creation.generate",
+    cmd: opts.cmd,
+    did: (answer: GenerateAnswer) => answer.ok,
+  } as const;
+  return underLease(root, crs, { what: "generating the harness", command }, () =>
+    generate(root, crs, opts),
+  );
 }
 
 async function generate(root: string, crs: string, opts: GenerateOptions): Promise<GenerateAnswer> {

@@ -32,6 +32,7 @@ import {
   type SessionHead,
   type SourceRow,
   addUpload,
+  busyForCancel,
   moveSession,
   readExcerpts,
   readReflections,
@@ -46,6 +47,12 @@ import {
 
 /** Who asked for a step, for the session's rows: the receipt it ran under. */
 export type StepMove = { readonly cmd?: string; readonly now?: () => Date };
+
+/** A change to a draft: the receipt it ran under, and the revision it was made from. */
+export type DraftEdit = Pick<StepMove, "cmd"> & { readonly expectedRev?: number };
+
+const guardOf = ({ expectedRev }: DraftEdit): { readonly expectedRev?: number } =>
+  expectedRev !== undefined ? { expectedRev } : {};
 
 const moveOf = (opts: StepMove): StepMove => ({
   ...(opts.cmd !== undefined ? { cmd: opts.cmd } : {}),
@@ -73,7 +80,8 @@ export function addToTray(
   add: SourceAdd,
   opts: StepMove = {},
 ): SourceRow {
-  return underLease(root, crs, { what: "adding a source" }, () => {
+  const command = { kind: "creation.sources.add", cmd: opts.cmd } as const;
+  return underLease(root, crs, { what: "adding a source", command }, () => {
     const row = addSource(root, crs, add, opts.now);
     finishStep(root, crs, "context", opts);
     if (row.read?.state !== "read") reopenDiscovery(root, crs, opts);
@@ -88,7 +96,8 @@ export function uploadToTray(
   upload: { readonly name: string; readonly bytes: Uint8Array },
   opts: StepMove = {},
 ): SourceRow {
-  return underLease(root, crs, { what: "adding a file" }, () => {
+  const command = { kind: "creation.uploads.add", cmd: opts.cmd } as const;
+  return underLease(root, crs, { what: "adding a file", command }, () => {
     const row = addUpload(root, crs, upload, opts.now);
     finishStep(root, crs, "context", opts);
     if (row.read?.state !== "read") reopenDiscovery(root, crs, opts);
@@ -97,16 +106,26 @@ export function uploadToTray(
 }
 
 /** Leave a source out, by its id, with everything that was read from it. */
-export function leaveOut(root: string, crs: string, id: string): SourceRow {
-  return underLease(root, crs, { what: "leaving a source out" }, () =>
+export function leaveOut(
+  root: string,
+  crs: string,
+  id: string,
+  opts: Pick<StepMove, "cmd"> = {},
+): SourceRow {
+  const command = { kind: "creation.sources.exclude", cmd: opts.cmd } as const;
+  return underLease(root, crs, { what: "leaving a source out", command }, () =>
     excludeSource(root, crs, id),
   );
 }
 
 /** Cancel a session: it takes no more changes, and what it made waits for a cleanup. */
 export function cancelSession(root: string, crs: string, opts: StepMove = {}): SessionHead {
-  return underLease(root, crs, { what: "cancelling", state: "live" }, () =>
-    moveSession(root, crs, "cancelled", moveOf(opts)),
+  const command = { kind: "creation.cancel", cmd: opts.cmd } as const;
+  return underLease(
+    root,
+    crs,
+    { what: "cancelling", state: "live", refuse: busyForCancel, command },
+    () => moveSession(root, crs, "cancelled", moveOf(opts)),
   );
 }
 
@@ -131,13 +150,14 @@ export function answerQuestion(
   crs: string,
   question: string,
   answer: GivenAnswer,
-  opts: { readonly expectedRev?: number } = {},
+  opts: DraftEdit = {},
 ): { readonly rev: number; readonly value: Answers } {
-  return underLease(root, crs, { what: "saving an answer" }, () => {
+  const command = { kind: "creation.answer", cmd: opts.cmd } as const;
+  return underLease(root, crs, { what: "saving an answer", command }, () => {
     const value = checkedAnswer(readSession(root, crs).head, question, answer);
     const answers = { ...readAnswers(root, crs).value, [question]: value };
     checkEdit(root, crs, { answers });
-    return writeDraft(root, crs, "answers", answers, opts);
+    return writeDraft(root, crs, "answers", answers, guardOf(opts));
   });
 }
 
@@ -198,7 +218,7 @@ export function editAgreement(
   root: string,
   crs: string,
   draft: AgreementDraft,
-  opts: StepMove & { readonly expectedRev?: number } = {},
+  opts: StepMove & DraftEdit = {},
 ): { readonly rev: number; readonly value: AgreementDraft } {
   const other = Object.keys(draft.rows ?? {}).find(
     (id) => !(EDITABLE_ROWS as readonly string[]).includes(id),
@@ -206,7 +226,8 @@ export function editAgreement(
   if (other !== undefined) {
     throw new SessionError("invalid", "That row is not one you set here.");
   }
-  return underLease(root, crs, { what: "saving the agreement" }, () => {
+  const command = { kind: "creation.agreement.edit", cmd: opts.cmd } as const;
+  return underLease(root, crs, { what: "saving the agreement", command }, () => {
     // What the edit does not name keeps its value; a row set to `null` is unset.
     const { rows: keptRows, ...kept } = readAgreement(root, crs).value;
     const rows = { ...lastWord(keptRows, draft), ...draft.rows };
@@ -218,13 +239,7 @@ export function editAgreement(
       ...(Object.keys(rows).length > 0 ? { rows } : {}),
     };
     checkEdit(root, crs, { agreement: merged });
-    const wrote = writeDraft(
-      root,
-      crs,
-      "agreement",
-      merged,
-      opts.expectedRev !== undefined ? { expectedRev: opts.expectedRev } : {},
-    );
+    const wrote = writeDraft(root, crs, "agreement", merged, guardOf(opts));
     finishStep(root, crs, "agreement", opts);
     return wrote;
   });
@@ -235,14 +250,15 @@ export function editIntent(
   root: string,
   crs: string,
   edits: IntentDraft,
-  opts: { readonly expectedRev?: number } = {},
+  opts: DraftEdit = {},
 ): { readonly rev: number; readonly value: IntentDraft } {
   const problem = intentProblem(edits);
   if (problem !== undefined) throw new SessionError("invalid", problem);
-  return underLease(root, crs, { what: "saving what it is for" }, () => {
+  const command = { kind: "creation.intent.edit", cmd: opts.cmd } as const;
+  return underLease(root, crs, { what: "saving what it is for", command }, () => {
     const intent = { ...readIntent(root, crs).value, ...edits };
     checkEdit(root, crs, { intent });
-    return writeDraft(root, crs, "intent", intent, opts);
+    return writeDraft(root, crs, "intent", intent, guardOf(opts));
   });
 }
 

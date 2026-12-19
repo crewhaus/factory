@@ -19,6 +19,10 @@ when the answers change, and stops at one a person edited. Cleanup removes only 
 when nothing but that setup's records is left in it, then the registry entry. Once a harness is registered, only someone
 who may remove it can clean it up, with the folder's name typed, and never while it runs.
 
+One command changes a session at a time, and a second one is told what it is waiting for. The last thing a command
+writes, once it did what it was asked, is a row in the session's `commands.jsonl`: the time, its receipt's id and its
+kind, and nothing about what it said or wrote. Recovery calls a command done only when that row is there.
+
 Nothing here is imported by an emitter or by a compiled harness bundle.
 
 Module brief: [`module-briefs/337-creation-engine.md`](https://github.com/crewhaus/docs/blob/main/module-briefs/337-creation-engine.md).

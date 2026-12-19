@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { mkdtempSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
 import { acquireMutatingLease, controlPaths } from "@crewhaus/control-records";
 import { type HangarHarnessEntry, openHangarRegistry } from "@crewhaus/harness-registry";
 import {
@@ -899,7 +900,8 @@ describe("a creation session's job", () => {
           }),
         },
       );
-      const running = runner(job(), context);
+      const cmd = mintId("cmd");
+      const running = runner(job({ commandId: cmd }), context);
       const child = ops.last();
       expect(child?.request.argv).toEqual(["/home/crewhaus", "create", "_job", "discover", CRS]);
       expect(child?.request.cwd).toBe(join(session, "work"));
@@ -907,6 +909,8 @@ describe("a creation session's job", () => {
       expect(child?.request.env).toMatchObject({
         ANTHROPIC_API_KEY: "",
         CREWHAUS_HANGAR_ROOT: hangarRoot,
+        // The receipt this job carries out, for the row its command leaves in the session.
+        CREWHAUS_HOME_JOB_COMMAND: cmd,
       });
       child?.writeLog("reading\nthe step stopped\n");
       child?.exit(1);
@@ -938,6 +942,9 @@ describe("a creation session's job", () => {
       expect((await runner(job({ kind: "eval" }), context)).error).toContain("not known");
       const hostless = defaultJobRunner(ops, () => "/harness/crewhaus");
       expect((await hostless(job(), context)).error).toContain("no `crewhaus` command");
+      // One that was cancelled before its command started never starts it.
+      const stopped = { register: () => {}, isCancelled: () => true } as never;
+      expect(await runner(job(), stopped)).toEqual({ cancelled: true });
       expect(ops.children).toEqual([]);
     } finally {
       rmSync(hangarRoot, { recursive: true, force: true });
@@ -1215,6 +1222,9 @@ describe("a mutating job holds the harness's mutating lease", () => {
     expect(existsSync(leaseFile(dir))).toBe(false);
   });
 
+  const CMD = mintId("cmd");
+  const OTHER_CMD = mintId("cmd");
+
   /** A harness whose `.env` speaks for every name Home sets on a job. */
   const markedHarness = (prefix: string): string =>
     makeFixtureHarness(join(mkdtempSync(join(tmpdir(), prefix)), "h"), {
@@ -1222,6 +1232,7 @@ describe("a mutating job holds the harness's mutating lease", () => {
       envLines: [
         "CREWHAUS_HOME_JOB_OWNER=1",
         "CREWHAUS_HOME_JOB_DECIDER=owner",
+        `CREWHAUS_HOME_JOB_COMMAND=${OTHER_CMD}`,
         "CREWHAUS_HOME_JOB=",
         "CREWHAUS_LEASE_REF=from-the-file",
       ],
@@ -1243,7 +1254,7 @@ describe("a mutating job holds the harness's mutating lease", () => {
         const job = {
           ...jobFor(dir, "job_00000000000000c4"),
           ...(needs !== undefined ? { needs } : {}),
-          ...(decider !== undefined ? { decider } : {}),
+          ...(decider !== undefined ? { decider, commandId: CMD } : {}),
         };
         const finished = runner(job, ctx);
         for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
@@ -1254,6 +1265,8 @@ describe("a mutating job holds the harness's mutating lease", () => {
         expect(env["CREWHAUS_HOME_JOB_OWNER"]).toBe(owner);
         expect("CREWHAUS_HOME_JOB_DECIDER" in env).toBe(true);
         expect(env["CREWHAUS_HOME_JOB_DECIDER"]).toBe(decided);
+        // The receipt the job carries out, or none: never what a file or Home's shell says.
+        expect(env["CREWHAUS_HOME_JOB_COMMAND"]).toBe(decider !== undefined ? CMD : "");
         expect(env["CREWHAUS_LEASE_REF"]).toBe(lease["leaseRef"] as string);
         ops.last()?.exit(0);
         expect(await finished).toEqual({ exitCode: 0 });
@@ -1261,10 +1274,15 @@ describe("a mutating job holds the harness's mutating lease", () => {
     };
     await runAll();
     // Home's own environment does not speak for a job either.
-    const names = ["CREWHAUS_HOME_JOB_OWNER", "CREWHAUS_HOME_JOB_DECIDER"] as const;
+    const names = [
+      "CREWHAUS_HOME_JOB_OWNER",
+      "CREWHAUS_HOME_JOB_DECIDER",
+      "CREWHAUS_HOME_JOB_COMMAND",
+    ] as const;
     const saved = names.map((name) => ({ name, was: process.env[name] }));
     process.env["CREWHAUS_HOME_JOB_OWNER"] = "1";
     process.env["CREWHAUS_HOME_JOB_DECIDER"] = "owner";
+    process.env["CREWHAUS_HOME_JOB_COMMAND"] = OTHER_CMD;
     try {
       await runAll();
     } finally {

@@ -3654,6 +3654,10 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         by: command.by,
         needs: [...job.needs],
       }),
+    cancelWorkspaceJobs: async (crs) => {
+      await processes.jobs.cancelWorkspace(crs);
+      await controlService.jobs.idle();
+    },
     creationPlaces: {
       scanRootCount: () => registry.listScanRoots().length,
       demo: () => demoAvailability(env, demosDir),

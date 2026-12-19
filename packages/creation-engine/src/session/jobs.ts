@@ -26,6 +26,8 @@ export type JobDeps = DiscoverDeps & {
   readonly released?: boolean;
   readonly cmd?: string;
   readonly job?: string;
+  /** Home runs it, and stops it when the session is cancelled there. */
+  readonly homeJob?: boolean;
 };
 
 export type JobAnswer = {
@@ -39,6 +41,9 @@ const WHAT: Readonly<Record<CreationJobSuffix, string>> = Object.freeze({
   fetch: "reading your links",
   reflect: "reading what you gave it",
 });
+
+/** Links that are read while other sources wait are all a link read was asked for. */
+const FINISHED: ReadonlySet<CreationStepState> = new Set(["succeeded", "pending"]);
 
 /**
  * Run one job to its step's result, written before it is answered. Discovery succeeds once
@@ -55,7 +60,13 @@ export async function runCreationJob(
     ...(deps.cmd !== undefined ? { cmd: deps.cmd } : {}),
     ...(deps.job !== undefined ? { job: deps.job } : {}),
   };
-  return underLease(root, crs, { what: WHAT[suffix] }, async () => {
+  const command = {
+    kind: suffix === "reflect" ? "creation.reflect" : "creation.discover",
+    cmd: deps.cmd,
+    did: (answer: JobAnswer) => FINISHED.has(answer.state),
+  } as const;
+  const homeJob = deps.homeJob === true;
+  const run = async (): Promise<JobAnswer> => {
     if (suffix === "reflect") {
       const answer = await reflectStep(root, crs, {
         ...move,
@@ -89,5 +100,6 @@ export async function runCreationJob(
       transition(root, crs, "discover", "failed", move);
       return { step: "discover", state: "failed", detail: "Reading the sources stopped early." };
     }
-  });
+  };
+  return underLease(root, crs, { what: WHAT[suffix], homeJob, command }, run);
 }

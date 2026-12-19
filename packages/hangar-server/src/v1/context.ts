@@ -108,6 +108,12 @@ export type V1Deps = {
     command: { readonly commandId: string; readonly by: string },
   ) => JobRecord;
   /**
+   * Stop a creation session's jobs: a queued one never starts, a running one is ended. It
+   * resolves once each has ended and its receipt says so, or after a bounded wait. Absent:
+   * Home starts no jobs.
+   */
+  readonly cancelWorkspaceJobs?: (crs: string) => Promise<void>;
+  /**
    * Places on Home's computer a new harness involves. Each is read only for a caller who
    * manages Home's harnesses. Absent: none is offered.
    */

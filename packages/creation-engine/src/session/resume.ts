@@ -139,12 +139,14 @@ export async function resume(
   root: string,
   crs: string,
   reconcilers: readonly Reconciler[],
-  opts: Pick<LeaseOptions, "probe" | "now"> = {},
+  opts: Pick<LeaseOptions, "probe" | "now"> & { readonly cmd?: string } = {},
 ): Promise<ResumePlan> {
+  const { cmd, ...lease } = opts;
+  const command = { kind: "creation.resume", cmd } as const;
   return underLease(
     root,
     crs,
-    { what: "picking it up again", state: "live", ...opts },
+    { what: "picking it up again", state: "live", ...lease, command },
     async () => {
       const reused: ResourceRow[] = [];
       const absent: ResourceRow[] = [];
@@ -331,6 +333,8 @@ export type CleanupOptions = {
   readonly unregister?: (key: string) => void | Promise<void>;
   /** Without it, nothing of a harness that was ever registered is removed. */
   readonly harness?: HarnessChecks;
+  /** The receipt it runs under. */
+  readonly cmd?: string;
 };
 
 export type CleanupAnswer = {
@@ -354,7 +358,8 @@ export async function cleanup(
   plan: readonly CleanupItem[],
   opts: CleanupOptions = {},
 ): Promise<CleanupAnswer> {
-  return underLease(root, crs, { what: "cleaning up", state: "any" }, () =>
+  const command = { kind: "creation.cleanup", cmd: opts.cmd } as const;
+  return underLease(root, crs, { what: "cleaning up", state: "any", command }, () =>
     cleanupUnderLease(root, crs, plan, opts),
   );
 }

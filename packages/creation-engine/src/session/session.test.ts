@@ -16,9 +16,11 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
+  CREATION_COMMAND_KINDS,
   CREATION_STEP_MACHINE,
   CREATION_STEP_STATES,
   type CreationStepState,
+  mintId,
 } from "@crewhaus/control-contract";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createSpecFile } from "@crewhaus/spec-patch/commit";
@@ -37,8 +39,17 @@ import {
   registryReconciler,
   resume,
 } from "./resume";
-import { addToTray, answerQuestion, editAgreement, editIntent, uploadToTray } from "./steps";
 import {
+  addToTray,
+  answerQuestion,
+  cancelSession,
+  editAgreement,
+  editIntent,
+  leaveOut,
+  uploadToTray,
+} from "./steps";
+import {
+  type SessionCommandKind,
   SessionError,
   type SessionFs,
   UPLOAD_CAPS,
@@ -47,12 +58,15 @@ import {
   foldSteps,
   moveSession,
   openSession,
+  readFinishedCommands,
   readResources,
   readSession,
   readSources,
   readSteps,
   recordResource,
+  sessionHolder,
   transition,
+  underLease,
   writeDraft,
 } from "./store";
 
@@ -435,6 +449,12 @@ describe("one command at a time", () => {
     expect(() => answerQuestion(root, head.crs, "name", { text: "helper" })).toThrow(
       expect.objectContaining({ code: "busy" }),
     );
+    expect(() => answerQuestion(root, head.crs, "name", { text: "helper" })).toThrow(
+      "This setup is busy: reading your sources. Try again when it is done.",
+    );
+    expect(() => cancelSession(root, head.crs)).toThrow(
+      "This setup is busy: reading your sources. Wait for it, or stop it there, then cancel.",
+    );
     expect(readSession(root, head.crs).head.rev).toBe(head.rev);
     holdAs(root, head.crs, gonePid());
     expect(answerQuestion(root, head.crs, "name", { text: "helper" }).value).toEqual({
@@ -483,6 +503,162 @@ describe("one command at a time", () => {
     const plan = await resume(root, head.crs, pathReconcilers());
     expect(plan.head.steps["reflect"]).toBe("unknown");
     expect(foldSteps(readSteps(root, head.crs)).steps["reflect"]).toBe("unknown");
+  });
+});
+
+describe("a finished command", () => {
+  const LINK = { kind: "url", url: "https://docs.example.com/a" } as const;
+  const page = async () => ({
+    ok: true as const,
+    url: LINK.url,
+    status: 200,
+    contentType: "text/plain",
+    text: "Widgets.",
+  });
+  const job = { env: {}, by: "sys:creation", fetchLink: page };
+
+  type Run = (root: string, crs: string, cmd: string) => unknown;
+  /** Every command that changes a session, but starting one, with what it needs done first. */
+  const COMMANDS: Readonly<
+    Record<Exclude<SessionCommandKind, "creation.start">, { first?: Run; run: Run }>
+  > = {
+    "creation.sources.add": { run: (root, crs, cmd) => addToTray(root, crs, LINK, { cmd }) },
+    "creation.sources.exclude": {
+      first: (root, crs) => addToTray(root, crs, LINK),
+      run: (root, crs, cmd) =>
+        leaveOut(root, crs, readSources(root, crs)[0]?.id ?? "csrc_none", { cmd }),
+    },
+    "creation.uploads.add": {
+      run: (root, crs, cmd) =>
+        uploadToTray(root, crs, { name: "a.txt", bytes: new Uint8Array([97]) }, { cmd }),
+    },
+    "creation.discover": {
+      first: (root, crs) => addToTray(root, crs, LINK),
+      run: (root, crs, cmd) => runCreationJob(root, crs, "discover", { ...job, cmd }),
+    },
+    "creation.reflect": {
+      run: (root, crs, cmd) => runCreationJob(root, crs, "reflect", { ...job, cmd }),
+    },
+    "creation.intent.edit": {
+      run: (root, crs, cmd) => editIntent(root, crs, { purpose: "Keep notes." }, { cmd }),
+    },
+    "creation.answer": {
+      run: (root, crs, cmd) => answerQuestion(root, crs, "name", { text: "helper" }, { cmd }),
+    },
+    "creation.agreement.edit": {
+      run: (root, crs, cmd) => editAgreement(root, crs, { preset: "prepare" }, { cmd }),
+    },
+    "creation.generate": {
+      first: (root, crs) => {
+        answerQuestion(root, crs, "name", { text: "helper" });
+        answerQuestion(root, crs, "purpose", { text: "Keep my notes tidy." });
+      },
+      run: async (root, crs, cmd) => {
+        const registry = openHangarRegistry({
+          root: join(root, "..", "registry"),
+          watchmeRoot: join(root, "..", "watchme"),
+          env: {},
+        });
+        const dir = join(temp("made"), "helper");
+        const made = await generateHarness(root, crs, { dir, owner: true, registry, check, cmd });
+        expect(made.ok).toBe(true);
+      },
+    },
+    "creation.resume": {
+      run: (root, crs, cmd) => resume(root, crs, pathReconcilers(), { cmd }),
+    },
+    "creation.cancel": { run: (root, crs, cmd) => cancelSession(root, crs, { cmd }) },
+    "creation.cleanup": { run: (root, crs, cmd) => cleanup(root, crs, [], { cmd }) },
+  };
+
+  test("each of the thirteen leaves one row naming its receipt, with no content, and none when refused", async () => {
+    const kinds = CREATION_COMMAND_KINDS.map((row) => row.id as string).filter(
+      (id) => id.startsWith("creation.") && id !== "creation.model.set",
+    );
+    expect([...Object.keys(COMMANDS), "creation.start"].sort()).toEqual([...kinds].sort());
+    expect(kinds).toHaveLength(13);
+    for (const [kind, { first, run }] of Object.entries(COMMANDS)) {
+      const root = home(`finished-${kind.replaceAll(".", "-")}`);
+      const { crs } = open(root);
+      first?.(root, crs);
+      const [refused, cmd] = [mintId("cmd"), mintId("cmd")];
+      holdAs(root, crs, process.ppid);
+      await expect((async () => run(root, crs, refused))()).rejects.toThrow(
+        expect.objectContaining({ code: "busy" }),
+      );
+      holdAs(root, crs, gonePid());
+      expect([kind, readFinishedCommands(root, crs)]).toEqual([kind, []]);
+      await run(root, crs, cmd);
+      const rows = readFinishedCommands(root, crs);
+      expect(rows).toEqual([{ at: expect.any(String), cmd, kind }] as never);
+    }
+  }, 30_000);
+
+  test("starting leaves one too, and a start that was refused leaves no session", () => {
+    const root = home("finished-start");
+    const start = { root, outcome: "something-else", from: "cli" } as const;
+    const cmd = mintId("cmd");
+    const { crs } = openSession({ ...start, createdBy: null, cmd });
+    expect(readFinishedCommands(root, crs).map((row) => [row.kind, row.cmd])).toEqual([
+      ["creation.start", cmd],
+    ]);
+    expect(statSync(join(root, crs, "commands.jsonl")).mode & 0o777).toBe(0o600);
+    expect(() => openSession({ ...start, createdBy: "sam@laptop", cmd: mintId("cmd") })).toThrow(
+      SessionError,
+    );
+    expect(readdirSync(root)).toEqual([crs]);
+  });
+
+  test("a command that ended failed, waiting for a person or with a problem leaves none", async () => {
+    const root = home("finished-not");
+    const { crs } = open(root);
+    const cmd = mintId("cmd");
+    addToTray(root, crs, {
+      kind: "repo",
+      connection: mintId("con"),
+      binding: "project",
+      provider: "github",
+      target: "acme/widgets",
+    });
+    const needs = await runCreationJob(root, crs, "discover", {
+      ...job,
+      cmd,
+      credentialOf: () => ({ ok: false, remedy: "connect-github" }),
+    });
+    expect(needs.state).toBe("needs-user-action");
+    const failed = await runCreationJob(root, crs, "reflect", {
+      ...job,
+      cmd,
+      released: true,
+      complete: async () => {
+        throw new Error("the model could not be reached");
+      },
+    });
+    expect(failed.state).toBe("failed");
+    answerQuestion(root, crs, "name", { text: "helper" });
+    answerQuestion(root, crs, "purpose", { text: "Keep my notes tidy." });
+    const made = await generateHarness(root, crs, {
+      dir: join(temp("not-made"), "helper"),
+      owner: true,
+      registry: openHangarRegistry({ root: join(root, "..", "registry"), env: {} }),
+      check: () => [{ path: [], message: "a hidden value", code: "invalid" }],
+      cmd,
+    });
+    expect(made.ok).toBe(false);
+    expect(readFinishedCommands(root, crs)).toEqual([]);
+  });
+
+  test("the row is the last thing written before the session is let go, and a cut-off row costs only itself", () => {
+    const root = home("finished-last");
+    const { crs } = open(root);
+    const cmd = mintId("cmd");
+    const path = join(root, crs, "commands.jsonl");
+    writeFileSync(path, `{"at":"2026-01-01T00:00:00.000Z","cmd":"cmd_`);
+    underLease(root, crs, { what: "a", command: { kind: "creation.answer", cmd } }, () => {
+      expect(readFinishedCommands(root, crs)).toEqual([]);
+      expect(sessionHolder(root, crs)?.what).toBe("a");
+    });
+    expect(readFinishedCommands(root, crs).map((row) => row.cmd)).toEqual([cmd]);
   });
 });
 

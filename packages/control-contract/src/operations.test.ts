@@ -608,8 +608,12 @@ describe("the table holds together", () => {
   );
 
   test("every twin verb and placeholder is used, by a row or by a kind the CLI submits first", () => {
-    // Only the inbox's two: every quality kind has its row.
-    expect(cliFirst.map((op) => op.id).sort()).toEqual(["deployments.approve", "graphs.resume"]);
+    // Only the inbox's two and Home's own model, which its owner sets in a terminal.
+    expect(cliFirst.map((op) => op.id).sort()).toEqual([
+      "creation.model.set",
+      "deployments.approve",
+      "graphs.resume",
+    ]);
     expect(unusedTwinVocabulary([...OPERATIONS, ...cliFirst], ENV, ["grant", "deny"])).toEqual([]);
   });
 
