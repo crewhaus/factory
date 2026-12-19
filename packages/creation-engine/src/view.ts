@@ -21,14 +21,16 @@ import type {
   CreationSourceView,
   CreationSummary,
 } from "@crewhaus/control-contract";
+import { parseSpec } from "@crewhaus/spec";
 import { AGREEMENT_FOOTER } from "./agreement";
-import { type Answers, type Question, catalog, missingAnswers, outcomeOf } from "./catalog";
+import { type Answers, type Question, catalog, outcomeOf } from "./catalog";
 import { type Claim, PROVENANCE_LABELS, fromExcluded } from "./claims";
-import { type GenerationPlan, planGeneration } from "./generation";
+import { type GenerationPlan, type PlanProblem, planOrProblem, unanswered } from "./plan";
 import { COST_UNKNOWN } from "./reflect";
 import { REFLECTION_RELEASED } from "./release";
+import { readAgreement, readAnswers, readIntent } from "./session/drafts";
 import { type CleanupItem, nextStep } from "./session/resume";
-import { readAgreement, readAnswers, readIntent, understanding } from "./session/steps";
+import { understanding } from "./session/steps";
 import {
   type SessionHead,
   type SourceRow,
@@ -187,18 +189,13 @@ function claimViews(claims: readonly Claim[], sources: readonly SourceRow[]): Cr
   });
 }
 
-/** What generating now would make, or `undefined` while something is still missing. */
+/** What generating now would make, or why it would make nothing. */
 export function plannedGeneration(
   root: string,
   head: SessionHead,
   owner: boolean,
-): GenerationPlan | undefined {
-  if (head.outcome === null && head.template === undefined) return undefined;
-  try {
-    return planGeneration(root, head.crs, { owner });
-  } catch {
-    return undefined;
-  }
+): { readonly plan: GenerationPlan } | { readonly problem: PlanProblem } {
+  return planOrProblem(root, head.crs, { owner });
 }
 
 function agreementView(
@@ -255,7 +252,15 @@ export function sessionView(
   const answers = readAnswers(root, crs);
   const intent = readIntent(root, crs);
   const { claims } = understanding(root, crs);
-  const plan = plannedGeneration(root, head, viewer.owner);
+  // A form's session, and one `crewhaus init` recorded, picked nothing to plan from here.
+  const planned =
+    head.outcome === null && head.template === undefined
+      ? undefined
+      : plannedGeneration(root, head, viewer.owner);
+  const plan = planned !== undefined && "plan" in planned ? planned.plan : undefined;
+  // Once the harness is made there is nothing left here to put right.
+  const problem =
+    planned !== undefined && "problem" in planned && head.state === "open" ? planned.problem : null;
   return {
     ...sessionSummary(root, head, viewer),
     rev: head.rev,
@@ -277,7 +282,8 @@ export function sessionView(
       head.outcome === null
         ? []
         : outcomeOf(head.outcome).questionnaire.map((q) => questionView(q, answers.value)),
-    missing: head.outcome === null ? [] : missingAnswers(head.outcome, answers.value),
+    missing: unanswered(root, head, answers.value).map((q) => q.id),
+    problem,
     claims: claimViews(claims, sources),
     agreement: plan === undefined ? null : agreementView(root, crs, plan, claims),
     deployment: plan?.deployment ?? null,
@@ -319,5 +325,5 @@ export function resourceView(
 
 /** The name a generated spec carries: what its folder is called when the caller names none. */
 export function plannedName(plan: GenerationPlan): string {
-  return /^name:\s*["']?([A-Za-z0-9._-]+)/m.exec(plan.yaml)?.[1] ?? "my-harness";
+  return (parseSpec(plan.yaml) as unknown as { name: string }).name;
 }

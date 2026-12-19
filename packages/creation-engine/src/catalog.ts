@@ -14,6 +14,7 @@
  * cadence. "Research a topic" with a cadence is a managed harness with the
  * research tools and a weekly report lane; without one it stays `research`.
  */
+import { SPEC_NAME_RE, isCheckCommand } from "@crewhaus/spec";
 import { type SpecEdit, applySpecEdits } from "@crewhaus/spec-patch";
 import { DEFAULT_NEW_HARNESS_MODEL, DEFAULT_TENANT_BUDGET } from "./model";
 
@@ -63,8 +64,14 @@ export type Outcome = {
   readonly questionnaire: readonly Question[];
 };
 
-/** A person's answers, by question id. `"unknown"` takes the question's default. */
+/**
+ * A person's answers, by question id. {@link UNKNOWN} takes the question's default; where it
+ * has none, nothing is written for that question.
+ */
 export type Answers = Readonly<Record<string, string>>;
+
+/** The answer that says "I don't know yet". */
+export const UNKNOWN = "unknown";
 
 /** What the harness is for, in the person's own words: the spec's `intent:` fields. */
 export type IntentDraft = {
@@ -74,6 +81,8 @@ export type IntentDraft = {
   readonly excludes?: readonly string[];
 };
 
+const NAME_RULE = "Use letters, digits, spaces, dots, dashes or underscores, like my-helper.";
+
 const NAME_Q: Question = {
   id: "name",
   text: "What should this harness be called?",
@@ -81,7 +90,7 @@ const NAME_Q: Question = {
   class: "style",
   fields: ["name"],
   default: "my-harness",
-  hint: "Lowercase letters, digits and dashes.",
+  hint: NAME_RULE,
 };
 
 const BUDGET_Q: Question = {
@@ -400,10 +409,128 @@ const CATALOG: Catalog = Object.freeze({
 // The questionnaire and its edits
 // ---------------------------------------------------------------------------
 
+/** The longest answer a person may give to any question. */
+export const MAX_ANSWER_CHARS = 2_000;
+/** The longest name a person may give a harness. */
+export const MAX_NAME_CHARS = 80;
+/** The longest purpose, topic or task: what a spec's `intent.purpose` holds. */
+export const MAX_PURPOSE_CHARS = 500;
+
+/** An answer in the form it is kept and planned in, or why it is not one, in plain words. */
+export type NormalAnswer = { readonly value: string } | { readonly problem: string };
+
+const REPO_PROBLEM = "Give the repository as owner/name, like acme/budget-app.";
+/** What an amount that is not one is refused with. */
+export const BUDGET_PROBLEM = "Give an amount in dollars, like 20.";
+/** What a check that is not one plain command is refused with. */
+export const CHECK_PROBLEM =
+  "Give one plain command, like npm test. Put anything longer in a script and name the script.";
+
+/** `github.com/owner/name` with whatever a browser's address bar or a clone link adds. */
+const GITHUB_URL_RE =
+  /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/?#\s]+\/[^/?#\s]+)(?:[/?#]\S*)?$/i;
+const GITHUB_SSH_RE = /^git@github\.com:([^/\s]+\/[^/\s]+)$/i;
+
+/** What a shell reads as more than words. A check is run as a program, with no shell. */
+const SHELL_TEXT_RE = /["'`\\\r\n&|;<>$()]/;
+
+function repositoryNamed(text: string): string | undefined {
+  const named = (GITHUB_URL_RE.exec(text) ?? GITHUB_SSH_RE.exec(text))?.[1] ?? text;
+  const repo = named.replace(/\.git$/i, "");
+  return REPO_NAME_RE.test(repo) ? repo : undefined;
+}
+
+/**
+ * What a person typed for a question, as the spec takes it. A text that does not answer the
+ * question is a problem with the sentence that says what would, never a guess and never a
+ * silent cut. Pure.
+ */
+export function normalAnswer(questionId: string, text: string): NormalAnswer {
+  const given = text.trim();
+  switch (questionId) {
+    case "name":
+      return given.length <= MAX_NAME_CHARS && SPEC_NAME_RE.test(given) && /[A-Za-z0-9]/.test(given)
+        ? { value: given }
+        : { problem: NAME_RULE };
+    case "repo": {
+      const repo = repositoryNamed(given);
+      return repo === undefined ? { problem: REPO_PROBLEM } : { value: repo };
+    }
+    case "budget": {
+      const usd = Number(/^\$?\s*(\d{1,9}(?:\.\d{1,2})?)$/.exec(given)?.[1] ?? "0");
+      return usd > 0 ? { value: String(usd) } : { problem: BUDGET_PROBLEM };
+    }
+    case "purpose":
+    case "topic":
+    case "task":
+      if (given === "") return { problem: "Write a few words, or choose I don't know yet." };
+      return given.length > MAX_PURPOSE_CHARS
+        ? { problem: `Keep it to ${MAX_PURPOSE_CHARS} characters.` }
+        : { value: given };
+    case "checks":
+      // Nothing at all is an answer here: the project has no command to run.
+      return given === "" ||
+        (given.length <= MAX_ANSWER_CHARS &&
+          !SHELL_TEXT_RE.test(given) &&
+          isCheckCommand(argvOf(given)))
+        ? { value: given }
+        : { problem: CHECK_PROBLEM };
+    default:
+      return given.length > MAX_ANSWER_CHARS
+        ? { problem: `Keep it to ${MAX_ANSWER_CHARS} characters.` }
+        : { value: given };
+  }
+}
+
+/** A person's words read by the kind of question they answer: a choice, yes or no, or text. */
+export function readAnswer(question: Question, words: string): NormalAnswer {
+  const given = words.trim();
+  if (given === UNKNOWN) return { value: UNKNOWN };
+  switch (question.kind) {
+    case "choice":
+      return (question.choices ?? []).some((c) => c.id === given)
+        ? { value: given }
+        : { problem: "That is not one of the choices." };
+    case "confirm":
+      return given === "yes" || given === "no"
+        ? { value: given }
+        : { problem: "Answer yes or no." };
+    case "text":
+      return normalAnswer(question.id, words);
+  }
+}
+
+/** An answer no spec can be made from, with the question it was given to. */
+export class AnswerError extends Error {
+  override readonly name = "AnswerError";
+  constructor(
+    readonly question: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * The answers an outcome's spec is made from, each in the form {@link readAnswer} gives it.
+ * Throws {@link AnswerError} at the first that is not an answer to its question.
+ */
+export function usableAnswers(outcome: OutcomeId, answers: Answers): Answers {
+  const usable: Record<string, string> = { ...answers };
+  for (const question of outcomeOf(outcome).questionnaire) {
+    const given = answers[question.id];
+    if (given === undefined) continue;
+    const read = readAnswer(question, given);
+    if ("problem" in read) throw new AnswerError(question.id, read.problem);
+    usable[question.id] = read.value;
+  }
+  return usable;
+}
+
 /** The answer a question takes: the person's, or its default for "unknown" and no answer. */
 export function answerOf(question: Question, answers: Answers): string | undefined {
   const given = answers[question.id];
-  if (given === undefined || given === "unknown") return question.default;
+  if (given === undefined || given === UNKNOWN) return question.default;
   return given;
 }
 
@@ -417,14 +544,19 @@ export function questionnaire(outcome: OutcomeId, answers: Answers): readonly Qu
   );
 }
 
-/** Why a set of answers cannot make a spec yet, or `undefined` when it can. */
-export function missingAnswers(outcome: OutcomeId, answers: Answers): readonly string[] {
-  return outcomeOf(outcome)
-    .questionnaire.filter((q) => {
-      const value = answerOf(q, answers);
-      return value === undefined || (value === "" && q.default === undefined);
-    })
-    .map((q) => q.id);
+/**
+ * The questions a harness is not made without: those with no default that have no answer at
+ * all. "I don't know yet" is an answer. `found` names the questions something else answered,
+ * such as the repository in a session's tray.
+ */
+export function missingAnswers(
+  outcome: OutcomeId,
+  answers: Answers,
+  found: readonly string[] = [],
+): readonly Question[] {
+  return outcomeOf(outcome).questionnaire.filter(
+    (q) => q.default === undefined && answers[q.id] === undefined && !found.includes(q.id),
+  );
 }
 
 /** The shape an outcome and its answers make (the shape rule). */
@@ -444,7 +576,7 @@ export function shapeFor(outcome: OutcomeId, answers: Answers): string {
 
 function cadenceOf(answers: Answers, fallback: string): string {
   const raw = answers["cadence"];
-  return raw === undefined || raw === "unknown" ? fallback : raw;
+  return raw === undefined || raw === UNKNOWN ? fallback : raw;
 }
 
 function cadenceCron(cadence: string): string {
@@ -490,23 +622,24 @@ export function seedFor(shape: string): string {
 }
 
 /** The research tools a continuous research harness carries, by their spec keys. */
-export const RESEARCH_TOOLS = Object.freeze(["WebSearch", "WebFetch", "Read", "Write"] as const);
+export const RESEARCH_TOOLS = Object.freeze(["webSearch", "webFetch", "read", "write"] as const);
 
 /** The tools a project harness carries: read the checkout, change it, open pull requests. */
 export const PROJECT_TOOLS = Object.freeze([
-  "Read",
-  "Write",
-  "Edit",
-  "Bash",
-  "PrCreate",
-  "PrComment",
+  "read",
+  "write",
+  "edit",
+  "bash",
+  "prCreate",
+  "prComment",
 ] as const);
 
 /** The binding name a generated project harness gives its repository. */
 export const PROJECT_BINDING = "project";
 
-/** `owner/name`. */
-export const REPO_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._][A-Za-z0-9._-]{0,99}$/;
+/** `owner/name`. A name of dots alone is a folder's way to say "here" or "up", never a repository. */
+export const REPO_NAME_RE =
+  /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.{1,2}$)[A-Za-z0-9._][A-Za-z0-9._-]{0,99}$/;
 
 /** A command line as an argv list: words split on spaces, nothing else interpreted. */
 export function argvOf(command: string): string[] {
@@ -519,7 +652,7 @@ export function argvOf(command: string): string[] {
 /** What the person said it is for: their own edit first, then the answer that asked. */
 export function purposeOf(answers: Answers, intent: IntentDraft = {}): string {
   const given = intent.purpose ?? answers["purpose"] ?? answers["topic"] ?? answers["task"] ?? "";
-  return given === "unknown" ? "" : given.trim();
+  return given === UNKNOWN ? "" : given.trim();
 }
 
 /** The `intent:` block those words make, or `undefined` when there are none. */
@@ -536,7 +669,7 @@ function intentBlock(
   const purpose = purposeOf(answers, intent);
   if (purpose === "" && Object.keys(lists).length === 0) return undefined;
   return {
-    purpose: (purpose === "" ? outcomeOf(outcome).title : purpose).slice(0, 500),
+    purpose: purpose === "" ? outcomeOf(outcome).title : purpose,
     ...lists,
   };
 }
@@ -638,38 +771,40 @@ export function lanesFor(
 
 /**
  * The edits an outcome's answers make to its shape's seed. Deterministic and
- * credential-free. A repository answer that is not `owner/name` and a budget that is not a
- * positive number are left out, so the spec they make still validates.
+ * credential-free. Throws {@link AnswerError} for an answer that is not one: no answer a
+ * person gave is left out of the spec without a word.
  */
 export function answersToEdits(
   outcome: OutcomeId,
-  answers: Answers,
+  given: Answers,
   intent: IntentDraft = {},
 ): SpecEdit[] {
+  const answers = usableAnswers(outcome, given);
   const shape = shapeFor(outcome, answers);
   const def = outcomeOf(outcome);
+  /** The answer, its default, or nothing at all for a question left open. */
   const at = (id: string) => {
     const q = def.questionnaire.find((x) => x.id === id);
-    return q === undefined ? answers[id] : answerOf(q, answers);
+    return q === undefined ? undefined : answerOf(q, answers);
   };
   const edits: SpecEdit[] = [];
   const name = at("name");
-  if (name !== undefined && name !== "") edits.push({ path: ["name"], value: name });
+  if (name !== undefined) edits.push({ path: ["name"], value: name });
   const instructions = instructionsFor(outcome, answers, intent);
   edits.push({ path: ["agent", "instructions"], value: instructions });
   const block = intentBlock(outcome, answers, intent);
   if (block !== undefined) edits.push({ path: ["intent"], value: block });
   if (shape === "research") {
-    const topic = (answers["topic"] ?? "").trim();
-    if (topic !== "") edits.push({ path: ["goal"], value: topic });
+    const topic = at("topic");
+    if (topic !== undefined) edits.push({ path: ["goal"], value: topic });
   }
   if (outcome === "research-topic" && shape === "managed") {
     edits.push({ path: ["agent", "tools"], value: [...RESEARCH_TOOLS] });
   }
   if (outcome === "maintain-project") {
     edits.push({ path: ["agent", "tools"], value: [...PROJECT_TOOLS] });
-    const repo = (answers["repo"] ?? "").trim();
-    if (REPO_NAME_RE.test(repo)) {
+    const repo = at("repo");
+    if (repo !== undefined) {
       const checks = argvOf(at("checks") ?? "");
       edits.push({
         path: ["repositories"],
@@ -688,15 +823,15 @@ export function answersToEdits(
   }
   const lanes = lanesFor(outcome, answers);
   if (lanes !== undefined) edits.push({ path: ["schedule"], value: lanes });
-  const usd = Number(at("budget") ?? "");
-  if (Number.isFinite(usd) && usd > 0) edits.push({ path: ["budget"], value: { usd } });
+  const usd = at("budget");
+  if (usd !== undefined) edits.push({ path: ["budget"], value: { usd: Number(usd) } });
   return edits;
 }
 
 /**
  * The spec an outcome and its answers make: the shape's seed with every answer's edit
- * applied and the whole document re-validated. Throws `SpecPatchError` when an answer makes
- * an invalid spec (a name the schema refuses, say).
+ * applied and the whole document re-validated. Throws {@link AnswerError} for an answer that
+ * is not one, and `SpecPatchError` when the settings do not make a valid spec.
  */
 export function specFromAnswers(
   outcome: OutcomeId,

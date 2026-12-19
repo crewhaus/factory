@@ -922,6 +922,13 @@ export type CreationDeploymentView = {
   readonly credentialNames: readonly string[];
 };
 
+/** Why a session makes no harness yet, in words for the person whose settings they are. */
+export type CreationProblemView = {
+  /** The question whose answer is at fault; `null` when it is another setting. */
+  readonly question: string | null;
+  readonly message: string;
+};
+
 /** `creation.get`: one session, as its owner reads it. */
 export type CreationSessionView = CreationSummary & {
   readonly rev: number;
@@ -934,6 +941,8 @@ export type CreationSessionView = CreationSummary & {
   readonly questions: readonly CreationQuestionView[];
   /** The questions that must be answered before a spec can be made. */
   readonly missing: readonly string[];
+  /** Why what was said so far makes no harness, and the question to go back to when one is at fault. */
+  readonly problem: CreationProblemView | null;
   readonly claims: readonly CreationClaimView[];
   readonly agreement: CreationAgreementView | null;
   readonly deployment: CreationDeploymentView | null;
@@ -982,8 +991,12 @@ export type CreationIntentRequest = {
   readonly edits: CreationIntent;
 };
 
-/** One answer: a choice, a text, or "I don't know". */
+/**
+ * One answer, in exactly one of these: a choice, a text, "I don't know", or `answer`, the
+ * person's own words read by the kind of question they answer.
+ */
 export type CreationAnswerRequest = {
+  readonly answer?: string;
   readonly choice?: string;
   readonly text?: string;
   readonly unknown?: true;
@@ -1247,7 +1260,7 @@ export const CREATION_SESSION_OPERATIONS = [
     path: `${SESSION}/questions/{q}/answer`,
     request: "creationAnswerRequest",
     cliTwin: CREATE_TWINS.answer,
-    modelBound: { text: CHECKED_AT_USE },
+    modelBound: { answer: CHECKED_AT_USE, text: CHECKED_AT_USE },
   },
   {
     ...SESSION_COMMAND,

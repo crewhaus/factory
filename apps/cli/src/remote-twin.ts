@@ -180,7 +180,7 @@ const BODY_FIELDS: Readonly<Record<string, { readonly field: string; readonly nu
   fraction: { field: "fraction", number: true },
   usd: { field: "usd", number: true },
   outcome: { field: "outcome" },
-  answer: { field: "choice" },
+  answer: { field: "answer" },
 };
 
 /** What a twin's command means beyond its params: the local verb's own fixed choices. */
@@ -377,6 +377,20 @@ function takeFlags(argv: readonly string[]): Flags | { readonly problem: string 
   };
 }
 
+/**
+ * An answer as one word, the way the local verb reads it: the words after the question joined
+ * by spaces, and `--unknown` as the answer that says so. Any other command line is as given.
+ */
+function answerAsOne(argv: readonly string[]): readonly string[] {
+  const [noun, verb, crs, question, ...words] = argv;
+  if (noun !== "create" || verb !== "answer" || crs === undefined || question === undefined) {
+    return argv;
+  }
+  if (words.length === 1 && words[0] === "--unknown") return [noun, verb, crs, question, "unknown"];
+  if (words.length < 2 || words.some((word) => word.startsWith("--"))) return argv;
+  return [noun, verb, crs, question, words.join(" ")];
+}
+
 /** Whether this command line is one the remote twin answers (see the module's docblock). */
 export function remoteApplies(
   argv: readonly string[],
@@ -473,7 +487,8 @@ export async function runRemoteTwin(
     );
   }
 
-  const rows = matchingRows(flags.rest);
+  const words = answerAsOne(flags.rest);
+  const rows = matchingRows(words);
   if (rows.length !== 1) {
     const [noun, verb] = flags.rest;
     const near = OPERATIONS.filter(
@@ -502,7 +517,7 @@ export async function runRemoteTwin(
     );
   }
   const row = rows[0] as OperationRow;
-  const parsed = parseTwin(row.cliTwin as CliTwin, flags.rest);
+  const parsed = parseTwin(row.cliTwin as CliTwin, words);
   const request =
     parsed === null ? { problem: "it does not parse" } : requestFor(row, parsed.params);
   const unsupported =

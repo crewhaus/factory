@@ -141,6 +141,8 @@ describe("where a session opens", () => {
     expect(startingAnswer(q("name", "unknown", { default: "my-harness" }), given)).toBe("");
     const out = session({ sources: [{ ...repo, included: false }] });
     expect(startingAnswer(q("repo"), out)).toBe("");
+    const folder = session({ sources: [{ ...repo, target: "/srv/widgets" }, repo] });
+    expect(startingAnswer(q("repo"), folder)).toBe("acme/widgets");
   });
 });
 

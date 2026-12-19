@@ -116,8 +116,11 @@ export function sourceRows(session) {
 export function startingAnswer(question, session) {
   if (question.answer !== undefined && question.answer !== "unknown") return question.answer;
   if (question.id === "repo") {
-    const repo = list(session?.sources).find((s) => s.kind === "repo" && s.included !== false);
-    if (typeof repo?.target === "string" && repo.target.includes("/")) return repo.target;
+    // A repository in a folder on Home's computer is named by its path, which is no answer here.
+    const repo = list(session?.sources).find(
+      (s) => s.kind === "repo" && s.included !== false && /^[^/\\\s]+\/[^/\\\s]+$/.test(s.target),
+    );
+    if (repo !== undefined) return repo.target;
   }
   if (question.id === "checks" && question.answer === undefined) {
     const found = list(session?.agreement?.checks)[0];
@@ -903,9 +906,7 @@ export async function renderCreate(root, ctx) {
           button("Back", () =>
             open === 0 ? show("context") : questions(session, open - 1, true, true),
           ),
-          input !== null && q.default !== undefined
-            ? button(CREATE_COPY.unknown, () => send({ unknown: true }))
-            : null,
+          input !== null ? button(CREATE_COPY.unknown, () => send({ unknown: true })) : null,
           button("Save and go on", save, true),
         ]),
         footer([twin(`crewhaus create answer ${state.crs} ${q.id} <answer>`)]),

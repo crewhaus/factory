@@ -43,9 +43,11 @@ import {
 import {
   REFLECTION_RELEASED,
   type SessionViewer,
+  argvOf,
   catalogView,
   generateHarness,
   harnessFolderFor,
+  normalAnswer,
   plannedGeneration,
   plannedName,
   reflectionView,
@@ -521,6 +523,10 @@ function showLines(cx: Context): CreateOutput {
     lines.push(`  ${view.agreement.footer}`);
   }
   if (view.missing.length > 0) lines.push("", `Still needed: ${view.missing.join(", ")}`);
+  if (view.problem !== null) {
+    const { question, message } = view.problem;
+    lines.push("", `Change this first: ${question !== null ? `${question}: ` : ""}${message}`);
+  }
   if (view.approval !== null) {
     lines.push("", `Some settings wait for an owner: crewhaus approvals grant ${view.approval}`);
   }
@@ -666,16 +672,12 @@ function answer(cx: Context): Promise<CreateOutput> {
   if (question === undefined || unknown === words.length > 0) {
     throw new CreateCmdError("name the question and your answer, or --unknown");
   }
-  const { questions } = sessionView(cx.root, crs, cx.viewer, { model: null });
-  const asked = questions.find((q) => q.id === question);
-  const text = words.join(" ");
-  const picks = asked?.kind === "confirm" || asked?.choices?.some((c) => c.id === text) === true;
   return act(cx, "creation.answer", crs, { question }, () => {
     const { rev } = answerQuestion(
       cx.root,
       crs,
       question,
-      unknown ? { unknown: true } : picks ? { choice: text } : { text },
+      unknown ? { unknown: true } : { answer: words.join(" ") },
     );
     const { missing } = sessionView(cx.root, crs, cx.viewer, { model: null });
     return {
@@ -696,7 +698,11 @@ function agree(cx: Context): Promise<CreateOutput> {
   if (preset !== undefined && !(AGREEMENT_PRESETS as readonly string[]).includes(preset)) {
     throw new CreateCmdError(`--preset is ${AGREEMENT_PRESETS.join(", ")}`);
   }
-  const checks = cx.args.values.get("check")?.map((line) => line.trim().split(/\s+/));
+  const checks = cx.args.values.get("check")?.flatMap((line) => {
+    const check = normalAnswer("checks", line);
+    if ("problem" in check) throw new CreateCmdError(`--check: ${check.problem}`);
+    return check.value === "" ? [] : [argvOf(check.value)];
+  });
   const draft: AgreementDraft = {
     ...(preset !== undefined ? { preset: preset as AgreementDraft["preset"] } : {}),
     ...(checks !== undefined ? { checks } : {}),
@@ -720,12 +726,12 @@ async function generate(cx: Context): Promise<CreateOutput> {
   const crs = sessionArg(cx);
   const { head } = readSession(cx.root, crs);
   const asked = cx.args.values.get("dir")?.[0];
-  const plan = plannedGeneration(cx.root, head, cx.viewer.owner);
+  const planned = plannedGeneration(cx.root, head, cx.viewer.owner);
   const dir =
     asked !== undefined
       ? resolve(cx.cwd, asked)
-      : plan !== undefined
-        ? harnessFolderFor(cx.cwd, plannedName(plan))
+      : "plan" in planned
+        ? harnessFolderFor(cx.cwd, plannedName(planned.plan))
         : undefined;
   return act(cx, "creation.generate", crs, {}, async (receipt) => {
     const made = await generateHarness(cx.root, crs, {
@@ -750,7 +756,9 @@ async function generate(cx: Context): Promise<CreateOutput> {
             ? ["create generate: that folder already holds a harness; pick another with --dir"]
             : [
                 "create generate: these answers do not make a valid harness yet",
-                ...made.issues.map((i) => `  ${i.path.join(".") || "spec"}: ${i.message}`),
+                ...made.issues.map(
+                  (i) => `  ${i.path.length > 0 ? `${i.path.join(".")}: ` : ""}${i.message}`,
+                ),
               ],
       };
     }

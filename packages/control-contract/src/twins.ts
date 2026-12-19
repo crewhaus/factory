@@ -18,7 +18,6 @@ import {
   AGREEMENT_PRESETS,
   CONNECTION_BINDING_RE,
   CONNECTION_SCOPES,
-  CREATION_CHOICE_RE,
   CREATION_OUTCOMES,
   CREATION_QUESTION_RE,
   ISO_WEEK_RE,
@@ -188,9 +187,9 @@ export const CLI_VERBS = deepFreeze({
  * `{repoSlug}` a hosted repository as `owner/name` and `{week}` a weekly report's ISO week.
  *
  * `{crs}` is a creation session's id and `{csrc}` one source in its tray. `{outcome}` is what
- * the person wants help with, `{question}` one of its questions, `{answer}` a choice that
- * question offers (a typed answer has no twin: it is the person's own words) and `{preset}`
- * how much the harness does on its own. `{draft}` is a kept spec draft's id.
+ * the person wants help with, `{question}` one of its questions and `{answer}` the person's
+ * answer to it: one line of their own words, never starting like a flag. `{preset}` is how
+ * much the harness does on its own. `{draft}` is a kept spec draft's id.
  *
  * `{revocationTarget}` is what a revocation names: a grant's, an invite's or a token's id, or a
  * member's or service's `prn_` id.
@@ -271,7 +270,8 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{csrc}": /^csrc_[0-9a-hjkmnp-tv-z]{26}$/,
   "{outcome}": new RegExp(`^(?:${CREATION_OUTCOMES.join("|")})$`),
   "{question}": CREATION_QUESTION_RE,
-  "{answer}": CREATION_CHOICE_RE,
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing control characters is the point
+  "{answer}": /^[^\x00-\x1f\x7f-][^\x00-\x1f\x7f]{0,1999}$/,
   "{preset}": new RegExp(`^(?:${AGREEMENT_PRESETS.join("|")})$`),
   "{draft}": SPEC_DRAFT_ID_RE,
   "{lane}": LANE_ID_RE,

@@ -14,6 +14,7 @@ import {
   readSession,
   transition,
   underLease,
+  writeDraft,
 } from "./session/store";
 import {
   REFLECTION_NOT_RELEASED,
@@ -21,6 +22,8 @@ import {
   type SessionViewer,
   costLabel,
   maySeeSession,
+  plannedGeneration,
+  plannedName,
   reflectionView,
   resourceId,
   resourceView,
@@ -115,6 +118,41 @@ describe("what a session shows", () => {
       mine: true,
       harness: null,
     });
+  });
+
+  test("a saved answer that makes no harness is named with its question, and nothing else is hidden", () => {
+    const root = home();
+    const { crs } = opened(root);
+    answerQuestion(root, crs, "name", { text: "notes" });
+    answerQuestion(root, crs, "purpose", { text: "Take notes." });
+    const read = () => sessionView(root, crs, viewer(), { model: null });
+    expect(read()).toMatchObject({ problem: null, agreement: { pending: expect.any(Array) } });
+    writeDraft(root, crs, "answers", { name: "notes", purpose: "Take notes.", budget: "lots" });
+    expect(read()).toMatchObject({
+      problem: { question: "budget", message: "Give an amount in dollars, like 20." },
+      agreement: null,
+    });
+    // It can be put right: the answer that repairs it is saved.
+    answerQuestion(root, crs, "budget", { text: "$20" });
+    expect(read().problem).toBeNull();
+  });
+
+  test("a session that has picked nothing to make has no problem to show", () => {
+    const root = home();
+    const { crs } = opened(root, { outcome: null });
+    expect(sessionView(root, crs, viewer(), { model: null })).toMatchObject({
+      problem: null,
+      missing: [],
+    });
+  });
+
+  test("a planned harness is called by the whole name its spec carries", () => {
+    const root = home();
+    const { crs } = opened(root);
+    answerQuestion(root, crs, "name", { text: "My Harness" });
+    const planned = plannedGeneration(root, readSession(root, crs).head, true);
+    if (!("plan" in planned)) throw new Error(planned.problem.message);
+    expect(plannedName(planned.plan)).toBe("My Harness");
   });
 
   test("a step whose command stopped reads as unknown, and reading changes nothing", () => {

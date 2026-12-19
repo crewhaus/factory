@@ -5,6 +5,7 @@
  * compiler: the workspace jobs reach this entry only.
  */
 export * from "./connections";
+export * from "./drafts";
 export { htmlText, scanHtml } from "./html-text";
 export * from "./init";
 export * from "./jobs";

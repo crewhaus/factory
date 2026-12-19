@@ -21,7 +21,9 @@ import { ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import { readAgreementApprovals } from "@crewhaus/control-records";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
+import { OUTCOMES } from "@crewhaus/creation-engine";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { AGENT_TOOL_ENV, runApprovalsCommand } from "./approvals-cmd";
 import { runCreateCommand } from "./create-cmd";
@@ -108,6 +110,60 @@ describe("crewhaus create", () => {
     const shown = (await w.create(["show", crs])).lines.join("\n");
     expect(shown).toContain("generated");
     expect(shown).toContain(dir);
+  }, 60_000);
+
+  test("every question of every outcome keeps a person's words in the form the spec takes", async () => {
+    const w = world();
+    for (const { id, questionnaire } of OUTCOMES) {
+      const crs = crsOf((await w.create(["start", "--outcome", id])).lines);
+      for (const q of questionnaire) {
+        const said = CREATION_WORDS[q.id];
+        if (said === undefined) throw new Error(`no words for ${q.id}`);
+        const out = await w.create(["answer", crs, q.id, ...said.words]);
+        expect([id, q.id, out.exitCode, out.lines[0]]).toEqual([id, q.id, 0, "Saved."]);
+      }
+      const { session } = JSON.parse((await w.create(["show", crs, "--json"])).lines.join("\n"));
+      for (const q of session.questions as { id: string; answer?: string }[]) {
+        expect([id, q.id, q.answer]).toEqual([id, q.id, CREATION_WORDS[q.id]?.kept]);
+      }
+    }
+  }, 60_000);
+
+  test("an answer that cannot be used exits as invalid and says what would do", async () => {
+    const w = world();
+    const crs = await ready(w);
+    const refused = await w.create(["answer", crs, "budget", "lots"]);
+    expect(refused.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    expect(refused.lines.join("\n")).toContain("Give an amount in dollars, like 20.");
+    const check = await w.create(["agree", crs, "--check", "npm test && x"]);
+    expect(check.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    expect(check.lines.join("\n")).toContain("Give one plain command, like npm test.");
+    const shown = (await w.create(["show", crs])).lines.join("\n");
+    expect(shown).not.toContain("lots");
+  }, 60_000);
+
+  test("generating with a question unanswered exits as invalid and prints the question", async () => {
+    const w = world();
+    const crs = crsOf((await w.create(["start", "--outcome", "maintain-project"])).lines);
+    await w.create(["agree", crs, "--preset", "prepare"]);
+    const refused = await w.create(["generate", crs]);
+    expect(refused.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    const said = refused.lines.join("\n");
+    expect(said).toContain("Some questions still need an answer:");
+    for (const q of OUTCOMES.find((o) => o.id === "maintain-project")?.questionnaire ?? []) {
+      expect([q.id, said.includes(q.text)]).toEqual([q.id, q.default === undefined]);
+    }
+    expect(readdirSync(w.work)).toEqual([]);
+  }, 60_000);
+
+  test("a harness goes in a folder named for it, in lower case with dashes", async () => {
+    const w = world();
+    const crs = await ready(w);
+    await w.create(["answer", crs, "name", "My", "Harness"]);
+    expect((await w.create(["generate", crs])).exitCode).toBe(0);
+    expect(readFileSync(join(w.work, "my-harness", "crewhaus.yaml"), "utf8")).toContain(
+      "name: My Harness",
+    );
   }, 60_000);
 
   test("someone who is not Home's owner gets the safer settings, and only the owner approves the rest", async () => {

@@ -21,6 +21,7 @@ import {
 import { buildPath } from "@crewhaus/control-contract/http";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { commandsLedgerOf } from "@crewhaus/control-service";
+import { OUTCOMES } from "@crewhaus/creation-engine";
 import {
   HOME_JOB_ENV,
   HOME_JOB_OWNER_ENV,
@@ -28,6 +29,7 @@ import {
   runsResumeArgv,
 } from "@crewhaus/harness-supervisor/job-kinds";
 import { type V1Home, v1Home } from "../../../packages/hangar-server/src/__test__/v1-home";
+import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { runApiCommand } from "./api-cmd";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
@@ -623,6 +625,32 @@ describe("against a test Home", () => {
     expect(out?.exitCode).toBe(51);
     expect(out?.lines.join("\n").length).toBeGreaterThan(0);
   });
+
+  test("an answer to every question of every outcome is kept as the same words are locally", async () => {
+    const maintainer = await home.member("Mia", "maintainer");
+    const local = await signedIn(origin, maintainer.secret);
+    const create = async (argv: readonly string[]) => {
+      const out = await runRemoteTwin(["create", ...argv, "--server", origin, "--json"], local);
+      const said = out?.lines.join("\n") ?? "";
+      expect([argv, out?.exitCode, said]).toEqual([argv, 0, said]);
+      return JSON.parse(said);
+    };
+    for (const { id, questionnaire } of OUTCOMES) {
+      const crs = String((await create(["start", "--outcome", id])).session);
+      for (const q of questionnaire) {
+        await create(["answer", crs, q.id, ...(CREATION_WORDS[q.id]?.words ?? [])]);
+      }
+      const { session } = await create(["show", crs]);
+      for (const q of session.questions as { id: string; answer?: string }[]) {
+        expect([id, q.id, q.answer]).toEqual([id, q.id, CREATION_WORDS[q.id]?.kept]);
+      }
+      const [first] = questionnaire;
+      if (first === undefined) continue;
+      await create(["answer", crs, first.id, "--unknown"]);
+      const again = (await create(["show", crs])).session.questions[0];
+      expect([again.id, again.answer]).toEqual([first.id, "unknown"]);
+    }
+  }, 60_000);
 
   test("a remote cancel of a run Home holds a job for: Home stops it and the receipt succeeds", async () => {
     const h = await home.harness("remote-cancel");

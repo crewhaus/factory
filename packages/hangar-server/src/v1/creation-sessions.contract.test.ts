@@ -475,6 +475,40 @@ describe("making the harness", () => {
 });
 
 describe("leaving it, and coming back", () => {
+  test("an answer that cannot be used is a 400 with what would do, and one is given at a time", async () => {
+    const crs = await started();
+    const before = await sessionOf(crs);
+    const answer = (question: string, body: unknown) =>
+      post(`/${crs}/questions/${question}/answer`, { body });
+    for (const body of [{ text: "lots" }, { answer: "lots" }]) {
+      const got = await answer("budget", body);
+      expect([got.status, errorOf(got.body)["code"], errorOf(got.body)["message"]]).toEqual([
+        400,
+        "invalid",
+        "Give an amount in dollars, like 20.",
+      ]);
+    }
+    for (const body of [{}, { answer: "20", text: "20" }, { text: "20", unknown: true }]) {
+      const got = await answer("budget", body);
+      expect([body, got.status]).toEqual([body, 400]);
+    }
+    const long = await answer("purpose", { answer: "x".repeat(2_001) });
+    expect(long.status).toBe(400);
+    expect(await sessionOf(crs)).toMatchObject({ answersRev: before["answersRev"], problem: null });
+    expect((await answer("budget", { answer: "$20" })).status).toBe(200);
+    expect((await sessionOf(crs))["questions"]).toContainEqual(
+      expect.objectContaining({ id: "budget", answer: "20" }),
+    );
+  });
+
+  test("a setup with a question unanswered is not generated", async () => {
+    const crs = await started();
+    const got = await post(`/${crs}/generate`);
+    expect(got.status).toBe(400);
+    expect(errorOf(got.body)["message"]).toStartWith("Some questions still need an answer: ");
+    expect(await sessionOf(crs)).toMatchObject({ state: "open", harness: null });
+  });
+
   test("a closed setup says so, takes no more answers and cleans up only what was confirmed", async () => {
     const crs = await started();
     await answered(crs, { name: "unused" });

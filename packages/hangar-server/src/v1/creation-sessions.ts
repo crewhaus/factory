@@ -528,12 +528,13 @@ const editIntentHandler: V1Handler = async (ctx) => {
 const answer: V1Handler = async (ctx) => {
   const { crs } = sessionOf(ctx);
   const body = ctx.body as CreationAnswerRequest;
-  if ([body.choice, body.text, body.unknown].filter((v) => v !== undefined).length !== 1) {
+  const given = [body.answer, body.choice, body.text, body.unknown];
+  if (given.filter((v) => v !== undefined).length !== 1) {
     throw new V1Error({
       status: 400,
       code: "invalid",
       reason: "invalid_field",
-      message: "Give a choice, a text, or say you do not know.",
+      message: "Give one of answer, choice, text or unknown.",
     });
   }
   return act(ctx, crs, () => ({
@@ -557,10 +558,10 @@ function folderFor(ctx: V1Context, head: SessionHead, owner: boolean): string | 
   const asked = (ctx.body as CreationGenerateRequest).dir;
   if (asked !== undefined) return asked;
   const parent = ctx.deps.creationPlaces?.harnessParent;
-  const plan = plannedGeneration(rootOf(ctx), head, owner);
-  return parent === undefined || plan === undefined
+  const planned = plannedGeneration(rootOf(ctx), head, owner);
+  return parent === undefined || !("plan" in planned)
     ? undefined
-    : harnessFolderFor(parent, plannedName(plan));
+    : harnessFolderFor(parent, plannedName(planned.plan));
 }
 
 const generate: V1Handler = async (ctx) => {

@@ -19,18 +19,14 @@ import {
 } from "@crewhaus/control-contract";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createSpecFile } from "@crewhaus/spec-patch/commit";
+import { PROJECT_TOOLS } from "../catalog";
 import { generateHarness } from "../generation";
+import { planGeneration } from "../plan";
+import { readAgreement, readIntent } from "./drafts";
 import { recordInitSession } from "./init";
 import { runCreationJob } from "./jobs";
 import { cleanup, cleanupPlan, pathReconcilers, registryReconciler, resume } from "./resume";
-import {
-  addToTray,
-  answerQuestion,
-  editAgreement,
-  editIntent,
-  readAgreement,
-  uploadToTray,
-} from "./steps";
+import { addToTray, answerQuestion, editAgreement, editIntent, uploadToTray } from "./steps";
 import {
   SessionError,
   type SessionFs,
@@ -180,6 +176,113 @@ describe("the session's records", () => {
       cadence: "weekly",
       budget: "unknown",
     });
+  });
+});
+
+describe("an edit that cannot be used", () => {
+  const started = (name: string) => {
+    const root = home(name);
+    const { crs } = openSession({
+      root,
+      outcome: "maintain-project",
+      createdBy: null,
+      from: "cli",
+    });
+    answerQuestion(root, crs, "name", { text: "steward" });
+    answerQuestion(root, crs, "repo", { text: "acme/widgets" });
+    editAgreement(root, crs, { rows: { budget: 35 } });
+    editIntent(root, crs, { outcomes: ["Fewer bugs"] });
+    const kept = () =>
+      readdirSync(join(root, crs, "drafts"))
+        .filter((file) => file.endsWith(".json"))
+        .sort()
+        .map((file) => [file, readFileSync(join(root, crs, "drafts", file), "utf8")]);
+    return { root, crs, kept };
+  };
+
+  test("an answer is refused with what would do, and every draft keeps its bytes", () => {
+    const { root, crs, kept } = started("refused-answers");
+    const before = kept();
+    expect(before.length).toBe(3);
+    for (const [question, text, said] of [
+      ["name", "My Harness!", "Use letters, digits, spaces, dots, dashes or underscores"],
+      ["repo", "acme", "Give the repository as owner/name"],
+      ["budget", "lots", "Give an amount in dollars, like 20."],
+      ["budget", "", "Give an amount in dollars, like 20."],
+      ["purpose", "x".repeat(501), "Keep it to 500 characters."],
+      ["checks", "npm test && x", "Give one plain command"],
+    ] as const) {
+      for (const given of [{ text }, { answer: text }]) {
+        expect(() => answerQuestion(root, crs, question, given)).toThrow(
+          expect.objectContaining({ code: "invalid", message: expect.stringContaining(said) }),
+        );
+      }
+    }
+    expect(kept()).toEqual(before);
+  });
+
+  test("a row is refused by its name, whatever else the edit sets", () => {
+    const { root, crs, kept } = started("refused-rows");
+    const before = kept();
+    const refused: readonly [Record<string, unknown>, string][] = [
+      [{ budget: "lots" }, "Spending limit: "],
+      [{ budget: -1 }, "Spending limit: "],
+      [{ tools: ["Read"] }, "Tools: There is no tool called Read. Write read."],
+      [{ tools: "read" }, "Tools: "],
+      [{ schedule: [null] }, "When it runs on its own: "],
+      [{ schedule: [{ name: "x", kind: "cron", cron: "soon", instructions: "Go." }] }, "When it"],
+      [{ "local-checks": "somewhere" }, ": Choose this-computer, or leave it unset."],
+      [{ publish: { policy: "always" } }, ": Name where it may publish on its own"],
+      [{ checks: { project: { host: "github" } } }, "Checks before a pull request: "],
+      [{ intent: { purpose: "" } }, "What it is for: "],
+      [{ budget: 20, tools: ["nothing-like-it"] }, "Tools: There is no tool called"],
+    ];
+    for (const [rows, said] of refused) {
+      let thrown: unknown;
+      try {
+        editAgreement(root, crs, { rows });
+      } catch (err) {
+        thrown = err;
+      }
+      expect([rows, thrown]).toEqual([rows, expect.objectContaining({ code: "invalid" })]);
+      const { message } = thrown as Error;
+      expect([rows, message.includes(said), message]).toEqual([rows, true, message]);
+      expect(message).not.toMatch(/YAML|validation/);
+    }
+    expect(() => editAgreement(root, crs, { checks: [["bash", "-c", "x"]] })).toThrow(
+      "Give one plain command",
+    );
+    expect(kept()).toEqual(before);
+  });
+
+  test("what it is for is refused when one line is both wanted and left alone", () => {
+    const { root, crs, kept } = started("refused-intent");
+    const before = kept();
+    expect(() => editIntent(root, crs, { excludes: ["fewer bugs"] })).toThrow("Keep it in one");
+    expect(() => editIntent(root, crs, { purpose: "x".repeat(501) })).toThrow("500");
+    expect(kept()).toEqual(before);
+    expect(readIntent(root, crs)).toMatchObject({ rev: 1 });
+  });
+
+  test("a good one is kept in the form the spec takes, and a row can be unset again", () => {
+    const { root, crs } = started("kept-edits");
+    expect(answerQuestion(root, crs, "budget", { answer: "$50" }).value["budget"]).toBe("50");
+    editAgreement(root, crs, { rows: { tools: [...PROJECT_TOOLS, "webFetch"] } });
+    expect(planGeneration(root, crs, { owner: true }).yaml).toContain("usd: 35");
+    editAgreement(root, crs, { rows: { budget: null } });
+    expect(planGeneration(root, crs, { owner: true }).yaml).not.toContain("usd:");
+    const answered = home("kept-budget");
+    const { crs: other } = open(answered);
+    answerQuestion(answered, other, "budget", { text: "$50" });
+    expect(planGeneration(answered, other, { owner: true }).yaml).toContain("usd: 50");
+  });
+
+  test("while the saved drafts make no harness, an edit is kept so they can be repaired", () => {
+    const { root, crs } = started("repair");
+    writeDraft(root, crs, "agreement", { rows: { budget: "lots", tools: ["Read"] } });
+    editAgreement(root, crs, { rows: { budget: 20 } });
+    editAgreement(root, crs, { rows: { tools: ["read"] } });
+    expect(planGeneration(root, crs, { owner: true }).yaml).toContain("usd: 20");
   });
 });
 
@@ -443,6 +546,7 @@ describe("cleanup", () => {
     const root = home("cleanup");
     const head = open(root);
     answerQuestion(root, head.crs, "name", { text: "helper" });
+    answerQuestion(root, head.crs, "purpose", { text: "Answer questions." });
     const registry = openHangarRegistry({
       root: join(root, "..", "registry"),
       watchmeRoot: join(root, "..", "watchme"),
@@ -579,3 +683,52 @@ describe("what crewhaus init records", () => {
 
 const _states: readonly CreationStepState[] = CREATION_STEP_STATES;
 void _states;
+
+test("the sessions entry reaches no agent loop, model, compiler, memory, skill or interview", () => {
+  const packages = join(import.meta.dir, "..", "..", "..");
+  const entryOf = (spec: string): string | undefined => {
+    const [, name = "", ...rest] = spec.split("/");
+    const file = join(packages, name, "package.json");
+    if (!existsSync(file)) return undefined;
+    const { exports, main } = JSON.parse(readFileSync(file, "utf8"));
+    const key = rest.length === 0 ? "." : `./${rest.join("/")}`;
+    const found = exports?.[key] ?? (key === "." ? main : undefined);
+    if (found === undefined) return undefined;
+    return join(packages, name, typeof found === "string" ? found : found.default);
+  };
+  const seen = new Set<string>();
+  const reached = new Set<string>();
+  const walk = (from: string): void => {
+    const path = [from, `${from}.ts`, join(from, "index.ts")].find(
+      (p) => p.endsWith(".ts") && existsSync(p),
+    );
+    if (path === undefined || seen.has(path)) return;
+    seen.add(path);
+    const source = readFileSync(path, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    // Static imports only; a type import loads nothing.
+    for (const [, spec = ""] of source.matchAll(
+      /^(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?"([^"]+)"/gm,
+    )) {
+      if (spec.startsWith(".")) walk(join(path, "..", spec));
+      else if (spec.startsWith("@crewhaus/")) {
+        reached.add(spec.split("/").slice(0, 2).join("/"));
+        const entry = entryOf(spec);
+        if (entry !== undefined) walk(entry);
+      }
+    }
+  };
+  walk(join(import.meta.dir, "index.ts"));
+  // It got as far as the plan and what the plan needs, so an empty walk cannot pass.
+  expect([...seen].some((p) => p.endsWith("creation-engine/src/plan.ts"))).toBe(true);
+  expect(reached.has("@crewhaus/spec-patch")).toBe(true);
+  for (const heavy of [
+    "@crewhaus/runtime-core",
+    "@crewhaus/memory-service",
+    "@crewhaus/skills-registry",
+    "@crewhaus/model-service",
+    "@crewhaus/compiler",
+  ]) {
+    expect([heavy, reached.has(heavy)]).toEqual([heavy, false]);
+  }
+  expect([...seen].filter((p) => p.endsWith("creation-engine/src/interview.ts"))).toEqual([]);
+});

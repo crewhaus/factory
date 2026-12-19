@@ -5,9 +5,9 @@
  * session takes no more changes.
  */
 import type { CreationOutcome, CreationStep } from "@crewhaus/control-contract";
-import type { Preset } from "@crewhaus/permission-engine/authority";
-import { type Answers, type IntentDraft, outcomeOf } from "../catalog";
+import { type Answers, type IntentDraft, UNKNOWN, outcomeOf, readAnswer } from "../catalog";
 import type { Claim } from "../claims";
+import { checkEdit, intentProblem } from "../plan";
 import {
   type Classify,
   type CompletePort,
@@ -17,6 +17,13 @@ import {
   questionnaireResult,
   reflect,
 } from "../reflect";
+import {
+  type AgreementDraft,
+  EDITABLE_ROWS,
+  readAgreement,
+  readAnswers,
+  readIntent,
+} from "./drafts";
 import { type SourceAdd, addSource, excludeSource } from "./sources";
 import {
   SessionError,
@@ -24,7 +31,6 @@ import {
   type SourceRow,
   addUpload,
   moveSession,
-  readDraft,
   readExcerpts,
   readReflections,
   readSession,
@@ -102,67 +108,34 @@ export function cancelSession(root: string, crs: string, opts: StepMove = {}): S
   );
 }
 
-/** The answers so far. */
-export function readAnswers(
-  root: string,
-  crs: string,
-): { readonly rev: number; readonly value: Answers } {
-  return readDraft<Answers>(root, crs, "answers", {});
-}
+const QUESTION_ID_RE = /^[a-z][a-z0-9-]{0,31}$/;
 
-/** What a person agreed to, as the agreement draft holds it. */
-export type AgreementDraft = {
-  readonly preset?: Preset;
-  /** The recommended project agreement: whether checks may run on this computer. */
-  readonly checksOnThisComputer?: boolean;
-  /** Checks the person confirmed, each an argv list. */
-  readonly checks?: readonly (readonly string[])[];
-  /** Rows a person set, by row id: each in the form the agreement view shows it in. */
-  readonly rows?: Readonly<Partial<Record<EditableRow, unknown>>>;
+/** An answer as a head sends it. A choice, a text or `unknown`; or `answer`, the person's own words. */
+export type GivenAnswer = {
+  readonly choice?: string;
+  readonly text?: string;
+  readonly unknown?: boolean;
+  /** Read by the question's kind: a choice's id, yes or no, or the text itself. */
+  readonly answer?: string;
 };
 
 /**
- * The agreement rows a person sets one by one. The preset has its own field, merging and
- * deploying always ask, and a setting shown as written is changed in the spec itself.
- */
-export const EDITABLE_ROWS = [
-  "publish",
-  "checks",
-  "local-checks",
-  "budget",
-  "schedule",
-  "tools",
-  "intent",
-] as const;
-export type EditableRow = (typeof EDITABLE_ROWS)[number];
-
-export function readAgreement(
-  root: string,
-  crs: string,
-): { readonly rev: number; readonly value: AgreementDraft } {
-  return readDraft<AgreementDraft>(root, crs, "agreement", {});
-}
-
-/** The longest answer a person may give. */
-export const MAX_ANSWER_CHARS = 2_000;
-
-const QUESTION_ID_RE = /^[a-z][a-z0-9-]{0,31}$/;
-
-/**
  * Answer one question: a choice, a text, or `"unknown"` (the question's default is used).
- * A choice must be one the question offers.
+ * A choice must be one the question offers, and a text is kept in the form the spec takes.
+ * Refused, with nothing saved, when the answer cannot be used.
  */
 export function answerQuestion(
   root: string,
   crs: string,
   question: string,
-  answer: { readonly choice?: string; readonly text?: string; readonly unknown?: boolean },
+  answer: GivenAnswer,
   opts: { readonly expectedRev?: number } = {},
 ): { readonly rev: number; readonly value: Answers } {
   return underLease(root, crs, { what: "saving an answer" }, () => {
     const value = checkedAnswer(readSession(root, crs).head, question, answer);
-    const current = readAnswers(root, crs);
-    return writeDraft(root, crs, "answers", { ...current.value, [question]: value }, opts);
+    const answers = { ...readAnswers(root, crs).value, [question]: value };
+    checkEdit(root, crs, { answers });
+    return writeDraft(root, crs, "answers", answers, opts);
   });
 }
 
@@ -177,35 +150,26 @@ export function saveAnswers(
   );
 }
 
-function checkedAnswer(
-  head: SessionHead,
-  question: string,
-  answer: { readonly choice?: string; readonly text?: string; readonly unknown?: boolean },
-): string {
+function checkedAnswer(head: SessionHead, question: string, answer: GivenAnswer): string {
   if (head.outcome === null)
     throw new SessionError("invalid", "Pick what you want help with first.");
   if (!QUESTION_ID_RE.test(question)) throw new SessionError("invalid", "That is not a question.");
   const q = outcomeOf(head.outcome).questionnaire.find((x) => x.id === question);
   if (q === undefined) throw new SessionError("not_found", "This session does not ask that.");
-  if (answer.unknown === true) return "unknown";
-  if (answer.choice !== undefined) {
-    if (q.kind === "confirm") {
-      if (answer.choice !== "yes" && answer.choice !== "no") {
-        throw new SessionError("invalid", "Answer yes or no.");
-      }
-    } else if (!(q.choices ?? []).some((c) => c.id === answer.choice)) {
-      throw new SessionError("invalid", "That is not one of the choices.");
-    }
-    return answer.choice;
+  if (answer.unknown === true) return UNKNOWN;
+  if (answer.choice !== undefined && q.kind === "text") {
+    throw new SessionError("invalid", "That is not one of the choices.");
   }
-  if (typeof answer.text !== "string") {
+  if (answer.text !== undefined && q.kind !== "text") {
+    throw new SessionError("invalid", "Pick one of the choices.");
+  }
+  const words = answer.answer ?? answer.choice ?? answer.text;
+  if (typeof words !== "string") {
     throw new SessionError("invalid", "Give a choice, a text, or say you do not know.");
   }
-  if (q.kind !== "text") throw new SessionError("invalid", "Pick one of the choices.");
-  if (answer.text.length > MAX_ANSWER_CHARS) {
-    throw new SessionError("invalid", `An answer may be at most ${MAX_ANSWER_CHARS} characters.`);
-  }
-  return answer.text;
+  const read = readAnswer(q, words);
+  if ("problem" in read) throw new SessionError("invalid", read.problem);
+  return read.value;
 }
 
 /** Set what a person agreed to. Merging and deploying are never among the rows. */
@@ -230,6 +194,7 @@ export function editAgreement(
       ...draft,
       ...(Object.keys(rows).length > 0 ? { rows } : {}),
     };
+    checkEdit(root, crs, { agreement: merged });
     const wrote = writeDraft(
       root,
       crs,
@@ -242,35 +207,6 @@ export function editAgreement(
   });
 }
 
-export type { IntentDraft };
-
-const INTENT_LINES = ["serves", "outcomes", "excludes"] as const;
-
-/** Why an intent edit cannot be kept, or `undefined`: the spec's own limits on each line. */
-function intentProblem(intent: IntentDraft): string | undefined {
-  if (
-    intent.purpose !== undefined &&
-    (intent.purpose.trim() === "" || intent.purpose.length > 500)
-  ) {
-    return "The purpose is one to 500 characters.";
-  }
-  for (const field of INTENT_LINES) {
-    const lines = intent[field] ?? [];
-    if (lines.length > 8) return "Give at most 8 lines for each part.";
-    if (lines.some((l) => l.trim() === "" || l.length > 200)) {
-      return "Each line is one to 200 characters.";
-    }
-  }
-  return undefined;
-}
-
-export function readIntent(
-  root: string,
-  crs: string,
-): { readonly rev: number; readonly value: IntentDraft } {
-  return readDraft<IntentDraft>(root, crs, "intent", {});
-}
-
 /** Change what the harness is for. A field left out keeps what it was. */
 export function editIntent(
   root: string,
@@ -280,9 +216,11 @@ export function editIntent(
 ): { readonly rev: number; readonly value: IntentDraft } {
   const problem = intentProblem(edits);
   if (problem !== undefined) throw new SessionError("invalid", problem);
-  return underLease(root, crs, { what: "saving what it is for" }, () =>
-    writeDraft(root, crs, "intent", { ...readIntent(root, crs).value, ...edits }, opts),
-  );
+  return underLease(root, crs, { what: "saving what it is for" }, () => {
+    const intent = { ...readIntent(root, crs).value, ...edits };
+    checkEdit(root, crs, { intent });
+    return writeDraft(root, crs, "intent", intent, opts);
+  });
 }
 
 /** The person's words, the stored excerpts and the sources they left out. */

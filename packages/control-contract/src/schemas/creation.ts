@@ -450,6 +450,10 @@ export const creationSessionView = z
     answersRev: count,
     questions: z.array(questionView),
     missing: z.array(z.string()),
+    problem: z
+      .object({ question: z.string().nullable(), message: z.string() })
+      .passthrough()
+      .nullable(),
     claims: z.array(
       z
         .object({
@@ -509,6 +513,7 @@ export const creationIntentRequest = z.object({ expectedRev: count, edits: inten
 
 export const creationAnswerRequest = z
   .object({
+    answer: z.string().max(2_000).optional(),
     choice: z.string().regex(CREATION_CHOICE_RE).optional(),
     text: z.string().max(2_000).optional(),
     unknown: z.literal(true).optional(),

@@ -2,13 +2,19 @@ import { describe, expect, test } from "bun:test";
 import { findSunset } from "@crewhaus/cost-tracker/feed";
 import { parseSpec } from "@crewhaus/spec";
 import {
+  AnswerError,
   type Answers,
+  BUDGET_PROBLEM,
+  CHECK_PROBLEM,
   OUTCOMES,
   type OutcomeId,
   RESEARCH_TOOLS,
   answersToEdits,
   catalog,
+  missingAnswers,
+  normalAnswer,
   questionnaire,
+  readAnswer,
   shapeFor,
   specFromAnswers,
 } from "./catalog";
@@ -90,7 +96,7 @@ describe("the shape rule", () => {
     const scheduled = specOf(specFromAnswers("research-topic", ANSWERS["research-topic"]).yaml);
     expect(scheduled["target"]).toBe("managed");
     expect(agentOf(scheduled)["tools"]).toEqual([...RESEARCH_TOOLS]);
-    expect(RESEARCH_TOOLS).toEqual(["WebSearch", "WebFetch", "Read", "Write"]);
+    expect(RESEARCH_TOOLS).toEqual(["webSearch", "webFetch", "read", "write"]);
     const tenants = scheduled["tenants"] as Doc[];
     expect(tenants.map((t) => t["id"])).toEqual(["default"]);
 
@@ -152,14 +158,47 @@ describe("the questionnaire and its edits", () => {
     ]);
   });
 
-  test("a repository that is not owner/name and a budget that is not positive are left out", () => {
-    const edits = answersToEdits("maintain-project", {
-      ...ANSWERS["maintain-project"],
-      repo: "not a repo",
-      budget: "-3",
-    });
-    expect(edits.some((e) => e.path[0] === "repositories")).toBe(false);
-    expect(edits.some((e) => e.path[0] === "budget")).toBe(false);
+  test("an answer the spec cannot hold names its question, and is never left out", () => {
+    for (const [question, answer] of [
+      ["name", "steward!"],
+      ["purpose", "x".repeat(501)],
+      ["repo", "not a repo"],
+      ["checks", "npm test && x"],
+      ["local-checks", "maybe"],
+      ["budget", "-3"],
+    ] as const) {
+      const answers = { ...ANSWERS["maintain-project"], [question]: answer };
+      let thrown: unknown;
+      try {
+        answersToEdits("maintain-project", answers);
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(AnswerError);
+      expect((thrown as AnswerError).question).toBe(question);
+    }
+  });
+
+  test("an answer is written in the form the spec takes, however it was typed", () => {
+    const spec = specOf(
+      specFromAnswers("maintain-project", {
+        ...ANSWERS["maintain-project"],
+        name: " My Harness ",
+        repo: "https://github.com/acme/widgets.git",
+        budget: "$50",
+      }).yaml,
+    );
+    expect(spec["name"]).toBe("My Harness");
+    expect((spec["budget"] as Doc)["usd"]).toBe(50);
+    expect(((spec["repositories"] as Doc)["project"] as Doc)["repo"]).toBe("acme/widgets");
+  });
+
+  test("only no answer at all is missing: I don't know yet is an answer, and so is what was found", () => {
+    const missing = (answers: Answers, found?: readonly string[]) =>
+      missingAnswers("maintain-project", answers, found).map((q) => q.id);
+    expect(missing({})).toEqual(["purpose", "repo"]);
+    expect(missing({}, ["repo"])).toEqual(["purpose"]);
+    expect(missing({ purpose: "unknown", repo: "unknown" })).toEqual([]);
   });
 
   test("a project without a confirmed check requires the acceptance check only, and still parses", () => {
@@ -169,5 +208,83 @@ describe("the questionnaire and its edits", () => {
     const binding = (spec["repositories"] as Doc)["project"] as Doc;
     expect(binding["checks"]).toBeUndefined();
     expect((binding["pull_requests"] as Doc)["require"]).toEqual(["acceptance"]);
+  });
+});
+
+describe("an answer as a person types it", () => {
+  const NAME = "Use letters, digits, spaces, dots, dashes or underscores, like my-helper.";
+  const REPO = "Give the repository as owner/name, like acme/budget-app.";
+  const LONG = "Keep it to 500 characters.";
+  const EMPTY = "Write a few words, or choose I don't know yet.";
+  const value = (v: string) => ({ value: v });
+  const problem = (p: string) => ({ problem: p });
+
+  test.each([
+    ["budget", "$50", value("50")],
+    ["budget", "50", value("50")],
+    ["budget", " $ 20 ", value("20")],
+    ["budget", "12.50", value("12.5")],
+    ["budget", "lots", problem(BUDGET_PROBLEM)],
+    ["budget", "", problem(BUDGET_PROBLEM)],
+    ["budget", "20 dollars", problem(BUDGET_PROBLEM)],
+    ["budget", "0", problem(BUDGET_PROBLEM)],
+    ["budget", "-3", problem(BUDGET_PROBLEM)],
+    ["budget", "1e3", problem(BUDGET_PROBLEM)],
+    ["budget", "1.234", problem(BUDGET_PROBLEM)],
+    ["repo", "acme/widgets", value("acme/widgets")],
+    ["repo", "github.com/acme/widgets", value("acme/widgets")],
+    ["repo", "http://github.com/acme/widgets/", value("acme/widgets")],
+    ["repo", "https://www.github.com/acme/widgets.git", value("acme/widgets")],
+    ["repo", "https://github.com/acme/widgets/tree/main/src?tab=a#readme", value("acme/widgets")],
+    ["repo", "git@github.com:acme/widgets.git", value("acme/widgets")],
+    ["repo", "acme/site.github.io", value("acme/site.github.io")],
+    ["repo", "acme", problem(REPO)],
+    ["repo", "", problem(REPO)],
+    ["repo", "acme/..", problem(REPO)],
+    ["repo", "https://example.com/acme/widgets", problem(REPO)],
+    ["repo", "https://github.com.example.com/acme/widgets", problem(REPO)],
+    ["repo", "https://github.com/acme", problem(REPO)],
+    ["name", "My Harness", value("My Harness")],
+    ["name", "  team: helper_2.0 ", value("team: helper_2.0")],
+    ["name", "My Harness!", problem(NAME)],
+    ["name", "", problem(NAME)],
+    ["name", "---", problem(NAME)],
+    ["name", "a".repeat(80), value("a".repeat(80))],
+    ["name", "a".repeat(81), problem(NAME)],
+    ["purpose", " Keep it fresh. ", value("Keep it fresh.")],
+    ["purpose", "x".repeat(500), value("x".repeat(500))],
+    ["purpose", "x".repeat(501), problem(LONG)],
+    ["topic", "x".repeat(501), problem(LONG)],
+    ["task", "x".repeat(501), problem(LONG)],
+    ["purpose", "  ", problem(EMPTY)],
+    ["checks", "", value("")],
+    ["checks", "npm test", value("npm test")],
+    ["checks", "./scripts/check.sh --all", value("./scripts/check.sh --all")],
+    ["checks", "npm test && x", problem(CHECK_PROBLEM)],
+    ["checks", "npm test -- 'a b'", problem(CHECK_PROBLEM)],
+    ["checks", "npm test\nrm x", problem(CHECK_PROBLEM)],
+    ["checks", "echo $(id)", problem(CHECK_PROBLEM)],
+    ["checks", "bash -c test", problem(CHECK_PROBLEM)],
+    ["checks", "/usr/bin/make", problem(CHECK_PROBLEM)],
+  ] as const)("%s: %j", (question, text, expected) => {
+    expect(normalAnswer(question, text) as unknown).toEqual(expected);
+  });
+
+  test("the name question shows the rule a name is held to", () => {
+    expect(questionnaire("something-else", {}).find((q) => q.id === "name")?.hint).toBe(NAME);
+  });
+
+  test("words are read by the kind of question they answer", () => {
+    const of = (id: string) => {
+      const q = OUTCOMES.flatMap((o) => o.questionnaire).find((x) => x.id === id);
+      if (q === undefined) throw new Error(id);
+      return q;
+    };
+    expect(readAnswer(of("cadence"), "weekly")).toEqual({ value: "weekly" });
+    expect(readAnswer(of("cadence"), "yearly")).toHaveProperty("problem");
+    expect(readAnswer(of("local-checks"), "yes")).toEqual({ value: "yes" });
+    expect(readAnswer(of("local-checks"), "sure")).toHaveProperty("problem");
+    expect(readAnswer(of("budget"), "$50")).toEqual({ value: "50" });
+    expect(readAnswer(of("budget"), "unknown")).toEqual({ value: "unknown" });
   });
 });

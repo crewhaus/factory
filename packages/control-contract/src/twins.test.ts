@@ -355,7 +355,7 @@ test("the placeholders, pinned, with empty flags", () => {
   for (const grammar of Object.values(TWIN_PLACEHOLDERS)) expect(grammar.flags).toBe("");
 });
 
-test("the creation placeholders take an id, a closed name or a choice, never a typed answer", () => {
+test("the creation placeholders take an id, a closed name or one line of answer, never a flag", () => {
   const grammar = TWIN_PLACEHOLDERS as Readonly<Record<string, RegExp>>;
   const refused = (name: string, values: readonly string[]) =>
     values.filter((value) => (grammar[name] as RegExp).test(value));
@@ -363,7 +363,10 @@ test("the creation placeholders take an id, a closed name or a choice, never a t
   expect(refused("{csrc}", [CREATION.crs, "https://example.com", "/srv/poly"])).toEqual([]);
   expect(refused("{outcome}", ["", "anything", "Chat", "chat x"])).toEqual([]);
   expect(refused("{question}", ["", "--yes", "a b", "../x"])).toEqual([]);
-  expect(refused("{answer}", ["", "--yes", "two words", "x; rm"])).toEqual([]);
+  expect(refused("{answer}", ["", "--yes", "-x", "a\nb", "a\u0000", "x".repeat(2_001)])).toEqual(
+    [],
+  );
+  expect(refused("{answer}", ["weekly", "acme/widgets", "$50", "Keep it fresh."])).toHaveLength(4);
   expect(refused("{preset}", ["", "mature", "autonomous"])).toEqual([]);
   expect(refused("{draft}", ["", "../x", "d_1"])).toEqual([]);
 });

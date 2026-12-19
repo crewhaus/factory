@@ -4,7 +4,8 @@ One way to create a harness. `crewhaus init`, `crewhaus create` and Home all cre
 
 - `@crewhaus/creation-engine` holds init's scaffolds and scripted questionnaire, the eval scaffold, the catalog of
   outcomes and shapes, the questionnaire and the spec edits its answers make, project claims with their provenance,
-  reflection (off in this release), the agreement a person reads before anything is generated, and generation.
+  reflection (off in this release), the agreement a person reads before anything is generated, the plan of what their
+  answers make, and generation.
 - `@crewhaus/creation-engine/session` holds durable creation sessions: their records under Home's root, the step and
   session machines, resume, cleanup, and the workspace jobs that discover sources.
 - `@crewhaus/creation-engine/interview` holds `crewhaus init`'s conversational interview, the one module that runs a

@@ -78,9 +78,12 @@ function at(doc: Doc, path: readonly string[]): unknown {
   return node;
 }
 
+/** The shapes that keep their tool list under `agent`. Every other one keeps it at the top. */
+const AGENT_TOOLS_SHAPES = new Set<unknown>(["channel", "managed", "eval"]);
+
 /** Where a shape keeps its tool list. */
 function toolsPath(doc: Doc): readonly string[] {
-  return doc["target"] === "cli" || isObject(doc["agent"]) ? ["agent", "tools"] : ["tools"];
+  return AGENT_TOOLS_SHAPES.has(doc["target"]) ? ["agent", "tools"] : ["tools"];
 }
 
 const sorted = (v: unknown): unknown =>
@@ -343,6 +346,9 @@ export function agreementToEdits(rows: readonly AgreementRow[]): SpecEdit[] {
       classes[r.id.slice(`${AUTH}classes.`.length)] = r.value;
     } else if (r.id.startsWith(AUTH)) {
       authority[r.id.slice(AUTH.length)] = r.value;
+    } else if (r.id === "budget" && r.value === null) {
+      // A budget is its limit: with none there is no budget block.
+      edits.push({ path: ["budget"] });
     } else {
       const path = r.paths[0];
       if (path === undefined) continue;

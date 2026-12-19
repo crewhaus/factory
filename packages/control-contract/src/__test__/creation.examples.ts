@@ -73,6 +73,7 @@ const SESSION = {
     { id: "purpose", text: "What is it for?", kind: "text", class: "scope", answer: "Widgets." },
   ],
   missing: [],
+  problem: null,
   claims: [{ id: "u1", kind: "user", label: "You told me", text: "Widgets." }],
   agreement: {
     rev: 1,
