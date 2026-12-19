@@ -137,6 +137,8 @@ export type GenerateAnswer =
   | {
       readonly ok: false;
       readonly code: "edit_rejected" | "invalid" | "exists";
+      /** Set when it is the folder that cannot be used, so a form can say so beside it. */
+      readonly field?: "dir";
       readonly issues: readonly GenerateIssue[];
     };
 
@@ -157,18 +159,22 @@ function realTarget(path: string): string {
 /** A full path, as a person gives one. */
 function requirePath(given: string): void {
   if (!isAbsolute(given) || given.includes("\u0000")) {
-    throw new SessionError("invalid", "Give the harness folder's full path.");
+    throw new SessionError("invalid", "Give the harness folder's full path.", "dir");
   }
 }
 
 /** `dir`, a real path, refused where no harness goes: a root, the home folder, Home's records. */
 function requireOwnFolder(root: string, dir: string): string {
   if (dirname(dir) === dir || dir === realTarget(homedir())) {
-    throw new SessionError("invalid", "Pick a folder of its own for the harness.");
+    throw new SessionError("invalid", "Pick a folder of its own for the harness.", "dir");
   }
   const home = realTarget(dirname(root));
   if (isUnder(home, dir) || isUnder(dir, home)) {
-    throw new SessionError("invalid", "That folder holds Home's own records. Pick another one.");
+    throw new SessionError(
+      "invalid",
+      "That folder holds Home's own records. Pick another one.",
+      "dir",
+    );
   }
   return dir;
 }
@@ -229,7 +235,8 @@ function targetDir(root: string, crs: string, opts: GenerateOptions): string {
   const given = opts.dir;
   const before = startedFolder(root, crs);
   if (given === undefined) {
-    if (before === undefined) throw new SessionError("invalid", "Say where the harness goes.");
+    if (before === undefined)
+      throw new SessionError("invalid", "Say where the harness goes.", "dir");
     return before;
   }
   requirePath(given);
@@ -240,14 +247,16 @@ function targetDir(root: string, crs: string, opts: GenerateOptions): string {
     throw new SessionError(
       "conflict",
       `This setup already started in ${where}. Leave the folder out to go on there.`,
+      "dir",
     );
   }
   return requireOwnFolder(root, dir);
 }
 
-const conflict = (message: string): GenerateAnswer => ({
+const conflict = (message: string, field?: "dir"): GenerateAnswer => ({
   ok: false,
   code: "exists",
+  ...(field !== undefined ? { field } : {}),
   issues: [{ path: [], message, code: "exists" }],
 });
 
@@ -360,10 +369,10 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
 
   const move = opts.cmd !== undefined ? { cmd: opts.cmd } : {};
   transition(root, crs, "generate", "working", move);
-  const stop = (message: string): GenerateAnswer => {
+  const stop = (message: string, field?: "dir"): GenerateAnswer => {
     const needs = { ...move, remedy: "resolve-conflict" as const };
     transition(root, crs, "generate", "needs-user-action", needs);
-    return conflict(message);
+    return conflict(message, field);
   };
   const ledgered = (kind: string, path: string) =>
     readResources(root, crs).find(
@@ -375,7 +384,7 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
   const started = startedFolder(root, crs) !== undefined;
   if (started && realTarget(dir) !== dir) return stop(REPLACED);
   const full = started ? undefined : occupied(dir);
-  if (full !== undefined) return stop(full.message);
+  if (full !== undefined) return stop(full.message, "dir");
   if (!isThere(dir)) {
     recordResource(root, crs, { kind: "harness-dir", path: dir, state: "created" });
     seam("harness-dir:created");

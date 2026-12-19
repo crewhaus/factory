@@ -770,7 +770,7 @@ function add(cx: Context): Promise<CreateOutput> {
   });
   if ("file" in source) {
     if (statSync(source.file).size > UPLOAD_CAPS.fileBytes) {
-      throw new CreateCmdError(`a file may be at most ${UPLOAD_CAPS.fileBytes} bytes`);
+      throw new CreateCmdError(`a file may be at most ${UPLOAD_CAPS.fileBytes / (1024 * 1024)} MB`);
     }
     const name = basename(source.file);
     return act(cx, "creation.uploads.add", crs, { name }, (receipt) =>

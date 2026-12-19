@@ -276,7 +276,9 @@ describe("an edit that cannot be used", () => {
       } catch (err) {
         thrown = err;
       }
-      expect([rows, thrown]).toEqual([rows, expect.objectContaining({ code: "invalid" })]);
+      // The row that cannot be used is the last one each edit sets.
+      const field = Object.keys(rows).at(-1);
+      expect([rows, thrown]).toEqual([rows, expect.objectContaining({ code: "invalid", field })]);
       const { message } = thrown as Error;
       expect([rows, message.includes(said), message]).toEqual([rows, true, message]);
       expect(message).not.toMatch(/YAML|validation/);
@@ -332,7 +334,7 @@ describe("uploads", () => {
 
     const big = new Uint8Array(UPLOAD_CAPS.fileBytes + 1);
     expect(() => addUpload(root, head.crs, { name: "big.pdf", bytes: big })).toThrow(
-      expect.objectContaining({ code: "too_large" }),
+      expect.objectContaining({ code: "too_large", message: "A file may be at most 10 MB." }),
     );
     const files = () => readdirSync(uploads).length;
     expect(files()).toBe(1);

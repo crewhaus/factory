@@ -198,7 +198,7 @@ describe("generation", () => {
     writeFileSync(join(dir, "crewhaus.yaml"), "name: theirs\n");
     const opts = { owner: true, registry: registryAt(root), check };
     const got = await generateHarness(root, head.crs, { ...opts, dir });
-    expect(got).toEqual(expect.objectContaining({ ok: false, code: "exists" }));
+    expect(got).toEqual(expect.objectContaining({ ok: false, code: "exists", field: "dir" }));
     expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe("name: theirs\n");
     const { head: after } = readSession(root, head.crs);
     expect([after.state, after.steps["generate"], after.remedies]).toEqual([
@@ -219,6 +219,19 @@ describe("generation", () => {
     expect(readResources(root, head.crs).map((r) => r.kind)).not.toContain("harness-dir");
   });
 
+  test("a refusal of the folder names the folder, whatever is wrong with it", async () => {
+    const root = home("folders");
+    const head = maintainSession(root);
+    const opts = { owner: true, registry: registryAt(root), check };
+    for (const dir of ["made/here", "/", homedir(), join(root, "inside"), undefined]) {
+      const asked = { ...opts, ...(dir !== undefined ? { dir } : {}) };
+      await expect(generateHarness(root, head.crs, asked)).rejects.toMatchObject({
+        code: "invalid",
+        field: "dir",
+      });
+    }
+  });
+
   test("a spec put there while the session was interrupted is not taken for its own", async () => {
     const root = home("raced");
     const head = maintainSession(root);
@@ -233,6 +246,8 @@ describe("generation", () => {
     writeFileSync(join(dir, "crewhaus.yaml"), "name: theirs\n");
     const got = await generateHarness(root, head.crs, opts);
     expect(got).toEqual(expect.objectContaining({ ok: false, code: "exists" }));
+    // It is about the file, so no folder typed beside it would help.
+    expect(got).not.toHaveProperty("field");
     expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe("name: theirs\n");
     const plan = cleanupPlan(root, head.crs);
     const done = await cleanup(root, head.crs, plan, { confirm: true, confirmName: "steward" });

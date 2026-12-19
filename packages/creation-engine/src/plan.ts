@@ -116,11 +116,22 @@ export type ChosenChecks = {
 };
 
 /** Why a plan cannot be made: the question to go back to, when one is at fault, and what to say. */
-export type PlanProblem = { readonly question: string | null; readonly message: string };
+export type PlanProblem = {
+  readonly question: string | null;
+  readonly message: string;
+  /** The agreement row it is about, when a value for one row is what cannot be used. */
+  readonly row?: string;
+};
 
 /** A setting that is no answer to a question, and that no working plan can hold. */
 class SettingError extends Error {
   override readonly name = "SettingError";
+  constructor(
+    message: string,
+    readonly row?: string,
+  ) {
+    super(message);
+  }
 }
 
 /** The hosted repository in a session's tray, or `undefined`. */
@@ -381,7 +392,7 @@ function tryRows(yaml: string, values: AgreementDraft["rows"] & object): string 
 function withRows(yaml: string, values: AgreementDraft["rows"] & object, shape: string): string {
   const rows = projectAgreement(yaml);
   const refuse = (id: string, why: string): never => {
-    throw new SettingError(`${rows.find((r) => r.id === id)?.label ?? id}: ${why}`);
+    throw new SettingError(`${rows.find((r) => r.id === id)?.label ?? id}: ${why}`, id);
   };
   const { tools } = values;
   if (tools !== undefined && rows.find((r) => r.id === "tools")?.control.kind === "fixed") {
@@ -527,7 +538,10 @@ export function planGeneration(
 /** What a person reads for a plan that cannot be made. */
 function problemOf(err: unknown): PlanProblem {
   if (err instanceof AnswerError) return { question: err.question, message: err.message };
-  if (err instanceof SettingError) return { question: null, message: err.message };
+  if (err instanceof SettingError) {
+    const about = err.row !== undefined ? { row: err.row } : {};
+    return { question: null, message: err.message, ...about };
+  }
   if (err instanceof SessionError) {
     if (err.code !== "invalid") throw err;
     return { question: null, message: err.message };
@@ -566,5 +580,6 @@ export function checkEdit(root: string, crs: string, edit: Partial<Drafts>): voi
   if ("plan" in next || "problem" in planOrProblem(root, crs, { owner: true, drafts: saved })) {
     return;
   }
-  throw new SessionError("invalid", next.problem.message);
+  const { message, question, row } = next.problem;
+  throw new SessionError("invalid", message, question ?? row);
 }

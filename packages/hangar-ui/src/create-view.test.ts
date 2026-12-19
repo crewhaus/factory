@@ -2,13 +2,25 @@
  * New harness: which page a session opens at, what each source and stopped step says, what a
  * saved agreement sends, and a screen that draws what a source said as text and nothing else.
  */
-import { describe, expect, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  spyOn,
+  test,
+} from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { resetDiscovery } from "../assets/js/v1.js";
 import {
   CREATE_COPY,
   PAGES,
   REMEDY_WORDS,
+  afterReading,
   agreementEdit,
   agreementModel,
   budgetOf,
@@ -20,6 +32,8 @@ import {
   jobRows,
   madeLine,
   pageWord,
+  refusesInput,
+  renderCreate,
   sentence,
   sessionLine,
   sessionLines,
@@ -37,14 +51,23 @@ import { createLink } from "../assets/js/views/onboarding.js";
 import { modelLines } from "../assets/js/views/settings.js";
 import { creationAssets } from "./embed/creation";
 
-/** The contract's own source: the console package depends on nothing. */
-const { CREATION_MODULE, CREATION_REMEDIES, CREATION_RESOURCE_KINDS } = (await import(
-  join(import.meta.dir, "..", "..", "control-contract", "src", "areas", "creation.ts")
-)) as {
-  CREATION_MODULE: { operations: readonly { readonly id: string }[] };
-  CREATION_REMEDIES: readonly string[];
-  CREATION_RESOURCE_KINDS: readonly string[];
+type Operation = {
+  readonly id: string;
+  readonly method: string;
+  readonly path: string;
+  readonly rawBody?: { readonly maxBytes: number };
 };
+
+/** The contract's own source: the console package depends on nothing. */
+const { CREATION_MODULE, CREATION_REMEDIES, CREATION_RESOURCE_KINDS, CREATION_UPLOAD_MAX_BYTES } =
+  (await import(
+    join(import.meta.dir, "..", "..", "control-contract", "src", "areas", "creation.ts")
+  )) as {
+    CREATION_MODULE: { operations: readonly Operation[] };
+    CREATION_UPLOAD_MAX_BYTES: number;
+    CREATION_REMEDIES: readonly string[];
+    CREATION_RESOURCE_KINDS: readonly string[];
+  };
 
 const SOURCE = readFileSync(
   join(import.meta.dir, "..", "assets", "js", "views", "create.js"),
@@ -417,5 +440,662 @@ describe("the screen", () => {
       "No model is set.",
     );
     expect(modelLines({ ok: false }).text).toContain("could not say");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The screen itself, over just enough DOM to follow focus and what is said
+// ---------------------------------------------------------------------------
+
+/** A node that knows where focus is, and loses it as a browser does when it is taken away. */
+class FakeNode {
+  readonly children: FakeNode[] = [];
+  readonly attrs: Record<string, string> = {};
+  readonly listeners: Record<string, Array<(event: unknown) => unknown>> = {};
+  readonly dataset: Record<string, string> = {};
+  readonly style = { setProperty: (): void => undefined };
+  className = "";
+  ownText = "";
+  value = "";
+  checked = false;
+  hidden = false;
+  files: FakeFile[] = [];
+  parentNode: FakeNode | null = null;
+  constructor(readonly tag: string) {}
+  get id(): string {
+    return this.attrs["id"] ?? "";
+  }
+  set id(value: string) {
+    this.attrs["id"] = value;
+  }
+  contains(node: FakeNode): boolean {
+    for (let at: FakeNode | null = node; at !== null; at = at.parentNode) {
+      if (at === this) return true;
+    }
+    return false;
+  }
+  get isConnected(): boolean {
+    return fakeBody.contains(this);
+  }
+  get textContent(): string {
+    return this.ownText + this.children.map((c) => c.textContent).join("");
+  }
+  set textContent(value: string) {
+    for (const child of [...this.children]) this.removeChild(child);
+    this.ownText = value;
+  }
+  get firstChild(): FakeNode | null {
+    return this.children[0] ?? null;
+  }
+  setAttribute(name: string, value: string): void {
+    this.attrs[name] = value;
+    if (name === "checked") this.checked = true;
+    if (name === "hidden") this.hidden = true;
+    if (name === "value") this.value = value;
+  }
+  getAttribute(name: string): string | null {
+    return this.attrs[name] ?? null;
+  }
+  removeAttribute(name: string): void {
+    delete this.attrs[name];
+  }
+  addEventListener(name: string, fn: (event: unknown) => unknown): void {
+    this.listeners[name] = [...(this.listeners[name] ?? []), fn];
+  }
+  appendChild(child: FakeNode): FakeNode {
+    child.parentNode?.removeChild(child);
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  removeChild(child: FakeNode): void {
+    const on = fakeDocument.activeElement;
+    this.children.splice(this.children.indexOf(child), 1);
+    child.parentNode = null;
+    if (child.contains(on)) fakeDocument.activeElement = fakeBody;
+  }
+  replaceWith(next: FakeNode): void {
+    const parent = this.parentNode as FakeNode;
+    const at = parent.children.indexOf(this);
+    parent.removeChild(this);
+    parent.children.splice(at, 0, next);
+    next.parentNode = parent;
+  }
+  focus(): void {
+    if (this.isConnected) fakeDocument.activeElement = this;
+  }
+  fire(name: string, event: object = {}): void {
+    for (const fn of this.listeners[name] ?? []) void fn({ preventDefault: () => {}, ...event });
+  }
+  click(): void {
+    this.fire("click");
+  }
+}
+
+type FakeFile = { readonly name: string; readonly size: number };
+const fakeBody = new FakeNode("body");
+/** Every node under `node`, in document order. */
+const under = (node: FakeNode): FakeNode[] =>
+  node.children.flatMap((child) => [child, ...under(child)]);
+const fakeDocument = {
+  activeElement: fakeBody as FakeNode,
+  body: fakeBody,
+  createElement: (tag: string) => new FakeNode(tag),
+  createTextNode: (value: string) => {
+    const node = new FakeNode("#text");
+    node.ownText = value;
+    return node;
+  },
+  getElementById: (id: string) => under(fakeBody).find((n) => n.id === id) ?? null,
+  querySelectorAll: (): FakeNode[] => [],
+};
+
+type Answer = { readonly status: number; readonly body: object };
+type Sent = {
+  readonly id: string;
+  readonly params: Record<string, string>;
+  readonly body: Record<string, unknown>;
+  readonly file?: FakeFile;
+};
+const ok = (body: object = {}): Answer => ({ status: 200, body });
+const refused = (status: number, reason: string, message: string, details = {}): Answer => ({
+  status,
+  body: { error: { code: status === 409 ? "conflict" : "invalid", reason, message, details } },
+});
+
+describe("the screen, used", () => {
+  const g = globalThis as Record<string, unknown>;
+  const names = ["document", "Node", "fetch", "window"] as const;
+  const before = Object.fromEntries(names.map((name) => [name, g[name]]));
+  /** The session Home keeps, the jobs it lists, and what it answers to one command. */
+  let held: ReturnType<typeof session>;
+  let jobs: object[] = [];
+  let on: Record<string, (sent: Sent) => Answer | Promise<Answer>> = {};
+  let sent: Sent[] = [];
+  /** What each live region was told, in order. */
+  let said: { polite: string[]; assertive: string[] };
+  let wait: { mockRestore(): void };
+
+  const table = CREATION_MODULE.operations.map(({ id, method, path, rawBody }) => ({
+    id,
+    method,
+    path,
+    ...(rawBody !== undefined ? { rawBody } : {}),
+  }));
+  const matched = (method: string, path: string) => {
+    for (const op of table) {
+      const shape = op.path.replace(/\{(\w+)\}/g, "(?<$1>[^/]+)");
+      const found = op.method === method ? new RegExp(`^${shape}$`).exec(path) : null;
+      if (found !== null) return { id: op.id, params: { ...found.groups } };
+    }
+    throw new Error(`no operation answers ${method} ${path}`);
+  };
+
+  const home = async (path: string, init: RequestInit = {}): Promise<Response> => {
+    if (path === "/api/v1") return Response.json({ operations: table });
+    if (path === "/api/jobs") return Response.json({ pending: jobs, running: [], recent: [] });
+    const { id, params } = matched(init.method ?? "GET", path);
+    if (id === "creation.get") return Response.json({ session: held });
+    if (id === "connections.list") return Response.json({ items: [] });
+    const body = init.body as unknown;
+    const one: Sent = {
+      id,
+      params,
+      body: typeof body === "string" ? JSON.parse(body) : {},
+      ...(typeof body === "object" && body !== null ? { file: body as FakeFile } : {}),
+    };
+    sent.push(one);
+    const answer = (await on[id]?.(one)) ?? ok();
+    return Response.json(answer.body, { status: answer.status });
+  };
+
+  beforeAll(() => {
+    g["document"] = fakeDocument;
+    g["Node"] = FakeNode;
+    g["fetch"] = home;
+    g["window"] = { history: { state: null, replaceState: () => {} } };
+    const real = globalThis.setTimeout;
+    // The page looks again after a while and speaks on a later task: here, both at once.
+    wait = spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void) =>
+      real(fn, 0)) as unknown as typeof setTimeout);
+  });
+  afterAll(() => {
+    wait.mockRestore();
+    // Taken off the page, the live regions are made anew for whoever speaks next.
+    fakeBody.textContent = "";
+    for (const name of names) {
+      if (before[name] === undefined) Reflect.deleteProperty(g, name);
+      else g[name] = before[name];
+    }
+  });
+  let shown: AbortController | undefined;
+  beforeEach(() => {
+    resetDiscovery();
+    fakeBody.textContent = "";
+    fakeDocument.activeElement = fakeBody;
+    held = session();
+    [jobs, on, sent, said] = [[], {}, [], { polite: [], assertive: [] }];
+  });
+  // A page left behind stops looking.
+  afterEach(() => shown?.abort());
+
+  /** Let every answer arrive and everything waiting to be said be said. */
+  const settled = async () => {
+    for (let i = 0; i < 12; i += 1) {
+      await new Promise((done) => setImmediate(done));
+      await new Promise((done) => setTimeout(done, 0));
+      for (const which of ["polite", "assertive"] as const) {
+        const region = under(fakeBody).find((n) => n.attrs["data-live"] === which);
+        const now = region?.textContent ?? "";
+        if (now !== "" && now !== said[which].at(-1)) said[which].push(now);
+      }
+    }
+  };
+  async function open(over: Record<string, unknown> = {}) {
+    held = session(over);
+    shown = new AbortController();
+    const root = new FakeNode("main");
+    fakeBody.appendChild(root);
+    await renderCreate(root, { route: { query: { session: held.id } }, signal: shown.signal });
+    await settled();
+    said = { polite: [], assertive: [] };
+  }
+  const find = (id: string) => fakeDocument.getElementById(id) as FakeNode;
+  const title = () => under(fakeBody).find((n) => n.tag === "h2")?.textContent;
+  const focused = () => fakeDocument.activeElement.id;
+  const problem = () => under(fakeBody).find((n) => n.className === "reason") as FakeNode;
+  const type = (id: string, text: string) => {
+    find(id).value = text;
+    find(id).fire("input");
+  };
+  const press = async (id: string) => {
+    find(id).focus();
+    find(id).click();
+    await settled();
+  };
+  const enter = async (id: string) => {
+    find(id).focus();
+    find(id).fire("keydown", { key: "Enter" });
+    await settled();
+  };
+  /** The control is marked, described by its message, in focus, and the message was said. */
+  const refusedAt = (id: string, message: string) => {
+    const error = find(`${id}-error`);
+    expect({ shown: !error.hidden, text: error.textContent }).toEqual({
+      shown: true,
+      text: message,
+    });
+    expect(find(id).attrs["aria-describedby"]?.split(" ")).toContain(`${id}-error`);
+    expect(said.assertive.at(-1)).toBe(message);
+  };
+  const read = (over = {}) => source({ read: "read", ...over });
+
+  describe("a refusal is said where it belongs", () => {
+    const fields = [
+      {
+        id: "create-link",
+        button: "create-add-link",
+        op: "creation.sources.add",
+        typed: "not a link",
+      },
+      {
+        id: "create-folder",
+        button: "create-add-folder",
+        op: "creation.sources.add",
+        typed: "notes",
+      },
+      {
+        id: "create-repo",
+        button: "create-add-repo",
+        op: "connections.repositories.add",
+        typed: "acme",
+      },
+      { id: "create-variable", button: "create-add-repo", op: null, typed: "not a name" },
+      { id: "create-q-name", button: "create-save", op: "creation.answer", typed: "A B" },
+    ];
+    for (const { id, button, op, typed } of fields) {
+      for (const how of ["Enter", "the button"]) {
+        test(`${id}, by ${how}`, async () => {
+          await open(id === "create-q-name" ? { sources: [read()] } : {});
+          const message =
+            op === null ? "Give the variable's name, not what it holds." : "Not that.";
+          if (op !== null) on[op] = () => refused(400, "session_invalid", message);
+          if (id === "create-variable") type("create-repo", "acme/budget-app");
+          type(id, typed);
+          await (how === "Enter" ? enter(id) : press(button));
+          refusedAt(id, message);
+          expect(find(id).attrs["aria-invalid"]).toBe("true");
+          expect(focused()).toBe(id);
+          expect(said.assertive).toEqual([message]);
+          expect(sent.map((s) => s.id)).toEqual(op === null ? [] : [op]);
+          expect(problem().hidden).toBe(true);
+        });
+      }
+    }
+
+    test("one that is not about what was typed goes to the page, and the field stays as it was", async () => {
+      await open();
+      const busy = "This setup is busy: reading the sources. Try again when it is done.";
+      on["creation.sources.add"] = () => refused(409, "session_busy", busy);
+      type("create-link", "https://example.com/");
+      await enter("create-link");
+      expect(problem().textContent).toBe(`${CREATE_COPY.unreadable}${busy}`);
+      expect(find("create-link").attrs["aria-invalid"]).toBeUndefined();
+      expect(find("create-link").value).toBe("https://example.com/");
+      expect(refusesInput({ status: 503, error: {} })).toBe(false);
+      expect(refusesInput({ status: 422, error: { reason: "invalid" } })).toBe(true);
+    });
+
+    test("a choice not made is said at the choices, with focus on the first", async () => {
+      const choices = [
+        { id: "daily", label: "Every day" },
+        { id: "weekly", label: "Every week" },
+      ];
+      await open({
+        sources: [read()],
+        questions: [q("cadence", undefined, { kind: "choice", choices })],
+      });
+      await press("create-save");
+      refusedAt("create-q-cadence", "Pick one of the choices.");
+      expect(find("create-q-cadence").tag).toBe("fieldset");
+      expect(focused()).toBe("create-q-cadence-daily");
+      expect(sent).toEqual([]);
+      // What Home refuses of a choice is said there too, with focus on the one picked.
+      on["creation.answer"] = () => refused(400, "session_invalid", "Not that one.");
+      const picked = find("create-q-cadence-weekly");
+      picked.checked = true;
+      picked.fire("change");
+      await press("create-save");
+      expect(find("create-q-cadence-error").textContent).toBe("Not that one.");
+      expect(focused()).toBe("create-q-cadence-weekly");
+    });
+
+    test("a spending limit Home refuses is said at the limit", async () => {
+      const rows = [{ id: "budget", label: "Spending limit", value: 20, control: {}, paths: [] }];
+      const agreement = { ...held.agreement, rows };
+      await open({ questions: [q("name", "a")], sources: [read()], agreement });
+      expect(title()).toBe("What it may do");
+      on["creation.agreement.edit"] = () =>
+        refused(400, "session_invalid", "Spending limit: too much.", { field: "budget" });
+      type("create-budget", "2000000");
+      await press("create-save");
+      refusedAt("create-budget", "Spending limit: too much.");
+    });
+  });
+
+  describe("what was typed stays until it is saved", () => {
+    test("a link outlives another add, a source left out and the end of reading", async () => {
+      await open({ sources: [source()] });
+      type("create-link", "https://example.com/later");
+      type("create-folder", "/srv/notes");
+      on["connections.repositories.add"] = () => ok({ connection: "con_1" });
+      type("create-repo", "acme/budget-app");
+      type("create-variable", "BUDGET_HOST");
+      await press("create-add-repo");
+      expect(sent.map((s) => s.id)).toEqual([
+        "connections.repositories.add",
+        "creation.sources.add",
+      ]);
+      expect([find("create-repo").value, find("create-variable").value]).toEqual(["", ""]);
+      expect(find("create-link").value).toBe("https://example.com/later");
+      await press("create-leave-csrc_1");
+      expect(find("create-link").value).toBe("https://example.com/later");
+      held = session({ sources: [source()], steps: [{ step: "discover", state: "working" }] });
+      await press("create-add-folder");
+      expect(find("create-working").textContent).toContain("Working");
+      held = session({
+        sources: [source()],
+        steps: [{ step: "discover", state: "needs-user-action", remedy: "connect-github" }],
+      });
+      await settled();
+      expect(find("create-link").value).toBe("https://example.com/later");
+      // Adding the link clears the link, and nothing else.
+      type("create-repo", "acme/other");
+      await press("create-add-link");
+      expect([find("create-link").value, find("create-repo").value]).toEqual(["", "acme/other"]);
+    });
+
+    test("an answer outlives Back and Go on, and is forgotten once it is saved", async () => {
+      await open({ sources: [read()] });
+      type("create-q-name", "my-steward");
+      await press("create-back");
+      expect(title()).toBe("What it works from");
+      await press("create-go");
+      expect(find("create-q-name").value).toBe("my-steward");
+      on["creation.answer"] = () => {
+        held = session({ sources: [read()], questions: [q("name", "steward"), q("purpose")] });
+        return ok();
+      };
+      await press("create-save");
+      expect(find("create-q-purpose").tag).toBe("textarea");
+      await press("create-back");
+      expect(find("create-q-name").value).toBe("steward");
+    });
+
+    test("what was typed while a request was on its way is not taken for saved", async () => {
+      await open();
+      const { promise, resolve } = Promise.withResolvers<Answer>();
+      on["creation.sources.add"] = () => promise;
+      type("create-link", "https://example.com/a");
+      await press("create-add-link");
+      type("create-link", "https://example.com/b");
+      resolve(ok());
+      await settled();
+      expect(find("create-link").value).toBe("https://example.com/b");
+    });
+
+    test("the folder and the settings not saved yet outlive a page back", async () => {
+      const agreement = {
+        ...held.agreement,
+        rev: 1,
+        rows: [
+          { id: "preset", label: "How much", value: "prepare", control: {}, paths: [] },
+          { id: "budget", label: "Spending limit", value: 20, control: {}, paths: [] },
+        ],
+        suggestedChecks: [{ argv: ["npm", "test"] }],
+      };
+      const given = { questions: [q("name", "a")], sources: [read()], agreement };
+      await open(given);
+      type("create-dir", "/srv/new");
+      await press("create-back");
+      type("create-budget", "35");
+      const box = find("create-check-0");
+      box.checked = true;
+      box.fire("change");
+      await press("create-back");
+      await press("create-save");
+      expect([find("create-budget").value, find("create-check-0").checked]).toEqual(["35", true]);
+      // A limit changed in an answer since is the one shown.
+      const rows = [agreement.rows[0], { ...agreement.rows[1], value: 50 }];
+      held = session({ ...given, agreement: { ...agreement, rows } });
+      await press("create-back");
+      await press("create-save");
+      expect(find("create-budget").value).toBe("50");
+      await press("create-save");
+      expect(find("create-dir").value).toBe("/srv/new");
+    });
+
+    for (const [id, sentence] of [
+      ["create-repo", "Add this repository, or clear it, to go on."],
+      ["create-variable", "Add a repository with this variable, or clear it, to go on."],
+      ["create-link", "Add this link, or clear it, to go on."],
+      ["create-folder", "Add this folder, or clear it, to go on."],
+    ] as const) {
+      test(`${id}: what was typed and not added keeps the person there`, async () => {
+        for (const sources of [[source()], []]) {
+          await open({ sources });
+          type(id, "something");
+          await press("create-go");
+          refusedAt(id, sentence);
+          expect(focused()).toBe(id);
+          expect(title()).toBe("What it works from");
+          expect(sent).toEqual([]);
+          fakeBody.textContent = "";
+        }
+      });
+    }
+  });
+
+  describe("creating", () => {
+    const ready = () => ({
+      sources: [read()],
+      questions: [q("name", "a")],
+      agreement: { ...held.agreement, rev: 1 },
+    });
+    const made = () =>
+      session({
+        ...ready(),
+        state: "generated",
+        harness: "hrn_0000000000000001",
+        folder: "/srv/a",
+      });
+
+    test("a folder that cannot be used is said at the folder, and not once the page is left", async () => {
+      await open(ready());
+      const message = "Give the harness folder's full path.";
+      on["creation.generate"] = () => refused(400, "session_invalid", message, { field: "dir" });
+      type("create-dir", "made/here");
+      await press("create-it");
+      refusedAt("create-dir", message);
+      expect([focused(), problem().hidden]).toEqual(["create-dir", true]);
+      // Any other refusal is the page's, and is gone with the page.
+      on["creation.generate"] = () => refused(422, "invalid", "No such shape.");
+      await press("create-it");
+      expect(problem().textContent).toBe(`${CREATE_COPY.unreadable}No such shape.`);
+      expect(find("create-dir").attrs["aria-invalid"]).toBeUndefined();
+      expect(focused()).toBe("create-it");
+      await press("create-back");
+      expect([title(), problem().hidden]).toEqual(["What it may do", true]);
+    });
+
+    test("two presses send one request; the button says it is at work and keeps focus", async () => {
+      await open(ready());
+      const { promise, resolve } = Promise.withResolvers<Answer>();
+      on["creation.generate"] = () => promise;
+      await press("create-it");
+      find("create-it").click();
+      find("create-back").click();
+      await enter("create-dir");
+      find("create-it").focus();
+      await settled();
+      expect(find("create-it").attrs["aria-disabled"]).toBe("true");
+      expect([focused(), title()]).toEqual(["create-it", "Check and create"]);
+      expect(said.polite).toEqual(["Creating your harness."]);
+      held = made();
+      resolve(ok());
+      await settled();
+      expect(sent.map((s) => s.id)).toEqual(["creation.generate"]);
+      expect([title(), focused()]).toEqual(["Your harness is made", "create-heading"]);
+    });
+
+    test("a harness made somewhere else shows as made, with nothing not done", async () => {
+      await open(ready());
+      on["creation.generate"] = () => {
+        held = made();
+        return refused(409, "session_illegal", "This session already generated its harness.");
+      };
+      await press("create-it");
+      expect([title(), problem().hidden, problem().textContent]).toEqual([
+        "Your harness is made",
+        true,
+        "",
+      ]);
+      expect(said.assertive).toEqual([]);
+    });
+
+    test("saving says so", async () => {
+      await open({ sources: [read()] });
+      on["creation.answer"] = async () => {
+        await settled();
+        return refused(400, "session_invalid", "No.");
+      };
+      await press("create-save");
+      await settled();
+      expect(said.polite).toEqual(["Saving."]);
+    });
+  });
+
+  describe("while sources are read", () => {
+    const working = () =>
+      session({ sources: [source()], steps: [{ step: "discover", state: "working" }] });
+    const done = () => session({ sources: [read()] });
+    const readThese = async () => {
+      await open({ sources: [source()] });
+      on["creation.discover"] = () => {
+        held = working();
+        return ok();
+      };
+      await press("create-go");
+      expect(focused()).toBe("create-working");
+      expect(find("create-working").attrs["tabindex"]).toBe("-1");
+      said = { polite: [], assertive: [] };
+    };
+
+    test("someone still at that line goes on to the questions, told once", async () => {
+      await readThese();
+      held = done();
+      await settled();
+      expect([title(), focused()]).toEqual(["A few questions", "create-heading"]);
+      expect(said.polite).toEqual(["Your sources are read. A few questions."]);
+    });
+
+    test("so does someone with focus nowhere", async () => {
+      await readThese();
+      fakeDocument.activeElement = fakeBody;
+      held = done();
+      await settled();
+      expect([title(), focused()]).toEqual(["A few questions", "create-heading"]);
+      expect(said.polite).toEqual(["Your sources are read. A few questions."]);
+    });
+
+    test("someone elsewhere keeps their place, is told once, and goes on when they like", async () => {
+      await readThese();
+      find("create-cancel").focus();
+      held = done();
+      await settled();
+      expect([title(), focused()]).toEqual(["What it works from", "create-cancel"]);
+      expect(said.polite).toEqual(["Your sources are read."]);
+      expect(find("create-working")).toBeNull();
+      expect(find("create-go").textContent).toBe("Go on");
+      await press("create-go");
+      expect([title(), focused()]).toEqual(["A few questions", "create-heading"]);
+    });
+
+    test("a source that could not be read leads back to the sources", () => {
+      const stopped = session({
+        sources: [read()],
+        steps: [{ step: "discover", state: "needs-user-action", remedy: "connect-github" }],
+      });
+      expect(afterReading(stopped)).toEqual({
+        page: "context",
+        said: "Reading stopped.",
+        button: "See what stopped",
+      });
+      expect(afterReading(done())).toMatchObject({ page: "questions", button: "Go on" });
+    });
+  });
+
+  describe("adding files", () => {
+    const pick = async (files: FakeFile[]) => {
+      find("create-files").focus();
+      find("create-files").files = files;
+      find("create-files").fire("change");
+      await settled();
+    };
+    const small = (name: string) => ({ name, size: 10 });
+
+    test("those that fit are added, and each other one is named with its reason", async () => {
+      await open();
+      expect(find("create-files-hint").textContent).toContain(
+        "Files are added as soon as you pick them.",
+      );
+      on["creation.uploads.add"] = ({ file }) => {
+        if (file?.name === "c.bin") return refused(400, "session_invalid", "That is not text.");
+        held = session({ sources: [source({ id: "csrc_2", kind: "upload", target: file?.name })] });
+        return ok();
+      };
+      await pick([
+        small("a.md"),
+        { name: "big.md", size: CREATION_UPLOAD_MAX_BYTES + 1 },
+        small("c.bin"),
+        small("d.md"),
+      ]);
+      expect(sent.map((s) => s.file?.name)).toEqual(["a.md", "c.bin", "d.md"]);
+      expect(find("create-leave-csrc_2").attrs["aria-label"]).toBe("Leave out d.md");
+      refusedAt(
+        "create-files",
+        "big.md is too large. A file can be up to 10 MB. c.bin was not added. That is not text.",
+      );
+      expect(focused()).toBe("create-files");
+      expect(CREATION_UPLOAD_MAX_BYTES).toBe(10 * 1024 * 1024);
+    });
+
+    test("a redraw that takes the field away puts focus on the new page's heading", async () => {
+      await open();
+      on["creation.uploads.add"] = () => {
+        held = session({ state: "cancelled" });
+        return refused(400, "session_invalid", "That is not text.");
+      };
+      await pick([small("c.bin")]);
+      expect([title(), focused()]).toEqual([CREATE_COPY.cancelled, "create-heading"]);
+    });
+
+    test("when Home takes none, the rest are not sent and the message says so", async () => {
+      await open();
+      on["creation.uploads.add"] = () => refused(503, "session_unavailable", "Try again.");
+      await pick([small("a.md"), small("b.md")]);
+      expect(sent).toHaveLength(1);
+      refusedAt("create-files", "a.md and the files after it were not added. Try again.");
+    });
+
+    test("files picked while something is being saved are refused, never dropped unsaid", async () => {
+      await open();
+      on["creation.sources.add"] = () => new Promise<Answer>(() => {});
+      type("create-link", "https://example.com/a");
+      await press("create-add-link");
+      await pick([small("a.md")]);
+      refusedAt("create-files", CREATE_COPY.stillSaving);
+      expect(sent.map((s) => s.id)).toEqual(["creation.sources.add"]);
+    });
   });
 });

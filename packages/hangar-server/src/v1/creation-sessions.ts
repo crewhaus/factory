@@ -186,6 +186,7 @@ function sessionRefusal(err: SessionError): V1Error {
     code,
     reason: `session_${err.code}`,
     message: err.message,
+    ...(err.field !== undefined ? { details: { field: err.field } } : {}),
     ...(err.code === "busy" ? { retryAfterMs: BUSY_RETRY_MS } : {}),
   });
 }
@@ -639,7 +640,10 @@ const generate: V1Handler = async (ctx) => {
         code: made.code === "exists" ? "conflict" : "invalid",
         reason: made.code === "exists" ? "spec_exists" : made.code,
         message: first?.message ?? "These answers do not make a valid harness yet.",
-        details: { issues: made.issues },
+        details: {
+          issues: made.issues,
+          ...(made.field !== undefined ? { field: made.field } : {}),
+        },
       });
     }
     await recordGeneratedOnHarness(

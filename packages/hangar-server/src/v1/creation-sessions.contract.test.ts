@@ -1080,12 +1080,19 @@ describe("the folder a setup starts in, and cleaning it up", () => {
         `crewhaus.yaml was changed after this setup wrote it. Keep your change and remove the rest with crewhaus create cleanup ${crs}, then start again.`,
       ]);
       expect(readFileSync(spec, "utf8")).toBe(mine);
+      expect(errorOf(got.body)["details"]).not.toHaveProperty("field");
       const taken = await ready("taken");
       mkdirSync(inMade("taken"), { recursive: true });
       writeFileSync(join(inMade("taken"), "notes.txt"), "mine");
-      expect(errorOf((await post(`/${taken}/generate`)).body)["message"]).toBe(
-        "That folder already has files in it. Pick an empty one.",
-      );
+      // What is wrong with the folder is marked so, whichever check refuses it.
+      const full = errorOf((await post(`/${taken}/generate`)).body);
+      expect(full["message"]).toBe("That folder already has files in it. Pick an empty one.");
+      expect(full["details"]).toMatchObject({ field: "dir" });
+      const near = await post(`/${taken}/generate`, { body: { dir: "made/here" } });
+      expect([near.status, errorOf(near.body)]).toMatchObject([
+        400,
+        { message: "Give the harness folder's full path.", details: { field: "dir" } },
+      ]);
     },
     SLOW,
   );

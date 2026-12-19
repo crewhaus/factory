@@ -184,9 +184,12 @@ export class SessionError extends Error {
     | "unavailable"
     | "forbidden"
     | "too_large";
-  constructor(code: SessionError["code"], message: string) {
+  /** The one field of a form the refusal is about: a question's id, an agreement row's, or `dir`. */
+  readonly field?: string;
+  constructor(code: SessionError["code"], message: string, field?: string) {
     super(message);
     this.code = code;
+    if (field !== undefined) this.field = field;
   }
 }
 
@@ -1165,6 +1168,8 @@ export const UPLOAD_CAPS = Object.freeze({
   files: 200,
 });
 
+const megabytes = (bytes: number): string => `${bytes / (1024 * 1024)} MB`;
+
 const UPLOAD_EXT_RE = /^\.[a-z0-9]{1,8}$/;
 
 /** The extension an upload is stored under: its own when it is a plain one, else none. */
@@ -1186,7 +1191,10 @@ export function addUpload(
   now?: () => Date,
 ): SourceRow {
   if (upload.bytes.length > UPLOAD_CAPS.fileBytes) {
-    throw new SessionError("too_large", `A file may be at most ${UPLOAD_CAPS.fileBytes} bytes.`);
+    throw new SessionError(
+      "too_large",
+      `A file may be at most ${megabytes(UPLOAD_CAPS.fileBytes)}.`,
+    );
   }
   const sha = createHash("sha256").update(upload.bytes).digest("hex");
   const stored = `${sha}${uploadExt(upload.name)}`;
@@ -1207,7 +1215,7 @@ export function addUpload(
     if (total + upload.bytes.length > UPLOAD_CAPS.totalBytes) {
       throw new SessionError(
         "too_large",
-        `A session's files may be at most ${UPLOAD_CAPS.totalBytes} bytes in all.`,
+        `A session's files may be at most ${megabytes(UPLOAD_CAPS.totalBytes)} in all.`,
       );
     }
     ensureDir(paths.uploads);

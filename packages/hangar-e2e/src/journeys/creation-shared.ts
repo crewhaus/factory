@@ -94,10 +94,29 @@ export async function pageIsClean(page: Page, where: string): Promise<void> {
   await page.setViewportSize(WIDE);
 }
 
+/** What a live region was last told, once it says `text`. */
+export async function isSaid(
+  page: Page,
+  which: "polite" | "assertive",
+  text: string,
+): Promise<void> {
+  await page
+    .locator(`[data-live="${which}"]`)
+    .getByText(text, { exact: true })
+    .waitFor({
+      ...WAIT,
+      state: "attached",
+    });
+}
+
 /** Pick "Maintain a project", connect the fake repository, and have it read. */
-export async function startFromRepository(page: Page): Promise<void> {
+export async function startFromRepository(
+  page: Page,
+  first: () => Promise<void> = async () => {},
+): Promise<void> {
   await page.getByRole("button", { name: "Start: Maintain a project", exact: true }).click();
   await atPage(page, "What it works from");
+  await first();
   await page.getByLabel("A repository", { exact: true }).fill(PROJECT);
   await page.getByLabel("The variable its token is in", { exact: true }).fill(TOKEN_VARIABLE);
   await page.getByRole("button", { name: "Add repository", exact: true }).click();
