@@ -188,6 +188,33 @@ describe("the binding file", () => {
     expect(readFileSync(file, "utf8")).toBe('{"v":1,"rev":1,"bindings":{"Bad Name":{}}}');
   });
 
+  test("when a sync was last good is kept as written, and a file without it has none", async () => {
+    const root = tempDir();
+    const failed = {
+      syncedAt: "2026-11-21T00:00:00.000Z",
+      sync: "failed" as const,
+      why: "The code host did not answer",
+    };
+    const wrote = await writeConnectionBindings(
+      root,
+      { set: "widgets", binding: binding({ ...failed, okAt: AT }) },
+      { expectedRev: 0 },
+    );
+    expect(wrote.ok && wrote.file.bindings["widgets"]).toMatchObject({ ...failed, okAt: AT });
+    const before = await writeConnectionBindings(
+      root,
+      { set: "older", binding: binding(failed) },
+      { expectedRev: 1 },
+    );
+    expect(before.ok && before.file.bindings["older"]?.okAt).toBeUndefined();
+    const bad = await writeConnectionBindings(
+      root,
+      { set: "widgets", binding: binding({ ...failed, okAt: 5 as never }) },
+      { expectedRev: 2 },
+    );
+    expect(bad).toMatchObject({ ok: false, code: "invalid" });
+  });
+
   test("a name outside the binding grammar is refused, and a local folder is read only", async () => {
     const root = tempDir();
     for (const name of ["Widgets", "1app", "-app", "a".repeat(41)]) {

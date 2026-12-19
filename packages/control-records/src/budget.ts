@@ -712,6 +712,8 @@ export type BudgetLedgerOptions = {
 export type BudgetLedgerPort = {
   /** The period a reserve made now lands in. */
   readonly periodId: string;
+  /** The declared period this ledger counts. */
+  readonly period: BudgetPeriodDef;
   /**
    * `ancestors`: reservations of calls this one runs inside (a call made from
    * a tool of a call still in progress). They count, but are never waited on.
@@ -822,6 +824,7 @@ export function openBudgetLedger(
   };
 
   return {
+    period: def,
     get periodId() {
       return periodAt(now()).period.periodId;
     },

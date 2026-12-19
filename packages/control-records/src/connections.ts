@@ -465,6 +465,8 @@ export type ConnectionBinding = {
   /** The receipt that last bound it. */
   readonly cmd?: string;
   readonly syncedAt?: string;
+  /** When a check of it last went well. A check that fails keeps it. */
+  readonly okAt?: string;
   readonly headSha?: string;
   readonly sync?: "ok" | "failed";
   /** Why the last sync failed, in words. */
@@ -510,7 +512,17 @@ function bindingProblem(name: string, raw: unknown): string | undefined {
   if (typeof b["boundAt"] !== "string" || typeof b["boundBy"] !== "string") {
     return `binding ${name} does not say who bound it, and when`;
   }
-  for (const field of ["repo", "path", "clone", "base", "cmd", "syncedAt", "why", "syncCmd"]) {
+  for (const field of [
+    "repo",
+    "path",
+    "clone",
+    "base",
+    "cmd",
+    "syncedAt",
+    "okAt",
+    "why",
+    "syncCmd",
+  ]) {
     if (b[field] !== undefined && typeof b[field] !== "string") return `binding ${name}: ${field}`;
   }
   if (
