@@ -551,6 +551,16 @@ describe("the screen", () => {
     expect(createLink({ create: { href: "https://example.com" } })).toBeNull();
   });
 
+  test("the files field names every kind of document Home has a reader for", async () => {
+    const { PROJECT_PARSERS } = (await import(
+      join(import.meta.dir, "..", "..", "tool-project", "src", "repo-discovery", "parsers.ts")
+    )) as { PROJECT_PARSERS: ReadonlyMap<string, unknown> };
+    expect(PROJECT_PARSERS.size).toBeGreaterThan(0);
+    for (const ext of PROJECT_PARSERS.keys()) {
+      expect(CREATE_COPY.picked.toLowerCase()).toContain(ext === ".pdf" ? "pdf" : ext);
+    }
+  });
+
   test("Home settings name the model and never its key", () => {
     const reflection = { model: "anthropic/claude-opus-5", reason: "Not part of this version." };
     expect(modelLines({ ok: true, body: { reflection } })).toEqual({

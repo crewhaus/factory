@@ -267,6 +267,39 @@ describe("folders and uploads", () => {
   });
 });
 
+describe("what is stored", () => {
+  test("every stored text was checked at `source` first, whatever kind of source it came from", async () => {
+    const root = home("checked-first");
+    const head = open(root);
+    const [folder, repo] = [temp("folder"), temp("local-repo")];
+    writeFileSync(join(folder, "README.md"), "# Folder\n\nThe folder's words.\n");
+    writeFileSync(join(repo, "README.md"), "# Repository\n\nThe repository's words.\n");
+    _setDnsLookup(async () => ({ address: "93.184.216.34", family: 4 }));
+    counting(() => html("<p>The page's words.</p>"));
+    addSource(root, head.crs, { kind: "path", path: folder });
+    addSource(root, head.crs, localRepo(repo));
+    addSource(root, head.crs, { kind: "url", url: "https://docs.example.com/page" });
+    const bytes = new TextEncoder().encode("The upload's words.\n");
+    addUpload(root, head.crs, { name: "notes.md", bytes });
+
+    const seen: { origin: string; text: string; stored: number }[] = [];
+    const found = await discoverSources(root, head.crs, {
+      ...folders,
+      classify: async (text, opts) => {
+        seen.push({ origin: opts.origin, text, stored: readExcerpts(root, head.crs).length });
+        return classifyBoundary(text, opts);
+      },
+    });
+    expect([found.read, found.omitted]).toEqual([4, 0]);
+    const stored = readExcerpts(root, head.crs).flatMap((e) => e.chunks.map((c) => c.text));
+    for (const source of ["folder", "repository", "page", "upload"]) {
+      expect(stored.filter((text) => text.includes(`The ${source}'s words.`))).toHaveLength(1);
+    }
+    for (const text of stored) expect(seen.some((s) => s.text.includes(text))).toBe(true);
+    expect(seen.every((s) => s.origin === "source" && s.stored === 0)).toBe(true);
+  });
+});
+
 describe("leaving out a source", () => {
   test("a folder left out takes every file read from it, stored text included", async () => {
     const root = home("drop");

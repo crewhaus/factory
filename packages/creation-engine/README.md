@@ -11,8 +11,13 @@ One way to create a harness. `crewhaus init`, `crewhaus create` and Home all cre
 - `@crewhaus/creation-engine/interview` holds `crewhaus init`'s conversational interview, the one module that runs a
   tool-using chat loop. Neither other entry imports it.
 
-Settings come only from choices a person made. Reflection writes claims and questions, never settings. What a person
-writes is classified as operator text, and fetched pages and uploads as source material, before any model sees them.
+Settings come only from choices a person made. Reflection, the one step that asks a model, writes claims and questions,
+never settings.
+
+Repositories, folders, links, uploads and a watch-me digest are checked as `source` before any text taken from them is
+stored. What a person writes is checked as `api` before the one step that asks a model, which ships turned off. A
+generated spec or eval file holds it as that person's own words. The interview checks a watch-me digest before its first
+question.
 
 A file is a session's own while it holds the bytes the session recorded. An interrupted generate replaces its own files
 when the answers change, and stops at one a person edited. Cleanup removes only the session's own files, then the folder

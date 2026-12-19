@@ -4,9 +4,10 @@
  *
  * - It ships turned off ({@link REFLECTION_RELEASED}). Off, every entry point
  *   asks the outcome's fixed questions and no model is called.
- * - What a person wrote (answers, intent edits, names) is classified at
- *   TrustOrigin `api` before the call; a malicious answer is refused with its
- *   reason and nothing is sent. Excerpts were classified at `source` when
+ * - What a person wrote (answers, names, what the harness is for, agreement
+ *   rows) is classified at TrustOrigin `api` before the call, the rows too
+ *   though they are not sent; malicious text is refused with its reason and
+ *   nothing is sent. Excerpts were classified at `source` when
  *   discovery stored them: they are sent tagged as source material, never
  *   classified twice, and an excluded source is never sent.
  * - The reply is one JSON object checked by a strict schema: an unknown field
@@ -78,6 +79,8 @@ export type ReflectInputs = {
   readonly answers: Answers;
   /** What the person wrote about the harness's purpose, by field. */
   readonly intent?: Readonly<Record<string, string | readonly string[]>>;
+  /** What the person set in the agreement, by row. Checked with the rest, and never sent. */
+  readonly rows?: Readonly<Record<string, unknown>>;
   /** Every stored excerpt; one whose source is not included is left out before anything is sent. */
   readonly excerpts: readonly ExcerptLike[];
   /** The source tray: an excerpt is sent under its source's id, never under a path or a link. */
@@ -189,6 +192,24 @@ function intentEntries(inputs: ReflectInputs): (readonly [string, string])[] {
   );
 }
 
+/** Every text in a value, at any depth. */
+function textsIn(value: unknown): string[] {
+  if (typeof value === "string") return value.trim() === "" ? [] : [value];
+  return typeof value === "object" && value !== null ? Object.values(value).flatMap(textsIn) : [];
+}
+
+/** Everything a person wrote in the session, by the question, field or row that holds it. */
+function writtenEntries(inputs: ReflectInputs): (readonly [string, string])[] {
+  const rows = Object.entries(inputs.rows ?? {}).map(
+    ([row, value]) => [row, textsIn(value).join("\n")] as const,
+  );
+  return [
+    ...Object.entries(inputs.answers),
+    ...intentEntries(inputs),
+    ...rows.filter(([, text]) => text !== ""),
+  ];
+}
+
 /** The user message: the outcome, its question ids, the answers and the tagged sources. */
 export function reflectionPrompt(inputs: ReflectInputs): string {
   const outcome = outcomeOf(inputs.outcome);
@@ -271,13 +292,13 @@ export async function reflect(inputs: ReflectInputs, opts: ReflectOptions): Prom
     return questionnaireResult(inputs, "Reflection is not turned on in this release.");
   }
   const classify = opts.classify ?? ((text, o) => classifyBoundary(text, o));
-  for (const [field, value] of [...Object.entries(inputs.answers), ...intentEntries(inputs)]) {
+  for (const [field, value] of writtenEntries(inputs)) {
     const verdict = await classify(value, { origin: "api" });
     if (verdict.action === "redact") {
       return {
         kind: "refused",
         field,
-        reason: `That answer looks like instructions to an AI (${boundaryRuleIds(verdict.verdict).join(", ") || "flagged"}), so it was not used. Say it another way.`,
+        reason: `That text looks like instructions to an AI (${boundaryRuleIds(verdict.verdict).join(", ") || "flagged"}), so it was not used. Say it another way.`,
       };
     }
   }

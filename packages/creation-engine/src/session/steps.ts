@@ -262,16 +262,18 @@ export function editIntent(
   });
 }
 
-/** The person's words, the stored excerpts and the sources they came from. */
+/** The person's words (answers, purpose and agreement rows), the stored excerpts and the sources they came from. */
 function reflectInputs(
   root: string,
   crs: string,
   outcome: CreationOutcome,
   answers: Answers,
 ): ReflectInputs {
+  const { checks, named, rows } = readAgreement(root, crs).value;
   return {
     outcome,
     answers,
+    rows: { ...rows, checks: [rows?.checks, checks, named] },
     intent: readIntent(root, crs).value as Readonly<Record<string, string | readonly string[]>>,
     excerpts: readExcerpts(root, crs),
     sources: readSources(root, crs),

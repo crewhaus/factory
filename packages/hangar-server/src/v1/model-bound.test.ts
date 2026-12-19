@@ -143,6 +143,26 @@ describe("every free-text request field says whether it reaches a model", () => 
   });
 });
 
+test("creation: the words in an agreement row are said to go into the spec, and an upload's name to no model", () => {
+  const reasonOf = (id: string, field: string): string => {
+    const decl = OPERATIONS.find((op) => op.id === id)?.modelBound?.[field];
+    return decl !== undefined && "reason" in decl ? decl.reason : "";
+  };
+  expect(reasonOf("creation.agreement.edit", "rows")).toContain(
+    "A row can hold text they wrote, such as what a scheduled run should do",
+  );
+  for (const [id, field] of [
+    ["creation.answer", "text"],
+    ["creation.answer", "answer"],
+    ["creation.intent.edit", "edits"],
+  ] as const) {
+    const reason = reasonOf(id, field);
+    expect(reason).toContain("Checked as `api` before the one step that asks a model");
+    expect(reason).toContain("holds it as that person's own words");
+  }
+  expect(reasonOf("creation.uploads.add", "name")).toContain("never this name");
+});
+
 describe("the canary: a run's input is classified at api before it reaches a model", () => {
   let home: V1Home;
   const scratch: string[] = [];

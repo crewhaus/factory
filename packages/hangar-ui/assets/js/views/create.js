@@ -51,7 +51,8 @@ export const CREATE_COPY = Object.freeze({
   creating: "Creating your harness.",
   removing: "Removing.",
   adding: "Adding your files.",
-  picked: "Files are added as soon as you pick them. Text, Markdown, CSV, JSON, YAML or logs.",
+  picked:
+    "Files are added as soon as you pick them. PDF, Word (.docx), calendar (.ics), text, Markdown, CSV, JSON, YAML or logs.",
   choose: "Pick one of the choices.",
   stillSaving: "Something is still being saved. Pick the files again when it is done.",
   unreadable: "Not done: ",

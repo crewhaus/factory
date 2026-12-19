@@ -1183,11 +1183,19 @@ const CREATE_TWINS = {
 const SESSIONS = "/api/v1/creation";
 const SESSION = `${SESSIONS}/{crs}` as const;
 
-/** What a person writes in a session, checked before a model reads it. */
+/**
+ * What a person writes in a session. It is checked in the process that calls the model, so
+ * generating writes it as it was given.
+ */
 const CHECKED_AT_USE = {
   none: true,
   reason:
-    "Kept with the session. Reflection checks it for instructions before its one model call, and a generated setting holds it as the person's own words.",
+    "Checked as `api` before the one step that asks a model, which ships turned off. A generated spec or eval file holds it as that person's own words.",
+} as const;
+const NAMES_AN_UPLOAD = {
+  none: true,
+  reason:
+    "Names the file in the session, for people. The step that asks a model is given the source's id, never this name.",
 } as const;
 const NAMES_A_RECORD = {
   none: true,
@@ -1197,6 +1205,11 @@ const WRITES_THE_SPEC = {
   none: true,
   reason:
     "Written to the harness's spec by the guarded commit, as an edit made in Home's editor is.",
+} as const;
+const CHOSEN_FOR_THE_SPEC = {
+  none: true,
+  reason:
+    "Written to the spec as the person's own choices. A row can hold text they wrote, such as what a scheduled run should do, and the spec holds it as their words.",
 } as const;
 
 const SESSION_COMMAND = {
@@ -1279,7 +1292,7 @@ export const CREATION_SESSION_OPERATIONS = [
     cliTwin: null,
     noTwinReason:
       "`crewhaus create add <session> <file>` adds a file from the terminal. Through the API: `crewhaus api creation.uploads.add --body-file <file>`.",
-    modelBound: { name: CHECKED_AT_USE },
+    modelBound: { name: NAMES_AN_UPLOAD },
   },
   {
     ...SESSION_COMMAND,
@@ -1325,7 +1338,7 @@ export const CREATION_SESSION_OPERATIONS = [
     path: `${SESSION}/agreement`,
     request: "creationAgreementRequest",
     cliTwin: CREATE_TWINS.agree,
-    modelBound: { checks: WRITES_THE_SPEC, rows: WRITES_THE_SPEC },
+    modelBound: { checks: CHOSEN_FOR_THE_SPEC, rows: CHOSEN_FOR_THE_SPEC },
   },
   {
     ...SESSION_COMMAND,

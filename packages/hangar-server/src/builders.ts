@@ -160,8 +160,9 @@ export const wizardTemplates: M3Handler = () => ({
  * only `{"dryRun": false}` plus the typed spec name writes it.
  *
  * The folder must not exist yet, or be empty; the plan says so as the confirmed call does,
- * except that one with a spec in it already is planned and shown as such. The harness is entered in the Library; the
- * answer still names the registration route, which changes nothing about an entered one.
+ * except that one with a spec in it already is planned and shown as such. The harness is
+ * entered in the Library, and the answer names the registration route, which changes nothing
+ * about an entered one.
  */
 export const wizardCreate: M3Handler = async (ctx) => {
   const rawDir = ctx.body["dir"];

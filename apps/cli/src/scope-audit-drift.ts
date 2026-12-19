@@ -390,12 +390,13 @@ export const BOUNDARY_SITES: ReadonlyArray<BoundarySite> = [
   // document is classified at "source" before it is stored. No run exists at
   // collection, so there is no lineage to tag here; the read tools tag.
   { name: "tool-project-collector", path: "packages/tool-project/src/repo-discovery/collect.ts" },
-  // A creation session's model call: each answer a person gave is classified at "api"
-  // before it is sent, and what was read from their sources was classified at "source" when
-  // it was collected. The call has no tools and no run, so there is no lineage to tag.
+  // A creation session's model call: what a person wrote (answers, what the harness is for,
+  // agreement rows) is classified at "api" before the call, and what was read from their
+  // sources was classified at "source" when it was collected. The call has no tools and no
+  // run, so there is no lineage to tag.
   { name: "creation-engine", path: "packages/creation-engine/src/reflect.ts" },
-  // What watch-me observed, shown to a model that writes a skill's draft: classified at
-  // "source" before the first question.
+  // What watch-me observed, shown to the model that interviews a person for a spec:
+  // classified at "source" before the first question.
   { name: "creation-engine-interview", path: "packages/creation-engine/src/interview.ts" },
   // A person's profile notes, projected into a conversation the person let the
   // harness use them in: each note, then the admitted notes joined (an
