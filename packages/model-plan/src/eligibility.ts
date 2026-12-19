@@ -38,6 +38,12 @@ export type EligibilityCandidate = {
    * candidate is refused, so it is ineligible on every turn.
    */
   readonly toolLimit?: { readonly toolCount: number; readonly maxTools: number };
+  /**
+   * The conversation's locality fence refuses this candidate's service: the
+   * conversation uses a person's profile notes, and this model is not on a
+   * service their grant allows. Ineligible on every turn of it.
+   */
+  readonly localityRefused?: boolean;
 };
 
 /** What THIS turn needs from whichever candidate serves it. */
@@ -53,6 +59,7 @@ export type TurnRequirement = {
 
 export type EligibilityExclusionReason =
   | "disabled"
+  | "locality"
   | "breaker-open"
   | "cost-cap-spent"
   | "tool-limit"
@@ -102,6 +109,7 @@ function exclusionReason(
   headroom: number,
 ): EligibilityExclusionReason | undefined {
   if (c.enabled === false) return "disabled";
+  if (c.localityRefused === true) return "locality";
   if (c.toolLimit !== undefined && c.toolLimit.toolCount > c.toolLimit.maxTools) {
     return "tool-limit";
   }

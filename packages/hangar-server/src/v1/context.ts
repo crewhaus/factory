@@ -12,6 +12,7 @@ import type { HangarHarnessEntry, HangarRegistry } from "@crewhaus/harness-regis
 import type { ApiRunInput, JobRecord, StartResult } from "@crewhaus/harness-supervisor";
 import type { Caller, HomeAccess, RequestAccess } from "../access";
 import type { TextScrubber } from "../mask";
+import type { HomeNotificationsService } from "../notification-ports";
 import type { ThredzTasksRead } from "../thredz";
 import type { StreamSourceDecl } from "./event-map";
 import type { StreamPlan, StreamTimings } from "./stream";
@@ -26,6 +27,8 @@ export type DaemonStatus =
 
 export type V1Deps = {
   readonly hangarRoot: string;
+  /** Home's notifications. Absent: the `notifications.*` operations answer that Home has none. */
+  readonly notifications?: HomeNotificationsService;
   /** Home's installed service: absent, installed, or this Home running as it. */
   readonly residentState?: () => "absent" | "installed" | "running";
   /** The OS user Home runs as, for a command line it shows (never a host name). */
@@ -77,7 +80,8 @@ export type V1Deps = {
   /**
    * Queue a closed command an inbox item's choice starts (a graph run's resume, an approved
    * version's move, an Advisor finding's job), carrying out the command named and checked
-   * again for `needs` when it starts. Absent: Home starts no jobs, and the choice is refused.
+   * again for `needs`, and for the class `decider` names, when it starts. Absent: Home
+   * starts no jobs, and the choice is refused.
    */
   readonly submitItemJob?: (
     entry: HangarHarnessEntry,
@@ -85,6 +89,8 @@ export type V1Deps = {
       readonly kind: string;
       readonly argv: readonly string[];
       readonly needs: readonly string[];
+      /** The class the command's submit required of the person who asked. */
+      readonly decider?: "maintainer" | "owner";
     },
     command: { readonly commandId: string; readonly by: string },
   ) => JobRecord;

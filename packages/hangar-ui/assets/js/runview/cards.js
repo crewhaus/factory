@@ -140,6 +140,11 @@ const CARDS = {
     title: "Older context was tidied",
     meta: num(e.dropped) !== null ? `${e.dropped} dropped` : undefined,
   }),
+  people_context: (e) => ({
+    severity: "quiet",
+    title: "Profile notes went into this call",
+    meta: num(e.items) !== null ? `${e.items} notes` : undefined,
+  }),
   cache_rotation: () => ({ severity: "quiet", title: "The prompt cache was refreshed" }),
   permission_decision: (e) => ({
     severity: e.decision === "deny" ? "warn" : e.decision === "ask" ? "notice" : "quiet",

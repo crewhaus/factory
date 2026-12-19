@@ -13,8 +13,9 @@
  *   decided on.
  * - **The gates**, each fail-closed and bound to that revision: `scope` (this harness's own
  *   pull request, within the ceiling's limits and the limits of the rule that covers it,
- *   touching no protected path, the built-in ones always among them, matched without regard
- *   to case), `host` (the host says it is clean, with a successful check rollup),
+ *   touching no protected path (the built-in ones, every path a check's words select, and the
+ *   files that define how a check runs, always among them), matched under the full case
+ *   fold), `host` (the host says it is clean, with a successful check rollup),
  *   `acceptance` (the acceptance verdict for exactly the published commit), `held_out` (the
  *   declared and held-out checks, run by Home on the merge result in a throwaway export)
  *   and `one_at_a_time` (no earlier merge into the same base still waits for its first
@@ -67,7 +68,7 @@ import {
 } from "@crewhaus/control-records";
 import { rollupConclusion } from "@crewhaus/deployment-controller/approval-gate";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
-import { BUILTIN_PROTECTED_PATHS } from "@crewhaus/ir";
+import { BUILTIN_PROTECTED_PATHS, judgePathsOf, protectedPathMatches } from "@crewhaus/ir";
 import {
   type FoldedAttempt,
   type WorkActor,
@@ -429,21 +430,6 @@ function liveMergeTerms(harnessDir: string): DelegationTerms[] {
     .map((rule) => rule.terms);
 }
 
-/**
- * Whether a path matches a glob, `**` across directories, without regard to case or
- * Unicode normalisation: on a case-insensitive file system `.CrewHaus/settings.json` is
- * `.crewhaus/settings.json`. A glob that cannot be compiled matches everything.
- */
-export function protectedPathMatches(glob: string, path: string): boolean {
-  try {
-    return new Bun.Glob(glob.normalize("NFC").toLowerCase()).match(
-      path.normalize("NFC").toLowerCase(),
-    );
-  } catch {
-    return true;
-  }
-}
-
 // ---------------------------------------------------------------------------
 // The action
 // ---------------------------------------------------------------------------
@@ -524,8 +510,13 @@ export function createMergeAction(deps: MergeDeps = {}): {
       }
       const paths = new Set(files.files.map((f) => f.path));
       const lines = files.files.reduce((n, f) => n + f.additions + f.deletions, 0);
-      // The built-in paths always, whatever the record lists, then the ceiling's own.
-      const always = [...BUILTIN_PROTECTED_PATHS, ...ceiling.protectedPaths];
+      // The built-in paths and every path that decides how this merge is judged, derived
+      // here from the checks themselves, whatever the record lists; then the ceiling's own.
+      const judged = judgePathsOf({
+        checks: item.binding.checks,
+        heldOut: ceiling.heldOutChecks,
+      }).paths;
+      const always = [...BUILTIN_PROTECTED_PATHS, ...judged, ...ceiling.protectedPaths];
       let reason: "over_limit" | "protected_path" = "over_limit";
       for (const terms of covering) {
         const scope = terms.scope ?? {};

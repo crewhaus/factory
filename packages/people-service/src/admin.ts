@@ -25,6 +25,7 @@ import {
   type ErrorCode,
   type ExportPreview,
   type ExportRequest,
+  HARNESS_ID_RE,
   NOTE_ACQUISITIONS,
   NOTE_AREA_RE,
   NOTE_CONFIDENCES,
@@ -37,11 +38,14 @@ import {
   PEOPLE_EXPORT_FORMAT,
   PEOPLE_PURPOSES,
   PERSON_LABEL_MAX,
+  PERSON_SLOT_RE,
   type PeoplePurpose,
   type PersonActivityEvent,
   type PersonActivityRow,
   type PersonClaimView,
   type PersonCreateRequest,
+  type PersonGrantCreateRequest,
+  type PersonGrantView,
   type PersonKind,
   type PersonRow,
   type PersonView,
@@ -58,6 +62,7 @@ import {
 import {
   ERASURE_NONCE_TTL_MS,
   type ErasureMark,
+  type GrantRecord,
   type IndexRow,
   SPACE_KEY_ENV,
   type Vault,
@@ -68,6 +73,7 @@ import {
 import { maskCredentialTokens } from "@crewhaus/spec-patch";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { type PersonErasurePorts, finishFromMark, planPersonErasure, reachOf } from "./erasure";
+import { grantInForce, grantState, rebuildHarness } from "./grants";
 import { authorizePerson, authorizeSpace, roleOn } from "./policy";
 
 // ---------------------------------------------------------------------------
@@ -256,7 +262,63 @@ export type PeopleAdminOptions = {
    * that cancel a run and withdraw a request. Without it an erasure reaches no harness.
    */
   readonly erasure?: Omit<PersonErasurePorts, "vault" | "actor" | "now">;
+  /**
+   * Every place a harness sends text (from its compiled data path), or `undefined` when
+   * it can't be told. A grant is given only when it can be told: one kept on this
+   * computer is refused, naming the entry, on a harness with any entry off this
+   * computer, and one limited to listed services on a harness with an entry outside
+   * the list. Without this port no grant is given.
+   */
+  readonly harnessDataPath?: (hrn: string) => readonly HarnessDataPathEntry[] | undefined;
+  /**
+   * Withdraw the open requests in the conversations a grant touched, superseded
+   * `people-grant-revoked`. Answers how many it withdrew.
+   */
+  readonly supersedeForGrant?: (hrn: string, pgr: string) => Promise<number>;
 };
+
+/** One place a harness sends text, as a grant is checked against it. */
+export type HarnessDataPathEntry = {
+  /** Where in the spec it comes from, as the refusal names it. */
+  readonly label: string;
+  /** True only when its host is known to be this computer. */
+  readonly local: boolean;
+  readonly provider?: string;
+  readonly host?: string;
+  /** The provider's own endpoint, with no URL from the spec or the environment. */
+  readonly fixed?: boolean;
+};
+
+/** Whether a `listed` grant allows `entry`: its host is listed, or it is a listed provider's own endpoint. */
+function listedAllows(
+  entry: HarnessDataPathEntry,
+  providers: readonly string[],
+  hosts: readonly string[],
+): boolean {
+  if (entry.local) return true;
+  const host = entry.host?.toLowerCase();
+  if (host !== undefined && hosts.some((h) => h.toLowerCase() === host)) return true;
+  return entry.fixed === true && entry.provider !== undefined && providers.includes(entry.provider);
+}
+
+/** One harness's grants, as `crewhaus people manifest` shows them: ids and closed values. */
+export type HarnessManifestRow = {
+  readonly grant: string;
+  readonly person: string;
+  readonly slot: string;
+  readonly purposes: readonly string[];
+  readonly processing: GrantRecord["processing"];
+  readonly state: "active" | "revoked" | "expired";
+  readonly expiresAt?: string;
+};
+
+/** The commands after which the packs built from their profile are rebuilt. */
+const NOTE_CHANGING: ReadonlySet<string> = new Set([
+  "people.claims.create",
+  "people.claims.revise",
+  "people.claims.review",
+  "people.persons.update",
+]);
 
 const SENSITIVE: readonly NoteSensitivity[] = ["sensitive", "special"];
 const EDITABLE_STATES = ["proposed", "active", "conflicted"] as const;
@@ -371,6 +433,14 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
           };
         }
         const done = out as Effected<T>;
+        // A note or a profile changed: every pack built from this profile is rebuilt, so
+        // a harness reads the notes as they stand (a rejected or narrowed one leaves it).
+        if (NOTE_CHANGING.has(request.kind)) {
+          const person = request.target?.startsWith("home/person/")
+            ? request.target.slice("home/person/".length)
+            : undefined;
+          if (person !== undefined) await rebuildPacksOf(person);
+        }
         return { settle: { state: "succeeded", effects: done.effects ?? [] }, value: done };
       },
     );
@@ -393,6 +463,33 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
   };
 
   const target = (person: string): string => `home/person/${person}`;
+
+  /** Rebuild the packs of every harness this profile has a grant on. */
+  const rebuildPacksOf = async (person: string): Promise<void> => {
+    if (!isId("psn", person)) return;
+    const harnesses = [
+      ...new Set(
+        vault
+          .grantRecords()
+          .records.filter((record) => record.person === person)
+          .map((record) => record.harness),
+      ),
+    ].sort();
+    if (harnesses.length === 0) return;
+    try {
+      await vault.write(async (w) => {
+        for (const hrn of harnesses) await rebuildHarness(vault, w, hrn, rebuildInputs());
+      });
+    } catch {
+      // A pack that can't be rebuilt from the notes as they stand is removed, so no
+      // harness reads this profile's notes until the next rebuild succeeds. If even
+      // that fails, the command fails with it.
+      const grants = vault.grantRecords().records.filter((record) => record.person === person);
+      await vault.write(async (w) => {
+        for (const record of grants) w.removePack(record.harness, record.pgr);
+      });
+    }
+  };
 
   const activity = (event: PersonActivityEvent, counts: Readonly<Record<string, number>>) => ({
     at: iso(now()),
@@ -803,6 +900,13 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
         return refused("invalid", "area", "An area is a short lowercase word, like communication.");
       }
       const people = [...(patch.viewers ?? []), ...(patch.removeViewers ?? [])];
+      // Choosing who may see a profile is grant management: without it, the not-found answer.
+      if (
+        (patch.viewers !== undefined || patch.removeViewers !== undefined) &&
+        !authorizePerson(row, actor, "people.grant.manage").allow
+      ) {
+        return NOT_FOUND;
+      }
       if (people.some((p) => !isId("prn", p))) {
         return refused("invalid", "viewer", "A viewer is a member's id (prn_…).");
       }
@@ -1680,6 +1784,250 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
       return run(mark, true);
     });
 
+  // -------------------------------------------------------------------------
+  // Grants
+  // -------------------------------------------------------------------------
+
+  const grantView = (record: GrantRecord): PersonGrantView => ({
+    grant: record.pgr,
+    rev: record.rev,
+    person: record.person,
+    harness: record.harness,
+    slot: record.slot,
+    purposes: record.purposes as PeoplePurpose[],
+    ...(record.include.areas !== undefined ? { areas: [...record.include.areas] } : {}),
+    claims: record.include.claims?.length ?? 0,
+    processing: record.processing,
+    state: grantState(record, now()),
+    createdAt: record.createdAt,
+    ...(record.expiresAt !== undefined ? { expiresAt: record.expiresAt } : {}),
+    ...(record.revokedAt !== undefined ? { revokedAt: record.revokedAt } : {}),
+  });
+
+  const rebuildInputs = () => ({
+    nowMs: now(),
+    notesOf: (person: string) => notesOf(person),
+    audienceProfile: async (person: string) =>
+      (await vault.readPerson<PersonData>(person)).data.audience !== undefined,
+  });
+
+  /** Give a harness a person's notes for one slot and purpose set. */
+  const createGrant = (
+    person: string,
+    input: PersonGrantCreateRequest,
+  ): Promise<Answer<{ readonly grant: string; readonly rev: number; readonly notes: number }>> =>
+    guarded(async () => {
+      const status = await ready();
+      if (!("state" in status)) return status;
+      const row = rowFor(person, "people.grant.manage");
+      if ("ok" in row) return row;
+      if (row.state !== "active") return erasing(row);
+      if (!HARNESS_ID_RE.test(input.harness)) {
+        return refused("invalid", "harness", "That is not a harness id.");
+      }
+      if (!PERSON_SLOT_RE.test(input.slot)) {
+        return refused("invalid", "slot", "A slot is a lowercase name, like `asker`.");
+      }
+      const purposes = [...new Set(input.purposes)];
+      if (purposes.length === 0 || !purposes.every((p) => oneOf(PEOPLE_PURPOSES, p))) {
+        return refused("invalid", "purposes", `Purposes are: ${PEOPLE_PURPOSES.join(", ")}.`);
+      }
+      const processing = input.processing;
+      // Where the harness sends text decides which grants fit it: what can't be told is no.
+      const dataPath = options.harnessDataPath?.(input.harness);
+      if (dataPath === undefined) {
+        return refused(
+          "precondition_failed",
+          "data-path",
+          "Where this harness sends text can't be read, so its notes can't be given to it. Check its spec with `crewhaus models audit` in its folder.",
+        );
+      }
+      if (processing.mode === "listed") {
+        const providers = processing.providers ?? [];
+        const hosts = processing.hosts ?? [];
+        if (providers.length === 0 && hosts.length === 0) {
+          return refused(
+            "invalid",
+            "processing",
+            "Name at least one model service or host the notes may be sent to.",
+          );
+        }
+        const outside = dataPath.find((entry) => !listedAllows(entry, providers, hosts));
+        if (outside !== undefined) {
+          return refused(
+            "precondition_failed",
+            "unlisted-slot",
+            `This harness sends text to ${outside.label}, which is not one of the services listed, so these notes can't be given to it.`,
+          );
+        }
+      } else {
+        const remote = dataPath.find((entry) => !entry.local);
+        if (remote !== undefined) {
+          return refused(
+            "precondition_failed",
+            "remote-slot",
+            `This harness sends text to ${remote.label}, which is not on this computer, so notes kept on this computer can't be given to it.`,
+          );
+        }
+      }
+      let expiresAt: string | undefined;
+      if (input.until !== undefined) {
+        const until = Date.parse(input.until);
+        if (!Number.isFinite(until) || until <= now()) {
+          return refused("invalid", "until", "The end date must be a date in the future.");
+        }
+        expiresAt = iso(until);
+      }
+      const claims = [...new Set(input.claims ?? [])];
+      if (claims.length > 0) {
+        const own = new Set((await notesOf(person)).map((note) => note.id));
+        if (!claims.every((id) => own.has(id))) return NOT_FOUND;
+      }
+      const { data } = await vault.readPerson<PersonData>(person);
+      const pgr = mintId("pgr");
+      const record: GrantRecord = {
+        v: 1,
+        pgr,
+        rev: 1,
+        person,
+        harness: input.harness,
+        slot: input.slot,
+        purposes,
+        include: {
+          ...(input.areas !== undefined && input.areas.length > 0
+            ? { areas: [...new Set(input.areas)] }
+            : {}),
+          ...(claims.length > 0 ? { claims } : {}),
+        },
+        recipients:
+          input.replies === "direct" ? [{ kind: "self" }, { kind: "direct" }] : [{ kind: "self" }],
+        processing:
+          processing.mode === "listed"
+            ? {
+                mode: "listed",
+                providers: [...new Set(processing.providers ?? [])].sort(),
+                hosts: [...new Set(processing.hosts ?? [])].sort(),
+              }
+            : { mode: "this-computer" },
+        viewers: [],
+        ...(data.audience === undefined ? { subject: row.owner } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        createdBy: actor,
+        createdAt: iso(now()),
+        state: "active",
+      };
+      return command(
+        { kind: "people.grants.create", target: target(person), body: { ...input } },
+        async () => {
+          await vault.write(async (w) => {
+            w.writeGrant(record);
+            await rebuildHarness(vault, w, input.harness, rebuildInputs());
+          });
+          const view = grantView(record);
+          return {
+            value: { grant: pgr, rev: 1, notes: view.claims },
+            effects: [
+              { kind: "vault", ref: `home/pgrant/${pgr}`, status: "done", observed: "grant 1" },
+            ],
+          };
+        },
+      );
+    });
+
+  /**
+   * End a grant: its pack is deleted, the harness index rebuilt without it, and the open
+   * requests in conversations it touched withdrawn.
+   */
+  const revokeGrant = (
+    pgr: string,
+  ): Promise<Answer<{ readonly grant: string; readonly withdrawn: number }>> =>
+    guarded(async () => {
+      const status = await ready();
+      if (!("state" in status)) return status;
+      if (!isId("pgr", pgr)) return NOT_FOUND;
+      const record = vault.grantRecords().records.find((r) => r.pgr === pgr);
+      if (record === undefined) return NOT_FOUND;
+      const row = rowFor(record.person, "people.grant.manage");
+      if ("ok" in row) return row;
+      if (record.state === "revoked") {
+        return refused("conflict", "revoked", "This grant was already revoked.");
+      }
+      return command(
+        { kind: "people.grants.revoke", target: target(record.person), body: { grant: pgr } },
+        async () => {
+          await vault.write(async (w) => {
+            w.writeGrant({
+              ...record,
+              rev: record.rev + 1,
+              state: "revoked",
+              revokedAt: iso(now()),
+            });
+            w.removePack(record.harness, pgr);
+            await rebuildHarness(vault, w, record.harness, rebuildInputs());
+          });
+          const withdrawn = (await options.supersedeForGrant?.(record.harness, pgr)) ?? 0;
+          return {
+            value: { grant: pgr, withdrawn },
+            effects: [
+              { kind: "vault", ref: `home/pgrant/${pgr}`, status: "done", observed: "revoked" },
+            ],
+          };
+        },
+      );
+    });
+
+  /** A profile's grants, newest first. Reads only: expiry is computed, never written. */
+  const listGrants = async (person: string): Promise<Answer<readonly PersonGrantView[]>> =>
+    guarded(async () => {
+      const status = await ready();
+      if (!("state" in status)) return status;
+      const row = rowFor(person, "people.grant.manage");
+      if ("ok" in row) return row;
+      const views = vault
+        .grantRecords()
+        .records.filter((record) => record.person === person)
+        .map(grantView)
+        .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+      return { ok: true, value: views };
+    });
+
+  /**
+   * The grants a harness holds that the actor may manage: what each slot may read, for
+   * what, and where it may go. Ids and closed values only. Reads only.
+   */
+  const manifestFor = async (hrn: string): Promise<Answer<readonly HarnessManifestRow[]>> =>
+    guarded(async () => {
+      const status = await ready();
+      if (!("state" in status)) return status;
+      if (!HARNESS_ID_RE.test(hrn))
+        return refused("invalid", "harness", "That is not a harness id.");
+      const rows: HarnessManifestRow[] = [];
+      for (const record of vault.grantRecords().records) {
+        if (record.harness !== hrn) continue;
+        const row = rowFor(record.person, "people.grant.manage");
+        if ("ok" in row) continue;
+        rows.push({
+          grant: record.pgr,
+          person: record.person,
+          slot: record.slot,
+          purposes: [...record.purposes],
+          processing: record.processing,
+          state: grantState(record, now()),
+          ...(record.expiresAt !== undefined ? { expiresAt: record.expiresAt } : {}),
+        });
+      }
+      rows.sort((a, b) =>
+        a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : a.grant < b.grant ? -1 : 1,
+      );
+      return { ok: true, value: rows };
+    });
+
+  /** The grants in force on a harness, by count: what retiring it revokes. */
+  const harnessGrantsInForce = (hrn: string): readonly GrantRecord[] =>
+    vault
+      .grantRecords()
+      .records.filter((record) => record.harness === hrn && grantInForce(record, now()));
+
   return {
     actor,
     setup,
@@ -1699,5 +2047,10 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
     activity: activityOf,
     planErasure,
     runErasure,
+    createGrant,
+    revokeGrant,
+    listGrants,
+    manifestFor,
+    harnessGrantsInForce,
   };
 }

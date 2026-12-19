@@ -27,6 +27,7 @@ import {
   featureSupport,
 } from "@crewhaus/ir/support";
 import { createDefaultEngine } from "@crewhaus/migration-engine";
+import { type ParsedModelString, parseModelString } from "@crewhaus/model-router";
 import { isEnvSet, modelCredentialGroups, selectedProvider } from "@crewhaus/preflight";
 import type { SpecIssue } from "@crewhaus/spec";
 import { type SchemaIdentity, specSchemaIdentity } from "@crewhaus/spec/identity";
@@ -193,13 +194,49 @@ function warningsOf(stages: CheckStages): CheckSpecWarning[] {
   return out;
 }
 
+/**
+ * The provider a model string runs on and its credential groups (each an
+ * either-or list of environment names), read through the router's own
+ * grammar: a named compatible host (`groq/`, `together/`, …) is that host
+ * with its own key; `azure/` needs both its key and its endpoint; `vertex/`
+ * authenticates with Application Default Credentials, so it names no group.
+ * Any other string keeps preflight's answer.
+ */
+function accessOfModel(model: string): {
+  readonly provider: string;
+  readonly groups: ReadonlyArray<ReadonlyArray<string>>;
+} {
+  const fallback = () => ({
+    provider: selectedProvider(model) ?? "unknown",
+    groups: modelCredentialGroups(model),
+  });
+  let parsed: ParsedModelString;
+  try {
+    parsed = parseModelString(model);
+  } catch {
+    return fallback();
+  }
+  if (parsed.providerId === "openai") {
+    if (parsed.azure !== undefined) {
+      return { provider: "azure", groups: [["AZURE_OPENAI_API_KEY"], ["AZURE_OPENAI_ENDPOINT"]] };
+    }
+    if (parsed.hostId !== undefined && parsed.apiKeyEnv !== undefined) {
+      return { provider: parsed.hostId, groups: [[parsed.apiKeyEnv]] };
+    }
+  }
+  if ((parsed.providerId === "anthropic" || parsed.providerId === "gemini") && parsed.vertex) {
+    return { provider: "vertex", groups: [] };
+  }
+  return fallback();
+}
+
 function modelAccessOf(stages: CheckStages, env: CheckSpecOptions["env"]): CheckSpecModelAccess[] {
   if (stages.ir === undefined) return [];
   const out: CheckSpecModelAccess[] = [];
   for (const slot of enumerateModelSlots(stages.ir)) {
-    // A federation slot names a peer's URL, not a model with a credential.
+    // A federation slot names a peer, not a model with a credential.
     if (slot.kind === "federation") continue;
-    const groups = modelCredentialGroups(slot.model);
+    const { provider, groups } = accessOfModel(slot.model);
     const envNames = groups.flat();
     const present =
       env !== undefined && groups.length > 0
@@ -207,7 +244,7 @@ function modelAccessOf(stages: CheckStages, env: CheckSpecOptions["env"]): Check
         : undefined;
     out.push({
       slot: slot.label,
-      provider: selectedProvider(slot.model) ?? "unknown",
+      provider,
       envNames,
       ...(present !== undefined ? { present } : {}),
     });

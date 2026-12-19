@@ -141,6 +141,36 @@ describe("modelAccess: what every model slot needs, by name and presence", () =>
     for (const c of checkSpec(YAML).modelAccess) expect("present" in c).toBe(false);
   });
 
+  test("a named compatible host, Azure and Vertex each name their own provider and credentials", () => {
+    const yaml = [
+      CLI,
+      "compaction:",
+      "  model: groq/llama-3.3-70b",
+      "security:",
+      "  justification: { judge: claude, model: azure/my-deployment }",
+      "watchme:",
+      "  judge: { model: vertex/claude-sonnet-4-5 }",
+      "",
+    ].join("\n");
+    const rows = Object.fromEntries(
+      checkSpec(yaml).modelAccess.map((c) => [c.slot, [c.provider, c.envNames]]),
+    );
+    expect(rows["compaction.model"]).toEqual(["groq", ["GROQ_API_KEY"]]);
+    expect(rows["security.justification.model"]).toEqual([
+      "azure",
+      ["AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT"],
+    ]);
+    expect(rows["watchme.judge.model"]).toEqual(["vertex", []]);
+    const one = checkSpec(yaml, { env: { AZURE_OPENAI_API_KEY: "x" } }).modelAccess;
+    const both = checkSpec(yaml, {
+      env: { AZURE_OPENAI_API_KEY: "x", AZURE_OPENAI_ENDPOINT: "https://a.example" },
+    }).modelAccess;
+    const azure = (rows2: typeof one) =>
+      rows2.find((c) => c.slot === "security.justification.model")?.present;
+    expect(azure(one)).toBe(false);
+    expect(azure(both)).toBe(true);
+  });
+
   test("a federated sub-agent's peer has no model-access row", () => {
     const yaml = `${CLI}  sub_agents:\n    peer:\n      description: remote\n      instructions: go\n      federation:\n        url: https://peer.example.com\n`;
     const result = checkSpec(yaml);

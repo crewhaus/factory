@@ -6,11 +6,14 @@
  *
  * - {@link MergeOps.runHeldOutChecks} merges the base and the head in the managed clone
  *   (`git merge-tree --write-tree`), makes that tree a commit with a fixed identity and
- *   date, and runs the declared checks and then the held-out ones on a throwaway export of
- *   exactly that commit, never in the agent's worktree. The clone's objects are shared with
- *   the agent's worktree, so every git call turns replace refs and grafts off, and a clone
- *   that holds either is refused before any call. The export is removed afterwards, and a
- *   check that changed the export's git link or left a git directory in it fails. One
+ *   date, and runs the declared checks and then the held-out ones, each list in a
+ *   throwaway export of exactly that commit of its own, never in the agent's worktree. A
+ *   change that edits what decides how a check judges it (see `merge-judge.ts`) fails
+ *   without anything run. The
+ *   clone's objects are shared with the agent's worktree, so every git call turns replace
+ *   refs and grafts off, and a clone that holds either is refused before any call. Each
+ *   export is removed afterwards, and a check that changed its git link or left a git
+ *   directory in it fails. One
  *   workspace line records the results for that `{baseSha, headSha}` and that exact check
  *   list; with no check to run, nothing is recorded and nothing passes.
  * - {@link MergeOps.mergePullRequest} asks the host to merge at exactly `headSha` (the
@@ -41,8 +44,15 @@ import {
   readWorkspaces,
 } from "../work-items/index";
 import { type RepositoryBinding, assertHarnessCwd, bindingDirOf } from "./bindings";
-import { type CheckRunner, NO_SANDBOX_REMEDY, runDeclaredChecks } from "./checks";
+import {
+  type CheckRunner,
+  type ChecksAnswer,
+  NO_SANDBOX_REMEDY,
+  checkName,
+  runDeclaredChecks,
+} from "./checks";
 import { type GitCall, type NetworkGit, SHA_RE } from "./git";
+import { judgeEdited } from "./merge-judge";
 import { mergeComment, revertBody, revertTitle } from "./pr-body";
 import { appendWorkspace, removeContainedDir, writeCheckFile } from "./records";
 
@@ -113,7 +123,14 @@ export type HeldOutAnswer =
        * Why the checks did not run (`no-checks`: neither the binding nor the ceiling names
        * one), or why the result failed without a failing check.
        */
-      readonly why?: "no-sandbox" | "sandbox-failed" | "conflict" | "export-changed" | "no-checks";
+      readonly why?:
+        | "no-sandbox"
+        | "sandbox-failed"
+        | "conflict"
+        | "export-changed"
+        | "no-checks"
+        /** The change edits a file that decides how a check judges it: no check ran. */
+        | "judge-changed";
     }
   | MergeRefusal;
 
@@ -403,87 +420,138 @@ export function createMergeOps(port: MergePort): MergeOps {
         message: "The merge result could not be made.",
       };
     }
+    // A change that edits what decides how a check judges it is never judged by that check:
+    // every check fails without running, and the merge waits for a person.
+    const judged = await judgeEdited({
+      step: port.step,
+      repoDir,
+      baseSha,
+      commit,
+      declared: binding.checks,
+      heldOut: input.extra,
+    });
+    if ("unreadable" in judged) {
+      return {
+        ok: false,
+        code: "unsupported_host",
+        message: "The merge result could not be compared with its base.",
+      };
+    }
+    const edited = judged.edited;
+    const head10 = headSha.slice(0, 10);
+    const results: HeldOutResult[] = [];
+    if (edited !== undefined) {
+      const shown = edited.replace(/\p{Cc}/gu, "?");
+      for (const [k, argv] of checks.entries()) {
+        const log = `held-out-${head10}-${k}.log`;
+        const check = checkName(argv);
+        writeCheckFile(
+          harnessDir,
+          wi,
+          log,
+          port.redact(
+            `$ ${check}\nNot run: this change edits ${shown}, which decides how this check judges it.\n[exit 1]\n`,
+          ),
+        );
+        results.push({ k, check, exit: 1, log });
+      }
+      await recordResults(wi, ws, input.actor, { baseSha, headSha, tree, checkSet }, results);
+      return {
+        ok: true,
+        outcome: "fail",
+        mergeTree: tree,
+        results,
+        checkSet,
+        why: "judge-changed",
+      };
+    }
     const parent = ensureDirContained(harnessDir, join(bindingDirOf(binding.name), "held-out"), {
       mode: 0o700,
     });
     if (!parent.ok) return { ok: false, code: "unsupported_host", message: parent.reason };
-    const name = `${headSha.slice(0, 12)}-${randomBytes(4).toString("hex")}`;
-    const exportDir = join(parent.real, name);
-    const exportRel = join(bindingDirOf(binding.name), "held-out", name);
-    const results: HeldOutResult[] = [];
+    /**
+     * Run one list of checks in a throwaway export of the merge commit of its own, removed
+     * afterwards; `changed` when a check changed the export's git link or left a git
+     * directory below it.
+     */
+    const inExport = async (
+      list: readonly (readonly string[])[],
+    ): Promise<{ readonly answer: ChecksAnswer; readonly changed: boolean } | MergeRefusal> => {
+      const name = `${headSha.slice(0, 12)}-${randomBytes(4).toString("hex")}`;
+      const exportDir = join(parent.real, name);
+      const exportRel = join(bindingDirOf(binding.name), "held-out", name);
+      try {
+        const added = await port.step({
+          repoDir,
+          args: ["worktree", "add", "--quiet", "--detach", exportDir, commit],
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        if (added.code !== 0) {
+          return {
+            ok: false,
+            code: "unsupported_host",
+            message: "The merge result could not be checked out.",
+          };
+        }
+        const link = readLink(exportDir);
+        const answer = await runDeclaredChecks({
+          binding: { ...binding, checks: list.map((argv) => [...argv]) },
+          worktree: exportDir,
+          runner,
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        // The export's git link is as `worktree add` wrote it, and no check left a git
+        // directory below it: otherwise its results count for nothing.
+        const changed =
+          readLink(exportDir) !== link || link === undefined || nestedGit(exportDir) !== false;
+        return { answer, changed };
+      } finally {
+        await port.step({ repoDir, args: ["worktree", "remove", "--force", exportDir] });
+        removeContainedDir(harnessDir, exportRel);
+        await port.step({ repoDir, args: ["worktree", "prune"] });
+      }
+    };
     let why: "sandbox-failed" | "export-changed" | undefined;
-    try {
-      const added = await port.step({
-        repoDir,
-        args: ["worktree", "add", "--quiet", "--detach", exportDir, commit],
-        ...(signal !== undefined ? { signal } : {}),
-      });
-      if (added.code !== 0) {
-        return {
-          ok: false,
-          code: "unsupported_host",
-          message: "The merge result could not be checked out.",
-        };
-      }
-      const link = readLink(exportDir);
-      const answer = await runDeclaredChecks({
-        binding: { ...binding, checks },
-        worktree: exportDir,
-        runner,
-        ...(signal !== undefined ? { signal } : {}),
-      });
-      // The export's git link is as `worktree add` wrote it, and no check left a git
-      // directory below it: otherwise its results count for nothing.
-      if (readLink(exportDir) !== link || link === undefined || nestedGit(exportDir) !== false) {
-        why = "export-changed";
-      }
-      if (!answer.ran) {
-        why = answer.reason === NO_SANDBOX_REMEDY ? undefined : "sandbox-failed";
-        if (why === undefined) {
+    // The declared checks, then the held-out ones, each list in a fresh export: nothing a
+    // declared check writes is there when a held-out check runs. `k` stays the index into
+    // the whole list.
+    const lists = [
+      { offset: 0, list: binding.checks },
+      { offset: binding.checks.length, list: input.extra },
+    ];
+    for (const { offset, list } of lists) {
+      if (list.length === 0) continue;
+      const ran = await inExport(list);
+      if (isRefusal(ran)) return ran;
+      if (ran.changed) why = "export-changed";
+      if (!ran.answer.ran) {
+        if (ran.answer.reason === NO_SANDBOX_REMEDY) {
           return { ok: true, outcome: "not-run", results: [], checkSet, why: "no-sandbox" };
         }
-      } else {
-        for (const r of answer.results) {
-          const log = `held-out-${headSha.slice(0, 10)}-${r.k}.log`;
-          const output = port.redact(r.output);
-          writeCheckFile(
-            harnessDir,
-            wi,
-            log,
-            `$ ${r.name}\n${output}${output.endsWith("\n") ? "" : "\n"}[exit ${r.exit}${r.timedOut ? ", timed out" : ""}]\n`,
-          );
-          results.push({ k: r.k, check: r.name, exit: r.exit, log });
-        }
+        why = "sandbox-failed";
+        break;
       }
-    } finally {
-      await port.step({ repoDir, args: ["worktree", "remove", "--force", exportDir] });
-      removeContainedDir(harnessDir, exportRel);
-      await port.step({ repoDir, args: ["worktree", "prune"] });
+      for (const r of ran.answer.results) {
+        const k = r.k + offset;
+        const log = `held-out-${head10}-${k}.log`;
+        const output = port.redact(r.output);
+        writeCheckFile(
+          harnessDir,
+          wi,
+          log,
+          `$ ${r.name}\n${output}${output.endsWith("\n") ? "" : "\n"}[exit ${r.exit}${r.timedOut ? ", timed out" : ""}]\n`,
+        );
+        results.push({ k, check: r.name, exit: r.exit, log });
+      }
     }
     if (why === "sandbox-failed") return { ok: true, outcome: "not-run", results, checkSet, why };
-    const fields: Pick<
-      WorkspaceLine,
-      "state" | "event" | "baseSha" | "headSha" | "mergeTree" | "checkSet" | "results"
-    > = {
-      state: ws.state,
-      event: "checked",
-      baseSha,
-      headSha,
-      mergeTree: tree,
-      checkSet,
-      results: results.map((r) => ({ k: r.k, exit: why === "export-changed" ? 1 : r.exit })),
-    };
-    await appendWorkspace(harnessDir, {
-      v: 1,
-      at: port.stamp(),
-      id: wi,
-      by: input.actor.by,
-      via: input.actor.via,
-      ...(input.actor.run !== undefined ? { run: input.actor.run } : {}),
-      binding: ws.binding,
-      branch: ws.branch,
-      ...fields,
-    });
+    await recordResults(
+      wi,
+      ws,
+      input.actor,
+      { baseSha, headSha, tree, checkSet },
+      results.map((r) => (why === "export-changed" ? { ...r, exit: 1 } : r)),
+    );
     const passed =
       why === undefined && results.length === checks.length && results.every((r) => r.exit === 0);
     return {
@@ -494,6 +562,44 @@ export function createMergeOps(port: MergePort): MergeOps {
       checkSet,
       ...(why !== undefined ? { why } : {}),
     };
+  }
+
+  /** One workspace line: these results, for this base, head, merge tree and check list. */
+  async function recordResults(
+    wi: string,
+    ws: FoldedWorkspace,
+    actor: MergeActor,
+    at: {
+      readonly baseSha: string;
+      readonly headSha: string;
+      readonly tree: string;
+      readonly checkSet: string;
+    },
+    results: readonly HeldOutResult[],
+  ): Promise<void> {
+    const fields: Pick<
+      WorkspaceLine,
+      "state" | "event" | "baseSha" | "headSha" | "mergeTree" | "checkSet" | "results"
+    > = {
+      state: ws.state,
+      event: "checked",
+      baseSha: at.baseSha,
+      headSha: at.headSha,
+      mergeTree: at.tree,
+      checkSet: at.checkSet,
+      results: results.map((r) => ({ k: r.k, exit: r.exit })),
+    };
+    await appendWorkspace(harnessDir, {
+      v: 1,
+      at: port.stamp(),
+      id: wi,
+      by: actor.by,
+      via: actor.via,
+      ...(actor.run !== undefined ? { run: actor.run } : {}),
+      binding: ws.binding,
+      branch: ws.branch,
+      ...fields,
+    });
   }
 
   async function mergePullRequest(

@@ -7,6 +7,7 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./delegation": "./src/delegation.ts",
     "./policy": "./src/policy.ts",
     "./redact": "./src/redact.ts",
     "./slots": "./src/slots.ts",
@@ -15,6 +16,9 @@
   },
   "scripts": {
     "test": "bun test src"
+  },
+  "dependencies": {
+    "@crewhaus/run-context": "workspace:*"
   },
   "license": "Apache-2.0",
   "author": {

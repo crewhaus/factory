@@ -11,6 +11,7 @@
     { "path": "../ir" },
     { "path": "../run-context" },
     { "path": "../runtime-core" },
+    { "path": "../spec" },
     { "path": "../tool-catalog" },
     { "path": "../tool-consult" },
     { "path": "../trace-event-bus" }

@@ -95,6 +95,7 @@
  * (`crewhaus serve`) calls it once per run — never caches the fragment.
  */
 import type { ProviderAdapter } from "@crewhaus/adapter-anthropic";
+import { declaredPricingKey } from "@crewhaus/cost-tracker";
 import { classifyRouteLabel } from "@crewhaus/eval-judge";
 import { escapeJsonString } from "@crewhaus/infra-utils";
 import type {
@@ -111,6 +112,7 @@ import type {
   RouteClassifierFn,
   RunChatLoopOptions,
 } from "@crewhaus/runtime-core";
+import { declaredPriceKeyRefusal } from "@crewhaus/spec/model-price";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import {
   type ConsultRunner,
@@ -407,11 +409,55 @@ export function scopedModelWiringFragment(
  * nested-`runChatLoop` runner on the roster, and the `Escalate` tool with the
  * latch the loop consumes — see {@link wireModelDirected}.
  */
+/**
+ * `declared` without every price that would also price `model`'s calls under
+ * another model's name: a declared row whose `(provider, wire id)` key is
+ * `model`'s, for a model of another family (`declaredPriceKeyRefusal`). Such
+ * a call reads "cost unknown", never another model's price. Every other row
+ * is kept, and `undefined` when none is left.
+ */
+export function withoutCollidingDeclaredPrices(
+  declared: IrDeclaredPricing | undefined,
+  model: string,
+  at: string,
+): IrDeclaredPricing | undefined {
+  if (declared === undefined) return undefined;
+  const key = declaredPricingKey(model);
+  if (key === undefined) return declared;
+  const kept: Record<string, NonNullable<IrDeclaredPricing[string]>> = {};
+  let dropped = false;
+  for (const [declaredModel, row] of Object.entries(declared)) {
+    const rowKey = declaredPricingKey(declaredModel);
+    const sameKey = rowKey?.provider === key.provider && rowKey.modelId === key.modelId;
+    if (
+      declaredModel !== model &&
+      sameKey &&
+      declaredPriceKeyRefusal(at, model, [{ label: declaredModel, model: declaredModel }]) !==
+        undefined
+    ) {
+      dropped = true;
+      continue;
+    }
+    kept[declaredModel] = row;
+  }
+  if (!dropped) return declared;
+  return Object.keys(kept).length > 0 ? kept : undefined;
+}
+
 export function wireModels(
   fragment: ModelWiringFragment,
   deps: WireModelsDeps,
 ): ModelWiringRunOptions {
   const overridden = typeof deps.modelOverride === "string";
+  // A `--model` override runs a model the spec did not price: a declared
+  // price under the same pricing key belongs to another model, so it is left out.
+  const declaredPricing = overridden
+    ? withoutCollidingDeclaredPrices(
+        fragment.declaredPricing,
+        deps.modelOverride as string,
+        "--model",
+      )
+    : fragment.declaredPricing;
   const fallbacks = fragment.modelFallbacks;
   const pool = !overridden ? fragment.modelPool : undefined;
   return {
@@ -423,9 +469,7 @@ export function wireModels(
       ? { modelTiers: fragment.modelTiers }
       : {}),
     ...(pool !== undefined ? { modelPool: pool } : {}),
-    ...(fragment.declaredPricing !== undefined
-      ? { declaredPricing: fragment.declaredPricing }
-      : {}),
+    ...(declaredPricing !== undefined ? { declaredPricing } : {}),
     ...(pool !== undefined ? wireHybrid(pool, deps) : {}),
   };
 }

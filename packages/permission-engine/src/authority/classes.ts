@@ -62,6 +62,11 @@ export type DecisionPolicyLiteral = DecisionLevel & {
   /** The `alwaysAllow` patterns the agreement's classes generated. */
   readonly allow: readonly string[];
   readonly perClass?: Readonly<Partial<Record<ActionClass, DecisionLevel>>>;
+  /**
+   * The files the spec names for itself that are the owner's to change (the IR's
+   * `decisionPolicy.setupFiles`): a park of a call that writes one is the owner's.
+   */
+  readonly setupFiles?: readonly string[];
 };
 
 /**

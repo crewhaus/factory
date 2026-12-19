@@ -34,6 +34,19 @@ const CLAIM = {
   at: AT,
 } as const;
 
+const GRANT = {
+  grant: mintId("pgr"),
+  rev: 1,
+  person: PSN,
+  harness: `hrn_${"0".repeat(16)}`,
+  slot: "asker",
+  purposes: ["communication"],
+  claims: 0,
+  processing: { mode: "listed", providers: ["anthropic"], hosts: [] },
+  state: "active",
+  createdAt: AT,
+} as const;
+
 const ACTIVITY = { at: AT, actor: PRN, event: "claim.created", counts: { notes: 1 } } as const;
 
 export const EXAMPLES = {
@@ -55,6 +68,14 @@ export const EXAMPLES = {
     bytes: 10,
   },
   exportRequest: {},
+  personGrantCreateRequest: {
+    harness: `hrn_${"0".repeat(16)}`,
+    slot: "asker",
+    purposes: ["communication"],
+    processing: { mode: "this-computer" },
+  },
+  personGrant: GRANT,
+  personGrantList: { items: [GRANT], snapshotAt: CURSOR },
   peopleSetupRequest: { custody: "keychain" },
   peopleVaultState: { state: "not-set-up" },
   personActivityList: { items: [ACTIVITY], snapshotAt: CURSOR },

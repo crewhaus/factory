@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   EXPORT_JOB_KIND,
+  HOME_JOB_DECIDER_ENV,
   HOME_JOB_ENV,
   HOME_JOB_OWNER_ENV,
   JOB_KINDS,
@@ -200,10 +201,11 @@ describe("the quality change job", () => {
 });
 
 describe("the names CrewHaus sets for the commands it starts", () => {
-  test("exactly five names, each the constant its owner reads", () => {
+  test("exactly six names, each the constant its owner reads", () => {
     expect([...RESERVED_ENV_NAMES].sort()).toEqual([
       "CREWHAUS_AGENT_TOOL",
       "CREWHAUS_HOME_JOB",
+      "CREWHAUS_HOME_JOB_DECIDER",
       "CREWHAUS_HOME_JOB_OWNER",
       "CREWHAUS_INTAKE_PAUSE_IGNORED",
       "CREWHAUS_LEASE_REF",
@@ -211,6 +213,7 @@ describe("the names CrewHaus sets for the commands it starts", () => {
     for (const name of [
       HOME_JOB_ENV,
       HOME_JOB_OWNER_ENV,
+      HOME_JOB_DECIDER_ENV,
       LEASE_REF_ENV,
       INTAKE_PAUSE_IGNORED_ENV,
     ]) {
@@ -225,22 +228,33 @@ describe("the names CrewHaus sets for the commands it starts", () => {
     expect(isReservedEnvName("CREWHAUS_HOME_JOBS", "win32")).toBe(false);
   });
 
-  test("a job is told by Home whether it acts for the owner and which lease it holds, every name present", () => {
+  test("a job is told by Home whether it acts for the owner, at which class, and which lease it holds, every name present", () => {
     const shapes: ReadonlyArray<
-      readonly [{ needs?: readonly string[] }, string | undefined, string, string]
+      readonly [
+        { needs?: readonly string[]; decider?: string },
+        string | undefined,
+        string,
+        string,
+        string,
+      ]
     > = [
-      [{}, undefined, "", ""],
-      [{ needs: ["h.eval.run"] }, "ref-1", "", "ref-1"],
-      [{ needs: ["h.spec.edit.security"] }, "ref-2", "1", "ref-2"],
-      [{ needs: ["h.spec.edit.security"] }, undefined, "1", ""],
+      [{}, undefined, "", "", ""],
+      [{ needs: ["h.eval.run"] }, "ref-1", "", "", "ref-1"],
+      [{ needs: ["h.spec.edit.security"] }, "ref-2", "1", "", "ref-2"],
+      [{ needs: ["h.spec.edit.security"] }, undefined, "1", "", ""],
+      [{ decider: "maintainer" }, "ref-3", "", "maintainer", "ref-3"],
+      [{ decider: "owner" }, undefined, "", "owner", ""],
+      // Only the two classes are ever told: anything else is no class.
+      [{ decider: "operator" }, undefined, "", "", ""],
     ];
-    for (const [job, lease, owner, ref] of shapes) {
+    for (const [job, lease, owner, decider, ref] of shapes) {
       const env = homeJobEnv(job, lease);
       expect(Object.keys(env).sort()).toEqual(
-        [HOME_JOB_ENV, HOME_JOB_OWNER_ENV, LEASE_REF_ENV].sort(),
+        [HOME_JOB_ENV, HOME_JOB_OWNER_ENV, HOME_JOB_DECIDER_ENV, LEASE_REF_ENV].sort(),
       );
       expect(env[HOME_JOB_ENV]).toBe("1");
       expect(env[HOME_JOB_OWNER_ENV]).toBe(owner);
+      expect(env[HOME_JOB_DECIDER_ENV]).toBe(decider);
       expect(env[LEASE_REF_ENV]).toBe(ref);
     }
   });

@@ -465,8 +465,10 @@ async function runJobChild(
   // (homeJobEnv) are laid over everything as the caller's stamps, in the one spelling
   // buildSpawnEnv keeps for each name, so every command the job runs is told by Home
   // alone whether it runs for Home, whether it acts for the owner (only when the job's
-  // handler decided the owner's part) and which lease it holds. Each is set, `""`
-  // included, so a command never reads one from an env file in its directory.
+  // handler decided the owner's part), the class it acts at for the person who asked
+  // (`job.decider`, read directly: only a job whose start the job adapter allowed after
+  // deciding that class again reaches this runner) and which lease it holds. Each is set,
+  // `""` included, so a command never reads one from an env file in its directory.
   const env = absolutePathEnv(
     buildSpawnEnv({
       harnessRoot: job.harnessDir,

@@ -50,4 +50,12 @@ export type IrDecisionPolicy = IrDecisionLevel & {
   };
   /** The owner confirmed "Runs your project's checks on this computer". */
   readonly localChecks?: true;
+  /**
+   * The files the spec names for itself that are the owner's to change, as permission globs
+   * relative to the spec's directory, sorted: those its stdio MCP servers start from, its
+   * `learning.exam` files and the spec's own file under a name other than `crewhaus.yaml`.
+   * A park of a call that writes one, or of a command line that names one, is the owner's.
+   * Present only when there is at least one.
+   */
+  readonly setupFiles?: readonly string[];
 };

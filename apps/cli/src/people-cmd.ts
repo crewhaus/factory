@@ -30,6 +30,7 @@ import {
   PEOPLE_PURPOSES,
   type PeoplePurpose,
   type PersonActivityRow,
+  type PersonGrantView,
   type PersonKind,
   VAULT_CUSTODIES,
   type VaultCustody,
@@ -62,7 +63,12 @@ import {
 import { cliAuthorizeActor } from "./control-authority";
 import { resolveHangarRoot } from "./hangar-cmd";
 import { buildProductionKnowledgeRedactor } from "./knowledge-redactor";
-import { erasurePortsFor, peopleRuntime } from "./people-runtime";
+import {
+  erasurePortsFor,
+  grantRevocationFor,
+  harnessDataPathFor,
+  peopleRuntime,
+} from "./people-runtime";
 import type { CliFamily } from "./verbs";
 
 export type PeopleCommandResult = {
@@ -132,9 +138,18 @@ const PEOPLE_USAGE_LINES: readonly string[] = [
   "  crewhaus people erase <psn_…> [--dry-run] [--expect <digest>]",
   "                                   the dry run lists what goes and what stays, everywhere the",
   "                                   profile was used; the real run asks for the profile's name",
+  "  crewhaus people grant <psn_…> --harness <hrn_…> --slot <s> --purpose <p>... [--area <a>]...",
+  "       [--include <pcl_…>]... --processing this-computer|listed [--service <provider>]...",
+  "       [--host <host>]... [--replies direct] [--until <yyyy-mm-dd>]",
+  "                                   let a harness use a profile's notes for these purposes",
+  "  crewhaus people grants <psn_…> [--json]",
+  "                                   the harnesses a profile is given to",
+  "  crewhaus people revoke <pgr_…>   take a grant back",
+  "  crewhaus people manifest <hrn_…> [--json]",
+  "                                   what a harness may read, by slot",
   "",
-  "  Profiles are kept encrypted beside Home's own files, never in a harness. No harness can",
-  "  use a profile yet. Kinds: personal, audience (a group), synthetic (a made-up persona).",
+  "  Profiles are kept encrypted beside Home's own files, never in a harness. A harness reads",
+  "  only the notes a grant gives it. Kinds: personal, audience (a group), synthetic (a made-up persona).",
   "  Purposes (every one when none is given): communication, accessibility, scheduling,",
   "  recommendations, decision-support, drafting, learning-support, research-context, simulation.",
 ];
@@ -197,6 +212,23 @@ export const CLI_FAMILY = {
     },
     activity: { flags: { json: "boolean", limit: "value" } },
     erase: { flags: { "dry-run": "boolean", expect: "value" } },
+    grant: {
+      flags: {
+        harness: "value",
+        slot: "value",
+        purpose: "values",
+        area: "values",
+        include: "values",
+        processing: "value",
+        service: "values",
+        host: "values",
+        replies: "value",
+        until: "value",
+      },
+    },
+    grants: { flags: { json: "boolean" } },
+    revoke: { flags: {} },
+    manifest: { flags: { json: "boolean" } },
   },
 } as const satisfies CliFamily;
 
@@ -313,6 +345,9 @@ type Session = {
   readonly vault: () => Vault | { readonly ok: false; readonly reason: string };
   /** What an erasure acts through outside the vault. */
   readonly erasurePorts: () => ReturnType<typeof erasurePortsFor>;
+  readonly grantRevocation: () => ReturnType<typeof grantRevocationFor>;
+  /** Where each registered harness sends text, which a grant is checked against. */
+  readonly harnessDataPath: () => ReturnType<typeof harnessDataPathFor>;
   /** Loads the redactor a push writes through, once, before an erasure plans. */
   readonly loadRedactor: () => Promise<void>;
 };
@@ -381,6 +416,20 @@ function sessionFor(opts: PeopleCommandOptions, line: () => Promise<string | und
         ...(opts.openRegistry !== undefined ? { openRegistry: opts.openRegistry } : {}),
         ...(redact !== undefined ? { redact } : {}),
         ...(opts.cancelRun !== undefined ? { cancelRun: opts.cancelRun } : {}),
+      }),
+    grantRevocation: () =>
+      grantRevocationFor({
+        env,
+        hangarRoot,
+        now,
+        ...(opts.openRegistry !== undefined ? { openRegistry: opts.openRegistry } : {}),
+      }),
+    harnessDataPath: () =>
+      harnessDataPathFor({
+        env,
+        hangarRoot,
+        now,
+        ...(opts.openRegistry !== undefined ? { openRegistry: opts.openRegistry } : {}),
       }),
     loadRedactor: async () => {
       redact ??= opts.redactor ?? (await buildProductionKnowledgeRedactor());
@@ -552,6 +601,8 @@ async function forWriting(session: Session, requireVault = true): Promise<Opened
     receipts: receiptsFor(session),
     actor: principal,
     now: session.now,
+    supersedeForGrant: session.grantRevocation(),
+    harnessDataPath: session.harnessDataPath(),
   });
   return { admin, principal, vault };
 }
@@ -1377,6 +1428,141 @@ async function eraseVerb(session: Session, argv: readonly string[]): Promise<Peo
   };
 }
 
+// ---------------------------------------------------------------------------
+// Grants
+// ---------------------------------------------------------------------------
+
+/** Where a grant lets the notes go, in words. */
+function processingWords(processing: PersonGrantView["processing"]): string {
+  if (processing.mode === "this-computer") return "stays on this computer";
+  const where = [...(processing.providers ?? []), ...(processing.hosts ?? [])];
+  return `may go to ${where.join(", ")}`;
+}
+
+async function grantVerb(session: Session, argv: readonly string[]): Promise<PeopleCommandResult> {
+  const args = parseArgs("grant", argv, CLI_FAMILY.sub.grant.flags);
+  const psn = exactlyOne("grant", args, "<psn_…>");
+  const harness = one(args, "harness");
+  if (harness === undefined)
+    throw new Error("people grant: name the harness with --harness <hrn_…>");
+  const slot = one(args, "slot");
+  if (slot === undefined)
+    throw new Error("people grant: name the slot with --slot, like --slot asker");
+  const purposes = purposesOf("grant", args);
+  if (purposes === undefined) {
+    throw new Error("people grant: say what the notes are for with --purpose");
+  }
+  const processingRaw = one(args, "processing");
+  if (processingRaw === undefined) {
+    throw new Error(
+      "people grant: say where the notes may be processed with --processing this-computer or listed",
+    );
+  }
+  const mode = choice("grant", "processing", ["this-computer", "listed"] as const, processingRaw);
+  const services = many(args, "service");
+  const hosts = many(args, "host");
+  if (mode === "this-computer" && (services.length > 0 || hosts.length > 0)) {
+    throw new Error("people grant: --service and --host go with --processing listed");
+  }
+  const replies = one(args, "replies");
+  if (replies !== undefined && replies !== "direct") {
+    throw new Error('people grant: --replies takes "direct"');
+  }
+  const until = one(args, "until");
+  const opened = await forWriting(session);
+  if ("done" in opened) return opened.done;
+  const answer = await opened.admin.createGrant(psn, {
+    harness,
+    slot,
+    purposes,
+    ...(many(args, "area").length > 0 ? { areas: many(args, "area") } : {}),
+    ...(many(args, "include").length > 0 ? { claims: many(args, "include") } : {}),
+    processing:
+      mode === "listed"
+        ? {
+            mode,
+            ...(services.length > 0 ? { providers: services } : {}),
+            ...(hosts.length > 0 ? { hosts } : {}),
+          }
+        : { mode },
+    ...(replies === "direct" ? { replies: "direct" as const } : {}),
+    ...(until !== undefined ? { until } : {}),
+  });
+  if (!answer.ok) return answerLines(answer);
+  return {
+    lines: [`Granted: ${answer.value.grant}.`, "The harness picks this up when it next starts."],
+    exitCode: 0,
+  };
+}
+
+async function grantsVerb(session: Session, argv: readonly string[]): Promise<PeopleCommandResult> {
+  const args = parseArgs("grants", argv, CLI_FAMILY.sub.grants.flags);
+  const psn = exactlyOne("grants", args, "<psn_…>");
+  const opened = await forReading(session);
+  if ("done" in opened) return opened.done;
+  const answer = await opened.admin.listGrants(psn);
+  if (!answer.ok) return answerLines(answer);
+  if (args.booleans.has("json")) return { lines: jsonLines({ items: answer.value }), exitCode: 0 };
+  if (answer.value.length === 0) {
+    return {
+      lines: [
+        "No harness can use this profile.",
+        `Give one: crewhaus people grant ${psn} --harness <hrn_…> --slot asker --purpose communication --processing this-computer`,
+      ],
+      exitCode: 0,
+    };
+  }
+  return {
+    lines: answer.value.map(
+      (g) =>
+        `${g.harness} · ${g.slot} · ${g.purposes.join(", ")} · ${processingWords(g.processing)} · ${g.state} · ${g.grant}`,
+    ),
+    exitCode: 0,
+  };
+}
+
+async function revokeVerb(session: Session, argv: readonly string[]): Promise<PeopleCommandResult> {
+  const args = parseArgs("revoke", argv, CLI_FAMILY.sub.revoke.flags);
+  const pgr = exactlyOne("revoke", args, "<pgr_…>");
+  if (!isId("pgr", pgr)) throw new Error(`people revoke: "${pgr}" is not a grant (pgr_…)`);
+  const opened = await forWriting(session);
+  if ("done" in opened) return opened.done;
+  const answer = await opened.admin.revokeGrant(pgr);
+  if (!answer.ok) return answerLines(answer);
+  return {
+    lines: [
+      "Revoked. The harness can't read these notes any more.",
+      ...(answer.value.withdrawn > 0
+        ? [`${answer.value.withdrawn} waiting request(s) from those conversations were withdrawn.`]
+        : []),
+    ],
+    exitCode: 0,
+  };
+}
+
+async function manifestVerb(
+  session: Session,
+  argv: readonly string[],
+): Promise<PeopleCommandResult> {
+  const args = parseArgs("manifest", argv, CLI_FAMILY.sub.manifest.flags);
+  const hrn = exactlyOne("manifest", args, "<hrn_…>");
+  const opened = await forReading(session);
+  if ("done" in opened) return opened.done;
+  const answer = await opened.admin.manifestFor(hrn);
+  if (!answer.ok) return answerLines(answer);
+  if (args.booleans.has("json")) return { lines: jsonLines({ items: answer.value }), exitCode: 0 };
+  if (answer.value.length === 0) {
+    return { lines: ["This harness can't read any profile you manage."], exitCode: 0 };
+  }
+  return {
+    lines: answer.value.map(
+      (row) =>
+        `${row.slot} · ${row.person} · ${row.purposes.join(", ")} · ${processingWords(row.processing)} · ${row.state} · ${row.grant}`,
+    ),
+    exitCode: 0,
+  };
+}
+
 /**
  * Run one `crewhaus people` verb. Bare `people`, `--help` and `-h` print usage, before
  * anything is read or opened.
@@ -1424,6 +1610,14 @@ export async function runPeopleCommand(
         return await exportVerb(session, rest);
       case "activity":
         return await activityVerb(session, rest);
+      case "grant":
+        return await grantVerb(session, rest);
+      case "grants":
+        return await grantsVerb(session, rest);
+      case "revoke":
+        return await revokeVerb(session, rest);
+      case "manifest":
+        return await manifestVerb(session, rest);
       default:
         return await eraseVerb(session, rest);
     }

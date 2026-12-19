@@ -32,6 +32,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { OWNER_BLOCKS, SETTINGS_FILENAME } from "@crewhaus/access-control";
+import { type SmtpSettings, smtpSettingsOf } from "@crewhaus/attention/notifications";
+import { webhookUrlProblem } from "@crewhaus/tool-notify/webhook";
 import {
   DEFAULT_QUIET_HOURS,
   DEFAULT_RULES,
@@ -52,6 +54,8 @@ export type NotificationSettings = {
   readonly mutedGroups: readonly string[];
   /** Webhook sink target, or null. Validated on write. */
   readonly webhookUrl: string | null;
+  /** Home's mail server, without its password (a secret, kept apart), or null. */
+  readonly smtp: SmtpSettings | null;
 };
 
 export type OnboardingSettings = {
@@ -74,6 +78,7 @@ export const DEFAULT_SETTINGS: HangarSettings = {
     quietHours: DEFAULT_QUIET_HOURS,
     mutedGroups: [],
     webhookUrl: null,
+    smtp: null,
   },
   onboarding: { completedAt: null },
 };
@@ -85,6 +90,7 @@ export type SettingsPatch = {
     readonly quietHours?: unknown;
     readonly mutedGroups?: unknown;
     readonly webhookUrl?: unknown;
+    readonly smtp?: unknown;
   };
   readonly onboarding?: { readonly completedAt?: unknown };
 };
@@ -104,7 +110,10 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
  * refuses userinfo (`https://user:token@host/…`) outright: a credential in
  * a URL would be echoed back by the settings route, written to the settings
  * file in the clear, and logged by whatever receives the hook. Naming the
- * refusal is more useful than masking it after the fact.
+ * refusal is more useful than masking it after the fact. A host that is this
+ * computer or its network (`localhost`, a loopback, private or link-local
+ * address) is refused too; a name that resolves to one is refused when the
+ * request is made.
  */
 export function normalizeWebhookUrl(value: unknown): { url: string | null; error?: string } {
   if (value === null || value === undefined || value === "") return { url: null };
@@ -125,7 +134,16 @@ export function normalizeWebhookUrl(value: unknown): { url: string | null; error
         "webhookUrl must not embed credentials — put the secret in a header-bearing proxy or a signed path, not in the URL",
     };
   }
+  const problem = webhookUrlProblem(parsed.toString());
+  if (problem !== undefined) return { url: null, error: problem };
   return { url: parsed.toString() };
+}
+
+/** Home's mail server as stored: checked, or `null` when absent or not well formed. */
+function storedSmtp(raw: unknown): SmtpSettings | null {
+  if (raw === undefined || raw === null) return null;
+  const checked = smtpSettingsOf(raw);
+  return checked === null || "problem" in checked ? null : checked;
 }
 
 function coerce(raw: unknown): HangarSettings {
@@ -144,6 +162,7 @@ function coerce(raw: unknown): HangarSettings {
       quietHours: normalizeQuietHours(notifications["quietHours"]),
       mutedGroups,
       webhookUrl: normalizeWebhookUrl(notifications["webhookUrl"]).url,
+      smtp: storedSmtp(notifications["smtp"]),
     },
     onboarding: { completedAt: typeof completedAt === "string" ? completedAt : null },
   };
@@ -208,6 +227,8 @@ export function openSettingsStore(
       const webhook =
         n !== undefined && "webhookUrl" in n ? normalizeWebhookUrl(n.webhookUrl) : undefined;
       if (webhook?.error !== undefined) throw new Error(webhook.error);
+      const smtp = n !== undefined && "smtp" in n ? smtpSettingsOf(n.smtp ?? null) : undefined;
+      if (smtp !== undefined && smtp !== null && "problem" in smtp) throw new Error(smtp.problem);
       const next: HangarSettings = {
         version: SETTINGS_VERSION,
         readOnly: patch.readOnly === undefined ? current.readOnly : patch.readOnly === true,
@@ -224,6 +245,7 @@ export function openSettingsStore(
                 ? n.mutedGroups.filter((g): g is string => typeof g === "string")
                 : [],
           webhookUrl: webhook === undefined ? current.notifications.webhookUrl : webhook.url,
+          smtp: smtp === undefined ? current.notifications.smtp : smtp,
         },
         onboarding: {
           completedAt:

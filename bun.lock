@@ -365,10 +365,12 @@
         "@crewhaus/permission-engine": "workspace:*",
         "@crewhaus/preflight": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
+        "@crewhaus/tool-notify": "workspace:*",
         "@crewhaus/tool-safety": "workspace:*",
       },
       "devDependencies": {
         "@crewhaus/checkpoint-store": "workspace:*",
+        "service-fakes": "workspace:*",
       },
     },
     "packages/audit-encryption": {
@@ -610,6 +612,7 @@
         "@crewhaus/ir": "workspace:*",
         "@crewhaus/ir-passes": "workspace:*",
         "@crewhaus/migration-engine": "workspace:*",
+        "@crewhaus/model-router": "workspace:*",
         "@crewhaus/permission-engine": "workspace:*",
         "@crewhaus/preflight": "workspace:*",
         "@crewhaus/smoke-harness": "workspace:*",
@@ -993,6 +996,7 @@
       "version": "0.8.3",
       "dependencies": {
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/run-context": "workspace:*",
       },
     },
     "packages/errors": {
@@ -1388,10 +1392,14 @@
         "@crewhaus/access-control": "workspace:*",
         "@crewhaus/control-contract": "workspace:*",
         "@crewhaus/control-records": "workspace:*",
+        "@crewhaus/eval-grader": "workspace:*",
+        "@crewhaus/eval-report": "workspace:*",
+        "@crewhaus/eval-runner": "workspace:*",
         "@crewhaus/hangar-server": "workspace:*",
         "@crewhaus/hangar-ui": "workspace:*",
         "@crewhaus/harness-registry": "workspace:*",
         "@crewhaus/memory-store": "workspace:*",
+        "@crewhaus/provability": "workspace:*",
         "@crewhaus/run-context": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
         "@crewhaus/tool-work": "workspace:*",
@@ -1436,11 +1444,13 @@
         "@crewhaus/quality-service": "workspace:*",
         "@crewhaus/routing-store": "workspace:*",
         "@crewhaus/run-inspect": "workspace:*",
+        "@crewhaus/secrets-manager": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
         "@crewhaus/spec": "workspace:*",
         "@crewhaus/spec-changelog": "workspace:*",
         "@crewhaus/spec-patch": "workspace:*",
         "@crewhaus/spec-registry": "workspace:*",
+        "@crewhaus/tool-notify": "workspace:*",
         "@crewhaus/tool-project": "workspace:*",
         "@crewhaus/tool-safety": "workspace:*",
         "@crewhaus/tool-work": "workspace:*",
@@ -1563,6 +1573,9 @@
     "packages/ir": {
       "name": "@crewhaus/ir",
       "version": "0.8.3",
+      "dependencies": {
+        "@crewhaus/run-context": "workspace:*",
+      },
     },
     "packages/ir-passes": {
       "name": "@crewhaus/ir-passes",
@@ -1724,6 +1737,7 @@
         "@crewhaus/circuit-breaker": "workspace:*",
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/model-plan": "workspace:*",
+        "@crewhaus/run-context": "workspace:*",
         "@crewhaus/trace-event-bus": "workspace:*",
       },
       "optionalDependencies": {
@@ -1743,6 +1757,7 @@
         "@crewhaus/ir": "workspace:*",
         "@crewhaus/run-context": "workspace:*",
         "@crewhaus/runtime-core": "workspace:*",
+        "@crewhaus/spec": "workspace:*",
         "@crewhaus/tool-catalog": "workspace:*",
         "@crewhaus/tool-consult": "workspace:*",
         "@crewhaus/trace-event-bus": "workspace:*",
@@ -1781,6 +1796,7 @@
       "name": "@crewhaus/people-service",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/boundary-classifier": "workspace:*",
         "@crewhaus/control-contract": "workspace:*",
         "@crewhaus/control-records": "workspace:*",
         "@crewhaus/data-retention-engine": "workspace:*",
@@ -2334,6 +2350,7 @@
       "dependencies": {
         "@crewhaus/cost-tracker": "workspace:*",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/ir": "workspace:*",
         "@crewhaus/tool-categories": "workspace:*",
         "yaml": "^2.6.0",
         "zod": "^3.23.8",

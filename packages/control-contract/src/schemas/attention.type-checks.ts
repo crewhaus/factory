@@ -25,4 +25,11 @@ export type AttentionSchemaTypeChecks = [
   Expect<Same<z.infer<typeof S.authorityView>, T.AuthorityView>>,
   Expect<Same<z.infer<typeof S.authorityPreviewRequest>, T.AuthorityPreviewRequest>>,
   Expect<Same<z.infer<typeof S.authorityPreview>, T.AuthorityPreview>>,
+  Expect<Same<z.infer<typeof S.notificationPreferencesPut>, T.NotificationPreferencesPut>>,
+  Expect<Same<z.infer<typeof S.notificationPreferences>, T.NotificationPreferences>>,
+  Expect<Same<z.infer<typeof S.notificationTestRequest>, T.NotificationTestRequest>>,
+  Expect<Same<z.infer<typeof S.notificationDigest>, T.NotificationDigest>>,
+  Expect<Same<z.infer<typeof S.notificationsStatus>, T.NotificationsStatus>>,
+  Expect<Same<z.infer<typeof S.notificationSettings>, T.NotificationSettings>>,
+  Expect<Same<z.infer<typeof S.notificationSettingsPut>, T.NotificationSettingsPut>>,
 ];

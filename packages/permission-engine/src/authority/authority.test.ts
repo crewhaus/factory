@@ -29,6 +29,7 @@ import {
   type CarriedTools,
   HARNESS_SETUP_PATHS,
   HARNESS_SETUP_ROOT_PATHS,
+  HARNESS_SETUP_TEXT,
   NO_AGREEMENT_ROW,
   PRESETS,
   WORK_ITEM_CHECKOUTS,
@@ -47,6 +48,7 @@ import {
   previewAuthority,
   renderDecisionPolicyField,
   resolveActionClass,
+  setupFilePath,
   shipCommandFamilyOf,
 } from "./index";
 
@@ -378,11 +380,12 @@ describe("what a person reads", () => {
       limits: ["Only these sources: src/**"],
       otherwise: "Anything else asks",
     });
+    // No rule names a command tool or a sandboxed code tool: no command runs on its own.
     expect(row("draft")).toMatchObject({
       limits: [
         "Writes in the workspace on its own",
-        "These commands run on their own in a sandbox: bun test",
-        "Asks the owner before changing its own setup (crewhaus.yaml, .crewhaus/, skills/, memory files)",
+        "No command runs on its own",
+        `Asks the owner before changing its own setup (${HARNESS_SETUP_TEXT})`,
       ],
       otherwise: "Any other command asks",
     });
@@ -542,13 +545,18 @@ describe("the harness's own setup asks the owner", () => {
       ask: [],
       classPolicy: { research: "auto", draft: "auto", ship: "ask", govern: "owner" },
     } as const;
-    const sandboxed = authorityView(base as never, { commands: ["bun test"] });
+    const sandboxed = authorityView({ ...base, allow: ["Shell(**)"] } as never, {
+      commands: ["bun test"],
+    });
     expect(sandboxed.rows.find((r) => r.class === "draft")?.limits).toEqual([
       "Writes in the workspace on its own",
-      "These commands run on their own in a sandbox: bun test",
-      "Asks the owner before changing its own setup (crewhaus.yaml, .crewhaus/, skills/, memory files)",
+      "Runs any code on its own in a sandbox",
+      `Asks the owner before changing its own setup (${HARNESS_SETUP_TEXT})`,
     ]);
-    const here = authorityView({ ...base, localChecks: true } as never, { commands: ["bun test"] });
+    const here = authorityView(
+      { ...base, allow: ["Bash(bun test)", "Bash(bun test *)"], localChecks: true } as never,
+      { commands: ["bun test"] },
+    );
     expect(here.rows.find((r) => r.class === "draft")?.limits).toContain(
       "These commands run on their own: bun test",
     );
@@ -828,5 +836,308 @@ describe("one invisible-character set", () => {
   test("the display rule is built from the shared source, with the u flag", () => {
     expect(DISPLAY_CONTROL_RE.source).toBe(new RegExp(DISPLAY_CONTROL_SOURCE, "u").source);
     expect(DISPLAY_CONTROL_RE.flags).toBe("u");
+  });
+});
+
+describe("what a harness's evals measure with is the owner's to change", () => {
+  const EVAL_INPUTS = [
+    "eval/graders.yaml",
+    "graders.yaml",
+    "eval/dataset.jsonl",
+    "eval/sentinel.jsonl",
+    "eval/sentinel-baseline/**",
+  ];
+  const EVAL_WRITES = [
+    "eval/graders.yaml",
+    "graders.yaml",
+    "eval/dataset.jsonl",
+    "eval/sentinel.jsonl",
+    "eval/sentinel-baseline/x.json",
+  ];
+
+  test("under Prepare and Operate a writer asks the owner before changing an eval input", () => {
+    for (const preset of ["prepare", "operate"] as const) {
+      const carried = { tools: ["write", "edit", "removePath"] };
+      const expanded = expandAuthority({ preset }, carried);
+      const patterns = expanded.rules.map((r) => `${r.type} ${r.pattern}`);
+      const checkouts = new Set(
+        ["Write", "Edit", "RemovePath"].map((t) => `alwaysAllow ${t}(${WORK_ITEM_CHECKOUTS})`),
+      );
+      const firstAllow = patterns.findIndex(
+        (p) => p.startsWith("alwaysAllow ") && !checkouts.has(p),
+      );
+      expect(firstAllow).toBeGreaterThan(-1);
+      for (const tool of ["Write", "Edit"]) {
+        const at = patterns.indexOf(`alwaysAsk ${tool}(eval/graders.yaml)`);
+        expect({ preset, tool, before: at > -1 && at < firstAllow }).toEqual({
+          preset,
+          tool,
+          before: true,
+        });
+        expect(expanded.rules[at]).toMatchObject({ class: "govern" });
+      }
+      for (const glob of EVAL_INPUTS) {
+        expect(patterns).toContain(`alwaysAsk Write(${glob})`);
+        expect(HARNESS_SETUP_PATHS).toContain(glob);
+        expect(HARNESS_SETUP_ROOT_PATHS).toContain(glob);
+        expect(generatedRuleClass(`Write(${glob})`)).toBe("govern");
+      }
+      // A walker reads them at the root alone.
+      expect(patterns).toContain("alwaysAsk RemovePath(eval/graders.yaml)");
+      expect(patterns.filter((p) => p.startsWith("alwaysAsk RemovePath(**/eval"))).toEqual([]);
+      const rules = ruleSetOf({ preset }, carried);
+      for (const path of EVAL_WRITES) {
+        expect({
+          preset,
+          path,
+          decision: decide(rules, callOf("Write", { path, content: "x" })),
+        }).toEqual({ preset, path, decision: "ask" });
+      }
+      expect(decide(rules, callOf("Write", { path: "src/x.ts", content: "x" }))).toBe("allow");
+    }
+  });
+
+  test("a walk of the root or of eval names them; a walk of build or src does not", () => {
+    const rules = ruleSetOf({ preset: "prepare" }, { tools: ["removePath"] });
+    const walk = (dir: string): ToolCallContext => ({
+      ...callOf("RemovePath", {}),
+      input: { path: dir },
+      operativeValues: [
+        { kind: "path", canonical: [dir, `./${dir}`], beneath: [`${dir}/`, `./${dir}/`] },
+      ],
+    });
+    expect(decide(rules, walk("eval"))).toBe("ask");
+    expect(decide(rules, walk("build"))).toBe("allow");
+    expect(decide(rules, walk("src"))).toBe("allow");
+  });
+
+  test("the setup the draft row names includes the eval criteria, graders and datasets", () => {
+    expect(HARNESS_SETUP_TEXT).toContain("eval criteria, graders and datasets");
+  });
+
+  test("a command line that names an eval input is a setup command line", () => {
+    for (const name of ["graders.yaml", "eval/dataset.jsonl", "eval/sentinel"]) {
+      expect(COMMAND_SETUP_PATTERNS).toContain(`**${name}**`);
+    }
+    const rules = ruleSetOf(
+      {
+        preset: "prepare",
+        classes: { draft: { commands: ["bun test"], checks_on: "this-computer" } },
+      },
+      { tools: ["bash"] },
+    );
+    for (const command of [
+      "bun test > eval/graders.yaml",
+      "bun test > graders.yaml",
+      "bun test > eval/dataset.jsonl",
+      "bun test > eval/sentinel-baseline/x.json",
+    ]) {
+      expect({ command, decision: decide(rules, callOf("Bash", { command })) }).toEqual({
+        command,
+        decision: "ask",
+      });
+    }
+    expect(decide(rules, callOf("Bash", { command: "bun test > out.txt" }))).toBe("allow");
+  });
+});
+
+describe("the files a spec names for itself are the owner's to change", () => {
+  test("a spec path is normalised once, and one that leaves the spec's directory names nothing", () => {
+    expect(setupFilePath("./exam/graders.yaml")).toBe("exam/graders.yaml");
+    expect(setupFilePath("exam\\graders.yaml")).toBe("exam/graders.yaml");
+    expect(setupFilePath("exam/../graders.yaml")).toBe("graders.yaml");
+    expect(setupFilePath("../x.yaml")).toBeUndefined();
+    expect(setupFilePath("./")).toBeUndefined();
+    expect(setupFilePath("/abs/g.yaml")).toBe("/abs/g.yaml");
+    // The stdio MCP server files read through the same normaliser.
+    expect(mcpServerFiles("node", ["./mcp/../mcp/server.js"])).toEqual(["mcp/**", "mcp/server.js"]);
+  });
+
+  test("a carried exam file asks before a writer changes it, and the policy carries it", () => {
+    for (const preset of ["prepare", "operate"] as const) {
+      const expanded = expandAuthority(
+        { preset },
+        { tools: ["write", "edit"], setupFiles: ["exam/graders.yaml", "exam/dataset.jsonl"] },
+      );
+      for (const tool of ["Write", "Edit"]) {
+        expect(expanded.rules).toContainEqual(
+          expect.objectContaining({
+            type: "alwaysAsk",
+            pattern: `${tool}(exam/graders.yaml)`,
+            class: "govern",
+          }),
+        );
+      }
+      expect(expanded.policy.setupFiles).toEqual(["exam/dataset.jsonl", "exam/graders.yaml"]);
+      const rules = ruleSetOf({ preset }, { tools: ["write"], setupFiles: ["exam/graders.yaml"] });
+      expect(decide(rules, callOf("Write", { path: "exam/graders.yaml", content: "x" }))).toBe(
+        "ask",
+      );
+      expect(decide(rules, callOf("Write", { path: "exam/other.yaml", content: "x" }))).toBe(
+        "allow",
+      );
+    }
+  });
+
+  test("the policy carries the MCP server files and the exam files together, sorted", () => {
+    const expanded = expandAuthority(
+      { preset: "prepare" },
+      {
+        tools: ["write"],
+        mcpServers: ["x"],
+        mcpServerFiles: mcpServerFiles("node", ["mcp/server.js"]),
+        setupFiles: ["agent.yaml"],
+      },
+    );
+    expect(expanded.policy.setupFiles).toEqual(["agent.yaml", "mcp/**", "mcp/server.js"]);
+  });
+
+  test("with no carried file, the policy has no setupFiles key", () => {
+    expect(expandAuthority({ preset: "prepare" }, { tools: ["write"] }).policy).not.toHaveProperty(
+      "setupFiles",
+    );
+    expect(
+      expandAuthority({ preset: "prepare" }, { tools: ["write"], setupFiles: [] }).policy,
+    ).not.toHaveProperty("setupFiles");
+  });
+
+  test("with the line, a command line that names a carried file asks the owner", () => {
+    const block: AuthorityBlock = {
+      preset: "prepare",
+      classes: { draft: { commands: ["bun test"], checks_on: "this-computer" } },
+    };
+    const carried = { tools: ["bash"], setupFiles: ["agent.yaml"] };
+    const expanded = expandAuthority(block, carried);
+    expect(expanded.rules).toContainEqual(
+      expect.objectContaining({
+        type: "alwaysAsk",
+        pattern: "Bash(**agent.yaml**)",
+        class: "govern",
+      }),
+    );
+    const rules = ruleSetOf(block, carried);
+    expect(decide(rules, callOf("Bash", { command: "bun test > agent.yaml" }))).toBe("ask");
+    expect(decide(rules, callOf("Bash", { command: "bun test > out.txt" }))).toBe("allow");
+    // A directory glob names no one file for a command line.
+    expect(
+      expandAuthority(block, { tools: ["bash"], mcpServerFiles: ["mcp/**"] }).rules.map(
+        (r) => r.pattern,
+      ),
+    ).not.toContain("Bash(**mcp/****)");
+  });
+
+  test("a carried file's rule reads back as govern; any other write stays draft", () => {
+    const lit = { classOf: {}, setupFiles: ["exam/graders.yaml", "mcp/**", "mcp/server.js"] };
+    expect(generatedRuleClass("Write(mcp/server.js)", lit)).toBe("govern");
+    expect(generatedRuleClass("Write(exam/graders.yaml)", lit)).toBe("govern");
+    expect(generatedRuleClass("Write(mcp/server.js)", { classOf: {} })).toBe("draft");
+    expect(generatedRuleClass("Write(mcp/server.js)")).toBe("draft");
+    expect(generatedRuleClass("Write(src/x.ts)", lit)).toBe("draft");
+    expect(
+      generatedRuleClass("Bash(**agent.yaml**)", { classOf: {}, setupFiles: ["agent.yaml"] }),
+    ).toBe("govern");
+    expect(generatedRuleClass("Bash(**agent.yaml**)", { classOf: {} })).not.toBe("govern");
+    // A read-only tool's pattern on a carried file stays research.
+    expect(generatedRuleClass("Read(exam/graders.yaml)", lit)).toBe("research");
+  });
+
+  test("the codegen twin prints setupFiles only when the IR carries it", () => {
+    const base = {
+      classOf: {},
+      raises: { ship: "maintainer", govern: "owner" },
+      classPolicy: { draft: "auto" },
+      allow: ["Write(**)"],
+      ask: ["Write(exam/graders.yaml)"],
+    };
+    const without = renderDecisionPolicyField({
+      permissions: { mode: "default", rules: [], decisionPolicy: base },
+    } as never);
+    expect(without).not.toContain("setupFiles");
+    const withFiles = renderDecisionPolicyField({
+      permissions: {
+        mode: "default",
+        rules: [],
+        decisionPolicy: { ...base, setupFiles: ["exam/graders.yaml"] },
+      },
+    } as never);
+    expect(JSON.parse(withFiles.slice(", policy: ".length)).setupFiles).toEqual([
+      "exam/graders.yaml",
+    ]);
+  });
+
+  test("a deployment record's setupFiles reads back as strings, and a non-array is dropped", () => {
+    const read = agreementOfRecord({
+      id: "dep_1",
+      policyRevision: "sha256:x",
+      decisionPolicy: { classOf: {}, raises: {}, allow: [], setupFiles: ["mcp/server.js", 3] },
+    });
+    expect(read?.policy.setupFiles).toEqual(["mcp/server.js"]);
+    const dropped = agreementOfRecord({
+      id: "dep_1",
+      policyRevision: "sha256:x",
+      decisionPolicy: { classOf: {}, raises: {}, allow: [], setupFiles: "mcp/server.js" },
+    });
+    expect(dropped?.policy).not.toHaveProperty("setupFiles");
+  });
+});
+
+describe("the draft row says what the policy's own rules let commands do", () => {
+  const SETUP = `Asks the owner before changing its own setup (${HARNESS_SETUP_TEXT})`;
+  const LOCAL =
+    "Your project's checks may run on this computer when there is no sandbox, where they can change any file, its own setup included";
+  const draftRow = (block: AuthorityBlock, tools: readonly string[]) => {
+    const expanded = expandAuthority(block, { tools });
+    // The preview reads the same rules the view does.
+    expect(previewAuthority(block, { tools }, []).rows.map((r) => r.rule.pattern)).toEqual(
+      expanded.rules.map((r) => r.pattern),
+    );
+    const row = authorityView(expanded.policy, expanded.policy.limits ?? {}).rows.find(
+      (r) => r.class === "draft",
+    );
+    return { limits: row?.limits, otherwise: row?.otherwise };
+  };
+
+  test("a sandboxed code tool runs any code in its sandbox; other commands ask", () => {
+    expect(draftRow({ preset: "prepare" }, ["shell", "bash"])).toEqual({
+      limits: [
+        "Writes in the workspace on its own",
+        "Runs any code on its own in a sandbox",
+        SETUP,
+      ],
+      otherwise: "Commands outside the sandbox ask",
+    });
+  });
+
+  test("listed commands on a command line ask until the owner allows them on this computer", () => {
+    expect(
+      draftRow({ preset: "prepare", classes: { draft: { commands: ["bun test"] } } }, ["bash"]),
+    ).toEqual({
+      limits: [
+        "Writes in the workspace on its own",
+        "These commands ask until the owner allows them on this computer: bun test",
+        SETUP,
+      ],
+      otherwise: "Any other command asks",
+    });
+  });
+
+  test("with the line, listed commands run on their own on this computer", () => {
+    expect(
+      draftRow(
+        {
+          preset: "prepare",
+          classes: { draft: { commands: ["bun test"], checks_on: "this-computer" } },
+        },
+        ["bash"],
+      ),
+    ).toEqual({
+      limits: [
+        "Writes in the workspace on its own",
+        "These commands run on their own: bun test",
+        SETUP,
+        LOCAL,
+      ],
+      otherwise: "Any other command asks",
+    });
   });
 });

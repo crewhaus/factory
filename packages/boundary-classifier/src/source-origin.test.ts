@@ -20,9 +20,9 @@ const CLEAN = "The project builds with Bun and keeps each package's tests beside
 afterEach(() => clearBoundaryCache());
 
 describe("TrustOrigin source", () => {
-  test("is declared, last, at the block tier", () => {
+  test("is declared, after api, at the block tier", () => {
     expect(TRUST_ORIGINS).toContain("source");
-    expect(TRUST_ORIGINS[TRUST_ORIGINS.length - 1]).toBe("source");
+    expect(TRUST_ORIGINS.indexOf("source")).toBe(TRUST_ORIGINS.indexOf("api") + 1);
     expect(defaultBoundarySeverity("source")).toBe("block");
   });
 

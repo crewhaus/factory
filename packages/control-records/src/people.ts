@@ -9,11 +9,11 @@
  * First consumers: the person erasure, which removes what these conversations left, and the
  * readers that keep them out of anything shared or derived.
  */
-import { closeSync, existsSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, lstatSync, readSync, readdirSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { SESSION_ID_RE, classifyRunId, isId } from "@crewhaus/control-contract";
-import { openForReadFd } from "@crewhaus/tool-safety/fs";
-import { readRecordFile } from "./io";
+import { ensureDirContained, openForReadFd } from "@crewhaus/tool-safety/fs";
+import { appendRecord, readRecordFile, withControlLock } from "./io";
 import { controlPaths, runsLedger } from "./paths";
 import { readPage } from "./tail";
 
@@ -159,6 +159,19 @@ export function readTouchedSessions(
   }
   let unread = touched.unread;
   let truncated = touched.truncated;
+  const sessionRoot =
+    options.sessionRoot ??
+    join(root, layout === "state" ? "sessions" : join(".crewhaus", "sessions"));
+  // A conversation whose own log holds a `people_projected` line used a profile, with or
+  // without its row: one rule, whichever record survived. The seam creates the harness's
+  // people records before it writes any such line, so a harness that holds none has used
+  // no profile, and its logs are not read.
+  const projected = holdsPeopleRecords(root, layout)
+    ? projectedSessions(sessionRoot, grants)
+    : { found: [], unread: 0, truncated: false };
+  for (const id of projected.found) sessions.add(id);
+  unread += projected.unread;
+  truncated ||= projected.truncated;
   if (sessions.size === 0) {
     return { sessions: [], runs: [], unread, truncated };
   }
@@ -200,8 +213,9 @@ export function readTouchedSessions(
   for (const row of rows) {
     if (row.session !== undefined && sessions.has(row.session)) runs.add(row.id);
   }
+  let grew = false;
   for (let depth = 0; depth < TOUCHED_CHILD_DEPTH; depth += 1) {
-    let grew = false;
+    grew = false;
     for (const row of rows) {
       if (row.parent === undefined || !runs.has(row.parent) || runs.has(row.id)) continue;
       runs.add(row.id);
@@ -215,11 +229,11 @@ export function readTouchedSessions(
     }
   }
 
+  // The depth cap ended a walk that was still finding children: more runs may be touched.
+  if (grew) truncated = true;
+
   // The sub-agents each touched conversation started: the runtime writes no run row for
   // one, and its log's `sub_agent_start` line names the child's conversation.
-  const sessionRoot =
-    options.sessionRoot ??
-    join(root, layout === "state" ? "sessions" : join(".crewhaus", "sessions"));
   const children = childSessionsOf(sessionRoot, [...sessions]);
   unread += children.unread;
   truncated ||= children.truncated;
@@ -272,19 +286,100 @@ function childSessionsOf(
   return { found, unread, truncated };
 }
 
+/**
+ * Whether the harness holds people records: its people directory exists (as anything at
+ * all). Could not tell counts as holding them, so the logs are read.
+ */
+function holdsPeopleRecords(root: string, layout: TouchedLayout): boolean {
+  const dir = join(root, relFor(layout, dirname(controlPaths(root).peopleTouchedFile)));
+  try {
+    lstatSync(dir);
+    return true;
+  } catch (cause) {
+    const code = (cause as { code?: unknown } | null)?.code;
+    return !(code === "ENOENT" || code === "ENOTDIR");
+  }
+}
+
+/** One read buffer for every log a scan opens (the scan is synchronous). */
+let scanChunk: Buffer | undefined;
+
+/**
+ * The conversations under `sessionRoot` whose own log holds a `people_projected` line
+ * (naming one of `grants`, when given). Bounded like the child walk: past
+ * {@link TOUCHED_LOGS} logs, or a log past its byte cap, the answer is `truncated`.
+ * Reads only, with no link followed.
+ */
+function projectedSessions(
+  sessionRoot: string,
+  grants: ReadonlySet<string> | undefined,
+): { readonly found: readonly string[]; readonly unread: number; readonly truncated: boolean } {
+  if (!existsSync(sessionRoot)) return { found: [], unread: 0, truncated: false };
+  let names: string[];
+  try {
+    names = readdirSync(sessionRoot).filter((name) => name.endsWith(".jsonl"));
+  } catch {
+    return { found: [], unread: 1, truncated: false };
+  }
+  const found: string[] = [];
+  let unread = 0;
+  let truncated = false;
+  let read = 0;
+  for (const name of names.sort()) {
+    const id = name.slice(0, -".jsonl".length);
+    if (!SESSION_ID_RE.test(id)) continue;
+    if (read >= TOUCHED_LOGS) {
+      truncated = true;
+      break;
+    }
+    read += 1;
+    let hit = false;
+    const scanned = scanLog(sessionRoot, name, "people_projected", (event) => {
+      if (event.kind !== "people_projected") return;
+      const grant = (event.payload as { grant?: unknown } | null | undefined)?.grant;
+      if (grants !== undefined && (typeof grant !== "string" || !grants.has(grant))) return;
+      hit = true;
+    });
+    unread += scanned.unread;
+    truncated ||= scanned.truncated;
+    if (hit) found.push(id);
+  }
+  return { found, unread, truncated };
+}
+
 /** The child conversations one log's `sub_agent_start` lines name. Reads only. */
 function subAgentsIn(
   sessionRoot: string,
   rel: string,
 ): { readonly children: readonly string[]; readonly unread: number; readonly truncated: boolean } {
+  const children: string[] = [];
+  const scanned = scanLog(sessionRoot, rel, "sub_agent_start", (event) => {
+    if (event.kind !== "sub_agent_start") return;
+    const child = (event.payload as { childSessionId?: unknown } | null | undefined)
+      ?.childSessionId;
+    if (typeof child === "string" && SESSION_ID_RE.test(child)) children.push(child);
+  });
+  return { children, unread: scanned.unread, truncated: scanned.truncated };
+}
+
+/**
+ * Hand `visit` each event of one log whose line contains `needle`, read in chunks inside
+ * the session root with no link followed. A line that does not parse counts unread; a
+ * log past its byte cap is truncated; an absent log is none.
+ */
+function scanLog(
+  sessionRoot: string,
+  rel: string,
+  needle: string,
+  visit: (event: { readonly kind?: unknown; readonly payload?: unknown }) => void,
+): { readonly unread: number; readonly truncated: boolean } {
   const opened = openForReadFd(sessionRoot, rel, { followLeafSymlink: false });
   if (!opened.ok) {
-    return { children: [], unread: opened.code === "not-found" ? 0 : 1, truncated: false };
+    return { unread: opened.code === "not-found" ? 0 : 1, truncated: false };
   }
-  const children: string[] = [];
   let unread = 0;
   const take = (line: string): void => {
-    if (!line.includes("sub_agent_start")) return;
+    if (!line.includes(needle)) return;
     let value: unknown;
     try {
       value = JSON.parse(line);
@@ -293,18 +388,15 @@ function subAgentsIn(
       return;
     }
     if (typeof value !== "object" || value === null) return;
-    const event = value as { kind?: unknown; payload?: unknown };
-    if (event.kind !== "sub_agent_start") return;
-    const child = (event.payload as { childSessionId?: unknown } | null | undefined)
-      ?.childSessionId;
-    if (typeof child === "string" && SESSION_ID_RE.test(child)) children.push(child);
+    visit(value as { kind?: unknown; payload?: unknown });
   };
   try {
-    const chunk = Buffer.alloc(LOG_CHUNK_BYTES);
+    scanChunk ??= Buffer.alloc(LOG_CHUNK_BYTES);
+    const chunk = scanChunk;
     let carry = Buffer.alloc(0);
     let position = 0;
     for (;;) {
-      if (position >= TOUCHED_LOG_MAX_BYTES) return { children, unread, truncated: true };
+      if (position >= TOUCHED_LOG_MAX_BYTES) return { unread, truncated: true };
       const got = readSync(opened.fd, chunk, 0, LOG_CHUNK_BYTES, position);
       if (got === 0) break;
       position += got;
@@ -328,9 +420,66 @@ function subAgentsIn(
       }
     }
   } catch {
-    return { children, unread: unread + 1, truncated: false };
+    return { unread: unread + 1, truncated: false };
   } finally {
     closeSync(opened.fd);
   }
-  return { children, unread, truncated: false };
+  return { unread, truncated: false };
+}
+
+/** One row of `touched.jsonl`: ids, counts and a keyed pseudonym; never a note. */
+export type TouchedRowInput = {
+  readonly at: string;
+  readonly session: string;
+  readonly run?: string;
+  readonly grant: string;
+  readonly rev: number;
+  readonly slot: string;
+  readonly purpose: string;
+  readonly domains: readonly string[];
+  readonly claims: number;
+  readonly subjectRef?: string;
+  readonly tenant?: string;
+};
+
+/**
+ * Append one row to the harness's `touched.jsonl`, under the control lock, contained to
+ * the harness directory with no link followed. Answers whether it was written: a
+ * conversation whose row could not be written sends no profile notes.
+ *
+ * First consumer: the runtime's people seam, at a conversation's first projection and
+ * when its grant revision changes.
+ */
+export async function appendTouchedRow(harnessDir: string, row: TouchedRowInput): Promise<boolean> {
+  if (!SESSION_ID_RE.test(row.session) || !isId("pgr", row.grant)) return false;
+  if (row.run !== undefined && !isRunId(row.run)) return false;
+  const paths = controlPaths(harnessDir);
+  const line = `${JSON.stringify({
+    v: 1,
+    at: row.at,
+    session: row.session,
+    ...(row.run !== undefined ? { run: row.run } : {}),
+    grant: row.grant,
+    rev: row.rev,
+    slot: row.slot,
+    purpose: row.purpose,
+    domains: [...row.domains],
+    claims: row.claims,
+    ...(row.subjectRef !== undefined ? { subjectRef: row.subjectRef } : {}),
+    ...(row.tenant !== undefined ? { tenant: row.tenant } : {}),
+  })}\n`;
+  try {
+    const people = ensureDirContained(harnessDir, dirname(paths.peopleTouchedFile), {
+      mode: 0o700,
+    });
+    if (!people.ok) return false;
+    const control = ensureDirContained(harnessDir, dirname(paths.lockFile), { mode: 0o700 });
+    if (!control.ok) return false;
+    return await withControlLock(join(control.real, basename(paths.lockFile)), async () => {
+      const done = appendRecord(harnessDir, paths.peopleTouchedFile, line);
+      return done.ok;
+    });
+  } catch {
+    return false;
+  }
 }

@@ -185,6 +185,54 @@ export type PersonCreateRequest = {
   readonly size?: number;
 };
 
+/** A slot name, as a spec's `people.slots` names it. */
+export const PERSON_SLOT_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+
+/**
+ * Where a grant lets a harness process the notes: this computer only, or this computer
+ * and the listed services (a provider by name, any other endpoint by its host).
+ */
+export type PersonGrantProcessing = {
+  readonly mode: "this-computer" | "listed";
+  readonly providers?: readonly string[];
+  readonly hosts?: readonly string[];
+};
+
+/** Let one harness use a profile through one of its slots. */
+export type PersonGrantCreateRequest = {
+  /** `hrn_…`, the harness's own id. */
+  readonly harness: string;
+  readonly slot: string;
+  readonly purposes: readonly PeoplePurpose[];
+  /** Narrow the notes to these areas. */
+  readonly areas?: readonly string[];
+  /** Notes picked one by one (`pcl_…`): the only way a special note is used. */
+  readonly claims?: readonly string[];
+  readonly processing: PersonGrantProcessing;
+  /** Replies may go to the person directly, besides the harness's own user. */
+  readonly replies?: "direct";
+  /** The last day the grant holds, `YYYY-MM-DD`. */
+  readonly until?: string;
+};
+
+/** A grant as a reader sees it: ids, closed values and dates. */
+export type PersonGrantView = {
+  readonly grant: string;
+  readonly rev: number;
+  readonly person: string;
+  readonly harness: string;
+  readonly slot: string;
+  readonly purposes: readonly PeoplePurpose[];
+  readonly areas?: readonly string[];
+  /** How many notes were picked one by one. */
+  readonly claims: number;
+  readonly processing: PersonGrantProcessing;
+  readonly state: "active" | "revoked" | "expired";
+  readonly createdAt: string;
+  readonly expiresAt?: string;
+  readonly revokedAt?: string;
+};
+
 export type PersonUpdateRequest = {
   readonly expect: number;
   readonly label?: string;
@@ -339,6 +387,9 @@ const SEALED: ModelBoundDecl = {
   reason: "Stored sealed in the vault; no model reads it in this release.",
 };
 
+/** A note's words reach a model, under a grant, classified at origin `people` from the write on. */
+const NOTE_TEXT: ModelBoundDecl = { origin: "people", at: "write" };
+
 const PERSON = "/api/v1/people/{psn}";
 
 const NO_SWITCH = (verb: string) =>
@@ -453,7 +504,7 @@ export const PEOPLE_MODULE = {
       cliTwin: { argv: ["people", "note", "{psn}", "--area", "{area}"] },
       qualifiers: [],
       secretFields: ["area", "value", "situation"],
-      modelBound: { area: SEALED, value: SEALED, situation: SEALED },
+      modelBound: { area: NOTE_TEXT, value: NOTE_TEXT, situation: NOTE_TEXT },
     },
     {
       ...WORKSPACE_COMMAND,
@@ -466,7 +517,7 @@ export const PEOPLE_MODULE = {
       cliTwin: { argv: ["people", "edit", "{pcl}"] },
       qualifiers: [],
       secretFields: ["value", "situation"],
-      modelBound: { value: SEALED, situation: SEALED },
+      modelBound: { value: NOTE_TEXT, situation: NOTE_TEXT },
     },
     {
       ...WORKSPACE_COMMAND,
@@ -531,6 +582,39 @@ export const PEOPLE_MODULE = {
     },
     {
       ...READ,
+      id: "people.grants.list",
+      method: "GET",
+      path: `${PERSON}/grants`,
+      permission: "people.grant.manage",
+      request: "listQuery",
+      response: "personGrantList",
+      cliTwin: { argv: ["people", "grants", "{psn}"] },
+      qualifiers: [],
+    },
+    {
+      ...WORKSPACE_COMMAND,
+      id: "people.grants.create",
+      method: "POST",
+      path: `${PERSON}/grants`,
+      permission: "people.grant.manage",
+      request: "personGrantCreateRequest",
+      response: "commandAccepted",
+      cliTwin: { argv: ["people", "grant", "{psn}", "--harness", "{hrn}"] },
+      qualifiers: [],
+    },
+    {
+      ...WORKSPACE_COMMAND,
+      id: "people.grants.revoke",
+      method: "POST",
+      path: `${PERSON}/grants/{pgr}/revoke`,
+      permission: "people.grant.manage",
+      request: "emptyRequest",
+      response: "commandAccepted",
+      cliTwin: { argv: ["people", "revoke", "{pgr}"] },
+      qualifiers: [],
+    },
+    {
+      ...READ,
       id: "people.erasure.plan",
       method: "POST",
       path: `${PERSON}/erasure/plan`,
@@ -568,13 +652,16 @@ export const PEOPLE_MODULE = {
     { prefix: "pex", grammar: ULID },
     { prefix: "per", grammar: ULID },
     { prefix: "spc", grammar: ULID },
-    // Reserved: the later changes that add uses, projections, sources and interviews mint them.
     { prefix: "pgr", grammar: ULID },
+    // Reserved: the later changes that add projections, sources and interviews mint them.
     { prefix: "ppj", grammar: ULID },
     { prefix: "pso", grammar: ULID },
     { prefix: "piv", grammar: ULID },
   ],
-  refKinds: [{ kind: "person", scope: "home", ids: [{ prefix: "psn", grammar: ULID }] }],
+  refKinds: [
+    { kind: "person", scope: "home", ids: [{ prefix: "psn", grammar: ULID }] },
+    { kind: "pgrant", scope: "home", ids: [{ prefix: "pgr", grammar: ULID }] },
+  ],
   eventFamilies: [
     {
       family: "people",
@@ -587,6 +674,8 @@ export const PEOPLE_MODULE = {
         { type: "people.export.created", sensitivity: "people" },
         { type: "people.erasure.planned", sensitivity: "people" },
         { type: "people.erasure.completed", sensitivity: "people" },
+        { type: "people.grant.created", sensitivity: "people" },
+        { type: "people.grant.revoked", sensitivity: "people" },
       ],
     },
   ],
@@ -680,6 +769,20 @@ export const PEOPLE_MODULE = {
       idempotent: true,
       effect: "local",
       cliTwin: { argv: ["people", "export", "{psn}"] },
+    },
+    {
+      id: "people.grants.create",
+      permission: "people.grant.manage",
+      idempotent: false,
+      effect: "local",
+      cliTwin: { argv: ["people", "grant", "{psn}", "--harness", "{hrn}"] },
+    },
+    {
+      id: "people.grants.revoke",
+      permission: "people.grant.manage",
+      idempotent: true,
+      effect: "local",
+      cliTwin: { argv: ["people", "revoke", "{pgr}"] },
     },
     {
       id: "people.erasure.run",

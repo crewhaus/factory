@@ -565,6 +565,7 @@ describe("run lineage", () => {
     });
     expect(lineageOf(parent)).toEqual({
       parent: parent.runId,
+      peopleLineage: expect.any(Map),
       resumeScope: `work:${wi}`,
       trigger: { kind: "queue" },
       workItem: wi,
@@ -574,6 +575,6 @@ describe("run lineage", () => {
     expect("continues" in child).toBe(false);
     // A parent with no lineage gives its child only `parent`.
     const plain = createRunContext();
-    expect(lineageOf(plain)).toEqual({ parent: plain.runId });
+    expect(lineageOf(plain)).toEqual({ parent: plain.runId, peopleLineage: expect.any(Map) });
   });
 });

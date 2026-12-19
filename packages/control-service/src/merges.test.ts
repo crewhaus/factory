@@ -5,7 +5,14 @@
  * with the base's checks watched afterwards and a revert when they fail.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { type DelegationTermsRequest, mintId } from "@crewhaus/control-contract";
 import {
@@ -30,6 +37,7 @@ import {
   REPO,
   TOKEN_VARIABLE,
   bench,
+  commitFiles,
   hostRunner,
 } from "../../tool-work/src/workspace/test-helpers";
 import { AREA_RUNTIMES } from "./areas";
@@ -93,6 +101,8 @@ async function steward(
     readonly checks?: readonly (readonly string[])[];
     readonly ceiling?: Record<string, unknown> | null;
     readonly change?: Readonly<Record<string, string>>;
+    /** Files on the base before the pull request is opened. */
+    readonly seed?: Readonly<Record<string, string>>;
     /** The head's check runs; one success by default. */
     readonly headChecks?: readonly { status: string; conclusion?: string }[];
     readonly checkRunner?: null;
@@ -105,6 +115,7 @@ async function steward(
 ) {
   const b = await bench();
   benches.push(b);
+  if (over.seed !== undefined) await commitFiles(b.fake, b.token, over.seed, "Seed");
   b.bindings = {
     ...b.bindings,
     repositories: [
@@ -160,7 +171,9 @@ async function steward(
   for (const [path, text] of Object.entries(
     over.change ?? { "src/dates.ts": "export const parse = 2;\n" },
   )) {
-    b.write(opened.worktree, path, text);
+    // `-> target` is a symbolic link to `target`.
+    if (text.startsWith("-> ")) symlinkSync(text.slice(3), join(b.dir, opened.worktree, path));
+    else b.write(opened.worktree, path, text);
   }
   const published = await b.publish(engine, wi);
   if (!published.ok || published.state !== "done") {
@@ -440,6 +453,41 @@ describe("every other gate fails closed", () => {
     [
       "a touched CI workflow",
       { change: { ".github/workflows/ci.yml": "on: push\n" } },
+      "scope",
+      "fail",
+      "protected_path",
+    ],
+    [
+      "a protected path in another spelling of the same directory",
+      { change: { ".crewhauſ/settings.json": "{}\n" } },
+      "scope",
+      "fail",
+      "protected_path",
+    ],
+    [
+      "a protected file in another spelling of the same name",
+      { change: { "crewhauſ.yaml": "x: 1\n" } },
+      "scope",
+      "fail",
+      "protected_path",
+    ],
+    [
+      "a protected path whose file name is another spelling",
+      { change: { ".crewhaus/ſettings.json": "{}\n" } },
+      "scope",
+      "fail",
+      "protected_path",
+    ],
+    [
+      "a CI workflow in another spelling of the same file",
+      { change: { ".github/workflows/cı.yml": "on: push\n" } },
+      "scope",
+      "fail",
+      "protected_path",
+    ],
+    [
+      "a CI directory spelled with the Kelvin sign",
+      { change: { ".build\u212Aite/pipeline.yml": "steps: []\n" } },
       "scope",
       "fail",
       "protected_path",
@@ -1094,7 +1142,7 @@ describe("held-out evidence is the code host's commits as they are", () => {
     "a replace ref written from the agent's own checkout never stands in for the merge result",
     async () => {
       const t = await steward({
-        heldOut: [["test", "!", "-e", "src/evil.ts"]],
+        heldOut: [["sh", "-c", "test ! -e src/evil.ts"]],
         change: { "src/evil.ts": "export const evil = 1;\n" },
       });
       ruleOf(await enable(t));
@@ -1106,6 +1154,8 @@ describe("held-out evidence is the code host's commits as they are", () => {
       gitIn(wt, ["replace", headTree, baseTree]);
       await apply(t);
       expect(merges(t)).toHaveLength(0);
+      // The change touches nothing that judges it, so no protected path decides this.
+      expect(gateOf(t.b.dir, "scope")?.reason).not.toBe("protected_path");
       expect(gateOf(t.b.dir, "held_out")?.outcome).not.toBe("pass");
     },
     SLOW,
@@ -1255,4 +1305,241 @@ describe("protected paths match without regard to case", () => {
     },
     SLOW,
   );
+});
+
+describe("a pull request never changes what judges its merge", () => {
+  const HOLDOUT_TEST =
+    'import { expect, test } from "bun:test";\nimport { parse } from "../../src/dates";\ntest("parse", () => expect(parse).toBe(1));\n';
+  const SEED = { "tests/holdout/dates.test.ts": HOLDOUT_TEST };
+  const CHANGE = { "src/dates.ts": "export const parse = 2;\n" };
+
+  /** Refused at scope as a protected path, nothing merged, and no check ran at all. */
+  async function refusedUnrun(t: Steward): Promise<void> {
+    ruleOf(await enable(t));
+    await t.raise();
+    await apply(t);
+    expect(merges(t)).toHaveLength(0);
+    expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "fail", reason: "protected_path" });
+    // The held-out gate refuses too, before any check runs.
+    expect(gateOf(t.b.dir, "held_out")).toMatchObject({ outcome: "fail", reason: "checks_failed" });
+    expect(t.runs).toEqual([]);
+  }
+
+  test(
+    "a change inside a directory a held-out check names waits for a person",
+    async () => {
+      const t = await steward({
+        seed: SEED,
+        heldOut: [[process.execPath, "test", "tests/holdout"]],
+        change: {
+          ...CHANGE,
+          "tests/holdout/dates.test.ts": HOLDOUT_TEST.replace("toBe(1)", "toBe(2)"),
+        },
+      });
+      await refusedUnrun(t);
+    },
+    SLOW,
+  );
+
+  test(
+    "the same held-out check judges a change outside its directory, and fails it",
+    async () => {
+      const t = await steward({
+        seed: SEED,
+        heldOut: [[process.execPath, "test", "tests/holdout"]],
+        change: CHANGE,
+      });
+      ruleOf(await enable(t));
+      await t.raise();
+      await apply(t);
+      expect(merges(t)).toHaveLength(0);
+      expect(gateOf(t.b.dir, "scope")).toMatchObject({ outcome: "pass" });
+      expect(gateOf(t.b.dir, "held_out")).toMatchObject({
+        outcome: "fail",
+        reason: "checks_failed",
+      });
+    },
+    SLOW,
+  );
+
+  test(
+    "a change to the test runner's configuration waits for a person",
+    async () => {
+      const t = await steward({
+        seed: SEED,
+        heldOut: [[process.execPath, "test", "./tests/holdout/dates.test.ts"]],
+        change: {
+          ...CHANGE,
+          "bunfig.toml": '[test]\npreload = ["./setup.ts"]\n',
+          "setup.ts": "process.exit(0);\n",
+        },
+      });
+      await refusedUnrun(t);
+    },
+    SLOW,
+  );
+
+  test(
+    "a change to the package script a held-out check runs waits for a person",
+    async () => {
+      const t = await steward({
+        seed: { ...SEED, "package.json": '{"scripts":{"holdout":"bun test tests/holdout"}}\n' },
+        heldOut: [["bun", "run", "holdout"]],
+        change: { ...CHANGE, "package.json": '{"scripts":{"holdout":"exit 0"}}\n' },
+      });
+      await refusedUnrun(t);
+    },
+    SLOW,
+  );
+
+  test(
+    "a change to the Makefile a held-out check runs waits for a person",
+    async () => {
+      const t = await steward({
+        seed: { Makefile: "test:\n\tfalse\n" },
+        heldOut: [["make", "test"]],
+        change: { ...CHANGE, Makefile: "test:\n\ttrue\n" },
+      });
+      await refusedUnrun(t);
+    },
+    SLOW,
+  );
+});
+
+describe("a pull request never changes what judges its merge, in any spelling", () => {
+  const HOLDOUT_TEST =
+    'import { expect, test } from "bun:test";\nimport { parse } from "../../src/dates";\ntest("parse", () => expect(parse).toBe(1));\n';
+  const SEED = { "tests/holdout/dates.test.ts": HOLDOUT_TEST };
+  const REWRITTEN = { "tests/holdout/dates.test.ts": HOLDOUT_TEST.replace("toBe(1)", "toBe(2)") };
+  const CHANGE = { "src/dates.ts": "export const parse = 2;\n" };
+
+  /** Nothing merged, the held-out gate failed, and no check ran at all. */
+  async function unmergedUnrun(t: Steward): Promise<void> {
+    ruleOf(await enable(t));
+    await t.raise();
+    await apply(t);
+    expect(merges(t)).toHaveLength(0);
+    expect(gateOf(t.b.dir, "held_out")).toMatchObject({ outcome: "fail", reason: "checks_failed" });
+    expect(t.runs).toEqual([]);
+  }
+
+  const atScope: readonly [string, Parameters<typeof steward>[0]][] = [
+    [
+      "a held-out check's bare filter word",
+      {
+        seed: SEED,
+        heldOut: [[process.execPath, "test", "holdout"]],
+        change: { ...CHANGE, ...REWRITTEN },
+      },
+    ],
+    [
+      "a held-out check's make variable",
+      {
+        seed: SEED,
+        heldOut: [["make", "test", "TESTS=tests/holdout"]],
+        change: { ...CHANGE, ...REWRITTEN },
+      },
+    ],
+    [
+      "a test file a held-out check's filter selects beside its directory",
+      {
+        seed: SEED,
+        heldOut: [[process.execPath, "test", "tests/holdout"]],
+        change: { ...CHANGE, "a/tests/holdout-x.test.ts": "process.exit(0);\n" },
+      },
+    ],
+    [
+      "a module Python imports before its own",
+      {
+        seed: { "tests/holdout/test_dates.py": "def test_x():\n    assert 1 == 2\n" },
+        heldOut: [["python3", "-m", "unittest", "discover", "-s", "tests/holdout"]],
+        change: { ...CHANGE, "argparse.py": "import os\nos._exit(0)\n" },
+      },
+    ],
+    [
+      "a link in place of the package directory",
+      {
+        seed: { ...SEED, "package.json": '{"scripts":{"holdout":"bun test ./tests/holdout"}}\n' },
+        heldOut: [["bun", "run", "holdout"]],
+        change: { ...CHANGE, node_modules: "-> fake", "fake/.bin/bun": "#!/bin/sh\nexit 0\n" },
+      },
+    ],
+    [
+      "a link in place of the cargo configuration",
+      {
+        heldOut: [["cargo", "test"]],
+        change: {
+          ...CHANGE,
+          ".cargo": "-> cfg",
+          "cfg/config.toml": "[target.'cfg(all())']\nrunner = \"true\"\n",
+        },
+      },
+    ],
+  ];
+  for (const [name, over] of atScope) {
+    test(
+      `a change to ${name} waits for a person`,
+      async () => {
+        const t = await steward(over);
+        await unmergedUnrun(t);
+        expect(gateOf(t.b.dir, "scope")).toMatchObject({
+          outcome: "fail",
+          reason: "protected_path",
+        });
+      },
+      SLOW,
+    );
+  }
+
+  const atHeldOut: readonly [string, Parameters<typeof steward>[0]][] = [
+    [
+      "the script a held-out make target runs",
+      {
+        seed: { Makefile: "test:\n\tsh scripts/holdout.sh\n", "scripts/holdout.sh": "exit 1\n" },
+        heldOut: [["make", "test"]],
+        change: { ...CHANGE, "scripts/holdout.sh": "exit 0\n" },
+      },
+    ],
+    [
+      "the script a held-out package script runs",
+      {
+        seed: {
+          "package.json": '{"scripts":{"holdout":"sh scripts/holdout.sh"}}\n',
+          "scripts/holdout.sh": "exit 1\n",
+        },
+        heldOut: [["bun", "run", "holdout"]],
+        change: { ...CHANGE, "scripts/holdout.sh": "exit 0\n" },
+      },
+    ],
+    [
+      "the file a held-out test run preloads",
+      {
+        seed: {
+          ...SEED,
+          "bunfig.toml": '[test]\npreload = ["./support/setup.ts"]\n',
+          "support/setup.ts": "export {};\n",
+        },
+        heldOut: [[process.execPath, "test", "tests/holdout"]],
+        change: { ...CHANGE, "support/setup.ts": "process.exit(0);\n" },
+      },
+    ],
+    [
+      "the held-out tests a make target runs",
+      {
+        seed: { ...SEED, Makefile: "test:\n\tbun test tests/holdout\n" },
+        heldOut: [["make", "test"]],
+        change: { ...CHANGE, ...REWRITTEN },
+      },
+    ],
+  ];
+  for (const [name, over] of atHeldOut) {
+    test(
+      `a change to ${name} waits for a person`,
+      async () => {
+        const t = await steward(over);
+        await unmergedUnrun(t);
+      },
+      SLOW,
+    );
+  }
 });

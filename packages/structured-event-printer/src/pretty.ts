@@ -82,6 +82,8 @@ function formatBody(ev: TraceEvent): string {
       return `before=${ev.before} after=${ev.after} dropped=${ev.dropped} bytesSaved=${ev.bytesSaved} ${
         ev.embedded ? "embedded" : "bm25"
       }`;
+    case "people_context":
+      return `slot=${ev.slot} grant=${ev.grant} rev=${ev.rev} items=${ev.items} withheld=${ev.withheld}`;
     case "cache_rotation":
       return `rotatedAt=${new Date(ev.rotatedAt).toISOString()}`;
     case "permission_decision":

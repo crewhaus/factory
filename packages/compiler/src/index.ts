@@ -260,6 +260,8 @@ export type CompileOptions = {
    * compile is deterministic. See {@link LowerOptions.today}.
    */
   readonly today?: string;
+  /** The path the spec was read from. See {@link LowerOptions.specFile}. */
+  readonly specFile?: string;
 };
 
 /**
@@ -269,6 +271,12 @@ export type CompileOptions = {
 export type LowerOptions = {
   /** See {@link CompileOptions.today}. */
   readonly today?: string;
+  /**
+   * The path the spec was read from, when it was read from a file. Under an agreement, a
+   * spec whose file is named other than `crewhaus.yaml` or `crewhaus.yml` carries its own
+   * file among the files the owner decides changes to. Absent: nothing more is carried.
+   */
+  readonly specFile?: string;
   /**
    * 0.6.0 — accept the keys `compile()` refuses instead of throwing on them:
    * a NARROWING profile (`tools` / `tool_config` / `permissions` /
@@ -344,7 +352,10 @@ export type CompileResult = Bundle & {
 
 export function compile(yamlText: string, opts: CompileOptions = {}): CompileResult {
   const spec = parseSpec(yamlText);
-  const lowered = lowerWithWarnings(spec, opts.today !== undefined ? { today: opts.today } : {});
+  const lowered = lowerWithWarnings(spec, {
+    ...(opts.today !== undefined ? { today: opts.today } : {}),
+    ...(opts.specFile !== undefined ? { specFile: opts.specFile } : {}),
+  });
   let ir = lowered.ir;
   if (opts.strict === true) {
     assertToolScopesStrict(ir);
@@ -6818,7 +6829,7 @@ export function lowerWithWarnings(
   const ctx = createLowerContext(expanded, opts);
   const lowered = lowerWithContext(expanded, ctx);
   // The agreement's classes become rules after the spec's own; absent, the IR is untouched.
-  const ir = withAuthority(lowered, expanded, toolSitesOf(lowered));
+  const ir = withAuthority(lowered, expanded, toolSitesOf(lowered), opts.specFile);
   noteSelfJudge(expanded, ir, ctx);
   assertDeclaredPricesNameOneModel(ir);
   return { ir, warnings: ctx.warnings };
