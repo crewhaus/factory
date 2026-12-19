@@ -3,11 +3,18 @@
  * source, a made file or a cost is never shown as something it is not.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addToTray, answerQuestion } from "./session/steps";
-import { type OpenOptions, type SessionHead, openSession, readSession } from "./session/store";
+import {
+  type OpenOptions,
+  type SessionHead,
+  openSession,
+  readSession,
+  transition,
+  underLease,
+} from "./session/store";
 import {
   REFLECTION_NOT_RELEASED,
   REFLECTION_NO_MODEL,
@@ -107,6 +114,23 @@ describe("what a session shows", () => {
       id: crs,
       mine: true,
       harness: null,
+    });
+  });
+
+  test("a step whose command stopped reads as unknown, and reading changes nothing", () => {
+    const root = home();
+    const { crs } = opened(root);
+    transition(root, crs, "discover", "working");
+    const before = readFileSync(join(root, crs, "session.json"), "utf8");
+    const steps = sessionView(root, crs, viewer(), { model: null }).steps;
+    expect(steps.find((s) => s.step === "discover")?.state).toBe("unknown");
+    expect(readFileSync(join(root, crs, "session.json"), "utf8")).toBe(before);
+    // While the command runs, it is at work.
+    underLease(root, crs, { what: "reading your sources" }, () => {
+      transition(root, crs, "discover", "working");
+      const view = sessionView(root, crs, viewer(), { model: null });
+      expect(view.busy).toBe("reading your sources");
+      expect(view.steps.find((s) => s.step === "discover")?.state).toBe("working");
     });
   });
 

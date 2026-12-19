@@ -3282,8 +3282,9 @@ dialog.inspector-full .modal-title {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 20px;
-  margin: 0 0 12px;
-  padding-left: 20px;
+  margin: 14px 0 12px;
+  padding: 0;
+  list-style-position: inside;
 }
 .create-steps[hidden] {
   display: none;
@@ -3299,6 +3300,31 @@ dialog.inspector-full .modal-title {
 }
 .create-page .field > * {
   max-width: 100%;
+  margin-top: 0;
+  margin-bottom: 0;
+}
+.create-page fieldset {
+  margin-inline: 0;
+  border: 1px solid var(--rule-2);
+  border-radius: 8px;
+}
+.create-tick {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 4px;
+  align-items: center;
+  padding: 2px 0;
+}
+.create-tick p {
+  grid-column: 2;
+  margin: 0;
+}
+.create-lines {
+  padding: 0;
+  list-style: none;
+}
+.create-lines li {
+  margin: 6px 0;
 }
 .create-page code,
 .create-page blockquote {

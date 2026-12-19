@@ -244,7 +244,13 @@ export function sessionView(
     readonly hidden?: { readonly note: string; readonly needs: string };
   },
 ): CreationSessionView {
-  const { head } = readSession(root, crs);
+  let { head } = readSession(root, crs);
+  let busy = sessionHolder(root, crs)?.what ?? null;
+  if (busy === null && Object.values(head.steps).includes("working")) {
+    // The command ended between the two reads, or it stopped: what is there now says which.
+    head = readSession(root, crs).head;
+    busy = sessionHolder(root, crs)?.what ?? null;
+  }
   const sources = readSources(root, crs);
   const answers = readAnswers(root, crs);
   const intent = readIntent(root, crs);
@@ -255,9 +261,15 @@ export function sessionView(
     rev: head.rev,
     steps: Object.entries(head.steps).map(([step, state]) => {
       const remedy = head.remedies?.[step];
-      return { step, state, ...(remedy !== undefined ? { remedy } : {}) };
+      // Left `working` by a command that stopped. The next change records that; a read says it.
+      const stopped = state === "working" && busy === null;
+      return {
+        step,
+        state: stopped ? "unknown" : state,
+        ...(remedy !== undefined ? { remedy } : {}),
+      };
     }),
-    busy: sessionHolder(root, crs)?.what ?? null,
+    busy,
     sources: sourceViews(root, crs, viewer),
     intent: { rev: intent.rev, value: intent.value },
     answersRev: answers.rev,

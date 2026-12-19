@@ -392,6 +392,8 @@ export async function discoverSources(
           ...(deps.now !== undefined ? { now: deps.now } : {}),
         });
         if (!synced.ok) {
+          // With no credential to read it with, what is missing is the person's to give.
+          if (synced.code === "credential_unavailable") remedy = "connect-github";
           leftOut(source, "unreadable");
           continue;
         }

@@ -1395,6 +1395,8 @@
         "@crewhaus/access-control": "workspace:*",
         "@crewhaus/control-contract": "workspace:*",
         "@crewhaus/control-records": "workspace:*",
+        "@crewhaus/creation-engine": "workspace:*",
+        "@crewhaus/dataset-ops": "workspace:*",
         "@crewhaus/eval-grader": "workspace:*",
         "@crewhaus/eval-report": "workspace:*",
         "@crewhaus/eval-runner": "workspace:*",

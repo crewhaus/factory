@@ -189,7 +189,7 @@ function modelCard(answer) {
     note === null ? null : el("p", { class: "muted", text: note }),
     el("p", { class: "muted", text: "The owner changes it from a terminal:" }),
     el("div", { class: "twin" }, [
-      el("code", { class: "twin-cmd", text: command }),
+      el("code", { class: "twin-cmd", tabindex: "0", text: command }),
       copyBtn(command),
     ]),
   ]);

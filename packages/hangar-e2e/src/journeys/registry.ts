@@ -8,8 +8,10 @@ import { budgetRaise } from "./budget-raise.journey";
 import { cliBoot } from "./cli-boot.journey";
 import { crashAfterPrCreated } from "./crash-after-pr-created.journey";
 import { crawl } from "./crawl.journey";
+import { creationRedteam } from "./creation-redteam.journey";
 import { deepLinks } from "./deep-links.journey";
 import { exportJourney } from "./export.journey";
+import { firstHarness } from "./first-harness.journey";
 import { inspectChannelRun } from "./inspect-channel-run.journey";
 import { inspectContext } from "./inspect-context.journey";
 import { inspectEvalProof } from "./inspect-eval-proof.journey";
@@ -18,6 +20,7 @@ import { inspectLarge } from "./inspect-large.journey";
 import { inspectReplay } from "./inspect-replay.journey";
 import { inspectRoles } from "./inspect-roles.journey";
 import { inspectWhy } from "./inspect-why.journey";
+import { interruptedCreation } from "./interrupted-creation.journey";
 import { interruptedRetry } from "./interrupted-retry.journey";
 import { invite } from "./invite.journey";
 import type { Journey } from "./journey";
@@ -88,4 +91,7 @@ export const JOURNEYS: readonly Journey[] = [
   qualityObserveEnforce,
   qualityProofEvidence,
   qualityStale,
+  firstHarness,
+  interruptedCreation,
+  creationRedteam,
 ];

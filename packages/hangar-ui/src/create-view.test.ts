@@ -12,11 +12,19 @@ import {
   agreementEdit,
   agreementModel,
   budgetOf,
+  connectedAs,
   firstOpenPage,
+  isReading,
+  isVariableName,
+  jobProblem,
+  jobRows,
+  madeLine,
+  sentence,
   sourceRows,
   startingAnswer,
   stoppedSteps,
   summaryModel,
+  understoodLines,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/create.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
@@ -26,11 +34,12 @@ import { modelLines } from "../assets/js/views/settings.js";
 import { creationAssets } from "./embed/creation";
 
 /** The contract's own source: the console package depends on nothing. */
-const { CREATION_MODULE, CREATION_REMEDIES } = (await import(
+const { CREATION_MODULE, CREATION_REMEDIES, CREATION_RESOURCE_KINDS } = (await import(
   join(import.meta.dir, "..", "..", "control-contract", "src", "areas", "creation.ts")
 )) as {
   CREATION_MODULE: { operations: readonly { readonly id: string }[] };
   CREATION_REMEDIES: readonly string[];
+  CREATION_RESOURCE_KINDS: readonly string[];
 };
 
 const SOURCE = readFileSync(
@@ -95,6 +104,30 @@ describe("where a session opens", () => {
     ]);
   });
 
+  test("sources are being read while the job waits its turn, and a job that could not run says why", () => {
+    const { id } = session();
+    const at = (n: number) => `2026-12-18T10:00:0${n}.000Z`;
+    const job = (state: string, n: number, rest = {}) => ({
+      crs: id,
+      state,
+      enqueuedAt: at(n),
+      ...rest,
+    });
+    const waiting = session({ sources: [source()] });
+    // The list as `GET /api/jobs` answers it.
+    const listed = { pending: [job("pending", 1)], running: [], recent: [job("done", 0)] };
+    expect(isReading(waiting, jobRows(listed))).toBe(true);
+    expect(jobRows({ error: "not signed in" })).toEqual([]);
+    expect(isReading(waiting, [])).toBe(false);
+    expect(isReading(waiting, [job("pending", 1)])).toBe(true);
+    expect(isReading(waiting, [{ ...job("running", 1), crs: "crs_another" }])).toBe(false);
+    const failed = job("failed", 1, { error: "no `crewhaus` command to run this job with" });
+    expect(jobProblem(waiting, [failed])).toContain("no `crewhaus` command");
+    expect(jobProblem(waiting, [job("done", 2), failed])).toBeNull();
+    const stopped = session({ steps: [{ step: "discover", state: "unknown" }] });
+    expect(jobProblem(stopped, [failed])).toBeNull();
+  });
+
   test("a question starts from the person's answer, what a source says, or its default", () => {
     const repo = source({ kind: "repo", target: "acme/widgets", read: "read" });
     const given = session({
@@ -147,9 +180,51 @@ describe("what it says", () => {
       ],
     });
     expect(stoppedSteps(stopped)).toEqual([
-      { step: "discover", text: "Reading your sources stopped. Connect GitHub, then try again." },
+      { step: "discover", text: `Reading your sources stopped. ${REMEDY_WORDS["connect-github"]}` },
       { step: "generate", text: "Creating stopped. Try again." },
     ]);
+  });
+
+  test("what it understands: an answer beside its question, and a quote that adds something", () => {
+    const given = session({
+      questions: [
+        q("budget", "20"),
+        q("cadence", "daily", { choices: [{ id: "daily", label: "Every day" }] }),
+        q("checks", ""),
+        q("name", "unknown"),
+      ],
+      claims: [
+        { id: "c1", kind: "user", label: "You told me", text: "20" },
+        { id: "c2", kind: "project", label: "The project says", text: "Runs: a", quote: "a" },
+        { id: "c3", kind: "inferred", label: "I inferred", text: "It ships.", quote: "weekly" },
+      ],
+    });
+    const lines = understoodLines(given);
+    expect(lines.map((l: { about: string; text: string }) => [l.about, l.text])).toEqual([
+      ["budget?", "20"],
+      ["cadence?", "Every day"],
+      ["checks?", "Nothing"],
+      [null, "Runs: a"],
+      [null, "It ships."],
+    ]);
+    expect(lines.map((l: { quote: string }) => l.quote)).toEqual([
+      null,
+      null,
+      null,
+      null,
+      "weekly",
+    ]);
+    expect([sentence("It asks."), sentence("It asks")]).toEqual(["It asks.", "It asks."]);
+  });
+
+  test("a made thing by what it is, and by its path only when that was given", () => {
+    for (const kind of CREATION_RESOURCE_KINDS) {
+      expect(madeLine({ kind, label: "/a" }).what).not.toBe(kind);
+    }
+    expect(madeLine({ kind: "clone", label: null })).toEqual({
+      what: "A copy of the repository",
+      path: null,
+    });
   });
 
   test("a made harness, one whose owner was asked, and a cancelled setup", () => {
@@ -210,6 +285,21 @@ describe("what it sends", () => {
     expect(budgetOf("$ 20")).toEqual({ ok: true, value: 20 });
     expect(budgetOf("  ")).toEqual({ ok: true, value: null });
     for (const bad of ["-1", "0", "lots", "Infinity"]) expect(budgetOf(bad).ok).toBe(false);
+  });
+
+  test("a repository's token is named by its variable, and nothing shaped like a token is sent", () => {
+    expect(isVariableName("GITHUB_TOKEN")).toBe(true);
+    for (const pasted of [`${"gh"}p_${"a1".repeat(18)}`, "github_token=x", "", " A"]) {
+      expect(isVariableName(pasted)).toBe(false);
+    }
+  });
+
+  test("a repository Home already has is used as it is, never connected twice", () => {
+    const held = { id: "con_1", repo: "Acme/Widgets", credentialRef: { kind: "env", name: "A" } };
+    expect(connectedAs([held], "acme/widgets", "")).toEqual({ connection: "con_1" });
+    expect(connectedAs([held], "acme/widgets", "A")).toEqual({ connection: "con_1" });
+    expect(connectedAs([held], "acme/widgets", "B").problem).toContain("from A");
+    expect(connectedAs([held], "acme/other", "B")).toEqual({});
   });
 
   test("every operation it calls is one Home offers", () => {

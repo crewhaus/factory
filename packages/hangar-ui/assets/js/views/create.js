@@ -12,6 +12,7 @@
  * `textContent` only. The models below are pure, so the tests read them without a DOM.
  */
 
+import { api } from "../api.js";
 import { clear, el, statusBadge } from "../dom.js";
 import { hrefFleet, hrefHarness } from "../router.js";
 import { announce } from "../ui/live.js";
@@ -69,7 +70,8 @@ const OMITTED_WORDS = Object.freeze({
 
 /** What a stopped step needs from a person. */
 export const REMEDY_WORDS = Object.freeze({
-  "connect-github": "Connect GitHub, then try again.",
+  "connect-github":
+    "Home has no token for the repository. Set the variable it is in where Home runs, then try again.",
   "await-org-approval": "Your organization's admin has to approve access first.",
   "install-app-on-repo": "Give access to this repository, then try again.",
   "set-model-credential": "Set a model key, then try again.",
@@ -124,17 +126,45 @@ export function startingAnswer(question, session) {
   return question.answer === "unknown" || question.default === undefined ? "" : question.default;
 }
 
-/** Whether the discovery step is at work now. Pure. */
-export const isReading = (session) => stepOf(session, "discover")?.state === "working";
+/** Every job Home's list names, whatever state it is in. Pure. */
+export const jobRows = (body) => [
+  ...list(body?.pending),
+  ...list(body?.running),
+  ...list(body?.recent),
+];
+
+/**
+ * Whether the sources are being read: the step is at work, or a job for this session waits
+ * for its turn or runs. Pure.
+ */
+export function isReading(session, jobs = []) {
+  return (
+    stepOf(session, "discover")?.state === "working" ||
+    list(jobs).some((j) => j?.crs === session?.id && ["pending", "running"].includes(j.state))
+  );
+}
+
+/** Why this session's last job ended without its step saying so, when it did. Pure. */
+export function jobProblem(session, jobs) {
+  if (stepOf(session, "discover")?.state !== "pending") return null;
+  const last = list(jobs)
+    .filter((j) => j?.crs === session?.id)
+    .sort((a, b) => String(a.enqueuedAt ?? "").localeCompare(String(b.enqueuedAt ?? "")))
+    .at(-1);
+  if (last === undefined || !["failed", "interrupted", "cancelled"].includes(last.state)) {
+    return null;
+  }
+  return `Your sources were not read: ${typeof last.error === "string" ? last.error : "the job stopped early"}`;
+}
 
 /**
  * The page a session opens at: the first that is not done. A finished or cancelled session
  * opens at its summary. Pure.
  */
-export function firstOpenPage(session) {
+export function firstOpenPage(session, jobs = []) {
   if (session?.state !== "open") return "summary";
   const rows = sourceRows(session);
-  if (isReading(session) || rows.some((row) => row.waiting)) return "context";
+  if (isReading(session, jobs) || rows.some((row) => row.waiting)) return "context";
   const questions = list(session.questions);
   const answered = questions.filter((q) => q.answer !== undefined);
   const agreed = (session.agreement?.rev ?? 0) > 0;
@@ -193,6 +223,29 @@ export function agreementEdit(model, form) {
   };
 }
 
+/**
+ * Whether a text is the name of an environment variable: capitals, digits and underscores.
+ * A token is not one, so a pasted token is never sent. Pure.
+ */
+export const isVariableName = (text) => /^[A-Z][A-Z0-9_]{0,63}$/.test(String(text ?? ""));
+
+/**
+ * The connection Home already has to a repository, when the person named no other variable
+ * for its token. Pure.
+ */
+export function connectedAs(items, repo, variable) {
+  const found = list(items).find((c) => String(c?.repo ?? "").toLowerCase() === repo.toLowerCase());
+  if (found === undefined) return {};
+  const held = found.credentialRef?.name ?? "";
+  if (variable === "" || variable === held) return { connection: String(found.id) };
+  return {
+    problem:
+      held === ""
+        ? "Home already has this repository, with no token. Disconnect it first with: crewhaus repo remove"
+        : `Home already reads this repository's token from ${held}. Leave this empty to use it.`,
+  };
+}
+
 /** A spending limit a person typed: dollars, or nothing at all for no limit. Pure. */
 export function budgetOf(text) {
   const raw = String(text ?? "")
@@ -216,6 +269,61 @@ export function summaryModel(session) {
     connections: list(session?.deployment?.requiredConnections).map(String),
   };
 }
+
+/** A text as a sentence: it ends once. Pure. */
+export const sentence = (text) => (/[.!?]$/.test(text) ? text : `${text}.`);
+
+/**
+ * What Home understands, as lines: each answer with the question it was given to, then what
+ * the sources say and what was inferred. A quote is there only when it says more than its
+ * claim. Pure.
+ */
+export function understoodLines(session) {
+  const answered = list(session?.questions).filter(
+    (q) => q.answer !== undefined && q.answer !== "unknown",
+  );
+  const said = new Set(answered.map((q) => q.answer));
+  return [
+    ...answered.map((q) => ({
+      label: "You told me",
+      about: String(q.text),
+      text:
+        list(q.choices).find((c) => c.id === q.answer)?.label ??
+        (q.answer === "" ? "Nothing" : String(q.answer)),
+      quote: null,
+    })),
+    ...list(session?.claims)
+      .filter((claim) => claim.kind !== "user" || !said.has(claim.text))
+      .map((claim) => {
+        const text = String(claim.text);
+        const quote = typeof claim.quote === "string" ? claim.quote : "";
+        return {
+          label: String(claim.label),
+          about: null,
+          text,
+          quote: quote === "" || text.includes(quote) ? null : quote,
+        };
+      }),
+  ];
+}
+
+/** What each made thing is, before its path. */
+const MADE_WORDS = Object.freeze({
+  "harness-dir": "Its folder",
+  "spec-file": "Its spec",
+  "eval-file": "One of its checks",
+  "knowledge-file": "A copy of a document",
+  "registry-entry": "Its place in your harness list",
+  clone: "A copy of the repository",
+  upload: "A file you added",
+  connection: "The connection to the repository",
+});
+
+/** A made thing as its row says it. A path the caller may not see is not there to say. Pure. */
+export const madeLine = (item) => ({
+  what: MADE_WORDS[item?.kind] ?? String(item?.kind ?? ""),
+  path: typeof item?.label === "string" ? item.label : null,
+});
 
 /** The outcome's name, for a list of sessions. Pure. */
 export function sessionLine(row, catalog) {
@@ -284,13 +392,29 @@ function field(label, input, hint) {
   };
 }
 
+/** A box or a circle with its label beside it, and what it means under both. */
+function tickRow(input, label, describe) {
+  return el("div", { class: "create-tick" }, [
+    input,
+    el("label", { for: input.id }, [label]),
+    describe === undefined
+      ? null
+      : el("p", { class: "muted", id: `${input.id}-says`, text: describe }),
+  ]);
+}
+
+function madeRow(item) {
+  const { what, path } = madeLine(item);
+  return path === null ? [what] : [`${what}: `, el("code", { text: path })];
+}
+
 /** One radio group: each choice a real label, with what it means under it. */
 function radios(legend, name, choices, chosen) {
   const group = el("fieldset", {}, [el("legend", { text: legend })]);
   for (const choice of choices) {
     const id = `${name}-${choice.id}`;
     group.appendChild(
-      el("div", { class: "field" }, [
+      tickRow(
         el("input", {
           type: "radio",
           name,
@@ -299,11 +423,9 @@ function radios(legend, name, choices, chosen) {
           checked: choice.id === chosen,
           "aria-describedby": choice.describe === undefined ? null : `${id}-says`,
         }),
-        el("label", { for: id, text: ` ${choice.label}` }),
-        choice.describe === undefined
-          ? null
-          : el("p", { class: "muted", id: `${id}-says`, text: choice.describe }),
-      ]),
+        choice.label,
+        choice.describe,
+      ),
     );
   }
   return { node: group, value: () => group.querySelector("input:checked")?.value ?? null };
@@ -312,7 +434,12 @@ function radios(legend, name, choices, chosen) {
 export async function renderCreate(root, ctx) {
   const asked = ctx?.route?.query?.session;
   const gone = () => ctx?.signal?.aborted === true;
-  const state = { catalog: null, crs: typeof asked === "string" ? asked : null, page: null };
+  const state = {
+    catalog: null,
+    crs: typeof asked === "string" ? asked : null,
+    page: null,
+    jobs: [],
+  };
   const problem = el("p", { class: "reason", role: "alert", hidden: true });
   const steps = el("ol", { class: "create-steps", "aria-label": "Steps" });
   const body = el("section", { class: "create-page" });
@@ -369,10 +496,19 @@ export async function renderCreate(root, ctx) {
     }
   };
 
+  /** The session, and Home's jobs when it has something to read: a job may wait its turn. */
   const read = async () => {
     const answer = await call("creation.get", { params: params() });
     if (gone()) return null;
-    if (answer.ok) return answer.body.session;
+    if (answer.ok) {
+      const session = answer.body.session;
+      state.jobs = [];
+      if (session.state === "open" && list(session.sources).length > 0) {
+        state.jobs = await api.jobs().then(jobRows, () => []);
+        if (gone()) return null;
+      }
+      return session;
+    }
     tell(answer.error);
     return null;
   };
@@ -384,7 +520,7 @@ export async function renderCreate(root, ctx) {
       if (state.page === null) await start(false);
       return;
     }
-    const to = session.state === "open" ? (page ?? firstOpenPage(session)) : "summary";
+    const to = session.state === "open" ? (page ?? firstOpenPage(session, state.jobs)) : "summary";
     if (to === "context") context(session, moved);
     else if (to === "questions") questions(session, 0, moved);
     else if (to === "agreement") agreement(session, moved);
@@ -476,7 +612,8 @@ export async function renderCreate(root, ctx) {
   // --- what it works from --------------------------------------------------
 
   const context = (session, moved) => {
-    const reading = isReading(session);
+    const reading = isReading(session, state.jobs);
+    const stuck = jobProblem(session, state.jobs);
     const add = async (id, opts, from) => {
       from.fail(null);
       const done = await createAction(id, { params: params(), ...opts }).run();
@@ -489,17 +626,45 @@ export async function renderCreate(root, ctx) {
       "A repository",
       el("input", { class: "input", type: "text", placeholder: "owner/name", autocomplete: "off" }),
     );
+    const variable = field(
+      "The variable its token is in",
+      el("input", { class: "input", type: "text", autocomplete: "off", spellcheck: "false" }),
+      "A name like GITHUB_TOKEN, set where Home runs. Never the token itself.",
+    );
     const addRepo = async () => {
       const named = repo.input.value.trim();
-      const made = await createAction("connections.repositories.add", {
-        body: { provider: "github", repo: named },
-      }).run();
-      if (gone()) return;
-      if (!made.ok || typeof made.body?.connection !== "string") {
-        repo.fail(String(made.error?.message ?? "That repository could not be connected."));
+      const held = variable.input.value.trim();
+      repo.fail(null);
+      variable.fail(null);
+      // A token pasted here by mistake goes nowhere: only a variable's name is ever sent.
+      if (held !== "" && !isVariableName(held)) {
+        variable.fail("Give the variable's name, not what it holds.");
         return;
       }
-      const opts = { body: { connection: made.body.connection } };
+      const known = await call("connections.list");
+      if (gone()) return;
+      const match = connectedAs(known.ok ? known.body?.items : [], named, held);
+      if (match.problem !== undefined) {
+        variable.fail(match.problem);
+        return;
+      }
+      let connection = match.connection;
+      if (connection === undefined) {
+        const made = await createAction("connections.repositories.add", {
+          body: {
+            provider: "github",
+            repo: named,
+            ...(held === "" ? {} : { credentialRef: { kind: "env", name: held } }),
+          },
+        }).run();
+        if (gone()) return;
+        if (!made.ok || typeof made.body?.connection !== "string") {
+          repo.fail(String(made.error?.message ?? "That repository could not be connected."));
+          return;
+        }
+        connection = made.body.connection;
+      }
+      const opts = { body: { connection } };
       if (await add("creation.sources.add", opts, repo)) await show("context");
     };
     const link = field(
@@ -533,6 +698,7 @@ export async function renderCreate(root, ctx) {
         void run();
       });
     enter(repo, addRepo);
+    enter(variable, addRepo);
     enter(link, one(link, "url"));
     enter(folder, one(folder, "path"));
 
@@ -549,6 +715,7 @@ export async function renderCreate(root, ctx) {
       PAGES[0].title,
       [
         ...stoppedCards(session),
+        stuck === null ? null : el("p", { class: "reason", text: stuck }),
         rows.length === 0
           ? el("p", { class: "muted", text: CREATE_COPY.noSources })
           : el(
@@ -578,7 +745,7 @@ export async function renderCreate(root, ctx) {
         reading
           ? el("p", { text: CREATE_COPY.busy(String(session.busy ?? "reading your sources")) })
           : el("div", { class: "create-add" }, [
-              el("div", {}, [repo.node, button("Add repository", addRepo)]),
+              el("div", {}, [repo.node, variable.node, button("Add repository", addRepo)]),
               el("div", {}, [link.node, button("Add link", one(link, "url"))]),
               el("div", {}, [folder.node, button("Add folder", one(folder, "path"))]),
               files.node,
@@ -608,8 +775,8 @@ export async function renderCreate(root, ctx) {
       if (gone() || !body.isConnected || state.page !== "context") return;
       const session = await read();
       if (session === null) return;
-      if (isReading(session)) continue;
-      const next = firstOpenPage(session);
+      if (isReading(session, state.jobs)) continue;
+      const next = firstOpenPage(session, state.jobs);
       announce(next === "context" ? "Reading stopped." : "Your sources are read.");
       await show(stoppedSteps(session).length > 0 ? "context" : undefined);
       return;
@@ -644,23 +811,25 @@ export async function renderCreate(root, ctx) {
 
   // --- the questions -------------------------------------------------------
 
-  const understood = (session) =>
-    list(session.claims).length === 0
-      ? null
-      : el("section", { "aria-label": CREATE_COPY.understood }, [
-          el("h3", { text: CREATE_COPY.understood }),
-          el(
-            "ul",
-            {},
-            session.claims.map((claim) =>
-              el("li", {}, [
-                statusBadge("info", String(claim.label)),
-                el("span", { text: ` ${String(claim.text)}` }),
-                typeof claim.quote === "string" ? el("blockquote", { text: claim.quote }) : null,
-              ]),
-            ),
-          ),
-        ]);
+  const understood = (session) => {
+    const lines = understoodLines(session);
+    if (lines.length === 0) return null;
+    return el("section", { "aria-label": CREATE_COPY.understood }, [
+      el("h3", { text: CREATE_COPY.understood }),
+      el(
+        "ul",
+        { class: "create-lines" },
+        lines.map((line) =>
+          el("li", {}, [
+            statusBadge("info", line.label),
+            line.about === null ? null : el("span", { class: "muted", text: ` ${line.about}` }),
+            el("span", { text: ` ${line.text}` }),
+            line.quote === null ? null : el("blockquote", { text: line.quote }),
+          ]),
+        ),
+      ),
+    ]);
+  };
 
   /** One question at a time, from the first with no answer unless a page back was asked for. */
   const questions = (session, from, moved, back = false) => {
@@ -803,25 +972,15 @@ export async function renderCreate(root, ctx) {
           ? null
           : el("fieldset", {}, [
               el("legend", { text: "Before it opens a pull request, these have to pass" }),
-              ...checks.map(({ argv, box }) =>
-                el("div", { class: "field" }, [
-                  box,
-                  el("label", { for: box.id }, [el("code", { text: ` ${argv.join(" ")}` })]),
-                ]),
-              ),
+              ...checks.map(({ argv, box }) => tickRow(box, el("code", { text: argv.join(" ") }))),
             ]),
-        here === undefined
-          ? null
-          : el("div", { class: "field" }, [
-              local,
-              el("label", { for: local.id, text: ` ${here.label}` }),
-            ]),
+        here === undefined ? null : tickRow(local, here.label),
         budget === undefined ? null : limit.node,
         el(
           "ul",
           { "aria-label": "The rest of the agreement" },
           others.map((row) =>
-            el("li", {}, [el("strong", { text: `${row.label}: ` }), `${row.consequence}.`]),
+            el("li", {}, [el("strong", { text: `${row.label}: ` }), sentence(row.consequence)]),
           ),
         ),
         el("p", { class: "muted", text: CREATE_COPY.ship }),
@@ -891,9 +1050,7 @@ export async function renderCreate(root, ctx) {
         el(
           "ul",
           {},
-          kept.map((item) =>
-            el("li", { text: `${String(item.label ?? item.kind)}: ${String(item.kept ?? "")}` }),
-          ),
+          kept.map((item) => el("li", {}, [...madeRow(item), `: ${String(item.kept ?? "")}`])),
         ),
       );
       slot.firstChild.focus();
@@ -905,7 +1062,7 @@ export async function renderCreate(root, ctx) {
       el(
         "ul",
         {},
-        made.map((item) => el("li", {}, [el("code", { text: String(item.label ?? item.kind) })])),
+        made.map((item) => el("li", {}, madeRow(item))),
       ),
       typed?.node ?? null,
       el("p", { class: "muted", text: "Files you changed or added are kept." }),
@@ -981,7 +1138,7 @@ export async function renderCreate(root, ctx) {
           "ul",
           { "aria-label": CREATE_COPY.agreement },
           agreed.rows.map((row) =>
-            el("li", {}, [el("strong", { text: `${row.label}: ` }), `${row.consequence}.`]),
+            el("li", {}, [el("strong", { text: `${row.label}: ` }), sentence(row.consequence)]),
           ),
         ),
         agreed.waitsForOwner ? el("p", { text: CREATE_COPY.ownerFirst }) : null,
