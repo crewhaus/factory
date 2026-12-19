@@ -6,23 +6,29 @@
  * | Verb | What |
  * |---|---|
  * | `discover [--issue <binding>#<n>]…` | syncs and reads every bound repository, and the issues picked |
- * | `sources [<src>]` | the sources, or one source's stored excerpts |
+ * | `sources [<src>]` | the connections and the sources, or one source's stored excerpts |
  * | `exclude <src> [--undo]` | leaves a source out of what any model sees, or takes that back |
  * | `outcomes` | delivered pull requests, by how they ended |
+ * | `usage [connect <file> \| disconnect]` | whether usage is known, and the file it is read from |
  * | `reports` · `report [--week <isoWeek>] [--preview]` | the weekly reports; `--preview` renders this week's without writing |
  *
  * Nothing in a repository runs. Every text a repository, an issue or a document supplies is
  * printed escaped.
  */
 import { readdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   EXIT_FOR_ERROR,
   type ErrorCode,
   ISO_WEEK_RE,
   type ProjectOutcome,
 } from "@crewhaus/control-contract";
-import { projectDirOf, readConnectionBindings } from "@crewhaus/control-records";
+import {
+  type ConnectionBinding,
+  projectDirOf,
+  readConnectionBindings,
+  readProjectUsage,
+} from "@crewhaus/control-records";
 import {
   type ControlService,
   type ProjectPlan,
@@ -33,13 +39,17 @@ import {
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { terminalSafe } from "@crewhaus/run-inspect";
 import {
+  OMISSION_WORDS,
+  type ReportOptions,
   discoverProject,
   isoWeekOf,
   projectStore,
   renderReport,
+  usageNote,
 } from "@crewhaus/tool-project/repo-discovery";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { readSpecPeriod } from "./budget-cmd";
 import {
   type DaemonCommandOptions,
   directControl,
@@ -48,6 +58,7 @@ import {
 } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
 import { jsonOut } from "./printable";
+import { shellQuote } from "./schedule-generate";
 import type { CliFamily } from "./verbs";
 
 const COMMON = { harness: "value", json: "boolean" } as const;
@@ -62,6 +73,7 @@ export const CLI_FAMILY = {
     outcomes: { flags: COMMON },
     reports: { flags: COMMON },
     report: { flags: { ...COMMON, week: "value", preview: "boolean" } },
+    usage: { flags: COMMON },
   },
 } as const satisfies CliFamily;
 
@@ -83,13 +95,23 @@ const USAGE = [
   "       crewhaus project sources [<src>] [--harness <h>] [--json]",
   "       crewhaus project exclude <src> [--undo] [--harness <h>]",
   "       crewhaus project outcomes [--harness <h>] [--json]",
+  "       crewhaus project usage [--harness <h>] [--json]",
+  "       crewhaus project usage connect <file> | disconnect [--harness <h>]",
   "       crewhaus project reports [--harness <h>]",
   "       crewhaus project report [--week <isoWeek>] [--preview] [--harness <h>]",
   "  A harness's project record: what discovery read from the repositories bound to it, and",
   "  what it left out. <h> is a harness id or its directory; without it, the current directory.",
+  "  A usage file is a .jsonl, .ndjson or .csv export outside the harness. Only its event names,",
+  "  counts, dates and versions are kept.",
 ];
 
 const WRITES: ReadonlySet<Sub> = new Set(["discover", "exclude"]);
+/** What `usage` takes: alone it reads, and each of these changes something. */
+const USAGE_ACTS = ["connect", "disconnect"] as const;
+
+/** Whether this command line changes something, so only a person may start it. */
+const changes = (verb: Sub, rest: readonly string[]): boolean =>
+  WRITES.has(verb) || (verb === "usage" && USAGE_ACTS.some((act) => rest.includes(act)));
 
 class ProjectCmdError extends Error {
   constructor(
@@ -128,7 +150,7 @@ async function projectCommandLines(
   const verb = sub as Sub;
   const env = deps.env ?? process.env;
   const agentTool = env[AGENT_TOOL_ENV];
-  if (WRITES.has(verb) && agentTool !== undefined && agentTool !== "") {
+  if (changes(verb, argv.slice(1)) && agentTool !== undefined && agentTool !== "") {
     return {
       lines: [`project ${verb}: this command was started by an agent's tool; a person does this`],
       exitCode: EXIT_FOR_ERROR.forbidden,
@@ -172,6 +194,33 @@ function outcomeOf(state: string, changed: boolean): ProjectOutcome {
   return state === "closed" ? "declined" : "open";
 }
 
+/** "3 days", "5 hours", "less than an hour": how long ago `at` was. */
+function howLong(at: string, now: number): string {
+  const hours = Math.floor((now - Date.parse(at)) / 3_600_000);
+  if (!(hours >= 1)) return "less than an hour";
+  const [count, unit] = hours < 24 ? [hours, "hour"] : [Math.floor(hours / 24), "day"];
+  return `${count} ${unit}${count === 1 ? "" : "s"}`;
+}
+
+/** When a repository was last checked, or how long it could not be, and why. */
+function checkedWords(binding: ConnectionBinding, now: number): string {
+  if (binding.sync === "failed") {
+    const why = binding.why !== undefined ? `: ${terminalSafe(binding.why)}` : "";
+    return binding.okAt !== undefined
+      ? `Not checked for ${howLong(binding.okAt, now)}${why}`
+      : `Never checked${why}`;
+  }
+  if (binding.provider === "local") return "Read in place";
+  return binding.syncedAt !== undefined ? `Checked ${binding.syncedAt}` : "Not checked yet";
+}
+
+/** The budget the saved spec declares, as a report preview reads it. */
+function previewBudget(dir: string): NonNullable<ReportOptions["budget"]> {
+  const read = readSpecPeriod(dir);
+  if (read.kind === "period") return { kind: "period", def: read.def };
+  return { kind: read.kind === "unreadable" ? "unreadable" : "none" };
+}
+
 async function runVerb(
   verb: Sub,
   rest: readonly string[],
@@ -188,35 +237,68 @@ async function runVerb(
   const dir = harness.dir;
   const now = deps.now ?? Date.now;
   const store = projectStore(dir, { now });
+  // A command named in an answer names the harness the caller named.
+  const named = args.values.get("harness")?.[0];
+  const onHarness = named !== undefined ? ` --harness ${shellQuote(named)}` : "";
 
   if (verb === "sources") {
     const src = args.positional[0];
     if (src === undefined) {
       const read = store.sources({ cap: 200 });
-      if (json) return { lines: [jsonOut(read)], exitCode: 0 };
-      if (read.total === 0) {
-        const bound = readConnectionBindings(dir);
+      const duplicates = store.duplicates();
+      const usage = usageNote(dir);
+      const bound = readConnectionBindings(dir);
+      const bindings = bound.state === "present" ? Object.entries(bound.file.bindings) : [];
+      if (json) {
         return {
           lines: [
-            bound.state === "present" && Object.keys(bound.file.bindings).length > 0
-              ? "Not discovered yet. Read the bound repositories with: crewhaus project discover"
+            jsonOut({
+              ...read,
+              rows: read.rows.map((r) => ({ ...r, sameAs: duplicates.get(r.id) ?? null })),
+              usage,
+              readAt: store.manifest()?.at ?? null,
+            }),
+          ],
+          exitCode: 0,
+        };
+      }
+      const connections = bindings
+        .sort(([a], [b]) => (a < b ? -1 : 1))
+        .map(
+          ([name, b]) =>
+            `${terminalSafe(name)}  ${b.provider}  ${terminalSafe(b.repo ?? "")}  ${checkedWords(b, now())}`,
+        );
+      if (read.total === 0) {
+        const anything = bindings.length > 0 || readProjectUsage(dir).state === "present";
+        return {
+          lines: [
+            anything
+              ? `Not discovered yet. Read the bound repositories with: crewhaus project discover${onHarness}`
               : "No repository is connected to this harness. Bind one with: crewhaus repo bind <name> <con>",
+            ...connections,
+            `${usage.note}.`,
           ],
           exitCode: 0,
         };
       }
       return {
         lines: [
-          ...read.rows.map((r) =>
-            [
-              r.id,
-              r.kind.padEnd(8),
-              r.state.padEnd(8),
-              ...(r.reason !== undefined ? [r.reason] : []),
-              ...(r.binding !== undefined ? [terminalSafe(r.binding)] : []),
-              terminalSafe(store.body(r.id)?.title ?? ""),
-            ].join("  "),
-          ),
+          ...connections,
+          `${usage.note}.`,
+          ...read.rows.flatMap((r) => {
+            const same = duplicates.get(r.id);
+            return [
+              [
+                r.id,
+                r.kind.padEnd(8),
+                r.state.padEnd(8),
+                ...(r.reason !== undefined ? [r.reason] : []),
+                ...(r.binding !== undefined ? [terminalSafe(r.binding)] : []),
+                terminalSafe(store.body(r.id)?.title ?? ""),
+              ].join("  "),
+              `    ${timesOf(r)}${same !== undefined ? `  same text as ${same}` : ""}`,
+            ];
+          }),
           ...(read.truncated ? [`(${read.total - read.rows.length} more)`] : []),
         ],
         exitCode: 0,
@@ -226,10 +308,18 @@ async function runVerb(
     if (line === undefined)
       throw new ProjectCmdError(`project sources: no source ${terminalSafe(src)}`, "not_found");
     const body = store.body(src);
-    if (json) return { lines: [jsonOut({ source: line, body })], exitCode: 0 };
+    const same = store.duplicates().get(src);
+    if (json) {
+      return {
+        lines: [jsonOut({ source: { ...line, sameAs: same ?? null }, body })],
+        exitCode: 0,
+      };
+    }
     return {
       lines: [
         `${line.id}  ${line.kind}  ${line.state}${line.reason !== undefined ? `  ${line.reason}` : ""}  ${terminalSafe(body?.title ?? "")}`,
+        `  ${timesOf(line)}${same !== undefined ? `  same text as ${same}` : ""}`,
+        ...(line.reason !== undefined ? [`  Left out: it ${OMISSION_WORDS[line.reason]}.`] : []),
         ...(body === undefined
           ? ["  No stored text: it was left out, or a person excluded it."]
           : body.chunks.flatMap((c, i) => [
@@ -272,7 +362,9 @@ async function runVerb(
       lines:
         weeks.length > 0
           ? weeks
-          : ["No report written yet. See this week's with: crewhaus project report --preview"],
+          : [
+              `No report written yet. See this week's with: crewhaus project report --preview${onHarness}`,
+            ],
       exitCode: 0,
     };
   }
@@ -282,8 +374,15 @@ async function runVerb(
     if (!ISO_WEEK_RE.test(week))
       throw new ProjectCmdError("project report: --week is an ISO week, such as 2026-W48");
     if (args.booleans.has("preview")) {
+      const id = harnessIdOf(dir, opts);
       return {
-        lines: terminalSafe(renderReport(dir, week, { now }))
+        lines: terminalSafe(
+          renderReport(dir, week, {
+            now,
+            budget: previewBudget(dir),
+            ...(id !== undefined ? { harness: id } : {}),
+          }),
+        )
           .trimEnd()
           .split("\n"),
         exitCode: 0,
@@ -293,7 +392,7 @@ async function runVerb(
     if (text === undefined) {
       return {
         lines: [
-          `No report for ${week}. See it rendered now, without writing it: crewhaus project report --week ${week} --preview`,
+          `No report for ${week}. See it rendered now, without writing it: crewhaus project report --week ${week} --preview${onHarness}`,
         ],
         exitCode: 0,
       };
@@ -301,13 +400,34 @@ async function runVerb(
     return { lines: terminalSafe(text).trimEnd().split("\n"), exitCode: 0 };
   }
 
-  // discover and exclude are receipted commands.
+  const act = verb === "usage" ? args.positional[0] : undefined;
+  if (verb === "usage" && act === undefined) return usageRead(dir, json, onHarness);
+  if (verb === "usage" && !USAGE_ACTS.some((known) => known === act)) {
+    throw new ProjectCmdError("project usage: give connect <file>, or disconnect, or neither");
+  }
+
+  // discover, exclude and the usage file's two changes are receipted commands.
   const id = harnessIdOf(dir, opts) ?? ensureIdentity(dir);
   const head = { harnessDir: dir, harness: id, now };
   const commands = projectCommands(deps.ports ?? cliPorts(dir));
   let plan: ProjectPlan;
   let body: Record<string, unknown> = {};
-  if (verb === "discover") {
+  let kind: string = verb === "discover" ? "project.discover" : "project.sources.exclude";
+  if (act === "connect") {
+    const file = args.positional[1];
+    if (file === undefined || args.positional.length > 2)
+      throw new ProjectCmdError("project usage connect: name one file");
+    const path = resolve(deps.cwd ?? process.cwd(), file);
+    kind = "project.usage.connect";
+    body = { path };
+    // The person at this computer manages what its Home reads.
+    plan = commands.connectUsage(head, { by: "", managesRegistry: true }, { path });
+  } else if (act === "disconnect") {
+    if (args.positional.length > 1)
+      throw new ProjectCmdError("project usage disconnect: unexpected argument");
+    kind = "project.usage.disconnect";
+    plan = commands.disconnectUsage(head);
+  } else if (verb === "discover") {
     if (args.positional.length > 0)
       throw new ProjectCmdError("project discover: unexpected argument");
     const issues = [...(args.values.get("issue") ?? [])];
@@ -336,7 +456,7 @@ async function runVerb(
     counts?: { included: number; omitted: number; sources: number };
   }>(
     {
-      kind: verb === "discover" ? "project.discover" : "project.sources.exclude",
+      kind,
       target: `home/harness/${id}`,
       ledger: { harness: dir },
       via: "cli",
@@ -367,14 +487,67 @@ async function runVerb(
     };
   }
   const counts = value?.counts;
+  const done: Readonly<Record<string, string>> = {
+    "project.discover": `Discovered${counts !== undefined ? `: ${counts.included} read, ${counts.omitted} left out` : ""}. See them with: crewhaus project sources${onHarness}`,
+    "project.sources.exclude": args.booleans.has("undo")
+      ? "The source is back in what discovery reads."
+      : "The source is left out of what any model sees.",
+    "project.usage.connect": `The usage file is connected. Read it with: crewhaus project discover${onHarness}`,
+    "project.usage.disconnect":
+      "The usage file is disconnected. What was read from it stays in the project's sources.",
+  };
+  return { lines: [done[kind] ?? "Done", `  receipt ${receipt.id}`], exitCode: 0 };
+}
+
+/** When a source's thing happened, where that is known, and when it was read. */
+function timesOf(line: { readonly happenedAt?: string; readonly seenAt: string }): string {
+  return `happened ${terminalSafe(line.happenedAt ?? "not known")}  seen ${terminalSafe(line.seenAt)}`;
+}
+
+/** `project usage`: whether usage is known, and what the last read of the file left out. */
+function usageRead(dir: string, json: boolean, onHarness: string): ProjectOutput {
+  const note = usageNote(dir);
+  const record = readProjectUsage(dir);
+  const file = record.state === "present" ? record.file : undefined;
+  if (json) {
+    return {
+      lines: [
+        jsonOut({
+          ...note,
+          ...(file !== undefined
+            ? {
+                path: file.path,
+                format: file.format,
+                boundAt: file.boundAt,
+                read: file.read ?? null,
+              }
+            : {}),
+        }),
+      ],
+      exitCode: 0,
+    };
+  }
+  const next =
+    file === undefined
+      ? `Connect a file with: crewhaus project usage connect <file>${onHarness}`
+      : file.read === undefined
+        ? `Read it with: crewhaus project discover${onHarness}`
+        : undefined;
   return {
     lines: [
-      verb === "discover"
-        ? `Discovered${counts !== undefined ? `: ${counts.included} read, ${counts.omitted} left out` : ""}. See them with: crewhaus project sources`
-        : args.booleans.has("undo")
-          ? "The source is back in what discovery reads."
-          : "The source is left out of what any model sees.",
-      `  receipt ${receipt.id}`,
+      `${note.note}.`,
+      ...(file !== undefined ? [`  file ${terminalSafe(file.path)}`] : []),
+      ...(file?.read !== undefined ? [`  read ${terminalSafe(file.read.at)}`] : []),
+      ...(file?.read?.omitted ?? []).map((line) => {
+        const name =
+          line.name !== undefined
+            ? terminalSafe(line.name)
+            : line.reason === "private-field"
+              ? "a field with an unusual name"
+              : "rows";
+        return `  left out ${name}, ${line.count} ${line.count === 1 ? "time" : "times"}: ${OMISSION_WORDS[line.reason]}`;
+      }),
+      ...(next !== undefined ? [next] : []),
     ],
     exitCode: 0,
   };

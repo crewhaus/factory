@@ -611,6 +611,17 @@ export const REQUIRED: Readonly<Record<string, Requirement>> = {
       { file: "work-cmd.ts", text: 'requireValue(verb, args, "reason")' },
     ],
   },
+  "work decline-reason": {
+    positionals: { min: 1, max: 1 },
+    oneOf: [["reason", "skip"]],
+    pins: [
+      { file: "work-cmd.ts", text: "itemIdOf(verb, args)" },
+      {
+        file: "work-cmd.ts",
+        text: 'skip ? DECLINE_REASON_SKIPPED : requireValue(verb, args, "reason")',
+      },
+    ],
+  },
   "work rank": {
     positionals: { min: 1, max: 1 },
     flags: ["above", "scope"],

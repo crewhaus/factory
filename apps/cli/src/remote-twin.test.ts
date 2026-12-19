@@ -572,7 +572,7 @@ describe("every twin maps to exactly one request", () => {
       }
     }
     expect([...failing].sort()).toEqual(Object.keys(REMOTE_UNSUPPORTED).sort());
-    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(42);
+    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(43);
     expect(mapped).toBeGreaterThanOrEqual(2 * 80);
   });
 

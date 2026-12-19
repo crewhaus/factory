@@ -214,8 +214,8 @@ describe("the checker", () => {
         pins++;
       }
     }
-    expect(Object.keys(REQUIRED).length).toBe(75);
-    expect(pins).toBe(118);
+    expect(Object.keys(REQUIRED).length).toBe(76);
+    expect(pins).toBe(120);
   });
 
   test("a requirement it is given is applied, and a key it is not given is not", () => {
@@ -323,6 +323,7 @@ describe("the server's twins, by import", () => {
         const args = [
           " <arg>".repeat(need?.positionals?.min ?? 0),
           ...(need?.flags ?? []).map((flag) => ` --${flag} <arg>`),
+          ...(need?.oneOf ?? []).map(([first]) => ` --${first} <arg>`),
         ].join("");
         expectRunnable(`CLI_VERBS ${noun}`, `crewhaus ${noun} ${verb}${args}`);
         pairs++;
