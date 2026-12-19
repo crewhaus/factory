@@ -490,6 +490,8 @@ describe("agreement revisions", () => {
       check,
     });
     expect(made.ok).toBe(true);
+    // Once per process: take away one another file in this run registered, then add it again.
+    registerAgreementRevisionsHook()();
     registerAgreementRevisionsHook();
     const specPath = join(dir, "crewhaus.yaml");
     const text = readFileSync(specPath, "utf8");

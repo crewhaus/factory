@@ -102,8 +102,9 @@ export function isWorkspaceJob(job: JobRecord): job is WorkspaceJob {
 }
 
 /**
- * Why a job row is not one, or `undefined` when it is: a harness row names its directory
- * and no session; a workspace row names its session and no directory.
+ * Why a job row is not one, or `undefined` when it is: a harness row says where it runs (the
+ * empty directory is the server's own) and names no session; a workspace row names its
+ * session and no directory.
  */
 export function jobRowProblem(
   row: Pick<JobRecord, "scope" | "harnessDir" | "crs">,
@@ -115,9 +116,7 @@ export function jobRowProblem(
     return row.harnessDir !== undefined ? "a workspace job has no harness folder" : undefined;
   }
   if (row.scope !== undefined && row.scope !== "harness") return "the job's scope is not known";
-  if (typeof row.harnessDir !== "string" || row.harnessDir === "") {
-    return "a harness job names its folder";
-  }
+  if (typeof row.harnessDir !== "string") return "a harness job names its folder";
   return row.crs !== undefined ? "a harness job has no creation session" : undefined;
 }
 

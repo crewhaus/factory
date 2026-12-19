@@ -22,6 +22,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import type { CreationResourceKind } from "@crewhaus/control-contract";
+import { REFLECTION_RELEASED } from "../release";
 import { unread } from "./sources";
 import {
   type LeaseOptions,
@@ -121,8 +122,11 @@ export function nextStep(root: string, crs: string, head: SessionHead): ResumePl
   return (
     ORDER.find((step) => {
       if (done(head.steps[step])) return false;
-      // With nothing to read there is nothing to discover: the questions carry the session.
+      // Giving it things to read is a choice: once the person has agreed, what is left is to
+      // make the harness. With nothing to read, the questions carry the session.
+      if (step === "context") return !done(head.steps["agreement"]);
       if (step === "discover") return sources.some((s) => unread(s));
+      if (step === "reflect") return REFLECTION_RELEASED && sources.length > 0;
       return true;
     }) ?? null
   );
@@ -255,6 +259,8 @@ async function cleanupUnderLease(
   if (unknown !== undefined) {
     throw new SessionError("invalid", "A cleanup removes only what the session made.");
   }
+  // A dry run removes nothing, so it lists a folder before anyone types its name.
+  if (opts.confirm !== true) return { dryRun: true, removed: [...plan], kept: [] };
   const folder = plan.find((item) => item.kind === "harness-dir");
   if (folder !== undefined && opts.confirmName !== folder.confirmName) {
     throw new SessionError(
@@ -262,7 +268,6 @@ async function cleanupUnderLease(
       `Type the folder's name (${folder.confirmName}) to remove it.`,
     );
   }
-  if (opts.confirm !== true) return { dryRun: true, removed: [...plan], kept: [] };
   const removed: CleanupItem[] = [];
   const kept: { item: CleanupItem; why: string }[] = [];
   const sessionFolder = sessionPaths(root, crs).dir;

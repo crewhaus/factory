@@ -4,6 +4,7 @@
  * Nothing here runs an agent loop, and nothing here imports the engine's interview or the
  * compiler: the workspace jobs reach this entry only.
  */
+export * from "./connections";
 export { htmlText, scanHtml } from "./html-text";
 export * from "./init";
 export * from "./jobs";

@@ -5,15 +5,13 @@
  * written back, typed names, spending and security edits, and a spec this Home may only read.
  * Every text is masked as Home shows it, and a write is never computed from a masked read.
  */
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
 import type { ErrorCode, SpecCommitRequest } from "@crewhaus/control-contract";
 import { outcomeOf } from "@crewhaus/control-service";
 import { type HangarHarnessEntry, runsOwnCode } from "@crewhaus/harness-registry";
-import { DRAFT_ID_RE, readSpecDraft, specStateDir } from "@crewhaus/spec-patch/commit";
 import { harnessPathOf } from "../harness-paths";
 import { HttpError } from "../http";
 import { maskSpecYaml } from "../mask";
+import { specDraftRows } from "../spec-commit";
 import {
   type SpecWriteContext,
   checkSpec,
@@ -217,17 +215,6 @@ const drafts: V1Handler = async (ctx) => {
   const at = seen(ctx);
   const contain = containIn(at.dir, ctx.deps.hangarRoot);
   const file = readSpecFile({ contain, entry: at.entry });
-  let names: string[] = [];
-  try {
-    names = readdirSync(join(specStateDir(file.path), "drafts"));
-  } catch {
-    // No draft was ever kept.
-  }
-  const ids = names
-    .map((name) => name.replace(/\.json$/, ""))
-    .filter((id) => DRAFT_ID_RE.test(id))
-    .sort()
-    .reverse();
   const limit = ctx.query["limit"] === undefined ? 50 : Number(ctx.query["limit"]);
   if (
     !Number.isInteger(limit) ||
@@ -242,25 +229,13 @@ const drafts: V1Handler = async (ctx) => {
       message: `limit is 1 to ${DRAFTS_CAP}; this list is one page and takes no cursor.`,
     });
   }
-  const items = ids.slice(0, limit).flatMap((id) => {
-    const draft = readSpecDraft(file.path, id);
-    return draft === undefined
-      ? []
-      : [
-          {
-            id,
-            at: typeof draft.at === "string" ? draft.at : null,
-            writer: typeof draft.writer === "string" ? draft.writer : null,
-            baseRev: typeof draft.baseRev === "string" ? draft.baseRev : null,
-          },
-        ];
-  });
+  const { rows: items, total } = specDraftRows(file.path, limit);
   return {
     status: 200,
     body: {
       items,
       snapshotAt: fleetSnapshot(0),
-      ...(ids.length > limit
+      ...(total > limit
         ? { truncated: { reason: "page_limit", verb: "crewhaus spec drafts" } }
         : {}),
       ...(items.length === 0

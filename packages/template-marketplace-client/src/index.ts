@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
 import type {
@@ -66,6 +66,8 @@ export type InstallOptions = {
   readonly subdir?: string;
   /** Filename. Default = "crewhaus.yaml". */
   readonly filename?: string;
+  /** Replace a file that is already there. Without it, an existing one refuses the install. */
+  readonly overwrite?: boolean;
 };
 
 export type InstallResult = {
@@ -151,7 +153,19 @@ export class MarketplaceClient {
       mkdirSync(targetDir, { recursive: true, mode: 0o700 });
     }
     const path = join(targetDir, filename);
-    writeFileSync(path, manifest.yaml, { mode: 0o600 });
+    if (opts.overwrite === true) {
+      // Written beside it and moved into place: a link there is replaced, never written through.
+      const next = `${path}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(next, manifest.yaml, { mode: 0o600, flag: "wx" });
+      renameSync(next, path);
+      return { path, manifest };
+    }
+    try {
+      writeFileSync(path, manifest.yaml, { mode: 0o600, flag: "wx" });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      throw new MarketplaceClientError(`${path} already exists; nothing was written`);
+    }
     return { path, manifest };
   }
 }

@@ -23,9 +23,15 @@
  */
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import type { LocalIdentity } from "@crewhaus/access-control";
+import {
+  type LocalIdentity,
+  loadAccessSnapshot,
+  localActorOf,
+  localPrincipalOf,
+} from "@crewhaus/access-control";
 import { type ApproverRead, readApproverProjection } from "@crewhaus/control-records";
 import { type ControlService, currentLocalIdentity } from "@crewhaus/control-service";
+import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { HOME_JOB_ENV, HOME_JOB_OWNER_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { directControl } from "./daemon-cmd";
@@ -50,27 +56,66 @@ export const NOT_THE_OWNER =
 export const UNNAMED_HOME =
   "this harness's list of who may approve does not say which Home wrote it; rewrite it with `crewhaus access sync`";
 
+/** Why a command an agent's tool or a job of Home's started is not the owner's own. */
+function notAPerson(env: Readonly<Record<string, string | undefined>>): string | undefined {
+  const agentTool = env[AGENT_TOOL_ENV];
+  if (agentTool !== undefined && agentTool !== "") {
+    return "this command was started by an agent's tool; a person makes this change";
+  }
+  const homeJob = env[HOME_JOB_ENV];
+  if (homeJob !== undefined && homeJob !== "" && env[HOME_JOB_OWNER_ENV] !== "1") {
+    return "this command was run by Home for someone it did not decide is the owner; the owner makes this change";
+  }
+  return undefined;
+}
+
+/** Why a local user who does not own this Home is refused. */
+export const NOT_THE_HOME_OWNER = "only this Home's owner can do this";
+
+/**
+ * Whether the local user owns this Home, for a change that is Home's and not one harness's
+ * (the model it may ask) or that no harness exists for yet (the settings a new one starts
+ * with). A Home with no owner recorded belongs to its local user, unless its records name
+ * them as a member; access records that cannot be read give nobody the owner's part.
+ * `principal` is who the records say the local user is, whatever the answer.
+ */
+export function homeOwnerCheck(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  deps: Pick<OwnerCheckDeps, "identity"> = {},
+): OwnerCheck & { readonly principal?: string } {
+  let snapshot: ReturnType<typeof loadAccessSnapshot>;
+  try {
+    snapshot = loadAccessSnapshot(resolveHangarRoot(env));
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `this Home's access records cannot be read: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (snapshot.state !== "present" && snapshot.state !== "absent") {
+    return { ok: false, reason: "this Home's access records cannot be read" };
+  }
+  const principal =
+    snapshot.state === "present"
+      ? localPrincipalOf(snapshot.snapshot, localActorOf(deps.identity ?? currentLocalIdentity()))
+      : undefined;
+  const who = principal !== undefined ? { principal } : {};
+  const reason = notAPerson(env);
+  if (reason !== undefined) return { ok: false, reason, ...who };
+  const owner = snapshot.state === "present" ? snapshot.snapshot.owner : undefined;
+  const owns =
+    owner === undefined || owner === null ? principal === undefined : principal === owner;
+  return owns ? { ok: true, ...who } : { ok: false, reason: NOT_THE_HOME_OWNER, ...who };
+}
+
 export function ownerCheck(
   harnessDir: string,
   reader: (harnessDir: string) => ApproverRead = readApproverProjection,
   env: Readonly<Record<string, string | undefined>> = process.env,
   deps: OwnerCheckDeps = {},
 ): OwnerCheck {
-  const agentTool = env[AGENT_TOOL_ENV];
-  if (agentTool !== undefined && agentTool !== "") {
-    return {
-      ok: false,
-      reason: "this command was started by an agent's tool; a person makes this change",
-    };
-  }
-  const homeJob = env[HOME_JOB_ENV];
-  if (homeJob !== undefined && homeJob !== "" && env[HOME_JOB_OWNER_ENV] !== "1") {
-    return {
-      ok: false,
-      reason:
-        "this command was run by Home for someone it did not decide is the owner; the owner makes this change",
-    };
-  }
+  const refused = notAPerson(env);
+  if (refused !== undefined) return { ok: false, reason: refused };
   const governing = governingProjection(harnessDir, reader);
   if (governing === undefined) return { ok: true };
   const { dir, read } = governing;

@@ -55,6 +55,7 @@ import {
   resolvePricing,
   resolveStrongest,
 } from "@crewhaus/cost-tracker";
+import { recordInitSession } from "@crewhaus/creation-engine/session";
 // B23 — `crewhaus dataset audit` (offline PII/secret scan of an existing
 // dataset) + the shared sync redaction the distill/mine ingestion surfaces
 // apply, in a side-effect-free module so it is unit-testable (this entry
@@ -1108,6 +1109,7 @@ import {
   provabilityScaffoldNotes,
   provabilityScaffoldTools,
   provabilityShapeRefusal,
+  registerAgreementRevisionsHook,
   renderProvabilityBlock,
   renderProvabilityToolsBlock,
   setProvability,
@@ -1254,6 +1256,7 @@ import {
   installedVersions,
   resolveInstallTrustAnchors,
   resolveRegistryRef as resolveMarketplaceRegistryRef,
+  templatesToUse,
 } from "./marketplace-cli";
 // Item 38 — `crewhaus mcp doctor` core: per-server health scoring, listTools
 // drift diff, quarantine decision — in a side-effect-free module (this entry
@@ -2924,6 +2927,24 @@ function writeNewHarnessIdentity(harnessDir: string): void {
   }
 }
 
+/**
+ * Keep a record of a harness `init` made, so `crewhaus create list` and Home show it and
+ * `crewhaus create cleanup` can undo it. It never changes what init did: one that cannot be
+ * written warns.
+ */
+function recordNewHarness(targetDir: string, specText: string, madeDir: boolean): void {
+  const record = recordInitSession({
+    dir: targetDir,
+    specFile: "crewhaus.yaml",
+    specText,
+    madeDir,
+    env: process.env,
+  });
+  if (!record.recorded && record.why === "failed") {
+    process.stderr.write(`crewhaus: this init was not recorded: ${record.reason}\n`);
+  }
+}
+
 function runInit(args: ParsedArgs): void {
   if (args.flags["help"]) {
     process.stdout.write(
@@ -3025,6 +3046,7 @@ function runInit(args: ParsedArgs): void {
     }
     process.stdout.write(`kept ${targetFile} (already exists)\n`);
   } else {
+    const madeDir = !existsSync(targetDir);
     mkdirSync(targetDir, { recursive: true });
     const instructions =
       "You are a helpful assistant. Replace these instructions with your\nagent's actual behavior, persona, and constraints.";
@@ -3066,6 +3088,7 @@ ${provability !== undefined ? `\n${scaffoldProvabilitySection(provability)}` : "
     if (!created.ok) die(created.reason);
     process.stdout.write(`wrote ${targetFile}\n`);
     writeNewHarnessIdentity(targetDir);
+    recordNewHarness(targetDir, yamlText, madeDir);
     if (provabilityLevel !== undefined) writeProvabilityNotes(yamlText, provabilityLevel);
     if (hybrid) {
       process.stdout.write(
@@ -3667,6 +3690,7 @@ async function runInitInteractive(args: ParsedArgs): Promise<void> {
   if (existsSync(targetFile)) {
     die(`${targetFile} already exists — refusing to overwrite`);
   }
+  const madeDir = !existsSync(targetDir);
 
   // Item 39 ↔ #40 — compose with --detect to prefill a default model. When a
   // local endpoint is reachable, offer its first model as `local/<m>@<url>`;
@@ -3768,6 +3792,7 @@ async function runInitInteractive(args: ParsedArgs): Promise<void> {
   if (!created.ok) die(created.reason);
   process.stdout.write(`wrote ${targetFile}\n`);
   writeNewHarnessIdentity(targetDir);
+  recordNewHarness(targetDir, yaml, madeDir);
   // 0.8.0 §11 — whichever path chose a proof floor, say what it still needs.
   const declared = provabilityLevelOf(
     (parseSpec(yaml) as { readonly provability?: SpecProvabilityBlock }).provability,
@@ -19593,6 +19618,11 @@ async function runTemplates(args: ParsedArgs, action: string): Promise<void> {
         "  crewhaus templates search -q <text> [--target <t>]     search the catalog\n" +
         "  crewhaus templates use <name> [--into <dir>]           scaffold a template\n" +
         "       [--subdir <dir>] [--registry <ref>]\n" +
+        "       [--force]                  replace a crewhaus.yaml that is already there\n" +
+        "       [--trust-anchor <pem>]     also trust this publisher's key\n" +
+        "       [--allow-unsigned]         take a template nobody signed (development only)\n" +
+        "\n" +
+        "  `use` checks the template's signature against the publisher keys plugins use.\n" +
         "\n" +
         "  The registry backend is a directory of manifest JSONs (or file:<dir>) or an\n" +
         "  http(s):// index; falls back to CREWHAUS_TEMPLATE_REGISTRY, then the default\n" +
@@ -19683,13 +19713,24 @@ async function runTemplates(args: ParsedArgs, action: string): Promise<void> {
       const intoFlag = args.flags["into"];
       const workspaceDir =
         typeof intoFlag === "string" ? resolve(intoFlag) : defaultTemplateWorkspaceDir();
-      const client = new MarketplaceClient({ registry: source, workspaceDir });
+      const allowUnsigned = args.flags["allow-unsigned"] === true;
+      const trustAnchorFlag = args.flags["trust-anchor"];
+      const checked = await templatesToUse(source, {
+        allowUnsigned,
+        trustAnchors: resolveInstallTrustAnchors({
+          allowUnsigned,
+          ...(typeof trustAnchorFlag === "string" ? { trustAnchorFlag } : {}),
+        }),
+      });
+      const client = new MarketplaceClient({ registry: checked.source, workspaceDir });
       const subdirFlag = args.flags["subdir"];
-      const result = await client.install(
-        name,
-        typeof subdirFlag === "string" ? { subdir: subdirFlag } : {},
+      const result = await client.install(name, {
+        ...(typeof subdirFlag === "string" ? { subdir: subdirFlag } : {}),
+        ...(args.flags["force"] === true ? { overwrite: true } : {}),
+      });
+      process.stdout.write(
+        `scaffolded ${result.manifest.name}${checked.unverified() ? " (UNVERIFIED: no signature was checked)" : ""} → ${result.path}\n`,
       );
-      process.stdout.write(`scaffolded ${result.manifest.name} → ${result.path}\n`);
       return;
     }
     die(`unknown templates action "${action}" (expected: list | search | use)`);
@@ -19708,17 +19749,20 @@ async function runTemplates(args: ParsedArgs, action: string): Promise<void> {
  */
 async function runSpec(args: ParsedArgs, action: string): Promise<void> {
   if (args.flags["help"]) {
-    process.stdout.write(
-      "usage:\n" +
-        "  crewhaus spec put <name> <version> <spec.yaml> [--root-dir <dir>]\n" +
-        "  crewhaus spec list <name>                                   list versions\n" +
-        "  crewhaus spec get <name> <version>                          print yaml\n" +
-        "  crewhaus spec pin <name> <env> <version> [--tenant <id>]   pin env → version\n" +
-        "       [--require-approval] [--check-pr] [--actor <id>]      gate a protected env (item 59)\n" +
-        "  crewhaus spec alias <name> <env> [--tenant <id>]            resolve env → version\n" +
-        "  crewhaus spec log <name> [--root-dir <dir>]                 print the changelog (newest first;\n" +
-        '                                                              display names sanitize as on compile: "My Agent" → My-Agent)\n',
-    );
+    const { SPEC_EDIT_USAGE } = await import("./spec-cmd");
+    const usage = [
+      "usage:",
+      "  crewhaus spec put <name> <version> <spec.yaml> [--root-dir <dir>]",
+      "  crewhaus spec list <name>                                   list versions",
+      "  crewhaus spec get <name> <version>                          print yaml",
+      "  crewhaus spec pin <name> <env> <version> [--tenant <id>]   pin env → version",
+      "       [--require-approval] [--check-pr] [--actor <id>]      gate a protected env (item 59)",
+      "  crewhaus spec alias <name> <env> [--tenant <id>]            resolve env → version",
+      "  crewhaus spec log <name> [--root-dir <dir>]                 print the changelog (newest first;",
+      '                                                              display names sanitize as on compile: "My Agent" → My-Agent)',
+      ...SPEC_EDIT_USAGE,
+    ];
+    process.stdout.write(`${usage.join("\n")}\n`);
     return;
   }
   const rootDirFlag = args.flags["root-dir"];
@@ -24417,6 +24461,9 @@ async function runChannel(args: ParsedArgs, action: "provision" | "verify"): Pro
   process.exit(summary.exitCode);
 }
 
+// A command that changes what a harness may do leaves a row of which settings moved.
+registerAgreementRevisionsHook();
+
 const argv = process.argv.slice(2);
 const subcommand = argv[0] ?? "";
 const rest = argv.slice(1);
@@ -24855,6 +24902,22 @@ switch (subcommand) {
     try {
       const { runWorkCommand } = await import("./work-cmd");
       const out = await runWorkCommand(rest);
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      if (out.exitCode !== 0) process.exit(out.exitCode);
+    } catch (err) {
+      if (err instanceof Error) die(err.message);
+      throw err;
+    }
+    break;
+  }
+  case "create": {
+    // Set a harness up step by step (./create-cmd), on the sessions Home shows.
+    try {
+      const out =
+        rest[0] === "_job"
+          ? await (await import("./create-job")).runCreateJob(rest.slice(1))
+          : await (await import("./create-cmd")).runCreateCommand(rest);
       const sink = out.exitCode === 0 ? process.stdout : process.stderr;
       for (const line of out.lines) sink.write(`${line}\n`);
       if (out.exitCode !== 0) process.exit(out.exitCode);
@@ -25394,8 +25457,25 @@ switch (subcommand) {
   }
   case "spec": {
     const action = rest[0] ?? "";
-    if (!["put", "list", "get", "pin", "alias", "log"].includes(action)) {
-      die(`spec action must be one of: put, list, get, pin, alias, log (got "${action}")`);
+    const wantsHelp = rest.includes("--help") || rest.includes("-h");
+    if (["set", "unset", "replace", "rev", "drafts"].includes(action) && !wantsHelp) {
+      // Changes to a harness's crewhaus.yaml, through the editor's guarded commit (./spec-cmd).
+      try {
+        const { runSpecEdit } = await import("./spec-cmd");
+        const out = await runSpecEdit(action, rest.slice(1));
+        const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+        for (const line of out.lines) sink.write(`${line}\n`);
+        if (out.exitCode !== 0) process.exit(out.exitCode);
+      } catch (err) {
+        if (err instanceof Error) die(err.message);
+        throw err;
+      }
+      break;
+    }
+    if (!["put", "list", "get", "pin", "alias", "log"].includes(action) && !wantsHelp) {
+      die(
+        `spec action must be one of: put, list, get, pin, alias, log, set, unset, replace, rev, drafts (got "${action}")`,
+      );
     }
     await runSpec(parseFor(rest.slice(1), SPEC_SCHEMA), action);
     break;

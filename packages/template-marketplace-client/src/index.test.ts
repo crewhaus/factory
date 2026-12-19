@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LocalRegistrySource, type TemplateManifest } from "@crewhaus/template-registry";
@@ -130,6 +138,26 @@ describe("MarketplaceClient — install (T1 + T8 path-traversal)", () => {
     expect(existsSync(result.path)).toBe(true);
     const content = readFileSync(result.path, "utf8");
     expect(content).toContain("target: cli");
+  });
+
+  test("a file that is there, or a link, is never written over unless told to", async () => {
+    const registry = new LocalRegistrySource({ rootDir: join(tmp, "r") });
+    registry.put(seed({ name: "a" }));
+    const client = new MarketplaceClient({ registry, workspaceDir: tmp });
+    const { path } = await client.install("a");
+    const yaml = readFileSync(path, "utf8");
+    writeFileSync(path, "mine");
+    await expect(client.install("a")).rejects.toThrow("already exists");
+    expect(readFileSync(path, "utf8")).toBe("mine");
+    rmSync(path);
+    const elsewhere = join(tmp, "elsewhere.yaml");
+    writeFileSync(elsewhere, "theirs");
+    symlinkSync(elsewhere, path);
+    await expect(client.install("a")).rejects.toThrow("already exists");
+    await client.install("a", { overwrite: true });
+    expect(readFileSync(path, "utf8")).toBe(yaml);
+    expect(readFileSync(elsewhere, "utf8")).toBe("theirs");
+    expect(readdirSync(join(tmp, "a"))).toEqual(["crewhaus.yaml"]);
   });
 
   test("install honors custom subdir + filename", async () => {

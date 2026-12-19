@@ -115,6 +115,7 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { encodeQr, renderQrLines, renderedWidth } from "@crewhaus/qr-code";
 import { inviteAsLocalUser } from "./access-cmd";
+import { cliAgreementPort } from "./agreement-port";
 import { cliAuthorizeActor } from "./control-authority";
 import { dotenvRootRefusal, serviceDotenvRefusal } from "./hangar-env";
 import { rotateTokenVerb } from "./hangar-rotate";
@@ -1399,6 +1400,7 @@ function serviceDepsOf(opts: HangarCommandOptions, hangarRoot: string): ServiceD
               env,
               ...(opts.now !== undefined ? { now: opts.now } : {}),
             }),
+            agreements: cliAgreementPort(hangarRoot),
           },
           { mode: "direct" },
         );

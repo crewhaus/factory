@@ -598,7 +598,6 @@ describe("a job that works in a creation session", () => {
     const crs = mintId("crs");
     for (const bad of [
       {},
-      { harnessDir: "" },
       { harnessDir: "/h", crs },
       { scope: "workspace" },
       { scope: "workspace", crs: "crs_../../etc" },
@@ -613,9 +612,11 @@ describe("a job that works in a creation session", () => {
       { ...base, jobId: "job_both", scope: "workspace", crs, harnessDir: "/h" },
       // A row written before jobs had a scope is a harness's.
       { ...base, jobId: "job_old", harnessDir: "/h" },
+      // A job with no harness runs in the server's own directory.
+      { ...base, jobId: "job_here", harnessDir: "" },
     ];
     writeFileSync(path, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
-    expect(store.read().map((job) => job.jobId)).toEqual(["job_old"]);
-    expect(store.read().map(isWorkspaceJob)).toEqual([false]);
+    expect(store.read().map((job) => job.jobId)).toEqual(["job_old", "job_here"]);
+    expect(store.read().map(isWorkspaceJob)).toEqual([false, false]);
   });
 });

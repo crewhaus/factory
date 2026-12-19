@@ -1348,6 +1348,9 @@ describe("the versioned API: every served operation, for every role and credenti
       if (name === "criterion") return "dates-local";
       if (name === "dataset") return "cases";
       if (name === "grader") return "exact";
+      // A creation session's question, and a draft of a spec change.
+      if (name === "q") return "result";
+      if (name === "draft") return "20261201T101112Z-0123abcd";
       return `${name}_${ULID_SAMPLE}`;
     });
   }

@@ -178,6 +178,22 @@ export function signManifest(manifest: SignableManifest, privateKeyPem: string):
   return sig.toString("base64");
 }
 
+/** One spelling for one public key: its armour, line lengths and line ends do not change it. */
+function canonicalPublicKey(pem: string): string | undefined {
+  try {
+    return createPublicKey(pem).export({ type: "spki", format: "pem" }).toString();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether two PEM texts hold the same public key. */
+function samePublicKey(a: string, b: string): boolean {
+  if (a === b) return true;
+  const key = canonicalPublicKey(a);
+  return key !== undefined && key === canonicalPublicKey(b);
+}
+
 export function verifyManifest(
   manifest: TemplateManifest,
   trustRoot: TrustRoot,
@@ -188,12 +204,13 @@ export function verifyManifest(
   if (manifest.publicKey === undefined || manifest.publicKey === "") {
     return { ok: false, reason: "manifest is missing publicKey" };
   }
-  if (!trustRoot.publicKeys.some((pk) => pk === manifest.publicKey)) {
+  const claimed = manifest.publicKey;
+  if (!trustRoot.publicKeys.some((pk) => samePublicKey(pk, claimed))) {
     return { ok: false, reason: "publicKey is not in trust root" };
   }
   let key: ReturnType<typeof createPublicKey>;
   try {
-    key = createPublicKey(manifest.publicKey);
+    key = createPublicKey(claimed);
   } catch (err) {
     return { ok: false, reason: `invalid publicKey: ${(err as Error).message}` };
   }

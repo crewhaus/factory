@@ -164,7 +164,8 @@ const HELP: readonly string[] = [
   "                       the owner, at a terminal, may name a wider glob for the same",
   "                       tool; it shows the approvals it would cover and asks you to",
   "                       type the tool's name.",
-  "  grant|deny <dec_id>  answer a member's request for a standing rule (the owner).",
+  "  grant|deny <dec_id>  answer a member's request for a standing rule, or for the",
+  "                       settings they chose for a new harness (the owner).",
   "  deny <id>            record a DENY — the parked call is refused with a note on resume.",
   "  The first decision on a request wins: a second grant or deny is refused.",
   "  --by <label>         a label shown with the decision; it grants no authority",
@@ -814,7 +815,9 @@ export async function runApprovalsCommand(
       if (isRequest || answer.record === null) {
         return fail(
           exitFor(answer.outcome),
-          `${id} was already ${answer.proposal?.state ?? answer.adoption?.state ?? "decided"}`,
+          answer.agreement !== undefined && answer.reason !== undefined
+            ? `${id} changed nothing: ${answer.reason}`
+            : `${id} was already ${answer.proposal?.state ?? answer.adoption?.state ?? answer.agreement?.state ?? "decided"}`,
         );
       }
       return fail(
@@ -829,12 +832,14 @@ export async function runApprovalsCommand(
       `${jsonOut(
         answer.adoption !== undefined
           ? { adoption: answer.adoption }
-          : isRequest
-            ? {
-                proposal: answer.proposal,
-                ...(answer.rule !== undefined ? { rule: answer.rule } : {}),
-              }
-            : answer.record,
+          : answer.agreement !== undefined
+            ? { agreement: answer.agreement }
+            : isRequest
+              ? {
+                  proposal: answer.proposal,
+                  ...(answer.rule !== undefined ? { rule: answer.rule } : {}),
+                }
+              : answer.record,
       )}\n`,
     );
   } else if (answer.adoption !== undefined) {
@@ -843,6 +848,14 @@ export async function runApprovalsCommand(
       choice === "grant"
         ? `granted ${id} — ${answer.adoption.subject.chg} may be adopted: ${adoptLineOf(harnessDir, answer.adoption.subject)}\n`
         : `denied ${id} — ${answer.adoption.subject.chg} will not be adopted\n`,
+    );
+  } else if (answer.agreement !== undefined) {
+    // The settings someone chose for a new harness: a grant writes them to its spec.
+    const rows = answer.agreement.subject.rows.join(", ");
+    out(
+      choice === "grant"
+        ? `granted ${id} — the settings are saved: ${rows}\n`
+        : `denied ${id} — the harness keeps the safer settings\n`,
     );
   } else if (isRequest) {
     out(

@@ -41,6 +41,16 @@ describe("Canonical JSON + signing (T1)", () => {
     expect(result.ok).toBe(true);
   });
 
+  test("a trusted key is the same key however its file is spaced", () => {
+    const { privateKey, publicKey } = generateSigningKeypair();
+    const sig = signManifest({ ...baseManifest, publicKey }, privateKey);
+    const manifest: TemplateManifest = { ...baseManifest, publicKey, signature: sig };
+    const spaced = `${publicKey.trim().replaceAll("\n", "\r\n")}\r\n\r\n`;
+    expect(verifyManifest(manifest, { publicKeys: [spaced] }).ok).toBe(true);
+    const other = generateSigningKeypair().publicKey;
+    expect(verifyManifest(manifest, { publicKeys: [other, "not a key"] }).ok).toBe(false);
+  });
+
   test("verifyManifest rejects tampered yaml", () => {
     const { privateKey, publicKey } = generateSigningKeypair();
     const sig = signManifest({ ...baseManifest, publicKey }, privateKey);

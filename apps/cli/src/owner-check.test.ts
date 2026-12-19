@@ -27,7 +27,13 @@ import {
 } from "./__test__/governed";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { LEASE_REF_ENV } from "./mutating-lease";
-import { NOT_THE_OWNER, UNNAMED_HOME, ownerCheck } from "./owner-check";
+import {
+  NOT_THE_HOME_OWNER,
+  NOT_THE_OWNER,
+  UNNAMED_HOME,
+  homeOwnerCheck,
+  ownerCheck,
+} from "./owner-check";
 
 afterAll(removeGovernedDirs);
 
@@ -209,6 +215,54 @@ describe("the names CrewHaus sets for the commands it starts are one set", () =>
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("homeOwnerCheck: what is Home's, and no one harness's", () => {
+  const envOf = (hangarRoot: string) => ({ CREWHAUS_HANGAR_ROOT: hangarRoot });
+
+  test("a Home that records nobody belongs to its local user", () => {
+    const env = envOf(join(governedTmp(), "hangar"));
+    expect(homeOwnerCheck(env, { identity: STRANGER })).toEqual({ ok: true });
+  });
+
+  test("a Home with an owner is theirs alone, and the answer names who asked", async () => {
+    const home = await governedHome(OWNER_USER);
+    const member = linkMember(home.hangarRoot, MEMBER_USER, home.owner);
+    const env = envOf(home.hangarRoot);
+    const as = (identity: LocalIdentity) => homeOwnerCheck(env, { identity });
+    expect(as(OWNER_USER)).toEqual({ ok: true, principal: home.owner });
+    expect(as(MEMBER_USER)).toEqual({ ok: false, reason: NOT_THE_HOME_OWNER, principal: member });
+    expect(as(STRANGER)).toEqual({ ok: false, reason: NOT_THE_HOME_OWNER });
+  });
+
+  test("records with no owner left make no member the owner", async () => {
+    const home = await governedHome(OWNER_USER);
+    const member = linkMember(home.hangarRoot, MEMBER_USER, home.owner);
+    rmSync(join(home.hangarRoot, "access", "grants.jsonl"));
+    const env = envOf(home.hangarRoot);
+    expect(homeOwnerCheck(env, { identity: MEMBER_USER })).toEqual({
+      ok: false,
+      reason: NOT_THE_HOME_OWNER,
+      principal: member,
+    });
+    expect(homeOwnerCheck(env, { identity: STRANGER }).ok).toBe(true);
+  });
+
+  test("records that cannot be read give nobody the owner's part", async () => {
+    const home = await governedHome(OWNER_USER);
+    writeFileSync(join(home.hangarRoot, "access", "grants.jsonl"), "{not json\n");
+    expect(homeOwnerCheck(envOf(home.hangarRoot), { identity: OWNER_USER }).ok).toBe(false);
+  });
+
+  test("an agent's tool, and a job Home did not decide for the owner, are never the owner", async () => {
+    const home = await governedHome(OWNER_USER);
+    const env = envOf(home.hangarRoot);
+    const as = (extra: Record<string, string>) =>
+      homeOwnerCheck({ ...env, ...extra }, { identity: OWNER_USER }).ok;
+    expect(as({})).toBe(true);
+    expect(as({ [AGENT_TOOL_ENV]: "shell" })).toBe(false);
+    expect(as({ CREWHAUS_HOME_JOB: "1" })).toBe(false);
   });
 });
 

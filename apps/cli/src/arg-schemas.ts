@@ -664,6 +664,10 @@ export const TEMPLATES_SCHEMA: ParseArgsSchema = {
     { name: "into", takesValue: true },
     { name: "subdir", takesValue: true },
     { name: "help", short: "h" },
+    // `use`: replace a spec that is there; which publishers are trusted; take an unsigned one.
+    { name: "force" },
+    { name: "trust-anchor", takesValue: true },
+    { name: "allow-unsigned" },
   ],
 };
 
@@ -1784,6 +1788,23 @@ export const SPEC_SCHEMA: ParseArgsSchema = {
   flags: [
     { name: "root-dir", takesValue: true },
     { name: "tenant", takesValue: true },
+    { name: "help", short: "h" },
+  ],
+};
+
+/** `spec rev|drafts`: reads of one harness's crewhaus.yaml. */
+export const SPEC_READ_SCHEMA: ParseArgsSchema = {
+  flags: [{ name: "harness", takesValue: true }, { name: "json" }, { name: "help", short: "h" }],
+};
+
+/** `spec set|unset|replace`: a change to one harness's crewhaus.yaml. */
+export const SPEC_CHANGE_SCHEMA: ParseArgsSchema = {
+  flags: [
+    { name: "harness", takesValue: true },
+    { name: "json" },
+    { name: "expect", takesValue: true },
+    { name: "rationale", takesValue: true },
+    { name: "confirm-name", takesValue: true },
     { name: "help", short: "h" },
   ],
 };

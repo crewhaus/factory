@@ -214,8 +214,8 @@ describe("the checker", () => {
         pins++;
       }
     }
-    expect(Object.keys(REQUIRED).length).toBe(71);
-    expect(pins).toBe(111);
+    expect(Object.keys(REQUIRED).length).toBe(86);
+    expect(pins).toBe(132);
   });
 
   test("a requirement it is given is applied, and a key it is not given is not", () => {
@@ -323,6 +323,7 @@ describe("the server's twins, by import", () => {
         const args = [
           " <arg>".repeat(need?.positionals?.min ?? 0),
           ...(need?.flags ?? []).map((flag) => ` --${flag} <arg>`),
+          ...(need?.oneOf ?? []).map(([flag]) => ` --${flag} <arg>`),
         ].join("");
         expectRunnable(`CLI_VERBS ${noun}`, `crewhaus ${noun} ${verb}${args}`);
         pairs++;
@@ -377,6 +378,15 @@ describe("the server's twins, by import", () => {
       repoSlug: "acme/widgets",
       week: "2026-W48",
     };
+    const CREATE = {
+      crs: mintId("crs"),
+      csrc: mintId("csrc"),
+      outcome: "maintain-project",
+      question: "result",
+      answer: "yes",
+      preset: "prepare",
+      draft: "20261201T101112Z-0123abcd",
+    };
     const SAMPLES = [
       {
         hrn: "hrn_0123456789abcdef",
@@ -402,6 +412,7 @@ describe("the server's twins, by import", () => {
         graphDecision: "approve",
         ...WORK,
         ...PROJECT,
+        ...CREATE,
         declineReason: "not-now",
         correctionScope: "item",
         usd: "50",
@@ -435,6 +446,10 @@ describe("the server's twins, by import", () => {
         graphDecision: "reject",
         ...WORK,
         ...PROJECT,
+        ...CREATE,
+        outcome: "recurring-work",
+        answer: "every-weekday",
+        preset: "observe",
         scope: "propose",
         declineReason: "needs-evidence",
         correctionScope: "all",
@@ -940,6 +955,14 @@ const BUILT: ReadonlyArray<{
     values: [
       ["list", "fabric"],
       ["sweep", "fabric"],
+    ],
+  },
+  {
+    file: "v1/creation-sessions.ts",
+    command: `crewhaus create ${VALUE} ${VALUE}`,
+    values: [
+      ["discover", "crs_01m76e6f05hp514w9j4v3qymka"],
+      ["reflect", "crs_01m76e6f05hp514w9j4v3qymka"],
     ],
   },
   // A lease holder's kind is the CLI verb that took the lease.

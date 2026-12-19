@@ -55,6 +55,7 @@ import {
 } from "@crewhaus/plugin-loader";
 import type { PluginRegistryEntry, TrustAnchorSource } from "@crewhaus/plugin-registry";
 import type { PluginManifest } from "@crewhaus/plugin-sdk";
+import type { RegistrySource } from "@crewhaus/template-registry";
 
 /** Thrown for operational failures (no registry configured, bad ref, driver
  *  failure). The CLI routes the message through `die()`; tests assert on
@@ -115,6 +116,40 @@ export function resolveInstallTrustAnchors(opts: {
     );
   }
   return anchors.map((a) => ({ kind: "pem", name: a.name, publicKeyPem: a.publicKeyPem }));
+}
+
+/**
+ * `source`, answering only templates `templates use` may write: one signed by a publisher
+ * this computer trusts (the keys {@link resolveInstallTrustAnchors} reads). With
+ * `allowUnsigned`, one with no signature passes too; a signature that is there is still
+ * checked whenever a key is configured. `unverified` says, after a fetch, that nothing was.
+ */
+export async function templatesToUse(
+  source: RegistrySource,
+  opts: {
+    readonly allowUnsigned: boolean;
+    readonly trustAnchors: ReadonlyArray<TrustAnchorSource>;
+  },
+): Promise<{ readonly source: RegistrySource; readonly unverified: () => boolean }> {
+  const { verifyingRegistry } = await import("@crewhaus/template-registry");
+  const publicKeys = opts.trustAnchors.flatMap((anchor) =>
+    anchor.kind === "pem" ? [anchor.publicKeyPem] : [],
+  );
+  const verifying = verifyingRegistry({ source, trustRoot: { publicKeys } });
+  let unverified = false;
+  return {
+    source: {
+      ...verifying,
+      fetch: async (name) => {
+        if (!opts.allowUnsigned) return verifying.fetch(name);
+        const manifest = await source.fetch(name);
+        const signed = manifest.signature !== undefined && manifest.signature !== "";
+        unverified = !signed || publicKeys.length === 0;
+        return unverified ? manifest : verifying.fetch(name);
+      },
+    },
+    unverified: () => unverified,
+  };
 }
 
 /**

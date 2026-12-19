@@ -286,6 +286,8 @@ describe("GET routes change nothing", () => {
         criterion: "dates-local",
         dataset: "cases",
         grader: "exact",
+        crs: mintId("crs"),
+        draft: "20261201T101112Z-0123abcd",
       };
       const refFor: Readonly<Record<string, string>> = {
         "refs.resolve": `${live.id}/exec/${runId}`,

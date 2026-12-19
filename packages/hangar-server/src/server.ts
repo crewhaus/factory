@@ -615,6 +615,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   // anyone else. Decided before anything is read, written or bound.
   const noAuthRefused = noAuth ? noAuthRefusal(hangarRoot) : undefined;
   if (noAuthRefused !== undefined) throw new Error(`hangar-server: ${noAuthRefused}`);
+  // Every change to what a harness may do leaves a row of which settings moved, never of what
+  // they say.
+  registerAgreementRevisionsHook();
   const hostname = opts.hostname ?? "127.0.0.1";
   // Sign-in off answers on this computer only: never on another address, nor beside a LAN one.
   if (noAuth && (!isLoopbackHostname(hostname) || opts.lanHost !== undefined)) {

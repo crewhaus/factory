@@ -60,13 +60,16 @@ export const ROUTE_TWIN_NOTES: Readonly<Record<string, string>> = Object.freeze(
   clearNotifications: NONE,
   setReadOnly: NONE,
   // The spec.
-  specEdit: NONE,
-  specPatch: NONE,
+  specEdit:
+    "Same as `crewhaus spec set <path> <json> --expect <rev>` or `crewhaus spec unset <path> --expect <rev>`, one setting at a time.",
+  specPatch:
+    "Same as `crewhaus spec set <path> <json> --expect <rev>`, or `crewhaus spec unset <path> --expect <rev>` to remove a setting.",
   specPin:
     "Same as `crewhaus deploy rollback <name> <env> <version> --require-approval`, or `crewhaus deploy promote <name> <from> <to>` when it moves the current version forward.",
   specRollback: same("crewhaus deploy rollback <name> <env> <version> --require-approval"),
   specPropose: same("crewhaus propose <candidate> --current crewhaus.yaml --source manual"),
-  wizardCreate: NONE,
+  wizardCreate:
+    "Same as `crewhaus create start --template <shape>`, then `crewhaus create generate <session>`.",
   graderWrite:
     "Structured edits are `crewhaus criteria apply <edits-file> --expect <revision>`, with the same `sha256:` revision Home shows; loosening a protected criterion also needs `--confirm <spec-name>` and the harness's owner. The CLI also adds a line to the criteria history, and Home's write does not. Replacing the whole file has no command-line equivalent.",
   datasetBuilderStep: NONE,

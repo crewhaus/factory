@@ -1,0 +1,300 @@
+/**
+ * `crewhaus create` against a temp Home: a session is started, fed, answered, agreed and
+ * generated in one process and picked up in another; every change writes a receipt; names a
+ * file or a link supplies print escaped; only Home's owner names the model it asks, and no
+ * change runs under an agent's tool.
+ */
+import { afterAll, describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
+import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
+import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { runCreateCommand } from "./create-cmd";
+import { runCreateJob } from "./create-job";
+
+const IDENTITY = { username: "sam", hostname: "laptop" } as const;
+const dirs: string[] = [];
+afterAll(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+const tmp = (prefix: string) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  dirs.push(dir);
+  return dir;
+};
+
+function world() {
+  const hangarRoot = tmp("create-cmd-home-");
+  const work = tmp("create-cmd-work-");
+  const env = {
+    CREWHAUS_REGISTRY_ROOT: join(hangarRoot, "registry"),
+    CREWHAUS_HANGAR_ROOT: hangarRoot,
+    CREWHAUS_WATCHME_ROOT: join(hangarRoot, "watchme"),
+    HOME: hangarRoot,
+  };
+  // A new control service for every command, as a new terminal has.
+  const control = (): ControlService =>
+    wireControl(
+      {
+        hangarRoot,
+        supervisorFor: () => undefined,
+        drainRequest: () => async () => undefined,
+        identity: IDENTITY,
+        probe: { isAlive: () => true, startTimeMs: () => Date.now() - 1000 },
+      },
+      { mode: "direct", areas: AREA_RUNTIMES },
+    );
+  return {
+    hangarRoot,
+    work,
+    env,
+    receipts: () => control().commands.list("workspace", { limit: 100 }).items,
+    create: (argv: readonly string[], extra: Record<string, string> = {}) =>
+      runCreateCommand(argv, { env: { ...env, ...extra }, cwd: work, control, identity: IDENTITY }),
+  };
+}
+
+const crsOf = (lines: readonly string[]) =>
+  /\b(crs_[0-9a-z]{26})\b/.exec(lines.join("\n"))?.[1] ?? "";
+
+async function ready(w: ReturnType<typeof world>): Promise<string> {
+  const crs = crsOf((await w.create(["start", "--outcome", "something-else"])).lines);
+  await w.create(["answer", crs, "name", "note", "helper"]);
+  await w.create(["answer", crs, "purpose", "Keep", "my", "notes", "tidy."]);
+  await w.create(["agree", crs, "--preset", "observe"]);
+  return crs;
+}
+
+describe("crewhaus create", () => {
+  test("a session is started, answered, agreed and generated, each step in a new terminal", async () => {
+    const w = world();
+    const catalog = (await w.create(["catalog"])).lines.join("\n");
+    expect(catalog).toContain("maintain-project");
+    expect((await w.create(["list"])).lines[0]).toContain("Nothing is being set up");
+    const started = await w.create(["start", "--outcome", "something-else"]);
+    expect(started.exitCode).toBe(0);
+    const crs = crsOf(started.lines);
+    expect((await w.create(["list"])).lines.join("\n")).toContain(crs);
+    const asked = (await w.create(["show", crs])).lines.join("\n");
+    expect(asked).toContain("no answer yet");
+    expect((await w.create(["answer", crs, "name", "helper"])).exitCode).toBe(0);
+    const purpose = await w.create(["answer", crs, "purpose", "Keep", "my", "notes", "tidy."]);
+    expect(purpose.lines[0]).toBe("Saved.");
+    const agreed = await w.create(["agree", crs, "--preset", "prepare"]);
+    expect(agreed.lines.join("\n")).toContain("Nothing runs yet");
+    const made = await w.create(["generate", crs]);
+    expect(made.lines.join("\n")).toContain("Nothing runs yet");
+    expect(made.exitCode).toBe(0);
+    const dir = join(w.work, "helper");
+    expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toContain("Keep my notes tidy.");
+    const registry = openHangarRegistry({ env: w.env });
+    expect(registry.list().map((entry) => entry.dir)).toEqual([dir]);
+    const shown = (await w.create(["show", crs])).lines.join("\n");
+    expect(shown).toContain("generated");
+    expect(shown).toContain(dir);
+  }, 60_000);
+
+  test("every change writes a receipt, and a refused one says so there", async () => {
+    const w = world();
+    const crs = await ready(w);
+    const refused = await w.create(["answer", crs, "nothing-asks-this", "x"]);
+    expect(refused.exitCode).toBe(EXIT_FOR_ERROR.not_found);
+    const rows = w.receipts().map((r) => `${r.kind} ${r.state}`);
+    expect(rows.filter((row) => row === "creation.answer succeeded")).toHaveLength(2);
+    expect(rows).toContain("creation.start succeeded");
+    expect(rows).toContain("creation.answer rejected");
+  }, 60_000);
+
+  test("a session whose maker stopped is resumed, cancelled, and cleaned up only when told", async () => {
+    const w = world();
+    const crs = await ready(w);
+    const resumed = await w.create(["resume", crs]);
+    expect(resumed.lines.join("\n")).toContain("crewhaus create generate");
+    await w.create(["generate", crs, "--dir", "made"]);
+    const dir = join(w.work, "made");
+    expect(existsSync(dir)).toBe(true);
+    const plan = await w.create(["cleanup", crs]);
+    expect(plan.lines.join("\n")).toContain("This would remove");
+    expect(plan.lines.join("\n")).toContain("--yes --confirm-name made");
+    expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
+    expect((await w.create(["cleanup", crs, "--yes"])).exitCode).not.toBe(0);
+    expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
+    // A folder a person has written in since is kept, whole.
+    writeFileSync(join(dir, "mine.txt"), "mine");
+    const cleaned = await w.create(["cleanup", crs, "--yes", "--confirm-name", "made"]);
+    expect(cleaned.exitCode).toBe(0);
+    expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(false);
+    expect(readFileSync(join(dir, "mine.txt"), "utf8")).toBe("mine");
+  }, 60_000);
+
+  test("a folder, a link and a file are told apart, and their names print escaped", async () => {
+    const w = world();
+    const crs = crsOf((await w.create(["start", "--template", "cli"])).lines);
+    mkdirSync(join(w.work, "notes"));
+    writeFileSync(join(w.work, `${PLANTED_TEXT.replaceAll("/", "")}.md`), "# Notes\n");
+    const added = [
+      await w.create(["add", crs, "notes"]),
+      await w.create(["add", crs, "https://example.com/docs"]),
+      await w.create(["add", crs, `${PLANTED_TEXT.replaceAll("/", "")}.md`]),
+    ];
+    expect(added.map((a) => a.exitCode)).toEqual([0, 0, 0]);
+    const shown = (await w.create(["show", crs])).lines;
+    expect(shown.join("\n")).toContain("https://example.com/docs");
+    expect(rawMarks(shown.join("\n"))).toEqual([...noneRaw]);
+    const unknown = await w.create(["add", crs, "acme/widgets"]);
+    expect(unknown.exitCode).toBe(EXIT_FOR_ERROR.not_found);
+    expect(unknown.lines.join("\n")).toContain("crewhaus repo add acme/widgets");
+    const csrc = /(csrc_[0-9a-z]{26})/.exec(added[1]?.lines.join(" ") ?? "")?.[1] ?? "";
+    expect((await w.create(["exclude", crs, csrc])).lines[0]).toContain("Left out");
+    expect((await w.create(["show", crs])).lines.join("\n")).toContain("left out");
+  }, 60_000);
+
+  test("nothing changes under an agent's tool, and reading still works there", async () => {
+    const w = world();
+    const crs = crsOf((await w.create(["start", "--outcome", "something-else"])).lines);
+    const tool = { [AGENT_TOOL_ENV]: "shell" };
+    for (const argv of [
+      ["start", "--outcome", "something-else"],
+      ["add", crs, "."],
+      ["answer", crs, "name", "helper"],
+      ["agree", crs, "--preset", "operate"],
+      ["generate", crs],
+      ["resume", crs],
+      ["cancel", crs],
+      ["cleanup", crs, "--yes"],
+      ["discover", crs],
+      ["model", "set", "anthropic/claude-sonnet-5"],
+      ["model", "--clear"],
+    ]) {
+      const out = await w.create(argv, tool);
+      expect([argv[0], out.exitCode]).toEqual([argv[0], EXIT_FOR_ERROR.forbidden]);
+    }
+    expect((await w.create(["show", crs], tool)).exitCode).toBe(0);
+    expect((await w.create(["list"], tool)).lines).toHaveLength(1);
+    expect((await w.create(["model"])).lines[0]).toContain("no model connection");
+  }, 60_000);
+
+  test("the model Home asks names where its key is, never the key", async () => {
+    const w = world();
+    expect((await w.create(["model"])).lines[0]).toContain("no model connection");
+    const pasted = ["sk", "ant", "0".repeat(24)].join("-");
+    const refused = await w.create([
+      "model",
+      "set",
+      "anthropic/claude-sonnet-5",
+      "--key-variable",
+      pasted,
+    ]);
+    expect(refused.exitCode).not.toBe(0);
+    expect(refused.lines.join("\n")).not.toContain(pasted);
+    const reserved = await w.create([
+      "model",
+      "set",
+      "anthropic/claude-sonnet-5",
+      "--key-variable",
+      "CREWHAUS_HANGAR_ROOT",
+    ]);
+    expect(reserved.exitCode).not.toBe(0);
+    const set = await w.create(["model", "set", "anthropic/claude-sonnet-5"]);
+    expect(set.lines.join("\n")).toContain("ANTHROPIC_API_KEY");
+    expect((await w.create(["model"])).lines[0]).toContain("anthropic/claude-sonnet-5");
+    await w.create(["model", "--clear"]);
+    expect((await w.create(["model"])).lines[0]).toContain("no model connection");
+  }, 60_000);
+
+  test("a session that is not here, and a verb that is not one, are refused", async () => {
+    const w = world();
+    const out = await w.create(["show", mintId("crs")]);
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.not_found);
+    expect((await w.create(["show", "../../etc"])).exitCode).toBe(EXIT_FOR_ERROR.not_found);
+    await expect(w.create(["activate"])).rejects.toThrow('unknown create verb "activate"');
+  });
+});
+
+describe("crewhaus create _job", () => {
+  test("runs only as a job of Home's, and only the jobs Home has", async () => {
+    const w = world();
+    const crs = crsOf((await w.create(["start", "--outcome", "something-else"])).lines);
+    expect((await runCreateJob(["discover", crs], { env: w.env })).exitCode).toBe(1);
+    const job = { ...w.env, CREWHAUS_HOME_JOB: "1" };
+    expect((await runCreateJob(["generate", crs], { env: job })).exitCode).toBe(1);
+    expect((await runCreateJob(["discover", "../x"], { env: job })).exitCode).toBe(1);
+    expect((await runCreateJob(["discover", crs, "extra"], { env: job })).exitCode).toBe(1);
+    const ran = await runCreateJob(["discover", crs], { env: job });
+    expect(ran.exitCode).toBe(0);
+    expect(ran.lines).toHaveLength(1);
+  }, 60_000);
+
+  test("the job's command loads no agent loop, model, compiler, memory or skill", () => {
+    const root = join(import.meta.dir, "..", "..", "..", "packages");
+    const names = new Map<string, string>();
+    for (const name of readdirSync(root)) {
+      const file = join(root, name, "package.json");
+      if (existsSync(file)) {
+        names.set(JSON.parse(readFileSync(file, "utf8")).name as string, join(root, name));
+      }
+    }
+    const entryOf = (spec: string): string | undefined => {
+      const at = spec.indexOf("/", spec.indexOf("/") + 1);
+      const pkg = at === -1 ? spec : spec.slice(0, at);
+      const dir = names.get(pkg);
+      if (dir === undefined) return undefined;
+      const { exports, main } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      const key = at === -1 ? "." : `.${spec.slice(at)}`;
+      const found = exports?.[key] ?? (key === "." ? main : undefined);
+      return found === undefined
+        ? undefined
+        : join(dir, typeof found === "string" ? found : found.default);
+    };
+    const seen = new Set<string>();
+    const reached = new Set<string>();
+    const walk = (file: string): void => {
+      const path = [file, `${file}.ts`, join(file, "index.ts")].find(
+        (p) => existsSync(p) && p.endsWith(".ts"),
+      );
+      if (path === undefined || seen.has(path)) return;
+      seen.add(path);
+      const source = readFileSync(path, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+      // Static imports only; a type import loads nothing.
+      for (const m of source.matchAll(
+        /^(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?"([^"]+)"/gm,
+      )) {
+        const spec = m[1] as string;
+        if (spec.startsWith(".")) walk(join(path, "..", spec));
+        else if (spec.startsWith("@crewhaus/")) {
+          reached.add(spec.split("/").slice(0, 2).join("/"));
+          const entry = entryOf(spec);
+          if (entry !== undefined) walk(entry);
+        }
+      }
+    };
+    walk(join(import.meta.dir, "create-job.ts"));
+    expect(seen.size).toBeGreaterThan(200);
+    for (const heavy of [
+      "@crewhaus/runtime-core",
+      "@crewhaus/memory-service",
+      "@crewhaus/skills-registry",
+      "@crewhaus/model-service",
+      "@crewhaus/compiler",
+      "@crewhaus/hangar-server",
+    ]) {
+      expect([heavy, reached.has(heavy)]).toEqual([heavy, false]);
+    }
+    expect([...seen].filter((path) => path.endsWith("creation-engine/src/interview.ts"))).toEqual(
+      [],
+    );
+  });
+});

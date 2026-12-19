@@ -1,0 +1,170 @@
+/**
+ * `crewhaus spec rev|set|unset|replace|drafts` against a temp harness: a change names the
+ * revision it was made from, a stale one is kept as a draft and nothing is written, what a
+ * harness may do is its owner's to change, and no change runs under an agent's tool.
+ */
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { LocalIdentity } from "@crewhaus/access-control";
+import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
+import { writeHarnessIdentity } from "@crewhaus/control-records";
+import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
+import {
+  governedHome,
+  governedTmp,
+  linkMember,
+  project,
+  removeGovernedDirs,
+} from "./__test__/governed";
+import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { runSpecEdit } from "./spec-cmd";
+
+afterAll(removeGovernedDirs);
+
+const SPEC = [
+  "name: helper",
+  "target: cli",
+  "agent:",
+  "  model: claude-sonnet-5",
+  "  instructions: Help me.",
+  "tools: [read]",
+  "",
+].join("\n");
+const ME: LocalIdentity = { username: "sam", hostname: "laptop" };
+
+function world(hangarRoot = join(governedTmp("spec-cmd-home-"), "hangar")) {
+  const harness = governedTmp("spec-cmd-harness-");
+  const path = join(harness, "crewhaus.yaml");
+  writeFileSync(path, SPEC);
+  const made = writeHarnessIdentity(harness, { id: "hrn_00000000000000e4", slug: "helper" });
+  if (!made.ok) throw new Error(made.reason);
+  mkdirSync(hangarRoot, { recursive: true });
+  const env = {
+    CREWHAUS_HANGAR_ROOT: hangarRoot,
+    CREWHAUS_REGISTRY_ROOT: join(hangarRoot, "registry"),
+    HOME: hangarRoot,
+  };
+  const control = (identity: LocalIdentity): ControlService =>
+    wireControl(
+      {
+        hangarRoot,
+        supervisorFor: () => undefined,
+        drainRequest: () => async () => undefined,
+        identity,
+        probe: { isAlive: () => true, startTimeMs: () => Date.now() - 1000 },
+      },
+      { mode: "direct", areas: AREA_RUNTIMES },
+    );
+  const run = (
+    argv: readonly string[],
+    opts: { readonly as?: LocalIdentity; readonly env?: Record<string, string> } = {},
+  ) =>
+    runSpecEdit(argv[0] as string, argv.slice(1), {
+      env: { ...env, ...opts.env },
+      cwd: harness,
+      identity: opts.as ?? ME,
+      control: () => control(opts.as ?? ME),
+    });
+  return { harness, hangarRoot, run, text: () => readFileSync(path, "utf8"), path };
+}
+
+const revOf = async (w: ReturnType<typeof world>) => (await w.run(["rev"])).lines[0] as string;
+
+describe("crewhaus spec", () => {
+  test("set and unset change one setting, from the revision they name", async () => {
+    const w = world();
+    const rev = await revOf(w);
+    expect(rev).toMatch(/^sha256:[0-9a-f]{64}$/);
+    const set = await w.run(["set", "agent.instructions", '"Help me plan."', "--expect", rev]);
+    expect([set.exitCode, set.lines[0]]).toEqual([0, "Saved."]);
+    expect(w.text()).toContain("Help me plan.");
+    const now = await revOf(w);
+    expect(set.lines.join("\n")).toContain(now);
+    const same = await w.run(["set", "agent.instructions", '"Help me plan."', "--expect", now]);
+    expect(same.lines[0]).toContain("nothing was written");
+  }, 30_000);
+
+  test("a change from an older revision writes nothing, and is kept as a draft", async () => {
+    const w = world();
+    const rev = await revOf(w);
+    await w.run(["set", "agent.instructions", '"First."', "--expect", rev]);
+    const before = w.text();
+    const stale = await w.run(["set", "agent.instructions", '"Second."', "--expect", rev]);
+    expect(stale.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
+    expect(w.text()).toBe(before);
+    const id = /\b(\d{8}T\d{6}Z-[0-9a-f]{8})\b/.exec(stale.lines.join("\n"))?.[1] ?? "";
+    expect((await w.run(["drafts"])).lines.join("\n")).toContain(id);
+    const draft = (await w.run(["drafts", id])).lines.join("\n");
+    expect(draft).toContain("Second.");
+    expect((await w.run(["drafts", "../../x"])).exitCode).toBe(EXIT_FOR_ERROR.not_found);
+  }, 30_000);
+
+  test("a missing revision, a value that is not JSON and a spec the schema refuses are said", async () => {
+    const w = world();
+    const rev = await revOf(w);
+    expect((await w.run(["set", "agent.instructions", '"x"'])).lines.join("\n")).toContain(
+      "crewhaus spec rev",
+    );
+    const words = await w.run(["set", "agent.instructions", "Help", "--expect", rev]);
+    expect(words.lines.join("\n")).toContain("'\"Help\"'");
+    const bad = await w.run(["set", "agent.instructions", "42", "--expect", rev]);
+    expect(bad.exitCode).not.toBe(0);
+    expect(w.text()).toBe(SPEC);
+  }, 30_000);
+
+  test("replacing the whole file asks for the spec's name, typed", async () => {
+    const w = world();
+    const rev = await revOf(w);
+    const next = join(w.harness, "next.yaml");
+    writeFileSync(next, SPEC.replace("Help me.", "Help us."));
+    const asked = await w.run(["replace", "next.yaml", "--expect", rev]);
+    expect(asked.exitCode).toBe(EXIT_FOR_ERROR.conflict);
+    expect(asked.lines.join("\n")).toContain("--confirm-name");
+    const done = await w.run(["replace", "next.yaml", "--expect", rev, "--confirm-name", "helper"]);
+    expect(done.exitCode).toBe(0);
+    expect(w.text()).toContain("Help us.");
+  }, 30_000);
+
+  test("what a harness may do is changed by its owner, and by no other member", async () => {
+    const home = await governedHome(ME);
+    const rae: LocalIdentity = { username: "rae", hostname: "laptop" };
+    const member = linkMember(home.hangarRoot, rae, home.owner);
+    const w = world(home.hangarRoot);
+    project(w.harness, home.owner, [{ principal: member, decide: "maintainer" }], home.hangarRoot);
+    const rev = await revOf(w);
+    const wider = ["set", "permissions.mode", '"bypassPermissions"', "--expect", rev];
+    const refused = await w.run([...wider, "--confirm-name", "helper"], { as: rae });
+    expect(refused.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    expect(w.text()).toBe(SPEC);
+    const words = await w.run(["set", "agent.instructions", '"Hi."', "--expect", rev], { as: rae });
+    expect(words.exitCode).toBe(0);
+    const now = await revOf(w);
+    const owner = await w.run([
+      "set",
+      "permissions.mode",
+      '"default"',
+      "--expect",
+      now,
+      "--confirm-name",
+      "helper",
+    ]);
+    expect(owner.lines[0]).toBe("Saved.");
+  }, 30_000);
+
+  test("no change runs under an agent's tool; the reads do", async () => {
+    const w = world();
+    const rev = await revOf(w);
+    const tool = { env: { [AGENT_TOOL_ENV]: "shell" } };
+    for (const argv of [
+      ["set", "agent.instructions", '"x"', "--expect", rev],
+      ["unset", "tools", "--expect", rev],
+      ["replace", "crewhaus.yaml", "--expect", rev, "--confirm-name", "helper"],
+    ]) {
+      expect((await w.run(argv, tool)).exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    }
+    expect(w.text()).toBe(SPEC);
+    expect((await w.run(["rev"], tool)).lines).toEqual([rev]);
+    expect((await w.run(["drafts"], tool)).exitCode).toBe(0);
+  }, 30_000);
+});

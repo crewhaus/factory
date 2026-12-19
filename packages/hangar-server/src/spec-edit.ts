@@ -166,16 +166,11 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 /** What a guarded spec write needs of a request: the harness, who asks, and what they sent. */
 export type SpecWriteContext = Pick<
   M3Context,
-  | "entry"
-  | "harnessDir"
-  | "adopted"
-  | "contain"
-  | "body"
-  | "query"
-  | "env"
-  | "principal"
-  | "authorize"
->;
+  "entry" | "harnessDir" | "adopted" | "contain" | "body" | "query" | "env" | "authorize"
+> & {
+  /** Who makes the change, as the spec's history names them. Absent: a local user with no record. */
+  readonly principal?: string;
+};
 
 export type SpecFileRead = {
   /** Absolute, contained path — safe to read and to write back through. */
@@ -756,7 +751,7 @@ async function commitHomeChange(
     {
       expectedRev: opts.expectedRev,
       writer: opts.writer,
-      actor: { kind: "person", by: ctx.principal },
+      actor: { kind: "person", ...(ctx.principal !== undefined ? { by: ctx.principal } : {}) },
       confirm: { ...(opts.confirmName !== undefined ? { name: opts.confirmName } : {}) },
       // The harness's own schema decides; this manager's must not refuse a key it does not know.
       ...(check.source === "harness" ? { parse: parseYamlOnly } : {}),
