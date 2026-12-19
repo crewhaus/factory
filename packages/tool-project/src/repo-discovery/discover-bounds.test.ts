@@ -356,7 +356,7 @@ describe("a folder is read only while it is the one that was added", () => {
 });
 
 describe("a person's exclusion holds for the life of the harness", () => {
-  test("across an erasure, which replaces the harness's own digest key", async () => {
+  test("across an erasure: still left out, its text not kept, and no source listed twice", async () => {
     const harness = tempDir("tool-project-harness-");
     const folder = tempDir("tool-project-folder-");
     const PRIVATE = "planted-private-text-2290";
@@ -372,7 +372,7 @@ describe("a person's exclusion holds for the life of the harness", () => {
     expect(first).toHaveLength(2);
     expect((await projectStore(harness).exclude(readme, true, ACTOR)).ok).toBe(true);
 
-    // The harness has its own digest key by now, as any that keeps records does.
+    // What an erasure does to the harness's digest key.
     expect((await ensureDigestKey(harness)).state).toBe("present");
     expect(await rotateDigestKey(harness)).toEqual({ rotated: true });
     expect(await discoverProject(harness, { ...deps, now: () => week2 })).toMatchObject({
@@ -388,7 +388,7 @@ describe("a person's exclusion holds for the life of the harness", () => {
     expect(projectStore(harness).source(readme)).toMatchObject({ state: "excluded" });
     expect(projectStore(harness).body(readme)).toBeUndefined();
     expect(projectText(harness)).not.toContain(PRIVATE);
-    // A source nobody changed is no news, whatever happened to the key in between.
+    // A source nobody changed is no news.
     expect(renderReport(harness, isoWeekOf(week2), { now: () => week2 })).toContain(
       "Nothing new this week.",
     );

@@ -6,7 +6,7 @@
  * the template of the route it drew, once the current navigation has drawn
  * (or drawn its error). Settled means that mark is there — equal to the
  * visited route's template when `route` is an address, and for an object link
- * (`#/i/<ref>`) the template of the page it became — and, as before, no
+ * (`#/i/<ref>`) the template of the page it became — and no
  * `.skeleton` in the document and no request in flight other than a live
  * event stream, across consecutive polls. The sign-in screen is drawn before
  * the router starts and has no mark, so it settles on the quiet polls alone.

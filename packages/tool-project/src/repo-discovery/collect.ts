@@ -500,8 +500,8 @@ type NoHistory = { readonly why: "outside-root" | "cap-reached" | "timed-out" | 
  * A folder's own git directory; `undefined` when it has none, or why its commit subjects are
  * not read. Only a `.git` that is a real directory of the folder counts, with no
  * `commondir`, no link leading out of the folder and no object store borrowed from outside
- * it: a `.git` file or link, which can name any repository on the machine, is left out. What
- * the search for links goes through is counted first, under the same cap as a folder's walk.
+ * it: a `.git` file or link is left out. What the search for links goes through is counted
+ * first, under the same cap as a folder's walk.
  */
 async function folderGitDir(
   root: string,
