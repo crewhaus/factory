@@ -10,6 +10,12 @@
  * - **Syncing, discovery and exclusion** reach the code host or the project store through
  *   ports the head lends (`ProjectPorts`), so this package imports no collector: the head's
  *   own code calls `@crewhaus/tool-project`.
+ * - **The usage file** a person connects is recorded by its real path, outside the harness,
+ *   and read at the next discovery.
+ *
+ * Binding, unbinding, syncing and discovering each append one content-free line to the
+ * harness's project event log, which its event stream follows. A line that cannot be
+ * written is named in the receipt and never undoes what was done.
  *
  * Each command is planned first: every refusal the records can decide comes before the
  * receipt, so a refusal writes nothing. The effect runs once the receipt is written.
@@ -23,7 +29,9 @@ import {
   type CommandReceipt,
   type ConnectionAddRequest,
   type ConnectionBindRequest,
+  type ConnectionState,
   type ErrorCode,
+  type ProjectUsageConnectRequest,
   REPO_SLUG_RE,
   type ReceiptEffect,
   isId,
@@ -32,12 +40,18 @@ import {
 import {
   type ConnectionBinding,
   type ConnectionRecord,
+  type ProjectEvent,
   appendConnection,
+  appendProjectEvents,
+  connectProjectUsage,
   connectionSubjectDigest,
   connectionsLedger,
+  disconnectProjectUsage,
   foldConnections,
   projectSourcesLedger,
+  projectUsageFileAt,
   readConnectionBindings,
+  readProjectUsage,
   readSubjects,
   writeConnectionBindings,
   writeSubjects,
@@ -180,6 +194,23 @@ function failedSettle(code: ErrorCode, problem: string) {
     settle: { state: "failed" as const, outcome: outcomeOf(code) },
     value: { problem },
   };
+}
+
+/**
+ * Append what an effect did to the harness's project event log, once for its receipt. The
+ * answer is for the receipt's effects: nothing when it was written, and one failed, advisory
+ * effect when it was not, since the change itself stands.
+ */
+async function logEvents(
+  harnessDir: string,
+  events: readonly ProjectEvent[],
+  of: { readonly cmd?: string | undefined; readonly now?: (() => number) | undefined },
+): Promise<readonly ReceiptEffect[]> {
+  const wrote = await appendProjectEvents(harnessDir, events, {
+    ...(of.cmd !== undefined ? { cmd: of.cmd } : {}),
+    ...(of.now !== undefined ? { now: of.now } : {}),
+  });
+  return wrote.ok ? [] : [{ kind: "events", status: "failed", note: wrote.reason }];
 }
 
 function portCode(code: string): ErrorCode {
@@ -488,10 +519,18 @@ export function projectCommands(ports: ProjectPorts = {}) {
           // The managed clone's directory, made now, so a run that starts later counts the
           // clone as the engine's. A folder read in place has none.
           if (found.provider !== "local") ensureBindingDir(head.harnessDir, body.name);
+          const logged = await logEvents(
+            head.harnessDir,
+            [{ type: "connection.bound", connection: found.id }],
+            { cmd: receipt.id, now: head.now },
+          );
           return {
             settle: {
               state: "succeeded",
-              effects: [{ kind: "binding", ref: connectionRef(found.id), status: "done" }],
+              effects: [
+                { kind: "binding", ref: connectionRef(found.id), status: "done" },
+                ...logged,
+              ],
             },
             value: { connection: found.id },
           };
@@ -516,7 +555,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
       const rev = read.file.rev;
       return {
         ok: true,
-        effect: async () => {
+        effect: async (receipt) => {
           const wrote = await writeConnectionBindings(
             head.harnessDir,
             { remove: name },
@@ -530,11 +569,17 @@ export function projectCommands(ports: ProjectPorts = {}) {
                 }
               : failedSettle("unavailable", wrote.reason);
           }
+          const logged = await logEvents(
+            head.harnessDir,
+            [{ type: "connection.unbound", connection: binding.connection }],
+            { cmd: receipt.id, now: head.now },
+          );
           return {
             settle: {
               state: "succeeded",
               effects: [
                 { kind: "binding", ref: connectionRef(binding.connection), status: "done" },
+                ...logged,
               ],
             },
             value: { connection: binding.connection },
@@ -572,18 +617,35 @@ export function projectCommands(ports: ProjectPorts = {}) {
         ok: true,
         effect: async (receipt) => {
           const answer = await port(head, name, receipt.id);
-          if (home !== undefined)
-            await moveConnection(
-              home,
-              binding.connection,
-              answer.ok ? "connected" : "unreachable",
-              receipt.id,
-            );
+          const state =
+            home === undefined
+              ? undefined
+              : await moveConnection(
+                  home,
+                  binding.connection,
+                  answer.ok ? "connected" : "unreachable",
+                  receipt.id,
+                );
+          const logged = await logEvents(
+            head.harnessDir,
+            [
+              {
+                type: "connection.synced",
+                connection: binding.connection,
+                sync: answer.ok ? "ok" : "failed",
+                ...(state !== undefined ? { state } : {}),
+              },
+            ],
+            { cmd: receipt.id, now: head.now },
+          );
           if (!answer.ok) return failedSettle(portCode(answer.code), answer.message);
           return {
             settle: {
               state: "succeeded",
-              effects: [{ kind: "sync", ref: connectionRef(binding.connection), status: "done" }],
+              effects: [
+                { kind: "sync", ref: connectionRef(binding.connection), status: "done" },
+                ...logged,
+              ],
             },
             value: { connection: binding.connection },
           };
@@ -591,12 +653,20 @@ export function projectCommands(ports: ProjectPorts = {}) {
       };
     },
 
-    /** `project.discover`: collect every bound repository and the picked issues, and record them. */
+    /**
+     * `project.discover`: collect every bound repository, the picked issues and the usage
+     * file, and record them.
+     */
     discover(head: ProjectHead, issues: readonly string[] | undefined): ProjectPlan {
       const read = readConnectionBindings(head.harnessDir);
       if (read.state === "unreadable")
         return refused("unavailable", "bindings_unreadable", read.reason);
-      if (read.state === "absent" || Object.keys(read.file.bindings).length === 0) {
+      const bindings = read.state === "present" ? read.file.bindings : {};
+      // A usage file alone is enough: each repository and the file are read on their own.
+      if (
+        Object.keys(bindings).length === 0 &&
+        readProjectUsage(head.harnessDir).state !== "present"
+      ) {
         return refused(
           "unsupported",
           "needs_connection",
@@ -611,7 +681,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
         });
       for (const pick of picks) {
         const m = /^([a-z][a-z0-9-]{0,39})#([1-9][0-9]{0,9})$/.exec(pick);
-        const bound = m === null ? undefined : read.file.bindings[m[1] as string];
+        const bound = m === null ? undefined : bindings[m[1] as string];
         if (bound === undefined || bound.provider !== "github") {
           return refused(
             "invalid",
@@ -629,9 +699,89 @@ export function projectCommands(ports: ProjectPorts = {}) {
         effect: async (receipt) => {
           const answer = await port(head, { issues: picks, by: receipt.actor, cmd: receipt.id });
           if (!answer.ok) return failedSettle(portCode(answer.code), answer.message);
+          const logged = await logEvents(
+            head.harnessDir,
+            [
+              {
+                type: "project.discovered",
+                counts: answer.counts ?? { included: 0, omitted: 0, sources: 0 },
+              },
+            ],
+            { cmd: receipt.id, now: head.now },
+          );
           return {
-            settle: { state: "succeeded", effects: [{ kind: "project", status: "done" }] },
+            settle: {
+              state: "succeeded",
+              effects: [{ kind: "project", status: "done" }, ...logged],
+            },
             value: answer.counts !== undefined ? { counts: answer.counts } : {},
+          };
+        },
+      };
+    },
+
+    /**
+     * `project.usage.connect`: the one file of event counts this harness reads, by its real
+     * path. The caller manages Home's registry, as for a local folder: both name a place on
+     * Home's computer. Nothing is read from it here.
+     */
+    connectUsage(
+      head: ProjectHead,
+      caller: ConnectionCaller,
+      body: ProjectUsageConnectRequest,
+    ): ProjectPlan {
+      if (!caller.managesRegistry) {
+        return refused(
+          "forbidden",
+          "not_allowed",
+          "Connecting a usage file needs permission to manage Home's registry.",
+        );
+      }
+      if (typeof body.path !== "string") {
+        return refused("invalid", "invalid_field", "Name the file by its whole path.", {
+          field: "path",
+        });
+      }
+      const at = projectUsageFileAt(head.harnessDir, body.path);
+      if (!at.ok) return refused("invalid", "file_unusable", at.reason, { field: "path" });
+      return {
+        ok: true,
+        effect: async (receipt) => {
+          const wrote = await connectProjectUsage(head.harnessDir, {
+            path: at.path,
+            format: at.format,
+            boundAt: new Date((head.now ?? Date.now)()).toISOString(),
+            boundBy: receipt.actor,
+            cmd: receipt.id,
+          });
+          if (!wrote.ok) return failedSettle("unavailable", wrote.reason);
+          return {
+            settle: {
+              state: "succeeded",
+              effects: [{ kind: "usage", status: wrote.changed ? "done" : "skipped" }],
+            },
+            value: {},
+          };
+        },
+      };
+    },
+
+    /** `project.usage.disconnect`: the file is no longer read; it and what was read stay. */
+    disconnectUsage(head: ProjectHead): ProjectPlan {
+      if (readProjectUsage(head.harnessDir).state === "absent") {
+        return refused("not_found", "usage_unknown", "No usage file is connected.");
+      }
+      return {
+        ok: true,
+        effect: async () => {
+          const wrote = await disconnectProjectUsage(head.harnessDir);
+          if (!wrote.ok) return failedSettle("unavailable", wrote.reason);
+          return {
+            settle: {
+              state: "succeeded",
+              effects: [{ kind: "usage", status: wrote.changed ? "done" : "skipped" }],
+            },
+            value: {},
           };
         },
       };
@@ -668,17 +818,20 @@ export function projectCommands(ports: ProjectPorts = {}) {
 
 export type ProjectCommands = ReturnType<typeof projectCommands>;
 
-/** Move a connection to `connected` or `unreachable` after a sync, when the log allows it. */
+/**
+ * Move a connection to `connected` or `unreachable` after a sync, when the log allows it.
+ * Answers the state the connection then has, or `undefined` when it cannot be told.
+ */
 async function moveConnection(
   home: ConnectionHome,
   con: string,
   state: "connected" | "unreachable",
   cmd: string,
-): Promise<void> {
+): Promise<ConnectionState | undefined> {
   const fold = foldConnections(home.hangarRoot, { cap: Number.MAX_SAFE_INTEGER });
   const found = fold.ok ? fold.connections.find((c) => c.id === con) : undefined;
-  if (found === undefined) return;
-  await appendConnection(home.hangarRoot, {
+  if (found === undefined) return undefined;
+  const wrote = await appendConnection(home.hangarRoot, {
     v: 1,
     at: new Date((home.now ?? Date.now)()).toISOString(),
     id: con,
@@ -691,6 +844,7 @@ async function moveConnection(
     ...(found.credentialRef !== undefined ? { credentialRef: found.credentialRef } : {}),
     subjectDigest: found.subjectDigest,
   });
+  return wrote.ok ? state : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -710,6 +864,11 @@ type Observe = (receipt: CommandReceipt, harnessDir: string) => boolean;
 const onBind: Observe = (receipt, dir) => bindingNames(dir, receipt.id, "cmd");
 const onSync: Observe = (receipt, dir) => bindingNames(dir, receipt.id, "syncCmd");
 const onSources: Observe = (receipt, dir) => ledgerNames(projectSourcesLedger(dir), receipt.id);
+/** Connected by this receipt; connecting the same file again keeps the first one's. */
+const onUsage: Observe = (receipt, dir) => {
+  const read = readProjectUsage(dir);
+  return read.state === "present" && read.file.cmd === receipt.id;
+};
 
 const executorFor =
   (observe: Observe): Executor =>
@@ -728,37 +887,62 @@ const onConnections: Reconciler = (receipt, { hangarRoot }) =>
     ? "done"
     : "unknown";
 
-/** Ends a retired harness's repository bindings. The connections themselves stay Home's. */
+/**
+ * Ends a retired harness's repository bindings and forgets its usage file. The connections
+ * themselves stay Home's, and the file stays where it is.
+ */
 export const REPOSITORY_BINDINGS_REVOKER: RetireRevoker = {
   name: "repository-bindings",
   connections: false,
   async plan({ harnessDir }) {
     const read = readConnectionBindings(harnessDir);
-    if (read.state !== "present") return [];
-    const names = Object.keys(read.file.bindings).sort();
-    return names.map((name) => ({
-      kind: "repository-binding",
-      status: "planned" as const,
-      note: name,
-    }));
+    const names = read.state === "present" ? Object.keys(read.file.bindings).sort() : [];
+    return [
+      ...names.map((name) => ({
+        kind: "repository-binding",
+        status: "planned" as const,
+        note: name,
+      })),
+      ...(readProjectUsage(harnessDir).state !== "absent"
+        ? [{ kind: "usage-file", status: "planned" as const }]
+        : []),
+    ];
   },
-  async revoke({ harnessDir }) {
+  async revoke({ harnessDir, cmd, now }) {
+    const effects: ReceiptEffect[] = [];
     const read = readConnectionBindings(harnessDir);
-    if (read.state !== "present") return [];
-    const names = Object.keys(read.file.bindings).sort();
-    if (names.length === 0) return [];
-    const wrote = await writeConnectionBindings(
-      harnessDir,
-      { clear: true },
-      { expectedRev: read.file.rev },
-    );
-    return names.map(
-      (name): ReceiptEffect => ({
-        kind: "retire.repository-binding",
-        status: wrote.ok ? "done" : "failed",
-        observed: name,
-      }),
-    );
+    const bound =
+      read.state === "present"
+        ? Object.entries(read.file.bindings).sort(([a], [b]) => (a < b ? -1 : 1))
+        : [];
+    if (read.state === "present" && bound.length > 0) {
+      const wrote = await writeConnectionBindings(
+        harnessDir,
+        { clear: true },
+        { expectedRev: read.file.rev },
+      );
+      for (const [name] of bound) {
+        effects.push({
+          kind: "retire.repository-binding",
+          status: wrote.ok ? "done" : "failed",
+          observed: name,
+        });
+      }
+      if (wrote.ok) {
+        effects.push(
+          ...(await logEvents(
+            harnessDir,
+            bound.map(([, b]) => ({ type: "connection.unbound", connection: b.connection })),
+            { cmd, now: () => now },
+          )),
+        );
+      }
+    }
+    if (readProjectUsage(harnessDir).state !== "absent") {
+      const gone = await disconnectProjectUsage(harnessDir);
+      effects.push({ kind: "retire.usage-file", status: gone.ok ? "done" : "failed" });
+    }
+    return effects;
   },
 };
 
@@ -769,6 +953,7 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync": executorFor(onSync),
     "project.discover": executorFor(onSources),
     "project.sources.exclude": executorFor(onSources),
+    "project.usage.connect": executorFor(onUsage),
   },
   reconcilers: {
     "connections.repositories.add": onConnections,
@@ -777,6 +962,7 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync": reconcilerFor(onSync),
     "project.discover": reconcilerFor(onSources),
     "project.sources.exclude": reconcilerFor(onSources),
+    "project.usage.connect": reconcilerFor(onUsage),
   },
   unsupervised: [
     "connections.repositories.add",
@@ -786,6 +972,8 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync",
     "project.discover",
     "project.sources.exclude",
+    "project.usage.connect",
+    "project.usage.disconnect",
   ],
   retireRevokers: [REPOSITORY_BINDINGS_REVOKER],
 };
