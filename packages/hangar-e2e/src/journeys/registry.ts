@@ -40,6 +40,7 @@ import { specConflict } from "./spec-conflict.journey";
 import { specForm } from "./spec-form.journey";
 import { specReadOnly } from "./spec-read-only.journey";
 import { stewardDeliversPr } from "./steward-delivers-pr.journey";
+import { stewardSourcesAndReports } from "./steward-sources-and-reports.journey";
 import { thredzProxy } from "./thredz-proxy.journey";
 import { untrustedMarkup } from "./untrusted-markup.journey";
 import { whereItRuns } from "./where-it-runs.journey";
@@ -88,4 +89,5 @@ export const JOURNEYS: readonly Journey[] = [
   qualityObserveEnforce,
   qualityProofEvidence,
   qualityStale,
+  stewardSourcesAndReports,
 ];
