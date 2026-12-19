@@ -26,6 +26,13 @@ export {
 } from "./merges";
 export { type AuthorityRead, readAuthority } from "./authority-read";
 export {
+  type ChangeDecideClass,
+  type DecideAtClassInput,
+  homeRootOf,
+  isChangeDecideClass,
+  mayDecideAtClass,
+} from "./decide-class";
+export {
   type AppliedFallback,
   type FallbackOptions,
   type FallbackPass,
@@ -201,6 +208,7 @@ export {
   receiptOf,
 } from "./commands";
 export type { ControlMode } from "./context";
+export { type ClientControl, type RemoteSubmit, wireClientControl } from "./client";
 export { CORE_RUNTIME, reconcileDaemonStart, settleStart, settleStop } from "./core-runtime";
 /**
  * Marking a run with what it read (person refs, restricted evidence): control-records'
@@ -359,6 +367,7 @@ export {
   type RerunOptions,
   type RetryClaim,
   claimRetry,
+  newestRunState,
   planRerun,
   rerunInputOf,
   runRowsOf,
@@ -431,6 +440,9 @@ export {
   RUNS_PROJECTION,
   RUN_BOOKKEEPING,
   RUN_MODEL_MAX,
+  type ExecutionEntry,
+  type GoneExecutions,
+  type GoneRun,
   type RunEntry,
   type RunsState,
   caughtUpModel,
@@ -449,7 +461,10 @@ export {
   readHomeProjection,
   readModel,
   readProjection,
+  executionPeopleOf,
+  runKnownOf,
   runMarksOf,
+  runNamesExecutionOf,
   servedOverview,
   servedRunRow,
 } from "./projector";

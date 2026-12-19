@@ -28,6 +28,7 @@ import {
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { LEASE_REF_ENV } from "./mutating-lease";
 import { NOT_THE_OWNER, UNNAMED_HOME, ownerCheck } from "./owner-check";
+import { SERVER_ENV } from "./remote-homes";
 
 afterAll(removeGovernedDirs);
 
@@ -191,7 +192,7 @@ describe("ownerCheck", () => {
 
 describe("the names CrewHaus sets for the commands it starts are one set", () => {
   test("every owner's constant is in the set the env writers refuse", () => {
-    for (const name of [AGENT_TOOL_ENV, LEASE_REF_ENV, INTAKE_PAUSE_IGNORED_ENV]) {
+    for (const name of [AGENT_TOOL_ENV, LEASE_REF_ENV, INTAKE_PAUSE_IGNORED_ENV, SERVER_ENV]) {
       expect(RESERVED_ENV_NAMES.has(name)).toBe(true);
     }
   });

@@ -49,6 +49,7 @@ import { ADVISOR_JOB_ARGV, ADVISOR_JOB_PERMISSIONS } from "../advisor";
 import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
 import { adjudicateReview } from "../review";
 import type { V1Context, V1Handler } from "./context";
+import { type NamedOn, scopedNamer } from "./decided-by";
 import { actorOf } from "./decisions";
 import { V1Error } from "./errors";
 import { entryOf, harnessOf, liveDirOr409 } from "./resolve";
@@ -177,23 +178,37 @@ function queue(
   }
 }
 
+/** One id an answer mentions, with every harness it is mentioned on. */
+export type Mention = {
+  readonly id: string | undefined;
+  readonly on: readonly NamedOn[];
+};
+
 /**
- * The names of the members an answer mentions by id, as Home's sign-in records hold them:
- * only those the answer already names, and only members (a local actor has no name here).
+ * The names of the members an answer mentions by id: only those the answer already names,
+ * only members (a local actor has no name here), and only a member whom a live grant
+ * covering every harness the id is mentioned on names (`scopedNamer`). An id named on one
+ * harness but not on another the same answer mentions it on gets no name at all.
  */
 export function peopleOf(
   ctx: V1Context,
-  ids: Iterable<string | undefined>,
+  mentions: Iterable<Mention>,
 ): Array<{ id: string; name: string }> {
-  const read = ctx.deps.home.signIn.snapshot();
-  if (read.state !== "present") return [];
-  const principals = read.snapshot.subjects.principals;
-  const wanted = [...new Set(ids)].filter(
-    (id): id is string => typeof id === "string" && isId("prn", id),
-  );
-  return wanted.sort().flatMap((id) => {
-    const name = Object.hasOwn(principals, id) ? principals[id]?.displayName : undefined;
-    return typeof name === "string" && name !== "" ? [{ id, name }] : [];
+  const nameOn = scopedNamer(ctx.deps.home.signIn.snapshot(), ctx.deps.now());
+  const on = new Map<string, NamedOn[]>();
+  for (const mention of mentions) {
+    const { id } = mention;
+    if (typeof id !== "string" || !isId("prn", id)) continue;
+    const list = on.get(id) ?? [];
+    list.push(...mention.on);
+    on.set(id, list);
+  }
+  return [...on.keys()].sort().flatMap((id) => {
+    const harnesses = on.get(id) ?? [];
+    if (harnesses.length === 0) return [];
+    const names = harnesses.map((harness) => nameOn(id, harness));
+    const name = names[0];
+    return name !== undefined && names.every((n) => n === name) ? [{ id, name }] : [];
   });
 }
 
@@ -455,9 +470,10 @@ export function attentionActHandlers(find: ItemFinder): Readonly<Record<string, 
       const { item } = await find(ctx, ctx.params["ref"] ?? "");
       if (item.harness !== entry.id && !(item.harnesses ?? []).includes(entry.id)) throw MISSING();
       const thread = listMessages(dir, idOfItem(item));
+      const on = [{ id: entry.id, groups: entry.groups }];
       const people = peopleOf(
         ctx,
-        thread.messages.map((m) => m.by),
+        thread.messages.map((m) => ({ id: m.by, on })),
       );
       return {
         status: 200,

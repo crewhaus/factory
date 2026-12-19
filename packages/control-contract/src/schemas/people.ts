@@ -27,6 +27,7 @@ import {
   PERSON_DESCRIBES,
   PERSON_KINDS,
   PERSON_LABEL_MAX,
+  PERSON_SLOT_RE,
   VAULT_CUSTODIES,
 } from "../areas/people.js";
 import { HARNESS_ID_RE } from "../ids.js";
@@ -269,6 +270,58 @@ export const erasureRunRequest = z
   })
   .strict();
 
+// ---------------------------------------------------------------------------
+// Grants
+// ---------------------------------------------------------------------------
+
+const host = z
+  .string()
+  .min(1)
+  .max(253)
+  .regex(/^[a-z0-9.:[\]-]+$/);
+const provider = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
+
+const grantProcessing = z
+  .object({
+    mode: z.enum(["this-computer", "listed"]),
+    providers: z.array(provider).max(32).optional(),
+    hosts: z.array(host).max(32).optional(),
+  })
+  .strict();
+
+export const personGrantCreateRequest = z
+  .object({
+    harness: z.string().regex(HARNESS_ID_RE),
+    slot: z.string().regex(PERSON_SLOT_RE),
+    purposes: z.array(purpose).min(1),
+    areas: z.array(area).min(1).optional(),
+    claims: z.array(claimId).min(1).max(64).optional(),
+    processing: grantProcessing,
+    replies: z.literal("direct").optional(),
+    until: day.optional(),
+  })
+  .strict();
+
+export const personGrant = z
+  .object({
+    grant: z.string().refine((id) => isId("pgr", id), "expected a pgr_ id"),
+    rev: revision,
+    person: personId,
+    harness: z.string().regex(HARNESS_ID_RE),
+    slot: z.string().regex(PERSON_SLOT_RE),
+    purposes: z.array(purpose),
+    areas: z.array(area).optional(),
+    claims: count,
+    processing: grantProcessing,
+    state: z.enum(["active", "revoked", "expired"]),
+    createdAt: timestamp,
+    expiresAt: timestamp.optional(),
+    revokedAt: timestamp.optional(),
+  })
+  .passthrough();
+
+export const personGrantList = listEnvelope.extend({ items: z.array(personGrant) });
+
 export const PEOPLE_SCHEMAS = {
   claimCreateRequest,
   claimReviewRequest,
@@ -284,6 +337,9 @@ export const PEOPLE_SCHEMAS = {
   personClaim,
   personClaimList,
   personCreateRequest,
+  personGrant,
+  personGrantCreateRequest,
+  personGrantList,
   personList,
   personRow,
   personUpdateRequest,

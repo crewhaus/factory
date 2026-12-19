@@ -70,6 +70,12 @@ const cleanEnv = (home: string): Record<string, string> => ({
   GIT_AUTHOR_EMAIL: "seed@example.invalid",
   GIT_COMMITTER_NAME: "Seed",
   GIT_COMMITTER_EMAIL: "seed@example.invalid",
+  // A fixture's git must leave nothing running that writes into the repository later.
+  GIT_CONFIG_COUNT: "2",
+  GIT_CONFIG_KEY_0: "maintenance.auto",
+  GIT_CONFIG_VALUE_0: "false",
+  GIT_CONFIG_KEY_1: "gc.auto",
+  GIT_CONFIG_VALUE_1: "0",
 });
 
 /** Run git outside the engine, as a test would on its own checkout. */
@@ -157,6 +163,40 @@ export async function commitFiles(
   } finally {
     rmSync(at, { recursive: true, force: true });
   }
+}
+
+/**
+ * Bring a ref's commits from the fake host into the bench's managed clone. Only objects and
+ * `FETCH_HEAD` are written: no ref of the clone moves.
+ */
+export async function fetchIntoClone(b: Bench, ref: string): Promise<void> {
+  const clone = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+  await remoteGit(b.dir, [
+    "--git-dir",
+    clone,
+    "-c",
+    authHeader(b.token),
+    "fetch",
+    "-q",
+    "--no-tags",
+    b.fake.gitUrl(REPO),
+    ref,
+  ]);
+}
+
+/** Push a commit of the bench's managed clone to a branch of the fake host, as another writer would. */
+export async function pushFromClone(b: Bench, sha: string, branch: string): Promise<void> {
+  const clone = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+  await remoteGit(b.dir, [
+    "--git-dir",
+    clone,
+    "-c",
+    authHeader(b.token),
+    "push",
+    "-q",
+    b.fake.gitUrl(REPO),
+    `${sha}:refs/heads/${branch}`,
+  ]);
 }
 
 /** A harness directory (its own, or the one given) and a fake host with one seeded repository. */

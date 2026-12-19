@@ -7,7 +7,8 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./act": "./src/act/index.ts"
+    "./act": "./src/act/index.ts",
+    "./notifications": "./src/notifications/index.ts"
   },
   "scripts": {
     "test": "bun test src"
@@ -23,10 +24,12 @@
     "@crewhaus/permission-engine": "workspace:*",
     "@crewhaus/preflight": "workspace:*",
     "@crewhaus/session-store": "workspace:*",
+    "@crewhaus/tool-notify": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*"
   },
   "devDependencies": {
-    "@crewhaus/checkpoint-store": "workspace:*"
+    "@crewhaus/checkpoint-store": "workspace:*",
+    "service-fakes": "workspace:*"
   },
   "license": "Apache-2.0",
   "author": {

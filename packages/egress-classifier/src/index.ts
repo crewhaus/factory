@@ -131,6 +131,11 @@ const ORIGIN_DEFAULT_POLICY: SeverityMatrix = {
   // text a collector or an issue adoption read). The mcp / memory tier: a
   // configured sink warns, and a sink the agent reached on its own blocks.
   source: { "external-configured": "warn", "external-dynamic": "block" },
+  // A person's profile notes (tagged into the run's people lineage when the
+  // notes are projected). Block at both scopes: a note leaves only through a
+  // sink the person's grant names, which the runtime passes as this sink's
+  // `override` (a warn).
+  people: { "external-configured": "block", "external-dynamic": "block" },
 };
 
 /**
@@ -350,6 +355,42 @@ export class SubstringEgressMatcher implements EgressMatcher {
 /** Shared default-matcher singleton — the built-in egress detection. */
 export const substringMatcher: EgressMatcher = new SubstringEgressMatcher();
 
+/** People pieces shorter than this match only as whole words (run-context's `PEOPLE_WORD_MATCH_BELOW`). */
+const PEOPLE_WORD_MATCH_BELOW = 16;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * How many projected profile notes the payload carries, counted over every scan
+ * view (so an escaped or re-encoded note is still found). A piece under
+ * {@link PEOPLE_WORD_MATCH_BELOW} characters counts only as a whole word,
+ * case-insensitively, so "vegan" is found in "a Vegan meal" and not in
+ * "veganism"; a longer piece counts as a case-insensitive substring. Every
+ * piece the people lineage holds is checked, whatever its length: the
+ * generic floor never applies to it.
+ */
+export function peopleMatchCount(payload: string, lineage: ReadonlyMap<string, "people">): number {
+  if (lineage.size === 0) return 0;
+  const views = buildScanViews(payload).map((view) => view.toLowerCase());
+  let count = 0;
+  for (const tagged of lineage.keys()) {
+    const needle = tagged.toLowerCase();
+    if (needle === "") continue;
+    const hit =
+      needle.length < PEOPLE_WORD_MATCH_BELOW
+        ? views.some((view) =>
+            new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExp(needle)}(?![\\p{L}\\p{N}_])`, "u").test(
+              view,
+            ),
+          )
+        : views.some((view) => view.includes(needle));
+    if (hit) count += 1;
+  }
+  return count;
+}
+
 export type EgressPolicyOverride = Partial<Record<TrustOrigin, EgressVerdict>>;
 
 export type ClassifyEgressOptions = {
@@ -523,9 +564,13 @@ export async function classifyEgress(
     );
   }
 
-  const lineage = ctx.dataLineage;
+  const generic = ctx.dataLineage;
+  const people = ctx.peopleLineage;
   // No lineage tagging at all means nothing crossed a boundary yet — pass.
-  if (lineage === undefined || lineage.size === 0) {
+  if (
+    (generic === undefined || generic.size === 0) &&
+    (people === undefined || people.size === 0)
+  ) {
     return {
       verdict: "pass",
       originsFound: [],
@@ -536,6 +581,7 @@ export async function classifyEgress(
     };
   }
 
+  const lineage: ReadonlyMap<string, TrustOrigin> = generic ?? new Map();
   const floor = opts.minMatchLength ?? MIN_MATCH_LENGTH;
   const matcher = opts.matcher ?? substringMatcher;
 
@@ -550,7 +596,9 @@ export async function classifyEgress(
     opts.sinkScope,
     opts.sinkId,
     matcher.name,
-    lineageDigestOf(lineage),
+    people === undefined || people.size === 0
+      ? lineageDigestOf(lineage)
+      : `${lineageDigestOf(lineage)}+${lineageDigestOf(people)}`,
   );
   if (opts.bypassCache !== true) {
     const hit = cache.get(key);
@@ -571,11 +619,18 @@ export async function classifyEgress(
 
   // The matcher decides *which* lineage entries the payload contains; the
   // policy fold below is matcher-independent. `match` may be sync or async.
-  const { originsFound, matchCount } = await matcher.match({
-    payload,
-    lineage,
-    minMatchLength: floor,
-  });
+  const generalHits =
+    lineage.size === 0
+      ? { originsFound: [] as ReadonlyArray<TrustOrigin>, matchCount: 0 }
+      : await matcher.match({ payload, lineage, minMatchLength: floor });
+  // Projected profile notes are scanned on their own, whatever the matcher:
+  // they are short, so they match on word boundaries below the generic floor.
+  const peopleHits = people === undefined ? 0 : peopleMatchCount(payload, people);
+  const originsFound: ReadonlyArray<TrustOrigin> =
+    peopleHits > 0 && !generalHits.originsFound.includes("people")
+      ? [...generalHits.originsFound, "people"]
+      : generalHits.originsFound;
+  const matchCount = generalHits.matchCount + peopleHits;
   const cached: CachedVerdict = { verdict: "pass", originsFound, matchCount };
   if (opts.bypassCache !== true) {
     cache.set(key, cached);

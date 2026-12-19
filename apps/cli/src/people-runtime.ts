@@ -9,11 +9,18 @@
  * naming the receipt, or, once the profile's row is gone, a row naming its person: a
  * resumed run finishes the first run's mark, under the first run's receipt.
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { lower } from "@crewhaus/compiler";
 import { isId, parseRef } from "@crewhaus/control-contract";
+import { readTouchedSessions } from "@crewhaus/control-records";
 import { type AreaRuntime, NEEDS_DECISION, outcomeOf } from "@crewhaus/control-service";
 import type { Redactor } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { type HangarRegistry, openHangarRegistry } from "@crewhaus/harness-registry";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
+import { dataPathManifest } from "@crewhaus/ir/slots";
+import { withBootInputs } from "@crewhaus/model-service/slots";
+import type { HarnessDataPathEntry } from "@crewhaus/people-service";
 import {
   type ErasureHarnessRow,
   type PersonErasurePorts,
@@ -21,7 +28,12 @@ import {
   finishFromMark,
 } from "@crewhaus/people-service/erasure";
 import type { Vault } from "@crewhaus/people/vault";
-import { resolveHarnessSessionRoot, supersedeErasedApprovals } from "@crewhaus/session-store";
+import {
+  openApprovalsIn,
+  resolveHarnessSessionRoot,
+  supersedeErasedApprovals,
+} from "@crewhaus/session-store";
+import { parseSpec } from "@crewhaus/spec";
 import { buildProductionKnowledgeRedactor } from "./knowledge-redactor";
 import { ownerCheck } from "./owner-check";
 import { runRunsCommand } from "./runs-cmd";
@@ -129,6 +141,66 @@ export function erasurePortsFor(
       await supersedeErasedApprovals(root, [decision], () => new Date(opts.now()));
     },
     mayManage: (dir) => ownerCheck(dir, undefined, opts.env).ok,
+  };
+}
+
+/**
+ * Withdraw the open requests in the conversations one grant touched on one harness,
+ * superseded `people-grant-revoked`. A harness not registered here, or whose
+ * conversations are kept outside its folder, has none this head can reach.
+ */
+export function grantRevocationFor(
+  opts: PeopleRuntimeOptions,
+): (hrn: string, pgr: string) => Promise<number> {
+  return async (hrn, pgr) => {
+    const dir = harnessesOf(opts).find((h) => h.hrn === hrn)?.dir;
+    if (dir === undefined) return 0;
+    const root = harnessSessionRoot(dir);
+    if (root === undefined) return 0;
+    const touched = readTouchedSessions(dir, { grants: [pgr], sessionRoot: root });
+    if (touched.sessions.length === 0) return 0;
+    const open = openApprovalsIn(root, touched.sessions, opts.now());
+    if (open.length === 0) return 0;
+    const done = await supersedeErasedApprovals(
+      root,
+      open,
+      () => new Date(opts.now()),
+      "people-grant-revoked",
+    );
+    return done.superseded.length;
+  };
+}
+
+/**
+ * Every place a registered harness sends text, from its compiled spec as it boots here
+ * (its environment files and this environment's endpoint overrides applied), or
+ * `undefined` when that can't be told: no such harness, or a spec that doesn't read or
+ * compile. A grant is checked against it.
+ */
+export function harnessDataPathFor(
+  opts: PeopleRuntimeOptions,
+): (hrn: string) => readonly HarnessDataPathEntry[] | undefined {
+  return (hrn) => {
+    try {
+      const dir = harnessesOf(opts).find((h) => h.hrn === hrn)?.dir;
+      if (dir === undefined) return undefined;
+      const ir = lower(parseSpec(readFileSync(join(dir, "crewhaus.yaml"), "utf8")));
+      const env = { ...opts.env, ...readHarnessEnvFiles(dir).vars };
+      const classifierModel = env["CREWHAUS_PI_CLASSIFIER_MODEL"];
+      const manifest = withBootInputs(dataPathManifest(ir), {
+        env,
+        ...(classifierModel !== undefined ? { classifierModel } : {}),
+      });
+      return manifest.entries.map((entry) => ({
+        label: entry.label,
+        local: entry.locality === "loopback",
+        provider: entry.provider,
+        ...(entry.host !== undefined ? { host: entry.host } : {}),
+        ...(entry.fixed === true ? { fixed: true } : {}),
+      }));
+    } catch {
+      return undefined;
+    }
   };
 }
 

@@ -47,9 +47,11 @@ export const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   "CREWHAUS_HOME_JOB",
   "CREWHAUS_HOME_JOB_OWNER",
+  "CREWHAUS_HOME_JOB_DECIDER",
   "CREWHAUS_AGENT_TOOL",
   "CREWHAUS_LEASE_REF",
   "CREWHAUS_INTAKE_PAUSE_IGNORED",
+  "CREWHAUS_SERVER",
 ]);
 
 const ENV_ASSIGN_RE = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=/;

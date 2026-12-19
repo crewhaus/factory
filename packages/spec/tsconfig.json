@@ -8,6 +8,7 @@
   "references": [
     { "path": "../cost-tracker" },
     { "path": "../errors" },
+    { "path": "../ir" },
     { "path": "../tool-categories" }
   ]
 }

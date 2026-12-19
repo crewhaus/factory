@@ -4,7 +4,10 @@
  * nothing, a listed member decides by their class, and a service or scoped credential
  * never decides.
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import type { ApproverRead } from "@crewhaus/control-records";
 import type { V1Context } from "./context";
@@ -12,12 +15,21 @@ import { mayDecideOverV1 } from "./quality-decide";
 
 const OWNER = mintId("prn");
 const MIA = mintId("prn");
+/** This Home's root: a real directory, named by its real path as Home's access sync names it. */
+const HOME_ROOT = realpathSync(mkdtempSync(join(tmpdir(), "quality-decide-")));
+/** Another Home's root, real too, so the two differ only in which Home they are. */
+const OTHER_ROOT = realpathSync(mkdtempSync(join(tmpdir(), "quality-decide-other-")));
+afterAll(() => {
+  rmSync(HOME_ROOT, { recursive: true, force: true });
+  rmSync(OTHER_ROOT, { recursive: true, force: true });
+});
 
 /** A context with just what the decision reads: the caller, its principal and the list. */
 function ctxOf(caller: { principal: string; via: string }, read: ApproverRead): V1Context {
   return {
     access: { caller: { ...caller, actor: { principal: caller.principal } } },
     deps: {
+      hangarRoot: HOME_ROOT,
       now: () => Date.parse("2026-12-01T00:00:00Z"),
       control: {
         approvers: () => read,
@@ -46,6 +58,7 @@ const LIST: ListBody = {
   owner: OWNER,
   members: [{ principal: MIA, decide: "maintainer" }],
   links: [],
+  accessRoot: HOME_ROOT,
 };
 type ListBody = Record<string, unknown>;
 
@@ -78,6 +91,19 @@ describe("mayDecideOverV1", () => {
     expect(
       mayDecideOverV1(ctxOf({ principal: OWNER, via: "session" }, present), "/h", "owner"),
     ).toBe(true);
+  });
+
+  test("a list another Home wrote, or one that names no Home, decides nothing, not even for its owner", () => {
+    const { accessRoot: _, ...unnamed } = LIST;
+    for (const projection of [{ ...LIST, accessRoot: OTHER_ROOT }, unnamed]) {
+      const present = { state: "present", projection } as unknown as ApproverRead;
+      expect(
+        mayDecideOverV1(ctxOf({ principal: MIA, via: "personal" }, present), "/h", "maintainer"),
+      ).toBe(false);
+      expect(
+        mayDecideOverV1(ctxOf({ principal: OWNER, via: "session" }, present), "/h", "owner"),
+      ).toBe(false);
+    }
   });
 
   test("a service or scoped credential never decides, even one the list names", () => {

@@ -15,6 +15,7 @@ import { registerRunController } from "./run-registry";
 import {
   type AmbientRun,
   type InboundContent,
+  scopePeopleLineage,
   takeAmbientRun,
   takePendingInbound,
   takeScopeRunId,
@@ -41,10 +42,18 @@ export {
   retainRun,
 } from "./run-registry";
 export {
+  type FenceEndpoint,
   type InboundContent,
+  type LocalityFence,
   type RunScope,
+  currentLocality,
   currentRedrive,
   currentSubject,
+  fenceCovers,
+  fenceRefusal,
+  hostOfUrl,
+  intersectFences,
+  isLoopbackHost,
   runWithScope,
   withInboundContent,
 } from "./scope";
@@ -71,7 +80,8 @@ export type TrustOrigin =
   | "memory"
   | "consult"
   | "api"
-  | "source";
+  | "source"
+  | "people";
 
 export type RunContext = {
   readonly runId: string;
@@ -114,6 +124,15 @@ export type RunContext = {
    * `tagContent` lazy-creates on first use.
    */
   dataLineage?: Map<string, TrustOrigin>;
+  /**
+   * The profile notes projected into this run, for the sink-side check: each
+   * whole note and each value of {@link MIN_PEOPLE_TAG_LENGTH} characters or
+   * more, filled by {@link tagPeopleContent}. Kept apart from `dataLineage`
+   * because notes are short ("vegan") and must never be evicted by a long
+   * run's tool output: nothing here is evicted, and its size is bounded by
+   * the projected block's own caps. Absent until a note is projected.
+   */
+  peopleLineage?: Map<string, "people">;
   /**
    * Cross-cutting (Track 10) — per-agent identity for tool calls,
    * permission decisions, and audit log entries. Source:
@@ -212,12 +231,19 @@ export type RunContextOptions = {
   continues?: string;
   workItem?: string;
   trigger?: Trigger;
+  /**
+   * The profile-note lineage to share, by reference: a child context takes its parent's
+   * from {@link lineageOf}, so a note the parent tags, before or after the child starts,
+   * binds the child's sinks too. Absent, a context created in a scope that names a run id
+   * shares that run's.
+   */
+  peopleLineage?: Map<string, "people">;
 };
 
 /** The lineage fields a context carries, as options take them. */
 export type RunLineage = Pick<
   RunContextOptions,
-  "parent" | "resumeScope" | "continues" | "workItem" | "trigger"
+  "parent" | "resumeScope" | "continues" | "workItem" | "trigger" | "peopleLineage"
 >;
 
 /**
@@ -268,6 +294,9 @@ export function createRunContext(opts: RunContextOptions = {}): RunContext {
   const inbound = takePendingInbound();
   const originStack = originStackOf(opts.originStack, inbound);
   const own = "parent" in scoped ? { ...opts, parent: scoped.parent } : opts;
+  const peopleLineage =
+    opts.peopleLineage ??
+    (opts.runId === undefined && opts.parent === undefined ? scopePeopleLineage() : undefined);
   const ctx: RunContext = {
     runId,
     sessionId,
@@ -276,6 +305,7 @@ export function createRunContext(opts: RunContextOptions = {}): RunContext {
     logger,
     eventBus,
     ...(originStack !== undefined ? { originStack } : {}),
+    ...(peopleLineage !== undefined ? { peopleLineage } : {}),
     ...lineageFrom(own, ambient, logger),
   };
   if (controller !== undefined) registerRunController(runId, controller);
@@ -327,11 +357,15 @@ function lineageFrom(opts: RunContextOptions, ambient: AmbientRun, logger: Logge
 /**
  * The options a child context takes from its parent: `parent` names the
  * parent's run, and the parent's `resumeScope`, `trigger` and `workItem` carry
- * over. `continues` never does: it belongs to the run that continued.
+ * over. `continues` never does: it belongs to the run that continued. The
+ * parent's profile-note lineage is shared by reference (made empty here when
+ * the parent has none yet), so a note tagged on either binds both.
  */
 export function lineageOf(ctx: RunContext): RunLineage {
+  if (ctx.peopleLineage === undefined) ctx.peopleLineage = new Map<string, "people">();
   return {
     parent: ctx.runId,
+    peopleLineage: ctx.peopleLineage,
     ...(ctx.resumeScope !== undefined ? { resumeScope: ctx.resumeScope } : {}),
     ...(ctx.trigger !== undefined ? { trigger: ctx.trigger } : {}),
     ...(ctx.workItem !== undefined ? { workItem: ctx.workItem } : {}),
@@ -645,5 +679,49 @@ export function tagContent(
     const oldest = map.keys().next().value;
     if (oldest === undefined) break;
     map.delete(oldest);
+  }
+}
+
+/** A projected profile note shorter than this is not tagged: four characters ("vegan" is five). */
+export const MIN_PEOPLE_TAG_LENGTH = 4;
+/**
+ * The most pieces {@link tagPeopleContent} holds for one run. The projected
+ * block is capped well below this (at most 32 notes of at most 4,096
+ * characters in all), so the cap is a backstop, never a limit a run reaches.
+ */
+export const PEOPLE_LINEAGE_CAP = 1024;
+/**
+ * Pieces shorter than this match only on word boundaries, so "vegan" is
+ * found in "a vegan meal" and never in "veganism" or "pavegan".
+ */
+export const PEOPLE_WORD_MATCH_BELOW = 16;
+
+/**
+ * Tag the profile notes projected into a run, item by item, so the sink-side
+ * check finds a note's words wherever a tool call carries them. Each item is
+ * tagged whole, and so is each of its lines and each comma- or
+ * semicolon-separated value, when at least {@link MIN_PEOPLE_TAG_LENGTH}
+ * characters long. Nothing is evicted; past {@link PEOPLE_LINEAGE_CAP}
+ * pieces the rest are left out. Lazy-creates `ctx.peopleLineage`.
+ */
+export function tagPeopleContent(ctx: RunContext, items: readonly string[]): void {
+  if (ctx.peopleLineage === undefined) {
+    // biome-ignore lint/suspicious/noExplicitAny: legitimate mutation of readonly-ish optional
+    (ctx as any).peopleLineage = new Map<string, "people">();
+  }
+  const map = ctx.peopleLineage as Map<string, "people">;
+  const add = (piece: string): void => {
+    const text = piece.trim();
+    if (text.length < MIN_PEOPLE_TAG_LENGTH || map.has(text)) return;
+    if (map.size >= PEOPLE_LINEAGE_CAP) return;
+    map.set(text, "people");
+  };
+  for (const item of items) {
+    if (typeof item !== "string") continue;
+    add(item);
+    for (const line of item.split("\n")) {
+      add(line);
+      for (const value of line.split(/[,;]/)) add(value);
+    }
   }
 }

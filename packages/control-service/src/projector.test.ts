@@ -5,6 +5,7 @@
  */
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -46,13 +47,16 @@ import {
   OVERVIEW_PROJECTION,
   type OverviewState,
   RUNS_PROJECTION,
+  RUN_MODEL_MAX,
   type RunsState,
   directFold,
+  executionPeopleOf,
   harnessesOfRun,
   nudge,
   nudgeFromReceipt,
   operatorMoveOf,
   operatorStateOf,
+  ownOf,
   projectOnce,
   readModel,
   readProjection,
@@ -699,5 +703,295 @@ describe("what a runs read model vouches for", () => {
     expect(capped.stale).toBe(true);
     const whole = directFold(RUNS_PROJECTION, h.dir, NOW, { maxLines: 1000, maxBytes: 1 << 20 });
     expect(whole.stale).toBe(false);
+  });
+});
+
+describe("a runs read model vouches for each run it has held from its first row", () => {
+  const people = () => [`home/person/${mintId("psn")}`];
+  const T0 = Date.parse("2026-11-01T00:00:00.000Z");
+  const CAPS = { maxLines: 50_000, maxBytes: 64 * 1024 * 1024 };
+
+  /** `count` run ids minted at `now`, each with one row, written straight to the ledger. */
+  function others(dir: string, count: number, now: number): string[] {
+    const ids = Array.from({ length: count }, () => mintRunId({ now }));
+    const lines = ids.map((id) => JSON.stringify({ id, state: "succeeded", at: AT }));
+    appendFileSync(join(dir, controlPaths(dir).runsDir, "000001.jsonl"), `${lines.join("\n")}\n`);
+    return ids;
+  }
+
+  async function marksAfterPass(h: { id: string; dir: string }) {
+    const root = tempDir();
+    await projectOnce({
+      hangarRoot: root,
+      harnesses: [h],
+      now: NOW,
+      projections: [RUNS_PROJECTION],
+      caps: CAPS,
+    });
+    const read = readModel<RunsState>(root, h.id, h.dir, RUNS_PROJECTION, NOW);
+    expect(read.stale).toBe(false);
+    return { read, marks: runMarksOf(read) };
+  }
+
+  test("past its cap, every run keeps its mark, and a run pushed out unmarked stays vouched for", async () => {
+    const h = harness();
+    const marked = mintRunId({ now: T0 });
+    const plain = mintRunId({ now: T0 });
+    run(h.dir, marked, "running");
+    expect(await recordRunSensitivity(h.dir, marked, { peopleProjection: people() })).toEqual({
+      ok: true,
+    });
+    run(h.dir, plain, "running");
+    const pushed = others(h.dir, RUN_MODEL_MAX + 1, T0 + 1000);
+    // The mark row lands while the run is pushed out of the model.
+    expect(await recordRunSensitivity(h.dir, plain, { peopleProjection: people() })).toEqual({
+      ok: true,
+    });
+    const { read: outRead, marks: out } = await marksAfterPass(h);
+    expect([out(marked), out(plain)]).toEqual(["people", "people"]);
+    expect(ownOf(outRead.state.runs, marked)).toBeUndefined();
+    run(h.dir, marked, "succeeded");
+    run(h.dir, plain, "succeeded");
+    const fresh = mintRunId({ now: T0 + 2000 });
+    run(h.dir, fresh, "running");
+    const { read, marks } = await marksAfterPass(h);
+    expect(Object.keys(read.state.runs)).toHaveLength(RUN_MODEL_MAX);
+    // A run seen again keeps the mark it had, or was given while it was out.
+    expect([marks(fresh), marks(marked), marks(plain)]).toEqual(["internal", "people", "people"]);
+    expect(marks(pushed.at(-1) as string)).toBe("internal");
+    expect(marks(mintRunId({ now: T0 + 3000 }))).toBe("internal");
+    // A run pushed out with no mark has none to lose: it still reads as its rows mark it.
+    const gone = pushed.filter((id) => ownOf(read.state.runs, id) === undefined);
+    expect(gone.length).toBeGreaterThan(0);
+    for (const id of gone) expect(marks(id)).toBe("internal");
+    expect(read.state.goneMarksMax).toBeUndefined();
+  }, 20_000); // twenty thousand ledger lines folded
+
+  test("an execution carries the most sensitive mark of every run naming it, in either order", () => {
+    for (const order of ["marked-first", "marked-last"] as const) {
+      const h = harness();
+      const execution = order === "marked-first" ? "run_00000000000000e1" : "run_00000000000000e2";
+      const [marked, plain] = [mintRunId(), mintRunId()];
+      const rows: Array<[string, Record<string, unknown>]> = [
+        [marked, { execution, peopleProjection: people() }],
+        [plain, { execution }],
+      ];
+      for (const [id, more] of order === "marked-first" ? rows : rows.reverse()) {
+        run(h.dir, id, "running", more);
+      }
+      const read = directFold(RUNS_PROJECTION, h.dir, NOW, CAPS);
+      const marks = runMarksOf(read);
+      expect([order, marks(execution), marks(marked), marks(plain)]).toEqual([
+        order,
+        "people",
+        "people",
+        "internal",
+      ]);
+      expect(executionPeopleOf(read)(execution)).toEqual([marked]);
+    }
+  });
+
+  test("a mark row written later raises every execution its run named", async () => {
+    const h = harness();
+    const run1 = mintRunId();
+    const [e1, e2] = ["run_00000000000000f1", "run_00000000000000f2"];
+    run(h.dir, run1, "running", { execution: e1 });
+    run(h.dir, run1, "running", { execution: e2 });
+    const unmarked = runMarksOf(directFold(RUNS_PROJECTION, h.dir, NOW, CAPS));
+    expect([unmarked(e1), unmarked(e2)]).toEqual(["internal", "internal"]);
+    expect(await recordRunSensitivity(h.dir, run1, { peopleProjection: people() })).toEqual({
+      ok: true,
+    });
+    const read = directFold(RUNS_PROJECTION, h.dir, NOW, CAPS);
+    const raisedMarks = runMarksOf(read);
+    expect([raisedMarks(e1), raisedMarks(e2)]).toEqual(["people", "people"]);
+    expect(executionPeopleOf(read)(e1)).toEqual([run1]);
+    // An unmarked execution lists no one; an unvouched one cannot list.
+    expect(executionPeopleOf(read)("run_00000000000000f3")).toEqual([]);
+    expect(executionPeopleOf(undefined)(e1)).toBeUndefined();
+  });
+
+  test("a run or execution whose mark the model let go of is not vouched for", () => {
+    const [kept, partial, lostMark] = [
+      mintRunId({ now: T0 + 5000 }),
+      mintRunId({ now: T0 }),
+      mintRunId({ now: T0 + 500 }),
+    ];
+    const [goneMarked, goneLost] = [mintRunId({ now: T0 + 6000 }), mintRunId({ now: T0 + 7000 })];
+    const state: RunsState = {
+      runs: {
+        [kept]: { row: { id: kept } },
+        [partial]: { row: { id: partial }, partial: true },
+      },
+      executions: {
+        run_00000000000000a1: {},
+        run_00000000000000a2: { partial: true },
+        run_00000000000000a3: { marked: "people", people: [kept], partial: true },
+      },
+      goneMarks: {
+        [goneMarked]: { marked: "restricted" },
+        [goneLost]: { lost: true },
+      },
+      goneMarksMax: mintRunId({ now: T0 + 1000 }),
+      executionsGone: { run_00000000000000a4: { marked: "people", people: [kept] } },
+    };
+    const read = { state, freshness: "projection" as const, stale: false };
+    const marks = runMarksOf(read);
+    expect([
+      marks(kept),
+      marks(partial),
+      marks(lostMark),
+      marks(goneMarked),
+      marks(goneLost),
+      marks(mintRunId({ now: T0 + 9000 })),
+      marks("run_00000000000000a1"),
+      marks("run_00000000000000a2"),
+      marks("run_00000000000000a3"),
+      marks("run_00000000000000a4"),
+      marks("run_00000000000000a5"),
+    ]).toEqual([
+      "internal",
+      undefined,
+      undefined,
+      "restricted",
+      undefined,
+      "internal",
+      "internal",
+      undefined,
+      "people",
+      "people",
+      "internal",
+    ]);
+    // The people listed for a partial execution are not all of them.
+    expect(executionPeopleOf(read)("run_00000000000000a3")).toBeUndefined();
+    expect(executionPeopleOf(read)("run_00000000000000a4")).toEqual([kept]);
+    // A mark rose where the model no longer knew every execution: none is vouched for.
+    const lost = runMarksOf({ ...read, state: { ...state, executionMarksLost: true } });
+    expect([lost("run_00000000000000a1"), lost("run_00000000000000a5")]).toEqual([
+      undefined,
+      undefined,
+    ]);
+    // An execution memory that let one go cannot vouch for one it does not hold.
+    const over = runMarksOf({ ...read, state: { ...state, executionsGoneOver: true } });
+    expect([over("run_00000000000000a1"), over("run_00000000000000a5")]).toEqual([
+      "internal",
+      undefined,
+    ]);
+  });
+
+  /** A runs fold over records given in order, with no ledger. */
+  function foldRecords(records: ReadonlyArray<Record<string, unknown>>): RunsState {
+    let state = RUNS_PROJECTION.empty();
+    let off = 0;
+    for (const record of records) {
+      state = RUNS_PROJECTION.fold(state, {
+        kind: "line",
+        source: "runs",
+        seg: 1,
+        off,
+        record,
+        digest: "",
+        after: { seg: 1, off: off + 1, tail: "" },
+      });
+      off += 1;
+    }
+    return state;
+  }
+
+  const readOf = (state: RunsState) => ({ state, freshness: "projection" as const, stale: false });
+
+  test("a long-lived execution named by more runs than the model holds stays vouched for", () => {
+    const execution = "run_00000000000000d1";
+    const ids = Array.from({ length: RUN_MODEL_MAX + 2 }, (_, i) =>
+      mintRunId({ now: T0 + i * 10 }),
+    );
+    const state = foldRecords(ids.map((id) => ({ id, state: "succeeded", at: AT, execution })));
+    expect(ownOf(state.runs, ids[0] as string)).toBeUndefined();
+    const marks = runMarksOf(readOf(state));
+    expect([marks(execution), marks(ids[0] as string), marks(ids.at(-1) as string)]).toEqual([
+      "internal",
+      "internal",
+      "internal",
+    ]);
+    expect(executionPeopleOf(readOf(state))(execution)).toEqual([]);
+  }, 20_000); // twenty thousand runs folded
+
+  test("a mark row for a run pushed out raises every execution it named", () => {
+    const [named, other] = ["run_00000000000000d2", "run_00000000000000d3"];
+    const first = mintRunId({ now: T0 });
+    const rest = Array.from({ length: RUN_MODEL_MAX }, (_, i) =>
+      mintRunId({ now: T0 + 1000 + i * 10 }),
+    );
+    const person = people();
+    const state = foldRecords([
+      { id: first, state: "succeeded", at: AT, execution: named },
+      ...rest.map((id) => ({ id, state: "succeeded", at: AT, execution: other })),
+      { id: first, mark: "sensitivity", peopleProjection: person },
+    ]);
+    expect(ownOf(state.runs, first)).toBeUndefined();
+    const marks = runMarksOf(readOf(state));
+    expect([marks(first), marks(named), marks(other)]).toEqual(["people", "people", "internal"]);
+    expect(executionPeopleOf(readOf(state))(named)).toEqual([first]);
+    expect(state.executionMarksLost).toBeUndefined();
+  }, 20_000); // twenty thousand runs folded
+
+  test("an execution the model let go of with its mark keeps it when it is named again", () => {
+    const marked = "run_00000000000000d4";
+    const owner = mintRunId({ now: T0 });
+    const executions = Array.from(
+      { length: RUN_MODEL_MAX },
+      (_, i) => `run_${(0xe0000000 + i).toString(16).padStart(16, "0")}`,
+    );
+    const filler = mintRunId({ now: T0 + 1000 });
+    const later = mintRunId({ now: T0 + 2000 });
+    const state = foldRecords([
+      { id: owner, state: "running", at: AT, execution: marked, peopleProjection: people() },
+      // One run naming twenty thousand other executions pushes the marked one out.
+      ...executions.map((execution) => ({ id: filler, state: "running", at: AT, execution })),
+      { id: later, state: "running", at: AT, execution: marked },
+    ]);
+    const marks = runMarksOf(readOf(state));
+    expect(marks(marked)).toBe("people");
+    expect(executionPeopleOf(readOf(state))(marked)).toEqual([owner]);
+  }, 20_000); // twenty thousand executions folded
+
+  test("saved models of an earlier shape keep their stricter rule", () => {
+    const [marked, plain] = [mintRunId(), mintRunId()];
+    const runs = {
+      [marked]: { row: { id: marked }, marked: "people" as const },
+      [plain]: { row: { id: plain } },
+    };
+    // One that pushed runs out vouches only for a people mark it holds.
+    const truncated = runMarksOf({
+      state: { runs, executions: {}, truncated: true },
+      freshness: "projection",
+      stale: false,
+    });
+    expect([truncated(marked), truncated(plain), truncated(mintRunId())]).toEqual([
+      "people",
+      undefined,
+      undefined,
+    ]);
+    // An execution saved in the earlier shape (a bare run id) says nothing of its marks.
+    const old = runMarksOf({
+      state: { runs, executions: { run_00000000000000b1: plain } },
+      freshness: "projection",
+      stale: false,
+    });
+    expect(old("run_00000000000000b1")).toBeUndefined();
+    // Folding on from such a model turns that execution into one it does not vouch for.
+    const next = RUNS_PROJECTION.fold(
+      { runs: { ...runs }, executions: { run_00000000000000b1: plain } },
+      {
+        kind: "line",
+        source: "runs",
+        seg: 1,
+        off: 0,
+        record: { id: plain, state: "running", at: AT, execution: "run_00000000000000b1" },
+        digest: "",
+        after: { seg: 1, off: 1, tail: "" },
+      },
+    );
+    expect(next.executions?.["run_00000000000000b1"]).toEqual({ partial: true });
   });
 });

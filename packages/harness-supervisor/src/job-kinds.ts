@@ -89,6 +89,18 @@ export const HOME_JOB_OWNER_ENV = "CREWHAUS_HOME_JOB_OWNER";
 export const OWNER_DECIDED_PERMISSION = "h.spec.edit.security";
 
 /**
+ * Set beside {@link HOME_JOB_ENV} on every command Home runs as a job: `"maintainer"` or
+ * `"owner"` only for a job that carries that class (the class its submit required of the
+ * person who asked) and whose start Home allowed after deciding that class again for them;
+ * `""` for every other job. A command Home runs acts at a class only when this value is
+ * that class, or `"owner"`, which holds both.
+ */
+export const HOME_JOB_DECIDER_ENV = "CREWHAUS_HOME_JOB_DECIDER";
+
+/** The classes a job can carry for the person who asked. */
+export type HomeJobDecider = "maintainer" | "owner";
+
+/**
  * The job that archives a whole harness for its owner: `crewhaus state backup --out <path>`.
  * It is not one of {@link JOB_KINDS}, so the job route that names a kind never starts it;
  * only the export operation does, with a path it chose itself.
@@ -195,18 +207,28 @@ export function qualityChangeArgv(job: QualityChangeJob): string[] {
 export const LEASE_REF_ENV = "CREWHAUS_LEASE_REF";
 
 /**
+ * The name that sends a twinned `crewhaus` command to a remote Home (the CLI's
+ * `SERVER_ENV`). Only a person's own shell names it: a harness's env files never do, and
+ * an agent's tool leaves it out of the commands it runs.
+ */
+export const REMOTE_SERVER_ENV = "CREWHAUS_SERVER";
+
+/**
  * Names CrewHaus sets for the commands it starts and never reads from a harness's env
- * files: Home's job markers, the lease a job runs under, the agent-tool marker and the
- * intake-pause marker. The `.env` writers refuse each of them in any letter case, and a
- * supervised start takes them only from the manager's own environment (see
- * {@link isReservedEnvName}). Upper case, as the commands read them.
+ * files: Home's job markers, the lease a job runs under, the agent-tool marker, the
+ * intake-pause marker, and the remote Home a command is sent to. The `.env` writers refuse
+ * each of them in any letter case, and a supervised start takes them only from the
+ * manager's own environment (see {@link isReservedEnvName}). Upper case, as the commands
+ * read them.
  */
 export const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   HOME_JOB_ENV,
   HOME_JOB_OWNER_ENV,
+  HOME_JOB_DECIDER_ENV,
   "CREWHAUS_AGENT_TOOL",
   LEASE_REF_ENV,
   "CREWHAUS_INTAKE_PAUSE_IGNORED",
+  REMOTE_SERVER_ENV,
 ]);
 
 /**
@@ -226,16 +248,21 @@ export function isReservedEnvName(
  * The names Home sets on every command it runs for a job, laid over everything else in
  * the job's environment: {@link HOME_JOB_ENV} is `"1"`; {@link HOME_JOB_OWNER_ENV} is `"1"`
  * only for a job that carries {@link OWNER_DECIDED_PERMISSION} and `""` for every other
- * job; {@link LEASE_REF_ENV} is the lease the job holds, or `""` when it holds none. Each
- * name is always present, so a command never takes it from an env file.
+ * job; {@link HOME_JOB_DECIDER_ENV} is the class the job carries, `"maintainer"` or
+ * `"owner"`, and `""` for a job that carries none; {@link LEASE_REF_ENV} is the lease the
+ * job holds, or `""` when it holds none. Each name is always present, so a command never
+ * takes it from an env file. Only a job whose start Home allowed reaches a command, so the
+ * class it carries is one Home decided again for the person who asked.
  */
 export function homeJobEnv(
-  job: { readonly needs?: readonly string[] },
+  job: { readonly needs?: readonly string[]; readonly decider?: string },
   leaseRef: string | undefined,
 ): Record<string, string> {
   return {
     [HOME_JOB_ENV]: "1",
     [HOME_JOB_OWNER_ENV]: job.needs?.includes(OWNER_DECIDED_PERMISSION) === true ? "1" : "",
+    [HOME_JOB_DECIDER_ENV]:
+      job.decider === "maintainer" || job.decider === "owner" ? job.decider : "",
     [LEASE_REF_ENV]: leaseRef ?? "",
   };
 }

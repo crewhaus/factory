@@ -12,11 +12,12 @@
  *   2. `alwaysAsk` for every `ship` and `govern` tool the spec carries, for the fixed
  *      ship commands on `Bash` and `RunCommand` ({@link SHIP_COMMANDS}), and, for every
  *      writer whose class runs on its own, for the harness's own setup
- *      ({@link HARNESS_SETUP_PATHS}: its spec, `.crewhaus/`, skills and memory files, and
- *      the files its stdio MCP servers start from), which the owner decides, after one
- *      draft allow for a work item's checkout ({@link WORK_ITEM_CHECKOUTS}); where listed
- *      commands run on this computer, also for a command line that names that setup
- *      ({@link COMMAND_SETUP_PATTERNS});
+ *      ({@link HARNESS_SETUP_PATHS}: its spec, `.crewhaus/`, skills, memory files and eval
+ *      inputs, and the files the spec names for itself: those its stdio MCP servers start
+ *      from, its `learning.exam` files and a spec file under another name), which the
+ *      owner decides, after one draft allow for a work item's checkout
+ *      ({@link WORK_ITEM_CHECKOUTS}); where listed commands run on this computer, also for
+ *      a command line that names that setup ({@link commandSetupPatterns});
  *   3. `alwaysAllow` for each class that runs on its own, scoped by its limits: research
  *      `sources`, draft `commands` (on `Bash` and `RunCommand` only once the owner
  *      confirmed that the project's checks run on this computer, `checks_on:
@@ -62,12 +63,13 @@ import {
 } from "./classes";
 import { guardsOverridden } from "./override";
 import {
-  HARNESS_MEMORY_FILES,
+  COMMAND_TOOLS,
   HARNESS_SETUP_ASK,
   HARNESS_SETUP_PATHS,
   HARNESS_SETUP_ROOT_PATHS,
   HARNESS_SETUP_TEXT,
   WORK_ITEM_CHECKOUTS,
+  commandSetupPatterns,
 } from "./setup-paths";
 
 export * from "./classes";
@@ -179,20 +181,6 @@ export const SHIP_COMMANDS: readonly string[] = Object.freeze([
 ]);
 
 /**
- * The harness's own setup as a command line names it: a command line the agreement lets
- * run on this computer asks the owner when it names one of these anywhere in it (a
- * redirection into the spec, a report written over a memory file).
- */
-export const COMMAND_SETUP_PATTERNS: readonly string[] = Object.freeze(
-  ["crewhaus.yaml", "crewhaus.yml", ".crewhaus", "skills/", ...HARNESS_MEMORY_FILES].map(
-    (name) => `**${escapeGlobLiteral(name)}**`,
-  ),
-);
-
-/** The tools whose command is a command line: only listed command prefixes run on their own. */
-const COMMAND_TOOLS: ReadonlySet<string> = new Set(["Bash", "RunCommand"]);
-
-/**
  * Where a destination lets the publish class run on its own: for each kind, the tools that
  * publish there and the pattern that names the place in their operative field.
  */
@@ -265,6 +253,13 @@ export type CarriedTools = {
    * harness runs. See {@link mcpServerFiles}.
    */
   readonly mcpServerFiles?: readonly string[];
+  /**
+   * Other files the spec names for itself, as permission globs relative to the spec's
+   * directory: its `learning.exam` dataset and graders, and the spec's own file when it is
+   * named other than `crewhaus.yaml` or `crewhaus.yml` ({@link setupFilePath}, then
+   * `escapeGlobLiteral`). A writer asks before changing one, and its park is the owner's.
+   */
+  readonly setupFiles?: readonly string[];
   /** The `owner/name` of each `repositories:` binding on GitHub. */
   readonly githubRepositories?: readonly string[];
   /** Whether a `repositories:` binding is on another host. */
@@ -281,7 +276,15 @@ export type ExpandedAuthority = {
   readonly rules: readonly GeneratedRule[];
   readonly policy: Pick<
     IrDecisionPolicy,
-    "preset" | "classOf" | "raises" | "classPolicy" | "allow" | "ask" | "limits" | "localChecks"
+    | "preset"
+    | "classOf"
+    | "raises"
+    | "classPolicy"
+    | "allow"
+    | "ask"
+    | "limits"
+    | "localChecks"
+    | "setupFiles"
   >;
   /** Why a destination-scoped tool asks anyway (WorkspacePublish's bindings), for the preview. */
   readonly notes: readonly string[];
@@ -354,6 +357,26 @@ function carriedOf(tool: string): Carried {
   };
 }
 
+/**
+ * A path a spec names, relative to the spec's directory, as one normalised path: `\` read
+ * as `/`, `.` and empty parts dropped, `..` resolved; a leading `/` is kept. `undefined`
+ * for a path that leaves the spec's directory (outside the workspace, where every ask
+ * already fires) or names nothing. Unescaped: a caller escapes it for a glob.
+ */
+export function setupFilePath(path: string): string | undefined {
+  const absolute = path.startsWith("/");
+  const parts: string[] = [];
+  for (const part of path.replace(/\\/g, "/").split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (parts.length === 0) return undefined;
+      parts.pop();
+    } else parts.push(part);
+  }
+  if (parts.length === 0) return undefined;
+  return `${absolute ? "/" : ""}${parts.join("/")}`;
+}
+
 /** A script's extension: a word with one names a file the program runs. */
 const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?|py|rb|pl|php|lua|sh|bash|zsh|ps1|jar|wasm)$/i;
 
@@ -369,18 +392,11 @@ export function mcpServerFiles(command: string, args: readonly string[]): string
   const out = new Set<string>();
   const words = [command, ...args];
   const addFile = (word: string): void => {
-    const absolute = word.startsWith("/");
-    const parts: string[] = [];
-    for (const part of word.replace(/\\/g, "/").split("/")) {
-      if (part === "" || part === ".") continue;
-      if (part === "..") {
-        // Above the spec's directory: outside the workspace, where every ask fires.
-        if (parts.length === 0) return;
-        parts.pop();
-      } else parts.push(part);
-    }
-    if (parts.length === 0) return;
-    const file = `${absolute ? "/" : ""}${parts.join("/")}`;
+    // Above the spec's directory: outside the workspace, where every ask fires.
+    const file = setupFilePath(word);
+    if (file === undefined) return;
+    const absolute = file.startsWith("/");
+    const parts = (absolute ? file.slice(1) : file).split("/");
     out.add(escapeGlobLiteral(file));
     if (!absolute && parts.length > 1) {
       out.add(`${escapeGlobLiteral(parts.slice(0, -1).join("/"))}/**`);
@@ -511,6 +527,12 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
     destinations.filter((d) => d.kind === "github").map((d) => d.place),
   );
 
+  // The files the spec names for itself: those its stdio MCP servers start from, its exam
+  // files and a spec file under another name. Each is the owner's, as the setup is.
+  const carriedSetup = [
+    ...new Set([...(carried.mcpServerFiles ?? []), ...(carried.setupFiles ?? [])]),
+  ].sort();
+
   // A listed command runs on its own on this computer only once the owner confirmed it;
   // otherwise it runs on its own only in a sandbox, through a sandboxed tool.
   const checksHere = block.classes?.draft?.checks_on === "this-computer";
@@ -523,7 +545,7 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
     );
     if (listed.length === 0) return;
     // A command line that names the harness's own setup asks the owner first.
-    for (const pattern of COMMAND_SETUP_PATTERNS) {
+    for (const pattern of commandSetupPatterns(carriedSetup)) {
       ask(shipAsks, `${tool.name}(${pattern})`, "govern", HARNESS_SETUP_ASK);
     }
     for (const prefix of listed) {
@@ -532,7 +554,6 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
       allow(`${tool.name}(${literal} *)`, "draft", `Runs ${prefix} on its own`);
     }
   };
-  const serverFiles = [...new Set(carried.mcpServerFiles ?? [])].sort();
 
   for (const tool of tools) {
     const cls = classFor(tool);
@@ -543,7 +564,7 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
       continue;
     }
     // A writer that runs on its own asks the owner before changing the harness's own setup
-    // or a file a stdio MCP server starts from. One that acts beneath a directory reads the
+    // or a file the spec names for itself. One that acts beneath a directory reads the
     // setup at the root alone; a work item's checkout is not the setup.
     if (policy === "auto" && !tool.readOnly && tool.writesPath === true) {
       if (cls === "draft") {
@@ -555,7 +576,7 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
         );
       }
       const globs = tool.walksPath === true ? HARNESS_SETUP_ROOT_PATHS : HARNESS_SETUP_PATHS;
-      for (const glob of [...globs, ...serverFiles]) {
+      for (const glob of [...globs, ...carriedSetup]) {
         ask(shipAsks, `${tool.name}(${glob})`, "govern", HARNESS_SETUP_ASK);
       }
     }
@@ -662,6 +683,7 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
       ...(block.classes?.draft?.checks_on === "this-computer"
         ? { localChecks: true as const }
         : {}),
+      ...(carriedSetup.length > 0 ? { setupFiles: carriedSetup } : {}),
     },
     notes,
   };
@@ -702,18 +724,20 @@ function proposedOf(rule: Pick<PermissionRule, "pattern">) {
  * The class an agreement's generated rule belongs to, read back from its pattern alone (a
  * deployment record keeps the patterns): a fixed ship command on a command tool is `ship`,
  * a protected-setup path ({@link HARNESS_SETUP_PATHS}, {@link HARNESS_SETUP_ROOT_PATHS},
- * {@link COMMAND_SETUP_PATTERNS}) on a tool that is not read-only is `govern`, anything
- * else its tool's class under the agreement.
+ * a file the policy's `setupFiles` carries, or {@link commandSetupPatterns} on a command
+ * tool) on a tool that is not read-only is `govern`, anything else its tool's class under
+ * the agreement.
  *
  * First consumers: the active agreement's read and the attention producers' snapshot.
  */
 export function generatedRuleClass(
   pattern: string,
-  policy?: Pick<DecisionPolicyLiteral, "classOf">,
+  policy?: Pick<DecisionPolicyLiteral, "classOf" | "setupFiles">,
 ): ActionClass {
   const { tool, arg } = partsOf(pattern);
+  const carried = policy?.setupFiles ?? [];
   if (COMMAND_TOOLS.has(tool) && arg !== undefined && SHIP_COMMANDS.includes(arg)) return "ship";
-  if (COMMAND_TOOLS.has(tool) && arg !== undefined && COMMAND_SETUP_PATTERNS.includes(arg)) {
+  if (COMMAND_TOOLS.has(tool) && arg !== undefined && commandSetupPatterns(carried).includes(arg)) {
     return "govern";
   }
   const flags = flagsOf(tool);
@@ -721,7 +745,9 @@ export function generatedRuleClass(
     arg !== undefined &&
     !COMMAND_TOOLS.has(tool) &&
     flags?.readOnly !== true &&
-    (HARNESS_SETUP_PATHS.includes(arg) || HARNESS_SETUP_ROOT_PATHS.includes(arg))
+    (HARNESS_SETUP_PATHS.includes(arg) ||
+      HARNESS_SETUP_ROOT_PATHS.includes(arg) ||
+      carried.includes(arg))
   ) {
     return "govern";
   }
@@ -854,6 +880,7 @@ export function decisionPolicyLiteral(ir: PolicyIr): DecisionPolicyLiteral | und
     ...(policy.ifUnanswered !== undefined ? { ifUnanswered: policy.ifUnanswered } : {}),
     ...(policy.escalate !== undefined ? { escalate: policy.escalate } : {}),
     ...(policy.perClass !== undefined ? { perClass: policy.perClass } : {}),
+    ...(policy.setupFiles !== undefined ? { setupFiles: policy.setupFiles } : {}),
   };
 }
 
@@ -930,6 +957,9 @@ export function decisionText(level: {
   return parts.join(" ");
 }
 
+/** The code tools that run only in a sandbox: an allow lets them run any code there. */
+const SANDBOXED_CODE_TOOLS: readonly string[] = ["Shell", "Python", "JavaScript"];
+
 /** What a class row says when no agreement is in force. */
 export const NO_AGREEMENT_ROW = "No agreement: the harness's own rules decide";
 
@@ -974,6 +1004,25 @@ export function authorityView(
           : "Not set: the harness's rules decide";
   // What a class that is not set, or runs on its own past its limits, leaves to the rest.
   const unset = "The harness's own rules decide";
+  // What the draft row says about commands follows the policy's own rules: a sandboxed
+  // code tool the agreement allows runs any code in its sandbox, and a command line runs
+  // the listed commands on its own only where the owner allowed them on this computer.
+  const allowed = new Set(policy.allow.map((p) => partsOf(p).tool));
+  const ruled = new Set([...policy.allow, ...policy.ask].map((p) => partsOf(p).tool));
+  const sandboxed = SANDBOXED_CODE_TOOLS.some((t) => allowed.has(t));
+  const commandTool = [...COMMAND_TOOLS].some((t) => ruled.has(t));
+  const listed = limits.commands ?? [];
+  const runsHere = commandTool && policy.localChecks === true && listed.length > 0;
+  const commandLines = (): string[] => [
+    ...(runsHere
+      ? [`These commands run on their own: ${listed.join(", ")}`]
+      : commandTool && listed.length > 0
+        ? [`These commands ask until the owner allows them on this computer: ${listed.join(", ")}`]
+        : sandboxed
+          ? []
+          : ["No command runs on its own"]),
+    ...(sandboxed ? ["Runs any code on its own in a sandbox"] : []),
+  ];
   const rows: AuthorityClassRow[] = ACTION_CLASSES.map((cls) => {
     const p = classPolicy[cls];
     const label = CLASS_ROWS[cls].label;
@@ -1002,16 +1051,7 @@ export function authorityView(
           ...(p !== undefined ? { policy: p } : {}),
           policyText: words(p),
           limits: [
-            ...(p === "auto"
-              ? [
-                  "Writes in the workspace on its own",
-                  (limits.commands ?? []).length === 0
-                    ? "No command runs on its own"
-                    : policy.localChecks === true
-                      ? `These commands run on their own: ${(limits.commands ?? []).join(", ")}`
-                      : `These commands run on their own in a sandbox: ${(limits.commands ?? []).join(", ")}`,
-                ]
-              : []),
+            ...(p === "auto" ? ["Writes in the workspace on its own", ...commandLines()] : []),
             ...(p !== undefined
               ? [`Asks the owner before changing its own setup (${HARNESS_SETUP_TEXT})`]
               : []),
@@ -1021,7 +1061,14 @@ export function authorityView(
                 ]
               : []),
           ],
-          otherwise: p === undefined ? unset : "Any other command asks",
+          otherwise:
+            p === undefined
+              ? unset
+              : p === "auto" && sandboxed
+                ? runsHere
+                  ? "Any other command on this computer asks"
+                  : "Commands outside the sandbox ask"
+                : "Any other command asks",
         };
       case "publish":
         return {
@@ -1120,14 +1167,16 @@ export function agreementOfRecord(record: unknown):
   }
   const strings = (v: unknown): string[] =>
     Array.isArray(v) ? (v as unknown[]).filter((p): p is string => typeof p === "string") : [];
+  const { setupFiles, ...rest } = policy;
   return {
     policy: {
-      ...(policy as object),
+      ...rest,
       classOf: isPlainRecord(policy["classOf"]) ? policy["classOf"] : {},
       raises: isPlainRecord(policy["raises"]) ? policy["raises"] : {},
       classPolicy: isPlainRecord(policy["classPolicy"]) ? policy["classPolicy"] : {},
       allow: strings(policy["allow"]),
       ask: strings(policy["ask"]),
+      ...(Array.isArray(setupFiles) ? { setupFiles: strings(setupFiles) } : {}),
     } as IrDecisionPolicy,
     policyRevision,
     deploymentId: id,

@@ -1331,8 +1331,12 @@ describe("the owner's agreement line: the project's checks run on this computer"
     }
   });
 
-  /** Whether process `pid` is gone, asked a bounded number of times while init reaps it. */
+  /**
+   * Whether process `pid` is gone, asked a bounded number of times while init reaps it. Only a
+   * real process id: 0, -1 and 1 would ask about a group or init, which never go.
+   */
   const goneSoon = async (pid: number): Promise<boolean> => {
+    if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error(`not a process id: ${pid}`);
     for (let i = 0; i < 100; i++) {
       try {
         process.kill(pid, 0);
@@ -1411,26 +1415,40 @@ describe("the owner's agreement line: the project's checks run on this computer"
     },
   );
 
-  test.skipIf(!POSIX)("a stopped check is stopped whole, and says so", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
-    try {
-      const run = localCheckRunner({ PATH: process.env["PATH"] }, { graceMs: 50 });
-      const controller = new AbortController();
-      const marker = join(dir, "pid");
-      const running = run({
-        argv: ["sh", "-c", `sleep 60 & echo $! > ${marker}; wait`],
-        image: "unused",
-        worktree: dir,
-        timeoutMs: 60_000,
-        signal: controller.signal,
-      });
-      for (let i = 0; i < 200 && !existsSync(marker); i++) await Bun.sleep(10);
-      const pid = Number(readFileSync(marker, "utf8").trim());
-      controller.abort();
-      expect(await running).toEqual({ ran: false, reason: "it was stopped" });
-      expect(await goneSoon(pid)).toBe(true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  test.skipIf(!POSIX)(
+    "a stopped check is stopped whole, and says so",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "local-checks-"));
+      try {
+        const run = localCheckRunner({ PATH: process.env["PATH"] }, { graceMs: 50 });
+        const controller = new AbortController();
+        const marker = join(dir, "pids");
+        // The shell and its background child, written whole: the marker appears only by rename.
+        const running = run({
+          argv: [
+            "sh",
+            "-c",
+            `sleep 60 & echo "$$ $!" > ${marker}.tmp && mv ${marker}.tmp ${marker}; wait`,
+          ],
+          image: "unused",
+          worktree: dir,
+          timeoutMs: 60_000,
+          signal: controller.signal,
+        });
+        for (let i = 0; i < 200 && !existsSync(marker); i++) await Bun.sleep(10);
+        if (!existsSync(marker)) throw new Error("the check never wrote its process ids");
+        const pids = readFileSync(marker, "utf8").trim().split(" ").map(Number);
+        expect(pids).toHaveLength(2);
+        for (const pid of pids) expect(Number.isSafeInteger(pid) && pid > 1).toBe(true);
+        controller.abort();
+        expect(await running).toEqual({ ran: false, reason: "it was stopped" });
+        // The shell and the child it left in the background: the whole group went.
+        for (const pid of pids) expect(await goneSoon(pid)).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    // Bounded waits (the marker, then each process going) can add up past bun's 5 s.
+    20_000,
+  );
 });

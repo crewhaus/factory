@@ -222,6 +222,7 @@ export const EXAMPLES: Readonly<Record<string, unknown>> = {
   },
   noBody: undefined,
   pauseRequest: {},
+  wakeRequest: { lane: "schedule:discovery" },
   refResolved: { kind: "harness", href: "/#/i/x", rev: "1", summary: "s" },
   retireRequest: {},
   retireResponse: { dryRun: true, steps: [] },

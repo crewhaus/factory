@@ -10,6 +10,7 @@ import {
   TWIN_PLACEHOLDERS,
   attIdFromDigest,
   isId,
+  isLaneId,
   mintId,
   mintRunId,
   parseTwin,
@@ -23,7 +24,13 @@ const CHOICE: CliTwin = { argv: ["approvals", "{choice}", "{appr}", "--dir", "{d
 const HARNESS: CliTwin = { argv: ["harness", "show", "{hrn}"] };
 
 const DEP = "dep_01m76e6f05hp514w9j4v3qymka";
-const PEOPLE = { psn: mintId("psn"), pcl: mintId("pcl"), kind: "personal", area: "communication" };
+const PEOPLE = {
+  psn: mintId("psn"),
+  pcl: mintId("pcl"),
+  pgr: mintId("pgr"),
+  kind: "personal",
+  area: "communication",
+};
 
 const RULE_ID = mintId("rule");
 const QUALITY = {
@@ -60,7 +67,12 @@ const ACT = {
   env: "prod",
   version: "v1.2.0",
 };
-const WORK = { wi: mintId("wi"), belowWi: mintId("wi"), workSource: "continuity-goal:goal-0001" };
+const WORK = {
+  wi: mintId("wi"),
+  belowWi: mintId("wi"),
+  workSource: "continuity-goal:goal-0001",
+  wiRev: "4",
+};
 const PROJECT = {
   con: mintId("con"),
   src: mintId("src"),
@@ -68,6 +80,7 @@ const PROJECT = {
   scope: "read",
   repoSlug: "acme/widgets",
   week: "2026-W48",
+  sink: "email",
 };
 
 const SAMPLES = [
@@ -102,6 +115,7 @@ const SAMPLES = [
     action: "tool:0000000000000104",
     call: "2",
     sess: "sess_00000000000000a1",
+    lane: "heartbeat",
   },
   {
     hrn: HRN,
@@ -128,6 +142,8 @@ const SAMPLES = [
     attChoice: "wait-for-renewal",
     graphDecision: "reject",
     version: DEP,
+    lane: "schedule:discovery",
+    wiRev: "12",
     ...WORK,
     ...PROJECT,
     scope: "propose",
@@ -261,6 +277,7 @@ test("the placeholders, pinned, with empty flags", () => {
     "{dep}",
     "{psn}",
     "{pcl}",
+    "{pgr}",
     "{kind}",
     "{area}",
     "{verdict}",
@@ -310,8 +327,44 @@ test("the placeholders, pinned, with empty flags", () => {
     "{scope}",
     "{repoSlug}",
     "{week}",
+    "{lane}",
+    "{wiRev}",
+    "{sink}",
   ]);
   for (const grammar of Object.values(TWIN_PLACEHOLDERS)) expect(grammar.flags).toBe("");
+});
+
+test("{lane} is the one lane grammar: it agrees with isLaneId", () => {
+  const grammar = (TWIN_PLACEHOLDERS as Readonly<Record<string, RegExp>>)["{lane}"] as RegExp;
+  const verdicts: Record<string, boolean> = {
+    heartbeat: true,
+    schedule: true,
+    "schedule:discovery": true,
+    janitor: false,
+    "schedule:Bad": false,
+    "heartbeat:x": false,
+    "schedule:": false,
+    "": false,
+  };
+  for (const [lane, expected] of Object.entries(verdicts)) {
+    expect(`${lane} ${grammar.test(lane)} ${isLaneId(lane)}`).toBe(
+      `${lane} ${expected} ${expected}`,
+    );
+  }
+});
+
+test("{wiRev} is a work item's revision number, never a content revision", () => {
+  const grammar = (TWIN_PLACEHOLDERS as Readonly<Record<string, RegExp>>)["{wiRev}"] as RegExp;
+  for (const good of ["1", "4", "123456789"]) expect(grammar.test(good)).toBe(true);
+  for (const bad of ["0", "04", "1234567890", "-1", "1.5", `sha256:${"ab".repeat(32)}`, ""]) {
+    expect(grammar.test(bad)).toBe(false);
+  }
+});
+
+test("{sink} takes the closed sink names and nothing else", () => {
+  const sink = (TWIN_PLACEHOLDERS as Readonly<Record<string, RegExp>>)["{sink}"] as RegExp;
+  expect(["in-app", "os", "webhook", "email", "slack"].filter((s) => sink.test(s))).toHaveLength(5);
+  expect(["", "sms", "--sink", "email;rm", "Email"].filter((s) => sink.test(s))).toEqual([]);
 });
 
 test("{run} takes a canonical run id, never an execution's", () => {

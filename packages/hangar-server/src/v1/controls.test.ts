@@ -7,10 +7,18 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { createControlClient } from "@crewhaus/gateway-protocol/control-client";
+import {
+  type ControlClient,
+  type ControlResult,
+  type ControlWakeBody,
+  createControlClient,
+} from "@crewhaus/gateway-protocol/control-client";
 import { writeRunfile } from "@crewhaus/harness-supervisor";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { makeFixtureHarness } from "../fixture";
+import type { V1Context } from "./context";
+import { CONTROL_HANDLERS } from "./controls";
+import { V1Error } from "./errors";
 
 const TOKEN = ["stub", "control", "bearer", "for", "tests"].join("-");
 
@@ -156,4 +164,134 @@ describe("Home's controls report what the running harness answered", () => {
       await kept.t.stop();
     }
   }, 30_000); // a second Home and its sign-in
+});
+
+describe("waking a daemon's lane through the API", () => {
+  /** Every wake the fake control client was asked for, and what it answers next. */
+  const wakes: { lane: string; by?: string }[] = [];
+  let answer = (): ControlResult<ControlWakeBody> => ({
+    ok: true,
+    status: 202,
+    body: { sessionId: "s", lane: "heartbeat", reason: "manual", synthetic: true },
+  });
+  const unused = (): never => {
+    throw new Error("only wake is asked for here");
+  };
+  const fakeClient = {
+    status: unused,
+    drain: unused,
+    reload: unused,
+    cancelRun: unused,
+    wake: async (_target: unknown, args: { lane: string; by?: string }) => {
+      wakes.push({ lane: args.lane, ...(args.by !== undefined ? { by: args.by } : {}) });
+      return answer();
+    },
+  } as unknown as ControlClient;
+  let woke: V1Home;
+
+  beforeAll(async () => {
+    woke = await v1Home({ controlClient: fakeClient });
+  }, 30_000);
+
+  afterAll(async () => {
+    await woke?.t.stop();
+  });
+
+  const receiptsOf = async (id: string) =>
+    (await woke.call("GET", `/api/v1/harnesses/${id}/commands`)).body["items"];
+
+  test("a named schedule lane reaches the daemon once, as the caller, and the receipt succeeds", async () => {
+    const h = await woke.harness("wake-named", { target: "channel" });
+    wakes.length = 0;
+    const res = await woke.call("POST", `/api/v1/harnesses/${h.id}/controls/wake`, {
+      body: { lane: "schedule:discovery" },
+    });
+    expect(res.status).toBe(200);
+    expect(wakes).toEqual([{ lane: "schedule:discovery", by: woke.owner }]);
+    const receipt = res.body["receipt"] as Record<string, unknown>;
+    expect(receipt["kind"]).toBe("controls.wake");
+    expect(receipt["state"]).toBe("succeeded");
+  });
+
+  test("a lane outside the lane grammar is refused invalid: no wake, and no receipt", async () => {
+    const h = await woke.harness("wake-refused", { target: "channel" });
+    wakes.length = 0;
+    for (const lane of ["janitor", "schedule:Bad", "heartbeat:x"]) {
+      const res = await woke.call("POST", `/api/v1/harnesses/${h.id}/controls/wake`, {
+        body: { lane },
+      });
+      expect(`${lane} ${res.status}`).toBe(`${lane} 400`);
+      expect((res.body["error"] as Record<string, unknown>)["code"]).toBe("invalid");
+    }
+    expect(wakes).toEqual([]);
+    expect(await receiptsOf(h.id)).toEqual([]);
+  });
+
+  test("a viewer may not wake a lane", async () => {
+    const h = await woke.harness("wake-viewer", { target: "channel" });
+    const viewer = await woke.member("Vera", "viewer");
+    wakes.length = 0;
+    const res = await woke.call("POST", `/api/v1/harnesses/${h.id}/controls/wake`, {
+      body: { lane: "heartbeat" },
+      secret: viewer.secret,
+    });
+    expect(res.status).toBe(403);
+    expect(wakes).toEqual([]);
+  });
+
+  test("a lane the daemon did not arm settles the receipt rejected", async () => {
+    const h = await woke.harness("wake-unarmed", { target: "channel" });
+    answer = () => ({
+      ok: false,
+      code: "lane_not_armed",
+      status: 404,
+      reason: "this spec armed no such lane",
+    });
+    try {
+      const res = await woke.call("POST", `/api/v1/harnesses/${h.id}/controls/wake`, {
+        body: { lane: "schedule" },
+      });
+      const receipt = res.body["receipt"] as Record<string, unknown>;
+      expect(receipt["state"]).toBe("rejected");
+      expect((receipt["outcome"] as Record<string, unknown>)["code"]).toBe("precondition_failed");
+    } finally {
+      answer = () => ({
+        ok: true,
+        status: 202,
+        body: { sessionId: "s", lane: "heartbeat", reason: "manual", synthetic: true },
+      });
+    }
+  });
+
+  test("the handler itself refuses a lane outside the grammar with 422, before any receipt", async () => {
+    let submitted = 0;
+    const ctx = {
+      body: { lane: "janitor" },
+      deps: {
+        controlClient: fakeClient,
+        control: {
+          commands: {
+            submit: async () => {
+              submitted++;
+              throw new Error("no receipt is written for a refused lane");
+            },
+          },
+        },
+      },
+    } as unknown as V1Context;
+    wakes.length = 0;
+    const handler = CONTROL_HANDLERS["controls.wake"];
+    expect(handler).toBeDefined();
+    let thrown: unknown;
+    try {
+      await handler?.(ctx);
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(V1Error);
+    expect((thrown as V1Error).input.status).toBe(422);
+    expect((thrown as V1Error).input.code).toBe("invalid");
+    expect(submitted).toBe(0);
+    expect(wakes).toEqual([]);
+  });
 });

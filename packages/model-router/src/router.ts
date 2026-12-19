@@ -14,6 +14,7 @@
 
 import type { ProviderAdapter } from "@crewhaus/adapter-anthropic";
 import { ConfigError, ProviderAuthError } from "@crewhaus/errors";
+import { assertFenceAllows, fencedAdapter, modelEndpointOf } from "./locality.js";
 import type { ParsedModelString, ProviderId } from "./parse.js";
 import { parseModelString } from "./parse.js";
 
@@ -141,20 +142,38 @@ export function resolveOpenAICompatApiKey(
   return undefined;
 }
 
+/**
+ * Resolve `modelString` to its adapter. Inside a locality fence (a
+ * conversation that uses a person's profile notes, `RunScope.locality`), a
+ * model the fence refuses is refused here, before an adapter is loaded or
+ * handed out, with `LocalityRefusedError`. Every adapter returned checks the
+ * fence again on each request (see `fencedAdapter`), so one resolved before
+ * the fence was armed sends nothing the fence refuses.
+ */
 export async function resolveModel(
   modelString: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ModelResolution> {
   const parsed = parseModelString(modelString);
+  const at = modelEndpointOf(parsed, env);
+  assertFenceAllows(at);
   const key = cacheKey(parsed);
   const cached = adapterCache.get(key);
   if (cached !== undefined) {
-    return { adapter: cached, modelId: parsed.modelId, providerId: parsed.providerId };
+    return {
+      adapter: fencedAdapter(cached, at),
+      modelId: parsed.modelId,
+      providerId: parsed.providerId,
+    };
   }
 
   const adapter = await loadAdapter(parsed, env);
   adapterCache.set(key, adapter);
-  return { adapter, modelId: parsed.modelId, providerId: parsed.providerId };
+  return {
+    adapter: fencedAdapter(adapter, at),
+    modelId: parsed.modelId,
+    providerId: parsed.providerId,
+  };
 }
 
 async function loadAdapter(
