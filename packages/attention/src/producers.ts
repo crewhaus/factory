@@ -9,16 +9,21 @@
  * registration may add. An item is of the producer's own kind and band, about the harness
  * that was read, under a title the producer registered; its ref is derived from its kind
  * and key; a body reaches only a reader of the content; and every command on it is built
- * here from a closed template, so a producer's own words are never a command.
+ * here from a closed template, so a producer's own words are never a command. A reader
+ * without the content gets an item built field by field from closed values
+ * ({@link CLOSED_FIELDS}), never a copy of what the producer gave.
  */
 import {
   ATTENTION_KINDS,
+  ATTENTION_STATES,
+  type AttentionBand,
   type AttentionChoice,
   type AttentionEvidence,
   type AttentionItem,
   type AttentionKind,
   type AttentionText,
   CANONICAL_RUN_ID_RE,
+  CAUSE_KINDS,
   type CliTwin,
   DECISION_CLASSES,
   type DecisionClass,
@@ -26,6 +31,7 @@ import {
   type TwinParams,
   attentionBandOf,
   attentionChoiceDoes,
+  isId,
   isRef,
 } from "@crewhaus/control-contract";
 import { KEY_SHAPE_RE, attRefOf } from "./ids";
@@ -110,9 +116,18 @@ const isClass = (value: unknown): value is DecisionClass =>
 /** A param a reader without the content may see: a number, or an id or a name. */
 const PARAM_TEXT_RE = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
 
-function closedText(text: AttentionText): AttentionText {
+/** A param's name, as every template spells one. */
+const PARAM_NAME_RE = /^[A-Za-z][A-Za-z0-9]{0,31}$/;
+
+const isTemplate = (value: unknown): value is string =>
+  (TITLE_TEMPLATES as readonly unknown[]).includes(value);
+
+/** A closed template with only its closed params, or `undefined` for one that is not closed. */
+function closedText(text: AttentionText): AttentionText | undefined {
+  if (!isTemplate(text?.template)) return undefined;
   const params: Record<string, string | number> = {};
   for (const [name, value] of Object.entries(text.params ?? {})) {
+    if (!PARAM_NAME_RE.test(name)) continue;
     if (typeof value === "number" && Number.isFinite(value)) params[name] = value;
     else if (typeof value === "string" && PARAM_TEXT_RE.test(value)) params[name] = value;
   }
@@ -137,6 +152,137 @@ function closedEvidence(list: readonly AttentionEvidence[]): AttentionEvidence[]
 
 const EVIDENCE_REV_RE = /^[0-9a-f]{16}$/;
 
+/** A produced item, and what this package derived for it before it is served. */
+type Serving = {
+  readonly key: string;
+  readonly item: ProducedItem["item"];
+  readonly ctx: ItemContext;
+  readonly kind: AttentionKind;
+  readonly ref: string;
+  readonly band: AttentionBand;
+  readonly requiredClass: DecisionClass;
+  readonly choices: readonly AttentionChoice[];
+};
+
+/**
+ * What a reader without the content gets of each field: the rule that builds its closed
+ * value, or `dropped`. A value that is not one of its field's closed values is left out (or
+ * reads as the field's neutral one, where an item must have it). Every field of an item is
+ * named here, so one added to the contract does not compile until it has a rule.
+ */
+const CLOSED_FIELDS: {
+  readonly [K in keyof AttentionItem]-?:
+    | ((at: Serving) => AttentionItem[K] | undefined)
+    | "dropped";
+} = {
+  ref: (at) => at.ref,
+  kind: (at) => at.kind,
+  band: (at) => at.band,
+  harness: (at) => at.ctx.harness,
+  // A producer's item is about one harness.
+  harnesses: "dropped",
+  source: ({ item, key }) => ({
+    kind: "producer",
+    id:
+      typeof item.source.id === "string" && KEY_SHAPE_RE.test(item.source.id)
+        ? item.source.id
+        : key,
+  }),
+  title: ({ item }) => closedText(item.title),
+  whyNow: ({ item }) => closedText(item.whyNow),
+  affected: ({ item }) => ({
+    runs: (item.affected?.runs ?? []).filter(
+      (r) => typeof r === "string" && CANONICAL_RUN_ID_RE.test(r),
+    ),
+    count: finite(item.affected?.count) ?? 0,
+  }),
+  evidence: ({ item }) => closedEvidence(item.evidence ?? []),
+  choices: (at) => at.choices,
+  recommendation({ item, choices }) {
+    const choiceId = item.recommendation?.choiceId;
+    const reason =
+      item.recommendation === undefined ? undefined : closedText(item.recommendation.reason);
+    return choiceId !== undefined && reason !== undefined && choices.some((c) => c.id === choiceId)
+      ? { choiceId, reason }
+      : undefined;
+  },
+  deadline({ item }) {
+    const at = timeOf(item.deadline?.at);
+    const source = item.deadline?.source;
+    return at !== undefined && (source === "agreement" || source === "ttl")
+      ? { at, source }
+      : undefined;
+  },
+  ifUnanswered({ item }) {
+    const template = item.ifUnanswered?.template;
+    return isTemplate(template) && template.startsWith("if-unanswered.") ? { template } : undefined;
+  },
+  requiredClass: (at) => at.requiredClass,
+  state: ({ item }) =>
+    (ATTENTION_STATES as readonly unknown[]).includes(item.state) ? item.state : "open",
+  resolution: "dropped",
+  cause({ item }) {
+    const { id, kind, label } = item.cause ?? {};
+    return (CAUSE_KINDS as readonly unknown[]).includes(kind) &&
+      typeof id === "string" &&
+      KEY_SHAPE_RE.test(id) &&
+      typeof label === "string" &&
+      PARAM_TEXT_RE.test(label)
+      ? { id, kind: kind as (typeof CAUSE_KINDS)[number], label }
+      : undefined;
+  },
+  binding({ item }) {
+    const digestPrefix = item.binding?.digestPrefix;
+    return typeof digestPrefix === "string" && /^[0-9a-f]+$/.test(digestPrefix)
+      ? { digestPrefix }
+      : undefined;
+  },
+  evidenceRev: ({ item }) => item.evidenceRev,
+  since: ({ item }) => timeOf(item.since),
+  asks({ item }) {
+    const count = finite(item.asks?.count);
+    const refusedAt = timeOf(item.asks?.refusedAt);
+    return count === undefined
+      ? undefined
+      : { count, ...(refusedAt !== undefined ? { refusedAt } : {}) };
+  },
+  previous: ({ item }) =>
+    isRef(item.previous) && item.previous?.startsWith("home/attention/") === true
+      ? item.previous
+      : undefined,
+  body: "dropped",
+  bodyWithheld: ({ item }) =>
+    item.body !== undefined || item.bodyWithheld === true ? true : undefined,
+  // Home withholds the item by this mark, so it is never lost on the way.
+  sensitivity: ({ item }) => (item.sensitivity === "people" ? "people" : undefined),
+  assignee: ({ item }) => (isId("prn", item.assignee) ? item.assignee : undefined),
+  deferral: "dropped",
+  snoozedUntil: "dropped",
+  previously: "dropped",
+  anomalies: "dropped",
+  freshness: ({ item, ctx }) => ({
+    asOf: timeOf(item.freshness?.asOf) ?? ctx.freshness.asOf,
+    mode:
+      item.freshness?.mode === "projection" || item.freshness?.mode === "direct-fold"
+        ? item.freshness.mode
+        : ctx.freshness.mode,
+    ...(item.freshness?.stale === true ? { stale: true } : {}),
+  }),
+};
+
+const finite = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) ? value : undefined;
+
+/** An item for a reader without the content, built from closed values and nothing else. */
+function closedItem(at: Serving): AttentionItem {
+  const out: Record<string, unknown> = {};
+  for (const [field, rule] of Object.entries(CLOSED_FIELDS)) {
+    const value = rule === "dropped" ? undefined : rule(at);
+    if (value !== undefined) out[field] = value;
+  }
+  return out as AttentionItem;
+}
+
 /** One produced item as it may be served, or `undefined` when its registration may not add it. */
 function producedItem(
   producer: AttentionProducer,
@@ -153,64 +299,38 @@ function producedItem(
     typeof key !== "string" ||
     !KEY_SHAPE_RE.test(key) ||
     !producer.templates.includes(item.title.template) ||
-    !(TITLE_TEMPLATES as readonly string[]).includes(item.title.template) ||
-    !(TITLE_TEMPLATES as readonly string[]).includes(item.whyNow.template) ||
+    !isTemplate(item.title.template) ||
+    !isTemplate(item.whyNow.template) ||
     !EVIDENCE_REV_RE.test(item.evidenceRev) ||
     timeOf(item.since) === undefined
   ) {
     return undefined;
   }
-  const { body, bodyWithheld, ...rest } = item;
-  const withheld = !ctx.content && (body !== undefined || bodyWithheld === true);
   // A class that is not one reads as the highest, so nobody decides it by a typo.
   const requiredClass: DecisionClass = isClass(item.requiredClass) ? item.requiredClass : "owner";
   // Without the content, only the choices its kind may offer, by id.
   const choices = ctx.content
     ? item.choices
     : item.choices.filter((c) => attentionChoiceDoes(producer.kind, c.id) !== undefined);
-  const served = {
-    ...rest,
-    requiredClass,
+  const at: Serving = {
+    key,
+    item,
+    ctx,
+    kind: producer.kind,
     ref: attRefOf(ctx.harness, producer.kind, key),
     band,
-    // A producer's item is settled by the producer's own writer, never by another source's.
-    source: { kind: "producer" as const, id: item.source.id },
+    requiredClass,
     choices: choices.map((c) => servedChoice(c, requiredClass)),
-    ...(ctx.content && body !== undefined ? { body } : {}),
-    ...(withheld || (ctx.content && bodyWithheld === true) ? { bodyWithheld: true as const } : {}),
   };
-  if (ctx.content) return served;
-  // A reader without the content gets the item rebuilt from closed values only.
+  if (!ctx.content) return closedItem(at);
   return {
-    ...served,
-    title: closedText(item.title),
-    whyNow: closedText(item.whyNow),
-    source: {
-      kind: "producer",
-      id:
-        typeof item.source.id === "string" && KEY_SHAPE_RE.test(item.source.id)
-          ? item.source.id
-          : key,
-    },
-    evidence: closedEvidence(item.evidence ?? []),
-    affected: {
-      runs: (item.affected?.runs ?? []).filter(
-        (r) => typeof r === "string" && CANONICAL_RUN_ID_RE.test(r),
-      ),
-      count:
-        typeof item.affected?.count === "number" && Number.isFinite(item.affected.count)
-          ? item.affected.count
-          : 0,
-    },
-    ...(item.recommendation !== undefined &&
-    choices.some((c) => c.id === item.recommendation?.choiceId)
-      ? {
-          recommendation: {
-            choiceId: item.recommendation.choiceId,
-            reason: closedText(item.recommendation.reason),
-          },
-        }
-      : {}),
+    ...item,
+    requiredClass,
+    ref: at.ref,
+    band,
+    // A producer's item is settled by the producer's own writer, never by another source's.
+    source: { kind: "producer", id: item.source.id },
+    choices: at.choices,
   };
 }
 
