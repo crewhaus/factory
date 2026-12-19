@@ -1776,7 +1776,11 @@ import {
   runWatchmeAllReport,
   runWatchmeReport,
 } from "./watchme-report";
-import { WatchmeSynthesizeError, runWatchmeSynthesize } from "./watchme-synthesize";
+import {
+  WatchmeSynthesizeError,
+  digestInterview,
+  runWatchmeSynthesize,
+} from "./watchme-synthesize";
 // 0.3.0 memory release (design §3.1/§3.2, PR 9) — `crewhaus wiki
 // list|show|search|stats` helpers over @crewhaus/wiki-store.
 import {
@@ -23133,6 +23137,7 @@ const WATCHME_USAGE =
   "       crewhaus watchme intents [--all] [--json] [--root <dir>]\n" +
   "       crewhaus watchme synthesize [--spec <path>] [--out <file>] [--name <safeName>]\n" +
   "                [--interactive] [--propose] [--force]\n" +
+  "                (--interactive: a model interviews you, starting from what was observed)\n" +
   "       crewhaus watchme publish [--dry-run]\n" +
   '  Observe this harness\'s agent interactions ("watch me") and learn from them:\n' +
   "  start flips on live capture (+ an immediate deterministic backfill digest),\n" +
@@ -23141,6 +23146,21 @@ const WATCHME_USAGE =
   "  a validated mimic spec (a NEW file — existing specs are never touched), and\n" +
   "  publish shares redacted findings via the wiki/Thredz for co-learning.\n" +
   "  All conclusions are advisory — nothing is ever auto-applied.\n";
+
+/** The interview, with a run the provider stopped reported the way `init` reports one. */
+async function watchmeInterview(
+  opts: Parameters<typeof runConversationalInterview>[0],
+): Promise<{ readonly yaml: string }> {
+  try {
+    mkdirSync(opts.targetDir, { recursive: true, mode: 0o700 });
+    return await runConversationalInterview(opts);
+  } catch (err) {
+    if (!(err instanceof RunFailedError)) throw err;
+    const rendered = renderCliFailure(err);
+    process.stderr.write(`${rendered.text}\n`);
+    process.exit(rendered.exitCode);
+  }
+}
 
 /** Global watchme root: `--root` > `CREWHAUS_WATCHME_ROOT` > `~/.crewhaus/watchme`
  *  (the `~/.crewhaus/pricing` precedent). */
@@ -23897,11 +23917,18 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
       return;
     }
     case "synthesize": {
-      if (args.flags["interactive"] === true) {
-        // Reserved flag (watch-me §11 negative space): the digest-seeded
-        // interview needs an init-conversation seeding seam that has not
-        // landed; the flag dies loudly instead of silently not existing.
-        die("watchme synthesize --interactive is not yet implemented; see design/watch-me.md §7");
+      const interactive = args.flags["interactive"] === true;
+      if (interactive) {
+        const terminal = conversationalPathAllowed({
+          stdinIsTTY: process.stdin.isTTY === true,
+          assumeYes: false,
+        });
+        if (!terminal.allowed) die(`watchme synthesize --interactive: ${terminal.reason}`);
+        if ((await tryBuildInterviewer(DEFAULT_NEW_HARNESS_MODEL)) === undefined) {
+          die(
+            "watchme synthesize --interactive needs model credentials; without the flag it drafts the spec with no model",
+          );
+        }
       }
       const { ir, spec } = loadWatchmeIr(args);
       const store = openWatchmeStore(crewhausDir, { specName: ir.name });
@@ -23956,6 +23983,14 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
             mkdirp: (dir) => mkdirSync(dir, { recursive: true, mode: 0o700 }),
             write: (path, text) => writeFileSync(path, text, { mode: 0o600 }),
           },
+          ...(interactive
+            ? {
+                interview: digestInterview(watchmeInterview, {
+                  stateDir: join(crewhausDir, "watchme", "interviews"),
+                  model: DEFAULT_NEW_HARNESS_MODEL,
+                }),
+              }
+            : {}),
           ...(outFlag !== undefined ? { outFile: outPath } : {}),
           ...(args.flags["force"] === true ? { force: true } : {}),
           ...(args.flags["propose"] === true
