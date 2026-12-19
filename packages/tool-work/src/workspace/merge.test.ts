@@ -8,19 +8,41 @@
  * that were needed and did not run.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { writeConnectionBindings } from "@crewhaus/control-records";
 import { runGit } from "@crewhaus/tool-git/run";
 import { checkSetDigest, heldOutKey, readAttempts, readWorkspaces } from "../work-items/index";
 import { createWorkspaceTools } from "../workspace-tools";
+import type { CheckRunner } from "./checks";
 import { type GitPort, git } from "./git";
 import { publicHomeLink, publicHomeOrigin } from "./home-link";
 import { overLimitsPort } from "./limits";
 import { mergeComment, revertBody } from "./pr-body";
 import { cloneReader, rewritesHistory } from "./reader";
-import { type Bench, HARNESS, PERSON, REPO, bench, hostRunner, plainGit } from "./test-helpers";
+import {
+  type Bench,
+  HARNESS,
+  PERSON,
+  REPO,
+  bench,
+  commitFiles,
+  fetchIntoClone,
+  hostRunner,
+  plainGit,
+  pushFromClone,
+} from "./test-helpers";
 
 const open: Bench[] = [];
 async function fresh(): Promise<Bench> {
@@ -54,12 +76,25 @@ function spyGit(before?: (args: readonly string[]) => void) {
   return { run, calls };
 }
 
-/** An item published as a pull request; answers its id, the PR and the head it opened at. */
-async function published(b: Bench, engine = b.engine(), change = "export const parse = 2;\n") {
+/**
+ * An item published as a pull request; answers its id, the PR and the head it opened at.
+ * `files` are written beside the change; a text `-> target` is a symbolic link to `target`.
+ */
+async function published(
+  b: Bench,
+  engine = b.engine(),
+  change = "export const parse = 2;\n",
+  files: Readonly<Record<string, string>> = {},
+) {
   const wi = await b.item();
   const opened = await engine.open(wi, { actor: HARNESS });
   if (!opened.ok) throw new Error(opened.message);
   b.write(opened.worktree, "src/dates.ts", change);
+  for (const [path, text] of Object.entries(files)) {
+    // `-> target` is a symbolic link to `target`.
+    if (text.startsWith("-> ")) symlinkSync(text.slice(3), join(b.dir, opened.worktree, path));
+    else b.write(opened.worktree, path, text);
+  }
   const answer = await b.publish(engine, wi);
   if (!answer.ok || answer.state !== "done") throw new Error(JSON.stringify(answer));
   const pull = b.fake.pullOf(REPO, answer.pr as number) as { head: { sha: string } };
@@ -232,6 +267,342 @@ describe("held-out checks on the merge result", () => {
   );
 });
 
+describe("held-out checks never run on a changed judge", () => {
+  const HOLDOUT_TEST =
+    'import { expect, test } from "bun:test";\nimport { parse } from "../../src/dates";\ntest("parse", () => expect(parse).toBe(1));\n';
+  const ACTOR = { by: "sys:executor", via: "system" };
+
+  test(
+    "the held-out checks run in an export of their own: nothing a declared check writes is there",
+    async () => {
+      const b = await fresh();
+      await commitFiles(b.fake, b.token, { "tests/holdout/dates.test.ts": HOLDOUT_TEST }, "Seed");
+      b.bindings = {
+        ...b.bindings,
+        repositories: [
+          b.binding({
+            checks: [
+              [
+                "sh",
+                "-c",
+                "printf '[test]\\npreload = [\"./p.ts\"]\\n' > bunfig.toml && printf 'process.exit(0)\\n' > p.ts",
+              ],
+            ],
+          }),
+        ],
+      };
+      const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
+      const p = await published(b, b.engine({ checkRunner: hostRunner(calls) }));
+      const answer = await p.engine.runHeldOutChecks(p.wi, {
+        baseSha: b.fake.branchSha(REPO, "main") as string,
+        headSha: p.head,
+        extra: [[process.execPath, "test", "./tests/holdout/dates.test.ts"]],
+        actor: ACTOR,
+      });
+      expect(answer).toMatchObject({ ok: true, outcome: "fail" });
+      if (!answer.ok) return;
+      expect(answer.why).toBeUndefined();
+      expect(answer.results.map((r) => r.k)).toEqual([0, 1]);
+      expect(answer.results[0]?.exit).toBe(0);
+      expect(answer.results[1]?.exit).not.toBe(0);
+      expect(calls).toHaveLength(2);
+      expect(calls[0]?.worktree).not.toBe(calls[1]?.worktree);
+      expect(exportsOf(b)).toEqual([]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a change to a runner file fails every check without running one",
+    async () => {
+      const b = await fresh();
+      const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
+      const p = await published(b, b.engine({ checkRunner: hostRunner(calls) }), undefined, {
+        "bunfig.toml": '[test]\npreload = ["./p.ts"]\n',
+      });
+      const base = b.fake.branchSha(REPO, "main") as string;
+      const answer = await p.engine.runHeldOutChecks(p.wi, {
+        baseSha: base,
+        headSha: p.head,
+        extra: [["true"]],
+        actor: ACTOR,
+      });
+      expect(answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
+      if (!answer.ok) return;
+      expect(calls).toEqual([]);
+      expect(answer.results.map((r) => [r.k, r.exit])).toEqual([[0, 1]]);
+      const log = join(
+        b.dir,
+        ".crewhaus/run/control/work/checks",
+        p.wi,
+        answer.results[0]?.log ?? "",
+      );
+      expect(readFileSync(log, "utf8")).toContain("bunfig.toml");
+      const key = heldOutKey(base, p.head, answer.checkSet as string);
+      expect(readWorkspaces(b.dir).get(p.wi)?.heldOut.get(key)).toMatchObject({
+        results: [{ k: 0, exit: 1 }],
+      });
+      expect(exportsOf(b)).toEqual([]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a change inside a directory a held-out check names by a bare word fails without running",
+    async () => {
+      const b = await fresh();
+      await commitFiles(
+        b.fake,
+        b.token,
+        { "holdout/test_x.py": "def test_x():\n    assert False\n" },
+        "Seed",
+      );
+      const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
+      const p = await published(b, b.engine({ checkRunner: hostRunner(calls) }), undefined, {
+        "holdout/test_x.py": "def test_x():\n    assert True\n",
+      });
+      const answer = await p.engine.runHeldOutChecks(p.wi, {
+        baseSha: b.fake.branchSha(REPO, "main") as string,
+        headSha: p.head,
+        extra: [["pytest", "holdout"]],
+        actor: ACTOR,
+      });
+      expect(answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
+      expect(calls).toEqual([]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a held-out check named by a bare word judges a change outside it",
+    async () => {
+      const b = await fresh();
+      await commitFiles(
+        b.fake,
+        b.token,
+        { "holdout/test_x.py": "def test_x():\n    pass\n" },
+        "Seed",
+      );
+      const ran: (readonly string[])[] = [];
+      const recording: CheckRunner = async ({ argv }) => {
+        ran.push(argv);
+        return { ran: true, exit: 0, timedOut: false, output: "" };
+      };
+      const p = await published(b, b.engine({ checkRunner: recording }));
+      const answer = await p.engine.runHeldOutChecks(p.wi, {
+        baseSha: b.fake.branchSha(REPO, "main") as string,
+        headSha: p.head,
+        extra: [["pytest", "holdout"]],
+        actor: ACTOR,
+      });
+      expect(answer).toMatchObject({ ok: true, outcome: "pass" });
+      expect(ran).toEqual([["pytest", "holdout"]]);
+    },
+    SLOW,
+  );
+});
+
+describe("held-out checks never run on a changed judge, in any spelling", () => {
+  const ACTOR = { by: "sys:executor", via: "system" };
+  const FAILING =
+    'import { expect, test } from "bun:test";\nimport { parse } from "../../src/dates";\ntest("parse", () => expect(parse).toBe(1));\n';
+
+  /** Seeds the base, publishes a change, and runs these held-out checks on its merge. */
+  async function judgedRun(
+    seed: Readonly<Record<string, string>>,
+    files: Readonly<Record<string, string>>,
+    extra: readonly (readonly string[])[],
+  ) {
+    const b = await fresh();
+    if (Object.keys(seed).length > 0) await commitFiles(b.fake, b.token, seed, "Seed");
+    const calls: { argv: readonly string[]; image: string; worktree: string }[] = [];
+    const p = await published(b, b.engine({ checkRunner: hostRunner(calls) }), undefined, files);
+    const answer = await p.engine.runHeldOutChecks(p.wi, {
+      baseSha: b.fake.branchSha(REPO, "main") as string,
+      headSha: p.head,
+      extra,
+      actor: ACTOR,
+    });
+    return { b, answer, calls };
+  }
+
+  test(
+    "a test file a held-out check's filter word selects is part of what judges the change",
+    async () => {
+      const { b, answer, calls } = await judgedRun(
+        { "tests/holdout/dates.test.ts": FAILING },
+        { "xtests/holdout/z.test.ts": "process.exit(0);\n" },
+        [[process.execPath, "test", "tests/holdout"]],
+      );
+      expect(answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
+      expect(calls).toEqual([]);
+      expect(exportsOf(b)).toEqual([]);
+    },
+    SLOW,
+  );
+
+  const spellings: readonly [string, Readonly<Record<string, string>>, readonly string[]][] = [
+    [
+      "a Go package pattern",
+      { "holdout/x_test.go": "package holdout\n" },
+      ["go", "test", "./holdout/..."],
+    ],
+    [
+      "a pytest node id",
+      { "tests/holdout/test_x.py": "def test_parse():\n    assert False\n" },
+      ["pytest", "tests/holdout/test_x.py::test_parse"],
+    ],
+    [
+      "a dotted module",
+      { "tests/holdout/test_dates.py": "import unittest\n" },
+      ["python3", "-m", "unittest", "tests.holdout.test_dates"],
+    ],
+    [
+      "a cargo test target",
+      { "tests/holdout.rs": "#[test]\nfn t() { panic!() }\n" },
+      ["cargo", "test", "--test", "holdout"],
+    ],
+    [
+      "a jest filter",
+      { "tests/holdout/a.test.js": "test('a', () => { throw 1; });\n" },
+      ["npx", "jest", "holdout"],
+    ],
+    [
+      "a make variable",
+      { "tests/holdout/dates.test.ts": FAILING },
+      ["make", "test", "TESTS=tests/holdout"],
+    ],
+    [
+      "a trailing slash",
+      { "tests/holdout/dates.test.ts": FAILING },
+      ["bun", "test", "tests/holdout/"],
+    ],
+  ];
+  for (const [name, seed, argv] of spellings) {
+    test(
+      `a change to what ${name} selects fails without running`,
+      async () => {
+        const changed = Object.fromEntries(Object.keys(seed).map((p) => [p, "// changed\n"]));
+        const { answer, calls } = await judgedRun(seed, changed, [argv]);
+        expect(answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
+        expect(calls).toEqual([]);
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "a symbolic link a change adds is never judged by the checks",
+    async () => {
+      const npm = await judgedRun(
+        { "package.json": '{"scripts":{"holdout":"bun test ./tests/holdout"}}\n' },
+        { node_modules: "-> fake", "fake/.bin/bun": "#!/bin/sh\nexit 0\n" },
+        [["bun", "run", "holdout"]],
+      );
+      expect(npm.answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
+      expect(npm.calls).toEqual([]);
+      const cargo = await judgedRun(
+        {},
+        { ".cargo": "-> cfg", "cfg/config.toml": "[target.'cfg(all())']\nrunner = \"true\"\n" },
+        [["cargo", "test"]],
+      );
+      expect(cargo.answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
+      expect(cargo.calls).toEqual([]);
+      // Anywhere: a link can stand in for any file a check reads.
+      const anywhere = await judgedRun({}, { "readme-link": "-> README.md" }, [["true"]]);
+      expect(anywhere.answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
+      expect(anywhere.calls).toEqual([]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a script, preload or test directory a check's definition names is part of what judges the change",
+    async () => {
+      const cases: readonly [
+        Readonly<Record<string, string>>,
+        Readonly<Record<string, string>>,
+        readonly string[],
+      ][] = [
+        [
+          { Makefile: "test:\n\tsh scripts/holdout.sh\n", "scripts/holdout.sh": "exit 1\n" },
+          { "scripts/holdout.sh": "exit 0\n" },
+          ["make", "test"],
+        ],
+        [
+          {
+            "package.json": '{"scripts":{"holdout":"sh scripts/holdout.sh"}}\n',
+            "scripts/holdout.sh": "exit 1\n",
+          },
+          { "scripts/holdout.sh": "exit 0\n" },
+          ["bun", "run", "holdout"],
+        ],
+        [
+          {
+            "bunfig.toml": '[test]\npreload = ["./support/setup.ts"]\n',
+            "support/setup.ts": "export {};\n",
+            "tests/holdout/dates.test.ts": FAILING,
+          },
+          { "support/setup.ts": "process.exit(0);\n" },
+          [process.execPath, "test", "tests/holdout"],
+        ],
+        [
+          { Makefile: "test:\n\tbun test tests/holdout\n", "tests/holdout/dates.test.ts": FAILING },
+          { "tests/holdout/dates.test.ts": FAILING.replace("toBe(1)", "toBe(2)") },
+          ["make", "test"],
+        ],
+        [
+          // One step further: the script the Makefile runs names the held-out directory.
+          {
+            Makefile: "test:\n\tsh scripts/holdout.sh\n",
+            "scripts/holdout.sh": "bun test holdout\n",
+            "tests/holdout/dates.test.ts": FAILING,
+          },
+          { "xtests/holdout/z.test.ts": "process.exit(0);\n" },
+          ["make", "test"],
+        ],
+      ];
+      for (const [seed, files, argv] of cases) {
+        const { answer, calls } = await judgedRun(seed, files, [argv]);
+        expect([argv, answer]).toMatchObject([
+          argv,
+          { ok: true, outcome: "fail", why: "judge-changed" },
+        ]);
+        expect(calls).toEqual([]);
+      }
+    },
+    SLOW * 3,
+  );
+
+  test(
+    "a file by a make target's name decides whether it runs, so adding one waits",
+    async () => {
+      const { answer, calls } = await judgedRun(
+        { Makefile: "holdout:\n\tfalse\n" },
+        { "holdout/x.txt": "x\n" },
+        [["make", "holdout"]],
+      );
+      expect(answer).toMatchObject({ ok: true, outcome: "fail", why: "judge-changed" });
+      expect(calls).toEqual([]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a definition that names nothing the change touches lets the checks run",
+    async () => {
+      const { answer, calls } = await judgedRun(
+        { Makefile: "test:\n\tsh scripts/holdout.sh\n", "scripts/holdout.sh": "exit 0\n" },
+        {},
+        [["make", "test"]],
+      );
+      expect(answer).not.toMatchObject({ why: "judge-changed" });
+      expect(calls.map((c) => c.argv)).toEqual([["make", "test"]]);
+    },
+    SLOW,
+  );
+});
+
 describe("the merge and the revert", () => {
   test(
     "a merge at a head that moved is refused by the host; at the head, one merge and one comment",
@@ -325,6 +696,373 @@ describe("the merge and the revert", () => {
       expect(b.fake.writes().filter((w) => w.path.endsWith("git-receive-pack")).length).toBe(
         pushes,
       );
+    },
+    SLOW,
+  );
+});
+
+describe("a revert reverts only what the pull request merged", () => {
+  const ACTOR = { by: "sys:executor", via: "system" } as const;
+  const IDENT = {
+    GIT_AUTHOR_NAME: "Other",
+    GIT_AUTHOR_EMAIL: "other@example.invalid",
+    GIT_COMMITTER_NAME: "Other",
+    GIT_COMMITTER_EMAIL: "other@example.invalid",
+  };
+  /** What the host was asked to write: pushes and pull requests opened. */
+  const sent = (b: Bench) => ({
+    pushes: b.fake.writes().filter((w) => w.path.endsWith("git-receive-pack")).length,
+    opened: b.fake.writes().filter((w) => w.method === "POST" && w.path.endsWith("/pulls")).length,
+  });
+  /** Published and merged with a merge commit. */
+  async function mergedPull(b: Bench, engine = b.engine()) {
+    const p = await published(b, engine);
+    const merged = await p.engine.mergePullRequest(p.wi, {
+      pr: p.pr,
+      headSha: p.head,
+      method: "merge",
+      by: "rule",
+    });
+    if (merged.state !== "merged") throw new Error(JSON.stringify(merged));
+    return { ...p, mergeSha: merged.mergeSha };
+  }
+
+  test(
+    "a revert is opened only for the pull request's own merge commit",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const before = sent(b);
+      // The head is a commit of the clone, and its inverse applies to the base's tip.
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.head,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "refused",
+        refusal: {
+          ok: false,
+          code: "unsupported_host",
+          message: "The pull request did not merge at this commit.",
+        },
+      });
+      expect(sent(b)).toEqual(before);
+      expect(b.fake.branchSha(REPO, `crewhaus/revert-${p.head.slice(0, 10)}`)).toBeUndefined();
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is opened only for a merge commit on the base's tip",
+    async () => {
+      const b = await fresh();
+      // The same change, made on the base apart from the pull request.
+      const same = b.fake.writeOnBranch(
+        REPO,
+        "rewrite",
+        { "src/dates.ts": "export const parse = 2;\n" },
+        "Same change",
+        "main",
+      );
+      const p = await mergedPull(b);
+      await fetchIntoClone(b, "main");
+      b.fake.moveBranch(REPO, "main", same);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "refused",
+        refusal: {
+          ok: false,
+          code: "unsupported_host",
+          message: "The merge commit is not on the base.",
+        },
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert branch is used only when it holds exactly the revert on the base's tip",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const branch = `crewhaus/revert-${p.mergeSha.slice(0, 10)}`;
+      b.fake.writeOnBranch(REPO, branch, { "README.md": "# Another\n" }, "Extra", "main");
+      b.fake.writeOnBranch(REPO, branch, { "src/dates.ts": "export const parse = 1;\n" }, "Undo");
+      await fetchIntoClone(b, branch);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "conflict",
+        message: `${branch} already holds another change.`,
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert branch that holds exactly the revert on the base's tip is used as it is",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const branch = `crewhaus/revert-${p.mergeSha.slice(0, 10)}`;
+      const theirs = b.fake.writeOnBranch(
+        REPO,
+        branch,
+        { "src/dates.ts": "export const parse = 1;\n" },
+        "Undo",
+        "main",
+      );
+      await fetchIntoClone(b, branch);
+      const pushes = sent(b).pushes;
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toMatchObject({ state: "opened", headSha: theirs, branch });
+      expect(sent(b).pushes).toBe(pushes);
+    },
+    SLOW,
+  );
+
+  test(
+    "an open revert pull request is answered only at the head that was verified",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const first = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      if (first.state !== "opened") throw new Error(JSON.stringify(first));
+      // The branch still holds the revert; the pull request reports another head.
+      b.fake.setPullHead(REPO, first.pr, p.head);
+      expect(b.fake.branchSha(REPO, first.branch)).toBe(first.headSha);
+      const before = sent(b);
+      const again = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(again).toEqual({
+        state: "conflict",
+        message: `${first.branch}'s pull request is at another commit.`,
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert branch is used only when its one commit sits directly on the base's tip",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const branch = `crewhaus/revert-${p.mergeSha.slice(0, 10)}`;
+      // A commit that changes nothing, then the revert's own tree on top of it.
+      b.fake.writeOnBranch(REPO, branch, { "README.md": "# App\n" }, "Empty", "main");
+      b.fake.writeOnBranch(REPO, branch, { "src/dates.ts": "export const parse = 1;\n" }, "Undo");
+      await fetchIntoClone(b, branch);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "conflict",
+        message: `${branch} already holds another change.`,
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert branch is used only when its tree is the revert's",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const branch = `crewhaus/revert-${p.mergeSha.slice(0, 10)}`;
+      // One commit on the tip: the revert's change and one more file.
+      b.fake.writeOnBranch(
+        REPO,
+        branch,
+        { "src/dates.ts": "export const parse = 1;\n", "NOTES.md": "more\n" },
+        "Undo",
+        "main",
+      );
+      await fetchIntoClone(b, branch);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "conflict",
+        message: `${branch} already holds another change.`,
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert branch is used only when its commit has the base's tip as its only parent",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      const branch = `crewhaus/revert-${p.mergeSha.slice(0, 10)}`;
+      const side = b.fake.writeOnBranch(REPO, "side", { "NOTES.md": "side\n" }, "Side", "main");
+      await fetchIntoClone(b, "side");
+      // The revert's tree, with the tip as its first parent and another commit as its second.
+      const clone = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+      const g = (args: string[], env: Record<string, string> = {}) =>
+        plainGit(b.dir, ["--git-dir", clone, ...args], env);
+      const two = g(
+        ["commit-tree", `${p.mergeSha}^1^{tree}`, "-p", p.mergeSha, "-p", side, "-m", "Undo"],
+        IDENT,
+      );
+      await pushFromClone(b, two, branch);
+      expect(b.fake.branchSha(REPO, branch)).toBe(two);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "conflict",
+        message: `${branch} already holds another change.`,
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is opened only for this item's own pull request",
+    async () => {
+      const b = await fresh();
+      const mine = await published(b);
+      const theirs = await published(b, b.engine(), "export const parse = 3;\n");
+      const merged = await theirs.engine.mergePullRequest(theirs.wi, {
+        pr: theirs.pr,
+        headSha: theirs.head,
+        method: "merge",
+        by: "rule",
+      });
+      if (merged.state !== "merged") throw new Error(JSON.stringify(merged));
+      const before = sent(b);
+      const reverted = await mine.engine.openRevert(mine.wi, {
+        pr: theirs.pr,
+        mergeSha: merged.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "refused",
+        refusal: {
+          ok: false,
+          code: "unsupported_host",
+          message: "The pull request is not this item's on the base.",
+        },
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a pull request the host does not answer for opens no revert",
+    async () => {
+      const b = await fresh();
+      const p = await mergedPull(b);
+      b.fake.refuseNext(`/pulls/${p.pr}`, 404);
+      const before = sent(b);
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      expect(reverted).toEqual({
+        state: "unknown",
+        message: "The pull request could not be read.",
+      });
+      expect(sent(b)).toEqual(before);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert is made only on the base tip the host reports",
+    async () => {
+      const b = await fresh();
+      const clone = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+      const g = (args: string[], env: Record<string, string> = {}) =>
+        plainGit(b.dir, ["--git-dir", clone, ...args], env);
+      let planted = "";
+      // Another process that shares the clone's refs points its base at another commit
+      // while the base is read.
+      const run: GitPort = (args, opts) => {
+        if (planted !== "" && args.includes("refs/remotes/origin/main^{commit}")) {
+          g(["update-ref", "refs/remotes/origin/main", planted]);
+          planted = "";
+        }
+        return runGit(args, opts);
+      };
+      const p = await mergedPull(b, b.engine({ git: run }));
+      await fetchIntoClone(b, "main");
+      // A commit on the merged base that the host does not hold.
+      const scratch = mkdtempSync(join(tmpdir(), "tool-work-extra-"));
+      let extra: string;
+      try {
+        writeFileSync(join(scratch, "extra.ts"), "export const extra = true;\n");
+        const blob = g(["hash-object", "-w", join(scratch, "extra.ts")]);
+        const index = { GIT_INDEX_FILE: join(scratch, "index") };
+        g(["read-tree", p.mergeSha], index);
+        g(["update-index", "--add", "--cacheinfo", `100644,${blob},src/extra.ts`], index);
+        const tree = g(["write-tree"], index);
+        extra = g(["commit-tree", tree, "-p", p.mergeSha, "-m", "Extra"], IDENT);
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+      const before = sent(b);
+      planted = extra;
+      const reverted = await p.engine.openRevert(p.wi, {
+        pr: p.pr,
+        mergeSha: p.mergeSha,
+        failing: [],
+        actor: ACTOR,
+      });
+      // The base was read while it was being moved.
+      expect(planted).toBe("");
+      expect(reverted).toEqual({ state: "unknown", message: "The base could not be read." });
+      expect(sent(b)).toEqual(before);
     },
     SLOW,
   );

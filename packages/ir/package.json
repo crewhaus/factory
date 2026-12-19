@@ -7,6 +7,7 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./delegation": "./src/delegation.ts",
     "./policy": "./src/policy.ts",
     "./redact": "./src/redact.ts",
     "./slots": "./src/slots.ts",

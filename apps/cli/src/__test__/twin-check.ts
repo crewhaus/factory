@@ -294,6 +294,16 @@ const delegationsNeeds = (
   ],
 });
 
+/** A work verb that names one item and the revision it was read at. */
+const workNeedsExpect = (): Requirement => ({
+  positionals: { min: 1, max: 1 },
+  flags: ["expect"],
+  pins: [
+    { file: "work-cmd.ts", text: "itemIdOf(verb, args)" },
+    { file: "work-cmd.ts", text: 'requireValue(verb, args, "expect")' },
+  ],
+});
+
 /**
  * The commands that parse but refuse to start without more, keyed by
  * `verb` or `verb sub`. A command shown in Home that misses one of these
@@ -579,6 +589,19 @@ export const REQUIRED: Readonly<Record<string, Requirement>> = {
     positionals: { max: 1 },
     flags: ["harness"],
     pins: [{ file: "delegations-cmd.ts", text: 'requireValue(sub, args, "harness")' }],
+  },
+  "work edit": workNeedsExpect(),
+  "work accept": workNeedsExpect(),
+  "work reopen": workNeedsExpect(),
+  "daemon wake": {
+    positionals: { max: 1 },
+    flags: ["lane"],
+    pins: [
+      {
+        file: "daemon-cmd.ts",
+        text: '"daemon wake: --lane must be heartbeat, schedule or schedule:<name>"',
+      },
+    ],
   },
   "work decline": {
     positionals: { min: 1, max: 1 },

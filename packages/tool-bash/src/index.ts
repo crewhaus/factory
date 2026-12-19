@@ -194,12 +194,19 @@ const bashSchema = z.object({
 /**
  * The environment a command `Bash` runs gets: this process's environment as it is
  * now, with `CREWHAUS_AGENT_TOOL` set to `Bash`, so a program can tell it was started
- * by an agent's tool (`crewhaus approvals` refuses to decide under it). It is a
- * marker, not a boundary. Passed explicitly, because a spawn given no `env` gets
- * the environment the process started with.
+ * by an agent's tool (`crewhaus approvals` refuses to decide under it), and without
+ * `CREWHAUS_SERVER`, so a `crewhaus` command an agent runs acts on this computer, never
+ * on a remote Home a person named for their own shell. It is a marker, not a boundary.
+ * Passed explicitly, because a spawn given no `env` gets the environment the process
+ * started with.
  */
 function agentToolEnv(): Record<string, string | undefined> {
-  return { ...process.env, CREWHAUS_AGENT_TOOL: "Bash" };
+  const env: Record<string, string | undefined> = { ...process.env, CREWHAUS_AGENT_TOOL: "Bash" };
+  for (const name of Object.keys(env)) {
+    // One name in any letter case on Windows.
+    if (name.toUpperCase() === "CREWHAUS_SERVER") Reflect.deleteProperty(env, name);
+  }
+  return env;
 }
 
 function startBackground(command: string): string {

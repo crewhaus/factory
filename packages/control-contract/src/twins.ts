@@ -36,6 +36,7 @@ import {
   HARNESS_ID_RE,
   SESSION_ID_RE,
 } from "./ids.js";
+import { LANE_ID_RE } from "./refs.js";
 import { deepFreeze } from "./util.js";
 
 export type { CliTwin } from "./areas/types.js";
@@ -43,7 +44,18 @@ export type { CliTwin } from "./areas/types.js";
 /** Only the verbs a twin uses. */
 export const CLI_VERBS = deepFreeze({
   harness: ["list", "show"],
-  daemon: ["start", "stop", "restart", "drain", "pause", "resume", "disable", "enable", "status"],
+  daemon: [
+    "start",
+    "stop",
+    "restart",
+    "drain",
+    "pause",
+    "resume",
+    "disable",
+    "enable",
+    "status",
+    "wake",
+  ],
   approvals: ["show", "grant", "deny", "supersede", "defer", "rules", "revoke"],
   deploy: ["activate", "list", "approve"],
   access: ["members", "tokens", "revoke", "unlink"],
@@ -166,6 +178,11 @@ export const CLI_VERBS = deepFreeze({
  *
  * `{action}` is a step of a run to explain (`tool:`, `answer:`, `model:` or `turn:` and its
  * 16-hex span id), `{call}` a model call's number or `all`, and `{sess}` a session's id.
+ *
+ * `{lane}` is a daemon's timer lane: `heartbeat`, `schedule` or `schedule:<name>`, the one
+ * lane grammar. `{wiRev}` is a work item's revision, the positive integer a person read it
+ * at and an edit, an acceptance or a reopening expects: not `{rev}`, which is a content
+ * revision.
  */
 export const TWIN_PLACEHOLDERS = deepFreeze({
   "{hrn}": HARNESS_ID_RE,
@@ -229,6 +246,8 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{scope}": new RegExp(`^(?:${CONNECTION_SCOPES.join("|")})$`),
   "{repoSlug}": REPO_SLUG_RE,
   "{week}": ISO_WEEK_RE,
+  "{lane}": LANE_ID_RE,
+  "{wiRev}": /^[1-9][0-9]{0,8}$/,
   "{sink}": new RegExp(`^(?:${NOTIFICATION_SINK_NAMES.join("|")})$`),
 });
 

@@ -2,11 +2,14 @@
  * `./pulls`' merge calls against a real server on 127.0.0.1: the merge sends the exact head
  * and the method, a moved head and a pull request the host will not merge are answers of
  * their own, the changed files are read page by page, every check on a commit is read in a
- * rollup's terms, and a branch's tip, its rules and a comment each take one request.
+ * rollup's terms (every page of both lists, or a pending answer), and a branch's tip, its
+ * rules and a comment each take one request.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { __setPrivateHostsAllowedForTest } from "./net";
 import {
+  COMMIT_CHECKS_PAGES_MAX,
+  type CommitCheck,
   branchRules,
   branchTip,
   commentOnPull,
@@ -27,6 +30,38 @@ const bodies: Record<string, unknown>[] = [];
 const requests: string[] = [];
 let mergeable = true;
 let fileCount = 0;
+
+/**
+ * What a commit's two check lists hold. `total` is the `total_count` sent (`null` sends
+ * none; absent, the list's length); `state` is the combined status's own state.
+ */
+type CheckLists = {
+  runs: Record<string, unknown>[];
+  runsTotal?: number | null;
+  statuses: Record<string, unknown>[];
+  statusesTotal?: number | null;
+  state?: string;
+};
+const firstChecks = (): CheckLists => ({
+  runs: [
+    { status: "completed", conclusion: "skipped" },
+    { status: "queued", conclusion: null },
+    { status: "completed", conclusion: "success" },
+  ],
+  statuses: [{ state: "failure" }],
+  state: "failure",
+});
+let lists: CheckLists = firstChecks();
+
+/** One page of a list, as GitHub pages one: 30 rows unless `per_page` says more, at most 100. */
+function pageOf(url: URL, rows: Record<string, unknown>[]): Record<string, unknown>[] {
+  const perPage = Math.min(100, Number(url.searchParams.get("per_page") ?? "30"));
+  const page = Number(url.searchParams.get("page") ?? "1");
+  return rows.slice((page - 1) * perPage, page * perPage);
+}
+
+const totalOf = (rows: unknown[], total: number | null | undefined) =>
+  total === null ? {} : { total_count: total ?? rows.length };
 
 beforeAll(() => {
   __setPrivateHostsAllowedForTest(false);
@@ -61,16 +96,16 @@ beforeAll(() => {
       }
       if (req.method === "GET" && url.pathname === `${base}/commits/${HEAD}/check-runs`) {
         return Response.json({
-          total_count: 3,
-          check_runs: [
-            { status: "completed", conclusion: "skipped" },
-            { status: "queued", conclusion: null },
-            { status: "completed", conclusion: "success" },
-          ],
+          ...totalOf(lists.runs, lists.runsTotal),
+          check_runs: pageOf(url, lists.runs),
         });
       }
       if (req.method === "GET" && url.pathname === `${base}/commits/${HEAD}/status`) {
-        return Response.json({ state: "failure", statuses: [{ state: "failure" }] });
+        return Response.json({
+          state: lists.state ?? "pending",
+          ...totalOf(lists.statuses, lists.statusesTotal),
+          statuses: pageOf(url, lists.statuses),
+        });
       }
       if (req.method === "GET" && url.pathname === `${base}/branches/release%2F1`) {
         return Response.json({ name: "release/1", commit: { sha: MOVED } });
@@ -96,6 +131,7 @@ beforeEach(() => {
   requests.length = 0;
   mergeable = true;
   fileCount = 0;
+  lists = firstChecks();
 });
 
 function call<T>(fn: Parameters<typeof withPullsCall<T>>[1]): Promise<T> {
@@ -156,7 +192,10 @@ describe("what a merge is decided on", () => {
         { state: "PENDING" },
         { conclusion: "SUCCESS" },
         { state: "FAILURE" },
+        // The combined status's own state.
+        { state: "FAILURE" },
       ],
+      complete: true,
     });
   });
 
@@ -168,5 +207,113 @@ describe("what a merge is decided on", () => {
     });
     expect(await call((c) => commentOnPull(c, REPO, 12, "Merged."))).toEqual({ ok: true });
     expect(bodies).toEqual([{ body: "Merged." }]);
+  });
+});
+
+describe("every check on a commit is read before it counts", () => {
+  const success = (name: string) => ({ status: "completed", conclusion: "success", name });
+  const reads = (list: "check-runs" | "status") =>
+    requests.filter((r) => r.startsWith(`GET /repos/acme/app/commits/${HEAD}/${list}?`));
+  /** Whether a fail-closed rollup of the list could read it as a success. */
+  const allPassed = (checks: readonly CommitCheck[]) =>
+    checks.length > 0 && checks.every((c) => (c.conclusion ?? c.state) === "SUCCESS");
+  const failing = (checks: readonly CommitCheck[]) =>
+    checks.filter((c) => (c.conclusion ?? c.state) === "FAILURE");
+
+  test("the 101st check run is read: its failure is in the answer", async () => {
+    lists = {
+      runs: [
+        ...Array.from({ length: 100 }, (_, i) => success(`run ${i + 1}`)),
+        { status: "completed", conclusion: "failure", name: "run 101" },
+      ],
+      statuses: [],
+    };
+    const answer = await call((c) => commitChecks(c, REPO, HEAD));
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.complete).toBe(true);
+    expect(answer.checks).toHaveLength(101);
+    expect(failing(answer.checks)).toEqual([{ conclusion: "FAILURE", name: "run 101" }]);
+    const asked = reads("check-runs").map((r) => new URL(r.slice(4), "http://x").searchParams);
+    expect(asked.map((q) => [q.get("per_page"), q.get("page")])).toEqual([
+      ["100", "1"],
+      ["100", "2"],
+    ]);
+  });
+
+  test("the 31st status is read: its failure is in the answer", async () => {
+    lists = {
+      runs: [],
+      statuses: [
+        ...Array.from({ length: 30 }, (_, i) => ({ state: "success", context: `ctx ${i + 1}` })),
+        { state: "failure", context: "ctx 31" },
+      ],
+      // The combined state says nothing here, so only the context itself can fail it.
+      state: "success",
+    };
+    const answer = await call((c) => commitChecks(c, REPO, HEAD));
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.complete).toBe(true);
+    expect(failing(answer.checks)).toEqual([{ state: "FAILURE", name: "ctx 31" }]);
+    expect(reads("status")).toHaveLength(1);
+    expect(reads("status")[0]).toContain("per_page=100");
+  });
+
+  test("a failing combined state fails the answer, whatever its contexts read", async () => {
+    lists = { runs: [success("build")], statuses: [{ state: "success" }], state: "failure" };
+    const answer = await call((c) => commitChecks(c, REPO, HEAD));
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.complete).toBe(true);
+    expect(failing(answer.checks)).toEqual([{ state: "FAILURE" }]);
+  });
+
+  test("a list that ends before its total_count is pending, never a success", async () => {
+    lists = {
+      runs: [success("a"), success("b"), success("c")],
+      runsTotal: 5,
+      statuses: [],
+    };
+    const answer = await call((c) => commitChecks(c, REPO, HEAD));
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.complete).toBe(false);
+    expect(answer.checks.at(-1)).toEqual({ state: "PENDING" });
+    expect(allPassed(answer.checks)).toBe(false);
+    expect(reads("check-runs")).toHaveLength(1);
+  });
+
+  test("a list with no total_count is pending, never a success", async () => {
+    lists = { runs: [success("a")], runsTotal: null, statuses: [] };
+    const runs = await call((c) => commitChecks(c, REPO, HEAD));
+    if (!runs.ok) throw new Error(runs.message);
+    expect(runs.complete).toBe(false);
+    expect(allPassed(runs.checks)).toBe(false);
+
+    lists = { runs: [success("a")], statuses: [{ state: "success" }], statusesTotal: null };
+    const statuses = await call((c) => commitChecks(c, REPO, HEAD));
+    if (!statuses.ok) throw new Error(statuses.message);
+    expect(statuses.complete).toBe(false);
+    expect(allPassed(statuses.checks)).toBe(false);
+  });
+
+  test("a commit with check runs and no status at all is a success", async () => {
+    lists = { runs: [success("build")], statuses: [], state: "pending" };
+    const answer = await call((c) => commitChecks(c, REPO, HEAD));
+    expect(answer).toEqual({
+      ok: true,
+      checks: [{ conclusion: "SUCCESS", name: "build" }],
+      complete: true,
+    });
+  });
+
+  test("a list longer than the page cap is read up to the cap, and is pending", async () => {
+    const pages = COMMIT_CHECKS_PAGES_MAX + 1;
+    lists = {
+      runs: Array.from({ length: pages * 100 }, (_, i) => success(`run ${i + 1}`)),
+      statuses: [],
+    };
+    const answer = await call((c) => commitChecks(c, REPO, HEAD));
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.complete).toBe(false);
+    expect(allPassed(answer.checks)).toBe(false);
+    expect(reads("check-runs")).toHaveLength(COMMIT_CHECKS_PAGES_MAX);
   });
 });

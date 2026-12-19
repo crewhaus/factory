@@ -165,6 +165,40 @@ export async function commitFiles(
   }
 }
 
+/**
+ * Bring a ref's commits from the fake host into the bench's managed clone. Only objects and
+ * `FETCH_HEAD` are written: no ref of the clone moves.
+ */
+export async function fetchIntoClone(b: Bench, ref: string): Promise<void> {
+  const clone = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+  await remoteGit(b.dir, [
+    "--git-dir",
+    clone,
+    "-c",
+    authHeader(b.token),
+    "fetch",
+    "-q",
+    "--no-tags",
+    b.fake.gitUrl(REPO),
+    ref,
+  ]);
+}
+
+/** Push a commit of the bench's managed clone to a branch of the fake host, as another writer would. */
+export async function pushFromClone(b: Bench, sha: string, branch: string): Promise<void> {
+  const clone = join(b.dir, ".crewhaus", "workspaces", "app", "repo");
+  await remoteGit(b.dir, [
+    "--git-dir",
+    clone,
+    "-c",
+    authHeader(b.token),
+    "push",
+    "-q",
+    b.fake.gitUrl(REPO),
+    `${sha}:refs/heads/${branch}`,
+  ]);
+}
+
 /** A harness directory (its own, or the one given) and a fake host with one seeded repository. */
 export async function bench(given?: string): Promise<Bench> {
   const dir = realpathSync(given ?? mkdtempSync(join(tmpdir(), "tool-work-workspace-")));

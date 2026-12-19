@@ -790,6 +790,9 @@ export const deploymentActivateRequest = z.object({ deployment: deploymentId }).
 
 export const pauseRequest = z.object({ quiet: z.boolean().optional() }).strict();
 
+/** Wake one of a daemon's timer lanes now: the lane, checked against the one lane grammar. */
+export const wakeRequest = z.object({ lane: laneId }).strict();
+
 export const retireRequest = z
   .object({
     dryRun: z.boolean().default(true),
@@ -1370,4 +1373,5 @@ export const CORE_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   tokenRow,
   trigger,
   triggerSource,
+  wakeRequest,
 } as const;

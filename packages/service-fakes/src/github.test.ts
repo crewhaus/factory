@@ -492,6 +492,29 @@ describe("a merge through the API, as a delegated merge makes it", () => {
     return { head };
   }
 
+  test("a pull request's files are listed by their names as written, in UTF-8", async () => {
+    const fake = start({ repos: ["acme/widgets"] });
+    fake.writeOnBranch("acme/widgets", "main", { "a.txt": "a\n" }, "base");
+    fake.writeOnBranch(
+      "acme/widgets",
+      "b",
+      { "crewhauſ.yaml": "x\n", "tab\tname.txt": "t\n" },
+      "change",
+      "main",
+    );
+    const created = await api(fake, "POST", "/repos/acme/widgets/pulls", {
+      title: "Add names",
+      head: "b",
+      base: "main",
+    });
+    expect(created.status).toBe(201);
+    const files = await api(fake, "GET", "/repos/acme/widgets/pulls/1/files");
+    expect(await files.json()).toEqual([
+      { filename: "crewhauſ.yaml", additions: 1, deletions: 0 },
+      { filename: "tab\tname.txt", additions: 1, deletions: 0 },
+    ]);
+  }, 20_000); // several real git children
+
   test("a squash writes one real commit on the base, with the head's tree, and records it", async () => {
     const fake = start({ repos: ["acme/widgets"] });
     const { head } = await opened(fake);
@@ -553,6 +576,58 @@ describe("a merge through the API, as a delegated merge makes it", () => {
     });
     expect(comment.status).toBe(201);
     expect(fake.commentsOn("acme/widgets", 1)).toEqual(["Merged."]);
+  });
+
+  test("check runs and statuses page as GitHub pages them, with the full total_count", async () => {
+    const fake = start({ repos: ["acme/widgets"] });
+    const sha = fake.writeOnBranch("acme/widgets", "main", { "a.txt": "a\n" }, "base");
+    for (let i = 0; i < 101; i += 1) {
+      fake.addCheckRun("acme/widgets", sha, { status: "completed", conclusion: "success" });
+      fake.setCommitStatus("acme/widgets", sha, "success", `ctx ${i}`);
+    }
+    type Page = { total_count: number; check_runs?: unknown[]; statuses?: unknown[] };
+    const read = async (path: string): Promise<Page> =>
+      (await (await api(fake, "GET", `/repos/acme/widgets/commits/${sha}/${path}`)).json()) as Page;
+    const runsDefault = await read("check-runs");
+    expect(runsDefault.total_count).toBe(101);
+    expect(runsDefault.check_runs).toHaveLength(30);
+    expect((await read("check-runs?per_page=100&page=2")).check_runs).toHaveLength(1);
+    expect((await read("check-runs?per_page=500")).check_runs).toHaveLength(100);
+    const statusDefault = await read("status");
+    expect(statusDefault.total_count).toBe(101);
+    expect(statusDefault.statuses).toHaveLength(30);
+    expect((await read("status?per_page=100&page=2")).statuses).toHaveLength(1);
+  });
+
+  test("the combined state is failure on any failure or error, pending on none or any pending", async () => {
+    const fake = start({ repos: ["acme/widgets"] });
+    const sha = fake.writeOnBranch("acme/widgets", "main", { "a.txt": "a\n" }, "base");
+    const state = async () => {
+      const res = await api(fake, "GET", `/repos/acme/widgets/commits/${sha}/status`);
+      return ((await res.json()) as { state: string; total_count: number }).state;
+    };
+    expect(await state()).toBe("pending");
+    fake.setCommitStatus("acme/widgets", sha, "success", "a");
+    expect(await state()).toBe("success");
+    fake.setCommitStatus("acme/widgets", sha, "pending", "b");
+    expect(await state()).toBe("pending");
+    fake.setCommitStatus("acme/widgets", sha, "error", "c");
+    expect(await state()).toBe("failure");
+  });
+
+  test("a pull request's head can be set apart from its branch, and a branch moved anywhere", async () => {
+    const fake = start({ repos: ["acme/widgets"] });
+    const { head } = await opened(fake);
+    const base = fake.branchSha("acme/widgets", "main") as string;
+    expect((fake.pullOf("acme/widgets", 1)?.["head"] as { sha: string }).sha).toBe(head);
+    fake.setPullHead("acme/widgets", 1, base);
+    expect((fake.pullOf("acme/widgets", 1)?.["head"] as { sha: string }).sha).toBe(base);
+    expect(fake.branchSha("acme/widgets", "b")).toBe(head);
+    const later = fake.writeOnBranch("acme/widgets", "main", { "c.txt": "c\n" }, "later");
+    fake.moveBranch("acme/widgets", "main", base);
+    expect(fake.branchSha("acme/widgets", "main")).toBe(base);
+    fake.moveBranch("acme/widgets", "main", later);
+    expect(fake.branchSha("acme/widgets", "main")).toBe(later);
   });
 });
 

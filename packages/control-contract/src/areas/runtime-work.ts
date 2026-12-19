@@ -491,13 +491,13 @@ const TWINS = {
   list: { argv: ["work", "list", "--harness", "{hrn}"] },
   show: { argv: ["work", "show", "{wi}", "--harness", "{hrn}"] },
   add: { argv: ["work", "add", "--harness", "{hrn}"] },
-  edit: { argv: ["work", "edit", "{wi}", "--harness", "{hrn}"] },
-  accept: { argv: ["work", "accept", "{wi}", "--harness", "{hrn}"] },
+  edit: { argv: ["work", "edit", "{wi}", "--expect", "{wiRev}", "--harness", "{hrn}"] },
+  accept: { argv: ["work", "accept", "{wi}", "--expect", "{wiRev}", "--harness", "{hrn}"] },
   decline: {
     argv: ["work", "decline", "{wi}", "--reason", "{declineReason}", "--harness", "{hrn}"],
   },
   cancel: { argv: ["work", "cancel", "{wi}", "--harness", "{hrn}"] },
-  reopen: { argv: ["work", "reopen", "{wi}", "--harness", "{hrn}"] },
+  reopen: { argv: ["work", "reopen", "{wi}", "--expect", "{wiRev}", "--harness", "{hrn}"] },
   start: { argv: ["work", "start", "{wi}", "--harness", "{hrn}"] },
   rank: {
     argv: [

@@ -243,6 +243,10 @@
               "takesValue": true
             },
             {
+              "name": "allow-http",
+              "takesValue": false
+            },
+            {
               "name": "json",
               "takesValue": false
             }
