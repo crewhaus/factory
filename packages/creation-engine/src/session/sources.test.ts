@@ -2,6 +2,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
 import { _setDnsLookup, _setRawFetch } from "@crewhaus/tool-fetch";
 import { htmlText, scanHtml } from "./html-text";
 import { LINK_MAX_BYTES, addSource, discoverSources, excludeSource } from "./sources";
@@ -38,6 +39,53 @@ function counting(answer: (req: Request) => Response): { readonly urls: string[]
 }
 const html = (body: string) =>
   new Response(body, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+
+describe("a repository", () => {
+  test("whose token is not there is left out, asks for its connection, and no host is asked", async () => {
+    const root = home("no-token");
+    const { crs } = open(root);
+    const asked: string[] = [];
+    const host = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req) => {
+        asked.push(req.url);
+        return new Response("never", { status: 500 });
+      },
+    });
+    try {
+      const server = { api: host.url.origin, git: host.url.origin };
+      for (const [i, credentialOf] of [
+        // The connection names a variable that nothing here sets.
+        () => ({ ok: true, credentialRef: { kind: "env", name: "PROJECT_HOST" } }) as const,
+        // The connection is not one this session may use.
+        () => ({ ok: false, remedy: "connect-github" }) as const,
+      ].entries()) {
+        addSource(root, crs, {
+          kind: "repo",
+          connection: mintId("con"),
+          binding: `project-${i}`,
+          provider: "github",
+          target: `acme/widgets-${i}`,
+        });
+        const found = await discoverSources(root, crs, {
+          ...deps,
+          server,
+          allowPrivateTarget: true,
+          credentialOf,
+        });
+        expect(found.remedy).toBe("connect-github");
+        expect(found.sources.at(-1)?.read).toMatchObject({
+          state: "left-out",
+          reason: "unreadable",
+        });
+      }
+      expect(asked).toEqual([]);
+    } finally {
+      host.stop(true);
+    }
+  });
+});
 
 describe("links", () => {
   test("a link to a private address is never requested, and is left out with its reason", async () => {

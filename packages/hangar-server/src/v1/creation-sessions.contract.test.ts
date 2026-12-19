@@ -139,7 +139,13 @@ describe("who sees what", () => {
       expect(refused.status).toBe(403);
       expect(errorOf(refused.body)["needs"]).toBe("home.registry.manage");
       const onboarding = await home.call("GET", "/api/onboarding", { secret });
-      for (const answer of [got, refused, onboarding]) {
+      const demo = await home.call("POST", "/api/onboarding/demo", {
+        body: { starter: "hello-cli" },
+        secret,
+      });
+      expect(demo.status).toBe(403);
+      expect(JSON.stringify(demo.body)).toContain("home.registry.manage");
+      for (const answer of [got, refused, onboarding, demo]) {
         expect(JSON.stringify(answer.body)).not.toContain(scan);
         expect(JSON.stringify(answer.body)).not.toContain(homedir());
       }

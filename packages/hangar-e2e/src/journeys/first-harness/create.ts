@@ -21,11 +21,13 @@ import {
 import type { JourneyScope } from "../journey";
 
 const NAME = "budget-steward";
+/** What the project says of itself, written as a page would be: shown as words, never as a page. */
+const SAID = `Budget app keeps a <img src="x" onerror="document.title='run'"> household's spending.`;
 const NEXT = "Build and rehearse arrive with the next update. Finish now with the CLI:" as const;
 
 export async function bootstrapLeg(scope: JourneyScope): Promise<void> {
   const fake = projectHost({
-    "README.md": "# Budget app\n\nBudget app keeps a household's spending in one place.\n",
+    "README.md": `# Budget app\n\n${SAID}\n`,
     "package.json": `${JSON.stringify({ name: "budget-app", scripts: { test: "node --test" } })}\n`,
   });
   scope.defer(() => fake.stop());
@@ -43,6 +45,10 @@ export async function bootstrapLeg(scope: JourneyScope): Promise<void> {
   // What was read is on the page, in the project's own words, and so is where each came from.
   const understood = page.getByRole("region", { name: "What I understand", exact: true });
   await understood.getByText("The project says", { exact: true }).first().waitFor(WAIT);
+  await understood.getByText(SAID).first().waitFor(WAIT);
+  if ((await page.locator("#view img").count()) !== 0 || (await page.title()) === "run") {
+    throw new Error("the page took what the project says for markup");
+  }
   const asked = await answerQuestions(
     page,
     {
