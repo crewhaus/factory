@@ -41,6 +41,7 @@ import {
   generateApprovalId,
   hashApprovalInput,
 } from "@crewhaus/session-store";
+import { leasePathOf } from "@crewhaus/tool-codehost/credentials";
 import { seedHome } from "../../../packages/github-app/src/test-helpers";
 import { fakeGitHub } from "../../../packages/service-fakes/src/index";
 import { directControl, harnessIdOf, runDaemonCommand } from "./daemon-cmd";
@@ -732,8 +733,12 @@ describe("a retired harness's GitHub access", () => {
         at: { hangarRoot: s.hangarRoot, harnessDir: s.dir, harness: s.row.id },
       });
       await refreshLeases({ ...seeded, harnesses: [{ id: s.row.id, dir: s.dir }] });
+      // Home's own record names the token, whatever is left in the harness's folder.
+      rmSync(join(s.dir, leasePathOf("app")));
       const dry = await s.retire({ dryRun: true, github: seeded.ports });
-      expect(dry.lines.join("\n")).toContain("app");
+      expect(dry.lines.filter((line) => line.includes("github-lease"))).toEqual([
+        expect.stringContaining("app"),
+      ]);
       expect(fake.revokedTokens()).toEqual([]);
       expect((await s.retire({ github: seeded.ports })).exitCode).toBe(0);
       expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);

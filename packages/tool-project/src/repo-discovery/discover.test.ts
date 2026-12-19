@@ -28,7 +28,7 @@ import {
   readConnectionBindings,
   writeConnectionBindings,
 } from "@crewhaus/control-records";
-import { type CodehostLease, leasePathOf } from "@crewhaus/tool-codehost/credentials";
+import { type CodehostLease, leasePathOf, refreshVerb } from "@crewhaus/tool-codehost/credentials";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import { writeBindings } from "../../../tool-work/src/workspace/bindings";
 import {
@@ -456,7 +456,7 @@ describe("a binding the build does not declare", () => {
       const b = await bench();
       open.push(b);
       await bound(b, installed);
-      const says = `Run: crewhaus github refresh --harness ${b.dir}`;
+      const says = `Run: ${refreshVerb(b.dir)}`;
       const synced = await sync(b);
       expect(synced).toMatchObject({ ok: false, code: "credential_unavailable" });
       expect(synced.ok === false && synced.message).toContain(says);

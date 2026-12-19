@@ -390,9 +390,24 @@ export function readLease(harnessDir: string, binding: string): LeaseRead {
 /** A lease this close to its end is treated as ended: a request must finish inside it. */
 const LEASE_MARGIN_MS = 60_000;
 
+/**
+ * One word of a command a message prints, so that the line runs as it reads when it is
+ * pasted: as it is, or quoted when it holds anything a shell reads for itself (a space in a
+ * folder's or an app's name).
+ *
+ * First consumers: {@link refreshVerb}, control-service's refusals that name a folder, and
+ * the command line's remote twin.
+ */
+export function shellWord(value: string, platform: string = process.platform): string {
+  if (platform === "win32") {
+    return /^[\w@+=:,.\\/-]+$/.test(value) ? value : `"${value.replaceAll('"', '\\"')}"`;
+  }
+  return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 /** The command that mints a fresh lease for the harness in `harnessDir`. */
 export function refreshVerb(harnessDir: string): string {
-  return `crewhaus github refresh --harness ${harnessDir}`;
+  return `crewhaus github refresh --harness ${shellWord(harnessDir)}`;
 }
 
 function levelMeets(held: LeaseLevel | undefined, wanted: LeaseLevel): boolean {

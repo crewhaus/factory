@@ -239,6 +239,19 @@ export async function listInstallations(
   }, installationOf);
 }
 
+/** The homepage of the app the JWT is for: Home's own address, as the manifest gave it. */
+export async function getAppHomepage(
+  ports: GithubPorts,
+  server: GithubServer,
+  jwt: string,
+): Promise<string | undefined> {
+  const app = expect2xx(
+    await githubRequest(ports, server.api, "/app", { auth: bearer(jwt) }),
+    "the app",
+  );
+  return typeof app["external_url"] === "string" ? app["external_url"] : undefined;
+}
+
 /** One installation, or `undefined` when GitHub does not have it. */
 export async function getInstallation(
   ports: GithubPorts,

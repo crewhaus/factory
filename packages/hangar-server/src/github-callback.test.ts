@@ -12,6 +12,7 @@ import { type ReceiptEffect, mintId } from "@crewhaus/control-contract";
 import * as records from "@crewhaus/control-records";
 import { foldStates, writeHomeInstallationBinding } from "@crewhaus/control-records";
 import { unfinishedLines, wireControl, workspaceCommandsLedger } from "@crewhaus/control-service";
+import * as githubApp from "@crewhaus/github-app";
 import {
   type FlowBinding,
   PRESETS,
@@ -30,6 +31,7 @@ import {
   takeFlow,
 } from "@crewhaus/github-app";
 import type { HomeSecrets } from "@crewhaus/secrets-manager";
+import { readLease } from "@crewhaus/tool-codehost/credentials";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
 import {
   HARNESS_ID,
@@ -261,6 +263,7 @@ describe("registering the app", () => {
           access: "read",
           issuesWrite: false,
           webhooks: false,
+          homeOrigin: `http://${HOST}`,
         },
       );
       if (!created.ok) throw new Error(created.reason);
@@ -333,6 +336,7 @@ describe("registering the app", () => {
         access: "read",
         issuesWrite: false,
         webhooks: true,
+        homeOrigin: `http://${HOST}`,
       },
     );
     if (!created.ok) throw new Error(created.reason);
@@ -394,6 +398,34 @@ describe("registering the app", () => {
         ["github.callback", "failed"],
       ]);
     } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("when what is left to do cannot be noted, the key is not kept and the page says to start again", async () => {
+    const fake = fakeGitHub();
+    const note = spyOn(githubApp, "noteFlow").mockImplementation(() => false);
+    try {
+      const home = await seedHome(fake);
+      const { con, flow, code } = await started(home, fake);
+      const answer = await githubCallback(
+        back("manifest", { state: flow.state, code }, flow),
+        servingOf(home, undefined),
+      );
+      expect(note).toHaveBeenCalledTimes(1);
+      expect(answer?.status).toBe(502);
+      const page = (await answer?.text()) ?? "";
+      expect(page).toContain("<h1>Home could not store the app's key</h1>");
+      expect(page).toContain("Delete the app on GitHub, then open Home and start again.");
+      const made = fake.apps().at(-1)?.id as number;
+      expect(await configuredOf(home.secrets, made)).toEqual({
+        pem: false,
+        webhook: false,
+        client: false,
+      });
+      expect(recordOf(home, con)?.state).toBe("removed");
+    } finally {
+      note.mockRestore();
       await fake.stop();
     }
   }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
@@ -524,6 +556,71 @@ describe("installing the app", () => {
   });
 });
 
+/** A Home whose only installation is gone, and where GitHub does not confirm a token over. */
+async function uninstalled(fake: FakeGitHub) {
+  const seeded = await seedHome(fake);
+  const listed = [{ id: HARNESS_ID, dir: seeded.harnessDir }];
+  await refreshLeases({ ...seeded, harnesses: listed });
+  fake.uninstall(seeded.installation.id);
+  const { home } = interrupting(seeded, {
+    match: REVOKE,
+    answer: () => new Response(null, { status: 503 }),
+  });
+  return { home, serving: { ...servingOf(home, undefined), registered: () => listed } };
+}
+const STILL_VALID = [
+  expect.stringMatching(/^GitHub did not confirm that app's token is over\. It is valid until /),
+];
+
+describe("a token GitHub did not confirm is over", () => {
+  test("is named in the receipt of the way back from picking repositories", async () => {
+    const fake = fakeGitHub();
+    try {
+      const { home, serving } = await uninstalled(fake);
+      const flow = startFlow(home.hangarRoot, {
+        purpose: "setup",
+        principal: mintId("prn"),
+        host: HOST,
+        connection: home.app.con,
+      });
+      const answer = await githubCallback(
+        back("setup", { state: flow.state, setup_action: "install" }, flow),
+        serving,
+      );
+      expect(answer?.status).toBe(200);
+      const [receipt] = receiptsOf(home);
+      expect(unfinishedLines(receipt?.["effects"] as ReceiptEffect[])).toEqual(STILL_VALID);
+    } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("is named in what a delivery's receipt is settled with", async () => {
+    const fake = fakeGitHub();
+    try {
+      const { home, serving } = await uninstalled(fake);
+      const settled = await githubReceiver(serving).handle(
+        {
+          provider: "github",
+          origin: "source",
+          receivedAt: new Date().toISOString(),
+          path: `/hooks/github/${home.app.con}`,
+          deliveryDigest: "0".repeat(32),
+          headers: new Headers({ "x-github-event": "installation", "x-github-delivery": "d-1" }),
+          body: JSON.stringify({ action: "deleted", installation: { id: home.installation.id } }),
+          receipt: { id: mintId("cmd") } as never,
+          classified: {} as never,
+        },
+        {} as never,
+      );
+      expect(settled.state).toBe("succeeded");
+      expect(unfinishedLines(settled.effects)).toEqual(STILL_VALID);
+    } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+});
+
 describe("the webhook door", () => {
   test("serves no browser callback", async () => {
     const fake = fakeGitHub();
@@ -563,6 +660,7 @@ describe("the installations sweep", () => {
         access: "read",
         issuesWrite: false,
         webhooks: true,
+        homeOrigin: `http://${HOST}`,
       });
       if (!created.ok) throw new Error(created.reason);
       const flow = startFlow(home.hangarRoot, {
@@ -640,6 +738,7 @@ describe("the installations sweep", () => {
         access: "read",
         issuesWrite: false,
         webhooks: false,
+        homeOrigin: `http://${HOST}`,
       });
       if (!polled.ok) throw new Error(polled.reason);
       const stateOf = (con: string) => {
@@ -696,6 +795,30 @@ describe("the installations sweep", () => {
 });
 
 describe("the leases sweep", () => {
+  test("ends the token of a harness that is listed and no longer live", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const listed = [{ id: HARNESS_ID, dir: home.harnessDir }];
+      await refreshLeases({ ...home, harnesses: listed });
+      await writeHomeInstallationBinding(home.hangarRoot, { harness: HARNESS_ID, binding: null });
+      const warned: string[] = [];
+      await githubLeaseSweep({ ...servingOf(home, undefined), registered: () => listed }).run({
+        now: Date.now(),
+        jobs: {} as never,
+        home: { liveHarnesses: () => [] } as never,
+        warn: (m) => warned.push(m),
+      });
+      expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+      expect(readLease(home.harnessDir, "app").state).toBe("absent");
+      expect(warned).toEqual([]);
+      // Nobody asked for it, so there is no receipt.
+      expect(receiptsOf(home)).toEqual([]);
+    } finally {
+      await fake.stop();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
   test("mints what a binding may have, ends what it may not, and opens no secret store for nothing", async () => {
     const fake = fakeGitHub();
     try {

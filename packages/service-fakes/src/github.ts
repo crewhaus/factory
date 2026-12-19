@@ -158,6 +158,8 @@ export type FakeGitHub = FakeService & {
       readonly permissions?: Readonly<Record<string, "read" | "write">>;
     },
   ): number;
+  /** Change an app's homepage, as its owner does on its settings page. */
+  setHomepage(appId: number, url: string): void;
   /** Remove an installation, as uninstalling on GitHub does. */
   uninstall(installationId: number): void;
   /** Change which repositories an installation covers, as its owner does on GitHub. */
@@ -981,6 +983,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
       }
       return app.install(appId, installOpts);
     },
+    setHomepage: (appId, url) => app.setHomepage(appId, url),
     uninstall: (id) => app.uninstall(id),
     coverRepositories: (id, covered) => {
       for (const fullName of covered) {
@@ -1041,6 +1044,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
 type AppRecord = FakeApp & {
   readonly publicKey: KeyObject;
   readonly clientSecret: string;
+  readonly homepage: string;
   readonly owner: { readonly login: string; readonly id: number; readonly type: string };
 };
 
@@ -1170,6 +1174,11 @@ function createAppState(now: () => number) {
       });
       return id;
     },
+    setHomepage(appId: number, url: string): void {
+      const found = apps.get(appId);
+      if (found === undefined) throw new Error(`No app ${appId}`);
+      apps.set(appId, { ...found, homepage: url });
+    },
     uninstall(id: number): void {
       installations.delete(id);
     },
@@ -1246,6 +1255,7 @@ function createAppState(now: () => number) {
           permissions,
           publicKey: createPublicKey(pair.publicKey),
           clientSecret,
+          homepage: String(pending.manifest["url"] ?? ""),
           owner,
         });
         return jsonResponse(201, {
@@ -1259,6 +1269,12 @@ function createAppState(now: () => number) {
           pem: pair.privateKey,
           permissions,
         });
+      }
+      if (parts[0] === "app" && parts.length === 1 && method === "GET") {
+        const { id, slug, owner, homepage } = appOfJwt(req) ?? {};
+        return id === undefined
+          ? unauthorized()
+          : jsonResponse(200, { id, slug, owner, external_url: homepage });
       }
       if (parts[0] === "app" && parts[1] === "installations") {
         const owner = appOfJwt(req);

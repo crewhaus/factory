@@ -19,7 +19,7 @@
  *   next and links back to Home. A page with a form may post it only to GitHub's server.
  */
 import { randomBytes } from "node:crypto";
-import type { ReceiptEffect } from "@crewhaus/control-contract";
+import { type ReceiptEffect, isId } from "@crewhaus/control-contract";
 import {
   type ControlService,
   type GithubPage,
@@ -372,10 +372,13 @@ async function appCreated(
     ownerType: app.owner.type,
   };
   // The key is kept before anything else; once it is, the flow's record keeps GitHub's
-  // numbers, so Home's GitHub sweep completes the app record if this request does not.
+  // numbers, so Home's GitHub sweep completes the app record if this request does not. With
+  // no such record nothing would find the key again, so it is not kept either.
   try {
     await storeConverted(home, app);
-    noteFlow(home.hangarRoot, digest, { ...flow, converted });
+    if (!noteFlow(home.hangarRoot, digest, { ...flow, converted })) {
+      throw new Error("the flow's record could not be written");
+    }
   } catch {
     const left = await deleteAppSecrets(home.secrets, app.id);
     return ended(
@@ -539,8 +542,9 @@ export async function githubCallback(
     await serving.submit(
       {
         kind: "github.callback",
-        // A Home with sign-in turned off has no principal: its own OS user stands in.
-        ...(flow.principal !== "" ? { actor: flow.principal } : {}),
+        // On a Home with sign-in turned off the flow is this computer's own user's, whom the
+        // control service names by itself.
+        ...(isId("prn", flow.principal) ? { actor: flow.principal } : {}),
         ...(con !== undefined ? { target: `home/connection/${con}` } : {}),
         ledger: "workspace",
         via: "home",
@@ -591,7 +595,8 @@ const pendingFlow = (hangarRoot: string, digest: string): boolean =>
 /**
  * Every harness's leases, kept in step with Home's records: a token those records no longer
  * bear out is ended, one GitHub has not confirmed over yet is revoked again, and a lease is
- * minted again before it runs out.
+ * minted again before it runs out. Nobody asked for this upkeep, so it writes no receipt:
+ * what it could not do is a warning, and Home's record of its tokens says what stands.
  */
 export function githubLeaseSweep(serving: GithubServing): Sweep<HomePorts> {
   return {

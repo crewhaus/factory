@@ -121,6 +121,7 @@ describe("what the package exports", () => {
         "SCOPED_TOKEN_TTL_MS",
         "domainOf",
         "hasForwardingHeaders",
+        "homeAddressOf",
         "hostNameOf",
         "mintScopedToken",
         "noAuthRefusal",

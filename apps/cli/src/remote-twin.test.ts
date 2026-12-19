@@ -23,13 +23,23 @@ import {
 import { buildPath } from "@crewhaus/control-contract/http";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { commandsLedgerOf } from "@crewhaus/control-service";
+import { refreshLeases } from "@crewhaus/github-app";
 import {
   HOME_JOB_ENV,
   HOME_JOB_OWNER_ENV,
   qualityChangeArgv,
   runsResumeArgv,
 } from "@crewhaus/harness-supervisor/job-kinds";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
+import {
+  REVOKE,
+  type TestHome,
+  interrupting,
+  seedHome,
+  timeOf,
+} from "../../../packages/github-app/src/test-helpers";
 import { type V1Home, v1Home } from "../../../packages/hangar-server/src/__test__/v1-home";
+import { fakeGitHub } from "../../../packages/service-fakes/src/index";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { runApiCommand } from "./api-cmd";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
@@ -169,6 +179,27 @@ describe("a twinned verb with --server", () => {
     const not = await run({ ...failed, receipt: { ...failed.receipt, outcome } });
     expect(not?.exitCode).toBe(52);
     expect(not?.lines).toEqual([line, `Not done (${CMD})`, "  It did not finish.", `  ${problem}`]);
+    // What a step left undone follows, done or not, and is said once.
+    const note = "GitHub did not confirm that app's token is over.";
+    const effects = [
+      { kind: "lease", status: "failed", note },
+      { kind: "lease", status: "failed", note: problem },
+      { kind: "lease", status: "done", note: "nothing to say" },
+    ];
+    for (const [state, head] of [
+      ["succeeded", "Done"],
+      ["failed", "Not done"],
+    ] as const) {
+      const left = receiptBody(state, { problem, next });
+      const said = await run({ ...left, receipt: { ...left.receipt, effects } });
+      expect(said?.lines).toEqual([
+        line,
+        `${head} (${CMD})`,
+        `  ${problem}`,
+        `  ${note}`,
+        `  ${next}`,
+      ]);
+    }
     // Said once when the outcome is the same sentence.
     const same = await run({
       ...failed,
@@ -199,12 +230,27 @@ describe("a twinned verb with --server", () => {
     const con = mintId("con");
     const argv = ["github", "disconnect", con, "--confirm", "CrewHaus for acme"];
     const out = await runRemoteTwin([...argv, "--server", FAKE], { ...home, fetch: fake.fetch });
-    const local = `crewhaus ${argv.join(" ")}`;
+    const local = `crewhaus github disconnect ${con} --confirm ${shellWord("CrewHaus for acme")}`;
+    expect(local).not.toContain("--confirm CrewHaus for");
     expect(out?.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
     expect(out?.lines).toEqual([
       `${local} has no remote form: it changes Home's settings, which is done on Home's computer.`,
       `  On Home's computer: ${local}`,
     ]);
+    // Without the app's name the usage is the form that runs, and offers no --server.
+    const bare = await runRemoteTwin(["github", "disconnect", con, "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(bare?.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+    expect(bare?.lines.slice(1)).toEqual([
+      "  On Home's computer: crewhaus github disconnect <con> --confirm <appName>",
+    ]);
+    const sync = await runRemoteTwin(["github", "sync", "--server", FAKE], {
+      ...home,
+      fetch: fake.fetch,
+    });
+    expect(sync?.lines.slice(1)).toEqual(["  crewhaus github sync <con> --server <url>"]);
     expect(fake.seen).toEqual([]);
   });
 
@@ -668,6 +714,42 @@ describe("every twin maps to exactly one request", () => {
       body: { confirmName: "CrewHaus for acme" },
     });
   });
+});
+
+describe("ending a harness's GitHub access from another computer", () => {
+  test("an unbind whose token GitHub did not confirm over says so, and until when", async () => {
+    const fake = fakeGitHub();
+    const server = { web: fake.url, api: fake.url };
+    const { ports } = interrupting({ ports: {} } as TestHome, {
+      match: REVOKE,
+      answer: () => new Response(null, { status: 503 }),
+    }).home;
+    const there = await v1Home({
+      github: { ports: { ...ports, allowLoopback: true, serverFor: () => server } },
+    });
+    try {
+      const h = await there.harness("through-an-app");
+      const seeded = await seedHome(fake, {
+        at: { hangarRoot: there.t.hangarRoot, harnessDir: h.dir, harness: h.id },
+      });
+      await refreshLeases({ ...seeded, harnesses: [h] });
+      const origin = new URL(there.t.server.url).origin;
+      const operator = await there.member("Opal", "maintainer");
+      const out = await runRemoteTwin(
+        ["repo", "unbind", "app", "--harness", h.id, "--server", origin],
+        await signedIn(origin, operator.secret),
+      );
+      expect(out?.exitCode).toBe(0);
+      expect(out?.lines.find((l) => l.startsWith("Done ("))).toBeDefined();
+      expect(out?.lines).toContain(
+        `  GitHub did not confirm that app's token is over. It is valid until ${timeOf(fake.issuedTokens()[0])}.`,
+      );
+      expect(fake.revokedTokens()).toEqual([]);
+    } finally {
+      await there.t.stop();
+      await fake.stop();
+    }
+  }, 60_000); // A whole Home boots, and a loopback GitHub is asked.
 });
 
 describe("against a test Home", () => {

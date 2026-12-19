@@ -5,7 +5,11 @@
  * the receipt is written. Text owners type (an organization's name, the confirm name) is
  * checked against a closed grammar and never reaches a model.
  */
-import type { GithubAppStartRequest, ReceiptEffect } from "@crewhaus/control-contract";
+import type {
+  CommandReceipt,
+  GithubAppStartRequest,
+  ReceiptEffect,
+} from "@crewhaus/control-contract";
 import {
   connectionsLedger,
   readConnectionBindings,
@@ -17,6 +21,7 @@ import {
   type GithubHome,
   type LeaseHarness,
   NO_HOST,
+  type WayBack,
   appSecretName,
   buildManifest,
   connectionsById,
@@ -31,11 +36,13 @@ import {
   leasedBindings,
   readClient,
   readIssued,
+  recordWayBack,
   refreshLeases,
   serverFor,
   startFlow,
   subjectOfCon,
   syncApp,
+  wayBackOf,
 } from "@crewhaus/github-app";
 import type { AreaRuntime, Reconciler, RetireRevoker } from "../executor";
 import { outcomeOf } from "../refusal";
@@ -123,15 +130,58 @@ function appOf(home: GithubCommandHome, con: string) {
   return app;
 }
 
-/** The GitHub commands, planned. */
+/**
+ * A flow from an app GitHub sends people back from to another address: it could not finish
+ * here, so it does not start. Says where Home is to be opened, and how the app is moved.
+ */
+function elsewhere(back: Extract<WayBack, { here: false }>, here: string): ProjectPlan {
+  const { address, settings } = back;
+  const page = `the app's Homepage, Callback and Setup URLs on its settings page on GitHub${settings !== undefined ? ` (${settings})` : ""}`;
+  return refused(
+    "precondition_failed",
+    "other_address",
+    address !== undefined
+      ? `GitHub sends people back from this app to Home at ${address}. Open Home there to do this. To use ${here} instead, change ${address} to ${here} in ${page}, then try again.`
+      : `Home has no record of the address GitHub sends people back to from this app. Make ${here} the address in ${page}, then try again.`,
+  );
+}
+
+/**
+ * Start a flow from an app that exists, once GitHub is known to send people back here
+ * ({@link wayBackOf}). An app its owner moved here is recorded so first, under the receipt.
+ */
+function startFrom(
+  home: GithubCommandHome,
+  con: string,
+  moved: boolean,
+  begin: (receipt: CommandReceipt) => Readonly<Record<string, unknown>>,
+): ProjectPlan {
+  return {
+    ok: true,
+    effect: async (receipt) => {
+      if (moved) {
+        const wrote = await recordWayBack(home, con, addressOf(home));
+        if (!wrote.ok) return failed(wrote.reason ?? "The app's address could not be recorded.");
+      }
+      const effects: ReceiptEffect[] = moved
+        ? [{ kind: "connection", ref: ref(con), status: "done" }]
+        : [];
+      return { settle: { state: "succeeded", effects }, value: begin(receipt) };
+    },
+  };
+}
+
+/** Home's own address, as an origin. */
+const addressOf = (home: GithubCommandHome): string => new URL(home.homeOrigin).origin;
+
+/**
+ * The GitHub commands, planned. A flow is its receipt's actor's: the person who is signed in,
+ * or this computer's own user on a Home with sign-in turned off.
+ */
 export function githubCommands() {
   return {
     /** `github.apps.start`: an app record, `creating`, and the form that registers it on GitHub. */
-    async start(
-      home: GithubCommandHome,
-      by: string,
-      body: GithubAppStartRequest,
-    ): Promise<ProjectPlan> {
+    async start(home: GithubCommandHome, body: GithubAppStartRequest): Promise<ProjectPlan> {
       const issuePage = home.issuePage;
       if (issuePage === undefined) return noPages();
       const host = body.host ?? "github.com";
@@ -139,12 +189,13 @@ export function githubCommands() {
         ok: true,
         effect: async (receipt) => {
           const created = await createAppRecord(home, {
-            owner: by,
+            owner: receipt.actor,
             host,
             ...(body.org !== undefined ? { org: body.org } : {}),
             access: body.access,
             issuesWrite: body.issuesWrite,
             webhooks: home.publicUrl !== undefined,
+            homeOrigin: home.homeOrigin,
             cmd: receipt.id,
           });
           if (!created.ok) return failed(created.reason);
@@ -152,7 +203,7 @@ export function githubCommands() {
             home.hangarRoot,
             {
               purpose: "manifest",
-              principal: by,
+              principal: receipt.actor,
               host: new URL(home.homeOrigin).host,
               connection: created.con,
             },
@@ -182,7 +233,7 @@ export function githubCommands() {
     },
 
     /** `github.installations.start`: the way to where a person picks the app's repositories. */
-    installStart(home: GithubCommandHome, by: string, con: string): ProjectPlan {
+    async installStart(home: GithubCommandHome, con: string): Promise<ProjectPlan> {
       const issuePage = home.issuePage;
       if (issuePage === undefined) return noPages();
       const app = appOf(home, con);
@@ -199,28 +250,24 @@ export function githubCommands() {
         );
       }
       const { slug, host } = subject;
-      return {
-        ok: true,
-        effect: async () => {
-          const flow = startFlow(
-            home.hangarRoot,
-            {
-              purpose: "setup",
-              principal: by,
-              host: new URL(home.homeOrigin).host,
-              connection: con,
-            },
-            home.now,
-          );
-          const { path, browserBinding } = startedFlow(issuePage, flow, {
-            target: `${installUrl({ host, slug })}?state=${flow.state}`,
-          });
-          return {
-            settle: { state: "succeeded", effects: [] },
-            value: { connection: con, url: path, browserBinding },
-          };
-        },
-      };
+      const back = await wayBackOf(home, app, addressOf(home));
+      if (!back.here) return elsewhere(back, addressOf(home));
+      return startFrom(home, con, back.moved, (receipt) => {
+        const flow = startFlow(
+          home.hangarRoot,
+          {
+            purpose: "setup",
+            principal: receipt.actor,
+            host: new URL(home.homeOrigin).host,
+            connection: con,
+          },
+          home.now,
+        );
+        const { path, browserBinding } = startedFlow(issuePage, flow, {
+          target: `${installUrl({ host, slug })}?state=${flow.state}`,
+        });
+        return { connection: con, url: path, browserBinding };
+      });
     },
 
     /** `github.installations.sync`: one installations list, and each installation's repositories. */
@@ -403,8 +450,13 @@ export function githubCommands() {
             },
             value: {
               connection: con,
-              ...(done.settingsUrl !== undefined
-                ? { next: `Remove the app on GitHub too: ${done.settingsUrl}` }
+              ...(done.onGithub === true
+                ? {
+                    next:
+                      done.settingsUrl !== undefined
+                        ? `Remove the app on GitHub too: ${done.settingsUrl}`
+                        : "Remove the app on GitHub too: it is in its owner's settings, under Developer settings, GitHub Apps.",
+                  }
                 : {}),
             },
           };
@@ -413,11 +465,7 @@ export function githubCommands() {
     },
 
     /** `me.links.github.start`: the way to GitHub's sign-in, for linking the caller's account. */
-    async linkStart(
-      home: GithubCommandHome,
-      by: string,
-      appCon: string | undefined,
-    ): Promise<ProjectPlan> {
+    async linkStart(home: GithubCommandHome, appCon: string | undefined): Promise<ProjectPlan> {
       const issuePage = home.issuePage;
       if (issuePage === undefined) return noPages();
       const byId = connectionsById(home.hangarRoot);
@@ -449,34 +497,30 @@ export function githubCommands() {
       const appId = app.id;
       const host = hostOfApp(home.hangarRoot, appId);
       if (host === undefined) return refused("unavailable", "subject_unreadable", NO_HOST);
-      return {
-        ok: true,
-        effect: async () => {
-          const flow = startFlow(
-            home.hangarRoot,
-            {
-              purpose: "user",
-              principal: by,
-              host: new URL(home.homeOrigin).host,
-              connection: appId,
-            },
-            home.now,
-          );
-          const web = serverFor(home, host).web;
-          const query = new URLSearchParams({
-            client_id: client.clientId,
-            state: flow.state,
-            redirect_uri: `${new URL(home.homeOrigin).origin}/oauth/github/user`,
-          });
-          const { path, browserBinding } = startedFlow(issuePage, flow, {
-            target: `${web}/login/oauth/authorize?${query.toString()}`,
-          });
-          return {
-            settle: { state: "succeeded", effects: [] },
-            value: { url: path, browserBinding },
-          };
-        },
-      };
+      const back = await wayBackOf(home, app, addressOf(home));
+      if (!back.here) return elsewhere(back, addressOf(home));
+      return startFrom(home, appId, back.moved, (receipt) => {
+        const flow = startFlow(
+          home.hangarRoot,
+          {
+            purpose: "user",
+            principal: receipt.actor,
+            host: new URL(home.homeOrigin).host,
+            connection: appId,
+          },
+          home.now,
+        );
+        const web = serverFor(home, host).web;
+        const query = new URLSearchParams({
+          client_id: client.clientId,
+          state: flow.state,
+          redirect_uri: `${addressOf(home)}/oauth/github/user`,
+        });
+        const { path, browserBinding } = startedFlow(issuePage, flow, {
+          target: `${web}/login/oauth/authorize?${query.toString()}`,
+        });
+        return { url: path, browserBinding };
+      });
     },
   };
 }

@@ -64,6 +64,7 @@ import {
   codehostServerOf,
   githubApiBaseOf,
   serverHolds,
+  shellWord,
 } from "@crewhaus/tool-codehost/credentials";
 import {
   WorkspaceConfigError,
@@ -273,15 +274,15 @@ function notListed(listing: Exclude<Listing, "here">, head: ProjectHead): Projec
   const [message, verb] = {
     elsewhere: [
       "This folder is a copy of a harness Home lists elsewhere, whose GitHub App repositories are not its own.",
-      `crewhaus harness add ${head.harnessDir}`,
+      `crewhaus harness add ${shellWord(head.harnessDir)}`,
     ],
     moved: [
       "Home lists this harness at a folder that is gone. Tell Home where it is now, then run this again.",
-      `crewhaus harness relocate ${head.harness} ${head.harnessDir}`,
+      `crewhaus harness relocate ${head.harness} ${shellWord(head.harnessDir)}`,
     ],
     none: [
       "Home does not list this harness here, so no GitHub App repository is bound to it.",
-      `crewhaus harness add ${head.harnessDir}`,
+      `crewhaus harness add ${shellWord(head.harnessDir)}`,
     ],
   }[listing] as [string, string];
   return refused("precondition_failed", "harness_unregistered", message, { verb });

@@ -668,6 +668,8 @@ export type ConnectionSubject = {
   readonly slug?: string;
   /** The account's login on GitHub. */
   readonly login?: string;
+  /** An app's way back: the origin of the address GitHub sends people back to Home at. */
+  readonly homeOrigin?: string;
   /**
    * The API origin of the server an env credential is for, when it is not GitHub's own:
    * the one server that credential is lent to.
@@ -686,9 +688,12 @@ export type SubjectsRead =
 
 function subjectOf(raw: unknown): ConnectionSubject | undefined {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-  const { label, repo, path, host, slug, login, apiOrigin } = raw as Record<string, unknown>;
+  const { label, repo, path, host, slug, login, homeOrigin, apiOrigin } = raw as Record<
+    string,
+    unknown
+  >;
   if (typeof label !== "string") return undefined;
-  for (const value of [repo, path, host, slug, login, apiOrigin]) {
+  for (const value of [repo, path, host, slug, login, homeOrigin, apiOrigin]) {
     if (value !== undefined && typeof value !== "string") return undefined;
   }
   return {
@@ -698,6 +703,7 @@ function subjectOf(raw: unknown): ConnectionSubject | undefined {
     ...(typeof host === "string" ? { host } : {}),
     ...(typeof slug === "string" ? { slug } : {}),
     ...(typeof login === "string" ? { login } : {}),
+    ...(typeof homeOrigin === "string" ? { homeOrigin } : {}),
     ...(typeof apiOrigin === "string" ? { apiOrigin } : {}),
   };
 }

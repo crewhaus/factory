@@ -3,7 +3,9 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
+  type ConnectionSubject,
   appendConnection,
+  changeConnections,
   connectionBindingsFileOf,
   connectionLineFrom,
   readSubjects,
@@ -14,6 +16,7 @@ import { LIST_LIMIT, convertManifest } from "./api";
 import { noteFlow, startFlow, sweepFlows, takeFlow } from "./flows";
 import {
   NO_HOST,
+  appNameFor,
   completeConversion,
   connectionsById,
   createAppRecord,
@@ -21,16 +24,19 @@ import {
   endUncreatedApp,
   recordApp,
   recordWaiting,
+  recordWayBack,
   seeApp,
+  settingsPageOf,
   settleConversions,
   storeConverted,
   subjectOfCon,
   syncApp,
   uncreatedApps,
+  wayBackOf,
   whatIsNew,
 } from "./home";
 import { refreshLeases } from "./leases";
-import { PRESETS } from "./manifest";
+import { PRESETS, buildManifest } from "./manifest";
 import { configuredOf, storeAppSecrets } from "./secrets";
 import {
   HARNESS_ID,
@@ -47,6 +53,9 @@ afterAll(removeRoots);
 
 /** A test that makes a whole Home, an app's key included, and asks a loopback GitHub. */
 const slow = (name: string, body: () => Promise<void>): void => test(name, body, 20_000);
+
+/** The address Home is open at. */
+const HERE = "http://127.0.0.1:7777";
 
 const T0 = Date.parse("2026-12-09T12:00:00.000Z");
 
@@ -69,6 +78,7 @@ describe("Home's side of its GitHub App", () => {
           access: "read",
           issuesWrite: false,
           webhooks: false,
+          homeOrigin: HERE,
         });
         expect(made.ok).toBe(true);
         if (!made.ok) return;
@@ -357,6 +367,7 @@ describe("Home's records follow GitHub, once", () => {
       access: "read",
       issuesWrite: false,
       webhooks: false,
+      homeOrigin: HERE,
     });
     if (!made.ok) throw new Error(made.reason);
     const host = "127.0.0.1:7777";
@@ -449,6 +460,7 @@ describe("Home's records follow GitHub, once", () => {
         access: "read",
         issuesWrite: false,
         webhooks: false,
+        homeOrigin: HERE,
       });
       if (!made.ok) throw new Error(made.reason);
       const stored = await halfConverted(home, 8181);
@@ -629,4 +641,109 @@ describe("Home's records follow GitHub, once", () => {
       expect(fake.requests()).toHaveLength(before);
     }),
   );
+});
+
+describe("where GitHub sends people back to from an app", () => {
+  const THERE = "https://home.example.test";
+
+  slow("is the address it was created at, until its owner moves it on GitHub", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const made = await createAppRecord(home, {
+        owner: OWNER,
+        host: "github.com",
+        access: "read",
+        issuesWrite: false,
+        webhooks: false,
+        homeOrigin: `${HERE}/`,
+      });
+      if (!made.ok) throw new Error(made.reason);
+      const manifest = buildManifest({
+        name: made.name,
+        access: "read",
+        issuesWrite: false,
+        homeOrigin: HERE,
+        con: made.con,
+      });
+      const code = fake.submitManifest(manifest, { login: "acme" });
+      const app = await convertManifest(home.ports, home.ports.serverFor("github.com"), code);
+      await storeConverted(home, app);
+      expect(
+        await completeConversion(home, made.con, {
+          id: app.id,
+          slug: app.slug,
+          ownerLogin: app.owner.login,
+          ownerType: app.owner.type,
+        }),
+      ).toEqual({ ok: true });
+      const recordNow = () => {
+        const byId = connectionsById(home.hangarRoot);
+        const record = typeof byId === "string" ? undefined : byId.get(made.con);
+        if (record === undefined) throw new Error("no record");
+        return record;
+      };
+      const asked = () => fake.requests().filter((r) => r === "GET /app").length;
+      expect(await wayBackOf(home, recordNow(), HERE)).toEqual({ here: true, moved: false });
+      expect(asked()).toBe(0);
+      const settings = "https://github.com/organizations/acme/settings/apps/crewhaus-home";
+      expect(await wayBackOf(home, recordNow(), THERE)).toEqual({
+        here: false,
+        address: HERE,
+        settings,
+      });
+      fake.setHomepage(app.id, `${THERE}/welcome`);
+      expect(await wayBackOf(home, recordNow(), THERE)).toEqual({ here: true, moved: true });
+      expect(await recordWayBack(home, made.con, THERE)).toEqual({ ok: true });
+      expect(await wayBackOf(home, recordNow(), THERE)).toEqual({ here: true, moved: false });
+      // A homepage that is neither address is nobody's way back here.
+      fake.setHomepage(app.id, "https://acme.example.test");
+      expect(await wayBackOf(home, recordNow(), HERE)).toEqual({
+        here: false,
+        address: THERE,
+        settings,
+      });
+      // With no address on record and GitHub out of reach, nothing is guessed.
+      const {
+        slug: _slug,
+        homeOrigin: _origin,
+        ...bare
+      } = subjectOfCon(home.hangarRoot, made.con) as ConnectionSubject;
+      await changeConnections(home.hangarRoot, (held) => held.name(made.con, bare));
+      const { home: cut } = interrupting(home, {
+        match: (_method, path) => path === "/app",
+        answer: () => new Response(null, { status: 503 }),
+      });
+      expect(await wayBackOf(cut, recordNow(), HERE)).toEqual({ here: false });
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  test("a proposed name and a settings page are short enough to be answered whole", () => {
+    expect(appNameFor("acme")).toBe("CrewHaus for acme");
+    for (const account of [
+      "a".repeat(39),
+      "widgets-and-gadgets-incorporated",
+      `${"a".repeat(17)}-b`,
+    ]) {
+      const name = appNameFor(account);
+      expect(name.length).toBeLessThan(32);
+      expect(name).not.toEndWith("-");
+    }
+    const at = { label: "x", host: "github.com", login: "acme" };
+    const org = { accountType: "organization" } as const;
+    const longest = "s".repeat(31);
+    expect(settingsPageOf(org, { ...at, slug: longest })).toBe(
+      `https://github.com/organizations/acme/settings/apps/${longest}`,
+    );
+    expect(settingsPageOf(org, { ...at, slug: `${longest}s` })).toBeUndefined();
+    expect(settingsPageOf(org, { ...at, login: `a${longest}`, slug: "x" })).toBeUndefined();
+    // Nothing is guessed for a server, a slug or an organization Home does not know.
+    expect(settingsPageOf({ accountType: "personal" }, { label: "x", slug: "x" })).toBeUndefined();
+    expect(settingsPageOf(org, { label: "x", host: "github.com", slug: "x" })).toBeUndefined();
+    expect(settingsPageOf({ accountType: "personal" }, { ...at, slug: "x" })).toBe(
+      "https://github.com/settings/apps/x",
+    );
+  });
 });

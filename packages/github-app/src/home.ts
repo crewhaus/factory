@@ -23,6 +23,7 @@ import {
   type InstallationInfo,
   type InstalledRepository,
   LIST_LIMIT,
+  getAppHomepage,
   listInstallationRepositories,
   listInstallations,
   mintInstallationToken,
@@ -32,6 +33,7 @@ import { FLOW_TTL_MS, finishFlow, pendingConversions } from "./flows";
 import { appJwt } from "./jwt";
 import { type LeaseHarness, type LeasesEnded, endLeases } from "./leases";
 import {
+  APP_NAME_MAX,
   type GithubServer,
   type Permissions,
   apiBaseOf,
@@ -84,9 +86,87 @@ export function hostOfApp(hangarRoot: string, con: string): string | undefined {
 /** Why nothing is asked of an app's server when {@link hostOfApp} has none. */
 export const NO_HOST = "Home cannot read which GitHub server this app is on.";
 
-/** The app's name on GitHub, as Home proposes it. */
+/** The app's name on GitHub, as Home proposes it: a long account's name is cut. */
 export function appNameFor(account: string | undefined): string {
-  return account === undefined ? "CrewHaus Home" : `CrewHaus for ${account}`;
+  return account === undefined
+    ? "CrewHaus Home"
+    : `CrewHaus for ${account}`.slice(0, APP_NAME_MAX).replace(/-+$/, "");
+}
+
+/** The app's settings page on GitHub, when Home knows where it is and can answer it whole. */
+export function settingsPageOf(
+  app: Pick<ConnectionRecord, "accountType">,
+  subject: ConnectionSubject | undefined,
+): string | undefined {
+  if (subject?.host === undefined || subject.slug === undefined) return undefined;
+  const { host, slug, login } = subject;
+  if (app.accountType !== "organization") return appSettingsUrl({ host, slug });
+  return login === undefined ? undefined : appSettingsUrl({ host, slug, org: login });
+}
+
+/** Where GitHub sends people back to from an app, against the address Home is at now. */
+export type WayBack =
+  /** Here. `moved`: Home's record says otherwise, and the app itself now names this address. */
+  | { readonly here: true; readonly moved: boolean }
+  /** Elsewhere, at `address` when Home knows it; `settings` is where its owner changes it. */
+  | { readonly here: false; readonly address?: string; readonly settings?: string };
+
+/**
+ * Whether a flow started at `homeOrigin` can come back from this app. GitHub keeps the
+ * address an app was created at, and so does Home's record of it. When that is another
+ * address, the app's own homepage is asked for once: its owner moves the app by changing its
+ * addresses on GitHub. Writes nothing.
+ */
+export async function wayBackOf(
+  home: GithubHome,
+  app: ConnectionRecord,
+  homeOrigin: string,
+): Promise<WayBack> {
+  const subject = subjectOfCon(home.hangarRoot, app.id);
+  if (subject?.homeOrigin === homeOrigin) return { here: true, moved: false };
+  if ((await homepageOriginOf(home, app, subject?.host)) === homeOrigin) {
+    return { here: true, moved: true };
+  }
+  const settings = settingsPageOf(app, subject);
+  return {
+    here: false,
+    ...(subject?.homeOrigin !== undefined ? { address: subject.homeOrigin } : {}),
+    ...(settings !== undefined ? { settings } : {}),
+  };
+}
+
+/** The origin of the homepage GitHub holds for an app; `undefined` when it cannot be read. */
+async function homepageOriginOf(
+  home: GithubHome,
+  app: ConnectionRecord,
+  host: string | undefined,
+): Promise<string | undefined> {
+  if (app.appId === undefined || host === undefined) return undefined;
+  const pem = await readAppSecret(home.secrets, app.appId, "pem");
+  if (pem === undefined) return undefined;
+  try {
+    const now = home.now ?? home.ports.now ?? Date.now;
+    const jwt = await appJwt({ iss: app.appId, pkcs1Pem: pem, now });
+    return new URL((await getAppHomepage(home.ports, serverFor(home, host), jwt)) ?? "").origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Record where GitHub sends people back to from an app, once its owner moved it there. */
+export async function recordWayBack(
+  home: GithubHome,
+  con: string,
+  homeOrigin: string,
+): Promise<{ readonly ok: boolean; readonly reason?: string }> {
+  const done = await changeConnections(home.hangarRoot, (held) => {
+    const subject = held.subjects.get(con);
+    if (subject === undefined || held.records.get(con)?.state === "removed") return false;
+    held.name(con, { ...subject, homeOrigin });
+    return true;
+  });
+  if (!done.ok) return { ok: false, reason: done.reason };
+  return done.value ? { ok: true } : { ok: false, reason: NO_APP };
 }
 
 /** Start an app's record: `creating`, with its owner's choices and where it lives. */
@@ -99,6 +179,8 @@ export async function createAppRecord(
     readonly access: GithubAccess;
     readonly issuesWrite: boolean;
     readonly webhooks: boolean;
+    /** The address the app is created at: GitHub sends people back there, and nowhere else. */
+    readonly homeOrigin: string;
     readonly cmd?: string;
   },
 ): Promise<
@@ -126,6 +208,7 @@ export async function createAppRecord(
     held.name(con, {
       label: name,
       host: opts.host,
+      homeOrigin: new URL(opts.homeOrigin).origin,
       ...(opts.org !== undefined ? { login: opts.org } : {}),
     });
     return held.append(first);
@@ -169,6 +252,7 @@ export async function completeConversion(
       if (!wrote.ok) return { ok: false, reason: wrote.reason };
       const subject = held.subjects.get(con);
       held.name(con, {
+        ...subject,
         label: subject?.label ?? appNameFor(app.ownerLogin),
         host: subject?.host ?? "github.com",
         ...(app.slug !== undefined ? { slug: app.slug } : {}),
@@ -777,6 +861,8 @@ export type DisconnectAnswer = {
   readonly ok: boolean;
   readonly reason?: string;
   readonly settingsUrl?: string;
+  /** Whether GitHub made the app, so there is one to remove there too. */
+  readonly onGithub?: boolean;
   /** Every harness token under the app: those GitHub confirmed are over, and the rest. */
   readonly leases: LeasesEnded;
   /** Secrets Home's store would not delete, in words. */
@@ -822,30 +908,24 @@ export async function disconnectApp(
   }
   const { problem: unended, ...leases } = await endLeases(home, { under, all: true }, harnesses);
   const problem = saidOf([unended, ...refused]);
+  let onGithub = app.appId !== undefined;
   const left = new Set<AppSecretKind>(
     app.appId !== undefined ? await deleteAppSecrets(home.secrets, app.appId) : [],
   );
   for (const { flow, digest } of pendingConversions(home.hangarRoot)) {
     if (flow.connection !== appCon || flow.converted === undefined) continue;
+    onGithub = true;
     const kept = await deleteAppSecrets(home.secrets, flow.converted.id);
     // What the store would not delete stays on the flow, so Home's sweep tries again.
     if (kept.length === 0) finishFlow(home.hangarRoot, digest);
     for (const kind of kept) left.add(kind);
   }
-  const settingsUrl =
-    subject?.slug !== undefined && subject.host !== undefined
-      ? appSettingsUrl({
-          host: subject.host,
-          slug: subject.slug,
-          ...(app.accountType === "organization" && subject.login !== undefined
-            ? { org: subject.login }
-            : {}),
-        })
-      : undefined;
+  const settingsUrl = settingsPageOf(app, subject);
   return {
     ok: true,
     ...(problem !== undefined ? { reason: problem } : {}),
     ...(settingsUrl !== undefined ? { settingsUrl } : {}),
+    ...(onGithub ? { onGithub } : {}),
     leases,
     ...(left.size > 0 ? { secretsLeft: secretsLeftWords([...left]) } : {}),
   };

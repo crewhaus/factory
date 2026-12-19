@@ -95,8 +95,15 @@ export type AppManifest = {
   readonly default_events?: readonly string[];
 };
 
-/** GitHub's limit on an app's name. */
-const NAME_MAX = 34;
+/**
+ * The longest name Home proposes for an app. GitHub takes 34 characters; its slug is as long
+ * as the name, and an address is answered whole only while each part of it is shorter than
+ * {@link ADDRESS_PART_MAX}.
+ */
+export const APP_NAME_MAX = 31;
+
+/** A part of an address this long reads as a credential, so Home's answers cover it. */
+const ADDRESS_PART_MAX = 32;
 
 /** The manifest for one app. `homeOrigin` is Home's own address, where GitHub sends people back. */
 export function buildManifest(opts: {
@@ -109,7 +116,7 @@ export function buildManifest(opts: {
 }): AppManifest {
   const home = new URL(opts.homeOrigin).origin;
   const base = {
-    name: opts.name.slice(0, NAME_MAX),
+    name: opts.name.slice(0, APP_NAME_MAX),
     url: home,
     public: false as const,
     redirect_url: `${home}/oauth/github/manifest`,
@@ -130,12 +137,16 @@ export function buildManifest(opts: {
   };
 }
 
-/** The app's settings page on GitHub, for "Remove the app on GitHub too". */
+/**
+ * The app's settings page on GitHub, or `undefined` when a part of its address is too long to
+ * be answered whole: an address with a part covered leads nowhere.
+ */
 export function appSettingsUrl(opts: {
   readonly host: string;
   readonly slug: string;
   readonly org?: string;
-}): string {
+}): string | undefined {
+  if ([opts.slug, opts.org ?? ""].some((part) => part.length >= ADDRESS_PART_MAX)) return undefined;
   const web = `https://${opts.host}`;
   return opts.org === undefined
     ? `${web}/settings/apps/${opts.slug}`

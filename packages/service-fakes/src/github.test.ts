@@ -663,6 +663,19 @@ describe("the GitHub App endpoints", () => {
     expect((await list(jwt(app, pem, { iss: String(app + 1) }))).status).toBe(401);
   });
 
+  test("the app itself is read with its own JWT, its homepage as the manifest or its owner gave it", async () => {
+    const fake = start();
+    const { app, pem } = await convert(fake, { metadata: "read" });
+    const read = (auth: string) => authed(fake, "GET", "/app", auth);
+    expect((await read("Bearer nothing")).status).toBe(401);
+    fake.setHomepage(app, "https://home.example.test");
+    const answer = await read(jwt(app, pem));
+    expect(await answer.json()).toMatchObject({
+      id: app,
+      external_url: "https://home.example.test",
+    });
+  });
+
   test("a token is narrowed to the installation's repositories and permissions, else 422", async () => {
     const fake = start();
     const { app, pem } = await convert(fake, { metadata: "read", contents: "read" });

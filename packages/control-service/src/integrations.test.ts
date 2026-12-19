@@ -75,7 +75,7 @@ describe("the GitHub commands, refused before a receipt", () => {
     const named = githubCommands().disconnect(h, con, "CrewHaus for acme");
     expect(!named.ok && named.refusal.message).toContain(`Type its id, ${con}`);
     expect(githubCommands().disconnect(h, con, con).ok).toBe(true);
-    const install = githubCommands().installStart(h, mintId("prn"), con);
+    const install = await githubCommands().installStart(h, con);
     expect(!install.ok && install.refusal.reason).toBe("subject_unreadable");
   });
 
@@ -115,7 +115,7 @@ describe("the GitHub commands, refused before a receipt", () => {
 
   test("starting an app needs Home's browser pages", async () => {
     const { h } = await home();
-    const plan = await githubCommands().start(h, mintId("prn"), {
+    const plan = await githubCommands().start(h, {
       access: "read",
       issuesWrite: false,
     } as never);
@@ -141,7 +141,7 @@ describe("the GitHub commands, refused before a receipt", () => {
 
   test("linking an account needs the app's client secret in Home's store", async () => {
     const { h } = await home({ issuePage: () => "/oauth/github/go/x" });
-    const plan = await githubCommands().linkStart(h, mintId("prn"), undefined);
+    const plan = await githubCommands().linkStart(h, undefined);
     expect(!plan.ok && plan.refusal.reason).toBe("secret_missing");
   });
 
@@ -150,8 +150,8 @@ describe("the GitHub commands, refused before a receipt", () => {
     const commands = githubCommands();
     const prn = mintId("prn");
     for (const plan of [
-      await commands.installStart(without.h, prn, without.con),
-      await commands.linkStart(without.h, prn, undefined),
+      await commands.installStart(without.h, without.con),
+      await commands.linkStart(without.h, undefined),
     ]) {
       expect(!plan.ok && plan.refusal.reason).toBe("not_served");
     }
@@ -162,13 +162,13 @@ describe("the GitHub commands, refused before a receipt", () => {
         return "/oauth/github/form/abc";
       },
     });
-    const plan = await commands.start(h, prn, {
+    const plan = await commands.start(h, {
       account: "personal",
       access: "read",
       issuesWrite: false,
     });
     if (!plan.ok) throw new Error(plan.refusal.message);
-    const { value } = await plan.effect({ id: mintId("cmd") } as CommandReceipt);
+    const { value } = await plan.effect({ id: mintId("cmd"), actor: prn } as CommandReceipt);
     expect(value).toMatchObject({ formUrl: "/oauth/github/form/abc" });
     const state = new URL(pages[0]?.target ?? "").searchParams.get("state") as string;
     expect(state.length).toBeGreaterThan(40);

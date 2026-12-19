@@ -15,8 +15,8 @@
  *   out on this computer. A read sends no key.
  * - What Home answers is printed at this module's one exit, with every display control
  *   escaped (`./printable`): its words and the twin it names on a refusal, `Done`,
- *   `Accepted` or `Not done` with the receipt's id, what went wrong and what to do next, or
- *   the body of a read.
+ *   `Accepted` or `Not done` with the receipt's id, what went wrong, what was left undone
+ *   (a token that stays valid, and until when) and what to do next, or the body of a read.
  * - `--dir` names a folder on this computer and is refused. A Home that cannot be reached
  *   is named, with the same command to run on Home's computer.
  *
@@ -51,10 +51,12 @@ import { type CallAnswer, type HangarClient, createClient } from "@crewhaus/cont
 import {
   type RemoteSubmit,
   type SubmitRequest,
+  unfinishedLines,
   wireClientControl,
 } from "@crewhaus/control-service";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import { closestOperations } from "./api-cmd";
 import { needsGithubPage } from "./github-page";
 import { exitLines } from "./printable";
@@ -430,11 +432,14 @@ function receiptLines(
   const lines = typeof body["line"] === "string" ? [body["line"]] : [];
   const { id, state } = receipt;
   const outcome = receipt.outcome;
+  /** What the command left undone, where the lines before it do not say it already. */
+  const unfinished = (before: readonly string[]): string[] =>
+    unfinishedLines(Array.isArray(receipt.effects) ? receipt.effects : [])
+      .filter((note, i, all) => all.indexOf(note) === i && !before.some((l) => l.includes(note)))
+      .map((note) => `  ${note}`);
   if (state === "succeeded") {
-    return {
-      lines: [...lines, `Done (${id})`, ...text("problem"), ...text("next")],
-      exitCode: 0,
-    };
+    const said = [...lines, `Done (${id})`, ...text("problem")];
+    return { lines: [...said, ...unfinished(said), ...text("next")], exitCode: 0 };
   }
   if (state === "accepted" || state === "running") {
     return {
@@ -446,13 +451,13 @@ function receiptLines(
       exitCode: 0,
     };
   }
-  const notDone = [
+  const why = [
     ...lines,
     `Not done (${id})`,
     ...(typeof outcome?.message === "string" ? [`  ${outcome.message}`] : []),
     ...(body["problem"] !== outcome?.message ? text("problem") : []),
-    ...text("next"),
   ];
+  const notDone = [...why, ...unfinished(why), ...text("next")];
   if (state === "rejected") {
     return {
       lines: notDone,
@@ -488,7 +493,8 @@ export async function runRemoteTwin(
   const flags = takeFlags(argv);
   if ("problem" in flags) return done([flags.problem], EXIT_FOR_ERROR.invalid);
   json = flags.json;
-  const local = `crewhaus ${flags.rest.join(" ")}`;
+  // The same command for Home's computer, as it is pasted there.
+  const local = `crewhaus ${flags.rest.map((word) => shellWord(word)).join(" ")}`;
   if (flags.dir) {
     return done(
       ["--dir names a folder on this computer; with --server name the harness by id"],
@@ -518,8 +524,13 @@ export async function runRemoteTwin(
       return done(
         [
           `${local}: not a command this Home runs. Usage:`,
-          ...[...new Set(near.map((row) => twinUsage(row.cliTwin as CliTwin)))].map(
-            (usage) => `  ${usage} --server <url>`,
+          ...new Set(
+            near.map((row) => {
+              const usage = twinUsage(row.cliTwin as CliTwin);
+              return Object.hasOwn(REMOTE_UNSUPPORTED, row.id)
+                ? `  On Home's computer: ${usage}`
+                : `  ${usage} --server <url>`;
+            }),
           ),
         ],
         EXIT_FOR_ERROR.invalid,

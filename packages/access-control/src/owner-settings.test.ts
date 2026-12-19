@@ -6,7 +6,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { SETTINGS_FILENAME, readOwnerSettings, writeOwnerBlock } from "./owner-settings";
+import {
+  SETTINGS_FILENAME,
+  homeAddressOf,
+  readOwnerSettings,
+  writeOwnerBlock,
+} from "./owner-settings";
 import { removeTempDirs, tempDir } from "./test-helpers";
 
 afterAll(removeTempDirs);
@@ -161,4 +166,13 @@ describe("the ingress block", () => {
       expect(bad.ok && bad.warnings.join("\n")).toContain("ingress");
     }
   });
+});
+
+test("Home's own address is https, or http on this computer, as an origin", () => {
+  expect(homeAddressOf("https://home.example.test/console?x=1")).toBe("https://home.example.test");
+  expect(homeAddressOf("http://localhost:7777")).toBe("http://localhost:7777");
+  const userinfo = `https://${["sam", "pw"].join(":")}@home.example.test`;
+  for (const other of ["http://home.example.test", "null", null, 7, userinfo]) {
+    expect(homeAddressOf(other)).toBeUndefined();
+  }
 });

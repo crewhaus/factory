@@ -73,6 +73,22 @@ function isLoopbackHostName(host: string): boolean {
   return bare === "localhost" || isLoopbackAddress(bare);
 }
 
+/**
+ * An address Home takes as its own (`links.baseUrl`), as its origin: https, or http on this
+ * computer; `undefined` for anything else.
+ *
+ * First consumers: {@link readOwnerSettings}, and Home's GitHub start operations, which say
+ * what to set it to only when it would be taken.
+ */
+export function homeAddressOf(candidate: unknown): string | undefined {
+  if (typeof candidate !== "string" || !URL.canParse(candidate)) return undefined;
+  const url = new URL(candidate);
+  if (url.username !== "" || url.password !== "") return undefined;
+  return url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHostName(url.hostname))
+    ? url.origin
+    : undefined;
+}
+
 function fieldFault(path: string, field: string, problem: string): OwnerSettingsRead {
   return { ok: false, reason: `${path}: ${field} ${problem}` };
 }
@@ -190,20 +206,8 @@ export function readOwnerSettings(hangarRoot: string): OwnerSettingsRead {
     if (!isRecord(links)) {
       warnings.push(`${path}: links must be an object; it is ignored`);
     } else if (links["baseUrl"] !== undefined) {
-      const candidate = links["baseUrl"];
-      let parsed: URL | undefined;
-      try {
-        parsed = typeof candidate === "string" ? new URL(candidate) : undefined;
-      } catch {
-        parsed = undefined;
-      }
-      const ok =
-        parsed !== undefined &&
-        parsed.username === "" &&
-        parsed.password === "" &&
-        (parsed.protocol === "https:" ||
-          (parsed.protocol === "http:" && isLoopbackHostName(parsed.hostname)));
-      if (ok && parsed !== undefined) baseUrl = parsed.origin;
+      const address = homeAddressOf(links["baseUrl"]);
+      if (address !== undefined) baseUrl = address;
       else {
         warnings.push(
           `${path}: links.baseUrl must be an https address, or http on this computer; it is ignored`,

@@ -35,7 +35,10 @@ none), and gives a harness a token for one repository that lasts at most an hour
   value for a cookie of the flow's own in the browser that started it (`flowCookie`,
   HttpOnly). `takeFlow` uses the state once, for its purpose and Host, and only with that
   browser's cookie. Home answers a path of its own rather than GitHub's address, so the state
-  is in no answer, receipt or log.
+  is in no answer, receipt or log. GitHub sends people back to the address an app was created
+  at, so that address is kept with the app: `wayBackOf` says whether a flow started at Home's
+  address can come back, and asks GitHub for the app's homepage when the record names another;
+  `recordWayBack` records an app its owner moved.
 - **Home.** `createAppRecord`, `completeConversion` and `storeConverted` record an app as
   it is created; `syncApp` keeps its installations and their repositories in step with
   GitHub, once each however many syncs run (`seeApp` asks, `recordApp` writes, and
@@ -44,7 +47,8 @@ none), and gives a harness a token for one repository that lasts at most an hour
   flow is over with nothing created, for `endUncreatedApp`; `settleConversions` finishes an app whose key was
   stored and whose record was not, or deletes that key when the app is gone; `disconnectApp`
   removes the records, ends every token under them and deletes the app's secrets, naming any
-  secret the store kept.
+  secret the store kept. The name Home proposes is at most `APP_NAME_MAX` characters, and
+  `settingsPageOf` is the app's settings page, or nothing when the address cannot be shown whole.
 
 Every request goes to the GitHub server the owner connected, through
 `assertCodehostOrigin`, with redirects refused, a 30-second deadline and capped bodies.

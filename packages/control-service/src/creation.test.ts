@@ -29,7 +29,7 @@ import {
   writeSubjects,
 } from "@crewhaus/control-records";
 import { refreshLeases } from "@crewhaus/github-app";
-import { readLease } from "@crewhaus/tool-codehost/credentials";
+import { readLease, shellWord } from "@crewhaus/tool-codehost/credentials";
 import { writeBindings } from "@crewhaus/tool-work/workspace";
 // The GitHub App package's own test set-up: a Home with a connected app and a fake GitHub.
 import {
@@ -1113,9 +1113,13 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
           [
             listed(w.r.harness),
             "a copy of a harness Home lists elsewhere",
-            `crewhaus harness add ${copy}`,
+            `crewhaus harness add ${shellWord(copy)}`,
           ],
-          [listed(undefined), "a folder that is gone", `crewhaus harness relocate ${HRN} ${copy}`],
+          [
+            listed(undefined),
+            "a folder that is gone",
+            `crewhaus harness relocate ${HRN} ${shellWord(copy)}`,
+          ],
         ] as const) {
           for (const plan of [
             w.work.bind(home, head, MANAGER, through),
@@ -1151,7 +1155,7 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
         const bind = w.work.bind(unlisted, w.head, MANAGER, through);
         expect(!bind.ok && bind.refusal).toMatchObject({
           reason: "harness_unregistered",
-          verb: `crewhaus harness add ${w.r.harness}`,
+          verb: `crewhaus harness add ${shellWord(w.r.harness)}`,
         });
         const ended = await w.change("connections.unbind", w.work.unbind(unlisted, w.head, "app"));
         expect(ended.receipt?.state).toBe("succeeded");

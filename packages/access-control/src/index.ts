@@ -114,6 +114,7 @@ export {
   type OwnerSettings,
   type OwnerSettingsRead,
   SETTINGS_FILENAME,
+  homeAddressOf,
   readOwnerSettings,
   writeOwnerBlock,
 } from "./owner-settings";

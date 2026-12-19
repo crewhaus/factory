@@ -17,7 +17,9 @@ import {
   leaseCredentialProvider,
   leasePathOf,
   readLease,
+  refreshVerb,
   serverHolds,
+  shellWord,
 } from "./credentials";
 import {
   CODEHOST_TOOLS,
@@ -176,18 +178,18 @@ describe("installation mode", () => {
     const ask = () => provider({ origins: [origin], repo: "acme/widget" });
     expect(await ask()).toMatchObject({
       why: "absent",
-      message: `GitHub access for app has not been issued yet. Run: crewhaus github refresh --harness ${dir}`,
+      message: `GitHub access for app has not been issued yet. Run: crewhaus github refresh --harness ${shellWord(dir)}`,
     });
     mkdirSync(join(dir, LEASE_DIR), { recursive: true });
     writeFileSync(join(dir, leasePathOf("app")), "{");
     expect(await ask()).toMatchObject({
       why: "unreadable",
-      message: `GitHub access for app could not be read: The lease is not one this version reads. Run: crewhaus github refresh --harness ${dir}`,
+      message: `GitHub access for app could not be read: The lease is not one this version reads. Run: crewhaus github refresh --harness ${shellWord(dir)}`,
     });
     plant(lease({ expiresAt: new Date(NOW).toISOString() }));
     expect(await ask()).toMatchObject({
       why: "expired",
-      message: `GitHub access for app expired. Run: crewhaus github refresh --harness ${dir}`,
+      message: `GitHub access for app expired. Run: crewhaus github refresh --harness ${shellWord(dir)}`,
     });
   });
 
@@ -288,5 +290,26 @@ describe("installation mode's configuration", () => {
       expect(serverHolds(tenant.api, [other])).toBe(false);
       expect(serverHolds(other, [tenant.git])).toBe(false);
     }
+  });
+});
+
+describe("a command a message prints", () => {
+  test("holds each word as it is, or quoted so that a shell reads one word", () => {
+    for (const plain of [
+      "hrn_0123456789abcdef",
+      "--confirm",
+      "/srv/agents/triage",
+      "acme/widgets",
+    ]) {
+      expect(shellWord(plain, "linux")).toBe(plain);
+      expect(shellWord(plain, "win32")).toBe(plain);
+    }
+    expect(shellWord("CrewHaus for acme", "darwin")).toBe("'CrewHaus for acme'");
+    expect(shellWord("it's $(here)", "linux")).toBe("'it'\\''s $(here)'");
+    expect(shellWord("", "linux")).toBe("''");
+    expect(shellWord("C:\\agents\\triage", "win32")).toBe("C:\\agents\\triage");
+    expect(shellWord("C:\\My Agents", "win32")).toBe('"C:\\My Agents"');
+    expect(refreshVerb("/srv/my agents")).toContain(`--harness ${shellWord("/srv/my agents")}`);
+    expect(refreshVerb("/srv/my agents")).not.toContain("--harness /srv/my agents");
   });
 });

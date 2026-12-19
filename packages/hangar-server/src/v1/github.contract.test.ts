@@ -6,9 +6,11 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
-import { controlPaths } from "@crewhaus/control-records";
+import { controlPaths, foldStates } from "@crewhaus/control-records";
+import { workspaceCommandsLedger } from "@crewhaus/control-service";
+import { connectionsById } from "@crewhaus/github-app";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
-import { leasePathOf } from "@crewhaus/tool-codehost/credentials";
+import { leasePathOf, readLease } from "@crewhaus/tool-codehost/credentials";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
 import { type TestHome, removeRoots, seedHome } from "../../../github-app/src/test-helpers";
 import { type V1Home, v1Home } from "../__test__/v1-home";
@@ -174,6 +176,96 @@ describe("a harness bound through a GitHub App", () => {
       expect(JSON.stringify(retired.body)).toContain("retire.github-lease");
       expect(fake.revokedTokens()).toContain(third);
       expect(await Bun.file(file()).exists()).toBe(false);
+    },
+    SLOW,
+  );
+});
+
+describe("a running Home", () => {
+  /** A Home with a bound harness, its GitHub at `at`; its owner's webhook address when `open`. */
+  async function running(at: FakeGitHub, open: boolean) {
+    const server = { web: at.url, api: at.url };
+    const own = await v1Home({
+      github: { ports: { allowLoopback: true, serverFor: () => server } },
+      ingress: { port: 0 },
+      ...(open
+        ? {
+            prepare: ({ hangarRoot }) =>
+              writeFileSync(
+                join(hangarRoot, "settings.json"),
+                JSON.stringify({
+                  ingress: { publicUrl: "https://hooks.example.test", port: 7788 },
+                }),
+              ),
+          }
+        : {}),
+    });
+    const harness = await own.harness("in-the-background");
+    const made = await seedHome(at, {
+      at: { hangarRoot: own.t.hangarRoot, harnessDir: harness.dir, harness: harness.id },
+    });
+    return { own, harness, made };
+  }
+
+  test(
+    "takes a signed delivery at its ingress and syncs the app, and its tick mints the harness's token",
+    async () => {
+      const at = fakeGitHub();
+      const { own, harness, made } = await running(at, true);
+      try {
+        const ingress = own.t.server.ingress;
+        if (ingress === undefined) throw new Error("no ingress");
+        at.install(made.app.appId, { account: "acme-two", repos: ["acme-two/tools"] });
+        const to = `${ingress.url}/hooks/github/${made.app.con}`;
+        const event = { action: "created", installation: { id: 1 } };
+        const forged = await at.deliverWebhook(to, "installation", event, "another secret");
+        expect(forged.status).toBe(401);
+        const sent = await at.deliverWebhook(to, "installation", event, made.app.webhookSecret);
+        expect(sent.status).toBe(200);
+        // Stopping the ingress is how a Home waits for it; here the receipt says it is done.
+        const deliveries = () => {
+          const fold = foldStates(workspaceCommandsLedger(own.t.hangarRoot));
+          if (!fold.ok) throw new Error(fold.reason);
+          return [...fold.objects.values()]
+            .map((o) => o.record as Record<string, unknown>)
+            .filter((r) => r["kind"] === "github.delivery");
+        };
+        while (!["succeeded", "failed"].includes(String(deliveries()[0]?.["state"]))) {
+          await Bun.sleep(10);
+        }
+        expect(deliveries()).toMatchObject([{ state: "succeeded" }]);
+        const byId = connectionsById(own.t.hangarRoot);
+        if (typeof byId === "string") throw new Error(byId);
+        expect(
+          [...byId.values()].filter((c) => c.kind === "github-installation").map((c) => c.state),
+        ).toEqual(["connected", "connected"]);
+
+        expect(readLease(harness.dir, "app").state).toBe("absent");
+        const tick = await own.t.server.scheduler.tick();
+        expect(tick.ran).toEqual(expect.arrayContaining(["github-leases", "github-installations"]));
+        expect(tick.failed).toEqual([]);
+        expect(readLease(harness.dir, "app").state).toBe("present");
+      } finally {
+        await own.t.stop();
+        await at.stop();
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "with no public address set, serves no webhook and still keeps the harness's token",
+    async () => {
+      const at = fakeGitHub();
+      const { own, harness } = await running(at, false);
+      try {
+        expect(own.t.server.ingress).toBeUndefined();
+        await own.t.server.scheduler.tick();
+        expect(readLease(harness.dir, "app").state).toBe("present");
+      } finally {
+        await own.t.stop();
+        await at.stop();
+      }
     },
     SLOW,
   );

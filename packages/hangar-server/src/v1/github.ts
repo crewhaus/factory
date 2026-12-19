@@ -6,9 +6,12 @@
  *
  * The three operations that start a flow answer a path on Home, which opens once and only in
  * this browser; the address on GitHub it leads to holds the flow's state and is never
- * answered. GitHub sends the person back to the address Home calls its own, so a flow starts
- * only there.
+ * answered. GitHub sends the person back to the address an app was created at, so a flow
+ * starts only in a browser that has Home open at the address Home calls its own, and from an
+ * app that exists only when that is the address GitHub sends people back to. Anywhere else it
+ * is refused before its receipt, with the address to open.
  */
+import { homeAddressOf } from "@crewhaus/access-control";
 import { type GithubAppStartRequest, isId } from "@crewhaus/control-contract";
 import { readConnectionBindings } from "@crewhaus/control-records";
 import {
@@ -21,10 +24,10 @@ import {
 import {
   type FlowBinding,
   appSecretName,
-  appSettingsUrl,
   configuredOf,
   connectionsById,
   flowCookie,
+  settingsPageOf,
   subjectOfCon,
 } from "@crewhaus/github-app";
 import { leaseProblem, readLease } from "@crewhaus/tool-codehost/credentials";
@@ -47,23 +50,39 @@ const BOUND_CAP = 200;
 const homeOriginOf = (ctx: V1Context): string => ctx.deps.baseUrl ?? ctx.url.origin;
 
 /**
- * Refuse to start a flow from another address than the one GitHub sends the person back to:
- * the browser keeps the flow's cookie for the address it is on, so the way back could not
- * finish.
+ * Refuse to start a flow unless the browser has Home open at the address Home calls its own:
+ * GitHub sends the person back there, the browser keeps the flow's cookie for the address it
+ * is on, and the way back checks the Host. `Origin` is where the browser is; `Host` is what
+ * a proxy between them passed on.
  */
 function startedAtHome(ctx: V1Context): void {
-  const { baseUrl } = ctx.deps;
-  if (baseUrl === undefined) return;
-  const home = new URL(baseUrl);
-  const host = (ctx.req.headers.get("host") ?? ctx.url.host).toLowerCase();
+  const home = new URL(homeOriginOf(ctx));
   const origin = ctx.req.headers.get("origin");
+  const host = (ctx.req.headers.get("host") ?? ctx.url.host).toLowerCase();
   if (host === home.host && (origin === null || origin === home.origin)) return;
+  // An address Home could be told is its own, when the owner set none.
+  const at = ctx.deps.baseUrl === undefined ? homeAddressOf(origin) : undefined;
+  const [message, remedy] =
+    origin === home.origin
+      ? [
+          `Home is open at ${home.origin}, and the proxy in front of it asks Home for ${host} instead. Have the proxy pass on the Host it was asked for, then try again.`,
+          "Have the proxy pass on the Host",
+        ]
+      : at !== undefined
+        ? [
+            `This browser has Home open at ${at}, and GitHub would send you back to ${home.origin}. Set links.baseUrl to ${at} in Home's settings.json, start Home again, then try again.`,
+            `Set links.baseUrl to ${at}`,
+          ]
+        : [
+            `GitHub sends you back to Home at ${home.origin}. Open Home there to do this.`,
+            `Open ${home.origin}`,
+          ];
   throw new V1Error({
     status: 409,
     code: "precondition_failed",
     reason: "other_address",
-    message: `GitHub sends you back to Home at ${home.origin}. Open Home there to do this.`,
-    remedy: `Open ${home.origin}`,
+    message,
+    remedy,
   });
 }
 
@@ -218,16 +237,7 @@ const status: V1Handler = async (ctx) => {
       issuesWrite: app.issuesWrite === true,
       updates: app.webhooks === true ? "webhooks" : "polling",
       configured: await configuredOf(secrets, app.appId),
-      settingsUrl:
-        subject?.slug !== undefined
-          ? appSettingsUrl({
-              host,
-              slug: subject.slug,
-              ...(app.accountType === "organization" && subject.login !== undefined
-                ? { org: subject.login }
-                : {}),
-            })
-          : null,
+      settingsUrl: settingsPageOf(app, subject) ?? null,
       installations: all
         .filter((i) => i.kind === "github-installation" && i.app === app.id)
         .map((i) => ({
@@ -292,7 +302,7 @@ const status: V1Handler = async (ctx) => {
 const appsStart: V1Handler = async (ctx) => {
   const home = await homeOf(ctx);
   return startsFlow(ctx, {}, () =>
-    githubCommands().start(home, ctx.actor ?? "", ctx.body as unknown as GithubAppStartRequest),
+    githubCommands().start(home, ctx.body as unknown as GithubAppStartRequest),
   );
 };
 
@@ -300,7 +310,7 @@ const installationsStart: V1Handler = async (ctx) => {
   const con = conParam(ctx);
   const home = await homeOf(ctx);
   return startsFlow(ctx, { target: `home/connection/${con}` }, () =>
-    githubCommands().installStart(home, ctx.actor ?? "", con),
+    githubCommands().installStart(home, con),
   );
 };
 
@@ -340,7 +350,7 @@ const disconnect: V1Handler = async (ctx) => {
 const linkStart: V1Handler = async (ctx) => {
   const home = await homeOf(ctx);
   const app = typeof ctx.body["app"] === "string" ? (ctx.body["app"] as string) : undefined;
-  return startsFlow(ctx, {}, () => githubCommands().linkStart(home, ctx.actor ?? "", app));
+  return startsFlow(ctx, {}, () => githubCommands().linkStart(home, app));
 };
 
 export const GITHUB_HANDLERS: Readonly<Record<string, V1Handler>> = {
