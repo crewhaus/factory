@@ -65,6 +65,13 @@ export type SearchOptions = {
    * cut: what a reader's own permissions say beyond reading the harness and its content.
    */
   readonly allowDoc?: (harness: SearchHarness, doc: SearchDoc) => boolean;
+  /**
+   * Rank a doc by this, given the title the reader would see, and not by the words it says;
+   * 0 leaves it out. `q` is then the caller's own to read: no filter in it is applied here.
+   */
+  readonly rankBy?: (doc: SearchDoc, title: string) => number;
+  /** Leave out a harness that has no index; `coverage.namesOnly` still names it. */
+  readonly indexedOnly?: boolean;
   /** Fold a harness that has no index in memory and search it whole; only for one harness. */
   readonly foldMissing?: boolean;
   readonly thredz?: (hrn: string) => ThredzSource | undefined;
@@ -93,6 +100,17 @@ type Source = {
   readonly truncated: boolean;
   readonly thredz: "live" | "cached" | "off";
   readonly kinds: readonly string[];
+};
+
+const NOT_SEARCHED: Omit<Source, "harness" | "asOf"> = {
+  docs: [],
+  postings: postingsOf([]),
+  epoch: "none",
+  shard: undefined,
+  namesOnly: true,
+  truncated: false,
+  thredz: "off",
+  kinds: [],
 };
 
 type Match = {
@@ -136,6 +154,7 @@ async function sourceOf(harness: SearchHarness, opts: SearchOptions): Promise<So
   }
   const read = new HarnessRead(readOptions(harness, opts));
   const asOf = read.now().toISOString();
+  if (opts.indexedOnly === true) return { ...NOT_SEARCHED, harness, asOf };
   if (opts.foldMissing === true) {
     const content = await shardContent(readOptions(harness, opts));
     return {
@@ -178,6 +197,15 @@ function statusAt(doc: SearchDoc, now: Date): string | undefined {
   const expired = doc.expiresAt !== undefined && Date.parse(doc.expiresAt) <= now.getTime();
   return expired && doc.status === "live" ? "expired" : doc.status;
 }
+
+const asNow = (doc: SearchDoc, now: Date): SearchDoc => {
+  const status = statusAt(doc, now);
+  return status === undefined || status === doc.status ? doc : { ...doc, status };
+};
+
+/** The title this reader sees. */
+const titleFor = (doc: SearchDoc, content: boolean): string =>
+  content ? (doc.contentTitle ?? doc.title) : doc.title;
 
 /** Every status a doc answers to: its store's own word, and `live` for an item that is. */
 function statusWords(doc: SearchDoc, now: Date): readonly string[] {
@@ -235,7 +263,8 @@ function readCursor(text: string | undefined): Cursor | undefined {
 /** Search the harnesses the reader may read. */
 export async function search(opts: SearchOptions): Promise<SearchAnswer> {
   const now = opts.now?.() ?? new Date();
-  const query = parseQuery(opts.q);
+  const { rankBy } = opts;
+  const query = rankBy === undefined ? parseQuery(opts.q) : parseQuery("");
   const scope = opts.scope ?? "fleet";
   const limit = Math.max(1, Math.min(opts.limit ?? SEARCH_LIMIT_DEFAULT, SEARCH_LIMIT_MAX));
   // Before anything is opened: only the harnesses the reader may read.
@@ -265,7 +294,9 @@ export async function search(opts: SearchOptions): Promise<SearchAnswer> {
       if (doc === undefined || !visible(doc, scope, content)) continue;
       if (wanted !== undefined && !wanted.has(doc.kind)) continue;
       if (opts.allowDoc?.(source.harness, doc) === false) continue;
-      if (passes(doc, query, now)) matches.push({ source, doc, score, content });
+      if (!passes(doc, query, now)) continue;
+      const ranked = rankBy === undefined ? score : rankBy(asNow(doc, now), titleFor(doc, content));
+      if (rankBy === undefined || ranked > 0) matches.push({ source, doc, score: ranked, content });
     }
   }
   matches.sort(
@@ -424,7 +455,7 @@ function hitOf(match: Match, terms: readonly string[], stale: boolean): SearchHi
   return {
     kind: doc.kind,
     ref: doc.ref,
-    title: content ? (doc.contentTitle ?? doc.title) : doc.title,
+    title: titleFor(doc, content),
     ...(cut !== undefined ? { snippet: { text: cut, highlights: highlightsOf(cut, terms) } } : {}),
     source: {
       harness: source.harness.hrn,

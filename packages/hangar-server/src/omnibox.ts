@@ -24,22 +24,32 @@
  *    helpers. The index opens no transcript and parses no JSONL body: it
  *    indexes names, ids and titles, which is what a jump-to-thing box needs.
  *
- * WHAT IS DELIBERATELY NOT INDEXED. Wiki BODIES and fact TEXT are not in the
- * index — a fleet-wide full-text index is a cost this lazy structure cannot
- * pay honestly, and pretending to search bodies while only matching titles
- * is worse than saying so. Titles, tags and slugs are indexed; the wiki
- * screen's own search does full text within one harness.
+ * NAMES ONLY, FROM TWO PLACES. Conversations, articles and facts come from the
+ * harness's search index (`@crewhaus/knowledge-index`), matched here by their
+ * names, as everything in this box is; `search.query` matches what they say.
+ * A harness whose index is not built yet is listed from its folders. The rest
+ * (groups, tags, datasets, graders, eval runs, incidents, requests) is listed
+ * from the registry and the folders always.
+ *
+ * WHO IS ASKING ({@link searchHome}). What the caller may not see is left out
+ * before anything is ranked or counted, by the rule `search.query` keeps: the
+ * lists below are shared by every caller, so none of them is an answer itself.
  */
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { APPROVAL_TTL_MS, emptyModel, harnessAttention, refreshModel } from "@crewhaus/attention";
+import { parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import type { ApproverRead } from "@crewhaus/control-records";
 import { harnessEnvFacts } from "@crewhaus/harness-supervisor";
+import { type SearchDoc, search as searchKnowledge } from "@crewhaus/knowledge-index";
+import type { RequestAccess } from "./access";
 import { APPROVALS_FILENAME } from "./approvals";
 import { MAX_JSONL_LINES, SAFE_SEGMENT_RE, SESSION_JSON_RE } from "./constants";
 import { readJsonlCapped } from "./jsonl";
 import { MENU_ACTION_PROVIDERS } from "./menu/actions";
 import { resolveInside } from "./safety";
+import { searchGate } from "./search-gate";
+import { registerHomeSearchProviders } from "./search-providers";
 import { reachableSessionRoot } from "./sessions";
 import { liveWikiSegments } from "./store-layout";
 
@@ -164,16 +174,29 @@ export function scoreMatch(title: string, query: string): number {
   return 0;
 }
 
+/** An entry as it is held here, with what is never served: it is stripped from every answer. */
+type HeldEntry = OmniEntry & {
+  /** Another name it is found by, such as a named conversation's id. */
+  readonly also?: string;
+  /** The decision a request's item is about, by which a caller may be shown it. */
+  readonly decision?: string;
+};
+
+const scoreOf = ({ title, also }: HeldEntry, query: string): number =>
+  Math.max(scoreMatch(title, query), also === undefined ? 0 : scoreMatch(also, query));
+
+const served = ({ also: _also, decision: _decision, ...entry }: HeldEntry): OmniEntry => entry;
+
 /** Rank entries for a query, best first, ties broken by kind order then
  *  title so results never reshuffle between identical queries. */
 export function rankEntries(
-  entries: readonly OmniEntry[],
+  entries: readonly HeldEntry[],
   query: string,
   limit: number = OMNI_LIMIT,
 ): readonly OmniEntry[] {
   const kindOrder = new Map(OMNI_KINDS.map((k, i) => [k, i]));
   return entries
-    .map((entry) => ({ entry, score: scoreMatch(entry.title, query) }))
+    .map((entry) => ({ entry, score: scoreOf(entry, query) }))
     .filter((row) => row.score > 0)
     .sort(
       (a, b) =>
@@ -182,7 +205,7 @@ export function rankEntries(
         a.entry.title.localeCompare(b.entry.title),
     )
     .slice(0, limit)
-    .map((row) => row.entry);
+    .map((row) => served(row.entry));
 }
 
 // ---------------------------------------------------------------------------
@@ -340,11 +363,11 @@ export function harnessIndexToken(dir: string): string {
 export function buildHarnessEntries(
   harness: IndexHarness,
   nowMs: number = Date.now(),
-): readonly OmniEntry[] {
+): readonly HeldEntry[] {
   const { id, dir, specName } = harness;
   const indexedAt = new Date(nowMs).toISOString();
-  const out: OmniEntry[] = [];
-  const push = (entry: Omit<OmniEntry, "source" | "indexedAt">): void => {
+  const out: HeldEntry[] = [];
+  const push = (entry: Omit<HeldEntry, "source" | "indexedAt">): void => {
     if (out.length < MAX_ENTRIES_PER_HARNESS) out.push({ ...entry, source: specName, indexedAt });
   };
 
@@ -518,6 +541,7 @@ export function buildHarnessEntries(
       subtitle: `${ASK_STATE_WORDS[item.state] ?? item.state} · ${specName}`,
       href: `#/home/needs-you?item=${att}`,
       harnessId: id,
+      decision: item.source.id,
     });
   }
 
@@ -566,12 +590,22 @@ export function harnessOwnerLookup(
 // The index
 // ---------------------------------------------------------------------------
 
+/** The kinds a harness's search index answers for, when it has one. */
+const FROM_INDEX: ReadonlySet<OmniKind> = new Set(["session", "wiki", "fact"]);
+
 /** What a search knows about its caller, beside the index. */
 export type OmniSearchOptions = {
   /** A harness's owner, by display name, or `undefined` when none is known. */
   readonly ownerOf?: (harnessId: string) => string | undefined;
   /** Whether the caller holds `permission` on a harness, for the actions it may be offered. */
   readonly allowed?: (permission: string, harness: string) => boolean;
+  /** Whether the caller may be shown an entry at all: asked before it is ranked or counted. */
+  readonly shown?: (entry: HeldEntry) => boolean;
+  /** What the search index answered, for the harnesses that have one. */
+  readonly found?: {
+    readonly harnesses: ReadonlySet<string>;
+    readonly entries: readonly HeldEntry[];
+  };
 };
 
 export type OmniIndex = {
@@ -590,7 +624,7 @@ export type OmniIndex = {
 
 export function createOmniIndex(
   deps: {
-    readonly build?: (harness: IndexHarness, nowMs: number) => readonly OmniEntry[];
+    readonly build?: (harness: IndexHarness, nowMs: number) => readonly HeldEntry[];
     readonly token?: (dir: string) => string;
     /** The clock an index build is stamped with (each entry's `indexedAt`). */
     readonly now?: () => number;
@@ -599,33 +633,40 @@ export function createOmniIndex(
   const build = deps.build ?? buildHarnessEntries;
   const token = deps.token ?? harnessIndexToken;
   const now = deps.now ?? Date.now;
-  const cache = new Map<string, { token: string; entries: readonly OmniEntry[] }>();
-  /** The entries indexed for these harnesses only: a search counts what its caller may see. */
-  const sizeOf = (harnesses: readonly IndexHarness[]): number =>
-    harnesses.reduce((n, harness) => n + (cache.get(harness.id)?.entries.length ?? 0), 0);
+  const cache = new Map<string, { token: string; entries: readonly HeldEntry[] }>();
+  /** The entries held for these harnesses only: a search counts what its caller may see. */
+  const heldFor = (
+    harnesses: readonly IndexHarness[],
+    shown: OmniSearchOptions["shown"],
+  ): HeldEntry[] => {
+    const all = harnesses.flatMap((harness) => cache.get(harness.id)?.entries ?? []);
+    return shown === undefined ? all : all.filter(shown);
+  };
 
   return {
     search: (query, harnesses, limit = OMNI_LIMIT, options = {}) => {
+      const { ownerOf, allowed, shown, found } = options;
       const q = typeof query === "string" ? query.trim() : "";
       if (q === "") {
-        return { query: "", entries: [], actions: [], indexed: 0, size: sizeOf(harnesses) };
+        const size = heldFor(harnesses, shown).length;
+        return { query: "", entries: [], actions: [], indexed: 0, size };
       }
       let indexed = 0;
-      const all: OmniEntry[] = [];
       for (const harness of harnesses) {
         const current = token(harness.dir);
-        const hit = cache.get(harness.id);
-        if (hit === undefined || hit.token !== current) {
-          const entries = build(harness, now());
-          cache.set(harness.id, { token: current, entries });
-          indexed += 1;
-          all.push(...entries);
-        } else {
-          all.push(...hit.entries);
-        }
+        if (cache.get(harness.id)?.token === current) continue;
+        cache.set(harness.id, { token: current, entries: build(harness, now()) });
+        indexed += 1;
       }
-      const { ownerOf, allowed } = options;
-      const ranked = rankEntries(all, q, limit);
+      const held = heldFor(harnesses, shown);
+      const listed =
+        found === undefined
+          ? held
+          : held.filter(
+              ({ kind, harnessId }) =>
+                !FROM_INDEX.has(kind) || harnessId === null || !found.harnesses.has(harnessId),
+            );
+      const ranked = rankEntries([...listed, ...(found?.entries ?? [])], q, limit);
       return {
         query: q,
         entries:
@@ -638,7 +679,7 @@ export function createOmniIndex(
               }),
         actions: matchActions(q, harnesses, 5, allowed),
         indexed,
-        size: sizeOf(harnesses),
+        size: held.length,
       };
     },
     size: () => cacheSize(cache),
@@ -648,8 +689,154 @@ export function createOmniIndex(
   };
 }
 
-function cacheSize(cache: Map<string, { entries: readonly OmniEntry[] }>): number {
+function cacheSize(cache: Map<string, { entries: readonly HeldEntry[] }>): number {
   let n = 0;
   for (const value of cache.values()) n += value.entries.length;
   return n;
+}
+
+// ---------------------------------------------------------------------------
+// One search of Home
+// ---------------------------------------------------------------------------
+
+export type HomeSearch = {
+  readonly query: URLSearchParams;
+  /** The harnesses the caller may read. */
+  readonly harnesses: readonly IndexHarness[];
+  readonly hangarRoot: string;
+  readonly now: () => number;
+  /** Who is asking; absent, no content and no action is given. */
+  readonly access: RequestAccess | undefined;
+  readonly ownerOf: NonNullable<OmniSearchOptions["ownerOf"]>;
+};
+
+/** What a fact or an article says of itself when it is not one to jump to. */
+const isLive = ({ item, status }: SearchDoc): boolean =>
+  item === undefined ||
+  !["superseded", "expired", "archived", "cleared", "retired", "deleted-restorable"].includes(
+    status ?? "",
+  );
+
+/** A hit of the search index as a row of the box, or nothing for one it has no place for. */
+function entryOfHit(
+  ref: string,
+  hit: { readonly title: string; readonly asOf: string; readonly thredz: boolean },
+  { id, specName }: IndexHarness,
+): HeldEntry | undefined {
+  const base = { harnessId: id, source: specName, indexedAt: hit.asOf };
+  const last = ref.slice(ref.lastIndexOf("/") + 1);
+  const item = parseKnowledgeId(last);
+  if (item === undefined) {
+    // A conversation nobody named is known by its id.
+    const title = hit.title === "session" ? last : hit.title;
+    return {
+      kind: "session",
+      id: last,
+      title,
+      also: last,
+      subtitle: `session · ${specName}`,
+      href: href(id, "work", "sessions", last),
+      ...base,
+    };
+  }
+  if (item.store === "wiki") {
+    return {
+      kind: "wiki",
+      id: item.localId,
+      title: hit.title,
+      also: item.localId.replace(/-/g, " "),
+      subtitle: `wiki · ${specName}`,
+      href: hit.thredz
+        ? href(id, "knowledge", "thredz")
+        : href(id, "knowledge", "wiki", item.localId),
+      ...base,
+    };
+  }
+  return {
+    kind: "fact",
+    id: item.localId,
+    title: hit.title,
+    subtitle: `facts · ${specName}`,
+    href: href(id, "knowledge", "memory"),
+    ...base,
+  };
+}
+
+/**
+ * `GET /api/search`: the box's answer for one caller. A harness's own index answers for its
+ * conversations, articles and facts; what it holds no index for is listed by name; and
+ * nothing the caller may not see is ranked, counted or shown.
+ */
+export async function searchHome(index: OmniIndex, opts: HomeSearch): Promise<OmniResults> {
+  registerHomeSearchProviders();
+  const { query, harnesses, hangarRoot, now, access, ownerOf } = opts;
+  const q = (query.get("q") ?? "").trim();
+  const asked = Number.parseInt(query.get("limit") ?? "", 10);
+  const limit = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 100) : OMNI_LIMIT;
+  const byId = new Map(harnesses.map((harness) => [harness.id, harness]));
+  const gate = searchGate({ hangarRoot, now }, access);
+  const shown = ({ kind, harnessId, id, decision }: HeldEntry): boolean => {
+    const harness = harnessId === null ? undefined : byId.get(harnessId);
+    if (harness === undefined) return false;
+    const about =
+      kind === "session"
+        ? { kind, ref: `${harness.id}/session/${id}` }
+        : decision !== undefined
+          ? { kind: "decision" as const, ref: `${harness.id}/decision/${decision}` }
+          : undefined;
+    return about === undefined || gate({ hrn: harness.id, dir: harness.dir }, about);
+  };
+  const entries: HeldEntry[] = [];
+  const unindexed = new Set<string>();
+  if (q !== "") {
+    const answer = await searchKnowledge({
+      q,
+      harnesses: harnesses.map(({ id, dir, specName }) => ({ hrn: id, dir, name: specName })),
+      hangarRoot,
+      canRead: (hrn) => byId.has(hrn),
+      canReadContent: (hrn) => access?.canReadContent(hrn) === true,
+      allowDoc: gate,
+      kinds: ["session", "wiki", "facts"],
+      indexedOnly: true,
+      limit: 100,
+      now: () => new Date(now()),
+      rankBy: (doc, title) =>
+        isLive(doc)
+          ? Math.max(
+              scoreMatch(title, q),
+              doc.kind === "facts" ? 0 : scoreMatch(nameIn(doc.ref), q),
+            )
+          : 0,
+    });
+    for (const id of answer.coverage.namesOnly) unindexed.add(id);
+    for (const hit of answer.items) {
+      const harness = byId.get(hit.source.harness);
+      if (harness === undefined) continue;
+      const row = entryOfHit(
+        hit.ref,
+        {
+          title: hit.title,
+          asOf: hit.freshness.asOf,
+          thredz: hit.source.backend === "thredz",
+        },
+        harness,
+      );
+      if (row !== undefined) entries.push(row);
+    }
+  }
+  return index.search(q, harnesses, limit, {
+    ownerOf,
+    allowed: (permission, harness) => access?.authorize(permission, { harness }).allow === true,
+    shown,
+    found: {
+      harnesses: new Set([...byId.keys()].filter((id) => !unindexed.has(id))),
+      entries,
+    },
+  });
+}
+
+/** The name in a ref: a conversation's id, or an article's slug as words. */
+function nameIn(ref: string): string {
+  const last = ref.slice(ref.lastIndexOf("/") + 1);
+  return parseKnowledgeId(last)?.localId.replace(/-/g, " ") ?? last;
 }

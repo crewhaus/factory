@@ -241,8 +241,8 @@ const OFFERS: LaunchOffers = {
 describe("the server's twins, by import", () => {
   test("the omnibox's, with a path that needs quoting", () => {
     const twins = actionCliTwins("/srv/harnesses/poly");
-    // Start, stop, restart and drain the process; pause and resume new work.
-    expect(twins.length).toBe(6);
+    // Start, stop, restart and drain the process; pause and resume new work; rebuild search.
+    expect(twins.length).toBe(7);
     for (const twin of twins) {
       expectRunnable("omnibox", twin);
       expect(twin).not.toContain("--dir");
@@ -678,7 +678,7 @@ describe("one quoting rule", () => {
       );
       expect(sup.twinSafe(tainted("a"))).toBe(false);
     }
-    expect(twins).toBe(CONTROL.length * (sup.TWIN_ACTIONS.length + 6 + 1 + 2));
+    expect(twins).toBe(CONTROL.length * (sup.TWIN_ACTIONS.length + 7 + 1 + 2));
     // A plain value is still quoted exactly as before.
     expect(sup.cliTwinFor("stop", { dir: "/srv/my poly" })).toBe(
       "cd '/srv/my poly' && crewhaus daemon stop",

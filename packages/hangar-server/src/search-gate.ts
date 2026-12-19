@@ -22,6 +22,9 @@ import {
 } from "./sessions";
 import { peopleReleased } from "./v1/decisions";
 
+/** What a row is and which: all the rule below reads of it. */
+type SearchedRow = Pick<SearchDoc, "kind" | "ref" | "item">;
+
 type DecisionAbout = {
   readonly sensitivity?: unknown;
   readonly run?: string;
@@ -93,7 +96,7 @@ class HarnessGate {
 export function searchGate(
   deps: PeopleMarkDeps,
   access: RequestAccess | undefined,
-): (harness: { readonly hrn: string; readonly dir: string }, doc: SearchDoc) => boolean {
+): (harness: { readonly hrn: string; readonly dir: string }, doc: SearchedRow) => boolean {
   const gates = new Map<string, HarnessGate>();
   return (harness, doc) => {
     let gate = gates.get(harness.hrn);
@@ -116,9 +119,9 @@ export function searchGate(
   };
 }
 
-const idOf = (doc: SearchDoc): string => doc.ref.slice(doc.ref.lastIndexOf("/") + 1);
+const idOf = (doc: SearchedRow): string => doc.ref.slice(doc.ref.lastIndexOf("/") + 1);
 
 /** A knowledge item's own id: the end of its item id. */
-function localIdOf(doc: SearchDoc): string {
+function localIdOf(doc: SearchedRow): string {
   return parseKnowledgeId(doc.item ?? "")?.localId ?? "";
 }

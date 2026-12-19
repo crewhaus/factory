@@ -96,6 +96,7 @@
  * key-based redaction cannot see into prose.
  */
 import { readSpecHeader } from "@crewhaus/harness-inventory";
+import { currentCommand } from "./command-context";
 import { parseEnvText } from "./env-file";
 import type { M3Context, M3Handler } from "./m3";
 import { MASK_MARK, countMaskMarks, maskText } from "./mask";
@@ -1184,6 +1185,12 @@ export const thredzWikiArticle: M3Handler = async (ctx) => {
   );
 };
 
+/** An edit message that names the command behind it, as the article's history shows it. */
+function namingCommand(message: string): string {
+  const id = currentCommand()?.commandId;
+  return id === undefined || message.includes(id) ? message : `${message} (${id})`;
+}
+
 /**
  * `PUT /api/h/:id/thredz/wiki/:slug` — write an article.
  *
@@ -1241,7 +1248,7 @@ export const thredzWikiWrite: M3Handler = async (ctx) => {
     ...(Array.isArray(ctx.body["tags"]) ? { tags: ctx.body["tags"] } : {}),
     ...(stringField(ctx.body["category"]) !== null ? { category: ctx.body["category"] } : {}),
     ...(explicitStatus !== null ? { status: explicitStatus } : {}),
-    editMessage: stringField(ctx.body["editMessage"]) ?? "hangar edit",
+    editMessage: namingCommand(stringField(ctx.body["editMessage"]) ?? "hangar edit"),
   };
   const encoded = encodeURIComponent(slug);
   // The projection carries `body` because the write path needs the STORED

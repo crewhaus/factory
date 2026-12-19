@@ -1,3 +1,17 @@
+import { existsSync, realpathSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { localActorOf } from "@crewhaus/access-control";
+import type {
+  KnowledgeItem,
+  KnowledgeLifecycle,
+  KnowledgeStore,
+} from "@crewhaus/control-contract/knowledge";
+import {
+  KNOWLEDGE_LIFECYCLES,
+  KNOWLEDGE_STORES,
+  isKnowledgeStore,
+  parseKnowledgeId,
+} from "@crewhaus/control-contract/knowledge";
 /**
  * `crewhaus knowledge <verb>`: what this harness knows, from the terminal.
  *
@@ -19,20 +33,7 @@
  * throw {@link KnowledgeCmdError}, which the entry file routes through `die()`. Side-effect-free
  * on import.
  */
-import { existsSync, realpathSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
-import { localActorOf } from "@crewhaus/access-control";
-import type {
-  KnowledgeItem,
-  KnowledgeLifecycle,
-  KnowledgeStore,
-} from "@crewhaus/control-contract/knowledge";
-import {
-  KNOWLEDGE_LIFECYCLES,
-  KNOWLEDGE_STORES,
-  isKnowledgeStore,
-  parseKnowledgeId,
-} from "@crewhaus/control-contract/knowledge";
+import { writeNudgeMarker } from "@crewhaus/control-records";
 import { currentLocalIdentity } from "@crewhaus/control-service";
 import { type Redactor, harnessSpecName } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import {
@@ -45,6 +46,7 @@ import {
   HarnessRead,
   type HarnessReadOptions,
   type ItemFilter,
+  KNOWLEDGE_PROJECTION,
   type SearchHarness,
   Shard,
   UNREGISTERED_HRN,
@@ -212,7 +214,18 @@ const NOT_ITS_ID =
  * another id, has no index in Home's cache and is read in memory.
  */
 function harnessHere(io: KnowledgeCmdIo): Here {
-  const dir = resolve(io.cwd);
+  const place = placeOf(io.cwd, io.env);
+  const { dir, hrn } = place;
+  const name = harnessSpecName(dir) ?? basename(dir);
+  return { ...place, name, read: { harnessDir: dir, hrn, harnessName: name, now: io.now } };
+}
+
+/** The folder, its id and whether Home's cache may hold its index. */
+function placeOf(
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Pick<Here, "dir" | "hrn" | "registered" | "unbound" | "hangarRoot"> {
+  const dir = resolve(cwd);
   let real = dir;
   try {
     real = realpathSync(dir);
@@ -221,7 +234,7 @@ function harnessHere(io: KnowledgeCmdIo): Here {
   }
   let row: { readonly id: string } | undefined;
   try {
-    const registry = openHangarRegistry({ env: { ...io.env, CREWHAUS_NO_REGISTRY: "1" } });
+    const registry = openHangarRegistry({ env: { ...env, CREWHAUS_NO_REGISTRY: "1" } });
     row = registry.get(dir) ?? (real !== dir ? registry.get(real) : undefined);
   } catch {
     row = undefined;
@@ -234,21 +247,26 @@ function harnessHere(io: KnowledgeCmdIo): Here {
         ? NOT_ITS_ID
         : undefined;
   const hrn = unbound === undefined ? row?.id : undefined;
-  const name = harnessSpecName(dir) ?? basename(dir);
   return {
     dir,
     hrn: hrn ?? UNREGISTERED_HRN,
     registered: hrn !== undefined,
     ...(unbound !== undefined ? { unbound } : {}),
-    name,
-    hangarRoot: resolveHangarRoot(io.env),
-    read: {
-      harnessDir: dir,
-      hrn: hrn ?? UNREGISTERED_HRN,
-      harnessName: name,
-      now: io.now,
-    },
+    hangarRoot: resolveHangarRoot(env),
   };
+}
+
+/**
+ * Leave word for Home that what the harness in this folder knows changed: its next pass builds
+ * the harness's search index again. Nothing is written for a folder the registry does not name,
+ * and a change that was made is never failed by this.
+ */
+export function nudgeKnowledgeIndex(
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+): void {
+  const { registered, hrn, hangarRoot } = placeOf(cwd, env);
+  if (registered) writeNudgeMarker(hangarRoot, KNOWLEDGE_PROJECTION, hrn);
 }
 
 /** Every registered harness still on disk, read without writing the registry. */

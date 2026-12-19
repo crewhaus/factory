@@ -13,12 +13,19 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
-import { append, controlPaths, ensureDigestKey, harnessLedger } from "@crewhaus/control-records";
+import {
+  append,
+  controlPaths,
+  ensureDigestKey,
+  harnessLedger,
+  takeNudgeMarkers,
+} from "@crewhaus/control-records";
 import { memoryContentHash } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { HARNESS_IDENTITY_REL, openHangarRegistry } from "@crewhaus/harness-registry";
 import { parseArgs } from "@crewhaus/infra-utils";
 import {
   HarnessRead,
+  KNOWLEDGE_PROJECTION,
   Shard,
   UNREGISTERED_HRN,
   foldItems,
@@ -35,6 +42,7 @@ import {
   type KnowledgeAction,
   KnowledgeCmdError,
   type KnowledgeCmdIo,
+  nudgeKnowledgeIndex,
   runKnowledgeCmd,
 } from "./knowledge-cmd";
 import { lessonId } from "./knowledge-edit-cmd";
@@ -1027,5 +1035,21 @@ describe("lessons have one id", () => {
     const human = "# Notes\n\n- mine\n";
     expect(parseLessons(human)).toEqual([]);
     expect(parseLessonsMd(human).lessons).toEqual([]);
+  });
+});
+
+describe("word left for Home that something changed", () => {
+  test("for a folder the registry names by its own id, and for no other", () => {
+    const told = () => takeNudgeMarkers(join(root, "hangar"), [KNOWLEDGE_PROJECTION]);
+    mkdirSync(join(root, "hangar"), { recursive: true });
+    nudgeKnowledgeIndex(dir, env);
+    expect(told()).toEqual([]);
+    identity();
+    nudgeKnowledgeIndex(dir, env);
+    nudgeKnowledgeIndex(dir, env);
+    expect(told()).toEqual([HRN]);
+    write(HARNESS_IDENTITY_REL, `${JSON.stringify({ v: 1, id: "hrn_00000000000000ff" })}\n`);
+    nudgeKnowledgeIndex(dir, env);
+    expect(told()).toEqual([]);
   });
 });

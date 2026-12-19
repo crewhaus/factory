@@ -64,6 +64,8 @@ export type KnowledgeEditIo = {
   readonly now: () => Date;
   /** Ask a yes/no question; the entry file refuses outside a terminal without --yes. */
   readonly confirm: (prompt: string) => Promise<boolean>;
+  /** Called once when the verb changed what this harness knows, so its search index follows. */
+  readonly changed?: () => void;
 };
 
 /** 0 when the verb did what it was asked (or nothing, when asked for a dry run); 1 on a conflict. */
@@ -167,6 +169,7 @@ export async function runMemoryCorrect(
   }
   try {
     const { successor } = await store.supersede(id, next, { reason, author: CLI_AUTHOR });
+    io.changed?.();
     io.stdout(`[memory] corrected ${id} → ${successor.id}; the old fact stays in history`);
     return 0;
   } catch (err) {
@@ -200,6 +203,7 @@ export async function runMemoryMark(
     }
   }
   await store.annotate(id, { category: personal ? "person" : null });
+  io.changed?.();
   io.stdout(
     personal
       ? `[memory] ${id} is marked personal; a knowledge sync does not share it`
@@ -288,6 +292,7 @@ export async function runWikiWrite(
       ...(expect > 0 ? { expectedVersion: expect } : {}),
       author: CLI_AUTHOR,
     });
+    io.changed?.();
     io.stdout(
       result.version === 1
         ? `[wiki] ${spec}: created "${slug}" at v1`
@@ -324,6 +329,7 @@ export async function runWikiArchive(
     if (err instanceof WikiStoreError) throw new KnowledgeEditError(`wiki archive: ${err.message}`);
     throw err;
   }
+  io.changed?.();
   io.stdout(`[wiki] ${spec}: "${slug}" is ${status}; its text and version are unchanged`);
   return 0;
 }
@@ -372,6 +378,7 @@ export async function runWikiRollback(
       expectedVersion: current.version,
       author: CLI_AUTHOR,
     });
+    io.changed?.();
     io.stdout(
       `[wiki] ${spec}: "${slug}" now has the text of v${to}, as v${result.version}; v${current.version} is kept`,
     );
@@ -478,6 +485,7 @@ export async function runStateClear(
       io.stdout(`[state] nothing to clear: ${spec} has no ${scope} in its working memory`);
       return 0;
     }
+    io.changed?.();
     io.stdout(`[state] moved ${moved.moved.length} file(s) to the trash`);
     io.stdout(`  undo: crewhaus state restore --trash ${moved.ts}`);
     return 0;
@@ -522,6 +530,7 @@ export async function runStateRestoreTrash(
     throw new KnowledgeEditError("state restore: --trash <stamp> is required");
   try {
     const restored = await restoreFromTrash(stamp, crewhausDir(io));
+    io.changed?.();
     io.stdout(`[state] restored ${restored.restored.length} file(s) from ${stamp}`);
     for (const f of restored.restored) io.stdout(`  ${f}`);
     return 0;
@@ -649,6 +658,7 @@ export async function runLessonsRetire(
       ...(reason !== undefined && reason !== "" ? { reason } : {}),
     },
   ]);
+  io.changed?.();
   io.stdout(`[lessons] retired ${id}: ${oneLine(target.text, 72)}`);
   io.stdout("  crewhaus lessons update will not add it again");
   return 0;

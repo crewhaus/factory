@@ -231,6 +231,7 @@ import { HttpError, errResponse, json } from "./http";
 import { createIngress } from "./ingress";
 import { thredzArticlesIndexed } from "./knowledge-backends";
 import { homeObserver } from "./knowledge-observe";
+import { withSuccessor } from "./legacy-successors";
 import {
   HOME_SOCKET,
   PROXY_SOCKET,
@@ -255,7 +256,7 @@ import {
 } from "./memory";
 import { createHomeNotifications, mineOf } from "./notification-ports";
 import { type HarnessSignal, type NotificationSinks, sendersFromSinks } from "./notifications";
-import { OMNI_LIMIT, type OmniIndex, createOmniIndex, harnessOwnerLookup } from "./omnibox";
+import { type OmniIndex, createOmniIndex, harnessOwnerLookup, searchHome } from "./omnibox";
 import {
   DEMOS_DIR_ENV,
   REGISTRY_MANAGE,
@@ -3222,22 +3223,19 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
 
     if (head === "search" && rest.length === 0) {
       if (method !== "GET") throw new HttpError(405, "method not allowed");
-      const q = url.searchParams.get("q") ?? "";
-      const limitRaw = Number.parseInt(url.searchParams.get("limit") ?? "", 10);
-      const limit =
-        Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 100) : OMNI_LIMIT;
       const harnesses = indexHarnesses();
-      const access = currentRequestAccess();
-      // An owner chip names only a person a live grant on that harness covers.
-      const ownerOf = harnessOwnerLookup(
+      const answer = await searchHome(omni, {
+        query: url.searchParams,
         harnesses,
-        controlService.approvers,
-        scopedNamer(signIn.snapshot(), now()),
-      );
-      // An action is offered only where the caller holds what it needs.
-      const answer = omni.search(q, harnesses, limit, {
-        ownerOf,
-        allowed: (permission, harness) => access?.authorize(permission, { harness }).allow === true,
+        hangarRoot,
+        now,
+        access: currentRequestAccess(),
+        // An owner chip names only a person a live grant on that harness covers.
+        ownerOf: harnessOwnerLookup(
+          harnesses,
+          controlService.approvers,
+          scopedNamer(signIn.snapshot(), now()),
+        ),
       });
       return json(maskDeep(answer, fleetScrub()));
     }
@@ -3941,7 +3939,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       const access = requestAccessFor(caller, view);
       return await withRequestAccess(access, async () => {
         try {
-          const response = await withReceipt(req, segs, () => api(req, url, segs.slice(1)));
+          const answered = await withReceipt(req, segs, () => api(req, url, segs.slice(1)));
+          const response = withSuccessor(answered, matched.row, matched.params);
           return matched.row.qualifiers.includes("filtered")
             ? await peopleExit(response, access)
             : response;

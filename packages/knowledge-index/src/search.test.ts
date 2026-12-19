@@ -465,6 +465,43 @@ describe("a harness without an index", () => {
   });
 });
 
+describe("ranked by the caller's own rule", () => {
+  test("each doc it may get is ranked by the title it sees, as it stands now; 0 leaves it out", async () => {
+    const { find, b } = await fleet();
+    const seen = new Map<string, string | undefined>();
+    const rankBy: SearchOptions["rankBy"] = (doc, title) => {
+      seen.set(title, doc.status);
+      return title.toLowerCase().startsWith("ref") ? 1 + 1 / title.length : 0;
+    };
+    // The caller reads its own query: a word that is a filter elsewhere narrows nothing here.
+    const answer = await find("type:session ref", { rankBy });
+    expect(answer.items.length).toBeGreaterThan(1);
+    const titles = answer.items.map((hit) => hit.title);
+    expect(titles.every((title) => title.toLowerCase().startsWith("ref"))).toBe(true);
+    expect(titles.map((title) => title.length)).toEqual(
+      titles.map((title) => title.length).sort((x, y) => x - y),
+    );
+    expect(answer.total).toBe(answer.items.length);
+    // What the reader may not get is never offered to the rule.
+    seen.clear();
+    await find("ref", { rankBy, canReadContent: () => false, allowDoc: (h) => h.dir !== b });
+    expect(seen.size).toBeGreaterThan(0);
+    expect([...seen.keys()].some((title) => title.includes("manager"))).toBe(false);
+  });
+
+  test("a harness without an index can be left out, and is still named", async () => {
+    const { find, harnesses, b } = await fleet();
+    const unbuilt = "hrn_00000000000000d4";
+    const answer = await find("refunds", {
+      harnesses: [...harnesses, { hrn: unbuilt, dir: b, name: "refunds desk" }],
+      indexedOnly: true,
+    });
+    expect(answer.coverage.namesOnly).toEqual([unbuilt]);
+    expect(answer.items.some((hit) => hit.source.harness === unbuilt)).toBe(false);
+    expect(answer.items.length).toBeGreaterThan(0);
+  });
+});
+
 describe("search providers", () => {
   test("an area adds its own kind, and one that fails empties no other answer", async () => {
     const dir = tempDir();

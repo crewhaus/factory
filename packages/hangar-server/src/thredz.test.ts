@@ -571,6 +571,8 @@ describe("wiki writes", () => {
     const sent = patch.body as Record<string, unknown>;
     expect(sent["version"]).toBe(7);
     expect(sent["visibility"]).toBeUndefined();
+    // The article's own history names the command: what its receipt is found by.
+    expect(sent["editMessage"]).toMatch(/^hangar edit \(cmd_[0-9a-z]+\)$/);
   });
 
   test("a stale version refuses BEFORE writing and hands back the version that moved", async () => {

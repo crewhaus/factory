@@ -396,3 +396,57 @@ describe("lessons retire and update provenance", () => {
     expect(JSON.stringify(lines)).not.toContain("avoid");
   });
 });
+
+describe("what Home's search index is told", () => {
+  test("a verb that changed something says so once; a refusal, a dry run and a read say nothing", async () => {
+    let told = 0;
+    const telling = (): KnowledgeEditIo => ({
+      ...io(),
+      changed: () => {
+        told += 1;
+      },
+    });
+    const toldBy = async (run: () => Promise<unknown>): Promise<number> => {
+      const before = told;
+      await run();
+      return told - before;
+    };
+    const fact = await memory().remember("the office is on floor 3");
+    const correct = ["correct", fact.id, "--text", "floor 4", "--reason", "moved"];
+    answer = false;
+    expect(await toldBy(() => runMemoryCorrect(memArgs(correct), telling()))).toBe(0);
+    answer = true;
+    expect(await toldBy(() => runMemoryCorrect(memArgs(correct), telling()))).toBe(1);
+    const live = (await memory().list()).find((i) => i.status === "live")?.entry.id as string;
+    const mark = memArgs(["mark", live, "--personal"]);
+    expect(await toldBy(() => runMemoryMark(mark, telling()))).toBe(1);
+
+    writeFileSync(join(cwd, "page.md"), "Open at eight.\n");
+    const write = (expect: string) =>
+      wikiArgs([
+        "write",
+        "hours",
+        "--body-file",
+        "page.md",
+        "--title",
+        "Hours",
+        "--expect",
+        expect,
+      ]);
+    writeFileSync(join(cwd, "crewhaus.yaml"), "name: bot\ntarget: cli\n");
+    expect(await toldBy(() => runWikiWrite(write("0"), telling()))).toBe(1);
+    expect(await toldBy(() => runWikiWrite(write("7"), telling()))).toBe(0);
+    const archive = wikiArgs(["archive", "hours", "--expect", "1"]);
+    expect(await toldBy(() => runWikiArchive(archive, telling()))).toBe(1);
+
+    const state = createContinuityStore({
+      specName: "bot",
+      rootDir: join(cwd, ".crewhaus", "state"),
+    });
+    await state.writeFocus("finish the report");
+    const clear = (more: string[]) => stateArgs(["clear", "--scope", "focus", ...more]);
+    expect(await toldBy(() => runStateClear(clear([]), telling()))).toBe(0);
+    expect(await toldBy(() => runStateClear(clear(["--yes"]), telling()))).toBe(1);
+    expect(await toldBy(() => runStateTrash(stateArgs(["trash"]), telling()))).toBe(0);
+  });
+});
