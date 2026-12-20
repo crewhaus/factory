@@ -161,17 +161,21 @@ describe("the last word", () => {
     const now = (root: string, crs: string) =>
       c.read(planGeneration(root, crs, { owner: true }).yaml);
 
-    test(`${about}: an answer given after the agreement counts, and the same one again changes nothing`, () => {
-      const { root, crs } = started(c.outcome);
-      answerQuestion(root, crs, c.question, { answer: c.first });
-      editAgreement(root, crs, c.agree);
-      expect(now(root, crs)).toEqual(c.agreed);
-      const kept = readAgreement(root, crs);
-      answerQuestion(root, crs, c.question, { answer: c.first });
-      expect([now(root, crs), readAgreement(root, crs)]).toEqual([c.agreed, kept]);
-      answerQuestion(root, crs, c.question, { answer: c.answer });
-      expect(now(root, crs)).toEqual(c.answered);
-    });
+    for (const [what, first] of [
+      ["another answer", c.first],
+      ["the same answer again", c.answer],
+    ] as const) {
+      test(`${about}: ${what} given after the agreement counts`, () => {
+        const { root, crs } = started(c.outcome);
+        answerQuestion(root, crs, c.question, { answer: first });
+        editAgreement(root, crs, c.agree);
+        expect(now(root, crs)).toEqual(c.agreed);
+        answerQuestion(root, crs, c.question, { answer: c.answer });
+        expect(now(root, crs)).toEqual(c.answered);
+        const said = sessionView(root, crs, ME, { model: null }).questions;
+        expect(said.find((q) => q.id === c.question)?.agreed).toBeUndefined();
+      });
+    }
 
     test(`${about}: an agreement saved after the answer counts, and its question says so`, () => {
       const { root, crs } = started(c.outcome);
@@ -205,6 +209,64 @@ describe("the last word", () => {
     expect(row(plan.yaml, "preset") as unknown).toBe("operate");
     expect(plan.checks.named).toContainEqual(["bun", "test"]);
     expect(plan.checks.required).toEqual([["make", "check"]]);
+  });
+
+  test("another repository moves where it publishes, and never whether it asks first", () => {
+    const at = (repo: string) => `github:${repo}`;
+    const [old, next] = [at("acme/widgets"), at("acme/gadgets")];
+    for (const [agreed, after] of [
+      [null, null],
+      [{ policy: "ask" }, { policy: "ask" }],
+      [
+        { policy: "ask", destinations: [old] },
+        { policy: "ask", destinations: [next] },
+      ],
+      [{ destinations: [old, at("acme/docs")] }, { destinations: [next, at("acme/docs")] }],
+      [
+        { policy: "auto", destinations: [old] },
+        { policy: "auto", destinations: [next] },
+      ],
+    ] as const) {
+      const { root, crs } = started("maintain-project");
+      answerQuestion(root, crs, "checks", { answer: "bun test" });
+      editAgreement(root, crs, { preset: "operate", rows: { publish: agreed } });
+      const publish = () => row(planGeneration(root, crs, { owner: true }).yaml, "publish");
+      const before = publish();
+      // The same repository again moves nothing.
+      answerQuestion(root, crs, "repo", { answer: "acme/widgets" });
+      expect(publish()).toEqual(before);
+      answerQuestion(root, crs, "repo", { answer: "acme/gadgets" });
+      expect([agreed, publish() ?? null]).toEqual([agreed, after]);
+      expect(readAgreement(root, crs).value.rows?.publish).toEqual(after);
+    }
+  });
+
+  test("with the repository taken back, a place that asked first still asks", () => {
+    for (const [agreed, after] of [
+      [{ policy: "ask", destinations: ["github:acme/widgets"] }, { policy: "ask" }],
+      [{ destinations: ["github:acme/widgets"] }, null],
+      [{ policy: "auto", destinations: ["github:acme/widgets"] }, undefined],
+    ] as const) {
+      const { root, crs } = started("maintain-project");
+      editAgreement(root, crs, { rows: { publish: agreed } });
+      answerQuestion(root, crs, "repo", { unknown: true });
+      expect([agreed, readAgreement(root, crs).value.rows?.publish]).toEqual([agreed, after]);
+    }
+  });
+
+  test("another repository keeps the limits on a pull request, and leaves the old one's branch", () => {
+    const { root, crs } = started("maintain-project");
+    const agreed = bound(["bun", "test"]).project;
+    const limits = { require: ["checks", "acceptance"], max_files: 3 };
+    editAgreement(root, crs, {
+      rows: { checks: { project: { ...agreed, base: "release", pull_requests: limits } } },
+    });
+    answerQuestion(root, crs, "repo", { answer: "acme/gadgets" });
+    const { project } = row(planGeneration(root, crs, { owner: true }).yaml, "checks") as {
+      project: Record<string, unknown>;
+    };
+    expect(project).toMatchObject({ repo: "acme/gadgets", pull_requests: limits });
+    expect(project["base"]).toBeUndefined();
   });
 
   test("not knowing yet takes the agreed one back too", () => {

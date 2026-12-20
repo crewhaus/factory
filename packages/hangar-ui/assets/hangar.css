@@ -3176,7 +3176,10 @@ dialog.inspector-full .modal-title {
   flex-basis: 100%;
 }
 
-/* One decision card everywhere: its input scrolls inside the card, never the page. */
+/* One decision card everywhere: its input scrolls inside the card, and a long word wraps in it. */
+.decision-card {
+  overflow-wrap: anywhere;
+}
 .decision-card .decision-input {
   max-width: 100%;
   overflow-x: auto;

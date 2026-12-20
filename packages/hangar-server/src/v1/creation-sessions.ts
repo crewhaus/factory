@@ -54,6 +54,7 @@ import {
 import {
   type AgreementDraft,
   type HarnessChecks,
+  SESSION_FILES_REFUSED,
   SessionError,
   type SessionHead,
   type SessionHolder,
@@ -66,6 +67,7 @@ import {
   connectionSource,
   editAgreement,
   editIntent,
+  isFileError,
   leaveOut,
   listSessions,
   madeItems,
@@ -92,7 +94,8 @@ import { fleetSnapshot } from "./lists";
 import {
   type Submitted,
   acceptedAnswer,
-  refusedBefore,
+  notWritten,
+  repeatedAnswer,
   replayedCommand,
   submitCommand,
 } from "./submit";
@@ -228,9 +231,33 @@ type ActOptions = {
 
 /** A repeat of a command: what it answered, or the refusal it was given the first time. */
 function repeated(ctx: V1Context, crs: string | undefined, replay: Submitted<unknown>) {
-  if (replay.receipt.state === "rejected") throw refusedBefore(replay.receipt);
-  return acceptedAnswer(replay, replayExtra(ctx, crs ?? startedIn(replay.receipt)));
+  return repeatedAnswer(replay, replayExtra(ctx, crs ?? startedIn(replay.receipt)));
 }
+
+/** What a caller is told when a session is there and what it holds cannot be read. */
+const sessionUnreadable = () =>
+  new V1Error({
+    status: 503,
+    code: "unavailable",
+    reason: "session_unreadable",
+    message:
+      "The files of this setup could not be read. Check the disk and the folder's permissions, then try again.",
+  });
+
+/**
+ * A handler whose session cannot be read answers in the engine's own words, wherever it was
+ * read: in an answer, before a command starts, or for a repeat of one.
+ */
+const inWords =
+  (handler: V1Handler): V1Handler =>
+  async (ctx) => {
+    try {
+      return await handler(ctx);
+    } catch (err) {
+      if (err instanceof SessionError) throw sessionRefusal(err);
+      throw isFileError(err) ? sessionUnreadable() : err;
+    }
+  };
 
 /**
  * Run one change as a receipted command: a refusal of the engine ends the receipt rejected
@@ -283,7 +310,13 @@ async function act(
             : err instanceof SessionError
               ? sessionRefusal(err)
               : undefined;
-        if (refused === undefined) throw err;
+        if (refused === undefined) {
+          if (!isFileError(err)) throw err;
+          return {
+            settle: { state: "failed" as const, outcome: outcomeOf("unavailable") },
+            value: { refused: notWritten(SESSION_FILES_REFUSED, receipt) },
+          };
+        }
         return {
           settle: {
             state: "rejected" as const,
@@ -754,7 +787,7 @@ const resolveSession: RefResolver = async (ctx, ref) => {
   };
 };
 
-export const SESSION_HANDLERS: Readonly<Record<string, V1Handler>> = {
+const HANDLERS: Readonly<Record<string, V1Handler>> = {
   "creation.catalog": catalog,
   "creation.list": list,
   "creation.start": start,
@@ -772,6 +805,10 @@ export const SESSION_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "creation.cancel": cancel,
   "creation.cleanup": cleanUp,
 };
+
+export const SESSION_HANDLERS: Readonly<Record<string, V1Handler>> = Object.fromEntries(
+  Object.entries(HANDLERS).map(([op, handler]) => [op, inWords(handler)]),
+);
 
 export const SESSION_REF_RESOLVERS: Readonly<Record<string, RefResolver>> = {
   creation: resolveSession,

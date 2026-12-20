@@ -50,7 +50,7 @@ import {
   isRealFolder,
   isThere,
   linkBetween,
-  neverMade,
+  notKnownMade,
   removeEmptyParents,
   startedFolder,
 } from "./session/harness-folder";
@@ -91,7 +91,6 @@ export function dryRun(yaml: string): readonly GenerateIssue[] {
   }
 }
 
-/** Files the owner's approval of the rows a creator chose. Asking twice for one binding answers one id. */
 /**
  * Ask the owner, and answer the decision's id. `applied` says the spec on disk already holds
  * what is asked for, because an owner granted it: only then does a spent grant answer again.
@@ -449,6 +448,7 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
   const seam = (kind: string) => opts.afterResource?.(kind);
 
   // The folder. One that was there before is the person's: it is used only while it is empty.
+  // So is one that is there now and that the session was only about to make.
   const started = startedFolder(root, crs) !== undefined;
   try {
     if (started && realTarget(dir) !== dir) return stop(replaced(crs));
@@ -463,8 +463,8 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
     throw err;
   }
   for (const row of readResources(root, crs)) {
-    // Another folder that was only about to be made is not the session's any more.
-    if (neverMade(row) && row.path !== dir) {
+    // A folder that was only about to be made is not the session's, whoever made one there.
+    if (notKnownMade(row)) {
       recordResource(root, crs, {
         kind: "harness-dir",
         path: row.path as string,
@@ -472,11 +472,23 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
       });
     }
   }
-  if (!isThere(dir)) {
+  /** What this session made here before a cleanup let it go: used again, it is its own again. */
+  const letGo = (kind: string) =>
+    readResources(root, crs).find(
+      (r) => r.kind === kind && r.path === dir && r.state === "released" && r.own !== true,
+    );
+  if (isThere(dir)) {
+    if (letGo("harness-dir") !== undefined) {
+      recordResource(root, crs, { kind: "harness-dir", path: dir, state: "finished" });
+      seam("harness-dir:finished");
+    }
+  } else {
     recordResource(root, crs, { kind: "harness-dir", path: dir, state: "created" });
     seam("harness-dir:created");
     try {
-      mkdirSync(dir, { recursive: true });
+      mkdirSync(dirname(dir), { recursive: true });
+      // Not recursive: one that somebody made a moment ago is refused, not taken for its own.
+      mkdirSync(dir);
     } catch (err) {
       if (!isFileError(err)) throw err;
       recordResource(root, crs, { kind: "harness-dir", path: dir, state: "removed" });
@@ -559,11 +571,12 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
   }
 
   // The registry entry. A folder that was registered before this session keeps its entry.
-  const entered = ledgered("registry-entry", dir);
+  const entered = ledgered("registry-entry", dir) ?? letGo("registry-entry");
   let entry = opts.registry.get(dir);
   const { name: specName } = parseSpec(plan.yaml) as unknown as { name: string };
   const follows = entry?.specName === specName && entry.target === plan.shape;
-  if (entry === undefined || entered?.state === "created" || (entered && !follows)) {
+  const settled = entered === undefined || entered.state === "finished";
+  if (entry === undefined || !settled || (entered && !follows)) {
     if (entry === undefined || (entered !== undefined && !follows)) {
       recordResource(root, crs, { kind: "registry-entry", path: dir, state: "created" });
       seam("registry-entry:created");
@@ -579,6 +592,7 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
     seam("registry-entry:finished");
   }
 
+  // Nobody is asked for what needs nobody: an earlier request is not this harness's any more.
   let decision: string | undefined;
   if (asked !== undefined && opts.fileApproval !== undefined) {
     writeApprovalSnapshot(root, crs, asked);
@@ -592,7 +606,7 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
     await opts.withdrawApproval?.({ crs, harnessDir: dir });
   }
   const harness = { id: entry.id, dir };
-  updateHead(root, crs, { harness, ...(decision !== undefined ? { approval: decision } : {}) });
+  updateHead(root, crs, { harness, approval: decision });
   // A step a person passed over is skipped, so nothing in a finished session reads as waiting.
   for (const step of ["context", "discover", "reflect", "agreement"] as const) {
     const state = readSession(root, crs).head.steps[step];

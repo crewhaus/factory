@@ -65,6 +65,7 @@ import {
   readResources,
   readSession,
   readSources,
+  updateHead,
   writeApprovalSnapshot,
 } from "./session/store";
 
@@ -876,6 +877,36 @@ describe("generation", () => {
     expect(new Set(asked).size).toBe(1);
     expect(readSession(root, head.crs).head.approval).toBe("dec_01m9d71tf97bs89yc8be9e9zsg");
   });
+
+  test("a setup that stopped after it asked, and then needs nobody, names no request", async () => {
+    for (const elsewhere of [false, true]) {
+      const root = home(`needs-nobody-${elsewhere}`);
+      const { crs } = maintainSession(root);
+      const dir = join(temp("harnesses"), "steward");
+      const withdrawn: string[] = [];
+      const opts = {
+        registry: registryAt(root),
+        check,
+        fileApproval: async () => "dec_01m9d71tf97bs89yc8be9e9zsg",
+        withdrawApproval: async (asked: { harnessDir: string }) =>
+          void withdrawn.push(asked.harnessDir),
+      };
+      await stopAt(root, crs, "approval:filed", { ...opts, owner: false, dir });
+      updateHead(root, crs, { approval: "dec_01m9d71tf97bs89yc8be9e9zsg" });
+      let goesOn = dir;
+      if (elsewhere) {
+        writeFileSync(join(dir, "crewhaus.yaml"), "name: mine\n");
+        const letGo = { confirm: true, confirmName: "steward", harness: MAY };
+        await cleanup(root, crs, cleanupPlan(root, crs), { ...letGo, unregister: () => {} });
+        goesOn = join(temp("harnesses"), "steward");
+      }
+      const got = await generateHarness(root, crs, { ...opts, owner: true, dir: goesOn });
+      expect(got).toMatchObject({ ok: true, harness: { dir: goesOn } });
+      expect("decision" in got).toBe(false);
+      expect(withdrawn).toEqual([goesOn]);
+      expect(readSession(root, crs).head.approval).toBeUndefined();
+    }
+  }, 20_000);
 
   /** Generate until the named moment, where the process stops. */
   const stopAt = async (root: string, crs: string, moment: string, opts: object) => {

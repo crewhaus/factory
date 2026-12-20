@@ -10,7 +10,7 @@ import { uniqueCommands, withChecks } from "../agreement";
 import { type Answers, type IntentDraft, UNKNOWN, outcomeOf, readAnswer } from "../catalog";
 import type { Claim } from "../claims";
 import { afterAnswer, intentInOnePlace } from "../last-word";
-import { checkEdit, intentProblem } from "../plan";
+import { checkEdit, intentProblem, repositoryOf } from "../plan";
 import {
   type Classify,
   type CompletePort,
@@ -164,9 +164,9 @@ export type GivenAnswer = {
 /**
  * Answer one question: a choice, a text, or `"unknown"` (the question's default is used).
  * A choice must be one the question offers, and a text is kept in the form the spec takes.
- * Another answer than the saved one counts over what was agreed about the same setting; the
- * same one again leaves the agreement as it is. Refused, with nothing saved, when the answer
- * cannot be used.
+ * It counts over whatever was agreed about the same setting, also when it is the answer that
+ * was saved before: a head that shows an answer sends it only when the person gives it.
+ * Refused, with nothing saved, when the answer cannot be used.
  */
 export function answerQuestion(
   root: string,
@@ -181,7 +181,10 @@ export function answerQuestion(
     const { answers: saved, ...before } = readDrafts(root, crs);
     checkRev("answers", readAnswers(root, crs).rev, opts);
     const answers = { ...saved, [question]: value };
-    const next = saved[question] === value ? before : afterAnswer(question, value, before);
+    const next = afterAnswer(question, value, before, {
+      from: repositoryOf(root, crs, saved),
+      to: repositoryOf(root, crs, answers),
+    });
     checkEdit(root, crs, { answers, ...next });
     writeBeside(root, crs, before, next);
     return writeDraft(root, crs, "answers", answers, guardOf(opts));

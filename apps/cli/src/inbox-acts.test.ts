@@ -42,6 +42,7 @@ import { fileAgreementApproval } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { ApiRunInput } from "@crewhaus/harness-supervisor";
 import { systemClock } from "@crewhaus/harness-supervisor";
+import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import {
   createPendingApprovalStore,
   foldReadOnly,
@@ -361,6 +362,7 @@ describe("inbox decide", () => {
       bindingDigest: digest,
       proposedBy: mintId("prn"),
       now: NOW - 60_000,
+      applied: false,
     });
     const [item] = await items();
     expect(item?.choices.map((c) => c.id)).toEqual(["review", "deny"]);
@@ -377,6 +379,15 @@ describe("inbox decide", () => {
     }
     expect(treeOf(base)).toEqual(before);
     const spec = readFileSync(join(a.dir, "crewhaus.yaml"), "utf8");
+    // A job of Home's runs as this user, whoever asked Home for it.
+    const job = await run(["decide", idOf(item as Listed), "deny"], {
+      env: { [HOME_JOB_ENV]: "1" },
+    });
+    expect([job.exitCode, job.lines[0]]).toEqual([
+      EXIT_FOR_ERROR.forbidden,
+      "inbox decide: this command was run by Home for someone it did not decide is the owner; the owner makes this change",
+    ]);
+    expect(treeOf(base)).toEqual(before);
     expect((await run(["decide", idOf(item as Listed), "deny"])).exitCode).toBe(0);
     expect(readFileSync(join(a.dir, "crewhaus.yaml"), "utf8")).toBe(spec);
     const rows = readAgreementApprovals(a.dir);

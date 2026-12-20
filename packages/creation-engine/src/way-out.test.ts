@@ -18,14 +18,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { type LedgerRecord, casAppend, commandsLedgerOf } from "@crewhaus/control-records";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { commitSpec, specRev } from "@crewhaus/spec-patch/commit";
 import { generateHarness, newFolderProblem } from "./generation";
 import { startedFolder } from "./session/harness-folder";
+import { runCreationJob } from "./session/jobs";
 import { type HarnessChecks, cleanup, cleanupKept, cleanupPlan, nextStep } from "./session/resume";
-import { answerQuestion } from "./session/steps";
+import { answerQuestion, leaveOut, uploadToTray } from "./session/steps";
 import {
   openSession,
   readResources,
@@ -104,6 +105,13 @@ function setup(name: string) {
   return { root, crs, registry, generate, stopAt, clean, view, said };
 }
 
+/** A path of exactly `length` below `base`, in names short enough for any file system. */
+const ofLength = (base: string, length: number): string => {
+  let path = base;
+  while (length - path.length > 101) path = join(path, "z".repeat(90));
+  return join(path, "z".repeat(length - path.length - 1));
+};
+
 describe("a folder that cannot be used", () => {
   asPerson(
     "is refused on the folder, whatever is in its way, and the next one works",
@@ -125,6 +133,8 @@ describe("a folder that cannot be used", () => {
         empty,
         join(base, "x".repeat(300)),
         join(base, ...Array.from({ length: 12 }, () => "y".repeat(90))),
+        // The folder itself would fit, and the files that go in it would not.
+        ofLength(base, (process.platform === "linux" ? 4096 : 1024) - 74),
       ];
       for (const dir of places) {
         const [field, message] = await s.said({ dir });
@@ -160,6 +170,34 @@ describe("a folder that cannot be used", () => {
     const good = join(base, "helper");
     expect(await s.said({ dir: good })).toEqual(["made", good]);
   });
+
+  test("that somebody else made is theirs, though the setup was about to make one there", async () => {
+    const s = setup("theirs");
+    const base = temp("theirs-in");
+    const dir = join(base, "helper");
+    await s.stopAt("harness-dir:created", { dir });
+    mkdirSync(dir);
+    writeFileSync(join(dir, "notes.txt"), "mine");
+    expect(await s.said({ dir })).toEqual([
+      "dir",
+      "That folder already has files in it. Pick an empty one.",
+    ]);
+    rmSync(join(dir, "notes.txt"));
+    expect(await s.said({ dir })).toEqual(["made", dir]);
+    const done = await s.clean("helper");
+    expect([done.kept, existsSync(dir), readdirSync(dir)]).toEqual([[], true, []]);
+    // One that appears between the look and the making is refused, not taken.
+    const raced = setup("raced-made");
+    const late = join(base, "late");
+    const got = await raced.generate({
+      dir: late,
+      afterResource: (kind: string) => {
+        if (kind === "harness-dir:created") mkdirSync(late);
+      },
+    });
+    expect(got).toMatchObject({ ok: false, field: "dir" });
+    expect(startedFolder(raced.root, raced.crs)).toBeUndefined();
+  }, 20_000);
 
   test("that was only about to be made ties the setup to nothing, even once it is there", async () => {
     const s = setup("about-to");
@@ -241,6 +279,79 @@ describe("a setup that stopped on its own folder", () => {
     expect(await s.said({ dir: last })).toEqual(["made", last]);
     expect(s.view()).toMatchObject({ removed: false, folder: last });
   }, 20_000);
+
+  test("after its spec was changed, the harness made in another folder is removed whole", async () => {
+    const s = setup("changed-then-made");
+    const base = temp("changed-then-made-in");
+    const [first, next] = [join(base, "first"), join(base, "next")];
+    await s.stopAt("registry-entry:created", { dir: first });
+    writeFileSync(join(first, "crewhaus.yaml"), "name: mine\n");
+    await s.clean("first");
+    expect(await s.said({ dir: next })).toEqual(["made", next]);
+    expect(s.registry.list().map((entry) => entry.dir)).toEqual([next]);
+    await s.clean("next");
+    expect([existsSync(next), s.registry.list(), s.view().removed]).toEqual([false, [], true]);
+    expect(readFileSync(join(first, "crewhaus.yaml"), "utf8")).toBe("name: mine\n");
+  }, 20_000);
+
+  test("a folder a cleanup let go is the setup's again once it goes on there", async () => {
+    const s = setup("used-again");
+    const dir = join(temp("used-again-in"), "helper");
+    await s.stopAt("registry-entry:finished", { dir });
+    const graders = join(dir, "eval/graders.yaml");
+    writeFileSync(graders, "mine\n");
+    await s.clean("helper");
+    const rowOf = (kind: string) =>
+      readResources(s.root, s.crs).find((r) => r.kind === kind && r.path === dir)?.state;
+    expect([startedFolder(s.root, s.crs), rowOf("harness-dir")]).toEqual([undefined, "released"]);
+    rmSync(join(dir, "eval"), { recursive: true });
+    await s.stopAt("spec-file:created", { dir });
+    expect([startedFolder(s.root, s.crs), rowOf("harness-dir")]).toEqual([dir, "finished"]);
+    expect(await s.said()).toEqual(["made", dir]);
+    await s.clean("helper");
+    expect([existsSync(dir), s.registry.list(), s.view().removed]).toEqual([false, [], true]);
+  }, 20_000);
+
+  asPerson(
+    "a file that cannot be written, removed or looked at half way is named with the way out",
+    async () => {
+      const write = setup("no-write");
+      const at = join(temp("no-write-in"), "helper");
+      const afterResource = (kind: string) => {
+        if (kind === "spec-file:created") closeFolder(at, 0o555);
+      };
+      expect((await write.said({ dir: at, afterResource }))[1]).toBe(
+        `crewhaus.yaml could not be written there. ${WAY_OUT(write.crs)}`,
+      );
+
+      const look = setup("no-look");
+      const seen = join(temp("no-look-in"), "helper");
+      await look.stopAt("registry-entry:created", { dir: seen });
+      closeFolder(join(seen, "eval"));
+      const [, message] = await look.said();
+      expect(message).toMatch(/^eval\/\S+ cannot be read now\. /);
+      expect(message).toEndWith(WAY_OUT(look.crs));
+
+      // A background file whose source was left out since has to go, and cannot.
+      const s = setup("no-removal");
+      const dir = join(temp("no-removal-in"), "helper");
+      const bytes = new TextEncoder().encode("Background.");
+      const { id } = uploadToTray(s.root, s.crs, { name: "notes.md", bytes });
+      await runCreationJob(s.root, s.crs, "discover", { env: {}, by: "sys:creation" });
+      await s.stopAt("registry-entry:created", { dir });
+      const kept = readResources(s.root, s.crs).find((r) => r.kind === "knowledge-file")?.path;
+      if (kept === undefined) throw new Error("no background file was written");
+      leaveOut(s.root, s.crs, id);
+      closeFolder(dirname(kept), 0o555);
+      expect((await s.said())[1]).toBe(
+        `${relative(dir, kept)} could not be removed. ${WAY_OUT(s.crs)}`,
+      );
+      chmodSync(dirname(kept), 0o755);
+      expect(await s.said()).toEqual(["made", dir]);
+      expect(existsSync(kept)).toBe(false);
+    },
+    20_000,
+  );
 
   test("after the folder was moved and linked back: the moved one is untouched", async () => {
     const s = setup("moved");

@@ -19,6 +19,7 @@
 
 import { el } from "../dom.js";
 import { hrefFleet, hrefHarness } from "../router.js";
+import { announce } from "../ui/live.js";
 import { call, createAction } from "../v1.js";
 
 /** A decision's state, in words. */
@@ -261,8 +262,14 @@ export function choiceMadeWords(choice, now) {
     : "Granted. The settings are not saved yet.";
 }
 
-/** Whether a refusal says that the card shows what is no longer so. */
-const outdated = (answer) => answer.status === 412 || answer.error?.code === "already_decided";
+/**
+ * Whether a refusal says that the card shows what is no longer so. A grant that could not be
+ * written is kept, so it can be granted again and not refused.
+ */
+const outdated = (answer) =>
+  answer.status === 412 ||
+  answer.error?.code === "already_decided" ||
+  answer.error?.reason === "not_written";
 
 /** The settings a request asks for, with their raw values under Technical details. */
 function settingsNodes(asked) {
@@ -316,7 +323,7 @@ export function renderDecisionCard(decision, opts = {}) {
 /** One card with the line that says what came of a choice, which starts with `said`. */
 function drawCard(decision, opts, said = "") {
   const model = decisionCardModel(decision, opts.nowMs ?? Date.now());
-  const deps = { createAction, call, ...opts.deps };
+  const deps = { createAction, call, announce, ...opts.deps };
   const status = el("p", {
     class: "decision-status",
     role: "status",
@@ -350,11 +357,12 @@ function drawCard(decision, opts, said = "") {
       const next = drawCard(now, opts, words);
       card.replaceWith(next.card);
       line = next.status;
-    } else if (answer.status !== 412) {
+    } else if (answer.ok || answer.error?.code === "already_decided") {
       // It is decided, so nothing here can be pressed again.
       for (const { button } of buttons) button.remove();
     }
     if (here) line.focus();
+    else deps.announce(words);
   };
   let armed = null;
   const buttons = model.choices.map((choice) => {

@@ -32,6 +32,7 @@ import {
   isOwnPath,
   isThere,
   linkBetween,
+  notKnownMade,
   ownFolders,
   recordsKept,
   removeEmptyParents,
@@ -63,10 +64,10 @@ export type Reconciler = {
 };
 
 /**
- * The default reconcilers: a folder is there or not, and a file is the session's own only
+ * The default reconcilers: a clone is there or not, and a file is the session's own only
  * while its bytes are the ones the session set out to write, or the ones it was putting them
- * in place of. A registry entry needs the
- * registry.
+ * in place of. A harness folder the session was only about to make is left to its step, which
+ * looks at what is there. A registry entry needs the registry.
  */
 export function pathReconcilers(): Reconciler[] {
   const byPath = (kind: CreationResourceKind): Reconciler => ({
@@ -81,7 +82,7 @@ export function pathReconcilers(): Reconciler[] {
     },
   });
   return [
-    byPath("harness-dir"),
+    { kind: "harness-dir", observe: () => "absent" },
     byPath("clone"),
     byDigest("spec-file"),
     byDigest("eval-file"),
@@ -239,7 +240,7 @@ export function madeItems(root: string, crs: string): readonly CleanupItem[] {
   const rows = readResources(root, crs);
   const folders = harnessFolders(rows);
   return rows
-    .filter((r) => r.state !== "removed" && r.own !== true)
+    .filter((r) => r.state !== "removed" && r.own !== true && !notKnownMade(r))
     .reverse()
     .sort((a, b) => (TURN[a.kind] ?? 0) - (TURN[b.kind] ?? 0))
     .map((r) => {

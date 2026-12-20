@@ -30,6 +30,7 @@ import {
 } from "@crewhaus/spec-patch";
 import { parse as parseYaml } from "yaml";
 import {
+  PULL_REQUEST_OPENERS,
   destinationWords,
   joined,
   scheduleDetails,
@@ -181,7 +182,8 @@ const GATED_BY = "workspacePublish";
 
 /**
  * What has to pass before a pull request. Only {@link GATED_BY} holds a change back, so
- * without it the words never say that anything is checked first.
+ * without it, or with a tool beside it that opens one at once, the words never say that
+ * anything is checked first.
  */
 function checksWords(repositories: unknown, tools: readonly string[] | undefined): string {
   const bindings = bindingsOf(repositories);
@@ -191,9 +193,12 @@ function checksWords(repositories: unknown, tools: readonly string[] | undefined
       ? "No repository yet: name one before it can maintain a project"
       : "It works on no repository";
   }
+  const repos = joined(bindings.map(([, b]) => String(valueAt(b, ["repo"]) ?? "the repository")));
   if (!gated) {
-    const repos = bindings.map(([, b]) => String(valueAt(b, ["repo"]) ?? "the repository"));
-    return `Nothing is checked before a pull request on ${joined(repos)}: it does not have the tool that checks one`;
+    return `Nothing is checked before a pull request on ${repos}: it does not have the tool that checks one`;
+  }
+  if (tools?.some((t) => t !== GATED_BY && PULL_REQUEST_OPENERS.includes(t)) === true) {
+    return `A pull request on ${repos} can be opened with nothing checked first: it has a tool that does not wait for the checks`;
   }
   return bindings
     .map(([, binding]) => {

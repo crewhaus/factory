@@ -598,7 +598,7 @@ async function settingsRequests(
 }
 
 /** Whether `id` is a request for settings here: one whose record cannot be read counts as one. */
-function isAgreement(harnessDir: string | undefined, id: string): boolean {
+export function isAgreement(harnessDir: string | undefined, id: string): boolean {
   if (harnessDir === undefined) return false;
   const ledger = readAgreementApprovals(harnessDir);
   return (

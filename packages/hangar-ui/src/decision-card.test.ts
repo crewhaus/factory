@@ -147,8 +147,10 @@ describe("a choice that was taken", () => {
     elsewhere?: FakeNode,
   ) => {
     const asked: string[] = [];
+    const said: string[] = [];
     const page = new FakeNode("div");
     const deps = {
+      announce: (words: string) => said.push(words),
       createAction: (id: string) => ({
         run: async () => {
           asked.push(id);
@@ -173,6 +175,7 @@ describe("a choice that was taken", () => {
     const on = (document as unknown as { activeElement: FakeNode }).activeElement;
     return {
       asked,
+      said,
       text: page.textContent,
       status: all(page).find((n) => n.classes.has("decision-status"))?.textContent,
       on,
@@ -241,6 +244,21 @@ describe("a choice that was taken", () => {
     const link = new FakeNode("a");
     const after = await pressed("Grant", TOOL, took, { ...TOOL, state: "granted" }, link);
     expect(after.on).toBe(link);
+    // They are told what came of it, since the line that says so did not take focus.
+    expect(after.said).toEqual(["Granted."]);
+    const here = await pressed("Grant", TOOL, took, { ...TOOL, state: "granted" });
+    expect(here.said).toEqual([]);
+  });
+
+  test("a grant that could not be written is drawn as kept: granted again, and not refused", async () => {
+    const message = "Your approval is kept, but the settings could not be written yet.";
+    const no = { ok: false, status: 503, error: { reason: "not_written", message } };
+    const kept = await pressed("Grant", SETTINGS, no, { ...SETTINGS, state: "granted" });
+    expect([kept.buttons, kept.status, kept.on.textContent]).toEqual([["Grant"], message, message]);
+    expect(kept.text).toContain("Granted, not written yet");
+    // When it cannot be read again, both buttons stay: nothing says that it is decided.
+    const unread = await pressed("Grant", SETTINGS, no, null);
+    expect([unread.buttons, unread.status]).toEqual([["Grant", "Deny"], message]);
   });
 });
 

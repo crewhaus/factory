@@ -271,6 +271,19 @@ describe("what is refused before anything is sent", () => {
     const usage = await run(["daemon", "wake", HRN, "--server", FAKE]);
     expect(usage?.exitCode).toBe(55);
     expect(usage?.lines.join("\n")).toContain("crewhaus daemon wake <harness> --lane <lane>");
+    expect(usage?.lines.at(-1)).toBe(`  On Home's computer: crewhaus daemon wake ${HRN}`);
+    const crs = "crs_01m9d71tf97bs89yc8be9e9zsg";
+    for (const [argv, op, note] of [
+      [["create", "cleanup", crs], "creation.cleanup", "--yes removes what the setup made"],
+      [["create", "start", "--template", "cli"], "creation.start", ""],
+    ] as const) {
+      const got = await run([...argv, "--server", FAKE]);
+      const said = got?.lines.join("\n") ?? "";
+      expect([argv, got?.exitCode]).toEqual([argv, 55]);
+      expect(said).toContain(`  try: crewhaus api ${op} --server ${FAKE}`);
+      expect(said).toContain(`  On Home's computer: crewhaus ${argv.join(" ")}`);
+      expect(said).toContain(note);
+    }
     const unsupported = await run(["work", "add", "--harness", HRN, "--server", FAKE]);
     expect(unsupported?.exitCode).toBe(54);
     expect(unsupported?.lines.join("\n")).toContain(`crewhaus api work.create --server ${FAKE}`);

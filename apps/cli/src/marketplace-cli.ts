@@ -210,7 +210,7 @@ export type TemplateOffer = {
 };
 
 const NO_TEMPLATE = {
-  key: "None can be checked here: no publisher's key is set up. Add one with CREWHAUS_PLUGIN_TRUST_ANCHORS.",
+  key: "None can be checked here: no publisher's key could be read. Check CREWHAUS_PLUGIN_TRUST_ANCHORS.",
   read: "The registry could not be read. Try again in a moment.",
   signed: "It has none signed by a publisher you trust.",
 } as const;
@@ -220,6 +220,8 @@ export const TEMPLATE_REGISTRY_ENV = "CREWHAUS_TEMPLATE_REGISTRY";
 const CATALOG_MAX_TEMPLATES = 50;
 const CATALOG_WAIT_MS = 5_000;
 const CATALOG_KEPT_MS = 10 * 60_000;
+/** How long the answer of a read that did not finish is kept. */
+const CATALOG_RETRY_MS = 30_000;
 /** How many templates are fetched at once. */
 const CATALOG_FETCHES = 8;
 
@@ -232,7 +234,7 @@ const CATALOG_FETCHES = 8;
  * With no registry named or no key to check with, nothing is asked and nothing is offered. A
  * registry that fails offers nothing, and one that is slow what was checked in time. One that
  * is named and offers nothing says why. The answer of a read that finished is kept for ten
- * minutes, so opening a page again asks nothing; after one that did not, the next open asks.
+ * minutes, and of one that did not for half a minute, so opening a page again asks nothing.
  *
  * First consumers: Home's `creation.catalog`, and `crewhaus create catalog`.
  */
@@ -266,7 +268,9 @@ export function signedTemplates(
     }
     const reading = readSignedTemplates(ref, publicKeys, opts);
     const answer = reading.then(({ finished, templates }): TemplateOffer => {
-      if (!finished && kept?.answer === answer) kept = undefined;
+      if (!finished && kept?.answer === answer) {
+        kept = { until: now() + CATALOG_RETRY_MS, answer };
+      }
       const none = finished ? NO_TEMPLATE.signed : NO_TEMPLATE.read;
       return { templates, reason: templates.length > 0 ? null : none };
     });

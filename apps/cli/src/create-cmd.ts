@@ -38,6 +38,7 @@ import {
   isId,
   mintId,
 } from "@crewhaus/control-contract";
+import { agreementApprovalState, readAgreementApprovals } from "@crewhaus/control-records";
 import {
   type ControlService,
   MODEL_SETTINGS_REF,
@@ -71,6 +72,7 @@ import {
 import {
   type AgreementDraft,
   type ResumePlan,
+  SESSION_FILES_REFUSED,
   SessionError,
   type SessionHolder,
   type SourceAdd,
@@ -83,6 +85,7 @@ import {
   connectionSource,
   connectionTo,
   editAgreement,
+  isFileError,
   leaveOut,
   listSessions,
   madeItems,
@@ -318,7 +321,13 @@ type Made = {
   /** What its receipt says it did. */
   readonly effects?: readonly ReceiptEffect[];
 };
-type Ended = Made | { readonly refused: ErrorCode; readonly lines: readonly string[] };
+type Refused = {
+  readonly refused: ErrorCode;
+  readonly lines: readonly string[];
+  /** It started and could not be finished, so its receipt says failed. */
+  readonly failed?: true;
+};
+type Ended = Made | Refused;
 
 /**
  * One change to a session as a receipted command in Home's ledger. A session another command
@@ -335,7 +344,15 @@ async function act(
   const holder = crs !== undefined ? sessionHolder(cx.root, crs) : undefined;
   if (holder !== undefined) throw busy(holder);
   const target = crs !== undefined ? `home/creation/${crs}` : undefined;
-  return receipted(cx, { kind, body, ...(target !== undefined ? { target } : {}) }, run);
+  return receipted(cx, { kind, body, ...(target !== undefined ? { target } : {}) }, async (r) => {
+    try {
+      return await run(r);
+    } catch (err) {
+      if (!isFileError(err)) throw err;
+      const lines = [`create ${cx.verb}: ${SESSION_FILES_REFUSED}`];
+      return { refused: "unavailable", failed: true, lines };
+    }
+  });
 }
 
 /** Run one change under a receipt in Home's ledger, whatever it answers. */
@@ -361,7 +378,10 @@ async function receipted(
       return {
         settle:
           "refused" in value
-            ? { state: "rejected" as const, outcome: outcomeOf(value.refused) }
+            ? {
+                state: value.failed === true ? ("failed" as const) : ("rejected" as const),
+                outcome: outcomeOf(value.refused),
+              }
             : {
                 state: "succeeded" as const,
                 ...(value.effects !== undefined ? { effects: value.effects } : {}),
@@ -617,16 +637,26 @@ function nextLine(cx: Context, crs: string): string {
   }
 }
 
-/** How the owner approves what a setup asked for; anyone else reads that an owner has to. */
+/** Whether a request still waits for its first answer: one that was granted is not refused. */
+function isPending(cx: Context, decision: string, harnessDir: string): boolean {
+  const asked = readAgreementApprovals(harnessDir);
+  const row = asked.state === "present" ? asked.rows.find(({ id }) => id === decision) : undefined;
+  return row !== undefined && agreementApprovalState(row, cx.now()) === "pending";
+}
+
+/** How the owner answers what a setup asked for; anyone else reads that an owner has to. */
 function approvalLines(cx: Context, decision: string, harnessDir: string): readonly string[] {
-  return cx
-    .control()
-    .decisions.mayDecideAgreement(harnessDir, { kind: "local", identity: cx.identity })
-    ? [
-        "Some settings wait for an owner's approval. Approve them with:",
-        `  ${approvalsCommand("grant", decision, harnessDir)}`,
-      ]
-    : ["An owner has to approve some of these settings."];
+  const { decisions } = cx.control();
+  if (!decisions.mayDecideAgreement(harnessDir, { kind: "local", identity: cx.identity })) {
+    return ["An owner has to approve some of these settings."];
+  }
+  return [
+    "Some settings wait for an owner's approval. Approve them with:",
+    `  ${approvalsCommand("grant", decision, harnessDir)}`,
+    ...(isPending(cx, decision, harnessDir)
+      ? ["Refuse them with:", `  ${approvalsCommand("deny", decision, harnessDir)}`]
+      : []),
+  ];
 }
 
 /**
@@ -676,7 +706,7 @@ function showLines(cx: Context): CreateOutput {
         `${" ".repeat(15)}${q.answer !== undefined ? `answer: ${q.answer}` : "no answer yet"}`,
       );
       if (q.agreed !== undefined) {
-        lines.push(`${" ".repeat(15)}now set with \`crewhaus create agree\`: ${q.agreed}`);
+        lines.push(`${" ".repeat(15)}now set in the agreement: ${q.agreed}`);
       }
     }
   }
@@ -976,6 +1006,9 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
   const crs = sessionArg(cx);
   const only = cx.args.values.get("only");
   const name = cx.args.values.get("confirm-name")?.[0];
+  // Only an open setup with a harness begun can go on in another folder.
+  const { state } = readSession(cx.root, crs).head;
+  const goesOn = state === "open" && startedFolder(cx.root, crs) !== undefined;
   const plan = madeItems(cx.root, crs).filter(
     (item) => only === undefined || only.includes(resourceId(item)),
   );
@@ -1008,7 +1041,7 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
           ? [
               "This session has nothing to remove.",
               ...kept,
-              ...(kept.length > 0 && only === undefined
+              ...(kept.length > 0 && only === undefined && goesOn
                 ? [
                     `Leave that where it is, and use another folder, with: crewhaus create cleanup ${crs} --yes`,
                   ]

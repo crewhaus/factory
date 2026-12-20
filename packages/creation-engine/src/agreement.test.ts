@@ -490,6 +490,24 @@ describe("the recommended project agreement", () => {
     expect(back.find((r) => r.id === "checks")?.consequence).toContain("only after bun test");
   });
 
+  test("a tool that opens a pull request at once, beside the one that checks first, is said", () => {
+    const spec = generate([["bun", "test"]], false);
+    const agent = spec["agent"] as Doc;
+    const said = (tools: readonly string[]) =>
+      projectAgreement({ ...spec, agent: { ...agent, tools } }).find((r) => r.id === "checks")
+        ?.consequence;
+    for (const tools of [
+      ["workspacePublish", "prCreate"],
+      ["PrCreate", "read", "WorkspacePublish"],
+    ]) {
+      expect([tools, said(tools)]).toEqual([
+        tools,
+        "A pull request on acme/widgets can be opened with nothing checked first: it has a tool that does not wait for the checks",
+      ]);
+    }
+    expect(said(["workspacePublish", "workspaceCheck"])).toContain("only after bun test");
+  });
+
   test("with no confirmed check it requires the acceptance check only, and still parses", () => {
     const spec = generate([], false);
     expect(bindingOf(spec)["checks"]).toBeUndefined();

@@ -52,7 +52,7 @@ import { type DecidedByReader, decidedByReader } from "./decided-by";
 import { V1Error } from "./errors";
 import { fleetSnapshot } from "./lists";
 import { entryOf, liveDirOf, visibleHarnesses } from "./resolve";
-import { acceptedAnswer, refusedBefore, submitCommand } from "./submit";
+import { acceptedAnswer, notWritten, refusedRepeat, submitCommand } from "./submit";
 
 const MAX_TTL = Number.MAX_SAFE_INTEGER;
 
@@ -686,33 +686,12 @@ function settleOf(outcome: string) {
   }
 }
 
-/** A decision that could not be written, or not all of it. */
-const notWritten = (message: string, receipt: unknown): V1Error =>
-  new V1Error({
-    status: 503,
-    code: "unavailable",
-    reason: "not_written",
-    message,
-    details: { receipt },
-  });
-
-/**
- * A repeat of a decision that did not go through, answered as it was the first time and never
- * as done. `undefined` for one that went through, or that has not ended.
- */
-function refusedRepeat(receipt: CommandReceipt): V1Error | undefined {
-  if (receipt.state !== "rejected" && receipt.state !== "failed") return undefined;
-  return receipt.outcome?.code === "unavailable"
-    ? notWritten("This could not be written when it was first sent. Send it again as new.", receipt)
-    : refusedBefore(receipt);
-}
-
 /** A refused decision, in the API's words; the receipt that recorded it rides along. */
 function refusalOf(
   outcome: string,
   located: Located,
   answer: Settled,
-  receipt: unknown,
+  receipt: CommandReceipt,
   who: DecidedByReader,
 ): V1Error {
   const details = { receipt };

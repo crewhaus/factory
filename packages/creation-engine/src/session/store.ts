@@ -864,7 +864,10 @@ export function moveSession(
 export function updateHead(
   root: string,
   crs: string,
-  change: Partial<Pick<SessionHead, "harness" | "cost" | "approval">>,
+  change: Partial<Pick<SessionHead, "harness" | "cost">> & {
+    /** `undefined`, named, clears the earlier one. */
+    readonly approval?: string | undefined;
+  },
   opts: { readonly expectedRev?: number } = {},
 ): SessionHead {
   return withLock(root, crs, () => {
@@ -872,7 +875,12 @@ export function updateHead(
     if (opts.expectedRev !== undefined && opts.expectedRev !== head.rev) {
       throw new SessionError("conflict", `The session changed (it is at revision ${head.rev}).`);
     }
-    const next: SessionHead = { ...head, ...change, rev: head.rev + 1 };
+    const { approval = undefined, ...kept } = { ...head, ...change };
+    const next: SessionHead = {
+      ...kept,
+      ...(approval !== undefined ? { approval } : {}),
+      rev: head.rev + 1,
+    };
     writeHead(root, crs, next);
     return next;
   });

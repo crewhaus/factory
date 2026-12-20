@@ -192,6 +192,11 @@ const SHORT_TWINS: Readonly<Record<string, CliTwin>> = {
   "creation.cleanup": { argv: ["create", "cleanup", "{crs}", "--yes"] },
 };
 
+/** What a usage line does that its words do not say. */
+const TWIN_NOTES: Readonly<Record<string, string>> = {
+  "creation.cleanup": "--yes removes what the setup made; the list of it has no remote form.",
+};
+
 /** What this command line fills in a row's twin, or in its shorter form; `null` for neither. */
 function paramsOf(row: OperationRow, argv: readonly string[]): ReturnType<typeof parseTwin> {
   const short = SHORT_TWINS[row.id];
@@ -518,6 +523,9 @@ export async function runRemoteTwin(
           ...[...new Set(near.map((row) => twinUsage(row.cliTwin as CliTwin)))].map(
             (usage) => `  ${usage} --server <url>`,
           ),
+          ...near.flatMap((row) => TWIN_NOTES[row.id] ?? []).map((note) => `  ${note}`),
+          ...near.map((row) => `  try: crewhaus api ${row.id} --server ${origin}`),
+          `  On Home's computer: ${local}`,
         ],
         EXIT_FOR_ERROR.invalid,
       );

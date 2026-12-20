@@ -16,6 +16,7 @@ import { fileDigest } from "./session/harness-folder";
 import {
   SessionError,
   digestOf,
+  isHeld,
   ownsBytes,
   readResources,
   recordResource,
@@ -76,12 +77,13 @@ export function agreementCommitPort(opts: {
     const { yaml: _, ...read } = approvalEditsFor(root, row.subject, harnessDir);
     return read;
   };
-  /** The session's row for this spec, while the file holds bytes the session recorded. */
+  /**
+   * The session's row for this spec, while the file holds bytes the session recorded. One in a
+   * folder a cleanup let go is the person's: a grant writes it and the session stays as it is.
+   */
   const ownSpec = (crs: string, path: string) => {
     const row = sessionExists(root, crs)
-      ? readResources(root, crs).find(
-          (r) => r.kind === "spec-file" && r.path === path && r.state !== "removed",
-        )
+      ? readResources(root, crs).find((r) => r.kind === "spec-file" && r.path === path && isHeld(r))
       : undefined;
     return ownsBytes(row, fileDigest(path)) ? row : undefined;
   };

@@ -565,11 +565,21 @@ describe("making the harness", () => {
       expect(problemsOf("decision", changed.body)).toEqual([]);
       expect(subjectOf(changed.body)["outOfDate"]).toBeString();
       expect(subjectOf(changed.body)["settings"]).toBeUndefined();
-      const stale = await home.call("POST", `/api/v1/decisions/${ref}/resolve`, {
-        body: { choice: "grant" },
-        headers: key(),
-      });
+      const staleKey = key();
+      const grantStale = () =>
+        home.call("POST", `/api/v1/decisions/${ref}/resolve`, {
+          body: { choice: "grant" },
+          headers: staleKey,
+        });
+      const stale = await grantStale();
       expect([stale.status, errorOf(stale.body)["code"]]).toEqual([409, "conflict"]);
+      // Refused, it stays refused when it is sent again, with its receipt.
+      const staleAgain = await grantStale();
+      expect([staleAgain.status, errorOf(staleAgain.body)["reason"]]).toEqual([
+        409,
+        "command_rejected",
+      ]);
+      expect(errorOf(staleAgain.body)["details"]).toMatchObject({ receipt: { state: "rejected" } });
       expect(readFileSync(spec, "utf8")).toBe(before);
       writeFileSync(approval, frozen);
       // It waits in the owner's inbox under its own name: opened there, or refused there.
@@ -623,7 +633,7 @@ describe("making the harness", () => {
           expect(errorOf(repeat.body)).toMatchObject({
             code: "unavailable",
             reason: "not_written",
-            message: "This could not be written when it was first sent. Send it again as new.",
+            message: "This could not be done when it was first sent. Send it again as new.",
             details: { receipt: { id: receipt.id, state: "failed" } },
           });
           expect(readFileSync(spec, "utf8")).toBe(before);
@@ -834,6 +844,59 @@ describe("one command at a time", () => {
       details: { receipt: { id: refused.id, state: "rejected" } },
     });
   });
+
+  test("a setup whose answers cannot be read says so, wherever it is opened", async () => {
+    const crs = await started();
+    await answered(crs, { name: "torn", purpose: "Keep my notes in order." });
+    const { drafts } = sessionPaths(creationRootOf(home.t.hangarRoot), crs);
+    writeFileSync(join(drafts, "answers.json"), '{"rev": 2, "val');
+    for (const got of [await read(`/${crs}`), await post(`/${crs}/generate`)]) {
+      expect([got.status, errorOf(got.body)["code"], errorOf(got.body)["message"]]).toEqual([
+        503,
+        "unavailable",
+        "This setup's answers cannot be read now.",
+      ]);
+    }
+  });
+
+  test.skipIf(process.getuid?.() === 0)(
+    "a setup whose folder cannot be written answers 503 with a receipt, and again when repeated",
+    async () => {
+      const crs = await started();
+      const root = creationRootOf(home.t.hangarRoot);
+      const folder = join(root, crs);
+      const closed = [folder, ...readdirSync(folder).map((name) => join(folder, name))].filter(
+        (path) => statSync(path).isDirectory(),
+      );
+      for (const dir of closed) chmodSync(dir, 0o500);
+      try {
+        for (const [path, body] of [
+          ["/resume", {}],
+          ["/cancel", {}],
+          ["/sources", { path: scan }],
+          ["/questions/name/answer", { text: "helper" }],
+        ] as const) {
+          const headers = key();
+          const ask = () => post(`/${crs}${path}`, { body, headers });
+          const first = await ask();
+          expect([path, first.status, errorOf(first.body)["reason"]]).toEqual([
+            path,
+            503,
+            "not_written",
+          ]);
+          const { receipt } = errorOf(first.body)["details"] as { receipt: { id: string } };
+          const again = await ask();
+          expect([path, again.status]).toEqual([path, 503]);
+          expect(errorOf(again.body)["details"]).toMatchObject({
+            receipt: { id: receipt.id, state: "failed" },
+          });
+        }
+      } finally {
+        for (const dir of closed) chmodSync(dir, 0o700);
+      }
+      expect((await post(`/${crs}/cancel`)).status).toBe(200);
+    },
+  );
 
   test(
     "of two generates at once, one makes the harness and the other is a conflict",

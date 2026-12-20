@@ -206,6 +206,68 @@ describe("changing", () => {
     }
   });
 
+  test("no single setting of a spec nobody can read is changed: it is replaced whole", async () => {
+    const mary = await home.member("meg", "maintainer");
+    const loop = "rules: &loop\n    - *loop\n";
+    for (const [what, text] of Object.entries({
+      "a key twice": `${SPEC}name: edited\n`,
+      "an unclosed bracket": `${SPEC}x: [unclosed\n`,
+      "a setting that holds itself": `${SPEC}permissions:\n  ${loop}`,
+      "one the schema knows that holds itself": `${SPEC}tools: &loop\n  - *loop\n`,
+      "a list nested without end": `${SPEC}permissions: ${"[".repeat(400)}${"]".repeat(400)}\n`,
+    })) {
+      writeFileSync(file, text);
+      const body = { expectedRev: await rev(), edits: tokens(1024), confirmName: "edited" };
+      for (const [secret, status, message] of [
+        [mary.secret, 403, "The current spec cannot be read, so only an owner can replace it."],
+        [
+          undefined,
+          409,
+          "The current spec cannot be read, so no single setting can be changed. Replace the whole spec instead.",
+        ],
+      ] as const) {
+        const got = await commit(body, secret !== undefined ? { secret } : {});
+        expect([what, got.status, errorOf(got.body)["message"]]).toEqual([what, status, message]);
+      }
+      const seen = await home.call("POST", `/api/h/${h.id}/spec/diff`, {
+        body: { edits: tokens(1024) },
+      });
+      expect([what, seen.status, seen.body["ok"]]).toEqual([what, 200, false]);
+      expect(JSON.stringify(seen.body)).not.toContain("call stack");
+      expect(onDisk()).toBe(text);
+    }
+  }, 20_000);
+
+  test("an edit that makes the spec unreadable is refused alike, whoever sends it", async () => {
+    const maya = await home.member("maya", "maintainer");
+    let value: unknown = "x";
+    for (let depth = 0; depth < 80; depth++) value = [value];
+    for (const secret of [maya.secret, undefined]) {
+      const got = await commit(
+        { expectedRev: await rev(), edits: [{ path: ["agent", "tools"], value }] },
+        secret !== undefined ? { secret } : {},
+      );
+      expect([got.status, errorOf(got.body)["message"]]).toEqual([
+        422,
+        "That text is not a spec Home can read.",
+      ]);
+    }
+    expect(onDisk()).toBe(SPEC);
+  });
+
+  test("a refused change stays refused when it is sent again, with its receipt", async () => {
+    const headers = { [IDEMPOTENCY_HEADER]: "spec-refused-once" };
+    const body = { expectedRev: await rev(), replace: "name: [", confirmName: "edited" };
+    const first = await commit(body, { headers });
+    expect(first.status).toBe(422);
+    const { receipt } = errorOf(first.body)["details"] as { receipt: { id: string } };
+    const again = await commit(body, { headers });
+    expect([again.status, errorOf(again.body)["reason"]]).toEqual([409, "command_rejected"]);
+    expect(errorOf(again.body)["details"]).toMatchObject({
+      receipt: { id: receipt.id, state: "rejected" },
+    });
+  });
+
   test("someone who may only look changes nothing", async () => {
     const vic = await home.member("vic", "viewer");
     const got = await commit(

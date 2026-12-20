@@ -64,6 +64,10 @@ export function isFileError(err: unknown): err is NodeJS.ErrnoException {
   return typeof code === "string" && /^E[A-Z0-9]+$/.test(code);
 }
 
+/** Said when the files of a session could not be read or written while a command ran on it. */
+export const SESSION_FILES_REFUSED =
+  "The files of this setup could not be read or written, so this was not finished. Check the disk and the folder's permissions, then try again.";
+
 /** Whether a plain file is there and its bytes cannot be read now. */
 export const cannotRead = (path: string): boolean =>
   lstatSync(path, { throwIfNoEntry: false })?.isFile() === true && fileDigest(path) === undefined;
@@ -121,29 +125,23 @@ export function harnessFolders(rows: readonly ResourceRow[]): string[] {
   return [...new Set(kept.map(folderNamed).filter((dir) => dir !== undefined))];
 }
 
-/** Whether anything has this name, or whether it cannot be told: never an error. */
-const maybeThere = (path: string): boolean => {
-  try {
-    return isThere(path);
-  } catch {
-    return true;
-  }
-};
-
-/** Whether a folder was only about to be made: its row is there and it is not. */
-export const neverMade = (row: ResourceRow): boolean =>
-  row.kind === "harness-dir" && row.state === "created" && !maybeThere(row.path as string);
+/**
+ * Whether a folder was only about to be made. One that is there all the same may be anybody's,
+ * so nothing takes it for the session's.
+ */
+export const notKnownMade = (row: Pick<ResourceRow, "kind" | "state">): boolean =>
+  row.kind === "harness-dir" && row.state === "created";
 
 /**
  * The folder the session has started its harness in, or `undefined` while it has none. One
- * that was never made, and one a cleanup let go, is not it.
+ * it was only about to make, and one a cleanup let go, is not it.
  *
  * First consumers: Home's `creation.generate` and `crewhaus create generate`, which name a
  * folder only for a session that has not started one.
  */
 export function startedFolder(root: string, crs: string): string | undefined {
   const row = readResources(root, crs).find(
-    (r) => (r.kind === "harness-dir" || r.kind === "spec-file") && isHeld(r) && !neverMade(r),
+    (r) => (r.kind === "harness-dir" || r.kind === "spec-file") && isHeld(r) && !notKnownMade(r),
   );
   return row === undefined ? undefined : folderNamed(row);
 }

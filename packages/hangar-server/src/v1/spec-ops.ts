@@ -25,7 +25,7 @@ import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { fleetSnapshot } from "./lists";
 import { harnessOf, liveDirOr409 } from "./resolve";
-import { acceptedAnswer, replayedCommand, submitCommand } from "./submit";
+import { acceptedAnswer, repeatedAnswer, replayedCommand, submitCommand } from "./submit";
 
 type Seen = { readonly entry: HangarHarnessEntry; readonly dir: string };
 
@@ -142,7 +142,7 @@ const commit: V1Handler = async (ctx) => {
   }
   const command = { target: `home/harness/${at.entry.id}`, ledger: { harness: at.dir } } as const;
   const replay = await replayedCommand(ctx, command);
-  if (replay !== undefined) return acceptedAnswer(replay, {}, at.dir);
+  if (replay !== undefined) return repeatedAnswer(replay, {}, at.dir);
   const context = writeContext(ctx, at);
   // One reason for the whole change is kept with each edit that gives none of its own.
   const write =
@@ -197,6 +197,7 @@ const commit: V1Handler = async (ctx) => {
       }
     },
   });
+  if (submitted.replayed) return repeatedAnswer(submitted, {}, at.dir);
   const value = submitted.value;
   if (value !== undefined && "refused" in value) {
     const { input } = value.refused;

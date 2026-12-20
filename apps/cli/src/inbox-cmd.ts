@@ -60,7 +60,7 @@ import {
   slugOf,
 } from "@crewhaus/harness-registry";
 import { harnessEnvFacts, systemClock } from "@crewhaus/harness-supervisor";
-import { masked } from "./approvals-cmd";
+import { isAgreement, masked } from "./approvals-cmd";
 import { type DaemonCommandOptions, directControl, resolveHarness } from "./daemon-cmd";
 import { type FamilyArgs, parseFamilyArgs as parseArgs } from "./family-args";
 import { fromAgentTool } from "./graph-resume";
@@ -79,6 +79,7 @@ import {
   readSmallFile,
   targetsOf,
 } from "./inbox-acts";
+import { notAPerson } from "./owner-check";
 import { jsonSafe, printable } from "./printable";
 import { cliRunHome } from "./runs-cmd";
 import type { CliFamily } from "./verbs";
@@ -531,6 +532,14 @@ async function actCommand(
   if (item === undefined) return unknownItem(label, id);
   const targets = targetsOf(item, all, picked?.id);
   if (targets.length === 0) return unknownItem(label, id);
+  // What an owner approves is answered by a person, here as by `crewhaus approvals`.
+  const { source } = item;
+  const asked = source.kind === "decision" ? source.id : undefined;
+  const notPerson =
+    act === "decide" && asked !== undefined && targets.some(({ dir }) => isAgreement(dir, asked))
+      ? notAPerson(env)
+      : undefined;
+  if (notPerson !== undefined) return fail("forbidden", `${label}: ${notPerson}`);
   if (act === "discuss" && targets.length > 1) {
     return fail(
       "invalid",

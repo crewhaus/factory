@@ -26,6 +26,7 @@ import {
   moveSession,
   openSession,
   readResources,
+  recordResource,
   sessionPaths,
   underLease,
   writeApprovalSnapshot,
@@ -193,6 +194,27 @@ describe("whose file the spec is after a grant", () => {
       writeFileSync(h.spec, `${h.text()}# a person's own note\n`);
       expect(specGoes(h)).toBe(false);
     }
+  }, 20_000);
+
+  test("a person's, once a cleanup let the folder go: a grant writes it and changes no row", async () => {
+    const h = await asked("let-go");
+    const before = h.text();
+    const written = readResources(h.root, h.crs).find((r) => r.kind === "spec-file");
+    for (const row of readResources(h.root, h.crs)) {
+      if (row.path === undefined) continue;
+      const { kind, path } = row;
+      recordResource(h.root, h.crs, {
+        kind,
+        path,
+        ...(row.sha256 !== undefined ? { sha256: row.sha256 } : {}),
+        state: "released",
+      });
+    }
+    expect(ownRow(h)).toMatchObject({ state: "released", sha256: written?.sha256 as string });
+    const rows = readResources(h.root, h.crs);
+    expect(await portOf(h.hangarRoot).commit(h.dir, h.row)).toEqual({ state: "applied" });
+    expect(h.text()).not.toBe(before);
+    expect(readResources(h.root, h.crs)).toEqual(rows);
   }, 20_000);
 
   test("a setup that is busy keeps the approval for the next try, and a cancelled one still takes it", async () => {

@@ -341,8 +341,10 @@ async function managerCheck(
 ): Promise<SchemaCheck> {
   let issues: SpecIssueRow[];
   let version: string | null = null;
-  if (yamlText === "") {
-    issues = [];
+  // The schema walks every setting, so one that never ends is answered before it starts.
+  const endless = unfoldsWithoutEnd(yamlText);
+  if (yamlText === "" || endless) {
+    issues = endless ? [ENDLESS_SETTINGS_ISSUE] : [];
     version = specSchemaIdentity().version;
   } else {
     try {
@@ -357,7 +359,8 @@ async function managerCheck(
   let parsed: unknown;
   let parseError: string | undefined;
   try {
-    parsed = parseSpec(yamlText);
+    if (!endless) parsed = parseSpec(yamlText);
+    else parseError = ENDLESS_SETTINGS_ISSUE.message;
   } catch (err) {
     parseError = errText(err);
   }
@@ -389,6 +392,7 @@ export async function checkSpec(
   if (dir === null || ctx.adopted !== true) {
     return managerCheck(yamlText, op, notAdoptedNote(ctx.entry?.id));
   }
+  if (unfoldsWithoutEnd(yamlText)) return managerCheck(yamlText, op, null);
   let resolved: string;
   try {
     resolved = Bun.resolveSync("@crewhaus/spec", dir);
@@ -611,6 +615,10 @@ export const UNREADABLE_TEXT_REFUSAL = "That text is not a spec Home can read.";
 export const UNREADABLE_SPEC_REFUSAL =
   "The current spec cannot be read, so only an owner can replace it.";
 
+/** Said to who may change it: no single edit applies to a spec that cannot be read. */
+export const UNREADABLE_SPEC_EDIT_REFUSAL =
+  "The current spec cannot be read, so no single setting can be changed. Replace the whole spec instead.";
+
 /**
  * What a spec change needs of the caller, or that it cannot be told. A text that does not
  * parse, holds a key twice, holds more than one document, holds itself or is no set of
@@ -634,6 +642,12 @@ function settingsOf(text: string): Record<string, unknown> | undefined {
   const tree = parsedTree(text)?.tree;
   if (tree === null) return {};
   return isPlainObject(tree) && isBoundedTree(tree) ? tree : undefined;
+}
+
+/** Whether a text parses to settings that hold themselves, or that unfold past reading. */
+function unfoldsWithoutEnd(text: string): boolean {
+  const parsed = parsedTree(text);
+  return parsed !== undefined && !isBoundedTree(parsed.tree);
 }
 
 /**
@@ -665,6 +679,9 @@ export function securityNeedOf(before: string, after: string): SecurityNeed {
  */
 export function securityNeedOfEdits(before: string, edits: readonly SpecEdit[]): SecurityNeed {
   if (settingsOf(before) === undefined) return { state: "unreadable", which: "before" };
+  if (!edits.every((edit) => isBoundedTree(edit.value))) {
+    return { state: "unreadable", which: "after" };
+  }
   const pointed = edits.flatMap((edit) => {
     const path = segmentsOf(edit);
     return surfaceFor(path) === undefined ? [] : [path.join(".")];
@@ -685,10 +702,13 @@ function needWords(need: Exclude<SecurityNeed, { readonly state: "none" }>): {
   readonly message: string;
   readonly paths: readonly string[];
 } {
-  return need.state === "needs"
-    ? { message: SECURITY_EDIT_REFUSAL, paths: need.paths }
-    : { message: UNREADABLE_SPEC_REFUSAL, paths: [] };
+  if (need.state === "needs") return { message: SECURITY_EDIT_REFUSAL, paths: need.paths };
+  return { message: unreadableWords(need.which), paths: [] };
 }
+
+/** Which of the two texts cannot be read, in words. */
+const unreadableWords = (which: "before" | "after"): string =>
+  which === "before" ? UNREADABLE_SPEC_REFUSAL : UNREADABLE_TEXT_REFUSAL;
 
 /** The confirmations a change asks for, as a preview lists them. */
 function escalationsOf(need: SecurityNeed): readonly SpecEscalation[] {
@@ -696,7 +716,7 @@ function escalationsOf(need: SecurityNeed): readonly SpecEscalation[] {
   return [
     {
       needs: SPEC_SECURITY_PERMISSION,
-      reason: need.which === "before" ? UNREADABLE_SPEC_REFUSAL : UNREADABLE_TEXT_REFUSAL,
+      reason: unreadableWords(need.which),
       paths: [],
     },
   ];
@@ -706,7 +726,9 @@ function escalationsOf(need: SecurityNeed): readonly SpecEscalation[] {
  * Refuse a spec change the caller may not make: one that touches a security surface, raises
  * spending or starts from a spec that cannot be read needs the security edit permission,
  * whatever name was typed. A 403
- * naming what is missing, before any preview asks for a typed name.
+ * naming what is missing, before any preview asks for a typed name. Edits that make a spec
+ * nobody can read are 422 for everyone, and edits of one that cannot be read are 409 for who
+ * may replace it whole.
  *
  * First consumers: every spec write this manager makes (the editor, a patch, advice,
  * synthesized edits, the builders' connector writes).
@@ -716,7 +738,17 @@ export function requireSpecEditAuthority(
   before: string,
   edits: readonly SpecEdit[],
 ): void {
-  requireNeed(ctx, securityNeedOfEdits(before, edits));
+  const need = securityNeedOfEdits(before, edits);
+  if (need.state === "unreadable" && need.which === "after") {
+    throw new HttpError(422, UNREADABLE_TEXT_REFUSAL, {
+      code: "edit_rejected",
+      issues: [UNREADABLE_TEXT_ISSUE],
+    });
+  }
+  requireNeed(ctx, need);
+  if (need.state === "unreadable") {
+    throw new HttpError(409, UNREADABLE_SPEC_EDIT_REFUSAL, { code: "unreadable" });
+  }
 }
 
 /** Refuse a caller who may not make a change with this need. */
@@ -1027,6 +1059,13 @@ export type EditIssueRow = {
 };
 
 /** The one issue of a text that cannot be read: it is about no field. */
+const ENDLESS_SETTINGS_ISSUE: SpecIssueRow = {
+  path: [],
+  message:
+    "These settings refer to themselves, or are nested too deep to read. Replace the whole spec.",
+  code: "endless_settings",
+};
+
 const UNREADABLE_TEXT_ISSUE: EditIssueRow = {
   path: [],
   message: UNREADABLE_TEXT_REFUSAL,
@@ -1478,12 +1517,7 @@ type Split = { readonly auto: SpecTrustRow[]; readonly human: SpecTrustRow[] };
 function splitByTier(target: string, edits: readonly SpecEdit[], current: string): Split {
   const auto: SpecTrustRow[] = [];
   const human: SpecTrustRow[] = [];
-  let doc: unknown;
-  try {
-    doc = parseYamlOnly(current);
-  } catch {
-    doc = undefined;
-  }
+  const doc = settingsOf(current);
   for (const edit of edits) {
     const row = classifyPath(target, segmentsOf(edit));
     if (row.tier === "auto-tunable" && doc !== undefined) {
@@ -1536,6 +1570,10 @@ export function previewSpecEdits(
   opts: { readonly parse?: (yamlText: string) => Spec; readonly restrict?: boolean } = {},
 ): SpecPreview {
   if (edits.length === 0) return { ok: true, entries: [], diff: "", error: null, yaml: before };
+  if (unfoldsWithoutEnd(before)) {
+    const error = UNREADABLE_SPEC_EDIT_REFUSAL;
+    return { ok: false, entries: [], diff: "", error, yaml: null, stage: "apply" };
+  }
   try {
     const after = applySpecEdits(before, edits, {
       ...(opts.parse !== undefined ? { parse: opts.parse } : {}),
@@ -1618,6 +1656,10 @@ async function applyBatch(
   // Before ANY of the rest: the read this batch would be applied to has to
   // be the whole document.
   requireWholeSpec(file);
+  // Nothing below can start from a spec that cannot be read, so this answers.
+  if (edits.length > 0 && settingsOf(file.text) === undefined) {
+    requireSpecEditAuthority(ctx, file.text, edits);
+  }
   const check = await checkSpec(ctx, file.text, "issues");
   const readOnly = readOnlyOf(check, ctx);
   const { auto, human } = splitByTier(file.target, edits, file.text);

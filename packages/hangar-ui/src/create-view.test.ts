@@ -1060,8 +1060,71 @@ describe("the screen, used", () => {
       await wentOn("create-add-link", "creation.sources.add", "create-repo", ok());
       expect([focused(), find("create-repo").value]).toEqual(["create-repo", "typed meanwhile"]);
       expect(find("create-link").value).toBe("");
-      expect(said.polite.at(-1)).toBe("What it works from");
+      expect(said.polite.at(-1)).toBe("Added. What it works from.");
     });
+
+    for (const [what, page, id, op, next, answer, says] of [
+      [
+        "a repository is refused",
+        {},
+        "create-add-repo",
+        "connections.repositories.add",
+        "create-link",
+        refused(409, "repository_taken", "Home has that one already."),
+        "Home has that one already.",
+      ],
+      [
+        "what can be removed is listed",
+        "started",
+        "create-undo",
+        "creation.cleanup",
+        "create-dir",
+        ok({ dryRun: true, removed: [{ id: "clone.1", kind: "clone", label: "/x" }], kept: [] }),
+        "Made for this setup",
+      ],
+      [
+        "nothing is left to remove",
+        "started",
+        "create-undo",
+        "creation.cleanup",
+        "create-dir",
+        ok({ dryRun: true, removed: [], kept: [] }),
+        "There is nothing left to remove.",
+      ],
+      [
+        "a generate is refused",
+        "started",
+        "create-it",
+        "creation.generate",
+        "create-dir",
+        refused(422, "invalid", "No such shape."),
+        "Not done: No such shape.",
+      ],
+      [
+        "a source is left out",
+        { sources: [source()] },
+        "create-leave-csrc_1",
+        "creation.sources.exclude",
+        "create-link",
+        ok(),
+        "Left out. What it works from.",
+      ],
+    ] as const) {
+      test(`keeps their field and hears it when ${what}`, async () => {
+        const started = {
+          sources: [read()],
+          questions: [q("name", "a")],
+          agreement: { ...held.agreement, rev: 1 },
+          folder: "/srv/a",
+          made: 1,
+        };
+        await open(page === "started" ? started : page);
+        if (id === "create-add-repo") type("create-repo", "acme/budget-app");
+        await wentOn(id, op, next, answer);
+        expect([focused(), find(next).value]).toEqual([next, "typed meanwhile"]);
+        expect([...said.polite, ...said.assertive]).toContain(says);
+      });
+    }
 
     test("keeps it when a source is left out, and when files are added", async () => {
       await open({ sources: [source()] });
@@ -1237,6 +1300,7 @@ describe("the screen, used", () => {
       type("create-dir", "made/here");
       await press("create-it");
       refusedAt("create-dir", message);
+      expect(said.assertive).toEqual([message]);
       expect([focused(), problem().hidden]).toEqual(["create-dir", true]);
       // Any other refusal is the page's, and is gone with the page.
       on["creation.generate"] = () => refused(422, "invalid", "No such shape.");
@@ -1246,6 +1310,24 @@ describe("the screen, used", () => {
       expect(focused()).toBe("create-it");
       await press("create-back");
       expect([title(), problem().hidden]).toEqual(["What it may do", true]);
+    });
+
+    test("one refused after it started shows the way out of its folder, with the refusal still there", async () => {
+      await open(ready());
+      expect(find("create-undo")).toBeNull();
+      on["creation.generate"] = () => {
+        held = session({
+          ...ready(),
+          folder: "/srv/a",
+          steps: [{ step: "generate", state: "needs-user-action", remedy: "resolve-conflict" }],
+        });
+        return refused(409, "spec_exists", "crewhaus.yaml was changed.");
+      };
+      await press("create-it");
+      expect(find("create-undo").textContent).toBe(CREATE_COPY.elsewhere);
+      expect(problem().textContent).toBe(`${CREATE_COPY.unreadable}crewhaus.yaml was changed.`);
+      expect(focused()).toBe("create-it");
+      expect(said.assertive).toEqual([`${CREATE_COPY.unreadable}crewhaus.yaml was changed.`]);
     });
 
     test("two presses send one request; the button says it is at work and keeps focus", async () => {
@@ -1384,6 +1466,17 @@ describe("the screen, used", () => {
         expect([title(), focused()]).toEqual([CREATE_COPY.cancelled, "create-heading"]);
         expect(said.polite).toEqual([CREATE_COPY.cancelled]);
       }
+      // Someone outside the page is told, and stays where they are.
+      fakeBody.textContent = "";
+      await readThese();
+      const nav = new FakeNode("a");
+      nav.id = "nav-home";
+      fakeBody.appendChild(nav);
+      nav.focus();
+      held = session({ sources: [source()], state: "cancelled" });
+      await settled();
+      expect([title(), focused()]).toEqual([CREATE_COPY.cancelled, "nav-home"]);
+      expect(said.polite).toEqual([CREATE_COPY.cancelled]);
     });
 
     test("sources of which some were not read are not called read", async () => {
@@ -1751,6 +1844,69 @@ describe("the screen, used", () => {
     await settled();
     expect(sent.map((s) => s.id)).toEqual(["creation.answer", "creation.cancel"]);
     expect([title(), focused()]).toEqual([CREATE_COPY.cancelled, "create-heading"]);
+  });
+
+  test("a way out pressed while the harness is being made leaves it made, with its removal", async () => {
+    const ready = { sources: [read()], questions: [q("name", "a")] };
+    const agreement = { ...held.agreement, rev: 1 };
+    await open({ ...ready, agreement });
+    const { promise, resolve } = Promise.withResolvers<Answer>();
+    on["creation.generate"] = () => promise;
+    await press("create-it");
+    await press("create-cancel");
+    await press("create-cancel-setup");
+    held = session({
+      ...ready,
+      agreement,
+      state: "generated",
+      harness: "hrn_0000000000000001",
+      folder: "/srv/a",
+      made: 2,
+    });
+    resolve(ok());
+    await settled();
+    expect(sent.map((s) => s.id)).toEqual(["creation.generate"]);
+    expect(title()).toBe("Your harness is made");
+    expect(find("create-undo").textContent).toBe(CREATE_COPY.undo);
+  });
+
+  describe("going past an answer that is saved", () => {
+    const agreed = "Asks before it publishes anything";
+    const pick = { kind: "choice", choices: [{ id: "daily", label: "Daily" }] };
+    const given = {
+      sources: [read()],
+      questions: [
+        q("repo", "acme/app", { agreed }),
+        q("cadence", "daily", { ...pick, agreed }),
+        q("topic", "unknown"),
+      ],
+    };
+    const back = async () => {
+      await open({ ...given, agreement: { ...held.agreement, rev: 1 } });
+      await press("create-back");
+      for (const _ of given.questions) await press("create-back");
+    };
+
+    test("sends nothing, so what was agreed since stays", async () => {
+      await back();
+      expect(find("create-q-repo").value).toBe("acme/app");
+      for (const _ of given.questions) await press("create-save");
+      expect([title(), sent]).toEqual(["What it may do", []]);
+    });
+
+    test("sends the same one when the person gives it again", async () => {
+      await back();
+      type("create-q-repo", "acme/app");
+      await press("create-save");
+      find("create-q-cadence-daily").click();
+      await press("create-save");
+      await press("create-unknown");
+      expect(sent.map((s) => [s.params["q"], s.body])).toEqual([
+        ["repo", { text: "acme/app" }],
+        ["cadence", { choice: "daily" }],
+        ["topic", { unknown: true }],
+      ]);
+    });
   });
 
   describe("removing what it made", () => {

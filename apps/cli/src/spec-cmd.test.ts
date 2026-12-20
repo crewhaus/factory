@@ -253,6 +253,14 @@ describe("crewhaus spec", () => {
         );
         expect(w.text()).toBe(text);
 
+        const one = await w.run(["set", "agent.instructions", '"x"', ...tail]);
+        expect([
+          what,
+          one.exitCode,
+          one.lines.join("\n").includes("Replace the whole spec"),
+        ]).toEqual([what, EXIT_FOR_ERROR.conflict, true]);
+        expect(w.text()).toBe(text);
+
         writeFileSync(join(w.harness, "broken.yaml"), `${text}# again\n`);
         for (const as of [RAE, ME]) {
           const broken = await w.run(["replace", "broken.yaml", ...tail], { as });

@@ -52,6 +52,8 @@ export const CREATE_COPY = Object.freeze({
   creating: "Creating your harness.",
   removing: "Removing.",
   adding: "Adding your files.",
+  added: "Added.",
+  leftOut: "Left out.",
   picked:
     "Files are added as soon as you pick them. PDF, Word (.docx), calendar (.ics), text, Markdown, CSV, JSON, YAML or logs.",
   choose: "Pick one of the choices.",
@@ -582,7 +584,8 @@ function technical(children) {
 
 /**
  * The error line of one control: shown, tied to it and said at once, with focus on the
- * control, or where it is when `take` is false. `null` clears it and says nothing.
+ * control, or where it is when `take` is false. `null` clears it and says nothing, and so
+ * does a message that was said before, when `say` is false.
  */
 function errorLine(id, owner, hints, focusOn) {
   const error = el("p", { class: "field-issue", id: `${id}-error`, hidden: true });
@@ -593,14 +596,15 @@ function errorLine(id, owner, hints, focusOn) {
   describe(hints);
   return {
     error,
-    fail: (message, take = true) => {
+    said: () => (error.hidden ? null : error.textContent),
+    fail: (message, take = true, say = true) => {
       error.textContent = message ?? "";
       error.hidden = message === null;
       describe(message === null ? hints : [`${id}-error`, ...hints]);
       if (message === null) return;
       const target = focusOn();
       if (take && document.activeElement !== target) target?.focus();
-      announce(message, { assertive: true });
+      if (say) announce(message, { assertive: true });
     },
   };
 }
@@ -619,10 +623,11 @@ function field(id, label, input, hint) {
       line.error,
     ]),
     input,
-    fail: (message, take = true) => {
+    said: line.said,
+    fail: (message, take, say) => {
       if (message === null) input.removeAttribute("aria-invalid");
       else input.setAttribute("aria-invalid", "true");
-      line.fail(message, take);
+      line.fail(message, take, say);
     },
   };
 }
@@ -735,7 +740,10 @@ export async function renderCreate(root, ctx) {
   const kept = (key, legend, name, choices, chosen) => {
     const group = radios(legend, name, choices, drafts.get(key) ?? chosen);
     for (const input of group.inputs) {
-      input.addEventListener("change", () => drafts.set(key, input.value));
+      // Picking the one that is picked already changes nothing, and is a choice all the same.
+      for (const event of ["change", "click"]) {
+        input.addEventListener(event, () => drafts.set(key, input.value));
+      }
     }
     return group;
   };
@@ -842,7 +850,8 @@ export async function renderCreate(root, ctx) {
    * Replace the page. A person's own move puts focus on its heading, or on `line` when the
    * page has one, and says its title, after what `moved` says when that is a text. Any other
    * redraw leaves focus on the control it was on, and so does a move whose person went on to
-   * a control that the new page has too, or to one outside it.
+   * a control that the new page has too, or to one outside it. With no command at work nobody
+   * asked for the move, so whoever is outside the page stays there.
    */
   const draw = (page, title, children, moved, line = null) => {
     const on = document.activeElement;
@@ -870,7 +879,8 @@ export async function renderCreate(root, ctx) {
     body.appendChild(head);
     for (const child of children) if (child !== null) body.appendChild(child);
     const same = held === null || held === "" ? null : document.getElementById(held);
-    const outside = !inside && wentOn() && on.isConnected;
+    const elsewhere = atWork === null ? on !== null && on !== document.body : wentOn();
+    const outside = !inside && elsewhere && on.isConnected;
     if (same !== null) same.focus();
     else if (moved && !outside) (line ?? head).focus();
     else if (held !== null) head.focus();
@@ -1024,7 +1034,7 @@ export async function renderCreate(root, ctx) {
     const add = async (id, opts, from, keys) => {
       if ((await act(id, { params: params(), ...opts }, typedIn(from))) === null) return;
       for (const key of keys) saved(key);
-      await show("context");
+      await show("context", CREATE_COPY.added);
     };
     const typed = (key, label, attrs, hint) => {
       const made = field(
@@ -1121,7 +1131,7 @@ export async function renderCreate(root, ctx) {
         // Home or the setup refused, so it would refuse the rest too.
         if (!fits) break;
       }
-      await show("context", refused.length === 0);
+      await show("context", refused.length === 0 && CREATE_COPY.added);
       if (refused.length > 0 && state.page === "context") {
         state.files.fail(refused.join(" "), !wentOn());
       }
@@ -1188,7 +1198,7 @@ export async function renderCreate(root, ctx) {
                         async () => {
                           const opts = { params: params({ csrc: row.id }), body: {} };
                           if ((await act("creation.sources.exclude", opts)) !== null) {
-                            await show("context");
+                            await show("context", CREATE_COPY.leftOut);
                           }
                         },
                         { "aria-label": `Leave out ${row.label}` },
@@ -1314,6 +1324,13 @@ export async function renderCreate(root, ctx) {
     first.addEventListener("click", () => {
       const asks = el("p", { id: "create-cancel-ask", text: CREATE_COPY.cancelAsk });
       const stop = async () => {
+        // What was at work may have made the harness: then there is nothing left to cancel.
+        const now = await read(() => {});
+        if (gone()) return;
+        if (now !== null && now.state !== "open") {
+          summary(now, true);
+          return;
+        }
         const opts = { params: params(), body: {} };
         const done = await act("creation.cancel", opts, { says: CREATE_COPY.stopping });
         stopping = false;
@@ -1447,12 +1464,19 @@ export async function renderCreate(root, ctx) {
       const opts = { params: params({ q: q.id }), body: answer };
       if ((await act("creation.answer", opts, typedIn(asked))) === null) return;
       saved(key);
+      await goOn();
+    };
+    const goOn = async () => {
       const next = await read();
       if (next === null) return;
       if (back && open + 1 < all.length) question(next, open + 1, true, true);
       else questions(next, true);
     };
     const save = () => {
+      asked.fail(null);
+      // An answer that is saved already is sent only when it is given again: going on past it
+      // changes nothing, and leaves what was agreed since as it is.
+      if (q.answer !== undefined && !drafts.has(key)) return goOn();
       if (group === null) {
         const text = input.input.value.trim();
         const tooLong = answerTooLong(q.id, text);
@@ -1756,9 +1780,10 @@ export async function renderCreate(root, ctx) {
   /**
    * The last page, by what became of the setup. `cleanup` is there right after one: what went
    * and what stayed. A removed harness says so in its heading, on a later visit too; any other
-   * page says at its top what was removed, with focus there.
+   * page says at its top what was removed, with focus there. `refusal` is what was said of the
+   * folder before the page was drawn again: it stays at its field, and is not said twice.
    */
-  const summary = (session, moved, cleanup = null) => {
+  const summary = (session, moved, cleanup = null, refusal = null) => {
     if (session.state === "open" && session.agreement === null) return noAgreement(session, moved);
     const model = summaryModel(session);
     const slot = el("div");
@@ -1837,7 +1862,14 @@ export async function renderCreate(root, ctx) {
       const opts = { params: params(), body: dir === "" ? {} : { dir } };
       const says = CREATE_COPY.creating;
       const done = await act("creation.generate", opts, { says, ...named("dir", folder) });
-      if (done === null) return;
+      if (done === null) {
+        if (gone() || !createButton.isConnected) return;
+        // It may have started before it was refused, and then this page has a way out of it.
+        const now = await read(() => {});
+        if (now === null || !createButton.isConnected) return;
+        summary(now, now.state !== "open", null, folder.said());
+        return;
+      }
       saved("dir");
       await show("summary");
     };
@@ -1871,6 +1903,7 @@ export async function renderCreate(root, ctx) {
       slot,
       footer([twin(`crewhaus create generate ${state.crs}`)]),
     ]);
+    if (refusal !== null) folder.fail(refusal, false, false);
   };
 
   if (state.crs === null) await start(false);

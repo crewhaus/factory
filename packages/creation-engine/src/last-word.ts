@@ -6,7 +6,7 @@
  * was agreed when a question about it gets another answer. Pure.
  */
 import { type AgreementRow, requiredChecks, uniqueCommands, withChecks } from "./agreement";
-import { type IntentDraft, UNKNOWN, argvOf } from "./catalog";
+import { type IntentDraft, PROJECT_BINDING, UNKNOWN, argvOf } from "./catalog";
 import type { AgreementDraft, Drafts, EditableRow } from "./session/drafts";
 
 /** The agreement row each question sets too; `null` for a question no row is about. */
@@ -56,8 +56,73 @@ export function intentInOnePlace({ agreement, intent }: Overlap): Overlap {
   };
 }
 
-/** The agreement and the intent with what this answer to `question` decides taken out of them. */
-export function afterAnswer(question: string, answer: string, drafts: Overlap): Overlap {
+/** The repository a session works on before an answer, and after it. */
+export type RepositoryMove = {
+  readonly from?: string | undefined;
+  readonly to?: string | undefined;
+};
+
+const GITHUB = "github:";
+
+/**
+ * Where it publishes, once the project is in another repository: a place that was the old one
+ * is the new one. Nothing else of the row changes, so one that asks first still does.
+ */
+function movedPublish(publish: unknown, from: ReadonlySet<unknown>, to?: string): unknown {
+  const places = isObject(publish) ? publish["destinations"] : undefined;
+  if (!isObject(publish) || !Array.isArray(places)) return publish;
+  const wasThere = (place: unknown) =>
+    typeof place === "string" && place.startsWith(GITHUB) && from.has(place.slice(GITHUB.length));
+  if (!places.some(wasThere)) return publish;
+  const moved = to === undefined ? [] : [`${GITHUB}${to}`];
+  const next = [...new Set(places.flatMap((place) => (wasThere(place) ? moved : [place])))];
+  if (next.length > 0) return { ...publish, destinations: next };
+  // No place is left to name. Only one that published on its own there starts over.
+  if (publish["policy"] === "auto") return undefined;
+  return publish["policy"] === undefined ? null : { policy: publish["policy"] };
+}
+
+/**
+ * What was agreed about the project once it is in another repository: the checks, the limits
+ * on a pull request and whether it asks first stay, and only the place moves. What belongs to
+ * the old repository alone, its branch and its server, goes.
+ */
+function inAnotherRepository(
+  agreement: AgreementDraft,
+  { from, to }: RepositoryMove,
+): AgreementDraft {
+  const held = agreement.rows?.checks;
+  const bindings = isObject(held) ? Object.entries(held) : [];
+  const [name, binding] = bindings.find(([n]) => n === PROJECT_BINDING) ?? bindings[0] ?? [];
+  const bound = isObject(binding) ? binding["repo"] : undefined;
+  const publish = movedPublish(agreement.rows?.publish, new Set([from, bound]), to);
+  if (to === undefined || name === undefined || !isObject(binding)) {
+    // The checks that were agreed to are the project's still.
+    const required = agreement.checks ?? (isObject(held) ? requiredChecks(held) : undefined);
+    return withRows(
+      { ...agreement, ...(required !== undefined ? { checks: required } : {}) },
+      { checks: undefined, publish },
+    );
+  }
+  if (bound === to) return withRows(agreement, { publish });
+  const { base: _, server: __, allow_private_target: ___, ...kept } = binding;
+  return withRows(agreement, {
+    checks: { ...(held as object), [name]: { ...kept, repo: to } },
+    publish,
+  });
+}
+
+/**
+ * The agreement and the intent with what this answer to `question` decides taken out of them.
+ * Nothing else that was agreed changes with it. `move` is what an answer about the repository
+ * changes; no other question needs it.
+ */
+export function afterAnswer(
+  question: string,
+  answer: string,
+  drafts: Overlap,
+  move: RepositoryMove = {},
+): Overlap {
   const { agreement, intent } = drafts;
   const { checks, checksOnThisComputer, ...rest } = agreement;
   switch (question) {
@@ -78,18 +143,8 @@ export function afterAnswer(question: string, answer: string, drafts: Overlap): 
         intent,
       };
     }
-    case "repo": {
-      // The checks that were agreed to are the project's still; where it publishes is not.
-      const held = agreement.rows?.checks;
-      const required = checks ?? (isObject(held) ? requiredChecks(held) : undefined);
-      return {
-        agreement: withRows(
-          { ...agreement, ...(required !== undefined ? { checks: required } : {}) },
-          { checks: undefined, publish: undefined },
-        ),
-        intent,
-      };
-    }
+    case "repo":
+      return { agreement: inAnotherRepository(agreement, move), intent };
     case "local-checks":
       return {
         agreement: withRows(

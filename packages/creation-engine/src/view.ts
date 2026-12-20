@@ -196,16 +196,15 @@ function agreedOverAnswers(
   rows: readonly AgreementRow[],
 ): (question: string) => string | undefined {
   const { answers, agreement, intent } = drafts;
+  const repo = repositoryOf(root, head.crs, answers);
+  const given = (question: string, kept: Pick<Drafts, "agreement" | "intent">) =>
+    afterAnswer(question, answers[question] as string, kept, { from: repo, to: repo });
   const set = Object.keys(answers).filter((question) => {
     if (rowOfQuestion(question) === null) return false;
-    const without = afterAnswer(question, answers[question] as string, drafts);
-    return !isDeepStrictEqual(without, { agreement, intent });
+    return !isDeepStrictEqual(given(question, drafts), { agreement, intent });
   });
   if (set.length === 0) return () => undefined;
-  const answered = set.reduce(
-    (kept, question) => afterAnswer(question, answers[question] as string, kept),
-    { agreement, intent },
-  );
+  const answered = set.reduce((kept, question) => given(question, kept), { agreement, intent });
   const alone = planOrProblem(root, head.crs, { owner: true, drafts: { answers, ...answered } });
   if ("problem" in alone) return () => undefined;
   return (question) =>

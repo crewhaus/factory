@@ -81,7 +81,14 @@ const subject = {
 };
 const CREATOR = mintId("prn");
 const ask = (harness: string, bindingDigest = DIGEST, proposedBy = CREATOR, more = {}) =>
-  fileAgreementApproval(harness, { subject, bindingDigest, proposedBy, now: NOW, ...more });
+  fileAgreementApproval(harness, {
+    subject,
+    bindingDigest,
+    proposedBy,
+    now: NOW,
+    applied: false,
+    ...more,
+  });
 
 function setUp(options: { readonly governed?: boolean } = {}) {
   const { spec, port } = fakeSpec();
@@ -135,6 +142,7 @@ describe("an owner's approval of what a creator chose", () => {
       bindingDigest: c,
       proposedBy: CREATOR,
       now: NOW,
+      applied: false,
     });
     const first = await ask(r.harness);
     expect(await ask(r.harness)).toBe(first);

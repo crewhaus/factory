@@ -120,6 +120,12 @@ export function scheduleDetails(schedule: unknown): string[] {
 // Tools
 // ---------------------------------------------------------------------------
 
+/** The tools that open a pull request. Only the first waits for a repository's checks. */
+export const PULL_REQUEST_OPENERS: readonly string[] = Object.freeze([
+  "workspacePublish",
+  "prCreate",
+]);
+
 /** What each tool does, by what it does it to. Verbs on one thing are said together. */
 const TOOL_WORDS: readonly {
   readonly to: string;
@@ -137,7 +143,7 @@ const TOOL_WORDS: readonly {
     to: "pull requests",
     does: [
       ["read", ["prGet", "prList", "prFiles", "prComments", "prReviews"]],
-      ["open", ["prCreate", "workspacePublish"]],
+      ["open", PULL_REQUEST_OPENERS],
       ["update", ["prUpdate"]],
       ["review", ["prReviewSubmit"]],
       ["comment on", ["prComment"]],

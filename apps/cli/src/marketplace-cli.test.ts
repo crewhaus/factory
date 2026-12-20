@@ -226,7 +226,7 @@ describe("signedTemplates", () => {
   const ADDRESS = "https://templates.example.com/registry";
   const OFFERED = { templates: [SIGNED_TEMPLATE], reason: null };
   const NO_KEY =
-    "None can be checked here: no publisher's key is set up. Add one with CREWHAUS_PLUGIN_TRUST_ANCHORS.";
+    "None can be checked here: no publisher's key could be read. Check CREWHAUS_PLUGIN_TRUST_ANCHORS.";
   const UNREAD = "The registry could not be read. Try again in a moment.";
   const overHttp = { ...made.env, CREWHAUS_TEMPLATE_REGISTRY: ADDRESS };
 
@@ -283,17 +283,25 @@ describe("signedTemplates", () => {
     expect(asked).toHaveLength(2);
   });
 
-  test("a read that failed is not kept: the next one asks, and offers what is there", async () => {
+  test("a read that failed is kept for half a minute; the next one asks, and offers what is there", async () => {
     const { fetchImpl } = counted(listing);
-    let down = true;
+    let [down, now, refused] = [true, 0, 0];
     const read = signedTemplates(overHttp, {
       homeDir,
-      now: () => 0,
-      fetchImpl: ((input: string) =>
-        down ? Promise.reject(new Error("down")) : fetchImpl(input)) as unknown as typeof fetch,
+      now: () => now,
+      fetchImpl: ((input: string) => {
+        if (!down) return fetchImpl(input);
+        refused += 1;
+        return Promise.reject(new Error("down"));
+      }) as unknown as typeof fetch,
     });
-    expect(await read()).toEqual({ templates: [], reason: UNREAD });
+    const none = { templates: [], reason: UNREAD };
+    expect(await read()).toEqual(none);
+    const asked = refused;
     down = false;
+    now = 30_000 - 1;
+    expect([await read(), refused]).toEqual([none, asked]);
+    now += 1;
     expect(await read()).toEqual(OFFERED);
   });
 

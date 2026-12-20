@@ -100,8 +100,32 @@ export async function submitCommand<T>(
       };
 }
 
+/** A change that could not be written, or not all of it. */
+export const notWritten = (message: string, receipt: CommandReceipt): V1Error =>
+  new V1Error({
+    status: 503,
+    code: "unavailable",
+    reason: "not_written",
+    message,
+    details: { receipt },
+  });
+
+/**
+ * The refusal a repeat of a command is answered with: a refused command stays refused when it
+ * is sent again, with its receipt, and one that could not be done then answers 503 again.
+ * `undefined` for one that went through, or that has not ended.
+ *
+ * First consumers: decisions, a harness's spec, and creation sessions.
+ */
+export function refusedRepeat(receipt: CommandReceipt): V1Error | undefined {
+  if (receipt.state !== "rejected" && receipt.state !== "failed") return undefined;
+  return receipt.outcome?.code === "unavailable"
+    ? notWritten("This could not be done when it was first sent. Send it again as new.", receipt)
+    : refusedBefore(receipt);
+}
+
 /** A repeat of a command that was refused when it was first sent, with the receipt of that. */
-export function refusedBefore(receipt: CommandReceipt): V1Error {
+function refusedBefore(receipt: CommandReceipt): V1Error {
   return new V1Error({
     status: 409,
     code: "conflict",
@@ -109,6 +133,17 @@ export function refusedBefore(receipt: CommandReceipt): V1Error {
     message: "This was refused when it was first sent, so nothing was done. Send it again as new.",
     details: { receipt },
   });
+}
+
+/** A repeat's answer: what the command made, or the refusal it was given the first time. */
+export function repeatedAnswer(
+  replay: Submitted<unknown>,
+  extra: Readonly<Record<string, unknown>> = {},
+  scrubDir?: string,
+): V1BodyAnswer {
+  const refused = refusedRepeat(replay.receipt);
+  if (refused !== undefined) throw refused;
+  return acceptedAnswer(replay, extra, scrubDir);
 }
 
 /** `commandAccepted`: the receipt, and anything the operation adds beside it. */

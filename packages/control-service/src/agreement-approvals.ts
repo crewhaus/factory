@@ -142,8 +142,8 @@ export async function fileAgreementApproval(
     readonly bindingDigest: string;
     readonly proposedBy: string;
     readonly now: number;
-    /** The spec already holds these settings. Left out: it does not. */
-    readonly applied?: boolean;
+    /** Whether the spec already holds these settings: an earlier grant then still answers. */
+    readonly applied: boolean;
   },
 ): Promise<string> {
   const read = readAgreementApprovals(harnessDir);
@@ -154,8 +154,7 @@ export async function fileAgreementApproval(
     read.state === "present"
       ? read.rows.find(
           (r) =>
-            r.bindingDigest === input.bindingDigest &&
-            stillAnswers(r, input.applied === true, input.now),
+            r.bindingDigest === input.bindingDigest && stillAnswers(r, input.applied, input.now),
         )
       : undefined;
   await withdrawAgreementApprovals(harnessDir, {
