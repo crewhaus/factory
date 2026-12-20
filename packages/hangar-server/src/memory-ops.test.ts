@@ -645,6 +645,8 @@ describe("continuity trash", () => {
     const row = async () => {
       const { body } = await t.api(`/api/h/${id}/memory/continuity/trash`);
       const [one] = body["snapshots"] as Array<Record<string, unknown>>;
+      // Every path is named with slashes, whatever this computer separates folders with.
+      expect(one?.["files"]).toContain("state/fabric/focus.md");
       return [one?.["restorable"], one?.["blockedBy"], one?.["blockedReason"]];
     };
     writeFileSync(join(dir, ".crewhaus", "trash", ts, ".DS_Store"), "x");

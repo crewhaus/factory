@@ -26,7 +26,10 @@ export type TrashErrorReason = "unknown" | "occupied" | "unsafe";
 export class TrashError extends CrewhausError {
   override readonly name = "TrashError";
   readonly reason: TrashErrorReason;
-  /** What is in the way, relative to the `.crewhaus` dir; empty when no one path is. */
+  /**
+   * What is in the way, relative to the `.crewhaus` dir and slash-separated; empty when no
+   * one path is.
+   */
   readonly paths: readonly string[];
   constructor(message: string, reason: TrashErrorReason = "unsafe", paths: readonly string[] = []) {
     super("config", message);
@@ -52,21 +55,26 @@ export type MoveToTrashResult = {
   readonly trashDir: string;
   /** The snapshot timestamp — the `restore()` handle. */
   readonly ts: string;
-  /** Paths that were moved, relative to the `.crewhaus` dir. */
+  /** Paths that were moved, relative to the `.crewhaus` dir, slash-separated. */
   readonly moved: readonly string[];
 };
 
 export type TrashSnapshot = {
   readonly ts: string;
-  /** Files inside the snapshot, relative to the `.crewhaus` dir. */
+  /** Files inside the snapshot, relative to the `.crewhaus` dir, slash-separated. */
   readonly files: readonly string[];
 };
 
 export type RestoreResult = {
   readonly ts: string;
-  /** Restored file paths, relative to the `.crewhaus` dir. */
+  /** Restored file paths, relative to the `.crewhaus` dir, slash-separated. */
   readonly restored: readonly string[];
 };
+
+/** Where `path` is under `base`, as every answer here names it: slash-separated on every OS. */
+function relOf(base: string, path: string): string {
+  return relative(base, path).split(sep).join("/");
+}
 
 function trashTimestamp(now: () => Date): string {
   return now().toISOString().slice(0, 19).replace(/:/g, "-");
@@ -124,7 +132,7 @@ async function walkFiles(dir: string, base: string): Promise<string[]> {
     if (entry.isDirectory()) {
       for (const file of await walkFiles(full, base)) out.push(file);
     } else if (!DROPPING_REGEX.test(entry.name)) {
-      out.push(relative(base, full));
+      out.push(relOf(base, full));
     }
   }
   return out;
@@ -137,7 +145,7 @@ async function walkFiles(dir: string, base: string): Promise<string[]> {
 async function assertRestorable(abs: string, root: string): Promise<void> {
   const refuse = (path: string, what: string): never => {
     throw new TrashError(`"${path}" is not ${what} — nothing was cleared`, "unsafe", [
-      relative(root, path),
+      relOf(root, path),
     ]);
   };
   for (let at = dirname(abs); relative(root, at) !== ""; at = dirname(at)) {
@@ -197,7 +205,7 @@ export async function moveToTrash(
   }
   const moved: string[] = [];
   for (const abs of going) {
-    const rel = relative(root, abs);
+    const rel = relOf(root, abs);
     const dest = join(trashDir, rel);
     await mkdir(dirname(dest), { recursive: true });
     await rename(abs, dest);
@@ -246,7 +254,7 @@ export async function planRestore(ts: string, crewhausDir: string): Promise<read
   const files = await walkFiles(trashDir, trashDir);
   const folders = new Set<string>();
   for (const rel of files) {
-    const parts = rel.split(sep);
+    const parts = rel.split("/");
     if (parts[0] !== STATE_DIR_NAME || parts.length < 3) {
       throw new TrashError(
         `restore ${ts}: "${rel}" is not working memory — nothing was restored`,

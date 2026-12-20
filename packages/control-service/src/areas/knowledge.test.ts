@@ -23,6 +23,7 @@ import {
   NOW,
   type Rig,
   plantReceipt,
+  removeFolderLink,
   removeTempDirs,
   rig,
   rowsOf,
@@ -359,7 +360,7 @@ describe("working memory", () => {
       symlinkSync(join(root, "kept"), join(root, "trash"));
     });
     expect(await settled(r, linked)).toBe("unknown");
-    rmSync(join(root, "trash"));
+    removeFolderLink(join(root, "trash"));
     renameSync(join(root, "kept"), join(root, "trash"));
     const again = (await working(r).listTrash())[0]?.ts as string;
     const cmd = await interrupted(r, asked(again), (id) =>

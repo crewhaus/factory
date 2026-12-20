@@ -47,7 +47,7 @@ import { isCredentialKey } from "@crewhaus/spec-patch";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { createPeopleAdmin } from "./admin";
 import { type ErasureHarnessRow, RunNotCancelledError } from "./erasure";
-import { fixture, ok, removeTempDirs, scan } from "./test-helpers";
+import { fixture, ok, removeFolderLink, removeTempDirs, scan } from "./test-helpers";
 
 afterAll(removeTempDirs);
 
@@ -635,7 +635,7 @@ describe("an erasure that cannot reach a harness", () => {
     );
     expect(s.vault.row(s.sam)?.state).toBe("erasing");
     expect(existsSync(join(s.sessions, `${S1}.jsonl`))).toBe(true);
-    rmSync(trash);
+    removeFolderLink(trash);
     renameSync(elsewhere, trash);
     ok(await s.admin.runErasure(s.sam, { nonce: "", confirm: "" }));
     await expectErased(s);

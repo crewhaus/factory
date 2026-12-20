@@ -54,12 +54,10 @@ beforeEach(async () => {
   h = { ...(await home.harness(name)), name };
 }, 60_000);
 
-/** Let the sweep's time come round, until it has had its turn with every harness. */
+/** Let the sweep's time come round for this test's harness, and no other sweep's. */
 async function swept(): Promise<void> {
-  for (let i = 0; i * 4 < made; i++) {
-    shift += CONFLICT_SWEEP_EVERY_MS;
-    await home.t.server.scheduler.tick();
-  }
+  shift += CONFLICT_SWEEP_EVERY_MS;
+  expect(await sweepOnly([h])).toEqual([]);
 }
 
 /** One run of the sweep by itself, over these harnesses: what it warned about. */
@@ -140,6 +138,20 @@ async function twoFacts() {
   await swept();
   return { eight, nine };
 }
+
+describe("Home's tick", () => {
+  test("runs the sweep when its time comes, and what disagrees is then listed", async () => {
+    await home.t.server.scheduler.tick();
+    await memory(20).remember("The office opens at eight", [KEY]);
+    await memory(10).remember("The office opens at nine", [KEY]);
+    await home.t.server.scheduler.tick();
+    expect(await listed()).toEqual([]);
+    shift += CONFLICT_SWEEP_EVERY_MS;
+    const { ran } = await home.t.server.scheduler.tick();
+    expect(ran).toContain(KNOWLEDGE_CONFLICTS_SWEEP.name);
+    expect(await listed()).toHaveLength(1);
+  });
+});
 
 describe("two facts", () => {
   test("keeping the second supersedes the first by it, and the receipt says so of search too", async () => {

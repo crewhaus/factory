@@ -25,6 +25,7 @@ import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { KNOWLEDGE_INDEX_REL } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { createWikiStore } from "@crewhaus/wiki-store";
+import { removeFolderLink } from "../__test__/links";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 import { _resetKnowledgePassesForTest, knowledgePass } from "./knowledge-index-sweep";
 
@@ -626,11 +627,11 @@ describe("working memory", () => {
 
     symlinkSync(elsewhere, join(root, "trash"));
     expect(await restore()).toEqual([404, "trash_unknown"]);
-    rmSync(join(root, "trash"));
+    removeFolderLink(join(root, "trash"));
     mkdirSync(join(root, "trash"));
     symlinkSync(join(elsewhere, stamp), join(root, "trash", stamp));
     expect(await restore()).toEqual([404, "trash_unknown"]);
-    rmSync(join(root, "trash", stamp));
+    removeFolderLink(join(root, "trash", stamp));
 
     const rules = join(root, "run", "control", "standing-rules.jsonl");
     const held = join(root, "trash", stamp);
@@ -669,7 +670,7 @@ describe("working memory", () => {
     symlinkSync(elsewhere, join(root, "trash"));
     expect(await clear()).toEqual([409, "no_trash"]);
     expect([existsSync(focus), readdirSync(elsewhere)]).toEqual([true, []]);
-    rmSync(join(root, "trash"));
+    removeFolderLink(join(root, "trash"));
 
     // Somewhere else in the harness, and somewhere else altogether: that is not its own.
     for (const [to, reason] of [
@@ -680,7 +681,7 @@ describe("working memory", () => {
       symlinkSync(to, join(root, "state"));
       expect(await clear()).toEqual([409, reason]);
       expect([existsSync(focus), existsSync(join(root, "trash"))]).toEqual([true, false]);
-      rmSync(join(root, "state"));
+      removeFolderLink(join(root, "state"));
       renameSync(to, join(root, "state"));
     }
     expect(await clear()).toEqual([200, undefined]);
