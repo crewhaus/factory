@@ -11,6 +11,7 @@ import {
   isId,
   parseId,
 } from "../ids.js";
+import { parseKnowledgeId } from "../knowledge.js";
 import { isRef } from "../refs.js";
 import { deepFreeze } from "../util.js";
 
@@ -82,6 +83,9 @@ export const PATH_PARAMS = deepFreeze({
     segments.length === 1 && DATASET_NAME_RE.test(segments[0] ?? "") && segments[0] !== "..",
   grader: (segments: readonly string[]): boolean =>
     segments.length === 1 && GRADER_NAME_RE.test(segments[0] ?? ""),
+  // Something a harness knows, by its item id.
+  item: (segments: readonly string[]): boolean =>
+    segments.length === 1 && parseKnowledgeId(segments[0]) !== undefined,
 });
 
 export type PathParam = keyof typeof PATH_PARAMS;

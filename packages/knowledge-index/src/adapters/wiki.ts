@@ -1,5 +1,5 @@
 /** The local wiki: articles, their kept versions, and who wrote each. */
-import type { KnowledgeItem } from "@crewhaus/control-contract/knowledge";
+import { type KnowledgeItem, formatKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import { controlPaths } from "@crewhaus/control-records";
 import {
   type WikiArticle,
@@ -93,6 +93,17 @@ async function foldArticle(
   // Written in a conversation that used a person's profile: listed only as a content-free row.
   const session = article.createdBy?.sessionId;
   const touched = session !== undefined && read.touchedSessions().has(session);
+  // The version it took the place of, as an item id names one.
+  const before =
+    article.supersedes === undefined
+      ? undefined
+      : formatKnowledgeId({
+          store: "wiki",
+          spec: at.spec,
+          ...(at.root.partition !== undefined ? { partition: at.root.partition } : {}),
+          localId: slug,
+          version: article.supersedes,
+        });
   const item = folded(read, {
     ...(touched ? { category: "person" as const } : {}),
     store: "wiki",
@@ -112,7 +123,7 @@ async function foldArticle(
     evidence: sessionEvidence(read, at.root.base, article.createdBy?.sessionId),
     confidence: article.confidence,
     verified: article.verified,
-    ...(article.supersedes !== undefined ? { supersedes: String(article.supersedes) } : {}),
+    ...(before !== undefined ? { supersedes: before } : {}),
     tags: article.tags,
     ...(at.spec !== "-"
       ? { record: { store: "wiki", backend: "local", spec: at.spec, localId: slug } as const }

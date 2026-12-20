@@ -49,6 +49,13 @@ const ACCESS = {
   cmd: mintId("cmd"),
 };
 
+const KNOWN = {
+  item: "facts~support~-~mem_0123456789abcdef",
+  fact: "mem_0123456789abcdef",
+  lesson: "l0123456789abcdef",
+  stamp: "2026-11-07T10-20-30",
+};
+
 /** What a revocation names: any of the access ids, or a member's. */
 const REVOCATION = { revocationTarget: mintId("prn") };
 
@@ -106,6 +113,7 @@ const SAMPLES = [
     run: RUN,
     att: ATT,
     ...ACT,
+    ...KNOWN,
     ...WORK,
     ...PROJECT,
     declineReason: "not-now",
@@ -142,6 +150,9 @@ const SAMPLES = [
     attChoice: "wait-for-renewal",
     graphDecision: "reject",
     version: DEP,
+    ...KNOWN,
+    item: "wiki~support~-~billing-faq",
+    stamp: "2026-11-07T10-20-30-2",
     lane: "schedule:discovery",
     wiRev: "12",
     ...WORK,
@@ -330,6 +341,10 @@ test("the placeholders, pinned, with empty flags", () => {
     "{lane}",
     "{wiRev}",
     "{sink}",
+    "{item}",
+    "{fact}",
+    "{lesson}",
+    "{stamp}",
   ]);
   for (const grammar of Object.values(TWIN_PLACEHOLDERS)) expect(grammar.flags).toBe("");
 });
@@ -639,4 +654,16 @@ test("a choice, a decision and a name are their own grammar, never a flag", () =
   // An environment has no dot; a name and a version may.
   expect(fits("{env}", "prod.eu")).toBe(false);
   expect(fits("{version}", "v1.2.0")).toBe(true);
+});
+
+test("a knowledge twin takes an item's own id, and nothing that reads as a flag or a path", () => {
+  const holds = (token: string, value: string) =>
+    ((TWIN_PLACEHOLDERS as Readonly<Record<string, RegExp>>)[token] as RegExp).test(value);
+  expect(holds("{item}", KNOWN.item)).toBe(true);
+  for (const bad of ["--item", "../facts~support~-~x", "facts~support", `${KNOWN.item}\n`, ""]) {
+    expect(holds("{item}", bad)).toBe(false);
+  }
+  expect([holds("{fact}", KNOWN.fact), holds("{fact}", "mem_x")]).toEqual([true, false]);
+  expect([holds("{lesson}", KNOWN.lesson), holds("{lesson}", "-l")]).toEqual([true, false]);
+  expect([holds("{stamp}", KNOWN.stamp), holds("{stamp}", "../x")]).toEqual([true, false]);
 });

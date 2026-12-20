@@ -230,7 +230,7 @@ function findIn(
 
 /** Whether a record marked as about people may be released to this caller. */
 export function peopleReleased(
-  ctx: V1Context,
+  ctx: Pick<V1Context, "access">,
   harness: string,
   id: string,
   sensitivity: unknown,

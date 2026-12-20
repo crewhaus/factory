@@ -171,6 +171,24 @@ describe("the fold joins what the runtime writes", () => {
 });
 
 describe("how an item was used", () => {
+  test("a run the caller does not count is in no use, as if it had used nothing", async () => {
+    const dir = tempDir();
+    const home = tempDir();
+    const ids = await seedHarness(dir);
+    await use(dir, "run_a", fact(ids.refunds));
+    await use(dir, "run_b", fact(ids.refunds), { at: at(0) });
+    const countsRun = (run: string): boolean => run !== "run_b";
+    const item = await named(dir, ids.refunds);
+    expect((await (await foldUsage(dir)).usageOf(item)).runs).toBe(2);
+    const some = await foldUsage(dir, countsRun);
+    expect(await some.usageOf(item)).toMatchObject({ runs: 1, lastUsedAt: at(1) });
+    expect(some.runUsage("run_b").state).toBe("not-recorded");
+    // An index counts by the same rule.
+    await buildShard({ harnessDir: dir, hrn: HRN, now, hangarRoot: home, countsRun });
+    const listed = (await list(dir, home)).items.find((row) => row.ref.localId === ids.refunds);
+    expect(listed?.usage?.runs).toBe(1);
+  });
+
   test("runs are counted once, the last use is the newest, whatever order the lines are in", async () => {
     const dir = tempDir();
     const ids = await seedHarness(dir);

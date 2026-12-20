@@ -486,6 +486,10 @@ describe("every twin maps to exactly one request", () => {
     repoSlug: "acme/widgets",
     week: "2026-W48",
     sess: "sess_00000000000000a1",
+    item: "wiki~support~-~billing-faq",
+    fact: "mem_0123456789abcdef",
+    lesson: "l0123456789abcdef",
+    stamp: "2026-11-07T10-20-30",
   };
   const SAMPLES = [
     {
@@ -572,7 +576,7 @@ describe("every twin maps to exactly one request", () => {
       }
     }
     expect([...failing].sort()).toEqual(Object.keys(REMOTE_UNSUPPORTED).sort());
-    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(42);
+    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(52);
     expect(mapped).toBeGreaterThanOrEqual(2 * 80);
   });
 

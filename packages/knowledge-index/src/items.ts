@@ -12,7 +12,13 @@ import {
   formatKnowledgeId,
   knowledgeStoreOf,
 } from "@crewhaus/control-contract/knowledge";
-import { type KnowledgeHistoryEntry, currentItems, itemHistory } from "./adapters";
+import {
+  type KnowledgeHistoryEntry,
+  currentItems,
+  foldItems,
+  itemHistory,
+  readAgainWith,
+} from "./adapters";
 import { type CoverageNote, HarnessRead, type HarnessReadOptions } from "./context";
 import type { FoldedItem, RecordRef } from "./model";
 import {
@@ -20,10 +26,14 @@ import {
   REINDEX_VERB,
   SHARD_ITEM_CAP,
   Shard,
+  type ShardContent,
   adapterNameOf,
+  contentFree,
   itemRow,
+  revisionOf,
   shardContent,
 } from "./shard";
+import { foldUsage } from "./usage";
 
 export type ItemFilter = {
   /** Stores to list; every store when absent. */
@@ -48,19 +58,43 @@ export type ItemsRead = {
   readonly notes: readonly CoverageNote[];
   readonly usageRecorded: boolean;
   readonly thredz: "live" | "cached" | "off";
+  /** Another one means other rows: a place in this list is a place in no other. */
+  readonly epoch: string;
 };
 
-export type ReadItemsOptions = HarnessReadOptions & {
-  /** Home's root; without one the harness is folded in memory. */
-  readonly hangarRoot?: string;
+/** An item as a reader's own permissions are asked about it: its id, and where it came from. */
+export type AskedItem = { readonly id: string; readonly session?: string };
+
+/** Who reads: what of an item they may see, and which items are there for them at all. */
+export type ItemReader = {
   readonly canReadContent: boolean;
-  readonly filter?: ItemFilter;
-  /** Where the page starts. */
-  readonly offset?: number;
-  readonly limit?: number;
-  /** Test seam: how many items an index lists. */
-  readonly cap?: number;
+  /**
+   * Whether an item may be known to this reader. One that may not is in no list and no count,
+   * and answers as one that is not there. Absent: every item may.
+   */
+  readonly allowItem?: (item: AskedItem) => boolean;
 };
+
+const allowed = (
+  reader: ItemReader,
+  { id, origin }: Pick<KnowledgeItem, "id" | "origin">,
+): boolean =>
+  reader.allowItem?.({
+    id,
+    ...(origin.session !== undefined ? { session: origin.session } : {}),
+  }) !== false;
+
+export type ReadItemsOptions = HarnessReadOptions &
+  ItemReader & {
+    /** Home's root; without one the harness is folded in memory. */
+    readonly hangarRoot?: string;
+    readonly filter?: ItemFilter;
+    /** Where the page starts. */
+    readonly offset?: number;
+    readonly limit?: number;
+    /** Test seam: how many items an index lists. */
+    readonly cap?: number;
+  };
 
 export const ITEMS_LIMIT_DEFAULT = 50;
 
@@ -123,10 +157,86 @@ function shown(
   };
 }
 
+/** The rows of one harness, as its stores are now, and what is said of them. */
+type CurrentRows = Pick<ShardContent, "truncated" | "notes" | "thredz"> & {
+  readonly rows: readonly ItemRow[];
+  readonly usageRecorded: boolean;
+  readonly freshness: ItemsRead["freshness"];
+  readonly epoch: string;
+  /** Read from their stores since the index was built, so the index counts no use of them. */
+  readonly folded: ReadonlyMap<string, FoldedItem>;
+};
+
+const NOT_FOLDED: ReadonlyMap<string, FoldedItem> = new Map();
+
+/** Which rows these are, when no index names them: their ids, in order. */
+const epochOf = (rows: readonly ItemRow[]): string =>
+  revisionOf(rows.map((row) => row.item.id).join("\n"));
+
 /**
- * A page of one harness's items. From its index: two files are opened, the hits whose store
- * changed since are marked stale and read again (only those). Without an index the harness is
- * folded in memory. A reader who may not read content gets no item whose title is its text.
+ * Every row of one harness, never behind its stores: the index's rows for a store that is what
+ * it was when the index was built, and the rows of a store that changed since read from it.
+ */
+async function currentRows(opts: ReadItemsOptions, read: HarnessRead): Promise<CurrentRows> {
+  const now = read.now().toISOString();
+  const shard =
+    opts.hangarRoot !== undefined
+      ? Shard.open(opts.hangarRoot, opts.hrn, opts.harnessDir)
+      : undefined;
+  const stored = shard?.items();
+  if (shard === undefined || stored === undefined) {
+    const { rows, usage, truncated, notes, thredz } = await shardContent(opts, opts.cap);
+    return {
+      rows,
+      usageRecorded: usage.recorded,
+      truncated,
+      notes,
+      thredz,
+      freshness: { asOf: now, from: "direct-fold" },
+      epoch: epochOf(rows),
+      folded: NOT_FOLDED,
+    };
+  }
+  const { truncated, notes, thredz, usageRecorded, asOf } = shard.meta;
+  const changed = shard.changed(read);
+  if (changed.size === 0) {
+    return {
+      rows: stored,
+      usageRecorded,
+      truncated,
+      notes,
+      thredz,
+      freshness: { asOf, from: "index" },
+      epoch: shard.epoch,
+      folded: NOT_FOLDED,
+    };
+  }
+  const again = readAgainWith(changed);
+  const fold = await foldItems(read, again);
+  const cap = opts.cap ?? SHARD_ITEM_CAP;
+  const rows = [
+    ...stored.filter((row) => !again.has(row.adapter)),
+    ...fold.items.map((item) => itemRow(item)),
+  ].sort((a, b) => (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0));
+  const said = new Map(notes.map((note) => [`${note.code}\0${note.store}`, note]));
+  for (const note of fold.notes) said.set(`${note.code}\0${note.store}`, note);
+  return {
+    rows: rows.slice(0, cap),
+    usageRecorded,
+    truncated: truncated || rows.length > cap,
+    notes: [...said.values()],
+    thredz,
+    freshness: { asOf: now, from: "direct-fold" },
+    epoch: epochOf(rows),
+    folded: new Map(fold.items.map((item) => [item.item.id, item])),
+  };
+}
+
+/**
+ * A page of one harness's items, as its stores are now. From an index whose stores are what it
+ * was built from, two files are opened; a store that changed since is read itself, so a page,
+ * a count and a total are never behind it. Without an index the harness is folded in memory. A
+ * reader who may not read content gets no item whose title is its text.
  */
 export async function readItems(opts: ReadItemsOptions): Promise<ItemsRead> {
   const read = new HarnessRead(opts);
@@ -134,56 +244,52 @@ export async function readItems(opts: ReadItemsOptions): Promise<ItemsRead> {
   const filter = opts.filter ?? {};
   const limit = opts.limit ?? ITEMS_LIMIT_DEFAULT;
   const offset = opts.offset ?? 0;
-  const shard =
-    opts.hangarRoot !== undefined
-      ? Shard.open(opts.hangarRoot, opts.hrn, opts.harnessDir)
-      : undefined;
-  const stored = shard?.items();
-  let rows: readonly ItemRow[];
-  let usageRecorded: boolean;
-  let truncated: boolean;
-  let notes: readonly CoverageNote[];
-  let asOf: string;
-  let thredz: ItemsRead["thredz"];
-  if (shard !== undefined && stored !== undefined) {
-    rows = stored;
-    truncated = shard.meta.truncated;
-    notes = shard.meta.notes;
-    asOf = shard.meta.asOf;
-    thredz = shard.meta.thredz;
-    usageRecorded = shard.meta.usageRecorded;
-  } else {
-    const content = await shardContent(opts, opts.cap);
-    rows = content.rows;
-    usageRecorded = content.usage.recorded;
-    truncated = content.truncated;
-    notes = content.notes;
-    asOf = now.toISOString();
-    thredz = content.thredz;
-  }
+  const { rows, folded, freshness, epoch, usageRecorded, truncated, notes, thredz } =
+    await currentRows(opts, read);
   const kept = rows.filter(
-    (row) => (opts.canReadContent || !row.contentOnly) && matches(row, filter, now),
+    (row) =>
+      (opts.canReadContent || !row.contentOnly) &&
+      matches(row, filter, now) &&
+      allowed(opts, row.item),
   );
   const stores: Partial<Record<KnowledgeStore, number>> = {};
   for (const { item } of kept) stores[item.ref.store] = (stores[item.ref.store] ?? 0) + 1;
-  const page = kept.slice(offset, offset + limit);
-  const items = await withCurrent(page, shard, read, (row, stale) =>
-    shown(row, { asOf, stale, now, canReadContent: opts.canReadContent, usageRecorded }),
-  );
+  const page = await withUse(kept.slice(offset, offset + limit), folded, read);
+  const at = {
+    asOf: freshness.asOf,
+    stale: false,
+    now,
+    canReadContent: opts.canReadContent,
+    usageRecorded,
+  };
   return {
-    items,
+    items: page.map((row) => shown(row, at)),
     total: kept.length,
     ...(offset + limit < kept.length ? { next: offset + limit } : {}),
     stores,
-    freshness: {
-      asOf,
-      from: shard !== undefined && stored !== undefined ? "index" : "direct-fold",
-    },
+    freshness,
     ...(truncated ? { truncated: truncatedNote(opts.cap) } : {}),
     notes,
     usageRecorded,
     thredz,
+    epoch,
   };
+}
+
+/** A page with how often each row read since the index was built was used. */
+async function withUse(
+  page: readonly ItemRow[],
+  folded: ReadonlyMap<string, FoldedItem>,
+  read: HarnessRead,
+): Promise<readonly ItemRow[]> {
+  if (!page.some((row) => folded.has(row.item.id))) return page;
+  const usage = await foldUsage(read.dir, read.countsRun);
+  const out: ItemRow[] = [];
+  for (const row of page) {
+    const item = folded.get(row.item.id);
+    out.push(item === undefined ? row : itemRow(item, await usage.storedUseOf(item)));
+  }
+  return out;
 }
 
 export function truncatedNote(cap: number = SHARD_ITEM_CAP): ListTruncated {
@@ -193,66 +299,52 @@ export function truncatedNote(cap: number = SHARD_ITEM_CAP): ListTruncated {
   };
 }
 
-/** A page with each row of a changed store read again from its store. */
-async function withCurrent(
-  page: readonly ItemRow[],
-  shard: Shard | undefined,
-  read: HarnessRead,
-  show: (row: ItemRow, stale: boolean) => KnowledgeItem,
-): Promise<KnowledgeItem[]> {
-  const changed = shard?.changed(read) ?? new Set<string>();
-  const stale = page.filter((row) => changed.has(row.adapter));
-  if (stale.length === 0) return page.map((row) => show(row, false));
-  const current = await currentItems(
-    read,
-    stale.map((row) => row.item.id),
-  );
-  return page.map((row) => {
-    if (!changed.has(row.adapter)) return show(row, false);
-    const now = current.get(row.item.id);
-    if (now === undefined)
-      return show({ ...row, item: { ...row.item, lifecycle: "cleared" } }, true);
-    const fresh = itemRow(now);
-    // Marked personal since the index was built: the row it has now, which holds no text.
-    if (fresh.item.category === "person") return show(fresh, true);
-    const { lifecycle, status, version } = fresh.item;
-    return show(
-      {
-        ...row,
-        item: {
-          ...row.item,
-          lifecycle,
-          ...(status !== undefined ? { status } : {}),
-          ...(version !== undefined ? { version } : {}),
-        },
-      },
-      true,
-    );
-  });
-}
+/** One item read from its store: what {@link readItem} answers. */
+export type ReadItem = FoldedItem & { readonly freshness: KnowledgeItem["freshness"] };
 
-/** One item read from its own store, with what it says; `undefined` when it is not there. */
+/**
+ * One item read from its own store, with what it says; `undefined` when it is not there. A
+ * row of personal data is there by its handle only, and holds no text for anyone. Without
+ * `canReadContent` an item has its name and no text, and one whose name is its text is not
+ * there, as it is in no list for that reader.
+ */
 export async function readItem(
-  opts: HarnessReadOptions,
+  opts: HarnessReadOptions & ItemReader,
   id: string,
-): Promise<(FoldedItem & { readonly freshness: KnowledgeItem["freshness"] }) | undefined> {
+): Promise<ReadItem | undefined> {
   const read = new HarnessRead(opts);
   const folded = (await currentItems(read, [id])).get(id);
-  if (folded === undefined) return undefined;
+  if (folded === undefined || !allowed(opts, folded.item)) return undefined;
   const now = read.now();
-  return {
-    ...folded,
-    item: { ...folded.item, lifecycle: lifecycleAt(folded.item, now) },
-    freshness: { asOf: now.toISOString(), stale: false },
-  };
+  const freshness = { asOf: now.toISOString(), stale: false };
+  const { text, body, record, item, ...rest } = folded;
+  const lifecycle = lifecycleAt(item, now);
+  // Its run record's ref names its own id, so a personal row has none.
+  if (item.category === "person") {
+    return { ...rest, item: { ...contentFree(folded), lifecycle }, text: "", freshness };
+  }
+  const used = record !== undefined ? { record } : {};
+  if (opts.canReadContent) {
+    const said = body !== undefined ? { body } : {};
+    return { ...rest, item: { ...item, lifecycle }, text, ...said, ...used, freshness };
+  }
+  if (folded.titleIsText) return undefined;
+  const { preview: _preview, ...named } = item;
+  return { ...rest, item: { ...named, lifecycle }, text: "", ...used, freshness };
 }
 
-/** What an item was before, oldest first. */
+/**
+ * What an item was before, oldest first. Nothing for a reader who may not read content, for a
+ * row of personal data, and for an id that is not here.
+ */
 export async function readHistory(
-  opts: HarnessReadOptions,
+  opts: HarnessReadOptions & ItemReader,
   id: string,
 ): Promise<readonly KnowledgeHistoryEntry[]> {
-  return itemHistory(new HarnessRead(opts), id);
+  if (!opts.canReadContent) return [];
+  const read = new HarnessRead(opts);
+  const item = (await currentItems(read, [id])).get(id)?.item;
+  return item !== undefined && allowed(opts, item) ? itemHistory(read, id) : [];
 }
 
 /** An item a run used, as it is now. */

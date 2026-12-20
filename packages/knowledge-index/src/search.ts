@@ -10,9 +10,9 @@
  */
 import type { ListTruncated } from "@crewhaus/control-contract";
 import { KNOWLEDGE_LIFECYCLES } from "@crewhaus/control-contract/knowledge";
-import type { SearchHit, SearchPage } from "@crewhaus/control-contract/search";
+import type { SearchHit, SearchKind, SearchPage } from "@crewhaus/control-contract/search";
 import { queryTerms, searchIndex, snippet } from "@crewhaus/tool-state/bm25";
-import { currentItems } from "./adapters";
+import { currentItems, readAgainWith, sourceMarks } from "./adapters";
 import { HarnessRead, type HarnessReadOptions, type ThredzSource } from "./context";
 import { truncatedNote } from "./items";
 import {
@@ -58,6 +58,20 @@ export type SearchOptions = {
   /** `harness`: one harness is asked about, so a customer's memory may answer. Default `fleet`. */
   readonly scope?: "fleet" | "harness";
   readonly includeHidden?: boolean;
+  /** Only these kinds, beside what the query itself asks for. */
+  readonly kinds?: readonly SearchKind[];
+  /**
+   * Whether the reader may get this doc at all, asked before anything is ranked, counted or
+   * cut: what a reader's own permissions say beyond reading the harness and its content.
+   */
+  readonly allowDoc?: (harness: SearchHarness, doc: SearchDoc) => boolean;
+  /**
+   * Rank a doc by this, given the title the reader would see, and not by the words it says;
+   * 0 leaves it out. `q` is then the caller's own to read: no filter in it is applied here.
+   */
+  readonly rankBy?: (doc: SearchDoc, title: string) => number;
+  /** Leave out a harness that has no index; `coverage.namesOnly` still names it. */
+  readonly indexedOnly?: boolean;
   /** Fold a harness that has no index in memory and search it whole; only for one harness. */
   readonly foldMissing?: boolean;
   readonly thredz?: (hrn: string) => ThredzSource | undefined;
@@ -86,6 +100,17 @@ type Source = {
   readonly truncated: boolean;
   readonly thredz: "live" | "cached" | "off";
   readonly kinds: readonly string[];
+};
+
+const NOT_SEARCHED: Omit<Source, "harness" | "asOf"> = {
+  docs: [],
+  postings: postingsOf([]),
+  epoch: "none",
+  shard: undefined,
+  namesOnly: true,
+  truncated: false,
+  thredz: "off",
+  kinds: [],
 };
 
 type Match = {
@@ -129,6 +154,7 @@ async function sourceOf(harness: SearchHarness, opts: SearchOptions): Promise<So
   }
   const read = new HarnessRead(readOptions(harness, opts));
   const asOf = read.now().toISOString();
+  if (opts.indexedOnly === true) return { ...NOT_SEARCHED, harness, asOf };
   if (opts.foldMissing === true) {
     const content = await shardContent(readOptions(harness, opts));
     return {
@@ -171,6 +197,15 @@ function statusAt(doc: SearchDoc, now: Date): string | undefined {
   const expired = doc.expiresAt !== undefined && Date.parse(doc.expiresAt) <= now.getTime();
   return expired && doc.status === "live" ? "expired" : doc.status;
 }
+
+const asNow = (doc: SearchDoc, now: Date): SearchDoc => {
+  const status = statusAt(doc, now);
+  return status === undefined || status === doc.status ? doc : { ...doc, status };
+};
+
+/** The title this reader sees. */
+const titleFor = (doc: SearchDoc, content: boolean): string =>
+  content ? (doc.contentTitle ?? doc.title) : doc.title;
 
 /** Every status a doc answers to: its store's own word, and `live` for an item that is. */
 function statusWords(doc: SearchDoc, now: Date): readonly string[] {
@@ -228,7 +263,8 @@ function readCursor(text: string | undefined): Cursor | undefined {
 /** Search the harnesses the reader may read. */
 export async function search(opts: SearchOptions): Promise<SearchAnswer> {
   const now = opts.now?.() ?? new Date();
-  const query = parseQuery(opts.q);
+  const { rankBy } = opts;
+  const query = rankBy === undefined ? parseQuery(opts.q) : parseQuery("");
   const scope = opts.scope ?? "fleet";
   const limit = Math.max(1, Math.min(opts.limit ?? SEARCH_LIMIT_DEFAULT, SEARCH_LIMIT_MAX));
   // Before anything is opened: only the harnesses the reader may read.
@@ -240,6 +276,7 @@ export async function search(opts: SearchOptions): Promise<SearchAnswer> {
   const sources: Source[] = [];
   for (const harness of readable) sources.push(await sourceOf(harness, opts));
 
+  const wanted = opts.kinds === undefined ? undefined : new Set<string>(opts.kinds);
   const matches: Match[] = [];
   for (const source of sources) {
     const content = opts.canReadContent(source.harness.hrn);
@@ -255,7 +292,11 @@ export async function search(opts: SearchOptions): Promise<SearchAnswer> {
     for (const { i, score } of scored) {
       const doc = source.docs[i];
       if (doc === undefined || !visible(doc, scope, content)) continue;
-      if (passes(doc, query, now)) matches.push({ source, doc, score, content });
+      if (wanted !== undefined && !wanted.has(doc.kind)) continue;
+      if (opts.allowDoc?.(source.harness, doc) === false) continue;
+      if (!passes(doc, query, now)) continue;
+      const ranked = rankBy === undefined ? score : rankBy(asNow(doc, now), titleFor(doc, content));
+      if (rankBy === undefined || ranked > 0) matches.push({ source, doc, score: ranked, content });
     }
   }
   matches.sort(
@@ -266,19 +307,29 @@ export async function search(opts: SearchOptions): Promise<SearchAnswer> {
       compare(a.source.harness.hrn, b.source.harness.hrn),
   );
 
+  const { gone, stale } = await changedSince(matches, query, opts, now);
+  const kept = gone.size === 0 ? matches : matches.filter(({ doc }) => !gone.has(doc));
   const of = revisionOf(
-    JSON.stringify([opts.q, scope, sources.map((s) => [s.harness.hrn, s.epoch])]),
+    JSON.stringify([
+      opts.q,
+      scope,
+      [...(wanted ?? [])].sort(),
+      sources.map((s) => [s.harness.hrn, s.epoch]),
+      // Docs that left since the index was built move every place after them.
+      kept.length,
+    ]),
   );
   const cursor = readCursor(opts.cursor);
   const start = cursor !== undefined && cursor.of === of ? cursor.at : 0;
-  const page = matches.slice(start, start + limit);
-  const { hits, gone } = await withFreshness(page, query, opts, now);
-  const kept = gone.size === 0 ? matches : matches.filter(({ doc }) => !gone.has(doc));
+  const terms = queryTerms(query.words);
+  const hits = kept
+    .slice(start, start + limit)
+    .map((match) => hitOf(match, terms, stale.has(match.doc)));
   const namesOnly = sources.filter((s) => s.namesOnly).map((s) => s.harness.hrn);
   const truncated = sources.some((s) => s.truncated);
   return {
     items: hits,
-    ...(start + limit < matches.length
+    ...(start + limit < kept.length
       ? {
           next: Buffer.from(JSON.stringify({ at: start + limit, of } satisfies Cursor)).toString(
             "base64url",
@@ -293,7 +344,12 @@ export async function search(opts: SearchOptions): Promise<SearchAnswer> {
       thredz: thredzOf(sources),
     },
     ...(truncated ? { truncated: truncatedNote() } : {}),
-    ...emptyOf({ query, total: kept.length, readable: readable.length, namesOnly }),
+    ...emptyOf({
+      filtered: wanted !== undefined || isFiltered(query),
+      total: kept.length,
+      readable: readable.length,
+      namesOnly,
+    }),
   };
 }
 
@@ -319,9 +375,16 @@ function facetsOf(matches: readonly Match[], now: Date): SearchPage["facets"] {
   return { kind, harness, status };
 }
 
+/** Whether a query asks for less than everything its words match. */
+const isFiltered = (query: ParsedQuery): boolean =>
+  query.kinds.length > 0 ||
+  query.tags.length > 0 ||
+  query.statuses.length > 0 ||
+  query.sinceDays !== undefined;
+
 /** Why an answer is empty, or that names only were searched. */
 function emptyOf(at: {
-  readonly query: ParsedQuery;
+  readonly filtered: boolean;
   readonly total: number;
   readonly readable: number;
   readonly namesOnly: readonly string[];
@@ -331,66 +394,111 @@ function emptyOf(at: {
     return { empty: { reason: "no-access", remedy: "Ask an owner for access to a harness." } };
   }
   if (at.namesOnly.length > 0) return { empty: { reason: "not-indexed", remedy: STILL_BUILDING } };
-  const filtered =
-    at.query.kinds.length > 0 ||
-    at.query.tags.length > 0 ||
-    at.query.statuses.length > 0 ||
-    at.query.sinceDays !== undefined;
-  return filtered
+  return at.filtered
     ? { empty: { reason: "filtered", remedy: "Remove a filter from the search." } }
     : { empty: { reason: "no-data" } };
 }
 
 /**
- * The page's hits. A hit from a store that changed since its index was built is stale and is
- * read again from that store: one that is not there any more, is personal now or is not what
- * the query asked for is gone.
+ * What the items of one harness's store were when a search last read them again: each one's
+ * status, or `undefined` for one that is not there any more or is personal.
  */
-async function withFreshness(
-  page: readonly Match[],
+type ReadAgain = { readonly marks: string; readonly status: Map<string, string | undefined> };
+
+/** How many stores' readings are kept, the last used ones. */
+export const READ_AGAIN_STORES = 32;
+
+/**
+ * Those readings, by harness, folder and adapter. They hold while the store's marks are the
+ * ones taken before it was read, so a run of queries reads a changed store once. No word of
+ * an item is kept here.
+ */
+const readAgain = new Map<string, ReadAgain>();
+
+/** The status of each of these items as its store has it now. */
+async function statusNow(
+  read: HarnessRead,
+  adapter: string,
+  marks: string,
+  ids: readonly string[],
+): Promise<ReadAgain["status"]> {
+  const key = JSON.stringify([read.hrn, read.dir, adapter]);
+  const before = readAgain.get(key);
+  const its: ReadAgain = before?.marks === marks ? before : { marks, status: new Map() };
+  const asked = ids.filter((id) => !its.status.has(id));
+  if (asked.length > 0) {
+    const current = await currentItems(read, asked);
+    for (const id of asked) {
+      const item = current.get(id)?.item;
+      const status =
+        item === undefined || item.category === "person"
+          ? undefined
+          : item.lifecycle === "live"
+            ? (item.status ?? "live")
+            : item.lifecycle;
+      its.status.set(id, status);
+    }
+  }
+  readAgain.delete(key);
+  // What could not be read is asked for again: making it readable need not move a mark.
+  if (read.notes().some(({ code }) => code === "unreadable")) return its.status;
+  readAgain.set(key, its);
+  for (const oldest of readAgain.keys()) {
+    if (readAgain.size <= READ_AGAIN_STORES) break;
+    readAgain.delete(oldest);
+  }
+  return its.status;
+}
+
+/**
+ * What changed under the index. A match from a store that moved since its index was built is
+ * stale and is read again from that store: one that is not there any more, is personal now or
+ * is not what the query asked for is gone. Every match is asked, not one page of them, so no
+ * count, facet or next page holds one that is gone.
+ */
+async function changedSince(
+  all: readonly Match[],
   query: ParsedQuery,
   opts: SearchOptions,
   now: Date,
-): Promise<{ readonly hits: SearchHit[]; readonly gone: ReadonlySet<SearchDoc> }> {
-  const terms = queryTerms(query.words);
+): Promise<{ readonly stale: ReadonlySet<SearchDoc>; readonly gone: ReadonlySet<SearchDoc> }> {
   const bySource = new Map<Source, Match[]>();
-  for (const match of page) {
-    bySource.set(match.source, [...(bySource.get(match.source) ?? []), match]);
+  for (const match of all) {
+    const its = bySource.get(match.source);
+    if (its === undefined) bySource.set(match.source, [match]);
+    else its.push(match);
   }
   const gone = new Set<SearchDoc>();
   const stale = new Set<SearchDoc>();
   for (const [source, matches] of bySource) {
     if (source.shard === undefined) continue;
     const read = new HarnessRead(readOptions(source.harness, opts));
-    const changed = source.shard.changed(read);
-    if (changed.size === 0) continue;
-    const affected = matches.filter(
-      ({ doc }) =>
-        doc.store !== undefined &&
-        changed.has(adapterNameOf({ store: doc.store, backend: doc.backend ?? "local" })),
-    );
-    const current = await currentItems(
-      read,
-      affected.flatMap(({ doc }) => (doc.item !== undefined ? [doc.item] : [])),
-    );
-    for (const { doc } of affected) {
-      stale.add(doc);
-      const item = doc.item === undefined ? undefined : current.get(doc.item);
-      if (item === undefined || item.item.category === "person") {
-        gone.add(doc);
-        continue;
+    // The marks first: a store that changes while it is read is read again by the next search.
+    const marks = sourceMarks(read);
+    for (const adapter of readAgainWith(source.shard.changed(read, marks))) {
+      const affected = matches.filter(
+        ({ doc }) =>
+          doc.store !== undefined &&
+          adapterNameOf({ store: doc.store, backend: doc.backend ?? "local" }) === adapter,
+      );
+      if (affected.length === 0) continue;
+      const current = await statusNow(
+        read,
+        adapter,
+        // A consolidation finding is judged with the facts it quotes.
+        JSON.stringify(
+          adapter === "suggestions" ? [marks[adapter], marks["facts"]] : marks[adapter],
+        ),
+        affected.flatMap(({ doc }) => (doc.item !== undefined ? [doc.item] : [])),
+      );
+      for (const { doc } of affected) {
+        stale.add(doc);
+        const status = doc.item === undefined ? undefined : current.get(doc.item);
+        if (status === undefined || !passes({ ...doc, status }, query, now)) gone.add(doc);
       }
-      const { lifecycle, status } = item.item;
-      const fresh = { ...doc, status: lifecycle === "live" ? (status ?? "live") : lifecycle };
-      if (!passes(fresh, query, now)) gone.add(doc);
     }
   }
-  return {
-    hits: page
-      .filter(({ doc }) => !gone.has(doc))
-      .map((match) => hitOf(match, terms, stale.has(match.doc))),
-    gone,
-  };
+  return { stale, gone };
 }
 
 function hitOf(match: Match, terms: readonly string[], stale: boolean): SearchHit {
@@ -402,7 +510,7 @@ function hitOf(match: Match, terms: readonly string[], stale: boolean): SearchHi
   return {
     kind: doc.kind,
     ref: doc.ref,
-    title: content ? (doc.contentTitle ?? doc.title) : doc.title,
+    title: titleFor(doc, content),
     ...(cut !== undefined ? { snippet: { text: cut, highlights: highlightsOf(cut, terms) } } : {}),
     source: {
       harness: source.harness.hrn,

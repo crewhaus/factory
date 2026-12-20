@@ -1,20 +1,27 @@
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
+import { symlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
   HRN,
   NOW,
   OTHER_SESS,
+  SESS,
   marker,
   memories,
   now,
   removeTempDirs,
   seedHarness,
   seedTenant,
+  session,
   tempDir,
+  touchedSession,
   wiki,
   write,
   writeJson,
 } from "./__test__/fixtures";
+import { sessionEvidence } from "./adapters/types";
+import { wikiAdapter } from "./adapters/wiki";
+import { HarnessRead } from "./context";
 import { _resetSearchProvidersForTest, registerSearchProvider, searchProviders } from "./providers";
 import { STILL_BUILDING, type SearchOptions, search } from "./search";
 import { _setShardTapForTest, buildShard } from "./shard";
@@ -105,6 +112,32 @@ describe("a reader gets only what they may read", () => {
     const both = await find("refunds manager");
     expect(Object.keys(both.facets.harness).sort()).toEqual([HRN, B].sort());
     expect(both.total).toBeGreaterThan(alone.total);
+  });
+
+  test("a row the caller's own check refuses has no part in the count, the facets or a page", async () => {
+    const { find, b } = await fleet();
+    const all = await find("refunds manager");
+    const kept = await find("refunds manager", {
+      allowDoc: (harness, doc) => harness.dir !== b || doc.kind !== "facts",
+    });
+    expect(all.items.some((hit) => hit.kind === "facts" && hit.source.harness === B)).toBe(true);
+    expect(kept.items).toEqual(
+      all.items.filter((hit) => hit.source.harness !== B || hit.kind !== "facts"),
+    );
+    expect(kept.total).toBe(kept.items.length);
+    expect(kept.facets.harness[B] ?? 0).toBe(
+      kept.items.filter((hit) => hit.source.harness === B).length,
+    );
+    const first = await find("refunds manager", { allowDoc: () => false, limit: 1 });
+    expect([first.total, first.next, first.facets.kind]).toEqual([0, undefined, {}]);
+  });
+
+  test("the kinds a caller names narrow what the query itself asks for", async () => {
+    const { find } = await fleet();
+    const answer = await find("refunds", { kinds: ["session"] });
+    expect(new Set(answer.items.map((hit) => hit.kind))).toEqual(new Set(["session"]));
+    expect((await find("type:fact refunds", { kinds: ["session"] })).total).toBe(0);
+    expect((await find("nothinghere", { kinds: ["session"] })).empty?.reason).toBe("filtered");
   });
 
   test("a hidden harness answers only when asked for", async () => {
@@ -438,6 +471,155 @@ describe("a harness without an index", () => {
     ).toEqual(["harness", "session"]);
   });
 });
+
+describe("a mark newer than the index", () => {
+  test("is in no count, facet or page, the first page's included", async () => {
+    const { find, b, planted } = await fleet();
+    const before = await find(planted);
+    const marked = (await memories(b).list()).slice(0, 12).map(({ entry }) => entry.id);
+    for (const id of marked) await memories(b).annotate(id, { category: "person" });
+    const whole = await find(planted);
+    expect(whole.total).toBe(before.total - marked.length);
+    expect(whole.items).toHaveLength(whole.total);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await find(planted, { limit: 4, ...(cursor !== undefined ? { cursor } : {}) });
+      expect(page.total).toBe(whole.total);
+      expect(page.facets).toEqual(whole.facets);
+      // A page is full until the last: what was left out left no gap.
+      expect(page.items.length).toBe(Math.min(4, whole.total - seen.length));
+      seen.push(...page.items.map((hit) => hit.id));
+      cursor = page.next;
+    } while (cursor !== undefined);
+    expect(seen).toEqual(whole.items.map((hit) => hit.id));
+    for (const id of marked) expect(JSON.stringify(whole)).not.toContain(id);
+  }, 20_000); // thirty facts in an index, read page by page
+
+  test("a cursor from before it starts the answer again, so nothing moved up past the page", async () => {
+    const { find, b, planted } = await fleet();
+    const facts = { kinds: ["facts"] as const, limit: 4 };
+    const first = await find(planted, facts);
+    const id = (first.items[0]?.ref ?? "").split("~").at(-1) as string;
+    await memories(b).annotate(id, { category: "person" });
+    const next = await find(planted, { ...facts, cursor: first.next as string });
+    expect(next.items).toEqual((await find(planted, facts)).items);
+    expect(next.items.map((hit) => hit.ref)).toContain(first.items[1]?.ref as string);
+  });
+});
+
+describe("a store that moved since its index was built", () => {
+  test("is read again once for a run of queries, and again once it moves again", async () => {
+    const { find, a, home } = await fleet();
+    const articles = wiki(a);
+    const write = (n: number) =>
+      articles.write({
+        slug: `refund-${n}`,
+        title: `Refund rule ${n}`,
+        body: "Refunds need a manager.",
+        createdBy: { sessionId: n === 0 ? OTHER_SESS : SESS },
+      });
+    for (let n = 0; n < 6; n += 1) await write(n);
+    await buildShard({ hangarRoot: home, hrn: HRN, harnessDir: a, now });
+    await write(6);
+    let read = 0;
+    const current = wikiAdapter.current;
+    const spy = spyOn(wikiAdapter, "current").mockImplementation((at, ids) => {
+      read += ids.length;
+      return current(at, ids);
+    });
+    const ask = async (q: string) => {
+      const answer = await find(q, { kinds: ["wiki"] });
+      expect(answer.items.every((hit) => hit.freshness.stale)).toBe(true);
+      return answer.items.filter((hit) => hit.title.startsWith("Refund rule")).length;
+    };
+    try {
+      expect(await ask("refund")).toBe(6);
+      const once = read;
+      expect(once).toBeGreaterThanOrEqual(6);
+      for (const q of ["refund", "refund rule", "refund"]) expect(await ask(q)).toBe(6);
+      expect(read).toBe(once);
+      // One that came to be about a person is gone at once, however often it was asked about.
+      await touchedSession(a, OTHER_SESS);
+      expect(await ask("refund")).toBe(5);
+      expect(read).toBeGreaterThan(once);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("ranked by the caller's own rule", () => {
+  test("each doc it may get is ranked by the title it sees, as it stands now; 0 leaves it out", async () => {
+    const { find, b } = await fleet();
+    const seen = new Map<string, string | undefined>();
+    const rankBy: SearchOptions["rankBy"] = (doc, title) => {
+      seen.set(title, doc.status);
+      return title.toLowerCase().startsWith("ref") ? 1 + 1 / title.length : 0;
+    };
+    // The caller reads its own query: a word that is a filter elsewhere narrows nothing here.
+    const answer = await find("type:session ref", { rankBy });
+    expect(answer.items.length).toBeGreaterThan(1);
+    const titles = answer.items.map((hit) => hit.title);
+    expect(titles.every((title) => title.toLowerCase().startsWith("ref"))).toBe(true);
+    expect(titles.map((title) => title.length)).toEqual(
+      titles.map((title) => title.length).sort((x, y) => x - y),
+    );
+    expect(answer.total).toBe(answer.items.length);
+    // What the reader may not get is never offered to the rule.
+    seen.clear();
+    await find("ref", { rankBy, canReadContent: () => false, allowDoc: (h) => h.dir !== b });
+    expect(seen.size).toBeGreaterThan(0);
+    expect([...seen.keys()].some((title) => title.includes("manager"))).toBe(false);
+  });
+
+  test("a harness without an index can be left out, and is still named", async () => {
+    const { find, harnesses, b } = await fleet();
+    const unbuilt = "hrn_00000000000000d4";
+    const answer = await find("refunds", {
+      harnesses: [...harnesses, { hrn: unbuilt, dir: b, name: "refunds desk" }],
+      indexedOnly: true,
+    });
+    expect(answer.coverage.namesOnly).toEqual([unbuilt]);
+    expect(answer.items.some((hit) => hit.source.harness === unbuilt)).toBe(false);
+    expect(answer.items.length).toBeGreaterThan(0);
+  });
+});
+
+test.skipIf(process.platform === "win32")(
+  "a sessions folder that belongs to a harness nested in this one names no conversation",
+  async () => {
+    const dir = tempDir();
+    const inner = join(dir, "inner");
+    write(dir, "crewhaus.yaml", "name: outer\ntarget: cli\n");
+    write(inner, "crewhaus.yaml", "name: inner\ntarget: cli\n");
+    session(inner, SESS);
+    const find = async (at: string) => {
+      const answer = await search({
+        q: "type:session",
+        harnesses: [{ hrn: HRN, dir: at, name: "desk" }],
+        canRead: all,
+        canReadContent: all,
+        now,
+        foldMissing: true,
+      });
+      return answer.items.map((hit) => hit.ref);
+    };
+    const read = () => new HarnessRead({ harnessDir: dir, hrn: HRN, now });
+    expect(sessionEvidence(read(), ".crewhaus", SESS).status).toBe("evicted");
+    write(dir, ".crewhaus/keep", "");
+    symlinkSync(join(inner, ".crewhaus", "sessions"), join(dir, ".crewhaus", "sessions"));
+    expect(await find(inner)).toEqual([`${HRN}/session/${SESS}`]);
+    expect(await find(dir)).toEqual([]);
+    const here = read();
+    expect(here.sessionsRel()).toBeUndefined();
+    expect(here.notes().map((note) => [note.code, note.store])).toContainEqual([
+      "outside-harness",
+      "sessions",
+    ]);
+    expect(sessionEvidence(here, ".crewhaus", SESS).status).toBe("evicted");
+  },
+);
 
 describe("search providers", () => {
   test("an area adds its own kind, and one that fails empties no other answer", async () => {

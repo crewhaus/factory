@@ -1348,6 +1348,8 @@ describe("the versioned API: every served operation, for every role and credenti
       if (name === "criterion") return "dates-local";
       if (name === "dataset") return "cases";
       if (name === "grader") return "exact";
+      // Something a harness knows: its store, its spec, its partition and its own id there.
+      if (name === "item") return "wiki~support~-~billing-faq";
       return `${name}_${ULID_SAMPLE}`;
     });
   }

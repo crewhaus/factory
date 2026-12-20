@@ -17447,6 +17447,7 @@ async function runEditVerb(
   args: ParsedArgs,
 ): Promise<void> {
   const mod = await import("./knowledge-edit-cmd");
+  const { nudgeKnowledgeIndex } = await import("./knowledge-cmd");
   const run = mod[verb] as (
     a: ParsedArgs,
     io: import("./knowledge-edit-cmd").KnowledgeEditIo,
@@ -17462,6 +17463,7 @@ async function runEditVerb(
         }
         return promptYesNo(prompt);
       },
+      changed: () => nudgeKnowledgeIndex(process.cwd(), process.env),
     });
     if (code !== 0) process.exit(code);
   } catch (err) {

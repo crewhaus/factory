@@ -27,7 +27,9 @@ import {
   resolveHarnessSessionRoot,
 } from "@crewhaus/session-store";
 import { feedbackRecord, logLine, makeFixtureHarness } from "./fixture";
+import { searchGate } from "./search-gate";
 import { type TestServer, bootTestServer } from "./testkit";
+import { knowledgePass } from "./v1/knowledge-index-sweep";
 
 const NOW = Date.parse("2026-08-03T00:00:00.000Z");
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -264,6 +266,29 @@ describe.skipIf(process.platform === "win32")(
         expect(String(ratings.body["note"])).toContain("unreachable");
 
         await expectHybridUnknown(t, id);
+
+        // Nor does search: not by name, and not by its index.
+        const found = async () => {
+          const body = { q: SESS };
+          const res = await t.api("/api/v1/search", { method: "POST", body: JSON.stringify(body) });
+          expect(res.status).toBe(200);
+          const menu = await t.api(`/api/search?q=${SESS}`);
+          return [res.body["items"], menu.body["entries"]];
+        };
+        expect(await found()).toEqual([[], []]);
+        const pass = await knowledgePass({
+          hangarRoot: t.hangarRoot,
+          harnesses: [{ id, dir: p }],
+          now: NOW,
+          warn: () => {},
+        });
+        expect(pass.built).toEqual([id]);
+        expect(await found()).toEqual([[], []]);
+        const gate = searchGate({ hangarRoot: t.hangarRoot, now: () => NOW }, undefined);
+        for (const kind of ["session", "sessions"] as const) {
+          const row = { kind, ref: `${id}/session/${SESS}`, item: `sessions~-~-~${SESS}` };
+          expect(gate({ hrn: id, dir: p }, row)).toBe(false);
+        }
 
         const approvals = await t.api("/api/approvals?all=1");
         expect(approvals.status).toBe(200);

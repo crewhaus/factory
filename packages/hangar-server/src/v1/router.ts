@@ -23,6 +23,7 @@ import {
   renderTwin,
 } from "@crewhaus/control-contract";
 import { EXECUTION_RUN_ID_RE } from "@crewhaus/control-contract";
+import { parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { readRequestBodyCapped } from "@crewhaus/gateway-protocol/body-limit";
 import { HARNESS_ID_RE } from "@crewhaus/harness-registry";
@@ -65,6 +66,7 @@ const QUERY_NAMES: Readonly<Record<string, readonly string[]>> = {
   exportFormatQuery: ["format"],
   inspectTimelineQuery: ["view", "limit", "before", "after"],
   inspectRawQuery: ["before"],
+  knowledgeItemsQuery: ["type", "status", "scope", "backend", "tag", "limit", "cursor"],
 };
 
 export type V1Router = {
@@ -143,6 +145,10 @@ export function twinVerb(
   for (const [name, value] of Object.entries(params)) {
     if (name === "h" && HARNESS_ID_RE.test(value)) values["hrn"] = value;
     else values[name] = value;
+    // A verb that takes a fact or a lesson takes its own id, from the item the path names.
+    const item = name === "item" ? parseKnowledgeId(value) : undefined;
+    if (item?.store === "facts" && item.partition === undefined) values["fact"] = item.localId;
+    if (item?.store === "lessons") values["lesson"] = item.localId;
   }
   const rendered = renderTwin(op.cliTwin, values);
   // The binary's name and the rendered words: a twin is never a template of its own.

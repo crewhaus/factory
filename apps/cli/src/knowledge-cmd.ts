@@ -1,3 +1,17 @@
+import { existsSync, realpathSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { localActorOf } from "@crewhaus/access-control";
+import type {
+  KnowledgeItem,
+  KnowledgeLifecycle,
+  KnowledgeStore,
+} from "@crewhaus/control-contract/knowledge";
+import {
+  KNOWLEDGE_LIFECYCLES,
+  KNOWLEDGE_STORES,
+  isKnowledgeStore,
+  parseKnowledgeId,
+} from "@crewhaus/control-contract/knowledge";
 /**
  * `crewhaus knowledge <verb>`: what this harness knows, from the terminal.
  *
@@ -19,20 +33,7 @@
  * throw {@link KnowledgeCmdError}, which the entry file routes through `die()`. Side-effect-free
  * on import.
  */
-import { existsSync, realpathSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
-import { localActorOf } from "@crewhaus/access-control";
-import type {
-  KnowledgeItem,
-  KnowledgeLifecycle,
-  KnowledgeStore,
-} from "@crewhaus/control-contract/knowledge";
-import {
-  KNOWLEDGE_LIFECYCLES,
-  KNOWLEDGE_STORES,
-  isKnowledgeStore,
-  parseKnowledgeId,
-} from "@crewhaus/control-contract/knowledge";
+import { writeNudgeMarker } from "@crewhaus/control-records";
 import { currentLocalIdentity } from "@crewhaus/control-service";
 import { type Redactor, harnessSpecName } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import {
@@ -42,10 +43,10 @@ import {
 } from "@crewhaus/harness-registry";
 import type { ParseArgsSchema, ParsedArgs } from "@crewhaus/infra-utils";
 import {
-  type FoldedItem,
   HarnessRead,
   type HarnessReadOptions,
   type ItemFilter,
+  KNOWLEDGE_PROJECTION,
   type SearchHarness,
   Shard,
   UNREGISTERED_HRN,
@@ -58,6 +59,7 @@ import {
   readItem,
   readItems,
   search,
+  whyOf,
 } from "@crewhaus/knowledge-index";
 import {
   type ErasurePlan,
@@ -212,7 +214,18 @@ const NOT_ITS_ID =
  * another id, has no index in Home's cache and is read in memory.
  */
 function harnessHere(io: KnowledgeCmdIo): Here {
-  const dir = resolve(io.cwd);
+  const place = placeOf(io.cwd, io.env);
+  const { dir, hrn } = place;
+  const name = harnessSpecName(dir) ?? basename(dir);
+  return { ...place, name, read: { harnessDir: dir, hrn, harnessName: name, now: io.now } };
+}
+
+/** The folder, its id and whether Home's cache may hold its index. */
+function placeOf(
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Pick<Here, "dir" | "hrn" | "registered" | "unbound" | "hangarRoot"> {
+  const dir = resolve(cwd);
   let real = dir;
   try {
     real = realpathSync(dir);
@@ -221,7 +234,7 @@ function harnessHere(io: KnowledgeCmdIo): Here {
   }
   let row: { readonly id: string } | undefined;
   try {
-    const registry = openHangarRegistry({ env: { ...io.env, CREWHAUS_NO_REGISTRY: "1" } });
+    const registry = openHangarRegistry({ env: { ...env, CREWHAUS_NO_REGISTRY: "1" } });
     row = registry.get(dir) ?? (real !== dir ? registry.get(real) : undefined);
   } catch {
     row = undefined;
@@ -234,21 +247,26 @@ function harnessHere(io: KnowledgeCmdIo): Here {
         ? NOT_ITS_ID
         : undefined;
   const hrn = unbound === undefined ? row?.id : undefined;
-  const name = harnessSpecName(dir) ?? basename(dir);
   return {
     dir,
     hrn: hrn ?? UNREGISTERED_HRN,
     registered: hrn !== undefined,
     ...(unbound !== undefined ? { unbound } : {}),
-    name,
-    hangarRoot: resolveHangarRoot(io.env),
-    read: {
-      harnessDir: dir,
-      hrn: hrn ?? UNREGISTERED_HRN,
-      harnessName: name,
-      now: io.now,
-    },
+    hangarRoot: resolveHangarRoot(env),
   };
+}
+
+/**
+ * Leave word for Home that what the harness in this folder knows changed: its next pass builds
+ * the harness's search index again. Nothing is written for a folder the registry does not name,
+ * and a change that was made is never failed by this.
+ */
+export function nudgeKnowledgeIndex(
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+): void {
+  const { registered, hrn, hangarRoot } = placeOf(cwd, env);
+  if (registered) writeNudgeMarker(hangarRoot, KNOWLEDGE_PROJECTION, hrn);
 }
 
 /** Every registered harness still on disk, read without writing the registry. */
@@ -264,16 +282,21 @@ function registered(io: KnowledgeCmdIo): SearchHarness[] {
     }));
 }
 
-/** An item id as it was typed: an id, a qualified id, or a bare fact id. */
+const noSuchFact = (id: string): string =>
+  `No one fact here is ${id}. crewhaus knowledge list --type fact names them.`;
+
+/** An item id as it was typed: an id, a qualified id of this harness, or a bare fact id. */
 async function itemIdOf(here: Here, given: string): Promise<string> {
-  const id = given.includes("/knowledge/") ? (given.split("/knowledge/")[1] ?? "") : given;
+  const [harness, qualified] = given.split("/knowledge/");
+  if (qualified !== undefined && harness !== here.hrn) {
+    throw new KnowledgeCmdError("That item is in another harness.");
+  }
+  const id = qualified ?? given;
   if (parseKnowledgeId(id) !== undefined) return id;
   if (isMemoryEntryId(id)) {
     const found = await factItemId({ dir: here.dir, hrn: here.hrn }, id);
     if (found !== undefined) return found;
-    throw new KnowledgeCmdError(
-      `No one fact here is ${id}. crewhaus knowledge list --type fact names them.`,
-    );
+    throw new KnowledgeCmdError(noSuchFact(id));
   }
   throw new KnowledgeCmdError(
     `"${given}" is not an item. crewhaus knowledge list names each item by its id.`,
@@ -284,8 +307,14 @@ async function itemHere(here: Here, args: ParsedArgs, verb: string) {
   const given = args.positional[0];
   if (given === undefined) throw new KnowledgeCmdError(`usage: crewhaus knowledge ${verb} <item>`);
   const id = await itemIdOf(here, given);
-  const item = await readItem(here.read, id);
-  if (item === undefined) throw new KnowledgeCmdError("There is no such item here.");
+  const item = await readItem({ ...here.read, canReadContent: true }, id);
+  if (item === undefined) {
+    // The words an id nothing has gets: a row of personal data is named by its handle only.
+    const bare = given.split("/").at(-1) ?? "";
+    throw new KnowledgeCmdError(
+      isMemoryEntryId(bare) ? noSuchFact(bare) : "There is no such item here.",
+    );
+  }
   return { id, item };
 }
 
@@ -447,7 +476,9 @@ async function list(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<n
 
 async function show(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<number> {
   const { id, item } = await itemHere(here, args, "show");
-  const history = flag(args, "history") ? await readHistory(here.read, id) : undefined;
+  const history = flag(args, "history")
+    ? await readHistory({ ...here.read, canReadContent: true }, id)
+    : undefined;
   const body = item.body === undefined ? undefined : maskedBody(item.body);
   if (flag(args, "json")) {
     io.stdout(
@@ -494,42 +525,16 @@ function actionLines(item: Pick<KnowledgeItem, "operations">): string[] {
   return item.operations.flatMap((op) => (op.cliTwin !== null ? [`${op.op}: ${op.cliTwin}`] : []));
 }
 
-/** Where an item came from, in a sentence. */
-function whyLine(folded: FoldedItem): string {
-  const { origin, author, evidence, ref } = folded.item;
-  if (ref.backend === "thredz") return "Kept in Thredz.";
-  if (origin.kind === "document" && origin.sources !== undefined) {
-    return ref.store === "documents"
-      ? `Indexed from ${origin.sources.join(", ")}.`
-      : `From the sources listed in it: ${origin.sources.join(", ")}.`;
-  }
-  if (origin.kind === "sync") {
-    return `Shared by ${origin.fromHarness ?? "another harness"}.`;
-  }
-  if (author.kind === "operator") return "Written by a person.";
-  if (origin.session === undefined) return "No recorded source.";
-  switch (evidence.status) {
-    case "available":
-      return evidence.evictsAt !== undefined
-        ? `From a conversation (${origin.session}), kept until ${day(evidence.evictsAt)}.`
-        : `From a conversation (${origin.session}), which is kept.`;
-    case "evicted":
-      return `From a conversation (${origin.session}) that was removed.`;
-    default:
-      return `From a conversation (${origin.session}).`;
-  }
-}
-
 async function why(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<number> {
   const { id, item } = await itemHere(here, args, "why");
-  const line = whyLine(item);
+  const answer = whyOf(item);
   if (flag(args, "json")) {
-    const { author, origin, evidence } = item.item;
-    io.stdout(JSON.stringify({ id, why: line, author, origin, evidence }, null, 2));
+    io.stdout(JSON.stringify({ id, ...answer }, null, 2));
     return 0;
   }
   io.stdout(item.item.title);
-  io.stdout(`  ${line}`);
+  io.stdout(`  ${answer.why}`);
+  if (item.item.category === "person") return 0;
   io.stdout(
     `  Written by ${AUTHORS[item.item.author.kind]}${item.item.author.via !== undefined ? ` (${item.item.author.via})` : ""}.`,
   );
@@ -759,6 +764,8 @@ const RESIDUE_WORDS: Readonly<Record<ErasureResidue["code"], string>> = {
     "Notes from earlier consolidations that quote it, until newer ones replace them.",
   "unread-stores":
     "A place a copy may be that could not be read: a harness's facts, or a shared store. Fix it, then run this again.",
+  "unread-here":
+    "Part of what this harness keeps could not be looked in: its trash, working memory, conversation summaries, articles or facts are behind a link or can't be read. Fix it, then run this again.",
   "shared-elsewhere":
     "A shared store that knowledge sync was pointed at with --shared or CREWHAUS_SHARED_DIR is not known here. Name it with --shared <dir> to delete the copies there too.",
   "shared-unconfirmed":
@@ -875,7 +882,7 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
     },
     refreshIndex: async (harness) => {
       // Only where an index existed; a harness without one is not given one here.
-      if (!harness.hadIndex) return;
+      if (!harness.hadIndex) return undefined;
       await buildShard({
         harnessDir: harness.dir,
         hrn: harness.hrn,
@@ -883,6 +890,7 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
         hangarRoot: here.hangarRoot,
         now: io.now,
       });
+      return undefined;
     },
   });
   if (!done.ok) throw new KnowledgeCmdError(done.reason);
@@ -898,8 +906,11 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
     if (done.receipt.residue.length > 0) io.stdout("Still there:");
     for (const left of done.receipt.residue) io.stdout(residueWords(left));
     io.stdout("A record that something was deleted is kept, without the content.");
-    for (const store of done.failed) {
-      io.stdout(`Could not delete: ${STORE_WORDS[store]?.[1] ?? store}. Run the command again.`);
+    for (const { kind, status, note } of done.receipt.effects) {
+      if (status !== "failed") continue;
+      io.stdout(
+        `Not deleted: ${STORE_WORDS[kind]?.[1] ?? kind}${note !== undefined ? `, ${note}` : ""}.`,
+      );
     }
   }
   return done.failed.length > 0 ? 1 : 0;

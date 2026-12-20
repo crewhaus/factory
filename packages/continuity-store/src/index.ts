@@ -104,11 +104,15 @@ export {
   TRASH_DIR_NAME,
   TRASH_PURGE_AFTER_MS,
   TrashError,
+  type TrashErrorReason,
   listTrash,
   moveToTrash,
   parseTrashTimestamp,
+  planRestore,
   purgeTrash,
+  restoreBlockedBy,
   restoreFromTrash,
+  restoredBy,
 } from "./trash";
 export {
   type EvidenceRef,
