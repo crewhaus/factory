@@ -40,8 +40,9 @@ import {
 } from "@crewhaus/control-records";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { containedSessionRoot, expireOpenApprovals } from "@crewhaus/session-store";
+import { type AccessRecords, folderNames } from "./areas/access-on-record";
 import { type GithubAccessPorts, unfinishedLines } from "./areas/lease-effects";
-import type { Reconciler, RetireRevoker } from "./executor";
+import type { Reconciler, RetireItem, RetireRevoker, RetireRevokerContext } from "./executor";
 import { applyOperatorControl } from "./operator-controls";
 import { revokeStandingRule } from "./rules";
 
@@ -63,6 +64,8 @@ export type RetireStepOutcome = {
   readonly step: string;
   readonly ok: boolean;
   readonly detail: string;
+  /** Lines for the person who retires it alone, which no log and no receipt keeps. */
+  readonly told?: readonly string[];
 };
 
 /** The registry reads and writes retire needs: harness-registry's `list` and `archive`. */
@@ -101,8 +104,9 @@ export type RetireStepsOptions = {
    */
   readonly sessionRoot?: string | null;
   readonly registry?: RetireRegistry;
-  /** Whether the caller may be told of this harness. Default: of every one. */
-  readonly sees?: (harness: string) => boolean;
+  /** What the caller may be told of: this harness, and folders of Home's computer. */
+  readonly sees?: AccessRecords["sees"];
+  readonly paths?: AccessRecords["paths"];
   /** The holder a run claim records: this process. */
   readonly holder?: Readonly<Record<string, unknown>>;
 };
@@ -139,6 +143,66 @@ const sameDir = (a: string, b: string): boolean =>
 /** The row of this directory, matched by its spelling first, then by where it really is. */
 const rowOf = <R extends { readonly dir: string }>(rows: readonly R[], dir: string) =>
   rows.find((r) => resolve(r.dir) === resolve(dir)) ?? rows.find((r) => sameDir(r.dir, dir));
+
+type RevokersOf = Pick<
+  RetireStepsOptions,
+  "harnessDir" | "harnessId" | "hangarRoot" | "registry" | "sees" | "paths" | "now"
+>;
+
+/**
+ * What every revoker is shown, planned or run: whose access ends is what Home's list says of
+ * this folder, never what its files say.
+ */
+function revokerContext(options: RevokersOf, actor: string): RetireRevokerContext {
+  const { harnessDir, registry } = options;
+  const harnessId =
+    registry !== undefined ? rowOf(registry.list(), harnessDir)?.id : options.harnessId;
+  return {
+    harnessDir,
+    hangarRoot: options.hangarRoot,
+    ...(harnessId !== undefined ? { harnessId } : {}),
+    ...(registry !== undefined
+      ? {
+          list: {
+            registeredDirs: () => registry.list(),
+            homes: () => registry.homes?.() ?? [],
+            now: options.now,
+            ...(options.sees !== undefined ? { sees: options.sees } : {}),
+            ...(options.paths !== undefined ? { paths: options.paths } : {}),
+          },
+        }
+      : {}),
+    folderNames: folderNames(harnessDir),
+    actor,
+    now: options.now(),
+  };
+}
+
+/**
+ * What a retire's revokers will end, and what they leave standing, in the words the retire
+ * itself says it in. Reads only, and nothing of it is kept.
+ *
+ * First consumers: the dry runs of `crewhaus retire` and of Home's `controls.retire`.
+ */
+export async function retireItems(
+  options: RevokersOf & { readonly revokers: readonly RetireRevoker[] },
+): Promise<{
+  readonly items: readonly RetireItem[];
+  /** Whether a revoker ends a channel or service connection. */
+  readonly connections: boolean;
+}> {
+  const ctx = revokerContext(options, "");
+  const items: RetireItem[] = [];
+  let connections = false;
+  for (const revoker of options.revokers) {
+    const planned = await revoker.plan(ctx);
+    if (revoker.connections === true && planned.some((i) => i.status === "planned")) {
+      connections = true;
+    }
+    items.push(...planned);
+  }
+  return { items, connections };
+}
 
 /**
  * The steps retire runs itself, for a harness and one `controls.retire` receipt.
@@ -334,39 +398,35 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
 
     async revokeConnections() {
       const revokers = options.revokers ?? [];
-      // What a revoker left alone and says so: another harness's access, or one no list places.
+      // What a revoker left alone and says so, for anyone; and what it says only to the person
+      // who retires it, which is in no effect and no log.
       const left: string[] = [];
-      const leftWords = (): string => (left.length > 0 ? `. ${left.join(". ")}` : "");
+      const told: string[] = [];
+      const answer = (ok: boolean, text: string): RetireStepOutcome => ({
+        ...outcome(
+          "revokeConnections",
+          ok,
+          left.length > 0
+            ? [text, ...left].map((line) => line.replace(/\.$/, "")).join(". ")
+            : text,
+        ),
+        ...(told.length > 0 ? { told } : {}),
+      });
       const noConnections = (): RetireStepOutcome => {
         effect({ kind: "retire.connections", status: "skipped", note: "none registered" });
-        return outcome(
-          "revokeConnections",
+        return answer(
           true,
-          `none are registered here; revoke this harness's channel and service credentials where they were issued${leftWords()}`,
+          "none are registered here; revoke this harness's channel and service credentials where they were issued",
         );
       };
       if (revokers.length === 0) return noConnections();
-      // Whose access ends is what Home's list says of this folder, never what its files say.
-      const { registry } = options;
-      const harnessId =
-        registry !== undefined ? rowOf(registry.list(), harnessDir)?.id : options.harnessId;
-      const ctx = {
-        harnessDir,
-        hangarRoot: options.hangarRoot,
-        ...(harnessId !== undefined ? { harnessId } : {}),
-        ...(registry !== undefined
-          ? {
-              list: {
-                registeredDirs: () => registry.list(),
-                homes: () => registry.homes?.() ?? [],
-                ...(options.sees !== undefined ? { sees: options.sees } : {}),
-              },
-            }
-          : {}),
-        actor: receipt.actor,
-        now: options.now(),
+      const ctx: RetireRevokerContext = {
+        ...revokerContext(options, receipt.actor),
         cmd: receipt.id,
         ...(options.github !== undefined ? { github: options.github } : {}),
+        tell: (line) => {
+          told.push(line);
+        },
       };
       const failed: string[] = [];
       // Revokers that ended something, and whether one of them ended a connection.
@@ -375,12 +435,10 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
       for (const revoker of revokers) {
         try {
           const done = await revoker.revoke(ctx);
-          for (const e of done) effect(e);
-          left.push(
-            ...done.flatMap((e) =>
-              e.status === "skipped" && e.note !== undefined ? [e.note] : [],
-            ),
-          );
+          for (const e of done) {
+            effect(e);
+            if (e.status === "skipped" && e.note !== undefined) left.push(e.note);
+          }
           if (done.some((e) => e.status !== "skipped")) {
             acted += 1;
             if (revoker.connections === true) connections = true;
@@ -394,19 +452,18 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
         }
       }
       if (failed.length > 0) {
-        return outcome("revokeConnections", false, `failed: ${failed.join("; ")}`);
+        return answer(false, `failed: ${failed.join("; ")}`);
       }
       // Nothing to end here: the same answer as a Home with no revoker at all.
       if (acted === 0) return noConnections();
       if (!connections) {
         effect({ kind: "retire.connections", status: "skipped", note: "none registered" });
-        return outcome(
-          "revokeConnections",
+        return answer(
           true,
-          `${acted} revoker(s) ran; no connections are registered here: revoke this harness's channel and service credentials where they were issued${leftWords()}`,
+          `${acted} revoker(s) ran; no connections are registered here: revoke this harness's channel and service credentials where they were issued`,
         );
       }
-      return outcome("revokeConnections", true, `${acted} revoker(s) ran${leftWords()}`);
+      return answer(true, `${acted} revoker(s) ran`);
     },
 
     async keepDisabled() {

@@ -23,7 +23,7 @@ import {
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/access.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { controlsModel, receiptWords } from "../assets/js/views/harness-controls.js";
+import { controlsModel, receiptWords, retireLines } from "../assets/js/views/harness-controls.js";
 import {
   SPEND_LIMITS_UNREAD,
   SPEND_UNTRACKED,
@@ -254,6 +254,29 @@ describe("the header's controls", () => {
     ).toBe("Paused new work; the daemon confirmed · Done");
     expect(receiptWords({ ok: true, body: { receipt: { state: "accepted" } } })).toBe("Accepted");
     expect(receiptWords({ ok: false, error: { message: "You may not." } })).toBe("You may not.");
+  });
+
+  test("a retire's answer is a line for each step, what still stands included", () => {
+    const stands = "Another Home still has GitHub access on record as app.";
+    const steps = [
+      { kind: "revokeConnections", status: "done", note: "3 revoker(s) ran" },
+      { kind: "github-access", status: "skipped", note: stands },
+      { kind: "keepDisabled", status: "planned" },
+    ];
+    expect(retireLines({ ok: true, body: { steps, remedy: "Retire it again." } })).toEqual([
+      "3 revoker(s) ran",
+      stands,
+      "keepDisabled",
+      "Retire it again.",
+    ]);
+    expect(retireLines({ ok: false, error: { message: "You may not." } })).toEqual([]);
+    expect(retireLines({ ok: true, body: {} })).toEqual([]);
+    // The retire itself is shown that way, not only its dry run.
+    const source = readFileSync(
+      join(import.meta.dir, "..", "assets", "js", "views", "harness-controls.js"),
+      "utf8",
+    );
+    expect(source).toMatch(/retireLines\(\s*await send\(control, \{\s*dryRun: false/);
   });
 });
 

@@ -32,8 +32,8 @@ import {
   type GithubAccessPorts,
   type ProjectPlan,
   ensureHarnessIdentity,
+  openLines,
   projectCommands,
-  unfinishedLines,
 } from "@crewhaus/control-service";
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
@@ -228,6 +228,8 @@ function homeOf(
         // The list says so itself when it cannot be read; a bind is refused before this.
       }
     },
+    // Whoever runs this is at Home's own computer.
+    paths: true,
     ...(now !== undefined ? { now } : {}),
   };
 }
@@ -418,6 +420,7 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
     connection?: string;
     problem?: string;
     did?: string;
+    stands?: readonly string[];
   }>(
     {
       kind: KIND[verb],
@@ -442,8 +445,8 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
       exitCode: receipt.state === "succeeded" ? 0 : EXIT_FOR_ERROR.conflict,
     };
   }
-  // What the command could not do or confirm, whichever way it ended.
-  const open = unfinishedLines(receipt.effects).map((line) => `  ${terminalSafe(line)}`);
+  // What the command could not do or confirm, and what stands on another record.
+  const open = openLines(receipt.effects, value?.stands).map((line) => `  ${terminalSafe(line)}`);
   if (receipt.state !== "succeeded") {
     return {
       lines: [

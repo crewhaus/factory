@@ -3568,7 +3568,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           try {
             return json({ removed: registry.remove(entry.id) });
           } catch (err) {
-            if (err instanceof HarnessHeldError) throw new HttpError(409, err.message);
+            if (err instanceof HarnessHeldError) {
+              // Another Home's folder is said only to someone who manages this one.
+              const manages = requestAllows("home.registry.manage");
+              throw new HttpError(409, manages ? err.message : err.forAnyone);
+            }
             throw err;
           }
         }

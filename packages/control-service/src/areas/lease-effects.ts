@@ -68,3 +68,25 @@ export function unfinishedLines(effects: readonly ReceiptEffect[] | undefined): 
     e.status === "failed" && e.note !== undefined ? [e.note] : [],
   );
 }
+
+/** The effect that counts GitHub access a command leaves standing on another record. */
+export const STANDS_KIND = "access";
+
+/**
+ * What an answer still has to say, whichever way the command ended: {@link unfinishedLines},
+ * and what stands on another record. That is `stands`, by name, for the person who ran it. A
+ * repeated command's answer has only the receipt's count.
+ *
+ * First consumers: `crewhaus repo`, here and with `--server`.
+ */
+export function openLines(
+  effects: readonly ReceiptEffect[] | undefined,
+  stands: unknown,
+): readonly string[] {
+  const named = Array.isArray(stands)
+    ? stands.filter((s): s is string => typeof s === "string")
+    : [];
+  return named.length === 0
+    ? unfinishedLines(effects)
+    : [...unfinishedLines(effects?.filter((e) => e.kind !== STANDS_KIND)), ...named];
+}

@@ -23,6 +23,7 @@ import {
   type GithubAccessPorts,
   type RetireItem,
   outcomeOf,
+  retireItems,
   retireRefusal,
   retireRevokers,
   retireSteps,
@@ -30,6 +31,7 @@ import {
 import {
   RetireError,
   type RetirementSteps,
+  type StepOutcome,
   buildRetirementPlan,
   formatPlan,
   formatRetirementResult,
@@ -50,7 +52,6 @@ import {
   type DaemonCommandResult,
   directControl,
   harnessIdOf,
-  listedHarness,
   resolveHarness,
   supervisorFor,
 } from "./daemon-cmd";
@@ -167,6 +168,8 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
       hangarRoot,
       registeredDirs: () => registry?.list() ?? [],
       homes: () => registry?.homes() ?? [],
+      // Whoever runs this is at Home's own computer.
+      paths: true,
       now,
     },
     o.harnessDir,
@@ -181,24 +184,23 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
     };
   }
   const harnessId = harnessIdOf(o.harnessDir, opts);
-  const listedId = listedHarness(o.harnessDir, opts)?.id;
   const revokers = retireRevokers(AREA_RUNTIMES);
-  const items: RetireItem[] = [];
-  let connections = false;
-  for (const revoker of revokers) {
-    const planned = await revoker.plan({
-      harnessDir: o.harnessDir,
-      ...(listedId !== undefined ? { harnessId: listedId } : {}),
-      hangarRoot,
-      actor: "",
-      now: now(),
-    });
-    if (planned.length > 0 && revoker.connections === true) connections = true;
-    items.push(...planned);
-  }
+  // The run and its plan ask the same list, so a dry run says what the retire says. With no
+  // list to read, Home lists nothing here.
+  const asked = {
+    harnessDir: o.harnessDir,
+    ...(harnessId !== undefined ? { harnessId } : {}),
+    hangarRoot,
+    registry: registry ?? { list: () => [], archive: () => undefined },
+    paths: true,
+    now,
+    revokers,
+  };
+  const planned = await retireItems(asked);
+  const items: RetireItem[] = [...planned.items];
   // What a revoker ends is listed; channel and service credentials none of them ends are
   // still the person's to revoke where they were issued.
-  if (items.length > 0 && !connections) {
+  if (items.length > 0 && !planned.connections) {
     items.push({
       kind: "channel and service credentials",
       status: "manual",
@@ -241,9 +243,7 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
     async (receipt) => {
       const effects = effectRecorder();
       const core = retireSteps({
-        harnessDir: o.harnessDir,
-        ...(harnessId !== undefined ? { harnessId } : {}),
-        hangarRoot,
+        ...asked,
         receipt,
         stop: o.stop,
         stopDaemon: async () => {
@@ -265,24 +265,19 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
             supervisor.close();
           }
         },
-        now,
         probe: ops,
-        revokers,
         github: githubAccess(hangarRoot, o.keychain, o.github),
         sessionRoot: containedSessionRoot(o.harnessDir, loadEnvChain(o.harnessDir).vars) ?? null,
-        // With no list to read, Home lists nothing here.
-        registry: registry ?? { list: () => [], archive: () => undefined },
         holder: { pid: process.pid, host: hostname() },
       });
       let seen = 0;
-      const coreStep =
-        (run: () => Promise<{ step: string; ok: boolean; detail: string }>) => async () => {
-          const outcome = await run();
-          const all = core.effects();
-          effects.push(...all.slice(seen));
-          seen = all.length;
-          return outcome;
-        };
+      const coreStep = (run: () => Promise<StepOutcome>) => async () => {
+        const outcome = await run();
+        const all = core.effects();
+        effects.push(...all.slice(seen));
+        seen = all.length;
+        return outcome;
+      };
       const heavyStep =
         <A extends unknown[]>(
           run: (...args: A) => Promise<{ step: string; ok: boolean; detail: string }>,

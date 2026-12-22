@@ -44,7 +44,13 @@ import { fakeGitHub } from "../../service-fakes/src/index";
 import { AREA_RUNTIMES, retireRevokers } from "./areas";
 import { retireRefusal } from "./areas/integrations";
 import type { RetireRevoker } from "./executor";
-import { LIFECYCLE_FILE, reconcileRetire, retireSteps } from "./retire";
+import {
+  LIFECYCLE_FILE,
+  type RetireSteps,
+  reconcileRetire,
+  retireItems,
+  retireSteps,
+} from "./retire";
 import { createStandingRule } from "./rules";
 import { NOW, fakeProbe, park, removeTempDirs, tempDir, treeBytes } from "./test-helpers";
 
@@ -472,8 +478,17 @@ describe("retiring a harness Home issued a GitHub token to", () => {
       readonly fake: ReturnType<typeof fakeGitHub>;
       readonly run: (
         listed: readonly { readonly id: string; readonly dir: string }[],
-        more?: { readonly homes?: readonly string[]; readonly sees?: () => boolean },
-      ) => Promise<{ readonly answer: unknown; readonly effects: readonly ReceiptEffect[] }>;
+        more?: {
+          readonly homes?: readonly string[];
+          readonly sees?: () => boolean;
+          readonly paths?: boolean;
+        },
+      ) => Promise<{
+        readonly answer: Awaited<ReturnType<RetireSteps["revokeConnections"]>>;
+        readonly effects: readonly ReceiptEffect[];
+        /** What its dry run lists as left standing. */
+        readonly planned: readonly (string | undefined)[];
+      }>;
     }) => Promise<void>,
   ): Promise<void> {
     const fake = fakeGitHub();
@@ -482,28 +497,38 @@ describe("retiring a harness Home issued a GitHub token to", () => {
       await refreshLeases({ ...home, harnesses: [{ id: HARNESS_ID, dir: home.harnessDir }] });
       const run = async (
         listed: readonly { readonly id: string; readonly dir: string }[],
-        more: { readonly homes?: readonly string[]; readonly sees?: () => boolean } = {},
+        more: {
+          readonly homes?: readonly string[];
+          readonly sees?: () => boolean;
+          readonly paths?: boolean;
+        } = {},
       ) => {
-        const steps = retireSteps({
+        const asked = {
           harnessDir: home.harnessDir,
           harnessId: HARNESS_ID,
           hangarRoot: home.hangarRoot,
-          receipt: retireReceipt(),
-          stop: false,
           now: Date.now,
-          probe: fakeProbe(),
-          holder: { pid: 1, host: "h" },
           registry: {
             list: () => listed,
             archive: () => undefined,
             homes: () => more.homes ?? [],
           },
           ...(more.sees !== undefined ? { sees: more.sees } : {}),
+          paths: more.paths ?? true,
           revokers: retireRevokers(AREA_RUNTIMES),
+        };
+        const { items } = await retireItems(asked);
+        const planned = items.filter((i) => i.status === "skipped").map((i) => i.note);
+        const steps = retireSteps({
+          ...asked,
+          receipt: retireReceipt(),
+          stop: false,
+          probe: fakeProbe(),
+          holder: { pid: 1, host: "h" },
           github: { secrets: home.secrets, ports: home.ports },
         });
         const answer = await steps.revokeConnections();
-        return { answer, effects: steps.effects() };
+        return { answer, effects: steps.effects(), planned };
       };
       await body({ home, fake, run });
     } finally {
@@ -525,11 +550,13 @@ describe("retiring a harness Home issued a GitHub token to", () => {
             kind: "retire.github-bindings",
             status: "failed",
             observed: "app",
-            note: expect.stringContaining(
-              `crewhaus repo unbind app --harness ${shellWord(home.harnessDir)}`,
-            ),
+            note: "Home lists no harness at this folder, so retiring it does not end the access it has as app.",
           },
         ]);
+        // The command has the folder in it, so only the answer says it.
+        const own = `To take app out of the folder, then retire again: crewhaus repo unbind app --harness ${shellWord(home.harnessDir)}`;
+        expect(held.answer.told).toEqual([own]);
+        expect(held.planned).toEqual([held.effects.at(-1)?.note, own]);
         // With no binding in the folder, an access file alone is not done either.
         await refreshLeases({
           ...home,
@@ -555,28 +582,57 @@ describe("retiring a harness Home issued a GitHub token to", () => {
   ); // A whole Home and its app are made, and a loopback GitHub is asked.
 
   test(
-    "it ends the access of the one Home lists at the folder, and names what it leaves",
+    "it ends the access of the one Home lists at the folder, and counts in its receipt and names in its answer what it leaves",
     () =>
       retiring(async ({ home, fake, run }) => {
         const listed = "hrn_00000000000000f1";
         const here = { id: listed, dir: home.harnessDir };
         const ends = `crewhaus repo unbind app --harness ${HARNESS_ID}`;
-        const standing = (effects: readonly ReceiptEffect[]) =>
-          kindOf(effects, "retire.github-access").map((e) => [e.status, e.note]);
-        // Off the list, at a folder that is gone, or the one this folder's own file names.
+        const none = "Home had no GitHub access on record for this harness.";
+        const one = "1 record of GitHub access that may be this harness's still stands.";
+        const file = join(home.harnessDir, connectionBindingsFileOf(home.harnessDir));
+        const bindings = readFileSync(file, "utf8");
+        /** A run whose receipt counts what its answer and its dry run name. */
+        const left = async (
+          rows: Parameters<typeof run>[0],
+          more: Parameters<typeof run>[1],
+          kept: readonly string[],
+        ): Promise<readonly string[]> => {
+          writeFileSync(file, bindings);
+          const done = await run(rows, more);
+          expect(done.answer.ok).toBe(true);
+          const standing = kindOf(done.effects, "retire.github-access");
+          expect(standing.map((e) => [e.status, e.note])).toEqual(kept.map((k) => ["skipped", k]));
+          expect(done.answer.detail).not.toMatch(/hrn_|crewhaus repo|\//);
+          const told = done.answer.told ?? [];
+          expect(done.planned).toEqual([...kept.filter((k) => k === none), ...told]);
+          return told;
+        };
+        // Off the list, at a folder that is gone, or one with no harness in it.
         const gone = { id: HARNESS_ID, dir: join(home.harnessDir, "gone") };
-        for (const rows of [[here], [here, gone]]) {
-          const done = await run(rows);
-          expect(done.answer).toMatchObject({ ok: true, detail: expect.stringContaining(ends) });
-          expect(standing(done.effects)).toEqual([["skipped", expect.stringContaining(ends)]]);
+        const empty = { id: HARNESS_ID, dir: tempDir("control-service-empty-") };
+        for (const rows of [[here], [here, gone], [here, empty]]) {
+          expect(await left(rows, {}, [none, one])).toEqual([
+            expect.stringMatching(new RegExp(`${ends}$`)),
+          ]);
         }
-        const there = { id: HARNESS_ID, dir: home.hangarRoot };
-        expect(standing((await run([here, there])).effects)).toEqual([]);
+        // Whatever the folder's own file says, another harness that is there keeps its access:
+        // it is mentioned under a name the folder has, and with no command.
+        const there = { id: HARNESS_ID, dir: tempDir("control-service-there-") };
+        writeFileSync(join(there.dir, "crewhaus.yaml"), "name: there\n");
+        const mention = [`Also on record as app, and left alone: ${HARNESS_ID}.`];
+        expect(await left([here, there], {}, [none])).toEqual(mention);
         expect(writeHarnessIdentity(home.harnessDir, { id: HARNESS_ID }).ok).toBe(true);
-        expect(standing((await run([here, there])).effects)).toHaveLength(1);
+        expect(await left([here, there], {}, [none])).toEqual(mention);
+        writeFileSync(file, bindings);
         const unseen = await run([here, there], { sees: () => false });
         expect(JSON.stringify(unseen)).not.toContain(HARNESS_ID);
-        expect(JSON.stringify(unseen)).toContain("1 more harness you cannot see");
+        expect(unseen.answer.told).toEqual([
+          "Also on record as app, and left alone: 1 other harness.",
+        ]);
+        const hidden = await run([here, gone], { sees: () => false });
+        expect(JSON.stringify(hidden)).not.toContain(HARNESS_ID);
+        expect(JSON.stringify(hidden)).toContain("1 more harness you cannot see");
         expect(fake.revokedTokens()).toEqual([]);
         // What another Home that serves the list records for the same harness is named with it.
         const other = tempDir("control-service-home-");
@@ -587,9 +643,13 @@ describe("retiring a harness Home issued a GitHub token to", () => {
           name: "app",
           binding: kept.bindings[HARNESS_ID]?.["app"] ?? null,
         });
-        const both = await run([{ id: HARNESS_ID, dir: home.harnessDir }], { homes: [other] });
-        expect(standing(both.effects)).toEqual([
-          ["skipped", expect.stringContaining(`CREWHAUS_HANGAR_ROOT=${other} ${ends}`)],
+        const rows = [{ id: HARNESS_ID, dir: home.harnessDir }];
+        expect(await left(rows, { homes: [other] }, [one])).toEqual([
+          expect.stringContaining(`CREWHAUS_HANGAR_ROOT=${other} ${ends}`),
+        ]);
+        // One who does not manage Home is told of it, and not where it is.
+        expect(await left(rows, { homes: [other], paths: false }, [none, one])).toEqual([
+          expect.stringContaining("Someone who manages that Home can end it."),
         ]);
         expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
       }),
@@ -614,6 +674,11 @@ describe("retiring a harness Home issued a GitHub token to", () => {
           const gone = at([{ id: HARNESS_ID, dir: join(home.harnessDir, "gone") }]);
           expect(gone?.verb).toStartWith(`crewhaus harness relocate ${HARNESS_ID} `);
           expect(gone?.message).toContain(ends);
+          // Another harness that is where Home lists it is no reason to suggest an end.
+          const there = at([{ id: HARNESS_ID, dir: home.harnessDir }]);
+          expect(there?.verb).toStartWith("crewhaus harness add ");
+          expect(there?.message).toContain(`left alone: ${HARNESS_ID}`);
+          expect(there?.message).not.toContain("repo unbind");
           writeFileSync(file, "{");
           expect(at([])).toMatchObject({ code: "unavailable", reason: "bindings_unreadable" });
           writeFileSync(file, text);

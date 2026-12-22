@@ -3,7 +3,17 @@
  * access, and that binding again, unbinding and retiring each end the token Home issued.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
 import {
@@ -12,9 +22,11 @@ import {
   controlPaths,
   foldStates,
   readHomeInstallationBindings,
+  writeHomeInstallationBinding,
 } from "@crewhaus/control-records";
 import { workspaceCommandsLedger } from "@crewhaus/control-service";
 import { connectionsById } from "@crewhaus/github-app";
+import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { leasePathOf, readLease } from "@crewhaus/tool-codehost/credentials";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
@@ -297,11 +309,18 @@ describe("a harness bound through a GitHub App", () => {
         });
         expect(asked.status).toBe(403);
         expect(bindingOf()).toBeDefined();
-        const ended = await unbind();
+        const headers = { [IDEMPOTENCY_HEADER]: `github-${++keys}` };
+        const ended = await home.call("DELETE", path, { headers });
         expect(ended.body).toMatchObject({
           receipt: { state: "succeeded" },
           did: expect.stringContaining("Home lists no folder for that harness"),
         });
+        // Asked again with the same key, Home answers the receipt of what it did.
+        const repeated = await home.call("DELETE", path, { headers });
+        expect([repeated.status, repeated.body["receipt"]]).toEqual([
+          ended.status,
+          ended.body["receipt"],
+        ]);
         expect(bindingOf()).toBeUndefined();
         expect(fake.revokedTokens()).toContain(token);
         // Nothing is on record under it any more: it is an id Home does not know.
@@ -362,6 +381,177 @@ describe("a harness bound through a GitHub App", () => {
       expect(JSON.stringify(retired.body)).toContain("retire.github-lease");
       expect(fake.revokedTokens()).toContain(third);
       expect(await Bun.file(file()).exists()).toBe(false);
+    },
+    SLOW,
+  );
+});
+
+describe("a harness another Home that serves the list has access on record for", () => {
+  const B = "hrn_00000000000000b0";
+  const COUNT = "1 record of GitHub access that may be this harness's still stands.";
+
+  test(
+    "each command and refusal says so; only one who manages Home is told where that Home is",
+    async () => {
+      const at = fakeGitHub();
+      const server = { web: at.url, api: at.url };
+      const own = await v1Home({
+        github: { ports: { allowLoopback: true, serverFor: () => server } },
+        keychain,
+      });
+      const other = realpathSync(mkdtempSync(join(tmpdir(), "hangar-other-home-")));
+      try {
+        const a = await own.harness("told");
+        const made = await seedHome(at, {
+          at: { hangarRoot: own.t.hangarRoot, harnessDir: a.dir, harness: a.id },
+        });
+        const kept = readHomeInstallationBindings(own.t.hangarRoot);
+        if (kept.state !== "present") throw new Error("recorded");
+        const binding = kept.bindings[a.id]?.["app"] ?? null;
+        await writeHomeInstallationBinding(other, { harness: a.id, name: "app", binding });
+        openHangarRegistry({ root: own.t.registryRoot, env: {} }).noteHome(other);
+        const mae = await own.member("Mae", "maintainer", { scope: `harness:${a.id}` });
+        const max = await own.member("Max", "owner", { scope: `harness:${a.id}` });
+        const send = (method: string, path: string, body?: unknown, secret?: string) =>
+          own.call(method, path, {
+            ...(body !== undefined ? { body } : {}),
+            ...(secret !== undefined ? { secret } : {}),
+            headers: { [IDEMPOTENCY_HEADER]: `stands-${++keys}` },
+          });
+        const bindings = `/api/v1/harnesses/${a.id}/connections`;
+        const through = (scope: string) => ({ name: "app", connection: made.repo.con, scope });
+        const line = `Another Home that serves this list still has GitHub access on record as app, to propose changes, for ${a.id}. `;
+        const ends = `CREWHAUS_HANGAR_ROOT=${other} crewhaus repo unbind app --harness ${a.id}`;
+        const bare = "Someone who manages that Home can end it.";
+        for (const [secret, says] of [
+          [undefined, `To end it: ${ends}`],
+          [mae.secret, bare],
+        ] as const) {
+          // A bind that narrows, and an unbind: the answer names it, and the receipt counts it.
+          // Mae may unbind here; to bind this connection she would need its owner's grant.
+          const narrows = ["POST", bindings, through("read")] as const;
+          for (const [method, path, body] of [
+            ...(secret === undefined ? [narrows] : []),
+            ["DELETE", `${bindings}/app`, undefined] as const,
+          ]) {
+            const done = await send(method, path, body, secret);
+            expect(done.body).toMatchObject({
+              receipt: { state: "succeeded" },
+              stands: [`${line}${says}`],
+            });
+            const receipt = JSON.stringify(done.body["receipt"]);
+            expect(receipt).toContain(COUNT);
+            expect(receipt).not.toContain(other);
+            expect(receipt).not.toContain("crewhaus repo");
+          }
+          // Refused, with nothing bound any more: the same words.
+          const refused = await send("DELETE", `${bindings}/app`, undefined, secret);
+          expect(refused.status).toBe(404);
+          expect(JSON.stringify(refused.body)).toContain(line);
+          expect(JSON.stringify(refused.body).includes(other)).toBe(secret === undefined);
+          expect(JSON.stringify(refused.body)).toContain(says);
+          expect((await send("POST", bindings, through("propose"))).status).toBeLessThan(300);
+        }
+        // Taking the harness off the list is held by it, in the same way.
+        for (const secret of [undefined, max.secret]) {
+          const removed = await own.call("DELETE", `/api/h/${a.id}`, {
+            ...(secret !== undefined ? { secret } : {}),
+          });
+          expect(removed.status).toBe(409);
+          expect(JSON.stringify(removed.body)).toContain("keeps its id");
+        }
+        await send("DELETE", `${bindings}/app`);
+        const held = await own.call("DELETE", `/api/h/${a.id}`);
+        expect(JSON.stringify(held.body)).toContain(other);
+        const asked = await own.call("DELETE", `/api/h/${a.id}`, { secret: max.secret });
+        expect(asked.status).toBe(409);
+        expect(JSON.stringify(asked.body)).toContain(bare);
+        expect(JSON.stringify(asked.body)).not.toContain(other);
+        // A retire and its dry run say it too.
+        const retire = `/api/v1/harnesses/${a.id}/controls/retire`;
+        const steps = (body: Record<string, unknown>) =>
+          (body["steps"] as { note?: string }[]).map((step) => step.note);
+        const plan = await own.call("POST", retire, { body: {} });
+        expect(steps(plan.body)).toContain(`${line}To end it: ${ends}`);
+        const retired = await own.call("POST", retire, {
+          body: { dryRun: false, confirmName: "told", nonce: plan.body["nonce"] },
+        });
+        expect(steps(retired.body)).toContain(`${line}To end it: ${ends}`);
+        const receipt = JSON.stringify(retired.body["receipt"]);
+        expect(receipt).toContain(COUNT);
+        expect(receipt).not.toContain(other);
+      } finally {
+        await own.t.stop();
+        await at.stop();
+        rmSync(other, { recursive: true, force: true });
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "a reader of one harness finds nothing of another in its receipts",
+    async () => {
+      const at = fakeGitHub();
+      const server = { web: at.url, api: at.url };
+      const own = await v1Home({
+        github: { ports: { allowLoopback: true, serverFor: () => server } },
+        keychain,
+      });
+      try {
+        const a = await own.harness("read-by-many");
+        await seedHome(at, {
+          at: { hangarRoot: own.t.hangarRoot, harnessDir: a.dir, harness: B },
+        });
+        const done = await own.call("DELETE", `/api/v1/harnesses/${a.id}/connections/app`, {
+          headers: { [IDEMPOTENCY_HEADER]: `reader-${++keys}` },
+        });
+        expect(done.body).toMatchObject({
+          receipt: { state: "succeeded" },
+          stands: [expect.stringContaining(`--harness ${B}`)],
+        });
+        const reader = await own.member("Rae", "viewer", { scope: `harness:${a.id}` });
+        const id = (done.body["receipt"] as { id: string }).id;
+        for (const path of [`/api/v1/commands/${id}`, `/api/v1/harnesses/${a.id}/commands`]) {
+          const read = await own.call("GET", path, { secret: reader.secret });
+          expect(read.status).toBe(200);
+          const text = JSON.stringify(read.body);
+          // The receipt is in Home's history: the harness's own says only where it is.
+          expect(text.includes(COUNT)).toBe(path.endsWith(id));
+          expect(text).not.toContain(B);
+          expect(text).not.toContain("crewhaus repo");
+        }
+      } finally {
+        await own.t.stop();
+        await at.stop();
+      }
+    },
+    SLOW,
+  );
+});
+
+describe("a Home whose list of harnesses is damaged", () => {
+  test(
+    "starts, leaves the list as it is, and says where it is",
+    async () => {
+      let list = "";
+      const warnings: string[] = [];
+      const own = await v1Home({
+        onWarn: (line) => warnings.push(line),
+        prepare: ({ workspace }) => {
+          list = join(workspace, "registry", "harnesses.json");
+          mkdirSync(dirname(list), { recursive: true });
+          writeFileSync(list, '{"schemaVersion": 2, "harnesses": [');
+        },
+      });
+      try {
+        expect(readFileSync(list, "utf8")).toBe('{"schemaVersion": 2, "harnesses": [');
+        expect(warnings.filter((line) => line.includes("left as it is"))).toEqual([
+          expect.stringContaining(list),
+        ]);
+      } finally {
+        await own.t.stop();
+      }
     },
     SLOW,
   );

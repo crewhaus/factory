@@ -223,11 +223,9 @@ describe("crewhaus repo", () => {
         const refused = await w.repoIn(copy, argv, seeded.ports);
         expect(refused.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
         expect(refused.lines.join("\n")).toContain(`crewhaus harness add ${copy}`);
-        expect(refused.lines.at(-1)).toBe(
-          argv[0] === "bind"
-            ? `  try: crewhaus harness add ${copy}`
-            : `  try: crewhaus repo unbind app --harness ${HRN}`,
-        );
+        expect(refused.lines.at(-1)).toBe(`  try: crewhaus harness add ${copy}`);
+        // The original is where Home lists it, so no command here ends its access.
+        expect(refused.lines.join("\n")).not.toContain("--harness");
       }
       // Only a GitHub App's binding is refused there: the copy binds, syncs and unbinds its own.
       const notes = tmp("repo-cmd-notes-");
@@ -479,10 +477,14 @@ describe("crewhaus repo", () => {
           const before = recorded();
           const refused = await w.repoIn(there, ["unbind", "app"], ports);
           expect(refused.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
-          expect(refused.lines.at(-1)).toBe(`  try: ${ENDS}`);
-          const place =
-            what === "moved" ? ["relocate", HRN, there] : (["add", there] as readonly string[]);
-          expect(refused.lines[0]).toContain(`(crewhaus harness ${place.join(" ")})`);
+          const relocate = `crewhaus harness relocate ${HRN} ${there}`;
+          const add = `crewhaus harness add ${there}`;
+          const copied = what === "copied";
+          expect(refused.lines.at(-1)).toBe(`  try: ${copied ? add : relocate}`);
+          expect(refused.lines[0]).toContain(`(${add})`);
+          expect(refused.lines[0]?.includes(`(${relocate})`)).toBe(!copied);
+          expect(refused.lines[0]?.includes(ENDS)).toBe(!copied);
+          const place = what === "moved" ? ["relocate", HRN, there] : ["add", there];
           expect(recorded()).toEqual(before);
           expect(readFileSync(file, "utf8")).toBe(JSON.stringify(own));
           expect(fake.revokedTokens()).toEqual([]);
@@ -493,7 +495,8 @@ describe("crewhaus repo", () => {
             const only = await w.repoIn(there, ["unbind", "app"], ports);
             expect(only.exitCode).toBe(0);
             expect(only.lines[0]).toStartWith("Took app out of this folder only");
-            expect(only.lines[1]).toEndWith(ENDS);
+            // What may be this folder's comes with its command; the original's is left alone.
+            expect(only.lines[1]).toEndWith(copied ? `left alone: ${HRN}.` : `: ${ENDS}`);
             expect(JSON.parse(readFileSync(file, "utf8")).bindings).toEqual({});
             expect(recorded()).toEqual(before);
             expect(fake.revokedTokens()).toEqual([]);
@@ -525,7 +528,7 @@ describe("crewhaus repo", () => {
           const before = recorded();
           const refused = await w.repoIn(there, ["unbind", "app"], ports);
           expect(refused.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
-          expect(refused.lines.at(-1)).toBe(`  try: ${ENDS}`);
+          expect(refused.lines.at(-1)).toBe(`  try: crewhaus harness relocate ${HRN} ${there}`);
           // An ordinary command lists the folder as a harness of its own.
           await harness("add", there);
           expect(rowAt(w, there)?.id).not.toBe(HRN);

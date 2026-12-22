@@ -625,6 +625,12 @@ function notListedWords(info: InstallationInfo, reason: string): string {
   return `GitHub did not list the repositories of ${whose}: ${reason.replace(/\.$/, "")}. Run the sync again.`;
 }
 
+/** Why Home's own record may still bind a harness to a connection that is removed, in words. */
+const bindingsLeftWords = (change: { readonly bindingsLeft?: string }): string | undefined =>
+  change.bindingsLeft === undefined
+    ? undefined
+    : `Home may still have bindings to what was removed: ${change.bindingsLeft.replace(/\.$/, "")}.`;
+
 /** What a change to held records could not record, in words. */
 type Refused = string[];
 
@@ -741,8 +747,8 @@ export async function recordApp(
     applySeen(held, seen, cmd, refused),
   );
   const problem = saidOf([
-    removed.ok ? undefined : removed.reason,
-    recorded.ok ? undefined : recorded.reason,
+    removed.ok ? bindingsLeftWords(removed) : removed.reason,
+    recorded.ok ? bindingsLeftWords(recorded) : recorded.reason,
     ...refused,
     ...seen.unread.values(),
     over.problem,
@@ -950,10 +956,10 @@ export type DisconnectAnswer = {
 };
 
 /**
- * Disconnect an app. Its records go first, its installations and the repositories they back
- * with it, so nothing more is minted under it; then its secrets are deleted, those of a
- * conversion that stored them and did not finish included; then every token Home issued under
- * it is ended, whatever Home's other records say or cannot say, and its lease file deleted
+ * Disconnect an app. Its records go first, its installations, the repositories they back and
+ * every binding to one with it, so nothing more is minted under it; then its secrets are
+ * deleted, those of a conversion that stored them and did not finish included; then every token
+ * Home issued under it is ended, whatever Home's other records say or cannot say, and its lease file deleted
  * across `harnesses` (archived entries included). GitHub keeps the app itself.
  *
  * A removed app is taken again while anything is left of it ({@link appHasRemains}), so a
@@ -1005,7 +1011,7 @@ export async function disconnectApp(
   // What the store would not delete stays on the flow, so Home's sweep tries again.
   if (left.length === 0) for (const { digest } of stored) finishFlow(home.hangarRoot, digest);
   const { problem: unended, ...leases } = await endLeases(home, { under, all: true }, harnesses);
-  const problem = saidOf([unended, ...refused]);
+  const problem = saidOf([unended, ...refused, bindingsLeftWords(removed)]);
   const settingsUrl = settingsPageOf(app, subject);
   return {
     ok: true,

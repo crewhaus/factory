@@ -30,6 +30,7 @@ import {
   type ConnectionCaller,
   type ConnectionHome,
   type ProjectCommandRefusal,
+  type ProjectCommandValue,
   type ProjectHead,
   type ProjectPlan,
   type ProjectPorts,
@@ -112,6 +113,7 @@ function homeOf(ctx: V1Context): ConnectionHome {
     registeredDirs: () => ctx.deps.registry.list().map((e) => ({ id: e.id, dir: e.dir })),
     homes: () => ctx.deps.registry.homes(),
     sees: visibleToRequest,
+    paths: callerOf(ctx).managesRegistry,
     now: ctx.deps.now,
   };
 }
@@ -147,15 +149,12 @@ async function receipted(
   const planned = await plan();
   if (!planned.ok) throw asError(planned.refusal);
   const effect = planned.effect;
-  const submitted = await submitCommand<{ connection?: string; problem?: string; did?: string }>(
-    ctx,
-    {
-      ...(command.target !== undefined ? { target: command.target } : {}),
-      ledger: command.ledger,
-      ...(command.onHarness !== undefined ? { onHarness: command.onHarness } : {}),
-      effect: async (receipt) => effect(receipt),
-    },
-  );
+  const submitted = await submitCommand<ProjectCommandValue>(ctx, {
+    ...(command.target !== undefined ? { target: command.target } : {}),
+    ledger: command.ledger,
+    ...(command.onHarness !== undefined ? { onHarness: command.onHarness } : {}),
+    effect: async (receipt) => effect(receipt),
+  });
   const value = submitted.value;
   return acceptedAnswer(
     submitted,
@@ -163,6 +162,8 @@ async function receipted(
       ...(value?.connection !== undefined ? { connection: value.connection } : {}),
       ...(value?.problem !== undefined ? { problem: value.problem } : {}),
       ...(value?.did !== undefined ? { did: value.did } : {}),
+      // For the person who asked, and not kept: a repeated request answers the receipt alone.
+      ...(value?.stands !== undefined ? { stands: value.stands } : {}),
     },
     command.scrubDir,
   );
@@ -301,16 +302,22 @@ const connectionsUnbind: V1Handler = async (ctx) => {
   if (
     HARNESS_ID_RE.test(id ?? "") &&
     entryOf(ctx.deps, id) === undefined &&
-    callerOf(ctx).managesRegistry &&
-    hasAccessOnRecord(homeOf(ctx), id as string)
+    callerOf(ctx).managesRegistry
   ) {
-    return receipted(ctx, { target: `home/harness/${id}`, ledger: "workspace" }, () =>
-      projectCommands(githubPorts(ctx)).unbind(
-        homeOf(ctx),
-        { harness: id as string },
-        ctx.params["name"] ?? "",
-      ),
-    );
+    const command = { target: `home/harness/${id}`, ledger: "workspace" as const };
+    // The first of two equal requests ended the access, so a repeat is looked for before that.
+    if (
+      (await replayedCommand(ctx, command)) !== undefined ||
+      hasAccessOnRecord(homeOf(ctx), id as string)
+    ) {
+      return receipted(ctx, command, () =>
+        projectCommands(githubPorts(ctx)).unbind(
+          homeOf(ctx),
+          { harness: id as string },
+          ctx.params["name"] ?? "",
+        ),
+      );
+    }
   }
   const h = onBinding(ctx);
   return receipted(ctx, h, () =>

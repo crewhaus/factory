@@ -61,7 +61,7 @@ computed view un-persisted rather than failing the read.
 `{ path, disabled, list, get, upsert, remove, relocate, setGroups, setTags,
 setPinned, setNotes, listGroups, addGroup, updateGroup, removeGroup,
 reorderGroups, listScanRoots, addScanRoot, updateScanRoot, removeScanRoot,
-registerHook, seedFromWatchme, heldBy }`.
+registerHook, seedFromWatchme, heldBy, homes, noteHome }`.
 
 - `upsert` is keyed by absolute dir, and a link to a listed directory
   refreshes that row: new entries mint an id; refreshes keep
@@ -74,7 +74,11 @@ registerHook, seedFromWatchme, heldBy }`.
   otherwise it keeps its own, and `onWarn` says so with the command that ends
   the access. `remove` throws `HarnessHeldError` for such a row, and
   `heldBy(dirOrId)` answers the same sentence, or `undefined`. A record that
-  cannot be read counts as access.
+  cannot be read counts as access. The error's `forAnyone` says it without
+  another Home's folder, for a caller who does not manage this one.
+- `noteHome(hangarRoot)` remembers a Home root that serves this list, so its
+  records count for every reader; `homes()` lists them. A list that is there
+  and cannot be read is left as it is, and `onWarn` gives its path.
 - `relocate(id, newDir)` points an entry at a new directory under the same
   id (it throws if `newDir` already belongs to another entry).
 - `registerHook({ dir, specName?, target?, originDetail })` — and the

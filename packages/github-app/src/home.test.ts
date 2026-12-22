@@ -17,7 +17,9 @@ import {
   changeConnections,
   connectionBindingsFileOf,
   connectionLineFrom,
+  readHomeInstallationBindings,
   readSubjects,
+  writeHomeInstallationBinding,
 } from "@crewhaus/control-records";
 import { leasePathOf, readLease, shellWord } from "@crewhaus/tool-codehost/credentials";
 import { fakeGitHub } from "service-fakes";
@@ -45,7 +47,7 @@ import {
   wayBackOf,
   whatIsNew,
 } from "./home";
-import { disconnectVerb, noHost, refreshLeases } from "./leases";
+import { disconnectVerb, noClient, noHost, noKey, refreshLeases } from "./leases";
 import { PRESETS, buildManifest } from "./manifest";
 import { appHasRemains, unclearedApps } from "./remains";
 import { configuredOf, readAppSecret, storeAppSecrets } from "./secrets";
@@ -203,10 +205,11 @@ describe("Home's side of its GitHub App", () => {
 describe("Home's records follow GitHub, once", () => {
   async function on(
     body: (home: TestHome, fake: ReturnType<typeof fakeGitHub>) => Promise<void>,
+    extraRepos: readonly string[] = [],
   ): Promise<void> {
     const fake = fakeGitHub();
     try {
-      await body(await seedHome(fake), fake);
+      await body(await seedHome(fake, { extraRepos }), fake);
     } finally {
       await fake.stop();
     }
@@ -555,6 +558,86 @@ describe("Home's records follow GitHub, once", () => {
       // Another app's secrets are its own.
       expect(await configuredOf(home.secrets, home.app.con)).toMatchObject({ pem: true });
     }),
+  );
+
+  slow("disconnecting an app still being created deletes secrets no conversion was noted for", () =>
+    on(async (home) => {
+      const made = await createAppRecord(home, {
+        owner: OWNER,
+        host: "github.com",
+        access: "read",
+        issuesWrite: false,
+        webhooks: false,
+        homeOrigin: HERE,
+      });
+      if (!made.ok) throw new Error(made.reason);
+      await storeAppSecrets(home.secrets, made.con, {
+        pem: "p",
+        webhook: "w",
+        clientId: "c",
+        clientSecret: "s",
+      });
+      expect(records(home).get(made.con)?.appId).toBeUndefined();
+      expect((await disconnectApp(home, made.con, [])).ok).toBe(true);
+      expect(await configuredOf(home.secrets, made.con)).toEqual(NONE);
+      expect(unclearedApps(home.hangarRoot, records(home))).toEqual([]);
+    }),
+  );
+
+  slow("Home's bindings to what a disconnect or an uninstall removed go with it", () =>
+    on(
+      async (home, fake) => {
+        const bound = () => {
+          const read = readHomeInstallationBindings(home.hangarRoot);
+          return read.state === "present" ? read.bindings[HARNESS_ID] : read.state;
+        };
+        const [other] = home.extraRepos;
+        const record = records(home).get(home.repo.con);
+        if (record === undefined || other === undefined) throw new Error("not recorded");
+        await writeHomeInstallationBinding(home.hangarRoot, {
+          harness: HARNESS_ID,
+          name: "gears",
+          binding: { connection: other.con, repoId: other.id, repo: other.fullName, scope: "read" },
+        });
+        const at = new Date().toISOString();
+        const move = (state: "unreachable" | "removed") =>
+          appendConnection(
+            home.hangarRoot,
+            connectionLineFrom(record, {
+              event: state === "removed" ? "removed" : "state",
+              state,
+              at,
+            }),
+          );
+        // One Home could not reach still has its binding: it is the way back to it.
+        expect(await move("unreachable")).toEqual({ ok: true });
+        expect(Object.keys(bound() ?? {}).sort()).toEqual(["app", "gears"]);
+        expect(await move("removed")).toEqual({ ok: true });
+        expect(Object.keys(bound() ?? {})).toEqual(["gears"]);
+        fake.uninstall(home.installation.id);
+        await syncApp(home, home.app.con, undefined, folders(home));
+        expect(bound()).toBeUndefined();
+      },
+      ["acme/gears"],
+    ),
+  );
+
+  slow(
+    "a binding a disconnect could not take off Home's record is said, and is something left",
+    () =>
+      on(async (home) => {
+        const file = join(home.hangarRoot, "connections", "installation-bindings.json");
+        const text = readFileSync(file, "utf8");
+        writeFileSync(file, "{");
+        const done = await disconnectApp(home, home.app.con, folders(home));
+        expect(done.ok).toBe(true);
+        expect(done.reason).toContain("Home may still have bindings to what was removed");
+        writeFileSync(file, text);
+        expect(appHasRemains(home.hangarRoot, records(home), home.app.con)).toBe(true);
+        // Running it again finishes it.
+        expect((await disconnectApp(home, home.app.con, folders(home))).reason).toBeUndefined();
+        expect(appHasRemains(home.hangarRoot, records(home), home.app.con)).toBe(false);
+      }),
   );
 
   slow("where the store will not delete them, the disconnect says so and the sweep does it", () =>
@@ -932,6 +1015,17 @@ describe("Home's records follow GitHub, once", () => {
       expect(disconnectVerb(home.hangarRoot, home.app.con)).toBe(
         `crewhaus github disconnect ${home.app.con} --confirm ${home.app.con}`,
       );
+      // While the names cannot be read, the file is what is repaired: no app is given up for it.
+      writeFileSync(names, "{");
+      for (const says of [
+        noKey(home.hangarRoot, home.app.con),
+        noClient(home.hangarRoot, home.app.con),
+      ]) {
+        expect(says).toMatch(/^The app's (key|client secret) is not in Home's secret store\./);
+        expect(says).toContain("Home cannot read the names of its connections");
+        expect(says).toContain("Repair that file");
+        expect(says).not.toContain("disconnect");
+      }
     }),
   );
 });

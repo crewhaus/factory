@@ -106,6 +106,27 @@ export function receiptWords(answer) {
   return [line, state].filter((part) => part !== null).join(" · ") || "Sent.";
 }
 
+/**
+ * What a retire did, a line for each step, and what is left to do: its answer is the only
+ * place that names what it left standing. Empty when Home refused it. Pure.
+ */
+export function retireLines(answer) {
+  if (!answer?.ok) return [];
+  const steps = Array.isArray(answer.body?.steps) ? answer.body.steps : [];
+  const remedy = answer.body?.remedy;
+  return [
+    ...steps.map((step) => String(step.note ?? step.kind ?? "")),
+    ...(typeof remedy === "string" ? [remedy] : []),
+  ].filter((line) => line !== "");
+}
+
+const linesList = (lines) =>
+  el(
+    "ol",
+    { class: "retire-steps" },
+    lines.map((text) => el("li", { text })),
+  );
+
 /** The header's controls. `opts.deps.createAction` is injected by a test. */
 export function renderHarnessControls(overview, ctx, opts = {}) {
   const deps = opts.deps ?? { createAction };
@@ -174,28 +195,27 @@ async function retireFlow(control, details, button, name, send) {
   details.replaceChildren(el("p", { class: "muted", text: "Working out what retiring does…" }));
   const dry = await send(control, { dryRun: true });
   if (!dry?.ok) return;
-  const steps = Array.isArray(dry.body?.steps) ? dry.body.steps : [];
   const nonce = typeof dry.body?.nonce === "string" ? dry.body.nonce : null;
   const inputId = `retire-name-${name}`;
   const input = el("input", { class: "input", type: "text", id: inputId, autocomplete: "off" });
   details.replaceChildren(
-    el(
-      "ol",
-      { class: "retire-steps" },
-      steps.map((step) => el("li", { text: String(step.note ?? step.kind ?? "") })),
-    ),
+    linesList(retireLines(dry)),
     el("label", { for: inputId, text: `Type ${name} to retire it` }),
     input,
     el("button", {
       class: "btn btn-danger",
       type: "button",
       text: "Retire",
-      onClick: () =>
-        void send(control, {
-          dryRun: false,
-          confirmName: String(input.value ?? ""),
-          ...(nonce !== null ? { nonce } : {}),
-        }),
+      onClick: async () => {
+        const lines = retireLines(
+          await send(control, {
+            dryRun: false,
+            confirmName: String(input.value ?? ""),
+            ...(nonce !== null ? { nonce } : {}),
+          }),
+        );
+        if (lines.length > 0) details.replaceChildren(linesList(lines));
+      },
     }),
   );
 }

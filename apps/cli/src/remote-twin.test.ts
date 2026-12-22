@@ -200,6 +200,18 @@ describe("a twinned verb with --server", () => {
         `  ${next}`,
       ]);
     }
+    // What it did, in Home's words; what stands is named by the answer, and counted without it.
+    const did = "Took app out of this folder only.";
+    const stands = ["Another Home still has access as app.", "And one more."];
+    const counted = "1 record of GitHub access that may be this harness's still stands.";
+    for (const names of [true, false]) {
+      const left = receiptBody("succeeded", { did, ...(names ? { stands } : {}) });
+      const kept = [{ kind: "access", status: "failed", note: counted }, effects[0]];
+      const said = await run({ ...left, receipt: { ...left.receipt, effects: kept } });
+      const lines = names ? stands : [counted];
+      expect(said?.lines.slice(0, 3)).toEqual([line, did, `Done (${CMD})`]);
+      expect(said?.lines.slice(3).sort()).toEqual([...lines, note].map((l) => `  ${l}`).sort());
+    }
     // Said once when the outcome is the same sentence.
     const same = await run({
       ...failed,

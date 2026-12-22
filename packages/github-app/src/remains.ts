@@ -1,15 +1,19 @@
 /**
  * What is left in Home of an app whose record was removed: its secrets in Home's store, a
- * token issued under it, or a connection it backed. Removing the record comes first, so
- * nothing more is issued; a step that stopped after it, or a store that refused, leaves the
- * rest to be finished by the sweep or by disconnecting the app again.
+ * token issued under it, a connection it backed, or a harness's binding to one. Removing the
+ * record comes first, so nothing more is issued; a step that stopped after it, or a store that
+ * refused, leaves the rest to be finished by the sweep or by disconnecting the app again.
  *
  * An app's secrets count as left until the store confirmed deleting all of them
  * (`connections/github-cleared.json`, connection ids only, `0600`). A list that cannot be
  * read confirms nothing: they are deleted again, which is safe to do twice.
  */
 import { isId } from "@crewhaus/control-contract";
-import { type ConnectionRecord, readRecordFile } from "@crewhaus/control-records";
+import {
+  type ConnectionRecord,
+  readHomeInstallationBindings,
+  readRecordFile,
+} from "@crewhaus/control-records";
 import type { Secrets } from "@crewhaus/secrets-manager";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { pendingConversions } from "./flows";
@@ -92,8 +96,14 @@ export function appHasRemains(
   if (pendingConversions(hangarRoot).some(({ flow }) => flow.connection === con)) return true;
   const issued = readIssued(hangarRoot);
   if (issued.state === "unreadable" || issued.tokens.some((t) => t.app === con)) return true;
-  const live = [...byId.values()].filter((c) => c.state !== "removed");
-  return live.some(
-    (c) => c.app === con || (c.installation !== undefined && byId.get(c.installation)?.app === con),
+  const under = (c: ConnectionRecord | undefined): boolean =>
+    c?.app === con || (c?.installation !== undefined && byId.get(c.installation)?.app === con);
+  if ([...byId.values()].some((c) => c.state !== "removed" && under(c))) return true;
+  const recorded = readHomeInstallationBindings(hangarRoot);
+  return (
+    recorded.state === "present" &&
+    Object.values(recorded.bindings).some((named) =>
+      Object.values(named).some((b) => under(byId.get(b.connection))),
+    )
   );
 }

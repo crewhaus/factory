@@ -86,6 +86,9 @@ export type StepOutcome = {
   readonly step: string;
   readonly ok: boolean;
   readonly detail: string;
+  /** Lines for the person who runs the retirement alone: printed, never written to the log,
+   *  which stays with the archive for whoever is given it. */
+  readonly told?: readonly string[];
 };
 
 /**
@@ -131,8 +134,9 @@ export type RetirementSteps = {
 /** One thing an area's revoker will end, as the plan lists it. */
 export type RetirePlanItem = {
   readonly kind: string;
-  /** `manual`: a person does it by hand, where it was issued. */
-  readonly status: "planned" | "manual";
+  /** `manual`: a person does it by hand, where it was issued. `skipped`: it stands, and the
+   *  retire does not end it. */
+  readonly status: "planned" | "manual" | "skipped";
   readonly note?: string;
 };
 
@@ -451,7 +455,9 @@ export async function runRetirement(opts: RunRetirementOptions): Promise<RunReti
     throw new RetireError(
       `${name} failed — aborting before any destructive step: ${outcome.detail}.${
         also !== undefined && !also.ok ? ` revokeConnections ${also.detail}.` : ""
-      }${
+      }${[...(outcome.told ?? []), ...(also?.told ?? [])]
+        .map((line) => ` ${line.replace(/\.$/, "")}.`)
+        .join("")}${
         disabled ? " The harness stays disabled; `crewhaus daemon enable` allows starts again." : ""
       }${name === "revokeConnections" ? " Pass --force-unverified to retire anyway." : ""}`,
     );
@@ -574,7 +580,8 @@ export async function runRetirement(opts: RunRetirementOptions): Promise<RunReti
 /** Write a retirement log and fsync it to disk before returning, so a crash
  *  immediately after cannot lose the evidence. */
 function writeLogDurably(logPath: string, log: RetirementLog): void {
-  const body = `${JSON.stringify(log, null, 2)}\n`;
+  const outcomes = log.outcomes.map(({ told: _told, ...kept }) => kept);
+  const body = `${JSON.stringify({ ...log, outcomes }, null, 2)}\n`;
   const fd = openSync(logPath, "w", 0o600);
   try {
     writeSync(fd, body);
@@ -600,6 +607,7 @@ export function formatRetirementResult(result: RunRetirementResult): ReadonlyArr
   const lines: string[] = [`retired ${result.log.specName} @ ${result.log.retiredAt}`];
   for (const o of result.log.outcomes) {
     lines.push(`  ${o.ok ? "✓" : "✗"} ${o.step}: ${o.detail}`);
+    for (const line of o.told ?? []) lines.push(`      ${line}`);
   }
   if (result.logPath !== undefined) lines.push(`  retirement log: ${result.logPath}`);
   lines.push(

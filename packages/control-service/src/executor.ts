@@ -149,20 +149,35 @@ export type RetireRevokerContext = {
   /** GitHub and Home's secret store, for the tokens Home issued to the harness. */
   readonly github?: GithubAccessPorts;
   /** Home's list and every Home root that serves it: what says whose access a record is. */
-  readonly list?: Pick<AccessRecords, "registeredDirs" | "homes" | "sees">;
+  readonly list?: Omit<AccessRecords, "hangarRoot">;
+  /**
+   * The names the harness's own files gave for access through a GitHub App before any
+   * revoker ran; `undefined` when they could not be read, so it may be any name.
+   */
+  readonly folderNames?: readonly string[] | undefined;
+  /**
+   * Say a line to the person who retires it, and only to them: another harness's id, a
+   * folder or a command goes here, and never into an effect, which the receipt keeps for
+   * everyone who may read the harness.
+   */
+  readonly tell?: (line: string) => void;
 };
 
 /** One thing a revoker will end, as a retire's plan lists it. */
 export type RetireItem = {
   readonly kind: string;
-  /** `manual`: a person does this by hand, where it was issued. */
-  readonly status: "planned" | "manual";
+  /**
+   * `manual`: a person does this by hand, where it was issued. `skipped`: it stands, and the
+   * retire does not end it.
+   */
+  readonly status: "planned" | "manual" | "skipped";
   readonly note?: string;
 };
 
 /**
  * What an area ends when a harness is retired: its grants, leases or connections. `plan`
- * reads and changes nothing; `revoke` ends them and answers one receipt effect each.
+ * reads and changes nothing; `revoke` ends them and answers one receipt effect each. What
+ * `revoke` tells the person, `plan` lists too.
  */
 export type RetireRevoker = {
   readonly name: string;

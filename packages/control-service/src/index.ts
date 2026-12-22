@@ -312,6 +312,7 @@ export {
   type RetireStepsOptions,
   lifecycleLedger,
   reconcileRetire,
+  retireItems,
   retireSteps,
 } from "./retire";
 export {
@@ -484,6 +485,7 @@ export { type AccessRecords, hasAccessOnRecord } from "./areas/access-on-record"
 export {
   type GithubAccessPorts,
   leftEffects,
+  openLines,
   syncEffects,
   unfinishedLines,
 } from "./areas/lease-effects";

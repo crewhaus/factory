@@ -188,6 +188,43 @@ describe("runRetirement — dry run", () => {
 });
 
 describe("runRetirement — real", () => {
+  test("a line for the person alone is printed, and is in no log", async () => {
+    const harnessDir = join(root, "told");
+    mkdirSync(join(harnessDir, ".crewhaus"), { recursive: true });
+    const { steps } = stubSteps();
+    const plan = buildRetirementPlan({
+      specName: "told",
+      harnessDir,
+      archiveDir: join(root, "archive-told"),
+      pins: {},
+      force: false,
+      pushKnowledge: false,
+      control: { daemonLive: false, stop: false, revokerItems: [] },
+    });
+    for (const ok of [true, false]) {
+      const revokeConnections = async (): Promise<StepOutcome> => ({
+        step: "revokeConnections",
+        ok,
+        detail: "1 record still stands",
+        told: ["To end it: run this."],
+      });
+      const run = runRetirement({
+        plan,
+        steps: { ...steps, revokeConnections },
+        dryRun: false,
+      });
+      if (ok) {
+        expect(formatRetirementResult(await run)).toContain("      To end it: run this.");
+      } else {
+        await expect(run).rejects.toThrow("1 record still stands. To end it: run this.");
+      }
+      const log = JSON.stringify(readRetirementLog(plan.archiveDir));
+      expect(log).toContain("1 record still stands");
+      expect(log).not.toContain("run this");
+      mkdirSync(join(harnessDir, ".crewhaus"), { recursive: true });
+    }
+  });
+
   test("runs steps in order, writes the log, archives + removes state", async () => {
     const stateDir = join(root, ".crewhaus");
     mkdirSync(stateDir, { recursive: true });

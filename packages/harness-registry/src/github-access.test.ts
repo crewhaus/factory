@@ -209,8 +209,22 @@ describe("a row with GitHub access on record", () => {
     expect(plain.upsert({ dir }).id).toBe(A);
     expect(plain.heldBy(dir)).toEndWith(unbindCommand("app", A, other));
     expect(w.open(other).heldBy(dir)).toEndWith(`first: ${ends}`);
-    expect(() => plain.remove(A)).toThrow(HarnessHeldError);
+    // Said for one who does not manage Home, the refusal has no folder and no command in it.
+    const refusal = (): HarnessHeldError => {
+      try {
+        plain.remove(A);
+      } catch (err) {
+        if (err instanceof HarnessHeldError) return err;
+      }
+      throw new Error("removed");
+    };
+    expect(refusal().message).toContain(other);
+    expect(refusal().forAnyone).toBe(
+      `Harness ${A} keeps its id and its place on Home's list: another Home that serves this list has GitHub access on record for it (app). Someone who manages that Home can end it.`,
+    );
     w.record("{", "other home");
+    expect(refusal().forAnyone).toEndWith("Someone who manages that Home can repair it.");
+    expect(refusal().forAnyone).not.toContain(w.root);
     expect(plain.heldBy(dir)).toContain(join(other, HOME_ACCESS_REL));
     rmSync(other, { recursive: true });
     expect(plain.upsert({ dir }).id).toBe(B);
@@ -225,6 +239,26 @@ describe("a row with GitHub access on record", () => {
     const doc = JSON.parse(readFileSync(reg.path, "utf8"));
     writeFileSync(reg.path, JSON.stringify({ ...doc, homeRoots: [7, "relative", null] }));
     expect(reg.homes()).toEqual([join(w.root, "registry", "hangar")]);
+  });
+
+  test("a list that cannot be read is left as it is, and said once with its path", () => {
+    const w = world();
+    const other = join(w.root, "other home");
+    const reg = w.open(other);
+    mkdirSync(dirname(reg.path), { recursive: true });
+    for (const text of ["{", '{"schemaVersion": 2, "harnesses": [', "[]", ""]) {
+      writeFileSync(reg.path, text);
+      w.warnings.length = 0;
+      reg.noteHome(other);
+      expect(readFileSync(reg.path, "utf8")).toBe(text);
+      expect(w.warnings.filter((line) => line.includes("left as it is"))).toEqual([
+        expect.stringContaining(reg.path),
+      ]);
+    }
+    // One that is not there is no damage: it is made.
+    rmSync(reg.path);
+    reg.noteHome(other);
+    expect(JSON.parse(readFileSync(reg.path, "utf8")).homeRoots).toEqual([other]);
   });
 
   test("a command for another Home is written for the shell it is pasted in", () => {

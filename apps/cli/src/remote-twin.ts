@@ -51,7 +51,7 @@ import { type CallAnswer, type HangarClient, createClient } from "@crewhaus/cont
 import {
   type RemoteSubmit,
   type SubmitRequest,
-  unfinishedLines,
+  openLines,
   wireClientControl,
 } from "@crewhaus/control-service";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
@@ -440,11 +440,13 @@ function receiptLines(
   const text = (field: string): string[] =>
     typeof body[field] === "string" && body[field] !== "" ? [`  ${body[field]}`] : [];
   const lines = typeof body["line"] === "string" ? [body["line"]] : [];
+  // What it did, in Home's words, when that is not all it was asked.
+  if (typeof body["did"] === "string" && body["did"] !== "") lines.push(body["did"]);
   const { id, state } = receipt;
   const outcome = receipt.outcome;
-  /** What the command left undone, where the lines before it do not say it already. */
+  /** What the command left undone or standing, where the lines before do not say it already. */
   const unfinished = (before: readonly string[]): string[] =>
-    unfinishedLines(Array.isArray(receipt.effects) ? receipt.effects : [])
+    openLines(Array.isArray(receipt.effects) ? receipt.effects : [], body["stands"])
       .filter((note, i, all) => all.indexOf(note) === i && !before.some((l) => l.includes(note)))
       .map((note) => `  ${note}`);
   if (state === "succeeded") {

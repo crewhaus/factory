@@ -555,7 +555,7 @@ describe("Home's record decides which tokens end, where and when", () => {
         at: new Date().toISOString(),
       }),
     );
-    expect(wrote).toEqual({ ok: true });
+    expect(wrote).toMatchObject({ ok: true });
   };
   for (const [what, state, conOf] of [
     ["the installation is suspended", "suspended", (home: TestHome) => home.installation.con],

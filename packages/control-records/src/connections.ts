@@ -192,7 +192,11 @@ const POSITIVE_ID = (value: unknown): boolean =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
 export type ConnectionWrite =
-  | { readonly ok: true }
+  | {
+      readonly ok: true;
+      /** Why Home still has a binding to a connection this removed, when it does. */
+      readonly bindingsLeft?: string;
+    }
   | {
       readonly ok: false;
       readonly code: "invalid" | "conflict" | "unavailable";
@@ -363,7 +367,10 @@ export async function appendConnection(
   line: ConnectionLine,
 ): Promise<ConnectionWrite> {
   const done = await changeConnections(hangarRoot, (held) => held.append(line));
-  return done.ok ? done.value : done;
+  if (!done.ok) return done;
+  return done.value.ok && done.bindingsLeft !== undefined
+    ? { ok: true, bindingsLeft: done.bindingsLeft }
+    : done.value;
 }
 
 /** Home's connections while their log is held: what a change is decided from, and made with. */
@@ -430,7 +437,8 @@ function holding(hangarRoot: string, ledger: ReturnType<typeof connectionsLedger
   /** Every name this change leaves, but a removed connection's. */
   const names = (): Record<string, ConnectionSubject> =>
     Object.fromEntries([...subjects].filter(([con]) => states.get(con)?.state !== "removed"));
-  return { ok: true as const, held, took, read, names };
+  const stateOf = (con: string): string | undefined => states.get(con)?.state;
+  return { ok: true as const, held, took, read, names, stateOf };
 }
 
 /**
@@ -461,13 +469,23 @@ export function connectionsWouldChange(
  * then the names without the ones that went. A name that could not be taken out then goes
  * with the next write of the file.
  *
+ * Home's bindings to a connection that is removed go in the same step, whoever removed it:
+ * they give no access any more, and every reader of Home's record takes a binding for access.
+ * When they cannot be dropped the removal stands, and `bindingsLeft` says why. One that is
+ * only `unreachable` keeps its bindings.
+ *
  * First consumers: {@link appendConnection}, and `@crewhaus/github-app`'s sync and disconnect.
  */
 export async function changeConnections<T>(
   hangarRoot: string,
   change: (held: HeldConnections) => T,
 ): Promise<
-  | { readonly ok: true; readonly value: T }
+  | {
+      readonly ok: true;
+      readonly value: T;
+      /** Why Home still has a binding to a connection that is removed, when it does. */
+      readonly bindingsLeft?: string;
+    }
   | { readonly ok: false; readonly code: "unavailable"; readonly reason: string }
 > {
   const ledger = connectionsLedger(hangarRoot);
@@ -493,7 +511,18 @@ export async function changeConnections<T>(
         if (!written.ok) return unavailable(written.reason);
       }
       if (took.dropped && !took.named) storeSubjects(hangarRoot, rev, names());
-      return { done: { ok: true as const, value } };
+      const bindingsLeft = dropRemovedBindings(
+        hangarRoot,
+        (con) => open.stateOf(con) === "removed",
+        took.lines.some((line) => line.state === "removed"),
+      );
+      return {
+        done: {
+          ok: true as const,
+          value,
+          ...(bindingsLeft !== undefined ? { bindingsLeft } : {}),
+        },
+      };
     });
     return "done" in answer ? answer.done : unavailable(answer.reason).done;
   } catch (err) {
@@ -1043,6 +1072,33 @@ function storeHomeBindings(
     { v: 1, rev, bindings },
     HOME_BINDINGS_MAX_BYTES,
   );
+}
+
+/**
+ * Take Home's bindings to a removed connection out of its record; the caller holds the log's
+ * lock. Answers why some are left, or `undefined` when none is; a record that cannot be read
+ * is that reason only when `removes`, for a change that removed a connection itself.
+ */
+function dropRemovedBindings(
+  hangarRoot: string,
+  removed: (con: string) => boolean,
+  removes: boolean,
+): string | undefined {
+  const read = readHomeInstallationBindings(hangarRoot);
+  if (read.state === "absent") return undefined;
+  if (read.state === "unreadable") {
+    return removes ? `${read.reason}; repair or remove it by hand` : undefined;
+  }
+  const kept: Record<string, Record<string, HomeInstallationBinding>> = {};
+  let dropped = false;
+  for (const [harness, named] of Object.entries(read.bindings)) {
+    const own = Object.entries(named).filter(([, b]) => !removed(b.connection));
+    if (own.length < Object.keys(named).length) dropped = true;
+    if (own.length > 0) kept[harness] = Object.fromEntries(own);
+  }
+  if (!dropped) return undefined;
+  const wrote = storeHomeBindings(hangarRoot, read.rev + 1, kept);
+  return wrote.ok ? undefined : wrote.reason;
 }
 
 /** Whether Home's record of a binding is still `expected`; `null` expects there is none. */

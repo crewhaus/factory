@@ -49,19 +49,17 @@ import {
   syncApp,
   wayBackOf,
 } from "@crewhaus/github-app";
-import { readHarnessIdentityFile } from "@crewhaus/harness-registry";
 import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import type { AreaRuntime, Reconciler, RetireRevoker } from "../executor";
 import { outcomeOf } from "../refusal";
 import {
   type AccessRecords,
-  accessOnRecord,
+  type StandsSaid,
+  accessAround,
   appBindings,
   listsFolder,
   refusedOffList,
-  relocateVerb,
-  repairWords,
-  standsLines,
+  standsSaid,
 } from "./access-on-record";
 import type { ProjectCommandRefusal, ProjectPlan } from "./creation";
 import { ledgerNames } from "./delegation";
@@ -616,36 +614,54 @@ export function retireRefusal(
   home: AccessRecords,
   harnessDir: string,
 ): ProjectCommandRefusal | undefined {
-  if (listsFolder(home, harnessDir)) return undefined;
-  const access = accessOnRecord(home);
-  const refusal = refusedOffList(harnessDir, access);
-  const gone = access.state === "read" ? access.names.find((r) => r.at === "gone") : undefined;
-  return refusal === undefined || gone === undefined
-    ? refusal
-    : { ...refusal, verb: relocateVerb(gone.harness, shellWord(harnessDir)) };
+  return listsFolder(home, harnessDir) ? undefined : refusedOffList(home, harnessDir);
 }
 
 /**
- * GitHub access a retire of the harness Home lists here leaves standing, and that may be this
- * folder's all the same: what another Home that serves the list has on record for it, what is
- * on record under the id its folder names, and for a harness whose folder is gone or that no
- * list places. Each is another record's to end, by its own command.
+ * What a retire of the harness Home lists here says of GitHub access it does not end: what
+ * may be this folder's all the same, by the names of its records, and whether Home had any on
+ * record for the harness. Asked before anything is ended, so a dry run says the same.
+ *
+ * What the folder's own files name decides one thing: under which names another harness's
+ * access is mentioned when Home had none on record for this one.
  */
 function leftByRetire(
   list: Omit<AccessRecords, "hangarRoot">,
   hangarRoot: string,
-  harnessId: string,
+  harness: string,
+  dir: string,
+  names: readonly string[] | undefined,
+): StandsSaid {
+  const home = { ...list, hangarRoot };
+  const around = accessAround(home, { harness, dir });
+  const { own, mine, others, unread } = around;
+  const none = own.length === 0 && unread.length === 0;
+  const said = standsSaid(home, {
+    ...around,
+    others: none ? others.filter((r) => names === undefined || names.includes(r.name)) : [],
+  });
+  const asked = mine.length + others.length > 0 || names === undefined || names.length > 0;
+  const nothing = none && asked ? ["Home had no GitHub access on record for this harness."] : [];
+  return { kept: [...nothing, ...said.kept], named: [...nothing, ...said.named] };
+}
+
+/** What a folder Home lists no harness at still holds of access through a GitHub App. */
+function heldOffList(
   harnessDir: string,
-): readonly string[] {
-  const access = accessOnRecord({ ...list, hangarRoot });
-  if (access.state === "unreadable") return [repairWords(access.reason)];
-  const named = readHarnessIdentityFile(harnessDir)?.id;
-  return standsLines(
-    list,
-    access.names.filter((r) =>
-      r.harness === harnessId ? r.root !== undefined : r.at !== "folder" || r.harness === named,
-    ),
-  );
+): readonly { readonly name: string; readonly note: string; readonly tell?: string }[] {
+  const bound = appBindings(harnessDir);
+  const folder = shellWord(harnessDir);
+  return [...new Set([...bound, ...leasedBindings(harnessDir)])].sort().map((name) => ({
+    name,
+    ...(bound.includes(name)
+      ? {
+          note: `Home lists no harness at this folder, so retiring it does not end the access it has as ${name}.`,
+          tell: `To take ${name} out of the folder, then retire again: crewhaus repo unbind ${name} --harness ${folder}`,
+        }
+      : {
+          note: `Home lists no harness at this folder, so retiring it does not end the token of its access file for ${name}: it runs out within an hour. The file goes. Retire again to go on.`,
+        }),
+  }));
 }
 
 /**
@@ -654,27 +670,46 @@ function leftByRetire(
  * tokens those are is Home's record, whatever the harness's own files say. The connections
  * stay Home's.
  *
+ * What it leaves standing and may be this folder's all the same (another Home's record for
+ * the harness, an id no list places, a row whose folder is gone, has no harness in it or
+ * leads here) is told to the person with the command that ends it; the receipt counts it.
  * With no id, Home lists no harness at the folder, and nothing on record is known to be its
  * own: while the folder holds a binding through a GitHub App or an access file, the answer is
- * that its access was not ended. What a retire leaves standing on another record is named.
+ * that its access was not ended.
  */
 export const GITHUB_LEASES_REVOKER: RetireRevoker = {
   name: "github-leases",
   connections: true,
-  async plan({ harnessDir, harnessId, hangarRoot }) {
-    const issued = hangarRoot !== undefined ? readIssued(hangarRoot) : undefined;
-    const named = new Set([
-      ...leasedBindings(harnessDir),
-      ...(issued?.state === "read" && harnessId !== undefined
-        ? issued.tokens.filter((t) => t.harness === harnessId).map((t) => t.binding)
-        : []),
-    ]);
-    return [...named]
-      .sort()
-      .map((name) => ({ kind: "github-lease", status: "planned" as const, note: name }));
+  async plan({ harnessDir, harnessId, hangarRoot, list, folderNames }) {
+    const stays = (note: string) => ({ kind: "github-access", status: "skipped" as const, note });
+    if (harnessId === undefined) {
+      return heldOffList(harnessDir).flatMap(({ note, tell }) =>
+        [note, ...(tell !== undefined ? [tell] : [])].map(stays),
+      );
+    }
+    const home =
+      hangarRoot !== undefined
+        ? { ...(list ?? { registeredDirs: () => [] }), hangarRoot }
+        : undefined;
+    const own = home !== undefined ? accessAround(home, { harness: harnessId }).own : [];
+    const names = new Set([...leasedBindings(harnessDir), ...own.map((r) => r.name)]);
+    const left =
+      list !== undefined && hangarRoot !== undefined
+        ? leftByRetire(list, hangarRoot, harnessId, harnessDir, folderNames).named
+        : [];
+    return [
+      ...[...names]
+        .sort()
+        .map((name) => ({ kind: "github-lease", status: "planned" as const, note: name })),
+      ...left.map(stays),
+    ];
   },
-  async revoke({ harnessDir, harnessId, hangarRoot, github, list }) {
+  async revoke({ harnessDir, harnessId, hangarRoot, github, list, folderNames, tell }) {
     const out: ReceiptEffect[] = [];
+    const said =
+      harnessId !== undefined && list !== undefined && hangarRoot !== undefined
+        ? leftByRetire(list, hangarRoot, harnessId, harnessDir, folderNames)
+        : undefined;
     if (hangarRoot !== undefined && harnessId !== undefined) {
       // Home's own record of the harness's installation bindings goes first: nothing is
       // minted for a retired harness from here on.
@@ -700,29 +735,23 @@ export const GITHUB_LEASES_REVOKER: RetireRevoker = {
       );
       out.push(...leaseEffects(over, RETIRE_LEASE));
     }
-    // A file Home has no token on record for opens nothing Home issued; it goes too.
-    const leased = leasedBindings(harnessDir);
     if (harnessId === undefined) {
-      const bound = appBindings(harnessDir);
-      const folder = shellWord(harnessDir);
-      for (const name of new Set([...bound, ...leased])) {
+      for (const held of heldOffList(harnessDir)) {
         out.push({
           kind: "retire.github-bindings",
           status: "failed",
-          observed: name,
-          note: bound.includes(name)
-            ? `Home lists no harness at this folder, so the access it has as ${name} was not ended. Take it out of the folder, then retire again: crewhaus repo unbind ${name} --harness ${folder}`
-            : `Home lists no harness at this folder, so the token of its access file for ${name} was not ended: it runs out within an hour. The file is deleted. Retire again to go on.`,
+          observed: held.name,
+          note: held.note,
         });
+        if (held.tell !== undefined) tell?.(held.tell);
       }
-    } else if (list !== undefined && hangarRoot !== undefined) {
-      out.push(
-        ...leftByRetire(list, hangarRoot, harnessId, harnessDir).map(
-          (note): ReceiptEffect => ({ kind: "retire.github-access", status: "skipped", note }),
-        ),
-      );
     }
-    for (const name of leased) {
+    for (const note of said?.kept ?? []) {
+      out.push({ kind: "retire.github-access", status: "skipped", note });
+    }
+    for (const line of said?.named ?? []) if (!said?.kept.includes(line)) tell?.(line);
+    // A file Home has no token on record for opens nothing Home issued; it goes too.
+    for (const name of leasedBindings(harnessDir)) {
       if (deleteLease(harnessDir, name)) continue;
       out.push({
         kind: RETIRE_LEASE,
