@@ -18,6 +18,9 @@
  *   `Accepted` or `Not done` with the receipt's id, or the body of a read.
  * - `--dir` names a folder on this computer and is refused. A Home that cannot be reached
  *   is named, with the same command to run on Home's computer.
+ * - A command line no twin takes is answered with the usage of the ones that run there. One
+ *   that runs on Home's computer only ({@link LOCAL_FORMS}) is answered with that command
+ *   and the `crewhaus api` call that does the same.
  *
  * With only `CREWHAUS_SERVER` set, a verb runs remotely when its noun and verb are a
  * twin's; any other sub-verb (starting Home, opening it, a verb with no twin) runs here,
@@ -43,6 +46,7 @@ import {
   OPERATIONS,
   type OperationRow,
   formatRef,
+  isId,
   mintUlid,
   parseTwin,
 } from "@crewhaus/control-contract";
@@ -55,6 +59,7 @@ import {
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { closestOperations } from "./api-cmd";
+import { type FamilyArgs, parseFamilyArgs } from "./family-args";
 import { exitLines } from "./printable";
 import {
   SERVER_ENV,
@@ -63,6 +68,7 @@ import {
   remoteOriginOf,
   writeMarkerRefusal,
 } from "./remote-homes";
+import { shellQuote } from "./schedule-generate";
 
 export type RemoteTwinDeps = {
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -204,8 +210,124 @@ const SHORT_TWINS: Readonly<Record<string, CliTwin>> = {
 
 /** What a usage line does that its words do not say. */
 const TWIN_NOTES: Readonly<Record<string, string>> = {
-  "creation.cleanup": "--yes removes what the setup made; the list of it has no remote form.",
+  "creation.cleanup":
+    "--yes removes what the setup made; the list of it, and removing one part, have no remote form.",
 };
+
+type LocalForm = {
+  /** The operations that do the same, called with `crewhaus api`. */
+  readonly ops: readonly string[];
+  /** Whether a command line is this form, and so one Home's computer runs. */
+  readonly is: (args: FamilyArgs) => boolean;
+};
+
+const ofSession = (args: FamilyArgs, words = 1): boolean =>
+  args.positional.length === words && isId("crs", args.positional[0] ?? "");
+
+/** The forms of `crewhaus create` that no twin carries, by verb. */
+const LOCAL_FORMS: Readonly<Record<string, LocalForm>> = {
+  start: {
+    ops: ["creation.start"],
+    is: ({ positional, values }) =>
+      positional.length === 0 && values.has("template") && !values.has("outcome"),
+  },
+  add: {
+    ops: ["creation.sources.add", "creation.uploads.add"],
+    is: (args) => ofSession(args, 2),
+  },
+  agree: {
+    ops: ["creation.agreement.edit"],
+    is: (args) =>
+      ofSession(args) && (args.values.has("check") || args.booleans.has("checks-on-this-computer")),
+  },
+  cleanup: {
+    ops: ["creation.cleanup"],
+    is: (args) => ofSession(args) && (!args.booleans.has("yes") || args.values.has("only")),
+  },
+  // Which model Home asks is set on its own computer only.
+  model: { ops: [], is: () => true },
+};
+
+/** Whether the local verb takes this command line, by the flags the verb itself declares. */
+async function isLocalForm(form: LocalForm, words: readonly string[]): Promise<boolean> {
+  const { CLI_FAMILY } = await import("./create-cmd");
+  const verb = words[1] as keyof typeof CLI_FAMILY.sub;
+  try {
+    return form.is(parseFamilyArgs(`create ${verb}`, words.slice(2), CLI_FAMILY.sub[verb].flags));
+  } catch {
+    return false;
+  }
+}
+
+/** What to say of a command line that no twin takes. */
+async function noTwin(
+  words: readonly string[],
+  local: string,
+  origin: string,
+): Promise<{ readonly lines: readonly string[]; readonly code: ErrorCode }> {
+  const [noun, verb] = words;
+  const form =
+    noun === "create" && Object.hasOwn(LOCAL_FORMS, verb ?? "")
+      ? LOCAL_FORMS[verb as string]
+      : undefined;
+  const api = (ops: readonly string[]) =>
+    ops.map((op) => `  try: crewhaus api ${op} --server ${origin}`);
+  const here = [`  On Home's computer: ${local}`];
+  const near = OPERATIONS.filter(
+    (row) =>
+      row.cliTwin !== null &&
+      !Object.hasOwn(SHARED_TWINS, row.id) &&
+      row.cliTwin.argv[0] === noun &&
+      row.cliTwin.argv[1] === verb,
+  );
+  const elsewhere =
+    form !== undefined && (await isLocalForm(form, words)) ? [...api(form.ops), ...here] : [];
+  if (near.length === 0) {
+    // `create` has the forms above and its twins, and no other verb.
+    const lines =
+      form !== undefined
+        ? elsewhere.length > 0
+          ? elsewhere
+          : api(form.ops)
+        : [
+            ...api(closestOperations(`${noun ?? ""}.${verb ?? ""}`)),
+            ...(noun === "create" ? [] : here),
+          ];
+    return { lines: [`${local} has no remote form.`, ...lines], code: "unsupported" };
+  }
+  // Only a row that runs there has a usage to give.
+  const runs = near.filter((row) => !Object.hasOwn(REMOTE_UNSUPPORTED, row.id));
+  if (runs.length === 0) {
+    const why = [...new Set(near.map((row) => REMOTE_UNSUPPORTED[row.id]))].join("; ");
+    const ways = elsewhere.length > 0 ? elsewhere : api(near.map((row) => row.id));
+    return { lines: [`${local} has no remote form: ${why}.`, ...ways], code: "unsupported" };
+  }
+  return {
+    lines: [
+      `${local}: not a command this Home runs. Usage:`,
+      ...[...new Set(runs.map((row) => twinUsage(row.cliTwin as CliTwin)))].map(
+        (usage) => `  ${usage} --server <url>`,
+      ),
+      ...runs.flatMap((row) => TWIN_NOTES[row.id] ?? []).map((note) => `  ${note}`),
+      ...elsewhere,
+    ],
+    code: "invalid",
+  };
+}
+
+/** What `--dir` is answered with: a folder here is no folder there. */
+function dirRefusal([noun, verb]: readonly string[], origin: string): readonly string[] {
+  if (noun !== "create") {
+    return ["--dir names a folder on this computer; with --server name the harness by id"];
+  }
+  return [
+    "--dir names a folder on this computer.",
+    ...(verb === "generate"
+      ? ["  Leave it out and Home picks the folder, or name one there:"]
+      : []),
+    `  try: crewhaus api creation.generate --server ${origin}`,
+  ];
+}
 
 /** What this command line fills in a row's twin, or in its shorter form; `null` for neither. */
 function paramsOf(row: OperationRow, argv: readonly string[]): ReturnType<typeof parseTwin> {
@@ -501,17 +623,13 @@ export async function runRemoteTwin(
   const flags = takeFlags(argv);
   if ("problem" in flags) return done([flags.problem], EXIT_FOR_ERROR.invalid);
   json = flags.json;
-  const local = `crewhaus ${flags.rest.join(" ")}`;
-  if (flags.dir) {
-    return done(
-      ["--dir names a folder on this computer; with --server name the harness by id"],
-      EXIT_FOR_ERROR.invalid,
-    );
-  }
+  // As it can be typed again: a word with a space in it is one word still.
+  const local = ["crewhaus", ...flags.rest].map(shellQuote).join(" ");
   const home = remoteOriginOf({ server: flags.server, allowHttp: flags.allowHttp, env });
   if ("line" in home) return done([home.line], home.exitCode);
   if (home.note !== undefined) said.note = home.note;
   const { origin } = home;
+  if (flags.dir) return done(dirRefusal(flags.rest, origin), EXIT_FOR_ERROR.invalid);
   if (flags.idempotencyKey !== undefined && !IDEMPOTENCY_VALUE_RE.test(flags.idempotencyKey)) {
     return done(
       ["--idempotency-key takes 1 to 128 letters, digits, dots, colons, dashes or underscores"],
@@ -522,34 +640,8 @@ export async function runRemoteTwin(
   const words = answerAsOne(flags.rest);
   const rows = matchingRows(words);
   if (rows.length !== 1) {
-    const [noun, verb] = flags.rest;
-    const near = OPERATIONS.filter(
-      (row) => row.cliTwin !== null && row.cliTwin.argv[0] === noun && row.cliTwin.argv[1] === verb,
-    );
-    if (rows.length === 0 && near.length > 0) {
-      return done(
-        [
-          `${local}: not a command this Home runs. Usage:`,
-          ...[...new Set(near.map((row) => twinUsage(row.cliTwin as CliTwin)))].map(
-            (usage) => `  ${usage} --server <url>`,
-          ),
-          ...near.flatMap((row) => TWIN_NOTES[row.id] ?? []).map((note) => `  ${note}`),
-          ...near.map((row) => `  try: crewhaus api ${row.id} --server ${origin}`),
-          `  On Home's computer: ${local}`,
-        ],
-        EXIT_FOR_ERROR.invalid,
-      );
-    }
-    return done(
-      [
-        `${local} has no remote form.`,
-        ...closestOperations(`${noun ?? ""}.${verb ?? ""}`).map(
-          (op) => `  try: crewhaus api ${op} --server ${origin}`,
-        ),
-        `  On Home's computer: ${local}`,
-      ],
-      EXIT_FOR_ERROR.unsupported,
-    );
+    const { lines, code } = await noTwin(flags.rest, local, origin);
+    return done(lines, EXIT_FOR_ERROR[code]);
   }
   const row = rows[0] as OperationRow;
   const parsed = paramsOf(row, words);

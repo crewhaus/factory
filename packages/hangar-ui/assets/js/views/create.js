@@ -54,6 +54,10 @@ export const CREATE_COPY = Object.freeze({
   adding: "Adding your files.",
   added: "Added.",
   leftOut: "Left out.",
+  useMine: "Use my answer instead",
+  isMine: "Your answer is set now.",
+  cannotShow: "This setup can't be shown now",
+  canCancel: "You can try again, start a new one, or cancel this one. Nothing it made is removed.",
   picked:
     "Files are added as soon as you pick them. PDF, Word (.docx), calendar (.ics), text, Markdown, CSV, JSON, YAML or logs.",
   choose: "Pick one of the choices.",
@@ -584,8 +588,7 @@ function technical(children) {
 
 /**
  * The error line of one control: shown, tied to it and said at once, with focus on the
- * control, or where it is when `take` is false. `null` clears it and says nothing, and so
- * does a message that was said before, when `say` is false.
+ * control, or where it is when `take` is false. `null` clears it and says nothing.
  */
 function errorLine(id, owner, hints, focusOn) {
   const error = el("p", { class: "field-issue", id: `${id}-error`, hidden: true });
@@ -596,15 +599,14 @@ function errorLine(id, owner, hints, focusOn) {
   describe(hints);
   return {
     error,
-    said: () => (error.hidden ? null : error.textContent),
-    fail: (message, take = true, say = true) => {
+    fail: (message, take = true) => {
       error.textContent = message ?? "";
       error.hidden = message === null;
       describe(message === null ? hints : [`${id}-error`, ...hints]);
       if (message === null) return;
       const target = focusOn();
       if (take && document.activeElement !== target) target?.focus();
-      if (say) announce(message, { assertive: true });
+      announce(message, { assertive: true });
     },
   };
 }
@@ -623,11 +625,10 @@ function field(id, label, input, hint) {
       line.error,
     ]),
     input,
-    said: line.said,
-    fail: (message, take, say) => {
+    fail: (message, take) => {
       if (message === null) input.removeAttribute("aria-invalid");
       else input.setAttribute("aria-invalid", "true");
-      line.fail(message, take, say);
+      line.fail(message, take);
     },
   };
 }
@@ -910,13 +911,35 @@ export async function renderCreate(root, ctx) {
 
   /** Read the session again and draw a page of it: the one named, or the first not done. */
   const show = async (page, moved = true) => {
-    const session = await read();
-    if (session === null) {
-      if (state.page === null) await start(false);
-      return;
+    let failed = null;
+    const session = await read((error) => {
+      failed = error;
+      tell(error);
+    });
+    if (session !== null) {
+      turnTo(session, page ?? firstOpenPage(session, state.jobs), moved);
+    } else if (state.page === null && failed !== null) {
+      // One that is not there has nothing to leave: the start is what is left.
+      if (failed.code === "not_found") await start(false);
+      else cannotShow();
     }
-    turnTo(session, page ?? firstOpenPage(session, state.jobs), moved);
   };
+
+  /** A setup that is there and cannot be read: what Home said of it stays, over the ways on. */
+  const cannotShow = () =>
+    draw(
+      "unread",
+      CREATE_COPY.cannotShow,
+      [
+        el("p", { text: CREATE_COPY.canCancel }),
+        el("div", { class: "modal-actions" }, [
+          button("create-look-again", "Try again", () => show(), PRIMARY),
+        ]),
+        anotherOne(),
+        footer([twin(`crewhaus create cancel ${state.crs}`)]),
+      ],
+      false,
+    );
 
   const turnTo = (session, page, moved) => {
     const to = session.state === "open" ? page : "summary";
@@ -1324,18 +1347,25 @@ export async function renderCreate(root, ctx) {
     first.addEventListener("click", () => {
       const asks = el("p", { id: "create-cancel-ask", text: CREATE_COPY.cancelAsk });
       const stop = async () => {
-        // What was at work may have made the harness: then there is nothing left to cancel.
+        // What was at work may have made the harness: then there is nothing left to cancel,
+        // and the page may show it already.
+        const before = state.session?.state;
         const now = await read(() => {});
         if (gone()) return;
         if (now !== null && now.state !== "open") {
-          summary(now, true);
+          if (now.state !== before) summary(now, true);
           return;
         }
         const opts = { params: params(), body: {} };
         const done = await act("creation.cancel", opts, { says: CREATE_COPY.stopping });
         stopping = false;
-        if (done !== null) return show("summary");
-        asks.textContent = CREATE_COPY.cancelAsk;
+        if (done === null) {
+          asks.textContent = CREATE_COPY.cancelAsk;
+          return;
+        }
+        // It is cancelled, also when what it holds cannot be read.
+        const ended = await read(() => {});
+        if (!gone()) summary(ended ?? { ...state.session, state: "cancelled" }, true);
       };
       const cancel = el("button", {
         class: "btn btn-danger",
@@ -1459,32 +1489,46 @@ export async function renderCreate(root, ctx) {
       keep(key, input.input);
     }
     const asked = input ?? group;
-    const send = async (answer) => {
+    const send = async (answer, then) => {
       asked.fail(null);
       const opts = { params: params({ q: q.id }), body: answer };
       if ((await act("creation.answer", opts, typedIn(asked))) === null) return;
       saved(key);
-      await goOn();
+      await then();
     };
     const goOn = async () => {
       const next = await read();
       if (next === null) return;
-      if (back && open + 1 < all.length) question(next, open + 1, true, true);
+      if (next.state !== "open") summary(next, true);
+      else if (back && open + 1 < all.length) question(next, open + 1, true, true);
       else questions(next, true);
+    };
+    /** Send what the field or the circles show, as the person's own answer. */
+    const give = (then) => {
+      asked.fail(null);
+      if (group === null) {
+        const text = input.input.value.trim();
+        // Nothing typed over "I don't know yet" is that answer still.
+        if (text === "" && q.answer === "unknown") return send({ unknown: true }, then);
+        const tooLong = answerTooLong(q.id, text);
+        return tooLong === null ? send({ text }, then) : input.fail(tooLong);
+      }
+      const picked = group.value();
+      if (picked === null) return group.fail(CREATE_COPY.choose);
+      return send(picked === "unknown" ? { unknown: true } : { choice: picked }, then);
     };
     const save = () => {
       asked.fail(null);
       // An answer that is saved already is sent only when it is given again: going on past it
       // changes nothing, and leaves what was agreed since as it is.
-      if (q.answer !== undefined && !drafts.has(key)) return goOn();
-      if (group === null) {
-        const text = input.input.value.trim();
-        const tooLong = answerTooLong(q.id, text);
-        return tooLong === null ? send({ text }) : input.fail(tooLong);
-      }
-      const picked = group.value();
-      if (picked === null) return group.fail(CREATE_COPY.choose);
-      return send(picked === "unknown" ? { unknown: true } : { choice: picked });
+      return q.answer !== undefined && !drafts.has(key) ? goOn() : give(goOn);
+    };
+    /** The same question again, whose answer is the one that is set now. */
+    const stay = async () => {
+      const next = await read();
+      if (next === null) return;
+      if (next.state !== "open") summary(next, true);
+      else question(next, open, CREATE_COPY.isMine, back);
     };
     const saveButton = button("create-save", "Save and go on", save, PRIMARY);
     if (input !== null && !long) enter(input, saveButton);
@@ -1506,7 +1550,15 @@ export async function renderCreate(root, ctx) {
         asked.node,
         typeof q.agreed !== "string"
           ? null
-          : el("p", { text: `Now set on the agreement page: ${sentence(q.agreed)}` }),
+          : el("div", {}, [
+              el("p", {
+                id: "create-agreed",
+                text: `Now set on the agreement page: ${sentence(q.agreed)}`,
+              }),
+              button("create-use-mine", CREATE_COPY.useMine, () => give(stay), {
+                "aria-describedby": "create-agreed",
+              }),
+            ]),
         offered.length === 0
           ? null
           : el("div", {}, [
@@ -1518,7 +1570,7 @@ export async function renderCreate(root, ctx) {
             open === 0 ? show("context") : question(session, open - 1, true, true),
           ),
           input !== null
-            ? button("create-unknown", CREATE_COPY.unknown, () => send({ unknown: true }))
+            ? button("create-unknown", CREATE_COPY.unknown, () => send({ unknown: true }, goOn))
             : null,
           saveButton,
         ]),
@@ -1700,7 +1752,8 @@ export async function renderCreate(root, ctx) {
 
   /**
    * What the session made, listed first, then removed when told to. When all of it has to
-   * stay and the harness is not made yet, it can be left there for another folder.
+   * stay and `started` says the harness is not made yet, it can be left there for another
+   * folder.
    */
   const undo = (slot, started) => async () => {
     const look = { params: params(), body: { dryRun: true } };
@@ -1709,7 +1762,7 @@ export async function renderCreate(root, ctx) {
     if (plan === null) return;
     const made = list(plan.removed);
     if (made.length === 0) {
-      const stays = started && list(plan.kept).length > 0;
+      const stays = started() && list(plan.kept).length > 0;
       const words = stays ? CREATE_COPY.staying : CREATE_COPY.nothingLeft;
       const line = el(stays ? "h3" : "p", { tabindex: "-1", text: words });
       slot.appendChild(line);
@@ -1780,16 +1833,30 @@ export async function renderCreate(root, ctx) {
   /**
    * The last page, by what became of the setup. `cleanup` is there right after one: what went
    * and what stayed. A removed harness says so in its heading, on a later visit too; any other
-   * page says at its top what was removed, with focus there. `refusal` is what was said of the
-   * folder before the page was drawn again: it stays at its field, and is not said twice.
+   * page says at its top what was removed, with focus there.
    */
-  const summary = (session, moved, cleanup = null, refusal = null) => {
+  const summary = (session, moved, cleanup = null) => {
     if (session.state === "open" && session.agreement === null) return noAgreement(session, moved);
     const model = summaryModel(session);
     const slot = el("div");
-    const offered = model.state === "ready" ? model.started : model.removable;
-    const undoLabel = model.removable ? CREATE_COPY.undo : CREATE_COPY.elsewhere;
-    const undoIt = offered ? button("create-undo", undoLabel, undo(slot, model.started)) : null;
+    let { started } = model;
+    const undoIt = el("div");
+    /** The button for what it made, when there is something: put there, or named as it is now. */
+    const offer = (now) => {
+      started = now.started;
+      if (!(now.state === "ready" ? now.started : now.removable)) return;
+      const label = now.removable ? CREATE_COPY.undo : CREATE_COPY.elsewhere;
+      if (undoIt.firstChild === null) {
+        undoIt.appendChild(
+          button(
+            "create-undo",
+            label,
+            undo(slot, () => started),
+          ),
+        );
+      } else if (undoIt.firstChild.textContent !== label) undoIt.firstChild.textContent = label;
+    };
+    offer(model);
     const stayed = cleanup?.kept ?? model.kept;
     const told =
       cleanup === null || model.state === "removed"
@@ -1864,10 +1931,10 @@ export async function renderCreate(root, ctx) {
       const done = await act("creation.generate", opts, { says, ...named("dir", folder) });
       if (done === null) {
         if (gone() || !createButton.isConnected) return;
-        // It may have started before it was refused, and then this page has a way out of it.
         const now = await read(() => {});
         if (now === null || !createButton.isConnected) return;
-        summary(now, now.state !== "open", null, folder.said());
+        if (now.state !== "open" || now.agreement === null) summary(now, now.state !== "open");
+        else stoppedNow(now);
         return;
       }
       saved("dir");
@@ -1876,9 +1943,26 @@ export async function renderCreate(root, ctx) {
     const createButton = button("create-it", "Create it", create, PRIMARY);
     enter(folder, createButton);
     const agreed = agreementModel(session.agreement);
+    const cards = el("div", {}, stoppedCards(session));
+    /**
+     * It may have started before it was refused: this page then says what stopped, and has the
+     * way out of its folder. Nothing else on it changes: not what is open, typed or in focus.
+     */
+    const stoppedNow = (now) => {
+      const next = stoppedCards(now);
+      const words = (nodes) => nodes.map((node) => node.textContent).join("\n");
+      if (words(next) !== words([...cards.children])) {
+        const on = document.activeElement;
+        const held = cards.contains(on) ? on.id : null;
+        clear(cards);
+        for (const card of next) cards.appendChild(card);
+        if (held !== null) (document.getElementById(held) ?? createButton).focus();
+      }
+      offer(summaryModel(now));
+    };
     last("summary", PAGES[3].title, [
       ...left,
-      ...stoppedCards(session),
+      cards,
       understood(session),
       el(
         "ul",
@@ -1903,7 +1987,6 @@ export async function renderCreate(root, ctx) {
       slot,
       footer([twin(`crewhaus create generate ${state.crs}`)]),
     ]);
-    if (refusal !== null) folder.fail(refusal, false, false);
   };
 
   if (state.crs === null) await start(false);

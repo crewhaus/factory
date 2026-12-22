@@ -58,6 +58,16 @@ export function isThere(path: string): boolean {
   }
 }
 
+/** {@link isThere}, where a place that cannot be looked at may hold something. */
+export function mayBeThere(path: string): boolean {
+  try {
+    return isThere(path);
+  } catch (err) {
+    if (!isFileError(err)) throw err;
+    return true;
+  }
+}
+
 /** Whether the file system refused: a place that cannot be looked at, read or written. */
 export function isFileError(err: unknown): err is NodeJS.ErrnoException {
   const code = (err as { readonly code?: unknown } | null)?.code;
@@ -151,6 +161,8 @@ export const KEPT = {
   others: "it holds files this setup did not make",
   history: "it holds this harness's history",
   ours: "a file this setup wrote is still in it",
+  unsure: "this setup stopped while it was making it, so it may be yours",
+  partWritten: "this setup stopped while it was writing it",
 } as const;
 
 const CREWHAUS_DIR = ".crewhaus";
@@ -345,13 +357,45 @@ async function removeSetupRecords(dir: string, crs: string): Promise<string | un
 export function ownFolders(rows: readonly ResourceRow[]): string[] {
   const there = rows.filter((r) => r.state !== "removed");
   const made = new Set(
-    there.filter((r) => r.kind === "harness-dir" && r.own !== true).map((r) => r.path),
+    there
+      .filter((r) => r.kind === "harness-dir" && r.own !== true && !notKnownMade(r))
+      .map((r) => r.path),
   );
   const dirs = there
     .filter((r) => r.own === true || r.kind === "spec-file")
     .map(folderNamed)
     .filter((dir) => dir !== undefined && !made.has(dir));
   return [...new Set(dirs)] as string[];
+}
+
+/** The name a file has while it is written, before it takes its own: `.crewhaus.yaml.<hex>.tmp`. */
+const PART_WRITTEN_RE = /^\.(.+)\.[0-9a-f]{8,64}\.tmp$/;
+
+/**
+ * What a stop in the middle of a write left beside the session's files: not the file, and not
+ * anything a person made. Each is named with the kind of file it was going to be. Pure.
+ */
+export function partWritten(
+  rows: readonly ResourceRow[],
+): readonly { readonly kind: ResourceRow["kind"]; readonly path: string }[] {
+  const files = rows.filter(
+    (r): r is ResourceRow & { readonly path: string } =>
+      r.path !== undefined &&
+      (r.kind === "spec-file" || r.kind === "eval-file" || r.kind === "knowledge-file"),
+  );
+  return [...new Set(files.map((r) => dirname(r.path)))].flatMap((dir) => {
+    let names: readonly string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return [];
+    }
+    return names.flatMap((name) => {
+      const whole = PART_WRITTEN_RE.exec(name)?.[1];
+      const row = files.find((r) => whole !== undefined && r.path === join(dir, whole));
+      return row === undefined ? [] : [{ kind: row.kind, path: join(dir, name) }];
+    });
+  });
 }
 
 /**

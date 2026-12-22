@@ -3,7 +3,7 @@
  * limit, when it runs, what it is for. The last one a person said counts, whichever it was.
  *
  * Saving an agreement already wins over the answers. These take a setting back out of what
- * was agreed when a question about it gets another answer. Pure.
+ * was agreed when a question about it is answered again, also with the same answer. Pure.
  */
 import { type AgreementRow, requiredChecks, uniqueCommands, withChecks } from "./agreement";
 import { type IntentDraft, PROJECT_BINDING, UNKNOWN, argvOf } from "./catalog";
@@ -83,28 +83,67 @@ function movedPublish(publish: unknown, from: ReadonlySet<unknown>, to?: string)
 }
 
 /**
- * What was agreed about the project once it is in another repository: the checks, the limits
- * on a pull request and whether it asks first stay, and only the place moves. What belongs to
- * the old repository alone, its branch and its server, goes.
+ * The binding that is about the project in `repo`, by name: the one for that repository, else
+ * the one a setup makes, else the first.
  */
-function inAnotherRepository(
-  agreement: AgreementDraft,
-  { from, to }: RepositoryMove,
+export function projectBinding(repositories: unknown, repo?: string): string | undefined {
+  const bindings = isObject(repositories) ? Object.entries(repositories) : [];
+  const about = (test: (name: string, binding: unknown) => boolean) =>
+    bindings.find(([name, binding]) => test(name, binding))?.[0];
+  return (
+    about((_, b) => repo !== undefined && isObject(b) && b["repo"] === repo) ??
+    about((name) => name === PROJECT_BINDING) ??
+    bindings[0]?.[0]
+  );
+}
+
+/**
+ * An agreement with these checks in place of the ones a row of it has, wherever that row is:
+ * among the rows, or kept until a repository is named again. A row with no repository to
+ * require them of is taken out.
+ */
+export function withRequired(
+  draft: AgreementDraft,
+  commands: readonly (readonly string[])[],
+  repo?: string,
 ): AgreementDraft {
+  const required = (held: unknown, at?: string) =>
+    isObject(held) ? withChecks(held, commands, projectBinding(held, at)) : undefined;
+  const { unplaced, rows } = draft;
+  const next = withRows(draft, { checks: required(rows?.checks, repo) });
+  const kept = required(unplaced?.checks, unplaced?.repo);
+  return kept === undefined ? next : { ...next, unplaced: { ...unplaced, checks: kept } };
+}
+
+/** An agreement with what was kept for the next repository put on `to`, now that it is named. */
+export function placed(agreement: AgreementDraft, to: string | undefined): AgreementDraft {
+  const { unplaced, ...rest } = agreement;
+  if (unplaced === undefined || to === undefined) return agreement;
+  const { repo: from, checks, publish } = unplaced;
+  return movedTo(
+    withRows(rest, {
+      checks: rest.rows?.checks ?? checks,
+      publish: publish ?? rest.rows?.publish,
+    }),
+    from,
+    to,
+  );
+}
+
+/**
+ * What was agreed about the project once it is in `to`: the checks, the limits on a pull
+ * request and whether it asks first stay, and the place moves. What belongs to the old
+ * repository alone, its branch and its server, goes.
+ */
+function movedTo(agreement: AgreementDraft, from: string | undefined, to: string): AgreementDraft {
   const held = agreement.rows?.checks;
-  const bindings = isObject(held) ? Object.entries(held) : [];
-  const [name, binding] = bindings.find(([n]) => n === PROJECT_BINDING) ?? bindings[0] ?? [];
+  const name = projectBinding(held, from);
+  const binding = isObject(held) && name !== undefined ? held[name] : undefined;
   const bound = isObject(binding) ? binding["repo"] : undefined;
   const publish = movedPublish(agreement.rows?.publish, new Set([from, bound]), to);
-  if (to === undefined || name === undefined || !isObject(binding)) {
-    // The checks that were agreed to are the project's still.
-    const required = agreement.checks ?? (isObject(held) ? requiredChecks(held) : undefined);
-    return withRows(
-      { ...agreement, ...(required !== undefined ? { checks: required } : {}) },
-      { checks: undefined, publish },
-    );
+  if (name === undefined || !isObject(binding) || bound === to) {
+    return withRows(agreement, { publish });
   }
-  if (bound === to) return withRows(agreement, { publish });
   const { base: _, server: __, allow_private_target: ___, ...kept } = binding;
   return withRows(agreement, {
     checks: { ...(held as object), [name]: { ...kept, repo: to } },
@@ -113,9 +152,48 @@ function inAnotherRepository(
 }
 
 /**
+ * What was agreed about the project once the person says they do not know which repository:
+ * no row names one, and the rows as they were wait for the next.
+ */
+function takenBack(agreement: AgreementDraft, from: string | undefined): AgreementDraft {
+  const { checks: held, publish } = agreement.rows ?? {};
+  const name = projectBinding(held, from);
+  const bound = isObject(held) && name !== undefined ? held[name] : undefined;
+  const repo = from ?? (isObject(bound) ? (bound["repo"] as string | undefined) : undefined);
+  const left = movedPublish(publish, new Set([repo, isObject(bound) ? bound["repo"] : undefined]));
+  const unplaced = {
+    ...agreement.unplaced,
+    ...(repo !== undefined ? { repo } : {}),
+    ...(isObject(held) ? { checks: held } : {}),
+    ...(left !== publish ? { publish } : {}),
+  };
+  // The checks that were agreed to are the project's still.
+  const required = agreement.checks ?? (isObject(held) ? requiredChecks(held) : undefined);
+  const waits = unplaced.checks !== undefined || unplaced.publish !== undefined;
+  return withRows(
+    {
+      ...agreement,
+      ...(required !== undefined ? { checks: required } : {}),
+      ...(waits ? { unplaced } : {}),
+    },
+    { checks: undefined, publish: left },
+  );
+}
+
+const inAnotherRepository = (
+  agreement: AgreementDraft,
+  { from, to }: RepositoryMove,
+): AgreementDraft =>
+  to === undefined
+    ? takenBack(agreement, from)
+    : agreement.unplaced !== undefined
+      ? placed(agreement, to)
+      : movedTo(agreement, from, to);
+
+/**
  * The agreement and the intent with what this answer to `question` decides taken out of them.
- * Nothing else that was agreed changes with it. `move` is what an answer about the repository
- * changes; no other question needs it.
+ * Nothing else that was agreed changes with it. `move` is the repository before the answer and
+ * after it: the same one, but for an answer about the repository.
  */
 export function afterAnswer(
   question: string,
@@ -129,19 +207,13 @@ export function afterAnswer(
     case "checks": {
       const named = uniqueCommands([...(agreement.named ?? []), ...(checks ?? [])]);
       const argv = argvOf(answer === UNKNOWN ? "" : answer);
-      const held = agreement.rows?.checks;
-      return {
-        agreement: withRows(
-          {
-            ...rest,
-            ...(checksOnThisComputer !== undefined ? { checksOnThisComputer } : {}),
-            // A command that was agreed to can be picked again.
-            ...(named.length > 0 ? { named } : {}),
-          },
-          { checks: isObject(held) ? withChecks(held, [argv]) : undefined },
-        ),
-        intent,
+      const answered = {
+        ...rest,
+        ...(checksOnThisComputer !== undefined ? { checksOnThisComputer } : {}),
+        // A command that was agreed to can be picked again.
+        ...(named.length > 0 ? { named } : {}),
       };
+      return { agreement: withRequired(answered, [argv], move.to), intent };
     }
     case "repo":
       return { agreement: inAnotherRepository(agreement, move), intent };

@@ -72,6 +72,7 @@ import { readSpecHeader } from "@crewhaus/harness-inventory";
 import { type Spec, parseSpec, specJsonSchema } from "@crewhaus/spec";
 import { autoRegisterSpecVersion } from "@crewhaus/spec-changelog/spec-changelog";
 import {
+  MAX_SETTINGS_DEPTH,
   OPTIMIZABLE_PATHS,
   REDACTED_VALUE,
   RESERVED_PATH_SEGMENTS,
@@ -651,6 +652,14 @@ function unfoldsWithoutEnd(text: string): boolean {
 }
 
 /**
+ * Whether an edit would leave a spec nobody can read: its value holds itself, or is nested or
+ * unfolds past reading, or the place it names is deeper than any setting. Asked before the
+ * edit is applied or compared, by every write and every preview.
+ */
+const unreadableEdit = (edit: SpecEdit): boolean =>
+  edit.path.length > MAX_SETTINGS_DEPTH || !isBoundedTree(edit.value);
+
+/**
  * Whether the change from `before` to `after` needs the security edit permission: it touches
  * a security surface, raises what may be spent or loosens a protected bar. The new text is
  * read first, so one nobody can read is refused as that whoever sends it.
@@ -679,9 +688,7 @@ export function securityNeedOf(before: string, after: string): SecurityNeed {
  */
 export function securityNeedOfEdits(before: string, edits: readonly SpecEdit[]): SecurityNeed {
   if (settingsOf(before) === undefined) return { state: "unreadable", which: "before" };
-  if (!edits.every((edit) => isBoundedTree(edit.value))) {
-    return { state: "unreadable", which: "after" };
-  }
+  if (edits.some(unreadableEdit)) return { state: "unreadable", which: "after" };
   const pointed = edits.flatMap((edit) => {
     const path = segmentsOf(edit);
     return surfaceFor(path) === undefined ? [] : [path.join(".")];
@@ -1572,6 +1579,10 @@ export function previewSpecEdits(
   if (edits.length === 0) return { ok: true, entries: [], diff: "", error: null, yaml: before };
   if (unfoldsWithoutEnd(before)) {
     const error = UNREADABLE_SPEC_EDIT_REFUSAL;
+    return { ok: false, entries: [], diff: "", error, yaml: null, stage: "apply" };
+  }
+  if (edits.some(unreadableEdit)) {
+    const error = UNREADABLE_TEXT_REFUSAL;
     return { ok: false, entries: [], diff: "", error, yaml: null, stage: "apply" };
   }
   try {

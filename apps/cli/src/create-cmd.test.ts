@@ -681,6 +681,25 @@ describe("crewhaus create", () => {
   }, 60_000);
 
   test.skipIf(process.getuid?.() === 0)(
+    "a file of the person's that cannot be read is named as that, and nothing is recorded",
+    async () => {
+      const w = world();
+      const started = await w.create(["start", "--outcome", OUTCOMES[0]?.id ?? "", "--json"]);
+      const { session } = JSON.parse(started.lines.join("\n")) as { session: string };
+      const before = w.receipts().length;
+      writeFileSync(join(w.work, "notes.md"), "Notes.", { mode: 0o000 });
+      expect(await w.create(["add", session, "notes.md"])).toEqual({
+        lines: ["create add: that file cannot be read"],
+        exitCode: EXIT_FOR_ERROR.invalid,
+      });
+      expect(w.receipts()).toHaveLength(before);
+      chmodSync(join(w.work, "notes.md"), 0o600);
+      expect((await w.create(["add", session, "notes.md"])).exitCode).toBe(0);
+    },
+    20_000,
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
     "a setup whose folder cannot be written says so, and its receipt says it failed",
     async () => {
       const w = world();

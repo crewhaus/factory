@@ -1,29 +1,29 @@
 /**
  * The text a reader sees in an HTML page, so the boundary check reads the same words a
- * person would. One pass over the characters, whatever they are: an unclosed tag or comment
- * never makes it look at a character twice. Character references are decoded, the numeric
- * ones and the named ones a page is written with, before anything classifies the text.
+ * person would. A word with a tag or a comment inside it is one word: only an element that is
+ * laid out by itself, a block or a table cell, stands apart from what is beside it. Character
+ * references are decoded, the numeric ones and the named ones a page is written with, before
+ * anything classifies the text.
+ *
+ * How often a character is looked at is bounded, whatever the page: a tag, a quote or a
+ * comment that never ends is searched for once.
  */
 
 /** Elements whose content is never shown. */
 const HIDDEN = new Set(["script", "style", "noscript", "template"]);
 
 /** Elements that start a new line. */
-const BLOCKS = new Set([
-  "br",
-  "p",
-  "div",
-  "li",
-  "h1",
-  "h2",
-  "h3",
-  "h4",
-  "h5",
-  "h6",
-  "tr",
-  "section",
-  "article",
-]);
+const BLOCKS = new Set(
+  (
+    "address article aside blockquote body br caption center dd details dialog dir div dl dt " +
+    "fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 head header hgroup hr html legend " +
+    "li main menu nav ol optgroup option p pre search section select summary table tbody tfoot " +
+    "thead title tr ul"
+  ).split(" "),
+);
+
+/** Elements that stand apart from what is beside them on the same line. */
+const CELLS = new Set(["td", "th"]);
 
 /** Named references: markup, spaces, punctuation, and the marks a hidden word is split with. */
 const NAMED: Readonly<Record<string, string>> = Object.freeze({
@@ -188,8 +188,12 @@ const isSpace = (code: number): boolean =>
 const isDigit = (code: number, hex: boolean): boolean =>
   (code >= 48 && code <= 57) ||
   (hex && ((code >= 97 && code <= 102) || (code >= 65 && code <= 70)));
-const isNameChar = (code: number): boolean =>
-  (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57);
+const isLetter = (code: number): boolean =>
+  (code >= 97 && code <= 122) || (code >= 65 && code <= 90);
+const isNameChar = (code: number): boolean => isLetter(code) || (code >= 48 && code <= 57);
+/** What ends a tag's name: anything else is part of it, a dash too. */
+const endsName = (code: number): boolean =>
+  Number.isNaN(code) || code === 62 || code === 47 || isSpace(code);
 
 /** {@link htmlText}, with how many characters the scan looked at. */
 export function scanHtml(html: string): { readonly text: string; readonly steps: number } {
@@ -206,31 +210,69 @@ export function scanHtml(html: string): { readonly text: string; readonly steps:
     if (at < 0) exhausted.add(needle);
     return at;
   };
+  /** Whether a tag was read to the end of the page: later ones end at their first ">". */
+  let ranOut = false;
+  /**
+   * Where the tag whose name ends at `from` ends, or `-1`. A ">" inside a quoted value is
+   * part of the value, as a browser has it.
+   */
+  const tagEnd = (from: number): number => {
+    if (ranOut) return find(">", from);
+    let at = from;
+    /** Whether an attribute's name was read, so that "=" gives it a value. */
+    let named = false;
+    while (at < n) {
+      const ch = html[at];
+      if (ch === ">") {
+        steps += at - from + 1;
+        return at;
+      }
+      at += 1;
+      if (ch === "=" && named) {
+        while (isSpace(html.charCodeAt(at))) at += 1;
+        const quote = html[at];
+        if (quote === '"' || quote === "'") {
+          const close = html.indexOf(quote, at + 1);
+          at = close < 0 ? n : close + 1;
+        } else {
+          while (at < n && html[at] !== ">" && !isSpace(html.charCodeAt(at))) at += 1;
+        }
+        named = false;
+      } else if (ch === "/") {
+        named = false;
+      } else if (!isSpace(html.charCodeAt(at - 1))) {
+        named = true;
+      }
+    }
+    steps += n - from;
+    ranOut = true;
+    return find(">", from);
+  };
   while (i < n) {
     steps += 1;
     const ch = html[i] as string;
     if (ch === "<") {
       if (html.startsWith("<!--", i)) {
-        const end = find("-->", i + 4);
-        out += " ";
-        // A comment that never ends hides the rest of the page.
+        // "<!-->" is a whole comment. One that never ends hides the rest of the page.
+        const end = find("-->", i + 2);
         i = end < 0 ? n : end + 3;
         continue;
       }
-      let at = i + 1;
-      const closing = html[at] === "/";
-      if (closing) at += 1;
-      const start = at;
-      while (at < n && isNameChar(html.charCodeAt(at))) at += 1;
-      steps += at - start;
-      const name = html.slice(start, Math.min(at, start + MAX_REFERENCE)).toLowerCase();
-      if (name === "" && html[start] !== "!" && html[start] !== "?") {
+      const closing = html[i + 1] === "/";
+      const start = i + (closing ? 2 : 1);
+      const isTag = isLetter(html.charCodeAt(start));
+      if (!isTag && !closing && html[start] !== "!" && html[start] !== "?") {
         // "a < b": a less-than sign, not a tag.
         out += "<";
         i += 1;
         continue;
       }
-      const end = find(">", at);
+      let at = start;
+      // Names longer than any known element's are looked at no further.
+      while (isTag && at - start <= MAX_REFERENCE && !endsName(html.charCodeAt(at))) at += 1;
+      steps += at - start;
+      const name = html.slice(start, at).toLowerCase();
+      const end = isTag ? tagEnd(at) : find(">", at);
       if (end < 0) {
         // A tag that never ends: what follows is shown as it is written.
         out += `<${closing ? "/" : ""}`;
@@ -244,11 +286,8 @@ export function scanHtml(html: string): { readonly text: string; readonly steps:
         for (;;) {
           close = find("</", close);
           if (close < 0) break;
-          const after = html.charCodeAt(close + 2 + name.length);
-          if (
-            html.slice(close + 2, close + 2 + name.length).toLowerCase() === name &&
-            (Number.isNaN(after) || after === 62 || isSpace(after))
-          ) {
+          const own = close + 2 + name.length;
+          if (html.slice(close + 2, own).toLowerCase() === name && endsName(html.charCodeAt(own))) {
             break;
           }
           close += 2;
@@ -259,10 +298,10 @@ export function scanHtml(html: string): { readonly text: string; readonly steps:
           const tail = find(">", close);
           i = tail < 0 ? n : tail + 1;
         }
-        out += " ";
         continue;
       }
-      out += !closing && BLOCKS.has(name) ? "\n" : " ";
+      if (BLOCKS.has(name)) out += closing ? " " : "\n";
+      else if (CELLS.has(name)) out += " ";
       continue;
     }
     if (ch === "&") {

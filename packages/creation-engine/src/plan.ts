@@ -49,6 +49,7 @@ import {
   specFromTemplate,
   usableAnswers,
 } from "./catalog";
+import { placed } from "./last-word";
 import { placesIn, valueAt } from "./places";
 import {
   type ScaffoldInfo,
@@ -470,11 +471,13 @@ export function planGeneration(
   opts: { readonly owner: boolean; readonly drafts?: Drafts },
 ): GenerationPlan {
   const { head } = readSession(root, crs);
-  const { answers: given, agreement: draft, intent } = opts.drafts ?? readDrafts(root, crs);
+  const { answers: given, agreement: kept, intent } = opts.drafts ?? readDrafts(root, crs);
   const wrong = intentProblem(intent);
   if (wrong !== undefined) throw new SettingError(wrong);
-  checkAgreement(draft);
   const repo = head.outcome === "maintain-project" ? repositoryOf(root, crs, given) : undefined;
+  // A repository added to the tray is named without an answer.
+  const draft = placed(kept, repo);
+  checkAgreement(draft);
   const all: Answers = repo !== undefined ? { ...given, repo } : given;
   // Every answer in the form the spec takes, or the question whose answer it cannot take.
   const answers = head.outcome === null ? all : usableAnswers(head.outcome, all);

@@ -3,7 +3,7 @@
  * from, meets every rule the editor's own save does, and is recorded; a refused one writes
  * nothing; and a draft kept by a conflict is listed and read with hidden values hidden.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IDEMPOTENCY_HEADER } from "@crewhaus/control-contract";
@@ -213,7 +213,7 @@ describe("changing", () => {
       "a key twice": `${SPEC}name: edited\n`,
       "an unclosed bracket": `${SPEC}x: [unclosed\n`,
       "a setting that holds itself": `${SPEC}permissions:\n  ${loop}`,
-      "one the schema knows that holds itself": `${SPEC}tools: &loop\n  - *loop\n`,
+      "one the schema knows that holds itself": `${SPEC}tool_config: &loop\n  a: *loop\n`,
       "a list nested without end": `${SPEC}permissions: ${"[".repeat(400)}${"]".repeat(400)}\n`,
     })) {
       writeFileSync(file, text);
@@ -237,6 +237,40 @@ describe("changing", () => {
       expect(onDisk()).toBe(text);
     }
   }, 20_000);
+
+  test("a preview of an edit nobody could read says so in the same words", async () => {
+    const list = (depth: number, inner: unknown): unknown =>
+      Array.from({ length: depth }).reduce<unknown>((value) => [value], inner);
+    const path = ["agent", "max_tokens"];
+    for (const [what, edits] of Object.entries({
+      "a value nested thousands deep": [{ path, value: list(5_000, "x") }],
+      "one of two": [
+        { path, value: 1 },
+        { path: ["permissions", "rules"], value: list(65, "x") },
+      ],
+      "a place deeper than any setting": [
+        { path: Array.from({ length: 65 }, () => "a"), value: 1 },
+      ],
+    })) {
+      const got = await home.call("POST", `/api/h/${h.id}/spec/diff`, { body: { edits } });
+      expect([what, got.status, got.body["ok"], got.body["reason"], got.body["entries"]]).toEqual([
+        what,
+        200,
+        false,
+        "That text is not a spec Home can read.",
+        [],
+      ]);
+      const sent = await home.call("PUT", `/api/h/${h.id}/spec`, {
+        body: { expectedRev: await rev(), edits, confirmName: "edited" },
+      });
+      expect([what, sent.status, sent.body["error"]]).toEqual([
+        what,
+        422,
+        "That text is not a spec Home can read.",
+      ]);
+    }
+    expect(onDisk()).toBe(SPEC);
+  });
 
   test("an edit that makes the spec unreadable is refused alike, whoever sends it", async () => {
     const maya = await home.member("maya", "maintainer");
@@ -266,6 +300,26 @@ describe("changing", () => {
     expect(errorOf(again.body)["details"]).toMatchObject({
       receipt: { id: receipt.id, state: "rejected" },
     });
+  });
+
+  test("a change that finds the same one already refused is refused with that receipt", async () => {
+    const headers = { [IDEMPOTENCY_HEADER]: "spec-refused-together" };
+    const body = { expectedRev: await rev(), replace: "name: [", confirmName: "edited" };
+    const first = await commit(body, { headers });
+    expect(first.status).toBe(422);
+    const { receipt } = errorOf(first.body)["details"] as { receipt: { id: string } };
+    // Sent at the same moment: it looked for the first one before that had its receipt.
+    const { commands } = home.t.server.controlService;
+    const looked = spyOn(commands, "replayOf").mockResolvedValueOnce(undefined);
+    try {
+      const second = await commit(body, { headers });
+      expect(looked).toHaveBeenCalledTimes(1);
+      expect([second.status, errorOf(second.body)["reason"]]).toEqual([409, "command_rejected"]);
+      expect(errorOf(second.body)["details"]).toMatchObject({ receipt: { id: receipt.id } });
+    } finally {
+      looked.mockRestore();
+    }
+    expect(onDisk()).toBe(SPEC);
   });
 
   test("someone who may only look changes nothing", async () => {

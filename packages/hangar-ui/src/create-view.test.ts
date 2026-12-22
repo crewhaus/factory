@@ -616,6 +616,7 @@ class FakeNode {
   set textContent(value: string) {
     for (const child of [...this.children]) this.removeChild(child);
     this.ownText = value;
+    if (this.attrs["data-live"] !== undefined && value !== "") writes.push(value);
   }
   get firstChild(): FakeNode | null {
     return this.children[0] ?? null;
@@ -655,7 +656,9 @@ class FakeNode {
     next.parentNode = parent;
   }
   focus(): void {
-    if (this.isConnected) fakeDocument.activeElement = this;
+    if (!this.isConnected) return;
+    fakeDocument.activeElement = this;
+    focuses.push(this.id);
   }
   fire(name: string, event: object = {}): void {
     const given = { preventDefault: () => {}, stopPropagation: () => {}, ...event };
@@ -668,6 +671,10 @@ class FakeNode {
 
 type FakeFile = { readonly name: string; readonly size: number };
 const fakeBody = new FakeNode("body");
+/** Every text a live region was given, one for each time: the same words twice are two. */
+let writes: string[] = [];
+/** Every control that was given focus, in order: a page that is drawn twice gives it twice. */
+let focuses: string[] = [];
 /** Every node under `node`, in document order. */
 const under = (node: FakeNode): FakeNode[] =>
   node.children.flatMap((child) => [child, ...under(child)]);
@@ -705,6 +712,8 @@ describe("the screen, used", () => {
   let held: ReturnType<typeof session>;
   let jobs: object[] = [];
   let [looks, lookFails, jobsFail] = [0, false, false];
+  /** What Home calls a look at the session that fails. */
+  let lost = "unavailable";
   let catalog: object = {};
   let on: Record<string, (sent: Sent) => Answer | Promise<Answer>> = {};
   let sent: Sent[] = [];
@@ -736,10 +745,11 @@ describe("the screen, used", () => {
     const { id, params } = matched(init.method ?? "GET", path);
     if (id === "creation.get") {
       looks += 1;
-      const lost = { error: { code: "unavailable", message: "Home could not be reached." } };
-      return lookFails ? Response.json(lost, { status: 503 }) : Response.json({ session: held });
+      const error = { code: lost, message: "Home could not be reached." };
+      const status = lost === "not_found" ? 404 : 503;
+      return lookFails ? Response.json({ error }, { status }) : Response.json({ session: held });
     }
-    if (id === "connections.list") return Response.json({ items: [] });
+    if (id === "connections.list" && on[id] === undefined) return Response.json({ items: [] });
     if (id === "creation.catalog") return Response.json(catalog);
     if (id === "creation.list") return Response.json({ items: [] });
     const body = init.body as unknown;
@@ -781,6 +791,7 @@ describe("the screen, used", () => {
     held = session();
     [jobs, on, sent, said] = [[], {}, [], { polite: [], assertive: [] }];
     [looks, lookFails, jobsFail, catalog] = [0, false, false, { outcomes: [], shapes: [] }];
+    [lost, writes] = ["unavailable", []];
   });
   // A page left behind stops looking.
   afterEach(() => shown?.abort());
@@ -805,6 +816,7 @@ describe("the screen, used", () => {
     await renderCreate(root, { route: { query: { session: held.id } }, signal: shown.signal });
     await settled();
     said = { polite: [], assertive: [] };
+    writes = [];
   }
   const find = (id: string) => fakeDocument.getElementById(id) as FakeNode;
   const title = () => under(fakeBody).find((n) => n.tag === "h2")?.textContent;
@@ -1109,6 +1121,28 @@ describe("the screen, used", () => {
         ok(),
         "Left out. What it works from.",
       ],
+      [
+        "the variable is not the one Home reads the token from",
+        {},
+        "create-add-repo",
+        "connections.list",
+        "create-link",
+        ok({
+          items: [
+            { id: "con_1", repo: "acme/budget-app", credentialRef: { kind: "env", name: "OTHER" } },
+          ],
+        }),
+        "Home already reads this repository's token from OTHER. Leave this empty to use it.",
+      ],
+      [
+        "Home names no connection",
+        {},
+        "create-add-repo",
+        "connections.repositories.add",
+        "create-link",
+        ok(),
+        "That repository could not be connected.",
+      ],
     ] as const) {
       test(`keeps their field and hears it when ${what}`, async () => {
         const started = {
@@ -1120,6 +1154,7 @@ describe("the screen, used", () => {
         };
         await open(page === "started" ? started : page);
         if (id === "create-add-repo") type("create-repo", "acme/budget-app");
+        if (op === "connections.list") type("create-variable", "GITHUB_TOKEN");
         await wentOn(id, op, next, answer);
         expect([focused(), find(next).value]).toEqual([next, "typed meanwhile"]);
         expect([...said.polite, ...said.assertive]).toContain(says);
@@ -1142,6 +1177,53 @@ describe("the screen, used", () => {
       expect(focused()).toBe("create-folder");
       expect(find("create-files-error").textContent).toContain("That is not text.");
       expect(said.assertive.at(-1)).toContain("That is not text.");
+    });
+
+    test("keeps it, and hears that the files were added", async () => {
+      await open();
+      const { promise, resolve } = Promise.withResolvers<Answer>();
+      on["creation.uploads.add"] = () => promise;
+      find("create-files").focus();
+      find("create-files").files = [{ name: "a.md", size: 10 }];
+      find("create-files").fire("change");
+      await settled();
+      find("create-link").focus();
+      type("create-link", "typed meanwhile");
+      resolve(ok());
+      await settled();
+      expect([focused(), find("create-link").value]).toEqual(["create-link", "typed meanwhile"]);
+      expect(said.polite.at(-1)).toBe("Added. What it works from.");
+    });
+
+    test("keeps their place, and hears which question stands in the way", async () => {
+      const message = "Give the repository as owner/name.";
+      const answers = [q("name", "a"), q("repo", "nowhere")];
+      await open({ sources: [read()], questions: [q("name"), q("repo", "nowhere")] });
+      on["creation.answer"] = async () => {
+        find("create-cancel").focus();
+        const problem = { question: "repo", message };
+        held = session({ sources: [read()], questions: answers, agreement: null, problem });
+        return ok();
+      };
+      type("create-q-name", "a");
+      await press("create-save");
+      expect(find("create-q-repo-error").textContent).toBe(message);
+      expect(focused()).toBe("create-cancel");
+      expect(said.assertive).toEqual([message]);
+    });
+
+    test("keeps their place, and hears that the sources are being read", async () => {
+      await open({ sources: [source()] });
+      on["creation.discover"] = () => {
+        find("create-cancel").focus();
+        held = session({ sources: [source()], steps: [{ step: "discover", state: "working" }] });
+        return ok();
+      };
+      await press("create-go");
+      expect([title(), focused()]).toEqual(["What it works from", "create-cancel"]);
+      expect(find("create-working")).not.toBeNull();
+      expect(said.polite.at(-1)).toBe("Working: reading your sources");
+      expect(writes.filter((text) => text === "Working: reading your sources")).toHaveLength(1);
     });
 
     test("keeps it when Home refuses what was sent, which is said at its own field", async () => {
@@ -1264,6 +1346,33 @@ describe("the screen, used", () => {
     expect(sent.at(-1)?.body).toMatchObject({ expectedRev: 2, rows: { budget: 35 } });
   });
 
+  test("an agreement refused because the setup ended meanwhile shows that, with nothing to check again", async () => {
+    const rows = [{ id: "budget", label: "Spending limit", value: 20, control: {}, paths: [] }];
+    const agreement = { ...held.agreement, rows };
+    const stuck = {
+      questions: [q("name", "nowhere")],
+      sources: [read()],
+      agreement: null,
+      problem: { question: "name", message: "Not that name." },
+    };
+    for (const [now, shows] of [
+      [{ state: "cancelled" }, CREATE_COPY.cancelled],
+      [stuck, "A few questions"],
+    ] as const) {
+      fakeBody.textContent = "";
+      await open({ questions: [q("name", "a")], sources: [read()], agreement });
+      on["creation.agreement.edit"] = () => {
+        held = session(now);
+        return refused(409, "session_conflict", "The agreement changed.");
+      };
+      type("create-budget", "35");
+      await press("create-save");
+      expect(title()).toBe(shows);
+      expect([problem().hidden, problem().textContent]).toEqual([true, ""]);
+      expect(writes.join(" ")).not.toContain(CREATE_COPY.changed);
+    }
+  });
+
   test("a registry that offers nothing says why, under its own heading", async () => {
     for (const registryReason of ["The registry could not be read.", null]) {
       fakeBody.textContent = "";
@@ -1327,7 +1436,66 @@ describe("the screen, used", () => {
       expect(find("create-undo").textContent).toBe(CREATE_COPY.elsewhere);
       expect(problem().textContent).toBe(`${CREATE_COPY.unreadable}crewhaus.yaml was changed.`);
       expect(focused()).toBe("create-it");
-      expect(said.assertive).toEqual([`${CREATE_COPY.unreadable}crewhaus.yaml was changed.`]);
+      const why = `${CREATE_COPY.unreadable}crewhaus.yaml was changed.`;
+      expect(writes.filter((text) => text === why)).toHaveLength(1);
+      // And what stopped is on the page, with its way to try again.
+      expect(find("create-retry-generate").parentNode?.textContent).toContain(
+        REMEDY_WORDS["resolve-conflict"],
+      );
+    });
+
+    const startedAt = (over = {}) =>
+      session({
+        ...ready(),
+        folder: "/srv/a",
+        steps: [{ step: "generate", state: "needs-user-action", remedy: "resolve-conflict" }],
+        ...over,
+      });
+
+    test("a refusal leaves what is open, typed and in focus on the page as it is", async () => {
+      await open(ready());
+      const { promise, resolve } = Promise.withResolvers<Answer>();
+      on["creation.generate"] = () => promise;
+      await press("create-it");
+      await press("create-cancel");
+      expect(focused()).toBe("create-keep-going");
+      const [heading, group] = [find("create-heading"), find("create-cancelling")];
+      held = startedAt();
+      resolve(refused(409, "spec_exists", "crewhaus.yaml was changed."));
+      await settled();
+      expect([find("create-heading"), find("create-cancelling")]).toEqual([heading, group]);
+      expect(focused()).toBe("create-keep-going");
+      expect(find("create-undo").textContent).toBe(CREATE_COPY.elsewhere);
+      expect(under(fakeBody).filter((n) => n.id === "create-retry-generate")).toHaveLength(1);
+    });
+
+    test("a refusal keeps the list of what would be removed, with the name typed in it", async () => {
+      await open({ ...startedAt({ made: 1 }) });
+      const spec = { id: "spec-file.1", kind: "spec-file", label: "/srv/a/x", confirmName: "a" };
+      on["creation.cleanup"] = () => ok({ dryRun: true, removed: [spec], kept: [] });
+      await press("create-undo");
+      const { promise, resolve } = Promise.withResolvers<Answer>();
+      on["creation.generate"] = () => promise;
+      await press("create-it");
+      find("create-confirm").focus();
+      type("create-confirm", "a");
+      resolve(refused(409, "spec_exists", "crewhaus.yaml was changed."));
+      await settled();
+      expect([focused(), find("create-confirm").value]).toEqual(["create-confirm", "a"]);
+      expect(find("create-undo").textContent).toBe(CREATE_COPY.undo);
+      expect(under(fakeBody).filter((n) => n.id === "create-undo")).toHaveLength(1);
+      expect(under(fakeBody).filter((n) => n.id === "create-retry-generate")).toHaveLength(1);
+    });
+
+    test("one refused after all of it was made turns to the harness, and says nothing failed", async () => {
+      await open(ready());
+      on["creation.generate"] = () => {
+        held = made();
+        return refused(503, "not_written", "The receipt could not be kept.");
+      };
+      await press("create-it");
+      expect([title(), focused()]).toEqual(["Your harness is made", "create-heading"]);
+      expect([problem().hidden, said.polite.at(-1)]).toEqual([true, "Your harness is made"]);
     });
 
     test("two presses send one request; the button says it is at work and keeps focus", async () => {
@@ -1855,6 +2023,7 @@ describe("the screen, used", () => {
     await press("create-it");
     await press("create-cancel");
     await press("create-cancel-setup");
+    focuses = [];
     held = session({
       ...ready,
       agreement,
@@ -1868,6 +2037,74 @@ describe("the screen, used", () => {
     expect(sent.map((s) => s.id)).toEqual(["creation.generate"]);
     expect(title()).toBe("Your harness is made");
     expect(find("create-undo").textContent).toBe(CREATE_COPY.undo);
+    expect(focused()).toBe("create-heading");
+    // Drawn and said once: by what made it, and not again by the way out that waited for it.
+    expect(focuses.filter((id) => id === "create-heading")).toHaveLength(1);
+    expect(writes.filter((text) => text === "Your harness is made")).toHaveLength(1);
+  });
+
+  test("a way out pressed on a setup that ended somewhere else shows how it ended, once", async () => {
+    await open({ sources: [read()] });
+    await press("create-cancel");
+    held = session({ state: "cancelled" });
+    await press("create-cancel-setup");
+    expect(sent).toEqual([]);
+    expect([title(), focused()]).toEqual([CREATE_COPY.cancelled, "create-heading"]);
+    expect(writes).toEqual([CREATE_COPY.cancelled]);
+  });
+
+  describe("a setup that cannot be read", () => {
+    const opened = async () => {
+      lookFails = true;
+      await open();
+    };
+
+    test("says what Home said and can be cancelled from here, though it still cannot be read", async () => {
+      await opened();
+      expect([title(), problem().textContent]).toEqual([
+        CREATE_COPY.cannotShow,
+        `${CREATE_COPY.unreadable}Home could not be reached.`,
+      ]);
+      expect(fakeBody.textContent).toContain(`crewhaus create cancel ${held.id}`);
+      await press("create-cancel");
+      on["creation.cancel"] = () => refused(503, "session_unavailable", "Not now.");
+      await press("create-cancel-setup");
+      expect([title(), problem().textContent]).toEqual([
+        CREATE_COPY.cannotShow,
+        `${CREATE_COPY.unreadable}Not now.`,
+      ]);
+      on["creation.cancel"] = () => ok();
+      await press("create-cancel-setup");
+      expect(sent.map((s) => [s.id, s.params["crs"]])).toEqual([
+        ["creation.cancel", held.id],
+        ["creation.cancel", held.id],
+      ]);
+      expect([title(), focused(), problem().hidden]).toEqual([
+        CREATE_COPY.cancelled,
+        "create-heading",
+        true,
+      ]);
+    });
+
+    test("is looked at again when asked, and opens where it was once it can be", async () => {
+      await opened();
+      await press("create-look-again");
+      expect([title(), focused()]).toEqual([CREATE_COPY.cannotShow, "create-look-again"]);
+      lookFails = false;
+      await press("create-look-again");
+      expect([title(), focused(), problem().hidden]).toEqual([
+        "What it works from",
+        "create-heading",
+        true,
+      ]);
+    });
+
+    test("one that is not there leads to the start, with nothing to cancel", async () => {
+      lost = "not_found";
+      await opened();
+      expect([title(), find("create-cancel")]).toEqual([CREATE_COPY.start, null]);
+      expect(problem().hidden).toBe(false);
+    });
   });
 
   describe("going past an answer that is saved", () => {
@@ -1906,6 +2143,81 @@ describe("the screen, used", () => {
         ["cadence", { choice: "daily" }],
         ["topic", { unknown: true }],
       ]);
+    });
+  });
+
+  describe("an answer the agreement has replaced", () => {
+    const agreed = "Runs the checks on Home's computer";
+    const yesNo = { kind: "confirm" };
+    const pick = { kind: "choice", choices: [{ id: "daily", label: "Daily" }] };
+    /** The person comes back to a question that shows what is set now in place of its answer. */
+    const backTo = async (question: ReturnType<typeof q>) => {
+      const rest = { sources: [read()], agreement: { ...held.agreement, rev: 1 } };
+      await open({ ...rest, questions: [q("name", "a"), { ...question, agreed }] });
+      await press("create-back");
+      await press("create-back");
+      on["creation.answer"] = () => {
+        held = session({ ...rest, questions: [q("name", "a"), question] });
+        return ok();
+      };
+    };
+
+    for (const [what, question, body] of [
+      ["No to the checks here", q("local-checks", "no", yesNo), { choice: "no" }],
+      ["a spending limit", q("budget", "20"), { text: "20" }],
+      ["a repository", q("repo", "acme/app"), { text: "acme/app" }],
+      ["what it is for", q("purpose", "Keep notes."), { text: "Keep notes." }],
+      ["no checks", q("checks", ""), { text: "" }],
+      ["when it runs", q("cadence", "daily", pick), { choice: "daily" }],
+      ["not knowing yet", q("repo", "unknown"), { unknown: true }],
+      ["not knowing yet, picked", q("cadence", "unknown", pick), { unknown: true }],
+    ] as const) {
+      test(`${what}: one press sets it again, and the line about the other is gone`, async () => {
+        await backTo(question);
+        const line = find("create-agreed");
+        expect(line.textContent).toBe(`Now set on the agreement page: ${agreed}.`);
+        const use = find("create-use-mine");
+        // Beside the line it answers, a button like any other, and named with it.
+        expect([use.tag, use.attrs["type"], use.textContent]).toEqual([
+          "button",
+          "button",
+          "Use my answer instead",
+        ]);
+        expect(use.parentNode).toBe(line.parentNode as FakeNode);
+        expect(use.attrs["aria-describedby"]).toBe("create-agreed");
+        await press("create-use-mine");
+        expect(sent.map((s) => [s.id, s.params["q"], s.body])).toEqual([
+          ["creation.answer", question.id, body],
+        ]);
+        expect([title(), find("create-agreed"), find("create-use-mine")]).toEqual([
+          "A few questions",
+          null,
+          null,
+        ]);
+        expect(focused()).toBe("create-heading");
+        expect(said.polite.at(-1)).toBe(
+          "Your answer is set now. Question 2 of 2. A few questions.",
+        );
+        // Going on from there has nothing more to send.
+        await press("create-save");
+        expect([title(), sent.length]).toEqual(["What it may do", 1]);
+      });
+    }
+
+    test("what the field shows is what is sent, and a refusal is said there with the line still up", async () => {
+      await backTo(q("budget", "20"));
+      type("create-q-budget", "lots");
+      const no = refused(400, "session_invalid", "Give an amount in dollars, like 20.");
+      on["creation.answer"] = () => no;
+      await press("create-use-mine");
+      refusedAt("create-q-budget", "Give an amount in dollars, like 20.");
+      expect(sent.map((s) => s.body)).toEqual([{ text: "lots" }]);
+      expect(find("create-agreed")).not.toBeNull();
+    });
+
+    test("a question with nothing agreed over it has no such button", async () => {
+      await open({ sources: [read()], questions: [q("name", "a"), q("purpose")] });
+      expect(find("create-use-mine")).toBeNull();
     });
   });
 

@@ -477,6 +477,8 @@ export function sessionView(
   const problem =
     planned !== undefined && "problem" in planned && head.state === "open" ? planned.problem : null;
   const removed = harnessRemoved(root, crs);
+  const made = cleanupPlan(root, crs).length;
+  const over = removed || (head.state === "cancelled" && made === 0);
   return {
     ...sessionSummary(root, head, viewer),
     rev: head.rev,
@@ -512,9 +514,10 @@ export function sessionView(
       label: costLabel(head.cost.usdMicros),
     },
     folder: viewer.managesRegistry ? folderOf(root, head, removed) : null,
-    made: cleanupPlan(root, crs).length,
+    made,
     removed,
-    kept: (removed ? cleanupKept(root, crs) : leftBehind(root, crs)).map(({ item, why }) =>
+    // With nothing left to remove no cleanup is offered, so what stays is said here.
+    kept: (over ? cleanupKept(root, crs) : leftBehind(root, crs)).map(({ item, why }) =>
       resourceView(item, viewer, why),
     ),
     approval: head.approval ?? null,

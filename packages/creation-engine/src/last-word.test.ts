@@ -3,16 +3,17 @@
  * orders, and the question says what was agreed to in place of its answer.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
 import { projectAgreement, requiredChecks } from "./agreement";
 import { OUTCOMES, type OutcomeId, UNKNOWN } from "./catalog";
 import { rowOfQuestion } from "./last-word";
 import { planGeneration } from "./plan";
 import { type AgreementDraft, readAgreement, readIntent } from "./session/drafts";
-import { answerQuestion, editAgreement, editIntent } from "./session/steps";
-import { openSession } from "./session/store";
+import { addToTray, answerQuestion, editAgreement, editIntent } from "./session/steps";
+import { openSession, sessionPaths } from "./session/store";
 import { type SessionViewer, sessionView } from "./view";
 
 const ROOTS: string[] = [];
@@ -259,14 +260,210 @@ describe("the last word", () => {
     const agreed = bound(["bun", "test"]).project;
     const limits = { require: ["checks", "acceptance"], max_files: 3 };
     editAgreement(root, crs, {
-      rows: { checks: { project: { ...agreed, base: "release", pull_requests: limits } } },
+      rows: {
+        checks: {
+          project: {
+            ...agreed,
+            base: "release",
+            server: { api: "https://git.example.com" },
+            pull_requests: limits,
+          },
+        },
+      },
+    });
+    const project = () =>
+      row(planGeneration(root, crs, { owner: true }).yaml, "checks")["project"] as Record<
+        string,
+        unknown
+      >;
+    answerQuestion(root, crs, "repo", { answer: "acme/gadgets" });
+    expect(project()).toMatchObject({ repo: "acme/gadgets", pull_requests: limits });
+    expect([project()["base"], project()["server"]]).toEqual([undefined, undefined]);
+    // Not knowing yet, however often it is said, names none and keeps them for the next one.
+    for (const _ of [1, 2]) {
+      answerQuestion(root, crs, "repo", { unknown: true });
+      expect(readAgreement(root, crs).value.rows?.checks).toBeUndefined();
+      expect(row(planGeneration(root, crs, { owner: true }).yaml, "checks")).toBeNull();
+    }
+    answerQuestion(root, crs, "repo", { answer: "acme/things" });
+    expect(project()).toMatchObject({ repo: "acme/things", pull_requests: limits });
+    expect(checksOf(planGeneration(root, crs, { owner: true }).yaml)).toEqual([["bun", "test"]]);
+    expect(readAgreement(root, crs).value.unplaced).toBeUndefined();
+  });
+
+  test("checks agreed to over an answer say nothing about the repository", () => {
+    const { root, crs } = started("maintain-project");
+    answerQuestion(root, crs, "checks", { answer: "npm test" });
+    editAgreement(root, crs, { rows: { checks: bound(["bun", "test"]) } });
+    const { questions } = sessionView(root, crs, ME, { model: null });
+    const agreed = (id: string) => questions.find((q) => q.id === id)?.agreed;
+    expect(typeof agreed("checks")).toBe("string");
+    expect(agreed("repo")).toBeUndefined();
+  });
+
+  test("while no repository is named, what is agreed to is kept for the next one", () => {
+    const at = (repo: string) => `github:${repo}`;
+    const { root, crs } = started("maintain-project");
+    editAgreement(root, crs, {
+      rows: {
+        checks: bound(["bun", "test"]),
+        publish: { policy: "auto", destinations: [at("acme/widgets"), at("acme/docs")] },
+      },
+    });
+    answerQuestion(root, crs, "repo", { unknown: true });
+    editAgreement(root, crs, { checks: [["make", "check"]] });
+    answerQuestion(root, crs, "repo", { answer: "acme/gadgets" });
+    const { yaml } = planGeneration(root, crs, { owner: true });
+    expect(row(yaml, "checks")["project"]).toMatchObject({
+      repo: "acme/gadgets",
+      pull_requests: { require: ["checks", "acceptance"] },
+    });
+    expect(checksOf(yaml)).toEqual([["make", "check"]]);
+    expect(row(yaml, "publish")).toEqual({
+      policy: "auto",
+      destinations: [at("acme/gadgets"), at("acme/docs")],
+    });
+    // A place agreed to in between counts over the one that was kept.
+    answerQuestion(root, crs, "repo", { unknown: true });
+    editAgreement(root, crs, { rows: { publish: { policy: "ask" } } });
+    answerQuestion(root, crs, "repo", { answer: "acme/widgets" });
+    expect(row(planGeneration(root, crs, { owner: true }).yaml, "publish")).toEqual({
+      policy: "ask",
+    });
+  });
+
+  test("a repository added as a source takes what was agreed while none was named", () => {
+    const { root, crs } = started("maintain-project");
+    const limits = { require: ["checks", "acceptance"], max_files: 3 };
+    editAgreement(root, crs, {
+      rows: { checks: { project: { ...bound(["bun", "test"]).project, pull_requests: limits } } },
+    });
+    answerQuestion(root, crs, "repo", { unknown: true });
+    addToTray(root, crs, {
+      kind: "repo",
+      connection: mintId("con"),
+      binding: "gadgets",
+      provider: "github",
+      target: "acme/gadgets",
+    });
+    expect(row(planGeneration(root, crs, { owner: true }).yaml, "checks")["project"]).toMatchObject(
+      { repo: "acme/gadgets", pull_requests: limits },
+    );
+  });
+
+  /** Two repositories, neither under the name a setup gives its own. */
+  const two = {
+    docs: { host: "github", repo: "acme/docs", checks: [["make", "docs"]] },
+    web: { host: "github", repo: "acme/widgets", checks: [["bun", "test"]] },
+  };
+
+  test("with two repositories, the one the question is about is the one that moves", () => {
+    const { root, crs } = started("maintain-project");
+    editAgreement(root, crs, {
+      rows: {
+        checks: two,
+        publish: { policy: "ask", destinations: ["github:acme/docs", "github:acme/widgets"] },
+      },
     });
     answerQuestion(root, crs, "repo", { answer: "acme/gadgets" });
-    const { project } = row(planGeneration(root, crs, { owner: true }).yaml, "checks") as {
-      project: Record<string, unknown>;
-    };
-    expect(project).toMatchObject({ repo: "acme/gadgets", pull_requests: limits });
-    expect(project["base"]).toBeUndefined();
+    const { yaml } = planGeneration(root, crs, { owner: true });
+    expect(row(yaml, "checks")).toMatchObject({
+      docs: { repo: "acme/docs", checks: [["make", "docs"]] },
+      web: { repo: "acme/gadgets", checks: [["bun", "test"]] },
+    });
+    expect(row(yaml, "publish")["destinations"]).toEqual([
+      "github:acme/docs",
+      "github:acme/gadgets",
+    ]);
+  });
+
+  test("with two repositories, a new check is the one's the setup is about", () => {
+    const { root, crs } = started("maintain-project");
+    editAgreement(root, crs, { rows: { checks: two } });
+    const held = () => row(planGeneration(root, crs, { owner: true }).yaml, "checks");
+    answerQuestion(root, crs, "checks", { answer: "npm test" });
+    expect(held()["web"]).toMatchObject({ repo: "acme/widgets", checks: [["npm", "test"]] });
+    editAgreement(root, crs, {
+      checks: [
+        ["make", "docs"],
+        ["make", "check"],
+      ],
+    });
+    expect(held()["web"]).toMatchObject({
+      checks: [
+        ["make", "docs"],
+        ["make", "check"],
+      ],
+    });
+  });
+
+  test("a change that stops part way leaves what was agreed, never an older answer", () => {
+    const planned = (root: string, crs: string, id: string) =>
+      row(planGeneration(root, crs, { owner: true }).yaml, id) as unknown;
+    const cases = [
+      {
+        outcome: "something-else",
+        row: "budget",
+        older: (root: string, crs: string) => answerQuestion(root, crs, "budget", { answer: "50" }),
+        agree: { rows: { budget: 5 } },
+        change: (root: string, crs: string) => answerQuestion(root, crs, "budget", { answer: "3" }),
+        writes: ["answers"],
+        agreed: 5,
+        done: 3,
+      },
+      {
+        outcome: "maintain-project",
+        row: "local-checks",
+        older: (root: string, crs: string) =>
+          answerQuestion(root, crs, "local-checks", { answer: "yes" }),
+        agree: { checksOnThisComputer: false },
+        change: (root: string, crs: string) =>
+          answerQuestion(root, crs, "local-checks", { answer: "no" }),
+        writes: ["answers"],
+        agreed: null,
+        done: null,
+      },
+      {
+        outcome: "something-else",
+        row: "intent",
+        older: (root: string, crs: string) => editIntent(root, crs, { purpose: "Older." }),
+        agree: { rows: { intent: { purpose: "Agreed." } } },
+        change: (root: string, crs: string) => editIntent(root, crs, { purpose: "Edited." }),
+        writes: ["intent"],
+        agreed: { purpose: "Agreed." },
+        done: { purpose: "Edited." },
+      },
+      {
+        outcome: "something-else",
+        row: "intent",
+        older: (root: string, crs: string) => editIntent(root, crs, { purpose: "Older." }),
+        agree: { rows: { intent: { purpose: "Agreed." } } },
+        change: (root: string, crs: string) =>
+          answerQuestion(root, crs, "purpose", { answer: "Answered." }),
+        writes: ["answers", "intent"],
+        agreed: { purpose: "Agreed." },
+        done: { purpose: "Answered." },
+      },
+    ] as const;
+    for (const c of cases) {
+      for (const stuck of [...c.writes, "agreement"]) {
+        const { root, crs } = started(c.outcome);
+        c.older(root, crs);
+        editAgreement(root, crs, c.agree);
+        expect([c.row, planned(root, crs, c.row)]).toEqual([c.row, c.agreed]);
+        // The older draft cannot be kept, so this one is not written.
+        const history = join(sessionPaths(root, crs).drafts, "history");
+        const at = join(history, stuck);
+        rmSync(at, { recursive: true, force: true });
+        mkdirSync(history, { recursive: true });
+        writeFileSync(at, "");
+        expect(() => c.change(root, crs)).toThrow();
+        expect([c.row, stuck, planned(root, crs, c.row)]).toEqual([c.row, stuck, c.agreed]);
+        rmSync(at);
+        c.change(root, crs);
+        expect([c.row, stuck, planned(root, crs, c.row)]).toEqual([c.row, stuck, c.done]);
+      }
+    }
   });
 
   test("not knowing yet takes the agreed one back too", () => {

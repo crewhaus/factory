@@ -25,8 +25,16 @@ import { commitSpec, specRev } from "@crewhaus/spec-patch/commit";
 import { generateHarness, newFolderProblem } from "./generation";
 import { startedFolder } from "./session/harness-folder";
 import { runCreationJob } from "./session/jobs";
-import { type HarnessChecks, cleanup, cleanupKept, cleanupPlan, nextStep } from "./session/resume";
-import { answerQuestion, leaveOut, uploadToTray } from "./session/steps";
+import {
+  type HarnessChecks,
+  cleanup,
+  cleanupKept,
+  cleanupPlan,
+  nextStep,
+  pathReconcilers,
+  resume,
+} from "./session/resume";
+import { answerQuestion, cancelSession, leaveOut, uploadToTray } from "./session/steps";
 import {
   openSession,
   readResources,
@@ -57,6 +65,7 @@ afterAll(() => {
 
 /** Permissions stop nobody who runs as root. */
 const asPerson = test.skipIf(process.getuid?.() === 0);
+const MAY_BE_YOURS = "this setup stopped while it was making it, so it may be yours";
 const NO_FOLDER = "A folder cannot be made there. Pick another one.";
 const ME = { managesHome: true, managesRegistry: true, owner: true };
 const MAY: HarnessChecks = { registered: () => true, mayRemove: () => true, running: () => false };
@@ -183,9 +192,12 @@ describe("a folder that cannot be used", () => {
       "That folder already has files in it. Pick an empty one.",
     ]);
     rmSync(join(dir, "notes.txt"));
+    // Picking the setup up again looks at the folder, and that makes it no more the setup's.
+    expect((await resume(s.root, s.crs, pathReconcilers())).reused).toEqual([]);
     expect(await s.said({ dir })).toEqual(["made", dir]);
     const done = await s.clean("helper");
-    expect([done.kept, existsSync(dir), readdirSync(dir)]).toEqual([[], true, []]);
+    expect(done.kept.map((k) => [k.item.path, k.why])).toEqual([[dir, MAY_BE_YOURS]]);
+    expect([existsSync(dir), readdirSync(dir)]).toEqual([true, []]);
     // One that appears between the look and the making is refused, not taken.
     const raced = setup("raced-made");
     const late = join(base, "late");
@@ -205,11 +217,46 @@ describe("a folder that cannot be used", () => {
     const [first, second] = [join(base, "first"), join(base, "second")];
     await s.stopAt("harness-dir:created", { dir: first });
     expect(startedFolder(s.root, s.crs)).toBeUndefined();
-    await s.stopAt("harness-dir:finished", { dir: second });
+    const kept = () => cleanupKept(s.root, s.crs).map((k) => [k.item.path, k.why]);
+    expect(kept()).toEqual([]);
     mkdirSync(first);
+    await s.stopAt("harness-dir:finished", { dir: second });
+    // A cleanup names it, and never removes it.
+    expect(kept()).toEqual([[first, MAY_BE_YOURS]]);
+    const dry = await cleanup(s.root, s.crs, cleanupPlan(s.root, s.crs));
+    expect(dry.removed.map((i) => i.path)).toEqual([second]);
+    expect(dry.kept.map((k) => [k.item.path, k.why])).toEqual([[first, MAY_BE_YOURS]]);
     expect(startedFolder(s.root, s.crs)).toBe(second);
     expect(await s.said()).toEqual(["made", second]);
-    expect(existsSync(first)).toBe(true);
+    expect(kept()).toEqual([[first, MAY_BE_YOURS]]);
+    const done = await s.clean("second");
+    expect(done.kept.map((k) => [k.item.path, k.why])).toEqual([[first, MAY_BE_YOURS]]);
+    expect([existsSync(first), existsSync(second)]).toEqual([true, false]);
+    // Gone by the person's own hand, there is nothing left to name.
+    rmSync(first, { recursive: true });
+    expect(kept()).toEqual([]);
+  }, 20_000);
+
+  test("that a stop left as the only thing the setup may have made is named, with nothing to remove", async () => {
+    const s = setup("only-that");
+    const dir = join(temp("only-that-in"), "helper");
+    await s.stopAt("harness-dir:created", { dir });
+    mkdirSync(dir);
+    for (const confirm of [false, true]) {
+      const done = await cleanup(s.root, s.crs, cleanupPlan(s.root, s.crs), { confirm });
+      expect(done.removed).toEqual([]);
+      expect(done.kept.map((k) => [k.item.kind, k.item.path, k.why])).toEqual([
+        ["harness-dir", dir, MAY_BE_YOURS],
+      ]);
+      expect(existsSync(dir)).toBe(true);
+    }
+    // Once the setup is cancelled no cleanup is offered, so the setup names it by itself.
+    expect(s.view()).toMatchObject({ made: 0, kept: [] });
+    cancelSession(s.root, s.crs);
+    expect(s.view()).toMatchObject({ made: 0, removed: false });
+    expect(s.view().kept.map((k) => [k.kind, k.label, k.kept])).toEqual([
+      ["harness-dir", dir, MAY_BE_YOURS],
+    ]);
   });
 });
 
@@ -312,6 +359,59 @@ describe("a setup that stopped on its own folder", () => {
     expect([existsSync(dir), s.registry.list(), s.view().removed]).toEqual([false, [], true]);
   }, 20_000);
 
+  test("a Library entry a cleanup let go is the setup's again too, and goes with it", async () => {
+    const s = setup("entry-again");
+    const dir = join(temp("entry-again-in"), "helper");
+    await s.stopAt("registry-entry:finished", { dir });
+    writeFileSync(join(dir, "crewhaus.yaml"), "name: mine\n");
+    await s.clean("helper");
+    const entries = () => s.registry.list().map((entry) => entry.dir);
+    expect([startedFolder(s.root, s.crs), entries()]).toEqual([undefined, [dir]]);
+    for (const name of readdirSync(dir)) rmSync(join(dir, name), { recursive: true });
+    await s.stopAt("registry-entry:finished", { dir });
+    expect(await s.said()).toEqual(["made", dir]);
+    await s.clean("helper");
+    expect([existsSync(dir), entries(), s.view().removed]).toEqual([false, [], true]);
+  }, 20_000);
+
+  test("half way through writing a file: the cleanup names what the stop left, wherever it is", async () => {
+    const left = ".crewhaus.yaml.0123456789abcdef.tmp";
+    const why = "this setup stopped while it was writing it";
+    const base = temp("half-in");
+    // In a folder the setup made, and in one that was the person's.
+    for (const own of [false, true]) {
+      const s = setup(`half-${own}`);
+      const dir = join(base, `helper-${own}`);
+      if (own) mkdirSync(dir);
+      await s.stopAt("spec-file:created", { dir });
+      writeFileSync(join(dir, left), "name: ha");
+      // Another program's file of that shape is not the setup's.
+      writeFileSync(join(dir, ".notes.md.0123456789abcdef.tmp"), "");
+      const expected = [
+        ["harness-dir", dir, "it holds files this setup did not make"],
+        ["spec-file", join(dir, left), why],
+      ];
+      const said = (kept: readonly { item: { kind: string; path?: string }; why: string }[]) =>
+        kept.map((k) => [k.item.kind, k.item.path, k.why]).sort();
+      expect([own, said(cleanupKept(s.root, s.crs))]).toEqual([own, expected]);
+      const done = await s.clean(`helper-${own}`);
+      expect([own, said(done.kept)]).toEqual([own, expected]);
+      expect(existsSync(join(dir, left))).toBe(true);
+    }
+  }, 20_000);
+
+  test("a file of the person's in their own folder is why it is not left empty", async () => {
+    const s = setup("own-with-file");
+    const dir = temp("own-with-file-in");
+    await s.stopAt("registry-entry:created", { dir });
+    writeFileSync(join(dir, "notes.txt"), "mine");
+    const done = await s.clean(dir.split("/").at(-1) as string);
+    expect(done.kept.map((k) => [k.item.path, k.why])).toEqual([
+      [dir, "it holds files this setup did not make"],
+    ]);
+    expect(readdirSync(dir)).toEqual(["notes.txt"]);
+  });
+
   asPerson(
     "a file that cannot be written, removed or looked at half way is named with the way out",
     async () => {
@@ -323,6 +423,16 @@ describe("a setup that stopped on its own folder", () => {
       expect((await write.said({ dir: at, afterResource }))[1]).toBe(
         `crewhaus.yaml could not be written there. ${WAY_OUT(write.crs)}`,
       );
+
+      // Closed so that not even what is in it can be looked at: said the same way.
+      const throws = setup("write-throws");
+      const shut = join(temp("write-throws-in"), "helper");
+      const close = (kind: string) => {
+        if (kind === "spec-file:finished") closeFolder(shut, 0o444);
+      };
+      const [, refused] = await throws.said({ dir: shut, afterResource: close });
+      expect(refused).toMatch(/^eval\/\S+ could not be written there\. /);
+      expect(refused).toEndWith(WAY_OUT(throws.crs));
 
       const look = setup("no-look");
       const seen = join(temp("no-look-in"), "helper");

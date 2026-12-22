@@ -35,6 +35,15 @@ export type AgreementDraft = {
   readonly named?: readonly (readonly string[])[];
   /** Rows a person set, by row id: each in the form the agreement view shows it in. */
   readonly rows?: Readonly<Partial<Record<EditableRow, unknown>>>;
+  /** What was agreed about a repository the person took back, until another one is named. */
+  readonly unplaced?: Unplaced;
+};
+
+/** The rows about a repository as they were agreed, and the repository they were agreed for. */
+export type Unplaced = {
+  readonly repo?: string;
+  readonly checks?: unknown;
+  readonly publish?: unknown;
 };
 
 /** One kept draft and its revision. */

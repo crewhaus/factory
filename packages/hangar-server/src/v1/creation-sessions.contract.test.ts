@@ -44,6 +44,7 @@ import {
   sessionHolder,
   sessionPaths,
   underLease,
+  writeReflection,
 } from "@crewhaus/creation-engine/session";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { type JobRunner, writeRunfile } from "@crewhaus/harness-supervisor";
@@ -858,6 +859,54 @@ describe("one command at a time", () => {
       ]);
     }
   });
+
+  test.skipIf(process.getuid?.() === 0)(
+    "a setup whose file may not be read says what to check, and opens once it may",
+    async () => {
+      const crs = await started();
+      await answered(crs, { name: "closed" });
+      const root = creationRootOf(home.t.hangarRoot);
+      writeReflection(root, crs, { response: null });
+      const file = join(sessionPaths(root, crs).reflection, "1.json");
+      chmodSync(file, 0o000);
+      try {
+        const got = await read(`/${crs}`);
+        expect([got.status, errorOf(got.body)["code"], errorOf(got.body)["reason"]]).toEqual([
+          503,
+          "unavailable",
+          "session_unreadable",
+        ]);
+        expect(errorOf(got.body)["message"]).toBe(
+          "The files of this setup could not be read. Check the disk and the folder's permissions, then try again.",
+        );
+      } finally {
+        chmodSync(file, 0o600);
+      }
+      expect(await sessionOf(crs)).toMatchObject({ name: "closed" });
+    },
+  );
+
+  test("a job that started and failed is answered with its receipt when it is sent again", async () => {
+    const own = await v1Home({ runJob: async () => ({ exitCode: 1 }) });
+    try {
+      const send = (path: string, body: unknown = {}, headers = key()) =>
+        own.call("POST", `/api/v1/creation${path}`, { body, headers });
+      const crs = (await send("", { outcome: "something-else" })).body["session"] as string;
+      await send(`/${crs}/sources`, { url: "https://docs.example.com/a" });
+      const headers = key();
+      const first = await send(`/${crs}/discover`, {}, headers);
+      expect(first.status).toBe(202);
+      const { id } = first.body["receipt"] as { id: string };
+      const ended = async () => (await own.call("GET", `/api/v1/commands/${id}`)).body["state"];
+      while ((await ended()) !== "failed") await Bun.sleep(5);
+      const again = await send(`/${crs}/discover`, {}, headers);
+      expect([again.status, again.body["error"]]).toEqual([200, undefined]);
+      expect(again.body["receipt"]).toMatchObject({ id, state: "failed" });
+      expect(problemsOf("creationCommandAnswer", again.body)).toEqual([]);
+    } finally {
+      await own.t.stop();
+    }
+  }, 20_000);
 
   test.skipIf(process.getuid?.() === 0)(
     "a setup whose folder cannot be written answers 503 with a receipt, and again when repeated",

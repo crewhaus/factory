@@ -41,7 +41,9 @@ import {
   remoteGuard,
   requestFor,
   runRemoteTwin,
+  twinUsage,
 } from "./remote-twin";
+import { shellQuote } from "./schedule-generate";
 
 function memorySecrets(): SecretsStore {
   const kept = new Map<string, string>();
@@ -271,7 +273,8 @@ describe("what is refused before anything is sent", () => {
     const usage = await run(["daemon", "wake", HRN, "--server", FAKE]);
     expect(usage?.exitCode).toBe(55);
     expect(usage?.lines.join("\n")).toContain("crewhaus daemon wake <harness> --lane <lane>");
-    expect(usage?.lines.at(-1)).toBe(`  On Home's computer: crewhaus daemon wake ${HRN}`);
+    // A command that is missing a word is no command anywhere: its usage is the answer.
+    expect(usage?.lines.at(-1)).toContain("crewhaus daemon wake <harness> --lane <lane>");
     const crs = "crs_01m9d71tf97bs89yc8be9e9zsg";
     for (const [argv, op, note] of [
       [["create", "cleanup", crs], "creation.cleanup", "--yes removes what the setup made"],
@@ -288,6 +291,103 @@ describe("what is refused before anything is sent", () => {
     expect(unsupported?.exitCode).toBe(54);
     expect(unsupported?.lines.join("\n")).toContain(`crewhaus api work.create --server ${FAKE}`);
     expect(fake.seen).toEqual([]);
+  });
+
+  describe("a setup's command that has no remote form names only what works", () => {
+    const crs = "crs_01m9d71tf97bs89yc8be9e9zsg";
+    const said = async (argv: readonly string[]) => {
+      const home = await signedIn(FAKE, TOKEN);
+      const fake = fakeHome(() => Response.json({}));
+      const out = await runRemoteTwin([...argv, "--server", FAKE], { ...home, fetch: fake.fetch });
+      expect(fake.seen).toEqual([]);
+      const lines = out?.lines ?? [];
+      return {
+        exit: out?.exitCode,
+        first: lines[0],
+        api: lines.flatMap((l) => /^ {2}try: crewhaus api (\S+) --server/.exec(l)?.[1] ?? []),
+        here: lines.flatMap((l) => /^ {2}On Home's computer: (.*)$/.exec(l)?.[1] ?? []),
+        usage: lines.filter((l) => l.endsWith("--server <url>")),
+      };
+    };
+
+    for (const [argv, api, here] of [
+      [["create", "start", "--template", "cli"], ["creation.start"], true],
+      [["create", "cleanup", crs], ["creation.cleanup"], true],
+      [
+        ["create", "cleanup", crs, "--yes", "--only", "spec-file.0123456789abcdef"],
+        ["creation.cleanup"],
+        true,
+      ],
+      [["create", "agree", crs, "--check", "bun test"], ["creation.agreement.edit"], true],
+      [["create", "agree", crs, "--checks-on-this-computer"], ["creation.agreement.edit"], true],
+      [["create", "add", crs, "notes.md"], ["creation.sources.add", "creation.uploads.add"], true],
+      [["create", "add", crs], ["creation.sources.add", "creation.uploads.add"], false],
+      [["create", "model"], [], true],
+      [["create", "model", "set", "openai/gpt-5"], [], true],
+      [["create", "agree"], ["creation.agreement.edit"], false],
+      [["create", "agree", crs, "--chek", "bun test"], ["creation.agreement.edit"], false],
+      [["create", "start"], [], false],
+      [["create", "start", "--template"], [], false],
+      [["create", "start", "--template", "cli", "--outcome", "code.review"], [], false],
+      [["create", "cleanup"], [], false],
+      [["create", "cleanup", "nonsense"], [], false],
+      [["create", "generate"], [], false],
+      [["create", "answer", crs, "repo"], [], false],
+    ] as const) {
+      test(`${argv.join(" ").replace(crs, "<session>")}`, async () => {
+        const got = await said(argv);
+        expect([...got.api].sort()).toEqual([...api].sort());
+        const typed = ["crewhaus", ...argv].map(shellQuote).join(" ");
+        expect(got.here).toEqual(here ? [typed] : []);
+        // A usage it names is one that runs there, and one with nowhere else to go has one.
+        for (const line of got.usage) expect(line).not.toContain("create agree");
+        if (api.length === 0 && !here) expect(got.usage.length).toBeGreaterThan(0);
+        expect(got.exit).toBe(got.usage.length > 0 ? 55 : 54);
+      });
+    }
+
+    test("a mistyped verb is not said to run on Home's computer", async () => {
+      expect((await said(["create", "generat", crs])).here).toEqual([]);
+    });
+
+    test("--dir is said to name a folder here, with the call that names one there", async () => {
+      for (const argv of [
+        ["create", "generate", crs, "--dir", "/srv/x"],
+        ["create", "start", "--outcome", "code.review", "--dir=/srv/x"],
+      ]) {
+        const got = await said(argv);
+        expect([got.exit, got.first]).toEqual([55, "--dir names a folder on this computer."]);
+        expect(got.api).toEqual(["creation.generate"]);
+        expect(got.here).toEqual([]);
+      }
+      const home = await signedIn(FAKE, TOKEN);
+      const out = await runRemoteTwin(
+        ["create", "generate", crs, "--dir", "/srv/x", "--server", FAKE],
+        home,
+      );
+      expect(out?.lines[1]).toContain("Leave it out and Home picks the folder");
+    });
+  });
+
+  test("no usage names a command that is itself refused", async () => {
+    const home = await signedIn(FAKE, TOKEN);
+    const pairs = new Set(
+      OPERATIONS.flatMap((row) =>
+        Object.hasOwn(REMOTE_UNSUPPORTED, row.id) && row.cliTwin !== null
+          ? [`${row.cliTwin.argv[0]} ${row.cliTwin.argv[1]}`]
+          : [],
+      ),
+    );
+    expect(pairs.size).toBeGreaterThan(20);
+    for (const pair of pairs) {
+      const out = await runRemoteTwin([...pair.split(" "), "--nothing", "--server", FAKE], home);
+      const lines = out?.lines.join("\n") ?? "";
+      for (const row of OPERATIONS) {
+        if (row.cliTwin === null || !Object.hasOwn(REMOTE_UNSUPPORTED, row.id)) continue;
+        const usage = twinUsage(row.cliTwin as Parameters<typeof twinUsage>[0]);
+        expect(lines).not.toContain(`  ${usage} --server <url>`);
+      }
+    }
   });
 
   test("plain http with --allow-http, and loopback without it, are sent", async () => {

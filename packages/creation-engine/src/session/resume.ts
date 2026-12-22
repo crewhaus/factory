@@ -30,11 +30,13 @@ import {
   harnessFolders,
   isFileError,
   isOwnPath,
+  isRealFolder,
   isThere,
   linkBetween,
+  mayBeThere,
   notKnownMade,
   ownFolders,
-  recordsKept,
+  partWritten,
   removeEmptyParents,
   removeHarnessFolder,
 } from "./harness-folder";
@@ -341,14 +343,17 @@ function whyKept(
   }
 }
 
-/** A person's own folder, as a cleanup names it when CrewHaus's records in it stay. */
+/** A folder that is, or may be, a person's own, as a cleanup names it when something stays. */
 const ownFolderItem = (dir: string): CleanupItem => ({
   kind: "harness-dir",
   path: dir,
   confirmName: basename(dir),
 });
 
-/** Why this setup's records stay in a person's own folder, or `undefined`. Never an error. */
+/**
+ * Why a person's own folder is not left as it was before, or `undefined`: this setup's records
+ * stay in it, or something this setup did not make is there. Never an error.
+ */
 function ownFolderKept(
   dir: string,
   crs: string,
@@ -356,7 +361,7 @@ function ownFolderKept(
   gone: ReadonlySet<string>,
 ): string | undefined {
   try {
-    const why = recordsKept(dir, crs, rows, gone);
+    const why = isRealFolder(dir) ? folderKept(dir, crs, rows, gone) : undefined;
     // The file itself is named as kept, and its folder was never the session's.
     return why === KEPT.ours ? undefined : why;
   } catch (err) {
@@ -366,8 +371,25 @@ function ownFolderKept(
 }
 
 /**
+ * What a stop left that nothing can say is the session's: a folder it was about to make, less
+ * the ones in `named`, and a file it was part way through writing. Pure.
+ */
+function leftByAStop(rows: readonly ResourceRow[], named: ReadonlySet<string>): readonly Kept[] {
+  const folders = rows
+    .filter((r) => notKnownMade(r) && !named.has(r.path as string) && mayBeThere(r.path as string))
+    .map((r) => ({ item: ownFolderItem(r.path as string), why: KEPT.unsure }));
+  const all = harnessFolders(rows);
+  const files = partWritten(rows).map(({ kind, path }) => {
+    const folder = folderOf({ kind, path }, all);
+    const confirmName = folder !== undefined ? { confirmName: basename(folder) } : {};
+    return { item: { kind, path, ...confirmName }, why: KEPT.partWritten };
+  });
+  return [...files, ...folders];
+}
+
+/**
  * What would go, in order, and what would stay and why, with only `items` asked for. A
- * `whole` cleanup also says when its records stay in a folder that is the person's. Pure.
+ * `whole` cleanup also names what stays that is not the session's to remove. Pure.
  */
 function judged(
   root: string,
@@ -392,8 +414,12 @@ function judged(
     const why = ownFolderKept(dir, crs, rows, gone);
     if (why !== undefined) kept.push({ item: ownFolderItem(dir), why });
   }
+  if (whole) kept.push(...leftByAStop(rows, keptFolders(kept)));
   return { go, kept };
 }
+
+const keptFolders = (kept: readonly Kept[]): ReadonlySet<string> =>
+  new Set(kept.flatMap(({ item }) => (item.kind === "harness-dir" ? [item.path as string] : [])));
 
 /** What a cleanup would remove now: only what the ledger names and can go, in order. Pure. */
 export function cleanupPlan(root: string, crs: string): readonly CleanupItem[] {
@@ -589,7 +615,9 @@ async function cleanupUnderLease(
     const item = ownFolderItem(dir);
     let why: string | undefined = "this setup's records in it could not be removed";
     try {
-      why = await clearOwnFolder(dir, crs, readResources(root, crs));
+      why =
+        (await clearOwnFolder(dir, crs, readResources(root, crs))) ??
+        ownFolderKept(dir, crs, readResources(root, crs), new Set());
     } catch {}
     if (why === KEPT.ours) continue;
     if (why !== undefined) {
@@ -599,6 +627,7 @@ async function cleanupUnderLease(
       recordResource(root, crs, { kind: "harness-dir", path: dir, state: "removed" });
     }
   }
+  if (whole) kept.push(...leftByAStop(readResources(root, crs), keptFolders(kept)));
   return { dryRun: false, removed, kept };
 }
 

@@ -113,15 +113,18 @@ export const notWritten = (message: string, receipt: CommandReceipt): V1Error =>
 /**
  * The refusal a repeat of a command is answered with: a refused command stays refused when it
  * is sent again, with its receipt, and one that could not be done then answers 503 again.
- * `undefined` for one that went through, or that has not ended.
+ * `undefined` for one that went through, that has not ended, or that was started and then
+ * failed: its receipt says so, and is the answer.
  *
- * First consumers: decisions, a harness's spec, and creation sessions.
+ * First consumers: decisions and creation sessions, and a harness's spec for what it refused.
  */
 export function refusedRepeat(receipt: CommandReceipt): V1Error | undefined {
-  if (receipt.state !== "rejected" && receipt.state !== "failed") return undefined;
-  return receipt.outcome?.code === "unavailable"
-    ? notWritten("This could not be done when it was first sent. Send it again as new.", receipt)
-    : refusedBefore(receipt);
+  if (receipt.state === "rejected") return refusedBefore(receipt);
+  if (receipt.state !== "failed" || receipt.outcome?.code !== "unavailable") return undefined;
+  return notWritten(
+    "This could not be done when it was first sent. Send it again as new.",
+    receipt,
+  );
 }
 
 /** A repeat of a command that was refused when it was first sent, with the receipt of that. */

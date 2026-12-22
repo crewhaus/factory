@@ -903,9 +903,45 @@ describe("generation", () => {
       const got = await generateHarness(root, crs, { ...opts, owner: true, dir: goesOn });
       expect(got).toMatchObject({ ok: true, harness: { dir: goesOn } });
       expect("decision" in got).toBe(false);
-      expect(withdrawn).toEqual([goesOn]);
+      expect(withdrawn).toEqual(elsewhere ? [dir, goesOn] : [goesOn]);
       expect(readSession(root, crs).head.approval).toBeUndefined();
     }
+  }, 20_000);
+
+  test("one request waits at a time: asking in another folder takes back the one in the first", async () => {
+    const root = home("one-waits");
+    const { crs } = maintainSession(root);
+    const dir = join(temp("harnesses"), "steward");
+    const next = join(temp("harnesses"), "steward");
+    const waits = new Set<string>();
+    const opts = {
+      owner: false,
+      registry: registryAt(root),
+      check,
+      fileApproval: async ({ harnessDir }: { harnessDir: string }) => {
+        // The first one is taken back before the second is asked.
+        expect([...waits].filter((at) => at !== harnessDir)).toEqual([]);
+        waits.add(harnessDir);
+        return "dec_01m9d71tf97bs89yc8be9e9zsg";
+      },
+      withdrawApproval: async ({ harnessDir }: { harnessDir: string }) => {
+        waits.delete(harnessDir);
+        // The person closed their folder since: that stops nothing.
+        if (harnessDir === dir) throw Object.assign(new Error("closed"), { code: "EACCES" });
+      },
+    };
+    await stopAt(root, crs, "approval:filed", { ...opts, dir });
+    expect([...waits]).toEqual([dir]);
+    writeFileSync(join(dir, "crewhaus.yaml"), "name: mine\n");
+    await cleanup(root, crs, cleanupPlan(root, crs), {
+      confirm: true,
+      confirmName: "steward",
+      harness: MAY,
+      unregister: () => {},
+    });
+    const got = await generateHarness(root, crs, { ...opts, dir: next });
+    expect(got).toMatchObject({ ok: true, harness: { dir: next } });
+    expect([...waits]).toEqual([next]);
   }, 20_000);
 
   /** Generate until the named moment, where the process stops. */

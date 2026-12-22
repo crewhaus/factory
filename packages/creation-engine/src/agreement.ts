@@ -144,11 +144,12 @@ export function uniqueCommands(commands: readonly (readonly string[])[]): (reado
 
 /**
  * `repositories` with exactly these checks required. A check stays with the repository that
- * has it, and a new one goes to the first.
+ * has it, and a new one goes to the binding named `home`, or to the first.
  */
 export function withChecks(
   repositories: unknown,
   commands: readonly (readonly string[])[],
+  home?: string,
 ): Readonly<Record<string, unknown>> {
   const asked = uniqueCommands(commands.filter((argv) => argv.length > 0));
   const named = (argv: readonly string[]) => JSON.stringify(argv);
@@ -156,10 +157,14 @@ export function withChecks(
     ([name, b]) => [name, isObject(b) ? b : {}, gatesOf(b).checks.map(named)] as const,
   );
   const held = new Set(bindings.flatMap(([, , own]) => own));
+  const at = Math.max(
+    0,
+    bindings.findIndex(([name]) => name === home),
+  );
   return Object.fromEntries(
     bindings.map(([name, binding, own], i) => {
       const mine = asked.filter(
-        (argv) => own.includes(named(argv)) || (i === 0 && !held.has(named(argv))),
+        (argv) => own.includes(named(argv)) || (i === at && !held.has(named(argv))),
       );
       const { checks: _, pull_requests: pulls, ...rest } = binding;
       const gate = gateBy(mine);

@@ -809,7 +809,17 @@ function sourceOf(cx: Context, word: string): SourceAdd | { readonly file: strin
   );
 }
 
-function add(cx: Context): Promise<CreateOutput> {
+/** What a file holds, or that it cannot be read. */
+function bytesOf(file: string): Uint8Array {
+  try {
+    return new Uint8Array(readFileSync(file));
+  } catch (err) {
+    if (isFileError(err)) throw new CreateCmdError("that file cannot be read");
+    throw err;
+  }
+}
+
+async function add(cx: Context): Promise<CreateOutput> {
   const crs = sessionArg(cx);
   const word = cx.args.positional[1];
   if (word === undefined || cx.args.positional.length > 2) {
@@ -825,15 +835,10 @@ function add(cx: Context): Promise<CreateOutput> {
       throw new CreateCmdError(`a file may be at most ${UPLOAD_CAPS.fileBytes / (1024 * 1024)} MB`);
     }
     const name = basename(source.file);
+    // Read before the command starts: the person's own file is not one of the setup's.
+    const bytes = bytesOf(source.file);
     return act(cx, "creation.uploads.add", crs, { name }, (receipt) =>
-      added(
-        uploadToTray(
-          cx.root,
-          crs,
-          { name, bytes: new Uint8Array(readFileSync(source.file)) },
-          { cmd: receipt.id },
-        ).id,
-      ),
+      added(uploadToTray(cx.root, crs, { name, bytes }, { cmd: receipt.id }).id),
     );
   }
   return act(cx, "creation.sources.add", crs, { kind: source.kind }, (receipt) =>

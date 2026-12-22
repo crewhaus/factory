@@ -46,10 +46,12 @@ import {
   type SETUP_WRITERS,
   cannotRead,
   fileDigest,
+  harnessFolders,
   isFileError,
   isRealFolder,
   isThere,
   linkBetween,
+  mayBeThere,
   notKnownMade,
   removeEmptyParents,
   startedFolder,
@@ -123,7 +125,7 @@ export type GenerateOptions = {
   readonly check: (yaml: string) => readonly GenerateIssue[];
   /** Asks the owner. Without it, a creator whose choices need an owner is refused. */
   readonly fileApproval?: FileApproval;
-  /** Takes back what this session asked the owner for, when its settings need nobody now. */
+  /** Takes back what this session asked the owner for in one folder, while it waits there. */
   readonly withdrawApproval?: (asked: {
     readonly crs: string;
     readonly harnessDir: string;
@@ -464,7 +466,8 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
   }
   for (const row of readResources(root, crs)) {
     // A folder that was only about to be made is not the session's, whoever made one there.
-    if (notKnownMade(row)) {
+    // One that is there keeps its row, so a cleanup names it.
+    if (notKnownMade(row) && !mayBeThere(row.path as string)) {
       recordResource(root, crs, {
         kind: "harness-dir",
         path: row.path as string,
@@ -592,6 +595,15 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
     seam("registry-entry:finished");
   }
 
+  // One request waits at a time: what was asked in a folder a cleanup let go is taken back.
+  for (const other of harnessFolders(readResources(root, crs))) {
+    if (other === dir || !isRealFolder(other)) continue;
+    try {
+      await opts.withdrawApproval?.({ crs, harnessDir: other });
+    } catch {
+      // That folder is the person's now, and one that takes no writes stops nothing here.
+    }
+  }
   // Nobody is asked for what needs nobody: an earlier request is not this harness's any more.
   let decision: string | undefined;
   if (asked !== undefined && opts.fileApproval !== undefined) {

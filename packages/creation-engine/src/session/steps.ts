@@ -6,10 +6,10 @@
  */
 import { isDeepStrictEqual } from "node:util";
 import type { CreationOutcome, CreationStep } from "@crewhaus/control-contract";
-import { uniqueCommands, withChecks } from "../agreement";
+import { uniqueCommands } from "../agreement";
 import { type Answers, type IntentDraft, UNKNOWN, outcomeOf, readAnswer } from "../catalog";
 import type { Claim } from "../claims";
-import { afterAnswer, intentInOnePlace } from "../last-word";
+import { afterAnswer, intentInOnePlace, withRequired } from "../last-word";
 import { checkEdit, intentProblem, repositoryOf } from "../plan";
 import {
   type Classify,
@@ -58,9 +58,12 @@ export type DraftEdit = Pick<StepMove, "cmd"> & { readonly expectedRev?: number 
 /** The drafts a change to one of them also changes, as they were and as they become. */
 type Beside = Pick<Drafts, "agreement" | "intent">;
 
-/** Write the drafts that `next` changes. Each is written whole, under the session's lease. */
+/**
+ * Write the drafts that `next` changes, once the change itself is written. The agreement is
+ * last: until then what was agreed still counts, so a stop part way leaves the plan as it was.
+ */
 function writeBeside(root: string, crs: string, before: Beside, next: Beside): void {
-  for (const name of ["agreement", "intent"] as const) {
+  for (const name of ["intent", "agreement"] as const) {
     if (!isDeepStrictEqual(before[name], next[name])) writeDraft(root, crs, name, next[name]);
   }
 }
@@ -186,8 +189,9 @@ export function answerQuestion(
       to: repositoryOf(root, crs, answers),
     });
     checkEdit(root, crs, { answers, ...next });
+    const wrote = writeDraft(root, crs, "answers", answers, guardOf(opts));
     writeBeside(root, crs, before, next);
-    return writeDraft(root, crs, "answers", answers, guardOf(opts));
+    return wrote;
   });
 }
 
@@ -228,19 +232,27 @@ function checkedAnswer(head: SessionHead, question: string, answer: GivenAnswer)
 const MAX_NAMED_CHECKS = 20;
 
 /**
- * The rows kept from before, with a setting this edit names by its own field taken from it:
- * the checks and where they run each have a row and a field, and the last one said counts.
+ * The agreement kept from before, with each setting this edit names by its own field taken
+ * from its row: the checks and where they run each have a row and a field, and the last one
+ * said counts. A row this edit sets counts over the one kept for the next repository.
  */
 function lastWord(
-  rows: AgreementDraft["rows"],
-  { checks, checksOnThisComputer }: AgreementDraft,
-): NonNullable<AgreementDraft["rows"]> {
-  const next: Partial<Record<EditableRow, unknown>> = { ...rows };
+  kept: AgreementDraft,
+  { checks, checksOnThisComputer, rows }: AgreementDraft,
+  repo: string | undefined,
+): AgreementDraft & { readonly rows: NonNullable<AgreementDraft["rows"]> } {
+  const {
+    rows: before,
+    unplaced,
+    ...rest
+  } = checks !== undefined ? withRequired(kept, checks, repo) : kept;
+  const next: Partial<Record<EditableRow, unknown>> = { ...before };
   if (checksOnThisComputer !== undefined) Reflect.deleteProperty(next, "local-checks");
-  if (checks !== undefined && next.checks !== null && typeof next.checks === "object") {
-    next.checks = withChecks(next.checks, checks);
-  }
-  return next;
+  const waits = Object.fromEntries(
+    Object.entries(unplaced ?? {}).filter(([id]) => rows?.[id as EditableRow] === undefined),
+  );
+  const still = Object.keys(waits).some((id) => id !== "repo");
+  return { ...rest, ...(still ? { unplaced: waits } : {}), rows: { ...next, ...rows } };
 }
 
 /** Set what a person agreed to. Merging and deploying are never among the rows. */
@@ -259,8 +271,11 @@ export function editAgreement(
   const command = { kind: "creation.agreement.edit", cmd: opts.cmd } as const;
   return underLease(root, crs, { what: "saving the agreement", command }, () => {
     // What the edit does not name keeps its value; a row set to `null` is unset.
-    const { rows: keptRows, ...kept } = readAgreement(root, crs).value;
-    const rows = { ...lastWord(keptRows, draft), ...draft.rows };
+    const { rows, ...kept } = lastWord(
+      readAgreement(root, crs).value,
+      draft,
+      repositoryOf(root, crs, readAnswers(root, crs).value),
+    );
     const named = uniqueCommands([...(kept.named ?? []), ...(kept.checks ?? [])]);
     const merged: AgreementDraft = {
       ...kept,
@@ -291,8 +306,9 @@ export function editIntent(
     const { agreement, intent } = intentInOnePlace({ agreement: agreed, intent: said });
     const next = { agreement, intent: { ...intent, ...edits } };
     checkEdit(root, crs, next);
+    const wrote = writeDraft(root, crs, "intent", next.intent, guardOf(opts));
     writeBeside(root, crs, { agreement: agreed, intent: next.intent }, next);
-    return writeDraft(root, crs, "intent", next.intent, guardOf(opts));
+    return wrote;
   });
 }
 
