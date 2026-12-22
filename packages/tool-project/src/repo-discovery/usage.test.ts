@@ -27,8 +27,9 @@ import {
   readProjectUsage,
 } from "@crewhaus/control-records";
 import { discoverProject } from "./discover";
+import { USAGE_CAPS } from "./rules";
 import { projectStore } from "./store";
-import { parseUsage, usageNote } from "./usage";
+import { parseUsage, usageLeftOut, usageNote } from "./usage";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -179,7 +180,10 @@ describe("what is kept", () => {
     await discoverProject(harness, deps);
     expect(projectStore(harness).source(id)).toMatchObject({ state: "excluded" });
     expect(projectStore(harness).body(id)).toBeUndefined();
-    expect(lastRead(harness)).toMatchObject({ events: 6 });
+    expect(lastRead(harness)).toMatchObject({
+      events: 6,
+      omitted: [{ of: "event", reason: "excluded", count: 1 }],
+    });
   });
 });
 
@@ -214,10 +218,10 @@ describe("what is dropped", () => {
       const read = lastRead(harness);
       expect(read?.events).toBe(3);
       expect(read?.omitted).toEqual([
-        { reason: "private-field", count: 1 },
-        { reason: "private-field", name: "context", count: 1 },
-        { reason: "private-field", name: "email", count: 1 },
-        { reason: "private-field", name: "user_id", count: 2 },
+        { of: "field", reason: "private-field", count: 1 },
+        { of: "field", reason: "private-field", name: "context", count: 1 },
+        { of: "field", reason: "private-field", name: "email", count: 1 },
+        { of: "field", reason: "private-field", name: "user_id", count: 2 },
       ]);
       const everything = `${storedText(harness)}\n${JSON.stringify([answer, read, usageRows(harness), projectStore(harness).manifest()])}`;
       for (const marker of MARKERS) expect(everything).not.toContain(marker);
@@ -245,8 +249,8 @@ describe("what is dropped", () => {
     expect([...got.events.keys()]).toEqual(["kept"]);
     expect(got.events.get("kept")?.count).toBe(1);
     expect(got.omitted).toEqual([
-      { reason: "private-field", name: "event", count: 4 },
-      { reason: "private-field", name: "version", count: 1 },
+      { of: "row", reason: "private-field", name: "event", count: 4 },
+      { of: "row", reason: "private-field", name: "version", count: 1 },
     ]);
   });
 
@@ -267,7 +271,7 @@ describe("what is dropped", () => {
     ].join("\n");
     const got = parseUsage(text, "jsonl", { now: NOW });
     expect(got.events.get("ok")?.count).toBe(1);
-    expect(got.omitted).toEqual([{ reason: "unreadable", count: 11 }]);
+    expect(got.omitted).toEqual([{ of: "row", reason: "unreadable", count: 11 }]);
   });
 
   test("a `__proto__` field is a field like any other, and changes no object", () => {
@@ -278,8 +282,8 @@ describe("what is dropped", () => {
     );
     expect([...got.events.keys()]).toEqual(["ok"]);
     expect(got.omitted).toEqual([
-      { reason: "private-field", name: "__proto__", count: 1 },
-      { reason: "private-field", name: "constructor", count: 1 },
+      { of: "field", reason: "private-field", name: "__proto__", count: 1 },
+      { of: "field", reason: "private-field", name: "constructor", count: 1 },
     ]);
     expect(({} as Record<string, unknown>)["event"]).toBeUndefined();
   });
@@ -291,23 +295,23 @@ describe("what is dropped", () => {
     const many = Array.from({ length: 5 }, (_, i) => ({ event: `e${i}`, date: day }));
     const rows = capped(many, { rows: 3 });
     expect([...rows.events.keys()]).toEqual(["e0", "e1", "e2"]);
-    expect(rows.omitted).toEqual([{ reason: "cap-reached", count: 2 }]);
+    expect(rows.omitted).toEqual([{ of: "row", reason: "cap-reached", count: 2 }]);
     const names = capped(many, { events: 2 });
     expect([...names.events.keys()]).toEqual(["e0", "e1"]);
-    expect(names.omitted).toEqual([{ reason: "cap-reached", count: 3 }]);
+    expect(names.omitted).toEqual([{ of: "row", reason: "cap-reached", count: 3 }]);
     const versions = capped(
       many.map((_, i) => ({ event: "e", date: day, version: `1.${i}` })),
       { versionsPerEvent: 2 },
     );
     expect(versions.events.get("e")?.count).toBe(2);
-    expect(versions.omitted).toEqual([{ reason: "cap-reached", count: 3 }]);
+    expect(versions.omitted).toEqual([{ of: "row", reason: "cap-reached", count: 3 }]);
     const fields = capped([{ event: "e", date: day, aa: 1, bb: 1, cc: 1, dd: 1 }], {
       fieldNames: 2,
     });
     expect(fields.omitted).toEqual([
-      { reason: "private-field", count: 2 },
-      { reason: "private-field", name: "aa", count: 1 },
-      { reason: "private-field", name: "bb", count: 1 },
+      { of: "field", reason: "private-field", count: 2 },
+      { of: "field", reason: "private-field", name: "aa", count: 1 },
+      { of: "field", reason: "private-field", name: "bb", count: 1 },
     ]);
   });
 
@@ -318,7 +322,8 @@ describe("what is dropped", () => {
       { now: NOW, cut: true },
     );
     expect(got.events.get("ok")?.count).toBe(1);
-    expect(got.omitted).toEqual([{ reason: "cap-reached", count: 1 }]);
+    // How many rows were past the cut is not known, so no number is given.
+    expect(got.omitted).toEqual([{ of: "file", reason: "cap-reached" }]);
   });
 });
 
@@ -403,7 +408,7 @@ describe("what is said about usage", () => {
     await discoverProject(at.harness, deps);
     notes.push(usageNote(at.harness));
     expect(notes[2]).toEqual({ present: true, note: "Observed: 12 events, newest 2026-11-24" });
-    writeFileSync(at.path, "");
+    writeFileSync(at.path, "\n");
     await discoverProject(at.harness, deps);
     notes.push(usageNote(at.harness));
     expect(notes[3]).toEqual({ present: true, note: "Observed: no events in the file" });
@@ -412,4 +417,95 @@ describe("what is said about usage", () => {
     expect(existsSync(at.path)).toBe(true);
     for (const { note } of notes) expect(note).not.toMatch(/user|customer|people|person|demand/i);
   });
+
+  /** What is said after one discovery over `text`, and what was left out, in words. */
+  async function discovered(name: string, text: string) {
+    const { harness } = await connected(name, text);
+    await discoverProject(harness, deps);
+    return {
+      harness,
+      note: usageNote(harness),
+      left: usageLeftOut(lastRead(harness)?.omitted ?? []),
+    };
+  }
+  const row = (event: string, date = "2026-11-24") => ({ event, date });
+
+  test("no events is said only of a file that holds none", async () => {
+    const none = { present: true, note: "Observed: no events in the file" };
+    expect((await discovered("usage.jsonl", "")).note).toEqual(none);
+    expect((await discovered("usage.csv", "")).note).toEqual(none);
+    expect((await discovered("usage.csv", "event,date\n")).note).toEqual(none);
+  });
+
+  test("rows under other names say the file names no event and no date, in both formats", async () => {
+    const other = [
+      { name: "ok", timestamp: "2026-11-24", n: 3 },
+      { name: "ok", timestamp: "2026-11-25", n: 1 },
+    ];
+    expect((await discovered("usage.jsonl", jsonl(other))).note).toEqual({
+      present: false,
+      note: "Usage unknown: the usage file has not been read. The file has no row with an event and a date",
+    });
+    expect((await discovered("usage.csv", "name,timestamp,n\nok,2026-11-24,3\n")).note).toEqual({
+      present: false,
+      note: "Usage unknown: the usage file has not been read. The file has no event and date columns",
+    });
+  });
+
+  test("rows none of which could be used are unknown usage, with how many", async () => {
+    const note = "Usage unknown: no row of the usage file could be read";
+    const dates = "event,date\nok,11/10/2026\nok,11/11/2026\n";
+    const csv = await discovered("usage.csv", dates);
+    expect(csv.note).toEqual({ present: false, note: `${note}. Left out: 2 rows` });
+    expect(csv.left).toEqual(["Left out: 2 rows: each could not be read"]);
+    const json = await discovered("usage.jsonl", jsonl([row("ok", "11/10/2026"), row("ok", "x")]));
+    expect(json.note).toEqual(csv.note);
+    const names = await discovered(
+      "usage.jsonl",
+      jsonl([row("account 123456"), row("ana@example.com")]),
+    );
+    expect(names.note).toEqual({ present: false, note: `${note}. Left out: 2 rows` });
+    expect(names.left).toEqual(["Left out: 2 rows whose event name looks like an identifier"]);
+    const flagged = await connected("usage.jsonl", jsonl([row("planted name")]));
+    await discoverProject(flagged.harness, {
+      ...deps,
+      classify: async (text, opts) => ({
+        ...(await classifyBoundary(text, opts)),
+        ...(text.includes("planted") ? { action: "redact" as const, redacted: "[withheld]" } : {}),
+      }),
+    });
+    expect(usageNote(flagged.harness)).toEqual({
+      present: false,
+      note: `${note}. Left out: 1 event name`,
+    });
+  });
+
+  test("a file whose every event name a person excluded says so", async () => {
+    const { harness } = await connected("usage.jsonl", jsonl([row("one"), row("two")]));
+    await discoverProject(harness, deps);
+    for (const { id } of usageRows(harness)) {
+      expect((await projectStore(harness).exclude(id, true, ACTOR)).ok).toBe(true);
+    }
+    await discoverProject(harness, deps);
+    expect(usageNote(harness)).toEqual({
+      present: false,
+      note: "Usage unknown: a person excluded every event name in the usage file",
+    });
+    expect(usageLeftOut(lastRead(harness)?.omitted ?? [])).toEqual([
+      "Left out: 2 event names: each was excluded by a person",
+    ]);
+  });
+
+  test("a file past the byte cap says its end was not counted, and gives it no number", async () => {
+    const line = `${JSON.stringify(row("ok"))}\n`;
+    const whole = line.repeat(Math.ceil(USAGE_CAPS.fileBytes / line.length) + 5_000);
+    const got = await discovered("usage.jsonl", whole);
+    expect(got.note.present).toBe(true);
+    expect(got.left[0]).toBe(
+      "The file is larger than Home reads, so its last part was not counted",
+    );
+    // The cap's own count is of rows that were read, never of the part that was not.
+    for (const said of got.left.slice(1))
+      expect(said).toMatch(/^Left out: \d+ rows: each came after/);
+  }, 20_000); // parses a megabyte of rows
 });

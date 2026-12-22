@@ -20,6 +20,7 @@ import {
   append,
   projectDirOf,
   projectEventsLedger,
+  readConnectionBindings,
   readPage,
   writeConnectionBindings,
   writeHarnessIdentity,
@@ -629,5 +630,15 @@ describe("the weekly report", () => {
         counts: { included: 1, omitted: 0, sources: 1 },
       },
     ]);
+    // The call's own signal ends the discovery it started.
+    const cut = JSON.parse(
+      String(await tool.execute({}, { runContext: rc(), signal: AbortSignal.abort() })),
+    );
+    expect(cut).toMatchObject({ included: 0, bindings: [{ name: "site", sync: "failed" }] });
+    const bound = readConnectionBindings(dir);
+    expect(bound.state === "present" && bound.file.bindings["site"]).toMatchObject({
+      sync: "failed",
+      why: "The check took too long",
+    });
   });
 });

@@ -50,6 +50,41 @@ function collected(text = TEXT): Collected {
   };
 }
 
+describe("what a discovery did not read", () => {
+  test("is the newest one's parts, by binding, and never a name from the project", async () => {
+    const store = projectStore(harness());
+    expect(store.unread()).toEqual([]);
+    const of = (ref: string, reason: string, count?: number) =>
+      ({
+        kind: "file",
+        binding: "app",
+        ref,
+        reason,
+        ...(count !== undefined ? { count } : {}),
+      }) as never;
+    await store.record(
+      {
+        included: [],
+        omitted: [
+          of("(the rest of the tree)", "cap-reached"),
+          of("(the rest of the files)", "timed-out", 3),
+          of("(planted name).md", "link"),
+          of("(user_id)", "private-field", 2),
+          of(".env", "secret-shaped"),
+        ],
+        excerpts: [],
+      },
+      ACTOR,
+    );
+    expect(store.unread()).toEqual([
+      { binding: "app", part: "the rest of the tree", reason: "cap-reached" },
+      { binding: "app", part: "the rest of the files", reason: "timed-out", count: 3 },
+    ]);
+    await store.record(collected(), ACTOR);
+    expect(store.unread()).toEqual([]);
+  });
+});
+
 describe("the project store", () => {
   test("a source keeps its id across collections, and its lines hold no text", async () => {
     const dir = harness();

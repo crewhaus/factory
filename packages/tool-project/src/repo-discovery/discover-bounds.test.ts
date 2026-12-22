@@ -3,7 +3,7 @@
  * while it is the one that was added, and a person's exclusion that holds for the life of
  * the harness.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   existsSync,
   mkdirSync,
@@ -36,6 +36,7 @@ import {
 } from "../../../tool-work/src/workspace/test-helpers";
 import { type DiscoverDeps, discoverProject } from "./discover";
 import { isoWeekOf, renderReport } from "./report";
+import { DISCOVER_DEADLINE_MS } from "./rules";
 import { projectStore } from "./store";
 
 type GitPort = NonNullable<DiscoverDeps["git"]>;
@@ -258,10 +259,109 @@ describe("one deadline bounds a whole discovery", () => {
         }),
       );
       // Its clone was brought up to date before the issues: that check went well.
-      expect(bindingOf(b.dir, "app")?.okAt).toBeDefined();
+      expect(bindingOf(b.dir, "app")).toMatchObject({
+        sync: "failed",
+        why: "The check took too long",
+        okAt: expect.any(String),
+      });
     },
     SLOW,
   );
+
+  for (const [step, rest] of [
+    ["ls-tree", "(the repository)"],
+    ["cat-file", "(the rest of the files)"],
+    ["log", "(the history)"],
+  ] as const) {
+    test(
+      `a git that never answers a clone's ${step} is left behind: ${rest}`,
+      async () => {
+        const b = await bench();
+        open.push(b);
+        await bind(b.dir, "app", onHost);
+        const ended = new AbortController();
+        let stalled = 0;
+        const git: GitPort = async (args, opts) => {
+          if (args.includes(step)) {
+            stalled += 1;
+            ended.abort();
+            // Never an answer, whatever the signal it was given says.
+            return new Promise(() => undefined);
+          }
+          const { signal: _ignored, ...others } = opts;
+          return runGit(args, others);
+        };
+        expect(
+          await discoverProject(b.dir, { ...depsFor(b), git, deadlineSignal: ended.signal }),
+        ).toMatchObject({
+          ok: true,
+          bindings: [{ name: "app", sync: "failed", why: "The check took too long" }],
+        });
+        expect(stalled).toBe(1);
+        expect(leftOut(b.dir)).toContainEqual(["app", rest, "timed-out"]);
+        expect(bindingOf(b.dir, "app")).toMatchObject({
+          sync: "failed",
+          why: "The check took too long",
+        });
+      },
+      SLOW,
+    );
+  }
+
+  test("without a signal of its own a discovery is given the deadline", async () => {
+    const harness = tempDir("tool-project-harness-");
+    const folder = tempDir("tool-project-folder-");
+    writeFileSync(join(folder, "README.md"), "# Site\n");
+    await bind(harness, "site", { path: folder });
+    const timeout = spyOn(AbortSignal, "timeout").mockImplementation((ms: number) =>
+      ms === DISCOVER_DEADLINE_MS ? AbortSignal.abort() : new AbortController().signal,
+    );
+    try {
+      // The signal it made has ended already, so this discovery ends with it.
+      expect(await discoverProject(harness, { env: {}, actor: ACTOR })).toMatchObject({
+        ok: true,
+        bindings: [{ name: "site", sync: "failed", why: "The check took too long" }],
+      });
+      expect(timeout).toHaveBeenCalledWith(DISCOVER_DEADLINE_MS);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  test("a folder the deadline cut short is failed, in the answer and on its binding", async () => {
+    const harness = tempDir("tool-project-harness-");
+    const folder = tempDir("tool-project-folder-");
+    writeFileSync(join(folder, "CONTRIBUTING.md"), "One.\n");
+    writeFileSync(join(folder, "README.md"), "Two.\n");
+    await bind(harness, "site", { path: folder });
+    const failed = { name: "site", sync: "failed", why: "The check took too long" };
+    const deps = { env: {}, actor: ACTOR };
+    expect(
+      await discoverProject(harness, { ...deps, deadlineSignal: AbortSignal.abort() }),
+    ).toMatchObject({ ok: true, included: 0, bindings: [failed] });
+    expect(leftOut(harness)).toEqual([["site", "(the folder)", "timed-out"]]);
+    expect(bindingOf(harness, "site")).toMatchObject({ sync: "failed", why: failed.why });
+    expect(bindingOf(harness, "site")?.okAt).toBeUndefined();
+
+    const ended = new AbortController();
+    expect(
+      await discoverProject(harness, {
+        ...deps,
+        deadlineSignal: ended.signal,
+        classify: async (text, opts) => {
+          if (text.includes("Two.")) ended.abort();
+          const { classifyBoundary } = await import("@crewhaus/boundary-classifier");
+          return classifyBoundary(text, opts);
+        },
+      }),
+    ).toMatchObject({ ok: true, included: 1, bindings: [failed] });
+    expect(projectStore(harness).unread()).toEqual([
+      { binding: "site", part: "the rest of the files", reason: "timed-out", count: 1 },
+      { binding: "site", part: "the history", reason: "timed-out" },
+    ]);
+    expect(bindingOf(harness, "site")).toMatchObject({ sync: "failed", why: failed.why });
+    expect(bindingOf(harness, "site")?.okAt).toBeUndefined();
+  });
 });
 
 describe("a folder is read only while it is the one that was added", () => {
