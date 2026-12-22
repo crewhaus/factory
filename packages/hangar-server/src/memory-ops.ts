@@ -58,16 +58,19 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   type FrozenProof,
   type PlanRecord,
+  type TrashErrorReason,
   type UnverifiedRef,
   createContinuityStore,
   isProvenByAssertion,
   listTrash,
   parseTrashTimestamp,
   renderLadderStatus,
+  restoreBlockedBy,
   restoreFromTrash,
 } from "@crewhaus/continuity-store";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import { createMemoryStore } from "@crewhaus/memory-store";
+import { currentCommand } from "./command-context";
 import {
   MAX_FACT_FILE_BYTES,
   MAX_MEMORY_ITEMS,
@@ -706,7 +709,7 @@ function factStore(ctx: M3Context, spec: string): ReturnType<typeof createMemory
  * `POST /api/h/:id/memory/facts/:spec/forget` — supersede a fact.
  *
  * Body: `{ factId, reason, confirm: true }`. Writes a `superseded` tombstone
- * through the memory store with `reason` recorded. NEVER removes the
+ * through the memory store with `reason`, the person and the command recorded. NEVER removes the
  * original line — the fold is what makes it disappear from the live view.
  *
  * `factId` must be an id. The store ALSO accepts free text (it then forgets
@@ -727,7 +730,14 @@ export const memoryForget: M3Handler = async (ctx) => {
   const store = factStore(ctx, spec);
   let forgotten: ReadonlyArray<{ id: string; text: string }>;
   try {
-    forgotten = (await store.forget(factId, { reason })).map((e) => ({
+    const by = await ctx.storedActor?.();
+    const cmd = currentCommand()?.commandId;
+    const forget = {
+      reason,
+      ...(by !== undefined ? { by } : {}),
+      ...(cmd !== undefined ? { cmd } : {}),
+    };
+    forgotten = (await store.forget(factId, forget)).map((e) => ({
       id: e.id,
       text: maskText(e.text),
     }));
@@ -1172,9 +1182,16 @@ export const continuity: M3Handler = async (ctx) => {
  *
  * `.crewhaus/trash/<ts>/` snapshots. This directory is the reason "clear" is
  * safe; surfacing it is what makes the promise visible. Each snapshot lists
- * the files it holds (paths relative to `.crewhaus`) and whether restoring
- * it would collide with a file that came back since.
+ * the files it holds (paths relative to `.crewhaus`) and whether the restore
+ * would be refused now, by the restore's own check: what is in the way, and why.
  */
+/** Why a snapshot can't go back, in the words the trash browser shows. */
+const BLOCKED_WORDS: Readonly<Record<TrashErrorReason, string>> = {
+  occupied: "Something was written in its place since then. Move that aside first.",
+  unsafe: "It holds something besides working memory, or its place here is a link.",
+  unknown: "It is not in the trash any more.",
+};
+
 /** The CLI twin of the trash list. */
 const TRASH_VERB = "crewhaus state trash";
 
@@ -1199,25 +1216,28 @@ export const continuityTrash: M3Handler = async (ctx) => {
     };
   }
   const nowMs = ctx.now();
-  const snapshots = listed
-    .map((snap) => {
-      const atMs = parseTrashTimestamp(snap.ts);
-      // Per FILE: a snapshot entry is a name, and a name can be a symlink.
-      const files = snap.files.filter(
-        (rel) =>
-          resolveInside(dir, [".crewhaus", "trash", snap.ts, ...rel.split("/")]) !== undefined,
-      );
-      const collides = files.filter((rel) => existsSync(join(crewhaus, rel)));
-      return {
-        ts: snap.ts,
-        at: atMs === null ? null : new Date(atMs).toISOString(),
-        ageMs: atMs === null ? null : nowMs - atMs,
-        files,
-        restorable: collides.length === 0,
-        blockedBy: collides,
-      };
-    })
-    .sort((a, b) => (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0));
+  const snapshots = (
+    await Promise.all(
+      listed.map(async (snap) => {
+        const atMs = parseTrashTimestamp(snap.ts);
+        // Per FILE: a snapshot entry is a name, and a name can be a symlink.
+        const files = snap.files.filter(
+          (rel) =>
+            resolveInside(dir, [".crewhaus", "trash", snap.ts, ...rel.split("/")]) !== undefined,
+        );
+        const blocked = await restoreBlockedBy(snap.ts, crewhaus);
+        return {
+          ts: snap.ts,
+          at: atMs === null ? null : new Date(atMs).toISOString(),
+          ageMs: atMs === null ? null : nowMs - atMs,
+          files,
+          restorable: blocked === undefined,
+          blockedBy: blocked?.paths ?? [],
+          ...(blocked !== undefined ? { blockedReason: BLOCKED_WORDS[blocked.reason] } : {}),
+        };
+      }),
+    )
+  ).sort((a, b) => (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0));
   return {
     ...readBase(
       snapshots.length > 0,

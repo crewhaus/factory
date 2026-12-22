@@ -13,7 +13,8 @@
     "./plugin-grants": "./src/plugin-grants.ts",
     "./notifications": "./src/notify-local.ts",
     "./onboarding": "./src/onboarding.ts",
-    "./spec-commit": "./src/spec-commit.ts"
+    "./spec-commit": "./src/spec-commit.ts",
+    "./knowledge-conflicts": "./src/knowledge-conflicts.ts"
   },
   "scripts": {
     "test": "bun test src"
@@ -42,6 +43,7 @@
     "@crewhaus/harness-registry": "workspace:*",
     "@crewhaus/harness-supervisor": "workspace:*",
     "@crewhaus/ir": "workspace:*",
+    "@crewhaus/knowledge-index": "workspace:*",
     "@crewhaus/memory-store": "workspace:*",
     "@crewhaus/permission-engine": "workspace:*",
     "@crewhaus/plugin-loader": "workspace:*",

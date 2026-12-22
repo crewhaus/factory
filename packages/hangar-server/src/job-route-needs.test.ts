@@ -938,7 +938,7 @@ describe("every job route carries what it checked into the job's start-time chec
     // The server's own access plumbing (the choke point, the request context and the
     // per-harness visibility probe), the one rule for the owner's moves on a harness's bars
     // and its refusal (`bars.ts`, asked with the request's own authority for the harness it
-    // names), and the v1 operations, which are not job rows, authorize by other names,
+    // names), the menu's one read (`omnibox.ts`), and the v1 operations, which are not job rows, authorize by other names,
     // outside any M3 handler.
     expect(
       [...new Set(hits(/\b(?:access\??|context)\.authorize\s*(?:\?\.\s*)?\(/g, () => true))].sort(),
@@ -947,6 +947,7 @@ describe("every job route carries what it checked into the job's start-time chec
         "access.ts requestAllows",
         "bars.ts barsRefusal",
         "bars.ts mayMoveBars",
+        "omnibox.ts searchHome",
         "server.ts startHangarServer",
         "v1/access-ops.ts manages",
         "v1/attention-acts.ts requireOn",
@@ -963,6 +964,8 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/events.ts viewOf",
         "v1/harnesses.ts get",
         "v1/home.ts seesHostPaths",
+        "v1/knowledge-shared.ts offersFor",
+        "v1/knowledge-writes.ts managesErasure",
         "v1/meta.ts me",
         "v1/meta.ts resolvePrincipal",
         "v1/notifications.ts manages",

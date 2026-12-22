@@ -41,6 +41,7 @@ import { HARNESS_HANDLERS } from "./harnesses";
 import { HOME_HOME } from "./home";
 import { HOME_INSPECTION } from "./inspect";
 import { HOME_INTEGRATIONS } from "./integrations";
+import { HOME_KNOWLEDGE } from "./knowledge";
 import { CORE_REF_RESOLVERS, META_HANDLERS } from "./meta";
 import { PROJECT_HANDLERS, PROJECT_REF_RESOLVERS } from "./project";
 import { HOME_QUALITY } from "./quality";
@@ -115,7 +116,7 @@ export const HOME_AREAS: readonly HomeAreaRuntime[] = [
 
   HOME_INTEGRATIONS,
 
-  // HOME_KNOWLEDGE,
+  HOME_KNOWLEDGE,
 
   // HOME_PEOPLE,
 

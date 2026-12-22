@@ -40,6 +40,26 @@ describe("openSettingsStore", () => {
     }
   });
 
+  test("what Home reads from Thredz is in the file only while it is turned off", () => {
+    const dir = root();
+    const stored = () => JSON.parse(readFileSync(join(dir, SETTINGS_FILENAME), "utf8"));
+    try {
+      const store = openSettingsStore(dir);
+      store.update({ knowledge: { thredzIndex: true } });
+      expect(stored()).not.toHaveProperty("knowledge");
+      store.update({ knowledge: { thredzIndex: false } });
+      expect(stored()["knowledge"]).toEqual({ thredzIndex: false });
+      // Another setting's change keeps it, and so does a restart.
+      store.update({ readOnly: true });
+      expect(openSettingsStore(dir).get().knowledge).toEqual({ thredzIndex: false });
+      store.update({ knowledge: { thredzIndex: true } });
+      expect(stored()).not.toHaveProperty("knowledge");
+      expect(store.get()).not.toHaveProperty("knowledge");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("a torn settings file warns, degrades to defaults, and is NOT deleted", () => {
     const dir = root();
     try {

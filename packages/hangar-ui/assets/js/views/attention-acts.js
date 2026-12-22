@@ -118,6 +118,19 @@ export const CHOICES = Object.freeze({
     "Opens the rule, to resume it after reading what it will do.",
   ],
   "delegation-alert.turn-off": ["open", "Opens the rule, to turn it off."],
+  "source-conflict.prefer-a": [
+    "act",
+    "Keeps the first. The second is set aside, and stays in history.",
+  ],
+  "source-conflict.prefer-b": [
+    "act",
+    "Keeps the second. The first is set aside, and stays in history.",
+  ],
+  "source-conflict.keep-both": [
+    "act",
+    "Keeps both. This isn't asked again unless one of them changes.",
+  ],
+  "source-conflict.later": ["act", "Asks again in a week."],
 });
 
 /**
@@ -219,6 +232,10 @@ const CHOICE_LABELS = Object.freeze({
   "delegation-alert.inspect": "See what happened",
   resume: "Resume the rule…",
   "turn-off": "Turn off",
+  "prefer-a": "Keep the first",
+  "prefer-b": "Keep the second",
+  "keep-both": "Keep both",
+  later: "Ask me later",
 });
 
 /** What a carried-out choice is announced as. */
@@ -241,6 +258,10 @@ const DONE_WORDS = Object.freeze({
   decline: "Declined.",
   merge: "Approved. Home merges it at the checked commit and reports here if it can't.",
   "not-yet": "Left unmerged.",
+  "prefer-a": "The first is kept.",
+  "prefer-b": "The second is kept.",
+  "keep-both": "Both are kept.",
+  later: "Put off for a week.",
 });
 
 /** What a missing permission means, in words. */
@@ -248,6 +269,7 @@ const PERMISSION_WORDS = Object.freeze({
   "h.deploy": "You can't deploy here.",
   "h.spec.edit": "You can't edit the spec here.",
   "h.budget.extend": "You can't raise the budget here.",
+  "h.memory.write": "You can't change what it knows here.",
 });
 
 const CLASS_RANK = Object.freeze({ operator: 1, maintainer: 2, owner: 3 });
@@ -441,8 +463,27 @@ export function asksFirst(model) {
     model.id === "promote" ||
     model.id === "act" ||
     model.id === "keep-setting" ||
-    model.id === "decline"
+    model.id === "decline" ||
+    model.id === "prefer-a" ||
+    model.id === "prefer-b" ||
+    model.id === "keep-both"
   );
+}
+
+/**
+ * What the two sides of a disagreement say, as the item says when it is read on its own: the
+ * list names neither. Nothing for any other item, or for a reader who may not read content.
+ * Pure.
+ */
+export function sideLines(item) {
+  const { about, a, b } = item?.body ?? {};
+  if (item?.kind !== "source-conflict" || typeof a !== "string" || typeof b !== "string") return [];
+  const named = Array.isArray(about) ? about.filter((name) => typeof name === "string") : [];
+  return [
+    ...(named.length > 0 ? [`About: ${named.join(", ")}`] : []),
+    `The first: ${a}`,
+    `The second: ${b}`,
+  ];
 }
 
 /** What is announced after an act, with what is left in the list. Pure. */
@@ -473,6 +514,8 @@ export function sideActs(item, you) {
   const add = (id, label, why) => acts.push({ id, label, why: why ?? null });
   const open = OPEN_STATES.has(item?.state);
   const decides = item?.band === "decide";
+  // What a person chose about an item with no record of its own can be taken up again.
+  const settledHere = !decides || item?.source?.kind === "producer";
   const mayAct = reach.act ? null : "You can read this, but not act on it.";
   if (open) {
     add("assign", typeof item?.assignee === "string" ? "Reassign…" : "Assign…", mayAct);
@@ -484,7 +527,7 @@ export function sideActs(item, you) {
     }
     if (!decides) add("dismiss", "Set aside…", mayAct);
   } else if (
-    !decides &&
+    settledHere &&
     item?.state === "resolved" &&
     (item?.resolution?.how === "dismissed" || item?.resolution?.how === "acted")
   ) {
@@ -694,7 +737,9 @@ export function confirmChoice(item, model, ctx) {
   return formDialog({
     title: `${model.label}: ${ctx.title}`,
     lead: model.effect,
-    details: [ctx.where, ctx.deadline].filter((line) => typeof line === "string" && line !== ""),
+    details: [ctx.where, ctx.deadline, ...(ctx.says ?? [])].filter(
+      (line) => typeof line === "string" && line !== "",
+    ),
     action: model.label,
     danger: model.id === "deny" || model.id === "reject",
     ...(model.twin !== null ? { twinOf: () => model.twin } : { twinReason: model.reason }),

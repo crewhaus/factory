@@ -1351,6 +1351,8 @@ describe("the versioned API: every served operation, for every role and credenti
       // A creation session's question, and a draft of a spec change.
       if (name === "q") return "result";
       if (name === "draft") return "20261201T101112Z-0123abcd";
+      // Something a harness knows: its store, its spec, its partition and its own id there.
+      if (name === "item") return "wiki~support~-~billing-faq";
       return `${name}_${ULID_SAMPLE}`;
     });
   }

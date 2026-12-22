@@ -504,6 +504,10 @@ describe("every twin maps to exactly one request", () => {
     crs: mintId("crs"),
     csrc: mintId("csrc"),
     draft: "20261201T090000Z-0a1b2c3d",
+    item: "wiki~support~-~billing-faq",
+    fact: "mem_0123456789abcdef",
+    lesson: "l0123456789abcdef",
+    stamp: "2026-11-07T10-20-30",
   };
   const SAMPLES = [
     {
@@ -600,7 +604,7 @@ describe("every twin maps to exactly one request", () => {
       }
     }
     expect([...failing].sort()).toEqual(Object.keys(REMOTE_UNSUPPORTED).sort());
-    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(43);
+    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(53);
     expect(mapped).toBeGreaterThanOrEqual(2 * 80);
   });
 

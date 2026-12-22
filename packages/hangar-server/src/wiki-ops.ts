@@ -72,6 +72,7 @@ import {
   extractWikilinks,
   parseArticle,
 } from "@crewhaus/wiki-store";
+import { currentCommand } from "./command-context";
 import { MAX_TEXT_BYTES } from "./constants";
 import { HttpError } from "./http";
 import { readTextCapped } from "./jsonl";
@@ -370,8 +371,8 @@ function wikiRows(ctx: M3Context, target: WikiTarget, nowMs: number): WikiRow[] 
  * same edit. A `learning:` block sets the same gate at lower time (unless it
  * is explicitly disabled), so the presence of one counts.
  */
-function sourcesRequired(ctx: M3Context): boolean {
-  const yamlText = readHarnessSpec(harnessDirOf(ctx)) ?? "";
+export function wikiSourcesRequired(dir: string): boolean {
+  const yamlText = readHarnessSpec(dir) ?? "";
   const wiki = specBlock(yamlText, ["memory", "wiki"]);
   if (wiki !== undefined && specScalar(wiki, "requireSources") === "true") return true;
   const learning = specBlock(yamlText, ["learning"]);
@@ -464,7 +465,7 @@ export const wikiWrite: M3Handler = async (ctx) => {
       ? rawConfidence
       : undefined;
 
-  const required = sourcesRequired(ctx);
+  const required = wikiSourcesRequired(harnessDirOf(ctx));
   const hasSources = /^##\s+Sources\s*$/m.test(body);
   if (required && !hasSources) {
     // The same deterministic gate the agent's own wiki_write enforces — a
@@ -480,6 +481,7 @@ export const wikiWrite: M3Handler = async (ctx) => {
   }
 
   try {
+    const cmd = currentCommand()?.commandId;
     const result = await wikiStoreFor(ctx, target).write({
       slug,
       title,
@@ -490,7 +492,7 @@ export const wikiWrite: M3Handler = async (ctx) => {
       ...(confidence !== undefined ? { confidence } : {}),
       ...(expectedVersion !== undefined ? { expectedVersion } : {}),
       // A person's version: an agent's wiki_write reads it before writing over it.
-      author: { kind: "operator", via: "hangar" },
+      author: { kind: "operator", via: "hangar", ...(cmd !== undefined ? { cmd } : {}) },
     });
     return {
       ok: true,
@@ -920,7 +922,7 @@ export const wikiReflect: M3Handler = (ctx) => {
     ...wikiSource(authority),
     layout: target.layout,
     // The `## Sources` gate is a LOCAL rule — badged, never implied of Thredz.
-    sourcesGate: sourcesRequired(ctx),
+    sourcesGate: wikiSourcesRequired(harnessDirOf(ctx)),
     stale: articles.filter((a) => a.stale).length,
   };
 };

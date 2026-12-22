@@ -757,6 +757,29 @@ describe("knowledge sync integrity", () => {
     expect(existsSync(join(cli, ".crewhaus"))).toBe(false);
   });
 
+  test.skipIf(process.platform === "win32")(
+    "a spec that is a named pipe names nothing, at once",
+    () => {
+      const dir = harness("piped");
+      const spec = join(dir, "crewhaus.yaml");
+      rmSync(spec, { force: true });
+      expect(Bun.spawnSync(["mkfifo", spec]).exitCode).toBe(0);
+      // In a child process, so a read that waited fails this test and does not freeze it.
+      const asked = Bun.spawnSync(
+        [
+          process.execPath,
+          "-e",
+          "const m = await import(process.argv[1]); console.log(String(m.harnessSpecName(process.argv[2])));",
+          join(import.meta.dir, "knowledge-sync.ts"),
+          dir,
+        ],
+        { timeout: 30_000, env: { ...process.env } },
+      );
+      expect([asked.exitCode, asked.stdout.toString().trim()]).toEqual([0, "undefined"]);
+    },
+    40_000, // a child process that loads the module
+  );
+
   test("harnessSpecName reads the top-level name tolerantly", () => {
     const dir = harness("h");
     const cases: Array<[string, string | undefined]> = [

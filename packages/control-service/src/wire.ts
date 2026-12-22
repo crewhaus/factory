@@ -56,6 +56,7 @@ import {
   type Executor,
   type ExecutorStamp,
   type Reconciler,
+  type Reconciliation,
   type Settlement,
   executorDead,
 } from "./executor";
@@ -136,6 +137,14 @@ export type ControlDeps = {
    * one decides no such request.
    */
   readonly agreements?: AgreementApprovalPort;
+  /**
+   * What only this head can see of a command's effect: whether a change reached a service
+   * Home holds the key to, or Home's own search index. The CLI has none, and leaves such a
+   * command `unknown` for Home.
+   */
+  readonly observeExternal?: (receipt: CommandReceipt) => Promise<Reconciliation>;
+  /** What else a finished job's receipt says was done, beside the job itself. */
+  readonly jobEffects?: ControlCore["jobEffects"];
 };
 
 export type ControlService = {
@@ -277,6 +286,8 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     actorVerdict,
     approvers: effectApprovers,
     audit,
+    ...(deps.observeExternal !== undefined ? { observeExternal: deps.observeExternal } : {}),
+    ...(deps.jobEffects !== undefined ? { jobEffects: deps.jobEffects } : {}),
     selfExecutor: () => {
       if (self !== undefined) return self;
       // Asked once: a start time does not change, and on some systems the probe is slow.

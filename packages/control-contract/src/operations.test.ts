@@ -1122,6 +1122,7 @@ describe("path params", () => {
         "csrc",
         "q",
         "draft",
+        "item",
       ].sort(),
     );
     expect(isPathParam("nope", ["x"])).toBe(false);

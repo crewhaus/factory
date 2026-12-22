@@ -130,11 +130,18 @@ async function withHandles(read: HarnessRead, items: readonly FoldedItem[]): Pro
   return out;
 }
 
-/** Everything one harness knows, sorted by id. Reads only. */
-export async function foldItems(read: HarnessRead): Promise<HarnessFold> {
+/**
+ * Everything one harness knows, sorted by id, or only what the adapters named in `only` read.
+ * Reads only.
+ */
+export async function foldItems(
+  read: HarnessRead,
+  only?: ReadonlySet<string>,
+): Promise<HarnessFold> {
   const items: FoldedItem[] = [];
   // One item at a time: a store can hold more items than a call takes arguments.
   for (const adapter of ADAPTERS) {
+    if (only !== undefined && !only.has(adapter.name)) continue;
     for (const item of await withHandles(read, await adapter.list(read))) items.push(item);
   }
   items.sort((a, b) => (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0));
@@ -155,19 +162,35 @@ export function sourceMarks(read: HarnessRead): Record<string, Readonly<Record<s
   return out;
 }
 
-/** The adapters whose stores are not what they were. */
+/**
+ * The adapters whose stores are not what they were. A read that was given no Thredz stamp
+ * cannot say whether Thredz changed, so it never says it did.
+ */
 export function changedAdapters(
   before: Readonly<Record<string, Readonly<Record<string, string>> | undefined>>,
   read: HarnessRead,
+  now: ReturnType<typeof sourceMarks> = sourceMarks(read),
 ): ReadonlySet<string> {
   const out = new Set<string>();
-  for (const [name, marks] of Object.entries(sourceMarks(read))) {
+  for (const [name, marks] of Object.entries(now)) {
+    if (name === thredzAdapter.name && read.thredz?.mark === undefined) continue;
     if (JSON.stringify(before[name] ?? {}) !== JSON.stringify(marks)) out.add(name);
   }
   return out;
 }
 
-/** One item as it is now, from its own store. */
+/**
+ * The adapters to read again when these changed. A consolidation finding quotes a fact, so it
+ * is judged with the facts: a fact marked personal takes its findings out with it.
+ */
+export function readAgainWith(changed: ReadonlySet<string>): ReadonlySet<string> {
+  return changed.has(factsAdapter.name) ? new Set([...changed, "suggestions"]) : changed;
+}
+
+/**
+ * Items as they are now, each from its own store. A row of personal data is found by its
+ * handle and by nothing else: its own id answers as an id nothing has.
+ */
 export async function currentItems(
   read: HarnessRead,
   ids: readonly string[],
@@ -177,16 +200,15 @@ export async function currentItems(
     const parts = parseKnowledgeId(id);
     const adapter = parts === undefined ? undefined : adapterOf(parts);
     if (parts === undefined || adapter === undefined) continue;
-    byAdapter.set(adapter, [...(byAdapter.get(adapter) ?? []), parts]);
+    const asked = byAdapter.get(adapter);
+    if (asked === undefined) byAdapter.set(adapter, [parts]);
+    else asked.push(parts);
   }
   const out = new Map<string, FoldedItem>();
   for (const [adapter, parts] of byAdapter) {
     for (const raw of await adapter.current(read, parts)) {
       const item = await handled(read, raw);
-      if (item === undefined) continue;
-      out.set(item.item.id, item);
-      // Asked for by its own id: answered with the row under its handle.
-      if (raw.item.id !== item.item.id && ids.includes(raw.item.id)) out.set(raw.item.id, item);
+      if (item !== undefined && item.item.id === raw.item.id) out.set(item.item.id, item);
     }
     // A handle names a row of personal data: it is found among this store's rows.
     const missing = parts.filter(
@@ -203,7 +225,11 @@ export async function currentItems(
   return out;
 }
 
-/** What an item was before, oldest first; empty for a store that keeps no history. */
+/**
+ * What an item was before, oldest first; empty for a store that keeps no history, for an item
+ * that is not here and for one of personal data. An earlier fact that is personal now, and
+ * anything written in a conversation that used a person's profile, is left out of it.
+ */
 export async function itemHistory(
   read: HarnessRead,
   id: string,
@@ -211,7 +237,21 @@ export async function itemHistory(
   const parts = parseKnowledgeId(id);
   const adapter = parts === undefined ? undefined : adapterOf(parts);
   if (parts === undefined || adapter?.history === undefined) return [];
-  return adapter.history(read, parts);
+  const item = (await currentItems(read, [id])).get(id);
+  if (item === undefined || item.item.category === "person") return [];
+  const entries = await adapter.history(read, parts);
+  const named = [
+    ...new Set(entries.flatMap((entry) => (entry.id !== undefined ? [entry.id] : []))),
+  ];
+  const now = await currentItems(read, named);
+  const touched = read.touchedSessions();
+  return entries.filter((entry) => {
+    const session = entry.author?.session;
+    if (session !== undefined && touched.has(session)) return false;
+    if (entry.id === undefined) return true;
+    const its = now.get(entry.id);
+    return its !== undefined && its.item.category !== "person";
+  });
 }
 
 export type { KnowledgeAdapter, KnowledgeHistoryEntry };

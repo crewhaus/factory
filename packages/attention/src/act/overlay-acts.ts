@@ -256,9 +256,12 @@ export function overlayStateOf(item: AttentionItem): AttentionState {
 // Setting aside
 // ---------------------------------------------------------------------------
 
-/** Problems and suggestions are set aside; a decision is decided. */
-function asideProblem(request: ActRequest): ActRefusal | undefined {
-  if (decidesItself(request.item)) {
+/**
+ * Problems and suggestions are set aside; a decision is decided. `chosen`: a person took one
+ * of the item's own choices, which settles an item that has no record of its own.
+ */
+function asideProblem(request: ActRequest, chosen = false): ActRefusal | undefined {
+  if (chosen ? decidesItself(request.item) : request.item.band === "decide") {
     return refuse("conflict", "decides", "This waits for a decision: decide it, or put it off.");
   }
   return openProblem(request);
@@ -344,7 +347,7 @@ export function planAcknowledge(
   as: ActAs = { event: "acknowledged" },
 ): ActPlan {
   const problem =
-    asideProblem(request) ??
+    asideProblem(request, as.event === "resolved") ??
     asideNoteProblem(request, request.note) ??
     classProblem(request, request.item.requiredClass, deps);
   if (problem !== undefined) return problem;

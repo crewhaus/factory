@@ -8,6 +8,7 @@ import {
   type AttentionResolution,
   type AttentionState,
   type DecisionClass,
+  type ReceiptEffect,
   attentionChoiceDoes,
   isId,
 } from "@crewhaus/control-contract";
@@ -69,7 +70,11 @@ async function recorded(
   how: AttentionResolution,
   state: AttentionState,
   cmd: string | undefined,
-  extra: { readonly detail?: string; readonly job?: string } = {},
+  extra: {
+    readonly detail?: string;
+    readonly job?: string;
+    readonly effects?: readonly ReceiptEffect[];
+  } = {},
 ): Promise<ActAnswer> {
   const line: ActionLine = {
     state,
@@ -94,6 +99,7 @@ async function recorded(
         ? { detail: extra.detail }
         : {}),
     ...(extra.job !== undefined ? { job: extra.job } : {}),
+    ...(extra.effects !== undefined ? { effects: extra.effects } : {}),
   };
 }
 
@@ -280,6 +286,7 @@ async function started(
   return recorded(request, deps, "acted", state, cmd, {
     ...(done.detail !== undefined ? { detail: done.detail } : {}),
     ...(done.job !== undefined ? { job: done.job } : {}),
+    ...(done.effects !== undefined ? { effects: done.effects } : {}),
   });
 }
 
@@ -401,6 +408,53 @@ function planWaitForRenewal(request: ResolveItemRequest, deps: ActDeps): ActPlan
   });
 }
 
+/** How long `later` puts a conflict off. */
+const LATER_MS = 7 * 86_400_000;
+
+/** A conflict in what a harness knows, put off for a week: the same evidence asks again then. */
+function planLater(request: ResolveItemRequest, deps: ActDeps): ActPlan {
+  return planDefer(
+    { ...request, until: iso(deps.now() + LATER_MS), reason: "awaiting-information" },
+    deps,
+    { event: "resolved", choice: request.choice, how: "acted" },
+  );
+}
+
+/** Keep one side of a conflict: the head's own writer sets the other aside. */
+function planPrefer(request: ResolveItemRequest, deps: ActDeps): ActPlan {
+  const { item, choice, dir, actor, via } = request;
+  const [a, b] = item.evidence;
+  if (a === undefined || b === undefined) {
+    // A reader without the content is not told which two articles disagree.
+    return refuse("conflict", "not_decidable", "You can't see the two things to choose between.");
+  }
+  const prefer = deps.preferSource;
+  if (prefer === undefined) {
+    const twin = item.choices.find((c) => c.id === choice)?.cliTwin;
+    return refuse("conflict", "not_startable", "This is not carried out from here.", {
+      ...(twin !== null && twin !== undefined ? { verb: twin } : {}),
+    });
+  }
+  return {
+    ok: true,
+    run: async (cmd) =>
+      started(
+        request,
+        deps,
+        prefer({
+          dir,
+          conflict: { rev: item.evidenceRev, a: a.ref, b: b.ref },
+          side: choice === "prefer-a" ? "a" : "b",
+          by: await deps.decisions.storedActorOf(dir, actor),
+          via,
+          ...(cmd !== undefined ? { cmd } : {}),
+        }),
+        cmd,
+        "resolved",
+      ),
+  };
+}
+
 /**
  * Plan a verdict on an item. Reads only: a refusal has written nothing.
  *
@@ -452,6 +506,10 @@ export function planResolve(request: ResolveItemRequest, deps: ActDeps): ActPlan
         return item.kind === "budget"
           ? planWaitForRenewal(request, deps)
           : refuse("conflict", "not_startable", "This item does not wait for a renewal.");
+      }
+      if (item.kind === "source-conflict" && choice === "later") return planLater(request, deps);
+      if (item.kind === "source-conflict" && choice.startsWith("prefer-")) {
+        return planPrefer(request, deps);
       }
       // Settled by the inbox's own line only when nothing else has to happen: an
       // acknowledgement, or a choice the item's producer names as one that only sets it aside.

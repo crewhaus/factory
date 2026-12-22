@@ -26,7 +26,7 @@ import { DELEGATION_RUNTIME } from "./areas/delegation";
 
 // import { INTEGRATIONS_RUNTIME } from "./areas/integrations";
 
-// import { KNOWLEDGE_RUNTIME } from "./areas/knowledge";
+import { KNOWLEDGE_RUNTIME } from "./areas/knowledge";
 
 // import { PEOPLE_RUNTIME } from "./areas/people";
 
@@ -53,7 +53,7 @@ export const AREA_RUNTIMES: readonly AreaRuntime[] = [
 
   // INTEGRATIONS_RUNTIME,
 
-  // KNOWLEDGE_RUNTIME,
+  KNOWLEDGE_RUNTIME,
 
   // PEOPLE_RUNTIME,
 

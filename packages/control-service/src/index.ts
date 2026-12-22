@@ -35,6 +35,7 @@ export {
   type WorkMergeFacts,
   raiseMergeDecisions,
 } from "./merges";
+export { type PossibleRequest, askedRequest, harnessNames } from "./asked";
 export { type AuthorityRead, readAuthority } from "./authority-read";
 export {
   type ChangeDecideClass,

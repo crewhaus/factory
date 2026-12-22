@@ -274,7 +274,17 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
       return;
     }
     const next = nextFor(receipt, job, patch, previous);
-    if (next !== undefined) await commands.move(ledger, receipt.state, next);
+    if (next === undefined) return;
+    // What else was done is asked about a harness: a job that names none has only itself.
+    const more =
+      next.state === "succeeded" && job.harnessDir !== undefined
+        ? await core.jobEffects?.(receipt, job.harnessDir).catch(() => undefined)
+        : undefined;
+    await commands.move(
+      ledger,
+      receipt.state,
+      more === undefined ? next : { ...next, effects: [...next.effects, ...more] },
+    );
   };
 
   return {

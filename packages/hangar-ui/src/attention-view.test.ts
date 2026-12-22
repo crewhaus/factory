@@ -345,7 +345,7 @@ describe("the choices", () => {
     for (const { kind, choice: id, does } of rows) {
       const row = acts.choiceRow(kind, id);
       expect(`${kind}.${id}: ${row?.does}`).toBe(`${kind}.${id}: ${does}`);
-      const said = new RegExp(`"${kind}\\.${id}": "((?:[^"\\\\]|\\\\.)*)"`).exec(SENTENCES)?.[1];
+      const said = new RegExp(`"${kind}\\.${id}":\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(SENTENCES)?.[1];
       expect(`${kind}.${id}: ${row?.effect}`).toBe(`${kind}.${id}: ${said}`);
     }
     expect(Object.keys(acts.CHOICES)).toHaveLength(rows.length);
@@ -630,7 +630,7 @@ describe("the choices", () => {
       if (does === "open") continue;
       const asks = acts.asksFirst({ id, does });
       // Setting a problem aside, or waiting for a budget, is taken up again in one press.
-      const reversible = id === "acknowledge" || id === "wait-for-renewal";
+      const reversible = ["acknowledge", "wait-for-renewal", "later"].includes(id);
       expect(`${kind}.${id}: ${asks}`).toBe(`${kind}.${id}: ${!reversible}`);
     }
   });
@@ -749,6 +749,34 @@ describe("carrying an act out", () => {
   });
 });
 
+describe("two things a harness knows that disagree", () => {
+  const body = { about: ["office-hours"], a: "Opens at eight", b: "Opens at nine" };
+
+  test("the confirm step says what each side says, as the item says it on its own", () => {
+    expect(acts.sideLines(item({ kind: "source-conflict", body }))).toEqual([
+      "About: office-hours",
+      "The first: Opens at eight",
+      "The second: Opens at nine",
+    ]);
+    expect(acts.sideLines(item({ kind: "source-conflict", bodyWithheld: true }))).toEqual([]);
+    expect(acts.sideLines(item({ body }))).toEqual([]);
+    expect(ACTS).toContain("...(ctx.says ?? [])");
+  });
+
+  test("choosing a side needs leave to change what it knows, and says so", () => {
+    const conflict = {
+      kind: "source-conflict",
+      source: { kind: "producer", id: "conflict:x" },
+      choices: [choice("prefer-a", { permission: "h.memory.write" }), choice("keep-both")],
+    };
+    const models = (you: unknown): Model[] => acts.choiceModels(item(conflict), you);
+    const [prefer, both] = models(YOU({ can: [] }));
+    expect(prefer?.why).toBe("You can't change what it knows here.");
+    expect([prefer?.label, both?.label, both?.why]).toEqual(["Keep the first", "Keep both", null]);
+    expect(models(YOU({ can: ["h.memory.write"] }))[0]?.why).toBeNull();
+  });
+});
+
 describe("the acts beside the choices", () => {
   const ids = (over: Record<string, unknown>, you: unknown = YOU()): string[] =>
     acts.sideActs(item(over), you).map((a: { id: string }) => a.id);
@@ -771,6 +799,12 @@ describe("the acts beside the choices", () => {
     expect(ids(aside)).toEqual(["reopen"]);
     expect(ids({ ...aside, resolution: { how: "cleared", at: "x" } })).toEqual([]);
     expect(ids({ state: "resolved", resolution: { how: "decided", at: "x" } })).toEqual([]);
+    // What a person chose about two things that disagree is theirs to take up again.
+    const kept = { kind: "source-conflict", source: { kind: "producer", id: "conflict:x" } };
+    expect(ids({ ...kept, state: "resolved", resolution: { how: "acted", at: "x" } })).toEqual([
+      "reopen",
+    ]);
+    expect(ids(kept)).not.toContain("dismiss");
   });
 
   test("a viewer may hide it from themselves and nothing else, and is told why", () => {

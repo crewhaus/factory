@@ -60,8 +60,9 @@
  *                 Exactly these paths delete: compaction (which archives
  *                 every line it drops first), the trash purge, the retention
  *                 sweep, and the one erasure door (data marked personal, or
- *                 everything about one person). Hangar ships no other
- *                 affordance that unlinks a memory file.
+ *                 everything about one person), which the versioned API's
+ *                 `knowledge.erase` opens too, its dry run first. Hangar
+ *                 ships no other affordance that unlinks a memory file.
  *   wiki        → writes carry `expectedVersion`; a `stale_article_version`
  *                 refusal is a FIRST-CLASS state (re-read, show the diff,
  *                 offer retry), identical for the local and Thredz backends.

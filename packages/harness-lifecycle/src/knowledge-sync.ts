@@ -59,7 +59,17 @@
  * pulled copy from the harness that retracted it, and only that copy.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  constants,
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { readTouchedSessions, touchedUndetermined } from "@crewhaus/control-records";
 import {
@@ -471,21 +481,35 @@ function readRawMemoryFile(path: string): RawMemory[] {
  * The spec this harness's memory lives under: the top-level `name:` of its
  * `crewhaus.yaml` (or `crewhaus.yml`), when it is a valid store name. Tolerant:
  * a missing, unreadable or unnamed spec answers `undefined`, and a pull then
- * refuses rather than guess which store to fill.
+ * refuses rather than guess which store to fill. Only a regular file is read,
+ * and the open never waits: Home asks this of every harness as it goes.
  */
 export function harnessSpecName(harnessDir: string): string | undefined {
   for (const file of ["crewhaus.yaml", "crewhaus.yml"]) {
-    let text: string;
-    try {
-      text = readFileSync(join(harnessDir, file), "utf-8");
-    } catch {
-      continue;
-    }
+    const text = readRegularText(join(harnessDir, file));
+    if (text === undefined) continue;
     const m = /^name:[ \t]*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s#]+))[ \t]*(?:#.*)?$/m.exec(text);
     const name = m === null ? undefined : (m[1] ?? m[2] ?? m[3]);
     return name !== undefined && name !== "" && isMemorySpecName(name) ? name : undefined;
   }
   return undefined;
+}
+
+/** A file's text, or `undefined` when there is none to read: a named pipe or a device too. */
+function readRegularText(path: string): string | undefined {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  } catch {
+    return undefined;
+  }
+  try {
+    return fstatSync(fd).isFile() ? readFileSync(fd, "utf-8") : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** The refusal for a pull into a harness whose spec names no memory store. */
