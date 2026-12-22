@@ -21,7 +21,7 @@ import {
 import { isControlLane } from "@crewhaus/gateway-protocol/control-client";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { containedSessionRoot } from "@crewhaus/session-store";
-import { systemAccess, withRequestAccess } from "../access";
+import { systemAccess, visibleToRequest, withRequestAccess } from "../access";
 import type { V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { harnessOf, liveDirOr409 } from "./resolve";
@@ -285,6 +285,7 @@ const retire: V1Handler = async (ctx) => {
           : {}),
         sessionRoot: containedSessionRoot(dir, readHarnessEnvFiles(dir).vars) ?? null,
         registry: ctx.deps.registry,
+        sees: visibleToRequest,
         holder: { pid: process.pid },
       });
       const outcomes = [];

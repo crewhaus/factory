@@ -677,7 +677,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       const done = await openAccess(hangarRoot, { now }).linkSelf({ principal }, subject, {
         verifiedVia: "github",
       });
-      return done.ok ? { ok: true } : { ok: false, reason: done.reason };
+      return done.ok
+        ? { ok: true }
+        : {
+            ok: false,
+            reason: done.reason,
+            ...(done.holder !== undefined ? { holder: done.holder } : {}),
+          };
     },
   };
   const githubDocs = githubPages(githubServing);
@@ -733,6 +739,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     now,
     onWarn,
   });
+  // The list remembers this Home, so what it records holds a row for every reader of the list.
+  registry.noteHome(hangarRoot);
   const signIn: SignInHandle = openSignIn(hangarRoot, {
     now,
     localActor: localActorOf(osIdentity(env)),

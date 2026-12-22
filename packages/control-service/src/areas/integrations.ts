@@ -15,6 +15,7 @@ import {
   connectionsLedger,
   readConnectionBindings,
   readHomeInstallationBindings,
+  readSubjects,
   writeHomeInstallationBinding,
 } from "@crewhaus/control-records";
 import {
@@ -34,6 +35,8 @@ import {
   importAppKey,
   installUrl,
   leasedBindings,
+  namesUnreadable,
+  noClient,
   noHost,
   readClient,
   readIssued,
@@ -46,8 +49,20 @@ import {
   syncApp,
   wayBackOf,
 } from "@crewhaus/github-app";
+import { readHarnessIdentityFile } from "@crewhaus/harness-registry";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import type { AreaRuntime, Reconciler, RetireRevoker } from "../executor";
 import { outcomeOf } from "../refusal";
+import {
+  type AccessRecords,
+  accessOnRecord,
+  appBindings,
+  listsFolder,
+  refusedOffList,
+  relocateVerb,
+  repairWords,
+  standsLines,
+} from "./access-on-record";
 import type { ProjectCommandRefusal, ProjectPlan } from "./creation";
 import { ledgerNames } from "./delegation";
 import { NO_GITHUB, leaseEffects, leftEffects, syncEffects } from "./lease-effects";
@@ -251,7 +266,7 @@ export function githubCommands() {
       if ("code" in app) return { ok: false, refusal: app };
       const subject = subjectOfCon(home.hangarRoot, con);
       if (app.state === "connected" && subject?.host === undefined) {
-        return refused("unavailable", "subject_unreadable", noHost(con));
+        return refused("unavailable", "subject_unreadable", noHost(home.hangarRoot, con));
       }
       if (app.state !== "connected" || subject?.slug === undefined || subject.host === undefined) {
         return refused(
@@ -422,24 +437,31 @@ export function githubCommands() {
 
     /**
      * `github.disconnect`: typed confirm against the app's name, or against its id when Home
-     * cannot read the name; everything under it goes. An app that is removed already has no
-     * name any more: it is taken by its id while something of it is left, so a disconnect
-     * that stopped part-way is finished by running it again.
+     * cannot read the app's name or its server; everything under it goes. An app that is
+     * removed already has no name any more: it is taken by its id while something of it is
+     * left, so a disconnect that stopped part-way is finished by running it again.
      */
     disconnect(home: GithubCommandHome, con: string, confirmName: string): ProjectPlan {
       const app = appOf(home, con, true);
       if ("code" in app) return { ok: false, refusal: app };
       const again = app.state === "removed";
-      const name = again ? undefined : subjectOfCon(home.hangarRoot, con)?.label;
-      if (confirmName !== (name ?? con)) {
+      const names = readSubjects(home.hangarRoot);
+      const subject = names.state === "present" && !again ? names.subjects[con] : undefined;
+      const name = subject?.label;
+      const byItsId = name === undefined || subject?.host === undefined;
+      if (confirmName !== name && !(byItsId && confirmName === con)) {
         return refused(
           "invalid",
           "invalid_field",
           again
             ? `This app is disconnected, and Home still has something of it to end. Type its id, ${con}, to finish.`
-            : name === undefined
-              ? `Home cannot read this app's name. Type its id, ${con}, to disconnect it.`
-              : "Type the app's name exactly to disconnect it.",
+            : names.state === "unreadable"
+              ? `${namesUnreadable(names.reason)} Then type the app's name to disconnect it. To give the app up without that, type its id, ${con}.`
+              : name === undefined
+                ? `Home has no name for this app. Type its id, ${con}, to disconnect it.`
+                : byItsId
+                  ? `Type the app's name exactly, or its id, ${con}, to disconnect it.`
+                  : "Type the app's name exactly to disconnect it.",
           {
             field: "confirmName",
           },
@@ -524,15 +546,12 @@ export function githubCommands() {
       }
       const client = await readClient(home.secrets, app.id);
       if (client === undefined) {
-        return refused(
-          "unavailable",
-          "secret_missing",
-          "The app's client secret is not in Home's secret store.",
-        );
+        return refused("unavailable", "secret_missing", noClient(home.hangarRoot, app.id));
       }
       const appId = app.id;
       const host = hostOfApp(home.hangarRoot, appId);
-      if (host === undefined) return refused("unavailable", "subject_unreadable", noHost(appId));
+      if (host === undefined)
+        return refused("unavailable", "subject_unreadable", noHost(home.hangarRoot, appId));
       const back = await wayBackOf(home, app, addressOf(home));
       if (!back.here) return elsewhere(home, back);
       return startFrom(home, appId, back.moved, (receipt) => {
@@ -587,10 +606,57 @@ const onConnections: Reconciler = (receipt, { hangarRoot }) =>
 const RETIRE_LEASE = "retire.github-lease";
 
 /**
+ * Why `crewhaus retire` does nothing in this folder: Home does not list it, and has GitHub
+ * access on record, so nothing says that none of it is this folder's. `undefined` when it may
+ * go on. Reads only.
+ *
+ * First consumer: `crewhaus retire`, before its receipt and on a dry run.
+ */
+export function retireRefusal(
+  home: AccessRecords,
+  harnessDir: string,
+): ProjectCommandRefusal | undefined {
+  if (listsFolder(home, harnessDir)) return undefined;
+  const access = accessOnRecord(home);
+  const refusal = refusedOffList(harnessDir, access);
+  const gone = access.state === "read" ? access.names.find((r) => r.at === "gone") : undefined;
+  return refusal === undefined || gone === undefined
+    ? refusal
+    : { ...refusal, verb: relocateVerb(gone.harness, shellWord(harnessDir)) };
+}
+
+/**
+ * GitHub access a retire of the harness Home lists here leaves standing, and that may be this
+ * folder's all the same: what another Home that serves the list has on record for it, what is
+ * on record under the id its folder names, and for a harness whose folder is gone or that no
+ * list places. Each is another record's to end, by its own command.
+ */
+function leftByRetire(
+  list: Omit<AccessRecords, "hangarRoot">,
+  hangarRoot: string,
+  harnessId: string,
+  harnessDir: string,
+): readonly string[] {
+  const access = accessOnRecord({ ...list, hangarRoot });
+  if (access.state === "unreadable") return [repairWords(access.reason)];
+  const named = readHarnessIdentityFile(harnessDir)?.id;
+  return standsLines(
+    list,
+    access.names.filter((r) =>
+      r.harness === harnessId ? r.root !== undefined : r.at !== "folder" || r.harness === named,
+    ),
+  );
+}
+
+/**
  * Ends a retired harness's GitHub access: Home's record of its installation bindings is
  * dropped, every token Home issued to it is ended, and its lease files are deleted. Which
  * tokens those are is Home's record, whatever the harness's own files say. The connections
  * stay Home's.
+ *
+ * With no id, Home lists no harness at the folder, and nothing on record is known to be its
+ * own: while the folder holds a binding through a GitHub App or an access file, the answer is
+ * that its access was not ended. What a retire leaves standing on another record is named.
  */
 export const GITHUB_LEASES_REVOKER: RetireRevoker = {
   name: "github-leases",
@@ -607,7 +673,7 @@ export const GITHUB_LEASES_REVOKER: RetireRevoker = {
       .sort()
       .map((name) => ({ kind: "github-lease", status: "planned" as const, note: name }));
   },
-  async revoke({ harnessDir, harnessId, hangarRoot, github }) {
+  async revoke({ harnessDir, harnessId, hangarRoot, github, list }) {
     const out: ReceiptEffect[] = [];
     if (hangarRoot !== undefined && harnessId !== undefined) {
       // Home's own record of the harness's installation bindings goes first: nothing is
@@ -635,7 +701,28 @@ export const GITHUB_LEASES_REVOKER: RetireRevoker = {
       out.push(...leaseEffects(over, RETIRE_LEASE));
     }
     // A file Home has no token on record for opens nothing Home issued; it goes too.
-    for (const name of leasedBindings(harnessDir)) {
+    const leased = leasedBindings(harnessDir);
+    if (harnessId === undefined) {
+      const bound = appBindings(harnessDir);
+      const folder = shellWord(harnessDir);
+      for (const name of new Set([...bound, ...leased])) {
+        out.push({
+          kind: "retire.github-bindings",
+          status: "failed",
+          observed: name,
+          note: bound.includes(name)
+            ? `Home lists no harness at this folder, so the access it has as ${name} was not ended. Take it out of the folder, then retire again: crewhaus repo unbind ${name} --harness ${folder}`
+            : `Home lists no harness at this folder, so the token of its access file for ${name} was not ended: it runs out within an hour. The file is deleted. Retire again to go on.`,
+        });
+      }
+    } else if (list !== undefined && hangarRoot !== undefined) {
+      out.push(
+        ...leftByRetire(list, hangarRoot, harnessId, harnessDir).map(
+          (note): ReceiptEffect => ({ kind: "retire.github-access", status: "skipped", note }),
+        ),
+      );
+    }
+    for (const name of leased) {
       if (deleteLease(harnessDir, name)) continue;
       out.push({
         kind: RETIRE_LEASE,

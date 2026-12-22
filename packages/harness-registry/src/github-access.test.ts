@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { HOME_ACCESS_REL, readRecordedAccess } from "./github-access";
+import { HOME_ACCESS_REL, atHome, readRecordedAccess, unbindCommand } from "./github-access";
 import { HARNESS_IDENTITY_REL } from "./identity";
 import { HarnessHeldError, openHangarRegistry } from "./registry";
 
@@ -147,7 +147,7 @@ describe("a row with GitHub access on record", () => {
     w.record(access(A, "docs", "app"));
     w.reg.upsert({ dir });
     expect(w.warnings.at(-1)).toEndWith(
-      `(app, docs). End each first: crewhaus repo unbind <name> --harness ${A}`,
+      `(app, docs). End each first: crewhaus repo unbind app --harness ${A}; crewhaus repo unbind docs --harness ${A}`,
     );
   });
 
@@ -192,12 +192,55 @@ describe("a row with GitHub access on record", () => {
     expect(() => reg.remove(A)).toThrow(HarnessHeldError);
   });
 
+  test("counts at every Home the list was told of, whoever asks, and names that Home", () => {
+    const w = world();
+    const dir = w.harness("bot", A);
+    const other = join(w.root, "other home");
+    w.open(other).upsert({ dir });
+    w.record(access(A, "app"), "other home");
+    w.names(dir, B);
+    const ends = `crewhaus repo unbind app --harness ${A}`;
+    const plain = w.open(join(w.root, "registry", "hangar"));
+    expect(plain.heldBy(dir)).toBeUndefined();
+    w.open(other).noteHome(other);
+    w.open(other).noteHome(other);
+    expect(JSON.parse(readFileSync(plain.path, "utf8")).homeRoots).toEqual([other]);
+    expect(plain.homes()).toEqual([join(w.root, "registry", "hangar"), other]);
+    expect(plain.upsert({ dir }).id).toBe(A);
+    expect(plain.heldBy(dir)).toEndWith(unbindCommand("app", A, other));
+    expect(w.open(other).heldBy(dir)).toEndWith(`first: ${ends}`);
+    expect(() => plain.remove(A)).toThrow(HarnessHeldError);
+    w.record("{", "other home");
+    expect(plain.heldBy(dir)).toContain(join(other, HOME_ACCESS_REL));
+    rmSync(other, { recursive: true });
+    expect(plain.upsert({ dir }).id).toBe(B);
+  });
+
+  test("the default Home is not written down, and what else is in its place is passed over", () => {
+    const w = world();
+    const reg = w.open(join(w.root, "registry", "hangar"));
+    reg.noteHome(join(w.root, "registry", "hangar"));
+    expect(existsSync(reg.path)).toBe(false);
+    reg.upsert({ dir: w.harness("bot", A) });
+    const doc = JSON.parse(readFileSync(reg.path, "utf8"));
+    writeFileSync(reg.path, JSON.stringify({ ...doc, homeRoots: [7, "relative", null] }));
+    expect(reg.homes()).toEqual([join(w.root, "registry", "hangar")]);
+  });
+
+  test("a command for another Home is written for the shell it is pasted in", () => {
+    const run = "crewhaus repo list";
+    expect(atHome(run, undefined)).toBe(run);
+    expect(atHome(run, "/srv/home", "linux")).toBe(`CREWHAUS_HANGAR_ROOT=/srv/home ${run}`);
+    expect(atHome(run, "/o'k home", "darwin")).toBe(`CREWHAUS_HANGAR_ROOT='/o'\\''k home' ${run}`);
+    expect(atHome(run, "C:\\o'k", "win32")).toBe(`$env:CREWHAUS_HANGAR_ROOT='C:\\o''k'; ${run}`);
+  });
+
   test("heldBy answers for a row, and for an unlisted folder by its own id unless a row has it", () => {
     const w = world();
     const dir = w.harness("bot", A);
     const copy = w.harness("copy", A);
     w.record(access(A, "app"));
-    expect(w.reg.heldBy(dir)).toEndWith("crewhaus repo unbind app, run in its folder");
+    expect(w.reg.heldBy(dir)).toEndWith(`crewhaus repo unbind app --harness ${A}`);
     w.reg.upsert({ dir });
     for (const key of [A, dir]) expect(w.reg.heldBy(key)).toContain(`--harness ${A}`);
     // A copy's file names the listed harness, whose access is not the copy's.

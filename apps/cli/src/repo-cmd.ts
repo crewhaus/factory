@@ -9,7 +9,8 @@
  * | `add <owner/name \| path> [--credential-env NAME]` | a hosted repository, or a folder read in place; no network call |
  * | `remove <con>` | refused while a harness binds it |
  * | `bind <name> <con> [--scope read\|propose] [--base <branch>]` | binds it to a harness under a name |
- * | `unbind <name>` · `sync <name>` | ends a binding; fetches a hosted one's base now |
+ * | `unbind <name> [--harness <h>]` | ends a binding; an id may be any Home has access on record for, on its list or not |
+ * | `sync <name>` | fetches a hosted one's base now |
  *
  * A credential is named by the variable that holds it in the harness's own environment
  * files, never by its value. Every name a code host or a folder supplies is printed escaped.
@@ -21,6 +22,7 @@ import {
   type ConnectionScope,
   EXIT_FOR_ERROR,
   type ErrorCode,
+  HARNESS_ID_RE,
   REPO_SLUG_RE,
 } from "@crewhaus/control-contract";
 import { foldConnections, readSubjects } from "@crewhaus/control-records";
@@ -95,7 +97,8 @@ const USAGE = [
   "       crewhaus repo grant|ungrant <con> <prn>",
   "  Repositories Home is connected to, and the harnesses they are bound to. A hosted",
   "  repository is owner/name; a local folder is read in place. <h> is a harness id or its",
-  "  directory; without it, the current directory.",
+  "  directory; without it, the current directory. unbind takes any id Home has GitHub",
+  "  access on record for, on its list or not.",
 ];
 
 const WRITES: ReadonlySet<Sub> = new Set([
@@ -211,6 +214,20 @@ function homeOf(
         ? [...entries, { id: here, dir: here }]
         : entries;
     },
+    homes: () => {
+      try {
+        return openHangarRegistry({ env }).homes();
+      } catch {
+        return [];
+      }
+    },
+    noteHome: () => {
+      try {
+        openHangarRegistry({ env }).noteHome(resolveHangarRoot(env));
+      } catch {
+        // The list says so itself when it cannot be read; a bind is refused before this.
+      }
+    },
     ...(now !== undefined ? { now } : {}),
   };
 }
@@ -323,20 +340,27 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
     // A binding is changed at the harness Home lists, whatever its folder holds, or whether
     // it is there: a harness must not be able to keep its access by what it deletes.
     const listed = verb === "sync" ? undefined : listedHarness(named, opts);
-    const { dir } = listed ?? resolveHarness(named, opts);
-    // A copy of a listed harness carries that harness's id. Whether a change is the copy's
-    // own to make, or the listed harness's, is the command's to say.
-    const id = listed?.id ?? harnessIdOf(dir, opts) ?? ensureIdentity(dir);
-    const copy = listed === undefined && harnessIdOf(dir, opts) === undefined;
+    // An id Home does not list may still have access on record, which is ended by that id.
+    const recorded =
+      verb === "unbind" && listed === undefined && HARNESS_ID_RE.test(named ?? "")
+        ? named
+        : undefined;
+    const place = recorded === undefined ? (listed ?? resolveHarness(named, opts)) : undefined;
+    // The id a folder's own file names is not Home's word for it: whose binding a change is,
+    // the command says from Home's list and Home's records.
+    const dir = place?.dir ?? "";
+    const id = listed?.id ?? recorded ?? harnessIdOf(dir, opts) ?? ensureIdentity(dir);
     const head = {
       harnessDir: dir,
       harness: id,
       ...(deps.now !== undefined ? { now: deps.now } : {}),
     };
-    // A binding's receipt is in Home's ledger: the harness can hold its own. What a copy
-    // changes is its own, and Home's ledger would name the listed harness for it.
-    if (verb === "sync" || copy) ledger = { harness: dir };
-    else onHarness = dir;
+    // A listed harness's receipt is in Home's ledger: the harness can hold its own. What
+    // changes in a folder Home does not list is that folder's alone, and so is its receipt.
+    if (place !== undefined) {
+      if (listed === undefined || verb === "sync") ledger = { harness: dir };
+      else onHarness = dir;
+    }
     target = `home/harness/${id}`;
     const name = args.positional[0];
     if (name === undefined) throw new RepoCmdError(`repo ${verb}: name the binding`);
@@ -357,7 +381,11 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
       };
       plan = projectCommands({ github }).bind(home, head, caller, body as never);
     } else if (verb === "unbind") {
-      plan = projectCommands({ github }).unbind(home, head, name);
+      plan = projectCommands({ github }).unbind(
+        home,
+        place !== undefined ? head : { harness: id },
+        name,
+      );
     } else {
       const harnessEnv = loadEnvChain(dir).vars;
       plan = projectCommands({
@@ -386,7 +414,11 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
       exitCode: exitFor(r.code),
     };
   }
-  const answer = await control().commands.submit<{ connection?: string; problem?: string }>(
+  const answer = await control().commands.submit<{
+    connection?: string;
+    problem?: string;
+    did?: string;
+  }>(
     {
       kind: KIND[verb],
       ...(target !== undefined ? { target } : {}),
@@ -426,7 +458,10 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: RepoDeps): Prom
     add: `Connected ${value?.connection ?? ""}: pending until its first sync`,
     remove: `Removed ${value?.connection ?? ""}`,
     bind: `Bound ${terminalSafe(args.positional[0] ?? "")} to ${value?.connection ?? ""}`,
-    unbind: `Unbound ${terminalSafe(args.positional[0] ?? "")}`,
+    unbind:
+      value?.did !== undefined
+        ? terminalSafe(value.did)
+        : `Unbound ${terminalSafe(args.positional[0] ?? "")}`,
     sync: `Synced ${terminalSafe(args.positional[0] ?? "")}`,
     grant: `${terminalSafe(args.positional[1] ?? "")} may bind ${terminalSafe(args.positional[0] ?? "")}`,
     ungrant: `${terminalSafe(args.positional[1] ?? "")} lost its use-grant on ${terminalSafe(args.positional[0] ?? "")}`,

@@ -33,9 +33,10 @@ import {
   type ProjectHead,
   type ProjectPlan,
   type ProjectPorts,
+  hasAccessOnRecord,
   projectCommands,
 } from "@crewhaus/control-service";
-import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
+import { HARNESS_ID_RE, type HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import {
   discoverProject,
@@ -45,6 +46,7 @@ import {
   weekBounds,
 } from "@crewhaus/tool-project/repo-discovery";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
+import { visibleToRequest } from "../access";
 import type { RefResolver, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { fleetSnapshot, snapshotCursor } from "./lists";
@@ -108,6 +110,8 @@ function homeOf(ctx: V1Context): ConnectionHome {
         .filter((d): d is string => d !== undefined),
     // As Home lists them, there or not: what is missing is the commands' to see.
     registeredDirs: () => ctx.deps.registry.list().map((e) => ({ id: e.id, dir: e.dir })),
+    homes: () => ctx.deps.registry.homes(),
+    sees: visibleToRequest,
     now: ctx.deps.now,
   };
 }
@@ -143,18 +147,22 @@ async function receipted(
   const planned = await plan();
   if (!planned.ok) throw asError(planned.refusal);
   const effect = planned.effect;
-  const submitted = await submitCommand<{ connection?: string; problem?: string }>(ctx, {
-    ...(command.target !== undefined ? { target: command.target } : {}),
-    ledger: command.ledger,
-    ...(command.onHarness !== undefined ? { onHarness: command.onHarness } : {}),
-    effect: async (receipt) => effect(receipt),
-  });
+  const submitted = await submitCommand<{ connection?: string; problem?: string; did?: string }>(
+    ctx,
+    {
+      ...(command.target !== undefined ? { target: command.target } : {}),
+      ledger: command.ledger,
+      ...(command.onHarness !== undefined ? { onHarness: command.onHarness } : {}),
+      effect: async (receipt) => effect(receipt),
+    },
+  );
   const value = submitted.value;
   return acceptedAnswer(
     submitted,
     {
       ...(value?.connection !== undefined ? { connection: value.connection } : {}),
       ...(value?.problem !== undefined ? { problem: value.problem } : {}),
+      ...(value?.did !== undefined ? { did: value.did } : {}),
     },
     command.scrubDir,
   );
@@ -287,6 +295,23 @@ const connectionsBind: V1Handler = async (ctx) => {
 };
 
 const connectionsUnbind: V1Handler = async (ctx) => {
+  const { h: id } = ctx.params;
+  // Access Home has on record for an id it does not list is ended by that id, by whoever
+  // manages Home's registry: no harness's own permissions are left to ask about it.
+  if (
+    HARNESS_ID_RE.test(id ?? "") &&
+    entryOf(ctx.deps, id) === undefined &&
+    callerOf(ctx).managesRegistry &&
+    hasAccessOnRecord(homeOf(ctx), id as string)
+  ) {
+    return receipted(ctx, { target: `home/harness/${id}`, ledger: "workspace" }, () =>
+      projectCommands(githubPorts(ctx)).unbind(
+        homeOf(ctx),
+        { harness: id as string },
+        ctx.params["name"] ?? "",
+      ),
+    );
+  }
   const h = onBinding(ctx);
   return receipted(ctx, h, () =>
     projectCommands(githubPorts(ctx)).unbind(

@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
@@ -88,6 +88,39 @@ describe("crewhaus github", () => {
         expect(state()).toBe("connected");
       }
       expect(fake.requests().length).toBe(asked);
+    } finally {
+      await fake.stop();
+      removeRoots();
+    }
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  test("the command an app with no readable server prints disconnects it, run as printed", async () => {
+    const fake = fakeGitHub();
+    try {
+      const home = await seedHome(fake);
+      const deps = { env: { ...env(), CREWHAUS_HANGAR_ROOT: home.hangarRoot }, github: home.ports };
+      const names = join(home.hangarRoot, "connections", "subjects.json");
+      const text = readFileSync(names, "utf8");
+      const run = (argv: string[]) => runGithubCommand(argv, deps);
+      // Names that cannot be read are repaired; the app is not given up for that.
+      writeFileSync(names, "{");
+      const unread = await run(["sync", home.app.con]);
+      expect(unread.exitCode).not.toBe(0);
+      expect(unread.lines.join("\n")).toContain("Repair that file, or put back a copy of it.");
+      expect(unread.lines.join("\n")).not.toContain("github disconnect");
+      const body = JSON.parse(text);
+      Reflect.deleteProperty(body.subjects[home.app.con], "host");
+      writeFileSync(names, JSON.stringify(body));
+      const synced = await run(["sync", home.app.con]);
+      const printed = synced.lines
+        .join("\n")
+        .match(/crewhaus github disconnect (con_\w+) --confirm '([^']+)'/);
+      expect(printed?.slice(1)).toEqual([home.app.con, "CrewHaus for acme"]);
+      const [, con, typed] = printed as unknown as [string, string, string];
+      const done = await run(["disconnect", con, "--confirm", typed]);
+      expect(done.exitCode).toBe(0);
+      const byId = connectionsById(home.hangarRoot);
+      expect(typeof byId !== "string" && byId.get(con)?.state).toBe("removed");
     } finally {
       await fake.stop();
       removeRoots();

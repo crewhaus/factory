@@ -14,6 +14,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -21,7 +22,7 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { type LocalIdentity, ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
-import { mintId } from "@crewhaus/control-contract";
+import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import {
   append,
   casAppend,
@@ -32,7 +33,7 @@ import {
 } from "@crewhaus/control-records";
 import { commandsLedgerOf, retireSteps, workspaceCommandsLedger } from "@crewhaus/control-service";
 import { refreshLeases } from "@crewhaus/github-app";
-import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { HARNESS_IDENTITY_REL, openHangarRegistry } from "@crewhaus/harness-registry";
 import type { ProcessOps, SpawnedProcess } from "@crewhaus/harness-supervisor";
 import { openVault } from "@crewhaus/people/vault";
 import {
@@ -42,9 +43,13 @@ import {
   hashApprovalInput,
 } from "@crewhaus/session-store";
 import { leasePathOf } from "@crewhaus/tool-codehost/credentials";
-import { seedHome } from "../../../packages/github-app/src/test-helpers";
+import {
+  removeRoots as removeHomes,
+  seedHome,
+} from "../../../packages/github-app/src/test-helpers";
 import { fakeGitHub } from "../../../packages/service-fakes/src/index";
 import { directControl, harnessIdOf, runDaemonCommand } from "./daemon-cmd";
+import { runRepoCommand } from "./repo-cmd";
 import { type HeavyRetireSteps, retireCommand } from "./retire-cmd";
 
 const roots: string[] = [];
@@ -746,4 +751,119 @@ describe("a retired harness's GitHub access", () => {
       await fake.stop();
     }
   }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+
+  /** A listed harness with an app's repository bound and a token out, and `crewhaus repo`. */
+  async function bound(
+    body: (b: {
+      readonly s: ReturnType<typeof setUp>;
+      readonly fake: ReturnType<typeof fakeGitHub>;
+      readonly github: Awaited<ReturnType<typeof seedHome>>["ports"];
+      /** Run a `crewhaus repo` command a message printed, as it is printed. */
+      readonly printed: (command: string) => ReturnType<typeof runRepoCommand>;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const s = setUp();
+    const fake = fakeGitHub();
+    try {
+      const seeded = await seedHome(fake, {
+        at: { hangarRoot: s.hangarRoot, harnessDir: s.dir, harness: s.row.id },
+      });
+      expect(writeHarnessIdentity(s.dir, { id: s.row.id }).ok).toBe(true);
+      await refreshLeases({ ...seeded, harnesses: [{ id: s.row.id, dir: s.dir }] });
+      await body({
+        s,
+        fake,
+        github: seeded.ports,
+        printed: (command) =>
+          runRepoCommand(command.split(" ").slice(2), {
+            env: s.opts.env,
+            cwd: s.root,
+            github: seeded.ports,
+          }),
+      });
+    } finally {
+      await fake.stop();
+      removeHomes();
+    }
+  }
+  const OTHER = "hrn_00000000000000e3";
+  const receiptsOf = (s: ReturnType<typeof setUp>) =>
+    workspaceReceipts(s.hangarRoot).filter((r) => r["kind"] === "controls.retire");
+
+  for (const [what, spoil] of [
+    ["kept", () => {}],
+    ["changed", (dir: string) => writeHarnessIdentity(dir, { id: OTHER })],
+    ["deleted", (dir: string) => rmSync(join(dir, HARNESS_IDENTITY_REL))],
+  ] as const) {
+    for (const left of ["nothing", "an empty folder"]) {
+      test(
+        `in a moved folder, its own id ${what} and ${left} in its place, retire refuses until the access is ended`,
+        () =>
+          bound(async ({ s, fake, github, printed }) => {
+            const moved = join(s.root, "moved");
+            renameSync(s.dir, moved);
+            if (left !== "nothing") mkdirSync(s.dir);
+            spoil(moved);
+            const ends = `crewhaus repo unbind app --harness ${s.row.id}`;
+            for (const dryRun of [true, false]) {
+              const out = await s.retire({ harnessDir: moved, cwd: moved, github, dryRun });
+              expect(out.exitCode).toBe(EXIT_FOR_ERROR.precondition_failed);
+              expect(out.lines[0]).toContain("Home does not list this folder");
+              expect(out.lines[0]).toContain(ends);
+              expect(out.lines.at(-1)).toBe(
+                left === "nothing"
+                  ? `  try: crewhaus harness relocate ${s.row.id} ${moved}`
+                  : `  try: ${ends}`,
+              );
+            }
+            expect(receiptsOf(s)).toEqual([]);
+            expect(existsSync(join(moved, ".crewhaus"))).toBe(true);
+            expect(fake.revokedTokens()).toEqual([]);
+
+            // A record that cannot be read is not "none".
+            const record = join(s.hangarRoot, "connections", "installation-bindings.json");
+            const text = readFileSync(record, "utf8");
+            writeFileSync(record, "{");
+            const unread = await s.retire({ harnessDir: moved, cwd: moved, github });
+            expect(unread.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
+            expect(unread.lines[0]).toContain("Repair it first.");
+            writeFileSync(record, text);
+
+            expect((await printed(ends)).exitCode).toBe(0);
+            expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+            // What the folder still holds is not taken for ended either, until it is taken out.
+            const holds = await s.retire({ harnessDir: moved, cwd: moved, github });
+            expect(holds.exitCode).toBe(1);
+            const own = `crewhaus repo unbind app --harness ${moved}`;
+            expect(holds.lines.join("\n")).toContain(own);
+            expect((await printed(own)).lines[0]).toStartWith("Took app out of this folder only");
+            expect((await s.retire({ harnessDir: moved, cwd: moved, github })).exitCode).toBe(0);
+          }),
+        20_000,
+      ); // A whole Home and its app are made, and a loopback GitHub is asked.
+    }
+  }
+
+  test(
+    "a moved folder listed as a harness of its own retires as that one, and names what stands for the other",
+    () =>
+      bound(async ({ s, fake, github, printed }) => {
+        const moved = join(s.root, "moved");
+        renameSync(s.dir, moved);
+        writeHarnessIdentity(moved, { id: OTHER });
+        const registry = openHangarRegistry({ root: s.registryRoot, env: {} });
+        expect(registry.upsert({ dir: moved }).id).toBe(OTHER);
+        const out = await s.retire({ harnessDir: moved, cwd: moved, github });
+        expect(out.exitCode).toBe(0);
+        const ends = `crewhaus repo unbind app --harness ${s.row.id}`;
+        expect(out.lines.join("\n")).toContain(ends);
+        expect(receiptsOf(s)[0]?.["effects"]).toContainEqual(
+          expect.objectContaining({ kind: "retire.github-access", status: "skipped" }),
+        );
+        expect(fake.revokedTokens()).toEqual([]);
+        expect((await printed(ends)).lines[0]).toBe("Unbound app");
+        expect(fake.revokedTokens()).toEqual([fake.issuedTokens()[0]?.token as string]);
+      }),
+    20_000,
+  ); // A whole Home and its app are made, and a loopback GitHub is asked.
 });

@@ -25,7 +25,15 @@ import {
 import { fakeGitHub } from "service-fakes";
 import { connectionsById, disconnectApp } from "./home";
 import { readIssued } from "./issued";
-import { endLeases, hasLeaseWork, leasePermissions, noHost, refreshLeases } from "./leases";
+import {
+  disconnectVerb,
+  endLeases,
+  hasLeaseWork,
+  leasePermissions,
+  noHost,
+  noServer,
+  refreshLeases,
+} from "./leases";
 import {
   HARNESS_ID,
   MINT,
@@ -588,8 +596,19 @@ describe("Home's record decides which tokens end, where and when", () => {
         const answer = await refresh(home, true);
         expect(answer).toMatchObject({ minted: 0, fresh: 0 });
         expect(answer.failed).toHaveLength(1);
-        if (what !== "the names cannot be read")
-          expect(answer.failed[0]?.why).toBe(noHost(home.app.con));
+        const why = answer.failed[0]?.why;
+        if (what === "the names cannot be read") {
+          expect(why).toContain("Home cannot read the names of its connections: ");
+          expect(why).toEndWith("Repair that file, or put back a copy of it.");
+          expect(why).not.toContain("isconnect");
+          expect(noHost(home.hangarRoot, home.app.con)).toBe(why as string);
+          expect(noServer(home.hangarRoot)).toBe(why as string);
+        } else {
+          expect(why).toBe(noHost(home.hangarRoot, home.app.con));
+          expect(why).toEndWith(
+            `disconnect this app first: ${disconnectVerb(home.hangarRoot, home.app.con)}`,
+          );
+        }
         expect(answer.left).toHaveLength(1);
         expect(fake.requests()).toHaveLength(asked);
         expect(fake.revokedTokens()).toEqual([]);

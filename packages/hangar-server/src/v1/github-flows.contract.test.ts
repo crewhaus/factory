@@ -167,6 +167,28 @@ describe("connecting GitHub from a browser", () => {
       for (const state of states) expect(kept).not.toContain(state);
       // The link works once.
       expect((await sign.back("user", { code: "x" })).status).toBe(400);
+
+      // Home's own answer to an account that is linked already, by whose it is.
+      const signIn = async (id: number) => {
+        const again = await home.call("POST", LINK, { body: {}, headers: key() });
+        const flow = await follow(home.t, again, "url");
+        const page = await flow.back("user", {
+          code: fake.authorizeUser(app.clientId, { id, login: "sam" }),
+        });
+        return page.text();
+      };
+      const mine = await signIn(4242);
+      expect(mine).toContain("<h1>Your GitHub account was already linked to you</h1>");
+      expect(mine).toContain("There is nothing else to do here.");
+      const ana = await home.member("Ana", "viewer");
+      const linked = await home.call("POST", "/api/v1/access/links", {
+        body: { subject: "github:5151", principal: ana.principal },
+        headers: key(),
+      });
+      expect(linked.status).toBe(200);
+      const theirs = await signIn(5151);
+      expect(theirs).toContain("github:5151 is already linked to Ana.");
+      expect(theirs).toContain("owner can change who an account is linked to.");
     },
     SLOW,
   );

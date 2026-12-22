@@ -15,7 +15,13 @@
  * API.
  */
 export { HARNESS_ID_RE, REGISTRY_FILENAME, isWellFormedHome } from "./doc.js";
-export { HOME_ACCESS_REL, type RecordedAccess, readRecordedAccess } from "./github-access.js";
+export {
+  HOME_ACCESS_REL,
+  type RecordedAccess,
+  atHome,
+  readRecordedAccess,
+  unbindCommand,
+} from "./github-access.js";
 export { hangarStateRoots, registryStateFiles, resolveHangarRoot } from "./hangar-root.js";
 export {
   HARNESS_IDENTITY_REL,

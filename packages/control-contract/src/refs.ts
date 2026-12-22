@@ -296,9 +296,12 @@ export const LINK_PROVIDERS = deepFreeze(["slack", "github", "proxy", "local"] a
 export type LinkProvider = (typeof LINK_PROVIDERS)[number];
 
 const SLACK_SUBJECT_RE = /^slack:[A-Z0-9]{1,32}:[A-Z0-9]{1,32}$/;
-/** `github:<id>` on github.com, `github:<host>:<id>` on another GitHub server: each numbers its own. */
+/**
+ * `github:<id>` on github.com, `github:<host>:<id>` on another GitHub server: each numbers its
+ * own, and an account has one spelling, so github.com is never named.
+ */
 const GITHUB_SUBJECT_RE =
-  /^github:(?:(?=[a-z0-9.-]{1,253}(?::[0-9]{1,5})?:[0-9])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::[0-9]{1,5})?:)?[0-9]{1,20}$/;
+  /^github:(?:(?!github\.com:)(?=[a-z0-9.-]{1,253}(?::[0-9]{1,5})?:[0-9])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::[0-9]{1,5})?:)?[0-9]{1,20}$/;
 const PROXY_SUBJECT_RE = /^proxy:[A-Za-z0-9-]{1,64}:\S{1,256}$/;
 
 /**

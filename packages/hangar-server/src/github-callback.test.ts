@@ -22,14 +22,16 @@ import * as githubApp from "@crewhaus/github-app";
 import {
   type FlowBinding,
   LIST_LIMIT,
-  NO_HOST,
   PRESETS,
   configuredOf,
   connectionsById,
   convertManifest,
   createAppRecord,
   flowCookieName,
+  noClient,
   noHost,
+  noKey,
+  noServer,
   noteFlow,
   pendingConversions,
   readClient,
@@ -181,7 +183,7 @@ describe("a person linking their GitHub account", () => {
         }),
       );
       expect(answer?.status).toBe(502);
-      expect(await answer?.text()).toContain(noHost(home.app.con));
+      expect(await answer?.text()).toContain(noHost(home.hangarRoot, home.app.con));
       expect(userCalls(fake)).toEqual([]);
       expect(linked).toEqual([]);
     } finally {
@@ -300,26 +302,79 @@ describe("a person linking their GitHub account", () => {
     }
   });
 
-  test("a link Home refuses still revokes the token, once, and says so", async () => {
+  const OWNER_CAN = "Home's owner can change who an account is linked to.";
+  const AGAIN = "Open Home and start again.";
+  for (const [what, answered, status, says, not] of [
+    [
+      "to someone else",
+      { reason: "github:9001 is already linked to Ana.", holder: "other" },
+      502,
+      `github:9001 is already linked to Ana. ${OWNER_CAN}`,
+      AGAIN,
+    ],
+    [
+      "to the person already",
+      { reason: "github:9001 is already linked to Sam.", holder: "self" },
+      200,
+      "There is nothing else to do here.",
+      OWNER_CAN,
+    ],
+    [
+      "to no one, for another reason",
+      { reason: "Home's access log could not be written." },
+      502,
+      `Home's access log could not be written. ${AGAIN}`,
+      OWNER_CAN,
+    ],
+  ] as const) {
+    test(`a link Home refuses, the account linked ${what}, says what to do; the token is revoked once`, async () => {
+      const fake = fakeGitHub();
+      try {
+        const home = await seedHome(fake);
+        const flow = await userFlow(fake, home, mintId("prn"));
+        const answer = await githubCallback(
+          back("user", { state: flow.state, code: flow.code }, flow),
+          servingOf(home, async () => ({ ok: false, ...answered })),
+        );
+        expect(answer?.status).toBe(status);
+        const page = await answer?.text();
+        expect(page).toContain(says);
+        expect(page).not.toContain(not);
+        expect(page?.includes("<h1>Your GitHub account was already linked to you</h1>")).toBe(
+          status === 200,
+        );
+        expect(fake.revokedUserTokens()).toHaveLength(1);
+      } finally {
+        await fake.stop();
+      }
+    }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+  }
+
+  test("with no client secret, or no app, GitHub is not asked and the page says the way out", async () => {
     const fake = fakeGitHub();
     try {
       const home = await seedHome(fake);
-      const serving = servingOf(home, async () => ({
-        ok: false,
-        reason: "that GitHub account is linked to someone else.",
-      }));
+      const none = await userFlow(fake, home, mintId("prn"));
+      const unlinked = await githubCallback(
+        back("user", { state: none.state, code: none.code }, none),
+        servingOf(home, undefined),
+      );
+      expect(await unlinked?.text()).toContain("Connect GitHub in Home first.");
       const flow = await userFlow(fake, home, mintId("prn"));
+      await home.secrets.delete(`github-app.${home.app.con}.client`);
       const answer = await githubCallback(
         back("user", { state: flow.state, code: flow.code }, flow),
-        serving,
+        servingOf(home, async () => ({ ok: true })),
       );
       expect(answer?.status).toBe(502);
-      expect(await answer?.text()).toContain("that GitHub account is linked to someone else.");
-      expect(fake.revokedUserTokens()).toHaveLength(1);
+      const says = noClient(home.hangarRoot, home.app.con);
+      expect(says).toContain(`crewhaus github disconnect ${home.app.con} --confirm `);
+      expect(await answer?.text()).toContain(says);
+      expect(userCalls(fake)).toEqual([]);
     } finally {
       await fake.stop();
     }
-  });
+  }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
 });
 
 describe("registering the app", () => {
@@ -487,7 +542,7 @@ describe("registering the app", () => {
       );
       expect(answer?.status).toBe(502);
       expect(await answer?.text()).toContain(
-        `${NO_HOST} Delete the app on GitHub, then open Home and start again.`,
+        `${noServer(home.hangarRoot)} Delete the app on GitHub, then open Home and start again.`,
       );
       expect(fake.requests()).toHaveLength(before);
       expect(recordOf(home, con)?.state).toBe("removed");
@@ -708,6 +763,42 @@ describe("installing the app", () => {
       await fake.stop();
     }
   });
+});
+
+describe("the page after picking repositories, for an app Home cannot sync", () => {
+  for (const [what, spoil, says] of [
+    ["with no readable server", (home: TestHome) => forgetServer(home, home.app.con), noHost],
+    [
+      "with no key",
+      (home: TestHome) => home.secrets.delete(`github-app.${home.app.con}.pem`),
+      noKey,
+    ],
+  ] as const) {
+    test(`${what} it says the way out, and not to sync again`, async () => {
+      const fake = fakeGitHub();
+      try {
+        const home = await seedHome(fake);
+        await spoil(home);
+        const flow = startFlow(home.hangarRoot, {
+          purpose: "setup",
+          principal: mintId("prn"),
+          host: HOST,
+          connection: home.app.con,
+        });
+        const before = fake.requests().length;
+        const answer = await githubCallback(
+          back("setup", { state: flow.state, setup_action: "install" }, flow),
+          servingOf(home, undefined),
+        );
+        const page = await answer?.text();
+        expect(page).toContain(says(home.hangarRoot, home.app.con));
+        expect(page).not.toContain("sync GitHub again");
+        expect(fake.requests()).toHaveLength(before);
+      } finally {
+        await fake.stop();
+      }
+    }, 20_000); // A whole Home and its app are made, and a loopback GitHub is asked.
+  }
 });
 
 /** A Home whose only installation is gone, and where GitHub does not confirm a token over. */

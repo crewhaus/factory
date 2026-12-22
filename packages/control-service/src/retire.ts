@@ -73,6 +73,8 @@ export type RetireRegistry = {
     dirOrId: string,
     stamp: { readonly at: string; readonly by: string; readonly cmd: string },
   ): unknown;
+  /** Every Home root whose records count for the list (`HangarRegistry.homes`). */
+  homes?(): readonly string[];
 };
 
 export type RetireStepsOptions = {
@@ -99,6 +101,8 @@ export type RetireStepsOptions = {
    */
   readonly sessionRoot?: string | null;
   readonly registry?: RetireRegistry;
+  /** Whether the caller may be told of this harness. Default: of every one. */
+  readonly sees?: (harness: string) => boolean;
   /** The holder a run claim records: this process. */
   readonly holder?: Readonly<Record<string, unknown>>;
 };
@@ -131,6 +135,10 @@ const realOf = (path: string): string => {
  *  real location. */
 const sameDir = (a: string, b: string): boolean =>
   resolve(a) === resolve(b) || realOf(a) === realOf(b);
+
+/** The row of this directory, matched by its spelling first, then by where it really is. */
+const rowOf = <R extends { readonly dir: string }>(rows: readonly R[], dir: string) =>
+  rows.find((r) => resolve(r.dir) === resolve(dir)) ?? rows.find((r) => sameDir(r.dir, dir));
 
 /**
  * The steps retire runs itself, for a harness and one `controls.retire` receipt.
@@ -326,19 +334,35 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
 
     async revokeConnections() {
       const revokers = options.revokers ?? [];
+      // What a revoker left alone and says so: another harness's access, or one no list places.
+      const left: string[] = [];
+      const leftWords = (): string => (left.length > 0 ? `. ${left.join(". ")}` : "");
       const noConnections = (): RetireStepOutcome => {
         effect({ kind: "retire.connections", status: "skipped", note: "none registered" });
         return outcome(
           "revokeConnections",
           true,
-          "none are registered here; revoke this harness's channel and service credentials where they were issued",
+          `none are registered here; revoke this harness's channel and service credentials where they were issued${leftWords()}`,
         );
       };
       if (revokers.length === 0) return noConnections();
+      // Whose access ends is what Home's list says of this folder, never what its files say.
+      const { registry } = options;
+      const harnessId =
+        registry !== undefined ? rowOf(registry.list(), harnessDir)?.id : options.harnessId;
       const ctx = {
         harnessDir,
         hangarRoot: options.hangarRoot,
-        ...(options.harnessId !== undefined ? { harnessId: options.harnessId } : {}),
+        ...(harnessId !== undefined ? { harnessId } : {}),
+        ...(registry !== undefined
+          ? {
+              list: {
+                registeredDirs: () => registry.list(),
+                homes: () => registry.homes?.() ?? [],
+                ...(options.sees !== undefined ? { sees: options.sees } : {}),
+              },
+            }
+          : {}),
         actor: receipt.actor,
         now: options.now(),
         cmd: receipt.id,
@@ -352,7 +376,12 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
         try {
           const done = await revoker.revoke(ctx);
           for (const e of done) effect(e);
-          if (done.length > 0) {
+          left.push(
+            ...done.flatMap((e) =>
+              e.status === "skipped" && e.note !== undefined ? [e.note] : [],
+            ),
+          );
+          if (done.some((e) => e.status !== "skipped")) {
             acted += 1;
             if (revoker.connections === true) connections = true;
           }
@@ -374,10 +403,10 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
         return outcome(
           "revokeConnections",
           true,
-          `${acted} revoker(s) ran; no connections are registered here: revoke this harness's channel and service credentials where they were issued`,
+          `${acted} revoker(s) ran; no connections are registered here: revoke this harness's channel and service credentials where they were issued${leftWords()}`,
         );
       }
-      return outcome("revokeConnections", true, `${acted} revoker(s) ran`);
+      return outcome("revokeConnections", true, `${acted} revoker(s) ran${leftWords()}`);
     },
 
     async keepDisabled() {
@@ -438,12 +467,9 @@ export function retireSteps(options: RetireStepsOptions): RetireSteps {
       let row: unknown;
       try {
         const registry = options.registry;
-        // Only the row of this directory, matched by its spelling first, then by where it
-        // really is. A row carrying another id than the harness's own is not this one.
-        const rows = registry?.list() ?? [];
-        const own =
-          rows.find((r) => resolve(r.dir) === resolve(harnessDir)) ??
-          rows.find((r) => sameDir(r.dir, harnessDir));
+        // Only the row of this directory. A row carrying another id than the harness's own
+        // is not this one.
+        const own = rowOf(registry?.list() ?? [], harnessDir);
         const mine =
           own !== undefined && (options.harnessId === undefined || own.id === options.harnessId);
         row = mine ? registry?.archive(own.dir, stamp) : undefined;

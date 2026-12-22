@@ -19,7 +19,7 @@ import {
   connectionLineFrom,
   readSubjects,
 } from "@crewhaus/control-records";
-import { leasePathOf, readLease } from "@crewhaus/tool-codehost/credentials";
+import { leasePathOf, readLease, shellWord } from "@crewhaus/tool-codehost/credentials";
 import { fakeGitHub } from "service-fakes";
 import { LIST_LIMIT, convertManifest } from "./api";
 import { noteFlow, startFlow, sweepFlows, takeFlow } from "./flows";
@@ -45,7 +45,7 @@ import {
   wayBackOf,
   whatIsNew,
 } from "./home";
-import { noHost, refreshLeases } from "./leases";
+import { disconnectVerb, noHost, refreshLeases } from "./leases";
 import { PRESETS, buildManifest } from "./manifest";
 import { appHasRemains, unclearedApps } from "./remains";
 import { configuredOf, readAppSecret, storeAppSecrets } from "./secrets";
@@ -557,6 +557,46 @@ describe("Home's records follow GitHub, once", () => {
     }),
   );
 
+  slow("where the store will not delete them, the disconnect says so and the sweep does it", () =>
+    on(async (home) => {
+      const con = await halfConverted(home, 4343);
+      const locked = {
+        ...home.secrets,
+        delete: () => Promise.reject(new Error("the store is locked")),
+      };
+      const done = await disconnectApp({ ...home, secrets: locked }, con, []);
+      expect(done.secretsLeft).toBe(
+        "Home's secret store did not delete the app's key, webhook secret, client secret.",
+      );
+      expect(records(home).get(con)?.appId).toBeUndefined();
+      expect(await configuredOf(home.secrets, con)).toMatchObject({ pem: true });
+      const left = () => unclearedApps(home.hangarRoot, records(home)).map((app) => app.id);
+      expect(left()).toEqual([con]);
+      expect(appHasRemains(home.hangarRoot, records(home), con)).toBe(true);
+      expect(await clearRemovedApps(home)).toEqual([]);
+      expect(await configuredOf(home.secrets, con)).toEqual(NONE);
+      expect(left()).toEqual([]);
+    }),
+  );
+
+  slow("a key stored for an app that was cleared before puts it back on the sweep's list", () =>
+    on(async (home, fake) => {
+      const { con } = home.app;
+      await disconnectApp(home, con, folders(home));
+      const left = () => unclearedApps(home.hangarRoot, records(home)).map((app) => app.id);
+      expect(left()).toEqual([]);
+      const code = fake.submitManifest(
+        { name: "CrewHaus for acme", default_permissions: PRESETS.read },
+        { login: "acme" },
+      );
+      const server = { web: fake.url, api: fake.url };
+      await storeConverted(home, con, await convertManifest(home.ports, server, code));
+      expect(left()).toEqual([con]);
+      expect(await clearRemovedApps(home)).toEqual([]);
+      expect(await configuredOf(home.secrets, con)).toEqual(NONE);
+    }),
+  );
+
   slow(
     "the sweep completes a conversion left open, and deletes one's secrets when its app is gone",
     () =>
@@ -864,9 +904,34 @@ describe("Home's records follow GitHub, once", () => {
       writeFileSync(file(home, "subjects.json"), "{");
       const before = fake.requests().length;
       expect(await syncApp(home, home.app.con)).toMatchObject({
-        problem: noHost(home.app.con),
+        problem: noHost(home.hangarRoot, home.app.con),
+        stuck: true,
       });
       expect(fake.requests()).toHaveLength(before);
+    }),
+  );
+
+  slow("an app with no key in Home's store is asked nothing, and says how it gets one", () =>
+    on(async (home, fake) => {
+      await home.secrets.delete(`github-app.${home.app.con}.pem`);
+      const before = fake.requests().length;
+      const synced = await syncApp(home, home.app.con);
+      expect(synced.stuck).toBe(true);
+      expect(synced.problem).toContain("Make a new one in the app's settings on GitHub");
+      expect(synced.problem).toEndWith(
+        `crewhaus github disconnect ${home.app.con} --confirm ${shellWord("CrewHaus for acme")}`,
+      );
+      const minted = await refresh(home);
+      expect(minted.failed.map((f) => f.why)).toEqual([synced.problem as string]);
+      expect(fake.requests()).toHaveLength(before);
+      // With no name on record either, its id is what the command types.
+      const names = file(home, "subjects.json");
+      const body = JSON.parse(readFileSync(names, "utf8"));
+      Reflect.deleteProperty(body.subjects, home.app.con);
+      writeFileSync(names, JSON.stringify(body));
+      expect(disconnectVerb(home.hangarRoot, home.app.con)).toBe(
+        `crewhaus github disconnect ${home.app.con} --confirm ${home.app.con}`,
+      );
     }),
   );
 });
@@ -878,6 +943,17 @@ describe("apps on two GitHub servers that gave out the same numbers", () => {
       const { home, harnessDir, one, two } = await twoServers(fakes);
       expect(one.appId).toBe(two.appId);
       expect(one.repoCon).not.toBe(two.repoCon);
+      // GitHub numbered both installations alike too: each is recorded as its own server's.
+      const installs = [
+        ...(
+          connectionsById(home.hangarRoot) as Exclude<ReturnType<typeof connectionsById>, string>
+        ).values(),
+      ].filter((c) => c.kind === "github-installation");
+      expect(installs.map((c) => c.installationId)).toEqual([
+        installs[0]?.installationId,
+        installs[0]?.installationId,
+      ]);
+      expect(new Set(installs.map((c) => c.subjectDigest)).size).toBe(2);
       const harnesses = [{ id: HARNESS_ID, dir: harnessDir }];
       const refresh = () => refreshLeases({ ...home, harnesses, force: true });
       const tokens = () => fakes.map((f) => f.issuedTokens().length);

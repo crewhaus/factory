@@ -1327,7 +1327,13 @@ async function linkSubject(
       );
       if (holder !== undefined) {
         const name = displayNameOf(snapshot, holder.principal) ?? holder.principal;
-        return refusal("conflict", `${input.subject} is already linked to ${name}.`);
+        return refusal(
+          "conflict",
+          `${input.subject} is already linked to ${name}.`,
+          self === undefined
+            ? {}
+            : { holder: holder.principal === actor.principal ? "self" : "other" },
+        );
       }
       const subjects = withNamesOf(snapshot.subjects);
       const member = memberFor(

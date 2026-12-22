@@ -468,6 +468,7 @@ describe("grant scopes and link subjects", () => {
     `slack:${"T".repeat(33)}:U`,
     "github:abc",
     "github:ghe.example.com:",
+    "github:github.com:12345",
     "github:ghe:12345",
     "github:GHE.example.com:12345",
     "github:a/b.example.com:12345",

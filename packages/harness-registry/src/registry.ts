@@ -44,7 +44,7 @@ import {
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { openHarnessRegistry as openWatchmeRegistry } from "@crewhaus/watchme-store";
 import type { HarnessEntry as WatchmeHarnessEntry } from "@crewhaus/watchme-store";
 import {
@@ -58,7 +58,12 @@ import {
   sleepSync,
   sortDoc,
 } from "./doc.js";
-import { HOME_ACCESS_REL, type RecordedAccess, readRecordedAccess } from "./github-access.js";
+import {
+  HOME_ACCESS_REL,
+  type RecordedAccess,
+  readRecordedAccess,
+  unbindCommand,
+} from "./github-access.js";
 import { readHarnessIdentityFile } from "./identity.js";
 import type {
   GroupDef,
@@ -261,6 +266,12 @@ export type HangarRegistry = {
    *  directory no row lists is asked about by the id its own file names, unless that is
    *  another row's. Reads only. */
   heldBy(dirOrId: string): string | undefined;
+  /** The Home roots whose records count for this list: this handle's own first, then the
+   *  registry's default place and each one {@link noteHome} was told of. Reads only. */
+  homes(): readonly string[];
+  /** Remember a Home root that serves this list, so the GitHub access it records holds a
+   *  row for every reader. Best-effort: a list that cannot be written warns. */
+  noteHome(hangarRoot: string): void;
   /** Point an entry at a new dir (same id), clearing `missingSince`.
    *  Throws if `newDir` is already registered to a different entry. */
   relocate(id: string, newDir: string): HangarHarnessEntry | undefined;
@@ -391,37 +402,50 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     (explicitHome !== undefined && explicitHome !== ""
       ? resolve(explicitHome)
       : join(root, "hangar"));
-  // What Home records counts at this registry's own default place too: a variable the
-  // environment of one command names can add a root, and never takes that one away.
-  const homeRoots = [...new Set([homeRoot, join(root, "hangar")])];
+  const defaultHome = join(root, "hangar");
 
-  /** The GitHub access Home records for `id`: the first root that says anything but none. */
-  const accessOf = (id: string): RecordedAccess => {
-    for (const at of homeRoots) {
+  /**
+   * Every Home root whose record counts for this list: this handle's, the registry's own
+   * default place, and each one the list was told of ({@link HangarRegistry.noteHome}). A
+   * variable the environment of one command names adds a root, and never takes one away.
+   */
+  const homesOf = (doc: HangarRegistryDoc): readonly string[] => {
+    const noted = Array.isArray(doc.homeRoots) ? doc.homeRoots : [];
+    return [
+      ...new Set([
+        homeRoot,
+        defaultHome,
+        ...noted.filter((at): at is string => typeof at === "string" && isAbsolute(at)),
+      ]),
+    ];
+  };
+
+  /** The GitHub access Home records for `id`, and the first root that says anything but none. */
+  const accessOf = (
+    doc: HangarRegistryDoc,
+    id: string,
+  ): RecordedAccess & { readonly at?: string } => {
+    for (const at of homesOf(doc)) {
       const access = readRecordedAccess(at, id);
-      if (access.state !== "none") return access;
+      if (access.state !== "none") return { ...access, at };
     }
     return { state: "none" };
   };
 
-  /**
-   * Why the harness `id` keeps its id and its row, or `undefined`. `target` is how the
-   * command that ends the access names it; without one, that command runs in its folder.
-   */
-  const holdOn = (id: string, target?: string): string | undefined => {
-    const access = accessOf(id);
+  /** Why the harness `id` keeps its id and its row, or `undefined`. */
+  const holdOn = (doc: HangarRegistryDoc, id: string): string | undefined => {
+    const access = accessOf(doc, id);
     if (access.state === "none") return undefined;
+    const elsewhere = access.at !== undefined && access.at !== homeRoot ? access.at : undefined;
     const keeps = `Harness ${id} keeps its id and its place on Home's list`;
     if (access.state === "unreadable") {
-      return `${keeps}: Home's record of GitHub access (${HOME_ACCESS_REL}) cannot be read. Repair it first.`;
+      const file = elsewhere !== undefined ? join(elsewhere, HOME_ACCESS_REL) : HOME_ACCESS_REL;
+      return `${keeps}: Home's record of GitHub access (${file}) cannot be read. Repair it first.`;
     }
-    const one = access.names.length === 1;
-    const command = `crewhaus repo unbind ${one ? access.names[0] : "<name>"}${
-      target !== undefined ? ` --harness ${target}` : ", run in its folder"
-    }`;
+    const commands = access.names.map((name) => unbindCommand(name, id, elsewhere));
     return `${keeps}: Home has GitHub access on record for it (${access.names.join(", ")}). End ${
-      one ? "it" : "each"
-    } first: ${command}`;
+      commands.length === 1 ? "it" : "each"
+    } first: ${commands.join("; ")}`;
   };
 
   const nowIso = (): string => new Date(now()).toISOString();
@@ -650,8 +674,8 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
           // is GitHub access under either id, the row keeps the one it has.
           let { id } = existing;
           if (own !== undefined && own.id !== existing.id && holder === undefined) {
-            kept = holdOn(existing.id, existing.id);
-            if (kept === undefined && accessOf(own.id).state !== "none") {
+            kept = holdOn(state.doc, existing.id);
+            if (kept === undefined && accessOf(state.doc, own.id).state !== "none") {
               kept = `Harness ${existing.id} keeps its id: Home has GitHub access on record for ${own.id}, the id its own file names. To give it an id of its own, run crewhaus harness fork on its folder.`;
             }
             if (kept === undefined) id = own.id;
@@ -797,7 +821,7 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     const { result, wrote } = mutate<HangarHarnessEntry | undefined>((state) => {
       const entry = findEntry(state.doc, dirOrId);
       if (entry === undefined) return { doc: state.doc, result: undefined, write: false };
-      const held = holdOn(entry.id, entry.id);
+      const held = holdOn(state.doc, entry.id);
       if (held !== undefined) throw new HarnessHeldError(held);
       return {
         doc: { ...state.doc, harnesses: state.doc.harnesses.filter((e) => e.id !== entry.id) },
@@ -813,12 +837,28 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
   const heldBy = (dirOrId: string): string | undefined => {
     const { doc } = read();
     const entry = findEntry(doc, dirOrId);
-    if (entry !== undefined) return holdOn(entry.id, entry.id);
-    if (HARNESS_ID_RE.test(dirOrId)) return holdOn(dirOrId);
+    if (entry !== undefined) return holdOn(doc, entry.id);
+    if (HARNESS_ID_RE.test(dirOrId)) return holdOn(doc, dirOrId);
     const own = readHarnessIdentityFile(resolve(dirOrId));
     return own === undefined || doc.harnesses.some((e) => e.id === own.id)
       ? undefined
-      : holdOn(own.id);
+      : holdOn(doc, own.id);
+  };
+
+  const homes = (): readonly string[] => homesOf(read().doc);
+
+  const noteHome = (hangarRoot: string): void => {
+    const at = resolve(hangarRoot);
+    if (at === defaultHome) return;
+    mutate<undefined>(
+      (state) => {
+        const noted = Array.isArray(state.doc.homeRoots) ? state.doc.homeRoots : [];
+        return noted.includes(at)
+          ? { doc: state.doc, result: undefined, write: false }
+          : { doc: { ...state.doc, homeRoots: [...noted, at] }, result: undefined, write: true };
+      },
+      { degradeOnWriteError: true },
+    );
   };
 
   const relocate = (id: string, newDir: string): HangarHarnessEntry | undefined => {
@@ -1123,6 +1163,8 @@ export function openHangarRegistry(opts: OpenHangarRegistryOptions = {}): Hangar
     upsert,
     remove,
     heldBy,
+    homes,
+    noteHome,
     relocate,
     setGroups: (dirOrId, groups) => patchEntry(dirOrId, (e) => ({ ...e, groups: [...groups] })),
     setGroupOrder: (dirOrId, group, order) =>

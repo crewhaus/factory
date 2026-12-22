@@ -17,12 +17,13 @@
  */
 import { hostname } from "node:os";
 import { join } from "node:path";
-import type { ReceiptEffect } from "@crewhaus/control-contract";
+import { EXIT_FOR_ERROR, type ReceiptEffect } from "@crewhaus/control-contract";
 import {
   AREA_RUNTIMES,
   type GithubAccessPorts,
   type RetireItem,
   outcomeOf,
+  retireRefusal,
   retireRevokers,
   retireSteps,
 } from "@crewhaus/control-service";
@@ -49,6 +50,7 @@ import {
   type DaemonCommandResult,
   directControl,
   harnessIdOf,
+  listedHarness,
   resolveHarness,
   supervisorFor,
 } from "./daemon-cmd";
@@ -149,16 +151,45 @@ function effectRecorder() {
 export async function retireCommand(o: RetireCommandOptions): Promise<DaemonCommandResult> {
   const opts = o.opts ?? {};
   const env = opts.env ?? process.env;
-  const harnessId = harnessIdOf(o.harnessDir, opts);
-  const revokers = retireRevokers(AREA_RUNTIMES);
+  const hangarRoot = resolveHangarRoot(env);
+  const registry = (() => {
+    try {
+      return openHangarRegistry({ env });
+    } catch {
+      return undefined;
+    }
+  })();
   const now = (opts.clock ?? systemClock).now;
+  // Before anything is written, a dry run's plan included: in a folder Home does not list,
+  // nothing says that the GitHub access Home has on record is not this harness's.
+  const refusal = retireRefusal(
+    {
+      hangarRoot,
+      registeredDirs: () => registry?.list() ?? [],
+      homes: () => registry?.homes() ?? [],
+      now,
+    },
+    o.harnessDir,
+  );
+  if (refusal !== undefined) {
+    return {
+      lines: [
+        `${o.specName}: not retired: ${refusal.message}`,
+        ...(typeof refusal.verb === "string" ? [`  try: ${refusal.verb}`] : []),
+      ],
+      exitCode: EXIT_FOR_ERROR[refusal.code],
+    };
+  }
+  const harnessId = harnessIdOf(o.harnessDir, opts);
+  const listedId = listedHarness(o.harnessDir, opts)?.id;
+  const revokers = retireRevokers(AREA_RUNTIMES);
   const items: RetireItem[] = [];
   let connections = false;
   for (const revoker of revokers) {
     const planned = await revoker.plan({
       harnessDir: o.harnessDir,
-      ...(harnessId !== undefined ? { harnessId } : {}),
-      hangarRoot: resolveHangarRoot(env),
+      ...(listedId !== undefined ? { harnessId: listedId } : {}),
+      hangarRoot,
       actor: "",
       now: now(),
     });
@@ -198,13 +229,6 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
     // Recovery is the writer's courtesy to the last crash, never a gate on this verb.
   }
   const ops = opts.ops ?? createProcessOps();
-  const registry = (() => {
-    try {
-      return openHangarRegistry({ env });
-    } catch {
-      return undefined;
-    }
-  })();
   const answer = await control.commands.submit(
     {
       kind: "controls.retire",
@@ -219,7 +243,7 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
       const core = retireSteps({
         harnessDir: o.harnessDir,
         ...(harnessId !== undefined ? { harnessId } : {}),
-        hangarRoot: resolveHangarRoot(env),
+        hangarRoot,
         receipt,
         stop: o.stop,
         stopDaemon: async () => {
@@ -244,9 +268,10 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
         now,
         probe: ops,
         revokers,
-        github: githubAccess(resolveHangarRoot(env), o.keychain, o.github),
+        github: githubAccess(hangarRoot, o.keychain, o.github),
         sessionRoot: containedSessionRoot(o.harnessDir, loadEnvChain(o.harnessDir).vars) ?? null,
-        ...(registry !== undefined ? { registry } : {}),
+        // With no list to read, Home lists nothing here.
+        registry: registry ?? { list: () => [], archive: () => undefined },
         holder: { pid: process.pid, host: hostname() },
       });
       let seen = 0;

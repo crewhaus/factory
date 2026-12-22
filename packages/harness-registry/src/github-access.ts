@@ -21,6 +21,30 @@ export type RecordedAccess =
   | { readonly state: "recorded"; readonly names: readonly string[] }
   | { readonly state: "unreadable" };
 
+/** One word of a command, as a shell takes it when it is pasted. */
+const word = (value: string): string =>
+  /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+
+/**
+ * `command`, for the Home at `hangarRoot`; as it is when that is the one the command uses by
+ * itself. On Windows it is
+ * PowerShell's spelling, which sets the variable by itself first.
+ */
+export function atHome(
+  command: string,
+  hangarRoot: string | undefined,
+  platform: string = process.platform,
+): string {
+  if (hangarRoot === undefined) return command;
+  return platform === "win32"
+    ? `$env:CREWHAUS_HANGAR_ROOT='${hangarRoot.replaceAll("'", "''")}'; ${command}`
+    : `CREWHAUS_HANGAR_ROOT=${word(hangarRoot)} ${command}`;
+}
+
+/** The command that ends the GitHub access recorded as `name` for the harness `id`. */
+export const unbindCommand = (name: string, id: string, hangarRoot?: string): string =>
+  atHome(`crewhaus repo unbind ${name} --harness ${id}`, hangarRoot);
+
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 

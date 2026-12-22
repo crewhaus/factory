@@ -12,6 +12,7 @@ import {
 } from "@crewhaus/control-records";
 import { configuredOf } from "@crewhaus/github-app";
 import { createHomeSecrets } from "@crewhaus/secrets-manager";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import {
   type GithubCommandHome,
   type GithubPage,
@@ -81,13 +82,30 @@ describe("the GitHub commands, refused before a receipt", () => {
     const { h, con } = await home({ issuePage: () => "/oauth/github/go/x" });
     writeFileSync(join(h.hangarRoot, "connections", "subjects.json"), "{");
     const named = githubCommands().disconnect(h, con, "CrewHaus for acme");
-    expect(!named.ok && named.refusal.message).toContain(`Type its id, ${con}`);
+    if (named.ok) throw new Error("refused");
+    expect(named.refusal.message).toStartWith("Home cannot read the names of its connections: ");
+    expect(named.refusal.message).toContain("Repair that file, or put back a copy of it.");
+    expect(named.refusal.message).toContain(con);
     expect(githubCommands().disconnect(h, con, con).ok).toBe(true);
     const install = await githubCommands().installStart(h, con);
-    expect(!install.ok && install.refusal.reason).toBe("subject_unreadable");
-    expect(!install.ok && install.refusal.message).toContain(
-      `then connect GitHub again: crewhaus github disconnect ${con}`,
+    if (install.ok) throw new Error("refused");
+    expect(install.refusal.reason).toBe("subject_unreadable");
+    expect(install.refusal.message).toEndWith("Repair that file, or put back a copy of it.");
+    expect(install.refusal.message).not.toContain("isconnect");
+  });
+
+  test("with the app's server alone missing, its name and its id both disconnect it", async () => {
+    const { h, con } = await home({ issuePage: () => "/oauth/github/go/x" });
+    expect(githubCommands().disconnect(h, con, con).ok).toBe(false);
+    await writeSubjects(h.hangarRoot, { con, subject: { label: "CrewHaus for acme" } }, 1);
+    const install = await githubCommands().installStart(h, con);
+    expect(!install.ok && install.refusal.message).toEndWith(
+      `disconnect this app first: crewhaus github disconnect ${con} --confirm ${shellWord("CrewHaus for acme")}`,
     );
+    for (const typed of ["CrewHaus for acme", con]) {
+      expect(githubCommands().disconnect(h, con, typed).ok).toBe(true);
+    }
+    expect(githubCommands().disconnect(h, con, "CrewHaus for acm").ok).toBe(false);
   });
 
   test("a disconnect is run again while something of the app is left, and only then is it done", async () => {

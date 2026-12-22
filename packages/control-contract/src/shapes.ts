@@ -725,7 +725,10 @@ export type DecisionList = ListEnvelope<Decision> & {
   readonly unreadable?: readonly string[];
 };
 export type RuleList = ListEnvelope<StandingRule>;
-export type CommandList = ListEnvelope<CommandReceipt>;
+export type CommandList = ListEnvelope<CommandReceipt> & {
+  /** Which changes to the harness are recorded somewhere else, and how to read one. */
+  readonly note?: string;
+};
 export type MemberList = ListEnvelope<Member>;
 export type InviteList = ListEnvelope<Invite>;
 export type GrantList = ListEnvelope<Grant>;

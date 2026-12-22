@@ -32,7 +32,7 @@ import {
 } from "./api";
 import { FLOW_TTL_MS, finishFlow, pendingConversions } from "./flows";
 import { appJwt } from "./jwt";
-import { type LeaseHarness, type LeasesEnded, endLeases, noHost } from "./leases";
+import { type LeaseHarness, type LeasesEnded, endLeases, noHost, noKey } from "./leases";
 import {
   APP_NAME_MAX,
   type GithubServer,
@@ -283,6 +283,8 @@ export async function storeConverted(
   con: string,
   app: ConvertedApp,
 ): Promise<void> {
+  // Off the list of cleared apps first: whatever becomes of the app, its key is found again.
+  await markCleared(home.hangarRoot, con, false);
   await storeAppSecrets(home.secrets, con, {
     pem: app.pem,
     webhook: app.webhookSecret,
@@ -479,6 +481,8 @@ export type SyncAnswer = {
   readonly repositories: number;
   /** What could not be read, recorded or ended. The rest of the sync is done. */
   readonly problem?: string;
+  /** Set when asking again answers the same: `problem` names what a person does first. */
+  readonly stuck?: true;
   /** GitHub lists more than Home reads: what was left out, and the way out of it. */
   readonly cut?: string;
   /** Tokens under an installation that is gone, which GitHub did not confirm are over. */
@@ -522,7 +526,7 @@ export type AppSeen = {
 export async function seeApp(
   home: GithubHome,
   appCon: string,
-): Promise<{ readonly seen: AppSeen } | { readonly problem: string }> {
+): Promise<{ readonly seen: AppSeen } | { readonly problem: string; readonly stuck?: true }> {
   const before = connectionsById(home.hangarRoot);
   if (typeof before === "string") return { problem: before };
   const app = before.get(appCon);
@@ -535,9 +539,9 @@ export async function seeApp(
     return { problem: NO_APP };
   }
   const pem = await readAppSecret(home.secrets, app.id, "pem");
-  if (pem === undefined) return { problem: "The app's key is not in Home's secret store." };
+  if (pem === undefined) return { problem: noKey(home.hangarRoot, appCon), stuck: true };
   const host = hostOfApp(home.hangarRoot, appCon);
-  if (host === undefined) return { problem: noHost(appCon) };
+  if (host === undefined) return { problem: noHost(home.hangarRoot, appCon), stuck: true };
   const server = serverFor(home, host);
   const now = home.now ?? home.ports.now ?? Date.now;
   const appId = app.appId;
@@ -755,10 +759,11 @@ export async function recordApp(
   };
 }
 
-const notSynced = (problem: string): SyncAnswer => ({
+const notSynced = (problem: string, stuck?: true): SyncAnswer => ({
   installations: 0,
   repositories: 0,
   problem,
+  ...(stuck !== undefined ? { stuck } : {}),
   left: [],
 });
 
@@ -771,7 +776,7 @@ export async function syncApp(
 ): Promise<SyncAnswer> {
   const asked = await seeApp(home, appCon);
   return "problem" in asked
-    ? notSynced(asked.problem)
+    ? notSynced(asked.problem, asked.stuck)
     : recordApp(home, asked.seen, cmd, harnesses);
 }
 
@@ -995,7 +1000,8 @@ export async function disconnectApp(
     ({ flow }) => flow.connection === appCon && flow.converted !== undefined,
   );
   const onGithub = app.appId !== undefined || stored.length > 0;
-  const left = onGithub ? await clearApp(home, appCon) : [];
+  // An app with no number may still have a key: one whose conversion stored it and stopped.
+  const left = await clearApp(home, appCon);
   // What the store would not delete stays on the flow, so Home's sweep tries again.
   if (left.length === 0) for (const { digest } of stored) finishFlow(home.hangarRoot, digest);
   const { problem: unended, ...leases } = await endLeases(home, { under, all: true }, harnesses);

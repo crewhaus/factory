@@ -15,7 +15,7 @@ import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls
 import { runCommandsCommand } from "./commands-cmd";
 
 const IN_HOMES =
-  "Binding or unbinding a repository is recorded in Home's own history. Each one printed its cmd_ id: crewhaus commands show <cmd_>";
+  "Binding or unbinding a repository for a harness on Home's list is recorded in Home's own history, not in this one. Each one printed its cmd_ id: crewhaus commands show <cmd_>";
 import { directControl } from "./daemon-cmd";
 
 let base: string;
@@ -81,6 +81,14 @@ describe("crewhaus commands", () => {
     });
     expect(some.lines).toHaveLength(2);
     expect(some.lines[1]).toBe(IN_HOMES);
+    const json = await runCommandsCommand(["list", "--harness", dir, "--json"], {
+      env,
+      control: () => control,
+    });
+    expect(JSON.parse(json.lines.join("\n"))).toMatchObject({
+      items: [{ kind: "controls.pause" }],
+      note: IN_HOMES,
+    });
   });
 
   test("a missing harness, a bad id and an unknown command each say so", async () => {

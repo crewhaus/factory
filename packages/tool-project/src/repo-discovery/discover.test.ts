@@ -530,6 +530,12 @@ describe("a binding on a server it has no credential for", () => {
       expect(b.fake.requests()).toHaveLength(before);
       build({ api: b.fake.url, git: b.fake.url });
       expect(await sync()).toMatchObject({ ok: true });
+      // Discovery reads a picked issue with it too.
+      const found = await discoverProject(b.dir, { ...deps, actor: ACTOR, issues: [`app#${n}`] });
+      expect(found.ok).toBe(true);
+      const store = projectStore(b.dir);
+      const issues = store.sources({ kind: "issue" }).rows;
+      expect(issues.map((r) => [store.body(r.id)?.ref, r.state])).toEqual([[`#${n}`, "included"]]);
       expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
         title: "Dates parse wrong",
       });

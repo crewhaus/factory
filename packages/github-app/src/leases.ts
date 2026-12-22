@@ -32,6 +32,7 @@ import {
   LEASE_DIR,
   leasePathOf,
   readLease,
+  shellWord,
 } from "@crewhaus/tool-codehost/credentials";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { type GithubPorts, mintInstallationToken, revokeInstallationToken } from "./api";
@@ -166,9 +167,51 @@ const rebind = (binding: string, con = "<connection>"): string =>
 /** Why nothing is asked of an app's server when Home's record of it names none. */
 export const NO_HOST = "Home cannot read which GitHub server this app is on.";
 
-/** {@link NO_HOST} for the app whose connection is `con`, with the way out of it. */
-export const noHost = (con: string): string =>
-  `${NO_HOST} Disconnect the app by its id, then connect GitHub again: crewhaus github disconnect ${con}`;
+/** Why nothing that needs a connection's name is done, and what to do: the file is repaired, and no app is given up for it. */
+export const namesUnreadable = (reason: string): string =>
+  `Home cannot read the names of its connections: ${reason}. Repair that file, or put back a copy of it.`;
+
+/** Why {@link NO_HOST}: the names cannot be read at all, or this app's holds no server. */
+export function noServer(hangarRoot: string): string {
+  const names = readSubjects(hangarRoot);
+  return names.state === "unreadable" ? namesUnreadable(names.reason) : NO_HOST;
+}
+
+/**
+ * The command that disconnects the app `con`, whole: it asks for the app's name, or for its
+ * id when Home holds no name for it.
+ */
+export function disconnectVerb(hangarRoot: string, con: string): string {
+  const names = readSubjects(hangarRoot);
+  const name = names.state === "present" ? names.subjects[con]?.label : undefined;
+  return `crewhaus github disconnect ${con} --confirm ${shellWord(name ?? con)}`;
+}
+
+/** `problem`, with the way out that starts over. While the names cannot be read, that is not it. */
+function startOver(hangarRoot: string, con: string, problem: string): string {
+  const names = readSubjects(hangarRoot);
+  return names.state === "unreadable"
+    ? `${problem} ${namesUnreadable(names.reason)}`
+    : `${problem} To connect GitHub again, disconnect this app first: ${disconnectVerb(hangarRoot, con)}`;
+}
+
+/** {@link noServer} for the app whose connection is `con`, with the way out of it. */
+export function noHost(hangarRoot: string, con: string): string {
+  const why = noServer(hangarRoot);
+  return why === NO_HOST ? startOver(hangarRoot, con, why) : why;
+}
+
+/** The app's private key is gone from Home's store, with both ways out of it. */
+export const noKey = (hangarRoot: string, con: string): string =>
+  startOver(
+    hangarRoot,
+    con,
+    "The app's key is not in Home's secret store. Make a new one in the app's settings on GitHub and give it to Home, then sync GitHub.",
+  );
+
+/** The app's client secret is gone from Home's store, with the way out of it. */
+export const noClient = (hangarRoot: string, con: string): string =>
+  startOver(hangarRoot, con, "The app's client secret is not in Home's secret store.");
 
 /**
  * Home's records, as they are now. The log and the names are read once, the first time a
@@ -216,7 +259,7 @@ function homeRecords(hangarRoot: string): HomeRecords {
     if (installation.state !== "connected") {
       return none(`The installation is ${installation.state}.`);
     }
-    if (subjects.state === "unreadable") return unknown(subjects.reason);
+    if (subjects.state === "unreadable") return unknown(namesUnreadable(subjects.reason));
     const subjectOf = (con: string): ConnectionSubject | undefined =>
       subjects.state === "present" ? subjects.subjects[con] : undefined;
     if (
@@ -232,7 +275,7 @@ function homeRecords(hangarRoot: string): HomeRecords {
     }
     // No server is guessed for an app: nothing is minted for it, and nothing it has ends.
     const host = subjectOf(app.id)?.host;
-    if (host === undefined) return unknown(noHost(app.id));
+    if (host === undefined) return unknown(noHost(hangarRoot, app.id));
     return {
       state: "right",
       recorded,
@@ -569,7 +612,7 @@ export async function mintLease(opts: MintOptions): Promise<MintAnswer> {
   if (secrets === undefined) return { ok: false, why: "Home's secret store cannot be opened." };
   const appId = right.app.appId as number;
   const pem = await readAppSecret(secrets, right.app.id, "pem");
-  if (pem === undefined) return { ok: false, why: "The app's key is not in Home's secret store." };
+  if (pem === undefined) return { ok: false, why: noKey(hangarRoot, right.app.id) };
   const now = ports.now ?? Date.now;
   const server = serverFor(opts, right.host);
   let minted: Awaited<ReturnType<typeof mintInstallationToken>>;

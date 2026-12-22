@@ -81,9 +81,17 @@ describe("a harness bound through a GitHub App", () => {
     "reading the status writes nothing to the keychain, and says where the app's key is",
     async () => {
       const read = await home.call("GET", "/api/v1/connections/github");
-      expect(read.body).toMatchObject({ present: true, store: "file", note: null });
+      expect(read.body).toMatchObject({
+        present: true,
+        store: "file",
+        note: null,
+        apps: [{ configured: { pem: true, webhook: true, client: true } }],
+      });
       expect((read.body["bound"] as unknown[]).length).toBe(1);
       expect(keychainWrites).toEqual([]);
+      // Open, Home is on the list of the Homes whose records count for this list.
+      const list = JSON.parse(readFileSync(join(home.t.registryRoot, "harnesses.json"), "utf8"));
+      expect(list.homeRoots).toEqual([home.t.hangarRoot]);
     },
     SLOW,
   );
@@ -265,6 +273,43 @@ describe("a harness bound through a GitHub App", () => {
         secret: reader.secret,
       });
       expect(asked.status).toBe(404);
+    },
+    SLOW,
+  );
+
+  test(
+    "access on record for a harness off the list is ended by its id, by whoever manages the list",
+    async () => {
+      await bindAt("read");
+      const token = await refresh();
+      const list = join(home.t.registryRoot, "harnesses.json");
+      const text = readFileSync(list, "utf8");
+      const doc = JSON.parse(text);
+      doc.harnesses = doc.harnesses.filter((row: { id: string }) => row.id !== h.id);
+      writeFileSync(list, JSON.stringify(doc));
+      try {
+        // Its own maintainer may change its bindings while it is listed, and does not manage the list.
+        const own = await home.member("Vic", "maintainer", { scope: `harness:${h.id}` });
+        const path = `/api/v1/harnesses/${h.id}/connections/app`;
+        const asked = await home.call("DELETE", path, {
+          secret: own.secret,
+          headers: { [IDEMPOTENCY_HEADER]: `github-${++keys}` },
+        });
+        expect(asked.status).toBe(403);
+        expect(bindingOf()).toBeDefined();
+        const ended = await unbind();
+        expect(ended.body).toMatchObject({
+          receipt: { state: "succeeded" },
+          did: expect.stringContaining("Home lists no folder for that harness"),
+        });
+        expect(bindingOf()).toBeUndefined();
+        expect(fake.revokedTokens()).toContain(token);
+        // Nothing is on record under it any more: it is an id Home does not know.
+        expect((await unbind()).status).toBe(404);
+      } finally {
+        writeFileSync(list, text);
+      }
+      expect((await bindAt("propose")).body["receipt"]).toMatchObject({ state: "succeeded" });
     },
     SLOW,
   );

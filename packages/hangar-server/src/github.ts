@@ -33,7 +33,6 @@ import {
   type GithubPorts,
   type GithubServer,
   type LeaseHarness,
-  NO_HOST,
   type SyncAnswer,
   clearFlowCookie,
   clearRemovedApps,
@@ -51,7 +50,9 @@ import {
   getUser,
   hasLeaseWork,
   hostOfApp,
+  noClient,
   noHost,
+  noServer,
   noteFlow,
   parseDelivery,
   pendingConversions,
@@ -95,10 +96,14 @@ export type GithubServing = {
   /** Home's public address for webhooks, when the owner's `ingress` settings name one. */
   readonly publicUrl?: string;
   /** Link a person's GitHub id to them, as GitHub verified it. */
-  readonly linkSelf?: (
-    principal: string,
-    subject: string,
-  ) => Promise<{ readonly ok: boolean; readonly reason?: string }>;
+  readonly linkSelf?: (principal: string, subject: string) => Promise<SelfLinked>;
+};
+
+/** How linking a person's own account went. `holder`: whose it is already, when it is. */
+export type SelfLinked = {
+  readonly ok: boolean;
+  readonly reason?: string;
+  readonly holder?: "self" | "other";
 };
 
 export async function githubHomeOf(serving: GithubServing): Promise<GithubHome> {
@@ -358,7 +363,7 @@ async function appCreated(
   if (host === undefined) {
     return ended(
       "Home could not finish this",
-      `${NO_HOST} Delete the app on GitHub, then open Home and start again.`,
+      `${noServer(home.hangarRoot)} Delete the app on GitHub, then open Home and start again.`,
     );
   }
   let app: Awaited<ReturnType<typeof convertManifest>>;
@@ -454,7 +459,7 @@ async function appInstalled(
         ok: false,
         heading: "Home could not read your repositories yet",
         next:
-          hostOfApp(home.hangarRoot, con) === undefined
+          answer.stuck === true
             ? answer.problem
             : `${answer.problem} Your choice on GitHub is kept. Open Home and sync GitHub again.`,
         effects,
@@ -491,14 +496,12 @@ async function accountLinked(
   }
   const client = await readClient(home.secrets, app.id);
   if (client === undefined) {
-    return failed(
-      `The app's client secret is not in Home's store. Disconnect the app, then connect GitHub again: crewhaus github disconnect ${app.id}`,
-    );
+    return failed(noClient(home.hangarRoot, app.id));
   }
   const host = hostOfApp(home.hangarRoot, app.id);
-  if (host === undefined) return failed(noHost(app.id));
+  if (host === undefined) return failed(noHost(home.hangarRoot, app.id));
   const server = serverFor(home, host);
-  let linked: { readonly ok: boolean; readonly reason?: string };
+  let linked: SelfLinked;
   try {
     const token = await exchangeUserCode(home.ports, server, { ...client, code });
     try {
@@ -510,18 +513,22 @@ async function accountLinked(
   } catch {
     return failed(`GitHub could not be reached, or refused the sign-in. ${again}`);
   }
-  return linked.ok
-    ? {
-        ok: true,
-        heading: "Your GitHub account is linked",
-        next: "There is nothing else to do here.",
-        effects: [{ kind: "link", status: "done" }],
-      }
-    : failed(
-        linked.reason === undefined
-          ? again
-          : `${linked.reason} Home's owner can change who an account is linked to.`,
-      );
+  if (linked.ok || linked.holder === "self") {
+    return {
+      ok: true,
+      heading: linked.ok
+        ? "Your GitHub account is linked"
+        : "Your GitHub account was already linked to you",
+      next: "There is nothing else to do here.",
+      effects: [{ kind: "link", status: "done" }],
+    };
+  }
+  const why = linked.reason === undefined ? "" : `${linked.reason} `;
+  return failed(
+    linked.holder === "other"
+      ? `${why}Home's owner can change who an account is linked to.`
+      : `${why}${again}`,
+  );
 }
 
 const PURPOSES: ReadonlySet<string> = new Set<FlowPurpose>(["manifest", "setup", "user"]);

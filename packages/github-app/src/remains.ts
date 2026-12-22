@@ -31,13 +31,16 @@ function clearedApps(hangarRoot: string): ReadonlySet<string> {
   }
 }
 
-/** Removed apps whose secrets the store has not confirmed deleting. Reads only. */
+/**
+ * Removed apps whose secrets the store has not confirmed deleting, one GitHub never numbered
+ * for Home included: its key is stored before its number is. Reads only.
+ */
 export function unclearedApps(
   hangarRoot: string,
   byId: ReadonlyMap<string, ConnectionRecord>,
 ): readonly ConnectionRecord[] {
   const removed = [...byId.values()].filter(
-    (c) => c.kind === "github-app" && c.state === "removed" && c.appId !== undefined,
+    (c) => c.kind === "github-app" && c.state === "removed",
   );
   if (removed.length === 0) return [];
   const cleared = clearedApps(hangarRoot);

@@ -125,6 +125,7 @@ export {
   CREATION_RUNTIME,
   type ConnectionCaller,
   type ConnectionHome,
+  HOME_HISTORY_NOTE,
   PROJECT_NOT_SERVED,
   type PortAnswer,
   type ProjectCommandRefusal,
@@ -477,7 +478,9 @@ export {
   type GithubPage,
   INTEGRATIONS_RUNTIME,
   githubCommands,
+  retireRefusal,
 } from "./areas/integrations";
+export { type AccessRecords, hasAccessOnRecord } from "./areas/access-on-record";
 export {
   type GithubAccessPorts,
   leftEffects,

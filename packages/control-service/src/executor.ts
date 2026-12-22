@@ -28,6 +28,7 @@ import type {
 } from "@crewhaus/control-contract/delegation";
 import { type ApproverRead, type LeaseProbe, holderProvablyDead } from "@crewhaus/control-records";
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
+import type { AccessRecords } from "./areas/access-on-record";
 import type { GithubAccessPorts } from "./areas/lease-effects";
 import type { Outcome } from "./refusal";
 
@@ -136,7 +137,7 @@ export type ActivationGate = {
 /** What a retire shows each revoker: the harness, who retires it, and when. */
 export type RetireRevokerContext = {
   readonly harnessDir: string;
-  /** The harness's `hrn_` id, when it has one. */
+  /** The `hrn_` id Home lists this folder under; absent when Home does not list it. */
   readonly harnessId?: string;
   /** Home's root, where Home keeps its own records of the harness's bindings. */
   readonly hangarRoot?: string;
@@ -147,6 +148,8 @@ export type RetireRevokerContext = {
   readonly cmd?: string;
   /** GitHub and Home's secret store, for the tokens Home issued to the harness. */
   readonly github?: GithubAccessPorts;
+  /** Home's list and every Home root that serves it: what says whose access a record is. */
+  readonly list?: Pick<AccessRecords, "registeredDirs" | "homes" | "sees">;
 };
 
 /** One thing a revoker will end, as a retire's plan lists it. */
