@@ -162,7 +162,8 @@ describe.skipIf(noRefusal)("the start lock", () => {
     expect(readStartLock(root)).toBeUndefined();
     expect(pauses).toBe(1);
 
-    for (const lock of [MINE, { ...THEIRS, at: 1_000 }]) {
+    // Another time, another manager, and both.
+    for (const lock of [{ ...THEIRS, at: MINE.at }, { ...MINE, at: THEIRS.at }, MINE]) {
       expect(acquireStartLock(root, THEIRS)).toBe(true);
       refuseIn(runDir(root));
       await dropStartLock(root, lock);

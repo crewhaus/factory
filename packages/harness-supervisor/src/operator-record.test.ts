@@ -10,6 +10,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { EXIT_CODES } from "@crewhaus/errors";
 import { createPrepareRunner } from "./prepare";
 import { readRunfile } from "./runfiles";
 import { buildSpawnPlan } from "./spawn-contracts";
@@ -75,7 +76,7 @@ function supervise(
     readonly whileRecording?: (
       desired: "running" | "stopped",
       ops: ReturnType<typeof createFakeProcessOps>,
-    ) => void;
+    ) => void | Promise<void>;
   } = {},
 ) {
   const clock = options.clock ?? createFakeClock();
@@ -94,7 +95,7 @@ function supervise(
       signals: live?.signals.length ?? 0,
       drains: drains.count,
     });
-    options.whileRecording?.(desired, ops);
+    await options.whileRecording?.(desired, ops);
     return { ok: options.recordAnswer ?? true };
   };
   const supervisor = createHarnessSupervisor({
@@ -275,6 +276,53 @@ describe("what the operator asked for is recorded", () => {
     expect(h.ops.children).toHaveLength(2);
     expect(h.recorded.map((r) => r.desired)).toEqual(["running"]);
   });
+
+  // The write waits on a lock that others take too: no start is under way meanwhile.
+  for (const by of ["the backoff", "a person"] as const) {
+    test(`a daemon that crashes while running is being recorded is started again by ${by}`, async () => {
+      const dir = harness();
+      let written = (): void => undefined;
+      const write = new Promise<void>((resolve) => {
+        written = resolve;
+      });
+      const h = supervise(dir, { whileRecording: () => write });
+      let answered = false;
+      const first = h.supervisor.start().finally(() => {
+        answered = true;
+      });
+      const until = async (done: () => boolean): Promise<void> => {
+        while (!done()) await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      };
+      await until(() => h.recorded.length === 1);
+      const pid = h.ops.last()?.pid;
+      h.ops.last()?.exit(EXIT_CODES.tool);
+      await until(() => h.supervisor.snapshot().state === "crashed");
+
+      let second: Promise<unknown> | undefined;
+      if (by === "a person") second = h.supervisor.start();
+      else h.clock.advance(60_000);
+      await until(() => h.supervisor.snapshot().state !== "crashed");
+      await until(() => h.ops.children.length === 2);
+      expect(h.supervisor.snapshot().state).toBe("running");
+
+      // The first start still waits for its record, and so does idle().
+      let idle = false;
+      const settled = h.supervisor.idle().then(() => {
+        idle = true;
+      });
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      expect({ answered, idle }).toEqual({ answered: false, idle: false });
+      written();
+      expect(await first).toMatchObject({ ok: true, pid, desired: "recorded" });
+      if (second !== undefined) expect(await second).toMatchObject({ ok: true });
+      await settled;
+      expect(h.ops.children).toHaveLength(2);
+      expect(h.recorded.map((r) => r.desired)).toEqual(
+        by === "a person" ? ["running", "running"] : ["running"],
+      );
+      h.supervisor.close();
+    });
+  }
 
   test("a restart records running only", async () => {
     const dir = harness();

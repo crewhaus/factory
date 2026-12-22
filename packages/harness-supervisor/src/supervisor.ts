@@ -416,7 +416,7 @@ export type HarnessSupervisor = {
   pumpNow(): void;
   subscribe(listener: (event: SupervisorEvent) => void): () => void;
   /** Resolves when no restart is scheduled, no start is in flight and no
-   *  run record is still being written. */
+   *  run or operator record is still being written. */
   idle(): Promise<void>;
   /** Release timers and listeners without touching the child. */
   close(): void;
@@ -533,6 +533,8 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
   let rowsOff = false;
   /** Run-record writes in flight: `idle()` waits for them. */
   const rowWork = new Set<Promise<void>>();
+  /** Operator-record writes in flight: `idle()` waits for them too. */
+  let recording = 0;
 
   /** A port of 0 means "kernel, pick one" — not-known-yet, never reachable. */
   const knownPort = (port: number | undefined): number | undefined =>
@@ -602,7 +604,13 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
   };
 
   const settleIfIdle = (): void => {
-    if (!starting && slotDrop === undefined && restartTimer === undefined && rowWork.size === 0) {
+    if (
+      !starting &&
+      slotDrop === undefined &&
+      restartTimer === undefined &&
+      rowWork.size === 0 &&
+      recording === 0
+    ) {
       for (const w of idleWaiters.splice(0)) w();
     }
   };
@@ -1183,9 +1191,33 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     return { ok: false, reason: "build-not-active", message };
   };
 
+  /**
+   * One start, and for a person's start of a daemon the record that it should be running.
+   * The record waits on a lock, so the start is over before it: a daemon that crashes
+   * meanwhile must find its restart allowed.
+   */
   const start = async (
     gateOptions: GateOptions = {},
     internal: { readonly automatic?: boolean } = {},
+  ): Promise<StartResult> => {
+    const record: { desired?: ReturnType<typeof recordDesired> } = {};
+    const result = await launch(gateOptions, internal, () => {
+      // A person started this daemon: after a reboot it should come back.
+      if (internal.automatic !== true) record.desired = recordDesired("running");
+    });
+    const desired = await record.desired;
+    return result.ok && desired !== undefined ? { ...result, desired } : result;
+  };
+
+  /**
+   * The start itself. `starting` refuses every other start, a crashed daemon's restart
+   * included, so nothing after the spawn may be awaited here. `daemonUp` is called, and
+   * not waited for, once a daemon runs.
+   */
+  const launch = async (
+    gateOptions: GateOptions,
+    internal: { readonly automatic?: boolean },
+    daemonUp: () => void,
   ): Promise<StartResult> => {
     if (closed) {
       return {
@@ -1518,18 +1550,13 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
         // for the exit of the run it was made against, not the next one.
         operatorStop = false;
         setState("running");
-        // A person started this daemon: after a reboot it should come back.
-        const desired =
-          internal.automatic !== true && plan.kind === "daemon"
-            ? await recordDesired("running")
-            : undefined;
+        if (plan.kind === "daemon") daemonUp();
         return {
           ok: true,
           runId: id,
           pid,
           ...(currentRoot !== undefined ? { root: currentRoot } : {}),
           ...(prepared.length > 0 ? { prepared } : {}),
-          ...(desired !== undefined ? { desired } : {}),
         };
       } catch (err) {
         return abandonStart(id, child, ledgerOpened, err);
@@ -1553,10 +1580,14 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     const seam = options.recordDesired;
     if (seam === undefined) return undefined;
     let ok = false;
+    recording += 1;
     try {
       ok = (await seam(desired)).ok === true;
     } catch {
       ok = false;
+    } finally {
+      recording -= 1;
+      settleIfIdle();
     }
     if (!ok) {
       warn(
