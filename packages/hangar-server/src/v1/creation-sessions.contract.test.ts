@@ -54,6 +54,8 @@ import { type V1Home, v1Home } from "../__test__/v1-home";
 import { REGISTRY_PATHS_NOTE } from "../onboarding";
 import { creationRootOf } from "./creation-sessions";
 
+/** Whether a mode closes nothing here: it stops nobody who runs as root, and no folder on Windows. */
+const NO_MODES = process.platform === "win32" || process.getuid?.() === 0;
 const SLOW = 60_000; // whole generations: a compile, a registry entry and its first evals
 
 let home: V1Home;
@@ -612,7 +614,7 @@ describe("making the harness", () => {
       expect(deferred.status).toBeGreaterThanOrEqual(400);
 
       // A folder that cannot be written now keeps the approval.
-      if (process.getuid?.() !== 0) {
+      if (!NO_MODES) {
         chmodSync(dir, 0o500);
         try {
           const headers = key();
@@ -860,7 +862,7 @@ describe("one command at a time", () => {
     }
   });
 
-  test.skipIf(process.getuid?.() === 0)(
+  test.skipIf(NO_MODES)(
     "a setup whose file may not be read says what to check, and opens once it may",
     async () => {
       const crs = await started();
@@ -908,7 +910,7 @@ describe("one command at a time", () => {
     }
   }, 20_000);
 
-  test.skipIf(process.getuid?.() === 0)(
+  test.skipIf(NO_MODES)(
     "a setup whose folder cannot be written answers 503 with a receipt, and again when repeated",
     async () => {
       const crs = await started();
@@ -1608,7 +1610,7 @@ describe("the folder a setup starts in, and cleaning it up", () => {
       try {
         for (const dir of [
           join(parent, "x".repeat(300), "in"),
-          ...(process.getuid?.() === 0 ? [] : [join(locked, "in")]),
+          ...(NO_MODES ? [] : [join(locked, "in")]),
         ]) {
           const got = await post(`/${crs}/generate`, { body: { dir } });
           expect([got.status < 500, errorOf(got.body)["message"]]).toEqual([

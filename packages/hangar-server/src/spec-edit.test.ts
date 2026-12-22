@@ -1682,7 +1682,15 @@ describe("builders", () => {
       const noFolder = "A folder cannot be made there. Pick another one.";
       for (const [dir, status, words] of [
         [join(t.workspace, "x".repeat(300), "in"), 200, noFolder],
-        ...(process.getuid?.() === 0
+        // Windows takes none of these names, and says so only when the folder is made.
+        ...(process.platform === "win32"
+          ? ([
+              [join(t.workspace, "what?", "in"), 200, noFolder],
+              [join(t.workspace, "ends."), 200, noFolder],
+            ] as const)
+          : []),
+        // A mode stops nobody who runs as root, and closes no folder on Windows.
+        ...(process.platform === "win32" || process.getuid?.() === 0
           ? []
           : ([
               [join(locked, "in"), 200, noFolder],

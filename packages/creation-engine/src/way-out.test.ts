@@ -43,6 +43,7 @@ import {
   transition,
 } from "./session/store";
 import { sessionSummary, sessionView } from "./view";
+import { windowsTakesName } from "./windows-name";
 
 const ROOTS: string[] = [];
 const CLOSED: string[] = [];
@@ -63,8 +64,8 @@ afterAll(() => {
   for (const dir of ROOTS) rmSync(dir, { recursive: true, force: true });
 });
 
-/** Permissions stop nobody who runs as root. */
-const asPerson = test.skipIf(process.getuid?.() === 0);
+/** Permissions stop nobody who runs as root, and a mode closes no folder on Windows. */
+const asPerson = test.skipIf(process.platform === "win32" || process.getuid?.() === 0);
 const MAY_BE_YOURS = "this setup stopped while it was making it, so it may be yours";
 const NO_FOLDER = "A folder cannot be made there. Pick another one.";
 const ME = { managesHome: true, managesRegistry: true, owner: true };
@@ -114,6 +115,9 @@ function setup(name: string) {
   return { root, crs, registry, generate, stopAt, clean, view, said };
 }
 
+/** The longest path this computer takes, its closing NUL included. */
+const LONGEST_PATH = process.platform === "linux" ? 4096 : 1024;
+
 /** A path of exactly `length` below `base`, in names short enough for any file system. */
 const ofLength = (base: string, length: number): string => {
   let path = base;
@@ -141,9 +145,9 @@ describe("a folder that cannot be used", () => {
         join(shut, "a", "helper"),
         empty,
         join(base, "x".repeat(300)),
-        join(base, ...Array.from({ length: 12 }, () => "y".repeat(90))),
+        ofLength(base, LONGEST_PATH + 100),
         // The folder itself would fit, and the files that go in it would not.
-        ofLength(base, (process.platform === "linux" ? 4096 : 1024) - 74),
+        ofLength(base, LONGEST_PATH - 74),
       ];
       for (const dir of places) {
         const [field, message] = await s.said({ dir });
@@ -159,6 +163,57 @@ describe("a folder that cannot be used", () => {
     },
     20_000,
   );
+
+  test("is refused on Windows by a name it does not take, which it says only when one is made", async () => {
+    for (const name of [
+      "x".repeat(256),
+      "what?",
+      "a:b",
+      "a|b",
+      'say "hi"',
+      "a\tb",
+      "ends.",
+      "ends ",
+      "NUL",
+      "con.d",
+      "aux .d",
+      "Com1",
+      "lpt\u00b2",
+    ]) {
+      expect([name, windowsTakesName(name)]).toEqual([name, false]);
+    }
+    const good = ["x".repeat(255), "helper", ".helper", "a b", "console", "com", "com10", "nul-1"];
+    for (const name of good) expect([name, windowsTakesName(name)]).toEqual([name, true]);
+
+    const s = setup("windows");
+    const base = temp("windows-in");
+    const there = join(base, "is it there?");
+    mkdirSync(there);
+    const platform = Object.getOwnPropertyDescriptor(process, "platform") as PropertyDescriptor;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      for (const dir of [
+        join(base, "what?"),
+        join(base, "what?", "helper"),
+        join(base, "nul", "helper"),
+      ]) {
+        expect([dir, newFolderProblem(s.root, dir)]).toEqual([
+          dir,
+          { code: "not_allowed", message: NO_FOLDER },
+        ]);
+        expect([dir, ...(await s.said({ dir }))]).toEqual([dir, "dir", NO_FOLDER]);
+        expect(readResources(s.root, s.crs)).toEqual([]);
+      }
+      // Only what has to be made is asked about: a folder that is there has its name already.
+      for (const dir of [there, join(there, "helper")]) {
+        expect([dir, newFolderProblem(s.root, dir)]).toEqual([dir, undefined]);
+      }
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+    const dir = join(base, "helper");
+    expect(await s.said({ dir })).toEqual(["made", dir]);
+  });
 
   asPerson("is let go when making it is what fails", async () => {
     const s = setup("mkdir");

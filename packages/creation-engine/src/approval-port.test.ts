@@ -133,8 +133,7 @@ describe("what an approval writes", () => {
     expect(h.text()).toBe(before);
   }, 20_000);
 
-  const asRoot = process.getuid?.() === 0;
-  test.skipIf(asRoot)(
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     "a folder or a file that cannot be read or written now is not a spec that moved",
     async () => {
       const h = await asked("locked");

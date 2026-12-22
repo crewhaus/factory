@@ -44,6 +44,8 @@ import { runCreateJob } from "./create-job";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
 
 const IDENTITY = { username: "sam", hostname: "laptop" } as const;
+/** Whether a mode closes nothing here: it stops nobody who runs as root, and no folder on Windows. */
+const NO_MODES = process.platform === "win32" || process.getuid?.() === 0;
 const dirs: string[] = [];
 afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
@@ -374,7 +376,7 @@ describe("crewhaus create", () => {
     writeFileSync(approval, frozen);
 
     // A folder that cannot be written keeps the approval; granting again writes it.
-    if (process.getuid?.() !== 0) {
+    if (!NO_MODES) {
       chmodSync(dir, 0o500);
       try {
         const kept = await approvals("grant", owner, { yes: true });
@@ -680,7 +682,7 @@ describe("crewhaus create", () => {
     );
   }, 60_000);
 
-  test.skipIf(process.getuid?.() === 0)(
+  test.skipIf(NO_MODES)(
     "a file of the person's that cannot be read is named as that, and nothing is recorded",
     async () => {
       const w = world();
@@ -699,7 +701,7 @@ describe("crewhaus create", () => {
     20_000,
   );
 
-  test.skipIf(process.getuid?.() === 0)(
+  test.skipIf(NO_MODES)(
     "a setup whose folder cannot be written says so, and its receipt says it failed",
     async () => {
       const w = world();
@@ -734,7 +736,7 @@ describe("crewhaus create", () => {
         [inUse, "That folder already has files in it. Pick an empty one."],
         ["x".repeat(300), noFolder],
         [w.env.HOME, undefined],
-        ...(process.getuid?.() === 0 ? [] : ([[join(locked, "in"), noFolder]] as const)),
+        ...(NO_MODES ? [] : ([[join(locked, "in"), noFolder]] as const)),
       ] as const) {
         const got = await w.create(["generate", crs, "--dir", dir]);
         expect(got.exitCode).not.toBe(0);

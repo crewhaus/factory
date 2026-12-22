@@ -73,6 +73,7 @@ import {
   updateHead,
   writeApprovalSnapshot,
 } from "./session/store";
+import { windowsMakes } from "./windows-name";
 
 const SPEC_FILE = "crewhaus.yaml";
 
@@ -238,6 +239,9 @@ function occupiedNow(dir: string): FolderProblem | undefined {
   if (!lstatSync(at).isDirectory()) {
     return { code: "file", message: "There is a file where the harness goes." };
   }
+  if (process.platform === "win32" && !windowsMakes(at, join(dir, ROOM_FOR_FILES))) {
+    throw new SessionError("invalid", NO_FOLDER_THERE, "dir");
+  }
   // A path with no room left for the files that go in it is refused here, not half way.
   isThere(join(dir, ROOM_FOR_FILES));
   let held: readonly string[] = [];
@@ -263,7 +267,8 @@ function occupiedNow(dir: string): FolderProblem | undefined {
 
 /**
  * Why a new setup could not make its harness in `dir`, by the checks {@link generateHarness}
- * makes; `undefined` when it could. Reads only.
+ * makes; `undefined` when it could. Reads only, so what only making a folder shows, as a
+ * permission does on Windows, is refused by the call that makes it.
  *
  * First consumer: `POST /api/builders/spec`, whose plan answers what its confirmed call would.
  */
