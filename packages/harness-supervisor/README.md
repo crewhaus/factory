@@ -117,7 +117,8 @@ entire preflight run would sit inside the window. `start()` therefore takes
 claim over to the runfile once that exists; a lock whose holder is gone, whose
 pid was recycled, or that is simply older than any start can take is broken and
 retaken. Two managers starting the same harness in the same second now produce
-one daemon, not two.
+one daemon, not two. On Windows a `daemon.lock` that is still being deleted is
+waited for, up to two seconds, instead of refusing the start.
 
 `stop()` only signals what it holds. A supervisor that never adopted the
 running daemon (the other head started it) answers

@@ -85,9 +85,9 @@ import {
   runLedgerOff,
 } from "./run-rows";
 import {
-  acquireStartLock,
   appendRunLedger,
   clearRunfile,
+  dropStartLock,
   ensureRunDir,
   newRunId,
   patchRunLedger,
@@ -98,13 +98,13 @@ import {
   readStartLock,
   readSupervisionRecord,
   recentRuns,
-  releaseStartLock,
   runCursorPath,
   runEventsPath,
   runLogPath,
   runPumpLockPath,
   runfileExists,
   startLockIsStale,
+  takeStartLock,
   writeRunfile,
   writeSupervisionRecord,
 } from "./runfiles";
@@ -1073,21 +1073,20 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
    * window that matters — the one that spans preflight. `O_EXCL` create is
    * atomic, so exactly one starter wins; an abandoned lock (its manager was
    * killed, or its pid was recycled, or it is simply older than any start
-   * can take) is broken and retaken once.
+   * can take) is broken and retaken once. The claim this start holds, or undefined.
    */
-  const claimStartSlot = (): boolean => {
+  const claimStartSlot = async (): Promise<StartLock | undefined> => {
     const observedStart = options.ops.startTimeMs(ownerPid);
     const lock: StartLock = {
       pid: ownerPid,
       ...(observedStart !== undefined ? { pidStartTimeMs: observedStart } : {}),
       at: clock.now(),
     };
-    if (acquireStartLock(options.harnessDir, lock)) return true;
-    if (!startLockIsStale(readStartLock(options.harnessDir), options.ops, clock.now())) {
-      return false;
-    }
-    releaseStartLock(options.harnessDir);
-    return acquireStartLock(options.harnessDir, lock);
+    if (await takeStartLock(options.harnessDir, lock)) return lock;
+    const found = readStartLock(options.harnessDir);
+    if (!startLockIsStale(found, options.ops, clock.now())) return undefined;
+    await dropStartLock(options.harnessDir, found);
+    return (await takeStartLock(options.harnessDir, lock)) ? lock : undefined;
   };
 
   /**
@@ -1208,7 +1207,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     // unreachable.
     if (internal.automatic !== true) window.reset();
     starting = true;
-    let heldLock = false;
+    let heldLock: StartLock | undefined;
     try {
       let plan: SpawnPlan;
       try {
@@ -1225,10 +1224,10 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
       // daemon that nothing could stop and that answered every inbound
       // message twice.
       if (plan.kind === "daemon") {
-        if (!claimStartSlot()) {
+        heldLock = await claimStartSlot();
+        if (heldLock === undefined) {
           return { ok: false, reason: "already-running" };
         }
-        heldLock = true;
 
         // Singleton guard: a verified-live runfile means the daemon is
         // already up, whoever started it. The argv is deliberately NOT part
@@ -1517,7 +1516,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     } finally {
       // The claim is released on EVERY path out — refusal, preflight block,
       // spawn failure, success (the runfile is the claim from here on).
-      if (heldLock) releaseStartLock(options.harnessDir);
+      if (heldLock !== undefined) await dropStartLock(options.harnessDir, heldLock);
       starting = false;
       settleIfIdle();
     }

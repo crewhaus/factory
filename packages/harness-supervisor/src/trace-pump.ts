@@ -49,6 +49,7 @@ import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, relative } from "node:path";
 import { CANONICAL_RUN_ID_RE } from "@crewhaus/control-contract";
 import { appendRecord, openRecordFd, readAt } from "@crewhaus/control-records";
+import { waitOutDelete } from "@crewhaus/infra-utils";
 import { machineId } from "./machine-id";
 import { startTimesMatch } from "./process-ops";
 import { type Scrubber, noopScrubber, scrubDeep } from "./scrub";
@@ -898,6 +899,8 @@ export function createLogPump(options: LogPumpOptions): LogPump {
   const ownId = randomBytes(8).toString("hex");
   MINTED_PUMP_IDS.add(ownId);
   let held = false;
+  /** {@link LogPump.reconcile} was asked for while the lease could not be taken (Windows). */
+  let cutOwed = false;
   /** What this pump has seen of another holder's lease file across its pumps. */
   const watch: LeaseWatch = {};
   /** The canonical runs the index already names, read back when the lease is taken. */
@@ -959,12 +962,38 @@ export function createLogPump(options: LogPumpOptions): LogPump {
   const releaseLease = (): void => {
     if (!held) return;
     held = false;
-    if (readPumpLease(lockFile)?.pump !== ownId) return;
+    // Removed at once; on Windows a refused delete is tried again for a moment, as long as
+    // the lease still names this pump: left behind, it would keep every later pump of the
+    // run out while this process lives.
+    void waitOutDelete(() => {
+      if (readPumpLease(lockFile)?.pump === ownId) rmSync(lockFile, { force: true });
+    }).catch(() => {
+      // Not ours to remove: either way this pump holds nothing.
+    });
+  };
+
+  /** Cut the events file back to the cursor. Only while this pump holds the lease. */
+  const cutToCursor = (): void => {
+    cutOwed = false;
+    // Drop anything the previous manager appended after its last cursor
+    // write — those bytes will be re-derived from the log.
+    if (!existsSync(options.eventsFile)) return;
+    let size: number;
     try {
-      rmSync(lockFile, { force: true });
+      size = statSync(options.eventsFile).size;
     } catch {
-      // Gone already, or not ours to remove: either way this pump holds nothing.
+      return;
     }
+    if (size <= cursor.eventsBytes) return;
+    const fd = openSync(options.eventsFile, "r+");
+    try {
+      ftruncateSync(fd, cursor.eventsBytes);
+    } finally {
+      closeSync(fd);
+    }
+    // Index entries past the cut no longer count: their runs are indexed again as their
+    // events are derived again.
+    indexed = indexedRuns(indexAt, cursor.eventsBytes);
   };
 
   const persistEvents = (events: ReadonlyArray<Record<string, unknown>>): number => {
@@ -1031,6 +1060,7 @@ export function createLogPump(options: LogPumpOptions): LogPump {
 
   const run = (force: boolean): PumpResult => {
     if (!holdLease()) return emptyResult(false, false);
+    if (cutOwed) cutToCursor();
     let size: number;
     try {
       size = statSync(options.logFile).size;
@@ -1084,26 +1114,13 @@ export function createLogPump(options: LogPumpOptions): LogPump {
     cursor: () => cursor,
     reconcile: () => {
       // Only the holder may cut the file: a live original pump may still be writing it.
-      if (!holdLease()) return;
-      // Drop anything the previous manager appended after its last cursor
-      // write — those bytes will be re-derived from the log.
-      if (!existsSync(options.eventsFile)) return;
-      let size: number;
-      try {
-        size = statSync(options.eventsFile).size;
-      } catch {
+      if (!holdLease()) {
+        // Windows also refuses a lease nobody holds, while its file is being deleted. The
+        // next pump asks again, so the cut is made then, before anything is appended.
+        cutOwed = platform === "win32";
         return;
       }
-      if (size <= cursor.eventsBytes) return;
-      const fd = openSync(options.eventsFile, "r+");
-      try {
-        ftruncateSync(fd, cursor.eventsBytes);
-      } finally {
-        closeSync(fd);
-      }
-      // Index entries past the cut no longer count: their runs are indexed again as their
-      // events are derived again.
-      indexed = indexedRuns(indexAt, cursor.eventsBytes);
+      cutToCursor();
     },
     close: releaseLease,
   };

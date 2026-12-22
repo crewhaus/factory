@@ -10,6 +10,7 @@
     { "path": "../durable-state" },
     { "path": "../errors" },
     { "path": "../harness-inventory" },
+    { "path": "../infra-utils" },
     { "path": "../ir" },
     { "path": "../preflight" }
   ],
