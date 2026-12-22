@@ -7,20 +7,17 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
-  keyedDigest,
+  personalItemDigest,
   readDigestKey,
   readTouchedSessions,
   touchedUndetermined,
 } from "@crewhaus/control-records";
 import { harnessSpecName } from "@crewhaus/harness-lifecycle/knowledge-sync";
-import { DEFAULT_TTL_DAYS } from "@crewhaus/session-store";
+import { DEFAULT_TTL_DAYS, containedSessionRoot } from "@crewhaus/session-store";
 import { openForReadSync, resolveContained } from "@crewhaus/tool-safety/fs";
 
 /** Which conversations used a person's profile: asked one id at a time. */
 export type TouchedSet = { readonly has: (session: string) => boolean };
-
-/** The label of a personal row's handle. Stored handles join forever: a pin. */
-export const PERSONAL_ITEM_LABEL = "personal-item";
 
 /** What an answer could not cover, and why: a code, and how many times. */
 export type CoverageNote = {
@@ -40,10 +37,14 @@ export type CoverageNote = {
 /** A Thredz workspace, read through a client the caller supplies. */
 export type ThredzSource = {
   readonly state: "live" | "cached";
+  /** What the rows were read at, in the caller's words: another mark means other rows. */
+  readonly mark?: string;
   list(): Promise<{
     readonly wiki?: readonly ThredzRow[];
     readonly records?: readonly ThredzRow[];
     readonly tasks?: readonly ThredzRow[];
+    /** How many more there are whose id no item can have. */
+    readonly unaddressable?: number;
   }>;
 };
 
@@ -68,12 +69,19 @@ export type HarnessReadOptions = {
   /** Where customers' stores are kept, when the deployment moved them. Default `.crewhaus/tenants`. */
   readonly tenantsRoot?: string;
   readonly thredz?: ThredzSource;
+  /** Home's root, for a search provider whose rows Home folds under it. Never opened here. */
+  readonly hangarRoot?: string;
+  /** Whether a run counts as a use. Home leaves out the runs that are about a person. */
+  readonly countsRun?: (run: string) => boolean;
   /** How long a session log is kept, in days. Default: the harness's own policy, else 30. */
   readonly sessionMaxAgeDays?: number;
 };
 
 /** The id a harness that was never registered is read under; it is never written. */
 export const UNREGISTERED_HRN = "hrn_0000000000000000";
+
+/** Where a harness keeps its sessions. */
+export const SESSIONS_REL = ".crewhaus/sessions";
 
 /** Files past this are left out with a note rather than buffered. */
 const READ_MAX_BYTES = 64 * 1024 * 1024;
@@ -85,6 +93,8 @@ export class HarnessRead {
   readonly now: () => Date;
   readonly tenantsRoot: string;
   readonly thredz: ThredzSource | undefined;
+  readonly hangarRoot: string | undefined;
+  readonly countsRun: ((run: string) => boolean) | undefined;
   readonly sessionMaxAgeDays: number;
   private readonly noted: Map<string, CoverageNote>;
 
@@ -94,6 +104,8 @@ export class HarnessRead {
     this.now = opts.now ?? (() => new Date());
     this.tenantsRoot = opts.tenantsRoot ?? join(".crewhaus", "tenants");
     this.thredz = opts.thredz;
+    this.hangarRoot = opts.hangarRoot;
+    this.countsRun = opts.countsRun;
     this.noted = new Map();
     this.name = opts.harnessName ?? harnessSpecName(opts.harnessDir) ?? "harness";
     this.sessionMaxAgeDays = opts.sessionMaxAgeDays ?? this.policyDays();
@@ -148,6 +160,28 @@ export class HarnessRead {
     return this.touched;
   }
 
+  private sessions: { readonly rel: string | undefined } | undefined;
+
+  /**
+   * The harness's own sessions folder, or `undefined`, with a note, when the folder there
+   * belongs to something else once every link is followed: outside the harness, or inside
+   * another harness nested in it.
+   */
+  sessionsRel(): string | undefined {
+    if (this.sessions === undefined) {
+      const own = containedSessionRoot(this.dir, {}) !== undefined;
+      if (!own) {
+        this.note(
+          "outside-harness",
+          "sessions",
+          "The sessions folder here does not belong to this harness.",
+        );
+      }
+      this.sessions = { rel: own ? SESSIONS_REL : undefined };
+    }
+    return this.sessions.rel;
+  }
+
   private handleKey: Promise<CryptoKey | undefined> | undefined;
 
   /**
@@ -162,13 +196,13 @@ export class HarnessRead {
     );
     const key = await this.handleKey;
     if (key === undefined) return undefined;
-    return `${shape}${(await keyedDigest(key, PERSONAL_ITEM_LABEL, [localId])).slice(0, 16)}`;
+    return `${shape}${await personalItemDigest(key, localId)}`;
   }
 
-  note(code: CoverageNote["code"], store: string, message: string): void {
+  note(code: CoverageNote["code"], store: string, message: string, times = 1): void {
     const at = `${code}\0${store}`;
     const before = this.noted.get(at);
-    this.noted.set(at, { code, store, message, count: (before?.count ?? 0) + 1 });
+    this.noted.set(at, { code, store, message, count: (before?.count ?? 0) + times });
   }
 
   notes(): readonly CoverageNote[] {

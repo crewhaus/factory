@@ -115,6 +115,8 @@ export {
   readDigestKey,
   rotateDigestKey,
   LOCAL_ACTOR_LABEL,
+  PERSONAL_ITEM_LABEL,
+  personalItemDigest,
   RUN_SUBJECT_LABEL,
   storedLocalActor,
   subjectRefOf,

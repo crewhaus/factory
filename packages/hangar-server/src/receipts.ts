@@ -129,6 +129,23 @@ export function settleForStatus(
   return { state: rowIsIdempotent(row) ? "failed" : "unknown", outcome: outcomeOf("internal") };
 }
 
+/** The commands of these routes that change what a harness knows, so what search shows. */
+const CHANGES_KNOWLEDGE: ReadonlySet<string> = new Set([
+  "legacy.memoryForget",
+  "legacy.memorySweep",
+  "legacy.memoryMigrate",
+  "legacy.continuityRestore",
+  "legacy.knowledgeSync",
+  "legacy.wikiWrite",
+  "legacy.wikiSignals",
+  "legacy.wikiArchive",
+]);
+
+/** Whether a command of this kind, sent through one of these routes, changes what a harness knows. */
+export function changesKnowledge(kind: string): boolean {
+  return CHANGES_KNOWLEDGE.has(kind);
+}
+
 export type ReceiptsDeps = {
   readonly control: ControlService;
   /** The signed-in principal the request is from, `prn_…`; absent, the head's own user. */
@@ -140,6 +157,11 @@ export type ReceiptsDeps = {
   readonly harness: (id: string) => HangarHarnessEntry | undefined;
   /** The scrubber the route's own payload is masked with: a harness's, or the fleet's. */
   readonly scrubFor: (harnessDir: string | undefined) => TextScrubber;
+  /**
+   * What the receipt of a change to what a harness knows says of search, once its index was
+   * brought up to date. Absent: such a receipt says nothing of it.
+   */
+  readonly indexEffect?: (harness: HangarHarnessEntry) => Promise<ReceiptEffect>;
   readonly onWarn: (message: string) => void;
 };
 
@@ -209,12 +231,14 @@ export function createReceipts(deps: ReceiptsDeps): WithReceipt {
     let target: string | undefined;
     let ledger: LedgerChoice = "workspace";
     let harnessDir: string | undefined;
+    let harness: HangarHarnessEntry | undefined;
     const id = matched.params["id"];
     if (id !== undefined) {
       // An unknown or malformed id is refused by the handler's lookup, before it acts.
       if (!HARNESS_ID_RE.test(id)) return next();
       const entry = deps.harness(id);
       if (entry === undefined) return next();
+      harness = entry;
       target = `home/harness/${id}`;
       const named = row.receiptRef;
       if (named !== undefined) {
@@ -310,10 +334,20 @@ export function createReceipts(deps: ReceiptsDeps): WithReceipt {
           body: parsed,
           text,
         };
-        const settle = settleForStatus(row, response.status, {
+        let settle = settleForStatus(row, response.status, {
           jobsQueued: context.jobs,
           body: parsed,
         });
+        if (
+          settle?.state === "succeeded" &&
+          harness !== undefined &&
+          changesKnowledge(row.kind ?? "")
+        ) {
+          const effect = await deps.indexEffect?.(harness);
+          if (effect !== undefined) {
+            settle = { ...settle, effects: [...(settle.effects ?? []), effect] };
+          }
+        }
         return { ...(settle !== undefined ? { settle } : {}), value: handled };
       },
     );

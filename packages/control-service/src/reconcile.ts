@@ -86,6 +86,9 @@ export function createReconcile(
             probe: core.probe,
             now: core.now,
             hangarRoot: core.hangarRoot,
+            ...(core.observeExternal !== undefined
+              ? { observeExternal: core.observeExternal }
+              : {}),
           });
         } catch (err) {
           core.warn(

@@ -25,6 +25,11 @@
  *    context the caller supplied is never replaced: it is tagged through
  *    `adoptInbound` and keeps its own `originStack`.
  *
+ * The seed messages of the loop that took the check and kept its seed are the
+ * job's door seeds ({@link isDoorSeed}), by object identity: the job's input as
+ * it entered the run. A later loop's seed is a message of its own, never a door
+ * seed, even when the loop shares the job's context.
+ *
  * Only the first top-level loop in the process: a later one, a loop whose
  * context names a `parent` (a sub-agent's, a consult side call's) and a
  * resumed history are never classified or relabelled. Unset, nothing
@@ -60,6 +65,8 @@ type Classify = (text: string, opts: { readonly origin: "api" }) => Promise<Boun
 
 let firstLoopTaken = false;
 let otherValueWarned = false;
+/** The seed messages of the loop that took the check and kept its seed. */
+let doorSeeds = new WeakSet<object>();
 let classify: Classify = classifyBoundary;
 
 /** A message the seed check reads: its role and its content, a string or blocks. */
@@ -180,7 +187,7 @@ export async function seedVerdict(
     return { kind: "blocked", rules: [UNREADABLE_SEED_BLOCK], score: 1 };
   }
   const texts = read.map((r) => r.texts.join("\n")).filter((text) => text !== "");
-  if (texts.length === 0) return { kind: "kept", entries: [] };
+  if (texts.length === 0) return keptDoorSeeds(opts.seedMessages, []);
   const each = await Promise.all(texts.map((text) => classify(text, { origin: "api" })));
   const joined = texts.length > 1 ? await classify(texts.join("\n"), { origin: "api" }) : undefined;
   const refused = [...each, ...(joined !== undefined ? [joined] : [])].find(
@@ -211,7 +218,26 @@ export async function seedVerdict(
   if (joined?.action === "warn" && first !== undefined && !entries.some((e) => e.warning)) {
     entries[0] = { ...first, warning: warning(joined) };
   }
+  return keptDoorSeeds(opts.seedMessages, entries);
+}
+
+/** A kept verdict, with each of the loop's seed messages recorded as a door seed. */
+function keptDoorSeeds(
+  seedMessages: ReadonlyArray<SeedMessage> | undefined,
+  entries: readonly InboundContent[],
+): SeedVerdict {
+  for (const message of seedMessages ?? []) doorSeeds.add(message);
   return { kind: "kept", entries };
+}
+
+/**
+ * Whether `message` is one of the job's door seeds: a seed message of the
+ * process's first top-level loop, whose seed the check kept. Decided by object
+ * identity, so only that loop's own seed objects answer `true`; a later loop's
+ * seed, on whatever context, answers `false`.
+ */
+export function isDoorSeed(message: object): boolean {
+  return doorSeeds.has(message);
 }
 
 /**
@@ -227,24 +253,9 @@ export function contextForSeed(
   if (verdict.kind !== "kept" || verdict.entries.length === 0) return supplied ?? build();
   if (supplied !== undefined) {
     adoptInbound(supplied, verdict.entries);
-    apiInputContexts.add(supplied);
     return supplied;
   }
-  const built = withInboundContent(verdict.entries, build);
-  apiInputContexts.add(built);
-  return built;
-}
-
-/** The contexts a kept API seed was adopted into, whoever built them. */
-const apiInputContexts = new WeakSet<object>();
-
-/**
- * Whether `ctx` carries a job's API input: a kept seed was adopted into it,
- * into a context the loop built or one its caller supplied (which keeps its
- * own `originStack`). Every later loop that shares the context sees it too.
- */
-export function isApiInputContext(ctx: object): boolean {
-  return apiInputContexts.has(ctx);
+  return withInboundContent(verdict.entries, build);
 }
 
 /** Throw the classified refusal of a blocked seed, before any model call. */
@@ -258,10 +269,11 @@ export function refuseBlockedSeed(verdict: SeedVerdict): void {
   });
 }
 
-/** Test seam: let the next top-level loop take the check, and forget the one warning. */
+/** Test seam: let the next top-level loop take the check, and forget the one warning and the door seeds. */
 export function _resetInputOriginForTest(): void {
   firstLoopTaken = false;
   otherValueWarned = false;
+  doorSeeds = new WeakSet<object>();
   classify = classifyBoundary;
 }
 

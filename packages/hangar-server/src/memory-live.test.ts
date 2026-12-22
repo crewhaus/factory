@@ -31,10 +31,11 @@ import { makeFixtureHarness } from "./fixture";
 import type { M3Context } from "./m3";
 import { foldFactsFile, stateView, wikiArticle, wikiView } from "./memory";
 import { foldFacts, memoryFacts, memorySweep } from "./memory-ops";
-import { type OmniEntry, harnessIndexToken } from "./omnibox";
+import type { OmniEntry } from "./omnibox";
 import { resolveInside } from "./safety";
 import { liveStore, readHarnessSpec, wikiAuthorityOf } from "./store-layout";
 import { type TestServer, bootTestServer } from "./testkit";
+import { knowledgePass } from "./v1/knowledge-index-sweep";
 
 const NOW = Date.parse("2026-08-03T00:00:00.000Z");
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -61,6 +62,17 @@ async function register(t: TestServer, dir: string): Promise<string> {
     body: JSON.stringify({ dir }),
   });
   return (body["entry"] as { id: string }).id;
+}
+
+/** One pass of Home's search index over a harness. */
+async function indexed(t: TestServer, id: string, dir: string): Promise<void> {
+  const { built } = await knowledgePass({
+    hangarRoot: t.hangarRoot,
+    harnesses: [{ id, dir }],
+    now: NOW,
+    warn: () => {},
+  });
+  expect(built).toEqual([id]);
 }
 
 function wikiStore(dir: string, specName: string) {
@@ -182,6 +194,7 @@ describe("spec-scoped reads", () => {
     const detail = (await t.api(`/api/h/${id}`)).body;
     expect((detail["memory"] as { articles: number }).articles).toBe(1);
 
+    await indexed(t, id, dir);
     const search = (await t.api("/api/search?q=deploy")).body["entries"] as OmniEntry[];
     expect(search.filter((e) => e.kind === "wiki").map((e) => e.id)).toEqual(["how-to-deploy"]);
   });
@@ -206,8 +219,6 @@ describe("spec-scoped reads", () => {
     expect(article["title"]).toBe("old-article");
     expect(article["version"]).toBeNull();
     expect((await t.api(`/api/h/${id}/memory/state`)).body["focus"]).toBe("older focus\n");
-    const search = (await t.api("/api/search?q=old")).body["entries"] as OmniEntry[];
-    expect(search.some((e) => e.kind === "wiki")).toBe(true);
   });
 
   test("an unparseable index is null, and a directory named like an article is absent", () => {
@@ -346,19 +357,17 @@ describe("a tree holding both layouts", () => {
   });
 });
 
-describe("the search token and the activity feed", () => {
-  test("both see a store write in the live directory", async () => {
+describe("the activity feed", () => {
+  test("sees a store write in the live directory", async () => {
     const root = bootTempDir();
     const dir = makeFixtureHarness(join(root, "token"), { specName: "token" });
     const store = wikiStore(dir, "token");
     await store.write({ slug: "one", title: "One", body: "first" });
     const articles = join(dir, ".crewhaus", "wiki", "token", "articles");
     utimesSync(articles, new Date(NOW - 2 * DAY), new Date(NOW - 2 * DAY));
-    const before = harnessIndexToken(dir);
 
     await store.write({ slug: "two", title: "Two", body: "second" });
     utimesSync(articles, new Date(NOW - DAY), new Date(NOW - DAY));
-    expect(harnessIndexToken(dir)).not.toBe(before);
 
     const { items } = harnessActivity({ id: "hrn_x", dir, specName: "token" }, 0);
     expect(
@@ -456,8 +465,9 @@ describe("reads do not mutate", () => {
     expect(String((await t.api(`/api/h/${id}/memory/state`)).body["focus"])).toContain("kept");
     expect((await t.api(`/api/h/${id}/memory/facts`)).body["files"] as unknown[]).toHaveLength(1);
     expect(((await t.api(`/api/h/${id}`)).body["memory"] as { articles: number }).articles).toBe(1);
+    // Articles are found through the search index, and asking for one builds none.
     const search = (await t.api("/api/search?q=kept")).body["entries"] as OmniEntry[];
-    expect(search.some((e) => e.kind === "wiki")).toBe(true);
+    expect(search.some((e) => e.kind === "wiki")).toBe(false);
     expect((await t.api(`/api/h/${id}/memory/reflect`)).body["total"]).toBe(1);
     harnessActivity({ id, dir, specName: "still" }, 0);
 

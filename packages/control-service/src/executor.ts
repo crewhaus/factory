@@ -94,6 +94,11 @@ export type ReconcileContext = {
   readonly now: () => number;
   /** Home's root, for a kind whose effect is recorded there (retire's lifecycle line). */
   readonly hangarRoot?: string;
+  /**
+   * What only the head can see of a command's effect: a hosted service Home holds the key
+   * to, or Home's own index. Absent: the reconciler that needs it answers `unknown`.
+   */
+  readonly observeExternal?: (receipt: CommandReceipt) => Promise<Reconciliation>;
 };
 
 export type Reconciliation = "done" | "not-done" | "unknown";

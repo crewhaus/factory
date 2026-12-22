@@ -23,6 +23,7 @@ import {
 import { DELEGATION_ACTIONS } from "./areas/delegation.js";
 import { CONTEXT_CALL_RE, WHY_ACTION_RE } from "./areas/inspection.js";
 import { PLUGIN_NAME_RE } from "./areas/integrations.js";
+import { TRASH_STAMP_RE } from "./areas/knowledge.js";
 import { CRITERION_ID_RE, PERSON_CHANGE_REASONS } from "./areas/quality.js";
 import { BUDGET_EXTEND_REASONS } from "./areas/runtime-budget.js";
 import { CORRECTION_SCOPES, DECLINE_REASONS } from "./areas/runtime-work.js";
@@ -36,6 +37,7 @@ import {
   HARNESS_ID_RE,
   SESSION_ID_RE,
 } from "./ids.js";
+import { KNOWLEDGE_ID_PATTERN } from "./knowledge.js";
 import { LANE_ID_RE } from "./refs.js";
 import { deepFreeze } from "./util.js";
 
@@ -121,6 +123,10 @@ export const CLI_VERBS = deepFreeze({
   repo: ["list", "show", "add", "remove", "bind", "unbind", "sync", "grant", "ungrant"],
   github: ["status", "sync", "refresh", "disconnect"],
   project: ["discover", "sources", "exclude", "outcomes", "reports", "report"],
+  knowledge: ["status", "list", "show", "why", "usage", "reindex"],
+  memory: ["forget"],
+  lessons: ["retire"],
+  state: ["restore"],
 } as const);
 
 /**
@@ -178,6 +184,9 @@ export const CLI_VERBS = deepFreeze({
  *
  * `{action}` is a step of a run to explain (`tool:`, `answer:`, `model:` or `turn:` and its
  * 16-hex span id), `{call}` a model call's number or `all`, and `{sess}` a session's id.
+ *
+ * `{item}` is the id of something a harness knows, `{fact}` a fact's own id and `{lesson}` a
+ * lesson's, and `{stamp}` names a snapshot in the working memory's trash.
  *
  * `{lane}` is a daemon's timer lane: `heartbeat`, `schedule` or `schedule:<name>`, the one
  * lane grammar. `{wiRev}` is a work item's revision, the positive integer a person read it
@@ -249,6 +258,10 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{lane}": LANE_ID_RE,
   "{wiRev}": /^[1-9][0-9]{0,8}$/,
   "{sink}": new RegExp(`^(?:${NOTIFICATION_SINK_NAMES.join("|")})$`),
+  "{item}": new RegExp(`^${KNOWLEDGE_ID_PATTERN}$`),
+  "{fact}": /^mem_[0-9a-f]{16}$/,
+  "{lesson}": /^l[0-9a-f]{16}$/,
+  "{stamp}": TRASH_STAMP_RE,
 });
 
 export type TwinParams = Readonly<Record<string, string>>;

@@ -27,11 +27,16 @@ export {
 export { type FakeGitHub, type FakeGitHubOptions, fakeGitHub } from "./github";
 export {
   type FakeThredz,
+  type FakeThredzArticle,
+  type FakeThredzArticleInput,
   type FakeThredzCall,
   type FakeThredzOptions,
+  type FakeThredzRecordInput,
   type FakeThredzReply,
   type FakeThredzRoute,
+  type FakeThredzWorkspaceInput,
   fakeThredz,
+  keyDigest,
 } from "./thredz";
 export { type FakeSmtp, type FakeSmtpMessage, type FakeSmtpOptions, fakeSmtp } from "./smtp";
 export { listeningAddresses, parseLsofListeners, parseSsListeners } from "./bind-check";

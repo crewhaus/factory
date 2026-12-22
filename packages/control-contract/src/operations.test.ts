@@ -1120,6 +1120,7 @@ describe("path params", () => {
         "criterion",
         "dataset",
         "grader",
+        "item",
       ].sort(),
     );
     expect(isPathParam("nope", ["x"])).toBe(false);

@@ -16,6 +16,7 @@
     { "path": "../harness-registry" },
     { "path": "../harness-supervisor" },
     { "path": "../ir" },
+    { "path": "../memory-store" },
     { "path": "../permission-engine" },
     { "path": "../run-context" },
     { "path": "../run-inspect" },
@@ -29,7 +30,8 @@
     { "path": "../tool-work" },
     { "path": "../tool-codehost" },
     { "path": "../github-app" },
-    { "path": "../secrets-manager" }
+    { "path": "../secrets-manager" },
+    { "path": "../wiki-store" }
   ],
   "include": ["src/**/*"]
 }

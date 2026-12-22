@@ -31,14 +31,47 @@ import type { AdvisorItem } from "@crewhaus/harness-advice/advisor";
  * on the sinks they chose) is the attention area's (`v1/attention.ts`).
  */
 import type { HostFacts } from "@crewhaus/harness-supervisor";
+import type { ThredzSource } from "@crewhaus/knowledge-index";
 import { sweepInboundRecords } from "./ingress";
 import type { Sweep } from "./scheduler-host";
+
+/**
+ * The harnesses whose knowledge Home keeps up with: registered, not retired, and their folder
+ * is there. Every harness that is there, where Home does not say which are registered.
+ */
+export function knownHarnesses(
+  home: Pick<HomePorts, "liveHarnesses" | "registeredHarnesses">,
+): ReturnType<HomePorts["liveHarnesses"]> {
+  const registered = home.registeredHarnesses?.();
+  if (registered === undefined) return home.liveHarnesses();
+  const kept = new Set(registered);
+  return home.liveHarnesses().filter(({ id }) => kept.has(id));
+}
 
 /** What Home lends its sweeps. */
 export type HomePorts = {
   readonly hangarRoot: string;
   /** Every registered harness whose directory is there, as the sweeps visit them. */
   liveHarnesses(): ReadonlyArray<{ readonly id: string; readonly dir: string }>;
+  /**
+   * Every registered harness that is not retired, by id, its directory there or not: the
+   * ones that keep a search index. Absent: no index is removed for a harness that left.
+   */
+  registeredHarnesses?(): readonly string[];
+  /**
+   * What Home last read of a harness's Thredz names, for its search index. Asks nothing of
+   * the network. Absent, or `undefined`: no Thredz name is indexed.
+   */
+  knowledgeThredz?(harness: { readonly id: string; readonly dir: string }):
+    | ThredzSource
+    | undefined;
+  /**
+   * Ask the Thredz workspaces of these harnesses for the names that are due. Absent: none is
+   * asked.
+   */
+  refreshThredzNames?(
+    harnesses: ReadonlyArray<{ readonly id: string; readonly dir: string }>,
+  ): Promise<void>;
   /** Every registered harness with the groups it is in now, for the approver lists. */
   accessHarnesses(): readonly AccessHarness[];
   /** Attach a daemon this Home does not hold (a no-op without a runfile, or with a pid held). */

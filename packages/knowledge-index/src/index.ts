@@ -13,10 +13,28 @@ export {
   type KnowledgeAdapter,
   type KnowledgeHistoryEntry,
   adapterOf,
+  currentItems,
   foldItems,
 } from "./adapters";
 export { NOT_PERSONAL } from "./adapters/facts";
 export { type ParsedLesson, lessonIdOf, parseLessons } from "./adapters/sources";
+export {
+  CONFLICTS_MAX,
+  type Conflict,
+  type ConflictKind,
+  type ConflictOptions,
+  type ConflictSide,
+  type ConflictSource,
+  type ConflictText,
+  type FoundConflict,
+  type Statement,
+  conflictKeyOf,
+  conflictMarks,
+  conflictText,
+  factsSaying,
+  findConflicts,
+  readConflicts,
+} from "./conflicts";
 export {
   type CoverageNote,
   HarnessRead,
@@ -27,10 +45,13 @@ export {
 } from "./context";
 export { INDEX_PENDING, knowledgeIndexEffect } from "./effect";
 export {
+  type AskedItem,
   ITEMS_LIMIT_DEFAULT,
   type ItemFilter,
   type ItemsRead,
   type LookedUp,
+  type ReadItem,
+  type ItemReader,
   type ReadItemsOptions,
   idOfRecordRef,
   lookup,
@@ -47,7 +68,16 @@ export {
   registerSearchProvider,
   searchProviders,
 } from "./providers";
+export {
+  type FactPlace,
+  type StoreAddress,
+  articlePlace,
+  factPlace,
+  recordedFactId,
+  workingPlaces,
+} from "./places";
 export { type ParsedQuery, kindsOf, parseQuery } from "./query";
+export { type RetireAnswer, retireLesson } from "./retire";
 export {
   type SearchAnswer,
   type SearchHarness,
@@ -66,6 +96,8 @@ export {
   _setShardTapForTest,
   buildShard,
   deleteShard,
+  indexedHarnesses,
+  searchedKinds,
 } from "./shard";
 export { PREVIEW_MAX, TITLE_MAX, maskedBody } from "./text";
 export {
@@ -77,3 +109,4 @@ export {
   foldUsage,
   itemDigest,
 } from "./usage";
+export { type WhyItem, whyOf } from "./why";

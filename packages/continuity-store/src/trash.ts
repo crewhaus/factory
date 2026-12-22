@@ -12,18 +12,39 @@
  * story later without re-deriving the layout.
  */
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { lstat, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
+import { appendContained } from "@crewhaus/tool-safety/fs";
+
+/**
+ * Why the trash did not do what was asked: there is no such snapshot, something stands where
+ * a file would go back, or it is not plain working memory kept in the trash's own folders.
+ */
+export type TrashErrorReason = "unknown" | "occupied" | "unsafe";
 
 export class TrashError extends CrewhausError {
   override readonly name = "TrashError";
-  constructor(message: string, cause?: unknown) {
-    super("config", message, cause);
+  readonly reason: TrashErrorReason;
+  /**
+   * What is in the way, relative to the `.crewhaus` dir and slash-separated; empty when no
+   * one path is.
+   */
+  readonly paths: readonly string[];
+  constructor(message: string, reason: TrashErrorReason = "unsafe", paths: readonly string[] = []) {
+    super("config", message);
+    this.reason = reason;
+    this.paths = paths;
   }
 }
 
 export const TRASH_DIR_NAME = "trash";
+/** Where working memory is kept, beside the trash: the one thing a snapshot holds. */
+const STATE_DIR_NAME = "state";
+/** Beside the snapshots: which command put one back, and when. It holds nothing of what it held. */
+const RESTORED_REL = join(TRASH_DIR_NAME, "restored.jsonl");
+/** What an operating system leaves in a folder it was shown: no snapshot's own. */
+const DROPPING_REGEX = /^(?:\.DS_Store|Thumbs\.db|desktop\.ini|\._.*)$/i;
 
 /** `2026-07-13T19-04-12` (+ optional `-N` collision suffix) — filesystem-safe
  *  ISO seconds, matching the design's clearing transcript. */
@@ -34,21 +55,26 @@ export type MoveToTrashResult = {
   readonly trashDir: string;
   /** The snapshot timestamp — the `restore()` handle. */
   readonly ts: string;
-  /** Paths that were moved, relative to the `.crewhaus` dir. */
+  /** Paths that were moved, relative to the `.crewhaus` dir, slash-separated. */
   readonly moved: readonly string[];
 };
 
 export type TrashSnapshot = {
   readonly ts: string;
-  /** Files inside the snapshot, relative to the `.crewhaus` dir. */
+  /** Files inside the snapshot, relative to the `.crewhaus` dir, slash-separated. */
   readonly files: readonly string[];
 };
 
 export type RestoreResult = {
   readonly ts: string;
-  /** Restored file paths, relative to the `.crewhaus` dir. */
+  /** Restored file paths, relative to the `.crewhaus` dir, slash-separated. */
   readonly restored: readonly string[];
 };
+
+/** Where `path` is under `base`, as every answer here names it: slash-separated on every OS. */
+function relOf(base: string, path: string): string {
+  return relative(base, path).split(sep).join("/");
+}
 
 function trashTimestamp(now: () => Date): string {
   return now().toISOString().slice(0, 19).replace(/:/g, "-");
@@ -69,6 +95,29 @@ function assertUnder(absPath: string, root: string, what: string): void {
   }
 }
 
+/** Whether a folder is there itself: a link to one is not it. */
+async function isOwnFolder(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isDirectory();
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw err;
+  }
+}
+
+/** Whether something is there, a link that leads nowhere included. */
+async function isThere(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw err;
+  }
+}
+
 async function walkFiles(dir: string, base: string): Promise<string[]> {
   const out: string[] = [];
   let entries: Array<{ name: string; isDirectory(): boolean }>;
@@ -81,12 +130,33 @@ async function walkFiles(dir: string, base: string): Promise<string[]> {
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
-      out.push(...(await walkFiles(full, base)));
-    } else {
-      out.push(relative(base, full));
+      for (const file of await walkFiles(full, base)) out.push(file);
+    } else if (!DROPPING_REGEX.test(entry.name)) {
+      out.push(relOf(base, full));
     }
   }
   return out;
+}
+
+/**
+ * Refuse to move what {@link restoreFromTrash} would not put back: something reached through
+ * a link, or that is, or holds, anything but folders and regular files.
+ */
+async function assertRestorable(abs: string, root: string): Promise<void> {
+  const refuse = (path: string, what: string): never => {
+    throw new TrashError(`"${path}" is not ${what} — nothing was cleared`, "unsafe", [
+      relOf(root, path),
+    ]);
+  };
+  for (let at = dirname(abs); relative(root, at) !== ""; at = dirname(at)) {
+    if (!(await isOwnFolder(at))) refuse(at, "a folder of its own");
+  }
+  const files = (await isOwnFolder(abs))
+    ? (await walkFiles(abs, abs)).map((rel) => join(abs, rel))
+    : [abs];
+  for (const file of files) {
+    if (!(await lstat(file)).isFile()) refuse(file, "a regular file");
+  }
 }
 
 /**
@@ -94,8 +164,10 @@ async function walkFiles(dir: string, base: string): Promise<string[]> {
  * `<crewhausDir>/trash/<ts>/`, preserving each path's location relative to
  * `crewhausDir`. Missing paths are skipped (clearing an empty store is a
  * no-op, not an error); paths outside `crewhausDir` — or inside the trash
- * itself — fail closed. The snapshot directory is only created when at least
- * one path actually moves.
+ * itself — fail closed, and so does what a restore would refuse: a trash that
+ * is a link, or a path that is one, holds one or is reached through one. Every
+ * path is checked before the first one moves. The snapshot directory is only
+ * created when at least one path actually moves.
  */
 export async function moveToTrash(
   paths: readonly string[],
@@ -105,6 +177,9 @@ export async function moveToTrash(
   const now = opts.now ?? (() => new Date());
   const root = resolve(crewhausDir);
   const trashRoot = join(root, TRASH_DIR_NAME);
+  if ((await isThere(trashRoot)) && !(await isOwnFolder(trashRoot))) {
+    throw new TrashError(`"${trashRoot}" is not a folder of its own — refusing to trash into it`);
+  }
 
   let ts = trashTimestamp(now);
   let trashDir = join(trashRoot, ts);
@@ -113,7 +188,7 @@ export async function moveToTrash(
     trashDir = join(trashRoot, ts);
   }
 
-  const moved: string[] = [];
+  const going: string[] = [];
   for (const path of paths) {
     const abs = resolve(path);
     assertUnder(abs, root, "path");
@@ -124,13 +199,13 @@ export async function moveToTrash(
     if (relToTrash === "" || !(relToTrash.startsWith("..") || isAbsolute(relToTrash))) {
       throw new TrashError(`path "${abs}" is inside the trash — refusing to trash the trash`);
     }
-    try {
-      await lstat(abs);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw err;
-    }
-    const rel = relative(root, abs);
+    if (!(await isThere(abs))) continue;
+    await assertRestorable(abs, root);
+    going.push(abs);
+  }
+  const moved: string[] = [];
+  for (const abs of going) {
+    const rel = relOf(root, abs);
     const dest = join(trashDir, rel);
     await mkdir(dirname(dest), { recursive: true });
     await rename(abs, dest);
@@ -139,50 +214,118 @@ export async function moveToTrash(
   return { trashDir, ts, moved };
 }
 
-/** List every trash snapshot under `<crewhausDir>/trash/`, oldest first. */
+/**
+ * List every trash snapshot under `<crewhausDir>/trash/`, oldest first. A trash, or a
+ * snapshot, that is a link is none.
+ */
 export async function listTrash(crewhausDir: string): Promise<readonly TrashSnapshot[]> {
   const trashRoot = join(resolve(crewhausDir), TRASH_DIR_NAME);
-  let entries: string[];
-  try {
-    entries = await readdir(trashRoot);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw err;
-  }
+  if (!(await isOwnFolder(trashRoot))) return [];
+  const entries = await readdir(trashRoot);
   const snapshots: TrashSnapshot[] = [];
   for (const entry of entries.filter((e) => TRASH_TS_REGEX.test(e)).sort()) {
     const snapshotDir = join(trashRoot, entry);
+    if (!(await isOwnFolder(snapshotDir))) continue;
     snapshots.push({ ts: entry, files: await walkFiles(snapshotDir, snapshotDir) });
   }
   return snapshots;
 }
 
 /**
- * Move every file of snapshot `ts` back to its original location under
- * `crewhausDir`. Fail-closed: if ANY destination already exists the restore
- * throws before moving anything (a clear made after the snapshot must not be
- * silently clobbered). The emptied snapshot directory is removed afterwards.
+ * What {@link restoreFromTrash} would put back, or the {@link TrashError} it would refuse
+ * with. Reads only. A snapshot goes back whole or not at all, and only when each of its
+ * files is a regular one under `state/<spec>/`, every folder on the way to its place is a
+ * folder and no link, and nothing is there already. What an operating system left in it
+ * (`.DS_Store`) is no file of it: it neither goes back nor stands in the way.
  */
-export async function restoreFromTrash(ts: string, crewhausDir: string): Promise<RestoreResult> {
+export async function planRestore(ts: string, crewhausDir: string): Promise<readonly string[]> {
   if (!TRASH_TS_REGEX.test(ts)) {
-    throw new TrashError(`invalid trash timestamp "${ts}" — expected YYYY-MM-DDTHH-MM-SS`);
+    throw new TrashError(
+      `invalid trash timestamp "${ts}" — expected YYYY-MM-DDTHH-MM-SS`,
+      "unknown",
+    );
   }
   const root = resolve(crewhausDir);
   const trashRoot = join(root, TRASH_DIR_NAME);
   const trashDir = join(trashRoot, ts);
-  if (!existsSync(trashDir)) {
-    throw new TrashError(`no trash snapshot "${ts}" under ${trashRoot}`);
+  if (!(await isOwnFolder(trashRoot)) || !(await isOwnFolder(trashDir))) {
+    throw new TrashError(`no trash snapshot "${ts}" under ${trashRoot}`, "unknown");
   }
   const files = await walkFiles(trashDir, trashDir);
-  // Conflict pre-check before any move, so a failed restore changes nothing.
+  const folders = new Set<string>();
   for (const rel of files) {
-    const dest = join(root, rel);
-    if (existsSync(dest)) {
+    const parts = rel.split("/");
+    if (parts[0] !== STATE_DIR_NAME || parts.length < 3) {
       throw new TrashError(
-        `restore ${ts} would overwrite "${dest}" — move the current file aside first`,
+        `restore ${ts}: "${rel}" is not working memory — nothing was restored`,
+        "unsafe",
+        [rel],
+      );
+    }
+    if (!(await lstat(join(trashDir, rel))).isFile()) {
+      throw new TrashError(
+        `restore ${ts}: "${rel}" is not a regular file — nothing was restored`,
+        "unsafe",
+        [rel],
+      );
+    }
+    for (let at = dirname(rel); at !== "."; at = dirname(at)) folders.add(at);
+  }
+  for (const rel of folders) {
+    const folder = join(root, rel);
+    if ((await isThere(folder)) && !(await isOwnFolder(folder))) {
+      throw new TrashError(
+        `restore ${ts}: "${folder}" is not a folder of its own — nothing was restored`,
+        "unsafe",
+        [rel],
       );
     }
   }
+  const occupied: string[] = [];
+  for (const rel of files) if (await isThere(join(root, rel))) occupied.push(rel);
+  if (occupied.length > 0) {
+    throw new TrashError(
+      `restore ${ts} would overwrite "${join(root, occupied[0] as string)}" — move the current file aside first`,
+      "occupied",
+      occupied,
+    );
+  }
+  return files;
+}
+
+/**
+ * Why a snapshot can't go back now, or `undefined` when it can: {@link planRestore}'s own
+ * answer, for a list that offers the restore. Reads only.
+ */
+export async function restoreBlockedBy(
+  ts: string,
+  crewhausDir: string,
+): Promise<TrashError | undefined> {
+  try {
+    await planRestore(ts, crewhausDir);
+    return undefined;
+  } catch (err) {
+    if (err instanceof TrashError) return err;
+    throw err;
+  }
+}
+
+/**
+ * Move every file of snapshot `ts` back to its original location under
+ * `crewhausDir`, as {@link planRestore} allows it: a refused restore moves
+ * nothing (a clear made after the snapshot must not be silently clobbered).
+ * The emptied snapshot directory is removed afterwards. With `cmd`, the command
+ * that asked is recorded beside the snapshots, so {@link restoredBy} can say
+ * later that it was this that took the snapshot out, and no purge.
+ */
+export async function restoreFromTrash(
+  ts: string,
+  crewhausDir: string,
+  opts: { readonly cmd?: string; readonly now?: () => Date } = {},
+): Promise<RestoreResult> {
+  const files = await planRestore(ts, crewhausDir);
+  const root = resolve(crewhausDir);
+  const trashDir = join(root, TRASH_DIR_NAME, ts);
   const restored: string[] = [];
   for (const rel of files) {
     const dest = join(root, rel);
@@ -190,8 +333,30 @@ export async function restoreFromTrash(ts: string, crewhausDir: string): Promise
     await rename(join(trashDir, rel), dest);
     restored.push(rel);
   }
+  if (opts.cmd !== undefined) {
+    const at = (opts.now?.() ?? new Date()).toISOString();
+    const row = JSON.stringify({ v: 1, at, snapshot: ts, cmd: opts.cmd });
+    // The files are back. If this can't be written, a link at its place for one, what is lost
+    // is only the word that this command did it.
+    appendContained(root, RESTORED_REL, `${row}\n`, { mode: 0o600, leafSymlink: "refuse" });
+  }
   await rm(trashDir, { recursive: true, force: true });
   return { ts, restored };
+}
+
+/** Whether command `cmd` put a snapshot back, as its restore recorded it. Reads only. */
+export async function restoredBy(cmd: string, crewhausDir: string): Promise<boolean> {
+  const root = resolve(crewhausDir);
+  const file = join(root, RESTORED_REL);
+  if (!(await isOwnFolder(join(root, TRASH_DIR_NAME)))) return false;
+  if (!(await isThere(file)) || !(await lstat(file)).isFile()) return false;
+  return (await readFile(file, "utf8")).split("\n").some((line) => {
+    try {
+      return (JSON.parse(line) as { cmd?: unknown } | null)?.cmd === cmd;
+    } catch {
+      return false; // a torn line
+    }
+  });
 }
 
 /** Default purge window (design §2.6: "trash is purged after 7 days"). */

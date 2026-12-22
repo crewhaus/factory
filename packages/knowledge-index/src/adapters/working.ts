@@ -6,9 +6,11 @@ import { createHash } from "node:crypto";
 import {
   type ContinuityStore,
   TRASH_PURGE_AFTER_MS,
+  type TrashErrorReason,
   createContinuityStore,
   listTrash,
   parseTrashTimestamp,
+  restoreBlockedBy,
 } from "@crewhaus/continuity-store";
 import { SESSION_ID_RE } from "@crewhaus/control-contract";
 import type { KnowledgeItem } from "@crewhaus/control-contract/knowledge";
@@ -225,21 +227,31 @@ function trashedKind(file: string):
     : undefined;
 }
 
+/** Why a snapshot can't go back as things are. */
+const NOT_RESTORABLE: Readonly<Record<TrashErrorReason, string>> = {
+  occupied: "Something was written in its place since then. Clear that first.",
+  unsafe:
+    "What was cleared with it holds something besides working memory, or its place is a link.",
+  unknown: "It is not in the trash any more.",
+};
+
 /** What was cleared and can still be put back, one item per thing cleared. */
 async function foldTrash(read: HarnessRead): Promise<FoldedItem[]> {
-  if (read.directory(".crewhaus", "trash") === undefined) return [];
+  const root = read.directory(".crewhaus", "trash");
+  if (root === undefined) return [];
   if (read.directory(relOf(".crewhaus", "trash"), "trash") === undefined) return [];
   const out: FoldedItem[] = [];
-  const snapshots = await readOrNote(
-    read,
-    "trash",
-    () => listTrash(read.directory(".crewhaus", "trash") as string),
-    [],
-  );
+  const snapshots = await readOrNote(read, "trash", () => listTrash(root), []);
   for (const snapshot of snapshots) {
     const at = parseTrashTimestamp(snapshot.ts);
     // One id per thing and snapshot: the id names what it was, its version which snapshot.
     const version = createHash("sha256").update(snapshot.ts).digest("hex").slice(0, 12);
+    const blocked = await readOrNote(
+      read,
+      "trash",
+      () => restoreBlockedBy(snapshot.ts, root),
+      undefined,
+    );
     for (const file of snapshot.files) {
       const kind = trashedKind(file);
       if (kind === undefined) continue;
@@ -263,7 +275,11 @@ async function foldTrash(read: HarnessRead): Promise<FoldedItem[]> {
             }
           : {}),
         author: { kind: "unknown" },
-        operations: [can("restore", `crewhaus state restore --trash ${snapshot.ts}`)],
+        operations: [
+          blocked === undefined
+            ? can("restore", `crewhaus state restore --trash ${snapshot.ts}`)
+            : cannot("restore", NOT_RESTORABLE[blocked.reason]),
+        ],
       });
       if (item !== undefined) out.push(item);
     }

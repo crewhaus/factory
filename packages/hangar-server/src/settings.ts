@@ -68,6 +68,11 @@ export type HangarSettings = {
   readonly readOnly: boolean;
   readonly notifications: NotificationSettings;
   readonly onboarding: OnboardingSettings;
+  /**
+   * Whether the names kept in harnesses' Thredz workspaces are in Home's search. Absent is
+   * on, so it is here only when a person turned it off.
+   */
+  readonly knowledge?: { readonly thredzIndex: false };
 };
 
 export const DEFAULT_SETTINGS: HangarSettings = {
@@ -93,6 +98,7 @@ export type SettingsPatch = {
     readonly smtp?: unknown;
   };
   readonly onboarding?: { readonly completedAt?: unknown };
+  readonly knowledge?: { readonly thredzIndex?: boolean };
 };
 
 export type SettingsStore = {
@@ -146,6 +152,11 @@ function storedSmtp(raw: unknown): SmtpSettings | null {
   return checked === null || "problem" in checked ? null : checked;
 }
 
+/** The knowledge block as stored: only what is turned off. */
+function knowledgeBlock(thredzIndex: unknown): Pick<HangarSettings, "knowledge"> {
+  return thredzIndex === false ? { knowledge: { thredzIndex: false } } : {};
+}
+
 function coerce(raw: unknown): HangarSettings {
   if (!isRecord(raw)) return DEFAULT_SETTINGS;
   const notifications = isRecord(raw["notifications"]) ? raw["notifications"] : {};
@@ -165,6 +176,7 @@ function coerce(raw: unknown): HangarSettings {
       smtp: storedSmtp(notifications["smtp"]),
     },
     onboarding: { completedAt: typeof completedAt === "string" ? completedAt : null },
+    ...knowledgeBlock(isRecord(raw["knowledge"]) ? raw["knowledge"]["thredzIndex"] : undefined),
   };
 }
 
@@ -255,6 +267,7 @@ export function openSettingsStore(
                 ? patch.onboarding.completedAt
                 : null,
         },
+        ...knowledgeBlock(patch.knowledge?.thredzIndex ?? current.knowledge?.thredzIndex),
       };
       return write(next);
     },

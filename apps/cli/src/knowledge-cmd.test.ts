@@ -8,17 +8,25 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
-import { append, controlPaths, ensureDigestKey, harnessLedger } from "@crewhaus/control-records";
+import {
+  append,
+  controlPaths,
+  ensureDigestKey,
+  harnessLedger,
+  takeNudgeMarkers,
+} from "@crewhaus/control-records";
 import { memoryContentHash } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { HARNESS_IDENTITY_REL, openHangarRegistry } from "@crewhaus/harness-registry";
 import { parseArgs } from "@crewhaus/infra-utils";
 import {
   HarnessRead,
+  KNOWLEDGE_PROJECTION,
   Shard,
   UNREGISTERED_HRN,
   foldItems,
@@ -35,6 +43,7 @@ import {
   type KnowledgeAction,
   KnowledgeCmdError,
   type KnowledgeCmdIo,
+  nudgeKnowledgeIndex,
   runKnowledgeCmd,
 } from "./knowledge-cmd";
 import { lessonId } from "./knowledge-edit-cmd";
@@ -400,11 +409,23 @@ describe("list", () => {
       freshness: { from: "index", asOf: NOW.toISOString() },
     });
   });
+
+  test("a fact remembered after the index was built is listed and counted", async () => {
+    await seed();
+    identity();
+    await run("reindex");
+    const total = (await json("status"))["total"] as number;
+    const { id } = await facts().remember("Deliveries leave at noon");
+    expect(await run("list")).toContain(`facts~bot~-~${id}  live  Deliveries leave at noon`);
+    expect(await json("status")).toMatchObject({ total: total + 1, stores: { facts: 4 } });
+    expect(await json("list")).toMatchObject({ freshness: { from: "direct-fold" } });
+  });
 });
 
 describe("show and why", () => {
   test("one item by its id, its qualified id or a fact's own id", async () => {
     const { refunds } = await seed();
+    identity();
     const id = `facts~bot~-~${refunds}`;
     const shown = await run(`show ${id}`);
     expect(shown).toContain("Refunds over 500 need a manager");
@@ -420,10 +441,15 @@ describe("show and why", () => {
   });
 
   test("--history adds what it was before, oldest first", async () => {
-    const { person } = await seed();
-    const shown = await run(`show ${person} --history`);
-    expect(shown.indexOf("likes evenings")).toBeGreaterThan(-1);
-    expect(shown).toContain("asked");
+    await seed();
+    const { id: old } = await facts().remember("The office opens at 8");
+    const { successor } = await facts().supersede(old, "The office opens at 9", {
+      reason: "checked the door",
+      author: { kind: "operator", via: "cli" },
+    });
+    const shown = await run(`show ${successor.id} --history`);
+    expect(shown).toContain("The office opens at 9");
+    expect(shown).toContain("checked the door");
     const read = await json("show wiki~bot~-~billing-faq --history");
     const history = read["history"] as { version?: number; body?: string }[];
     expect(history.map((entry) => entry.version)).toEqual([1, 2]);
@@ -462,9 +488,12 @@ describe("show and why", () => {
   });
 
   test("why says where it came from and whether that is still there", async () => {
-    const { refunds, person } = await seed();
+    const { refunds } = await seed();
     expect(await run(`why ${refunds}`)).toContain(`From a conversation (${SESS}), kept until 20`);
-    expect(await run(`why ${person}`)).toContain("Written by a person.");
+    const { id: told } = await facts().remember("Deliveries leave at noon", [], {
+      provenance: { author: { kind: "operator", via: "cli" } },
+    });
+    expect(await run(`why ${told}`)).toContain("Written by a person.");
     const { id } = await facts().remember("nobody knows");
     expect(await run(`why ${id}`)).toContain("No recorded source.");
     rmSync(join(dir, ".crewhaus", "sessions"), { recursive: true });
@@ -490,6 +519,49 @@ describe("show and why", () => {
     );
     expect(await refused("show ../../etc/passwd")).toContain("is not an item");
   });
+
+  test("personal data is named by its handle only, and shows no text", async () => {
+    const { person, first, refunds } = await seed();
+    await used("run_a", person);
+    const missing = "mem_ffffffffffffffff";
+    for (const verb of ["show", "why", "usage"]) {
+      for (const id of [person, first]) {
+        // Its own id gets the words an id nothing has gets, in every form it can be typed.
+        for (const form of [
+          (local: string) => local,
+          (local: string) => `facts~bot~-~${local}`,
+          (local: string) => `${UNREGISTERED_HRN}/knowledge/facts~bot~-~${local}`,
+        ]) {
+          const said = await refused(`${verb} ${form(id)}`);
+          expect(said.replaceAll(id, missing)).toBe(await refused(`${verb} ${form(missing)}`));
+        }
+      }
+    }
+    const listed = (await json("list --type fact"))["items"] as { id: string; category?: string }[];
+    const rows = listed.filter((item) => item.category === "person");
+    expect(rows.length).toBe(2);
+    for (const { id } of rows) {
+      for (const verb of ["show", "show --history", "why", "usage"]) {
+        const [action, ...flags] = verb.split(" ");
+        const shown = await run([action as string, id, ...flags]);
+        expect(shown).toContain("Personal data");
+        for (const said of [PERSON, person, first, SESS, "run_a"]) {
+          expect(`${verb} ${said}: ${shown.includes(said)}`).toBe(`${verb} ${said}: false`);
+        }
+      }
+    }
+    // Erasing takes the fact's own id.
+    expect(await json(`erase ${person}`)).toMatchObject({ dryRun: true, refusals: [] });
+    expect(await run(`show ${refunds}`)).toContain("Refunds over 500");
+  });
+
+  test("another harness's item is refused, not read from this one", async () => {
+    const { refunds } = await seed();
+    const elsewhere = `hrn_00000000000000ff/knowledge/facts~bot~-~${refunds}`;
+    for (const verb of ["show", "why", "usage", "erase"]) {
+      expect(await refused(`${verb} ${elsewhere}`)).toBe("That item is in another harness.");
+    }
+  });
 });
 
 describe("usage", () => {
@@ -510,7 +582,8 @@ describe("usage", () => {
   });
 
   test("the runs that used an item, and what a run used", async () => {
-    const { refunds, person } = await seed();
+    const { refunds } = await seed();
+    const { id: unused } = await facts().remember("The office opens at 9");
     await used("run_a", refunds);
     await used("run_b", refunds, { at: "2026-10-31T10:00:00.000Z", status: "redacted" });
     await used("run_a", "mem_ffffffffffffffff");
@@ -523,7 +596,7 @@ describe("usage", () => {
       runs: 2,
       decisions: [],
     });
-    expect(await run(`usage ${person}`)).toContain("No recorded run used it.");
+    expect(await run(`usage ${unused}`)).toContain("No recorded run used it.");
     const ran = await run("usage run_a");
     expect(ran).toContain("Refunds over 500 need a manager  (recalled at the start)");
     expect(ran).toContain("something in facts that isn't here any more");
@@ -694,6 +767,26 @@ describe("erase", () => {
     );
   });
 
+  test("a trash behind a link is said in the dry run, and the erasure says it did not look there", async () => {
+    for (const snapshot of [false, true]) {
+      const { person } = await seed();
+      const trash = join(dir, ".crewhaus", "trash");
+      const elsewhere = join(root, `elsewhere-${snapshot}`);
+      mkdirSync(elsewhere);
+      rmSync(trash, { recursive: true, force: true });
+      if (snapshot) mkdirSync(trash);
+      symlinkSync(elsewhere, snapshot ? join(trash, "2026-11-01T00-00-00") : trash);
+      const said = "could not be looked in";
+      expect(await run(`erase ${person}`)).not.toContain(said);
+      expect(await run(`erase ${person} --include-sources`)).toContain(said);
+      const told = await run(`erase ${person} --include-sources --yes --confirm bot`, 1);
+      expect(told).toContain("Not deleted:");
+      expect(told).toContain(said);
+      rmSync(dir, { recursive: true });
+      mkdirSync(dir);
+    }
+  });
+
   test("a harness without an index is given none", async () => {
     const { person } = await seed();
     identity();
@@ -829,12 +922,14 @@ describe("the reads write nothing", () => {
     const { refunds, person } = await seed();
     identity();
     register();
+    const listed = (await json("list --type fact"))["items"] as { id: string; category?: string }[];
+    const handle = listed.find((item) => item.category === "person")?.id;
     const lines = [
       "status",
       "list",
       "list --type fact --status live",
       `show ${refunds} --history`,
-      `show ${person}`,
+      `show ${handle}`,
       `why ${refunds}`,
       `usage ${refunds}`,
       "usage run_a",
@@ -875,7 +970,7 @@ describe("the entry file", () => {
     };
   };
 
-  // Five processes of the whole CLI.
+  // Six processes of the whole CLI, one after another.
   test("routes each verb here, prints a refusal and exits 1, and refuses what isn't a verb", async () => {
     const { person, refunds } = await seed();
     const status = cli(["knowledge", "status", "--json"]);
@@ -906,7 +1001,7 @@ describe("the entry file", () => {
         'knowledge action must be one of: sync, status, list, show, why, usage, search, reindex, erase (got "wish")',
       ) as unknown as string,
     ]);
-  }, 20_000);
+  }, 60_000);
 });
 
 describe("a confirmed erase is bound to its dry run", () => {
@@ -961,5 +1056,21 @@ describe("lessons have one id", () => {
     const human = "# Notes\n\n- mine\n";
     expect(parseLessons(human)).toEqual([]);
     expect(parseLessonsMd(human).lessons).toEqual([]);
+  });
+});
+
+describe("word left for Home that something changed", () => {
+  test("for a folder the registry names by its own id, and for no other", () => {
+    const told = () => takeNudgeMarkers(join(root, "hangar"), [KNOWLEDGE_PROJECTION]);
+    mkdirSync(join(root, "hangar"), { recursive: true });
+    nudgeKnowledgeIndex(dir, env);
+    expect(told()).toEqual([]);
+    identity();
+    nudgeKnowledgeIndex(dir, env);
+    nudgeKnowledgeIndex(dir, env);
+    expect(told()).toEqual([HRN]);
+    write(HARNESS_IDENTITY_REL, `${JSON.stringify({ v: 1, id: "hrn_00000000000000ff" })}\n`);
+    nudgeKnowledgeIndex(dir, env);
+    expect(told()).toEqual([]);
   });
 });

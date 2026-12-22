@@ -32,6 +32,7 @@
     { "path": "../harness-registry" },
     { "path": "../harness-supervisor" },
     { "path": "../ir" },
+    { "path": "../knowledge-index" },
     { "path": "../preflight" },
     { "path": "../runtime-core" },
     { "path": "../quality-service" },

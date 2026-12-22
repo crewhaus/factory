@@ -23,16 +23,18 @@
  * only for a harness the erasure reaches; one another harness shared is left and named.
  * Shared stores are looked for where `knowledge sync` keeps them, or where a person names
  * them, and a link at one of those names is not followed. What cannot be reached is named as
- * residue before anyone confirms.
+ * residue before anyone confirms; a part of this harness's own stores that cannot be looked in
+ * also fails the erasure, since what it holds is still there.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   type ContinuityErasure,
   purgeSessions,
   purgeTrashSnapshot,
   stateFromSessions,
+  stateUnread,
   trashHolding,
 } from "@crewhaus/continuity-store/erasure";
 import { HARNESS_ID_RE, type ReceiptEffect, SESSION_ID_RE } from "@crewhaus/control-contract";
@@ -60,13 +62,14 @@ import {
 } from "@crewhaus/harness-lifecycle/knowledge-sync";
 import { type MemoryEntry, createMemoryStore } from "@crewhaus/memory-store";
 import { purge, purgeWhere } from "@crewhaus/memory-store/erasure";
-import { purgeSummaries, summariesOf } from "@crewhaus/session-store/erasure";
+import { purgeSummaries, summariesHeld } from "@crewhaus/session-store/erasure";
 import { openForReadSync } from "@crewhaus/tool-safety/fs";
 import { eraseVersions, versionsWrittenIn } from "@crewhaus/wiki-store/erasure";
 import { NOT_PERSONAL, type SpecStore, loadSpecFacts, specStores } from "./adapters/facts";
 import { sessionEvidence, storePlaces, storeRoots } from "./adapters/types";
 import { HarnessRead, relOf } from "./context";
 import { knowledgeIndexEffect } from "./effect";
+import { factByHandle } from "./places";
 import { KNOWLEDGE_PROJECTION, Shard, deleteShard } from "./shard";
 
 // ---------------------------------------------------------------------------
@@ -154,6 +157,7 @@ export type ErasureResidue = {
     | "origin-harness"
     | "dream-reports"
     | "unread-stores"
+    | "unread-here"
     | "shared-elsewhere"
     | "shared-unconfirmed"
     | "pulled-unconfirmed"
@@ -179,6 +183,8 @@ export type ErasurePlan = {
 };
 
 const ITEM_MISSING = "There is no such item here.";
+const ITEM_UNREAD =
+  "The facts this is kept with can't be read here, so it can't be erased. Fix that, then try again.";
 const SHARED_MAX_BYTES = 512 * 1024 * 1024;
 
 /** One harness's part of a plan. */
@@ -197,6 +203,8 @@ type Inventory = {
   readonly scopes: ErasureScope[];
   readonly harnesses: string[];
   readonly steps: Step[];
+  /** This harness's own stores that may hold a copy and could not be looked in whole. */
+  readonly unseen: readonly ErasureTargetStore[];
   /** What the digest covers. */
   readonly facts: unknown[];
 };
@@ -233,19 +241,6 @@ function factsIn(part: Part, at: SpecStore, read: HarnessRead): Set<string> {
   const entry = { at, root, ids: new Set<string>() };
   part.facts.set(place, entry);
   return entry.ids;
-}
-
-/** The fact a personal row's handle stands for, among this store's facts; none when no key. */
-async function byHandle(
-  read: HarnessRead,
-  facts: Awaited<ReturnType<typeof loadSpecFacts>>,
-  handle: string,
-): Promise<string | undefined> {
-  if (!/^mem_[0-9a-f]{16}$/.test(handle)) return undefined;
-  for (const id of facts.chainOf.keys()) {
-    if ((await read.personalHandle(id, "mem_")) === handle) return id;
-  }
-  return undefined;
 }
 
 /**
@@ -372,7 +367,17 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
   const refusals: ErasureRefusal[] = [];
   const stores = specStores(read);
   const loaded = new Map<SpecStore, Awaited<ReturnType<typeof loadSpecFacts>>>();
-  for (const at of stores) loaded.set(at, await loadSpecFacts(at));
+  const unseen = new Map<ErasureTargetStore, number>();
+  const couldNotLook = (store: ErasureTargetStore, places: number): void => {
+    if (places > 0) unseen.set(store, (unseen.get(store) ?? 0) + places);
+  };
+  for (const at of stores) {
+    try {
+      loaded.set(at, await loadSpecFacts(at));
+    } catch {
+      couldNotLook("facts", 1);
+    }
+  }
 
   // 1. The facts asked for, each with its whole chain.
   const entries = new Map<string, MemoryEntry>();
@@ -403,10 +408,12 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
         ? undefined
         : facts.chainOf.has(parts.localId)
           ? parts.localId
-          : await byHandle(read, facts, parts.localId);
+          : await factByHandle(read, facts, parts.localId);
     const chain = localId === undefined ? undefined : facts?.chainOf.get(localId);
     if (parts !== undefined && parts.store !== "facts") {
       refusals.push({ item, reason: NOT_PERSONAL });
+    } else if (at !== undefined && facts === undefined) {
+      refusals.push({ item, reason: ITEM_UNREAD });
     } else if (at === undefined || facts === undefined || chain === undefined) {
       refusals.push({ item, reason: ITEM_MISSING });
     } else if (!facts.personal.has(localId ?? "")) {
@@ -475,7 +482,7 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
       noteEntries(at, captured);
     }
     for (const base of [...bases].sort()) {
-      for (const left of await leftBehind(read, base, sessions)) {
+      for (const left of leftBehind(read, base, sessions, couldNotLook)) {
         line(left.store, left.copies);
         covered.push([left.store, base, left.covers]);
         scopes.push(left.scope);
@@ -509,6 +516,9 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
       pulledUnconfirmed.add(harness.name ?? basename(resolve(harness.dir)));
   }
   legacyShared(home, read, hashes);
+  // After everything that reads a store here, so each thing it passed over is known.
+  ownUnread(read, sessions.length > 0, couldNotLook);
+  covered.push(["unread", [...unseen].sort(([a], [b]) => (a < b ? -1 : 1))]);
   // A shared line is removed only for a harness this erasure reaches, whose owner's check
   // applies: the one asked about, and each that pulled a copy. A line names its harness by
   // folder name, so a name counts only when exactly one registered harness has it: a line
@@ -605,6 +615,7 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
     sources,
     shared,
     unread,
+    unseen: unseen.size > 0,
     elsewhere,
     unconfirmed,
     person: person !== undefined && sessions.length > 0,
@@ -618,6 +629,7 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
     scopes,
     harnesses: parts.filter((part) => part === home || hasIds(part)).map((part) => part.dir),
     steps,
+    unseen: [...unseen.keys()].sort(),
     facts: covered,
   };
 }
@@ -631,16 +643,89 @@ type LeftBehind = {
   readonly run: Step["run"];
 };
 
-/** The summaries, wiki versions, working state and trash these conversations left in one place. */
-async function leftBehind(
+/** Told of a store, and of how many places in it could not be looked in. */
+type CouldNotLook = (store: ErasureTargetStore, places: number) => void;
+
+/**
+ * How many entries of a folder are links, or anything else but a file or a folder: every
+ * reader here passes over one, so what it leads to was never looked at.
+ */
+function passedOver(read: HarnessRead, rel: string): number {
+  const at = read.directory(rel);
+  if (at === undefined) return 0;
+  try {
+    return readdirSync(at, { withFileTypes: true }).filter(
+      (entry) => !entry.isFile() && !entry.isDirectory(),
+    ).length;
+  } catch {
+    // A folder that can't be listed is one place nobody looked in.
+    return 1;
+  }
+}
+
+/**
+ * How many places of a harness's facts are there and no reader here follows: the live files,
+ * each spec's archive and its segments, for the harness and for each customer.
+ */
+function factsUnread(read: HarnessRead): number {
+  let places = passedOver(read, read.tenantsRoot);
+  for (const { base } of storeRoots(read)) {
+    const archive = relOf(base, "memories", "archive");
+    places += passedOver(read, relOf(base, "memories")) + passedOver(read, archive);
+    for (const spec of read.names(archive, "dirs", "facts")) {
+      places += passedOver(read, relOf(archive, spec));
+    }
+  }
+  for (const { code, store, count } of read.notes()) {
+    if (code !== "outside-harness" && code !== "unreadable") continue;
+    if (store === "facts" || store === "shared" || store === "customers") places += count;
+  }
+  return places;
+}
+
+/**
+ * The stores of this harness that are kept where no reader here follows: outside its folder,
+ * or behind a link in the folder that holds them. Every erasure looks in the facts; the rest
+ * are looked in only for what conversations left.
+ */
+function ownUnread(read: HarnessRead, ofConversations: boolean, couldNotLook: CouldNotLook): void {
+  couldNotLook("facts", factsUnread(read));
+  if (!ofConversations) return;
+  for (const { base } of storeRoots(read)) {
+    couldNotLook("wiki-versions", passedOver(read, relOf(base, "wiki")));
+    couldNotLook("working-memory", passedOver(read, relOf(base, "state")));
+  }
+  for (const { code, store, count } of read.notes()) {
+    if (code !== "outside-harness" && code !== "unreadable") continue;
+    if (store === "wiki") couldNotLook("wiki-versions", count);
+    else if (store === "plans") couldNotLook("working-memory", count);
+  }
+}
+
+/**
+ * The summaries, wiki versions, working state and trash these conversations left in one
+ * place. What is there and could not be looked in is told apart from what is not there.
+ */
+function leftBehind(
   read: HarnessRead,
   base: string,
   sessions: readonly string[],
-): Promise<LeftBehind[]> {
+  couldNotLook: CouldNotLook,
+): LeftBehind[] {
   const root = read.directory(base, "harness");
   if (root === undefined) return [];
   const out: LeftBehind[] = [];
-  const summaries = summariesOf(root, sessions);
+  /** What a store holds, or `none` when it could not be looked in: never an error out of here. */
+  const held = <T>(store: ErasureTargetStore, look: () => T, none: T): T => {
+    try {
+      return look();
+    } catch {
+      couldNotLook(store, 1);
+      return none;
+    }
+  };
+  const { ids: summaries, unread: unreadSummaries } = summariesHeld(root, sessions);
+  couldNotLook("session-summaries", unreadSummaries);
   if (summaries.length > 0) {
     out.push({
       store: "session-summaries",
@@ -652,7 +737,16 @@ async function leftBehind(
   }
   for (const place of storePlaces(read, "wiki").filter((p) => p.root.base === base)) {
     const at = { rootDir: place.rootDir, specName: place.name };
-    const versions = versionsWrittenIn(at, sessions);
+    const versions = held("wiki-versions", () => versionsWrittenIn(at, sessions), []);
+    for (const rel of [
+      relOf(place.rel, "articles"),
+      relOf(place.rel, "versions"),
+      ...read
+        .names(relOf(place.rel, "versions"), "dirs", "wiki")
+        .map((slug) => relOf(place.rel, "versions", slug)),
+    ]) {
+      couldNotLook("wiki-versions", passedOver(read, rel));
+    }
     if (versions.length === 0) continue;
     out.push({
       store: "wiki-versions",
@@ -664,7 +758,11 @@ async function leftBehind(
   }
   for (const place of storePlaces(read, "state").filter((p) => p.root.base === base)) {
     const at = { rootDir: place.rootDir, specName: place.name };
-    const left = stateFromSessions(at, sessions);
+    const left = held("working-memory", () => stateFromSessions(at, sessions), NO_STATE);
+    couldNotLook(
+      "working-memory",
+      held("working-memory", () => stateUnread(at, sessions), 0),
+    );
     if (sumOf(left) === 0) continue;
     out.push({
       store: "working-memory",
@@ -674,7 +772,8 @@ async function leftBehind(
       run: async (grant) => sumOf(await purgeSessions(at, sessions, grant)),
     });
   }
-  const stamps = await trashHolding(root, sessions);
+  const { stamps, unread } = trashHolding(root, sessions);
+  couldNotLook("trash", unread);
   if (stamps.length > 0) {
     out.push({
       store: "trash",
@@ -693,6 +792,7 @@ async function leftBehind(
 
 const hasIds = (part: Part): boolean => [...part.facts.values()].some(({ ids }) => ids.size > 0);
 
+const NO_STATE: ContinuityErasure = { sessions: 0, requirements: 0, proofs: 0 };
 const sumOf = (left: ContinuityErasure): number => left.sessions + left.requirements + left.proofs;
 
 /** How many lines of a store are about these facts, live and archived. */
@@ -797,11 +897,9 @@ async function pulledInto(
     }
   }
   legacyShared(part, read, hashes);
-  // A fact store kept outside that harness's folder, or one that is there and cannot be read.
-  unread += read
-    .notes()
-    .filter((note) => ["facts", "shared", "customers"].includes(note.store))
-    .reduce((sum, note) => sum + note.count, 0);
+  // A fact store kept outside that harness's folder or behind a link, or one that is there and
+  // cannot be read.
+  unread += factsUnread(read);
   return { part: hasIds(part) ? part : undefined, unread, unconfirmed };
 }
 
@@ -837,6 +935,8 @@ function residueOf(at: {
   readonly sources: ReadonlySet<string>;
   readonly shared: number;
   readonly unread: number;
+  /** Whether a store of this harness could not be looked in whole. */
+  readonly unseen: boolean;
   readonly elsewhere: boolean;
   readonly unconfirmed: number;
   /** A person's erasure, whose conversations it removes itself: computed from them. */
@@ -882,6 +982,7 @@ function residueOf(at: {
     }),
   );
   if (quoted) out.push({ code: "dream-reports" });
+  if (at.unseen) out.push({ code: "unread-here" });
   if (at.unread > 0) out.push({ code: "unread-stores" });
   if (at.elsewhere) out.push({ code: "shared-elsewhere" });
   if (at.unconfirmed > 0) out.push({ code: "shared-unconfirmed" });
@@ -999,10 +1100,15 @@ export type ErasedHarness = {
 };
 
 export type ExecuteErasureOptions = {
-  /** Rebuild a harness's index: the projector's pass, when it runs now. */
-  readonly refreshIndex?: (harness: ErasedHarness) => Promise<void>;
+  /**
+   * Rebuild a harness's index: the projector's pass, when it runs now. What it answers for the
+   * harness asked about is the receipt's word on search; without one, the index itself is asked.
+   */
+  readonly refreshIndex?: (harness: ErasedHarness) => Promise<ReceiptEffect | undefined>;
   /** Who did it: a principal, else the local user, stored as a keyed digest. */
   readonly actor?: { readonly principal?: string; readonly local?: string };
+  /** The command (`cmd_…`) this carries out, which the record names. */
+  readonly cmd?: string;
 };
 
 /** The content-free record of one erasure. */
@@ -1011,6 +1117,7 @@ export type ErasureReceipt = {
   readonly id: string;
   readonly at: string;
   readonly by?: string;
+  readonly cmd?: string;
   readonly counts: Readonly<Record<string, number>>;
   readonly residue: readonly ErasureResidue[];
   readonly effects: readonly ReceiptEffect[];
@@ -1026,11 +1133,13 @@ export type ErasureAnswer =
 
 const CHANGED = "This changed since the dry run. Review it again.";
 const NOT_ERASED = "could not be deleted; run it again";
+const NOT_LOOKED_IN = "part of it could not be looked in, so a copy may still be there";
 
 /**
  * Run an erasure. It plans once more and refuses when anything moved since the dry run; then
  * each store's purge runs under the grant, and one that fails leaves the others done and says
- * so. A grant runs once.
+ * so. A store that could not be looked in whole counts as failed: what may be left in it is not
+ * erased. A grant runs once.
  */
 export async function executeErasure(
   grant: ErasureGrant,
@@ -1049,15 +1158,19 @@ export async function executeErasure(
   if (digestOf(inv) !== grant.digest) return { ok: false, code: "changed", reason: CHANGED };
 
   const counts: Record<string, number> = {};
-  const status = new Map<string, ReceiptEffect["status"]>();
+  /** Each store's outcome: what is wrong, or `undefined` when it was erased. */
+  const outcome = new Map<string, string | undefined>();
   for (const step of inv.steps) {
     try {
       counts[step.store] = (counts[step.store] ?? 0) + (await step.run(grant));
-      if (status.get(step.store) !== "failed") status.set(step.store, "done");
+      if (!outcome.has(step.store)) outcome.set(step.store, undefined);
     } catch {
-      status.set(step.store, "failed");
+      outcome.set(step.store, NOT_ERASED);
     }
   }
+  // Whatever its purge answered: running it again would not look in it either.
+  for (const store of inv.unseen) outcome.set(store, NOT_LOOKED_IN);
+  const failed = [...outcome].flatMap(([store, wrong]) => (wrong !== undefined ? [store] : []));
 
   // The indexes after the stores, so nothing builds one from what is going.
   const named = [
@@ -1068,6 +1181,7 @@ export async function executeErasure(
     const hrn = named.find((harness) => harness.dir === dir)?.hrn;
     return hrn !== undefined && HARNESS_ID_RE.test(hrn) ? [{ dir, hrn }] : [];
   });
+  let indexed: ReceiptEffect | undefined;
   if (request.hangarRoot !== undefined) {
     let removed = 0;
     for (const { dir, hrn } of reached) {
@@ -1076,7 +1190,8 @@ export async function executeErasure(
       writeNudgeMarker(request.hangarRoot, KNOWLEDGE_PROJECTION, hrn);
       if (opts.refreshIndex !== undefined) {
         try {
-          await opts.refreshIndex({ dir, hrn, hadIndex });
+          const effect = await opts.refreshIndex({ dir, hrn, hadIndex });
+          if (hrn === request.hrn) indexed = effect;
         } catch {
           // The effect below says what the index reflects.
         }
@@ -1085,19 +1200,20 @@ export async function executeErasure(
     if (removed > 0) counts["search-index"] = removed;
   }
 
-  const effects: ReceiptEffect[] = [...status.entries()].map(([kind, state]) => ({
-    kind,
-    status: state,
-    ...(state === "failed" ? { note: NOT_ERASED } : {}),
-  }));
+  const effects: ReceiptEffect[] = [...outcome].map(([kind, wrong]) =>
+    wrong === undefined ? { kind, status: "done" } : { kind, status: "failed", note: wrong },
+  );
   effects.push(
-    request.hangarRoot !== undefined && request.hrn !== undefined && HARNESS_ID_RE.test(request.hrn)
-      ? knowledgeIndexEffect({
-          hangarRoot: request.hangarRoot,
-          hrn: request.hrn,
-          harnessDir: request.harnessDir,
-        })
-      : { kind: "index", status: "skipped", note: "this harness has no search index" },
+    indexed ??
+      (request.hangarRoot !== undefined &&
+      request.hrn !== undefined &&
+      HARNESS_ID_RE.test(request.hrn)
+        ? knowledgeIndexEffect({
+            hangarRoot: request.hangarRoot,
+            hrn: request.hrn,
+            harnessDir: request.harnessDir,
+          })
+        : { kind: "index", status: "skipped", note: "this harness has no search index" }),
   );
   const by = await storedActor(request.harnessDir, opts.actor);
   const receipt: ErasureReceipt = {
@@ -1105,6 +1221,7 @@ export async function executeErasure(
     id: `erasure_${randomBytes(16).toString("hex")}`,
     at: (request.now?.() ?? new Date()).toISOString(),
     ...(by !== undefined ? { by } : {}),
+    ...(opts.cmd !== undefined ? { cmd: opts.cmd } : {}),
     counts,
     residue: inv.residue,
     effects,
@@ -1123,7 +1240,7 @@ export async function executeErasure(
   return {
     ok: true,
     receipt,
-    failed: [...status.entries()].filter(([, state]) => state === "failed").map(([kind]) => kind),
+    failed,
   };
 }
 
@@ -1152,7 +1269,7 @@ export async function factItemId(
     // A fact by its own id, or a row of personal data by its handle.
     const own = facts.chainOf.has(factId)
       ? factId
-      : (await byHandle(read, facts, factId)) !== undefined
+      : (await factByHandle(read, facts, factId)) !== undefined
         ? factId
         : undefined;
     if (own === undefined) continue;

@@ -105,9 +105,10 @@ describe("the Bun floor is stated once and held everywhere", () => {
       }
     }
     expect(bad).toEqual([]);
-    expect(pins).toBe(14);
-    // ci (7 jobs), release (3), smoke-runtime (1), host-smoke (1) pin it exactly.
-    expect(exact).toBe(12);
+    expect(pins).toBe(16);
+    // ci.yml (8 jobs), release (3), smoke-runtime (1), host-smoke (1) and shifted-clock (1)
+    // pin it exactly.
+    expect(exact).toBe(14);
   });
 
   test("every install doc that names a minimum Bun names the floor", () => {

@@ -50,19 +50,23 @@ tool_config:
 only when observed evidence quotes a person's own message exactly. The evidence names the
 message as `ref: session:<session id>#<line>` (the line as `EventQuery` numbers it) and
 carries the person's words in `quote`, at least 12 characters, copied character for character.
-The message must be one a person sent, at the top level of a run a person started through
-Home or Slack (a linked member), and that run must be outside the proposer's family: its top
+The message must be the one a person sent through a door: a run's input as Home sent it, or a
+linked member's Slack message. It must sit at the top level of a run a person started through
+Home or Slack, and that run must be outside the proposer's family: its top
 run, the runs it continues, starts again or shares a root or a session with, the runs that
 belong to it, and every sub-agent session any of them started. A run started again counts only
 when the run it repeats passes the same test. The message is read from the session directory
-the runtime writes the proposing run's logs to and keeps that run's tools from writing; when
-the runtime has not said which directory that is, nothing counts. A run's own conversation, a
-sub-agent's, a tool result, a harness turn, a loop's own seed, a service- or system-started run
-and a work item's own run (its first message is composed by the runtime) never count, and
-neither does a label, a run reference or an adopted item on its own: those are evidence for
-people to read. Anything else waits for a person.
+the runtime writes the proposing run's logs to and keeps that run's file tools from writing (a
+shell is not stopped); when the runtime has not said which directory that is, nothing counts. A
+run's own conversation, a sub-agent's, a tool result, a harness turn, a loop's own seed, a
+runtime notice, a judge's feedback, another loop's seed, a service- or system-started run and a
+work item's own run (its first message is composed by the runtime) never count, and neither
+does a label, a run reference or an adopted item on its own: those are evidence for people to
+read. Anything else waits for a person.
 
-This proves a person said those words, not that they justify the proposal.
+Only the message a person sent through a door counts, never a runtime notice, a judge's
+feedback or another loop's seed. It shows the words came from that person, not that they
+justify the proposal.
 
 Without `ranking.weights`, items rank by priority, then age. Every leaf under `tool_config` is
 out of the optimizer's reach.

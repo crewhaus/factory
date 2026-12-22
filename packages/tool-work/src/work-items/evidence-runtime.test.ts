@@ -1,7 +1,8 @@
 /**
- * The evidence check against logs and run rows the runtime itself writes: two top-level
- * loops of one job a person started through Home, the second seeded with the first loop's
- * output. Only a person's message counts, so the second loop's seed never does.
+ * The evidence check against logs and run rows the runtime itself writes: top-level loops
+ * of one job a person started through Home. Only the message the person sent through that
+ * door counts, so a later loop's seed never does: one seeded with the first loop's output,
+ * or a retry seeded with the job's input and a judge's feedback on the job's own context.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
@@ -11,7 +12,9 @@ import { join } from "node:path";
 import { type WorkAssessment, mintRunId } from "@crewhaus/control-contract";
 import { append, readPage, runsLedger } from "@crewhaus/control-records";
 import { createRunContext } from "@crewhaus/run-context";
-import { runChatLoop } from "@crewhaus/runtime-core";
+import { admitJudgeFeedback, runChatLoop } from "@crewhaus/runtime-core";
+// runtime-core's package entry exports no test seam; this resolves to the module the run loads.
+import { _resetInputOriginForTest } from "../../../runtime-core/src/input-origin";
 import { verifiedObservedEvidence } from "./evidence";
 import { HOME, quoted, recordRow, sessionId } from "./test-helpers";
 
@@ -39,7 +42,12 @@ function answering(text: string) {
   };
 }
 
-const ENV = ["CREWHAUS_RUN_LEDGER", "CREWHAUS_RUN_ID", "CREWHAUS_EXECUTION_ID"] as const;
+const ENV = [
+  "CREWHAUS_RUN_LEDGER",
+  "CREWHAUS_RUN_ID",
+  "CREWHAUS_EXECUTION_ID",
+  "CREWHAUS_INPUT_ORIGIN",
+] as const;
 const saved = new Map<string, string | undefined>();
 const dirs: string[] = [];
 beforeEach(() => {
@@ -49,6 +57,7 @@ beforeEach(() => {
   }
 });
 afterEach(() => {
+  _resetInputOriginForTest();
   for (const key of ENV) {
     const value = saved.get(key);
     if (value === undefined) Reflect.deleteProperty(process.env, key);
@@ -140,4 +149,90 @@ test("a loop's own seed in a job a person started never counts as a person's wor
   }
   // The second loop's seed was found and cited: the check above ran.
   expect(cited.length).toBe(1);
+}, 20_000);
+
+// Two runtime loops write real logs and rows: slower than the 5 s default on a loaded runner.
+test("a retry on the job's own context, seeded with its input and a judge's feedback, never counts as a person's words", async () => {
+  // The process-wide first-loop latch: the job's own loop below must be the one that takes it.
+  _resetInputOriginForTest();
+  const dir = mkdtempSync(join(tmpdir(), "tool-work-evidence-retry-"));
+  dirs.push(dir);
+  const sessions = join(dir, ".crewhaus", "sessions");
+  // The job a person queued through Home, as the control service records it.
+  const root = mintRunId();
+  const execution = `run_${randomBytes(8).toString("hex")}`;
+  for (const state of ["queued", "preparing"]) {
+    const written = append(runsLedger(dir), {
+      id: root,
+      state,
+      at: new Date().toISOString(),
+      trigger: HOME,
+      execution,
+    });
+    if (!written.ok) throw new Error("the job's row could not be written");
+  }
+  // As the control service launches a job's process.
+  process.env["CREWHAUS_RUN_ID"] = root;
+  process.env["CREWHAUS_EXECUTION_ID"] = execution;
+  process.env["CREWHAUS_INPUT_ORIGIN"] = "api";
+  const base = {
+    model: "test-model",
+    instructions: "Do the work.",
+    singleTurn: true,
+    permissionMode: "bypass",
+    installSigintHandler: false,
+    spinner: false,
+    stdout: () => {},
+    settingsDir: null,
+    sessionRootDir: sessions,
+    runLedgerDir: dir,
+  } as const;
+  const INPUT = "Please summarise yesterday's support tickets for the team.";
+  const FEEDBACK = "The summary should add a dark-mode toggle to the settings page.";
+  // One context for the job's loops, as an emitted workflow shares it.
+  const ctx = createRunContext();
+  await runChatLoop({
+    ...base,
+    runContext: ctx,
+    seedMessages: [{ role: "user", content: INPUT }],
+    _adapter: answering("Here is the summary."),
+  } as never);
+  const admitted = await admitJudgeFeedback(ctx, FEEDBACK, "rationale");
+  expect(admitted.kind).toBe("admitted");
+  const text = admitted.kind === "admitted" ? admitted.text : "";
+  const RETRY = `${INPUT}\n\n[judge feedback — the previous attempt failed the "gate" gate (score 0.20 < threshold 0.7)]:\n${text}`;
+  // The retry: the same context, no seedSource, so only the runtime decides its label.
+  await runChatLoop({
+    ...base,
+    runContext: ctx,
+    seedMessages: [{ role: "user", content: RETRY }],
+    _adapter: answering("Here is a better summary."),
+  } as never);
+  const lines = readFileSync(join(sessions, `${ctx.sessionId}.jsonl`), "utf8").split("\n");
+  const said = lines.map((l, i) => ({ i, l })).filter(({ l }) => l.includes('"user_message"'));
+  const first = said.find(({ l }) => JSON.parse(l).payload.content === INPUT);
+  const retry = said.find(({ l }) => JSON.parse(l).payload.content === RETRY);
+  // The job's own loop took the input check: its seed is the door's.
+  expect(first).toBeDefined();
+  expect(JSON.parse(first?.l ?? "{}").payload.source).toBe("api");
+  // The proposer: an unrelated run a person started through Home.
+  const proposer = mintRunId();
+  recordRow(dir, proposer, { trigger: HOME, session: sessionId() });
+  const counts = (at: number, quote: string) =>
+    verifiedObservedEvidence(
+      {
+        problem: "Settings are hard to read at night.",
+        evidence: [quoted(`session:${ctx.sessionId}#${at + 1}`, quote)],
+        counterEvidence: [],
+      } as unknown as WorkAssessment,
+      { harnessDir: dir, proposer: { run: proposer, sessionRoot: sessions } },
+    );
+  // The person's own words still count.
+  expect(counts(first?.i ?? -1, "summarise yesterday's support tickets")).toBe(true);
+  // The retry's line is there, with no door source.
+  expect(retry?.i ?? -1).toBeGreaterThan(-1);
+  expect("source" in JSON.parse(retry?.l ?? "{}").payload).toBe(false);
+  const at = retry?.i ?? -1;
+  expect(counts(at, "add a dark-mode toggle to the settings page")).toBe(false);
+  expect(counts(at, "[judge feedback — the previous attempt failed")).toBe(false);
 }, 20_000);

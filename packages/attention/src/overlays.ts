@@ -10,7 +10,11 @@
  * and never close it. Such an item starts a new round with each ask that reuses its id, and
  * its lines carry that round (`round`, the item's `since`): what was done in one round,
  * who had it and who hid it from themselves among them, ends with that round, however and
- * wherever the round was decided. A request's deferral is on its own record, so no line hides one. A dismissal or an acknowledgement closes a problem for the evidence
+ * wherever the round was decided. A request's deferral is on its own record, so no line hides
+ * one.
+ *
+ * Anything else has no record but this one: a problem, and an item a producer added whose
+ * choice a person took. A line that sets it aside or settles it closes it for the evidence
  * it was made on; newer evidence opens it again. Pure.
  */
 import {
@@ -216,9 +220,12 @@ export function foldActionLine(
   return state;
 }
 
-/** Whether an item waits on a record of its own, which alone settles it. */
-export function decidesItself(item: Pick<AttentionItem, "band">): boolean {
-  return item.band === "decide";
+/**
+ * Whether an item waits on a record of its own, which alone settles it. A producer's item has
+ * none: what a person chose about it is this ledger's line, for the evidence it was chosen on.
+ */
+export function decidesItself(item: Pick<AttentionItem, "band" | "source">): boolean {
+  return item.band === "decide" && item.source.kind !== "producer";
 }
 
 /** An item's id, from its ref. */
@@ -234,7 +241,7 @@ export function idOfItem(item: Pick<AttentionItem, "ref">): string {
  * nothing about this one.
  */
 export function currentFor(
-  item: Pick<AttentionItem, "band" | "since">,
+  item: Pick<AttentionItem, "band" | "since" | "source">,
   overlay: ItemOverlay | undefined,
 ): overlay is ItemOverlay {
   if (overlay === undefined) return false;

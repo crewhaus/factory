@@ -37,19 +37,27 @@ describe("a session read that overlaps a save (0.7.1)", () => {
     let reads = 0;
     let done = false;
     // Two tasks, as a gateway runs them: one saves each turn, one reads for
-    // the next message. The reads are bounded by the saves, not by a clock.
-    const saver = (async () => {
-      for (let n = 0; n < 1500; n++) await store.update(session.id, { lastTurnIndex: n });
-      done = true;
-    })();
-    while (!done) {
+    // the next message. The reads are bounded by the saves, not by a clock,
+    // and over at the first that fails: with the store gone every read fails
+    // at once, and a reader that went on would leave nothing else a turn.
+    const save = async () => {
       try {
-        if ((await store.get(session.id))?.id === session.id) reads += 1;
-      } catch (err) {
-        failures.push((err as Error).message);
+        for (let n = 0; n < 1500; n++) await store.update(session.id, { lastTurnIndex: n });
+      } finally {
+        done = true;
       }
-    }
-    await saver;
+    };
+    const read = async () => {
+      while (!done && failures.length === 0) {
+        try {
+          if ((await store.get(session.id))?.id === session.id) reads += 1;
+          else failures.push("session missing");
+        } catch (err) {
+          failures.push((err as Error).message);
+        }
+      }
+    };
+    await Promise.all([save(), read()]);
     expect(failures).toEqual([]);
     // Hit count: the reads interleaved with the saves.
     expect(reads).toBeGreaterThan(100);
@@ -78,9 +86,10 @@ describe("a session read that overlaps a save (0.7.1)", () => {
     });
     const failures: string[] = [];
     let reads = 0;
-    while (!done) {
+    while (!done && failures.length === 0) {
       try {
         if ((await store.get(session.id))?.id === session.id) reads += 1;
+        else failures.push("session missing");
       } catch (err) {
         failures.push((err as Error).message);
       }
