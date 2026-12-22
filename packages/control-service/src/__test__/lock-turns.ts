@@ -35,8 +35,13 @@ async function caller(): Promise<void> {
   for (let i = 0; i < Number(turns); i++) {
     try {
       // Turns are not handed out in order, so a caller may wait long. A refusal of the
-      // system is not a wait: it ends the caller's turn after two seconds at most.
-      await withControlLock(lockPath as string, turn, { waitMs: 90_000, pollMs: 2 });
+      // system is not a wait: it ends the caller's turn after two seconds at most. Each turn
+      // is over in a moment, so a lock old enough to be stolen is one a release left behind.
+      await withControlLock(lockPath as string, turn, {
+        waitMs: 90_000,
+        pollMs: 2,
+        onWarn: (message) => failures.push(message),
+      });
     } catch (err) {
       failures.push(String(err));
     }

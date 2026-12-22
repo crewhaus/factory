@@ -2,7 +2,8 @@
  * The lock behind every receipted write, against the real file system, with real
  * contention: eight callers in two processes take and release one lock 300 times each.
  * Here because this package's tests run on Windows, where creating the lock can be refused
- * while the last holder's file is still being deleted.
+ * while the last holder's file is still being deleted, and so can deleting it. A lock that a
+ * release left behind is a failure too, not a wait until it is old enough to be stolen.
  */
 import { afterAll, expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";

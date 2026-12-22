@@ -12,6 +12,7 @@ export {
   type FileLockPolicy,
   DEFAULT_FILE_LOCK_POLICY,
   acquireFileLock,
+  isDeletePending,
   waitOutDelete,
   withFileLock,
 } from "./file-lock";

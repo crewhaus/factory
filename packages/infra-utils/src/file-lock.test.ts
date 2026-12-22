@@ -309,15 +309,15 @@ describe("a lock file that is still being deleted", () => {
     Object.assign(new Error(`${code}: operation not permitted`), { code });
 
   /** `name` answers `codes` in turn ("" is the real call), then the real call answers. */
-  function answer(name: "writeFile" | "lstat" | "unlink", codes: readonly string[]) {
+  function answer(name: "writeFile" | "lstat" | "unlink" | "open", codes: readonly string[]) {
     const left = [...codes];
     const seen = { calls: 0 };
-    const call = real[name] as (path: string, text: string) => Promise<unknown>;
-    const replaced = async (path: string, text: string): Promise<unknown> => {
+    const call = real[name] as (path: string, arg: unknown) => Promise<unknown>;
+    const replaced = async (path: string, arg: unknown): Promise<unknown> => {
       seen.calls += 1;
       const code = left.shift() ?? "";
       if (code !== "") throw refusal(code);
-      return call(path, text);
+      return call(path, arg);
     };
     Object.assign(lockCalls, { [name]: replaced });
     return seen;
@@ -449,6 +449,98 @@ describe("a lock file that is still being deleted", () => {
     rmSync(lockPath);
     await handle.release();
     expect({ unlinks: unlinks.calls, sleeps }).toEqual({ unlinks: 2, sleeps: 0 });
+  });
+
+  // Before a further try the file is looked at: a release reads it, a steal lstats it.
+  for (const code of PENDING) {
+    for (const looks of [[code], ["", code], [code, code, code]]) {
+      const which = looks.map((c) => (c === "" ? "answered" : "refused")).join(", then ");
+      test(`a look ${which} with ${code} does not end a release or a steal`, async () => {
+        const lockPath = join(tmp, ".lock");
+        const refusedUnlinks = looks.includes("") ? [code, code] : [code];
+        const handle = await acquireFileLock(lockPath);
+        answer("unlink", refusedUnlinks);
+        const reads = answer("open", looks);
+        await handle.release();
+        expect(existsSync(lockPath)).toBe(false);
+        expect(reads.calls).toBe(looks.length + 1);
+
+        writeFileSync(lockPath, `${JSON.stringify({ pid: 999 })}\n`);
+        const past = (started - 60_000) / 1000;
+        await utimes(lockPath, past, past);
+        const unlinks = answer("unlink", refusedUnlinks);
+        // The first lstat is the one that finds the lock stale.
+        answer("lstat", ["", ...looks]);
+        const creates = answer("writeFile", []);
+        const next = await acquireFileLock(lockPath, { onWarn: () => undefined });
+        expect(next.stolen).toBe(true);
+        expect({ creates: creates.calls, unlinks: unlinks.calls }).toEqual({
+          creates: 2,
+          unlinks: refusedUnlinks.length + 1,
+        });
+        await next.release();
+      });
+    }
+  }
+
+  test("a release whose looks stay refused ends after two seconds and never throws", async () => {
+    const lockPath = join(tmp, ".lock");
+    const handle = await acquireFileLock(lockPath);
+    const unlinks = answer("unlink", ["EPERM"]);
+    answer("open", times(ALWAYS, "EPERM"));
+    await handle.release();
+    expect({ unlinks: unlinks.calls, waited: now - started }).toEqual({
+      unlinks: 1,
+      waited: DELETE_PENDING_MAX_MS,
+    });
+  });
+
+  test("a lock that takes the file's place inside the refused unlink is left alone", async () => {
+    const lockPath = join(tmp, ".lock");
+    let unlinks = 0;
+    const replaceInsideUnlink = (): void => {
+      unlinks = 0;
+      lockCalls.unlink = async (path) => {
+        unlinks += 1;
+        if (unlinks > 1) return real.unlink(path);
+        rmSync(path);
+        writeFileSync(path, `${JSON.stringify({ pid: 777, acquiredAt: "later" })}\n`);
+        throw refusal("EPERM");
+      };
+    };
+    const handle = await acquireFileLock(lockPath);
+    replaceInsideUnlink();
+    await handle.release();
+    expect({ unlinks, held: readFileSync(lockPath, "utf8").includes("777") }).toEqual({
+      unlinks: 1,
+      held: true,
+    });
+
+    // Neither the pid nor the time alone says whose it is: this process may take the lock
+    // again, and another process may take it in the same millisecond.
+    for (const other of [{ acquiredAt: "later" }, { pid: 777 }]) {
+      rmSync(lockPath);
+      const mine = await acquireFileLock(lockPath);
+      lockCalls.unlink = async (path) => {
+        unlinks += 1;
+        if (unlinks > 1) return real.unlink(path);
+        const held = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+        writeFileSync(path, `${JSON.stringify({ ...held, ...other })}\n`);
+        throw refusal("EPERM");
+      };
+      unlinks = 0;
+      await mine.release();
+      expect({ unlinks, there: existsSync(lockPath) }).toEqual({ unlinks: 1, there: true });
+    }
+
+    const past = (started - 60_000) / 1000;
+    await utimes(lockPath, past, past);
+    replaceInsideUnlink();
+    const err = await rejection(
+      acquireFileLock(lockPath, { waitMs: 500, onWarn: () => undefined }),
+    );
+    expect(err?.message).toContain("held by pid 777");
+    expect(unlinks).toBe(1);
   });
 
   /** While the policy sleeps, another waiter's fresh lock takes the place of the file. */

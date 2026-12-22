@@ -118,7 +118,9 @@ claim over to the runfile once that exists; a lock whose holder is gone, whose
 pid was recycled, or that is simply older than any start can take is broken and
 retaken. Two managers starting the same harness in the same second now produce
 one daemon, not two. On Windows a `daemon.lock` that is still being deleted is
-waited for, up to two seconds, instead of refusing the start.
+waited for, up to two seconds, instead of refusing the start. A start also waits
+for the manager's own last one to finish removing its lock, which has the same
+limit.
 
 `stop()` only signals what it holds. A supervisor that never adopted the
 running daemon (the other head started it) answers

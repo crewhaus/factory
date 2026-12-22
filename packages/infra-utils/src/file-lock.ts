@@ -90,12 +90,20 @@ export const lockCalls = {
     writeFile(path, text, { flag: "wx", mode: 0o600 }),
   lstat: (path: string): Promise<Stats> => lstat(path),
   unlink: (path: string): Promise<void> => unlink(path),
+  open: (path: string, flags: number): Promise<FileHandle> => open(path, flags),
   sleep: (ms: number): Promise<void> => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)),
 };
 
-/** Whether `err` is Windows refusing a name whose file is still being deleted. */
-function isDeletePending(err: unknown): boolean {
-  if (lockCalls.platform !== "win32") return false;
+/**
+ * Whether `err` is Windows refusing a name whose file is still being deleted, or
+ * is held open for a moment. The file is then still there: such an answer never
+ * reads as "gone". Always false on another platform.
+ */
+export function isDeletePending(
+  err: unknown,
+  platform: NodeJS.Platform = lockCalls.platform,
+): boolean {
+  if (platform !== "win32") return false;
   const code = (err as NodeJS.ErrnoException | undefined)?.code;
   return code === "EPERM" || code === "EACCES" || code === "EBUSY";
 }
@@ -107,7 +115,8 @@ function isDeletePending(err: unknown): boolean {
  * happens before this function returns. Anywhere else, and for any other error,
  * `call` runs once. For the locks other packages make by hand. A `call` that
  * removes a file checks, from its second run on, that the file is still the one
- * it meant: another process may have put its own there meanwhile.
+ * it meant: another process may have put its own there meanwhile. A refusal of
+ * that check is thrown on (see {@link isDeletePending}), so it is waited out too.
  */
 export async function waitOutDelete<T>(
   call: () => T | Promise<T>,
@@ -127,40 +136,24 @@ export async function waitOutDelete<T>(
   }
 }
 
-/** The entry at `path`, or undefined when none can be seen. */
-async function look(path: string): Promise<Stats | undefined> {
-  try {
-    return await lockCalls.lstat(path);
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * Unlink the lock file. False only when Windows refused for as long as a refusal
- * is waited out; any other error is ignored, as "gone already". A further try
- * removes only the file the first one was refused for (`judged`, or what is seen
- * right after the refusal), so a lock another waiter took meanwhile stays. A file
- * that can no longer be seen is gone, or being deleted by someone else.
+ * is waited out; any other error is ignored, as "gone already". Before a further
+ * try `isMeant` looks at what is there now, and another waiter's lock is left
+ * alone. It throws when it cannot look: no file is done, and a refusal means the
+ * file is still there, so it is waited out like the unlink's own.
  */
-async function removeLock(lockPath: string, pollMs: number, judged?: Stats): Promise<boolean> {
-  let meant = judged;
+async function removeLock(
+  lockPath: string,
+  pollMs: number,
+  isMeant: () => Promise<boolean>,
+): Promise<boolean> {
   let refused = false;
   try {
     await waitOutDelete(async () => {
-      if (refused) {
-        const now = await look(lockPath);
-        if (now === undefined || now.ino !== meant?.ino || now.mtimeMs !== meant.mtimeMs) return;
-      }
-      try {
-        await lockCalls.unlink(lockPath);
-      } catch (err) {
-        if (!refused && isDeletePending(err)) {
-          refused = true;
-          meant ??= await look(lockPath);
-        }
-        throw err;
-      }
+      if (refused && !(await isMeant())) return;
+      refused = true;
+      await lockCalls.unlink(lockPath);
     }, pollMs);
     return true;
   } catch (err) {
@@ -180,21 +173,34 @@ const HOLDER_MAX_BYTES = 4096;
  * reads as an unknown holder.
  */
 async function readHolder(lockPath: string): Promise<LockFilePayload> {
-  let handle: FileHandle | undefined;
   try {
-    handle = await open(
-      lockPath,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-    );
+    return await readPayload(lockPath);
+  } catch {
+    // Unreadable: the pid is simply unknown.
+    return {};
+  }
+}
+
+/** {@link readHolder}, but a file that cannot be opened or read throws the system's error. */
+async function readPayload(lockPath: string): Promise<LockFilePayload> {
+  const handle = await lockCalls.open(
+    lockPath,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
+  let text: string;
+  try {
     if (!(await handle.stat()).isFile()) return {};
     const buf = Buffer.alloc(HOLDER_MAX_BYTES);
     const { bytesRead } = await handle.read(buf, 0, HOLDER_MAX_BYTES, 0);
-    const parsed = JSON.parse(buf.subarray(0, bytesRead).toString("utf8")) as unknown;
+    text = buf.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  try {
+    const parsed = JSON.parse(text) as unknown;
     if (typeof parsed === "object" && parsed !== null) return parsed as LockFilePayload;
   } catch {
-    // Unreadable, torn or oversized lock payload — the pid is simply unknown.
-  } finally {
-    await handle?.close().catch(() => undefined);
+    // Torn or oversized: it names nobody.
   }
   return {};
 }
@@ -234,17 +240,22 @@ export async function acquireFileLock(
 
   for (;;) {
     let refusal: unknown;
+    const payload: LockFilePayload = {
+      pid: process.pid,
+      acquiredAt: new Date().toISOString(),
+    };
     try {
-      const payload: LockFilePayload = {
-        pid: process.pid,
-        acquiredAt: new Date().toISOString(),
-      };
       await lockCalls.writeFile(lockPath, `${JSON.stringify(payload)}\n`);
       return {
         path: lockPath,
         stolen,
         async release(): Promise<void> {
-          await removeLock(lockPath, pollMs);
+          await removeLock(lockPath, pollMs, async () => {
+            // By what this holder wrote. A lock is stolen only once it is older
+            // than `staleMs`, so the one that follows it has a later time.
+            const now = await readPayload(lockPath);
+            return now.pid === payload.pid && now.acquiredAt === payload.acquiredAt;
+          });
         },
       };
     } catch (err) {
@@ -291,7 +302,12 @@ export async function acquireFileLock(
           `${label}: lock_stolen — ${lockPath} was held by pid ${holder.pid ?? "unknown"} ` +
             `for ${Math.round(ageMs / 1000)}s (> ${Math.round(staleMs / 1000)}s stale threshold); stealing.`,
         );
-        if (await removeLock(lockPath, pollMs, entry)) {
+        const judged = entry;
+        const removed = await removeLock(lockPath, pollMs, async () => {
+          const now = await lockCalls.lstat(lockPath);
+          return now.ino === judged.ino && now.mtimeMs === judged.mtimeMs;
+        });
+        if (removed) {
           stolen = true;
           continue; // re-race the create — another waiter may legitimately win.
         }

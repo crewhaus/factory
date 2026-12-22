@@ -86,6 +86,7 @@ import {
 } from "./run-rows";
 import {
   appendRunLedger,
+  claimStartLock,
   clearRunfile,
   dropStartLock,
   ensureRunDir,
@@ -95,7 +96,6 @@ import {
   readRetentionPolicy,
   readRunLedger,
   readRunfile,
-  readStartLock,
   readSupervisionRecord,
   recentRuns,
   runCursorPath,
@@ -103,8 +103,8 @@ import {
   runLogPath,
   runPumpLockPath,
   runfileExists,
+  sameStartLock,
   startLockIsStale,
-  takeStartLock,
   writeRunfile,
   writeSupervisionRecord,
 } from "./runfiles";
@@ -511,6 +511,10 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
   let operatorStop = false;
   let forcedStopInFlight = false;
   let starting = false;
+  /** The removal of the last start's claim. On Windows it can outlast the start. */
+  let slotDrop: Promise<void> | undefined;
+  /** That claim, when it could not be removed: this manager's own, held by no start. */
+  let leftover: StartLock | undefined;
   let closed = false;
   let lastRunFailed: Record<string, unknown> | undefined;
   // Default to a scrubber over the harness's own `.env` chain so even an
@@ -598,7 +602,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
   };
 
   const settleIfIdle = (): void => {
-    if (!starting && restartTimer === undefined && rowWork.size === 0) {
+    if (!starting && slotDrop === undefined && restartTimer === undefined && rowWork.size === 0) {
       for (const w of idleWaiters.splice(0)) w();
     }
   };
@@ -1074,19 +1078,36 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
    * atomic, so exactly one starter wins; an abandoned lock (its manager was
    * killed, or its pid was recycled, or it is simply older than any start
    * can take) is broken and retaken once. The claim this start holds, or undefined.
+   * One this manager's own last start is still removing is waited for first.
    */
   const claimStartSlot = async (): Promise<StartLock | undefined> => {
+    await slotDrop;
     const observedStart = options.ops.startTimeMs(ownerPid);
     const lock: StartLock = {
       pid: ownerPid,
       ...(observedStart !== undefined ? { pidStartTimeMs: observedStart } : {}),
       at: clock.now(),
     };
-    if (await takeStartLock(options.harnessDir, lock)) return lock;
-    const found = readStartLock(options.harnessDir);
-    if (!startLockIsStale(found, options.ops, clock.now())) return undefined;
-    await dropStartLock(options.harnessDir, found);
-    return (await takeStartLock(options.harnessDir, lock)) ? lock : undefined;
+    const claimed = await claimStartLock(
+      options.harnessDir,
+      lock,
+      (found) =>
+        sameStartLock(found, leftover) || startLockIsStale(found, options.ops, clock.now()),
+    );
+    return claimed ? lock : undefined;
+  };
+
+  /**
+   * Remove the claim of a start that is over. The first try is made at once. On Windows a
+   * refused one goes on after the start has answered: a daemon that crashes meanwhile must
+   * find its restart allowed.
+   */
+  const dropStartSlot = (held: StartLock): void => {
+    slotDrop = dropStartLock(options.harnessDir, held).then((gone) => {
+      leftover = gone ? undefined : held;
+      slotDrop = undefined;
+      settleIfIdle();
+    });
   };
 
   /**
@@ -1516,7 +1537,7 @@ export function createHarnessSupervisor(options: SupervisorOptions): HarnessSupe
     } finally {
       // The claim is released on EVERY path out — refusal, preflight block,
       // spawn failure, success (the runfile is the claim from here on).
-      if (heldLock !== undefined) await dropStartLock(options.harnessDir, heldLock);
+      if (heldLock !== undefined) dropStartSlot(heldLock);
       starting = false;
       settleIfIdle();
     }
