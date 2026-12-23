@@ -1,7 +1,7 @@
 /**
  * `@crewhaus/tool-project/repo-discovery`: the bounded, no-exec collector, its inclusion and
- * omission manifest, the project store, discovery for one harness, the issue read an
- * adoption takes, and the weekly report (module brief 336).
+ * omission manifest, the project store, discovery for one harness and the usage file it
+ * reads, the issue read an adoption takes, and the weekly report (module brief 336).
  *
  * Every excerpt it stores was classified at TrustOrigin `source` first. A package that
  * imports this entry hands that text on: it classifies again wherever the text reaches a
@@ -23,6 +23,7 @@ export {
   collectIssues,
   collectRepository,
   collectText,
+  holdsSecret,
 } from "./collect";
 export {
   type BindingOutcome,
@@ -38,14 +39,28 @@ export {
   syncBinding,
 } from "./discover";
 export { PROJECT_PARSERS } from "./parsers";
-export { type ReportOptions, isoWeekOf, renderReport, weekBounds } from "./report";
 export {
+  ABSENCE_LINES,
+  HARNESS_SUMMARY_HEADING,
+  type ReportBudget,
+  type ReportOptions,
+  buildReport,
+  isoWeekOf,
+  renderReport,
+  reportSectionText,
+  reportText,
+  weekBounds,
+} from "./report";
+export { COMPARED_INSTRUMENT_FIELDS, type QualityTrend, qualityTrends } from "./quality";
+export {
+  DISCOVER_DEADLINE_MS,
   DOCUMENT_CAPS,
   type DocumentCaps,
   INCLUSION_RULES,
   OMISSION_WORDS,
   REPOSITORY_CAPS,
   type RepositoryCaps,
+  USAGE_CAPS,
   inclusionOf,
 } from "./rules";
 export {
@@ -53,9 +68,13 @@ export {
   type Picks,
   type ProjectActor,
   type ProjectStore,
+  type ReportModel,
+  type ReportSummary,
   type SourceBody,
   type SourceEntry,
   type SourceLine,
   type SourcesRead,
   projectStore,
 } from "./store";
+export { bindingNextStep, usageNextStep } from "./next-step";
+export { usageLeftOut, usageNote } from "./usage";

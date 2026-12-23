@@ -21,12 +21,12 @@ import { DEFAULT_PRICING } from "@crewhaus/cost-tracker";
 import { createSpendMeter } from "@crewhaus/cost-tracker/spend";
 import { EXIT_CODES, RunFailedError } from "@crewhaus/errors";
 import type { Scoreboard } from "@crewhaus/routing-store";
-import { createRunContext } from "@crewhaus/run-context";
+import { budgetPeriodOfRun, createRunContext } from "@crewhaus/run-context";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { BudgetUnpricedEvent, TraceEvent } from "@crewhaus/trace-event-bus";
 import { z } from "zod";
 import { runChatLoop } from "./index";
-import { reserveModelCall } from "./spend-wiring";
+import { attachSpendMeter, reserveModelCall } from "./spend-wiring";
 
 const ROOTS: string[] = [];
 const tempDir = (label: string): string => {
@@ -290,6 +290,49 @@ describe("budget.period", () => {
     } finally {
       unregisterIntakeRoot(harness);
     }
+  });
+});
+
+describe("the period a run spends from is on its context", () => {
+  const PERIOD = { every: "month", usdMicros: 5_000_000, timezone: "Europe/Madrid" } as const;
+  const attach = (over: Partial<Parameters<typeof attachSpendMeter>[0]>) => {
+    const runContext = createRunContext();
+    const meter = attachSpendMeter({
+      runContext,
+      given: undefined,
+      budget: undefined,
+      sharedWith: undefined,
+      seedMicros: 0,
+      pricing: DEFAULT_PRICING,
+      trigger: undefined,
+      ledgerRoot: tempDir("period"),
+      ...over,
+    });
+    return { meter, period: budgetPeriodOfRun(runContext) };
+  };
+  const budget = { usdMicros: 1_000_000, onExceed: { kind: "stop" as const } };
+
+  test("through a new meter, a shared one, and one handed to a sub-agent or a nested call", () => {
+    const sharedWith = {};
+    const first = attach({ budget: { ...budget, period: PERIOD }, sharedWith });
+    expect(first.period).toEqual(PERIOD);
+    // The second loop of one run declares no period of its own: it shares the first one's meter.
+    const second = attach({ budget, sharedWith });
+    expect(second.meter).toBe(first.meter);
+    expect(second.period).toEqual(PERIOD);
+    const parent = first.meter;
+    if (parent === undefined) throw new Error("the budgeted loop has no meter");
+    expect(attach({ given: parent.child({ capMicros: 1 }) }).period).toEqual(PERIOD);
+    expect(attach({ given: parent.within("call-1") }).period).toEqual(PERIOD);
+    expect(attach({ given: parent.within("call-1").child() }).period).toEqual(PERIOD);
+  });
+
+  test("and absent for a run with no period, or no budget", () => {
+    expect(attach({ budget }).period).toBeUndefined();
+    expect(attach({}).period).toBeUndefined();
+    expect(
+      attach({ given: createSpendMeter({ pricing: DEFAULT_PRICING }) }).period,
+    ).toBeUndefined();
   });
 });
 

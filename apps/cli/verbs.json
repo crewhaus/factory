@@ -9646,6 +9646,18 @@
               "takesValue": false
             }
           ]
+        },
+        "usage": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
         }
       },
       "flags": null
@@ -14007,6 +14019,30 @@
             },
             {
               "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "decline-reason": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "reason",
+              "takesValue": true
+            },
+            {
+              "name": "note",
+              "takesValue": true
+            },
+            {
+              "name": "skip",
               "takesValue": false
             }
           ]

@@ -46,6 +46,8 @@ const SEEDED = {
   sessionIds: ["sess_0123456789abcdef"],
   wikiSlug: "getting-started",
   workItem: "wi_01m76e6f05hp514w9j4v3qymka",
+  source: "src_01m76e6f05hp514w9j4v3qymka",
+  week: "2026-W48",
 };
 
 describe("gateVerdict", () => {

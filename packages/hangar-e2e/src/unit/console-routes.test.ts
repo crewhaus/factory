@@ -26,6 +26,8 @@ const H = {
   sessionIds: ["sess_0123456789abcdef"],
   wikiSlug: "getting-started",
   workItem: "wi_01m76e6f05hp514w9j4v3qymka",
+  source: "src_01m76e6f05hp514w9j4v3qymka",
+  week: "2026-W48",
 };
 
 describe("the grammar comes from the real router", () => {
@@ -51,6 +53,10 @@ describe("routeFor", () => {
     expect(routeFor("#/h/:id/knowledge/wiki/:slug", H)).toBe(
       `#/h/${H.id}/knowledge/wiki/getting-started`,
     );
+    expect(routeFor("#/h/:id/work/sources/:source", H)).toBe(
+      `#/h/${H.id}/work/sources/${H.source}`,
+    );
+    expect(routeFor("#/h/:id/work/reports/:week", H)).toBe(`#/h/${H.id}/work/reports/2026-W48`);
     expect(routeFor("#/home/needs-you?type=advice")).toBe("#/home/needs-you?type=advice");
   });
 

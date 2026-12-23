@@ -1,7 +1,8 @@
 /**
  * Work items through the control plane (#516, #514, #513, module brief 333): add, edit,
- * accept, decline, reopen, cancel, rank, start and adopt, each a receipted command carried
- * out through `@crewhaus/tool-work/work-items`' store, for Home and the CLI alike.
+ * accept, decline, reopen, cancel, rank, start and adopt, and saying why a pull request was
+ * declined, each a receipted command carried out through `@crewhaus/tool-work/work-items`'
+ * store, for Home and the CLI alike.
  *
  * Each command is planned first: every refusal the records can decide (an unknown item,
  * a move its state does not allow, a stale revision, a caller the rules do not let make
@@ -32,6 +33,7 @@ import {
   type WorkAcceptRequest,
   type WorkAssessment,
   type WorkCreateRequest,
+  type WorkDeclineReasonRequest,
   type WorkDeclineRequest,
   type WorkRankRequest,
   type WorkReopenRequest,
@@ -40,6 +42,7 @@ import {
 import { foldStates, readConnectionBindings, runsLedger } from "@crewhaus/control-records";
 import {
   type AdoptRead,
+  DECLINE_REASON_SKIPPED,
   type FoldedWorkItem,
   type WorkActor,
   type WorkMove,
@@ -49,6 +52,8 @@ import {
   type WorkVia,
   type WorkWrite,
   continuityGoalSource,
+  declineReasonOf,
+  isDeclineAnswer,
   mayMove,
   openWorkStore,
   parseAssessment,
@@ -403,6 +408,64 @@ export function workCommands(ports: WorkSourcePorts = {}) {
                 ...(body.note !== undefined ? { note: body.note } : {}),
                 ...(body.supersededBy !== undefined ? { supersededBy: body.supersededBy } : {}),
               },
+              workActorFor(receipt, caller),
+            ),
+          ),
+      };
+    },
+
+    /**
+     * `work.declineReason`: why the item's pull request was declined, as a person says it
+     * once, or `skipped`. The item stays closed, with the outcome its pull request gave it.
+     */
+    declineReason(
+      head: WorkHead,
+      caller: WorkCaller,
+      wi: string,
+      body: WorkDeclineReasonRequest,
+    ): WorkPlan {
+      if (!mayMove(caller.role, "answer")) return forbidden(caller, "answer");
+      if (!isDeclineAnswer(body.reason)) {
+        return refused(
+          "invalid",
+          "invalid_field",
+          `A reason is one of ${DECLINE_REASONS.join(", ")}.`,
+          { field: "reason" },
+        );
+      }
+      if (body.note !== undefined) {
+        if (body.reason === DECLINE_REASON_SKIPPED) {
+          return refused("invalid", "invalid_field", "A skipped question takes no note.", {
+            field: "note",
+          });
+        }
+        const note = workFieldsProblem({ note: body.note });
+        if (note !== undefined) return fromStore(note);
+      }
+      const item = itemOf(head, wi);
+      if (isRefusal(item)) return { ok: false, refusal: item };
+      const asked = declineReasonOf(item);
+      if (asked === null) {
+        return stateRefusal(
+          item,
+          "nothing_to_answer",
+          "This item did not close because its pull request was declined.",
+        );
+      }
+      if (asked.state !== "ask") {
+        return refused("conflict", "already_answered", "Somebody answered this already.", {
+          current: asked.reason ?? asked.state,
+        });
+      }
+      const reason = body.reason;
+      return {
+        ok: true,
+        effect: async (receipt) =>
+          settled(
+            head,
+            await storeOf(head).declineReason(
+              wi,
+              { reason, ...(body.note !== undefined ? { note: body.note } : {}) },
               workActorFor(receipt, caller),
             ),
           ),

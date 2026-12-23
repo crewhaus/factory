@@ -779,12 +779,12 @@ describe("the evidence check reads within its bounds and fails closed", () => {
     };
     const sessionRoot = sessionsDir(dir);
     const ctx = { harnessDir: dir, proposer: { run: proposer, sessionRoot }, ledgerPageSize: 2 };
-    expect(verifiedObservedEvidence(assessment(said.ref), { ...ctx, ledgerReader: failing })).toBe(
-      false,
-    );
+    expect(
+      verifiedObservedEvidence(assessment(said.ref), { ...ctx, ledgerReader: failing }),
+    ).toBeUndefined();
     expect(pages).toBe(2);
     // Read whole, the family row is found: still nothing.
-    expect(verifiedObservedEvidence(assessment(said.ref), ctx)).toBe(false);
+    expect(verifiedObservedEvidence(assessment(said.ref), ctx)).toBeUndefined();
     // An unrelated proposer, read whole, counts the person's words: the reader is the cause.
     const other = mintRunId();
     recordRow(dir, other, { session: sessionId() });
@@ -794,7 +794,7 @@ describe("the evidence check reads within its bounds and fails closed", () => {
         ...ctx,
         proposer: { run: other, sessionRoot },
       }),
-    ).toBe(true);
+    ).toBe(0);
     // A page with a line it could not read is a ledger not read whole.
     const gapped: LedgerPageReader = (source, opts) => ({
       ...readPage(source, opts),
@@ -806,7 +806,7 @@ describe("the evidence check reads within its bounds and fails closed", () => {
         proposer: { run: other, sessionRoot },
         ledgerReader: gapped,
       }),
-    ).toBe(false);
+    ).toBeUndefined();
   });
 
   test("the session log is read within its byte cap", async () => {
@@ -819,12 +819,10 @@ describe("the evidence check reads within its bounds and fails closed", () => {
     const through = readFileSync(logFile(dir, said.session), "utf8").split("\n");
     const needed = Buffer.byteLength(`${through[0]}\n${through[1]}\n`);
     const ctx = { harnessDir: dir, proposer };
-    expect(verifiedObservedEvidence(assessment(said.ref), { ...ctx, logMaxBytes: needed })).toBe(
-      true,
-    );
+    expect(verifiedObservedEvidence(assessment(said.ref), { ...ctx, logMaxBytes: needed })).toBe(0);
     expect(
       verifiedObservedEvidence(assessment(said.ref), { ...ctx, logMaxBytes: needed - 1 }),
-    ).toBe(false);
+    ).toBeUndefined();
     expect(EVIDENCE_LOG_MAX_BYTES).toBeGreaterThan(needed);
   });
 

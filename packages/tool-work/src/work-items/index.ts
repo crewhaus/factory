@@ -30,6 +30,11 @@ export {
 } from "./assessment";
 export { type WorkConfig, WorkConfigError, parseWorkConfig } from "./config";
 export {
+  DECLINE_REASON_SKIPPED,
+  declineReasonOf,
+  isDeclineAnswer,
+} from "./decline-reason";
+export {
   type DeliveryFacts,
   type FoldedAttempt,
   type FoldedWorkspace,

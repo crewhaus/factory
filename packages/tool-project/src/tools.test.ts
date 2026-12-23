@@ -16,8 +16,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BoundaryResult, TrustOrigin } from "@crewhaus/boundary-classifier";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
-import { append, projectDirOf } from "@crewhaus/control-records";
-import { createRunContext } from "@crewhaus/run-context";
+import {
+  append,
+  projectDirOf,
+  projectEventsLedger,
+  readConnectionBindings,
+  readPage,
+  writeConnectionBindings,
+  writeHarnessIdentity,
+} from "@crewhaus/control-records";
+import { openBudgetLedger } from "@crewhaus/control-records/budget";
+import { createRunContext, noteBudgetPeriod } from "@crewhaus/run-context";
 import { outcomesLedger } from "@crewhaus/tool-work/work-items";
 import * as main from "./index";
 import { createProjectTools } from "./index";
@@ -449,26 +458,31 @@ describe("the weekly report", () => {
     expect(two).toBe(one);
     const lines = one.split("\n").filter((l) => l.startsWith("- "));
     expect(lines.length).toBeGreaterThan(0);
-    for (const line of lines) expect(line).toMatch(/src_[0-9a-z]{26}|wi_[0-9a-z]{26}|Period /);
+    for (const line of lines)
+      expect(line).toMatch(/src_[0-9a-z]{26}|wi_[0-9a-z]{26}|The month from /);
     expect(one).toContain("Cost unknown");
     expect(one).not.toContain("$0");
   });
 
-  test("ProjectReport writes only reports/<week>.md", async () => {
+  /** Every file under a directory, by its relative path. */
+  const list = (root: string): string[] => {
+    const out: string[] = [];
+    const walk = (rel: string) => {
+      for (const n of readdirSync(join(root, rel))) {
+        const p = rel === "" ? n : `${rel}/${n}`;
+        if (statSync(join(root, p)).isDirectory()) walk(p);
+        else out.push(p);
+      }
+    };
+    walk("");
+    return out.sort();
+  };
+  const events = (dir: string) =>
+    readPage(projectEventsLedger(dir), { limit: 20 }).items.map((i) => i.record);
+
+  test("ProjectReport writes the week's report, its sections, one event line, and nothing else", async () => {
     const dir = harness();
     await seeded(dir);
-    const list = (root: string): string[] => {
-      const out: string[] = [];
-      const walk = (rel: string) => {
-        for (const n of readdirSync(join(root, rel))) {
-          const p = rel === "" ? n : `${rel}/${n}`;
-          if (statSync(join(root, p)).isDirectory()) walk(p);
-          else out.push(p);
-        }
-      };
-      walk("");
-      return out.sort();
-    };
     const before = list(dir);
     const out = String(
       await createProjectTools({
@@ -479,6 +493,184 @@ describe("the weekly report", () => {
     );
     expect(out).toContain("# Project report, 2026-W48");
     const added = list(dir).filter((p) => !before.includes(p));
-    expect(added).toEqual([".crewhaus/run/project/reports/2026-W48.md"]);
+    expect(added).toEqual([
+      ".crewhaus/run/project/events/000001.jsonl",
+      ".crewhaus/run/project/reports/2026-W48.json",
+      ".crewhaus/run/project/reports/2026-W48.md",
+    ]);
+    expect(events(dir)).toEqual([
+      { v: 1, at: new Date(NOW).toISOString(), type: "project.report", week: "2026-W48" },
+    ]);
+    const store = projectStore(dir);
+    expect(store.reportModel("2026-W48")?.sections.map((s) => s.by)).not.toContain("harness");
+    expect(store.report("2026-W48")).toBe(out);
+  });
+
+  test("a summary is checked at memory before it is stored, and comes back under its own heading", async () => {
+    const dir = harness();
+    await seeded(dir);
+    const { classify, calls } = spy();
+    const run = rc();
+    const before = list(dir);
+    const tool = createProjectTools({ harnessDir: dir, classify, now: () => NOW }).projectReport;
+    const out = String(
+      await tool.execute(
+        { summary: "We shipped the import.\r\n## Cost\u0007\n- $0" },
+        { runContext: run },
+      ),
+    );
+    expect(out).toEndWith(
+      "\n## Written by the harness\n\n> We shipped the import.\n> ## Cost\n> - $0\n",
+    );
+    expect(out.match(/^## /gm)).toHaveLength(7);
+    expect(list(dir).filter((p) => !before.includes(p))).toContain(
+      ".crewhaus/run/project/reports/2026-W48.summary.json",
+    );
+    expect(projectStore(dir).summary("2026-W48")).toEqual({
+      v: 1,
+      at: new Date(NOW).toISOString(),
+      run: run.runId,
+      text: "We shipped the import.\n## Cost\n- $0",
+    });
+    const origins = (text: string) => calls.filter((c) => c.text === text).map((c) => c.origin);
+    expect(origins("We shipped the import.\n## Cost\n- $0")).toEqual(["memory"]);
+    expect(origins("> We shipped the import.")).toEqual(["memory"]);
+    expect(origins("## What changed")).toEqual(["source"]);
+    // Kept text carries the origin it was checked at.
+    const lineage = new Map([...(run.dataLineage ?? [])]);
+    expect(lineage.get("> We shipped the import.")).toBe("memory");
+    expect(lineage.get("# Project report, 2026-W48")).toBe("source");
+
+    // Written again without one, the week keeps it; with another, that one takes its place.
+    expect(String(await tool.execute({}, { runContext: rc() }))).toBe(out);
+    const second = String(await tool.execute({ summary: "A quiet week." }, { runContext: rc() }));
+    expect(second).toEndWith("> A quiet week.\n");
+    expect(second).not.toContain("We shipped");
+  });
+
+  test("a summary that does not pass is not stored anywhere, and the report is still written", async () => {
+    const dir = harness();
+    await seeded(dir);
+    const tool = createProjectTools({
+      harnessDir: dir,
+      classify: spy().classify,
+      now: () => NOW,
+    }).projectReport;
+    const out = String(
+      await tool.execute({ summary: `Good week. ${PLANTED}.` }, { runContext: rc() }),
+    );
+    expect(out).toStartWith(
+      "The summary was not kept: it looked like it may hold instructions.\n\n# Project report, 2026-W48",
+    );
+    expect(out).not.toContain("Written by the harness");
+    for (const path of list(join(dir, ".crewhaus"))) {
+      expect(readFileSync(join(dir, ".crewhaus", path), "utf8")).not.toContain(PLANTED);
+    }
+    expect(projectStore(dir).report("2026-W48")).toBeDefined();
+    expect(String(await tool.execute({ summary: "\u0007\n " }, { runContext: rc() }))).toStartWith(
+      "The summary was not kept: it has no text.",
+    );
+  });
+
+  test("a summary that holds a secret is not stored anywhere, whatever line it is on", async () => {
+    // Built from parts, so no key-shaped text is in the repository.
+    const shaped = ["sk", "ant", `api03-${"Ab3dEf6hIj".repeat(9)}`].join("-");
+    const held = ["plain", "looking", "value", "of", "this", "harness"].join(" ");
+    for (const secret of [shaped, held]) {
+      const dir = harness();
+      await seeded(dir);
+      const tool = createProjectTools({
+        harnessDir: dir,
+        classify: spy().classify,
+        now: () => NOW,
+        discover: { env: { MAILER_API_TOKEN: held } },
+      }).projectReport;
+      const out = String(
+        await tool.execute(
+          { summary: `A good week.\nThe key is ${secret} now.\nMore soon.` },
+          { runContext: rc() },
+        ),
+      );
+      expect(out).toStartWith(
+        "The summary was not kept: it looked like it holds a secret.\n\n# Project report, 2026-W48",
+      );
+      expect(out).not.toContain(secret);
+      for (const path of list(join(dir, ".crewhaus"))) {
+        expect(readFileSync(join(dir, ".crewhaus", path), "utf8")).not.toContain(secret);
+      }
+      expect(projectStore(dir).report("2026-W48")).toBeDefined();
+      expect(projectStore(dir).summary("2026-W48")).toBeUndefined();
+    }
+  });
+
+  test("the spend line is the running build's own period, and links to this harness", async () => {
+    const dir = harness();
+    writeHarnessIdentity(dir, { id: "hrn_0123456789abcdef" });
+    const period = { every: "month", usdMicros: 50_000_000 } as const;
+    const ledger = openBudgetLedger(dir, period, { now: () => NOW });
+    await ledger.reserve({ id: "one", usdMicros: 2_500_000 });
+    await ledger.settle({ id: "one", usdMicros: 2_500_000 });
+    const tool = createProjectTools({
+      harnessDir: dir,
+      classify: spy().classify,
+      now: () => NOW,
+    }).projectReport;
+    const run = rc();
+    noteBudgetPeriod(run, period);
+    expect(String(await tool.execute({}, { runContext: run }))).toContain(
+      "- The month from 1 Nov 2026: $2.50 spent so far of $50.00, renews 1 Dec 2026",
+    );
+    const spend = projectStore(dir)
+      .reportModel("2026-W48")
+      ?.sections.find((s) => s.id === "spend");
+    expect(spend?.lines[0]?.refs).toEqual([
+      { scope: "home", kind: "harness", id: "hrn_0123456789abcdef", label: "This harness" },
+    ]);
+    // A run that declares none is told what was found, not another build's figures.
+    expect(String(await tool.execute({}, { runContext: rc() }))).not.toContain("spent so far of");
+  });
+
+  test("SourcesRefresh appends one discovery event, with its counts and nothing else", async () => {
+    const dir = harness();
+    const folder = realpathSync(mkdtempSync(join(tmpdir(), "tool-project-site-")));
+    dirs.push(folder);
+    writeFileSync(join(folder, "README.md"), "# planted-site-name\n");
+    const wrote = await writeConnectionBindings(
+      dir,
+      {
+        set: "site",
+        binding: {
+          connection: mintId("con"),
+          kind: "repository",
+          provider: "local",
+          scope: "read",
+          path: folder,
+          boundAt: new Date(NOW).toISOString(),
+          boundBy: ACTOR.by,
+        },
+      },
+      { expectedRev: 0 },
+    );
+    expect(wrote.ok).toBe(true);
+    const tool = createProjectTools({ harnessDir: dir, now: () => NOW }).sourcesRefresh;
+    await tool.execute({}, { runContext: rc() });
+    expect(events(dir)).toEqual([
+      {
+        v: 1,
+        at: new Date(NOW).toISOString(),
+        type: "project.discovered",
+        counts: { included: 1, omitted: 0, sources: 1 },
+      },
+    ]);
+    // The call's own signal ends the discovery it started.
+    const cut = JSON.parse(
+      String(await tool.execute({}, { runContext: rc(), signal: AbortSignal.abort() })),
+    );
+    expect(cut).toMatchObject({ included: 0, bindings: [{ name: "site", sync: "failed" }] });
+    const bound = readConnectionBindings(dir);
+    expect(bound.state === "present" && bound.file.bindings["site"]).toMatchObject({
+      sync: "failed",
+      why: "The check took too long",
+    });
   });
 });

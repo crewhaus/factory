@@ -171,6 +171,7 @@ export const REMOTE_UNSUPPORTED: Readonly<Record<string, string>> = {
   "people.erasure.run": "it needs a typed confirmation and a nonce",
   "work.create": "it needs a title and a kind its twin does not carry",
   "budget.extend": "it needs the period's revision, which its twin does not carry",
+  "project.usage.connect": "its twin names a file on Home's computer",
   "creation.agreement.edit": "it needs the agreement's revision, which its twin does not carry",
 };
 

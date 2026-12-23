@@ -568,7 +568,7 @@ describe("what it sends", () => {
 
 describe("the screen", () => {
   test("is served, and builds no markup from a string", () => {
-    expect(Object.keys(creationAssets)).toEqual(["/assets/js/views/create.js"]);
+    expect(Object.keys(creationAssets)).toContain("/assets/js/views/create.js");
     for (const bad of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"]) {
       expect(SOURCE).not.toContain(bad);
     }

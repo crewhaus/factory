@@ -6671,7 +6671,7 @@ export const TOOL_REGISTRY: Readonly<Record<string, RegistryEntry>> = {
     key: "projectReport",
     name: "ProjectReport",
     description:
-      "Write this week's project report (or last week's) from the project record, the work log and the spend records, and return it: what changed, how delivered pull requests ended, declined proposals, spend, and what waits for a person. Every line names its source.",
+      "Write this week's project report (or last week's) from the project record, the work log and the spend records, and return it: what changed, how delivered pull requests ended, declined proposals, how evaluation runs compare, spend, and what waits for a person. Every line names its source. A summary you give is added last, under \"Written by the harness\", as your words and not as a checked fact.",
     readOnly: false,
     destructive: false,
     scope: "internal",
@@ -7841,7 +7841,7 @@ export const TOOL_REGISTRY: Readonly<Record<string, RegistryEntry>> = {
     key: "sourceList",
     name: "SourceList",
     description:
-      "List the project's sources, newest first: each one's id, kind, whether it was read or left out (and why), and its title. Titles are checked before you see them. Read one with SourceGet.",
+      "List the project's sources, those that were kept first and each part newest first: each one's id, kind, whether it was read or left out (and why), and its title. Titles are checked before you see them. Read one with SourceGet.",
     readOnly: true,
     destructive: false,
     scope: "internal",
