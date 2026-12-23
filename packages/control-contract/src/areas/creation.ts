@@ -152,8 +152,17 @@ export type ConnectionProvider = (typeof CONNECTION_PROVIDERS)[number];
 export const CONNECTION_SCOPES = deepFreeze(["read", "propose"] as const);
 export type ConnectionScope = (typeof CONNECTION_SCOPES)[number];
 
-/** What one project source is. */
-export const PROJECT_SOURCE_KINDS = deepFreeze(["file", "commit", "issue", "document"] as const);
+/**
+ * What one project source is. `usage` is one event name of a usage file a person connected,
+ * with its daily counts.
+ */
+export const PROJECT_SOURCE_KINDS = deepFreeze([
+  "file",
+  "commit",
+  "issue",
+  "document",
+  "usage",
+] as const);
 export type ProjectSourceKind = (typeof PROJECT_SOURCE_KINDS)[number];
 
 /** Whether discovery kept a source, left it out, or a person excluded it. */
@@ -174,8 +183,27 @@ export const PROJECT_OMISSION_REASONS = deepFreeze([
   "excluded",
   "instructions",
   "unreadable",
+  "timed-out",
+  "private-field",
 ] as const);
 export type ProjectOmissionReason = (typeof PROJECT_OMISSION_REASONS)[number];
+
+/**
+ * What a discovery can leave unread as a whole, in words: a repository, the rest of one past
+ * a cap or the deadline, or the folders in it that could not be opened. None of them names
+ * anything in the project.
+ */
+export const PROJECT_UNREAD_PARTS = deepFreeze([
+  "the repository",
+  "the folder",
+  "the history",
+  "the rest of the tree",
+  "the rest of the files",
+  "the rest of the issues",
+  "the rest of the commits",
+  "some folders",
+] as const);
+export type ProjectUnreadPart = (typeof PROJECT_UNREAD_PARTS)[number];
 
 /** How a delivered pull request ended, as the outcome tracker recorded it. */
 export const PROJECT_OUTCOMES = deepFreeze([
@@ -186,6 +214,44 @@ export const PROJECT_OUTCOMES = deepFreeze([
   "reverted",
 ] as const);
 export type ProjectOutcome = (typeof PROJECT_OUTCOMES)[number];
+
+/** A weekly report's sections, in the order it shows them. */
+export const PROJECT_REPORT_SECTIONS = deepFreeze([
+  "changed",
+  "outcomes",
+  "declined",
+  "quality",
+  "spend",
+  "next",
+  "summary",
+] as const);
+export type ProjectReportSectionId = (typeof PROJECT_REPORT_SECTIONS)[number];
+
+/** What a report's claim may link to: each is a kind of ref Home resolves. */
+export const PROJECT_REPORT_REF_KINDS = deepFreeze([
+  "source",
+  "work",
+  "evalrun",
+  "harness",
+] as const);
+export type ProjectReportRefKind = (typeof PROJECT_REPORT_REF_KINDS)[number];
+
+/** The kinds of usage file a person can connect, by its name's ending. */
+export const PROJECT_USAGE_FORMATS = deepFreeze(["jsonl", "csv"] as const);
+export type ProjectUsageFormat = (typeof PROJECT_USAGE_FORMATS)[number];
+
+/**
+ * What a line of a usage read's left-out list is about: fields, rows, event names, the file,
+ * or the versions of rows that were counted without them.
+ */
+export const PROJECT_USAGE_PARTS = deepFreeze([
+  "field",
+  "row",
+  "event",
+  "file",
+  "version",
+] as const);
+export type ProjectUsagePart = (typeof PROJECT_USAGE_PARTS)[number];
 
 /**
  * Where a connection's credential comes from: the NAME of a variable in the harness's env,
@@ -241,6 +307,15 @@ export type ConnectionBindRequest = {
   readonly base?: string;
 };
 
+/**
+ * What a person does about a failed check that another check alone would not fix, and the
+ * commands that do it, in order.
+ */
+export type ProjectNextStep = {
+  readonly text: string;
+  readonly commands: readonly string[];
+};
+
 /** One of a harness's bindings, with its last sync. */
 export type RepositoryBindingView = {
   readonly name: string;
@@ -251,9 +326,13 @@ export type RepositoryBindingView = {
   readonly base?: string;
   readonly boundAt: string;
   readonly syncedAt?: string;
+  /** When a check of it last went well; `null` when none has. */
+  readonly lastOkAt: string | null;
   readonly headSha?: string;
   readonly sync?: "ok" | "failed";
   readonly why?: string;
+  /** Absent when checking again is all there is to do, or `why` says what is. */
+  readonly nextStep?: ProjectNextStep;
 };
 
 /** `project.discover`: the issues a person picks, as `<binding>#<n>`. */
@@ -275,8 +354,56 @@ export type ProjectSourceView = {
   readonly suspicious: number;
   readonly title?: string;
   readonly ref?: string;
+  /** The earliest source whose text is the same as this one's, over every source. */
+  readonly sameAs: string | null;
   readonly hidden?: readonly "content"[];
 };
+
+/** Whether usage is known for a harness, and the one sentence that says so. */
+export type ProjectUsageNote = { readonly present: boolean; readonly note: string | null };
+
+/**
+ * What the last read of a usage file left out. `name` is a dropped field's plain name, or,
+ * for a row, the field it was dropped for. A `version` is left out of a row that is counted
+ * all the same. `count` is how many; the end of a file larger than
+ * one read takes has none, since nobody counted its rows.
+ */
+export type ProjectUsageOmission = {
+  readonly of: ProjectUsagePart;
+  readonly reason: ProjectOmissionReason;
+  readonly name?: string;
+  readonly count?: number;
+};
+
+/** The last read of a usage file. `okAt` is the last one that went well. */
+export type ProjectUsageRead = {
+  readonly at: string;
+  readonly okAt: string | null;
+  readonly state: "ok" | "failed";
+  readonly why?: string;
+  readonly events: number;
+  readonly newest: string | null;
+  readonly omitted: readonly ProjectUsageOmission[];
+};
+
+/** `project.usage.get`: the connected usage file, if any, and its last read. */
+export type ProjectUsageAnswer = {
+  readonly harness: string;
+  readonly present: boolean;
+  readonly note: string | null;
+  readonly verb: string | null;
+  readonly format?: ProjectUsageFormat;
+  readonly boundAt?: string;
+  /** Where the file is. It reaches only a reader who may change it. */
+  readonly path?: string;
+  readonly read?: ProjectUsageRead;
+  /** As a binding's, for a file that could not be read. */
+  readonly nextStep?: ProjectNextStep;
+  readonly hidden?: readonly "path"[];
+};
+
+/** `project.usage.connect`: the file, by its absolute path. */
+export type ProjectUsageConnectRequest = { readonly path: string };
 
 /** One stored excerpt: its span in the source, its text, and the check's verdict on it. */
 export type ProjectChunkView = {
@@ -308,9 +435,23 @@ export type ProjectOutcomesAnswer = {
   readonly truncated: boolean;
 };
 
+/** One part of a binding the last discovery did not read, and why. It names no content. */
+export type ProjectUnreadView = {
+  readonly binding?: string;
+  readonly part: ProjectUnreadPart;
+  readonly reason: ProjectOmissionReason;
+  /** How many files, issues or commits it stands for, where that is known. */
+  readonly count?: number;
+};
+
 /** `project.sources.list`: the sources, the harness's bindings, and why the list is empty. */
 export type ProjectSourceList = ListEnvelope<ProjectSourceView> & {
   readonly bindings: readonly RepositoryBindingView[];
+  /** What the last discovery did not read, beside the sources it left out one by one. */
+  readonly unread: readonly ProjectUnreadView[];
+  readonly usage: ProjectUsageNote;
+  /** When the project was last read; `null` before the first time. */
+  readonly readAt: string | null;
   readonly present: boolean;
   readonly note: string | null;
   readonly verb: string | null;
@@ -327,7 +468,62 @@ export type ProjectReportsAnswer = {
   readonly items: readonly ProjectReportRow[];
 };
 
-/** One report. Its text needs content access; usage is `present: false` until a feed exists. */
+/**
+ * What a claim is about: a source, a work item or an eval run of the report's own harness
+ * (`scope: "harness"`), or a harness in Home (`scope: "home"`). `label` names the target.
+ */
+export type ProjectReportRef = {
+  readonly scope: "harness" | "home";
+  readonly kind: ProjectReportRefKind;
+  readonly id: string;
+  readonly label: string;
+};
+
+/** Each linked kind's own id grammar. */
+const REPORT_REF_IDS: Readonly<Record<ProjectReportRefKind, RegExp>> = deepFreeze({
+  source: /^src_[0-9a-hjkmnp-tv-z]{26}$/,
+  work: /^wi_[0-9a-hjkmnp-tv-z]{26}$/,
+  evalrun: /^run_[0-9a-f]{16}$/,
+  harness: /^hrn_[0-9a-f]{16}$/,
+});
+
+/**
+ * Whether a claim's target is one Home resolves: a known kind, an id that fits it, and the
+ * scope that kind lives in. A stored report is checked with this before a link is drawn.
+ */
+export function isProjectReportTarget(ref: {
+  readonly scope?: unknown;
+  readonly kind?: unknown;
+  readonly id?: unknown;
+}): boolean {
+  if (typeof ref.kind !== "string" || typeof ref.id !== "string") return false;
+  const grammar = Object.hasOwn(REPORT_REF_IDS, ref.kind)
+    ? REPORT_REF_IDS[ref.kind as ProjectReportRefKind]
+    : undefined;
+  return (
+    grammar?.test(ref.id) === true && ref.scope === (ref.kind === "harness" ? "home" : "harness")
+  );
+}
+
+export type ProjectReportLine = {
+  readonly text: string;
+  /** The attempt whose pull request the line is about: an id, so never in the words. */
+  readonly attempt?: string;
+  readonly refs: readonly ProjectReportRef[];
+};
+
+/** One section. `by` says who wrote it: CrewHaus from its records, or the harness itself. */
+export type ProjectReportSection = {
+  readonly id: ProjectReportSectionId;
+  readonly heading: string;
+  readonly by: "records" | "harness";
+  readonly lines: readonly ProjectReportLine[];
+};
+
+/**
+ * One report. Its text and its sections need content access. `sections` is `null` for a
+ * report stored as text only: its claims have no links until the harness writes it again.
+ */
 export type ProjectReportAnswer = {
   readonly harness: string;
   readonly week: string;
@@ -335,7 +531,8 @@ export type ProjectReportAnswer = {
   readonly note: string | null;
   readonly verb: string | null;
   readonly text?: string;
-  readonly usage: { readonly present: boolean; readonly note: string | null };
+  readonly sections?: readonly ProjectReportSection[] | null;
+  readonly usage: ProjectUsageNote;
   readonly hidden?: readonly "content"[];
 };
 
@@ -369,6 +566,9 @@ const TWINS = {
   outcomes: { argv: ["project", "outcomes", "--harness", "{hrn}"] },
   reports: { argv: ["project", "reports", "--harness", "{hrn}"] },
   report: { argv: ["project", "report", "--week", "{week}", "--harness", "{hrn}"] },
+  usage: { argv: ["project", "usage", "--harness", "{hrn}"] },
+  usageConnect: { argv: ["project", "usage", "connect", "{dir}", "--harness", "{hrn}"] },
+  usageDisconnect: { argv: ["project", "usage", "disconnect", "--harness", "{hrn}"] },
 } as const;
 
 const CONNECTION = "/api/v1/connections/{con}";
@@ -567,6 +767,43 @@ export const PROJECT_OPERATIONS = [
     cliTwin: TWINS.report,
     qualifiers: ["content-fields"],
   },
+  {
+    ...READ,
+    id: "project.usage.get",
+    method: "GET",
+    path: `${PROJECT}/usage`,
+    permission: "h.read",
+    request: "noBody",
+    response: "projectUsageAnswer",
+    cliTwin: TWINS.usage,
+    qualifiers: [],
+  },
+  {
+    receipt: "harness",
+    idempotency: "accepted",
+    id: "project.usage.connect",
+    method: "POST",
+    path: `${PROJECT}/usage`,
+    // The handler also asks for `home.registry.manage`, as adding a local folder does.
+    permission: "h.settings.write",
+    request: "projectUsageConnectRequest",
+    response: "projectCommandAnswer",
+    cliTwin: TWINS.usageConnect,
+    qualifiers: ["human-only"],
+    modelBound: { path: NOT_TO_A_MODEL },
+  },
+  {
+    receipt: "harness",
+    idempotency: "accepted",
+    id: "project.usage.disconnect",
+    method: "DELETE",
+    path: `${PROJECT}/usage`,
+    permission: "h.settings.write",
+    request: "emptyRequest",
+    response: "projectCommandAnswer",
+    cliTwin: TWINS.usageDisconnect,
+    qualifiers: ["human-only"],
+  },
 ] as const;
 
 const ALL_OPERATOR = <const S extends readonly string[]>(states: S) =>
@@ -678,12 +915,28 @@ export const PROJECT_COMMAND_KINDS = [
     effect: "local",
     cliTwin: TWINS.exclude,
   },
+  {
+    id: "project.usage.connect",
+    permission: "h.settings.write",
+    idempotent: true,
+    effect: "local",
+    cliTwin: TWINS.usageConnect,
+  },
+  {
+    id: "project.usage.disconnect",
+    permission: "h.settings.write",
+    idempotent: true,
+    effect: "local",
+    cliTwin: TWINS.usageDisconnect,
+  },
 ] as const satisfies AreaModule["commandKinds"];
 
 export const PROJECT_EVENT_FAMILIES = [
   {
     family: "connection",
-    // Payloads are ids, digests and states only.
+    // Payloads are ids, digests and states only. On Home's stream these need what
+    // `connections.list` asks for; a harness's own stream carries its bindings' events.
+    audience: "home.read",
     types: [
       { type: "connection.added", sensitivity: "internal" },
       { type: "connection.state", sensitivity: "internal" },

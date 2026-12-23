@@ -381,6 +381,11 @@ export type GitRun = {
 export type RunOptions = {
   readonly cwd: string;
   readonly timeoutMs: number;
+  /**
+   * Ends the run. One that has already aborted starts nothing: the answer is a failed run
+   * ({@link STOPPED_EXIT}) that says so. A git that finishes before the abort reaches it
+   * keeps its own answer.
+   */
   readonly signal?: AbortSignal;
   readonly stdin?: string;
   /**
@@ -464,6 +469,9 @@ export const GLOBAL_ARGS: readonly string[] = Object.freeze([
   "advice.detachedHead=false",
   ...HARDENED_CONFIG_ARGS,
 ]);
+
+/** The exit code of a run its signal ended: what a git stopped by SIGTERM reports. */
+export const STOPPED_EXIT = 143;
 
 /** Ceiling on how much of a run's stderr is kept. */
 const MAX_STDERR_CHARS = 8_000;
@@ -585,6 +593,18 @@ function discoveryCeiling(): string | undefined {
 
 /** Run git once, bounded by a deadline and the caller's abort signal. */
 export async function runGit(args: readonly string[], opts: RunOptions): Promise<GitRun> {
+  // Asked here rather than left to Bun, which starts the child before it looks at the
+  // signal: a stopped call never runs, on a fast machine or a slow one.
+  if (opts.signal?.aborted === true) {
+    return {
+      code: STOPPED_EXIT,
+      stdout: "",
+      stderr: "git was not started: the call was stopped before it began.",
+      timedOut: false,
+      truncated: false,
+      args,
+    };
+  }
   const readOnly = opts.readOnly === true;
   const argv = [
     "git",

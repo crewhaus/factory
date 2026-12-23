@@ -23,6 +23,7 @@ import {
   CANONICAL_RUN_ID_RE,
   type CorrectionScope,
   DECLINE_REASONS,
+  type DeclineReason,
   WORK_BASES,
   WORK_CLOSE_OUTCOMES,
   WORK_DELIVERY_KINDS,
@@ -65,6 +66,7 @@ import {
   mayMove,
 } from "./actors";
 import { checkProposal, parseAssessment } from "./assessment";
+import { DECLINE_REASON_SKIPPED, declineReasonOf, isDeclineAnswer } from "./decline-reason";
 import { type Proposer, verifiedObservedEvidence } from "./evidence";
 import { type FoldedWorkItem, type WorkFold, foldWork } from "./fold";
 import {
@@ -157,6 +159,8 @@ export type WorkTransition = {
   readonly reasonCode?: string;
   readonly supersededBy?: string;
   readonly note?: string;
+  /** The place of the evidence entry an accept under the owner's rule checked. */
+  readonly evidence?: number;
 };
 
 /** What `apply` changes at once; each part is optional, at least one is given. */
@@ -223,6 +227,18 @@ export type WorkStore = {
     rule?: string,
   ): Promise<WorkWrite>;
   link(wi: string, run: string, actor: WorkActor): Promise<WorkWrite>;
+  /**
+   * Why the item's pull request was declined, or that a person skips the question. Asked
+   * once for each time the tracker closes the item; the item stays closed as it was.
+   */
+  declineReason(
+    wi: string,
+    answer: {
+      readonly reason: DeclineReason | typeof DECLINE_REASON_SKIPPED;
+      readonly note?: string;
+    },
+    actor: WorkActor,
+  ): Promise<WorkWrite>;
   rank(
     wi: string,
     order: { readonly below: string; readonly scope: CorrectionScope },
@@ -758,9 +774,36 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
         ...(opts.reasonCode !== undefined ? { reasonCode: opts.reasonCode } : {}),
         ...(opts.supersededBy !== undefined ? { supersededBy: opts.supersededBy } : {}),
         ...(rule !== undefined ? { rule } : {}),
+        ...(moved.move === "accept" && rule === ACCEPT_RULE && opts.evidence !== undefined
+          ? { evidence: opts.evidence }
+          : {}),
       },
       actor,
     );
+  }
+
+  /** The item's next revision: its content as it is, with one note added. */
+  function withNote(
+    item: FoldedWorkItem,
+    note: string,
+    actor: WorkActor,
+  ): WorkRevision | WorkRefusal {
+    const current = readRevision(item.id, item.rev);
+    if (current === undefined) {
+      return refusal("unavailable", "content_unreadable", "The item's content could not be read.");
+    }
+    const at = stampNow();
+    const revision: WorkRevision = {
+      ...current,
+      rev: item.rev + 1,
+      at,
+      by: actor.by,
+      notes: [
+        ...(current.notes ?? []),
+        { by: actor.by, at, text: note, origin: originOfRole(actor.role) },
+      ],
+    };
+    return fitProblem(revision, { note: true, delivery: false, budget: true }) ?? revision;
   }
 
   function actorProblem(actor: WorkActor): WorkRefusal | undefined {
@@ -1092,7 +1135,7 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
       // the proposer's family (`verifiedObservedEvidence`); else it waits for a person.
       const accept = opts.policy?.accept ?? [];
       const needsObserved = input.kind === "feature" || input.basis === "speculative";
-      const verified = (): boolean => {
+      const verified = (): number | undefined => {
         const proposer =
           opts.proposer === undefined
             ? actor.run !== undefined
@@ -1104,11 +1147,18 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
           ...(proposer !== undefined ? { proposer } : {}),
         });
       };
-      if (accept.includes(input.kind) && (!needsObserved || verified())) {
+      const listed = accept.includes(input.kind);
+      const checked = listed && needsObserved ? verified() : undefined;
+      if (listed && (!needsObserved || checked !== undefined)) {
+        // The accept names the revision it read and the one entry it checked, so a reader
+        // says "found" of that entry only, and only while it is the same entry.
         const accepted = await store.transition(
           written.item.id,
           "open",
-          {},
+          {
+            expect: written.item.rev,
+            ...(checked !== undefined ? { evidence: checked } : {}),
+          },
           { by: "sys:runtime", via: "system", role: "system" },
           ACCEPT_RULE,
         );
@@ -1267,27 +1317,9 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
         }
         let revision: WorkRevision | undefined;
         if (opts.note !== undefined) {
-          const current = readRevision(wi, item.rev);
-          if (current === undefined) {
-            return refusal(
-              "unavailable",
-              "content_unreadable",
-              "The item's content could not be read.",
-            );
-          }
-          const origin = originOfRole(actor.role);
-          revision = {
-            ...current,
-            rev: item.rev + 1,
-            at: stampNow(),
-            by: actor.by,
-            notes: [
-              ...(current.notes ?? []),
-              { by: actor.by, at: stampNow(), text: opts.note, origin },
-            ],
-          };
-          const fit = fitProblem(revision, { note: true, delivery: false, budget: true });
-          if (fit !== undefined) return fit;
+          const noted = withNote(item, opts.note, actor);
+          if ("ok" in noted) return noted;
+          revision = noted;
         }
         return {
           ...(revision !== undefined ? { revision } : {}),
@@ -1544,6 +1576,66 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
           });
         }
         return { line: line({ id: wi, state: item.state, event: "linked", run }, actor) };
+      });
+    },
+
+    async declineReason(wi, answer, actor) {
+      const bad =
+        actorProblem(actor) ??
+        (mayMove(actor.role, "answer") ? undefined : forbidden(actor, "answer"));
+      if (bad !== undefined) return bad;
+      const { reason, note } = answer;
+      if (!isDeclineAnswer(reason)) {
+        return refusal(
+          "invalid",
+          "invalid_field",
+          `A reason is one of ${DECLINE_REASONS.join(", ")}.`,
+          { field: "reason" },
+        );
+      }
+      if (note !== undefined) {
+        const p =
+          reason === DECLINE_REASON_SKIPPED
+            ? refusal("invalid", "invalid_field", "A skipped question takes no note.", {
+                field: "note",
+              })
+            : textProblem("note", note, NOTE_MAX);
+        if (p !== undefined) return p;
+      }
+      return locked(wi, (item) => {
+        const asked = declineReasonOf(item);
+        if (asked === null) {
+          return refusal(
+            "conflict",
+            "nothing_to_answer",
+            "This item did not close because its pull request was declined.",
+            { current: item.state },
+          );
+        }
+        if (asked.state !== "ask") {
+          return refusal("conflict", "already_answered", "Somebody answered this already.", {
+            current: asked.reason ?? asked.state,
+          });
+        }
+        let revision: WorkRevision | undefined;
+        if (note !== undefined) {
+          const noted = withNote(item, note, actor);
+          if ("ok" in noted) return noted;
+          revision = noted;
+        }
+        return {
+          ...(revision !== undefined ? { revision } : {}),
+          line: line(
+            {
+              id: wi,
+              state: item.state,
+              event: "updated",
+              ...(revision !== undefined ? { rev: revision.rev } : {}),
+              reasonCode: reason,
+            },
+            actor,
+          ),
+        };
       });
     },
 

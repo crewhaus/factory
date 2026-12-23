@@ -8,7 +8,10 @@ import { join } from "node:path";
  * `@crewhaus/tool-project`.
  *
  * - A connection's folder path reaches only a caller who manages Home's registry.
- * - A source's title, reference and excerpts, and a report's text, need `h.read.content`.
+ * - A source's title, reference and excerpts, and a report's text and sections, need
+ *   `h.read.content`. A usage file's path reaches only a caller who may change it.
+ * - A report is read from what the harness stored, never made here. When there is none, the
+ *   answer names the command that shows what it would say.
  * - A hosted repository is synced and read with the credential its connection names,
  *   resolved from the harness's own environment files, never Home's own environment.
  * - Every answer is masked at the router's exit.
@@ -18,12 +21,14 @@ import {
   type ConnectionBindRequest,
   ISO_WEEK_RE,
   type ProjectOutcome,
+  type ProjectUsageConnectRequest,
   isId,
 } from "@crewhaus/control-contract";
 import {
   foldConnections,
   projectDirOf,
   readConnectionBindings,
+  readProjectUsage,
   readSubjects,
 } from "@crewhaus/control-records";
 import {
@@ -41,10 +46,12 @@ import { HARNESS_ID_RE, type HangarHarnessEntry } from "@crewhaus/harness-regist
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import {
+  bindingNextStep,
   discoverProject,
-  isoWeekOf,
   projectStore,
   syncBinding,
+  usageNextStep,
+  usageNote,
   weekBounds,
 } from "@crewhaus/tool-project/repo-discovery";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
@@ -54,7 +61,7 @@ import { V1Error } from "./errors";
 import { fleetSnapshot, snapshotCursor } from "./lists";
 import { entryOf, harnessOf, liveDirOf, liveDirOr409 } from "./resolve";
 import { acceptedAnswer, replayedCommand, submitCommand } from "./submit";
-import { refusalError } from "./work-shared";
+import { humanOnly, refusalError } from "./work-shared";
 
 const LIST_CAP = 200;
 
@@ -387,30 +394,36 @@ const projectExclude: V1Handler = async (ctx) => {
   );
 };
 
-function bindingViews(dir: string) {
+function bindingViews(dir: string, harness: string) {
   const read = readConnectionBindings(dir);
   if (read.state !== "present") return [];
   return Object.entries(read.file.bindings)
     .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([name, b]) => ({
-      name,
-      connection: b.connection,
-      provider: b.provider,
-      scope: b.scope,
-      ...(b.repo !== undefined ? { repo: b.repo } : {}),
-      ...(b.base !== undefined ? { base: b.base } : {}),
-      boundAt: b.boundAt,
-      ...(b.syncedAt !== undefined ? { syncedAt: b.syncedAt } : {}),
-      ...(b.headSha !== undefined ? { headSha: b.headSha } : {}),
-      ...(b.sync !== undefined ? { sync: b.sync } : {}),
-      ...(b.why !== undefined ? { why: b.why } : {}),
-    }));
+    .map(([name, b]) => {
+      const step = bindingNextStep(dir, name, b, ` --harness ${harness}`);
+      return {
+        name,
+        connection: b.connection,
+        provider: b.provider,
+        scope: b.scope,
+        ...(b.repo !== undefined ? { repo: b.repo } : {}),
+        ...(b.base !== undefined ? { base: b.base } : {}),
+        boundAt: b.boundAt,
+        ...(b.syncedAt !== undefined ? { syncedAt: b.syncedAt } : {}),
+        ...(b.headSha !== undefined ? { headSha: b.headSha } : {}),
+        ...(b.sync !== undefined ? { sync: b.sync } : {}),
+        ...(b.why !== undefined ? { why: b.why } : {}),
+        lastOkAt: b.okAt ?? null,
+        ...(step !== undefined ? { nextStep: step } : {}),
+      };
+    });
 }
 
 function sourceView(
   dir: string,
   line: ReturnType<ReturnType<typeof projectStore>["sources"]>["rows"][number],
   content: boolean,
+  duplicates: ReadonlyMap<string, string>,
 ) {
   const body = content ? projectStore(dir).body(line.id) : undefined;
   return {
@@ -423,6 +436,7 @@ function sourceView(
     seenAt: line.seenAt,
     chunks: line.chunks,
     suspicious: line.suspicious,
+    sameAs: duplicates.get(line.id) ?? null,
     ...(body !== undefined ? { title: body.title, ref: body.ref } : {}),
     ...(!content ? { hidden: ["content" as const] } : {}),
   };
@@ -438,18 +452,25 @@ const sourcesList: V1Handler = async (ctx) => {
         items: [],
         snapshotAt: snapshotCursor("rows", []),
         bindings: [],
+        unread: [],
         present: false,
         note: "The harness folder is missing.",
         verb: null,
+        usage: { present: false, note: "Usage unknown: the harness folder is missing" },
+        readAt: null,
         empty: { reason: "unreachable", remedy: "The harness folder is missing." },
       },
     };
   }
-  const bindings = bindingViews(dir);
-  const read = projectStore(dir).sources({ cap: LIST_CAP });
+  const bindings = bindingViews(dir, entry.id);
+  const store = projectStore(dir);
+  const read = store.sources({ cap: LIST_CAP });
+  const duplicates = store.duplicates();
   const content = ctx.access.canReadContent(entry.id);
+  // When it was last read: a project can have been read and hold no source.
+  const readAt = store.manifest()?.at ?? null;
   const note =
-    bindings.length === 0
+    bindings.length === 0 && read.total === 0 && readProjectUsage(dir).state !== "present"
       ? {
           present: false,
           note: "No repository is connected to this harness",
@@ -458,21 +479,27 @@ const sourcesList: V1Handler = async (ctx) => {
       : read.total === 0
         ? {
             present: false,
-            note: "Not discovered yet",
+            note:
+              readAt === null
+                ? "The project has not been read yet"
+                : "The last time it was read, no source was kept",
             verb: `crewhaus project discover --harness ${entry.id}`,
           }
         : { present: true, note: null, verb: null };
   return {
     status: 200,
     body: {
-      items: read.rows.map((line) => sourceView(dir, line, content)),
+      items: read.rows.map((line) => sourceView(dir, line, content, duplicates)),
       snapshotAt: snapshotCursor("rows", []),
       bindings,
+      unread: store.unread(),
       ...note,
+      usage: usageNote(dir),
+      readAt,
       ...(read.truncated
         ? {
             truncated: {
-              reason: `the newest ${LIST_CAP} sources`,
+              reason: `${LIST_CAP} of ${read.total} sources, the kept ones first`,
               verb: "crewhaus project sources",
             },
           }
@@ -489,7 +516,8 @@ const sourcesGet: V1Handler = async (ctx) => {
   const entry = harnessOf(ctx);
   const dir = liveDirOr409(entry);
   const src = ctx.params["src"] ?? "";
-  const line = isId("src", src) ? projectStore(dir).source(src) : undefined;
+  const store = projectStore(dir);
+  const line = isId("src", src) ? store.source(src) : undefined;
   if (line === undefined) {
     throw new V1Error({
       status: 404,
@@ -499,12 +527,12 @@ const sourcesGet: V1Handler = async (ctx) => {
     });
   }
   const content = ctx.access.canReadContent(entry.id);
-  const body = content ? projectStore(dir).body(src) : undefined;
+  const body = content ? store.body(src) : undefined;
   return {
     status: 200,
     body: {
       source: {
-        ...sourceView(dir, line, content),
+        ...sourceView(dir, line, content, store.duplicates()),
         ...(body !== undefined
           ? {
               body: body.chunks.map((c) => ({
@@ -518,6 +546,56 @@ const sourcesGet: V1Handler = async (ctx) => {
     },
     scrubDir: dir,
   };
+};
+
+const usageGet: V1Handler = async (ctx) => {
+  const entry = harnessOf(ctx);
+  const dir = liveDirOr409(entry);
+  const record = readProjectUsage(dir);
+  const file = record.state === "present" ? record.file : undefined;
+  const mayChange = ctx.access.authorize("h.settings.write", { harness: entry.id }).allow;
+  const step = usageNextStep(file?.read, ` --harness ${entry.id}`);
+  return {
+    status: 200,
+    body: {
+      harness: entry.id,
+      ...usageNote(dir),
+      verb:
+        file === undefined
+          ? `crewhaus project usage --harness ${entry.id}`
+          : file.read?.state === "ok"
+            ? null
+            : `crewhaus project discover --harness ${entry.id}`,
+      ...(file !== undefined
+        ? {
+            format: file.format,
+            boundAt: file.boundAt,
+            ...(mayChange ? { path: file.path } : { hidden: ["path" as const] }),
+            ...(file.read !== undefined ? { read: file.read } : {}),
+            ...(step !== undefined ? { nextStep: step } : {}),
+          }
+        : {}),
+    },
+    scrubDir: dir,
+  };
+};
+
+const usageConnect: V1Handler = async (ctx) => {
+  humanOnly(ctx, "Connecting a usage file");
+  const h = onHarness(ctx);
+  return receipted(ctx, h, () =>
+    projectCommands().connectUsage(
+      headFor(ctx, h.entry, h.dir),
+      callerOf(ctx),
+      ctx.body as unknown as ProjectUsageConnectRequest,
+    ),
+  );
+};
+
+const usageDisconnect: V1Handler = async (ctx) => {
+  humanOnly(ctx, "Disconnecting the usage file");
+  const h = onHarness(ctx);
+  return receipted(ctx, h, () => projectCommands().disconnectUsage(headFor(ctx, h.entry, h.dir)));
 };
 
 const outcomesList: V1Handler = async (ctx) => {
@@ -578,16 +656,23 @@ const reportsList: V1Handler = async (ctx) => {
     body: {
       harness: entry.id,
       present: items.length > 0,
-      note: items.length > 0 ? null : "No report written yet",
-      verb:
+      note:
         items.length > 0
           ? null
-          : `crewhaus project report --week ${isoWeekOf(ctx.deps.now())} --harness ${entry.id}`,
+          : "No report written yet. This command shows what this week's would say.",
+      verb: items.length > 0 ? null : previewVerb(entry.id),
       items,
     },
     scrubDir: dir,
   };
 };
+
+/** The command that prints the report without storing it, for one week or the current one. */
+function previewVerb(harness: string, week?: string): string {
+  return week === undefined
+    ? `crewhaus project report --preview --harness ${harness}`
+    : `crewhaus project report --week ${week} --preview --harness ${harness}`;
+}
 
 function weekStart(week: string): string {
   return new Date(weekBounds(week).from).toISOString();
@@ -598,8 +683,9 @@ const reportsGet: V1Handler = async (ctx) => {
   const dir = liveDirOr409(entry);
   const week = ctx.params["week"] ?? "";
   const content = ctx.access.canReadContent(entry.id);
-  const text = projectStore(dir).report(week);
-  const usage = { present: false, note: "Usage unknown: no usage data is connected" };
+  const store = projectStore(dir);
+  const text = store.report(week);
+  const usage = usageNote(dir);
   if (text === undefined) {
     return {
       status: 200,
@@ -607,8 +693,12 @@ const reportsGet: V1Handler = async (ctx) => {
         harness: entry.id,
         week,
         present: false,
-        note: "No report for that week",
-        verb: `crewhaus project report --week ${week} --harness ${entry.id}`,
+        ...(ISO_WEEK_RE.test(week)
+          ? {
+              note: "No report for that week. The harness has not written one. This command shows what it would say.",
+              verb: previewVerb(entry.id, week),
+            }
+          : { note: "A week is named like 2026-W48.", verb: null }),
         usage,
       },
       scrubDir: dir,
@@ -622,7 +712,9 @@ const reportsGet: V1Handler = async (ctx) => {
       present: true,
       note: null,
       verb: null,
-      ...(content ? { text } : { hidden: ["content" as const] }),
+      ...(content
+        ? { text, sections: store.reportModel(week)?.sections ?? null }
+        : { hidden: ["content" as const] }),
       usage,
     },
     scrubDir: dir,
@@ -675,6 +767,9 @@ export const PROJECT_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "project.outcomes.list": outcomesList,
   "project.reports.list": reportsList,
   "project.reports.get": reportsGet,
+  "project.usage.get": usageGet,
+  "project.usage.connect": usageConnect,
+  "project.usage.disconnect": usageDisconnect,
 };
 
 export const PROJECT_REF_RESOLVERS: Readonly<Record<string, RefResolver>> = {

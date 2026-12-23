@@ -5,6 +5,7 @@
  * lock, the operator record, and the item revisions, contained.
  */
 import type {
+  WorkAssessmentView,
   WorkContentView,
   WorkHistoryView,
   WorkItemDetail,
@@ -12,6 +13,8 @@ import type {
   WorkRankDimension,
 } from "@crewhaus/control-contract";
 import { foldStates, intakeVerdict, runsLedger } from "@crewhaus/control-records";
+import { ACCEPT_RULE } from "./actors";
+import { declineReasonOf } from "./decline-reason";
 import { type DeliveryFacts, readDeliveryFacts } from "./delivery";
 import type { FoldedWorkItem, WorkCorrection, WorkFold } from "./fold";
 import { type RankedItem, rankWork } from "./ranker";
@@ -172,15 +175,51 @@ export function historyOf(item: FoldedWorkItem): WorkHistoryView[] {
     (line.scope === "item" || line.scope === "similar" || line.scope === "all")
       ? { scope: line.scope }
       : {}),
+    ...(line.rule !== undefined ? { rule: line.rule } : {}),
   }));
 }
 
-/** An item's content, for a caller who may read it. */
-export function contentOf(revision: WorkRevision): WorkContentView {
+/**
+ * The one evidence entry whose quote was looked for in the message it names, and found: the
+ * entry the owner's accept rule recorded when it last opened the item. Only while that
+ * entry's `ref` and `quote` are what the rule checked; `undefined` in every other case.
+ */
+function foundEvidence(
+  store: WorkStore,
+  item: FoldedWorkItem,
+  revision: WorkRevision,
+): number | undefined {
+  const opened = item.history.findLast(
+    (line) => line.state === "open" && ["opened", "accepted", "reopened"].includes(line.event),
+  );
+  const index = opened?.evidence;
+  if (
+    opened?.event !== "accepted" ||
+    opened.by !== "sys:runtime" ||
+    opened.rule !== ACCEPT_RULE ||
+    opened.rev === undefined ||
+    index === undefined
+  ) {
+    return undefined;
+  }
+  const checked = store.revision(item.id, opened.rev)?.assessment?.evidence[index];
+  const now = revision.assessment?.evidence[index];
+  return checked?.quote !== undefined && checked.ref === now?.ref && checked.quote === now?.quote
+    ? index
+    : undefined;
+}
+
+/**
+ * An item's content, for a caller who may read it. `found` is the place of the one evidence
+ * entry that was checked; every other entry is shown without a word about it.
+ */
+export function contentOf(revision: WorkRevision, found?: number): WorkContentView {
   return {
     ...(revision.goal !== undefined ? { goal: revision.goal } : {}),
     ...(revision.acceptance !== undefined ? { acceptance: [...revision.acceptance] } : {}),
-    ...(revision.assessment !== undefined ? { assessment: revision.assessment } : {}),
+    ...(revision.assessment !== undefined
+      ? { assessment: assessmentView(revision.assessment, found) }
+      : {}),
     ...(revision.notes !== undefined && revision.notes.length > 0
       ? {
           notes: revision.notes.map((n) => ({
@@ -206,6 +245,19 @@ export function contentOf(revision: WorkRevision): WorkContentView {
   };
 }
 
+function assessmentView(
+  assessment: NonNullable<WorkRevision["assessment"]>,
+  found: number | undefined,
+): WorkAssessmentView {
+  return {
+    ...assessment,
+    evidence: assessment.evidence.map((entry, index) => {
+      const { found: _claimed, ...own } = entry as typeof entry & { readonly found?: unknown };
+      return index === found ? { ...own, found: true as const } : own;
+    }),
+  };
+}
+
 /** One item in full: its view, its history and, when `content`, its text. */
 export function itemDetail(
   store: WorkStore,
@@ -222,9 +274,12 @@ export function itemDetail(
   const ranked = rankFolded(siblings, revisions, ctx).get(item.id);
   return {
     item: itemView(item, revision, ctx, ranked),
-    ...(options.content && revision !== undefined ? { content: contentOf(revision) } : {}),
+    ...(options.content && revision !== undefined
+      ? { content: contentOf(revision, foundEvidence(store, item, revision)) }
+      : {}),
     ...(options.content ? {} : { hidden: ["content" as const] }),
     history: historyOf(item),
+    declineReason: declineReasonOf(item),
     ...(revision === undefined
       ? { truncated: { reason: "The item's content could not be read." } }
       : {}),

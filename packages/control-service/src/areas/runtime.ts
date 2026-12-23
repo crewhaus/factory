@@ -52,6 +52,7 @@ const WORK_KINDS = {
   "work.update": onWork,
   "work.accept": onWork,
   "work.decline": onWork,
+  "work.declineReason": onWork,
   "work.reopen": onWork,
   "work.cancel": onWork,
   "work.rank": onWork,

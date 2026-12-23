@@ -12,6 +12,7 @@ import { api } from "../api.js";
 import { clear, collapsible, dot, el, emptyState, skeleton } from "../dom.js";
 import { openRunStream } from "../runview/stream.js";
 import { chart, chartModel } from "../ui/chart.js";
+import { holdsDraft } from "../ui/draft.js";
 import { emptyFor } from "../ui/empty.js";
 import {
   fmtCount,
@@ -27,6 +28,8 @@ import { budgetCard } from "./budget.js";
 import { COSTS_UNREACHABLE, dayRow, totalText } from "./costs.js";
 import { qualityCard, v1OverviewCards } from "./overview-cards.js";
 import { procCard } from "./proc.js";
+
+export { holdsDraft };
 
 export async function renderOverview(root, ctx) {
   clear(root).appendChild(skeleton(5));
@@ -59,31 +62,6 @@ export async function renderOverview(root, ctx) {
   root.appendChild(grid);
   root.appendChild(preflightCard(settled(preflightRes)));
   if (budget !== null) followBudget(budget, ctx);
-}
-
-/**
- * Whether a card holds something a person is in the middle of: focus inside it, or a
- * typed value in one of its fields. Such a card is never replaced under them. Pure over
- * the nodes it is given.
- */
-export function holdsDraft(
-  node,
-  active = typeof document === "undefined" ? null : document.activeElement,
-) {
-  if (node === null || node === undefined) return false;
-  if (
-    active !== null &&
-    active !== undefined &&
-    typeof node.contains === "function" &&
-    node.contains(active)
-  ) {
-    return true;
-  }
-  const fields =
-    typeof node.querySelectorAll === "function"
-      ? [...node.querySelectorAll("input, textarea")]
-      : [];
-  return fields.some((field) => field.type !== "hidden" && String(field.value ?? "") !== "");
 }
 
 /**

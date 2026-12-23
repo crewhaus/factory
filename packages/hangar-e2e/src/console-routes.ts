@@ -61,13 +61,17 @@ export type RouteHarness = {
   readonly wikiSlug?: string;
   /** A work item of the harness, for the item page. */
   readonly workItem?: string;
+  /** A source of its project, for the source page. */
+  readonly source?: string;
+  /** The week of a stored report, for the report page. */
+  readonly week?: string;
   /** A canonical run with records, for the run inspector's states. */
   readonly inspectRunId?: string;
 };
 
 /**
  * A console template filled in from a harness (`:id`, `:run`, `:session`,
- * `:slug`, `:wi`), through the router's own filler. Throws for a template the
+ * `:slug`, `:wi`, `:source`, `:week`), through the router's own filler. Throws for a template the
  * console does not serve, so a journey cannot visit a typo.
  */
 export function routeFor(template: string, harness?: RouteHarness): string {
@@ -82,6 +86,8 @@ export function routeFor(template: string, harness?: RouteHarness): string {
     if (session !== undefined) params["session"] = session;
     if (harness.wikiSlug !== undefined) params["slug"] = harness.wikiSlug;
     if (harness.workItem !== undefined) params["wi"] = harness.workItem;
+    if (harness.source !== undefined) params["source"] = harness.source;
+    if (harness.week !== undefined) params["week"] = harness.week;
   }
   return router.routeFor(template, params);
 }

@@ -14,6 +14,7 @@ export type RuntimeSchemaTypeChecks = [
   Expect<Same<z.infer<typeof S.workAssessment>, T.WorkAssessment>>,
   Expect<Same<z.infer<typeof S.workCreateRequest>, T.WorkCreateRequest>>,
   Expect<Same<z.infer<typeof S.workCreateSpec>, T.WorkCreateSpec>>,
+  Expect<Same<z.infer<typeof S.workDeclineReasonRequest>, T.WorkDeclineReasonRequest>>,
   Expect<Same<z.infer<typeof S.workDeclineRequest>, T.WorkDeclineRequest>>,
   Expect<Same<z.infer<typeof S.workEvidence>, T.WorkEvidence>>,
   Expect<Same<z.infer<typeof S.workFeed>, T.WorkFeed>>,

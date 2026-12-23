@@ -23,6 +23,7 @@ import {
   MACHINES,
   type WorkAcceptRequest,
   type WorkCreateRequest,
+  type WorkDeclineReasonRequest,
   type WorkDeclineRequest,
   type WorkRankRequest,
   type WorkReopenRequest,
@@ -510,6 +511,19 @@ const decline: V1Handler = async (ctx) => {
   );
 };
 
+const declineReason: V1Handler = async (ctx) => {
+  humanOnly(ctx, "Saying why a pull request was declined");
+  const spec = onItem(ctx);
+  return receipted(ctx, spec, (w, head) =>
+    w.declineReason(
+      head,
+      callerOf(ctx),
+      spec.wi as string,
+      ctx.body as unknown as WorkDeclineReasonRequest,
+    ),
+  );
+};
+
 const reopen: V1Handler = async (ctx) => {
   humanOnly(ctx, "Reopening work");
   const spec = onItem(ctx);
@@ -555,6 +569,7 @@ export const WORK_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "work.update": update,
   "work.accept": accept,
   "work.decline": decline,
+  "work.declineReason": declineReason,
   "work.reopen": reopen,
   "work.cancel": cancel,
   "work.rank": rank,

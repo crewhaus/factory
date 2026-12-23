@@ -13,6 +13,7 @@
  * | `reopen <wi> --expect <rev>` | reopens a closed item at the revision read, and endorses that one |
  * | `cancel` · `start <wi>` | the lifecycle; `cancel` also cancels its runs |
  * | `decline <wi> --reason <code> [--note <text>]` | declines a proposal |
+ * | `decline-reason <wi> --reason <code> [--note <text>] \| --skip` | says why its pull request was declined, once |
  * | `rank <wi> --above <wi> --scope item\|similar\|all` | puts an item ahead of another |
  * | `adopt --from continuity-goal:<id> \| github-issue:<owner>/<repo>#<n>` | one item per source; a repeat names the item it opened |
  * | `publish <wi>` | publishes the change a run of the harness made and judged, as a pull request |
@@ -30,6 +31,7 @@ import {
   EXIT_FOR_ERROR,
   type ErrorCode,
   WORK_KINDS,
+  type WorkDeclineReasonView,
   type WorkKind,
   isId,
   mintRunId,
@@ -55,6 +57,7 @@ import { resolveHangarRoot } from "@crewhaus/harness-registry";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
 import { issueSource } from "@crewhaus/tool-project/repo-discovery";
 import {
+  DECLINE_REASON_SKIPPED,
   type WorkSpecFacts,
   historyOf,
   itemDetail,
@@ -105,6 +108,7 @@ export const CLI_FAMILY = {
     publish: { flags: COMMON },
     merge: { flags: COMMON },
     revert: { flags: COMMON },
+    "decline-reason": { flags: { ...COMMON, reason: "value", note: "value", skip: "boolean" } },
   },
 } as const satisfies CliFamily;
 
@@ -132,6 +136,7 @@ const USAGE = [
   "       crewhaus work accept|reopen <wi> --expect <rev> [--harness <h>]",
   "       crewhaus work cancel|start <wi> [--harness <h>]",
   `       crewhaus work decline <wi> --reason ${DECLINE_REASONS.join("|")} [--note <text>]`,
+  "       crewhaus work decline-reason <wi> --reason <reason> [--note <text>] | --skip",
   "       crewhaus work rank <wi> --above <wi> --scope item|similar|all",
   "       crewhaus work adopt --from continuity-goal:<id> | github-issue:<owner>/<repo>#<n>",
   "       crewhaus work publish <wi> [--harness <h>] [--json]",
@@ -154,6 +159,7 @@ const WRITES: ReadonlySet<Sub> = new Set([
   "publish",
   "merge",
   "revert",
+  "decline-reason",
 ]);
 
 const KIND: Readonly<Record<Exclude<Sub, "list" | "show">, string>> = {
@@ -169,6 +175,7 @@ const KIND: Readonly<Record<Exclude<Sub, "list" | "show">, string>> = {
   publish: "work.publish",
   merge: "work.merge",
   revert: "work.revert",
+  "decline-reason": "work.declineReason",
 };
 
 /** The most bytes `--goal-file` reads: a goal's own bound. */
@@ -604,6 +611,7 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
         ...(content?.acceptance !== undefined
           ? ["  Done when:", ...content.acceptance.map((c) => `    - ${escapeControls(c)}`)]
           : []),
+        ...declineLines(wi, detail.declineReason),
         ...(item.runs.length > 0
           ? [`  Runs: ${item.runs.map((run) => escapeControls(run)).join(", ")}`]
           : []),
@@ -700,6 +708,24 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
       plan = work.decline(head, PERSON, wi, body as never);
       break;
     }
+    case "decline-reason": {
+      const wi = itemIdOf(verb, args);
+      target = workRefOf(id, wi);
+      const skip = args.booleans.has("skip");
+      if (skip && (args.values.has("reason") || args.values.has("note"))) {
+        throw new WorkCmdError("work decline-reason: --skip takes no --reason and no --note");
+      }
+      const reason = skip ? DECLINE_REASON_SKIPPED : requireValue(verb, args, "reason");
+      if (!skip && !(DECLINE_REASONS as readonly string[]).includes(reason)) {
+        throw new WorkCmdError(
+          `work decline-reason: --reason is one of ${DECLINE_REASONS.join(", ")}`,
+        );
+      }
+      const note = args.values.get("note")?.[0];
+      body = { reason, ...(note !== undefined ? { note } : {}) };
+      plan = work.declineReason(head, PERSON, wi, body as never);
+      break;
+    }
     case "cancel": {
       const wi = itemIdOf(verb, args);
       target = workRefOf(id, wi);
@@ -787,6 +813,14 @@ async function runVerb(verb: Sub, rest: readonly string[], deps: WorkDeps): Prom
     return { lines: [...lines, ...started.lines], exitCode: started.exitCode };
   }
   return { lines, exitCode: 0 };
+}
+
+/** The one question a declined pull request asks, or the answer a person gave it. */
+function declineLines(wi: string, asked: WorkDeclineReasonView | null): string[] {
+  if (asked === null || asked.state === "skipped") return [];
+  return asked.state === "ask"
+    ? [`  Why was this declined? Optional: crewhaus work decline-reason ${wi} --reason <reason>`]
+    : [`  Declined because: ${escapeControls(asked.reason ?? "")}`];
 }
 
 function ensureIdentity(harnessDir: string): string {

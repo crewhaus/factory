@@ -170,6 +170,46 @@ describe("crewhaus work", () => {
     expect(store.get(wi)).toMatchObject({ item: { state: "closed", outcome: "cancelled" } });
   });
 
+  test("decline-reason: asked while the item is closed by its pull request, answered or skipped once", async () => {
+    const w = world();
+    const store = openWorkStore(w.harness);
+    const declined = async () => {
+      const wi = idOf((await w.run(["add", "--title", "Fix the import error"])).lines);
+      const closed = await store.transition(
+        wi,
+        "closed",
+        { outcome: "declined", reasonCode: "pr-closed" },
+        { by: "sys:outcomes", via: "system", role: "system" },
+        "work.outcomes",
+      );
+      expect(closed.ok).toBe(true);
+      return wi;
+    };
+    const shown = async (wi: string) => (await w.run(["show", wi])).lines.join("\n");
+    const wi = await declined();
+    expect(await shown(wi)).toContain(`crewhaus work decline-reason ${wi} --reason <reason>`);
+    for (const [argv, words] of [
+      [[], "--reason is required"],
+      [["--reason", "because"], "--reason is one of"],
+      [["--reason", "other", "--skip"], "--skip takes no --reason"],
+      [["--skip", "--note", "Later."], "--skip takes no --reason"],
+    ] as const) {
+      const out = await w.run(["decline-reason", wi, ...argv]);
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+      expect(out.lines[0]).toContain(words);
+    }
+    const answered = await w.run(["decline-reason", wi, "--reason", "wont-fix", "--note", "No."]);
+    expect(answered.exitCode).toBe(0);
+    expect(answered.lines[0]).toContain("closed");
+    expect(await shown(wi)).toContain("Declined because: wont-fix");
+    const twice = await w.run(["decline-reason", wi, "--reason", "other"]);
+    expect(twice.exitCode).toBe(EXIT_FOR_ERROR.conflict);
+    expect(twice.lines[0]).toContain("now: wont-fix");
+    const other = await declined();
+    expect((await w.run(["decline-reason", other, "--skip"])).exitCode).toBe(0);
+    expect(await shown(other)).not.toContain("declined?");
+  });
+
   test("start: a run whose queued row names the item", async () => {
     const w = world();
     const wi = idOf((await w.run(["add", "--title", "Answer the March question"])).lines);
@@ -230,6 +270,7 @@ describe("crewhaus work", () => {
       ["accept", wi],
       ["accept", wi, "--expect", "1"],
       ["decline", wi, "--reason", "other"],
+      ["decline-reason", wi, "--skip"],
       ["reopen", wi, "--expect", "1"],
       ["rank", wi, "--above", mintId("wi"), "--scope", "all"],
       ["start", wi],

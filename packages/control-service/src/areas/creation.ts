@@ -31,6 +31,12 @@
  * - **Syncing, discovery and exclusion** reach the code host or the project store through
  *   ports the head lends (`ProjectPorts`), so this package imports no collector: the head's
  *   own code calls `@crewhaus/tool-project`.
+ * - **The usage file** a person connects is recorded by its real path, outside the harness,
+ *   and read at the next discovery.
+ *
+ * Binding, unbinding, syncing and discovering each append one content-free line to the
+ * harness's project event log, which its event stream follows. A line that cannot be
+ * written is named in the receipt and never undoes what was done.
  *
  * Each command is planned first: every refusal the records can decide comes before the
  * receipt, so a refusal writes nothing. The effect runs once the receipt is written.
@@ -46,7 +52,9 @@ import {
   type CommandReceipt,
   type ConnectionAddRequest,
   type ConnectionBindRequest,
+  type ConnectionState,
   type ErrorCode,
+  type ProjectUsageConnectRequest,
   REPO_SLUG_RE,
   type ReceiptEffect,
   isId,
@@ -56,16 +64,22 @@ import {
   type ConnectionBinding,
   type ConnectionRecord,
   type HomeInstallationBinding,
+  type ProjectEvent,
   appendConnection,
+  appendProjectEvents,
+  connectProjectUsage,
   connectionLineFrom,
   connectionSubjectDigest,
   connectionsLedger,
+  disconnectProjectUsage,
   foldConnections,
   holdsConnectionGrant,
   projectSourcesLedger,
+  projectUsageFileAt,
   readConnectionBindings,
   readConnectionGrants,
   readHomeInstallationBindings,
+  readProjectUsage,
   readSubjects,
   writeConnectionBindings,
   writeConnectionGrants,
@@ -391,11 +405,35 @@ function connectionApi(
   return subject.apiOrigin ?? GITHUB_SERVER.api;
 }
 
-function failedSettle(code: ErrorCode, problem: string) {
+/** A failed end, with whatever else the receipt has to name. */
+function failedSettle(code: ErrorCode, problem: string, effects: readonly ReceiptEffect[] = []) {
   return {
-    settle: { state: "failed" as const, outcome: outcomeOf(code) },
+    settle: {
+      state: "failed" as const,
+      outcome: outcomeOf(code),
+      ...(effects.length > 0 ? { effects } : {}),
+    },
     value: { problem },
   };
+}
+
+/**
+ * Append what an effect did to the harness's project event log, once for its receipt. The
+ * answer is for the receipt's effects: nothing when it was written, and one failed, advisory
+ * effect when it was not, since the change itself stands.
+ */
+async function logEvents(
+  harnessDir: string,
+  events: readonly ProjectEvent[],
+  of: { readonly cmd?: string | undefined; readonly now?: (() => number) | undefined },
+): Promise<readonly ReceiptEffect[]> {
+  // A folder that is gone has no log and no reader: nothing is made there to hold one.
+  if (events.length === 0 || !isFolder(harnessDir)) return [];
+  const wrote = await appendProjectEvents(harnessDir, events, {
+    ...(of.cmd !== undefined ? { cmd: of.cmd } : {}),
+    ...(of.now !== undefined ? { now: of.now } : {}),
+  });
+  return wrote.ok ? [] : [{ kind: "events", status: "failed", note: wrote.reason }];
 }
 
 /** What a write of the harness's own binding file answers. */
@@ -970,6 +1008,13 @@ export function projectCommands(ports: ProjectPorts = {}) {
                 `${body.name} is bound to read, and the harness's own file still says otherwise, so no access is issued for it`,
               ),
               ...still.effects,
+              ...(wrote.ok
+                ? await logEvents(
+                    head.harnessDir,
+                    [{ type: "connection.bound", connection: found.id }],
+                    { cmd: receipt.id, now: head.now },
+                  )
+                : []),
             ];
             return taken.ok
               ? {
@@ -991,6 +1036,10 @@ export function projectCommands(ports: ProjectPorts = {}) {
           const still = moves
             ? saying(home, accessElsewhere(home, head.harness, body.name))
             : { effects: [], value: {} };
+          const ended: readonly ProjectEvent[] =
+            taken.was !== undefined && taken.was.connection !== found.id
+              ? [{ type: "connection.unbound", connection: taken.was.connection }]
+              : [];
           const write = async (): Promise<HarnessWrite> =>
             // Asked again while Home's record is held: access is recorded only for the harness
             // the list still names at this folder.
@@ -1034,6 +1083,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
                   { kind: "binding", ref, status: "failed" },
                   ...taken.effects,
                   ...still.effects,
+                  ...(await logEvents(head.harnessDir, ended, { cmd: receipt.id, now: head.now })),
                 ],
               },
               value: { problem: wrote.reason, ...still.value },
@@ -1050,6 +1100,11 @@ export function projectCommands(ports: ProjectPorts = {}) {
           // The managed clone's directory, made now, so a run that starts later counts the
           // clone as the engine's. A folder read in place has none.
           if (found.provider !== "local") ensureBindingDir(head.harnessDir, body.name);
+          const logged = await logEvents(
+            head.harnessDir,
+            [...ended, { type: "connection.bound", connection: found.id }],
+            { cmd: receipt.id, now: head.now },
+          );
           return {
             settle: {
               state: "succeeded",
@@ -1058,6 +1113,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
                 ...taken.effects,
                 ...leaseEffects(over),
                 ...still.effects,
+                ...logged,
               ],
             },
             value: { connection: found.id, ...still.value },
@@ -1096,6 +1152,15 @@ export function projectCommands(ports: ProjectPorts = {}) {
       return listingOf(home, { ...head, harnessDir }) === "here"
         ? unbindListed(harnessDir)
         : unbindOffList(harnessDir);
+
+      /** The unbind's one event, in the harness's own log; `con` is what the name bound. */
+      async function logUnbound(dir: string, con: string | undefined, cmd: string) {
+        if (con === undefined) return [];
+        return logEvents(dir, [{ type: "connection.unbound", connection: con }], {
+          cmd,
+          now: home.now,
+        });
+      }
 
       function held(dir: string) {
         const read = readConnectionBindings(dir);
@@ -1181,7 +1246,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
         if (nothing !== undefined) return nothing;
         return {
           ok: true,
-          effect: async () => {
+          effect: async (receipt) => {
             const since = stands();
             if (since !== undefined) return overtaken(since.message, []);
             const con = held(dir).binding?.connection;
@@ -1200,10 +1265,11 @@ export function projectCommands(ports: ProjectPorts = {}) {
             }
             deleteLease(dir, name);
             const did = `Took ${name} out of this folder only: Home lists no harness here, so no access was ended.`;
+            const logged = await logUnbound(dir, con, receipt.id);
             return {
               settle: {
                 state: "succeeded",
-                effects: [{ kind: "binding", ...ref, status: "done", note: did }],
+                effects: [{ kind: "binding", ...ref, status: "done", note: did }, ...logged],
               },
               value: { ...value, did },
             };
@@ -1222,7 +1288,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
         }
         return {
           ok: true,
-          effect: async () => {
+          effect: async (receipt) => {
             const entry = held(dir).binding;
             const taken = await takeAccess(home, ports.github, head, name, null);
             const { ended, left } = taken.tokens;
@@ -1245,6 +1311,12 @@ export function projectCommands(ports: ProjectPorts = {}) {
             };
             const wrote = await ownFile({ harnessDir: dir }, { remove: name });
             const failed: ReceiptEffect = { ...binding, status: "failed" };
+            // One event whether Home's record, the folder's entry or both went; none while the
+            // folder still lists it, since what its pages show has not changed.
+            const logged =
+              wrote.ok && (taken.was !== undefined || entry !== undefined)
+                ? await logUnbound(dir, con, receipt.id)
+                : [];
             if (!taken.ok) {
               return {
                 settle: {
@@ -1255,6 +1327,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
                     ...taken.effects,
                     ...folderLeft(wrote, `The harness's own file still lists ${name}`),
                     ...still.effects,
+                    ...logged,
                   ],
                 },
                 value: { ...value, problem: `Home's record of ${name} could not be changed.` },
@@ -1283,6 +1356,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
                     `Home ended ${name}, and the harness's own file could not follow, so it may still list it`,
                   ),
                   ...still.effects,
+                  ...logged,
                 ],
               },
               value: { ...value, ...(did !== undefined ? { did } : {}) },
@@ -1372,18 +1446,35 @@ export function projectCommands(ports: ProjectPorts = {}) {
         ok: true,
         effect: async (receipt) => {
           const answer = await port(head, name, receipt.id);
-          if (home !== undefined)
-            await moveConnection(
-              home,
-              binding.connection,
-              answer.ok ? "connected" : "unreachable",
-              receipt.id,
-            );
-          if (!answer.ok) return failedSettle(portCode(answer.code), answer.message);
+          const state =
+            home === undefined
+              ? undefined
+              : await moveConnection(
+                  home,
+                  binding.connection,
+                  answer.ok ? "connected" : "unreachable",
+                  receipt.id,
+                );
+          const logged = await logEvents(
+            head.harnessDir,
+            [
+              {
+                type: "connection.synced",
+                connection: binding.connection,
+                sync: answer.ok ? "ok" : "failed",
+                ...(state !== undefined ? { state } : {}),
+              },
+            ],
+            { cmd: receipt.id, now: head.now },
+          );
+          if (!answer.ok) return failedSettle(portCode(answer.code), answer.message, logged);
           return {
             settle: {
               state: "succeeded",
-              effects: [{ kind: "sync", ref: connectionRef(binding.connection), status: "done" }],
+              effects: [
+                { kind: "sync", ref: connectionRef(binding.connection), status: "done" },
+                ...logged,
+              ],
             },
             value: { connection: binding.connection },
           };
@@ -1391,12 +1482,20 @@ export function projectCommands(ports: ProjectPorts = {}) {
       };
     },
 
-    /** `project.discover`: collect every bound repository and the picked issues, and record them. */
+    /**
+     * `project.discover`: collect every bound repository, the picked issues and the usage
+     * file, and record them.
+     */
     discover(head: ProjectHead, issues: readonly string[] | undefined): ProjectPlan {
       const read = readConnectionBindings(head.harnessDir);
       if (read.state === "unreadable")
         return refused("unavailable", "bindings_unreadable", read.reason);
-      if (read.state === "absent" || Object.keys(read.file.bindings).length === 0) {
+      const bindings = read.state === "present" ? read.file.bindings : {};
+      // A usage file alone is enough: each repository and the file are read on their own.
+      if (
+        Object.keys(bindings).length === 0 &&
+        readProjectUsage(head.harnessDir).state !== "present"
+      ) {
         return refused(
           "unsupported",
           "needs_connection",
@@ -1411,7 +1510,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
         });
       for (const pick of picks) {
         const m = /^([a-z][a-z0-9-]{0,39})#([1-9][0-9]{0,9})$/.exec(pick);
-        const bound = m === null ? undefined : read.file.bindings[m[1] as string];
+        const bound = m === null ? undefined : bindings[m[1] as string];
         if (bound === undefined || bound.provider !== "github") {
           return refused(
             "invalid",
@@ -1429,9 +1528,89 @@ export function projectCommands(ports: ProjectPorts = {}) {
         effect: async (receipt) => {
           const answer = await port(head, { issues: picks, by: receipt.actor, cmd: receipt.id });
           if (!answer.ok) return failedSettle(portCode(answer.code), answer.message);
+          const logged = await logEvents(
+            head.harnessDir,
+            [
+              {
+                type: "project.discovered",
+                counts: answer.counts ?? { included: 0, omitted: 0, sources: 0 },
+              },
+            ],
+            { cmd: receipt.id, now: head.now },
+          );
           return {
-            settle: { state: "succeeded", effects: [{ kind: "project", status: "done" }] },
+            settle: {
+              state: "succeeded",
+              effects: [{ kind: "project", status: "done" }, ...logged],
+            },
             value: answer.counts !== undefined ? { counts: answer.counts } : {},
+          };
+        },
+      };
+    },
+
+    /**
+     * `project.usage.connect`: the one file of event counts this harness reads, by its real
+     * path. The caller manages Home's registry, as for a local folder: both name a place on
+     * Home's computer. Nothing is read from it here.
+     */
+    connectUsage(
+      head: ProjectHead,
+      caller: ConnectionCaller,
+      body: ProjectUsageConnectRequest,
+    ): ProjectPlan {
+      if (!caller.managesRegistry) {
+        return refused(
+          "forbidden",
+          "not_allowed",
+          "Connecting a usage file needs permission to manage Home's registry.",
+        );
+      }
+      if (typeof body.path !== "string") {
+        return refused("invalid", "invalid_field", "Name the file by its whole path.", {
+          field: "path",
+        });
+      }
+      const at = projectUsageFileAt(head.harnessDir, body.path);
+      if (!at.ok) return refused("invalid", "file_unusable", at.reason, { field: "path" });
+      return {
+        ok: true,
+        effect: async (receipt) => {
+          const wrote = await connectProjectUsage(head.harnessDir, {
+            path: at.path,
+            format: at.format,
+            boundAt: new Date((head.now ?? Date.now)()).toISOString(),
+            boundBy: receipt.actor,
+            cmd: receipt.id,
+          });
+          if (!wrote.ok) return failedSettle("unavailable", wrote.reason);
+          return {
+            settle: {
+              state: "succeeded",
+              effects: [{ kind: "usage", status: wrote.changed ? "done" : "skipped" }],
+            },
+            value: {},
+          };
+        },
+      };
+    },
+
+    /** `project.usage.disconnect`: the file is no longer read; it and what was read stay. */
+    disconnectUsage(head: ProjectHead): ProjectPlan {
+      if (readProjectUsage(head.harnessDir).state === "absent") {
+        return refused("not_found", "usage_unknown", "No usage file is connected.");
+      }
+      return {
+        ok: true,
+        effect: async () => {
+          const wrote = await disconnectProjectUsage(head.harnessDir);
+          if (!wrote.ok) return failedSettle("unavailable", wrote.reason);
+          return {
+            settle: {
+              state: "succeeded",
+              effects: [{ kind: "usage", status: wrote.changed ? "done" : "skipped" }],
+            },
+            value: {},
           };
         },
       };
@@ -1468,17 +1647,20 @@ export function projectCommands(ports: ProjectPorts = {}) {
 
 export type ProjectCommands = ReturnType<typeof projectCommands>;
 
-/** Move a connection to `connected` or `unreachable` after a sync, when the log allows it. */
+/**
+ * Move a connection to `connected` or `unreachable` after a sync, when the log allows it.
+ * Answers the state the connection then has, or `undefined` when it cannot be told.
+ */
 async function moveConnection(
   home: ConnectionHome,
   con: string,
   state: "connected" | "unreachable",
   cmd: string,
-): Promise<void> {
+): Promise<ConnectionState | undefined> {
   const fold = foldConnections(home.hangarRoot, { cap: Number.MAX_SAFE_INTEGER });
   const found = fold.ok ? fold.connections.find((c) => c.id === con) : undefined;
-  if (found === undefined) return;
-  await appendConnection(
+  if (found === undefined) return undefined;
+  const wrote = await appendConnection(
     home.hangarRoot,
     connectionLineFrom(found, {
       event: "state",
@@ -1487,6 +1669,7 @@ async function moveConnection(
       cmd,
     }),
   );
+  return wrote.ok ? state : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -1506,6 +1689,11 @@ type Observe = (receipt: CommandReceipt, harnessDir: string) => boolean;
 const onBind: Observe = (receipt, dir) => bindingNames(dir, receipt.id, "cmd");
 const onSync: Observe = (receipt, dir) => bindingNames(dir, receipt.id, "syncCmd");
 const onSources: Observe = (receipt, dir) => ledgerNames(projectSourcesLedger(dir), receipt.id);
+/** Connected by this receipt; connecting the same file again keeps the first one's. */
+const onUsage: Observe = (receipt, dir) => {
+  const read = readProjectUsage(dir);
+  return read.state === "present" && read.file.cmd === receipt.id;
+};
 
 const executorFor =
   (observe: Observe): Executor =>
@@ -1679,49 +1867,72 @@ export async function recordGeneratedOnHarness(
 const forEachSession = <T>(value: T): Readonly<Record<string, T>> =>
   Object.fromEntries(SESSION_KINDS.map((kind) => [kind, value]));
 
-/** Ends a retired harness's repository bindings. The connections themselves stay Home's. */
+/**
+ * Ends a retired harness's repository bindings and forgets its usage file. The connections
+ * themselves stay Home's, and the file stays where it is.
+ */
 export const REPOSITORY_BINDINGS_REVOKER: RetireRevoker = {
   name: "repository-bindings",
   connections: false,
   async plan({ harnessDir }) {
     const read = readConnectionBindings(harnessDir);
-    if (read.state !== "present") return [];
-    const names = Object.keys(read.file.bindings).sort();
-    return names.map((name) => ({
-      kind: "repository-binding",
-      status: "planned" as const,
-      note: name,
-    }));
+    const names = read.state === "present" ? Object.keys(read.file.bindings).sort() : [];
+    return [
+      ...names.map((name) => ({
+        kind: "repository-binding",
+        status: "planned" as const,
+        note: name,
+      })),
+      ...(readProjectUsage(harnessDir).state !== "absent"
+        ? [{ kind: "usage-file", status: "planned" as const }]
+        : []),
+    ];
   },
-  async revoke({ harnessDir, harnessId }) {
+  async revoke({ harnessDir, harnessId, cmd, now }) {
     // Where Home lists no harness, a binding through a GitHub App stays in the folder until it
     // is unbound there: the GitHub revoker says so, and the retire stops.
     if (harnessId === undefined && appBindings(harnessDir).length > 0) return [];
+    const effects: ReceiptEffect[] = [];
     const read = readConnectionBindings(harnessDir);
     if (read.state === "unreadable") {
       // It opens nothing by itself: what a GitHub App reaches ended with Home's record.
-      return [
-        {
-          kind: "retire.repository-binding",
-          status: "skipped",
-          note: `The harness's own list of repositories stays as it is: ${read.reason}`,
-        },
-      ];
-    }
-    if (read.state !== "present") return [];
-    const names = Object.keys(read.file.bindings).sort();
-    if (names.length === 0) return [];
-    const wrote = await writeConnectionBindings(harnessDir, { clear: true });
-    return names.map(
-      (name): ReceiptEffect => ({
+      effects.push({
         kind: "retire.repository-binding",
-        status: wrote.ok ? "done" : "failed",
-        observed: name,
-        ...(wrote.ok
-          ? {}
-          : { note: `The harness's own file still lists ${name}: ${wrote.reason}` }),
-      }),
-    );
+        status: "skipped",
+        note: `The harness's own list of repositories stays as it is: ${read.reason}`,
+      });
+    }
+    const bound =
+      read.state === "present"
+        ? Object.entries(read.file.bindings).sort(([a], [b]) => (a < b ? -1 : 1))
+        : [];
+    if (bound.length > 0) {
+      const wrote = await writeConnectionBindings(harnessDir, { clear: true });
+      for (const [name] of bound) {
+        effects.push({
+          kind: "retire.repository-binding",
+          status: wrote.ok ? "done" : "failed",
+          observed: name,
+          ...(wrote.ok
+            ? {}
+            : { note: `The harness's own file still lists ${name}: ${wrote.reason}` }),
+        });
+      }
+      if (wrote.ok) {
+        effects.push(
+          ...(await logEvents(
+            harnessDir,
+            bound.map(([, b]) => ({ type: "connection.unbound", connection: b.connection })),
+            { cmd, now: () => now },
+          )),
+        );
+      }
+    }
+    if (readProjectUsage(harnessDir).state !== "absent") {
+      const gone = await disconnectProjectUsage(harnessDir);
+      effects.push({ kind: "retire.usage-file", status: gone.ok ? "done" : "failed" });
+    }
+    return effects;
   },
 };
 
@@ -1732,6 +1943,7 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync": executorFor(onSync),
     "project.discover": executorFor(onSources),
     "project.sources.exclude": executorFor(onSources),
+    "project.usage.connect": executorFor(onUsage),
     ...forEachSession(onSession),
     [MODEL_SET_KIND]: onModelSet,
   },
@@ -1742,6 +1954,7 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync": reconcilerFor(onSync),
     "project.discover": reconcilerFor(onSources),
     "project.sources.exclude": reconcilerFor(onSources),
+    "project.usage.connect": reconcilerFor(onUsage),
     ...forEachSession(reconcileSession),
     [MODEL_SET_KIND]: reconcileModelSet,
   },
@@ -1755,6 +1968,8 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync",
     "project.discover",
     "project.sources.exclude",
+    "project.usage.connect",
+    "project.usage.disconnect",
     ...SESSION_KINDS,
     MODEL_SET_KIND,
   ],

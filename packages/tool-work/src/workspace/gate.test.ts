@@ -49,9 +49,15 @@ function spyGit() {
     readonly args: readonly string[];
     readonly drop: readonly string[];
     readonly env: Record<string, string>;
+    readonly signal: AbortSignal | undefined;
   }[] = [];
   const run: GitPort = (args, opts) => {
-    calls.push({ args: [...args], drop: opts.isolatedEnv?.dropNames ?? [], env: { ...opts.env } });
+    calls.push({
+      args: [...args],
+      drop: opts.isolatedEnv?.dropNames ?? [],
+      env: { ...opts.env },
+      signal: opts.signal,
+    });
     return runGit(args, opts);
   };
   return { run, calls };
@@ -522,6 +528,46 @@ describe("the clone reader", () => {
       expect(catFiles()).toBe(before);
       const commits = await reader.commitSubjects(synced.baseSha, 5);
       expect(commits.ok && commits.commits.length).toBeGreaterThan(0);
+    },
+    SLOW,
+  );
+
+  test(
+    "the signal it is given goes to every git call it makes",
+    async () => {
+      const b = await fresh();
+      const synced = await b.engine().sync("app", { actor: HARNESS });
+      if (!synced.ok) throw new Error(synced.message);
+      const readAll = async (signal?: AbortSignal) => {
+        const spy = spyGit();
+        const reader = cloneReader(b.dir, "app", {
+          git: spy.run,
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        const answers = [
+          await reader.listTree(synced.baseSha),
+          await reader.readBlob(synced.baseSha, "README.md", 1024),
+          await reader.commitSubjects(synced.baseSha, 5),
+        ];
+        return { answers, calls: spy.calls };
+      };
+      const live = new AbortController();
+      const read = await readAll(live.signal);
+      expect(read.answers.map((a) => a.ok)).toEqual([true, true, true]);
+      expect(read.calls.length).toBeGreaterThanOrEqual(4);
+      live.abort();
+      expect(read.calls.map((c) => c.signal?.aborted)).toEqual(read.calls.map(() => true));
+      // One that has aborted ends each read; with none, the calls have only their own limit.
+      const ended = await readAll(AbortSignal.abort());
+      expect(ended.answers.map((a) => a.ok)).toEqual([false, false, false]);
+      // A read that was stopped is not a file that is missing.
+      expect(ended.answers[1]).toMatchObject({ code: "unreadable" });
+      expect(await cloneReader(b.dir, "app").readBlob(synced.baseSha, "NONE.md", 9)).toMatchObject({
+        code: "missing",
+      });
+      const without = await readAll();
+      expect(without.answers.map((a) => a.ok)).toEqual([true, true, true]);
+      expect(without.calls.every((c) => c.signal?.aborted !== true)).toBe(true);
     },
     SLOW,
   );

@@ -7,6 +7,7 @@ import { foldBudget, readBudgetState } from "@crewhaus/control-records/budget";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { createSessionStore } from "@crewhaus/session-store";
+import { projectStore } from "@crewhaus/tool-project/repo-discovery";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { loadConsoleGrammar } from "../console-routes";
 import {
@@ -49,6 +50,23 @@ describe("seedFleet", () => {
       fleet.harnesses.map((harness) => harness.id).sort(),
     );
   }, 20_000); // writes fourteen harnesses through the real stores
+
+  test("the project store reads back each harness's sources, copies and report", async () => {
+    const fleet = await seedFleet(tempDir(), {
+      seed: "s",
+      now: NOW,
+      shapes: ["cli"],
+      markup: true,
+    });
+    const harness = fleet.harnesses[0] as (typeof fleet.harnesses)[number];
+    const store = projectStore(harness.dir, { now: () => NOW });
+    expect(store.sources().total).toBe(5);
+    expect([...store.duplicates().values()]).toEqual([harness.source]);
+    const report = store.reportModel(harness.week);
+    expect(report?.sections.map((section) => section.by)).toEqual(["records", "harness"]);
+    expect(report?.sections[0]?.lines[0]?.refs.map((ref) => ref.id)).toEqual([harness.source]);
+    expect(store.report(harness.week)).toContain("## Written by the harness");
+  });
 
   test("seeding twice at one path gives the same bytes", async () => {
     const dir = tempDir();

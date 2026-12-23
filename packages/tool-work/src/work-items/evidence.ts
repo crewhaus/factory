@@ -388,16 +388,22 @@ export type EvidenceContext = {
 };
 
 /**
- * Whether any `observed` evidence quotes a person's own message exactly, from a run a
- * person started outside the proposer's family: the one thing that lets a feature or a
- * speculative proposal be accepted by the owner's policy.
+ * The place in the evidence list of the first `observed` entry that quotes a person's own
+ * message exactly, from a run a person started outside the proposer's family: the one thing
+ * that lets a feature or a speculative proposal be accepted by the owner's policy.
+ * `undefined` when no entry does. It says nothing about any other entry.
  */
 export function verifiedObservedEvidence(
   assessment: WorkAssessment | undefined,
   ctx: EvidenceContext,
-): boolean {
-  const quoted: { readonly sid: string; readonly line: number; readonly quote: string }[] = [];
-  for (const e of assessment?.evidence ?? []) {
+): number | undefined {
+  const quoted: {
+    readonly index: number;
+    readonly sid: string;
+    readonly line: number;
+    readonly quote: string;
+  }[] = [];
+  for (const [index, e] of (assessment?.evidence ?? []).entries()) {
     if (e.label !== "observed" || isHypothesis(e) || typeof e.ref !== "string") continue;
     const m = SESSION_REF_RE.exec(e.ref);
     const quote = e.quote;
@@ -410,19 +416,19 @@ export function verifiedObservedEvidence(
     ) {
       continue;
     }
-    quoted.push({ sid: m[1] as string, line: Number(m[2]), quote });
+    quoted.push({ index, sid: m[1] as string, line: Number(m[2]), quote });
   }
-  if (quoted.length === 0) return false;
+  if (quoted.length === 0) return undefined;
   // Who the proposer is decides which runs and sessions are its own: unknown, none count.
   const { proposer } = ctx;
-  if (proposer === undefined || !CANONICAL_RUN_ID_RE.test(proposer.run)) return false;
+  if (proposer === undefined || !CANONICAL_RUN_ID_RE.test(proposer.run)) return undefined;
   const sessionRoot = proposer.sessionRoot;
-  if (sessionRoot === undefined || sessionRoot === "") return false;
+  if (sessionRoot === undefined || sessionRoot === "") return undefined;
   const all = readRuns(ctx.harnessDir, ctx.ledgerReader ?? readPage, ctx.ledgerPageSize ?? PAGE);
-  if (all === undefined || !all.has(proposer.run)) return false;
+  if (all === undefined || !all.has(proposer.run)) return undefined;
   const self = selfOf(proposer, all);
   const budget: Budget = { left: ctx.logMaxBytes ?? EVIDENCE_LOG_MAX_BYTES };
-  for (const { sid, line: n, quote } of quoted) {
+  for (const { index, sid, line: n, quote } of quoted) {
     if (self.sessions.has(sid)) continue;
     const startedBy = (run: string): boolean =>
       all.get(run)?.sessions.has(sid) === true && personStarted(run, all, self.runs);
@@ -433,7 +439,7 @@ export function verifiedObservedEvidence(
     const run = line["run"];
     if (typeof run !== "string" || !startedBy(run)) continue;
     const texts = personText(line);
-    if (texts?.some((t) => t.includes(quote))) return true;
+    if (texts?.some((t) => t.includes(quote))) return index;
   }
-  return false;
+  return undefined;
 }

@@ -440,6 +440,45 @@ export function screenStates(
       },
     },
     {
+      template: "#/h/:id/work/sources",
+      state: "copies and left-out sources open",
+      route: h("#/h/:id/work/sources"),
+      // Also the connection that could not be checked, whose badge names how long and why.
+      open: async (page) => {
+        await page.locator("#view .project-row button[aria-expanded]").first().click();
+        await page.locator("#view details.fold > summary").first().click();
+        await waitFor(page, ".project-copies:not([hidden]) a", "the copies");
+        await page.getByText("Not checked for 3 days: GitHub unreachable").waitFor();
+      },
+    },
+    {
+      template: "#/h/:id/work/sources",
+      state: "a usage file typed",
+      route: h("#/h/:id/work/sources"),
+      open: async (page) => {
+        await page.locator("#project-usage-path").fill("/srv/exports/usage.csv");
+        await waitFor(page, "#project-usage-kept", "what is kept of a usage file");
+      },
+    },
+    {
+      template: "#/h/:id/work/sources/:source",
+      state: "left out",
+      route: h("#/h/:id/work/sources"),
+      open: async (page) => {
+        await page.locator("#view details.fold > summary").first().click();
+        await page.locator("#view details.fold .project-row a").first().click();
+        await page.getByText("It looked like it holds a secret.").waitFor();
+      },
+    },
+    {
+      template: "#/h/:id/work/reports/:week",
+      state: "no report that week",
+      route: h("#/h/:id/work/reports/:week").replace(/[^/]+$/, "2020-W01"),
+      open: async (page) => {
+        await waitFor(page, "#view .project-page .twin-cmd", "the command that shows one");
+      },
+    },
+    {
       template: HARNESSES_ROUTE,
       state: "tooltip open",
       route: HARNESSES_ROUTE,

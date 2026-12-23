@@ -52,7 +52,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan really reads the sources", () => {
-    expect(SOURCES.length).toBe(32);
+    expect(SOURCES.length).toBe(33);
     expect(imports.length).toBeGreaterThan(40);
     expect(imports.some((i) => i.path === "node:fs")).toBe(true);
     expect(imports.some((i) => i.path === "@crewhaus/tool-safety/fs")).toBe(true);
@@ -142,6 +142,15 @@ describe("what the package exports", () => {
         "advanceVector",
         "appendFleetChanges",
         "fleetChangesLedger",
+        "appendProjectEvents",
+        "connectProjectUsage",
+        "disconnectProjectUsage",
+        "projectEventOf",
+        "projectEventsLedger",
+        "projectUsageFileAt",
+        "projectUsageFileOf",
+        "readProjectUsage",
+        "recordProjectUsageRead",
         "isProjectionName",
         "keepFleetSegments",
         "positionsAtEnd",

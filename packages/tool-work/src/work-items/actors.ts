@@ -5,8 +5,8 @@
  * The harness (its tools) proposes, adds notes, links its run, delivers and closes an
  * accepted item as done, failed or superseded with a reason. It never accepts, declines or
  * cancels, never edits an item it did not propose or one already accepted, and never
- * claims an operator's or an API caller's source. Only a person accepts, declines and
- * corrects the ranking. The system accepts only under the owner's accept policy, and
+ * claims an operator's or an API caller's source. Only a person accepts, declines,
+ * corrects the ranking and says why a pull request was declined. The system accepts only under the owner's accept policy, and
  * reopens only under the pull request tracker's rule ({@link OUTCOME_RULE}): an item the
  * tracker itself closed because its pull request was closed, when that pull request is
  * reopened. Every other reopen is a person's.
@@ -26,7 +26,8 @@ export type WorkMove =
   | "link"
   | "deliver"
   | "close"
-  | "rank";
+  | "rank"
+  | "answer";
 
 /** The roles that may make each move. A move no row lists for a role is refused. */
 export const WORK_ACTOR_RULES: Readonly<Record<WorkMove, readonly WorkActorRole[]>> = Object.freeze(
@@ -43,6 +44,7 @@ export const WORK_ACTOR_RULES: Readonly<Record<WorkMove, readonly WorkActorRole[
     deliver: Object.freeze(["person", "service", "harness", "system"] as const),
     close: Object.freeze(["person", "service", "harness", "system"] as const),
     rank: Object.freeze(["person"] as const),
+    answer: Object.freeze(["person"] as const),
   },
 );
 

@@ -30,7 +30,7 @@ export const deepLinks: Journey = {
   id: "deep-links",
   shard: "smoke",
   proves:
-    "An object link for a harness, a run, a decision, a conversation and an evaluation run opens the object's own page with the inspector over it; a decision's parked run opens the same way; Escape closes the inspector and drops it from the address; a link to nothing says so in words.",
+    "An object link for a harness, a run, a decision, a conversation, an evaluation run and a project source opens the object's own page with the inspector over it; a decision's parked run opens the same way; Escape closes the inspector and drops it from the address; a link to nothing says so in words.",
   run: async (scope) => {
     const fleet = await scope.fleet({ seed: "deep-links", shapes: ["cli"], rich: true });
     const [harness] = fleet.harnesses;
@@ -72,8 +72,13 @@ export const deepLinks: Journey = {
         `#/i/${harness.id}/evalrun/${evalRun}`,
         /\/quality\/results\/run_[0-9a-f]{16}\?inspect=/,
       ],
+      [
+        "source",
+        `#/i/${harness.id}/source/${harness.source}`,
+        new RegExp(`/work/sources/${harness.source}\\?inspect=`),
+      ],
     ];
-    if (links.length < 5) out.push(`only ${links.length} of the five kinds could be seeded`);
+    if (links.length < 6) out.push(`only ${links.length} of the six kinds could be seeded`);
     for (const [kind, link, where] of links) {
       const landed = await open(page, link);
       if (!where.test(landed)) out.push(`${kind}: ${link} landed on ${landed}`);

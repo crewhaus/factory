@@ -205,3 +205,19 @@ export function createAction(id, opts = {}, fetchImpl = fetch) {
     run: (more = {}) => call(id, { ...opts, ...more, idempotencyKey: key }, fetchImpl),
   };
 }
+
+const NOT_MADE = Object.freeze(["failed", "rejected", "cancelled"]);
+
+/**
+ * Whether an action's answer says its change was made or is on its way. An answer can be a
+ * success over HTTP and name a receipt that was refused or that failed.
+ */
+export function wasMade(answer) {
+  return answer?.ok === true && !NOT_MADE.includes(answer.body?.receipt?.state);
+}
+
+/** Why a change was not made, in Home's words, or undefined when it gave none. */
+export function whyNotMade(answer) {
+  const problem = answer?.body?.problem;
+  return typeof problem === "string" && problem !== "" ? problem : answer?.error?.message;
+}

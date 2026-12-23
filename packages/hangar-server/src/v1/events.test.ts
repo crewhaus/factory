@@ -565,7 +565,7 @@ describe("a supervisor execution's stream", () => {
 });
 
 describe("a harness's stream", () => {
-  test("one frame per line, from all five core sources in one vector beside the work records', the inbox's and the budget's, from now", async () => {
+  test("one frame per line, from all five core sources in one vector beside the work records', the inbox's, the budget's and the project's, from now", async () => {
     const h = await home.harness("harness-stream");
     row(h.dir, mintRunId(), "running"); // before the stream: not sent
     const feed = await open(`/api/v1/harnesses/${h.id}/events`);
@@ -616,6 +616,7 @@ describe("a harness's stream", () => {
       "delegations",
       "deployments",
       "outcomes",
+      "project",
       "publish",
       "runs",
       "work",

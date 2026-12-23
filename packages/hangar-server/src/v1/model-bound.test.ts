@@ -143,13 +143,13 @@ describe("every free-text request field says whether it reaches a model", () => 
   test("the walk finds every such row, and each declares every such field", () => {
     const walked = undeclared(OPERATIONS);
     expect(walked.missing).toEqual([]);
-    // The core's rows, three work rows whose text a person or a caller writes, the five
+    // The core's rows, four work rows whose text a person or a caller writes, the five
     // inbox rows that take a person's note or message, the two quality rows that take a
     // typed harness name, the two GitHub rows that take an app's typed name and its key,
     // Home's notification settings (a URL and two secrets), the six creation and spec rows
     // that take an answer, a source, a file's name or a spec, the five knowledge rows that
     // take text (a correction, a reason, a typed name), and the search.
-    expect(walked.checked).toBe(43);
+    expect(walked.checked).toBe(44);
   });
 
   test("a planted undeclared field is caught", () => {
@@ -184,6 +184,7 @@ describe("every free-text request field says whether it reaches a model", () => 
         (f) => `work.update.${f} ${write}`,
       ),
       `work.decline.note ${write}`,
+      `work.declineReason.note ${write}`,
     ]);
   });
 });

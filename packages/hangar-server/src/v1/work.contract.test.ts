@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { IDEMPOTENCY_HEADER, mintId } from "@crewhaus/control-contract";
+import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { readPage, runsLedger } from "@crewhaus/control-records";
 import { openWorkStore, workLedger } from "@crewhaus/tool-work/work-items";
 import { type V1Home, v1Home } from "../__test__/v1-home";
@@ -186,6 +187,49 @@ describe("the owner's work", () => {
     const ids = (listed.body["items"] as Array<{ id: string }>).map((i) => i.id);
     expect(ids).toEqual(expect.arrayContaining([wi, idea, pain]));
     expect(typeof listed.body["snapshotAt"]).toBe("string");
+  });
+
+  test("why a pull request was declined is asked once, and answered by a person", async () => {
+    const wi = await add("Teach the importer dates");
+    const path = `/api/v1/work/${h.id}/work/${wi}`;
+    const asked = async () => {
+      const read = await home.call("GET", path);
+      expect(SCHEMAS["workItemDetail"]?.safeParse(read.body).error?.issues ?? []).toEqual([]);
+      return read.body["declineReason"];
+    };
+    const answer = (body: unknown, secret?: string) =>
+      home.call("POST", `${path}/decline-reason`, {
+        body,
+        ...(secret !== undefined ? { secret } : {}),
+      });
+    expect(await asked()).toBeNull();
+    const early = await answer({ reason: "wont-fix" });
+    expect(early.status).toBe(409);
+    expect(errorOf(early.body)).toMatchObject({ reason: "nothing_to_answer", current: "open" });
+    const closed = await openWorkStore(h.dir).transition(
+      wi,
+      "closed",
+      { outcome: "declined", reasonCode: "pr-closed" },
+      { by: "sys:outcomes", via: "system", role: "system" },
+      "work.outcomes",
+    );
+    expect(closed.ok).toBe(true);
+    expect(await asked()).toEqual({ state: "ask" });
+    const service = await home.service("decliner", [h.id], { permissions: ["h.run.submit"] });
+    expect((await answer({ reason: "wont-fix" }, service.secret)).status).toBe(403);
+    expect((await answer({ reason: "because" })).status).toBe(400);
+    expect(await asked()).toEqual({ state: "ask" });
+    const done = await answer({ reason: "wont-fix", note: "We replaced it." });
+    expect(done.status).toBe(200);
+    expect(done.body["receipt"]).toMatchObject({ kind: "work.declineReason", state: "succeeded" });
+    expect(itemOf(done.body)).toMatchObject({ state: "closed", outcome: "declined" });
+    expect(await asked()).toEqual({ state: "answered", reason: "wont-fix" });
+    const twice = await answer({ reason: "skipped" });
+    expect(twice.status).toBe(409);
+    expect(errorOf(twice.body)).toMatchObject({
+      reason: "already_answered",
+      current: "wont-fix",
+    });
   });
 
   test("an issue of a repository the harness does not bind needs a connection, and a continuity goal is adopted once", async () => {

@@ -13,10 +13,11 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type ModelConnection, writeOwnerBlock } from "@crewhaus/access-control";
 import { CREATION_COMMAND_KINDS, type CommandReceipt, mintId } from "@crewhaus/control-contract";
 import {
@@ -26,8 +27,12 @@ import {
   connectionSubjectDigest,
   controlPaths,
   foldConnections,
+  projectEventsLedger,
+  projectUsageFileOf,
   readConnectionBindings,
   readHomeInstallationBindings,
+  readPage,
+  readProjectUsage,
   readSubjects,
   writeHarnessIdentity,
   writeHomeInstallationBinding,
@@ -67,7 +72,7 @@ import {
   projectCommands,
 } from "./areas/creation";
 import { unfinishedLines } from "./areas/lease-effects";
-import { NOW, type Rig, removeTempDirs, rig } from "./test-helpers";
+import { NOW, type Rig, removeTempDirs, rig, tempDir } from "./test-helpers";
 
 afterEach(removeTempDirs);
 
@@ -326,6 +331,221 @@ describe("connections", () => {
     });
     const exclude = projectCommands().exclude(head, mintId("src"), true);
     expect(!exclude.ok && exclude.refusal.reason).toBe("not_served");
+  });
+});
+
+/** The harness's project event lines, oldest first. */
+const eventsOf = (r: Rig) =>
+  readPage(projectEventsLedger(r.harness), { limit: 100 })
+    .items.map((item) => item.record)
+    .reverse();
+
+/** A hosted repository, connected and bound as `name`; nothing read from it yet. */
+async function bound(r: Rig, name = "widgets", repo = "acme/widgets"): Promise<string> {
+  const work = projectCommands();
+  const added = await submit(
+    r,
+    "connections.repositories.add",
+    work.add(homeOf(r), MANAGER, { provider: "github", repo }),
+    "workspace",
+  );
+  const con = added.value?.["connection"] as string;
+  const head = { harnessDir: r.harness, harness: HRN, now: () => NOW };
+  await submit(
+    r,
+    "connections.bind",
+    work.bind(homeOf(r), head, MANAGER, { name, connection: con, scope: "read" }),
+    "harness",
+  );
+  return con;
+}
+
+describe("the project event log", () => {
+  const AT = new Date(NOW).toISOString();
+
+  test("bind, sync, discover and unbind each append one line, with the receipt's id and no name", async () => {
+    const r = rig();
+    const head = { harnessDir: r.harness, harness: HRN, now: () => NOW };
+    const con = await bound(r);
+    const [line] = eventsOf(r);
+    expect(line).toEqual({
+      v: 1,
+      at: AT,
+      type: "connection.bound",
+      connection: con,
+      cmd: expect.stringMatching(/^cmd_/),
+    });
+    let answer: { ok: true } | { ok: false; code: string; message: string } = { ok: true };
+    const counts = { included: 3, omitted: 1, sources: 4 };
+    const work = projectCommands({
+      sync: async () => answer,
+      discover: async () => (answer.ok ? { ...answer, counts } : answer),
+    });
+    const sync = () =>
+      submit(r, "connections.sync", work.sync(homeOf(r), head, "widgets"), "harness");
+    const discover = () => submit(r, "project.discover", work.discover(head, undefined), "harness");
+    const synced = await sync();
+    const discovered = await discover();
+    expect(eventsOf(r).slice(1)).toEqual([
+      {
+        v: 1,
+        at: AT,
+        type: "connection.synced",
+        connection: con,
+        state: "connected",
+        sync: "ok",
+        cmd: synced.receipt?.id,
+      },
+      { v: 1, at: AT, type: "project.discovered", counts, cmd: discovered.receipt?.id },
+    ]);
+    // A sync the host refused is still a sync that ran; a discovery that failed found nothing.
+    answer = { ok: false, code: "unavailable", message: "GitHub said no to acme/widgets" };
+    expect((await sync()).receipt?.state).toBe("failed");
+    expect((await discover()).receipt?.state).toBe("failed");
+    expect(eventsOf(r).slice(3)).toMatchObject([
+      { type: "connection.synced", connection: con, state: "unreachable", sync: "failed" },
+    ]);
+    await submit(r, "connections.unbind", work.unbind(homeOf(r), head, "widgets"), "harness");
+    expect(eventsOf(r).slice(4)).toMatchObject([{ type: "connection.unbound", connection: con }]);
+    expect(JSON.stringify(eventsOf(r))).not.toContain("widgets");
+  });
+
+  test("an effect that runs again under its receipt appends nothing", async () => {
+    const r = rig();
+    await bound(r);
+    const head = { harnessDir: r.harness, harness: HRN, now: () => NOW };
+    const plan = projectCommands({ discover: async () => ({ ok: true }) }).discover(head, []);
+    if (!plan.ok) throw new Error(plan.refusal.message);
+    const done = await submit(r, "project.discover", plan, "harness");
+    const lines = eventsOf(r).length;
+    const again = await plan.effect(done.receipt as CommandReceipt);
+    expect(again.settle.state).toBe("succeeded");
+    expect(eventsOf(r)).toHaveLength(lines);
+  });
+
+  test("a log that cannot be written leaves the change made, and the receipt says so", async () => {
+    const r = rig();
+    const dir = join(r.harness, projectEventsLedger(r.harness).records.dir as string);
+    mkdirSync(dirname(dir), { recursive: true });
+    writeFileSync(dir, "a file where the log's directory goes");
+    const con = await bound(r);
+    const read = readConnectionBindings(r.harness);
+    expect(read.state === "present" && read.file.bindings["widgets"]?.connection).toBe(con);
+    const head = { harnessDir: r.harness, harness: HRN, now: () => NOW };
+    // A check that failed names both: why it failed, and that no open page was told.
+    const synced = await submit(
+      r,
+      "connections.sync",
+      projectCommands({
+        sync: async () => ({ ok: false, code: "unavailable", message: "no answer" }),
+      }).sync(homeOf(r), head, "widgets"),
+      "harness",
+    );
+    expect(synced.receipt).toMatchObject({
+      state: "failed",
+      effects: [{ kind: "events", status: "failed", note: expect.any(String) }],
+    });
+    expect(synced.value).toEqual({ problem: "no answer" });
+    const gone = await submit(
+      r,
+      "connections.unbind",
+      projectCommands().unbind(homeOf(r), head, "widgets"),
+      "harness",
+    );
+    expect(gone.receipt?.state).toBe("succeeded");
+    expect(gone.receipt?.effects).toMatchObject([
+      { kind: "binding", status: "done" },
+      { kind: "events", status: "failed" },
+    ]);
+  });
+});
+
+describe("the usage file", () => {
+  const head = (r: Rig) => ({ harnessDir: r.harness, harness: HRN, now: () => NOW });
+
+  test("only a regular file outside the harness, named whole, by a person who manages the registry", () => {
+    const r = rig();
+    const outside = tempDir("creation-usage-");
+    const good = join(outside, "usage.csv");
+    writeFileSync(good, "event,date\n");
+    mkdirSync(join(outside, "folder.csv"));
+    symlinkSync(good, join(outside, "link.csv"));
+    writeFileSync(join(r.harness, "inside.csv"), "event,date\n");
+    const work = projectCommands();
+    const refusal = (path: unknown, caller = MANAGER) => {
+      const plan = work.connectUsage(head(r), caller, { path } as never);
+      return plan.ok ? "taken" : `${plan.refusal.code} ${plan.refusal.reason}`;
+    };
+    expect(refusal(good)).toBe("taken");
+    for (const path of [
+      "usage.csv",
+      join(outside, "link.csv"),
+      join(outside, "folder.csv"),
+      join(outside, "missing.csv"),
+      join(r.harness, "inside.csv"),
+      outside,
+    ]) {
+      expect(`${path} ${refusal(path)}`).toBe(`${path} invalid file_unusable`);
+    }
+    expect(refusal(7)).toBe("invalid invalid_field");
+    expect(refusal(good, { by: OWNER, managesRegistry: false })).toBe("forbidden not_allowed");
+    expect(existsSync(join(r.harness, projectUsageFileOf(r.harness)))).toBe(false);
+  });
+
+  test("connect, discover with no repository, and disconnect", async () => {
+    const r = rig();
+    const path = join(tempDir("creation-usage-"), "usage.jsonl");
+    writeFileSync(path, "");
+    const work = projectCommands({ discover: async () => ({ ok: true }) });
+    expect(work.disconnectUsage(head(r))).toMatchObject({
+      ok: false,
+      refusal: { code: "not_found", reason: "usage_unknown" },
+    });
+    expect(work.discover(head(r), undefined)).toMatchObject({
+      ok: false,
+      refusal: { reason: "needs_connection" },
+    });
+    const connect = () =>
+      submit(r, "project.usage.connect", work.connectUsage(head(r), MANAGER, { path }), "harness");
+    const done = await connect();
+    expect(done.receipt).toMatchObject({
+      state: "succeeded",
+      effects: [{ kind: "usage", status: "done" }],
+    });
+    expect(readProjectUsage(r.harness)).toEqual({
+      state: "present",
+      file: {
+        v: 1,
+        path,
+        format: "jsonl",
+        boundAt: new Date(NOW).toISOString(),
+        boundBy: done.receipt?.actor as string,
+        cmd: done.receipt?.id as string,
+      },
+    });
+    // The receipt holds no path, as no receipt does.
+    expect(JSON.stringify(done.receipt)).not.toContain("usage.jsonl");
+    const reconcile = CREATION_RUNTIME.reconcilers?.["project.usage.connect"];
+    const ctx = { harnessDir: r.harness } as never;
+    expect(await reconcile?.(done.receipt as CommandReceipt, ctx)).toBe("done");
+    expect((await connect()).receipt?.effects).toMatchObject([
+      { kind: "usage", status: "skipped" },
+    ]);
+    expect(work.discover(head(r), undefined).ok).toBe(true);
+    expect(work.discover(head(r), ["app#1"])).toMatchObject({
+      ok: false,
+      refusal: { reason: "invalid_field" },
+    });
+    const gone = await submit(
+      r,
+      "project.usage.disconnect",
+      work.disconnectUsage(head(r)),
+      "harness",
+    );
+    expect(gone.receipt?.state).toBe("succeeded");
+    expect(readProjectUsage(r.harness)).toEqual({ state: "absent" });
+    expect(existsSync(path)).toBe(true);
+    expect(await reconcile?.(done.receipt as CommandReceipt, ctx)).toBe("unknown");
   });
 });
 
@@ -727,6 +947,71 @@ describe("use-grants, removal everywhere, and each credential's own server", () 
     );
     expect(unbound.receipt?.state).toBe("succeeded");
     expect(record()).toBeUndefined();
+    // Each bind and the unbind is one event of the harness's own log, naming the connection.
+    expect(eventsOf(r).map((e) => [e["type"], e["connection"]])).toEqual([
+      ["connection.bound", con],
+      ["connection.bound", con],
+      ["connection.unbound", con],
+    ]);
+    // Bound to read where it could propose is a change too; what Home alone held ends once.
+    for (const scope of ["propose", "read"] as const) {
+      await submit(
+        r,
+        "connections.bind",
+        projectCommands().bind(homeOf(r), head, MANAGER, { name: "app", connection: con, scope }),
+        "binding",
+      );
+    }
+    rmSync(join(r.harness, connectionBindingsFileOf(r.harness)));
+    await submit(
+      r,
+      "connections.unbind",
+      projectCommands().unbind(homeOf(r), head, "app"),
+      "binding",
+    );
+    expect(
+      eventsOf(r)
+        .slice(3)
+        .map((e) => e["type"]),
+    ).toEqual(["connection.bound", "connection.bound", "connection.unbound"]);
+  });
+
+  test("a folder Home does not list: its own entry goes, and that is one event", async () => {
+    const r = rig();
+    const con = await bound(r);
+    const head = { harnessDir: r.harness, harness: HRN };
+    const home: ConnectionHome = { ...homeOf(r), registeredDirs: () => [] };
+    const before = eventsOf(r).length;
+    const gone = await submit(
+      r,
+      "connections.unbind",
+      projectCommands().unbind(home, head, "widgets"),
+      "harness",
+    );
+    expect(gone.receipt?.state).toBe("succeeded");
+    expect(eventsOf(r).slice(before)).toMatchObject([
+      { type: "connection.unbound", connection: con },
+    ]);
+  });
+
+  test("a harness whose folder is gone ends its access, and no folder is made to say so", async () => {
+    const r = rig();
+    const con = await bound(r);
+    rmSync(r.harness, { recursive: true });
+    await writeHomeInstallationBinding(r.hangarRoot, {
+      harness: HRN,
+      name: "widgets",
+      binding: { connection: con, repoId: 7, repo: "acme/widgets", scope: "read" },
+    });
+    const head = { harnessDir: r.harness, harness: HRN };
+    const gone = await submit(
+      r,
+      "connections.unbind",
+      projectCommands().unbind(homeOf(r), head, "widgets"),
+      "binding",
+    );
+    expect(gone.receipt?.state).toBe("succeeded");
+    expect(existsSync(r.harness)).toBe(false);
   });
 });
 
@@ -737,6 +1022,45 @@ describe("the creation area's runtime", () => {
     expect(Object.keys(CREATION_RUNTIME.reconcilers ?? {})).toEqual(
       expect.arrayContaining(["connections.sync", "project.discover"]),
     );
+  });
+
+  test("retire: each binding's end is one event, once for the retire, and the usage file is forgotten", async () => {
+    const r = rig();
+    const one = await bound(r, "one", "acme/one");
+    const two = await bound(r, "two", "acme/two");
+    const path = join(tempDir("creation-usage-"), "usage.jsonl");
+    writeFileSync(path, "");
+    const head = { harnessDir: r.harness, harness: HRN };
+    const work = projectCommands();
+    await submit(r, "project.usage.connect", work.connectUsage(head, MANAGER, { path }), "harness");
+    const before = eventsOf(r).length;
+    const ctx = { harnessDir: r.harness, actor: OWNER, now: NOW, cmd: mintId("cmd") };
+    expect((await REPOSITORY_BINDINGS_REVOKER.plan(ctx)).map((p) => p.kind)).toEqual([
+      "repository-binding",
+      "repository-binding",
+      "usage-file",
+    ]);
+    expect(eventsOf(r)).toHaveLength(before);
+    const effects = await REPOSITORY_BINDINGS_REVOKER.revoke(ctx);
+    expect(effects.map((e) => [e.kind, e.status])).toEqual([
+      ["retire.repository-binding", "done"],
+      ["retire.repository-binding", "done"],
+      ["retire.usage-file", "done"],
+    ]);
+    expect(eventsOf(r).slice(before)).toEqual(
+      [one, two].map((connection) => ({
+        v: 1,
+        at: new Date(NOW).toISOString(),
+        type: "connection.unbound",
+        connection,
+        cmd: ctx.cmd,
+      })),
+    );
+    expect(readProjectUsage(r.harness)).toEqual({ state: "absent" });
+    expect(existsSync(path)).toBe(true);
+    // Run again for the same retire, there is nothing left to end and nothing more to say.
+    expect(await REPOSITORY_BINDINGS_REVOKER.revoke(ctx)).toEqual([]);
+    expect(eventsOf(r)).toHaveLength(before + 2);
   });
 
   test("every command that changes a session has its recovery, in Home's own ledger", () => {
@@ -1426,6 +1750,72 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
         },
         { extraRepos: ["acme/gears"] },
       ),
+  );
+
+  /** The harness's own list cannot be written, while its event log can; answers the way back. */
+  const shutList = (w: World): (() => void) => {
+    const file = join(w.r.harness, connectionBindingsFileOf(w.r.harness));
+    const held = readFileSync(file, "utf8");
+    rmSync(file);
+    mkdirSync(file);
+    return () => {
+      rmSync(file, { recursive: true });
+      writeFileSync(file, held);
+    };
+  };
+
+  slow("a name that moves to another repository ends one and binds one, an event each", () =>
+    on(
+      async (w) => {
+        const first = w.home.repo.con;
+        const second = w.home.extraRepos[0]?.con as string;
+        const told = (from: number) =>
+          eventsOf(w.r)
+            .slice(from)
+            .map((e) => [e["type"], e["connection"]]);
+        const before = eventsOf(w.r).length;
+        expect((await moveApp(w, "read")).receipt?.state).toBe("succeeded");
+        expect(told(before)).toEqual([
+          ["connection.unbound", first],
+          ["connection.bound", second],
+        ]);
+        // The harness's own list could not follow: what ended is told, and nothing was bound.
+        const moved = eventsOf(w.r).length;
+        rewrite(w, (b) => {
+          Reflect.deleteProperty(b, "app");
+        });
+        const back = bindAt(w, "read", "app", first);
+        shutList(w);
+        expect((await w.change("connections.bind", back)).receipt?.state).toBe("failed");
+        expect(w.recorded()).toBeUndefined();
+        expect(told(moved)).toEqual([["connection.unbound", second]]);
+      },
+      { extraRepos: ["acme/gears"] },
+    ),
+  );
+
+  slow("a bind that narrows is an event only once the harness's own list says so", () =>
+    on(
+      async (w) => {
+        const before = eventsOf(w.r).length;
+        const plan = bindAt(w, "read");
+        const open = shutList(w);
+        const done = await w.change("connections.bind", plan);
+        // Home's record is narrowed all the same; the harness's own list still says otherwise.
+        expect(w.recorded()).toMatchObject({ app: { scope: "read" } });
+        expect(done.receipt?.effects?.filter((e) => e.kind === "events")).toEqual([]);
+        expect(eventsOf(w.r)).toHaveLength(before);
+        open();
+        expect(w.bound()).toMatchObject({ app: { scope: "propose" } });
+        await w.change("connections.bind", bindAt(w, "read"));
+        expect(
+          eventsOf(w.r)
+            .slice(before)
+            .map((e) => [e["type"], e["connection"]]),
+        ).toEqual([["connection.bound", w.home.repo.con]]);
+      },
+      { scope: "propose" },
+    ),
   );
 
   slow(

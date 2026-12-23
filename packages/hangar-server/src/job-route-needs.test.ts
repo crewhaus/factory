@@ -972,6 +972,7 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/notifications.ts manages",
         "v1/project.ts callerOf",
         "v1/project.ts connectionViews",
+        "v1/project.ts usageGet",
         "v1/quality.ts create",
         "v1/quality.ts proofGet",
         "v1/runs.ts create",
