@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import { append } from "./ledger";
 import {
@@ -195,7 +195,7 @@ describe("the usage file record", () => {
     symlinkSync(root, join(outside, "door"));
     expect(refused(join(outside, "door", "usage.csv"))).toContain("inside the harness");
     // A file beside the harness whose name starts with two dots is outside it.
-    const beside = join(root, "..", `..${root.split("/").at(-1)}.csv`);
+    const beside = join(root, "..", `..${basename(root)}.csv`);
     writeFileSync(beside, "");
     dirs.push(beside);
     expect(projectUsageFileAt(root, beside).ok).toBe(true);

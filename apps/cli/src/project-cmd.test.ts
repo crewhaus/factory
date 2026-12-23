@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import {
   foldConnections,
@@ -302,7 +302,7 @@ describe("crewhaus project usage", () => {
       "Usage unknown: no usage data is connected.",
       "Connect a file with: crewhaus project usage connect <file>",
     ]);
-    const relative = join("..", feed.split("/").at(-1) as string, "usage.csv");
+    const relative = join("..", basename(feed), "usage.csv");
     const connected = await w.project(["usage", "connect", relative]);
     expect(connected.exitCode).toBe(0);
     expect(connected.lines[0]).toBe(

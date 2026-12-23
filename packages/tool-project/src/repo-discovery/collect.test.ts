@@ -577,7 +577,7 @@ describe("one cap and one signal bound a whole folder", () => {
       { kind: "folder", root },
       { caps: { treeEntries: 100 }, readDir },
     );
-    expect(seen.listed.map((path) => path.slice(root.length))).toEqual(["", "/src"]);
+    expect(seen.listed.map((path) => relative(root, path))).toEqual(["", "src"]);
     expect(seen.names).toBe(4);
     expect(got.included.map((e) => e.ref)).toEqual(["README.md"]);
     expect(got.omitted).toContainEqual(REST);
