@@ -26,11 +26,11 @@ import {
 } from "@crewhaus/control-records";
 import { workspaceCommandsLedger } from "@crewhaus/control-service";
 import { connectionsById } from "@crewhaus/github-app";
-import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { openHangarRegistry, unbindCommand } from "@crewhaus/harness-registry";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { leasePathOf, readLease } from "@crewhaus/tool-codehost/credentials";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
-import { type TestHome, removeRoots, seedHome } from "../../../github-app/src/test-helpers";
+import { type TestHome, inJson, removeRoots, seedHome } from "../../../github-app/src/test-helpers";
 import { type V1Home, v1Home } from "../__test__/v1-home";
 
 const SLOW = 60_000; // a whole Home boots, and each step asks a loopback GitHub
@@ -421,7 +421,7 @@ describe("a harness another Home that serves the list has access on record for",
         const bindings = `/api/v1/harnesses/${a.id}/connections`;
         const through = (scope: string) => ({ name: "app", connection: made.repo.con, scope });
         const line = `Another Home that serves this list still has GitHub access on record as app, to propose changes, for ${a.id}. `;
-        const ends = `CREWHAUS_HANGAR_ROOT=${other} crewhaus repo unbind app --harness ${a.id}`;
+        const ends = unbindCommand("app", a.id, other);
         const bare = "Someone who manages that Home can end it.";
         for (const [secret, says] of [
           [undefined, `To end it: ${ends}`],
@@ -441,15 +441,15 @@ describe("a harness another Home that serves the list has access on record for",
             });
             const receipt = JSON.stringify(done.body["receipt"]);
             expect(receipt).toContain(COUNT);
-            expect(receipt).not.toContain(other);
+            expect(receipt).not.toContain(inJson(other));
             expect(receipt).not.toContain("crewhaus repo");
           }
           // Refused, with nothing bound any more: the same words.
           const refused = await send("DELETE", `${bindings}/app`, undefined, secret);
           expect(refused.status).toBe(404);
           expect(JSON.stringify(refused.body)).toContain(line);
-          expect(JSON.stringify(refused.body).includes(other)).toBe(secret === undefined);
-          expect(JSON.stringify(refused.body)).toContain(says);
+          expect(JSON.stringify(refused.body).includes(inJson(other))).toBe(secret === undefined);
+          expect(JSON.stringify(refused.body)).toContain(inJson(says));
           expect((await send("POST", bindings, through("propose"))).status).toBeLessThan(300);
         }
         // Taking the harness off the list is held by it, in the same way.
@@ -462,11 +462,11 @@ describe("a harness another Home that serves the list has access on record for",
         }
         await send("DELETE", `${bindings}/app`);
         const held = await own.call("DELETE", `/api/h/${a.id}`);
-        expect(JSON.stringify(held.body)).toContain(other);
+        expect(JSON.stringify(held.body)).toContain(inJson(other));
         const asked = await own.call("DELETE", `/api/h/${a.id}`, { secret: max.secret });
         expect(asked.status).toBe(409);
         expect(JSON.stringify(asked.body)).toContain(bare);
-        expect(JSON.stringify(asked.body)).not.toContain(other);
+        expect(JSON.stringify(asked.body)).not.toContain(inJson(other));
         // A retire and its dry run say it too.
         const retire = `/api/v1/harnesses/${a.id}/controls/retire`;
         const steps = (body: Record<string, unknown>) =>
@@ -479,7 +479,7 @@ describe("a harness another Home that serves the list has access on record for",
         expect(steps(retired.body)).toContain(`${line}To end it: ${ends}`);
         const receipt = JSON.stringify(retired.body["receipt"]);
         expect(receipt).toContain(COUNT);
-        expect(receipt).not.toContain(other);
+        expect(receipt).not.toContain(inJson(other));
       } finally {
         await own.t.stop();
         await at.stop();

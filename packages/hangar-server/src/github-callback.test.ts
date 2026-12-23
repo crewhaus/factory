@@ -52,6 +52,7 @@ import {
   rebindAt,
   removeRoots,
   seedHome,
+  shownOn,
   timeOf,
   twoServers,
 } from "../../github-app/src/test-helpers";
@@ -152,6 +153,15 @@ const forgetServer = (home: TestHome, con: string) =>
     held.name(con, rest);
   });
 
+/** Give the app another name: one with quotes in it is escaped on a page, and in a command. */
+const nameWith = (home: TestHome, label: string) =>
+  changeConnections(home.hangarRoot, (held) =>
+    held.name(home.app.con, { ...held.subjects.get(home.app.con), label }),
+  );
+
+/** What a person reads on the page a callback answered with. */
+const shown = async (answer: Response | undefined) => shownOn((await answer?.text()) ?? "");
+
 const userCalls = (fake: FakeGitHub) =>
   fake.requests().filter((r) => r.includes("/login/oauth/access_token") || / \/user\b/.test(r));
 
@@ -183,7 +193,7 @@ describe("a person linking their GitHub account", () => {
         }),
       );
       expect(answer?.status).toBe(502);
-      expect(await answer?.text()).toContain(noHost(home.hangarRoot, home.app.con));
+      expect(await shown(answer)).toContain(noHost(home.hangarRoot, home.app.con));
       expect(userCalls(fake)).toEqual([]);
       expect(linked).toEqual([]);
     } finally {
@@ -369,7 +379,7 @@ describe("a person linking their GitHub account", () => {
       expect(answer?.status).toBe(502);
       const says = noClient(home.hangarRoot, home.app.con);
       expect(says).toContain(`crewhaus github disconnect ${home.app.con} --confirm `);
-      expect(await answer?.text()).toContain(says);
+      expect(await shown(answer)).toContain(says);
       expect(userCalls(fake)).toEqual([]);
     } finally {
       await fake.stop();
@@ -778,6 +788,7 @@ describe("the page after picking repositories, for an app Home cannot sync", () 
       const fake = fakeGitHub();
       try {
         const home = await seedHome(fake);
+        await nameWith(home, 'Bob\'s "tools" & <co>');
         await spoil(home);
         const flow = startFlow(home.hangarRoot, {
           purpose: "setup",
@@ -790,7 +801,7 @@ describe("the page after picking repositories, for an app Home cannot sync", () 
           back("setup", { state: flow.state, setup_action: "install" }, flow),
           servingOf(home, undefined),
         );
-        const page = await answer?.text();
+        const page = await shown(answer);
         expect(page).toContain(says(home.hangarRoot, home.app.con));
         expect(page).not.toContain("sync GitHub again");
         expect(fake.requests()).toHaveLength(before);

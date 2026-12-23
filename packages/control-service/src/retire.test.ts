@@ -29,7 +29,7 @@ import {
   writeHomeInstallationBinding,
 } from "@crewhaus/control-records";
 import { refreshLeases } from "@crewhaus/github-app";
-import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { openHangarRegistry, unbindCommand } from "@crewhaus/harness-registry";
 import { createPendingApprovalStore } from "@crewhaus/session-store";
 import { leasePathOf, shellWord } from "@crewhaus/tool-codehost/credentials";
 import {
@@ -645,7 +645,7 @@ describe("retiring a harness Home issued a GitHub token to", () => {
         });
         const rows = [{ id: HARNESS_ID, dir: home.harnessDir }];
         expect(await left(rows, { homes: [other] }, [one])).toEqual([
-          expect.stringContaining(`CREWHAUS_HANGAR_ROOT=${other} ${ends}`),
+          expect.stringContaining(`: ${unbindCommand("app", HARNESS_ID, other)}`),
         ]);
         // One who does not manage Home is told of it, and not where it is.
         expect(await left(rows, { homes: [other], paths: false }, [none, one])).toEqual([

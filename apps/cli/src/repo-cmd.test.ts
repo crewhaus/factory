@@ -41,7 +41,11 @@ import {
   workspaceCommandsLedger,
 } from "@crewhaus/control-service";
 import { refreshLeases } from "@crewhaus/github-app";
-import { HARNESS_IDENTITY_REL, openHangarRegistry } from "@crewhaus/harness-registry";
+import {
+  HARNESS_IDENTITY_REL,
+  openHangarRegistry,
+  unbindCommand,
+} from "@crewhaus/harness-registry";
 import { readLease } from "@crewhaus/tool-codehost/credentials";
 import { outcomesLedger } from "@crewhaus/tool-work/work-items";
 import {
@@ -619,7 +623,7 @@ describe("crewhaus repo", () => {
         writeHarnessIdentity(w.harness, { id: OTHER });
         const reg = openHangarRegistry({ env: plain });
         expect(reg.upsert({ dir: w.harness }).id).toBe(HRN);
-        const elsewhere = `CREWHAUS_HANGAR_ROOT=${w.hangarRoot} ${ENDS}`;
+        const elsewhere = unbindCommand("app", HRN, w.hangarRoot);
         expect(() => reg.remove(HRN)).toThrow(elsewhere);
         mkdirSync(join(w.hangarRoot, "registry", "hangar"));
         const out = await runRepoCommand(["unbind", "app", "--harness", w.harness], {

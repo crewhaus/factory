@@ -37,6 +37,7 @@ import {
   HARNESS_IDENTITY_REL,
   HOME_ACCESS_REL,
   readRecordedAccess,
+  unbindCommand,
 } from "@crewhaus/harness-registry";
 import { readLease, shellWord } from "@crewhaus/tool-codehost/credentials";
 import { writeBindings } from "@crewhaus/tool-work/workspace";
@@ -45,6 +46,7 @@ import {
   type Interrupt,
   REVOKE,
   type TestHome,
+  inJson,
   interrupting,
   removeRoots,
   seedHome,
@@ -1418,7 +1420,7 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
     const text = JSON.stringify(receipt?.effects ?? []);
     expect((text.match(/hrn_[0-9a-f]+/g) ?? []).filter((id) => id !== own)).toEqual([]);
     expect(text).not.toContain("crewhaus ");
-    expect(text).not.toContain(realpathSync(tmpdir()));
+    expect(text).not.toContain(inJson(realpathSync(tmpdir())));
   };
   /** `dir` with the id its own file names changed, taken away, or left. */
   const identity = {
@@ -1524,9 +1526,7 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
       const said = done.value?.["stands"] as string[];
       expect(said).toHaveLength(2);
       expect(said[0]).toEndWith(`: ${ENDS}`);
-      expect(said[1]).toEndWith(
-        `CREWHAUS_HANGAR_ROOT=${other} crewhaus repo unbind app --harness ${elsewhere}`,
-      );
+      expect(said[1]).toEndWith(`: ${unbindCommand("app", elsewhere, other)}`);
       // What is kept counts them, in words that are true for any reader.
       expect(unfinishedLines(done.receipt?.effects)).toEqual([
         "2 records of GitHub access that may be this harness's still stand.",
@@ -1553,7 +1553,7 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
       expect(without.refusal.message).toContain("Another Home that serves this list");
       expect(without.refusal.message).toContain("Someone who manages that Home can end it.");
       expect(without.refusal.verb).toBeUndefined();
-      expect(JSON.stringify(without.refusal)).not.toContain(other);
+      expect(JSON.stringify(without.refusal)).not.toContain(inJson(other));
     }),
   );
 
@@ -1608,7 +1608,7 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
         };
         const bind = (at: ConnectionHome, scope: "read" | "propose", connection: string) =>
           w.work.bind(at, w.head, MANAGER, { name: "app", connection, scope });
-        const ends = `CREWHAUS_HANGAR_ROOT=${other} ${ENDS}`;
+        const ends = unbindCommand("app", HRN, other);
         const line = `Another Home that serves this list still has GitHub access on record as app, to propose changes, for ${HRN}. To end it: ${ends}`;
         const gears = w.home.extraRepos[0]?.con as string;
         const unbind = (at: ConnectionHome) => w.work.unbind(at, w.head, "app");
@@ -1894,7 +1894,7 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
       const done = await submit(w.r, "connections.remove", plan, "workspace");
       expect(done.receipt?.state).toBe("succeeded");
       expect(unfinishedLines(done.receipt?.effects)).toEqual([
-        expect.stringContaining("Home may still have bindings to it: connections/"),
+        expect.stringContaining(`Home may still have bindings to it: ${HOME_ACCESS_REL}`),
       ]);
       expect(w.fake.revokedTokens()).toEqual([w.fake.issuedTokens()[0]?.token as string]);
       const names = readSubjects(w.r.hangarRoot);

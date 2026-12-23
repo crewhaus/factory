@@ -40,6 +40,17 @@ export function removeRoots(): void {
   for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true });
 }
 
+/** The text of a page of Home's as a person reads it, whatever characters it had to escape. */
+export const shownOn = (html: string): string =>
+  html
+    .replaceAll("&quot;", '"')
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+
+/** `text` as it stands inside JSON: each backslash of a Windows path is two there. */
+export const inJson = (text: string): string => JSON.stringify(text).slice(1, -1);
+
 export type TestHome = {
   readonly hangarRoot: string;
   readonly harnessDir: string;

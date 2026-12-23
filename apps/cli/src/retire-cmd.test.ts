@@ -35,7 +35,11 @@ import {
 } from "@crewhaus/control-records";
 import { commandsLedgerOf, retireSteps, workspaceCommandsLedger } from "@crewhaus/control-service";
 import { connectionsById, disconnectApp, refreshLeases } from "@crewhaus/github-app";
-import { HARNESS_IDENTITY_REL, openHangarRegistry } from "@crewhaus/harness-registry";
+import {
+  HARNESS_IDENTITY_REL,
+  openHangarRegistry,
+  unbindCommand,
+} from "@crewhaus/harness-registry";
 import type { ProcessOps, SpawnedProcess } from "@crewhaus/harness-supervisor";
 import { openVault } from "@crewhaus/people/vault";
 import { createHomeSecrets } from "@crewhaus/secrets-manager";
@@ -783,7 +787,8 @@ describe("a retired harness's GitHub access", () => {
         fake,
         github: seeded.ports,
         printed: (command) => {
-          const words = command.split(" ");
+          // PowerShell sets the variable by itself first; the command that follows is the same.
+          const words = command.replace(/^\$env:(\w+)='(.*?)'; /, "$1=$2 ").split(" ");
           const env: Record<string, string> = { ...s.opts.env };
           while (words[0]?.includes("=")) {
             const [name, value] = (words.shift() as string).split("=");
@@ -1071,11 +1076,10 @@ describe("a retired harness's GitHub access", () => {
         openHangarRegistry({ root: s.registryRoot, env: {} }).noteHome(other);
         const out = await printed(`crewhaus repo unbind app --harness ${s.dir}`);
         expect(out.exitCode).toBe(0);
-        const ends = `CREWHAUS_HANGAR_ROOT=${other} crewhaus repo unbind app --harness ${s.row.id}`;
-        expect(
-          out.lines.filter((l) => l.includes("Another Home")),
-          out.lines.join("\n"),
-        ).toEqual([expect.stringMatching(new RegExp(`To end it: ${ends}$`))]);
+        const ends = unbindCommand("app", s.row.id, other);
+        const said = out.lines.filter((l) => l.includes("Another Home"));
+        expect(said, out.lines.join("\n")).toHaveLength(1);
+        expect(said[0]).toEndWith(`To end it: ${ends}`);
         expect((await printed(ends)).exitCode).toBe(0);
         expect(readHomeInstallationBindings(other)).not.toMatchObject({
           bindings: { [s.row.id]: { app: {} } },
