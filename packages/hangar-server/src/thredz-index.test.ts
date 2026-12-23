@@ -67,11 +67,14 @@ function harness(
   return { id, dir };
 }
 
-const contextOf = ({ dir }: { readonly dir: string }): SessionContext => ({
-  // Home's own environment has a value for every name too. No identity may use one.
-  env: { CREW_VALUE: READER, WRITER_VALUE: READER, READER_VALUE: READER, THREDZ_API_KEY: READER },
-  contain: (segments) => join(dir, ...segments),
-});
+const contextOf = ({ dir }: { readonly dir: string }): SessionContext => {
+  const whole = {
+    // Home's own environment has a value for every name too. No identity may use one.
+    env: { CREW_VALUE: READER, WRITER_VALUE: READER, READER_VALUE: READER, THREDZ_API_KEY: READER },
+    contain: (segments: readonly string[]) => join(dir, ...segments),
+  };
+  return whole;
+};
 
 const SIMPLE = (fake: FakeThredz, ...more: string[]) => [
   "name: simple",
@@ -453,7 +456,8 @@ describe("how much is asked, and how often", () => {
       ...Array.from({ length: IDENTITIES_MAX - 1 }, (_, n) => `r${n}`),
     ]);
     expect(found.leftOut).toBe(41 - IDENTITIES_MAX);
-    expect(read.filter((path) => path.startsWith(".env"))).toEqual([".env", ".env.local"]);
+    // The folder, the spec once, and the folder again once its env files are read for every key.
+    expect(read).toEqual(["", "crewhaus.yaml", ""]);
   });
 
   test("a workspace that does not answer holds up no other, now or at the next reading", async () => {

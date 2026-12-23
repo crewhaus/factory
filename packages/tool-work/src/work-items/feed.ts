@@ -36,6 +36,7 @@ export type ThredzTasksAnswer =
         readonly status?: string;
       }[];
     }
+  /** With a `remedy`, it says why. Without, the harness's spec has no `thredz:` block. */
   | { readonly state: "unsupported"; readonly remedy?: string }
   | { readonly state: "unreachable"; readonly remedy: string };
 
@@ -175,10 +176,14 @@ async function goalsSection(harnessDir: string, opts: WorkFeedOptions): Promise<
   }
 }
 
+const NOT_CONNECTED: WorkFeedSection = empty(
+  "unsupported",
+  "Connect Thredz to see its tasks here.",
+  "crewhaus services setup",
+);
+
 async function thredzSection(opts: WorkFeedOptions): Promise<WorkFeedSection> {
-  if (opts.thredz === undefined) {
-    return empty("unsupported", "Connect Thredz to see its tasks here.", "crewhaus services setup");
-  }
+  if (opts.thredz === undefined) return NOT_CONNECTED;
   if (!opts.content) {
     return empty(
       "no-access",
@@ -194,12 +199,9 @@ async function thredzSection(opts: WorkFeedOptions): Promise<WorkFeedSection> {
       remedy: "Couldn't reach Thredz. Nothing is shown rather than old data.",
     };
   }
+  // Setup writes no key into a harness and changes no address, so it fills nothing a remedy names.
   if (answer.state === "unsupported") {
-    return empty(
-      "unsupported",
-      answer.remedy ?? "Connect Thredz to see its tasks here.",
-      "crewhaus services setup",
-    );
+    return answer.remedy === undefined ? NOT_CONNECTED : empty("unsupported", answer.remedy);
   }
   if (answer.state === "unreachable") return empty("unreachable", answer.remedy);
   return section(

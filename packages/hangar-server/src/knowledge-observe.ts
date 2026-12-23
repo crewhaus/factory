@@ -98,7 +98,7 @@ function thereOf(
   const ctx = port.contextOf({ id: harness, dir });
   if (receipt.kind !== "knowledge.thredz.save") {
     const place = placeOf(ctx, parts);
-    return typeof place === "string" ? undefined : place;
+    return typeof place === "string" || "keyless" in place ? undefined : place;
   }
   const identity = resolveThredzIdentity(ctx);
   return identity === undefined || identity.session === null || parts.store !== "wiki"

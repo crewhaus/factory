@@ -288,9 +288,11 @@ via `applySpecEdits` with `restrictToOptimizable` (human-owned paths route to
 `crewhaus propose`), env via `upsertEnvVar` (values in, presence booleans
 out), secrets via `secrets rotate` (so `onRotation` subscribers refresh), no
 hard delete anywhere in the memory fabric, wiki writes carrying
-`expectedVersion` with the stale-version retry, Thredz keys read server-side
-and never persisted, and the confirm → typed-confirm → dry-run-first ladder
-for destructive verbs.
+`expectedVersion` with the stale-version retry, a harness's Thredz key read
+server-side from its own `.env` or `.env.local` (the file itself, not a link),
+sent only over https or to this computer with no proxy between, and never
+persisted, no redirect followed on any call to Thredz, and the confirm → typed-confirm →
+dry-run-first ladder for destructive verbs.
 
 **Every M3 read answers `{present, note, verb, …}`.** Those three fields are
 the arguments the console's `emptyState(message, verb)` already takes: is

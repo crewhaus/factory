@@ -1127,6 +1127,20 @@ these on: they reach every harness that uses what each one names.
   turns it off with `knowledge.thredz.index`
   (`POST /api/v1/knowledge/thredz-index` with `enabled: false`).
 
+- **A harness's Thredz pages in Home use the key in that harness's own `.env`
+  file, and send it only over https or to this computer.** The same holds for
+  its tasks in the Work view. Home reads the key from nowhere else: not from the
+  environment Home runs in, a shared file that `manager.envFiles` names, a file
+  such as `.env.development`, or a `.env` or `.env.local` that is a link. If you
+  kept it in one of those, add it to the harness's `.env` or `.env.local`. While
+  `.env.local` is a link, no key is used, also when `.env` has it: make
+  `.env.local` a plain file, or remove it. A Thredz on another
+  computer needs an https `thredz.base_url`. If Home runs with `HTTP_PROXY`,
+  name this computer in `NO_PROXY`, and in `no_proxy` if that is set, to use a
+  Thredz here over http. No redirect is followed, so `thredz.base_url` has to be
+  the final address, and so does `CREWHAUS_THREDZ_BASE`. An answer is read up to
+  8 MiB.
+
 ## [0.8.3] - 2026-11-15
 
 A Cloudflare Worker built with `crewhaus compile --emit-as cf-worker` answers

@@ -8036,4 +8036,57 @@ describe("the release notes name what Home reads from Thredz", () => {
     expect(bullet).toContain("`knowledge.thredz.index`");
     expect(bullet).toContain("`enabled: false`");
   });
+
+  test("a harness's Thredz pages use the key in its own env files, over https or on this computer, and a bullet says so", async () => {
+    const { ANSWER_MAX_BYTES, resolveHarnessSession } = await import(
+      "../packages/hangar-server/src/thredz"
+    );
+    const root = mkdtempSync(join(tmpdir(), "default-on-thredz-pages-"));
+    try {
+      const usable = (address: string): boolean => {
+        writeFileSync(
+          join(root, "crewhaus.yaml"),
+          `name: h\ntarget: cli\nthredz:\n  api_key: $NAMED_VALUE\n  base_url: ${address}\n`,
+        );
+        const ctx = { contain: (segments: readonly string[]) => join(root, ...segments) };
+        return resolveHarnessSession(ctx).session !== null;
+      };
+      const secure = "https://thredz.example.invalid/api";
+      writeFileSync(join(root, ".env.development"), "NAMED_VALUE=not-a-credential\n");
+      expect(usable(secure)).toBe(false);
+      for (const name of [".env", ".env.local"]) {
+        writeFileSync(join(root, name), "NAMED_VALUE=not-a-credential\n");
+        expect(usable(secure)).toBe(true);
+        expect(usable("http://thredz.example.invalid/api")).toBe(false);
+        rmSync(join(root, name));
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("A harness's Thredz pages in Home use the key"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "in that harness's own `.env` file",
+      "only over https or to this computer",
+      "tasks in the Work view",
+      "add it to the harness's `.env` or `.env.local`",
+      "the environment Home runs in",
+      "`manager.envFiles`",
+      "`.env.development`",
+      "a `.env` or `.env.local` that is a link",
+      "make `.env.local` a plain file, or remove it",
+      "needs an https `thredz.base_url`",
+      "`NO_PROXY`, and in `no_proxy` if that is set",
+      "No redirect is followed",
+      "`thredz.base_url` has to be the final address",
+      "so does `CREWHAUS_THREDZ_BASE`",
+      `up to ${ANSWER_MAX_BYTES / (1024 * 1024)} MiB`,
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
 });

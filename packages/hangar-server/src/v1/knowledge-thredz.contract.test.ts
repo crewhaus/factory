@@ -629,6 +629,189 @@ describe("a key a harness does not hold itself", () => {
   }, 60_000);
 });
 
+describe("a change Home has no key for", () => {
+  test("says what is in the way: the name, the file or the address", async () => {
+    workspace({ workspace: { articles: [{ slug: "hours" }] } });
+    const spec = (name: string, base: string, envLines: string[]) =>
+      home.harness(name, {
+        specExtra: ["thredz:", "  api_key: $CREW_VALUE", `  base_url: ${base}`].join("\n"),
+        envLines,
+      });
+    const held = [`CREW_VALUE=${CREW}`];
+    const none = await spec("says-none", fake.baseUrl, []);
+    const unread = await spec("says-unread", fake.baseUrl, held);
+    mkdirSync(join(unread.dir, ".env.local"));
+    const http = await spec("says-http", "http://192.0.2.7:4000/api", held);
+    for (const [h, says] of [
+      [none, "CREW_VALUE is not set in this harness's own .env file"],
+      [unread, "This harness's .env.local can't be read"],
+      [http, "Nothing was sent, because the spec's `thredz.base_url` is not an https address"],
+    ] as const) {
+      const body = { body: "Open at nine.", expectVersion: 1 };
+      const res = await send(item(h, "wiki~-~c~hours", "revise"), body);
+      expect([res.status, errorOf(res)]).toMatchObject([409, { reason: "no_thredz_access" }]);
+      expect(String(errorOf(res)["message"])).toContain(says);
+      expect(String(errorOf(res)["message"])).not.toContain("search");
+      // An article kept here that is to be sent there says the same.
+      const name = h === none ? "says-none" : h === unread ? "says-unread" : "says-http";
+      await wikiOf(h, name).write({ slug: "page", title: "Page", body: "Text." });
+      const sent = await send(item(h, `wiki~${name}~-~page`, "save-to-thredz"), {
+        expectVersion: 1,
+      });
+      expect([sent.status, errorOf(sent)]).toMatchObject([409, { reason: "no_thredz_access" }]);
+      expect(errorOf(sent)["message"]).toBe(errorOf(res)["message"]);
+    }
+    expect(fake.calls()).toEqual([]);
+  }, 60_000);
+});
+
+describe("an address that answers with a redirect", () => {
+  const SAYS =
+    "The address answered with a redirect, and Home follows none — put the final address in the spec's `thredz.base_url`.";
+
+  test("a change says to put the final address in the spec, and is not one to try again", async () => {
+    workspace({
+      workspace: {
+        articles: [{ slug: "hours", version: 1 }],
+        records: [{ id: RECORD, title: "A record" }],
+      },
+    });
+    const h = await harness("moved-t");
+    await wikiOf(h, "moved-t").write({ slug: "page", title: "Page", body: "Text." });
+    const location = `${fake.baseUrl}/elsewhere`;
+    const moved = { status: 308, body: {}, headers: { location } };
+    const revise = [
+      "wiki~-~c~hours",
+      "revise",
+      { body: "Open at nine.", expectVersion: 1 },
+    ] as const;
+    for (const [route, id, verb, body] of [
+      ["GET /wiki/articles/hours", ...revise],
+      ["PATCH /wiki/articles/hours", ...revise],
+      ["GET /wiki/articles/page", "wiki~moved-t~-~page", "save-to-thredz", { expectVersion: 1 }],
+      ["POST /wiki/articles", "wiki~moved-t~-~page", "save-to-thredz", { expectVersion: 1 }],
+      [
+        `GET /records/${RECORD}`,
+        `records~-~c~${RECORD}`,
+        "revise-fields",
+        { fields: { title: "B" }, expectUpdatedAt: "2026-11-01T00:00:00.000Z" },
+      ],
+    ] as const) {
+      fake.route(route, moved);
+      const res = await send(item(h, id, verb), body);
+      expect([route, res.status, errorOf(res)]).toMatchObject([
+        route,
+        409,
+        { reason: "thredz_redirected", retryable: false, message: SAYS },
+      ]);
+      fake.route(route, undefined);
+    }
+    expect(fake.calls().filter((call) => call.path.includes("elsewhere"))).toEqual([]);
+  }, 60_000);
+
+  test("the status says it for each kind of object, and blames no key", async () => {
+    workspace();
+    const h = await harness("moved-s");
+    const moved = { status: 302, body: {}, headers: { location: `${fake.baseUrl}/elsewhere` } };
+    const crew = async () => {
+      const { body } = await home.call("GET", `${K(h)}/thredz`);
+      const [first] = body["identities"] as {
+        note?: string;
+        objects: { object: string; read: boolean; write: boolean; reason?: string }[];
+      }[];
+      return first;
+    };
+    fake.route("GET /keys", moved);
+    const some = await crew();
+    expect(some?.note).toBeUndefined();
+    expect(some?.objects.filter((each) => each.reason === SAYS)).toEqual([
+      { object: "credential", read: false, write: false, reason: SAYS },
+    ]);
+    fake.route("GET /wiki/stats", moved);
+    const none = await crew();
+    expect(none?.note).toBe(SAYS);
+    for (const each of none?.objects ?? []) {
+      expect(each).toEqual({ object: each.object, read: false, write: false, reason: SAYS });
+    }
+    expect(none?.objects.length).toBeGreaterThan(0);
+  }, 60_000);
+});
+
+describe("a role with settings of its own", () => {
+  const SETTING = "`thredz.roles.writer.base_url`";
+
+  test("what is wrong with its address, or its key, names the role's setting and not the crew's", async () => {
+    workspace({ workspace: { articles: [{ slug: "hours", version: 1 }] } });
+    const location = `${fake.baseUrl}/elsewhere`;
+    fake.route("GET /wiki/articles/hours", { status: 308, body: {}, headers: { location } });
+    const withRole = (name: string, ...role: string[]) =>
+      harness(name, "  roles:", "    writer:", ...role.map((line) => `      ${line}`));
+    const HELD = "api_key: $WRITER_VALUE";
+    for (const [name, role, says] of [
+      [
+        "role-moved",
+        [HELD, `base_url: ${fake.baseUrl}`],
+        `put the final address in the spec's ${SETTING}.`,
+      ],
+      [
+        "role-http",
+        [HELD, "base_url: http://192.0.2.7:4000/api"],
+        `because the spec's ${SETTING} is not an https address`,
+      ],
+      ["role-crews", [HELD], "put the final address in the spec's `thredz.base_url`."],
+      [
+        "role-inline",
+        ["api_key: written-out"],
+        "the spec's `thredz.roles.writer.api_key` is a literal value",
+      ],
+    ] as const) {
+      const h = await withRole(name, ...role);
+      const res = await send(item(h, "wiki~-~r.writer~hours", "revise"), {
+        body: "Open at nine.",
+        expectVersion: 1,
+      });
+      const message = String(errorOf(res)["message"]);
+      expect([name, res.status, message]).toEqual([name, 409, expect.stringContaining(says)]);
+    }
+    expect(fake.calls().filter((call) => call.path.includes("elsewhere"))).toEqual([]);
+  }, 60_000);
+
+  test("the status names each identity's own setting, also when they share one key and address", async () => {
+    workspace();
+    const location = `${fake.baseUrl}/elsewhere`;
+    for (const route of ["GET /wiki/stats", "GET /keys"]) {
+      fake.route(route, { status: 302, body: {}, headers: { location } });
+    }
+    const h = await harness(
+      "role-shared",
+      "  roles:",
+      "    writer:",
+      `      base_url: ${fake.baseUrl}`,
+      "    reader:",
+      "      space: desk",
+    );
+    const { body } = await home.call("GET", `${K(h)}/thredz`);
+    const identities = body["identities"] as {
+      identity: string;
+      note?: string;
+      objects: { reason?: string }[];
+    }[];
+    const CREWS = "`thredz.base_url`";
+    expect(identities.map(({ identity }) => identity)).toEqual([
+      "crew",
+      "role:writer",
+      "role:reader",
+    ]);
+    for (const [i, setting] of [CREWS, SETTING, CREWS].entries()) {
+      const says = `The address answered with a redirect, and Home follows none — put the final address in the spec's ${setting}.`;
+      expect(identities[i]?.note).toBe(says);
+      expect([...new Set(identities[i]?.objects.map(({ reason }) => reason))]).toEqual([says]);
+    }
+    // One key at one address is asked about once.
+    expect(fake.calls()).toHaveLength(2);
+  }, 60_000);
+});
+
 describe("a harness with many keys", () => {
   test("its first keys are asked about, a few at a time, and the rest are counted", async () => {
     let now = 0;

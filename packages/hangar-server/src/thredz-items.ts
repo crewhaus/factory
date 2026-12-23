@@ -9,7 +9,7 @@ import { canonicalJson } from "@crewhaus/control-contract";
 import { type KnowledgeIdParts, formatKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import { keyedDigest } from "@crewhaus/control-records";
 import {
-  type OwnContext,
+  type SessionContext,
   type ThredzIdentity,
   type ThredzSession,
   type ThredzWhich,
@@ -69,18 +69,22 @@ export function placeIn(
   };
 }
 
-/** The place an item id names, or why the harness has no key for it. */
+/** Why there is no session: the identity's own reason, or that the harness has no such identity. */
+export const keylessNote = (identity: ThredzIdentity | undefined): string =>
+  identity?.note ?? "This harness doesn't use Thredz, or its spec can't be read.";
+
+/** The place an item id names, or in a sentence why the harness has no key for it. */
 export function placeOf(
-  ctx: OwnContext,
+  ctx: SessionContext,
   parts: KnowledgeIdParts,
-): ThredzPlace | "no-such-item" | "no-credential" {
+): ThredzPlace | "no-such-item" | { readonly keyless: string } {
   const which = thredzWhichOf(parts);
   if (which === undefined || (parts.store !== "wiki" && parts.store !== "records")) {
     return "no-such-item";
   }
   const identity = resolveThredzIdentity(ctx, which);
   if (identity === undefined) return "no-such-item";
-  if (identity.session === null) return "no-credential";
+  if (identity.session === null) return { keyless: keylessNote(identity) };
   return placeIn({ ...identity, session: identity.session }, parts.store, parts.localId);
 }
 

@@ -20,7 +20,7 @@ import { canonicalJson } from "@crewhaus/control-contract";
 import type { ThredzRow, ThredzSource } from "@crewhaus/knowledge-index";
 import {
   IDENTITIES_MAX,
-  type OwnContext,
+  type SessionContext,
   type ThredzIdentity,
   type ThredzSession,
   type UpstreamResult,
@@ -86,7 +86,7 @@ export type ThredzNames = {
 /** A harness's Thredz workspace, as Home's own operations reach it. */
 export type ThredzPort = {
   /** What a harness's keys are resolved from. */
-  readonly contextOf: (harness: NamedHarness) => OwnContext;
+  readonly contextOf: (harness: NamedHarness) => SessionContext;
   readonly names: ThredzNames;
   /** Home's setting: whether the names kept in Thredz are in search. */
   readonly indexed: () => boolean;
@@ -97,7 +97,7 @@ export type ThredzNamesDeps = {
   /** Home's setting, asked on every call. */
   readonly enabled: () => boolean;
   /** A harness's files, contained. */
-  readonly contextOf: (harness: NamedHarness) => OwnContext;
+  readonly contextOf: (harness: NamedHarness) => SessionContext;
   readonly now: () => number;
   readonly call?: typeof callThredz;
 };

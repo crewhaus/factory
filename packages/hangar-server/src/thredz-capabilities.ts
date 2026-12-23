@@ -18,6 +18,8 @@ export type ThredzProbe = {
   readonly wiki: boolean;
   /** The key may manage the account's keys. */
   readonly admin: boolean;
+  /** What to do about a redirect, for each question that was answered with one. */
+  readonly redirected?: { readonly wiki?: string; readonly admin?: string };
 };
 
 type Access = "key" | "wiki" | "admin";
@@ -76,7 +78,7 @@ export function capabilitiesOf(probe: ThredzProbe | undefined): readonly ThredzC
         ? NO_ANSWER
         : !probe.accepted
           ? NOT_ACCEPTED
-          : undefined;
+          : probe.redirected?.wiki;
   const has = (needs: Access | false): boolean =>
     none === undefined && needs !== false && (needs === "key" || probe?.[needs] === true);
   return THREDZ_OBJECTS.map((object) => {
@@ -84,7 +86,9 @@ export function capabilitiesOf(probe: ThredzProbe | undefined): readonly ThredzC
     const read = has(row.read);
     const write = has(row.write);
     const needs = row.read === "wiki" || row.read === "admin" ? row.read : undefined;
-    const reason = none ?? (needs !== undefined && !read ? LACKS[needs] : row.reason);
+    const reason =
+      none ??
+      (needs !== undefined && !read ? (probe?.redirected?.[needs] ?? LACKS[needs]) : row.reason);
     return { object, read, write, ...(reason !== undefined ? { reason } : {}) };
   });
 }
