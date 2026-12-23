@@ -29,7 +29,6 @@ import { randomBytes } from "node:crypto";
 import {
   constants,
   closeSync,
-  existsSync,
   fstatSync,
   ftruncateSync,
   lstatSync,
@@ -49,6 +48,7 @@ import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, relative } from "node:path";
 import { CANONICAL_RUN_ID_RE } from "@crewhaus/control-contract";
 import { appendRecord, openRecordFd, readAt } from "@crewhaus/control-records";
+import { isDeletePending, waitOutDelete } from "@crewhaus/infra-utils";
 import { machineId } from "./machine-id";
 import { startTimesMatch } from "./process-ops";
 import { type Scrubber, noopScrubber, scrubDeep } from "./scrub";
@@ -418,9 +418,17 @@ export function readSmallRecord(
   path: string,
   maxBytes = SMALL_RECORD_MAX_BYTES,
 ): string | undefined {
-  let fd: number | undefined;
   try {
-    fd = openSync(path, READ_SMALL_FLAGS);
+    return smallRecordText(path, maxBytes);
+  } catch {
+    return undefined;
+  }
+}
+
+/** {@link readSmallRecord}, but a file that cannot be opened or read throws the system's error. */
+function smallRecordText(path: string, maxBytes: number): string | undefined {
+  const fd = openSync(path, READ_SMALL_FLAGS);
+  try {
     const stats = fstatSync(fd);
     if (!stats.isFile() || stats.size > maxBytes) return undefined;
     const buf = Buffer.alloc(stats.size);
@@ -431,21 +439,32 @@ export function readSmallRecord(
       done += got;
     }
     return buf.subarray(0, done).toString("utf8");
-  } catch {
-    return undefined;
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    closeSync(fd);
   }
 }
 
 /** Read a pump lease. Absent or not a lease reads as `undefined`. */
 export function readPumpLease(lockFile: string): PumpLease | undefined {
+  try {
+    return lookAtPumpLease(lockFile);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * {@link readPumpLease}, but Windows refusing the read throws: the lease is still there
+ * then, and whom it names is not known yet.
+ */
+function lookAtPumpLease(lockFile: string, platform?: NodeJS.Platform): PumpLease | undefined {
   let raw: unknown;
   try {
-    const text = readSmallRecord(lockFile);
+    const text = smallRecordText(lockFile, SMALL_RECORD_MAX_BYTES);
     if (text === undefined) return undefined;
     raw = JSON.parse(text);
-  } catch {
+  } catch (err) {
+    if (isDeletePending(err, platform)) throw err;
     return undefined;
   }
   if (typeof raw !== "object" || raw === null) return undefined;
@@ -898,6 +917,8 @@ export function createLogPump(options: LogPumpOptions): LogPump {
   const ownId = randomBytes(8).toString("hex");
   MINTED_PUMP_IDS.add(ownId);
   let held = false;
+  /** On Windows: {@link LogPump.reconcile} was asked for, and its cut is not made yet. */
+  let cutOwed = false;
   /** What this pump has seen of another holder's lease file across its pumps. */
   const watch: LeaseWatch = {};
   /** The canonical runs the index already names, read back when the lease is taken. */
@@ -912,7 +933,14 @@ export function createLogPump(options: LogPumpOptions): LogPump {
   const holdLease = (): boolean => {
     if (held) {
       // Still ours? A holder whose lease was broken stops writing at once.
-      if (readPumpLease(lockFile)?.pump === ownId) {
+      let lease: PumpLease | undefined;
+      try {
+        lease = lookAtPumpLease(lockFile, platform);
+      } catch {
+        // Not known this time: nothing is written, and the next pump looks again.
+        return false;
+      }
+      if (lease?.pump === ownId) {
         refreshPumpLease(lockFile, now());
         return true;
       }
@@ -959,12 +987,43 @@ export function createLogPump(options: LogPumpOptions): LogPump {
   const releaseLease = (): void => {
     if (!held) return;
     held = false;
-    if (readPumpLease(lockFile)?.pump !== ownId) return;
+    // Removed at once; on Windows a refused delete is tried again for a moment, as long as
+    // the lease still names this pump: left behind, it would keep every later pump of the
+    // run out while this process lives.
+    void waitOutDelete(() => {
+      if (lookAtPumpLease(lockFile)?.pump === ownId) rmSync(lockFile, { force: true });
+    }).catch(() => {
+      // Not ours to remove: either way this pump holds nothing.
+    });
+  };
+
+  /**
+   * Cut the events file back to the cursor, dropping anything the previous manager appended
+   * after its last cursor write: those bytes are derived again from the log. Only while this
+   * pump holds the lease. A cut that is owed stays so until it is made or there is nothing
+   * to cut.
+   */
+  const cutToCursor = (): void => {
+    let size: number;
     try {
-      rmSync(lockFile, { force: true });
-    } catch {
-      // Gone already, or not ours to remove: either way this pump holds nothing.
+      size = statSync(options.eventsFile).size;
+    } catch (err) {
+      if (cutOwed && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      cutOwed = false;
+      return;
     }
+    if (size > cursor.eventsBytes) {
+      const fd = openSync(options.eventsFile, "r+");
+      try {
+        ftruncateSync(fd, cursor.eventsBytes);
+      } finally {
+        closeSync(fd);
+      }
+    }
+    // Index entries past the cut no longer count: their runs are indexed again as their
+    // events are derived again.
+    indexed = indexedRuns(indexAt, Math.min(size, cursor.eventsBytes));
+    cutOwed = false;
   };
 
   const persistEvents = (events: ReadonlyArray<Record<string, unknown>>): number => {
@@ -1031,6 +1090,16 @@ export function createLogPump(options: LogPumpOptions): LogPump {
 
   const run = (force: boolean): PumpResult => {
     if (!holdLease()) return emptyResult(false, false);
+    if (cutOwed) {
+      try {
+        cutToCursor();
+      } catch (err) {
+        // Nothing is appended before the cut. The next pump tries again; a last flush has
+        // no next one, and the run's end is recorded all the same.
+        if (!force) throw err;
+        return emptyResult();
+      }
+    }
     let size: number;
     try {
       size = statSync(options.logFile).size;
@@ -1083,27 +1152,17 @@ export function createLogPump(options: LogPumpOptions): LogPump {
     flush: () => run(true),
     cursor: () => cursor,
     reconcile: () => {
+      // Windows also refuses a lease nobody holds, while its file is being deleted, and a
+      // file another process has open for a moment. There the cut is owed until it is made:
+      // the next pump tries again, before anything is appended.
+      cutOwed = platform === "win32";
       // Only the holder may cut the file: a live original pump may still be writing it.
       if (!holdLease()) return;
-      // Drop anything the previous manager appended after its last cursor
-      // write — those bytes will be re-derived from the log.
-      if (!existsSync(options.eventsFile)) return;
-      let size: number;
       try {
-        size = statSync(options.eventsFile).size;
-      } catch {
-        return;
+        cutToCursor();
+      } catch (err) {
+        if (!cutOwed) throw err;
       }
-      if (size <= cursor.eventsBytes) return;
-      const fd = openSync(options.eventsFile, "r+");
-      try {
-        ftruncateSync(fd, cursor.eventsBytes);
-      } finally {
-        closeSync(fd);
-      }
-      // Index entries past the cut no longer count: their runs are indexed again as their
-      // events are derived again.
-      indexed = indexedRuns(indexAt, cursor.eventsBytes);
     },
     close: releaseLease,
   };
