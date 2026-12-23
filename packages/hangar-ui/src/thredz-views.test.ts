@@ -16,7 +16,14 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { MASK_MARK, maskedEditGuard, wikiEditBody } from "../assets/js/views/thredz.js";
+import {
+  MASK_MARK,
+  keyStanding,
+  maskedEditGuard,
+  proxyState,
+  wikiEditBody,
+  wiringCard,
+} from "../assets/js/views/thredz.js";
 
 const VIEW_PATH = join(import.meta.dir, "..", "assets", "js", "views", "thredz.js");
 
@@ -33,6 +40,67 @@ function functionSource(name: string): string {
   const end = src.indexOf("\nfunction ", start + 1);
   return src.slice(start, end === -1 ? undefined : end);
 }
+
+describe("keyStanding", () => {
+  test("a key that is missing and a key that may not go to the address read differently", () => {
+    const of = (keyPresent: boolean, keySource: string | null) =>
+      keyStanding({ keyPresent, keySource });
+    expect(of(true, "harness-env")).toBe("resolved from harness-env");
+    expect(of(false, "harness-env")).toBe("not sent to this address");
+    expect(of(false, "spec-literal")).toBe("not set");
+    expect(of(false, null)).toBe("not set");
+  });
+
+  test("the words beside the light say which of the two it is", () => {
+    const of = (keySource: string | null) => proxyState({ unconfigured: true, keySource });
+    expect(of("harness-env")).toEqual({ state: "off", label: "key not sent to this address" });
+    expect(of(null)).toEqual({ state: "off", label: "no key in this harness" });
+  });
+});
+
+/** Just enough DOM for a card: elements and text, and nothing else. */
+class ShimNode {
+  readonly children: ShimNode[] = [];
+  className = "";
+  textContent = "";
+  setAttribute(): void {}
+  appendChild(child: ShimNode): ShimNode {
+    this.children.push(child);
+    return child;
+  }
+}
+
+/** Every text a card shows, in order. */
+function textsOf(draw: () => ShimNode): string[] {
+  const g = globalThis as Record<string, unknown>;
+  const saved = { document: g["document"], Node: g["Node"] };
+  g["Node"] = ShimNode;
+  g["document"] = {
+    createElement: () => new ShimNode(),
+    createTextNode: (value: string) => Object.assign(new ShimNode(), { textContent: value }),
+  };
+  try {
+    const walk = (node: ShimNode): string[] => [node.textContent, ...node.children.flatMap(walk)];
+    return walk(draw()).filter((text) => text !== "");
+  } finally {
+    g["document"] = saved.document;
+    g["Node"] = saved.Node;
+  }
+}
+
+describe("wiringCard", () => {
+  test("for a spec that names a workspace it shows the server's sentence, once, and nothing else", () => {
+    const note = "THREDZ_API_KEY is not set. Add it there.";
+    const spec = { declared: true, envName: "THREDZ_API_KEY", inlineKey: false };
+    expect(textsOf(() => wiringCard({ note, spec }))).toEqual(["Not wired to a workspace", note]);
+  });
+
+  test("for a spec that names none it says how to add one", () => {
+    const texts = textsOf(() => wiringCard({ note: "None.", spec: { declared: false } }));
+    expect(texts.slice(0, 2)).toEqual(["Not wired to a workspace", "None."]);
+    expect(texts).toContain("thredz:");
+  });
+});
 
 describe("maskedEditGuard", () => {
   test("a body carrying the mask mark is read-only, and it says why", () => {

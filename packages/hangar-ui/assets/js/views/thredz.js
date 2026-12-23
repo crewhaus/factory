@@ -136,11 +136,23 @@ export function wikiEditBody(bodyText, version, visibilityChoice, editMessage) {
   };
 }
 
+/** Where the harness's key stands, in a few words. Home may hold back a key the harness has. */
+export function keyStanding(payload) {
+  if (payload.keyPresent === true) return `resolved from ${str(payload.keySource, "?")}`;
+  return payload.keySource === "harness-env" ? "not sent to this address" : "not set";
+}
+
 /** The one place a proxy answer becomes a traffic light + a sentence. Colour
  *  is never alone: every state carries its own words. */
-function proxyState(payload) {
+export function proxyState(payload) {
   if (!payload) return { state: "unknown", label: "no answer from the manager" };
-  if (payload.unconfigured === true) return { state: "off", label: "no key in this harness" };
+  if (payload.unconfigured === true) {
+    const held = payload.keySource === "harness-env";
+    return {
+      state: "off",
+      label: held ? `key ${keyStanding(payload)}` : "no key in this harness",
+    };
+  }
   if (payload.ok === true) return { state: "ok", label: "workspace answered" };
   const upstream = payload.upstream;
   if (!upstream) return { state: "warn", label: str(payload.note, "refused") };
@@ -320,7 +332,7 @@ function statusCard(status, ctx) {
   const backend = str(status.backend, "local");
   const rows = [
     ["Wiki backend", backend === "thredz" ? "Thredz (hosted)" : "local files"],
-    ["Key", status.keyPresent === true ? `resolved from ${str(status.keySource, "?")}` : "not set"],
+    ["Key", keyStanding(status)],
     ["Variable", str(spec.envName, "—")],
     ["Workspace", str(status.workspace, "—")],
     ["New writes", `visibility: ${str(status.defaultVisibility, "private")}`],
@@ -370,19 +382,12 @@ function statusCard(status, ctx) {
 }
 
 /** What to do when there is no key — an empty state that names the fix. */
-function wiringCard(status) {
+export function wiringCard(status) {
   const spec = status?.spec && typeof status.spec === "object" ? status.spec : {};
   const note = status ? str(status.note, "this harness has no Thredz workspace") : "";
   const body = [el("p", { class: "prose-pre", text: note })];
-  if (spec.declared === true && spec.inlineKey !== true) {
-    body.push(
-      el("p", { class: "muted" }, [
-        "Set ",
-        el("code", { text: str(spec.envName, "THREDZ_API_KEY") }),
-        " in this harness's own .env — values go in, only presence comes back.",
-      ]),
-    );
-  } else if (spec.declared !== true) {
+  // For a spec that names a workspace, the note says what is missing and where it goes.
+  if (spec.declared !== true) {
     body.push(
       el("p", { class: "muted" }, [
         "Add a ",

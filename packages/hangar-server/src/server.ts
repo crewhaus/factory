@@ -756,11 +756,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       ? entry.dir
       : undefined;
   };
-  /** What a harness's Thredz keys are resolved from, its environment read only when asked for. */
+  /** What a harness's Thredz keys are resolved from: the harness's own files. */
   const thredzContextOf = ({ dir }: { readonly dir: string }): SessionContext => ({
-    get env() {
-      return mergedSpawnEnv(env, dir).env;
-    },
     contain: (segments) => {
       const found = harnessPathOf(dir, hangarRoot, segments);
       if (found.ok) return found.path;

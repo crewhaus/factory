@@ -1167,7 +1167,7 @@ function removePeriodDir(
     const intact = (): boolean => {
       if (!chainUnchanged(ancestors)) return false;
       try {
-        const st = lstatSync(sweepName);
+        const st = lstatSync(sweepName, { bigint: true });
         return st.isDirectory() && st.dev === own.dev && st.ino === own.ino;
       } catch {
         return false;
