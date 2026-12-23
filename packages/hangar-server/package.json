@@ -12,6 +12,8 @@
     "./scaffolded-workflows": "./src/scaffolded-workflows.ts",
     "./plugin-grants": "./src/plugin-grants.ts",
     "./notifications": "./src/notify-local.ts",
+    "./onboarding": "./src/onboarding.ts",
+    "./spec-commit": "./src/spec-commit.ts",
     "./knowledge-conflicts": "./src/knowledge-conflicts.ts"
   },
   "scripts": {
@@ -28,6 +30,7 @@
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/control-service": "workspace:*",
     "@crewhaus/cost-tracker": "workspace:*",
+    "@crewhaus/creation-engine": "workspace:*",
     "@crewhaus/data-retention-engine": "workspace:*",
     "@crewhaus/dataset-registry": "workspace:*",
     "@crewhaus/eval-grader": "workspace:*",

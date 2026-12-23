@@ -585,6 +585,16 @@ describe("the choices", () => {
       choices: [choice("review")],
     });
     expect(review[0]?.href).toBe(`#/h/${A}/setup/delegations/new/merge/dec_x`);
+    const asked = models({
+      kind: "decision",
+      source: { kind: "decision", id: "dec_y" },
+      choices: [choice("review", { needs: "owner", cliTwin: null }), choice("deny")],
+    });
+    expect(asked[0]).toMatchObject({
+      label: "See what it asks for",
+      does: "open",
+      href: `#/i/${A}/decision/dec_y`,
+    });
     const adopt = { kind: "quality-adoption", choices: [choice("adopt")] };
     expect(models({ ...adopt, evidence: [] })).toEqual([]);
   });

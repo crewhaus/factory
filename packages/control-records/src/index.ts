@@ -10,6 +10,7 @@ export {
   type RecordSource,
   type RecordsAt,
   attentionActionsLedger,
+  commandsLedgerOf,
   controlPaths,
   harnessLedger,
   runsLedger,
@@ -225,6 +226,11 @@ export {
 } from "./process-start";
 export { type RunnableMode, type RunnableVerdict, assertRunnable } from "./runnable";
 export {
+  type AgreementRevisionRow,
+  agreementRevisionsFileOf,
+  appendAgreementRevision,
+} from "./agreement-revisions";
+export {
   type DeploymentsRead,
   type HarnessIdentity,
   type HarnessIdentityRead,
@@ -259,6 +265,10 @@ export type { CachedReader } from "./fail-closed";
 export {
   ACTION_DECISION_TTL_MS,
   type ActionDecisionRow,
+  type AgreementApprovalRow,
+  agreementApprovalOf,
+  agreementApprovalState,
+  readAgreementApprovals,
   type OpenActionDecision,
   actionDecisionOf,
   actionDecisionOverdue,

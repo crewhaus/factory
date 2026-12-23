@@ -5,7 +5,7 @@
  *
  * | Kind | What is observed |
  * |---|---|
- * | `decisions.resolve` | an `appr_`: its decision claim in the approvals ledger of the harness's session root; a `dec_`: its row in the harness's requests, change-adoption or merge and rollout decisions |
+ * | `decisions.resolve` | an `appr_`: its decision claim in the approvals ledger of the harness's session root; a `dec_`: its row in the harness's requests, change-adoption, agreement-approval or merge and rollout decisions |
  * | `decisions.supersede` | the `appr_`'s supersede claim |
  * | `decisions.defer` | the `appr_`'s `defer` line in the decision log, at or after the receipt was accepted |
  * | `rules.create` | the standing rule whose row carries this receipt's id |
@@ -25,6 +25,7 @@ import {
 } from "@crewhaus/control-contract";
 import {
   readActionDecisions,
+  readAgreementApprovals,
   readChangeAdoptions,
   readClaim,
   readPage,
@@ -80,6 +81,13 @@ export function observeResolve(receipt: CommandReceipt, harnessDir: string): Obs
     if (adoption !== undefined) {
       if (adoption.state === "pending") return "unknown";
       return compare(adoption.decidedByPrincipal, receipt.actor);
+    }
+    const agreements = readAgreementApprovals(harnessDir);
+    const agreement =
+      agreements.state === "present" ? agreements.rows.find((r) => r.id === id) : undefined;
+    if (agreement !== undefined) {
+      if (agreement.state === "pending") return "unknown";
+      return compare(agreement.decidedByPrincipal, receipt.actor);
     }
     // And so is a merge or rollout decision: one a rule resolved names no person, so a
     // person's receipt observes it as another's.

@@ -128,6 +128,7 @@ describe("the inventory is the dispatch", () => {
       "budget",
       "changes",
       "commands",
+      "create",
       "criteria",
       "daemon",
       "delegations",
@@ -267,12 +268,33 @@ describe("every flag list answers --help", () => {
     // runs gained `inspect` (#518) and `retry` (#516); `work` came with its eleven, then
     // `publish` (#516), then `merge` and `revert` (#517); budget is show, history and extend;
     // workspace is list and show; repo is seven and project six; notify is status, test and
-    // digest; people gained grant, grants, revoke and manifest.
+    // digest; people gained grant, grants, revoke and manifest; create is fifteen.
     expect(asked).toBe(
       2 *
-        (13 + 1 + 7 + 2 + 5 + 8 + 10 + 10 + 13 + 13 + 1 + 1 + 3 + 14 + 7 + 12 + 3 + 2 + 7 + 6 + 4),
+        (13 +
+          1 +
+          7 +
+          2 +
+          5 +
+          8 +
+          10 +
+          10 +
+          13 +
+          13 +
+          1 +
+          1 +
+          3 +
+          14 +
+          7 +
+          12 +
+          3 +
+          2 +
+          7 +
+          6 +
+          4 +
+          15),
     );
-  }, 30_000); // twenty-one modules' imports and 284 calls; slow on a loaded runner
+  }, 30_000); // twenty-two modules' imports and 314 calls; slow on a loaded runner
 });
 
 describe("family parsers take their flags from CLI_FAMILY", () => {

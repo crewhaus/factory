@@ -1,6 +1,7 @@
 /**
- * The creation area's running code (#515, module briefs 324 and 336): repository connections
- * and their bindings, and the project record, for Home and the CLI alike.
+ * The creation area's running code (#515, module briefs 324, 336 and 337): repository
+ * connections and their bindings, the project record, Home's own model connection, and what
+ * recovery makes of a creation session's command, for Home and the CLI alike.
  *
  * - **Connections** are Home's own records (`<hangarRoot>/connections/`): adding one makes no
  *   network call and starts it `pending`; removing one is refused while a harness binds it.
@@ -16,8 +17,9 @@
  * `connections.sync` and `project.discover` reach the code host, so each has a reconciler
  * that reads what its effect records (the binding's last sync, the sources log).
  */
-import { realpathSync, statSync } from "node:fs";
-import { basename, isAbsolute } from "node:path";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, isAbsolute, join } from "node:path";
+import { type ModelConnection, readModelConnection } from "@crewhaus/access-control";
 import {
   CONNECTION_BINDING_RE,
   type CommandReceipt,
@@ -48,7 +50,10 @@ import {
   isBranch,
   readBindings,
 } from "@crewhaus/tool-work/workspace";
+import type { Commands, SubmitRequest } from "../commands";
 import type { AreaRuntime, Executor, Reconciler, RetireRevoker, Settlement } from "../executor";
+import { fingerprintOf } from "../idempotency";
+import { readLedgerKey } from "../ledgers";
 import { NEEDS_DECISION, outcomeOf } from "../refusal";
 import { ledgerNames } from "./delegation";
 
@@ -728,6 +733,161 @@ const onConnections: Reconciler = (receipt, { hangarRoot }) =>
     ? "done"
     : "unknown";
 
+// ---------------------------------------------------------------------------
+// Creation sessions
+// ---------------------------------------------------------------------------
+
+/** Every command that changes a creation session. Its receipt is in Home's own ledger. */
+const SESSION_KINDS = [
+  "creation.start",
+  "creation.sources.add",
+  "creation.sources.exclude",
+  "creation.uploads.add",
+  "creation.discover",
+  "creation.reflect",
+  "creation.intent.edit",
+  "creation.answer",
+  "creation.agreement.edit",
+  "creation.generate",
+  "creation.resume",
+  "creation.cancel",
+  "creation.cleanup",
+] as const;
+
+const CREATION_REF = "home/creation/";
+
+/** The session folders a receipt may be about: the one it names, or every one for a start. */
+function sessionFoldersOf(receipt: CommandReceipt, hangarRoot: string): readonly string[] {
+  const root = join(hangarRoot, "creation");
+  const { target } = receipt;
+  if (target?.startsWith(CREATION_REF) === true) {
+    const crs = target.slice(CREATION_REF.length);
+    return isId("crs", crs) ? [join(root, crs)] : [];
+  }
+  try {
+    return readdirSync(root)
+      .filter((name) => isId("crs", name))
+      .map((name) => join(root, name));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether a session says the command did what it was asked: the row each one writes last, once
+ * its work is saved. A step row is no answer, because a step is marked before its work starts.
+ */
+function sessionNames(receipt: CommandReceipt, hangarRoot: string): boolean {
+  const finished = (line: string): boolean => {
+    try {
+      const row = JSON.parse(line) as { readonly cmd?: unknown; readonly kind?: unknown } | null;
+      return row?.cmd === receipt.id && row.kind === receipt.kind;
+    } catch {
+      return false;
+    }
+  };
+  return sessionFoldersOf(receipt, hangarRoot).some((dir) => {
+    try {
+      return readFileSync(join(dir, "commands.jsonl"), "utf8").split("\n").some(finished);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** A session command is never run again from its receipt: a person picks the session up. */
+const onSession: Executor = async ({ receipt, harnessDir }) =>
+  sessionNames(receipt, harnessDir)
+    ? { state: "succeeded" }
+    : { state: "unknown", outcome: NEEDS_DECISION };
+
+const reconcileSession: Reconciler = (receipt, { hangarRoot, harnessDir }) => {
+  const root = hangarRoot ?? harnessDir;
+  return root !== undefined && sessionNames(receipt, root) ? "done" : "unknown";
+};
+
+/** The command that sets, or clears, the model Home itself may ask. */
+export const MODEL_SET_KIND = "creation.model.set";
+/** The owner's block it writes, as its receipt names it. */
+export const MODEL_SETTINGS_REF = "home/settings/model";
+
+/** What a change of Home's model connection asks for: three names and never a value. */
+export function modelSetBody(
+  connection: ModelConnection | undefined,
+): Readonly<Record<string, unknown>> {
+  if (connection === undefined) return { cleared: true };
+  const { provider, model, keyVariable } = connection;
+  return { provider, model, keyVariable };
+}
+
+/** Whether the owner's settings hold exactly what the command asked for. */
+async function settingsHold(receipt: CommandReceipt, hangarRoot: string): Promise<boolean> {
+  const read = readModelConnection(hangarRoot);
+  if (read.state === "invalid") return false;
+  const key = await readLedgerKey("workspace", hangarRoot);
+  if (key.state !== "present") return false;
+  // A receipt keeps a digest of what it asked for, so what is there now is digested the same way.
+  const now = await fingerprintOf(key.hmac, {
+    kind: MODEL_SET_KIND,
+    target: MODEL_SETTINGS_REF,
+    body: modelSetBody(read.state === "set" ? read.connection : undefined),
+  });
+  return now === receipt.fingerprint;
+}
+
+/** It is never written again from its receipt: the owner may have set another one since. */
+const onModelSet: Executor = async ({ receipt, harnessDir }) =>
+  (await settingsHold(receipt, harnessDir))
+    ? { state: "succeeded" }
+    : { state: "unknown", outcome: NEEDS_DECISION };
+
+const reconcileModelSet: Reconciler = async (receipt, { hangarRoot, harnessDir }) => {
+  const root = hangarRoot ?? harnessDir;
+  return root !== undefined && (await settingsHold(receipt, root)) ? "done" : "unknown";
+};
+
+/**
+ * The same generate in the new harness's own history, so what made it is found there too. The
+ * harness is already made: a ledger that cannot be written warns and changes nothing.
+ */
+export async function recordGeneratedOnHarness(
+  commands: Pick<Commands, "submit">,
+  made: {
+    readonly crs: string;
+    readonly harness: { readonly id: string; readonly dir: string };
+    /** The receipt in Home's ledger. */
+    readonly receipt: CommandReceipt;
+    readonly via: SubmitRequest["via"];
+    /** Who asked, when the head names them; the control service's own caller otherwise. */
+    readonly actor?: SubmitRequest["actor"];
+  },
+  warn: (reason: string) => void,
+): Promise<void> {
+  const { crs, harness, receipt, via, actor } = made;
+  let why: string | undefined;
+  try {
+    const wrote = await commands.submit(
+      {
+        kind: "creation.generate",
+        ...(actor !== undefined ? { actor } : {}),
+        target: `home/harness/${harness.id}`,
+        ledger: { harness: harness.dir },
+        via,
+        body: { from: receipt.id },
+        params: { crs },
+      },
+      async () => ({ settle: { state: "succeeded" }, value: undefined }),
+    );
+    if (!wrote.ok) why = wrote.refusal.message;
+  } catch (err) {
+    why = err instanceof Error ? err.message : String(err);
+  }
+  if (why !== undefined) warn(`the new harness's history was not written: ${why}`);
+}
+
+const forEachSession = <T>(value: T): Readonly<Record<string, T>> =>
+  Object.fromEntries(SESSION_KINDS.map((kind) => [kind, value]));
+
 /** Ends a retired harness's repository bindings. The connections themselves stay Home's. */
 export const REPOSITORY_BINDINGS_REVOKER: RetireRevoker = {
   name: "repository-bindings",
@@ -769,6 +929,8 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync": executorFor(onSync),
     "project.discover": executorFor(onSources),
     "project.sources.exclude": executorFor(onSources),
+    ...forEachSession(onSession),
+    [MODEL_SET_KIND]: onModelSet,
   },
   reconcilers: {
     "connections.repositories.add": onConnections,
@@ -777,6 +939,8 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync": reconcilerFor(onSync),
     "project.discover": reconcilerFor(onSources),
     "project.sources.exclude": reconcilerFor(onSources),
+    ...forEachSession(reconcileSession),
+    [MODEL_SET_KIND]: reconcileModelSet,
   },
   unsupervised: [
     "connections.repositories.add",
@@ -786,6 +950,9 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "connections.sync",
     "project.discover",
     "project.sources.exclude",
+    ...SESSION_KINDS,
+    MODEL_SET_KIND,
   ],
+  workspace: [...SESSION_KINDS, MODEL_SET_KIND],
   retireRevokers: [REPOSITORY_BINDINGS_REVOKER],
 };

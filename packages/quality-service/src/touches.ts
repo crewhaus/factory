@@ -18,7 +18,13 @@ import {
   loosening,
   parseGradersConfig,
 } from "@crewhaus/eval-grader";
-import { escalationFor, protectedBarChange, surfaceFor } from "@crewhaus/spec-patch";
+import {
+  UNBOUNDED_SPEC,
+  escalationFor,
+  isBoundedTree,
+  protectedBarChange,
+  surfaceFor,
+} from "@crewhaus/spec-patch";
 import { parse as parseYaml } from "yaml";
 import type { ChangeTouches } from "./store";
 
@@ -114,7 +120,9 @@ export function changedPaths(before: unknown, after: unknown): string[][] {
 
 function parseOrThrow(text: string, which: string): unknown {
   try {
-    return parseYaml(text);
+    const tree: unknown = parseYaml(text);
+    if (!isBoundedTree(tree)) throw new Error(UNBOUNDED_SPEC);
+    return tree;
   } catch (err) {
     throw new Error(`the ${which} spec does not parse: ${(err as Error).message}`);
   }

@@ -39,8 +39,10 @@
  *     `server.ts`); it is a no-op unless a runfile exists and this
  *     supervisor holds no pid.
  */
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { readModelConnection } from "@crewhaus/access-control";
 import { type LeaseHolder, type LeaseOptions, withMutatingLease } from "@crewhaus/control-records";
 import {
   API_RUN_BUSY_MESSAGES,
@@ -49,6 +51,7 @@ import {
   recordDesired,
   runRowOf,
 } from "@crewhaus/control-service";
+import { sessionHolder } from "@crewhaus/creation-engine/session";
 import { readSpecHeader } from "@crewhaus/harness-inventory";
 import {
   type HangarHarnessEntry,
@@ -60,7 +63,10 @@ import {
   type BinResolverDeps,
   type Clock,
   DEFAULT_JOB_CONCURRENCY,
+  DEFAULT_JOB_STOP_GRACE_MS,
   type DaemonRunfile,
+  type HarnessJob,
+  type HarnessSubmitInput,
   type HarnessSupervisor,
   type JobQueue,
   type JobRecord,
@@ -72,10 +78,11 @@ import {
   type SpawnPlan,
   SpawnPlanError,
   type StartResult,
-  type SubmitInput,
   type SupervisorEvent,
   type SupervisorOptions,
   type SupervisorSnapshot,
+  type WorkspaceJob,
+  type WorkspaceSubmitInput,
   buildSpawnEnv,
   buildSpawnPlan,
   controlTokenPath,
@@ -88,6 +95,7 @@ import {
   ensureRunDir,
   homeCrewhausArgv,
   isReadOnlyJob,
+  isWorkspaceJob,
   operatorRefusal,
   processOpsChild,
   readManagerSettings,
@@ -100,7 +108,14 @@ import {
   systemClock,
   writeRunfile,
 } from "@crewhaus/harness-supervisor";
-import { LEASE_REF_ENV, homeJobEnv } from "@crewhaus/harness-supervisor/job-kinds";
+import {
+  JobArgumentError,
+  LEASE_REF_ENV,
+  homeJobEnv,
+  isWorkspaceJobKind,
+  workspaceJobArgv,
+  workspaceJobEnv,
+} from "@crewhaus/harness-supervisor/job-kinds";
 import { type PreflightItem, workspaceItems } from "@crewhaus/preflight";
 import { knownControlPort, parseControlPort } from "./control-client";
 import { mergedSpawnEnv } from "./env-file";
@@ -245,7 +260,7 @@ export type HarnessProcess = {
 };
 
 /** A Home job's submission: the queue's, plus the acknowledgements for this one job. */
-export type HomeJobInput = SubmitInput & {
+export type HomeJobInput = HarnessSubmitInput & {
   /** Preflight item ids acknowledged for this job only. Never stored. */
   readonly acknowledge?: readonly string[];
 };
@@ -262,6 +277,17 @@ export type HomeJobQueue = Omit<JobQueue, "submit"> & {
    * kept: the job's record carries no trace of it, and the next job asks again.
    */
   submit(input: HomeJobInput): JobRecord;
+  /**
+   * Enqueue a creation session's job: its command line comes from its kind and its session
+   * alone. It names no harness, so none of the harness checks apply to it.
+   */
+  submitWorkspace(input: Omit<WorkspaceSubmitInput, "argv" | "scope" | "mutating">): JobRecord;
+  /**
+   * Stop a creation session's jobs: what is queued never starts, and what runs is signalled,
+   * a job an earlier Home left running among them. Resolves once each has ended, or after
+   * {@link CANCEL_WAIT_MS}.
+   */
+  cancelWorkspace(crs: string): Promise<void>;
   /** Throw the refusal {@link HomeJobQueue.submit} would for these fields, enqueuing nothing.
    *  Without `argv`, the job's verb is not known yet, so only the checks every job gets run. */
   check(
@@ -410,8 +436,12 @@ export function defaultJobRunner(
   ops: ProcessOps,
   harnessBin: (dir: string) => string | readonly string[] | undefined,
   lease: Omit<LeaseOptions, "probe"> = {},
+  workspace?: WorkspaceJobHost,
 ): JobRunner {
-  return async (job: JobRecord, ctx: JobRunContext) => {
+  return async (record: JobRecord, ctx: JobRunContext) => {
+    if (isWorkspaceJob(record)) return runWorkspaceChild(ops, workspace, record, ctx);
+    if (record.harnessDir === undefined) return { error: "this job names no harness folder" };
+    const job = record as HarnessJob;
     const found = harnessBin(job.harnessDir);
     const bin = typeof found === "string" ? [found] : found;
     if (bin === undefined || bin.length === 0) {
@@ -453,13 +483,98 @@ export function absolutePathEnv(env: Readonly<Record<string, string>>): Record<s
   return out;
 }
 
+/** Where Home's creation jobs run, and how: its records' root, its own `crewhaus` and env. */
+export type WorkspaceJobHost = {
+  readonly hangarRoot: string;
+  readonly bin: () => readonly string[] | undefined;
+  readonly env: () => Readonly<Record<string, string | undefined>>;
+};
+
+/**
+ * How long a cancel waits for a creation job to end: longer than the grace a child that
+ * ignores its signal gets before it is ended.
+ */
+export const CANCEL_WAIT_MS = 10_000;
+
+/** How often a cancel looks whether a job an earlier Home left running has ended. */
+const LEFT_LOOK_MS = 100;
+
+/** The most of a failed creation job's last line Home keeps as its reason. */
+const WORKSPACE_REASON_CAP = 300;
+
+/**
+ * One creation job: Home's own `crewhaus`, in the session's empty `work/` folder, with no
+ * harness env file, no harness lease and no hooks. The command holds the session's own lock
+ * while it runs. Its log sits in the session's folder, beside the session's records.
+ */
+async function runWorkspaceChild(
+  ops: ProcessOps,
+  host: WorkspaceJobHost | undefined,
+  job: WorkspaceJob,
+  ctx: JobRunContext,
+): ReturnType<JobRunner> {
+  if (ctx.isCancelled()) return { cancelled: true };
+  const bin = host?.bin();
+  if (host === undefined || bin === undefined || bin.length === 0) {
+    return { error: "no `crewhaus` command to run this job with" };
+  }
+  const session = join(host.hangarRoot, "creation", job.crs);
+  if (!existsSync(join(session, "session.json"))) {
+    return { error: "this creation session is not here any more" };
+  }
+  if (!isWorkspaceJobKind(job.kind)) return { error: "this creation job is not known" };
+  let argv: string[];
+  try {
+    // Rebuilt from the kind and the session, so a job row is never a command line.
+    argv = workspaceJobArgv(job.kind, job.crs);
+  } catch (err) {
+    if (err instanceof JobArgumentError) return { error: err.message };
+    throw err;
+  }
+  const work = join(session, "work");
+  const logs = join(session, "jobs");
+  for (const dir of [work, logs]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const log = join(logs, `${job.jobId.replace(/[^A-Za-z0-9_-]/g, "")}.log`);
+  const model = readModelConnection(host.hangarRoot);
+  const child = ops.spawn({
+    argv: [...bin, ...argv],
+    cwd: work,
+    env: absolutePathEnv({
+      ...workspaceJobEnv(
+        job,
+        host.env(),
+        model.state === "set" ? model.connection.keyVariable : undefined,
+      ),
+      CREWHAUS_HANGAR_ROOT: host.hangarRoot,
+    }),
+    stdio: { mode: "file", path: log },
+    detached: true,
+  });
+  ctx.register(processOpsChild(ops, child.pid));
+  const { code } = await child.exited;
+  if (code === 0) return { exitCode: 0 };
+  return { exitCode: code ?? 1, error: lastLine(log) ?? "the job stopped early" };
+}
+
+/** A job log's last line that says something, bounded; `undefined` when there is none. */
+function lastLine(path: string): string | undefined {
+  try {
+    const lines = readFileSync(path, "utf8").slice(-4_096).trim().split("\n");
+    const line = (lines.at(-1) ?? "").trim();
+    return line === "" ? undefined : line.slice(0, WORKSPACE_REASON_CAP);
+  } catch {
+    return undefined;
+  }
+}
+
 async function runJobChild(
   ops: ProcessOps,
   bin: readonly string[],
-  job: JobRecord,
+  job: HarnessJob,
   ctx: JobRunContext,
   leaseRef: string | undefined,
-): Promise<{ exitCode?: number; error?: string }> {
+): ReturnType<JobRunner> {
+  if (ctx.isCancelled()) return { cancelled: true };
   const logFile = runLogPath(job.harnessDir, job.jobId.replace(/^job_/, "run_"));
   // One environment for the job's command and its postCompile hook. Home's own names
   // (homeJobEnv) are laid over everything as the caller's stamps, in the one spelling
@@ -545,7 +660,16 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
   const store = options.jobStore ?? createFileJobStore(`${options.hangarRoot}/jobs.jsonl`);
   const run =
     options.runJob ??
-    defaultJobRunner(ops, (dir) => jobCrewhausBin(options.registry, dir, {}, options.homeCrewhaus));
+    defaultJobRunner(
+      ops,
+      (dir) => jobCrewhausBin(options.registry, dir, {}, options.homeCrewhaus),
+      {},
+      {
+        hangarRoot: options.hangarRoot,
+        bin: () => jobCrewhausBin(options.registry, options.hangarRoot, {}, options.homeCrewhaus),
+        env: () => options.env,
+      },
+    );
   const queue = createJobQueue({
     store: options.wrapJobStore !== undefined ? options.wrapJobStore(store) : store,
     run: options.wrapJobRun !== undefined ? options.wrapJobRun(run) : run,
@@ -577,9 +701,46 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
     );
     if (refused !== undefined) throw new JobRefusedError(refused);
   };
+  /**
+   * The job an earlier Home started for this session and left running, by its process: the
+   * session's lease names it as a Home job on this computer, and the process there now is the
+   * one that took the lease. One that cannot be told for it is never signalled.
+   */
+  const leftRunning = (crs: string): number | undefined => {
+    const holder = sessionHolder(join(options.hangarRoot, "creation"), crs, ops);
+    if (holder?.homeJob !== true || holder.host !== hostname()) return undefined;
+    if (holder.pid === process.pid || holder.startedAtMs === undefined) return undefined;
+    // `sessionHolder` passed over a process that started at another time; none is no proof.
+    return ops.startTimeMs(holder.pid) === undefined ? undefined : holder.pid;
+  };
+  /** Signal it, force it once its grace is over, and wait as for any job. */
+  const stopLeft = async (pid: number): Promise<void> => {
+    ops.terminate(pid);
+    for (let waited = 0; waited < CANCEL_WAIT_MS; waited += LEFT_LOOK_MS) {
+      if (ops.isAlive(pid) === false) return;
+      if (waited === DEFAULT_JOB_STOP_GRACE_MS) ops.forceKill(pid);
+      await new Promise<void>((resolve) => {
+        clock.setTimeout(resolve, LEFT_LOOK_MS);
+      });
+    }
+  };
   const jobs: HomeJobQueue = {
     ...queue,
     check,
+    cancelWorkspace: async (crs) => {
+      // What waits is dropped first, so nothing takes the running one's place.
+      const own = [...queue.pending(), ...queue.running()].filter((job) => job.crs === crs);
+      const ended = Promise.all(own.map((job) => queue.ended(job.jobId)));
+      for (const job of own) queue.cancel(job.jobId);
+      let timer: unknown;
+      const enough = new Promise<void>((resolve) => {
+        timer = clock.setTimeout(resolve, CANCEL_WAIT_MS);
+      });
+      await Promise.race([ended, enough]);
+      clock.clearTimeout(timer);
+      const left = leftRunning(crs);
+      if (left !== undefined && own.every((job) => job.state !== "running")) await stopLeft(left);
+    },
     submit: ({ acknowledge, ...input }) => {
       check({
         harnessDir: input.harnessDir,
@@ -587,6 +748,15 @@ export function createProcessLayer(options: ProcessLayerOptions): ProcessLayer {
         ...(acknowledge !== undefined ? { acknowledge } : {}),
       });
       return queue.submit(input);
+    },
+    submitWorkspace: (input) => {
+      if (!isWorkspaceJobKind(input.kind)) throw new Error(`unknown creation job ${input.kind}`);
+      return queue.submit({
+        ...input,
+        scope: "workspace",
+        argv: workspaceJobArgv(input.kind, input.crs),
+        mutating: true,
+      });
     },
   };
 

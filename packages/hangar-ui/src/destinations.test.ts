@@ -70,8 +70,8 @@ describe("the destinations", () => {
     ]);
   });
 
-  test("the Harnesses views, Spend among them", () => {
-    expect(d.HARNESS_VIEWS.map((v) => v.id)).toEqual(["health", "feedback", "spend"]);
+  test("the Harnesses views, Spend and New harness among them", () => {
+    expect(d.HARNESS_VIEWS.map((v) => v.id)).toEqual(["health", "feedback", "spend", "new"]);
   });
 });
 

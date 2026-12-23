@@ -1,0 +1,439 @@
+/**
+ * The folder a session made its harness in: where it is, which of its files are the
+ * session's own, and what else is in it.
+ *
+ * A file is the session's while it holds the bytes the session recorded. Nothing here goes
+ * through a link: a folder that was swapped for one is somewhere else.
+ *
+ * CrewHaus keeps a harness's history in the harness's own folder, and making a harness
+ * already leaves some there: the receipt of the generate, and the request to the owner. While
+ * that is all there is, it is about this setup and goes with it. A run, a granted request or
+ * a later change is the harness's history, and stays.
+ */
+import {
+  type Dirent,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmdirSync,
+  unlinkSync,
+} from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
+import { AGREEMENT_APPROVAL_KIND } from "@crewhaus/control-contract";
+import {
+  type FoldedObject,
+  type Ledger,
+  agreementRevisionsFileOf,
+  attentionActionsLedger,
+  commandsLedgerOf,
+  controlPaths,
+  decisionsLedger,
+  foldStates,
+  withLedgerLock,
+} from "@crewhaus/control-records";
+import { isBelow, isUnder } from "../contained";
+import { type ResourceRow, digestOf, isHeld, readResources } from "./store";
+
+/** The writers a generate replaces its own spec as. */
+export const SETUP_WRITERS = ["home.creation", "cli.create"] as const;
+
+/** The digest of a plain file's bytes, or `undefined` when it is not one this can read. */
+export function fileDigest(path: string): string | undefined {
+  try {
+    return lstatSync(path).isFile() ? digestOf(readFileSync(path)) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether anything has this name, a link that leads nowhere too. Nothing is below a file. */
+export function isThere(path: string): boolean {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOTDIR") return false;
+    throw err;
+  }
+}
+
+/** {@link isThere}, where a place that cannot be looked at may hold something. */
+export function mayBeThere(path: string): boolean {
+  try {
+    return isThere(path);
+  } catch (err) {
+    if (!isFileError(err)) throw err;
+    return true;
+  }
+}
+
+/** Whether the file system refused: a place that cannot be looked at, read or written. */
+export function isFileError(err: unknown): err is NodeJS.ErrnoException {
+  const code = (err as { readonly code?: unknown } | null)?.code;
+  return typeof code === "string" && /^E[A-Z0-9]+$/.test(code);
+}
+
+/** Said when the files of a session could not be read or written while a command ran on it. */
+export const SESSION_FILES_REFUSED =
+  "The files of this setup could not be read or written, so this was not finished. Check the disk and the folder's permissions, then try again.";
+
+/** Whether a plain file is there and its bytes cannot be read now. */
+export const cannotRead = (path: string): boolean =>
+  lstatSync(path, { throwIfNoEntry: false })?.isFile() === true && fileDigest(path) === undefined;
+
+/** Whether `dir` is a real folder at the path it was recorded with: no part of it is a link. */
+export function isRealFolder(dir: string): boolean {
+  try {
+    return isOwnPath(dir);
+  } catch {
+    return false;
+  }
+}
+
+/** {@link isRealFolder} for a folder that is there: one that cannot be looked at throws. */
+export const isOwnPath = (dir: string): boolean =>
+  lstatSync(dir).isDirectory() && realpathSync(dir) === dir;
+
+/** Whether a folder between `top` and `path` is a link, or is no folder. */
+export function linkBetween(top: string, path: string): boolean {
+  let at = top;
+  for (const part of relative(top, dirname(path)).split(sep)) {
+    if (part === "") continue;
+    at = join(at, part);
+    const seen = lstatSync(at, { throwIfNoEntry: false });
+    if (seen === undefined) return false;
+    if (!seen.isDirectory()) return true;
+  }
+  return false;
+}
+
+/** Remove the empty folders between a removed file and `top`, never `top` itself. */
+export function removeEmptyParents(top: string, path: string): void {
+  if (!isRealFolder(top) || linkBetween(top, path)) return;
+  for (let dir = dirname(path); isBelow(top, dir); dir = dirname(dir)) {
+    try {
+      rmdirSync(dir);
+    } catch {
+      return;
+    }
+  }
+}
+
+const folderNamed = (row: ResourceRow): string | undefined =>
+  row.path === undefined
+    ? undefined
+    : row.kind === "harness-dir" || row.kind === "registry-entry"
+      ? row.path
+      : row.kind === "spec-file"
+        ? dirname(row.path)
+        : undefined;
+
+/** Every folder a session's harness was in, the present one first. */
+export function harnessFolders(rows: readonly ResourceRow[]): string[] {
+  const kept = [...rows.filter(isHeld), ...rows.filter((r) => r.state !== "removed"), ...rows];
+  return [...new Set(kept.map(folderNamed).filter((dir) => dir !== undefined))];
+}
+
+/**
+ * Whether a folder was only about to be made. One that is there all the same may be anybody's,
+ * so nothing takes it for the session's.
+ */
+export const notKnownMade = (row: Pick<ResourceRow, "kind" | "state">): boolean =>
+  row.kind === "harness-dir" && row.state === "created";
+
+/**
+ * The folder the session has started its harness in, or `undefined` while it has none. One
+ * it was only about to make, and one a cleanup let go, is not it.
+ *
+ * First consumers: Home's `creation.generate` and `crewhaus create generate`, which name a
+ * folder only for a session that has not started one.
+ */
+export function startedFolder(root: string, crs: string): string | undefined {
+  const row = readResources(root, crs).find(
+    (r) => (r.kind === "harness-dir" || r.kind === "spec-file") && isHeld(r) && !notKnownMade(r),
+  );
+  return row === undefined ? undefined : folderNamed(row);
+}
+
+/** Why a harness folder stays. */
+export const KEPT = {
+  others: "it holds files this setup did not make",
+  history: "it holds this harness's history",
+  ours: "a file this setup wrote is still in it",
+  unsure: "this setup stopped while it was making it, so it may be yours",
+  partWritten: "this setup stopped while it was writing it",
+} as const;
+
+const CREWHAUS_DIR = ".crewhaus";
+const SPEC_STATE = join(CREWHAUS_DIR, "run", "spec");
+const SPEC_COMMITS = join(SPEC_STATE, "commits.jsonl");
+
+const listed = (dir: string): Dirent[] => readdirSync(dir, { withFileTypes: true });
+
+/** Whether CrewHaus keeps this file beside a setup's own records. */
+function besideRecords(dir: string, rel: string): boolean {
+  const at = controlPaths(dir);
+  const within = [at.claimsDir, at.decisionsDir, at.attentionDir, join(at.controlDir, "commands")];
+  const files = [
+    at.lockFile,
+    at.digestKeyFile,
+    at.dedupeKeyFile,
+    at.approversFile,
+    agreementRevisionsFileOf(dir),
+    SPEC_COMMITS,
+    join(SPEC_STATE, "lock"),
+  ];
+  return files.includes(rel) || within.some((folder) => isBelow(folder, rel));
+}
+
+/** A ledger's objects, or `undefined` when a line in it cannot be read or does not fit. */
+function objectsOf(ledger: Ledger): readonly FoldedObject[] | undefined {
+  const fold = foldStates(ledger);
+  if (!fold.ok || fold.gaps.length > 0 || fold.anomalies.length > 0) return undefined;
+  return [...fold.objects.values()];
+}
+
+/** A file of JSON lines, or `undefined` when one of them is not an object. */
+function linesOf(path: string): Record<string, unknown>[] | undefined {
+  if (!isThere(path)) return [];
+  try {
+    const rows = readFileSync(path, "utf8")
+      .split("\n")
+      .filter((line) => line.trim() !== "")
+      .map((line) => JSON.parse(line) as unknown);
+    return rows.every((row) => typeof row === "object" && row !== null)
+      ? (rows as Record<string, unknown>[])
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether the records in the folder are all about this setup, and nobody granted it anything. */
+function aboutThisSetup(dir: string, crs: string): boolean {
+  const requests = objectsOf(decisionsLedger(dir));
+  const receipts = objectsOf(commandsLedgerOf(dir));
+  const inbox = objectsOf(attentionActionsLedger(dir));
+  const commits = linesOf(join(dir, SPEC_COMMITS));
+  const revisions = linesOf(join(dir, agreementRevisionsFileOf(dir)));
+  if (!requests || !receipts || !inbox || !commits || !revisions) return false;
+  const ungranted = requests.every(({ state, record }) => {
+    const subject = record["subject"] as { readonly crs?: unknown } | undefined;
+    return (
+      record["kind"] === AGREEMENT_APPROVAL_KIND &&
+      subject?.crs === crs &&
+      record["decision"] !== "grant" &&
+      state !== "granted" &&
+      state !== "consumed"
+    );
+  });
+  // Every request here is this setup's, so a refusal given from the inbox is of one of them.
+  const refused = inbox.every(
+    ({ record }) => record["how"] === "decided" && record["choice"] === "deny",
+  );
+  if (!ungranted || !refused) return false;
+  const refusals = new Set(inbox.map(({ record }) => record["cmd"]));
+  const made = new Set(commits.map((row) => row["toRev"]));
+  return (
+    receipts.every(
+      ({ id, record }) =>
+        record["kind"] === "creation.generate" ||
+        refusals.has(id) ||
+        requests.some((asked) => String(record["target"]).endsWith(`/decision/${asked.id}`)),
+    ) &&
+    commits.every((row) => (SETUP_WRITERS as readonly unknown[]).includes(row["writer"])) &&
+    revisions.every((row) => made.has(row["specRev"]))
+  );
+}
+
+type Records =
+  | { readonly files: readonly string[]; readonly folders: readonly string[] }
+  | { readonly why: string };
+
+/** CrewHaus's records in the folder when they all go with the setup, or why they stay. */
+function setupRecords(dir: string, crs: string): Records {
+  const files: string[] = [];
+  const folders: string[] = [];
+  let history = false;
+  const walk = (at: string): boolean => {
+    folders.push(at);
+    for (const entry of listed(at)) {
+      const path = join(at, entry.name);
+      if (entry.isDirectory()) {
+        if (!walk(path)) return false;
+      } else if (!entry.isFile()) return false;
+      else if (besideRecords(dir, relative(dir, path))) files.push(path);
+      else history = true;
+    }
+    return true;
+  };
+  const top = join(dir, CREWHAUS_DIR);
+  if (!isThere(top)) return { files, folders };
+  if (!lstatSync(top).isDirectory() || !walk(top)) return { why: KEPT.others };
+  return history || !aboutThisSetup(dir, crs) ? { why: KEPT.history } : { files, folders };
+}
+
+/**
+ * Why the harness folder would stay once the files in `gone` are removed, or `undefined`
+ * when nothing would be left in it but this setup's own records. Pure.
+ */
+export function folderKept(
+  dir: string,
+  crs: string,
+  rows: readonly ResourceRow[],
+  gone: ReadonlySet<string>,
+): string | undefined {
+  const wrote = new Set(rows.filter((r) => r.state !== "removed").map((r) => r.path));
+  let ours = false;
+  /** Whether everything under `at` is the session's, or on the way to it. */
+  const walk = (at: string): boolean =>
+    listed(at).every((entry) => {
+      const path = join(at, entry.name);
+      if (at === dir && entry.name === CREWHAUS_DIR) return true;
+      if (gone.has(path)) return true;
+      if (wrote.has(path)) {
+        ours = true;
+        return true;
+      }
+      return entry.isDirectory() && [...wrote].some((p) => p && isUnder(path, p)) && walk(path);
+    });
+  if (!walk(dir)) return KEPT.others;
+  const records = setupRecords(dir, crs);
+  if ("why" in records && records.why === KEPT.others) return KEPT.others;
+  if (ours) return KEPT.ours;
+  return "why" in records ? records.why : undefined;
+}
+
+/**
+ * Remove the harness folder once only this setup's records are left in it. They are looked
+ * at again and removed one by one under the lock every writer of them takes, so a grant that
+ * was recorded first keeps them all. Answers why the folder stayed, or `undefined`.
+ */
+export async function removeHarnessFolder(
+  dir: string,
+  crs: string,
+  rows: readonly ResourceRow[],
+): Promise<string | undefined> {
+  const before = folderKept(dir, crs, rows, new Set());
+  if (before !== undefined) return before;
+  const why = await removeSetupRecords(dir, crs);
+  if (why !== undefined) return why;
+  rmdirSync(dir);
+  return undefined;
+}
+
+/** Remove this setup's records from a harness folder, and nothing else. Answers why they stayed. */
+async function removeSetupRecords(dir: string, crs: string): Promise<string | undefined> {
+  if (!existsSync(join(dir, CREWHAUS_DIR))) return undefined;
+  const { lockFile } = controlPaths(dir);
+  const why = await withLedgerLock(decisionsLedger(dir), () => {
+    const records = setupRecords(dir, crs);
+    if ("why" in records) return records.why;
+    // What names another record goes first, so a stop part way leaves nothing unexplained.
+    const { decisionsDir, attentionDir } = controlPaths(dir);
+    const named = [decisionsDir, attentionDir, SPEC_STATE];
+    const last = (path: string) => named.some((at) => isBelow(join(dir, at), path));
+    const ordered = [...records.files.filter((p) => !last(p)), ...records.files.filter(last)];
+    for (const path of ordered) {
+      if (linkBetween(dir, path)) return KEPT.others;
+      if (relative(dir, path) !== lockFile) unlinkSync(path);
+    }
+    return undefined;
+  });
+  if (typeof why === "string") return why;
+  if (why !== undefined) throw new Error(why.reason);
+  const left = setupRecords(dir, crs);
+  if ("why" in left) return left.why;
+  // Deepest first. One that something was just written to is not empty, and stops this.
+  for (const folder of [...left.folders].reverse()) rmdirSync(folder);
+  return undefined;
+}
+
+/**
+ * The folders that were there before the session used them, a person's own: the one its
+ * harness is in, and any its records stayed in.
+ */
+export function ownFolders(rows: readonly ResourceRow[]): string[] {
+  const there = rows.filter((r) => r.state !== "removed");
+  const made = new Set(
+    there
+      .filter((r) => r.kind === "harness-dir" && r.own !== true && !notKnownMade(r))
+      .map((r) => r.path),
+  );
+  const dirs = there
+    .filter((r) => r.own === true || r.kind === "spec-file")
+    .map(folderNamed)
+    .filter((dir) => dir !== undefined && !made.has(dir));
+  return [...new Set(dirs)] as string[];
+}
+
+/** The name a file has while it is written, before it takes its own: `.crewhaus.yaml.<hex>.tmp`. */
+const PART_WRITTEN_RE = /^\.(.+)\.[0-9a-f]{8,64}\.tmp$/;
+
+/**
+ * What a stop in the middle of a write left beside the session's files: not the file, and not
+ * anything a person made. Each is named with the kind of file it was going to be. Pure.
+ */
+export function partWritten(
+  rows: readonly ResourceRow[],
+): readonly { readonly kind: ResourceRow["kind"]; readonly path: string }[] {
+  const files = rows.filter(
+    (r): r is ResourceRow & { readonly path: string } =>
+      r.path !== undefined &&
+      (r.kind === "spec-file" || r.kind === "eval-file" || r.kind === "knowledge-file"),
+  );
+  return [...new Set(files.map((r) => dirname(r.path)))].flatMap((dir) => {
+    let names: readonly string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return [];
+    }
+    return names.flatMap((name) => {
+      const whole = PART_WRITTEN_RE.exec(name)?.[1];
+      const row = files.find((r) => whole !== undefined && r.path === join(dir, whole));
+      return row === undefined ? [] : [{ kind: row.kind, path: join(dir, name) }];
+    });
+  });
+}
+
+/**
+ * Why CrewHaus's records in a person's own folder would stay once the files in `gone` are
+ * removed, or `undefined`: they go with the harness, and stay while a file of it does. Pure.
+ */
+export function recordsKept(
+  dir: string,
+  crs: string,
+  rows: readonly ResourceRow[],
+  gone: ReadonlySet<string>,
+): string | undefined {
+  if (!isRealFolder(dir)) return undefined;
+  const left = rows.some(
+    (r) =>
+      r.state !== "removed" &&
+      r.kind !== "registry-entry" &&
+      r.path !== undefined &&
+      isBelow(dir, r.path) &&
+      !gone.has(r.path) &&
+      isThere(r.path),
+  );
+  if (left) return KEPT.ours;
+  const records = setupRecords(dir, crs);
+  return "why" in records ? records.why : undefined;
+}
+
+/**
+ * Leave a person's own folder as it was before the session used it: without this setup's
+ * records, by the same checks and under the same lock as {@link removeHarnessFolder}.
+ * Answers why they stayed, or `undefined`.
+ */
+export async function clearOwnFolder(
+  dir: string,
+  crs: string,
+  rows: readonly ResourceRow[],
+): Promise<string | undefined> {
+  const before = recordsKept(dir, crs, rows, new Set());
+  if (before !== undefined || !isRealFolder(dir)) return before;
+  return removeSetupRecords(dir, crs);
+}

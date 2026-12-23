@@ -5,7 +5,12 @@
  */
 
 export type { BedrockModelFamily, ParsedModelString, ProviderId } from "./parse.js";
-export { LOCAL_DEFAULT_BASE_URL, OPENAI_COMPAT_HOSTS, parseModelString } from "./parse.js";
+export {
+  LOCAL_DEFAULT_BASE_URL,
+  MODEL_CREDENTIAL_VARIABLES,
+  OPENAI_COMPAT_HOSTS,
+  parseModelString,
+} from "./parse.js";
 export type { ModelEndpoint } from "./locality.js";
 export {
   assertFenceAllows,

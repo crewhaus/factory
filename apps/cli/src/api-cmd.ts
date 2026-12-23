@@ -17,7 +17,8 @@
  *
  * Side-effect free on import; every I/O comes through `ApiDeps`, so a test drives it.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { basename } from "node:path";
 import { EXIT_FOR_ERROR, OPERATIONS } from "@crewhaus/control-contract";
 import { createClient } from "@crewhaus/control-contract/http";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
@@ -177,7 +178,24 @@ export async function runApiCommand(
     };
   }
   let body: unknown;
-  if (parsed.bodyFile !== undefined) {
+  let file: { readonly name: string; readonly bytes: Uint8Array } | undefined;
+  if (op.rawBody !== undefined) {
+    // This operation takes a file as it is, under the file's own name.
+    const path = parsed.bodyFile;
+    if (path === undefined || path === "-") {
+      return {
+        lines: ["api: this operation takes a file: name it with --body-file <file>"],
+        exitCode: EXIT_FOR_ERROR.invalid,
+      };
+    }
+    if (statSync(path).size > op.rawBody.maxBytes) {
+      return {
+        lines: [`api: a file here may be at most ${op.rawBody.maxBytes} bytes`],
+        exitCode: EXIT_FOR_ERROR.invalid,
+      };
+    }
+    file = { name: basename(path), bytes: new Uint8Array(readFileSync(path)) };
+  } else if (parsed.bodyFile !== undefined) {
     const text =
       parsed.bodyFile === "-"
         ? await (deps.readStdin ?? stdinText)()
@@ -254,6 +272,7 @@ export async function runApiCommand(
     params: parsed.params,
     query: parsed.query,
     ...(body !== undefined ? { body } : {}),
+    ...(file !== undefined ? { file } : {}),
   });
   // What Home sent is printed with its display controls escaped: as indented JSON, or one
   // compact line under --json; a refusal's words line by line.

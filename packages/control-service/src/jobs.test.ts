@@ -740,6 +740,62 @@ describe("a job that carries a class is decided again for the person who asked, 
     expect([outcome?.code, outcome?.needs]).toEqual(["forbidden", needs]);
   }
 
+  test("a job that works in Home's own records moves its command there, and one read back naming a class never runs", async () => {
+    const hangarRoot = tempDir("control-service-decide-");
+    const owner = await setUpOwner(hangarRoot);
+    const { s } = deciding(1, hangarRoot);
+    const submit = async (queue: (receipt: { id: string; actor: string }) => string) => {
+      let jobId = "";
+      const answer = await s.service.commands.submit(
+        {
+          kind: "legacy.submitJob",
+          ledger: "workspace",
+          via: "home",
+          queued: true,
+          actor: owner,
+        },
+        async (receipt) => {
+          jobId = queue(receipt);
+          return { value: undefined };
+        },
+      );
+      if (!answer.ok) throw new Error(answer.refusal.message);
+      return { id: answer.receipt.id, jobId };
+    };
+    const job = { scope: "workspace", kind: "creation-discover", argv: ["create"] } as const;
+    const stateOfCommand = (id: string) => s.service.commands.get("workspace", id)?.state;
+    const plain = await submit(
+      ({ id, actor }) =>
+        s.queue.submit({ ...job, crs: mintId("crs"), commandId: id, by: actor }).jobId,
+    );
+    await settled(s);
+    s.runner.finish(plain.jobId);
+    await s.queue.idle();
+    await settled(s);
+    expect(stateOfCommand(plain.id)).toBe("succeeded");
+
+    // A class is held over a harness, and this row names none: not even the owner's starts.
+    const classed = await submit(({ id, actor }) => {
+      s.inner.append({
+        ...job,
+        jobId: "job_0123456789abcdef",
+        crs: mintId("crs"),
+        mutating: true,
+        state: "pending",
+        enqueuedAt: new Date().toISOString(),
+        commandId: id,
+        by: actor,
+        decider: "owner",
+      });
+      return "job_0123456789abcdef";
+    });
+    s.queue.restore();
+    await s.queue.idle();
+    await settled(s);
+    expect(s.runner.started).toEqual([plain.jobId]);
+    expect(stateOfCommand(classed.id)).toBe("rejected");
+  });
+
   test("an owner-class job whose asker is now listed as a maintainer never runs", async () => {
     const { s, read, hangarRoot } = deciding();
     read.now = listOf(hangarRoot, [{ principal: MEMBER, decide: "owner" }]);

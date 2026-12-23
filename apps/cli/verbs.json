@@ -280,6 +280,10 @@
               "takesValue": false
             },
             {
+              "name": "yes",
+              "takesValue": false
+            },
+            {
               "name": "reason",
               "takesValue": true
             },
@@ -326,6 +330,10 @@
             },
             {
               "name": "always",
+              "takesValue": false
+            },
+            {
+              "name": "yes",
               "takesValue": false
             },
             {
@@ -378,6 +386,10 @@
               "takesValue": false
             },
             {
+              "name": "yes",
+              "takesValue": false
+            },
+            {
               "name": "reason",
               "takesValue": true
             },
@@ -424,6 +436,10 @@
             },
             {
               "name": "always",
+              "takesValue": false
+            },
+            {
+              "name": "yes",
               "takesValue": false
             },
             {
@@ -476,6 +492,10 @@
               "takesValue": false
             },
             {
+              "name": "yes",
+              "takesValue": false
+            },
+            {
               "name": "reason",
               "takesValue": true
             },
@@ -522,6 +542,10 @@
             },
             {
               "name": "always",
+              "takesValue": false
+            },
+            {
+              "name": "yes",
               "takesValue": false
             },
             {
@@ -574,6 +598,10 @@
               "takesValue": false
             },
             {
+              "name": "yes",
+              "takesValue": false
+            },
+            {
               "name": "reason",
               "takesValue": true
             },
@@ -620,6 +648,10 @@
             },
             {
               "name": "always",
+              "takesValue": false
+            },
+            {
+              "name": "yes",
               "takesValue": false
             },
             {
@@ -672,6 +704,10 @@
               "takesValue": false
             },
             {
+              "name": "yes",
+              "takesValue": false
+            },
+            {
               "name": "reason",
               "takesValue": true
             },
@@ -718,6 +754,10 @@
         },
         {
           "name": "always",
+          "takesValue": false
+        },
+        {
+          "name": "yes",
           "takesValue": false
         },
         {
@@ -1460,6 +1500,189 @@
           "takesValue": false
         }
       ]
+    },
+    {
+      "verb": "create",
+      "kind": "family",
+      "since": "0.9.0",
+      "status": "stable",
+      "sub": {
+        "catalog": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "list": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "show": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "start": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "outcome",
+              "takesValue": true
+            },
+            {
+              "name": "template",
+              "takesValue": true
+            }
+          ]
+        },
+        "add": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "name",
+              "takesValue": true
+            }
+          ]
+        },
+        "exclude": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "discover": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "reflect": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "answer": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "unknown",
+              "takesValue": false
+            }
+          ]
+        },
+        "agree": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "preset",
+              "takesValue": true
+            },
+            {
+              "name": "check",
+              "takesValue": true,
+              "repeatable": true
+            },
+            {
+              "name": "checks-on-this-computer",
+              "takesValue": false
+            }
+          ]
+        },
+        "generate": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "dir",
+              "takesValue": true
+            }
+          ]
+        },
+        "resume": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "cancel": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "cleanup": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "yes",
+              "takesValue": false
+            },
+            {
+              "name": "only",
+              "takesValue": true,
+              "repeatable": true
+            },
+            {
+              "name": "confirm-name",
+              "takesValue": true
+            }
+          ]
+        },
+        "model": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "key-variable",
+              "takesValue": true
+            },
+            {
+              "name": "clear",
+              "takesValue": false
+            }
+          ]
+        }
+      },
+      "flags": null
     },
     {
       "verb": "criteria",
@@ -11577,6 +11800,127 @@
               "takesValue": false
             }
           ]
+        },
+        "set": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "expect",
+              "takesValue": true
+            },
+            {
+              "name": "rationale",
+              "takesValue": true
+            },
+            {
+              "name": "confirm-name",
+              "takesValue": true
+            },
+            {
+              "name": "help",
+              "short": "h",
+              "takesValue": false
+            }
+          ]
+        },
+        "unset": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "expect",
+              "takesValue": true
+            },
+            {
+              "name": "rationale",
+              "takesValue": true
+            },
+            {
+              "name": "confirm-name",
+              "takesValue": true
+            },
+            {
+              "name": "help",
+              "short": "h",
+              "takesValue": false
+            }
+          ]
+        },
+        "replace": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "expect",
+              "takesValue": true
+            },
+            {
+              "name": "rationale",
+              "takesValue": true
+            },
+            {
+              "name": "confirm-name",
+              "takesValue": true
+            },
+            {
+              "name": "help",
+              "short": "h",
+              "takesValue": false
+            }
+          ]
+        },
+        "rev": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "help",
+              "short": "h",
+              "takesValue": false
+            }
+          ]
+        },
+        "drafts": {
+          "flags": [
+            {
+              "name": "harness",
+              "takesValue": true
+            },
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "help",
+              "short": "h",
+              "takesValue": false
+            }
+          ]
         }
       },
       "flags": [
@@ -11944,6 +12288,18 @@
               "name": "help",
               "short": "h",
               "takesValue": false
+            },
+            {
+              "name": "force",
+              "takesValue": false
+            },
+            {
+              "name": "trust-anchor",
+              "takesValue": true
+            },
+            {
+              "name": "allow-unsigned",
+              "takesValue": false
             }
           ]
         },
@@ -11973,6 +12329,18 @@
             {
               "name": "help",
               "short": "h",
+              "takesValue": false
+            },
+            {
+              "name": "force",
+              "takesValue": false
+            },
+            {
+              "name": "trust-anchor",
+              "takesValue": true
+            },
+            {
+              "name": "allow-unsigned",
               "takesValue": false
             }
           ]
@@ -12004,6 +12372,18 @@
               "name": "help",
               "short": "h",
               "takesValue": false
+            },
+            {
+              "name": "force",
+              "takesValue": false
+            },
+            {
+              "name": "trust-anchor",
+              "takesValue": true
+            },
+            {
+              "name": "allow-unsigned",
+              "takesValue": false
             }
           ]
         },
@@ -12034,6 +12414,18 @@
               "name": "help",
               "short": "h",
               "takesValue": false
+            },
+            {
+              "name": "force",
+              "takesValue": false
+            },
+            {
+              "name": "trust-anchor",
+              "takesValue": true
+            },
+            {
+              "name": "allow-unsigned",
+              "takesValue": false
             }
           ]
         }
@@ -12063,6 +12455,18 @@
         {
           "name": "help",
           "short": "h",
+          "takesValue": false
+        },
+        {
+          "name": "force",
+          "takesValue": false
+        },
+        {
+          "name": "trust-anchor",
+          "takesValue": true
+        },
+        {
+          "name": "allow-unsigned",
           "takesValue": false
         }
       ]

@@ -557,6 +557,32 @@ export type SynthesizeInterview = (opts: {
   readonly seedDigest: string;
 }) => Promise<{ readonly yaml: string }>;
 
+/** What the CLI hands {@link digestInterview}: the engine's own interview. */
+type RunInterview = (opts: {
+  readonly targetDir: string;
+  readonly specName: string;
+  readonly model: string;
+  readonly seed: { readonly kind: "watchme"; readonly digest: string };
+}) => Promise<{ readonly yaml: string }>;
+
+/**
+ * The interview that starts from what was observed: the digest is the engine's seed, which
+ * checks it as text nobody typed before any model sees it. Its own state stays in `stateDir`,
+ * away from the sessions the digest was made from.
+ */
+export function digestInterview(
+  run: RunInterview,
+  opts: { readonly stateDir: string; readonly model: string },
+): SynthesizeInterview {
+  return ({ specName, seedDigest }) =>
+    run({
+      targetDir: join(opts.stateDir, specName),
+      specName: `watchme-${specName}`,
+      model: opts.model,
+      seed: { kind: "watchme", digest: seedDigest },
+    });
+}
+
 /** The `--propose` seam: an `assembleProposal`-shaped handoff (propose.ts).
  *  `currentYaml` is the init-template baseline, so the proposal diff shows
  *  exactly the learned facts; `source` is always `"watchme"`. */

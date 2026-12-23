@@ -1,0 +1,45 @@
+name: bot
+target: cli
+# The model registry: per-model settings declared ONCE and referenced as
+# `$name` from any model slot. Slot-local keys override a profile field by
+# field; `tags` are the routing identity, so keep them meaningful.
+models:
+  fast:
+    model: claude-haiku-4-5
+    tags: [cheap]
+  strong:
+    model: claude-opus-5
+    tags: [strong]
+agent:
+  model: $fast
+  instructions: |
+    You are a helpful assistant. Replace these instructions with your
+    agent's actual behavior, persona, and constraints.
+  model_pool:
+    # The roster. Every arm is a `models:` profile, so the scoreboard
+    # records under the PROFILE name and survives a model-id change.
+    candidates:
+      - { model: $fast,   tags: [cheap] }
+      - { model: $strong, tags: [strong] }
+    # `heuristic` routes on deterministic per-turn signals. Move to
+    # `learned` once every arm has samples — `crewhaus route propose`
+    # tells you when, and eval-gates the flip.
+    policy: heuristic
+    strategy:
+      # The cascade: the cheap arm DRAFTS, the judge below grades it,
+      # and a failing grade re-runs the turn on the strong arm.
+      cascade: { draft: cheap, escalate_to: strong, clean_prompt: true }
+      max_escalations: 1
+# The judge that grades each draft. `on_fail: escalate` is what turns the
+# grade into the cascade's trigger; `strongest` resolves to the strong arm.
+#
+# `allow_self_judge` is the honest part: in a two-arm cascade the checker IS
+# the strong arm, so the judge grades a model it also serves as. The compiler
+# calls that a measurement-integrity hazard and warns unless you say you meant
+# it — which here you do. Declare a THIRD profile and point the judge at it
+# the moment the grade is worth trusting on its own (an eval gate, a report).
+evaluation:
+  grader: { type: llm_judge, criteria: "Does the answer fully and correctly address the user's request?", model: strongest }
+  threshold: 0.7
+  on_fail: escalate
+  allow_self_judge: true

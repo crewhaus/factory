@@ -90,6 +90,17 @@ const PROJECT = {
   sink: "email",
 };
 
+const CREATION = {
+  crs: mintId("crs"),
+  csrc: mintId("csrc"),
+  outcome: "maintain-project",
+  question: "cadence",
+  answer: "weekly",
+  folderName: "steward",
+  preset: "prepare",
+  draft: "20261218T000000Z-0a1b2c3d",
+};
+
 const SAMPLES = [
   {
     hrn: HRN,
@@ -116,6 +127,7 @@ const SAMPLES = [
     ...KNOWN,
     ...WORK,
     ...PROJECT,
+    ...CREATION,
     declineReason: "not-now",
     correctionScope: "item",
     usd: "50",
@@ -157,6 +169,9 @@ const SAMPLES = [
     wiRev: "12",
     ...WORK,
     ...PROJECT,
+    ...CREATION,
+    outcome: "something-else",
+    preset: "observe",
     scope: "propose",
     declineReason: "needs-evidence",
     correctionScope: "all",
@@ -338,6 +353,14 @@ test("the placeholders, pinned, with empty flags", () => {
     "{scope}",
     "{repoSlug}",
     "{week}",
+    "{crs}",
+    "{csrc}",
+    "{outcome}",
+    "{question}",
+    "{answer}",
+    "{preset}",
+    "{draft}",
+    "{folderName}",
     "{lane}",
     "{wiRev}",
     "{sink}",
@@ -347,6 +370,27 @@ test("the placeholders, pinned, with empty flags", () => {
     "{stamp}",
   ]);
   for (const grammar of Object.values(TWIN_PLACEHOLDERS)) expect(grammar.flags).toBe("");
+});
+
+test("the creation placeholders take an id, a closed name or one line of answer, never a flag", () => {
+  const grammar = TWIN_PLACEHOLDERS as Readonly<Record<string, RegExp>>;
+  const refused = (name: string, values: readonly string[]) =>
+    values.filter((value) => (grammar[name] as RegExp).test(value));
+  expect(refused("{crs}", ["", "crs_1", "../crs", CREATION.crs.toUpperCase()])).toEqual([]);
+  expect(refused("{csrc}", [CREATION.crs, "https://example.com", "/srv/poly"])).toEqual([]);
+  expect(refused("{outcome}", ["", "anything", "Chat", "chat x"])).toEqual([]);
+  expect(refused("{question}", ["", "--yes", "a b", "../x"])).toEqual([]);
+  expect(refused("{answer}", ["--yes", "-x", "a\nb", "a\u0000", "x".repeat(2_001)])).toEqual([]);
+  // No answer at all is one to a question that may have none, such as which checks to run.
+  expect(refused("{answer}", ["", "weekly", "acme/widgets", "$50", "Keep it fresh."])).toHaveLength(
+    5,
+  );
+  expect(refused("{preset}", ["", "mature", "autonomous"])).toEqual([]);
+  expect(refused("{draft}", ["", "../x", "d_1"])).toEqual([]);
+  expect(refused("{folderName}", ["", "--yes", "a/b", "a\\b", "a\nb", "x".repeat(256)])).toEqual(
+    [],
+  );
+  expect(refused("{folderName}", ["steward", "My harness", ".notes"])).toHaveLength(3);
 });
 
 test("{lane} is the one lane grammar: it agrees with isLaneId", () => {

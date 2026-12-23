@@ -36,6 +36,7 @@ import {
 } from "@crewhaus/harness-registry";
 import type { JobRecord, SupervisedChild } from "@crewhaus/harness-supervisor";
 import { encodeQr, renderQrLines } from "@crewhaus/qr-code";
+import { SIGNED_TEMPLATE, templateRegistry } from "./__fixtures__/template-registry";
 import {
   HANGAR_LOCK_FILENAME,
   type HangarLock,
@@ -579,6 +580,19 @@ describe("hangar serve argument validation", () => {
       env: { ...ws.env, CREWHAUS_HANGAR_ALLOW_REMOTE: "1" },
     });
     expect(seen[0]?.hostname).toBe("0.0.0.0");
+  });
+
+  test("Home offers the signed templates of the registry its environment names, and no other", async () => {
+    const ws = newWorkspace();
+    const made = templateRegistry(ws.root);
+    const [named] = await driveServe([], { env: { ...ws.env, ...made.env } });
+    expect(await named?.signedTemplates?.()).toEqual({
+      templates: [SIGNED_TEMPLATE],
+      reason: null,
+    });
+    const { CREWHAUS_TEMPLATE_REGISTRY: _, ...keyOnly } = made.env;
+    const [none] = await driveServe([], { env: { ...ws.env, ...keyOnly } });
+    expect(await none?.signedTemplates?.()).toEqual({ templates: [], reason: null });
   });
 
   test("--read-only and --read-only-locked reach the server (the flag the 403 remedy names)", async () => {

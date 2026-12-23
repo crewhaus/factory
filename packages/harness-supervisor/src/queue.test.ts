@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
 import {
   type CancellableChild,
   type JobRunContext,
@@ -10,6 +11,7 @@ import {
   createJobQueue,
   createMemoryJobStore,
   isReadOnlyJob,
+  isWorkspaceJob,
   processOpsChild,
 } from "./queue";
 import { createFakeClock, createFakeProcessOps } from "./testkit";
@@ -246,8 +248,11 @@ describe("createJobQueue", () => {
     const dir = tempDir();
     const path = join(dir, "jobs.jsonl");
     const store = createFileJobStore(path);
-    store.append({ jobId: "job_a", state: "pending" });
-    writeFileSync(path, `${'{"jobId":"job_a","state":"pending"}'}\n{"jobId":"job_b"`);
+    store.append({ jobId: "job_a", harnessDir: "/h", state: "pending" });
+    writeFileSync(
+      path,
+      `${'{"jobId":"job_a","harnessDir":"/h","state":"pending"}'}\n{"jobId":"job_b"`,
+    );
     // The read below sees the torn line, not only the appended one.
     expect(readFileSync(path, "utf8").endsWith('\n{"jobId":"job_b"')).toBe(true);
     expect(store.read().map((j) => j.jobId)).toEqual(["job_a"]);
@@ -349,6 +354,77 @@ describe("cancelling a RUNNING job", () => {
     finish?.();
     await queue.idle();
     expect(store.read()[0]?.state).toBe("done");
+  });
+
+  test("a cancel before the child is registered stops it the moment it is", async () => {
+    const ctl = childRunner();
+    const store = createMemoryJobStore();
+    let spawn: () => void = () => {};
+    const ready = new Promise<void>((resolve) => {
+      spawn = resolve;
+    });
+    const queue = createJobQueue({
+      store,
+      clock: createFakeClock(),
+      run: async (job, ctx) => {
+        await ready;
+        expect(ctx.isCancelled()).toBe(true);
+        return ctl.run(job, ctx);
+      },
+    });
+    const job = queue.submit({ harnessDir: "/a", kind: "eval", argv: [] });
+    queue.cancel(job.jobId);
+    expect(ctl.signals).toEqual([]);
+    spawn();
+    await queue.ended(job.jobId);
+    expect(ctl.signals).toEqual(["SIGTERM"]);
+    expect(store.read()[0]?.state).toBe("cancelled");
+  });
+
+  test("ended resolves once the row is final, however the job ends", async () => {
+    const clock = createFakeClock();
+    const store = createMemoryJobStore();
+    const stubborn = childRunner({ ignoreTerm: true });
+    const queue = createJobQueue({
+      store,
+      clock,
+      stopGraceMs: 500,
+      concurrency: 2,
+      run: async (job, ctx) => {
+        if (job.kind === "fine") return { exitCode: 0 };
+        if (job.kind === "broken") return { exitCode: 3 };
+        if (job.kind === "throws") throw new Error("no");
+        return stubborn.run(job, ctx);
+      },
+    });
+    const at = (jobId: string) => store.read().find((row) => row.jobId === jobId)?.state;
+    for (const [kind, state] of [
+      ["fine", "done"],
+      ["broken", "failed"],
+      ["throws", "failed"],
+    ] as const) {
+      const job = queue.submit({ harnessDir: "/a", kind, argv: [] });
+      expect(at(job.jobId)).toBe("running");
+      await Promise.all([queue.ended(job.jobId), queue.ended(job.jobId)]);
+      expect([kind, at(job.jobId)]).toEqual([kind, state]);
+      // One that already ended, and one nobody queued, are waited for no longer.
+      await queue.ended(job.jobId);
+    }
+    await queue.ended("job_nope");
+    const held = queue.submit({ harnessDir: "/a", kind: "held", argv: [] });
+    const waiting = queue.submit({ harnessDir: "/a", kind: "fine", argv: [] });
+    const dropped = queue.ended(waiting.jobId);
+    queue.cancel(waiting.jobId);
+    await dropped;
+    expect(at(waiting.jobId)).toBe("cancelled");
+    // The child ignores the first signal: the second one ends it.
+    const stopped = queue.ended(held.jobId);
+    queue.cancel(held.jobId);
+    expect(at(held.jobId)).toBe("running");
+    clock.advance(500);
+    await stopped;
+    expect(stubborn.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(at(held.jobId)).toBe("cancelled");
   });
 
   test("a second cancel does not re-signal or re-arm the escalation", async () => {
@@ -548,5 +624,70 @@ describe("a job carries the command it runs for", () => {
     const job = queue.submit({ harnessDir: "/a", kind: "doctor", argv: ["doctor"] });
     expect(Object.keys(job)).not.toContain("commandId");
     expect(Object.keys(job)).not.toContain("by");
+  });
+});
+
+describe("a job that works in a creation session", () => {
+  const workspace = (crs: string) => ({
+    scope: "workspace" as const,
+    crs,
+    kind: "creation-discover",
+    argv: ["create", "_job", "discover", crs],
+  });
+
+  test("one session runs one job at a time; another session and a harness run beside it", async () => {
+    const c = controllable();
+    const store = createFileJobStore(join(tempDir(), "jobs.jsonl"));
+    const q = createJobQueue({ store, run: c.run });
+    const [a, b] = [mintId("crs"), mintId("crs")];
+    const first = q.submit(workspace(a));
+    const second = q.submit(workspace(a));
+    const other = q.submit(workspace(b));
+    const harness = q.submit({ harnessDir: "/h", kind: "compile", argv: ["compile"] });
+    expect(c.started).toEqual([first.jobId, other.jobId, harness.jobId]);
+    c.finish(first.jobId);
+    await tick();
+    expect(c.started).toContain(second.jobId);
+    const row = store.read().find((job) => job.jobId === first.jobId);
+    expect(row).toMatchObject({ scope: "workspace", crs: a, state: "done" });
+    expect(row !== undefined && isWorkspaceJob(row) && row.harnessDir).toBeUndefined();
+    for (const id of [second.jobId, other.jobId, harness.jobId]) c.finish(id);
+    await q.idle();
+  });
+
+  test("a row that is neither a harness job nor a session's is refused, and read past", () => {
+    const path = join(tempDir(), "jobs.jsonl");
+    const store = createFileJobStore(path);
+    const base = {
+      jobId: "job_bad",
+      kind: "eval",
+      argv: ["eval"],
+      mutating: true,
+      state: "pending",
+      enqueuedAt: "2026-01-01T00:00:00.000Z",
+    } as const;
+    const crs = mintId("crs");
+    for (const bad of [
+      {},
+      { harnessDir: "/h", crs },
+      { scope: "workspace" },
+      { scope: "workspace", crs: "crs_../../etc" },
+      { scope: "workspace", crs, harnessDir: "/h" },
+    ] as const) {
+      const row = { ...base, ...bad } as Parameters<typeof store.append>[0];
+      expect(() => store.append(row)).toThrow("harness-supervisor:");
+      expect(() => createMemoryJobStore().append(row)).toThrow("harness-supervisor:");
+    }
+    const rows = [
+      { ...base, jobId: "job_none" },
+      { ...base, jobId: "job_both", scope: "workspace", crs, harnessDir: "/h" },
+      // A row written before jobs had a scope is a harness's.
+      { ...base, jobId: "job_old", harnessDir: "/h" },
+      // A job with no harness runs in the server's own directory.
+      { ...base, jobId: "job_here", harnessDir: "" },
+    ];
+    writeFileSync(path, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+    expect(store.read().map((job) => job.jobId)).toEqual(["job_old", "job_here"]);
+    expect(store.read().map(isWorkspaceJob)).toEqual([false, false]);
   });
 });

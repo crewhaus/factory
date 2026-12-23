@@ -1,12 +1,14 @@
 /**
  * `dec_` decisions: requests to the owner for a standing rule or a delegation, change
  * adoptions, the decisions a delegation rule may settle (a merge, a rollout), and a
- * protected environment's quorum (which, once met, waits for the move it allows). The
+ * protected environment's quorum (which, once met, waits for the move it allows), and the
+ * owner's approval of what a creator chose. The
  * ledger is folded line by line into each decision's newest row; an item's state is the
  * decision's own (`effectiveDecisionState`). A kind no row of the attention vocabulary
  * claims yet is a `decision` item with its decision kind as a param.
  */
 import {
+  AGREEMENT_APPROVAL_KIND,
   type AttentionChoice,
   type AttentionKind,
   type AttentionText,
@@ -60,6 +62,7 @@ export const MINTED_DECISION_KINDS: readonly string[] = Object.freeze([
   "change-adoption",
   ...DELEGABLE_DECISION_KINDS,
   DEPLOY_QUORUM_KIND,
+  AGREEMENT_APPROVAL_KIND,
 ]);
 
 /** A ledger row's kind as the inbox keeps it. */
@@ -251,6 +254,19 @@ function choicesOf(fact: DecisionFact, harness: string, needs: DecisionClass): A
     ];
   }
   if (fact.kind === "standing-rule-proposal") return decides(["grant", "deny"]);
+  if (fact.kind === AGREEMENT_APPROVAL_KIND) {
+    // A grant is made where the settings are shown; refusing them is decided here. One that
+    // was granted and not written yet can only be granted again.
+    return [
+      {
+        id: "review",
+        needs,
+        cliTwin: null,
+        nullReason: `Run \`crewhaus approvals show ${fact.id}\` in the harness's folder.`,
+      },
+      ...decides(fact.state === "granted" ? [] : ["deny"]),
+    ];
+  }
   if (fact.kind === "change-adoption") {
     return [
       ...decides(["grant", "deny"]),
@@ -412,12 +428,14 @@ export function decisionItems(
     );
     // An approved version waits for the move it was approved for.
     const ready = readyToPromote(fact, ctx.now);
-    const open = effective.state === "open" || ready;
+    // So does an owner's grant that is not written to the harness yet.
+    const waits = ready || (fact.kind === AGREEMENT_APPROVAL_KIND && fact.state === "granted");
+    const open = effective.state === "open" || waits;
     const settledAt = msOf(effective.resolution?.at ?? fact.decidedAt ?? fact.createdAt) ?? 0;
     if (!open && ctx.now - settledAt > SETTLED_KEPT_MS) continue;
     const own = classOf(
       fact.requiredClass ??
-        (fact.kind === "standing-rule-proposal"
+        (fact.kind === "standing-rule-proposal" || fact.kind === AGREEMENT_APPROVAL_KIND
           ? "owner"
           : fact.kind === DEPLOY_QUORUM_KIND
             ? "maintainer"
@@ -431,7 +449,9 @@ export function decisionItems(
         ? higherClass(own, shipDecisionClass(ctx.dir))
         : fact.kind === DEPLOY_QUORUM_KIND
           ? higherClass(own, "maintainer")
-          : own;
+          : fact.kind === AGREEMENT_APPROVAL_KIND
+            ? "owner"
+            : own;
     const delegation = fact.kind === "standing-rule-proposal" && fact.ruleKind === "delegate";
     const quorum = fact.quorum;
     const title: AttentionText =
@@ -494,8 +514,8 @@ export function decisionItems(
           ? { ifUnanswered: { template: `if-unanswered.${fact.ifUnanswered}` } }
           : {}),
         requiredClass: needs,
-        state: ready ? "open" : effective.state,
-        ...(!ready && effective.resolution !== undefined
+        state: waits ? "open" : effective.state,
+        ...(!waits && effective.resolution !== undefined
           ? { resolution: effective.resolution }
           : {}),
         since: fact.createdAt,

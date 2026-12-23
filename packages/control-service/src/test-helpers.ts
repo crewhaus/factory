@@ -141,6 +141,7 @@ export function rig(
     readonly approvers?: (harnessDir: string) => ApproverRead;
     readonly audit?: AuditSinkFor;
     readonly registeredHarnesses?: ControlDeps["registeredHarnesses"];
+    readonly agreements?: ControlDeps["agreements"];
     readonly observeExternal?: ControlDeps["observeExternal"];
   } = {},
 ): Rig {
@@ -172,6 +173,7 @@ export function rig(
       ...(options.registeredHarnesses !== undefined
         ? { registeredHarnesses: options.registeredHarnesses }
         : {}),
+      ...(options.agreements !== undefined ? { agreements: options.agreements } : {}),
       ...(options.observeExternal !== undefined
         ? { observeExternal: options.observeExternal }
         : {}),

@@ -15,10 +15,14 @@ import {
 } from "./areas/attention.js";
 import { DEFER_REASONS, OPERATOR_SUPERSEDE_REASONS } from "./areas/core.js";
 import {
+  AGREEMENT_PRESETS,
   CONNECTION_BINDING_RE,
   CONNECTION_SCOPES,
+  CREATION_OUTCOMES,
+  CREATION_QUESTION_RE,
   ISO_WEEK_RE,
   REPO_SLUG_RE,
+  SPEC_DRAFT_ID_RE,
 } from "./areas/creation.js";
 import { DELEGATION_ACTIONS } from "./areas/delegation.js";
 import { CONTEXT_CALL_RE, WHY_ACTION_RE } from "./areas/inspection.js";
@@ -122,6 +126,22 @@ export const CLI_VERBS = deepFreeze({
   hangar: ["status"],
   repo: ["list", "show", "add", "remove", "bind", "unbind", "sync"],
   project: ["discover", "sources", "exclude", "outcomes", "reports", "report"],
+  create: [
+    "catalog",
+    "list",
+    "show",
+    "start",
+    "exclude",
+    "discover",
+    "reflect",
+    "answer",
+    "agree",
+    "generate",
+    "resume",
+    "cancel",
+    "cleanup",
+  ],
+  spec: ["rev", "drafts"],
   knowledge: ["status", "list", "show", "why", "usage", "reindex"],
   memory: ["forget"],
   lessons: ["retire"],
@@ -171,6 +191,13 @@ export const CLI_VERBS = deepFreeze({
  * `{con}` is a repository connection's id and `{src}` a project source's. `{binding}` is a
  * harness's name for a bound repository, `{scope}` what the harness may do with it,
  * `{repoSlug}` a hosted repository as `owner/name` and `{week}` a weekly report's ISO week.
+ *
+ * `{crs}` is a creation session's id and `{csrc}` one source in its tray. `{outcome}` is what
+ * the person wants help with, `{question}` one of its questions and `{answer}` the person's
+ * answer to it: one line of their own words, never starting like a flag, and empty where
+ * nothing is an answer. `{preset}` is how
+ * much the harness does on its own. `{draft}` is a kept spec draft's id. `{folderName}` is the
+ * name of a harness's folder, typed to remove it: one name, never a path.
  *
  * `{revocationTarget}` is what a revocation names: a grant's, an invite's or a token's id, or a
  * member's or service's `prn_` id.
@@ -250,6 +277,16 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{scope}": new RegExp(`^(?:${CONNECTION_SCOPES.join("|")})$`),
   "{repoSlug}": REPO_SLUG_RE,
   "{week}": ISO_WEEK_RE,
+  "{crs}": /^crs_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{csrc}": /^csrc_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{outcome}": new RegExp(`^(?:${CREATION_OUTCOMES.join("|")})$`),
+  "{question}": CREATION_QUESTION_RE,
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing control characters is the point
+  "{answer}": /^(?:[^\x00-\x1f\x7f-][^\x00-\x1f\x7f]{0,1999})?$/,
+  "{preset}": new RegExp(`^(?:${AGREEMENT_PRESETS.join("|")})$`),
+  "{draft}": SPEC_DRAFT_ID_RE,
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing control characters is the point
+  "{folderName}": /^[^\x00-\x1f\x7f/\\-][^\x00-\x1f\x7f/\\]{0,254}$/,
   "{lane}": LANE_ID_RE,
   "{wiRev}": /^[1-9][0-9]{0,8}$/,
   "{sink}": new RegExp(`^(?:${NOTIFICATION_SINK_NAMES.join("|")})$`),

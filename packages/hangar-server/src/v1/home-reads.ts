@@ -17,8 +17,10 @@ import { listMembers } from "@crewhaus/access-control";
 import type { HomeSpend, HomeStatus, SpendRow } from "@crewhaus/control-contract";
 import {
   actionDecisionState,
+  agreementApprovalState,
   deployQuorumState,
   readActionDecisions,
+  readAgreementApprovals,
   readDeployQuorums,
 } from "@crewhaus/control-records";
 import { periodOf, readBudgetState } from "@crewhaus/control-records/budget";
@@ -94,6 +96,14 @@ export const homeStatus: V1Handler = async (ctx) => {
     if (actions.state === "unreadable") needsYouKnown = false;
     else if (actions.state === "present") {
       needsYou += actions.rows.filter((row) => actionDecisionState(row, now) === "pending").length;
+    }
+    // Settings a creator chose that wait for the harness's owner.
+    const agreements = readAgreementApprovals(dir);
+    if (agreements.state === "unreadable") needsYouKnown = false;
+    else if (agreements.state === "present") {
+      needsYou += agreements.rows.filter(
+        (row) => agreementApprovalState(row, now) === "pending",
+      ).length;
     }
     // A protected environment's quorum waiting for a vote needs someone too.
     const quorums = readDeployQuorums(dir);

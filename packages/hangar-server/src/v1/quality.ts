@@ -100,7 +100,6 @@ import {
   withdrawChange,
 } from "@crewhaus/quality-service";
 import { criteriaRowsOf } from "@crewhaus/quality-service/criteria-rows";
-import { escalationFor } from "@crewhaus/spec-patch";
 import { parseYamlOnly } from "@crewhaus/spec-patch/commit";
 import { openForReadSync, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { pinBaseline } from "../actions";
@@ -114,7 +113,12 @@ import { readJsonCapped, readTextCapped, readTextTail } from "../jsonl";
 import { MAX_PROOF_BYTES, type ProofHarness, proofTenants, proofView } from "../proofs";
 import { resolveContained, resolveInside } from "../safety";
 import type { Sweep } from "../scheduler-host";
-import { SPEC_SECURITY_PERMISSION } from "../spec-edit";
+import {
+  SPEC_SECURITY_PERMISSION,
+  UNREADABLE_SPEC_REFUSAL,
+  UNREADABLE_TEXT_REFUSAL,
+  securityNeedOf,
+} from "../spec-edit";
 import { readSpecFile } from "../spec-read";
 import { type HomePorts, step } from "../sweeps";
 import type { HomeAreaRuntime } from "./areas";
@@ -1502,6 +1506,10 @@ const withdraw: V1Handler = (ctx) => endOf(ctx, "withdraw");
 /** The files a spec or graders proposal reads, inside the harness. */
 const OPTIMIZE_RUN_RE = /^opt_/;
 
+/** Whether a confirmation a change asks for is the security edit permission. */
+const securityOnly = (e: { readonly needs: string }): boolean =>
+  e.needs === SPEC_SECURITY_PERMISSION;
+
 const create: V1Handler = async (ctx) => {
   const { entry, dir } = harnessDir(ctx);
   const from = String(ctx.body["from"]);
@@ -1542,15 +1550,21 @@ const create: V1Handler = async (ctx) => {
     });
   }
   if (kind === "spec") {
-    let escalations: ReturnType<typeof escalationFor> = [];
-    try {
-      escalations = escalationFor(parseYamlOnly(base), parseYamlOnly(candidate));
-    } catch {
-      escalations = [];
+    // Asked as the spec editor asks it, so a file nobody can read is never "nothing changes".
+    const need = securityNeedOf(base, candidate);
+    if (need.state === "unreadable" && need.which === "after") {
+      throw new V1Error({
+        status: 400,
+        code: "invalid",
+        reason: "unreadable",
+        message: UNREADABLE_TEXT_REFUSAL,
+      });
     }
-    const security = escalations.filter((e) => e.needs === SPEC_SECURITY_PERMISSION);
+    // Proposing changes nothing yet, and adopting asks for the class the change needs; what
+    // raises spending or loosens a protected bar, or cannot be told, is not proposed either.
+    const raises = need.state === "unreadable" ? [] : need.escalations.filter(securityOnly);
     if (
-      security.length > 0 &&
+      (need.state === "unreadable" || raises.length > 0) &&
       !ctx.access.authorize(SPEC_SECURITY_PERMISSION, { harness: entry.id }).allow
     ) {
       throw new V1Error({
@@ -1558,8 +1572,11 @@ const create: V1Handler = async (ctx) => {
         code: "forbidden",
         reason: "permission",
         needs: SPEC_SECURITY_PERMISSION,
-        message: "Only someone with the security edit permission can propose this change.",
-        details: { paths: [...new Set(security.flatMap((e) => e.paths))] },
+        message:
+          need.state === "unreadable"
+            ? UNREADABLE_SPEC_REFUSAL
+            : "Only someone with the security edit permission can propose this change.",
+        details: { paths: [...new Set(raises.flatMap((e) => e.paths))] },
       });
     }
   }

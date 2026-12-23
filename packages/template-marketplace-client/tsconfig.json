@@ -4,6 +4,10 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "references": [{ "path": "../errors" }, { "path": "../template-registry" }],
+  "references": [
+    { "path": "../errors" },
+    { "path": "../template-registry" },
+    { "path": "../tool-safety" }
+  ],
   "include": ["src/**/*"]
 }

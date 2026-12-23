@@ -120,6 +120,7 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { runDetail, runLogFile } from "@crewhaus/harness-supervisor/run-detail";
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
+import { cliAgreementPort } from "./agreement-port";
 import { hashSpecSource, readBundleSpecStamp } from "./bundle-manifest";
 import { cliAuthorizeActor } from "./control-authority";
 import { envChainLines } from "./env-chain-view";
@@ -636,6 +637,7 @@ export function directControl(opts: DaemonCommandOptions): ControlService {
         env,
         now: (opts.clock ?? systemClock).now,
       }),
+      agreements: cliAgreementPort(resolveHangarRoot(env)),
       // A revocation settles what it left on every registered harness whose directory is
       // there. `get` and `list` of a read-only registry persist nothing.
       registeredHarnesses: () => {

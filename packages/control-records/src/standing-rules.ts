@@ -14,15 +14,19 @@
  * `decision` machine, in `.crewhaus/run/control/decisions/` (size segments). The first
  * decision on it wins through `casAppend(…, "pending", …)`: its generation claim decides.
  * The same ledger holds `change-adoption` decisions (a change record waiting to be
- * adopted), the `merge` and `rollout` decisions a delegation rule may resolve, and the
- * `deploy-quorum` decisions a protected environment's quorum answers; each reader reads
- * its own kind and passes over the other known kinds.
+ * adopted), the `merge` and `rollout` decisions a delegation rule may resolve, the
+ * `deploy-quorum` decisions a protected environment's quorum answers, and the
+ * `agreement-approval` decisions that ask an owner for the settings a creator chose; each
+ * reader reads its own kind and passes over the other known kinds.
  *
  * Both ledgers are `harnessLedger`s, so they share the harness's control lock and claims
  * directory: a writer that holds the lock for one may compare-and-set on both
  * (`casAppendLocked`). Reads take no lock, write nothing and repair nothing.
  */
 import {
+  AGREEMENT_APPROVAL_KIND,
+  AGREEMENT_ROW_ID_RE,
+  type AgreementApprovalSubject,
   DECISION_CLASSES,
   DECISION_LOG_REASONS,
   DELEGABLE_DECISION_KINDS,
@@ -194,12 +198,38 @@ export type DeployQuorumRow = {
   readonly supersededAt?: string;
 };
 
+/**
+ * A `dec_` decision that asks a harness's owner for the settings its creator chose and only
+ * an owner may grant, on the `decision` machine. It holds ids and digests: the settings stay
+ * frozen in the creation session, and a grant is spent by the one commit that writes them.
+ */
+export type AgreementApprovalRow = {
+  readonly id: string;
+  readonly kind: typeof AGREEMENT_APPROVAL_KIND;
+  readonly createdAt: string;
+  /** When the decision stops waiting: it then reads `expired`. */
+  readonly expiresAt: string;
+  readonly requiredClass: "owner";
+  readonly subject: AgreementApprovalSubject;
+  /** A digest over the subject: the same choices for the same spec are one decision. */
+  readonly bindingDigest: string;
+  readonly proposedBy: string;
+  readonly state: "pending" | "granted" | "denied" | "consumed" | "superseded";
+  readonly decision?: "grant" | "deny";
+  readonly decidedAt?: string;
+  readonly decidedByPrincipal?: string;
+  readonly consumedAt?: string;
+  readonly supersededAt?: string;
+  readonly supersededReason?: string;
+};
+
 /** The decision kinds the decisions ledger holds; a reader passes over the others. */
 const DECISION_ROW_KINDS: ReadonlySet<string> = new Set([
   "standing-rule-proposal",
   "change-adoption",
   ...DELEGABLE_DECISION_KINDS,
   DEPLOY_QUORUM_KIND,
+  AGREEMENT_APPROVAL_KIND,
 ]);
 
 export type LedgerRead<T> =
@@ -703,6 +733,84 @@ export function deployQuorumState(
   nowMs: number,
 ): DeployQuorumRow["state"] | "expired" {
   if (row.state !== "pending" && row.state !== "granted") return row.state;
+  const ends = Date.parse(row.expiresAt);
+  return Number.isFinite(ends) && Number.isFinite(nowMs) && nowMs < ends ? row.state : "expired";
+}
+
+/**
+ * A row as an agreement approval, or `undefined` when it is not one.
+ *
+ * First consumer: {@link readAgreementApprovals}.
+ */
+export function agreementApprovalOf(row: LedgerRecord): AgreementApprovalRow | undefined {
+  const r = withoutBookkeeping(row);
+  const subject = r["subject"];
+  const s =
+    typeof subject === "object" && subject !== null && !Array.isArray(subject)
+      ? (subject as Record<string, unknown>)
+      : undefined;
+  const rows = s?.["rows"];
+  const state = r["state"];
+  const ok =
+    isId("dec", r["id"]) &&
+    r["kind"] === AGREEMENT_APPROVAL_KIND &&
+    isInstant(r["createdAt"]) &&
+    isInstant(r["expiresAt"]) &&
+    r["requiredClass"] === "owner" &&
+    s !== undefined &&
+    Object.keys(s).length === 4 &&
+    isId("crs", s["crs"]) &&
+    isDigestText(s["specRev"]) &&
+    isDigestText(s["rowsDigest"]) &&
+    Array.isArray(rows) &&
+    rows.length > 0 &&
+    rows.length <= 100 &&
+    rows.every((id) => typeof id === "string" && AGREEMENT_ROW_ID_RE.test(id)) &&
+    isDigestText(r["bindingDigest"]) &&
+    isStoredActor(r["proposedBy"]) &&
+    (state === "pending" ||
+      state === "granted" ||
+      state === "denied" ||
+      state === "consumed" ||
+      state === "superseded") &&
+    optional(r["decision"], (v) => v === "grant" || v === "deny") &&
+    optional(r["decidedAt"], isInstant) &&
+    optional(r["decidedByPrincipal"], isStoredActor) &&
+    optional(r["consumedAt"], isInstant) &&
+    optional(r["supersededAt"], isInstant) &&
+    optional(r["supersededReason"], (v) =>
+      (DECISION_LOG_REASONS.supersede as readonly unknown[]).includes(v),
+    );
+  return ok ? (r as AgreementApprovalRow) : undefined;
+}
+
+/**
+ * Every agreement approval in a harness, as its latest row says. A tolerant fold, like
+ * {@link readProposals}: the other known kinds are passed over.
+ *
+ * First consumers: the decision service, and Home's decision list.
+ */
+export function readAgreementApprovals(harnessDir: string): LedgerRead<AgreementApprovalRow> {
+  return readLedger(
+    foldStates(decisionsLedger(harnessDir)),
+    agreementApprovalOf,
+    "agreement approval",
+    otherDecisionKinds(AGREEMENT_APPROVAL_KIND),
+  );
+}
+
+/**
+ * An agreement approval's state as every reader shows it: a pending one past its
+ * `expiresAt` reads `expired`. A granted one never does: its owner decided, and what is left
+ * is the commit that spends it.
+ *
+ * First consumers: the decision service, and Home's decision list.
+ */
+export function agreementApprovalState(
+  row: AgreementApprovalRow,
+  nowMs: number,
+): AgreementApprovalRow["state"] | "expired" {
+  if (row.state !== "pending") return row.state;
   const ends = Date.parse(row.expiresAt);
   return Number.isFinite(ends) && Number.isFinite(nowMs) && nowMs < ends ? row.state : "expired";
 }

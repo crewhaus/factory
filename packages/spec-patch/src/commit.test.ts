@@ -446,7 +446,7 @@ describe("commitSpec: the commit state stays inside the spec's directory", () =>
 });
 
 describe("commitSpec: post-commit hooks", () => {
-  test("a hook is told the revisions and the top-level paths", async () => {
+  test("a hook is told the revisions, the top-level paths and the settings that changed", async () => {
     const path = harness();
     const seen: unknown[] = [];
     registerPostCommitHook((event) => {
@@ -460,6 +460,7 @@ describe("commitSpec: post-commit hooks", () => {
         fromRev: specRev(SPEC),
         toRev: specRev(readFileSync(path, "utf8")),
         paths: ["agent"],
+        fields: ["agent.instructions"],
         writer: "home.spec",
         actor: { kind: "person" },
       },

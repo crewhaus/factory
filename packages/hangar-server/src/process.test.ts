@@ -12,13 +12,19 @@
  * what the console renders.
  */
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
 import { acquireMutatingLease, controlPaths } from "@crewhaus/control-records";
 import { type HangarHarnessEntry, openHangarRegistry } from "@crewhaus/harness-registry";
-import { buildDigest, createProcessOps, runLogPath } from "@crewhaus/harness-supervisor";
+import {
+  type JobRecord,
+  buildDigest,
+  createProcessOps,
+  runLogPath,
+} from "@crewhaus/harness-supervisor";
 import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { makeFixtureHarness } from "./fixture";
 import {
@@ -855,6 +861,97 @@ describe("job argv", () => {
   });
 });
 
+describe("a creation session's job", () => {
+  const CRS = "crs_01m76e6f05hp514w9j4v3qymka";
+  const job = (over: Record<string, unknown> = {}): JobRecord =>
+    ({
+      jobId: "job_00000000000000d4",
+      scope: "workspace",
+      crs: CRS,
+      kind: "creation-discover",
+      // What a row says to run is never what runs.
+      argv: ["run", "anything.yaml"],
+      mutating: true,
+      state: "running",
+      enqueuedAt: new Date(NOW).toISOString(),
+      ...over,
+    }) as JobRecord;
+  const context = { register: () => {}, isCancelled: () => false } as never;
+
+  test("runs Home's own command in the session's empty folder, with no model key", async () => {
+    const hangarRoot = mkdtempSync(join(tmpdir(), "hangar-creation-job-"));
+    try {
+      const session = join(hangarRoot, "creation", CRS);
+      mkdirSync(session, { recursive: true });
+      writeFileSync(join(session, "session.json"), "{}");
+      const ops = createTestProcessOps(() => NOW);
+      const held = ["not", "a", "key"].join("-");
+      const runner = defaultJobRunner(
+        ops,
+        () => "/harness/crewhaus",
+        {},
+        {
+          hangarRoot,
+          bin: () => ["/home/crewhaus"],
+          env: () => ({
+            PATH: "/bin",
+            ANTHROPIC_API_KEY: held,
+            CREWHAUS_HANGAR_ROOT: "/elsewhere",
+          }),
+        },
+      );
+      const cmd = mintId("cmd");
+      const running = runner(job({ commandId: cmd }), context);
+      const child = ops.last();
+      expect(child?.request.argv).toEqual(["/home/crewhaus", "create", "_job", "discover", CRS]);
+      expect(child?.request.cwd).toBe(join(session, "work"));
+      expect(readdirSync(join(session, "work"))).toEqual([]);
+      expect(child?.request.env).toMatchObject({
+        ANTHROPIC_API_KEY: "",
+        CREWHAUS_HANGAR_ROOT: hangarRoot,
+        // The receipt this job carries out, for the row its command leaves in the session.
+        CREWHAUS_HOME_JOB_COMMAND: cmd,
+      });
+      child?.writeLog("reading\nthe step stopped\n");
+      child?.exit(1);
+      expect(await running).toEqual({ exitCode: 1, error: "the step stopped" });
+      expect(readdirSync(join(session, "jobs"))).toEqual(["job_00000000000000d4.log"]);
+    } finally {
+      rmSync(hangarRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("one whose session is gone, or whose kind is not known, starts nothing", async () => {
+    const hangarRoot = mkdtempSync(join(tmpdir(), "hangar-creation-job-"));
+    try {
+      const ops = createTestProcessOps(() => NOW);
+      const runner = defaultJobRunner(
+        ops,
+        () => "/harness/crewhaus",
+        {},
+        {
+          hangarRoot,
+          bin: () => ["/home/crewhaus"],
+          env: () => ({}),
+        },
+      );
+      expect((await runner(job(), context)).error).toContain("not here any more");
+      const session = join(hangarRoot, "creation", CRS);
+      mkdirSync(session, { recursive: true });
+      writeFileSync(join(session, "session.json"), "{}");
+      expect((await runner(job({ kind: "eval" }), context)).error).toContain("not known");
+      const hostless = defaultJobRunner(ops, () => "/harness/crewhaus");
+      expect((await hostless(job(), context)).error).toContain("no `crewhaus` command");
+      // One that was cancelled before its command started never starts it.
+      const stopped = { register: () => {}, isCancelled: () => true } as never;
+      expect(await runner(job(), stopped)).toEqual({ cancelled: true });
+      expect(ops.children).toEqual([]);
+    } finally {
+      rmSync(hangarRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("a console-submitted job is cancellable (the seam, not just the ledger)", () => {
   test("the default job runner hands its child to the queue", async () => {
     // The queue can only signal a child the RUNNER handed it. Without the
@@ -1125,6 +1222,9 @@ describe("a mutating job holds the harness's mutating lease", () => {
     expect(existsSync(leaseFile(dir))).toBe(false);
   });
 
+  const CMD = mintId("cmd");
+  const OTHER_CMD = mintId("cmd");
+
   /** A harness whose `.env` speaks for every name Home sets on a job. */
   const markedHarness = (prefix: string): string =>
     makeFixtureHarness(join(mkdtempSync(join(tmpdir(), prefix)), "h"), {
@@ -1132,6 +1232,7 @@ describe("a mutating job holds the harness's mutating lease", () => {
       envLines: [
         "CREWHAUS_HOME_JOB_OWNER=1",
         "CREWHAUS_HOME_JOB_DECIDER=owner",
+        `CREWHAUS_HOME_JOB_COMMAND=${OTHER_CMD}`,
         "CREWHAUS_HOME_JOB=",
         "CREWHAUS_LEASE_REF=from-the-file",
       ],
@@ -1153,7 +1254,7 @@ describe("a mutating job holds the harness's mutating lease", () => {
         const job = {
           ...jobFor(dir, "job_00000000000000c4"),
           ...(needs !== undefined ? { needs } : {}),
-          ...(decider !== undefined ? { decider } : {}),
+          ...(decider !== undefined ? { decider, commandId: CMD } : {}),
         };
         const finished = runner(job, ctx);
         for (let i = 0; i < 50 && ops.children.length === 0; i++) await Bun.sleep(1);
@@ -1164,6 +1265,8 @@ describe("a mutating job holds the harness's mutating lease", () => {
         expect(env["CREWHAUS_HOME_JOB_OWNER"]).toBe(owner);
         expect("CREWHAUS_HOME_JOB_DECIDER" in env).toBe(true);
         expect(env["CREWHAUS_HOME_JOB_DECIDER"]).toBe(decided);
+        // The receipt the job carries out, or none: never what a file or Home's shell says.
+        expect(env["CREWHAUS_HOME_JOB_COMMAND"]).toBe(decider !== undefined ? CMD : "");
         expect(env["CREWHAUS_LEASE_REF"]).toBe(lease["leaseRef"] as string);
         ops.last()?.exit(0);
         expect(await finished).toEqual({ exitCode: 0 });
@@ -1171,10 +1274,15 @@ describe("a mutating job holds the harness's mutating lease", () => {
     };
     await runAll();
     // Home's own environment does not speak for a job either.
-    const names = ["CREWHAUS_HOME_JOB_OWNER", "CREWHAUS_HOME_JOB_DECIDER"] as const;
+    const names = [
+      "CREWHAUS_HOME_JOB_OWNER",
+      "CREWHAUS_HOME_JOB_DECIDER",
+      "CREWHAUS_HOME_JOB_COMMAND",
+    ] as const;
     const saved = names.map((name) => ({ name, was: process.env[name] }));
     process.env["CREWHAUS_HOME_JOB_OWNER"] = "1";
     process.env["CREWHAUS_HOME_JOB_DECIDER"] = "owner";
+    process.env["CREWHAUS_HOME_JOB_COMMAND"] = OTHER_CMD;
     try {
       await runAll();
     } finally {

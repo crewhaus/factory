@@ -337,7 +337,9 @@ export {
 
 export type {
   CancellableChild,
+  HarnessJob,
   HarnessMutex,
+  HarnessSubmitInput,
   JobQueue,
   JobQueueOptions,
   JobRecord,
@@ -346,6 +348,8 @@ export type {
   JobState,
   JobStore,
   SubmitInput,
+  WorkspaceJob,
+  WorkspaceSubmitInput,
 } from "./queue";
 export {
   createFileJobStore,
@@ -356,6 +360,8 @@ export {
   DEFAULT_JOB_SHUTDOWN_DEADLINE_MS,
   DEFAULT_JOB_STOP_GRACE_MS,
   isReadOnlyJob,
+  isWorkspaceJob,
+  jobRowProblem,
   processOpsChild,
   READ_ONLY_JOB_KINDS,
 } from "./queue";

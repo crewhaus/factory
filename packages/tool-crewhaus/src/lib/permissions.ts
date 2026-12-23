@@ -30,11 +30,13 @@
 import { isOutwardName } from "@crewhaus/tool-builder";
 import {
   type CompiledPattern,
+  type MatchWork,
   type PermissionRuleList,
   type PermissionRuleProblem,
   RULE_PROBLEM_LIMITS,
   type RuleToolDescriptor,
   compilePattern,
+  legacyMcpToolName,
   matchesToolName,
   mcpServersReachedBy,
   permissionRuleProblems,
@@ -61,6 +63,26 @@ export type RuleLike = { readonly type: string; readonly pattern: string };
 
 /** A rule that can never do what it says, and the list that holds it. */
 export type LocatedRuleProblem = PermissionRuleProblem & { readonly list: string };
+
+/**
+ * How much work {@link auditPermissions} does at most to match the spec's
+ * rules against tools: the tools it grants, then the tools the runtime may
+ * add. One step is one tool paired with one rule, one automaton state a match
+ * visits, one element of the working array a wildcard glob's match fills, one
+ * character of an MCP tool's name read for its older spelling, or one
+ * character of a pattern or a server's name read to tell which declared
+ * servers a rule can reach; a rule that decides a tool, a malformed one
+ * included, costs its pattern's length each time the report quotes it for
+ * that tool. It is counted apart from the checks of each rule on its own,
+ * which have {@link RULE_PROBLEM_LIMITS}.
+ *
+ * Where it is spent, matching stops: each tool with no decision by then is
+ * `unverified`, the rules not yet classified are in no rule list, and one
+ * `<every tool>` finding says where it stopped. An ordinary spec uses a small
+ * part of it. It is twice the other bound, so the tools a rule matches are
+ * still decided where that rule's own checks spent all of theirs.
+ */
+export const AUDIT_COVERAGE_LIMITS = { steps: 2 * RULE_PROBLEM_LIMITS.steps } as const;
 
 /** How thoroughly a rule's pattern covers a tool name. */
 export type Coverage = "full" | "conditional" | "none";
@@ -94,11 +116,19 @@ export type ToolPermission = {
    */
   readonly flagsFrom: "builtin" | "name";
   /**
-   * Present, and true, when the rule that decides this tool sits at or after
-   * the rule where the bounded rule checks stopped (a `rule-not-checked`
-   * entry in `ruleProblems`): that rule was not checked and may be one that
-   * can never fire, so the decision is not verified. Absent for a decision
-   * that rests on an earlier rule or on the mode's fallback.
+   * Present, and true, when the decision is not verified, for one of three
+   * reasons. The rule that decides this tool sits at or after the rule where
+   * the bounded rule checks stopped (a `rule-not-checked` entry in
+   * `ruleProblems`): that rule was not checked and may be one that can never
+   * fire. Or matching rules against tools reached its own bound
+   * ({@link AUDIT_COVERAGE_LIMITS}) before a rule was found for this tool:
+   * then there is no `rule`, `decision` is the mode's fallback, and a rule
+   * may still speak to it. Or it reached that bound between a rule that
+   * decides some of the tool's calls and a deny or ask the matcher refuses,
+   * which gates the rest: that one is the `rule`, unless a rule between them,
+   * not matched, covers the tool first. An `<every tool>` finding names each
+   * stop. Absent for a decision that rests on a checked rule, or on the
+   * fallback once every rule was matched.
    */
   readonly unverified?: true;
 };
@@ -116,14 +146,18 @@ export type PermissionAuditResult = {
   readonly tools: readonly ToolPermission[];
   /**
    * Declared rules that match none of the granted tools and can match no
-   * tool of a declared MCP server — likely dead.
+   * tool of a declared MCP server — likely dead. When matching stops at
+   * {@link AUDIT_COVERAGE_LIMITS}, a rule not classified by then is in none
+   * of this list, `mcpServerRules` and `runtimeToolRules`, unless it is known
+   * to cover nothing without matching it.
    */
   readonly unusedRules: readonly RuleLike[];
   /**
    * Declared rules that match none of the granted tools but can match a tool
    * of an MCP server the spec declares (`broker__*`, `mcp__gh__create_*`).
    * The server lists its tools when it starts, so this report cannot say
-   * which they cover — only that they are not dead.
+   * which they cover — only that they are not dead. Holds only the rules
+   * classified before matching stopped, when it did (see `unusedRules`).
    */
   readonly mcpServerRules: ReadonlyArray<RuleLike & { readonly servers: readonly string[] }>;
   /**
@@ -132,6 +166,8 @@ export type PermissionAuditResult = {
    * on wiring this report does not model — skills on disk, sub-agents, a
    * `learning.exam`. Whether this spec's runtime adds it is not known here,
    * so they are not called dead; `tools` says which such tools they name.
+   * Holds only the rules classified before matching stopped, when it did (see
+   * `unusedRules`).
    */
   readonly runtimeToolRules: ReadonlyArray<RuleLike & { readonly tools: readonly string[] }>;
   /**
@@ -204,12 +240,13 @@ export function compileRulePattern(pattern: string): CompiledPattern | undefined
  * An MCP tool (`mcp__<server>__<tool>`) is also covered by a pattern written
  * against its pre-0.7.1 spelling `<server>__<tool>`, as the engine does.
  * `work`, when passed, has the automaton states the match visits added to
- * `work.steps`.
+ * `work.steps`; with a `work.limit` the match stops there, and a `"none"`
+ * with `work.steps` at the limit proves nothing.
  */
 export function patternCoverage(
   pattern: string | CompiledPattern | undefined,
   toolName: string,
-  work?: { steps: number },
+  work?: MatchWork,
 ): Coverage {
   const compiled = typeof pattern === "string" ? compileRulePattern(pattern) : pattern;
   if (compiled === undefined || !matchesToolName(compiled, toolName, work)) return "none";
@@ -322,7 +359,57 @@ export type AuditPermissionsInput = {
   readonly otherRuleLists?: readonly PermissionRuleList[];
   /** The spec's `security.justification.judge`, when it sets one. */
   readonly justificationJudge?: string;
+  /**
+   * The work matching rules against tools may do, counted as
+   * {@link AUDIT_COVERAGE_LIMITS} counts it and spent by subtraction: zero or
+   * below once it is spent. Absent, the audit gets that many steps.
+   */
+  readonly coverageBudget?: { steps: number };
 };
+
+/** A declared rule as the audit's passes read it, each part worked out once. */
+type AuditRule = {
+  readonly rule: RuleLike;
+  /** The rule's text, which `usedRules` and the dead rules are keyed by. */
+  readonly key: string;
+  /** The matcher refuses it, and the engine fails closed on it. */
+  readonly malformed: boolean;
+  /** The rule checks say it can never fire. */
+  readonly dead: boolean;
+  /** An allow under plan mode, which reads none. */
+  readonly skipped: boolean;
+  /** Its pattern compiled, for a rule none of the above sets aside. */
+  readonly compiled: CompiledPattern | undefined;
+};
+
+/**
+ * The matching an audit does, charged to one budget as
+ * {@link AUDIT_COVERAGE_LIMITS} counts it. Each method answers `undefined`
+ * once the budget is spent, and nothing is matched after that.
+ */
+class CoverageWork {
+  constructor(private readonly budget: { steps: number }) {}
+
+  /** Charge `steps`; `false` once the budget is spent. */
+  spend(steps: number): boolean {
+    this.budget.steps -= steps;
+    return this.budget.steps > 0;
+  }
+
+  /**
+   * {@link patternCoverage}, charged the states it visits and the arrays it
+   * fills: one for each spelling of the name, as long as a wildcard glob's
+   * automaton can be. The match stops inside itself where the budget ends.
+   */
+  coverage(compiled: CompiledPattern | undefined, name: string): Coverage | undefined {
+    const work = { steps: 0, limit: this.budget.steps };
+    const answer = patternCoverage(compiled, name, work);
+    const spellings = legacyMcpToolName(name) === undefined ? 1 : 2;
+    const array =
+      compiled === undefined || compiled._toolRe.isLiteral ? 0 : 2 * compiled.toolGlob.length + 1;
+    return this.spend(work.steps + spellings * array) ? answer : undefined;
+  }
+}
 
 /**
  * The report. Rules are consulted in declaration order and the FIRST match
@@ -374,10 +461,14 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
   const mcpServers = input.mcpServers ?? [];
   const budget = { steps: RULE_PROBLEM_LIMITS.steps };
   const problemsIn = (list: PermissionRuleList): LocatedRuleProblem[] =>
-    permissionRuleProblems({ rules: list.rules, granted, known, mcpServers, budget }).map((p) => ({
-      ...p,
-      list: list.path,
-    }));
+    permissionRuleProblems({
+      rules: list.rules,
+      path: list.path,
+      granted,
+      known,
+      mcpServers,
+      budget,
+    }).map((p) => ({ ...p, list: list.path }));
   const topProblems = problemsIn({ path: "permissions.rules", rules: input.rules });
   const ruleProblems = [
     ...topProblems,
@@ -404,11 +495,47 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
       ? undefined
       : input.rules.findIndex((r) => r.type === stop.type && r.pattern === stop.pattern);
 
-  // Each rule's pattern is compiled once for the whole audit.
-  const compiledRules = new Map<string, CompiledPattern | undefined>();
+  // Each rule's pattern is split, keyed and compiled once for the whole
+  // audit, and a pattern several rules share is compiled once.
+  const compiledPatterns = new Map<string, CompiledPattern | undefined>();
   const compiledOf = (pattern: string): CompiledPattern | undefined => {
-    if (!compiledRules.has(pattern)) compiledRules.set(pattern, compileRulePattern(pattern));
-    return compiledRules.get(pattern);
+    if (!compiledPatterns.has(pattern)) compiledPatterns.set(pattern, compileRulePattern(pattern));
+    return compiledPatterns.get(pattern);
+  };
+  const auditRules = input.rules.map((rule): AuditRule => {
+    const key = `${rule.type} ${rule.pattern}`;
+    const malformed = splitPattern(rule.pattern) === undefined;
+    const dead = deadRules.has(key);
+    const skipped = modeOverridesRules && rule.type === "alwaysAllow";
+    const compiled = malformed || dead || skipped ? undefined : compiledOf(rule.pattern);
+    return { rule, key, malformed, dead, skipped, compiled };
+  });
+
+  /** A deny or ask the matcher refuses: the engine fails closed on it, so it gates every tool. */
+  const gatesAll = ({ rule, malformed }: AuditRule): boolean =>
+    malformed && (rule.type === "alwaysDeny" || rule.type === "alwaysAsk");
+  // Told from the rules' text alone, so it is known wherever matching stops.
+  const firstGateAt = auditRules.findIndex((entry) => gatesAll(entry) && !entry.dead);
+
+  // Matching rules against tools has a bound of its own: the checks above
+  // may have spent theirs, and these are other matches.
+  const work = new CoverageWork(input.coverageBudget ?? { steps: AUDIT_COVERAGE_LIMITS.steps });
+  /** Where matching stopped, in words, once its bound is spent. */
+  let stoppedAt: string | undefined;
+  /** How a rule covers a tool by the first of `names` it matches; `undefined` once the bound is spent. */
+  const coverageBy = (entry: AuditRule, names: readonly string[]): Coverage | undefined => {
+    for (const name of names) {
+      const coverage = work.coverage(entry.compiled, name);
+      if (coverage !== "none") return coverage;
+    }
+    return "none";
+  };
+
+  type Deciding = { rule: RuleLike; coverage: Coverage; at: number };
+  /** A tool's deciding rule, charged its text, because the report quotes it beside the tool. */
+  const decide = (rule: RuleLike, coverage: Coverage, at: number): Deciding => {
+    work.spend(rule.pattern.length);
+    return { rule, coverage, at };
   };
 
   for (const tool of grantedTools) {
@@ -417,44 +544,72 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
     // flags: `toRegisteredName` gets `javascript` → "Javascript" wrong, and a
     // live `alwaysDeny JavaScript` was then reported as unused (C032).
     const registered = registeredNameOf(tool, flags);
-    let matched: { rule: RuleLike; coverage: Coverage; at: number } | undefined;
-    for (const [at, rule] of input.rules.entries()) {
-      if (modeOverridesRules && rule.type === "alwaysAllow") continue;
-      if (deadRules.has(`${rule.type} ${rule.pattern}`)) continue;
-      if (splitPattern(rule.pattern) === undefined) {
+    // The engine only ever sees the registered name, so a builtin's rule is
+    // matched against that alone — a glob that matches the spec KEY (`web*`
+    // against `webFetch`) never fires at run time and must not be reported as
+    // the tool's decision. A tool the manifest does not describe keeps both
+    // spellings, since its registered name is a guess.
+    const names = flags !== undefined || registered === tool ? [registered] : [tool, registered];
+    let matched: Deciding | undefined;
+    /** The first rule not matched against this tool, where matching stops at it. */
+    let unreadFrom: number | undefined;
+    for (const [at, entry] of auditRules.entries()) {
+      if (stoppedAt !== undefined) break;
+      const { rule, key } = entry;
+      // Each tool and rule paired costs a step, matched or stepped over.
+      if (!work.spend(1)) {
+        stoppedAt = `the tool "${tool}"`;
+        unreadFrom = at;
+        break;
+      }
+      if (entry.skipped || entry.dead) continue;
+      if (entry.malformed) {
         // Mirror the engine: a broken guard still gates, a broken grant does
         // not. Scanning in declaration order, so this rule wins here exactly
         // when it would win there.
-        if (rule.type === "alwaysDeny" || rule.type === "alwaysAsk") {
-          matched = { rule, coverage: "full", at };
-          usedRules.add(`${rule.type} ${rule.pattern}`);
+        if (gatesAll(entry)) {
+          matched = decide(rule, "full", at);
+          usedRules.add(key);
           break;
         }
         continue;
       }
-      // The engine only ever sees the registered name, so a builtin's rule is
-      // matched against that alone — a glob that matches the spec KEY
-      // (`web*` against `webFetch`) never fires at run time and must not be
-      // reported as the tool's decision. A tool the manifest does not
-      // describe keeps both spellings, since its registered name is a guess.
-      const compiled = compiledOf(rule.pattern);
-      const coverage =
-        flags !== undefined || runtimeTools.has(tool)
-          ? patternCoverage(compiled, registered)
-          : patternCoverage(compiled, tool) !== "none"
-            ? patternCoverage(compiled, tool)
-            : patternCoverage(compiled, registered);
+      const coverage = coverageBy(entry, names);
+      if (coverage === undefined) {
+        stoppedAt = `the tool "${tool}"`;
+        unreadFrom = at;
+        break;
+      }
       if (coverage !== "none") {
         // The first rule that speaks to the tool is its decision; one that
         // speaks only to some calls (`Edit(curriculum.md)`) leaves the rules
         // after it reachable for the others (`Edit(eval/**)`), so they are
         // not reported as matching nothing. A rule that covers every call
         // shadows the rest.
-        matched ??= { rule, coverage, at };
-        usedRules.add(`${rule.type} ${rule.pattern}`);
+        if (matched === undefined) matched = decide(rule, coverage, at);
+        usedRules.add(key);
         if (coverage === "full") break;
       }
     }
+    // Matching stopped after a rule that decides some calls. A rule below it
+    // that gates every tool is the decision, as when nothing stops, unless a
+    // rule between them, not matched, covers every call first.
+    let gateUnverified = false;
+    const gate = auditRules[firstGateAt];
+    if (
+      matched !== undefined &&
+      unreadFrom !== undefined &&
+      gate !== undefined &&
+      firstGateAt >= unreadFrom
+    ) {
+      gateUnverified = auditRules
+        .slice(unreadFrom, firstGateAt)
+        .some(({ compiled }) => compiled?.argGlob === null);
+      matched = decide(gate.rule, "full", firstGateAt);
+      usedRules.add(gate.key);
+    }
+    // Matching stopped before a rule was found: there may be one.
+    const undecided = matched === undefined && stoppedAt !== undefined;
     const external = isExternalTool(tool, flags);
     const isDestructive =
       destructive.has(tool) || destructive.has(registered) || flags?.destructive === true;
@@ -486,7 +641,9 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
           }
         : {}),
       flagsFrom: flags !== undefined ? "builtin" : "name",
-      ...(matched !== undefined && uncheckedFrom !== undefined && matched.at >= uncheckedFrom
+      ...(undecided ||
+      gateUnverified ||
+      (matched !== undefined && uncheckedFrom !== undefined && matched.at >= uncheckedFrom)
         ? { unverified: true as const }
         : {}),
     };
@@ -502,6 +659,8 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
       });
     }
 
+    // Whether a rule names it was not worked out, so neither is what follows.
+    if (undecided) continue;
     // What an unruled call comes to: this tool's own answer when its flags
     // are known, else the mode's general fallback.
     const unruled =
@@ -519,6 +678,8 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
         reason: `is destructive and no rule names it — it resolves to the mode fallback: ${unruled}`,
       });
     } else if (matched?.coverage === "conditional" && (external || isDestructive)) {
+      // Quoted once more, in the finding.
+      work.spend(matched.rule.pattern.length);
       findings.push({
         tool,
         reason: `is covered only by the argument-scoped rule "${matched.rule.pattern}" — calls whose arguments fall outside that glob resolve to the mode fallback: ${unruled}`,
@@ -532,29 +693,46 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
   // can list, or a tool the runtime may add on its own.
   const byPattern = (a: RuleLike, b: RuleLike) =>
     compareStrings(a.pattern, b.pattern) || compareStrings(a.type, b.type);
-  const unmatched = input.rules.filter((rule) => !usedRules.has(`${rule.type} ${rule.pattern}`));
   const unusedRules: RuleLike[] = [];
   const mcpServerRules: Array<RuleLike & { servers: string[] }> = [];
   const runtimeToolRules: Array<RuleLike & { tools: string[] }> = [];
   const mayRegister = [...new Set(input.mayRegisterTools ?? [])].sort(compareStrings);
-  for (const rule of unmatched) {
+  // What reading the declared servers' names for one rule costs.
+  const serverCost = mcpServers.reduce((n, server) => n + 1 + server.length, 1);
+  /** Which of `mayRegister` a rule names; `undefined` once the bound is spent. */
+  const namedBy = (entry: AuditRule): string[] | undefined => {
+    const named: string[] = [];
+    for (const tool of mayRegister) {
+      const coverage = work.spend(1) ? work.coverage(entry.compiled, tool) : undefined;
+      if (coverage === undefined) return undefined;
+      if (coverage !== "none") named.push(tool);
+    }
+    return named;
+  };
+  const stoppedInTools = stoppedAt !== undefined;
+  let unclassified = 0;
+  for (const entry of auditRules) {
+    const { rule, key } = entry;
+    if (usedRules.has(key)) continue;
     // A rule the checker says can never fire, or an allow plan mode ignores,
     // matches nothing whatever tools the runtime adds.
-    if (
-      deadRules.has(`${rule.type} ${rule.pattern}`) ||
-      (modeOverridesRules && rule.type === "alwaysAllow")
-    ) {
+    if (entry.dead || entry.skipped) {
       unusedRules.push(rule);
       continue;
     }
-    const servers = mcpServersReachedBy(rule.pattern, input.mcpServers ?? []);
+    if (stoppedAt === undefined && !work.spend(serverCost + rule.pattern.length)) {
+      stoppedAt = `the rule "${key}"`;
+    }
+    const servers = stoppedAt === undefined ? mcpServersReachedBy(rule.pattern, mcpServers) : [];
     if (servers.length > 0) {
       mcpServerRules.push({ ...rule, servers });
       continue;
     }
-    const compiled = compiledOf(rule.pattern);
-    const named = mayRegister.filter((tool) => patternCoverage(compiled, tool) !== "none");
-    if (named.length > 0) runtimeToolRules.push({ ...rule, tools: named });
+    const named = stoppedAt === undefined ? namedBy(entry) : undefined;
+    if (named === undefined) {
+      stoppedAt ??= `the rule "${key}"`;
+      unclassified++;
+    } else if (named.length > 0) runtimeToolRules.push({ ...rule, tools: named });
     else unusedRules.push(rule);
   }
   unusedRules.sort(byPattern);
@@ -571,6 +749,16 @@ export function auditPermissions(input: AuditPermissionsInput): PermissionAuditR
     findings.push({
       tool: "<every tool>",
       reason: `the permission rule checks do a bounded amount of work and stopped at the rule "${stop.type} ${stop.pattern}" in permissions.rules, so a decision that rests on it or on a rule after it is marked unverified: that rule may be one that can never fire`,
+    });
+  }
+  if (stoppedAt !== undefined) {
+    const undecided = stoppedInTools
+      ? "each tool with no decision by then is marked unverified, and "
+      : "";
+    const rules = unclassified === 1 ? "1 rule is" : `${unclassified} rules are`;
+    findings.push({
+      tool: "<every tool>",
+      reason: `matching rules against tools does a bounded amount of work and stopped at ${stoppedAt}: ${undecided}${rules} listed in neither unusedRules, mcpServerRules nor runtimeToolRules`,
     });
   }
   if (modeOverridesRules) {
