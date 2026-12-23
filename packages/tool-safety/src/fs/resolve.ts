@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { type Stats, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import * as path from "node:path";
 import {
   type SafeFsFailure,
@@ -61,6 +61,23 @@ function nameExists(p: string): boolean {
 
 class LinkLoop extends Error {
   readonly code = "ELOOP";
+}
+
+/** The longest text the OS takes for a path: bytes, on Windows UTF-16 units. */
+export const PATH_MAX =
+  process.platform === "darwin" ? 1_024 : process.platform === "win32" ? 32_767 : 4_096;
+
+class PathTooLong extends Error {
+  readonly code = "ENAMETOOLONG";
+}
+
+/**
+ * `lstatSync` that throws for a path of exactly {@link PATH_MAX} bytes as for every longer one.
+ * Bun answers for that one length that nothing is there, whatever is.
+ */
+export function lstatEntry(p: string): Stats {
+  if (Buffer.byteLength(p) === PATH_MAX) throw new PathTooLong("the path is too long");
+  return lstatSync(p);
 }
 
 export type PhysicalOptions = {
@@ -174,7 +191,7 @@ function walk(start: string, initial: string[], overlay: Overlay | undefined): s
       if (planned.kind === "symlink") linkText = planned.text ?? "";
     } else {
       try {
-        if (lstatSync(next).isSymbolicLink()) linkText = readlinkSync(next);
+        if (lstatEntry(next).isSymbolicLink()) linkText = readlinkSync(next);
       } catch (err) {
         const code = (err as { code?: unknown }).code;
         if (code !== "ENOENT" && code !== "ENOTDIR") throw err;

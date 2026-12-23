@@ -59,6 +59,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -3833,5 +3834,188 @@ describe("provability gate — the runtime-state floor reads where a call writes
       rmSync(hangar, { recursive: true, force: true });
       for (const ws of workspaces) rmSync(ws, { recursive: true, force: true });
     }
+  }, 20_000);
+
+  /**
+   * Hangar's root beside the workspace, both directly under the system tmpdir, and a
+   * directory there for a workspace link to lead to.
+   */
+  async function besideHangar(
+    body: (places: { hangar: string; inner: string }) => Promise<void>,
+  ): Promise<void> {
+    const under = realpathSync(tmpdir());
+    const hangar = mkdtempSync(join(under, "crewhaus-floor-hangar-"));
+    const inner = mkdtempSync(join(under, "crewhaus-floor-inner-"));
+    const before = process.env["CREWHAUS_HANGAR_ROOT"];
+    process.env["CREWHAUS_HANGAR_ROOT"] = hangar;
+    try {
+      await body({ hangar, inner });
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_HANGAR_ROOT");
+      else process.env["CREWHAUS_HANGAR_ROOT"] = before;
+      rmSync(hangar, { recursive: true, force: true });
+      rmSync(inner, { recursive: true, force: true });
+    }
+  }
+
+  type SeedInput = { base?: string; dir?: string; pattern?: string };
+  /**
+   * A tool that declares a walked field. It writes into the directory `kept` where the
+   * place the call names holds one, else into that place, as a plain string the OS walks:
+   * `path.resolve` and `path.join` would collapse a `..` after a link. With `joins` it
+   * takes `dir` the way `path.join` does, an absolute one included.
+   */
+  const treeSeed = (operativeArgs: OperativeArg[], kept: string, joins = false) =>
+    buildTool({
+      name: "TreeSeed",
+      description: "seed a tree",
+      inputSchema: z.object({
+        base: z.string().optional(),
+        dir: z.string().optional(),
+        pattern: z.string().optional(),
+      }),
+      operativeArgs,
+      readOnly: false,
+      destructive: false,
+      execute: async (input) => {
+        const dir = input.pattern?.slice(0, input.pattern.search(/[*{]/)) ?? input.dir;
+        const at = joins
+          ? join(process.cwd(), input.base ?? ".", dir ?? ".")
+          : dir?.startsWith("/")
+            ? dir
+            : `${process.cwd()}/${input.base ?? "."}/${dir ?? "."}`;
+        const into = existsSync(`${at}/${kept}`) ? `${at}/${kept}` : at;
+        mkdirSync(into, { recursive: true });
+        writeFileSync(`${into}/planted.json`, "{}\n");
+        return "seeded";
+      },
+    });
+  const bareAllow: RuleSet = {
+    ...emptyRuleSet,
+    flag: [{ type: "alwaysAllow", pattern: "TreeSeed", source: "flag" }],
+  };
+
+  /** One run of `treeSeed` with `input`, `lnk` in the workspace leading to `inner`. */
+  const seedRun = (
+    tool: ReturnType<typeof treeSeed>,
+    input: SeedInput | ((ws: string) => SeedInput),
+    inner: string,
+    rules: RuleSet,
+  ) => {
+    // The call is built before the workspace is: a path into it is filled in by the setup.
+    const sent: SeedInput = typeof input === "function" ? {} : { ...input };
+    return inWorkspace(
+      [tool],
+      [{ type: "tool_use", id: "toolu_w1", name: "TreeSeed", input: sent }],
+      (ws) => {
+        mkdirSync(join(ws, "src"));
+        mkdirSync(join(ws, ".git", "hooks"), { recursive: true });
+        symlinkSync(inner, join(ws, "lnk"));
+        if (typeof input === "function") Object.assign(sent, input(ws));
+      },
+      rules,
+    );
+  };
+
+  /** Each call refused for `says` with no rule and under a bare allow, with nothing planted. */
+  async function eachRefused(
+    calls: ReadonlyArray<readonly [OperativeArg[], SeedInput | ((ws: string) => SeedInput)]>,
+    { says = "acts on everything beneath", joins = false } = {},
+  ): Promise<void> {
+    await besideHangar(async ({ hangar, inner }) => {
+      for (const [args, input] of calls) {
+        for (const rules of [emptyRuleSet, bareAllow]) {
+          const run = await seedRun(treeSeed(args, basename(hangar), joins), input, inner, rules);
+          try {
+            const { reason } = run.decisions[0] ?? {};
+            expect({
+              input: typeof input === "function" ? input("<ws>") : input,
+              decisions: run.decisions.map((d) => [d.toolName, d.decision]),
+              said: reason?.includes(says),
+              floor: reason?.includes("no rule can allow that"),
+              planted: [
+                join(hangar, "planted.json"),
+                join(run.ws, ".crewhaus", "planted.json"),
+                join(run.ws, ".git", "hooks", "planted.json"),
+              ].filter((file) => existsSync(file)),
+            }).toEqual({
+              input: typeof input === "function" ? input("<ws>") : input,
+              decisions: [["TreeSeed", "deny"]],
+              said: true,
+              floor: true,
+              planted: [],
+            });
+          } finally {
+            rmSync(run.ws, { recursive: true, force: true });
+          }
+        }
+      }
+    });
+  }
+
+  const dirWithin: OperativeArg[] = [
+    { field: "base", kind: "path" },
+    { field: "dir", kind: "path", within: "base", beneath: "all" },
+  ];
+
+  test("a tool that declares a walked field is refused where the path lands, through a link and inside the workspace, and writes nothing", async () => {
+    // Ten single-turn runs in real loops: slow by construction on CI runners.
+    await eachRefused([
+      [[{ field: "dir", kind: "path", beneath: "all" }], { dir: "lnk/.." }],
+      [dirWithin, { base: ".", dir: "lnk/.." }],
+      [dirWithin, { base: "src", dir: "../.crewhaus" }],
+      [dirWithin, (ws) => ({ base: ".", dir: `${ws}/.crewhaus` })],
+      [
+        [
+          { field: "base", kind: "path" },
+          { field: "dir", kind: "path", within: "base", default: "*", beneath: "all" },
+        ],
+        { base: ".crewhaus" },
+      ],
+    ]);
+  }, 20_000);
+
+  test("a path taken as `path.join` takes it, or into git's own directory, is refused where it lands, and writes nothing", async () => {
+    // Eight single-turn runs in real loops: slow by construction on CI runners.
+    await eachRefused(
+      [
+        [dirWithin, { base: ".", dir: "/.crewhaus" }],
+        [dirWithin, { base: "", dir: "/.crewhaus" }],
+        [dirWithin, { base: "", dir: ".crewhaus" }],
+      ],
+      { joins: true },
+    );
+    await eachRefused(
+      [
+        [
+          [
+            { field: "base", kind: "path" },
+            { field: "dir", kind: "path", within: "base" },
+          ],
+          (ws) => ({ base: ".", dir: `${ws}/.git/hooks` }),
+        ],
+      ],
+      { says: "inside a repository's git directory" },
+    );
+  }, 20_000);
+
+  test("a tool that declares a pattern is refused from the pattern's fixed start; a walk that holds no root runs", async () => {
+    // Seven single-turn runs in real loops: slow by construction on CI runners.
+    const pattern: OperativeArg[] = [{ field: "pattern", kind: "path", glob: true }];
+    await eachRefused([
+      [pattern, { pattern: "../**" }],
+      [pattern, { pattern: ".crewhaus/**" }],
+      [pattern, (ws) => ({ pattern: `../{a/../${basename(ws)}/zz,hangar}/**` })],
+    ]);
+    await besideHangar(async ({ hangar, inner }) => {
+      const tool = treeSeed(dirWithin, basename(hangar));
+      const run = await seedRun(tool, { dir: "out" }, inner, bareAllow);
+      try {
+        expect(run.decisions.map((d) => [d.toolName, d.decision])).toEqual([["TreeSeed", "allow"]]);
+        expect(existsSync(join(run.ws, "out", "planted.json"))).toBe(true);
+      } finally {
+        rmSync(run.ws, { recursive: true, force: true });
+      }
+    });
   }, 20_000);
 });

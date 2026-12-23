@@ -159,9 +159,10 @@ function meets(
  * the tool keeps through its own layout, `relocates`, or a field it only reads from),
  * else its path values without such a store or a value only a deny or ask reads (a
  * field's default, a source it reads from). A directory the call acts beneath is
- * read against {@link HARNESS_SETUP_ROOT_PATHS}, any other path against
- * {@link HARNESS_SETUP_PATHS}, each with the files the spec names for itself (`carried`,
- * the decision policy's `setupFiles`), and a path in a work item's checkout
+ * read against {@link HARNESS_SETUP_ROOT_PATHS}; any other path, and a left-out field
+ * that stands for every path in a directory, against {@link HARNESS_SETUP_PATHS}. Each
+ * is read with the files the spec names for itself (`carried`, the decision policy's
+ * `setupFiles`), and a path in a work item's checkout
  * ({@link WORK_ITEM_CHECKOUTS}) is not the setup. A call with no such value names none.
  *
  * A call that runs a command line on this computer names the setup when one of its
@@ -187,7 +188,10 @@ export function touchesHarnessSetup(
     (v) => v.kind === "path" && v.relocates !== true && v.restrictOnly !== true,
   );
   for (const value of written) {
-    const globs = value.beneath !== undefined ? HARNESS_SETUP_ROOT_PATHS : HARNESS_SETUP_PATHS;
+    const globs =
+      value.beneath !== undefined && value.standsForAny === undefined
+        ? HARNESS_SETUP_ROOT_PATHS
+        : HARNESS_SETUP_PATHS;
     if (!meets([...globs, ...carried], call, value, "restrict")) continue;
     if (meets([WORK_ITEM_CHECKOUTS], call, value, "allow")) continue;
     return true;

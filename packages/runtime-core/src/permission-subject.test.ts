@@ -48,7 +48,7 @@ import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import type { TraceEvent } from "@crewhaus/trace-event-bus";
 import { z } from "zod";
-import { REPLAYABLE_GRANT_MAX_AGE_MS, runChatLoop } from "./index";
+import { REPLAYABLE_GRANT_MAX_AGE_MS, landsWhereApproved, runChatLoop } from "./index";
 
 type Call = { readonly name: string; readonly input: unknown };
 
@@ -674,7 +674,11 @@ describe("0.7.1 — a headless approval covers the place it was asked for", () =
   };
 
   /** One headless turn of `input`; what it threw (a park), if anything. */
-  async function turn(input: unknown, ruleSet: RuleSet = askSecrets): Promise<RunFailedLike> {
+  async function turn(
+    input: unknown,
+    ruleSet: RuleSet = askSecrets,
+    tool: RegisteredTool = writeWhere,
+  ): Promise<RunFailedLike> {
     let caught: RunFailedLike;
     await runChatLoop({
       model: "test-model",
@@ -685,9 +689,9 @@ describe("0.7.1 — a headless approval covers the place it was asked for", () =
       seedMessages: [{ role: "user", content: "go" }],
       permissionMode: "default",
       permissionRules: ruleSet,
-      tools: [writeWhere],
+      tools: [tool],
       approvals: { store },
-      _adapter: adapterFor({ name: "Write", input }),
+      _adapter: adapterFor({ name: tool.name, input }),
     }).catch((err: RunFailedLike) => {
       caught = err;
     });
@@ -867,6 +871,81 @@ describe("0.7.1 — a headless approval covers the place it was asked for", () =
       expect(await turn(call)).toBeUndefined();
       expect(landed).toEqual(["public/x.md"]);
     });
+  });
+
+  test("a call no approval can cover is refused, not asked", async () => {
+    let read = 0;
+    const list = buildTool({
+      name: "List",
+      description: "a read-only tool",
+      inputSchema: z.object({ path: z.string() }),
+      readOnly: true,
+      operativeArgs: [{ field: "path", kind: "path" }],
+      execute: async () => {
+        read++;
+        return "ok";
+      },
+    });
+    const ask = rules(["alwaysAsk", "List"]);
+    const own = Object.getOwnPropertyDescriptor(process, "platform") as PropertyDescriptor;
+    Object.defineProperty(process, "platform", { ...own, value: "darwin" });
+    try {
+      // Under one of these names macOS reads another place: a grant has none to be bound to.
+      const input = { path: `/.nofollow${ws}/pub` };
+      expect(await turn(input, ask, list)).toBeUndefined();
+      expect(await store.list()).toEqual([]);
+      const answer = JSON.stringify(requests.at(-1)?.messages.at(-1));
+      expect(answer).toContain("`List` needs an approval, and none can cover this call");
+      expect(answer).toContain("Use the file's ordinary path");
+      // By its ordinary name the same call is asked, and a grant runs it.
+      const id = parkedId(await turn({ path: "pub" }, ask, list)) as string;
+      await store.resolve(id, "grant", "operator");
+      expect(await turn({ path: "pub" }, ask, list)).toBeUndefined();
+      expect(read).toBe(1);
+    } finally {
+      Object.defineProperty(process, "platform", own);
+    }
+  });
+
+  test("a pattern whose directories cannot all be told is refused, not asked", async () => {
+    let listed = 0;
+    const list = buildTool({
+      name: "List",
+      description: "a read-only tool",
+      inputSchema: z.object({ pattern: z.string() }),
+      readOnly: true,
+      operativeArgs: [{ field: "pattern", kind: "path", glob: true }],
+      execute: async () => {
+        listed++;
+        return "ok";
+      },
+    });
+    const ask = rules(["alwaysAsk", "List"]);
+    // Names that some library may each read as one: as many as a pattern is read from, and more.
+    mkdirSync(join(ws, "alike"));
+    for (let i = 1; i <= 17; i++) mkdirSync(join(ws, "alike", `u${"`".repeat(i)}p`));
+    symlinkSync("../pub", join(ws, "alike", "u'p"));
+    expect(await turn({ pattern: "alike/u'p/*" }, ask, list)).toBeUndefined();
+    expect(await store.list()).toEqual([]);
+    const answer = JSON.stringify(requests.at(-1)?.messages.at(-1));
+    expect(answer).toContain("`List` needs an approval, and none can cover this call");
+    expect(answer).toContain("read from too many directories");
+    // One of fewer such names is asked, and a grant runs it.
+    const id = parkedId(await turn({ pattern: "pub/'x'/*" }, ask, list)) as string;
+    await store.resolve(id, "grant", "operator");
+    expect(await turn({ pattern: "pub/'x'/*" }, ask, list)).toBeUndefined();
+    expect(listed).toBe(1);
+  });
+
+  test("no record covers a path that may lie anywhere", () => {
+    const places = [{ path: "x", at: ["anywhere:/.vol/1/2"] }];
+    const view = { places: () => places, allAsWritten: () => false };
+    expect(landsWhereApproved({ places }, view)).toBe(false);
+    expect(landsWhereApproved({}, view)).toBe(false);
+    const bound = [{ path: "x", at: ["/w/x"] }];
+    expect(
+      landsWhereApproved({ places: bound }, { places: () => bound, allAsWritten: () => true }),
+    ).toBe(true);
   });
 
   test("a record whose places are not the shape written covers nothing", async () => {

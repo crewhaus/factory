@@ -206,12 +206,15 @@ export const TOOL_CONTRACT_VERSION = "1.1.0";
  *
  * - `"path"` — a filesystem path. It is resolved against the workspace root
  *   before matching: `..` collapsed and symlinked directories followed, so a
- *   rule is checked against the file the tool will actually touch. A path
- *   that lands outside the workspace never satisfies an allow rule and always
- *   satisfies a deny or ask rule. (The edge worker has no filesystem to ask:
- *   there `..` is collapsed as text and a path that climbs above its start
- *   counts as outside.) A deny or ask rule also compares it in Unicode
- *   normal form C, and ignoring letter case where the filesystem does.
+ *   rule is checked against the file the tool will actually touch. One with a
+ *   `..` after a name is also read where each link followed before that `..`
+ *   lands it, and where the two differ an allow has to cover both. A path
+ *   that lands outside the workspace, or whose place cannot be told (a loop of
+ *   links, a text far longer than the system takes), never satisfies an allow
+ *   rule and always satisfies a deny or ask rule. (The edge worker has no
+ *   filesystem to ask: there `..` is collapsed as text and a path that climbs
+ *   above its start counts as outside.) A deny or ask rule also compares it in
+ *   Unicode normal form C, and ignoring letter case where the filesystem does.
  * - `"url"` — a URL, compared in its parsed (WHATWG `href`) form, so
  *   `HTTP://Example.COM` and `http://example.com/` are one value. A deny or
  *   ask rule also compares it as the request really made — without
@@ -277,12 +280,15 @@ export type OperativeArgKind = "path" | "url" | "command" | "recipient" | "text"
  * `withinDefault`, joined to the directory the tool uses then: TempDir's
  * `{ field: "name", kind: "path", within: "base", withinDefault: ".tmp" }`
  * is `.tmp/scratch` for `{ name: "scratch" }`, the directory it makes. A
- * `withinDefault` is relative and stays in the workspace. Either way, a
+ * `withinDefault` is relative and stays in the workspace. The directory is a
+ * path of its own: resolve it against the workspace root (an empty one is the
+ * root), then the path against it. Either way, a
  * path that is absolute or has a `..` segment is read as outside the
  * workspace — no allow grants it, every deny or ask fires: such a tool hands
  * the path on as written to a program running in the directory, which follows
  * a link before the `..` after it, so where it lands cannot be read off the
- * directory. A `url` cannot be qualified.
+ * directory. The runtime-state floor and the credential check read it where it
+ * lands. A `url` cannot be qualified.
  *
  * For a `command`, `within` names the directory it runs in (`{ field: "argv",
  * kind: "command", within: "cwd" }`), because the same words are another
@@ -480,7 +486,20 @@ export type OperativeArgKind = "path" | "url" | "command" | "recipient" | "text"
  * Glob(secrets/**)` on the pattern `**` + `/*`, not on `src/**` + `/*.ts` —
  * and an allow grants it only when every path it can list is one the allow
  * names (`Glob(src/**)` grants `src/**` + `/*.ts`; `Glob(src/*)` does not
- * grant `src/**`).
+ * grant `src/**`). The runtime-state floor reads it as a walk of its fixed
+ * start, the directory written before its first wildcard, bracket or group,
+ * where that lands. Where an entry has the very name the pattern writes there
+ * (`app/(shop)/*` beside a directory `(shop)`), the pattern is read on from
+ * that entry too. A pattern with a `..` at or after its fixed start, or with an
+ * absolute alternative in a leading brace, may lead anywhere, so no allow
+ * scoped to a path grants it. Only a letter, a digit, `_` or `-` tells a
+ * segment from a `..`: `..*` and `'..'` count as one. A group of names
+ * (`@(a|b)`) is read as a list. A deny, an ask and the floor also read a
+ * pattern in the other ways libraries do: a `\` as a separator and as an
+ * escape, quotes and outer spaces as no part of it. Declare the patterns the
+ * tool lists in one call as one field that holds a list: when one of them
+ * starts outside the workspace, another whose first name is a wildcard other
+ * than `*` may lead there too.
  *
  * `defaultAtRoot: true`, for a `path` declared `within` another field with
  * a `default`, says the default is read from the workspace root rather

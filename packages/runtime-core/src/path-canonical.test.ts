@@ -7,11 +7,14 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -19,13 +22,15 @@ import {
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type PermissionRule, emptyRuleSet, evaluate } from "@crewhaus/permission-engine";
-import { resolveContained } from "@crewhaus/tool-safety/fs";
+import { operativeValuesOf } from "@crewhaus/tool-executor";
+import { PATH_MAX, resolveContained } from "@crewhaus/tool-safety/fs";
 import {
   MAX_PATH_CHARS,
   canonicalWorkspacePath,
   placeRecordingCanonicalizer,
   workspacePathCanonicalizer,
 } from "./path-canonical";
+import { linkToDirectoryOfLength } from "./test-helpers";
 
 let ws: string;
 beforeEach(() => {
@@ -42,6 +47,41 @@ afterEach(() => {
 });
 
 const values = (p: string) => canonicalWorkspacePath(p, ws);
+
+/** What {@link canonicalWorkspacePath} adds for a path whose place cannot be told. */
+const nowhere = (raw: string, asWritten: string) => ({
+  kind: "path" as const,
+  canonical: [],
+  spellings: raw === asWritten ? [raw] : [raw, asWritten],
+  outsideWorkspace: true,
+  anywhere: true,
+});
+
+/**
+ * `dir/deep`, a link to a directory whose own path is longer than the system names, reached
+ * through links that are each short enough; and the directory's path.
+ */
+function linkTooDeep(dir: string): string {
+  const names = Array.from({ length: Math.floor(MAX_PATH_CHARS / 500) }, () => "d".repeat(99));
+  let through = dir;
+  for (const link of ["deep", "further", "furthest"]) {
+    mkdirSync(path.join(through, ...names), { recursive: true });
+    symlinkSync(path.join(...names), path.join(through, link));
+    through = path.join(through, link);
+  }
+  return path.join(dir, "deep", "further", "furthest");
+}
+
+/** Runs `fn` where `process.platform` reads `platform`. */
+function onPlatform(platform: NodeJS.Platform, fn: () => void): void {
+  const own = Object.getOwnPropertyDescriptor(process, "platform") as PropertyDescriptor;
+  Object.defineProperty(process, "platform", { ...own, value: platform });
+  try {
+    fn();
+  } finally {
+    Object.defineProperty(process, "platform", own);
+  }
+}
 
 describe("canonicalWorkspacePath", () => {
   test("`..` is collapsed before a rule sees the path", () => {
@@ -283,6 +323,18 @@ describe("placeRecordingCanonicalizer — the places a headless approval is boun
     }
   });
 
+  test("a pattern whose directories cannot all be told may lie anywhere", () => {
+    const rec = placeRecordingCanonicalizer(ws);
+    for (const p of ["src/*.ts", "src/app.ts"]) rec.canonicalizePath(p);
+    expect(rec.allAsWritten()).toBe(true);
+    rec.canonicalizePath.leadsAnywhere?.("src/*.ts");
+    expect(rec.places()).toEqual([
+      { path: "src/*.ts", at: [`${ws}/src/*.ts`, "anywhere:"] },
+      { path: "src/app.ts", at: [`${ws}/src/app.ts`] },
+    ]);
+    expect(rec.allAsWritten()).toBe(false);
+  });
+
   test("a link chain that cannot be followed is placed as unresolved, by its written path", () => {
     symlinkSync("loop-b", path.join(ws, "loop-a"));
     symlinkSync("loop-a", path.join(ws, "loop-b"));
@@ -324,9 +376,9 @@ describe("placeRecordingCanonicalizer — the places a headless approval is boun
 
     test("a link there is the link and where it leads, and moving it moves the place", () => {
       if (unlistable()) {
-        expect(placeRecordingCanonicalizer(ws).canonicalizePath("d/x.md")).toEqual([
-          expect.objectContaining({ outsideWorkspace: true }),
-        ]);
+        const read = placeRecordingCanonicalizer(ws).canonicalizePath("d/x.md");
+        expect(read).toEqual([expect.objectContaining({ outsideWorkspace: true })]);
+        expect(read[0]?.spellings).toEqual(expect.arrayContaining([`${ws}/src/app.ts`]));
       }
       expect(placesOf("d/x.md")).toEqual([
         { path: "d/x.md", at: [`${ws}/d/x.md`, `${ws}/src/app.ts`] },
@@ -359,6 +411,16 @@ describe("placeRecordingCanonicalizer — the places a headless approval is boun
       expect(placesOf("src/to-new")).toEqual([
         { path: "src/to-new", at: [`${ws}/src/to-new`, `${ws}/d/new.md`] },
       ]);
+      // Where `realpath` cannot say (macOS), an allow reads the link alone, and a deny both.
+      let said = true;
+      try {
+        realpathSync(path.join(ws, "src", "to-d"));
+      } catch {
+        said = false;
+      }
+      const read = placeRecordingCanonicalizer(ws).canonicalizePath("src/to-d");
+      expect(read.map((v) => v.canonical[0])).toEqual(["src/to-d", said ? "d" : undefined]);
+      expect([...(read[1]?.canonical ?? []), ...(read[1]?.spellings ?? [])]).toContain(`${ws}/d`);
     });
   });
 
@@ -539,6 +601,10 @@ describe("a path longer than any path can be is outside, and the walk is linear"
     writeFileSync(path.join(ws, "secrets", "prod.db"), "db");
   };
 
+  test("the limit is twice the longest path the system takes", () => {
+    expect(MAX_PATH_CHARS).toBe(2 * PATH_MAX);
+  });
+
   test("at the limit the path is walked and named whole; one character more is outside", () => {
     seed();
     const at = deepTo(MAX_PATH_CHARS);
@@ -668,10 +734,808 @@ console.log(JSON.stringify(out));
   }, 30_000);
 });
 
+describe("a path with a `..` after a name is also read where the OS lands it", () => {
+  let base: string;
+  let root: string;
+  beforeEach(() => {
+    // base/{ws,inner}, with ws/lnk → base/inner, and links inside the workspace.
+    base = realpathSync(mkdtempSync(path.join(tmpdir(), "perm-landing-")));
+    root = path.join(base, "ws");
+    mkdirSync(path.join(root, "src", "sub"), { recursive: true });
+    mkdirSync(path.join(root, "a", "b"), { recursive: true });
+    mkdirSync(path.join(root, "build"));
+    mkdirSync(path.join(base, "inner"));
+    symlinkSync(path.join(base, "inner"), path.join(root, "lnk"));
+    symlinkSync(path.join("..", "a", "b"), path.join(root, "build", "in"));
+  });
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+  // The raw strings are spelled whole: `path.join` would collapse the `..` in them.
+  const at = (raw: string) => canonicalWorkspacePath(raw, root);
+  const decide = (raw: string, pattern: string) =>
+    evaluate(
+      {
+        toolName: "Write",
+        input: { path: raw },
+        operativeValues: at(raw),
+        readOnly: false,
+        destructive: true,
+      },
+      "auto",
+      { ...emptyRuleSet, yaml: [{ type: "alwaysAllow", pattern, source: "yaml" }] },
+    );
+
+  test("through a link that leads out: the place outside is one more value", () => {
+    for (const [raw, inside, outside] of [
+      ["lnk/..", ".", base],
+      [`${root}/lnk/..`, ".", base],
+      ["lnk/../y", "y", `${base}/y`],
+      // A name that is not there, taken back by the `..` after it.
+      ["gone/../lnk/../y", "y", `${base}/y`],
+      ["gone/./../lnk/../y", "y", `${base}/y`],
+    ] as const) {
+      const [collapsed, landed, ...rest] = at(raw);
+      expect(collapsed?.canonical[0]).toBe(inside);
+      expect(collapsed?.outsideWorkspace).toBeUndefined();
+      expect({ raw, outside: landed?.outsideWorkspace, canonical: landed?.canonical }).toEqual({
+        raw,
+        outside: true,
+        canonical: [],
+      });
+      expect(landed?.spellings).toContain(outside);
+      expect(landed?.spellings).toContain(raw);
+      expect(rest).toEqual([]);
+    }
+    // An allow has to cover both places.
+    expect(decide("lnk/../y", "Write(**)")).toBe("ask");
+    expect(decide("y", "Write(**)")).toBe("allow");
+  });
+
+  test("through a link that stays inside: both places are inside, and an allow names both", () => {
+    const read = at("build/in/../x.ts");
+    expect(read.map((v) => [v.canonical[0], v.outsideWorkspace])).toEqual([
+      ["build/x.ts", undefined],
+      ["a/x.ts", undefined],
+    ]);
+    expect(decide("build/in/../x.ts", "Write(build/**)")).toBe("ask");
+    expect(decide("build/in/../x.ts", "Write(**)")).toBe("allow");
+    // Also where neither place, nor the directory the link leads to, is there yet.
+    symlinkSync("later/on", path.join(root, "soon"));
+    expect(at("soon/../new/x.ts").map((v) => v.canonical[0])).toEqual([
+      "new/x.ts",
+      "later/new/x.ts",
+    ]);
+  });
+
+  test("a last name that is a link is read as the link and its target, where the path lands", () => {
+    writeFileSync(path.join(root, "a", "real.ts"), "x");
+    symlinkSync("real.ts", path.join(root, "a", "alias.ts"));
+    for (const platform of ["darwin", "linux"] as const) {
+      onPlatform(platform, () => {
+        expect(at("build/in/../alias.ts").map((v) => v.canonical[0])).toEqual([
+          "build/alias.ts",
+          "a/alias.ts",
+          "a/real.ts",
+        ]);
+        // The top of the disk has no name to keep.
+        const up = "../".repeat(root.split("/").length);
+        expect(at(`lnk/${up}`).at(-1)?.spellings).toContain("/");
+      });
+    }
+  });
+
+  test("a path the two readings agree on keeps its values", () => {
+    const one = (raw: string) => at(raw).map((v) => [v.canonical[0], v.outsideWorkspace]);
+    expect(one("src/../x")).toEqual([["x", undefined]]);
+    expect(one("nope/../x")).toEqual([["x", undefined]]);
+    expect(one("src/sub/..")).toEqual([["src", undefined]]);
+    // No `..` after a name: the link is followed, and adds no value.
+    expect(one("lnk/x")).toEqual([[undefined, true]]);
+    expect(one("../ws/src")).toEqual([["src", undefined]]);
+    // Out of the workspace and back, through real directories alone.
+    expect(one("src/../../ws/src/app.ts")).toEqual([["src/app.ts", undefined]]);
+  });
+
+  test.skipIf(!IGNORES_CASE)(
+    "another letter case of a name is the same place where the volume ignores case",
+    () => {
+      mkdirSync(path.join(root, "src", "deep"));
+      writeFileSync(path.join(root, "src", "n.ts"), "x");
+      for (const raw of ["SRC/DEEP/../n.ts", "SRC/DEEP/../N.ts", "SRC/DEEP/../new.ts"]) {
+        expect({ raw, values: at(raw).length }).toEqual({ raw, values: 1 });
+      }
+    },
+  );
+
+  test.skipIf(!IGNORES_CASE)(
+    "one place is recorded once, also when its directory does not exist yet",
+    () => {
+      const raw = "src/../SRC/missing/x.ts";
+      expect(at(raw)).toHaveLength(1);
+      const rec = placeRecordingCanonicalizer(root);
+      rec.canonicalizePath(raw);
+      expect(rec.places()).toEqual([{ path: raw, at: [`${root}/src/missing/x.ts`] }]);
+    },
+  );
+
+  test("two links that lead to one file record it once", () => {
+    writeFileSync(path.join(root, "a", "real.ts"), "x");
+    symlinkSync("real.ts", path.join(root, "a", "alias.ts"));
+    symlinkSync(path.join("..", "a", "real.ts"), path.join(root, "build", "alias.ts"));
+    const rec = placeRecordingCanonicalizer(root);
+    expect(rec.canonicalizePath("build/in/../alias.ts").map((v) => v.canonical[0])).toEqual([
+      "build/alias.ts",
+      "a/real.ts",
+      "a/alias.ts",
+    ]);
+    expect(rec.places()[0]?.at).toEqual(
+      ["build/alias.ts", "a/real.ts", "a/alias.ts"].map((name) => `${root}/${name}`),
+    );
+  });
+
+  test("a hard link elsewhere is another place, though it is the same file", () => {
+    writeFileSync(path.join(root, "n.ts"), "x");
+    linkSync(path.join(root, "n.ts"), path.join(base, "n.ts"));
+    const [collapsed, landed] = at("lnk/../n.ts");
+    expect(collapsed?.canonical[0]).toBe("n.ts");
+    expect(landed?.outsideWorkspace).toBe(true);
+    expect(landed?.spellings).toContain(`${base}/n.ts`);
+  });
+
+  test("where it lands cannot be told: one more value, which may lie anywhere and no allow covers", () => {
+    symlinkSync("loop-b", path.join(root, "loop"));
+    symlinkSync("loop", path.join(root, "loop-b"));
+    const long = `${"a/../".repeat(Math.ceil(MAX_PATH_CHARS / 5) + 1)}x`;
+    expect(long.length).toBeGreaterThan(MAX_PATH_CHARS);
+    for (const raw of ["loop/../x", long]) {
+      const [read, ...more] = at(raw);
+      expect(read?.canonical).toEqual(["x", "./x", `${root}/x`]);
+      expect(read?.outsideWorkspace).toBeUndefined();
+      expect(more).toEqual([nowhere(raw, `${root}/x`)]);
+      expect(decide(raw, "Write(**)")).toBe("ask");
+    }
+    // The place says why, once, also where the collapsed reading cannot be placed either.
+    const rec = placeRecordingCanonicalizer(root);
+    for (const raw of [long, "loop/../x", "src/../loop/x"]) rec.canonicalizePath(raw);
+    expect(rec.places()).toEqual([
+      { path: long, at: [`${root}/x`, `anywhere:${root}/x`] },
+      { path: "loop/../x", at: [`${root}/x`, `unresolved:${root}/x`] },
+      { path: "src/../loop/x", at: [`unresolved:${root}/loop/x`] },
+    ]);
+  });
+
+  test("a path nothing opens says so; one that may open somewhere this cannot tell may lie anywhere", () => {
+    symlinkSync("loop", path.join(root, "loop"));
+    const deep = path.relative(root, linkTooDeep(root));
+    // The system names no path to it, and a tool opens a file in it all the same.
+    writeFileSync(path.join(root, deep, "x"), "x");
+    expect(statSync(path.join(root, deep, "x")).isFile()).toBe(true);
+    symlinkSync(`${deep}/new.json`, path.join(root, "to-deep"));
+    // A link the OS opens nothing by, and a tool that collapses its text does.
+    symlinkSync("loop/../src/app.ts", path.join(root, "through-loop"));
+    const closed = path.join(root, "closed");
+    mkdirSync(path.join(closed, "in"), { recursive: true });
+    chmodSync(closed, 0o000);
+    let searched = true;
+    try {
+      lstatSync(path.join(closed, "in"));
+    } catch {
+      searched = false;
+    }
+    for (const platform of ["darwin", "linux"] as const) {
+      onPlatform(platform, () => {
+        const rec = placeRecordingCanonicalizer(root);
+        for (const [raw, mark] of [
+          // A directory this process may not search (root may).
+          ...(searched ? [] : ([["closed/in/x", "unresolved:"]] as const)),
+          ["through-loop", "unresolved:"],
+          ["loop", "unresolved:"],
+          ["loop/x", "unresolved:"],
+          ["../ws/loop/x", "unresolved:"],
+          // A name longer than any volume holds.
+          [`../${"n".repeat(300)}`, "unresolved:"],
+          [deep, "anywhere:"],
+          [`${deep}/x`, "anywhere:"],
+          [`${deep}/missing/new.json`, "anywhere:"],
+          [`../ws/${deep}/x`, "anywhere:"],
+          ["to-deep", "anywhere:"],
+        ] as const) {
+          const asWritten = path.resolve(root, raw);
+          const read = rec.canonicalizePath(raw);
+          const places = rec.places().find((place) => place.path === raw)?.at ?? [];
+          expect({ raw, last: read.at(-1), place: places.at(-1) }).toEqual({
+            raw,
+            last: nowhere(raw, asWritten),
+            place: `${mark}${asWritten}`,
+          });
+          expect({ raw, decided: decide(raw, "Write(**)") }).toEqual({ raw, decided: "ask" });
+        }
+      });
+    }
+    chmodSync(closed, 0o755);
+  });
+
+  test("a link whose own path is as long as the system's limit is followed, or may lead anywhere", () => {
+    writeFileSync(path.join(base, "inner", "f"), "f");
+    for (const more of [-2, -1, 0, 1, 2]) {
+      const near = `né${more}`;
+      linkToDirectoryOfLength(root, near, PATH_MAX + more - "/up".length);
+      symlinkSync(path.join(base, "inner"), path.join(root, near, "up"));
+      // By its short name every tool opens it.
+      expect(readdirSync(path.join(root, near, "up"))).toEqual(["f"]);
+      for (const platform of ["darwin", "linux"] as const) {
+        onPlatform(platform, () => {
+          for (const raw of [`${near}/up`, `${near}/up/f`, `${near}/up/new`]) {
+            const read = at(raw);
+            const anywhere = read.some((v) => v.anywhere === true);
+            expect({ platform, raw, anywhere }).toEqual({ platform, raw, anywhere: more >= 0 });
+            const spelled = read.flatMap((v) => v.spellings ?? []);
+            const landed = spelled.some((p) => p.startsWith(`${base}/inner`));
+            expect({ platform, raw, landed }).toEqual({ platform, raw, landed: more < 0 });
+            expect({ platform, raw, decided: decide(raw, "Write(**)") }).toEqual({
+              platform,
+              raw,
+              decided: "ask",
+            });
+          }
+        });
+      }
+    }
+  });
+
+  test("a `..` from the workspace itself is read from the directory it really is, too", () => {
+    const from = path.join(base, "a", "b", "c", "d");
+    mkdirSync(from, { recursive: true });
+    const opened = path.join(from, "opened");
+    symlinkSync(root, opened);
+    const places = (raw: string) => {
+      const rec = placeRecordingCanonicalizer(opened);
+      rec.canonicalizePath(raw);
+      return rec.places()[0]?.at;
+    };
+    expect(places("../x.ts")).toEqual([`${from}/x.ts`, `${base}/x.ts`]);
+    // After a link, collapsed from where the root lies, as the OS reads it, and collapsed there.
+    mkdirSync(path.join(base, "far", "off", "on"), { recursive: true });
+    symlinkSync(path.join(base, "far", "off", "on"), path.join(root, "away"));
+    expect(places("away/../../x.ts")).toEqual([`${from}/x.ts`, `${base}/far/x.ts`, `${base}/x.ts`]);
+    symlinkSync(path.join(base, "far", "off", "on"), path.join(base, "beside"));
+    expect(places("../beside/../x.ts")).toEqual([
+      `${from}/x.ts`,
+      `${base}/far/off/x.ts`,
+      `${base}/x.ts`,
+    ]);
+    // Enough of them for the top from there, and not from where the link lies.
+    const up = "../".repeat(root.split("/").length - 1);
+    const collapsed = path.resolve(opened, `${up}x.ts`);
+    for (const platform of ["darwin", "linux"] as const) {
+      onPlatform(platform, () => {
+        expect(places(`${up}x.ts`)).toEqual([collapsed, "/x.ts"]);
+        expect(places(up)).toEqual([path.resolve(opened, up), "/"]);
+      });
+    }
+    onPlatform("darwin", () => {
+      const raw = `${up}.vol/1/2`;
+      const asWritten = path.resolve(opened, raw);
+      expect(places(raw)).toEqual([asWritten, `anywhere:${asWritten}`]);
+      expect(canonicalWorkspacePath(raw, opened).at(-1)).toEqual(nowhere(raw, asWritten));
+    });
+  });
+
+  const DATA = "/System/Volumes/Data";
+  /** One of the data volume's own directories the system gives no other name for, if this Mac has one. */
+  const unnamed = [".DocumentRevisions-V100", ".TemporaryItems", ".Spotlight-V100", ".Trashes"]
+    .map((name) => `${DATA}/${name}`)
+    .find((at) => {
+      try {
+        lstatSync(at);
+      } catch {
+        return false;
+      }
+      try {
+        realpathSync(at);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+  test.skipIf(process.platform !== "darwin" || unnamed === undefined)(
+    "a directory of the data volume that the system gives no other name for may lie anywhere",
+    () => {
+      const dir = unnamed as string;
+      symlinkSync(`${dir}/x`, path.join(root, "to-unnamed"));
+      for (const raw of [dir, `${dir}/x`, `${dir}/x/../y`, "to-unnamed", "to-unnamed/y"]) {
+        const asWritten = path.resolve(root, raw);
+        const rec = placeRecordingCanonicalizer(root);
+        expect({ raw, last: rec.canonicalizePath(raw).at(-1) }).toEqual({
+          raw,
+          last: nowhere(raw, asWritten),
+        });
+        expect(rec.places()[0]?.at).toEqual([`anywhere:${asWritten}`]);
+      }
+      // A name that is not there keeps the name it is written with.
+      expect(at(`${DATA}/no such directory/x`).some((v) => v.anywhere === true)).toBe(false);
+    },
+  );
+
+  test("a workspace opened through a link reads its own files as inside", () => {
+    const opened = path.join(base, "opened");
+    symlinkSync(root, opened);
+    expect(
+      canonicalWorkspacePath("build/in/../x.ts", opened).map((v) => [
+        v.canonical[0],
+        v.outsideWorkspace,
+      ]),
+    ).toEqual([
+      ["build/x.ts", undefined],
+      ["a/x.ts", undefined],
+    ]);
+  });
+
+  test("an approval is bound to both places, and moving the link moves them", () => {
+    const record = () => {
+      const rec = placeRecordingCanonicalizer(root);
+      rec.canonicalizePath("lnk/..");
+      return rec;
+    };
+    const before = record();
+    expect(before.places()).toEqual([{ path: "lnk/..", at: [root, base] }]);
+    expect(before.allAsWritten()).toBe(false);
+    unlinkSync(path.join(root, "lnk"));
+    mkdirSync(path.join(base, "other", "deep"), { recursive: true });
+    symlinkSync(path.join(base, "other", "deep"), path.join(root, "lnk"));
+    expect(record().places()).toEqual([{ path: "lnk/..", at: [root, path.join(base, "other")] }]);
+    // Once it names a real directory, the path lands where it reads.
+    unlinkSync(path.join(root, "lnk"));
+    mkdirSync(path.join(root, "lnk"));
+    expect(record().places()).toEqual([{ path: "lnk/..", at: [root] }]);
+    expect(record().allAsWritten()).toBe(true);
+  });
+
+  test.skipIf(process.platform !== "darwin")(
+    "an approval of a path under macOS's data volume is bound to where it lands",
+    () => {
+      const link = path.join(base, "tool");
+      mkdirSync(path.join(base, "one"));
+      mkdirSync(path.join(base, "two"));
+      const raw = `/System/Volumes/Data${base}/tool/run.sh`;
+      for (const to of ["one", "two"]) {
+        symlinkSync(to, link);
+        const rec = placeRecordingCanonicalizer(root);
+        rec.canonicalizePath(raw);
+        expect(rec.places()).toEqual([{ path: raw, at: [path.join(base, to, "run.sh")] }]);
+        expect(rec.allAsWritten()).toBe(false);
+        unlinkSync(link);
+      }
+      // One the system opens nothing at keeps the name it is written with.
+      const nowhere = "/System/Volumes/Data/no such directory/run.sh";
+      const rec = placeRecordingCanonicalizer(root);
+      rec.canonicalizePath(nowhere);
+      expect(rec.places()).toEqual([{ path: nowhere, at: [nowhere] }]);
+    },
+  );
+
+  test("a path that comes to a dotted name of macOS's root may lie anywhere, and has no place", () => {
+    const depth = root.split("/").length - 1;
+    const up = (levels: number) => "../".repeat(levels);
+    symlinkSync(`/.nofollow${base}`, path.join(root, "named"));
+    symlinkSync(`${up(depth)}.vol/1/2`, path.join(root, "climbs"));
+    symlinkSync(path.join(root, "named"), path.join(base, "far"));
+    mkdirSync(path.join(base, "inner", "x", "y", "z"), { recursive: true });
+    symlinkSync(path.join(base, "inner", "x", "y", "z"), path.join(root, "deep"));
+    const written = [
+      "/.vol/16777234/2/x",
+      `/.nofollow${root}/src/app.ts`,
+      `/.resolve/1${root}/src`,
+      `/.resolve/0/../1${root}`,
+      "/.nofollow",
+      "/.resolve/1",
+      // However the start of the path is spelled.
+      "//.nofollow/",
+      `//.resolve/1${root}`,
+      `/./.resolve/1${root}`,
+      `/usr/../.resolve/1${root}`,
+      `${up(depth)}.vol/1/2`,
+      `src/${up(depth + 1)}.vol/1/2`,
+      // In a link's text: one that names it, one that climbs to it, one outside.
+      "named",
+      "named/x",
+      "climbs",
+      "climbs/new/x.ts",
+      "../far/x",
+    ];
+    // Only one of the two readings of these comes to such a name: the one with the link
+    // followed before the `..` after it, or the one with the `..` collapsed. The other is a
+    // place like any.
+    const halves: Array<[raw: string, told: string]> = [
+      [`lnk/${up(depth)}.vol/1/2`, path.resolve(root, `${up(depth - 1)}.vol/1/2`)],
+      [`deep/${up(depth + 1)}.vol/1/2`, path.resolve(base, `inner/x/y/z/${up(depth + 1)}.vol/1/2`)],
+      ["named/../x", `${root}/x`],
+      ["lnk/../far", `${root}/far`],
+    ];
+    onPlatform("darwin", () => {
+      for (const [raw, ...told] of [...written.map((raw) => [raw] as const), ...halves]) {
+        const rec = placeRecordingCanonicalizer(root);
+        const asWritten = path.resolve(root, raw);
+        const read = rec.canonicalizePath(raw);
+        expect({ raw, last: read.at(-1), before: read.length - 1 }).toEqual({
+          raw,
+          last: nowhere(raw, asWritten),
+          before: told.length,
+        });
+        const [place, ...more] = rec.places();
+        expect(more).toEqual([]);
+        expect({ raw, at: new Set(place?.at) }).toEqual({
+          raw,
+          at: new Set([...told, `anywhere:${asWritten}`]),
+        });
+        expect(rec.allAsWritten()).toBe(false);
+      }
+      // Below any other directory they are names like any other.
+      for (const raw of [".vol/1/2", "src/.nofollow", `${root}/.resolve/1/x`, "/x/.nofollow/y"]) {
+        expect({ raw, anywhere: at(raw).some((v) => v.anywhere === true) }).toEqual({
+          raw,
+          anywhere: false,
+        });
+      }
+    });
+    // So they are on any other system. Where these names are really there, one that is not
+    // stands for them.
+    const elsewhere =
+      process.platform === "darwin"
+        ? ["/.no-such-name", "//.no-such-name/x", `${up(depth)}.no-such-name/1/2`]
+        : [...written, ...halves.map(([raw]) => raw)];
+    onPlatform("darwin", () => {
+      expect(at("/.no-such-name/x").at(-1)?.anywhere).toBe(true);
+    });
+    onPlatform("linux", () => {
+      for (const raw of elsewhere) {
+        const rec = placeRecordingCanonicalizer(root);
+        expect({ raw, anywhere: rec.canonicalizePath(raw).some((v) => v.anywhere) }).toEqual({
+          raw,
+          anywhere: false,
+        });
+        const marks = rec.places().flatMap((place) => place.at.filter((p) => !p.startsWith("/")));
+        expect({ raw, marks }).toEqual({ raw, marks: [] });
+      }
+    });
+  });
+
+  test("a link that leads to nothing yet is read where the OS opens it, and where its text reads", () => {
+    symlinkSync("lnk/../store/new.json", path.join(root, "to-file"));
+    symlinkSync("lnk/../store", path.join(root, "to-dir"));
+    symlinkSync("to-file", path.join(root, "to-link"));
+    symlinkSync("src/new.ts", path.join(root, "plain"));
+    for (const platform of ["darwin", "linux"] as const) {
+      onPlatform(platform, () => {
+        const places = (raw: string) => {
+          const rec = placeRecordingCanonicalizer(root);
+          rec.canonicalizePath(raw);
+          return rec.places()[0]?.at;
+        };
+        expect(places("to-file")).toEqual([
+          `${root}/to-file`,
+          `${root}/store/new.json`,
+          `${base}/store/new.json`,
+        ]);
+        expect(places("to-dir/new.json")).toEqual([
+          `${root}/store/new.json`,
+          `${base}/store/new.json`,
+        ]);
+        expect(places("to-link")).toContain(`${base}/store/new.json`);
+        expect(places("src/../to-file")).toContain(`${base}/store/new.json`);
+        expect(at("to-file").map((v) => [v.canonical[0], v.outsideWorkspace])).toEqual([
+          ["to-file", undefined],
+          ["store/new.json", undefined],
+          [undefined, true],
+        ]);
+        // An allow has to cover both.
+        expect(decide("to-file", "Write(**)")).toBe("ask");
+        // One whose text has no link before a `..` has one place.
+        expect(places("plain")).toEqual([`${root}/plain`, `${root}/src/new.ts`]);
+        expect(decide("plain", "Write(**)")).toBe("allow");
+      });
+    }
+  });
+
+  test("a link to a file with several names is read under the name it leads to", () => {
+    mkdirSync(path.join(root, "other"));
+    writeFileSync(path.join(root, "src", "one.ts"), "x");
+    linkSync(path.join(root, "src", "one.ts"), path.join(root, "other", "two.ts"));
+    symlinkSync("src/one.ts", path.join(root, "to-one"));
+    // macOS gives the name the file was last found by.
+    statSync(path.join(root, "other", "two.ts"));
+    expect(at("to-one").map((v) => v.canonical[0])).toContain("src/one.ts");
+  });
+
+  test.skipIf(!IGNORES_CASE)(
+    "a link that spells its directory in another letter case adds no place of its own",
+    () => {
+      symlinkSync("SRC", path.join(root, "up"));
+      expect(at("up/missing/x.ts").map((v) => v.canonical[0])).toEqual(["src/missing/x.ts"]);
+    },
+  );
+
+  test("a path past the limit is not walked a second time, and one outside is walked once", () => {
+    // In a process of its own, so node:fs is wrapped before anything imports it: the walk
+    // probes each name with lstat, so a path refused before the walk costs what its
+    // collapsed text does.
+    const script = path.join(base, "count.ts");
+    writeFileSync(
+      script,
+      `const fs = require("node:fs");
+let lstats = 0;
+const lstat = fs.lstatSync;
+fs.lstatSync = (...a) => { lstats++; return lstat(...a); };
+const { canonicalWorkspacePath, MAX_PATH_CHARS, workspacePathCanonicalizer } = await import(${JSON.stringify(path.join(import.meta.dir, "path-canonical.ts"))});
+const root = ${JSON.stringify(root)};
+const count = (raw) => {
+  lstats = 0;
+  const values = canonicalWorkspacePath(raw, root, { pwd: undefined, topLevelLinks: [] }).length;
+  return { values, lstats };
+};
+const lookUp = (raw) => {
+  lstats = 0;
+  return { there: workspacePathCanonicalizer(root).isThere(raw), lstats };
+};
+const climbs = Math.ceil(MAX_PATH_CHARS / 7);
+console.log(JSON.stringify({
+  plain: count("x"),
+  past: count("src/../".repeat(climbs) + "x"),
+  within: count("src/../".repeat(climbs - 20) + "x"),
+  outside: count("../nope/" + "m/".repeat(300) + "x"),
+  climbing: count("m/".repeat(300) + "../x/".repeat(200) + "y"),
+  secondName: count("/System/Volumes/Data/nope/" + "m/".repeat(300) + "x"),
+  lookedUp: lookUp("src/../".repeat(climbs) + "(x)"),
+}));
+`,
+    );
+    const run = Bun.spawnSync([process.execPath, script], { stderr: "pipe" });
+    expect(run.stderr.toString()).toBe("");
+    const { lookedUp, ...counts } = JSON.parse(run.stdout.toString()) as Record<
+      "plain" | "past" | "within" | "outside" | "climbing" | "secondName",
+      { values: number; lstats: number }
+    > & { lookedUp: { there: boolean; lstats: number } };
+    expect(counts.plain.values).toBe(1);
+    expect(counts.past).toEqual({ values: 2, lstats: counts.plain.lstats });
+    // Nor is a name at its end looked up: it may be there.
+    expect(lookedUp).toEqual({ there: true, lstats: 0 });
+    // Under the limit the path is walked, one probe per name written, and agrees.
+    expect(counts.within.values).toBe(1);
+    expect(counts.within.lstats).toBeGreaterThan(counts.plain.lstats + 100);
+    // A path outside is walked once: its missing names are not probed one by one.
+    expect(counts.outside.values).toBe(1);
+    expect(counts.outside.lstats).toBeLessThan(100);
+    // Nor are they probed again for each `..` after them.
+    expect(counts.climbing.values).toBe(1);
+    expect(counts.climbing.lstats).toBeLessThan(3_000);
+    // Nor below macOS's second name for a directory.
+    expect(counts.secondName.values).toBe(1);
+    expect(counts.secondName.lstats).toBeLessThan(100);
+  }, 30_000);
+});
+
 // critic8 (0.7.1): a command word that names a file — a program run by its
 // path, a script handed to an interpreter — lands where the kernel takes it:
 // each link followed BEFORE the `..` after it. And a headless grant is bound
 // to where it lands, like a path.
+describe("the names of a pattern, as the canonicaliser looks them up", () => {
+  let base: string;
+  let root: string;
+  beforeEach(() => {
+    // base/{ws,far/in}, with ws/lnk → base/far/in.
+    base = realpathSync(mkdtempSync(path.join(tmpdir(), "perm-names-")));
+    root = path.join(base, "ws");
+    mkdirSync(path.join(root, "app", "(dir)", "[id]"), { recursive: true });
+    mkdirSync(path.join(base, "far", "in"), { recursive: true });
+    symlinkSync(path.join(base, "far", "in"), path.join(root, "lnk"));
+  });
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+  const there = (paths: string[], at = root) =>
+    paths.filter((raw) => workspacePathCanonicalizer(at).isThere?.(raw));
+
+  test("an entry of any kind is there, from the workspace or by its absolute path", () => {
+    writeFileSync(path.join(root, "app", "[file]"), "x");
+    symlinkSync("nowhere", path.join(root, "app", "(broken)"));
+    const names = ["app/(dir)", "app/.//(dir)", "app/(dir)/[id]", "app/[file]", "app/(broken)"];
+    expect(there(names)).toEqual(names);
+    expect(there(names.map((name) => `${root}/${name}`))).toHaveLength(names.length);
+    expect(there(["app/(none)", "none/(dir)", "(dir)", "app/[file]/(x)", "/(dir)"])).toEqual([]);
+    expect(placeRecordingCanonicalizer(root).canonicalizePath.isThere?.("app/(dir)")).toBe(true);
+  });
+
+  test("a `..` is read where the OS climbs from, and collapsed from each spelling of the root", () => {
+    mkdirSync(path.join(base, "far", "(opened)"));
+    symlinkSync("nowhere", path.join(base, "far", "(broken)"));
+    mkdirSync(path.join(root, "(collapsed)"));
+    // Also out of a directory that is not there, which a tool's own walk leaves by its name.
+    const names = [
+      "lnk/../(opened)",
+      "lnk/../(collapsed)",
+      "lnk/../none/../(opened)",
+      "lnk/../none/../(collapsed)",
+      "lnk/../(broken)",
+    ];
+    expect(there([...names, "lnk/../(dir)", "lnk/../none/../(dir)"])).toEqual(names);
+    expect(there(names.map((name) => `${root}/${name}`))).toHaveLength(names.length);
+    // A root opened through a link has a directory above it where the link lies, and a real one.
+    mkdirSync(path.join(base, "links", "(link)"), { recursive: true });
+    mkdirSync(path.join(base, "far", "(real)"));
+    symlinkSync(path.join(base, "far", "in"), path.join(base, "links", "opened"));
+    mkdirSync(path.join(base, "far", "in", "sub"));
+    symlinkSync(path.join(base, "ws", "app"), path.join(base, "far", "in", "app"));
+    const above = ["../(link)", "../(real)", "app/../../(real)"];
+    expect(there([...above, "../(dir)"], path.join(base, "links", "opened"))).toEqual(above);
+  });
+
+  test("nothing is there that nothing opens; what a text too long to look up ends in may be", () => {
+    mkdirSync(path.join(root, "shut", "(a)"), { recursive: true });
+    symlinkSync("loop", path.join(root, "loop"));
+    const name = `(${"x".repeat(253)})`;
+    mkdirSync(path.join(root, name));
+    chmodSync(path.join(root, "shut"), 0);
+    try {
+      // Root may search a closed directory.
+      const shut = existsSync(path.join(root, "shut", "(a)")) ? [] : ["shut/(a)"];
+      expect(there([...shut, "loop/(a)", name, `${name}x`])).toEqual([name]);
+    } finally {
+      chmodSync(path.join(root, "shut"), 0o755);
+    }
+    // Longer than the OS takes, and around the longest text that is looked up.
+    const long = [-6, -5, -4, -3, -2, -1, 0, 1, 2].map((more) => MAX_PATH_CHARS + more);
+    for (const chars of [Math.ceil(MAX_PATH_CHARS * 0.6), ...long, 4 * MAX_PATH_CHARS]) {
+      const front = `${"x".repeat((chars % 5) + 1)}/../${"a/../".repeat(Math.floor(chars / 5) - 1)}`;
+      expect(front.length).toBe(chars);
+      const texts = [`${front}(a)`, `${front}${name}`, `${front}(${"é".repeat(200)})`];
+      const may = texts.filter((text) => text.length > MAX_PATH_CHARS || text.endsWith(name));
+      expect({ chars, there: there(texts) }).toEqual({ chars, there: may });
+      // No volume holds such a name, whatever stands in front of it.
+      expect(there([`${front}${name}x`, `${front}${"é".repeat(MAX_PATH_CHARS / 2)}`])).toEqual([]);
+    }
+  });
+
+  test("a name whose own path is as long as the system's limit, or longer, may be there", () => {
+    for (const more of [-2, -1, 0, 1, 2]) {
+      const near = `né${more}`;
+      linkToDirectoryOfLength(root, near, PATH_MAX + more - "/(inside)".length);
+      mkdirSync(path.join(root, near, "s"));
+      mkdirSync(path.join(root, near, "(inside)"));
+      const names = [`${near}/(inside)`, `${near}/s/../(inside)`, `none/../${near}/(inside)`];
+      for (const platform of ["darwin", "linux"] as const) {
+        onPlatform(platform, () => {
+          expect(there(names)).toEqual(names);
+          // One that is not there is told by a path the system takes.
+          const absent = there([`${near}/(absent)`]).length === 0;
+          expect({ platform, more, absent }).toEqual({ platform, more, absent: more < 0 });
+        });
+      }
+    }
+  });
+
+  test("a name is there by each spelling its volume finds it by, a longer one too", () => {
+    // macOS counts a name in characters, and finds it whichever way its accents are written.
+    for (const letters of process.platform === "darwin" ? [3, 200] : [3]) {
+      const name = `(${"é".repeat(letters)})`;
+      const apart = name.normalize("NFD");
+      mkdirSync(path.join(root, name));
+      const found = existsSync(path.join(root, apart));
+      if (process.platform === "darwin") expect(found).toBe(true);
+      expect(there([name, apart])).toEqual(found ? [name, apart] : [name]);
+    }
+    // No entry has one of these by any spelling.
+    expect(there([`(${"é".repeat(300)})`, `(${"é".normalize("NFD").repeat(199)})`])).toEqual([]);
+  });
+
+  test("the names in a directory are those it lists, each place it may be told together", () => {
+    const { namesIn } = workspacePathCanonicalizer(root);
+    const names = (raw: string) => namesIn?.(raw)?.sort();
+    writeFileSync(path.join(root, "app", "it's"), "x");
+    writeFileSync(path.join(root, "app", ".hidden"), "x");
+    symlinkSync("app", path.join(root, "to-app"));
+    symlinkSync("nowhere", path.join(root, "broken"));
+    symlinkSync("loop", path.join(root, "loop"));
+    const app = ["(dir)", ".hidden", "it's"];
+    for (const raw of ["app/", "app", "./app/", "app/(dir)/../", "to-app/", `${root}/app/`]) {
+      expect({ raw, names: names(raw) }).toEqual({ raw, names: app });
+    }
+    expect(names(".")).toEqual(["app", "broken", "lnk", "loop", "to-app"]);
+    expect(names("/")).toEqual(readdirSync("/").sort());
+    expect(placeRecordingCanonicalizer(root).canonicalizePath.namesIn?.("app/")).toHaveLength(3);
+    // A `..` after a link has two places, and the names of both are given.
+    writeFileSync(path.join(base, "far", "beside"), "x");
+    expect(names("lnk/../")).toEqual(["app", "beside", "broken", "in", "lnk", "loop", "to-app"]);
+    // Where there is no directory there is no name.
+    for (const raw of ["none/", "app/none/", "app/it's/", "app/it's/x/", "broken/", "loop/"]) {
+      expect({ raw, names: names(raw) }).toEqual({ raw, names: [] });
+    }
+  });
+
+  test("the names in a directory that cannot be listed, or that nobody can place, are unknown", () => {
+    const names = (raw: string) => workspacePathCanonicalizer(root).namesIn?.(raw);
+    mkdirSync(path.join(root, "shut", "(a)"), { recursive: true });
+    chmodSync(path.join(root, "shut"), 0o300);
+    try {
+      let lists = true;
+      try {
+        readdirSync(path.join(root, "shut"));
+      } catch {
+        lists = false;
+      }
+      // Root may list a closed directory.
+      expect(names("shut/")).toEqual(lists ? ["(a)"] : undefined);
+      expect(names("shut/(a)/")).toEqual([]);
+    } finally {
+      chmodSync(path.join(root, "shut"), 0o755);
+    }
+    expect(names(`${"src/../".repeat(MAX_PATH_CHARS / 7 + 1)}app/`)).toBeUndefined();
+    for (const more of [-2, -1, 0, 1, 2]) {
+      const near = `né${more}`;
+      linkToDirectoryOfLength(root, near, PATH_MAX + more);
+      mkdirSync(path.join(root, near, "(in)"));
+      for (const platform of ["darwin", "linux"] as const) {
+        onPlatform(platform, () => {
+          const read = { platform, more, names: names(`${near}/`) };
+          expect(read).toEqual({ platform, more, names: more < 0 ? ["(in)"] : undefined });
+        });
+      }
+    }
+  });
+
+  test("a path that nothing opens has no names, and none of the working directory's either", () => {
+    symlinkSync("loop", path.join(root, "loop"));
+    mkdirSync(path.join(root, "unresolved:", "in"), { recursive: true });
+    const { isThere, namesIn } = workspacePathCanonicalizer(root);
+    const cwd = process.cwd();
+    try {
+      process.chdir(root);
+      expect([isThere?.("loop/x"), namesIn?.("loop/x/")]).toEqual([false, []]);
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
+  test("the workspace has each spelling of its root", () => {
+    const opened = path.join(base, "opened");
+    symlinkSync(root, opened);
+    const roots = workspacePathCanonicalizer(opened).roots?.() ?? [];
+    expect(roots).toContain(root);
+    expect(roots).toContain(opened);
+    // Every spelling a path in the workspace is read by.
+    const [value] = canonicalWorkspacePath("app", opened);
+    const spelled = new Set([...(value?.canonical ?? []), ...(value?.spellings ?? [])]);
+    expect(roots.map((at) => `${at}/app`).sort()).toEqual(
+      [...spelled].filter((p) => path.isAbsolute(p)).sort(),
+    );
+  });
+
+  test("an approval of a pattern is bound to its one place, and through a link to each it is read from", () => {
+    const out = path.join(base, "far");
+    symlinkSync(out, path.join(root, "app", "(out)"));
+    const placesOf = (pattern: string) => {
+      const rec = placeRecordingCanonicalizer(root);
+      operativeValuesOf(
+        [{ field: "pattern", kind: "path", glob: true }],
+        { pattern },
+        { canonicalizePath: rec.canonicalizePath },
+      );
+      return rec.places();
+    };
+    for (const pattern of ["app/(dir)/[id]/*", "app/(none)/*", "app/{(dir),b}/*.ts"]) {
+      for (const path of [pattern, `./${pattern}`, `${root}/${pattern}`]) {
+        expect(placesOf(path)).toEqual([{ path, at: [`${root}/${pattern}`] }]);
+      }
+    }
+    expect(placesOf("app/(out)/*")).toEqual([
+      { path: "app/", at: [`${root}/app`] },
+      { path: "app/(out)/", at: [`${root}/app/(out)`, out] },
+      { path: "app/(out)/*", at: [`${out}/*`] },
+      { path: "app/*", at: [`${root}/app/*`] },
+    ]);
+  });
+});
+
 describe("placeRecordingCanonicalizer — command words read where the kernel finds them", () => {
   beforeEach(() => {
     for (const d of ["secrets/deep", "safe", "bin", "loop"]) {
@@ -734,6 +1598,114 @@ describe("placeRecordingCanonicalizer — command words read where the kernel fi
     expect(view.places()).toEqual([{ path: "./loop/a/x", at: [`unresolved:${ws}/loop/a/x`] }]);
     // Longer than any path can be: the kernel refuses to run it.
     expect(view.readProgramPath(`./${"a/".repeat(MAX_PATH_CHARS)}x`, undefined)).toBeUndefined();
+  });
+
+  test("a word the kernel may run, and nobody can place, says so, and so does its place", () => {
+    symlinkSync(`/.nofollow${ws}/safe`, path.join(ws, "named"));
+    symlinkSync(`/.nofollow${ws}/safe/run.sh`, path.join(ws, "named.sh"));
+    const deep = path.relative(ws, linkTooDeep(ws));
+    writeFileSync(path.join(ws, deep, "run.sh"), "#!/bin/sh\n");
+    const argument = { argument: true } as const;
+    const read = (word: string, runsIn?: string, opts?: { prefix?: string; argument?: true }) => {
+      const view = placeRecordingCanonicalizer(ws);
+      const reading = view.readProgramPath(word, runsIn, opts);
+      const asWritten = path.resolve(ws, runsIn ?? ".", opts?.prefix ?? "", word);
+      return {
+        told: reading !== undefined && reading.anywhere !== true,
+        anywhere: reading?.anywhere === true && reading.at === asWritten,
+        places: view.places().map((place) => place.at.map((p) => p.replace(asWritten, ""))),
+      };
+    };
+    const may = { told: false, anywhere: true, places: [["anywhere:"]] };
+    onPlatform("darwin", () => {
+      for (const [word, runsIn, opts] of [
+        [`/.nofollow${ws}/safe/run.sh`],
+        // Through a link: a directory on the way, the word itself, the directory it runs in,
+        // and the one a wrapper moves it to.
+        ["./named/run.sh"],
+        ["./named.sh"],
+        ["./run.sh", "named"],
+        ["./run.sh", `/.nofollow${ws}/safe`],
+        ["./run.sh", ".", { prefix: "named" }],
+        // A program is one whether or not the name is there; a word handed on, where it is.
+        ["/.no-such-name/run.sh"],
+        ["named/run.sh", undefined, argument],
+      ] as Array<Parameters<typeof read>>) {
+        expect({ word, runsIn, read: read(word, runsIn, opts) }).toEqual({
+          word,
+          runsIn,
+          read: may,
+        });
+      }
+      // A pattern that only looks like such a path is read as its text.
+      expect(read("/.no-such-name/x", undefined, argument)).toEqual({
+        told: true,
+        anywhere: false,
+        places: [],
+      });
+    });
+    for (const platform of ["darwin", "linux"] as const) {
+      onPlatform(platform, () => {
+        for (const [word, runsIn] of [[`${deep}/run.sh`], ["./run.sh", deep]] as const) {
+          expect({ word, read: read(word, runsIn) }).toEqual({ word, read: may });
+        }
+      });
+    }
+  });
+
+  test("a word whose own path is as long as the system's limit, or longer, may lead anywhere", () => {
+    for (const more of [-2, -1, 0, 1, 2]) {
+      const near = `né${more}`;
+      linkToDirectoryOfLength(ws, near, PATH_MAX + more - "/tool".length);
+      symlinkSync(path.join(ws, "secrets", "run.sh"), path.join(ws, near, "tool"));
+      writeFileSync(path.join(ws, near, "file"), "#!/bin/sh\n");
+      // By its short name the kernel runs it, whatever its own path is.
+      expect(existsSync(path.join(ws, near, "tool"))).toBe(true);
+      for (const platform of ["darwin", "linux"] as const) {
+        onPlatform(platform, () => {
+          for (const [word, runsIn, argument] of [
+            [`./${near}/tool`, undefined],
+            ["./tool", near],
+            [`${near}/tool`, undefined, true],
+            [`./${near}/file`, undefined],
+          ] as const) {
+            const view = placeRecordingCanonicalizer(ws);
+            const reading = view.readProgramPath(word, runsIn, argument ? { argument } : {});
+            const told = {
+              anywhere: reading?.anywhere === true,
+              leads: reading?.target?.inWorkspace,
+              bound: view.places().flatMap((place) => place.at.map((at) => at.split(ws)[0])),
+            };
+            const leads = word.endsWith("tool") ? "secrets/run.sh" : undefined;
+            expect({ platform, more, word, told }).toEqual({
+              platform,
+              more,
+              word,
+              told:
+                more < 0
+                  ? { anywhere: false, leads, bound: leads === undefined ? [""] : ["", ""] }
+                  : { anywhere: true, leads: undefined, bound: ["anywhere:"] },
+            });
+          }
+        });
+      }
+    }
+  });
+
+  test("a link on a command word's way that moves to such a place is no longer where it was approved", () => {
+    const word = (to: string) => {
+      symlinkSync(to, path.join(ws, "moved"));
+      const view = placeRecordingCanonicalizer(ws);
+      view.readProgramPath("./moved/run.sh", undefined);
+      unlinkSync(path.join(ws, "moved"));
+      return view.places();
+    };
+    onPlatform("darwin", () => {
+      expect(word("safe")).toEqual([{ path: "./moved/run.sh", at: [`${ws}/safe/run.sh`] }]);
+      expect(word(`/.nofollow${ws}/secrets`)).toEqual([
+        { path: "./moved/run.sh", at: [`anywhere:${ws}/moved/run.sh`] },
+      ]);
+    });
   });
 
   test("each word is a place an approval is bound to, after the paths, keyed by where it runs", () => {

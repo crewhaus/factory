@@ -5,6 +5,18 @@ import { plainNames } from "./plain-names";
 import { type ShellChain, readShellChain, shellRestrictReading } from "./shell";
 import { withoutTrailingDots } from "./trim";
 
+export {
+  type GlobLook,
+  type GlobStart,
+  type GlobStarts,
+  MOST_GLOB_STARTS,
+  globClimbs,
+  globFixedStart,
+  globNamesOthers,
+  globOtherReadings,
+  globStarts,
+  globTellsFirstName,
+} from "./glob-start";
 export { hostSpellings, ipv4Address } from "./host";
 export { isE164Number, normalizePhoneNumber } from "./phone";
 
@@ -749,13 +761,76 @@ const SPELLS_HIDDEN = /(?:^|[^\p{L}\p{N}_~*?-])\.|\[[^\]]*\.[^\]]*\]/u;
  * spell one ({@link SPELLS_HIDDEN}).
  */
 function listingGlob(pattern: string): string {
-  if (!LISTING_ONLY.test(pattern)) return pattern;
-  const literal: string[] = [];
-  for (const segment of pattern.split("/")) {
-    if (/[*?[\]{}!\\]/.test(segment)) break;
-    literal.push(segment);
-  }
+  return LISTING_ONLY.test(pattern) ? underLiteralPart(pattern, /[*?[\]{}!\\]/) : pattern;
+}
+
+/** Everything under the directories a pattern writes before its first name with one of `stops`, which it has. */
+function underLiteralPart(pattern: string, stops: RegExp): string {
+  const names = pattern.split("/");
+  const literal = names.slice(
+    0,
+    names.findIndex((name) => stops.test(name)),
+  );
   return literal.length === 0 ? "**" : `${literal.join("/")}/**`;
+}
+
+/** A parenthesis or `|` that some libraries read as a group of names, and not as part of one name. */
+const GROUPED = /[@+?*!]\(|\)[?*+]|\||\(\?/;
+
+/**
+ * Does a parenthesis open in `pattern` that nothing closes? One that is escaped or stands in a
+ * class does neither. A `]` right at the start of a class is one of its characters. A class that
+ * never ends is none, so a parenthesis that opens in it counts.
+ */
+function leavesOneOpen(pattern: string): boolean {
+  let open = 0;
+  let inClass = 0;
+  let start = -1;
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === "\\") i++;
+    else if (start >= 0) {
+      if (c === "(") inClass++;
+      else if (c === "]" && !/^\[[!^]?$/.test(pattern.slice(start, Math.min(i, start + 3)))) {
+        start = -1;
+        inClass = 0;
+      }
+    } else if (c === "[") start = i;
+    else if (c === "(") open++;
+    else if (c === ")" && open > 0) open--;
+  }
+  return open + inClass > 0;
+}
+
+/**
+ * May some library read a group in `pattern` ({@link GROUPED})? A parenthesis that never closes is
+ * one beside a class or a `**`: a library then lists paths with any part of the pattern left out.
+ */
+function holdsGroup(pattern: string): boolean {
+  if (GROUPED.test(pattern)) return true;
+  if (!/\[|\*\*/.test(pattern)) return false;
+  return leavesOneOpen(pattern);
+}
+
+/**
+ * The glob an allow reads a pattern as. The Glob tool lists a name with parentheses as it is
+ * written (`app/(shop)/[id]/page.tsx`); a library another tool hands its pattern to may read
+ * them as a group. A group of several names, or one with a mark (`@(a|b)`, `(a|b)`, `(a)?`),
+ * is read like a brace list, which holds the names as they are written too, and so is one that
+ * never closes ({@link holdsGroup}).
+ */
+function allowedGlob(pattern: string): string {
+  return holdsGroup(pattern) ? underLiteralPart(pattern, /[*?[\]{}()|!\\]/) : listingGlob(pattern);
+}
+
+/**
+ * The globs a deny or ask reads a pattern as: as an allow does ({@link allowedGlob}), and one
+ * plain name in parentheses also without them, where a name that is nothing else is none.
+ */
+function restrictedGlobs(pattern: string): string[] {
+  if (holdsGroup(pattern)) return [allowedGlob(pattern)];
+  const names = pattern.split("/").filter((name) => name === "" || /[^()]/.test(name));
+  return [...new Set([pattern, names.join("/").replace(/[()]/g, "")])].map(listingGlob);
 }
 
 /** Whether `work` has reached its limit, when it has one: no answer after that proves anything. */
@@ -1192,7 +1267,9 @@ export type OperativeValueKind = "path" | "url" | "command" | "recipient" | "tex
  *   or ask also fires when its glob names anything after one of them —
  *   `alwaysDeny RemovePath(src/prod/**)` on `RemovePath src` — skipping
  *   names that start with `.` below the directory when `beneathSkipsHidden`
- *   is set (Grep's walk never opens them). An allow never reads it.
+ *   is set (Grep's walk never opens them). An allow never reads it. The
+ *   permission engine's floors read it too, against the roots that lie beneath
+ *   each prefix; a value outside the workspace carries it, absolute, for them.
  * - `notDirectory` — the path names an existing entry that is not a
  *   directory (nor a link to one), so nothing lies beneath it: the runtime's
  *   canonicaliser sets it, and a `beneath` field then stands for itself.
@@ -1206,7 +1283,17 @@ export type OperativeValueKind = "path" | "url" | "command" | "recipient" | "tex
  *   path it can list is one the allow names (`Glob(src/**)` grants
  *   `src/**` + `/*.ts`; `Glob(src/*)` does not grant `src/**`). A bracket, a
  *   brace, a negation or an escape is read as everything under the
- *   pattern's literal directory part.
+ *   pattern's literal directory part, and so is a group of names
+ *   (`@(a|b)`). The runtime-state floor reads the pattern as a walk
+ *   of each directory a tool may list it from ({@link globStarts}). Other
+ *   patterns a library may read it as are among its `spellings` ({@link
+ *   globOtherReadings}).
+ * - `anywhere` — with `outsideWorkspace`: a path that may lie anywhere, the
+ *   workspace included: a pattern that leads out of its fixed start ({@link
+ *   globClimbs}), or a path the runtime cannot place, for whatever reason (a
+ *   loop of links, a name such as macOS's `/.vol`, a text longer than a path
+ *   can be). The permission engine's floors read it as a walk of every root
+ *   they hold; a rule reads the outside flag alone.
  * - `shell` — a `command` a shell will parse (`sh -c`): the Bash tool's
  *   `command`. It runs one program per simple command, and these are joined
  *   by `&&`, `||`, `;`, `|`, `&`, newlines and parentheses. An allow must
@@ -1275,6 +1362,7 @@ export type OperativeValue = {
   readonly beneathSkipsHidden?: boolean;
   readonly notDirectory?: boolean;
   readonly globPattern?: boolean;
+  readonly anywhere?: boolean;
   readonly shell?: boolean;
   readonly restrictOnly?: boolean;
   readonly relocates?: boolean;
@@ -2120,14 +2208,14 @@ function globPatternMatches(
   // directory that may write one is read with hidden names. A leading `./`
   // is the root itself, not a hidden segment.
   const visible = (c: string): boolean =>
-    !isAbsoluteSpelling(c) && !(LISTING_ONLY.test(c) && SPELLS_HIDDEN.test(c));
+    !isAbsoluteSpelling(c) && !((LISTING_ONLY.test(c) || holdsGroup(c)) && SPELLS_HIDDEN.test(c));
   const startsSegment = (c: string): boolean => !c.startsWith("./");
   const argGlob = compiled.argGlob ?? "";
   if (polarity === "allow") {
     const outer = buildAutomaton(tokenizeGlob(argGlob));
     return candidates.some((c) =>
       automatonIncludedIn(
-        buildAutomaton(tokenizeGlob(listingGlob(c))),
+        buildAutomaton(tokenizeGlob(allowedGlob(c))),
         outer,
         visible(c),
         startsSegment(c),
@@ -2137,11 +2225,13 @@ function globPatternMatches(
   const ignoreCase = value.caseInsensitive === true;
   const rule = buildAutomaton(tokenizeGlob(foldPath(argGlob, ignoreCase)));
   return candidates.some((c) =>
-    automataIntersect(
-      buildAutomaton(tokenizeGlob(foldPath(listingGlob(c), ignoreCase))),
-      rule,
-      visible(c),
-      startsSegment(c),
+    restrictedGlobs(c).some((read) =>
+      automataIntersect(
+        buildAutomaton(tokenizeGlob(foldPath(read, ignoreCase))),
+        rule,
+        visible(c),
+        startsSegment(c),
+      ),
     ),
   );
 }

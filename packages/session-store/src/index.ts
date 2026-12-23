@@ -811,7 +811,9 @@ export type ApprovalDecision = "grant" | "deny";
 /**
  * One path a parked call names, as the permission gate read it, and the
  * absolute place(s) it landed: the entry itself and, when that is a symlink,
- * its target. A place the gate could not work out reads `unresolved:<path>`.
+ * its target. Where nothing opens the path, the place reads `unresolved:<path>`;
+ * where the gate cannot tell which place it is, `anywhere:<path>`, and no
+ * decision covers the call.
  */
 export type ApprovalPlace = {
   readonly path: string;

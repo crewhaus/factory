@@ -51,6 +51,7 @@ import {
   setupFilePath,
   shipCommandFamilyOf,
 } from "./index";
+import { touchesHarnessSetup } from "./setup-paths";
 
 describe("every tool has a class", () => {
   test("from its flags: read-only researches, internal drafts, external publishes", () => {
@@ -575,6 +576,29 @@ describe("the harness's own setup asks the owner", () => {
     }
     expect(patterns.filter((p) => p.startsWith("alwaysAsk RemovePath(**/"))).toEqual([]);
     expect(patterns).toContain("alwaysAsk Write(**/crewhaus.yaml)");
+  });
+
+  test("a left-out field that stands for every path in a directory is read against every setup path", () => {
+    const touches = (value: NonNullable<ToolCallContext["operativeValues"]>[number]) =>
+      touchesHarnessSetup({
+        toolName: "TreeSeed",
+        input: {},
+        readOnly: false,
+        operativeValues: [value],
+      });
+    // Every path in `src/`, for a tool that walks it: a setup file may be one of them.
+    expect(
+      touches({
+        kind: "path",
+        canonical: ["src/*", "./src/*"],
+        standsForAny: ["src/", "./src/"],
+        beneath: ["src/", "./src/"],
+      }),
+    ).toBe(true);
+    // A directory the call names is read against the setup at the root alone.
+    expect(
+      touches({ kind: "path", canonical: ["src", "./src"], beneath: ["src/", "./src/"] }),
+    ).toBe(false);
   });
 
   test("a tool that writes only its own store, or only reads its path fields, gets no setup ask", () => {

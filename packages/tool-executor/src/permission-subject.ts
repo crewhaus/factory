@@ -20,7 +20,8 @@
  *    - a `path` goes through `canonicalizePath`. The Node runtime passes one
  *      that resolves the path against the workspace root, collapses `..` and
  *      follows symlinked directories, so the rule sees the place the tool
- *      will actually touch (runtime-core's `workspacePathCanonicalizer`).
+ *      will actually touch (runtime-core's `workspacePathCanonicalizer`); a
+ *      path with a `..` after a link is also read where the OS lands it.
  *      Without one — the edge worker has no filesystem to ask — `..` is
  *      collapsed lexically and a relative path that climbs above its start
  *      is flagged as outside, which no allow rule matches and every deny
@@ -188,19 +189,29 @@
  *      directory: a git command given no path acts on the whole repository.
  *      Each relative prefix is also read with a leading `./`, as a direct
  *      path is, so `alwaysDeny Tree(./secrets/**)` fires on `Tree .`.
- *      A walked path declared `within` a directory that leaves it (`..`, or
- *      absolute) is flagged outside, and also carries as `beneath` each
- *      absolute place it lands: joined to the directory, as written, and from
- *      where a link in the directory leads (see {@link leavingWalk}). So does
- *      a left-out walked field whose default `*` is every path under a
- *      directory outside the workspace. The runtime-state floor reads those
- *      places as it reads any walk outside the workspace.
+ *      A path declared `within` a directory that leaves it (`..`, or
+ *      absolute) is flagged outside, and also carries each absolute place it
+ *      lands, every link followed: as a spelling, and as `beneath` when the
+ *      tool walks it (see {@link leavingWalk}). A left-out walked field whose
+ *      default `*` is every path under a directory carries that directory as
+ *      `beneath`, inside the workspace or out. The runtime-state floor reads
+ *      those places as it reads any path and any walk.
  *    - a `path` declaring `opens` (the fixed files a tool opens inside the
  *      directory it names: ApprovalStatus's ledger) also carries each of
  *      them, joined to the directory and canonicalised, as a value only a
  *      deny or ask reads.
  *    - a `path` declared `glob` (the Glob tool's pattern) is marked
- *      `globPattern`: the matcher reads it as every path it can list.
+ *      `globPattern`: the matcher reads it as every path it can list. Where an
+ *      entry has the very name it writes (`app/(shop)/*`), it is placed from
+ *      that entry too (see {@link placedPattern}). One that leads out of the
+ *      workspace is flagged outside, and carries as `beneath` where each
+ *      directory it may be listed from lands (see {@link patternWalk}). One that leads
+ *      out of its fixed start (a `..` at or after its first wildcard, or an
+ *      absolute alternative in a leading brace) adds a value flagged outside,
+ *      since where it leads cannot be told (see {@link climbingPattern}); so
+ *      does one of several patterns, when another starts outside and its own
+ *      first name is not told. One that a library may read as another pattern
+ *      is read as that one too (see {@link globValues}).
  *    - a `relocates` field left out stands in with its default, which a
  *      deny or ask reads; when the call carries another operative value an
  *      allow skips it (`restrictOnly`), because the grant is about the
@@ -233,11 +244,19 @@ import type {
   ServiceDefaults,
 } from "@crewhaus/tool-catalog";
 import {
+  type GlobStart,
+  type GlobStarts,
   type OperativeValue,
   type OperativeValueKind,
   type ProgramWords,
   type ShellDir,
   climbsAfterName,
+  globClimbs,
+  globFixedStart,
+  globNamesOthers,
+  globOtherReadings,
+  globStarts,
+  globTellsFirstName,
   holdsUnexpanded,
   linesRunBy,
   normalizePathLexically,
@@ -255,7 +274,23 @@ const kindsAgree: SameUnion<OperativeArgKind, OperativeValueKind> = true;
 void kindsAgree;
 
 /** Turns one path-kind operative value into the value(s) a rule is matched against. */
-export type PathCanonicalizer = (raw: string) => ReadonlyArray<OperativeValue>;
+export type PathCanonicalizer = {
+  (raw: string): ReadonlyArray<OperativeValue>;
+  /** May an entry have the very name `raw` ends in ({@link globStarts})? Absent, none is known to. */
+  readonly isThere?: ((raw: string) => boolean) | undefined;
+  /**
+   * The names in the directory `raw` leads to: none where there is no such directory, and
+   * `undefined` where they cannot be told. Absent, an entry is looked for by name alone.
+   */
+  readonly namesIn?: ((raw: string) => ReadonlyArray<string> | undefined) | undefined;
+  /** The workspace root's absolute spellings: their names are no part of a pattern below it. */
+  readonly roots?: (() => ReadonlyArray<string>) | undefined;
+  /**
+   * Told of each pattern that may lead anywhere because the directories it is listed from cannot
+   * all be told, so that a record of where a call's paths lead says so of this one too.
+   */
+  readonly leadsAnywhere?: ((pattern: string) => void) | undefined;
+};
 
 /**
  * Where a word of a command that names a file lands — a program run by its
@@ -303,6 +338,8 @@ export type ProgramPathReading = {
   readonly writtenInWorkspace: boolean;
   /** Where the last name leads when it is a symlink: the file the kernel runs. */
   readonly target?: { readonly at: string; readonly inWorkspace?: string };
+  /** The kernel may run the word, and where it lies cannot be told: `at` is only its text. */
+  readonly anywhere?: true;
 };
 
 export type PermissionSubject =
@@ -435,7 +472,7 @@ function valuesOf(
   services: ServiceDefaultsReading | undefined,
 ): ReadonlyArray<OperativeValue> | undefined {
   if (operativeArgs === undefined || operativeArgs.length === 0) return undefined;
-  const canonicalizePath = opts.canonicalizePath ?? lexicalPathValues;
+  const canonicalizePath = askedByOneCall(opts.canonicalizePath ?? lexicalPathValues);
   const values: OperativeValue[] = [];
   // The defaults of relocating fields the call left out. Whether an allow
   // reads them depends on what else the call carries, so they are placed
@@ -443,6 +480,8 @@ function valuesOf(
   const relocated: OperativeValue[] = [];
   for (const arg of operativeArgs) {
     const from = values.length;
+    // The patterns of a `glob` field, which the tool may list in one go.
+    const patterns: string[] = [];
     for (const {
       value: raw,
       words,
@@ -490,34 +529,26 @@ function valuesOf(
                 ? "all"
                 : beneath;
           if (every === true) {
-            // Every path under a directory outside the workspace, for a tool that
-            // walks: read beneath where the directory lands, as a walk of it is.
+            // Every path under a directory, for a tool that walks: read beneath
+            // where the directory lands, as a walk of it is.
             const all = everyPathValues(dir ?? ".", canonicalizePath);
-            values.push(
-              ...(walk !== undefined
-                ? all.map((v) => (v.outsideWorkspace === true ? withBeneath(v, walk) : v))
-                : all),
-            );
+            values.push(...(walk !== undefined ? all.map((v) => withBeneath(v, walk)) : all));
             break;
           }
           if (leavesDir !== undefined) {
             const leaving = leavingValue(raw, leavesDir.written);
-            values.push(
-              walk !== undefined
-                ? leavingWalk(leaving, raw, leavesDir, walk, canonicalizePath)
-                : leaving,
-            );
+            values.push(leavingWalk(leaving, raw, leavesDir, walk, canonicalizePath));
+            values.push(...openedValues(raw, arg, canonicalizePath));
+            break;
+          }
+          if (arg.glob === true) {
+            // A pattern the tool lists the paths of: the matcher reads it as every path it can
+            // list, and the floor as a walk of each directory it may be listed from.
+            patterns.push(raw);
+            values.push(...globValues(raw, canonicalizePath));
             break;
           }
           const read = canonicalizePath(raw);
-          if (arg.glob === true) {
-            // A pattern the tool lists the paths of: the matcher reads it as
-            // every path it can list.
-            values.push(
-              ...read.map((v) => (v.outsideWorkspace === true ? v : { ...v, globPattern: true })),
-            );
-            break;
-          }
           values.push(...(walk !== undefined ? read.map((v) => withBeneath(v, walk)) : read));
           values.push(...openedValues(raw, arg, canonicalizePath));
           break;
@@ -586,7 +617,11 @@ function valuesOf(
             handed.unplaceable ||
             handed.moved ||
             handed.ungrantable;
-          const unplaceable = read.unreadable || own.unplaceable || handed.unplaceable;
+          const unplaceable =
+            read.unreadable ||
+            own.unplaceable ||
+            handed.unplaceable ||
+            dirValues?.some((v) => v.anywhere === true) === true;
           const programSpellings = shellLine ? [] : own.spellings;
           if (elsewhere || setsEnv || ungrantable) {
             // Run in another directory, or with an environment the call set,
@@ -698,6 +733,14 @@ function valuesOf(
             });
           }
         }
+      }
+    }
+    // Beside a pattern that starts outside the workspace, a library may read the others from
+    // there too: one that does not tell its first name may then lead anywhere.
+    if (patterns.length > 1 && values.slice(from).some((v) => v.outsideWorkspace === true)) {
+      for (const raw of patterns) {
+        if (globClimbs(raw) || globTellsFirstName(raw)) continue;
+        values.push(climbingPattern(raw, canonicalizePath));
       }
     }
     // Where the tool takes a value from, or a field it ignores because the
@@ -1094,6 +1137,10 @@ function readCommand(
         ...(prefix !== "" && !absolute ? { prefix } : {}),
       };
       const place = where.readProgramPath(word, dir.runsIn, readOpts);
+      if (place?.anywhere === true) {
+        unplaceable = true;
+        return;
+      }
       // And with its `..` folded as text first, as node and `bun run` read
       // it. `$PWD` is the text of where the shell runs, the name of each
       // link a `cd` went through and all, so one that climbs out of it is
@@ -1795,7 +1842,9 @@ function readValues(input: unknown, arg: OperativeArg): FieldReading[] {
   if (arg.kind === "command") return anyValue(out);
   // A path whose directory the call left out is relative to the one the
   // tool uses then, when it declares one (TempDir's `.tmp`).
-  const qualifier = topQualifier ?? (arg.kind === "path" ? arg.withinDefault : undefined);
+  // An empty one is the workspace root, as `path.resolve` and `path.join` read it.
+  const given = topQualifier === "" && arg.kind === "path" ? "." : topQualifier;
+  const qualifier = given ?? (arg.kind === "path" ? arg.withinDefault : undefined);
   if (qualifier === undefined) {
     // A path within a directory the call left out is relative to the root,
     // and handed on as written all the same.
@@ -1819,8 +1868,8 @@ function readValues(input: unknown, arg: OperativeArg): FieldReading[] {
       // it runs: its default is the workspace root, not the directory.
       if (r.defaulted === true && arg.defaultAtRoot === true) return r;
       // One that leaves it is still shown joined to it — an approver needs to
-      // see what `..` climbs from — but not read that way (`leavingValue`);
-      // a walk of it is read where it lands (`leavingWalk`).
+      // see what `..` climbs from — but not read that way (`leavingValue`):
+      // it is read where it lands (`leavingWalk`).
       if (leavesItsDirectory(r.value)) {
         const value = isAbsolutePath(r.value) ? r.value : `${qualifier}/${r.value}`;
         return { ...r, value, leavesDir: { written: r.value, dir: qualifier } };
@@ -1882,8 +1931,8 @@ function prefixReadings(
  * as prefixes (`sub/`, `./sub/`, `/abs/ws/sub/`; the workspace root is the
  * empty prefix and `./`) and `<prefix>*` as the canonical spelling an allow
  * must cover whole. A directory outside the workspace stays outside: every
- * deny or ask fires on it, and no allow does; for a tool that walks, valuesOf
- * reads it beneath where it lands ({@link withBeneath}).
+ * deny or ask fires on it, and no allow does. For a tool that walks, valuesOf
+ * reads the directory, inside or out, as a walk ({@link withBeneath}).
  */
 function everyPathValues(dir: string, canonicalizePath: PathCanonicalizer): OperativeValue[] {
   const under = (p: string): string => (p === "." ? "" : p.endsWith("/") ? p : `${p}/`);
@@ -1901,7 +1950,7 @@ function everyPathValues(dir: string, canonicalizePath: PathCanonicalizer): Oper
 /**
  * Does a path declared `within` a directory leave it: is it absolute, or does
  * it have a `..` segment? Where such a path lands cannot be read off the
- * directory's values.
+ * directory's values, so it is read there itself ({@link leavingWalk}).
  *
  * - The tool hands the path on as written, to a program that runs in the
  *   directory (git, a formatter, a test runner), and the OS follows each
@@ -1909,8 +1958,7 @@ function everyPathValues(dir: string, canonicalizePath: PathCanonicalizer): Oper
  *   directory (`cwd: "link"`, `link → secrets/deep`), `../x.ts` is
  *   `secrets/x.ts`; through a link inside the path itself (`lnk/../x.ts`),
  *   it climbs out of the link's target, which no join of the path to the
- *   directory can see without a filesystem to ask. Read like every other
- *   path, with `..` collapsed first, both were `x.ts`.
+ *   directory can see without a filesystem to ask.
  * - An absolute path ignores the directory for a program that resolves it,
  *   but not for `path.join`, which a tool may check it with: the two name
  *   different files.
@@ -1929,8 +1977,7 @@ function leavesItsDirectory(value: string): boolean {
  * this keeps a rule about another place from granting it to a tool that does
  * not. The spellings are the path as written, and joined to the directory as
  * written (`joined`, the reading's value; the same string when the call gave
- * no directory or the path is absolute). For a tool that walks the path,
- * {@link leavingWalk} adds where it lands as `beneath`.
+ * no directory or the path is absolute). {@link leavingWalk} adds where it lands.
  */
 function leavingValue(joined: string, written: string): OperativeValue {
   const spellings = joined === written ? [written] : [written, joined];
@@ -1938,39 +1985,319 @@ function leavingValue(joined: string, written: string): OperativeValue {
 }
 
 /**
- * A path that leaves its directory ({@link leavingValue}) for a tool that walks
- * it (`beneath`): also read beneath each absolute place it lands, so the
- * runtime-state floor finds a protected root that lies beneath it. Those places
- * are where the path lands joined to the directory as written (as written
- * alone, when absolute), and where it lands from each place the directory
- * itself leads to, since the OS follows a link in the directory before the
- * `..` after it. The value's `canonical` and `spellings` stay as they are: no
- * allow rule names it.
+ * A path that leaves its directory ({@link leavingValue}), also read at each
+ * absolute place it lands: as a spelling, so the runtime-state floor finds a
+ * protected root it names or lies in, and, for a tool that walks it (`mode`), as
+ * `beneath`, so the floor finds one that lies beneath it. Those places are where
+ * the path lands joined to the directory as written, and where it lands from each
+ * place the directory itself leads to. An absolute path is read as written and
+ * joined to the directory, since a program and `path.join` take it differently
+ * ({@link leavesItsDirectory}).
+ * Each is read by `canonicalizePath` as joined, its `..` not collapsed first: the
+ * runtime's follows each link in the path before the `..` after it, as the OS
+ * does. The value's `canonical` stays empty: no allow rule names it. Where one of
+ * these readings may lie anywhere, so may the value.
  */
 function leavingWalk(
   value: OperativeValue,
   joined: string,
   leaves: { readonly written: string; readonly dir?: string },
-  mode: "all" | "visible",
+  mode: "all" | "visible" | undefined,
   canonicalizePath: PathCanonicalizer,
 ): OperativeValue {
   const places = new Set<string>();
-  const absoluteOf = (read: ReadonlyArray<OperativeValue>): string[] =>
-    read.flatMap((v) => [...v.canonical, ...(v.spellings ?? [])].filter(isAbsolutePath));
+  let anywhere = false;
+  const absoluteOf = (path: string): string[] =>
+    canonicalizePath(path).flatMap((v) => {
+      if (v.anywhere === true) anywhere = true;
+      return [...v.canonical, ...(v.spellings ?? [])].filter(isAbsolutePath);
+    });
   // The reading's value: joined to the directory, or as written when absolute.
-  for (const p of absoluteOf(canonicalizePath(joined))) places.add(p);
-  if (leaves.dir !== undefined && !isAbsolutePath(leaves.written)) {
-    for (const from of new Set(absoluteOf(canonicalizePath(leaves.dir)))) {
+  for (const p of absoluteOf(joined)) places.add(p);
+  if (isAbsolutePath(leaves.written)) {
+    for (const p of absoluteOf(`${leaves.dir ?? "."}/${leaves.written}`)) places.add(p);
+  } else if (leaves.dir !== undefined) {
+    for (const from of new Set(absoluteOf(leaves.dir))) {
       const at = `${from}/${leaves.written}`;
-      const folded = from.startsWith("/") ? normalizePathLexically(at).path : at;
-      for (const p of absoluteOf(canonicalizePath(folded))) places.add(p);
+      // The joined text is not where it lands: its `..` is still to be climbed.
+      for (const p of absoluteOf(at)) if (p !== at) places.add(p);
     }
   }
-  if (places.size === 0) return value;
-  return {
+  const landed = {
     ...value,
+    spellings: [...new Set([...(value.spellings ?? []), ...places])],
+    ...(anywhere ? { anywhere } : {}),
+  };
+  if (mode === undefined || places.size === 0) return landed;
+  return {
+    ...landed,
     beneath: underPrefixes([...places]),
     ...(mode === "visible" ? { beneathSkipsHidden: true } : {}),
+  };
+}
+
+/** The canonicaliser of one call ({@link askedByOneCall}). */
+type CallCanonicalizer = PathCanonicalizer & {
+  /** The directories a tool may list a pattern from ({@link startsOf}). */
+  readonly startsOf: (pattern: string) => GlobStarts;
+};
+
+/** The most directories the patterns of one call are read from, beyond the first of each. */
+const MOST_STARTS_OF_A_CALL = 1024;
+
+/**
+ * The most the patterns of one call ask of the disk, counted in names: each name of a directory
+ * that is listed is one, and a path that is looked up takes about as long as reading {@link
+ * NAMES_OF_A_LOOKUP}.
+ */
+export const MOST_NAMES_OF_A_CALL = 2 ** 19;
+export const NAMES_OF_A_LOOKUP = 64;
+
+/**
+ * `read` as one call asks it. It answers once for each text, since the patterns of a call share
+ * many directories. Once these are {@link MOST_STARTS_OF_A_CALL}, a further pattern with more
+ * than one may lie anywhere, and once {@link MOST_NAMES_OF_A_CALL} are asked for, nothing more is
+ * looked up and each further pattern that depends on it may.
+ */
+function askedByOneCall(read: PathCanonicalizer): CallCanonicalizer {
+  let startsLeft = MOST_STARTS_OF_A_CALL;
+  let namesLeft = MOST_NAMES_OF_A_CALL;
+  /** Counts `names` more: may the call still ask for them? */
+  const mayAsk = (names: number): boolean => {
+    namesLeft -= names;
+    return namesLeft >= 0;
+  };
+  const { isThere, namesIn } = read;
+  const look = Object.assign(answeredOnce(read), {
+    isThere: isThere && answeredOnce((path: string) => mayAsk(NAMES_OF_A_LOOKUP) && isThere(path)),
+    namesIn:
+      namesIn &&
+      answeredOnce((path: string) => {
+        const names = mayAsk(NAMES_OF_A_LOOKUP) ? namesIn(path) : undefined;
+        mayAsk(names?.length ?? 0);
+        return names;
+      }),
+    roots: read.roots,
+  });
+  return Object.assign(look, {
+    startsOf: answeredOnce((pattern: string): GlobStarts => {
+      const found = startsOf(pattern, look);
+      const more = Math.max(0, found.starts.length - 1);
+      startsLeft -= more;
+      const told = mayAsk(0) && (more === 0 || startsLeft >= 0);
+      const starts: GlobStarts = told ? found : { starts: [], all: false };
+      if (!starts.all) read.leadsAnywhere?.(pattern);
+      return starts;
+    }),
+  });
+}
+
+/** `ask`, which works its answer for a text out once. */
+function answeredOnce<T>(ask: (text: string) => T): (text: string) => T {
+  const known = new Map<string, { readonly answer: T }>();
+  return (text) => {
+    let asked = known.get(text);
+    if (asked === undefined) {
+      asked = { answer: ask(text) };
+      known.set(text, asked);
+    }
+    return asked.answer;
+  };
+}
+
+/** A path without empty names and `.`, which name no place of their own. */
+function tidied(path: string): string {
+  const names = path.split("/").filter((name) => name !== "" && name !== ".");
+  return `${path.startsWith("/") ? "/" : ""}${names.join("/")}`;
+}
+
+/** Does a value stand for the very place in the workspace that `path` writes, no link followed? */
+function liesAsWritten({ canonical }: OperativeValue, path: string): boolean {
+  return canonical.includes(tidied(path));
+}
+
+/** A pattern as it is read from one of the directories it may be listed from. */
+function readFrom({ start, rest }: GlobStart): string {
+  return `${start === "." ? "" : start}${rest}`;
+}
+
+/** The directories a tool may list a pattern from ({@link globStarts}), by what is there. */
+function startsOf(
+  pattern: string,
+  { isThere = () => false, namesIn, roots }: PathCanonicalizer,
+): GlobStarts {
+  const text = tidied(pattern);
+  const root = roots?.().find((root) => text.startsWith(`${root}/`));
+  return globStarts(text, { isThere, namesIn }, root?.length);
+}
+
+/** A pattern as it is placed: what an allow has to cover, and spellings only a deny or ask reads. */
+type PlacedPattern = { readonly values: OperativeValue[]; readonly alike: string[] };
+
+/**
+ * A pattern as the canonicaliser places it: whole, each of its names read as it is written.
+ * Where that is not the place its text says, or a name may stand for an entry of another name
+ * ({@link globNamesOthers}), the pattern is placed from each directory a tool may list it from as
+ * well ({@link startsOf}), with the rest as it is written, since a library may match a name that
+ * another one opens: an allow has to cover each of those places. Of a pattern that lies where
+ * its text says, a place that another name leads to, and no `..` or link, is one more spelling
+ * ({@link globValues}).
+ *
+ * The text need not be a path: it can be longer than any, or hold a brace list longer than any
+ * name. Where the whole text has no place, those directories say where the pattern leads: where
+ * one of them may lie anywhere, or there may be others, so may the pattern, and none below that
+ * one is read.
+ */
+function placedPattern(raw: string, canonicalizePath: CallCanonicalizer): PlacedPattern {
+  const read = canonicalizePath(raw);
+  const whole = read.some((v) => v.anywhere === true) ? [] : read;
+  const asWritten = whole.some((v) => liesAsWritten(v, raw));
+  const text = tidied(raw);
+  if (asWritten && !globNamesOthers(text)) return { values: [...whole], alike: [] };
+  const { starts, all } = canonicalizePath.startsOf(raw);
+  if (!all) return { values: [climbingPattern(raw, canonicalizePath)], alike: [] };
+  // Outside the workspace one value stands for all: it walks each of these directories.
+  const known = whole.map(({ canonical }) => canonical[0]);
+  const values = [...whole];
+  const alike: string[] = [];
+  for (const start of starts) {
+    const from = readFrom(start);
+    // Read by the names it writes, a pattern that lies where its text says lies there from each.
+    const own = from === text;
+    if (own && asWritten) continue;
+    const placed =
+      start.rest === "" ? canonicalizePath(start.start) : placedFrom(start, raw, canonicalizePath);
+    for (const value of placed) {
+      if (asWritten && liesAsWritten(value, from)) {
+        alike.push(...value.canonical, ...(value.spellings ?? []));
+      } else if (!own || !known.includes(value.canonical[0])) values.push(value);
+    }
+    if (placed.some((v) => v.anywhere === true)) break;
+  }
+  return { values, alike };
+}
+
+/**
+ * The pattern `raw` placed from one of the directories a tool may list it from: where `*` in
+ * that directory lands, with the rest in place of the `*`. A tool that lists what is in a
+ * directory is past the link that leads to it, so that link is no place of the pattern.
+ */
+function placedFrom(
+  { start, rest }: GlobStart,
+  raw: string,
+  canonicalizePath: PathCanonicalizer,
+): OperativeValue[] {
+  const listed = canonicalizePath(start === "." ? "*" : `${start}*`);
+  const under = (paths: ReadonlyArray<string>): string[] =>
+    paths.filter((p) => p.endsWith("*")).map((p) => `${p.slice(0, -1)}${rest}`);
+  return listed.flatMap((v): OperativeValue[] => {
+    const canonical = under(v.canonical);
+    const spellings = under(v.spellings ?? []);
+    // An entry with that very name may be a link: where it leads is no place of the pattern.
+    if (canonical.length === 0 && v.canonical.length > 0) return [];
+    return [{ ...v, canonical, spellings: [...new Set([raw, ...spellings])] }];
+  });
+}
+
+/** The values of a pattern read as `read`: inside, every path it can list; outside, a walk. */
+function patternValues(
+  raw: string,
+  read: ReadonlyArray<OperativeValue>,
+  canonicalizePath: CallCanonicalizer,
+): OperativeValue[] {
+  return read.map((v) =>
+    v.outsideWorkspace === true
+      ? patternWalk(v, raw, canonicalizePath)
+      : { ...v, globPattern: true },
+  );
+}
+
+/**
+ * The values of a `glob` field's pattern: the pattern itself ({@link patternValues}), and, when
+ * it leads out of its fixed start, one that may lie anywhere ({@link climbingPattern}).
+ *
+ * One that does not is also read as each other pattern a library may read it as ({@link
+ * globOtherReadings}), and from each entry one of its names may stand for ({@link placedPattern}):
+ * a `\` in it is a separator to some and an escape to others, where the canonicaliser reads the
+ * name as it is written. A reading that stays in the workspace at the very place it is written is
+ * one more spelling of the pattern, which every deny, ask and floor reads. One that a `..` or a
+ * link takes elsewhere is a value of its own: an allow has to cover that place too.
+ */
+function globValues(raw: string, canonicalizePath: CallCanonicalizer): OperativeValue[] {
+  const { values, alike } = placedPattern(raw, canonicalizePath);
+  const own = patternValues(raw, values, canonicalizePath);
+  if (globClimbs(raw)) return [...own, climbingPattern(raw, canonicalizePath)];
+  const elsewhere: OperativeValue[] = [];
+  for (const spelled of globOtherReadings(raw)) {
+    for (const value of placedPattern(spelled, canonicalizePath).values) {
+      if (liesAsWritten(value, spelled)) {
+        alike.push(...value.canonical, ...(value.spellings ?? []));
+      } else elsewhere.push(...patternValues(spelled, [value], canonicalizePath));
+    }
+  }
+  if (alike.length === 0) return [...own, ...elsewhere];
+  const spelledSo = (value: OperativeValue): OperativeValue => ({
+    ...value,
+    spellings: [...new Set([...(value.spellings ?? []), ...alike])],
+  });
+  return [...own.map(spelledSo), ...elsewhere];
+}
+
+/**
+ * A pattern that leads out of the workspace (a `glob` field's value flagged
+ * outside): also read at each absolute place that a directory a tool may list it
+ * from lands ({@link startsOf}), as a spelling and as a walk, so the runtime-state
+ * floor finds a protected root that directory names, lies in or holds. The pattern is
+ * read as the call wrote it (`raw`): an absolute spelling the canonicaliser added holds the
+ * workspace's own path, whose names are not the pattern's. None is read below a directory that
+ * may lie anywhere. Where there may be other directories than those told, the walk may be of any
+ * place. Without a filesystem to ask, no place is known and the value stays as it is.
+ */
+function patternWalk(
+  value: OperativeValue,
+  raw: string,
+  canonicalizePath: CallCanonicalizer,
+): OperativeValue {
+  const { starts, all } = canonicalizePath.startsOf(raw);
+  const places: string[] = [];
+  for (const { start } of starts) {
+    const read = canonicalizePath(start);
+    places.push(...absolutePlaces(read));
+    if (read.some((v) => v.anywhere === true)) break;
+  }
+  const walked: OperativeValue = all ? value : { ...value, anywhere: true };
+  if (places.length === 0) return walked;
+  return {
+    ...walked,
+    spellings: [...new Set([...(value.spellings ?? []), ...places])],
+    beneath: underPrefixes(places),
+  };
+}
+
+/** The absolute places `values` read as, inside the workspace or out. */
+function absolutePlaces(values: ReadonlyArray<OperativeValue>): string[] {
+  return values
+    .flatMap((v) => [...v.canonical, ...(v.spellings ?? [])])
+    .filter((p) => isAbsolutePath(p));
+}
+
+/**
+ * The value a pattern adds when it leads out of its fixed start
+ * ({@link globClimbs}): what it lists may lie anywhere, so it is flagged outside the
+ * workspace, where no allow rule names it and every deny or ask fires on it, and marked
+ * `anywhere`, a walk of every root. It carries each absolute place its fixed start lands
+ * at, as a spelling and as a walk, so the runtime-state floor finds a protected root
+ * that start names, lies in or holds.
+ */
+function climbingPattern(raw: string, canonicalizePath: PathCanonicalizer): OperativeValue {
+  const places = absolutePlaces(canonicalizePath(globFixedStart(raw)));
+  return {
+    kind: "path",
+    canonical: [],
+    spellings: [...new Set([raw, ...places])],
+    outsideWorkspace: true,
+    anywhere: true,
+    ...(places.length > 0 ? { beneath: underPrefixes(places) } : {}),
   };
 }
 
@@ -1978,10 +2305,12 @@ function leavingWalk(
  * A path the tool walks when it names a directory (`beneath` on its
  * OperativeArg): each of its spellings as a prefix a deny or ask reads with
  * anything after it. A path the canonicaliser found to be an existing
- * non-directory stands for itself alone. One outside the workspace already
- * fires every deny and ask; it carries its absolute spellings (where a
- * workspace link to a directory lands among them) as prefixes, so the
- * runtime-state floor finds a protected root that lies beneath it.
+ * non-directory stands for itself alone. One that stands for every path in a
+ * directory ({@link everyPathValues}) carries that directory's own prefixes,
+ * never the `<dir>/*` forms. One outside the workspace already fires every deny
+ * and ask; it carries its absolute spellings (where a workspace link to a
+ * directory lands among them) as prefixes. The runtime-state floor finds a
+ * protected root that lies beneath either.
  */
 function withBeneath(value: OperativeValue, mode: "all" | "visible"): OperativeValue {
   if (value.notDirectory === true) return value;
@@ -1996,7 +2325,7 @@ function withBeneath(value: OperativeValue, mode: "all" | "visible"): OperativeV
   }
   return {
     ...value,
-    beneath: underPrefixes([...value.canonical, ...(value.spellings ?? [])]),
+    beneath: value.standsForAny ?? underPrefixes([...value.canonical, ...(value.spellings ?? [])]),
     ...(mode === "visible" ? { beneathSkipsHidden: true } : {}),
   };
 }
@@ -2267,6 +2596,7 @@ function commandSpellings(
         for (const runsIn of new Set(from)) {
           for (const word of asRead) {
             const place = where.readProgramPath(word, runsIn);
+            if (place?.anywhere === true) unreadable = true;
             if (place === undefined) continue;
             for (const f of placeForms(place.at, place.inWorkspace, candidate, true)) found.add(f);
             if (place.target === undefined) continue;

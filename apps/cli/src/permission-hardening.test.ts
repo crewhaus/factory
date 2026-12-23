@@ -2810,9 +2810,10 @@ describe("0.7.1 — a Bash line is read as the commands it runs", () => {
 // ---------------------------------------------------------------------------
 
 /**
- * 0.7.1 review — a path past MAX_PATH_CHARS is never walked: the gate reads
- * it as outside the workspace (every deny and ask fires, no allow grants it),
- * and the tool refuses it, naming the path and the limit.
+ * 0.7.1 review — a path past MAX_PATH_CHARS is never walked: to the gate it may
+ * lie anywhere (a tool that is not read-only is refused whatever the rules say;
+ * for the others every deny and ask fires, and no scoped allow grants it), and
+ * the tool refuses it, naming the path and the limit.
  *
  * The walk to a path's deepest existing name used to read the rest of the
  * path once per missing name, the square of a count the model picks, on the
@@ -2838,7 +2839,7 @@ describe("a path longer than any path can be is outside to the gate and refused 
     writeFileSync(join(ws, "secrets", "prod.db"), "precious");
   };
 
-  test("DatabaseBackup: at the limit a scoped allow grants it and the tool resolves it; one past it is outside", async () => {
+  test("DatabaseBackup: at the limit a scoped allow grants it and the tool resolves it; past it no rule allows it", async () => {
     seedProd();
     const at = deepTo(MAX);
     const over = `${at}b`;
@@ -2849,28 +2850,39 @@ describe("a path longer than any path can be is outside to the gate and refused 
     ).toBe("allow");
     // The tool resolved it too (and then found no directory to write into).
     expect(lastResult).toStartWith('DatabaseBackup found no directory "secrets/prod.db/a/a/');
-    // One past it: no allow grants it, and any deny fires.
-    expect(
-      await gate(
-        "DatabaseBackup",
-        call(over),
-        rules(["alwaysAllow", "DatabaseBackup(secrets/**)"]),
-      ),
-    ).toBe("ask");
-    expect(
-      await gate(
-        "DatabaseBackup",
-        call(over),
-        rules(["alwaysDeny", "DatabaseBackup(elsewhere/**)"], ["alwaysAllow", "DatabaseBackup"]),
-      ),
-    ).toBe("deny");
-    // A bare allow still lets it through (as it lets every call): the tool
-    // itself refuses, before any walk, and says why.
-    expect(await gate("DatabaseBackup", call(over), rules(["alwaysAllow", "DatabaseBackup"]))).toBe(
-      "allow",
-    );
+    // One past it, where it leads cannot be told: no rule allows a call that writes.
+    for (const rule of ["DatabaseBackup(secrets/**)", "DatabaseBackup"]) {
+      const decision = await gate("DatabaseBackup", call(over), rules(["alwaysAllow", rule]));
+      expect({ rule, decision }).toEqual({ rule, decision: "deny" });
+      expect(lastReason).toContain("where a path in the call leads cannot be told");
+      expect(lastReason).toContain("no rule can allow that");
+      expect(lastResult).not.toContain('rejected path "');
+    }
+    // Where no rule is read, the tool itself refuses, before any walk, and says why.
+    expect(await gate("DatabaseBackup", call(over), rules(), "bypass")).toBe("allow");
     expect(lastResult).toBe(`tool "DatabaseBackup" rejected path "${over}": it is ${why(MAX + 1)}`);
     expect(readFileSync(join(ws, "secrets", "prod.db"), "utf8")).toBe("precious");
+  }, 60_000);
+
+  test("HarnessJobStatus, which only reads: past the limit no scoped allow grants it, any deny fires, and the tool refuses it", async () => {
+    seedProd();
+    const at = deepTo(MAX);
+    const over = `${at}b`;
+    const call = (dir: string) => ({ dir });
+    const scoped = rules(["alwaysAllow", "HarnessJobStatus(secrets/**)"]);
+    expect(await gate("HarnessJobStatus", call(at), scoped)).toBe("allow");
+    expect(await gate("HarnessJobStatus", call(over), scoped)).toBe("ask");
+    const elsewhere = rules(
+      ["alwaysDeny", "HarnessJobStatus(elsewhere/**)"],
+      ["alwaysAllow", "HarnessJobStatus"],
+    );
+    expect(await gate("HarnessJobStatus", call(at), elsewhere)).toBe("allow");
+    expect(await gate("HarnessJobStatus", call(over), elsewhere)).toBe("deny");
+    // Under a bare allow the tool itself refuses, and says why.
+    expect(
+      await gate("HarnessJobStatus", call(over), rules(["alwaysAllow", "HarnessJobStatus"])),
+    ).toBe("allow");
+    expect(lastResult).toContain(why(MAX + 1));
   }, 60_000);
 
   test("every tool that rewords a refusal says this one for what it is", async () => {

@@ -70,6 +70,7 @@ import type { Tenant } from "@crewhaus/tenancy";
 import { DEFAULT_ROOT_DIR as TOOL_RESULTS_ROOT_DIR } from "@crewhaus/tool-result-store";
 import { protectedRootHolding, rootsBesideStore } from "@crewhaus/tool-safety/fs";
 import { hookTargetFiles } from "./hook-targets";
+import { climbsAfterName, mayLieAnywhere, placeRecordingCanonicalizer } from "./path-canonical";
 import { CANONICAL_MEMORY_FILES } from "./project-memory";
 
 /**
@@ -718,7 +719,9 @@ export function runtimeRecordRoots(
  * record ({@link TOOL_STORES}: DatasetPut's versions, EvalBaselinePin's pins) in
  * that record, and in no other root. The value is the one the call names, else
  * the field's default, and anything else the floor reads as it reads any path.
- * A link is followed, so a store is placed by where it leads too.
+ * A link is followed, so a store is placed by where it leads too, and one with a
+ * `..` after a name by each place that names: every one has to be the field's own.
+ * A path that may lie anywhere is in no store.
  */
 export function relocatingFieldLeftOut(
   arg: {
@@ -743,6 +746,23 @@ export function relocatingFieldLeftOut(
   if (typeof store !== "string" || store === "") return false;
   const fieldDefault = arg.default;
   if (fieldDefault === undefined) return false;
+  const isOwn = (at: string): boolean => keepsOwnStore(at, fieldDefault, recordRoots, roots, cwd);
+  if (mayLieAnywhere(store, cwd)) return false;
+  if (!climbsAfterName(store)) return isOwn(store);
+  const read = placeRecordingCanonicalizer(cwd);
+  read.canonicalizePath(store);
+  // A place that cannot be told is no path in any store.
+  return read.places().every((place) => place.at.every(isOwn));
+}
+
+/** Is `store` the own store of a field with this default, and in no other root? */
+function keepsOwnStore(
+  store: string,
+  fieldDefault: string,
+  recordRoots: readonly string[],
+  roots: readonly string[],
+  cwd: string,
+): boolean {
   if (TOOL_STORES.some((kept) => resolve(cwd, kept) === resolve(cwd, fieldDefault))) {
     if (protectedRootHolding(store, [fieldDefault], cwd) === undefined) return false;
     return (

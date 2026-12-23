@@ -271,7 +271,11 @@ import {
   attachRoutingPersistence,
   attachWatchmeCapture,
 } from "./observability";
-import { placeRecordingCanonicalizer, workspaceRootSpellings } from "./path-canonical";
+import {
+  ANYWHERE_PLACE,
+  placeRecordingCanonicalizer,
+  workspaceRootSpellings,
+} from "./path-canonical";
 import { type PeopleSeam, createPeopleTurns } from "./people-seam";
 import {
   type PreRouteArm,
@@ -1002,6 +1006,11 @@ export type CallPlaces = {
   readonly allAsWritten: () => boolean;
 };
 
+/** Does the call name a path that may lie anywhere, so that an approval has no place to be bound to? */
+function landsAnywhere(call: Pick<CallPlaces, "places">): boolean {
+  return call.places().some(({ at }) => at.some((place) => place.startsWith(ANYWHERE_PLACE)));
+}
+
 /**
  * 0.7.1 — does the decision on `record` cover a call that now lands at
  * `call`?
@@ -1021,7 +1030,8 @@ export type CallPlaces = {
  * symlink followed, nothing elsewhere — and otherwise the call is asked
  * again: never run somewhere the approver could not have seen. A record
  * whose `places` is not the shape written here (a foreign or hand-edited
- * line) covers nothing.
+ * line) covers nothing, and no record covers a path that has no place
+ * ({@link landsAnywhere}).
  *
  * Binding is about where a call RUNS, so the gate asks this of a grant or a
  * park it would re-use; a deny refuses the call wherever it lands.
@@ -1032,7 +1042,7 @@ export function landsWhereApproved(
 ): boolean {
   const recorded: unknown = record.places;
   if (recorded === undefined) return call.allAsWritten();
-  if (!Array.isArray(recorded)) return false;
+  if (!Array.isArray(recorded) || landsAnywhere(call)) return false;
   const fresh = call.places();
   if (recorded.length !== fresh.length) return false;
   return fresh.every((now, i) => {
@@ -7514,6 +7524,9 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
         // Interactive REPL path — unchanged: prompt on stdin.
         approved = await askApproval(tu.name, tu.input);
         if (!approved) denialMessage = "tool denied by user";
+      } else if (landsAnywhere(gateView)) {
+        // An approval covers the place it was made for, so one could never be used here.
+        denialMessage = `tool denied: \`${tu.name}\` needs an approval, and none can cover this call: where a path in it leads cannot be told. It is too long, it goes through a name that macOS reads as another place (\`/.vol\`, \`/.nofollow\`, \`/.resolve\`), or it is a pattern that is read from too many directories or from one that can't be listed. Use the file's ordinary path, or a shorter one.`;
       } else if (approvals !== undefined && askMode === "pause") {
         // G11 headless parking/resume. Consult the store for a prior decision
         // on this exact (toolName, inputHash). The hash keys on the OPERATIVE

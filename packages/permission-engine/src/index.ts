@@ -64,6 +64,8 @@ import {
   type RulePolarity,
   compilePattern,
   escapeGlobLiteral,
+  globOtherReadings,
+  globStarts,
   matchesPattern,
 } from "@crewhaus/tool-permission-matcher";
 import {
@@ -182,7 +184,12 @@ export type EvaluateOptions = {
    * workspace (`.crewhaus` holds `.crewhaus/run` and `.crewhaus/settings.json`:
    * StateImport's `stateDir`, StoreMigrate's `to`), and one outside it,
    * ancestors of the workspace included, compared where it lands against the
-   * roots outside the workspace (see {@link workspaceRoots}). The workspace
+   * roots outside the workspace (see {@link workspaceRoots}); a path that leaves
+   * its directory and lands inside the workspace meets the roots inside it. A
+   * pattern a tool lists by is read as a walk of each directory a library may
+   * list it from (`globStarts`), the one written before its first wildcard among
+   * them, and one that leads out of that one (`globClimbs`) as a walk of
+   * everything. The workspace
    * root itself is left to the rules, since a git pathspec, a patch's `cwd` or
    * a harness directory defaults to `.` and every such call would otherwise be
    * refused;
@@ -245,7 +252,9 @@ export type EvaluateOptions = {
    * where it lands, against the {@link protectedRoots}, {@link protectedFiles} and
    * {@link credentialRoots} that lie outside the workspace, whether or not it also holds
    * the workspace; a root inside the workspace is compared by its workspace-relative
-   * spellings alone, so an ancestor is not refused for the workspace's own roots.
+   * spellings alone, so an ancestor is not refused for the workspace's own roots, and
+   * an absolute place that lies inside the workspace is compared with them by its
+   * workspace-relative path.
    * Absent ⇒ every absolute root is compared with such a directory.
    *
    * With them, a string from a tool that declares no paths that leads out of the
@@ -492,6 +501,32 @@ function insideWorkspace(key: string): boolean {
   return key !== "." && !key.startsWith("/") && key !== ".." && !key.startsWith("../");
 }
 
+/** A guarded path that a call names or, with `above`, a directory it acts beneath that holds one. */
+type RootHit = {
+  readonly root: string;
+  readonly above?: string;
+  /** The call meets it only because a path in it may lie `anywhere`. */
+  readonly anywhere?: boolean;
+};
+
+/**
+ * A refusal no rule can lift, for what the call `does`. One for a path that may lie anywhere
+ * says that, and what to write in its place.
+ */
+function refusal(hit: RootHit, toolName: string, writes: boolean, does: string): DecisionDetails {
+  const who = `\`${toolName}\`${writes ? " is not read-only" : ""}`;
+  if (hit.anywhere !== true) {
+    return {
+      decision: "deny",
+      reason: `${who} ${writes ? "and " : ""}${does} — no rule can allow that`,
+    };
+  }
+  return {
+    decision: "deny",
+    reason: `${who}${writes ? ", and" : ":"} where a path in the call leads cannot be told, so it counts as a call that ${does} — no rule can allow that. Use the file's ordinary path, or a shorter one, and write a pattern from the directory it lists`,
+  };
+}
+
 /** What {@link protectedRootHit} reports for a path with a name git treats as its own directory. */
 const GIT_DIRECTORY = ".git";
 
@@ -547,16 +582,18 @@ const NAMES_IN_TEXT: ReadonlySet<string> = new Set([
  * against the absolute roots outside the workspace
  * (`EvaluateOptions.workspaceRoots`; without it, every absolute root): `..` with a
  * Hangar root beside the workspace, and a link to the directory that holds one,
- * are caught, and an ancestor is never refused for the workspace's own roots. A
- * string from a tool that declares none that leads out of the working directory
- * is also read where it lands from there, as written, with no link followed. A
- * path with a name git treats as its own directory is reported as
- * {@link GIT_DIRECTORY}, before any root is compared.
+ * are caught, and an ancestor is never refused for the workspace's own roots. An
+ * absolute place of such a value that lies inside the workspace is compared by its
+ * workspace-relative path against the roots inside it. A pattern (`globPattern`) is
+ * compared as written, and from each directory a library may list it from
+ * (`globStarts`), and one that leads out of its fixed start (`globClimbs`) walks every
+ * root. A string
+ * from a tool that declares none that leads out of the working directory is also read
+ * where it lands from there, as written, with no link followed. A path with a name
+ * git treats as its own directory is reported as {@link GIT_DIRECTORY}, before any
+ * root is compared.
  */
-function protectedRootHit(
-  call: ToolCallContext,
-  opts: EvaluateOptions,
-): { readonly root: string; readonly above?: string } | undefined {
+function protectedRootHit(call: ToolCallContext, opts: EvaluateOptions): RootHit | undefined {
   if (call.readOnly || opts.protectedRoots === undefined || opts.protectedRoots.length === 0) {
     return undefined;
   }
@@ -578,10 +615,7 @@ function protectedRootHit(
  * so a directory it acts beneath is never compared and StateImport keeps
  * importing into the directory holding a store.
  */
-function protectedFileHit(
-  call: ToolCallContext,
-  opts: EvaluateOptions,
-): { readonly root: string; readonly above?: string } | undefined {
+function protectedFileHit(call: ToolCallContext, opts: EvaluateOptions): RootHit | undefined {
   if (call.readOnly || opts.protectedFiles === undefined || opts.protectedFiles.length === 0) {
     return undefined;
   }
@@ -609,10 +643,7 @@ function protectedFileHit(
  * working directory is also compared where it lands from there
  * (`EvaluateOptions.workspaceRoots`), as written, with no link followed.
  */
-function credentialHit(
-  call: ToolCallContext,
-  opts: EvaluateOptions,
-): { readonly root: string; readonly above?: string } | undefined {
+function credentialHit(call: ToolCallContext, opts: EvaluateOptions): RootHit | undefined {
   if (opts.credentialRoots === undefined) return undefined;
   return rootHit(
     call.operativeValues ?? call.floorValues,
@@ -621,6 +652,7 @@ function credentialHit(
     isCredentialFileName,
     false,
     opts.workspaceRoots,
+    !call.readOnly,
   );
 }
 
@@ -657,7 +689,15 @@ function readsAsText(written: string): boolean {
  * `workspaceRoots`, a string that leads out of the working directory (`..`, or a
  * spelling starting `../`) is also read joined to each of them, absolute, and
  * meets the absolute roots where it lands; the text is not followed through a
- * link, and a string that stays inside is read as written alone.
+ * link, and a string that stays inside is read as written alone. A value flagged
+ * outside may still land at, or walk, a place strictly inside the workspace: that
+ * place is read by its workspace-relative path too, so it meets the roots inside the
+ * workspace and the git-directory name check. `readsPatterns` reads a `globPattern`
+ * value: its spellings as written, and each directory a library may list one of them from
+ * (`globStarts`), or a pattern it may read one as (`globOtherReadings`), as a place named
+ * and as a walk. Whether such a directory is there does not matter: a root is. A value
+ * marked `anywhere` walks every root there is, inside the workspace or out; a root the
+ * call names, or holds in a directory it names, is reported first.
  */
 function rootHit(
   values: ReadonlyArray<OperativeValue> | undefined,
@@ -666,12 +706,18 @@ function rootHit(
   names?: (name: string) => boolean,
   insideOnly = false,
   workspaceRoots?: ReadonlyArray<string>,
-): { readonly root: string; readonly above?: string } | undefined {
+  readsPatterns = true,
+): RootHit | undefined {
   // The workspace root's absolute keys, both ways a name may compare.
   const workspaceKeys = (workspaceRoots ?? [])
     .flatMap((root) => (root.trim() === "" ? [] : [floorKey(root, false), floorKey(root, true)]))
     .filter((key) => key.startsWith("/"));
   const inWorkspace = (key: string): boolean => workspaceKeys.some((root) => liesUnder(key, root));
+  /** An absolute key strictly inside the workspace, relative to its root. */
+  const fromWorkspace = (key: string): string[] =>
+    workspaceKeys.flatMap((root) =>
+      key === root || !liesUnder(key, root) ? [] : [key.slice(root === "/" ? 1 : root.length + 1)],
+    );
   const candidates: Array<{
     readonly path: string;
     readonly fold: boolean;
@@ -685,24 +731,48 @@ function rootHit(
     readonly fold: boolean;
     readonly opensHidden: boolean;
   }> = [];
+  let anywhere = false;
   if (values !== undefined) {
     for (const value of values) {
-      if (value.kind !== "path" || value.globPattern === true) continue;
+      if (value.kind !== "path" || (value.globPattern === true && !readsPatterns)) continue;
+      if (value.anywhere === true) anywhere = true;
       // A path outside the workspace was not walked: how its volume compares
       // names is not known, and folding it only widens what the floor catches.
       const fold = value.caseInsensitive === true || value.outsideWorkspace === true;
       const gitName = value.relocates === true ? "none" : "workspace";
-      for (const path of [...value.canonical, ...(value.spellings ?? [])]) {
+      const written = [...value.canonical, ...(value.spellings ?? [])];
+      // A pattern names each directory a library may list it from, and walks it. The first
+      // may be the workspace root, which is left to the rules; all others lie beneath the next.
+      // Libraries read some patterns each in its own way: every reading counts.
+      const starts =
+        value.globPattern === true
+          ? written
+              .flatMap((p) => [p, ...globOtherReadings(p)])
+              .flatMap((p) => globStarts(p, { isThere: () => true }).starts.slice(0, 2))
+              .map(({ start }) => start)
+          : [];
+      // A place read from its absolute spelling alone also has a name inside the workspace.
+      const landsInside = value.outsideWorkspace === true || value.globPattern === true;
+      for (const path of [...written, ...starts]) {
         candidates.push({ path, fold, gitName });
+        if (!landsInside) continue;
+        for (const inside of fromWorkspace(floorKey(path, fold))) {
+          candidates.push({ path: inside, fold, gitName });
+        }
       }
-      for (const prefix of value.beneath ?? []) {
+      const opensHidden = value.beneathSkipsHidden !== true;
+      const prefixes = value.globPattern === true ? starts : (value.beneath ?? []);
+      for (const prefix of prefixes) {
         const key = floorKey(prefix, fold);
         // A directory outside the workspace (an ancestor of it, and a workspace link that
         // leads out, included) is compared where it lands, absolute, against the roots
         // outside the workspace.
         if (insideWorkspace(key) || (value.outsideWorkspace === true && key.startsWith("/"))) {
-          walked.push({ key, fold, opensHidden: value.beneathSkipsHidden !== true });
+          walked.push({ key, fold, opensHidden });
         }
+        if (!landsInside) continue;
+        // One that lands inside the workspace meets the roots inside it, spelled as they are.
+        for (const inside of fromWorkspace(key)) walked.push({ key: inside, fold, opensHidden });
       }
     }
   } else {
@@ -774,6 +844,10 @@ function rootHit(
       if (opensHidden || !below.some((name) => name.startsWith("."))) return { root, above: key };
     }
   }
+  if (anywhere && !insideOnly) {
+    const root = roots.find((r) => r.trim() !== "");
+    if (root !== undefined) return { root, above: "/", anywhere: true };
+  }
   return undefined;
 }
 
@@ -816,33 +890,36 @@ export function evaluateWithReason(
   if (floorHit !== undefined) {
     const RECORD =
       "the runtime keeps its own record of the run (session logs, spilled tool results, proof bundles) or the files that control it (the harness's run files, settings, gate records, environment files, compiled bundle and dependencies, Hangar's directory)";
-    return {
-      decision: "deny",
-      reason:
-        floorHit.above !== undefined
-          ? `\`${call.toolName}\` is not read-only and acts on everything beneath \`${floorHit.above}\`, where ${RECORD} — no rule can allow that`
-          : `\`${call.toolName}\` is not read-only and names a path where ${RECORD} — no rule can allow that`,
-    };
+    return refusal(
+      floorHit,
+      call.toolName,
+      true,
+      floorHit.above !== undefined
+        ? `acts on everything beneath \`${floorHit.above}\`, where ${RECORD}`
+        : `names a path where ${RECORD}`,
+    );
   }
   // A store's own files (`EvaluateOptions.protectedFiles`): only its own tools
   // write them, so a path one names is refused whatever a rule says.
   const fileHit = protectedFileHit(call, opts);
   if (fileHit !== undefined) {
-    return {
-      decision: "deny",
-      reason:
-        fileHit.above !== undefined
-          ? `\`${call.toolName}\` is not read-only and acts on everything beneath \`${fileHit.above}\`, which holds a file a store keeps for itself (the continuity store's focus, goals, plans and handoff), which only that store's own tools write — no rule can allow that`
-          : `\`${call.toolName}\` is not read-only and names a file a store keeps for itself (the continuity store's focus, goals, plans and handoff), which only that store's own tools write — no rule can allow that`,
-    };
+    const KEPT =
+      "a file a store keeps for itself (the continuity store's focus, goals, plans and handoff), which only that store's own tools write";
+    return refusal(
+      fileHit,
+      call.toolName,
+      true,
+      fileHit.above !== undefined
+        ? `acts on everything beneath \`${fileHit.above}\`, which holds ${KEPT}`
+        : `names ${KEPT}`,
+    );
   }
   // A run that answers people other than its operator keeps these files from
   // its tools (`EvaluateOptions.credentialRoots`), read-only calls included.
-  if (credentialHit(call, opts) !== undefined) {
-    return {
-      decision: "deny",
-      reason: `\`${call.toolName}\` names a credential file this run keeps from its tools — no rule can allow that`,
-    };
+  const credential = credentialHit(call, opts);
+  if (credential !== undefined) {
+    const does = "names a credential file this run keeps from its tools";
+    return refusal(credential, call.toolName, false, does);
   }
   if (mode === "plan") {
     // permission-integration#6 — plan mode used to consult no rule at all,
