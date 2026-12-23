@@ -461,7 +461,7 @@ const sourcesList: V1Handler = async (ctx) => {
   const read = store.sources({ cap: LIST_CAP });
   const duplicates = store.duplicates();
   const content = ctx.access.canReadContent(entry.id);
-  // The last discovery's own time: a project can have been read and hold no source.
+  // When it was last read: a project can have been read and hold no source.
   const readAt = store.manifest()?.at ?? null;
   const note =
     bindings.length === 0 && read.total === 0 && readProjectUsage(dir).state !== "present"
@@ -473,7 +473,10 @@ const sourcesList: V1Handler = async (ctx) => {
       : read.total === 0
         ? {
             present: false,
-            note: readAt === null ? "Not discovered yet" : "The last discovery kept no source",
+            note:
+              readAt === null
+                ? "The project has not been read yet"
+                : "The last time it was read, no source was kept",
             verb: `crewhaus project discover --harness ${entry.id}`,
           }
         : { present: true, note: null, verb: null };
@@ -552,7 +555,7 @@ const usageGet: V1Handler = async (ctx) => {
       ...usageNote(dir),
       verb:
         file === undefined
-          ? `crewhaus project usage connect --harness ${entry.id}`
+          ? `crewhaus project usage --harness ${entry.id}`
           : file.read?.state === "ok"
             ? null
             : `crewhaus project discover --harness ${entry.id}`,
@@ -645,17 +648,16 @@ const reportsList: V1Handler = async (ctx) => {
     body: {
       harness: entry.id,
       present: items.length > 0,
-      note: items.length > 0 ? null : `No report written yet. ${WHO_WRITES_IT}`,
+      note:
+        items.length > 0
+          ? null
+          : "No report written yet. This command shows what this week's would say.",
       verb: items.length > 0 ? null : previewVerb(entry.id),
       items,
     },
     scrubDir: dir,
   };
 };
-
-/** The harness writes the report; a person sees what it would say with the command. */
-const WHO_WRITES_IT =
-  "The harness writes one with its ProjectReport tool; this command shows what it would say";
 
 /** The command that prints the report without storing it, for one week or the current one. */
 function previewVerb(harness: string, week?: string): string {
@@ -685,10 +687,10 @@ const reportsGet: V1Handler = async (ctx) => {
         present: false,
         ...(ISO_WEEK_RE.test(week)
           ? {
-              note: `No report for that week. ${WHO_WRITES_IT}`,
+              note: "No report for that week. The harness has not written one. This command shows what it would say.",
               verb: previewVerb(entry.id, week),
             }
-          : { note: "A week is named like 2026-W48", verb: null }),
+          : { note: "A week is named like 2026-W48.", verb: null }),
         usage,
       },
       scrubDir: dir,

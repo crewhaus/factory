@@ -1,7 +1,8 @@
 /**
  * Lists every use of a harness's digest key, so a new use has to declare itself: this test
- * fails until it has a row saying what the key is used for. A record that names another key
- * file instead (`{ file }`, as the dedupe key does) is not listed.
+ * fails until it has a row saying what the key is used for. Every mention of the two
+ * functions that hand the key out is a use, called or passed on, except a call whose own
+ * arguments name another key file (`{ file: … }`, as the dedupe key's do).
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -11,7 +12,7 @@ const REPO = join(import.meta.dir, "..", "..", "..");
 
 type Row = {
   readonly file: string;
-  /** How many calls in the file take the default key. */
+  /** How many times the file takes the default key, or hands on a way to. */
   readonly calls: number;
   /** What the key is used for. */
   readonly why: string;
@@ -126,35 +127,50 @@ function codeOf(source: string): string {
     .replace(/"(?:[^"\\\n]|\\.)*"/g, (m) => `"${" ".repeat(Math.max(0, m.length - 2))}"`);
 }
 
-/** How many arguments a call takes, from its opening parenthesis, across lines. */
-function argumentsAt(code: string, open: number): number {
+/** Uses whose call names another key file through a variable, so no reader of one call sees it. */
+const OTHER_FILE: ReadonlyMap<string, number> = new Map([
+  // `const file = { file: paths.subjectKey }`, for the key it makes and the key it reads.
+  ["packages/access-control/src/device-requests.ts", 2],
+]);
+
+const NAMES = "(?:ensureDigestKey|readDigestKey)";
+
+/** An import or a re-export, with nothing renamed: it brings a name in and takes no key. */
+const BRINGS_IN = /\b(?:import|export)\s+(?:type\s+)?\{[^}]*\}\s*from\b/g;
+
+/** A call's arguments from its opening parenthesis, across lines, or `undefined`. */
+function argumentsAt(code: string, open: number): readonly string[] | undefined {
   let depth = 0;
-  let commas = 0;
-  let last = "";
+  let from = open + 1;
+  const out: string[] = [];
   for (let i = open; i < code.length; i += 1) {
     const c = code[i] as string;
     if ("([{".includes(c)) depth += 1;
-    else if (")]}".includes(c)) {
-      depth -= 1;
-      if (depth === 0) return last === "(" ? 0 : commas + (last === "," ? 0 : 1);
-    } else if (c === "," && depth === 1) commas += 1;
-    if (!/\s/.test(c)) last = c;
+    else if (")]}".includes(c)) depth -= 1;
+    if (depth === 0 || (depth === 1 && c === ",")) {
+      out.push(code.slice(from, i).trim());
+      from = i + 1;
+    }
+    if (depth === 0) return out.filter((argument) => argument !== "");
   }
-  return 0;
+  return undefined;
 }
 
-/**
- * The calls in one file that take the default key: `ensureDigestKey(dir)`,
- * `readDigestKey(dir)`, or either through a fallback, `(given ?? ensureDigestKey)(dir)`.
- */
-function defaultKeyCalls(source: string): number {
-  const code = codeOf(source);
-  let calls = 0;
-  for (const match of code.matchAll(/\b(?:ensureDigestKey|readDigestKey)\b\s*(\)\s*)?\(/g)) {
-    const open = (match.index ?? 0) + match[0].length - 1;
-    if (argumentsAt(code, open) === 1) calls += 1;
+/** Whether these arguments are a directory and an object that names a key file itself. */
+const namesAFile = (args: readonly string[] | undefined): boolean =>
+  args?.length === 2 && /^\{\s*file\s*(?::(?!\s*undefined\b)[\s\S]*)?,?\s*\}$/.test(args[1] ?? "");
+
+/** How many times one file takes the default key, or hands on a function that would. */
+function defaultKeyUses(source: string): number {
+  const code = codeOf(source).replace(BRINGS_IN, (statement) =>
+    new RegExp(`\\b${NAMES}\\s+as\\b`).test(statement) ? statement : "",
+  );
+  let uses = 0;
+  for (const match of code.matchAll(new RegExp(`\\b${NAMES}\\b(\\s*\\()?`, "g"))) {
+    const open = match[1] === undefined ? -1 : (match.index ?? 0) + match[0].length - 1;
+    if (open === -1 || !namesAFile(argumentsAt(code, open))) uses += 1;
   }
-  return calls;
+  return uses;
 }
 
 function sourcesUnder(dir: string): string[] {
@@ -181,8 +197,8 @@ function found(): { readonly read: number; readonly calls: ReadonlyMap<string, n
         read += 1;
         const file = relative(REPO, path).split("\\").join("/");
         if (file === DEFINES) continue;
-        const n = defaultKeyCalls(readFileSync(path, "utf8"));
-        if (n > 0) calls.set(file, n);
+        const n = defaultKeyUses(readFileSync(path, "utf8")) - (OTHER_FILE.get(file) ?? 0);
+        if (n !== 0) calls.set(file, n);
       }
     }
   }
@@ -222,14 +238,31 @@ describe("who takes the harness's digest key", () => {
   });
 
   test("a call is counted by its arguments, wherever the line breaks", () => {
-    expect(defaultKeyCalls("const k = await ensureDigestKey(dir);")).toBe(1);
-    expect(defaultKeyCalls("await readDigestKey(\n  harness.dir,\n);")).toBe(1);
-    expect(defaultKeyCalls("await (opts.key ?? ensureDigestKey)(dir);")).toBe(1);
-    expect(defaultKeyCalls("await ensureDigestKey(join(a, b));")).toBe(1);
-    expect(defaultKeyCalls("await ensureDigestKey(dir, {\n  file: other,\n});")).toBe(0);
-    expect(defaultKeyCalls("await readDigestKey(dir, file);")).toBe(0);
-    expect(defaultKeyCalls("// ensureDigestKey(dir)\n/* readDigestKey(dir) */")).toBe(0);
-    expect(defaultKeyCalls('say("ensureDigestKey(dir)");')).toBe(0);
-    expect(defaultKeyCalls("import { ensureDigestKey } from './x';")).toBe(0);
+    expect(defaultKeyUses("const k = await ensureDigestKey(dir);")).toBe(1);
+    expect(defaultKeyUses("await readDigestKey(\n  harness.dir,\n);")).toBe(1);
+    expect(defaultKeyUses("await (opts.key ?? ensureDigestKey)(dir);")).toBe(1);
+    expect(defaultKeyUses("await ensureDigestKey(join(a, b));")).toBe(1);
+    expect(defaultKeyUses("await ensureDigestKey(dir, {\n  file: other(a, b),\n});")).toBe(0);
+    expect(defaultKeyUses("await readDigestKey(dir, { file });")).toBe(0);
+    expect(defaultKeyUses("// ensureDigestKey(dir)\n/* readDigestKey(dir) */")).toBe(0);
+    expect(defaultKeyUses('say("ensureDigestKey(dir)");')).toBe(0);
+    expect(defaultKeyUses('import { a, ensureDigestKey } from "x";')).toBe(0);
+    expect(defaultKeyUses('export {\n  ensureDigestKey,\n  readDigestKey,\n} from "x";')).toBe(0);
+  });
+
+  test("a use is counted however the function is reached, and unless it names a file", () => {
+    for (const form of [
+      "await ensureDigestKey(dir, {});",
+      "await ensureDigestKey(dir, undefined);",
+      "await ensureDigestKey(dir, { file: undefined });",
+      "await readDigestKey(dir, options);",
+      "const key = make ? ensureDigestKey : given;\nawait key(dir);",
+      "await (make ? readDigestKey : given)(dir);",
+      "open({ digestKey: ensureDigestKey });",
+      "await records.readDigestKey(dir);",
+      'import { ensureDigestKey as key } from "x";\nawait key(dir);',
+    ]) {
+      expect([form, defaultKeyUses(form)]).toEqual([form, 1]);
+    }
   });
 });

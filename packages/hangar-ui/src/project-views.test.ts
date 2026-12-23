@@ -13,7 +13,10 @@ import {
   PROJECT_OMISSION_REASONS,
   PROJECT_SOURCE_KINDS,
 } from "../../control-contract/src/areas/creation";
-import { OMISSION_WORDS as RECORD_WORDS } from "../../tool-project/src/repo-discovery/rules";
+import {
+  OMISSION_WORDS as RECORD_WORDS,
+  failureStep,
+} from "../../tool-project/src/repo-discovery/rules";
 import { usageLeftOut } from "../../tool-project/src/repo-discovery/usage";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import * as router from "../assets/js/router.js";
@@ -26,6 +29,7 @@ import { emptyModel } from "../assets/js/ui/empty.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { resetDiscovery } from "../assets/js/v1.js";
 import {
+  NOT_UPDATED,
   changeOf,
   errorFor,
   howLong,
@@ -51,6 +55,7 @@ import {
   SOURCES_COPY,
   actionRow,
   copiesWords,
+  failureNext,
   failureWords,
   sourceModel,
   sourcesModel,
@@ -59,6 +64,8 @@ import {
   usageModel,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/project-sources.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { WORK_COPY, declineReasonCard, declineReasonModel } from "../assets/js/views/work.js";
 
 const HRN = "hrn_0123456789abcdef";
 const NOW = Date.parse("2026-11-26T12:00:00.000Z");
@@ -179,6 +186,34 @@ describe("a connection that could not be checked", () => {
     }
   });
 
+  test("a failure another check would not fix says what would, and the CLI says the same", () => {
+    const steps = [
+      "sync app: the code host refused the credential, or it cannot see this repository.",
+      "The folder is not the one that was added",
+      "sync app: the code host did not answer in time.",
+      "The check took too long",
+      undefined,
+    ].map((why) => {
+      const next = failureNext(why);
+      const cli = failureStep(why);
+      expect(next).toEqual(cli === undefined ? null : { text: cli.text, twin: cli.verb ?? null });
+      return next?.text ?? null;
+    });
+    expect(steps).toEqual([
+      "Reconnect GitHub, then check again.",
+      "Put the folder back and read the project again, or connect the new one.",
+      null,
+      null,
+      null,
+    ]);
+    const why = "The folder is not the one that was added";
+    const row = (over: Record<string, unknown>) =>
+      sourcesModel(answer({ bindings: [binding({ why, ...over })] }), NOW, { hrn: HRN })
+        .connections[0].next;
+    expect(row({ provider: "local", sync: "failed" })).toEqual(failureNext(why));
+    expect(row({ provider: "local", sync: "ok" })).toBeNull();
+  });
+
   test("one that was checked has no badge; a folder is read in place and has nothing to check", () => {
     const { connections, mayCheck } = sourcesModel(
       answer({
@@ -297,11 +332,11 @@ describe("the list", () => {
     });
     expect(none.read).toBeNull();
     const verb = `crewhaus project discover --harness ${HRN}`;
-    const unread = answer({ note: "Not discovered yet", verb, readAt: null });
+    const unread = answer({ note: "The project has not been read yet", verb, readAt: null });
     // A caller who may read it gets the button, with the command beside it; another the command.
     expect(sourcesModel(unread, NOW, { hrn: HRN, can: ALL })).toMatchObject({
       read: { twin: verb },
-      empty: { message: "Not discovered yet.", verb: null },
+      empty: { message: "The project has not been read yet.", verb: null },
     });
     expect(sourcesModel(unread, NOW, { hrn: HRN })).toMatchObject({ read: null, empty: { verb } });
     // A usage file alone is something to read.
@@ -311,7 +346,7 @@ describe("the list", () => {
     ).not.toBeNull();
   });
 
-  test("what discovery did not read is shown with what it left out, and on its connection", () => {
+  test("what was not read is shown with what it left out, and on its connection", () => {
     const unread = [
       { binding: "app", part: "the rest of the files", reason: "timed-out", count: 2 },
       { binding: "app", part: "the rest of the tree", reason: "cap-reached" },
@@ -361,6 +396,19 @@ describe("the list", () => {
     const unread = [{ binding: "app", part: "the folder", reason: "timed-out" }];
     expect(detail({ unread })).toBe("What it did not read is listed below, with why.");
   });
+
+  test("a list of which nothing was kept says so, and where the rest is", () => {
+    const of = (...items: unknown[]) => sourcesModel(answer({ items }), NOW, { hrn: HRN });
+    const left = source(1, { state: "omitted", reason: "secret-shaped" });
+    expect(of(left, source(2, { state: "excluded", reason: "excluded" }))).toMatchObject({
+      nothingKept: true,
+      empty: null,
+      rows: [],
+    });
+    expect(of(left, source(2)).nothingKept).toBe(false);
+    expect(of()).toMatchObject({ nothingKept: false, empty: { cause: "no-data" } });
+    expect(SOURCES_COPY.nothingKept).toContain(SOURCES_COPY.left);
+  });
 });
 
 describe("usage", () => {
@@ -385,7 +433,7 @@ describe("usage", () => {
       "Left out: 7 rows whose event name looks like an identifier",
       "Left out: 1 row whose version looks like an identifier",
       "Left out: 2 rows: each could not be read",
-      "Left out: 1 row: it came after discovery read as much as it reads at once",
+      "Left out: 1 row: it was past the most Home reads at once",
       "Left out: 1 event name: it was excluded by a person",
     ]);
     // The same words the CLI prints.
@@ -767,7 +815,7 @@ describe("a page that keeps itself current", () => {
 
   /** A page over `state`, which a test changes; each read waits until it is let go. */
   function world(drawPage?: (host: FakeNode, text: string, page: unknown) => void) {
-    const state = { text: "one", reads: 0, drawn: [] as string[] };
+    const state = { text: "one", reads: 0, drawn: [] as string[], fails: false };
     const waiting: (() => void)[] = [];
     let hold = false;
     let frame: (event: string) => void = () => {};
@@ -787,7 +835,7 @@ describe("a page that keeps itself current", () => {
         state.reads += 1;
         const text = state.text;
         if (hold) await new Promise<void>((go) => waiting.push(go));
-        return { text, snapshotAt: state.reads };
+        return state.fails ? null : { text, snapshotAt: state.reads };
       },
       draw: (host: FakeNode, given: { text: string }, live: unknown) => {
         state.drawn.push(given.text);
@@ -884,6 +932,39 @@ describe("a page that keeps itself current", () => {
     expect(FakeNode.active).toBe(w.heading);
   });
 
+  test("an offer that could not be drawn says so, and keeps the reader on its button", async () => {
+    const w = world();
+    await w.page.show();
+    w.body.button()?.focus();
+    w.state.text = "two";
+    await w.send("connection.synced");
+    const show = w.notice().button() as FakeNode;
+    show.focus();
+    w.state.fails = true;
+    await show.click();
+    await show.click();
+    expect(w.state.drawn).toEqual(["one"]);
+    expect(w.notice().textContent).toBe(`Sources changed. Show them ${NOT_UPDATED}`);
+    expect(FakeNode.active).toBe(show);
+    w.state.fails = false;
+    await show.click();
+    expect(w.state.drawn).toEqual(["one", "two"]);
+    expect(w.notice().textContent).toBe("");
+  });
+
+  test("an offer brings the control in use out from under it, and moves nothing else", async () => {
+    const w = world();
+    await w.page.show();
+    const moved: unknown[] = [];
+    const at = w.body.button() as FakeNode & { scrollIntoView?: (how: unknown) => void };
+    at.scrollIntoView = (how) => moved.push(how);
+    w.state.text = "two";
+    at.focus();
+    await w.send("connection.synced");
+    await w.send("connection.synced");
+    expect(moved).toEqual([{ block: "nearest" }]);
+  });
+
   test("the reader's own action draws at once and keeps their place", async () => {
     const w = world();
     await w.page.show();
@@ -922,7 +1003,10 @@ describe("a page that keeps itself current", () => {
     beforeAll(() => {
       resetDiscovery();
       const table = {
-        operations: [{ id: "project.discover", method: "POST", path: "/api/v1/discover" }],
+        operations: [
+          { id: "project.discover", method: "POST", path: "/api/v1/discover" },
+          { id: "work.declineReason", method: "POST", path: "/api/v1/decline" },
+        ],
       };
       const reply = (status: number, body: unknown) =>
         ({ ok: status < 400, status, json: async () => body }) as Response;
@@ -1016,6 +1100,90 @@ describe("a page that keeps itself current", () => {
       });
       expect(w.state.drawn).toEqual(["one", "two"]);
       expect(w.status()).toContain("Another one is running.");
+    });
+
+    test("one that is refused leaves the reader on its button", async () => {
+      const w = acting();
+      await w.page.show();
+      const button = w.button();
+      button.focus();
+      await button.click();
+      await answers.shift()?.(503, { error: { code: "unavailable", message: "Home is busy." } });
+      expect(w.status()).toBe("Not done: Home is busy.");
+      expect(w.button()).toBe(button);
+      expect(FakeNode.active).toBe(button);
+      expect(button.getAttribute("aria-disabled")).toBeNull();
+    });
+
+    test("one that is done says so when the page cannot be read again, and says that too", async () => {
+      const w = acting();
+      await w.page.show();
+      w.button().focus();
+      await w.button().click();
+      w.state.fails = true;
+      await answers.shift()?.(200, DONE);
+      expect(w.state.drawn).toEqual(["one"]);
+      expect(w.status()).toBe(`Read. ${NOT_UPDATED}`);
+      expect(FakeNode.active).toBe(w.button());
+    });
+
+    test("an answer to why that Home did not keep stays typed, says why, and keeps the reader's place", async () => {
+      FakeNode.active = null;
+      sends = 0;
+      const wi = "wi_01m76e6f05hp514w9j4v3qymka";
+      const saved: string[] = [];
+      const model = declineReasonModel({ state: "ask" }, { id: wi }, { "h.run.submit": true }, HRN);
+      const card = declineReasonCard(model, {
+        wi,
+        ref: `${HRN}/work/${wi}`,
+        after: async (_answer: unknown, words: string) => {
+          saved.push(words);
+        },
+      }) as FakeNode;
+      const all = (node: FakeNode): FakeNode[] => [node, ...node.children.flatMap(all)];
+      const nodes = all(card);
+      const [save, skip] = nodes.filter((n) => n.tag === "button") as [FakeNode, FakeNode];
+      const inputs = nodes.filter((n) => n.tag === "input") as (FakeNode & {
+        checked?: boolean;
+        value?: string;
+      })[];
+      const [radio, note] = [inputs[0], inputs.at(-1)];
+      if (radio === undefined || note === undefined) throw new Error("no fields");
+      const status = nodes.find((n) => n.attrs["role"] === "status") as FakeNode;
+      radio.checked = true;
+      radio.value = radio.attrs["value"] as string;
+      note.value = "Not for us.";
+      const submit = async () => {
+        for (const fn of card.listeners["submit"] ?? []) {
+          (fn as unknown as (event: unknown) => void)({ preventDefault: () => {} });
+        }
+        for (let i = 0; i < 40; i++) await Promise.resolve();
+      };
+      save.focus();
+      await submit();
+      await submit();
+      await skip.click();
+      expect(sends).toBe(1);
+      expect(save.getAttribute("aria-disabled")).toBe("true");
+      expect((save as unknown as { disabled?: boolean }).disabled).toBeUndefined();
+      // 200 only says that Home answered: the receipt says the answer was not kept.
+      await answers.shift()?.(200, {
+        receipt: { state: "rejected" },
+        problem: "Somebody has answered this already.",
+      });
+      expect(status.textContent).toBe("Not done: Somebody has answered this already.");
+      expect(saved).toEqual([]);
+      expect(note.value).toBe("Not for us.");
+      expect(FakeNode.active).toBe(save);
+      expect([save, skip].map((b) => b.getAttribute("aria-disabled"))).toEqual([null, null]);
+      skip.focus();
+      await skip.click();
+      await answers.shift()?.(503, { error: { code: "unavailable", message: "Home is busy." } });
+      expect(status.textContent).toBe("Not done: Home is busy.");
+      expect(FakeNode.active).toBe(skip);
+      await submit();
+      await answers.shift()?.(200, DONE);
+      expect(saved).toEqual([WORK_COPY.answerSaved]);
     });
 
     test("a reader who moved to a field meanwhile keeps the field, and is offered the change", async () => {

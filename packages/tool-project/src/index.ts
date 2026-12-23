@@ -32,13 +32,14 @@ import { type RunContext, budgetPeriodOfRun, tagContent } from "@crewhaus/run-co
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
-import { assertHarnessCwd, syncOutcomes } from "@crewhaus/tool-work/workspace";
+import { assertHarnessCwd, credentialValues, syncOutcomes } from "@crewhaus/tool-work/workspace";
 import { z } from "zod";
 import {
   type DiscoverDeps,
   type ProjectStore,
   buildReport,
   discoverProject,
+  holdsSecret,
   isoWeekOf,
   projectStore,
   reportSectionText,
@@ -127,8 +128,8 @@ async function classifyRows(
 const SUMMARY_MAX_CHARS = 2000;
 
 /**
- * Keep a harness's summary of a week, checked at `memory` before anything is written: its
- * words, without control characters. Answers what to say when it was not kept.
+ * Keep a harness's summary of a week, checked for secrets and then at `memory` before anything
+ * is written: its words, without control characters. Answers what to say when it was not kept.
  */
 async function keepSummary(
   store: ProjectStore,
@@ -138,6 +139,8 @@ async function keepSummary(
     readonly classify: Classify;
     readonly now: () => number;
     readonly rc: RunContext | undefined;
+    /** The credential values no stored text may hold, as discovery has them. */
+    readonly values: readonly string[];
   },
 ): Promise<string | undefined> {
   const notKept = (why: string): string => `The summary was not kept: ${why}.`;
@@ -146,6 +149,7 @@ async function keepSummary(
     .replace(/(?!\n)[\p{Cc}\p{Cf}\u2028\u2029]/gu, "")
     .trim();
   if (text === "") return notKept("it has no text");
+  if (holdsSecret(text, deps.values)) return notKept("it looked like it holds a secret");
   const verdict = await deps.classify(text, { origin: "memory" });
   if (verdict.action === "redact") return notKept("it looked like it may hold instructions");
   const wrote = store.writeSummary(week, {
@@ -258,7 +262,7 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
       });
       if (read.rows.length === 0) {
         return read.total === 0
-          ? "Not discovered yet. A person runs: crewhaus project discover"
+          ? "The project has not been read yet. A person runs: crewhaus project discover"
           : "No sources match.";
       }
       const rows = read.rows.map((line) => ({
@@ -369,7 +373,8 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
     execute: async (_input, ctx) => {
       const store = projectStore(dirOf(), { now });
       const read = store.map();
-      if (read === undefined) return "Not discovered yet. A person runs: crewhaus project discover";
+      if (read === undefined)
+        return "The project has not been read yet. A person runs: crewhaus project discover";
       const rows: Row[] = [];
       for (const [name, map] of Object.entries(read.maps).sort(([a], [b]) => (a < b ? -1 : 1))) {
         rows.push({
@@ -393,7 +398,7 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
       for (const [name, map] of Object.entries(read.maps).sort(([a], [b]) => (a < b ? -1 : 1))) {
         out.push(
           "",
-          `## ${name}: ${map.files} files${map.truncated ? " (the tree was longer than discovery reads)" : ""}`,
+          `## ${name}: ${map.files} files${map.truncated ? " (it has more files than one read takes)" : ""}`,
           "Directories:",
           text.get(`${name}.dirs`) ?? "(none)",
           `Languages: ${text.get(`${name}.languages`) ?? "(none)"}`,
@@ -494,7 +499,12 @@ export function createProjectTools(deps: ProjectToolsDeps = {}): {
       const kept =
         input.summary === undefined
           ? undefined
-          : await keepSummary(store, week, input.summary, { classify, now, rc });
+          : await keepSummary(store, week, input.summary, {
+              classify,
+              now,
+              rc,
+              values: credentialValues(deps.discover?.env ?? process.env),
+            });
       const period = budgetPeriodOfRun(rc);
       const identity = readHarnessIdentity(dir);
       const model = buildReport(dir, week, {

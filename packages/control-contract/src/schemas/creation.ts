@@ -360,7 +360,15 @@ export const projectReportSection = z
     id: oneOf(PROJECT_REPORT_SECTIONS),
     heading: z.string(),
     by: z.enum(["records", "harness"]),
-    lines: z.array(z.object({ text: z.string(), refs: z.array(projectReportRef) }).passthrough()),
+    lines: z.array(
+      z
+        .object({
+          text: z.string(),
+          attempt: z.string().min(1).optional(),
+          refs: z.array(projectReportRef),
+        })
+        .passthrough(),
+    ),
   })
   .passthrough();
 

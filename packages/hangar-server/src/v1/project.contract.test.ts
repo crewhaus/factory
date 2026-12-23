@@ -329,13 +329,17 @@ describe("what the last discovery did not read", () => {
         return answer.body;
       };
       const deps = { env: {}, actor: { by: mintId("prn") } };
-      expect(await list()).toMatchObject({ unread: [], note: "Not discovered yet", readAt: null });
+      expect(await list()).toMatchObject({
+        unread: [],
+        note: "The project has not been read yet",
+        readAt: null,
+      });
       await discoverProject(k.dir, { ...deps, deadlineSignal: AbortSignal.abort() });
       expect(await list()).toMatchObject({
         items: [],
         unread: [{ binding: "site", part: "the folder", reason: "timed-out" }],
         bindings: [{ name: "site", sync: "failed", why: "The check took too long" }],
-        note: "The last discovery kept no source",
+        note: "The last time it was read, no source was kept",
         readAt: expect.any(String),
       });
       await discoverProject(k.dir, { ...deps, caps: { treeEntries: 2 } });
@@ -417,7 +421,7 @@ describe("the usage file", () => {
     expect(none.body).toMatchObject({
       present: false,
       note: "Usage unknown: no usage data is connected",
-      verb: `crewhaus project usage connect --harness ${k.id}`,
+      verb: `crewhaus project usage --harness ${k.id}`,
     });
     const refusals: Array<[unknown, string | undefined, number]> = [
       [{ path: "usage.jsonl" }, undefined, 400],
@@ -562,7 +566,7 @@ describe("the weekly report", () => {
     expect(problemsOf("projectReportAnswer", one.body)).toEqual([]);
     expect(one.body).toMatchObject({
       present: false,
-      note: "No report for that week. The harness writes one with its ProjectReport tool; this command shows what it would say",
+      note: "No report for that week. The harness has not written one. This command shows what it would say.",
       verb: `crewhaus project report --week 2026-W48 --preview --harness ${k.id}`,
     });
     const list = await get(project(k.id, "reports"));

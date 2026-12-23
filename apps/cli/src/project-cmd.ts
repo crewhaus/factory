@@ -44,6 +44,7 @@ import {
   OMISSION_WORDS,
   type ReportOptions,
   discoverProject,
+  failureStep,
   isoWeekOf,
   projectStore,
   renderReport,
@@ -102,8 +103,8 @@ const USAGE = [
   "       crewhaus project usage connect <file> | disconnect [--harness <h>]",
   "       crewhaus project reports [--harness <h>]",
   "       crewhaus project report [--week <isoWeek>] [--preview] [--harness <h>]",
-  "  A harness's project record: what discovery read from the repositories bound to it, and",
-  "  what it left out. <h> is a harness id or its directory; without it, the current directory.",
+  "  A harness's project record: what was read from the repositories bound to it, and what",
+  "  was left out. <h> is a harness id or its directory; without it, the current directory.",
   "  A usage file is a .jsonl, .ndjson or .csv export outside the harness. Only its event names,",
   "  counts, dates and versions are kept.",
 ];
@@ -274,10 +275,17 @@ async function runVerb(
       }
       const connections = bindings
         .sort(([a], [b]) => (a < b ? -1 : 1))
-        .map(
-          ([name, b]) =>
+        .flatMap(([name, b]) => {
+          const step = b.sync === "failed" ? failureStep(b.why) : undefined;
+          return [
             `${terminalSafe(name)}  ${b.provider}  ${terminalSafe(b.repo ?? "")}  ${checkedWords(b, now())}`,
-        );
+            ...(step === undefined
+              ? []
+              : [
+                  `    ${step.text}${step.verb === undefined ? "" : ` Add one with: ${step.verb}`}`,
+                ]),
+          ];
+        });
       if (read.total === 0) {
         const anything = bindings.length > 0 || readProjectUsage(dir).state === "present";
         return {
@@ -285,8 +293,8 @@ async function runVerb(
             !anything
               ? "No repository is connected to this harness. Bind one with: crewhaus repo bind <name> <con>"
               : readAt === null
-                ? `Not discovered yet. Read the bound repositories with: crewhaus project discover${onHarness}`
-                : `The last discovery, at ${terminalSafe(readAt)}, kept no source. Read again with: crewhaus project discover${onHarness}`,
+                ? `The project has not been read yet. Read it with: crewhaus project discover${onHarness}`
+                : `The last time it was read, at ${terminalSafe(readAt)}, no source was kept. Read again with: crewhaus project discover${onHarness}`,
             ...connections,
             `${usage.note}.`,
             ...unread.map(unreadLine),
@@ -504,9 +512,9 @@ async function runVerb(
   }
   const counts = value?.counts;
   const done: Readonly<Record<string, string>> = {
-    "project.discover": `Discovered${counts !== undefined ? `: ${counts.included} read, ${counts.omitted} left out` : ""}. See them with: crewhaus project sources${onHarness}`,
+    "project.discover": `The project was read${counts !== undefined ? `: ${counts.included} kept, ${counts.omitted} left out` : ""}. See them with: crewhaus project sources${onHarness}`,
     "project.sources.exclude": args.booleans.has("undo")
-      ? "The source is back in what discovery reads."
+      ? "The source is back in what the harness reads."
       : "The source is left out of what any model sees.",
     "project.usage.connect": `The usage file is connected. Read it with: crewhaus project discover${onHarness}`,
     "project.usage.disconnect":
@@ -515,7 +523,7 @@ async function runVerb(
   return { lines: [done[kind] ?? "Done", `  receipt ${receipt.id}`], exitCode: 0 };
 }
 
-/** One part the last discovery did not read, and why. */
+/** One part that was not read, and why. */
 function unreadLine(line: ProjectUnreadView): string {
   const of = line.binding !== undefined ? ` of ${terminalSafe(line.binding)}` : "";
   const count = line.count !== undefined ? ` (${line.count})` : "";

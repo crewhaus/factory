@@ -6,7 +6,7 @@
  * and draws only what changed. It never redraws under a reader's focus or over something
  * half typed, or while an action of the page is running: it says the page changed and offers
  * it instead. One refresh answers a burst of events, and is announced once, politely. Nothing
- * here scrolls.
+ * here scrolls, but for a control in use that the offer would cover.
  *
  * The words are pure functions, so the tests read them with a fixed clock and no DOM.
  */
@@ -131,12 +131,16 @@ export function reader(load) {
   };
 }
 
+/** What a page says when Home did something and then could not say what the page is now. */
+export const NOT_UPDATED = "This page could not be updated. Reload it to see what changed.";
+
 /**
  * Show one page and keep it current. `read()` answers what to draw, or null when Home gave
  * nothing new to show; `draw(body, answer, page)` draws it. `wants(event)` picks the events
  * that can change it. Answers `{show, refresh, find}`: `refresh({focus})` is for what the
  * reader asked for, so it draws at once and puts focus on `focus` (a selector), else the
- * heading.
+ * heading. It answers false when Home gave nothing to draw, and so does `ended`: what is on
+ * screen is then older than what the reader just did, and the caller says so.
  *
  * An action of the page calls `began(name, words)` and then `ended(name, {redraw, from,
  * focus})`. While one runs nothing is redrawn, so what it says stays in front of the reader;
@@ -169,6 +173,7 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
   const offer = () => {
     if (offered) return;
     offered = true;
+    const failed = el("span", {});
     clear(notice).appendChild(
       el("p", {}, [
         `${words.changed} `,
@@ -176,29 +181,39 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
           class: "btn",
           type: "button",
           text: words.show,
-          onClick: () => void page.refresh(),
+          onClick: async () => {
+            if ((await page.refresh()) || gone()) return;
+            failed.textContent = ` ${NOT_UPDATED}`;
+            announce(NOT_UPDATED);
+          },
         }),
+        failed,
       ]),
     );
     announce(words.changed);
+    // The offer stays at the top of the window: what it would cover comes out from under it.
+    const at = active();
+    if (body.contains(at)) at.scrollIntoView?.({ block: "nearest" });
   };
   const changed = async () => {
     if (actions.size > 0) {
       missed = true;
-      return;
+      return true;
     }
     if (running) {
       again = true;
-      return;
+      return true;
     }
     running = true;
+    let heard = true;
     try {
       do {
         again = false;
         asked += 1;
         const turn = asked;
         const answer = await read();
-        if (gone()) return;
+        if (gone()) return true;
+        heard = answer !== null;
         if (answer === null) continue;
         if (actions.size > 0) {
           missed = true;
@@ -215,19 +230,24 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
     } finally {
       running = false;
     }
+    return heard;
   };
   const page = {
     async show() {
       asked += 1;
       const turn = asked;
       const answer = await read();
-      if (ctx.signal?.aborted === true || answer === null) return;
+      if (ctx.signal?.aborted === true) return true;
+      if (answer === null) return false;
       paint(turn, answer);
+      return true;
     },
     async refresh({ focus = null } = {}) {
-      await page.show();
+      const drew = await page.show();
       const target = focus === null ? null : body.querySelector(focus);
-      (target ?? heading).focus();
+      // Nothing was drawn, so the reader stays on what they pressed.
+      if (drew || target !== null) (target ?? heading).focus();
+      return drew;
     },
     began(name, words = "") {
       actions.set(name, words);
@@ -235,12 +255,13 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
     async ended(name, { redraw, from = null, focus = null }) {
       actions.delete(name);
       if (redraw) missed = true;
-      if (!missed || actions.size > 0 || gone()) return;
+      if (!missed || actions.size > 0 || gone()) return true;
       missed = false;
       const at = active();
       if (redraw && (at === null || at === from || at === document.body)) {
-        await page.refresh({ focus });
-      } else await changed();
+        return page.refresh({ focus });
+      }
+      return changed();
     },
     /** What the action called `name` says while it runs, or null when it is not running. */
     running: (name) => actions.get(name) ?? null,

@@ -129,8 +129,13 @@ describe("crewhaus project sources", () => {
     dirs.push(moved);
     renameSync(folder, moved);
     await w.project(["discover"]);
-    expect(text(await w.project(["sources"]))).toContain(
-      "Never checked: The folder is not the one that was added",
+    const never = (await w.project(["sources"])).lines;
+    const at = never.findIndex((line) =>
+      line.includes("Never checked: The folder is not the one that was added"),
+    );
+    // The next line says what fixes it: checking again would not.
+    expect(never[at + 1]).toBe(
+      "    Put the folder back and read the project again, or connect the new one. Add one with: crewhaus repo add <folder>",
     );
     renameSync(moved, folder);
     await w.project(["discover"]);
@@ -170,7 +175,7 @@ describe("what a discovery did not read", () => {
     const out = await w.project(["sources"]);
     expect(text(out)).toMatch(/^src_/m);
     expect(out.lines.at(-1)).toBe(
-      "Not read: the rest of the tree of notes: it came after discovery read as much as it reads at once",
+      "Not read: the rest of the tree of notes: it was past the most Home reads at once",
     );
     expect(JSON.parse(text(await w.project(["sources", "--json"])))["unread"]).toEqual([
       { binding: "notes", part: "the rest of the tree", reason: "cap-reached" },
@@ -182,13 +187,17 @@ describe("what a discovery did not read", () => {
     const folder = tmp("project-cmd-late-");
     writeFileSync(join(folder, "README.md"), "x\n");
     await bound(w, folder);
-    expect((await w.project(["sources"])).lines[0]).toStartWith("Not discovered yet.");
+    expect((await w.project(["sources"])).lines[0]).toStartWith(
+      "The project has not been read yet.",
+    );
     const ended = AbortSignal.abort();
     await discoverProject(w.harness, { env: {}, actor: ACTOR, deadlineSignal: ended });
     const out = await w.project(["sources"]);
-    expect(out.lines[0]).toMatch(/^The last discovery, at \d{4}-.+, kept no source\. Read again/);
+    expect(out.lines[0]).toMatch(
+      /^The last time it was read, at \d{4}-.+, no source was kept\. Read again/,
+    );
     expect(out.lines.at(-1)).toBe(
-      "Not read: the folder of notes: it was not reached before discovery ran out of time",
+      "Not read: the folder of notes: it was not reached before the read ran out of time",
     );
   });
 });
@@ -213,7 +222,7 @@ describe("crewhaus project usage", () => {
     expect(record.state === "present" && record.file.path).toBe(file);
     expect(text(await w.project(["usage"]))).toContain("the usage file has not been read");
     // Nothing is bound: the usage file alone is read.
-    expect((await w.project(["sources"])).lines[0]).toContain("Not discovered yet");
+    expect((await w.project(["sources"])).lines[0]).toContain("The project has not been read yet");
     expect((await w.project(["discover"])).exitCode).toBe(0);
     const read = await w.project(["usage"]);
     expect(read.lines[0]).toBe("Observed: 4 events, newest 2026-11-24.");
@@ -299,7 +308,7 @@ describe("crewhaus project report --preview", () => {
     expect(text(none)).not.toContain("could not be read");
   });
 
-  test("the command Home names when there is no report prints one", async () => {
+  test("the commands Home names when there is no report and no usage file run", async () => {
     const home = await v1Home();
     try {
       const h = await home.harness("project-cmd-absent", { specExtra: "tools: [read]" });
@@ -321,6 +330,21 @@ describe("crewhaus project report --preview", () => {
           at === path ? /^# Project report, \d{4}-W\d{2}$/ : /^# Project report, 2026-W48$/,
         );
       }
+      const usage = (await home.call("GET", `/api/v1/harnesses/${h.id}/project/usage`)).body;
+      expect(usage["present"]).toBe(false);
+      const words = shellWords(String(usage["verb"]))[0] ?? [];
+      const out = await runProjectCommand(words.slice(2), {
+        env: {
+          CREWHAUS_REGISTRY_ROOT: home.t.registryRoot,
+          CREWHAUS_HANGAR_ROOT: home.t.hangarRoot,
+        },
+        cwd: tmp("project-cmd-elsewhere-"),
+      });
+      expect(out.exitCode).toBe(0);
+      expect(out.lines).toEqual([
+        `${usage["note"]}.`,
+        `Connect a file with: crewhaus project usage connect <file> --harness ${h.id}`,
+      ]);
     } finally {
       await home.t.stop();
     }

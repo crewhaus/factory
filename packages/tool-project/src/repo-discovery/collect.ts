@@ -159,8 +159,12 @@ export function chunksOf(text: string, max: number): { span: [number, number]; t
   return out;
 }
 
-/** Whether any line of `text` holds a credential's shape or a value held. */
-function holdsSecret(text: string, values: readonly string[]): boolean {
+/**
+ * Whether any line of `text` holds a credential's shape or a value held: such text is not stored.
+ *
+ * First consumers: the collectors here, and the summary a harness writes.
+ */
+export function holdsSecret(text: string, values: readonly string[]): boolean {
   for (const line of text.split("\n")) if (secretIn(line, values) !== undefined) return true;
   return false;
 }

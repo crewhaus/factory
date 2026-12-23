@@ -80,6 +80,24 @@ async function accessible(page: Page, where: string, out: string[]): Promise<voi
   if (viewport !== null) await page.setViewportSize(viewport);
 }
 
+/** Check the repository again from outside the page's own controls, as another window would. */
+async function checkElsewhere(page: Page, harness: string): Promise<void> {
+  await page.evaluate(async (path) => {
+    const secret = sessionStorage.getItem("hangar.session");
+    const answer = await fetch(path, {
+      method: "POST",
+      headers: {
+        "CrewHaus-Protocol": "crewhaus.hangar.v1",
+        "content-type": "application/json",
+        ...(secret ? { authorization: `Bearer ${secret}` } : {}),
+      },
+      body: "{}",
+    });
+    // A body nobody reads keeps its request open.
+    await answer.text();
+  }, `/api/v1/harnesses/${harness}/connections/app/sync`);
+}
+
 /** The control a page's reader is on, by the name the page gives it. */
 const focused = (page: Page): Promise<string | undefined> =>
   page.evaluate(() => (document.activeElement as HTMLElement | null)?.dataset?.["focus"]);
@@ -158,20 +176,7 @@ export const stewardSourcesAndReports: Journey = {
     await stop();
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
     const badge = page.getByText(/^Not checked for less than an hour: GitHub unreachable$/);
-    await page.evaluate(async (path) => {
-      const secret = sessionStorage.getItem("hangar.session");
-      const answer = await fetch(path, {
-        method: "POST",
-        headers: {
-          "CrewHaus-Protocol": "crewhaus.hangar.v1",
-          "content-type": "application/json",
-          ...(secret ? { authorization: `Bearer ${secret}` } : {}),
-        },
-        body: "{}",
-      });
-      // A body nobody reads keeps its request open.
-      await answer.text();
-    }, `/api/v1/harnesses/${harness.id}/connections/app/sync`);
+    await checkElsewhere(page, harness.id);
     await badge.first().waitFor({ timeout: 60_000 });
     const again = '[data-focus="check-app"]';
     await tabTo(page, again);
@@ -186,6 +191,40 @@ export const stewardSourcesAndReports: Journey = {
     );
     if (!same) out.push("the page was loaded again");
     await accessible(page, "the sources, not checked", out);
+
+    // Far down the page, the offer to show what changed is in sight and covers nothing in use.
+    const viewport = page.viewportSize();
+    await page.setViewportSize({ width: 1000, height: 320 });
+    const last = page
+      .locator(".project-page")
+      .locator("a:visible, button:visible, summary:visible")
+      .last();
+    await last.focus();
+    await checkElsewhere(page, harness.id);
+    const offer = page.locator(".project-notice p");
+    await offer.waitFor({ timeout: 60_000 });
+    const seen = await page.evaluate(() => {
+      const box = document.querySelector(".project-notice")?.getBoundingClientRect();
+      const at = document.activeElement?.getBoundingClientRect();
+      return {
+        scrolled: globalThis.scrollY,
+        offer: box === undefined ? null : [box.top, box.bottom],
+        focus: at === undefined ? null : [at.top, at.bottom],
+        height: globalThis.innerHeight,
+      };
+    });
+    const [top = -1, bottom = -1] = seen.offer ?? [];
+    const [from = -1, to = -1] = seen.focus ?? [];
+    if (
+      seen.scrolled === 0 ||
+      top < 0 ||
+      bottom > seen.height ||
+      from < bottom ||
+      to > seen.height
+    ) {
+      out.push(`the offer and the reader's place: ${JSON.stringify(seen)}`);
+    }
+    if (viewport !== null) await page.setViewportSize(viewport);
 
     if (out.length > 0) throw new Error(`a steward's sources:\n  ${out.join("\n  ")}`);
     await declinedAndReported(page, out);

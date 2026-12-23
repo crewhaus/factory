@@ -9,6 +9,8 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  CONNECTION_KINDS,
+  CONNECTION_KIND_STATES,
   EVENT_TAXONOMY,
   type EventType,
   IDEMPOTENCY_HEADER,
@@ -25,6 +27,7 @@ import {
 } from "../../../tool-work/src/workspace/test-helpers";
 import { bearer } from "../__test__/browser";
 import { type V1Home, v1Home } from "../__test__/v1-home";
+import { connectionEventsProjection } from "../connection-events";
 import { HOME_AREAS } from "./areas";
 import { projectLineEvent } from "./project-events";
 
@@ -112,7 +115,7 @@ type Row = {
 const EMITTERS = {
   "connection.added": {
     on: "home",
-    payload: ["connection", "state"],
+    payload: ["connection", "kind", "state"],
     run: async () => {
       const added = await act("POST", "/api/v1/connections/repositories", {
         provider: "github",
@@ -131,7 +134,7 @@ const EMITTERS = {
   },
   "connection.state": {
     on: "home",
-    payload: ["connection", "state"],
+    payload: ["connection", "kind", "state"],
     run: () => onHarness("POST", "/connections/app/sync"),
   },
   "connection.synced": {
@@ -156,7 +159,7 @@ const EMITTERS = {
   },
   "connection.removed": {
     on: "home",
-    payload: ["connection", "state"],
+    payload: ["connection", "kind", "state"],
     run: () => act("DELETE", `/api/v1/connections/${con}`, {}),
   },
 } as const satisfies Record<EventName, Row>;
@@ -198,6 +201,7 @@ describe("each declared event", () => {
         if (sent.payload["connection"] !== undefined) {
           expect(sent.payload["connection"]).toBe(con);
         }
+        if (row.on === "home") expect(sent.payload["kind"]).toBe("repository");
       },
       SLOW,
     );
@@ -241,6 +245,29 @@ describe("a line on the log", () => {
       sensitivity: EVENT_TAXONOMY["connection.synced"].sensitivity,
       payload: { connection, sync: "failed" },
     });
+  });
+
+  test("of Home's connections log says what kind of connection it is, or sends nothing", () => {
+    const projection = connectionEventsProjection();
+    const connection = "con_01m76e6f05hp514w9j4v3qymka";
+    const sent = (kind: unknown, state: string) => {
+      const record = { v: 1, at, id: connection, event: "added", state, kind };
+      const after = projection.fold(
+        projection.empty(),
+        { kind: "line", record } as never,
+        "evt_1" as never,
+      );
+      return projection.changes?.(projection.empty(), after, at).map((change) => change.payload);
+    };
+    for (const kind of CONNECTION_KINDS) {
+      const [state] = CONNECTION_KIND_STATES[kind];
+      expect(sent(kind, state as string)).toEqual([{ connection, kind, state }]);
+    }
+    // One from before kinds existed is a repository's; one of no known kind is no event.
+    expect(sent(undefined, "pending")).toEqual([
+      { connection, kind: "repository", state: "pending" },
+    ]);
+    expect(sent("planted-kind", "pending")).toEqual([]);
   });
 
   test("of a type this log does not hold, or that is no event, sends nothing", () => {
@@ -299,7 +326,9 @@ describe("an open stream", () => {
         await tick();
       });
       expect(added).toHaveLength(1);
-      expect(added[0]).toMatchObject({ payload: { connection: con, state: "pending" } });
+      expect(added[0]).toMatchObject({
+        payload: { connection: con, kind: "repository", state: "pending" },
+      });
       await onHarness("POST", "/connections", { name: "notes", connection: con, scope: "read" });
       const found = await frames(`/api/v1/harnesses/${h.id}/events`, "project.discovered", () =>
         onHarness("POST", "/project/discover"),

@@ -59,23 +59,54 @@ export function lowered<T extends Readonly<Record<string, number>>>(
   return out as { readonly [K in keyof T]: number };
 }
 
-/** A reason discovery left a source out, in words a person reads. */
+/** Why a source was left out, in words a person reads. */
 export const OMISSION_WORDS: Readonly<Record<ProjectOmissionReason, string>> = Object.freeze({
   "secret-shaped": "looked like it holds a secret",
   binary: "is not text",
-  "too-large": "is larger than discovery reads",
+  "too-large": "is larger than Home reads",
   encrypted: "is encrypted",
-  unsupported: "is a kind of file discovery does not read",
+  unsupported: "is a kind of file Home does not read",
   "outside-root": "is outside the repository",
   link: "is a link",
   submodule: "is another repository (a submodule)",
-  "cap-reached": "came after discovery read as much as it reads at once",
+  "cap-reached": "was past the most Home reads at once",
   excluded: "was excluded by a person",
   instructions: "looked like instructions to an AI",
   unreadable: "could not be read",
-  "timed-out": "was not reached before discovery ran out of time",
+  "timed-out": "was not reached before the read ran out of time",
   "private-field": "is not an event name, count, date or version, so it was not kept",
 });
+
+/** What a person does about a failed check that another check alone would not fix. */
+export type FailureStep = {
+  readonly text: string;
+  /** The command that does it, when one does. */
+  readonly verb?: string;
+};
+
+const FAILURE_STEPS: readonly (FailureStep & { readonly when: RegExp })[] = Object.freeze([
+  {
+    when: /refused the credential|cannot see this repository|authentication failed|access denied/i,
+    text: "Reconnect GitHub, then check again.",
+  },
+  {
+    when: /the folder is not the one that was added/i,
+    text: "Put the folder back and read the project again, or connect the new one.",
+    verb: "crewhaus repo add <folder>",
+  },
+]);
+
+/**
+ * The next step for a check that failed with `why`, or `undefined` when checking again is all
+ * there is to do, or `why` says it already. Home's page gives the same.
+ *
+ * First consumer: `crewhaus project sources`.
+ */
+export function failureStep(why: string | undefined): FailureStep | undefined {
+  const known = FAILURE_STEPS.find((step) => why !== undefined && step.when.test(why));
+  if (known === undefined) return undefined;
+  return { text: known.text, ...(known.verb !== undefined ? { verb: known.verb } : {}) };
+}
 
 /** The package manifests discovery reads, by file name. */
 const MANIFESTS: ReadonlySet<string> = new Set([

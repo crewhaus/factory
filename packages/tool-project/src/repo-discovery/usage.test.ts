@@ -242,16 +242,87 @@ describe("what is dropped", () => {
       { event: `open ${uuid}`, date: "2026-11-24" },
       { event: "account 123456", date: "2026-11-24" },
       { event: "deadbeefdeadbeef", date: "2026-11-24" },
+      { event: "login 555-123-4567", date: "2026-11-24" },
+      { event: "call 555 123 4567", date: "2026-11-24" },
+      { event: "call (555) 123-4567", date: "2026-11-24" },
+      { event: "card 4111-1111-1111-1111", date: "2026-11-24" },
+      { event: "ip 10.1.2.3", date: "2026-11-24" },
+      { event: "cus_NffrFeUfNV2Hib", date: "2026-11-24" },
+      { event: "opened con_01m76e6f05hp514w9j4v3qymka", date: "2026-11-24" },
       { event: "kept", date: "2026-11-24", version: "20261124" },
-      { event: "kept", date: "2026-11-24", version: "12345" },
+      { event: "kept", date: "2026-11-24", version: "192.168.0.12" },
+      { event: "kept", date: "2026-11-24", version: "cus_NffrFeUfNV2Hib" },
     ];
     const got = parseUsage(jsonl(rows), "jsonl", { now: NOW });
-    expect([...got.events.keys()]).toEqual(["kept"]);
-    expect(got.events.get("kept")?.count).toBe(1);
+    expect([...got.events.keys()]).toEqual([]);
     expect(got.omitted).toEqual([
-      { of: "row", reason: "private-field", name: "event", count: 4 },
-      { of: "row", reason: "private-field", name: "version", count: 1 },
+      { of: "row", reason: "private-field", name: "event", count: 11 },
+      { of: "row", reason: "private-field", name: "version", count: 3 },
     ]);
+  });
+
+  test("a name and a version that are only that are kept", () => {
+    const names = [
+      "report exported",
+      "step 3 of 12",
+      "Report_Exported_V2",
+      "app_OpenedFromHome",
+      "http 404",
+      "export 1.2.3",
+      "oauth2.login:completed",
+      "q3-2026 export",
+    ];
+    const versions = ["12345", "1.10.0", "2026.11.24", "v2026-11-24", "1.4.0-beta.12", "3.2.1+b7"];
+    const rows = [
+      ...names.map((event) => ({ event, date: "2026-11-24" })),
+      ...versions.map((version) => ({ event: "kept", date: "2026-11-24", version })),
+    ];
+    const got = parseUsage(jsonl(rows), "jsonl", { now: NOW });
+    expect(got.omitted).toEqual([]);
+    expect([...got.events.keys()]).toEqual([...names, "kept"]);
+    expect(got.events.get("kept")?.count).toBe(versions.length);
+  });
+
+  test("digits written apart are counted the same way as by hand, for made-up names", () => {
+    const seed = Math.floor(Math.random() * 2 ** 31);
+    let state = seed;
+    const next = (n: number): number => {
+      state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff;
+      return (state >>> 8) % n;
+    };
+    const marks = [" ", "-", ".", "/", ":", "_"];
+    /** The most digits in a row with at most three marks between any two of them. */
+    const longest = (name: string): number => {
+      let [run, best, apart] = [0, 0, 0];
+      for (const c of name) {
+        if (/\d/.test(c)) [run, apart] = [run + 1, 0];
+        else if (marks.includes(c) && apart < 3) apart += 1;
+        else [run, apart] = [0, 0];
+        best = Math.max(best, run);
+      }
+      return best;
+    };
+    let [kept, left] = [0, 0];
+    for (let i = 0; i < 2_000; i += 1) {
+      // Five to nine digits, no more than two together, and up to four marks between them.
+      let name = "event ";
+      for (let digits = 5 + next(5); digits > 0; digits -= 1) {
+        name += String(next(10));
+        if (/\d\d$/.test(name) || next(2) === 0) {
+          for (let m = 1 + next(next(6) === 0 ? 4 : 2); m > 0; m -= 1) name += marks[next(6)];
+        }
+        if (next(12) === 0) name += "x";
+      }
+      const event = name.trim();
+      // An address of four numbers is another rule's.
+      if (event.length > 80 || /\d{1,3}(?:\.\d{1,3}){3}/.test(event)) continue;
+      const got = parseUsage(jsonl([{ event, date: "2026-11-24" }]), "jsonl", { now: NOW });
+      const dropped = longest(event) >= 7;
+      expect([seed, event, got.events.size]).toEqual([seed, event, dropped ? 0 : 1]);
+      if (dropped) left += 1;
+      else kept += 1;
+    }
+    expect(Math.min(kept, left)).toBeGreaterThan(200);
   });
 
   test("a row that does not parse or misses what it needs is counted, and is no event", () => {
@@ -506,6 +577,6 @@ describe("what is said about usage", () => {
     );
     // The cap's own count is of rows that were read, never of the part that was not.
     for (const said of got.left.slice(1))
-      expect(said).toMatch(/^Left out: \d+ rows: each came after/);
+      expect(said).toMatch(/^Left out: \d+ rows: each was past/);
   }, 20_000); // parses a megabyte of rows
 });

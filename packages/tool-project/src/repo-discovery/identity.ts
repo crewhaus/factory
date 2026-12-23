@@ -1,7 +1,8 @@
 /**
- * Whether what a person connected is still what is there: a folder bound to a harness, or a
- * usage file. Each is recorded by its real path, so it is the same one only while that path
- * is itself no link and nothing above it leads elsewhere.
+ * Whether what a person connected can still be read where they connected it: a folder bound to
+ * a harness, or a usage file. Each is recorded by its real path, and is read only at that path
+ * and never through a link: the path is itself no link, and nothing above it leads elsewhere.
+ * The path is all that is recorded, so a folder deleted and cloned again there is read.
  */
 import { lstatSync, realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
@@ -18,12 +19,12 @@ function same(recorded: string, kind: "directory" | "file"): boolean {
   }
 }
 
-/** Whether `recorded` is still the folder that was added. */
+/** Whether a folder, and no link, is at the path `recorded`, which nothing leads away from. */
 export function sameFolder(recorded: string): boolean {
   return same(recorded, "directory");
 }
 
-/** Whether `recorded` is still the file that was connected. */
+/** Whether a file, and no link, is at the path `recorded`, which nothing leads away from. */
 export function sameFile(recorded: string): boolean {
   return same(recorded, "file");
 }

@@ -23,6 +23,7 @@ export {
   collectIssues,
   collectRepository,
   collectText,
+  holdsSecret,
 } from "./collect";
 export {
   type BindingOutcome,
@@ -55,11 +56,13 @@ export {
   DISCOVER_DEADLINE_MS,
   DOCUMENT_CAPS,
   type DocumentCaps,
+  type FailureStep,
   INCLUSION_RULES,
   OMISSION_WORDS,
   REPOSITORY_CAPS,
   type RepositoryCaps,
   USAGE_CAPS,
+  failureStep,
   inclusionOf,
 } from "./rules";
 export {

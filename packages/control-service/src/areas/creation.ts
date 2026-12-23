@@ -405,9 +405,14 @@ function connectionApi(
   return subject.apiOrigin ?? GITHUB_SERVER.api;
 }
 
-function failedSettle(code: ErrorCode, problem: string) {
+/** A failed end, with whatever else the receipt has to name. */
+function failedSettle(code: ErrorCode, problem: string, effects: readonly ReceiptEffect[] = []) {
   return {
-    settle: { state: "failed" as const, outcome: outcomeOf(code) },
+    settle: {
+      state: "failed" as const,
+      outcome: outcomeOf(code),
+      ...(effects.length > 0 ? { effects } : {}),
+    },
     value: { problem },
   };
 }
@@ -1462,7 +1467,7 @@ export function projectCommands(ports: ProjectPorts = {}) {
             ],
             { cmd: receipt.id, now: head.now },
           );
-          if (!answer.ok) return failedSettle(portCode(answer.code), answer.message);
+          if (!answer.ok) return failedSettle(portCode(answer.code), answer.message, logged);
           return {
             settle: {
               state: "succeeded",

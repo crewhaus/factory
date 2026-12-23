@@ -14,7 +14,7 @@ import {
   openBudgetLedger,
   sweepBudgetPeriods,
 } from "@crewhaus/control-records/budget";
-import { openWorkStore, outcomesLedger } from "@crewhaus/tool-work/work-items";
+import { openWorkStore, outcomesLedger, publishLedger } from "@crewhaus/tool-work/work-items";
 import { syncOutcomes } from "@crewhaus/tool-work/workspace";
 import { ABSENCE_LINES, type ReportOptions, buildReport, renderReport, reportText } from "./report";
 import { projectStore } from "./store";
@@ -224,6 +224,50 @@ describe("the model", () => {
   });
 });
 
+describe("the words of a line", () => {
+  test("hold no id: the attempt is beside them, and the text names it with the links", async () => {
+    const dir = harness();
+    const wi = await opened(dir, NOW);
+    const at = new Date(NOW).toISOString();
+    const attempt = `${wi}:1`;
+    const line = { v: 1, at, id: attempt, wi, attempt: 1, by: PERSON.by, via: "home" };
+    append(publishLedger(dir), { ...line, state: "started" });
+    append(publishLedger(dir), { ...line, state: "pushed", pr: 13 });
+    append(outcomesLedger(dir), { v: 1, id: wi, at, pr: 13, state: "merged", by: TRACKER.by });
+    await spend(dir, 2_000_000);
+    const model = buildReport(dir, WEEK, {
+      now: () => NOW,
+      harness: HRN,
+      budget: { kind: "period", def: MONTH },
+    });
+    expect(sectionOf(dir, "outcomes").lines).toMatchObject([
+      { text: "Merged: pull request #13", attempt },
+    ]);
+    for (const { text } of model.sections.flatMap((s) => s.lines)) {
+      expect(text).not.toMatch(/[a-z]{2,5}_[0-9a-z]{16,26}|(?:day|week|month)-\d{4}/);
+    }
+    expect(reportText(model)).toContain(`- Merged: pull request #13 (${wi}, ${attempt})`);
+    // Stored and read again, it is the same report.
+    const store = projectStore(dir);
+    expect(store.writeReport(model, reportText(model)).ok).toBe(true);
+    expect(store.reportModel(WEEK)).toEqual(model);
+  });
+
+  test("name a day's and a week's budget by its first day", async () => {
+    for (const [every, name] of [
+      ["day", "The day 26 Nov 2026: $1.00"],
+      ["week", "The week from 23 Nov 2026: $1.00"],
+      ["month", "The month from 1 Nov 2026: $1.00"],
+    ] as const) {
+      const dir = harness();
+      const def = { every, usdMicros: 5_000_000 };
+      await spend(dir, 1_000_000, NOW, def);
+      const [line] = sectionOf(dir, "spend", { budget: { kind: "period", def } }).lines;
+      expect(line?.text).toStartWith(name);
+    }
+  });
+});
+
 describe("what the harness wrote", () => {
   test("is one section, last, under its own heading, each line quoted", async () => {
     const dir = await full();
@@ -327,13 +371,13 @@ describe("spend, worded by what was found", () => {
     await spend(dir, 2_500_000);
     expect(lines(dir, period())).toEqual([
       {
-        text: "Period month-2026-11-01: $2.50 spent so far of $50.00, renews 1 Dec 2026",
+        text: "The month from 1 Nov 2026: $2.50 spent so far of $50.00, renews 1 Dec 2026",
         refs: link as never,
       },
     ]);
     // With no harness named, the line still names the period and links to nothing.
     expect(lines(dir, { ...period(), harness: undefined } as never)[0]).toMatchObject({
-      text: expect.stringContaining("Period month-2026-11-01"),
+      text: expect.stringContaining("The month from 1 Nov 2026"),
       refs: [],
     });
   });
@@ -350,13 +394,13 @@ describe("spend, worded by what was found", () => {
     await spend(dir, null);
     const [only] = lines(dir, period());
     expect(only?.text).toBe(
-      "Period month-2026-11-01: Cost unknown (1 call could not be priced), renews 1 Dec 2026",
+      "The month from 1 Nov 2026: Cost unknown (1 call could not be priced), renews 1 Dec 2026",
     );
     expect(only?.text).not.toContain("$0");
     await spend(dir, null);
     await spend(dir, 1_000_000);
     expect(lines(dir, period())[0]?.text).toBe(
-      "Period month-2026-11-01: Cost unknown (2 calls could not be priced). For the rest, $1.00 spent so far of $50.00, renews 1 Dec 2026",
+      "The month from 1 Nov 2026: Cost unknown (2 calls could not be priced). For the rest, $1.00 spent so far of $50.00, renews 1 Dec 2026",
     );
   });
 
@@ -384,11 +428,11 @@ describe("spend, worded by what was found", () => {
     ]);
     // In the week it closed, its own figures.
     expect(sectionOf(dir, "spend", {}, "2026-W45").lines.map((l) => l.text)).toEqual([
-      "Period month-2026-10-01: $3.00 spent, closed 2026-11-03",
+      "The month from 1 Oct 2026: $3.00 spent, closed 3 Nov 2026",
     ]);
     // A report for a week inside a period that has closed since names what it came to, once.
     expect(sectionOf(dir, "spend", period(), "2026-W41").lines.map((l) => l.text)).toEqual([
-      "Period month-2026-10-01: $3.00 spent, closed 2026-11-03",
+      "The month from 1 Oct 2026: $3.00 spent, closed 3 Nov 2026",
     ]);
   });
 
@@ -401,7 +445,7 @@ describe("spend, worded by what was found", () => {
       `${JSON.stringify({ v: 1, periodId: "week-2026-11-16", closedAt: "2026-11-24T00:00:00.000Z", spentUsdMicros: 400_000, extensionsUsdMicros: 0, unknownCalls: 2, truncated: false })}\n`,
     );
     expect(lines(dir).map((l) => l.text)).toEqual([
-      "Period week-2026-11-16: Cost unknown (2 calls could not be priced; $0.40 of it was), closed 2026-11-24",
+      "The week from 16 Nov 2026: Cost unknown (2 calls could not be priced; $0.40 of it was), closed 24 Nov 2026",
     ]);
   });
 });

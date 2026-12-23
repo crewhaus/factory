@@ -468,7 +468,7 @@ export function usageText(): string {
     "  github <verb> ...                    Home's own GitHub App and its one-hour repository tokens:",
     "       status | connect | install | sync <con> | refresh [--harness <h>]",
     "       disconnect <con> --confirm <app name>",
-    "  project <verb> ...                   what discovery read from a harness's repositories, and left out:",
+    "  project <verb> ...                   what was read from a harness's repositories, and left out:",
     "       discover [--issue <binding>#<n>]... | sources [<src>] | exclude <src> [--undo]",
     "       outcomes | reports | report [--week <isoWeek>] [--preview]",
     "  people <verb> ...                    people profiles, kept encrypted outside every harness:",

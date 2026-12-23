@@ -23,7 +23,7 @@ import { clear, el, statusBadge } from "../dom.js";
 import { hrefHarness, hrefInspect } from "../router.js";
 import { emptyFor } from "../ui/empty.js";
 import { announce } from "../ui/live.js";
-import { call, createAction } from "../v1.js";
+import { call, createAction, wasMade, whyNotMade } from "../v1.js";
 import {
   deliveredModel,
   deliverySections,
@@ -325,11 +325,8 @@ export function feedModel(feed, hrn, workspaces = []) {
   };
 }
 
-/**
- * A ref to one line of a conversation, whole: anything else is text and never a link. Home
- * reads the id when the link is opened; this only tells its shape.
- */
-const SESSION_REF_RE = /^session:(sess_\w{16})#[1-9]\d{0,8}$/;
+/** A ref to one line of a conversation, whole: anything else is text and never a link. */
+const SESSION_REF_RE = /^session:(sess_[0-9a-f]{16})#[1-9][0-9]{0,8}$/;
 
 /**
  * The words an observed piece of evidence quotes, whether they were found in the message it
@@ -594,7 +591,21 @@ function twinLine(command) {
 }
 
 function errorText(answer) {
-  return WORK_COPY.notDone(answer?.error?.message);
+  return WORK_COPY.notDone(whyNotMade(answer));
+}
+
+/**
+ * Run `go` once at a time. The buttons are held with aria-disabled and never `disabled`, which
+ * would drop the reader's focus: a refused action leaves them where they were.
+ */
+async function once(buttons, go) {
+  if (buttons.some((button) => button.getAttribute("aria-disabled") === "true")) return;
+  for (const button of buttons) button.setAttribute("aria-disabled", "true");
+  try {
+    await go();
+  } finally {
+    for (const button of buttons) button.removeAttribute("aria-disabled");
+  }
 }
 
 /** Half-typed text, kept across a redraw by where it was typed. */
@@ -651,7 +662,11 @@ function quoteBlock(quote, id) {
 }
 
 /** The card that asks why a pull request was declined, or says what was answered. */
-function declineReasonCard(model, { wi, ref, after }) {
+/**
+ * The question, its answer, or nothing, from {@link declineReasonModel}. An answer Home did
+ * not keep stays typed, says why, and leaves the reader on the button they pressed.
+ */
+export function declineReasonCard(model, { wi, ref, after }) {
   if (model === null) return null;
   if (model.ask === undefined) {
     return el("p", { text: `Declined because: ${model.answer.toLowerCase()}` });
@@ -669,21 +684,18 @@ function declineReasonCard(model, { wi, ref, after }) {
   const twins = el("div", {}, [twinLine(ask.twinFor(kept ?? "<reason>")), twinLine(ask.skipTwin)]);
   const save = el("button", { class: "btn btn-primary", type: "submit", text: "Save" });
   const skip = el("button", { class: "btn", type: "button", text: "Skip" });
-  const send = async (body, words) => {
-    save.disabled = true;
-    skip.disabled = true;
-    const done = await createAction("work.declineReason", { params: { ref } }).run({ body });
-    save.disabled = false;
-    skip.disabled = false;
-    if (!done.ok) {
-      status.textContent = errorText(done);
-      announce(status.textContent);
-      return;
-    }
-    drafts.delete(key);
-    drafts.delete(`${wi}:why`);
-    await after(done, words);
-  };
+  const send = (body, words) =>
+    once([save, skip], async () => {
+      const done = await createAction("work.declineReason", { params: { ref } }).run({ body });
+      if (!wasMade(done)) {
+        status.textContent = errorText(done);
+        announce(status.textContent);
+        return;
+      }
+      drafts.delete(key);
+      drafts.delete(`${wi}:why`);
+      await after(done, words);
+    });
   const form = el("form", { class: "work-why", "aria-labelledby": name }, [
     el("fieldset", {}, [
       el("legend", { id: name, text: WORK_COPY.whyDeclined }),
@@ -770,15 +782,15 @@ let currentHarness = null;
 function actionButton(row) {
   const status = el("span", { class: "muted", role: "status" });
   const button = el("button", { class: "btn", type: "button", text: row.primary.label });
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    const done = await createAction(row.primary.op, { params: { h: currentHarness } }).run({
-      body: row.primary.body,
-    });
-    button.disabled = false;
-    status.textContent = done.ok ? WORK_COPY.tracked : errorText(done);
-    announce(status.textContent);
-  });
+  button.addEventListener("click", () =>
+    once([button], async () => {
+      const done = await createAction(row.primary.op, { params: { h: currentHarness } }).run({
+        body: row.primary.body,
+      });
+      status.textContent = wasMade(done) ? WORK_COPY.tracked : errorText(done);
+      announce(status.textContent);
+    }),
+  );
   return el("span", { class: "row-actions" }, [
     " ",
     button,
@@ -801,7 +813,8 @@ function addForm(ctx, onAdded) {
   const kind = select("work-add-kind", KIND_CHOICES);
   kind.value = "request";
   const status = el("p", { class: "muted", role: "status" });
-  const action = createAction("work.create", { params: { h: ctx.id } });
+  const newAction = () => createAction("work.create", { params: { h: ctx.id } });
+  let action = newAction();
   const submit = el("button", {
     class: "btn btn-primary",
     type: "submit",
@@ -832,31 +845,33 @@ function addForm(ctx, onAdded) {
       title.focus();
       return;
     }
-    submit.disabled = true;
-    const criteria = done.value
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l !== "");
-    const answer = await action.run({
-      body: {
-        title: title.value.trim(),
-        kind: kind.value,
-        ...(goal.value.trim() !== "" ? { goal: goal.value } : {}),
-        ...(criteria.length > 0 ? { acceptance: criteria } : {}),
-      },
+    await once([submit], async () => {
+      const criteria = done.value
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l !== "");
+      const answer = await action.run({
+        body: {
+          title: title.value.trim(),
+          kind: kind.value,
+          ...(goal.value.trim() !== "" ? { goal: goal.value } : {}),
+          ...(criteria.length > 0 ? { acceptance: criteria } : {}),
+        },
+      });
+      // Home has answered this one for good, so the next press is another request.
+      if (answer.ok) action = newAction();
+      if (wasMade(answer)) {
+        for (const name of ["title", "goal", "done"]) drafts.delete(key(name));
+        title.value = "";
+        goal.value = "";
+        done.value = "";
+        status.textContent = WORK_COPY.added;
+        announce(WORK_COPY.added);
+        onAdded();
+        return;
+      }
+      status.textContent = errorText(answer);
     });
-    submit.disabled = false;
-    if (answer.ok) {
-      for (const name of ["title", "goal", "done"]) drafts.delete(key(name));
-      title.value = "";
-      goal.value = "";
-      done.value = "";
-      status.textContent = WORK_COPY.added;
-      announce(WORK_COPY.added);
-      onAdded();
-      return;
-    }
-    status.textContent = errorText(answer);
   });
   return form;
 }
@@ -1022,7 +1037,7 @@ export async function renderWorkItem(root, ctx, wi) {
 
   const status = el("p", { class: "muted", role: "status", "aria-live": "polite" });
   const after = async (answer, words) => {
-    if (answer.ok) {
+    if (wasMade(answer)) {
       announce(words);
       await renderWorkItem(root, ctx, wi);
       return;
@@ -1065,15 +1080,18 @@ export async function renderWorkItem(root, ctx, wi) {
         maxlength: "4096",
       });
       const button = el("button", { class: "btn", type: "button", text: a.label });
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        const done = await createAction(a.op, { params: { ref: `${ctx.id}/work/${wi}` } }).run({
-          body: { reason: reason.value, ...(note.value.trim() !== "" ? { note: note.value } : {}) },
-        });
-        button.disabled = false;
-        if (done.ok) drafts.delete(`${wi}:decline-note`);
-        await after(done, WORK_COPY.declined);
-      });
+      button.addEventListener("click", () =>
+        once([button], async () => {
+          const done = await createAction(a.op, { params: { ref } }).run({
+            body: {
+              reason: reason.value,
+              ...(note.value.trim() !== "" ? { note: note.value } : {}),
+            },
+          });
+          if (wasMade(done)) drafts.delete(`${wi}:decline-note`);
+          await after(done, WORK_COPY.declined);
+        }),
+      );
       reason.addEventListener("change", () => retwin(row, declineTwin(wi, reason.value, ctx.id)));
       row.append(
         el("label", { for: `work-decline-${wi}`, text: "Reason" }),
@@ -1095,13 +1113,13 @@ export async function renderWorkItem(root, ctx, wi) {
       const button = el("button", { class: "btn", type: "button", text: "Add note" });
       button.addEventListener("click", async () => {
         if (note.value.trim() === "") return;
-        button.disabled = true;
-        const done = await createAction(a.op, { params: { ref: `${ctx.id}/work/${wi}` } }).run({
-          body: { expect: model.rev, note: note.value },
+        await once([button], async () => {
+          const done = await createAction(a.op, { params: { ref } }).run({
+            body: { expect: model.rev, note: note.value },
+          });
+          if (wasMade(done)) drafts.delete(`${wi}:note`);
+          await after(done, WORK_COPY.saved);
         });
-        button.disabled = false;
-        if (done.ok) drafts.delete(`${wi}:note`);
-        await after(done, WORK_COPY.saved);
       });
       row.append(el("label", { for: `work-note-${wi}`, text: "Note" }), " ", note, " ", button);
     } else {
@@ -1116,14 +1134,14 @@ export async function renderWorkItem(root, ctx, wi) {
         cancel: WORK_COPY.cancelled,
         reopen: WORK_COPY.reopened,
       }[a.id];
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        const done = await createAction(a.op, { params: { ref: `${ctx.id}/work/${wi}` } }).run({
-          body: a.body ?? {},
-        });
-        button.disabled = false;
-        await after(done, words);
-      });
+      button.addEventListener("click", () =>
+        once([button], async () => {
+          await after(
+            await createAction(a.op, { params: { ref } }).run({ body: a.body ?? {} }),
+            words,
+          );
+        }),
+      );
       row.append(button);
     }
     const line = twinLine(a.twin);
@@ -1150,17 +1168,14 @@ export async function renderWorkItem(root, ctx, wi) {
     const button = el("button", { class: "btn", type: "button", text: "Move" });
     const scopeOf = () =>
       root.querySelector(`input[name="work-rank-scope-${wi}"]:checked`)?.value ?? "item";
-    button.addEventListener("click", async () => {
-      const scope = scopeOf();
-      button.disabled = true;
-      const done = await createAction("work.rank", { params: { ref: `${ctx.id}/work/${wi}` } }).run(
-        {
-          body: { below: above.value, scope },
-        },
-      );
-      button.disabled = false;
-      await after(done, WORK_COPY.moved);
-    });
+    button.addEventListener("click", () =>
+      once([button], async () => {
+        const done = await createAction("work.rank", { params: { ref } }).run({
+          body: { below: above.value, scope: scopeOf() },
+        });
+        await after(done, WORK_COPY.moved);
+      }),
+    );
     const rankRow = el("div", { class: "work-action" }, [
       el("label", { for: `work-rank-above-${wi}`, text: rank.label }),
       " ",

@@ -6,13 +6,15 @@
  * another process) turns each line into its event.
  *
  * `connection.added`, `connection.state` and `connection.removed`: one per line, with that
- * line's event id and `{connection, state}`. No label, repository, path, credential or
- * owner is in one.
+ * line's event id and `{connection, kind, state}`: a repository's, a GitHub App's or an
+ * installation's. No label, repository, path, credential or owner is in one.
  *
  * A first projection, and one rebuilt from the start, is a baseline: it logs nothing.
  */
 import {
+  CONNECTION_KINDS,
   CONNECTION_STATES,
+  type ConnectionKind,
   type ConnectionState,
   EVENT_TAXONOMY,
   isId,
@@ -33,6 +35,7 @@ type ConnectionEvent = {
   readonly eid: string;
   readonly type: (typeof TYPES)[keyof typeof TYPES];
   readonly connection: string;
+  readonly kind: ConnectionKind;
   readonly state: ConnectionState;
 };
 
@@ -53,13 +56,15 @@ export function connectionEventsProjection(): HomeProjection<ConnectionEventsSta
     sources: (hangarRoot) => ({ rows: connectionsLedger(hangarRoot) }),
     fold(state, item, eid) {
       if (item.kind !== "line" || eid === undefined) return state;
-      const { id, event, state: to } = item.record as LedgerRecord;
+      // A line with no kind is a repository's: the log held only those before kinds existed.
+      const { id, event, state: to, kind = "repository" } = item.record as LedgerRecord;
       if (
         typeof id !== "string" ||
         !isId("con", id) ||
         typeof event !== "string" ||
         !Object.hasOwn(TYPES, event) ||
-        !(CONNECTION_STATES as readonly unknown[]).includes(to)
+        !(CONNECTION_STATES as readonly unknown[]).includes(to) ||
+        !(CONNECTION_KINDS as readonly unknown[]).includes(kind)
       ) {
         return state;
       }
@@ -67,6 +72,7 @@ export function connectionEventsProjection(): HomeProjection<ConnectionEventsSta
         eid,
         type: TYPES[event as keyof typeof TYPES],
         connection: id,
+        kind: kind as ConnectionKind,
         state: to as ConnectionState,
       };
       state.events = [...state.events, next].slice(-CONNECTION_EVENTS_KEPT);
@@ -84,7 +90,7 @@ export function connectionEventsProjection(): HomeProjection<ConnectionEventsSta
             ingestedAt: at,
             sensitivity: EVENT_TAXONOMY[event.type].sensitivity,
             eid: event.eid,
-            payload: { connection: event.connection, state: event.state },
+            payload: { connection: event.connection, kind: event.kind, state: event.state },
           }),
         );
     },

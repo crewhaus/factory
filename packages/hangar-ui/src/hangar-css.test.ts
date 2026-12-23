@@ -37,6 +37,19 @@ function mediaBlock(condition: string): string {
 /** A block's media rule, de-indented, so `rule()` reads it like a top-level one. */
 const dedent = (block: string): string => block.replace(/\n {2}/g, "\n");
 
+test("the offer to show what changed stays in sight, and covers no control in use", () => {
+  const notice = rule(".project-notice");
+  expect(notice).toContain("position: sticky;");
+  expect(notice).toContain("top: 0;");
+  expect(notice).toContain("z-index: 1;");
+  // What scrolls under it does not show through.
+  expect(notice).toContain("background: var(--bg);");
+  const margin = /scroll-margin-top: (\d+)rem;/.exec(
+    rule(".project-notice:not(:empty) + .project-page :is(a, button, input, summary)"),
+  );
+  expect(Number(margin?.[1])).toBeGreaterThanOrEqual(5);
+});
+
 type Rgba = readonly [number, number, number, number];
 
 /** Every custom property a block sets, raw. */

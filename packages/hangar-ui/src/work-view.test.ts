@@ -457,6 +457,10 @@ describe("the item page", () => {
       `session:${SESSION}#1\n`,
       `x session:${SESSION}#1`,
       "session:sess_0123#1",
+      `session:${SESSION.toUpperCase().replace("SESS", "sess")}#1`,
+      "session:sess_ZZZZ_ZZZZZZZZZZZ#1",
+      "session:sess_0123456789abcdeg#1",
+      `session:sess_${"_".repeat(16)}#1`,
       undefined,
     ]) {
       expect([ref, quoteModel(quoting({ ref }), HRN)?.href]).toEqual([ref, null]);

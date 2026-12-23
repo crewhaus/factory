@@ -482,6 +482,8 @@ export function isProjectReportTarget(ref: {
 
 export type ProjectReportLine = {
   readonly text: string;
+  /** The attempt whose pull request the line is about: an id, so never in the words. */
+  readonly attempt?: string;
   readonly refs: readonly ProjectReportRef[];
 };
 

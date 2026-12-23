@@ -432,6 +432,20 @@ describe("the project event log", () => {
     const read = readConnectionBindings(r.harness);
     expect(read.state === "present" && read.file.bindings["widgets"]?.connection).toBe(con);
     const head = { harnessDir: r.harness, harness: HRN, now: () => NOW };
+    // A check that failed names both: why it failed, and that no open page was told.
+    const synced = await submit(
+      r,
+      "connections.sync",
+      projectCommands({
+        sync: async () => ({ ok: false, code: "unavailable", message: "no answer" }),
+      }).sync(homeOf(r), head, "widgets"),
+      "harness",
+    );
+    expect(synced.receipt).toMatchObject({
+      state: "failed",
+      effects: [{ kind: "events", status: "failed", note: expect.any(String) }],
+    });
+    expect(synced.value).toEqual({ problem: "no answer" });
     const gone = await submit(
       r,
       "connections.unbind",

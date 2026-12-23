@@ -959,6 +959,25 @@ button.tab {
 .project-part {
   margin-top: 16px;
 }
+/* The offer to show what changed stays in sight wherever the reader is in a long page, and a
+   control that takes focus is scrolled clear of it. */
+.project-notice {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+}
+.project-notice p {
+  margin: 0;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--rule-2);
+}
+.project-notice:not(:empty) + .project-page :is(a, button, input, summary) {
+  scroll-margin-top: 5rem;
+}
+.project-next {
+  margin-top: 4px;
+}
 .project-rows {
   margin: 0;
   padding: 0;

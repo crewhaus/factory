@@ -458,7 +458,8 @@ describe("the weekly report", () => {
     expect(two).toBe(one);
     const lines = one.split("\n").filter((l) => l.startsWith("- "));
     expect(lines.length).toBeGreaterThan(0);
-    for (const line of lines) expect(line).toMatch(/src_[0-9a-z]{26}|wi_[0-9a-z]{26}|Period /);
+    for (const line of lines)
+      expect(line).toMatch(/src_[0-9a-z]{26}|wi_[0-9a-z]{26}|The month from /);
     expect(one).toContain("Cost unknown");
     expect(one).not.toContain("$0");
   });
@@ -571,6 +572,37 @@ describe("the weekly report", () => {
     );
   });
 
+  test("a summary that holds a secret is not stored anywhere, whatever line it is on", async () => {
+    // Built from parts, so no key-shaped text is in the repository.
+    const shaped = ["sk", "ant", `api03-${"Ab3dEf6hIj".repeat(9)}`].join("-");
+    const held = ["plain", "looking", "value", "of", "this", "harness"].join(" ");
+    for (const secret of [shaped, held]) {
+      const dir = harness();
+      await seeded(dir);
+      const tool = createProjectTools({
+        harnessDir: dir,
+        classify: spy().classify,
+        now: () => NOW,
+        discover: { env: { MAILER_API_TOKEN: held } },
+      }).projectReport;
+      const out = String(
+        await tool.execute(
+          { summary: `A good week.\nThe key is ${secret} now.\nMore soon.` },
+          { runContext: rc() },
+        ),
+      );
+      expect(out).toStartWith(
+        "The summary was not kept: it looked like it holds a secret.\n\n# Project report, 2026-W48",
+      );
+      expect(out).not.toContain(secret);
+      for (const path of list(join(dir, ".crewhaus"))) {
+        expect(readFileSync(join(dir, ".crewhaus", path), "utf8")).not.toContain(secret);
+      }
+      expect(projectStore(dir).report("2026-W48")).toBeDefined();
+      expect(projectStore(dir).summary("2026-W48")).toBeUndefined();
+    }
+  });
+
   test("the spend line is the running build's own period, and links to this harness", async () => {
     const dir = harness();
     writeHarnessIdentity(dir, { id: "hrn_0123456789abcdef" });
@@ -586,7 +618,7 @@ describe("the weekly report", () => {
     const run = rc();
     noteBudgetPeriod(run, period);
     expect(String(await tool.execute({}, { runContext: run }))).toContain(
-      "- Period month-2026-11-01: $2.50 spent so far of $50.00, renews 1 Dec 2026",
+      "- The month from 1 Nov 2026: $2.50 spent so far of $50.00, renews 1 Dec 2026",
     );
     const spend = projectStore(dir)
       .reportModel("2026-W48")

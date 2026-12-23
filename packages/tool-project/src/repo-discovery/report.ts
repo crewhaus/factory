@@ -157,10 +157,12 @@ function spendLines(
       : [{ scope: "home", kind: "harness", id: opts.harness, label: "This harness" }];
   const lines: ProjectReportLine[] = [];
   const { periods } = readBudgetPeriods(harnessDir);
+  const closedOn = (p: (typeof periods)[number]): string =>
+    renewalDay(p.closedAt, "UTC") ?? p.closedAt.slice(0, 10);
   const closed = (p: (typeof periods)[number]): string =>
     p.unknownCalls > 0
-      ? `Period ${p.periodId}: Cost unknown (${callsWord(p.unknownCalls)} could not be priced; ${usd(p.spentUsdMicros)} of it was), closed ${p.closedAt.slice(0, 10)}`
-      : `Period ${p.periodId}: ${usd(p.spentUsdMicros)} spent, closed ${p.closedAt.slice(0, 10)}`;
+      ? `${periodName(p.periodId)}: Cost unknown (${callsWord(p.unknownCalls)} could not be priced; ${usd(p.spentUsdMicros)} of it was), closed ${closedOn(p)}`
+      : `${periodName(p.periodId)}: ${usd(p.spentUsdMicros)} spent, closed ${closedOn(p)}`;
   for (const p of periods) {
     if (inWeek(p.closedAt, bounds)) lines.push({ text: closed(p), refs });
   }
@@ -181,12 +183,20 @@ function spendLines(
       lines.push(absent(NOTHING_RECORDED));
     } else {
       const fold = foldBudget(harnessDir, budget.def, at);
-      lines.push({ text: `Period ${periodId}: ${spentSoFar(fold)}`, refs });
+      lines.push({ text: `${periodName(periodId)}: ${spentSoFar(fold)}`, refs });
     }
   } catch {
     lines.push(absent(BUDGET_UNREADABLE));
   }
   return lines;
+}
+
+/** A period by its first day, `The month from 1 Nov 2026`: its id is for the records. */
+function periodName(periodId: string): string {
+  const [, every, first] = /^(day|week|month)-(\d{4}-\d{2}-\d{2})/.exec(periodId) ?? [];
+  const day = renewalDay(first, "UTC");
+  if (every === undefined || day === undefined) return "A budget period";
+  return every === "day" ? `The day ${day}` : `The ${every} from ${day}`;
 }
 
 /** When the item last closed: what dates it as declined, whatever was written on it after. */
@@ -254,8 +264,9 @@ export function buildReport(harnessDir: string, week: string, opts: ReportOption
   const pullRequest = (word: string, wi: string, pr: number): ProjectReportLine => {
     const attempt = [...(attempts.get(wi) ?? [])].reverse().find((x) => x.pr === pr);
     return {
-      text: `${word}: pull request #${pr}${attempt === undefined ? "" : ` (attempt ${attempt.id})`}`,
+      text: `${word}: pull request #${pr}`,
       refs: [workRef(wi, "Pull request outcome")],
+      ...(attempt === undefined ? {} : { attempt: attempt.id }),
     };
   };
   section(
@@ -368,14 +379,18 @@ export function buildReport(harnessDir: string, week: string, opts: ReportOption
 }
 
 /**
- * One section as text. A line from records is a list item that names the ids it links to; a
- * line the harness wrote is quoted, so nothing in it reads as a heading or a list item.
+ * One section as text. A line from records is a list item that names the ids it links to, and
+ * the attempt that opened its pull request: a line's own words hold no id of ours. A line the
+ * harness wrote is quoted, so nothing in it reads as a heading or a list item.
  */
 export function reportSectionText(section: ProjectReportSection): string {
   const lines = section.lines.map((line) => {
     if (section.by === "harness") return `> ${line.text}`;
     if (ABSENCE_LINES.includes(line.text)) return line.text;
-    const ids = line.refs.filter((ref) => ref.kind !== "harness").map((ref) => ref.id);
+    const ids = [
+      ...line.refs.filter((ref) => ref.kind !== "harness").map((ref) => ref.id),
+      ...(line.attempt !== undefined ? [line.attempt] : []),
+    ];
     return `- ${line.text}${ids.length > 0 ? ` (${ids.join(", ")})` : ""}`;
   });
   return [`## ${section.heading}`, "", ...lines].join("\n");

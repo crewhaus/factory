@@ -662,7 +662,12 @@ function reportModelOf(raw: unknown, week: string): ReportModel | undefined {
     for (const line of s["lines"] as unknown[]) {
       const l = line as Record<string, unknown> | null;
       if (typeof l !== "object" || l === null || typeof l["text"] !== "string") return undefined;
-      lines.push({ text: l["text"], refs: refsOf(l["refs"]) });
+      const attempt = l["attempt"];
+      lines.push({
+        text: l["text"],
+        refs: refsOf(l["refs"]),
+        ...(typeof attempt === "string" ? { attempt } : {}),
+      });
     }
     sections.push({ id: id as ProjectReportSectionId, heading, by, lines });
   }

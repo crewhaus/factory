@@ -7,7 +7,7 @@
  *   what was dropped from the file. A count of events is never worded as people or demand.
  * - Sources: each with two times, when the thing happened and when the harness saw it. A
  *   thing whose date nobody knows says so. Sources with the same text fold under the first.
- * - Left out: what discovery did not keep and what it did not reach, grouped by why.
+ * - Left out: what was not kept and what was not reached, grouped by why.
  *
  * A source's page (`#/h/<id>/work/sources/<src>`) adds its excerpts, as text, for a reader
  * who may see content, and leaves it out or takes it back. Every action shows its CLI twin.
@@ -19,9 +19,17 @@ import { clear, collapsible, el, skeleton, statusBadge } from "../dom.js";
 import { hrefHarness } from "../router.js";
 import { emptyFor } from "../ui/empty.js";
 import { announce } from "../ui/live.js";
-import { call, createAction } from "../v1.js";
+import { call, createAction, wasMade, whyNotMade } from "../v1.js";
 import { cliTwin } from "./control.js";
-import { errorFor, howLong, livePage, reader, timeNode, whenModel } from "./project-live.js";
+import {
+  NOT_UPDATED,
+  errorFor,
+  howLong,
+  livePage,
+  reader,
+  timeNode,
+  whenModel,
+} from "./project-live.js";
 
 /** The words the screen says, in one place. */
 export const SOURCES_COPY = Object.freeze({
@@ -54,24 +62,25 @@ export const SOURCES_COPY = Object.freeze({
   show: "Show them",
   updated: "Sources updated.",
   missing: "There is no such source.",
+  nothingKept: "Nothing was kept. Everything it found is under Left out, with why.",
   notDone: (message) => `Not done: ${message ?? "Something went wrong."}`,
 });
 
-/** Why discovery left a source out, to finish "it …". The CLI and the records say the same. */
+/** Why a source was left out, to finish "it …". The CLI and the records say the same. */
 export const OMISSION_WORDS = Object.freeze({
   "secret-shaped": "looked like it holds a secret",
   binary: "is not text",
-  "too-large": "is larger than discovery reads",
+  "too-large": "is larger than Home reads",
   encrypted: "is encrypted",
-  unsupported: "is a kind of file discovery does not read",
+  unsupported: "is a kind of file Home does not read",
   "outside-root": "is outside the repository",
   link: "is a link",
   submodule: "is another repository (a submodule)",
-  "cap-reached": "came after discovery read as much as it reads at once",
+  "cap-reached": "was past the most Home reads at once",
   excluded: "was excluded by a person",
   instructions: "looked like instructions to an AI",
   unreadable: "could not be read",
-  "timed-out": "was not reached before discovery ran out of time",
+  "timed-out": "was not reached before the read ran out of time",
   "private-field": "is not an event name, count, date or version, so it was not kept",
 });
 
@@ -89,7 +98,11 @@ export const KIND_WORDS = Object.freeze({
   usage: "Usage",
 });
 
-/** The failures a check is known to have, each in a few words. Any other keeps Home's own. */
+/**
+ * The failures a check is known to have, each in a few words, with what a person does about it
+ * where another check alone would not fix it. Any other keeps Home's own words. The CLI gives
+ * the same next step.
+ */
 const FAILURES = Object.freeze([
   {
     words: "GitHub unreachable",
@@ -98,11 +111,14 @@ const FAILURES = Object.freeze([
   {
     words: "Access was refused",
     when: /refused the credential|cannot see this repository|authentication failed|access denied/i,
+    next: "Reconnect GitHub, then check again.",
   },
   { words: "The check took too long", when: /took too long/i },
   {
     words: "The folder is not the one that was added",
     when: /the folder is not the one that was added/i,
+    next: "Put the folder back and read the project again, or connect the new one.",
+    twin: "crewhaus repo add <folder>",
   },
 ]);
 
@@ -113,6 +129,12 @@ export function failureWords(why) {
   return FAILURES.find((f) => f.when.test(given))?.words ?? given;
 }
 
+/** What a person does about a failed check, and its command; null when a check is all. */
+export function failureNext(why) {
+  const known = FAILURES.find((f) => typeof why === "string" && f.when.test(why));
+  return known?.next === undefined ? null : { text: known.next, twin: known.twin ?? null };
+}
+
 const SRC_RE = /^src_[0-9a-hjkmnp-tv-z]{26}$/;
 const listOf = (value) => (Array.isArray(value) ? value : []);
 const text = (value) => (typeof value === "string" && value !== "" ? value : null);
@@ -120,7 +142,7 @@ const counted = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 /**
  * One connection: what it is, when it was checked, and a badge when it could not be. `partly`
- * says the last discovery did not read all of it.
+ * says the last read did not reach all of it.
  */
 function connectionRow(b, now, hrn, partly) {
   const name = String(b?.name ?? "");
@@ -141,6 +163,7 @@ function connectionRow(b, now, hrn, partly) {
               ? `Never checked: ${failureWords(b?.why)}`
               : `Not checked for ${howLong(b.lastOkAt, now)}: ${failureWords(b?.why)}`,
         },
+    next: failed ? failureNext(b?.why) : null,
     // A folder is read where it is, each time the project is read: there is nothing to check.
     state: failed ? null : local ? "Read in place" : checked === null ? "Not checked yet" : null,
     checked: failed || local ? null : checked,
@@ -213,7 +236,7 @@ export function usageDropped(read) {
   return out;
 }
 
-/** One part discovery did not read: "The rest of the files (2) · app". */
+/** One part that was not read: "The rest of the files (2) · app". */
 function unreadRow(line) {
   const part = text(line?.part) ?? "a part of the project";
   return {
@@ -300,6 +323,8 @@ export function sourcesModel(answer, now, { usage = null, can = {}, hrn = "" } =
       parts,
     })),
     truncated: text(answer?.truncated?.reason),
+    // Something was found and none of it kept: the list above Left out says so.
+    nothingKept: items.length > 0 && kept.length === 0,
     empty:
       items.length > 0
         ? null
@@ -433,18 +458,18 @@ export function actionRow({
     button.setAttribute("aria-disabled", "true");
     status.textContent = busy ?? "";
     const answer = await createAction(op, { params }).run({ body: sent ?? {} });
-    const unmade = ["failed", "rejected", "cancelled"].includes(answer.body?.receipt?.state);
-    const problem = text(answer.body?.problem);
-    const made = answer.ok && !unmade;
-    const said = made ? done : SOURCES_COPY.notDone(problem ?? answer.error?.message);
+    const made = wasMade(answer);
+    const said = made ? done : SOURCES_COPY.notDone(whyNotMade(answer));
     if (made) sentIt?.(sent);
     const here = page.find(at("focus")) ?? button;
     here.removeAttribute("aria-disabled");
     (page.find(at("status")) ?? status).textContent = said;
     announce(said);
     // One that ran and failed still changed what the page says, so it is drawn again.
-    await page.ended(focus, { redraw: answer.ok, from: here, focus: at("focus") });
-    if (!made) (page.find(at("status")) ?? status).textContent = said;
+    const drew = await page.ended(focus, { redraw: answer.ok, from: here, focus: at("focus") });
+    const told = drew ? said : `${said} ${NOT_UPDATED}`;
+    if (!drew) announce(told);
+    if (!made || !drew) (page.find(at("status")) ?? status).textContent = told;
   });
   return el("div", { class: "project-action" }, [button, " ", status, cliTwin(twin)]);
 }
@@ -524,6 +549,12 @@ function connectionsSection(model, ctx, page) {
           c.state !== null ? ` · ${c.state}` : null,
           c.partly ? " · Not all of it was read" : null,
           c.checked !== null ? [" · ", timeNode("Checked", c.checked, "")] : null,
+          c.next === null
+            ? null
+            : el("div", { class: "project-next" }, [
+                el("span", { text: c.next.text }),
+                c.next.twin === null ? null : cliTwin(c.next.twin),
+              ]),
           c.check !== null && model.mayCheck
             ? actionRow({
                 op: "connections.sync",
@@ -691,7 +722,9 @@ function drawSources(host, answer, ctx, page) {
       model.empty !== null
         ? [emptyFor(model.empty)]
         : [
-            el("ul", { class: "project-rows" }, model.rows.map(rowItem)),
+            model.nothingKept
+              ? el("p", { text: SOURCES_COPY.nothingKept })
+              : el("ul", { class: "project-rows" }, model.rows.map(rowItem)),
             model.truncated === null
               ? null
               : el("p", { class: "muted", text: `Showing ${model.truncated}.` }),

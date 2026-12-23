@@ -6,11 +6,15 @@
  *   `version`. Every other field is dropped as the row is parsed, before a record, a body,
  *   a log line or an error message exists, and is listed by its name and a count, never by
  *   a value. A name that is not plain words is not shown either.
- * - **An event name or a version that reads like an identifier** (an address, a UUID, a long
- *   number, a long hex string) drops its row the same way.
- * - **The file is read only while it is the file that was connected**: by its real path,
- *   never through a link, without waiting on it, and at most {@link USAGE_CAPS}. It is never
- *   inside the harness, whose own tools can write there.
+ * - **An event name or a version that reads like an identifier** drops its row the same way:
+ *   an email or IPv4 address, a UUID, six digits in a row, sixteen hex digits in a row, a
+ *   26-character time-ordered id, or a prefixed random one (`cus_…`). An event name also drops
+ *   it for seven digits with spaces or punctuation between them, as a phone or card number
+ *   is written; a version may have those, as a dated one does. A name of any other kind is
+ *   not recognized and is kept.
+ * - **The file is read only at the path that was connected**, and never through a link:
+ *   without waiting on it, and at most {@link USAGE_CAPS}. It is never inside the harness,
+ *   whose own tools can write there.
  * - **Each event name is one source**, classified at `source` like any other text. The file
  *   is a full export: what one read finds takes the place of what the last one found.
  */
@@ -45,12 +49,20 @@ const COUNT_MAX = 1_000_000_000;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/;
 const PLAIN_FIELD_RE = /^[A-Za-z_]{1,40}$/;
+/** What an identifier looks like in either field. */
 const IDENTIFIER_RES: readonly RegExp[] = [
   /@/,
   /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
   /\d{6}/,
   /[0-9a-f]{16}/i,
+  /(?<!\d)\d{1,3}(?:\.\d{1,3}){3}(?!\d)/,
+  /(?<![0-9a-z])[0-7][0-9a-hjkmnp-tv-z]{25}(?![0-9a-z])/i,
+  /(?<![A-Za-z0-9])[a-z]{2,10}_(?=[A-Za-z]*\d)(?=[A-Z0-9]*[a-z])(?=[a-z0-9]*[A-Z])[A-Za-z0-9]{12}/,
 ];
+/** Seven digits written apart: a phone or a card number. A dated version reads the same. */
+const SPACED_NUMBER_RE = /\d(?:[ ().:/_-]{0,3}\d){6}/;
+/** The most of a value the patterns read: a longer one is no event name or version anyway. */
+const LOOKED_AT_CHARS = 256;
 const FIELDS: ReadonlySet<string> = new Set(["event", "count", "date", "version"]);
 
 const NOT_THE_FILE = "The file is not the one that was connected";
@@ -107,8 +119,11 @@ class Omissions {
   }
 }
 
-function looksLikeIdentifier(text: string): boolean {
-  return IDENTIFIER_RES.some((re) => re.test(text));
+function looksLikeIdentifier(text: string, field: "event" | "version"): boolean {
+  const head = text.slice(0, LOOKED_AT_CHARS);
+  return (
+    IDENTIFIER_RES.some((re) => re.test(head)) || (field === "event" && SPACED_NUMBER_RE.test(head))
+  );
 }
 
 /** A day or an instant as its UTC day, or `undefined`. */
@@ -209,8 +224,8 @@ export function parseUsage(
     if (row === undefined) return ["unreadable"];
     const event = row.get("event")?.trim() ?? "";
     const version = row.get("version")?.trim() ?? "";
-    if (looksLikeIdentifier(event)) return ["private-field", "event"];
-    if (looksLikeIdentifier(version)) return ["private-field", "version"];
+    if (looksLikeIdentifier(event, "event")) return ["private-field", "event"];
+    if (looksLikeIdentifier(version, "version")) return ["private-field", "version"];
     const given = row.get("count")?.trim() ?? "";
     const day = dayOf(row.get("date")?.trim() ?? "", options.now);
     if (

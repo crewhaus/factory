@@ -78,7 +78,7 @@ const TOOK_TOO_LONG = "The check took too long";
 /** Why a folder was not read. Home words it from this exact text. */
 const NOT_THE_FOLDER = "The folder is not the one that was added";
 
-/** How long a folder may take to say it is still the one that was added, once it was read. */
+/** How long a folder may take to say it is still where it was added, once it was read. */
 const IDENTITY_MS = 5_000;
 
 /** The longest one issue read may take. */
