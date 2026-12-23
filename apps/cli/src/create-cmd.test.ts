@@ -43,7 +43,7 @@ import {
   readSources,
   sessionPaths,
 } from "@crewhaus/creation-engine/session";
-import { HOME_ACCESS_REL, openHangarRegistry } from "@crewhaus/harness-registry";
+import { HOME_ACCESS_REL, openHangarRegistry, unbindCommand } from "@crewhaus/harness-registry";
 import { createProcessOps, writeRunfile } from "@crewhaus/harness-supervisor";
 import { HOME_JOB_ENV, workspaceJobEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { CREATION_WORDS } from "./__fixtures__/creation-answers";
@@ -937,7 +937,19 @@ describe("crewhaus create", () => {
     expect(filesIn(dir)).toEqual(files);
     expect((await w.create(["show", crs])).lines.join("\n")).not.toContain("was removed");
 
-    rmSync(file);
+    // Another Home of this computer recorded it: the command that ends it names that Home.
+    const other = join(w.env.CREWHAUS_REGISTRY_ROOT, "hangar");
+    mkdirSync(dirname(join(other, HOME_ACCESS_REL)), { recursive: true });
+    renameSync(file, join(other, HOME_ACCESS_REL));
+    const there = expect.stringContaining(unbindCommand("app", row?.id ?? "", other));
+    expect((await w.create(["cleanup", crs])).lines).toContainEqual(there);
+    expect(await w.create(clean)).toMatchObject({
+      exitCode: EXIT_FOR_ERROR.conflict,
+      lines: [there],
+    });
+    expect(filesIn(dir)).toEqual(files);
+
+    rmSync(join(other, HOME_ACCESS_REL));
     expect((await w.create(clean)).exitCode).toBe(0);
     expect([existsSync(dir), openHangarRegistry({ env: w.env }).list()]).toEqual([false, []]);
   }, 60_000);
@@ -946,6 +958,7 @@ describe("crewhaus create", () => {
     const REPO = "acme/widgets";
     const onServer =
       "create add: acme/widgets is on https://ghe.example.com. For now, a setup makes harnesses for GitHub's own server only. The repository stays connected for the harnesses that use it.";
+    const onlyThere = `${onServer} If you mean the one on GitHub, connect it first, with: crewhaus repo add acme/widgets`;
     const throughApp =
       "create add: A setup cannot read a repository connected through the GitHub App yet. You can still name it as the repository to work on.";
     for (const order of [
@@ -997,9 +1010,12 @@ describe("crewhaus create", () => {
       });
       for (const [at, which] of order.entries()) {
         await connect(which, at);
-        // The only one of that name is on another server: its own refusal, not "not connected".
-        if (which === "other" && at === 0)
-          expect(await add(REPO)).toMatchObject(invalid([onServer]));
+        // The only one of that name is on another server: its own refusal, with the way to
+        // the one on GitHub, not "not connected".
+        if (which === "other" && at === 0) {
+          for (const word of [REPO, cons["other"] ?? ""])
+            expect(await add(word)).toMatchObject(invalid([onlyThere]));
+        }
       }
       expect(await add(cons["other"] ?? "")).toMatchObject(invalid([onServer]));
       if (order.includes("app")) {

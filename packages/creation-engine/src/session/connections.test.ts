@@ -28,6 +28,9 @@ const APP_WORDS =
   "A setup cannot read a repository connected through the GitHub App yet. You can still name it as the repository to work on.";
 const serverWords = (server: string) =>
   `${REPO} is on ${server}. For now, a setup makes harnesses for GitHub's own server only. The repository stays connected for the harnesses that use it.`;
+/** The same, when Home has no connection to the one on GitHub. */
+const onlyThere = (server: string) =>
+  `${serverWords(server)} If you mean the one on GitHub, connect it first, with: crewhaus repo add ${REPO}`;
 
 /** Connections of one Home, each added after the ones before it. */
 function home() {
@@ -100,7 +103,7 @@ describe("a connected repository a setup reads", () => {
     ] as const) {
       const { root, add } = home();
       const con = await add(named);
-      const words = { code: "invalid", message: serverWords(server) };
+      const words = { code: "invalid", message: onlyThere(server) };
       expect(said(root, con)).toEqual(words);
       expect(said(root, connectionTo(root, REPO))).toEqual(words);
     }
@@ -109,12 +112,22 @@ describe("a connected repository a setup reads", () => {
   test("is refused when a GitHub App reaches it; on another server that is the reason", async () => {
     for (const [host, message] of [
       ["github.com", APP_WORDS],
-      ["ghe.example.com", serverWords(GHE)],
+      ["ghe.example.com", onlyThere(GHE)],
     ] as const) {
       const { root, add } = home();
       const con = await add({ host }, { byApp: true });
       expect(said(root, con)).toEqual({ code: "invalid", message });
       expect(said(root, connectionTo(root, REPO))).toEqual({ code: "invalid", message });
+    }
+  });
+
+  test("on another server is refused without that advice once the one on GitHub is connected", async () => {
+    for (const byApp of [false, true]) {
+      const { root, add } = home();
+      const other = await add({ apiOrigin: GHE });
+      expect(said(root, other)).toEqual({ code: "invalid", message: onlyThere(GHE) });
+      await add(byApp ? { host: "github.com" } : { repo: "Acme/Widgets" }, { byApp });
+      expect(said(root, other)).toEqual({ code: "invalid", message: serverWords(GHE) });
     }
   });
 

@@ -1028,7 +1028,8 @@ function cleanUp(cx: Context): Promise<CreateOutput> {
         mayRemove: ({ dir }) =>
           specOwnerCheck(dir, { env: cx.env, identity: cx.identity, control: cx.control() }).ok,
         running: (dir) => daemonIsLive(dir, { env: cx.env }),
-        held: (dir) => registry.heldBy(dir, { forAnyone: true }),
+        // Whoever runs this is at the computer, so another Home's folder is named too.
+        held: (dir) => registry.heldBy(dir),
       },
       unregister: (named) => {
         const entry = registry.get(named);

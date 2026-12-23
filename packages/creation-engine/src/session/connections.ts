@@ -48,7 +48,9 @@ function unusable(found: Connected, subject: Subjects[string]): string | undefin
 
 /**
  * A connection Home holds, as a source a session can read. Refused when there is none, and
- * when a setup cannot use it: every way to add one goes through here.
+ * when a setup cannot use it: every way to add one goes through here. A name that Home has
+ * only on another server may be meant as the one on GitHub, so its refusal says how to
+ * connect that one; which of the two is meant, only the person knows.
  */
 export function connectionSource(
   hangarRoot: string,
@@ -62,7 +64,16 @@ export function connectionSource(
     throw new SessionError("not_found", "No connection has that id.");
   }
   const problem = unusable(found, subject);
-  if (problem !== undefined) throw new SessionError("invalid", problem);
+  if (problem !== undefined) {
+    const { repo } = subject;
+    const best =
+      repo === undefined ? undefined : subjectsOf(hangarRoot)[connectionTo(hangarRoot, repo) ?? ""];
+    const wayOn =
+      best !== undefined && otherServerOf(best) !== undefined
+        ? ` If you mean the one on GitHub, connect it first, with: crewhaus repo add ${repo}`
+        : "";
+    throw new SessionError("invalid", `${problem}${wayOn}`);
+  }
   return {
     kind: "repo",
     connection,
