@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { physicalFrom, physicalPath, resolveContained } from "./resolve";
+import { PATH_MAX, physicalFrom, physicalPath, resolveContained } from "./resolve";
 import { fixture, posix } from "./test-helpers";
 
 const f = fixture("resolve");
@@ -118,6 +118,35 @@ describe.if(posix)("resolveContained follows links the way the kernel does", () 
     symlinkSync("nothere/../out-link", join(f.ws, "L"));
     expect(resolveContained(f.ws, "L")).toMatchObject({ ok: false, code: "escapes-root" });
     expect(physicalFrom(wsReal, "nothere/../plain")).toBe(join(wsReal, "plain"));
+  });
+
+  test("a link whose own path is as long as the system's limit is not taken for a free name", () => {
+    for (const more of [-2, -1, 0, 1, 2]) {
+      // Directories in the workspace, each made and reached by short links, down to the one
+      // that holds `out`, whose own path is `more` bytes off the limit.
+      let left = PATH_MAX + more - "/out".length - Buffer.byteLength(wsReal);
+      let at = "";
+      for (let step = 0; left > 0; step++) {
+        const taken = left > 201 && left < 204 ? 199 : Math.min(left, 201);
+        const first = step === 0 ? `né${more}` : "";
+        const name = join(at, first + "d".repeat(taken - 1 - Buffer.byteLength(first)));
+        mkdirSync(join(f.ws, name));
+        at = `né${more}.${step}`;
+        symlinkSync(name, join(f.ws, at));
+        left -= taken;
+      }
+      symlinkSync(f.outside, join(f.ws, at, "out"));
+      expect(readFileSync(join(f.ws, at, "out", "secret.txt"), "utf8")).toContain("TOP-SECRET");
+      for (const given of [`${at}/out`, `${at}/out/secret.txt`, `${at}/out/new.txt`]) {
+        expect({ more, given, ok: resolveContained(f.ws, given).ok }).toEqual({
+          more,
+          given,
+          ok: false,
+        });
+      }
+      const held = resolveContained(f.ws, at);
+      expect({ more, ok: held.ok }).toEqual({ more, ok: true });
+    }
   });
 
   test("a link loop is refused as a link problem, not thrown", () => {

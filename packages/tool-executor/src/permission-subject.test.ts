@@ -10,6 +10,8 @@ import { describe, expect, test } from "bun:test";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { OperativeArg } from "@crewhaus/tool-catalog";
 import {
+  MOST_GLOB_STARTS,
+  type OperativeValue,
   compilePattern,
   matchesPattern,
   normalizePathLexically,
@@ -26,7 +28,7 @@ import {
   preparePermissionSubject,
   readOperativeField,
 } from "./index";
-import { foldedAsText } from "./permission-subject";
+import { MOST_NAMES_OF_A_CALL, NAMES_OF_A_LOOKUP, foldedAsText } from "./permission-subject";
 
 const writeLike = () =>
   buildTool({
@@ -815,21 +817,62 @@ describe("url, command and id values", () => {
     ).toEqual(["src/app.ts", "./src/app.ts"]);
   });
 
-  test("a walked path that leaves its directory is read beneath each absolute place it lands", () => {
-    // A filesystem in miniature, workspace at /w/ws: `link` leads to /w/inner, and a path
-    // climbing out of /w/ws lands outside, spelled absolute where it lands.
-    const at = (raw: string): string => {
-      const abs = normalizePathLexically(raw.startsWith("/") ? raw : `/w/ws/${raw}`).path;
-      return abs === "/w/ws/link" ? "/w/inner" : abs;
-    };
-    const canonicalizePath: PathCanonicalizer = (raw) => {
-      const place = at(raw);
-      if (place === "/w/ws" || place.startsWith("/w/ws/")) {
-        const rel = place === "/w/ws" ? "." : place.slice("/w/ws/".length);
-        return [{ kind: "path", canonical: [rel, place], spellings: [raw] }];
-      }
-      return [{ kind: "path", canonical: [], spellings: [raw, place], outsideWorkspace: true }];
-    };
+  /**
+   * A filesystem in miniature, workspace at /w/ws: `link` leads to /w/inner, and a path
+   * climbing out of /w/ws lands outside, spelled absolute where it lands.
+   */
+  const miniature: PathCanonicalizer = (raw) => {
+    const abs = normalizePathLexically(raw.startsWith("/") ? raw : `/w/ws/${raw}`).path;
+    const place = abs.replace(/^\/w\/ws\/link(?=\/|$)/, "/w/inner");
+    if (place === "/w/ws" || place.startsWith("/w/ws/")) {
+      const rel = place === "/w/ws" ? "." : place.slice("/w/ws/".length);
+      return [{ kind: "path", canonical: [rel, place], spellings: [raw] }];
+    }
+    return [{ kind: "path", canonical: [], spellings: [raw, place], outsideWorkspace: true }];
+  };
+  /** The same where a `\` is part of a name, as the runtime's canonicaliser reads one. */
+  const miniaturePosix: PathCanonicalizer = (raw) => {
+    const named = (texts: ReadonlyArray<string> = []) => texts.map((t) => t.replaceAll("\0", "\\"));
+    return miniature(raw.replaceAll("\\", "\0")).map((v) => ({
+      ...v,
+      canonical: named(v.canonical),
+      spellings: named(v.spellings),
+    }));
+  };
+
+  test("a path that leaves its directory may lie anywhere when one of its readings may", () => {
+    // The runtime's canonicaliser, for a name it does not place.
+    const canonicalizePath: PathCanonicalizer = (raw) =>
+      raw.includes("/.vol/")
+        ? [
+            {
+              kind: "path",
+              canonical: [],
+              spellings: [raw],
+              outsideWorkspace: true,
+              anywhere: true,
+            },
+          ]
+        : lexicalPathValues(raw.startsWith("/") ? raw : `/w/ws/${raw}`);
+    const args: OperativeArg[] = [
+      { field: "base", kind: "path" },
+      { field: "dir", kind: "path", within: "base" },
+    ];
+    for (const [input, anywhere] of [
+      [{ base: "src", dir: "/.vol/1/2" }, true],
+      [{ base: "src", dir: "../.vol/1" }, true],
+      [{ base: "/.vol/1/2", dir: "../x" }, true],
+      [{ base: "src", dir: "/srv/x" }, undefined],
+      [{ base: "src", dir: "../x" }, undefined],
+    ] as const) {
+      const value = operativeValuesOf(args, input, { canonicalizePath })?.at(-1);
+      expect({ input, anywhere: value?.anywhere }).toEqual({ input, anywhere });
+      expect(value?.outsideWorkspace).toBe(true);
+    }
+  });
+
+  test("a path that leaves its directory is read at each absolute place it lands, and beneath it when walked", () => {
+    const canonicalizePath = miniature;
     const walker = (args: OperativeArg[]) =>
       buildTool({
         name: "Walk",
@@ -850,31 +893,37 @@ describe("url, command and id values", () => {
         outsideWorkspace: v.outsideWorkspace,
         beneath: v.beneath,
       }));
-    // As written, joined to the directory, and from where the directory's link leads (the
-    // OS follows `link` before the `..` after it). Nothing an allow names, spellings as written.
+    // As written (an absolute path too), joined to the directory, and from where the directory's link leads (the
+    // OS follows `link` before the `..` after it). Nothing an allow names; the spellings are
+    // the path as written, then each place.
     expect(read(within, { dir: ".." })).toEqual([
-      { canonical: [], spellings: [".."], outsideWorkspace: true, beneath: ["/w/"] },
+      { canonical: [], spellings: ["..", "/w"], outsideWorkspace: true, beneath: ["/w/"] },
     ]);
     expect(read(within, { base: "link", dir: ".." })).toEqual([
       {
         canonical: [],
-        spellings: ["..", "link/.."],
+        spellings: ["..", "link/..", "/w/ws", "/w"],
         outsideWorkspace: true,
         beneath: ["/w/ws/", "/w/"],
       },
     ]);
     expect(read(within, { base: "src", dir: "/w" })).toEqual([
-      { canonical: [], spellings: ["/w"], outsideWorkspace: true, beneath: ["/w/"] },
+      {
+        canonical: [],
+        spellings: ["/w", "/w/ws/src/w"],
+        outsideWorkspace: true,
+        beneath: ["/w/", "/w/ws/src/w/"],
+      },
     ]);
     // A field the tool does not walk, or walks only on a switch the call leaves off, is
-    // flagged outside alone.
+    // read at the place alone, with nothing beneath it.
     const notWalked = walker([{ field: "dir", kind: "path", within: "base" }]);
     const onSwitch = walker([
       { field: "dir", kind: "path", within: "base", beneath: "all", beneathWhen: "deep" },
     ]);
     for (const tool of [notWalked, onSwitch]) {
       expect(read(tool, { dir: ".." })).toEqual([
-        { canonical: [], spellings: [".."], outsideWorkspace: true, beneath: undefined },
+        { canonical: [], spellings: ["..", "/w"], outsideWorkspace: true, beneath: undefined },
       ]);
     }
     expect(read(onSwitch, { dir: "..", deep: true })[0]?.beneath).toEqual(["/w/"]);
@@ -883,6 +932,882 @@ describe("url, command and id values", () => {
       { field: "dir", kind: "path", within: "base", default: "*", beneath: "all" },
     ]);
     expect(read(every, { base: ".." })[0]?.beneath).toEqual(["/w/"]);
+  });
+
+  test("an empty directory is the workspace root: a path within it reads as one within `.`", () => {
+    const tool = (extra: Partial<OperativeArg> = {}) =>
+      buildTool({
+        name: "Walk",
+        description: "d",
+        inputSchema: z.object({ base: z.string().optional(), dir: z.string().optional() }),
+        operativeArgs: [
+          { field: "dir", kind: "path", within: "base", beneath: "all", ...extra } as OperativeArg,
+        ],
+        execute: async () => "ok",
+      });
+    for (const canonicalizePath of [miniature, undefined]) {
+      const opts = canonicalizePath !== undefined ? { canonicalizePath } : {};
+      for (const args of [{}, { default: "*" }, { withinDefault: ".tmp" }]) {
+        for (const dir of ["src/x", "../x", "/x", undefined]) {
+          const at = (base: string) =>
+            operativeValuesFor(tool(args), { base, ...(dir !== undefined ? { dir } : {}) }, opts);
+          expect({ args, dir, read: at("") }).toEqual({ args, dir, read: at(".") });
+        }
+      }
+    }
+    expect(operativeValuesFor(tool(), { base: "", dir: "src/x" })?.[0]?.canonical).toEqual([
+      "src/x",
+      "./src/x",
+    ]);
+  });
+
+  test("a left-out walked field that stands for every path in a directory is read beneath that directory", () => {
+    const every = (beneath?: "all" | "visible") =>
+      buildTool({
+        name: "Walk",
+        description: "d",
+        inputSchema: z.object({ base: z.string().optional(), dir: z.string().optional() }),
+        operativeArgs: [
+          {
+            field: "dir",
+            kind: "path",
+            within: "base",
+            default: "*",
+            ...(beneath !== undefined ? { beneath } : {}),
+          },
+        ],
+        execute: async () => "ok",
+      });
+    const value = {
+      kind: "path" as const,
+      canonical: ["sub/*", "./sub/*"],
+      standsForAny: ["sub/", "./sub/"],
+    };
+    // The directory's own prefixes, never the `<dir>/*` forms an allow has to cover.
+    expect(operativeValuesFor(every("all"), { base: "sub" })).toEqual([
+      { ...value, beneath: ["sub/", "./sub/"] },
+    ]);
+    expect(operativeValuesFor(every("visible"), { base: "sub" })).toEqual([
+      { ...value, beneath: ["sub/", "./sub/"], beneathSkipsHidden: true },
+    ]);
+    // A field the tool does not walk carries none.
+    expect(operativeValuesFor(every(), { base: "sub" })).toEqual([value]);
+  });
+
+  test("a pattern that leads out of the workspace is read beneath where its fixed start lands", () => {
+    const list = buildTool({
+      name: "List",
+      description: "d",
+      inputSchema: z.object({ pattern: z.string() }),
+      operativeArgs: [{ field: "pattern", kind: "path", glob: true }],
+      execute: async () => "ok",
+    });
+    const read = (pattern: string, canonicalizePath?: PathCanonicalizer) =>
+      operativeValuesFor(
+        list,
+        { pattern },
+        canonicalizePath !== undefined ? { canonicalizePath } : {},
+      );
+    const up = { kind: "path" as const, canonical: [], outsideWorkspace: true };
+    expect(read("../*", miniature)).toEqual([
+      { ...up, spellings: ["../*", "/w/*", "/w"], beneath: ["/w/"] },
+    ]);
+    // With no filesystem to ask, no absolute place is known, and none is guessed.
+    expect(read("../*")).toEqual([{ ...up, spellings: ["../*", "*"] }]);
+    // A `..` at or after the first wildcard may lead anywhere: one more value, a walk of
+    // every root, which also carries where the fixed start lands.
+    const climbing = (pattern: string) => read(pattern, miniature)?.at(-1);
+    expect(climbing("src/{a/../../x,b}/*")).toEqual({
+      ...up,
+      spellings: ["src/{a/../../x,b}/*", "/w/ws/src"],
+      anywhere: true,
+      beneath: ["/w/ws/src/"],
+    });
+    expect(climbing("../y/{a/../../ws/x,b}/*")).toEqual({
+      ...up,
+      spellings: ["../y/{a/../../ws/x,b}/*", "/w/y"],
+      anywhere: true,
+      beneath: ["/w/y/"],
+    });
+    // With no filesystem to ask it is a walk of everything all the same.
+    expect(read("src/*/../x")?.at(-1)).toEqual({
+      ...up,
+      spellings: ["src/*/../x"],
+      anywhere: true,
+    });
+    // An absolute pattern the canonicaliser gives no relative spelling for.
+    expect(read("/w/*", miniature)).toEqual([
+      { ...up, spellings: ["/w/*", "/w/", "/w"], beneath: ["/w/"] },
+    ]);
+    // Read with its `\\` dropped, `..\\*` is `..*`, which may be the directory above.
+    expect(climbing("..\\*")).toEqual({
+      ...up,
+      spellings: ["..\\*", "/w"],
+      anywhere: true,
+      beneath: ["/w/"],
+    });
+    // A pattern a library may read as another adds the places that one names: a `\\` as a
+    // separator, as an escape, and as an escape that stands for any character.
+    expect(read("../\\whale/*", miniature)?.slice(1)).toEqual([
+      { ...up, spellings: ["..//whale/*", "/w/whale/*", "/w/whale"], beneath: ["/w/whale/"] },
+      { ...up, spellings: ["../whale/*", "/w/whale/*", "/w/whale"], beneath: ["/w/whale/"] },
+      { ...up, spellings: ["../?hale/*", "/w/?hale/*", "/w"], beneath: ["/w/"] },
+    ]);
+    expect(read("../y\\z/*", miniature)?.slice(1)).toEqual([
+      { ...up, spellings: ["../y/z/*", "/w/y/z/*", "/w/y/z"], beneath: ["/w/y/z/"] },
+      { ...up, spellings: ["../yz/*", "/w/yz/*", "/w/yz"], beneath: ["/w/yz/"] },
+    ]);
+    expect(read("src/..\\lib/*", miniature)?.slice(1)).toEqual([
+      {
+        kind: "path",
+        canonical: ["lib/*", "/w/ws/lib/*"],
+        spellings: ["src/../lib/*"],
+        globPattern: true,
+      },
+    ]);
+    // One that stays where it is written is one more spelling of the pattern, for a deny or ask.
+    for (const [written, other] of [
+      ["src/\\[id\\]/*", "src/[id]/*"],
+      ["src/a\\ b/*", "src/a b/*"],
+      ["src/a\\b/*", "src/ab/*"],
+      [" src/*", "src/*"],
+      ["'src'/*", "src/*"],
+    ] as const) {
+      const values = read(written, miniaturePosix) ?? [];
+      expect({ written, values: values.length }).toEqual({ written, values: 1 });
+      expect(values[0]?.canonical).not.toContain(other);
+      expect(values[0]?.spellings).toEqual(expect.arrayContaining([other, `/w/ws/${other}`]));
+    }
+    // A pattern inside the workspace is the pattern alone.
+    expect(read("src/*", miniature)).toEqual([
+      {
+        kind: "path",
+        canonical: ["src/*", "/w/ws/src/*"],
+        spellings: ["src/*"],
+        globPattern: true,
+      },
+    ]);
+  });
+
+  test("a pattern whose text is no path is placed from the directory it fixes, and the rest is as written", () => {
+    const list = buildTool({
+      name: "List",
+      description: "d",
+      inputSchema: z.object({ pattern: z.string() }),
+      operativeArgs: [{ field: "pattern", kind: "path", glob: true }],
+      execute: async () => "ok",
+    });
+    // The runtime's canonicaliser: a text longer than a path can be may lie anywhere.
+    const nowhere = (raw: string): OperativeValue => ({
+      kind: "path",
+      canonical: [],
+      spellings: [raw],
+      outsideWorkspace: true,
+      anywhere: true,
+    });
+    // What is in `two` lies in `src` as well, as below a `..` after a link.
+    const canonicalizePath: PathCanonicalizer = (raw) => {
+      if (raw.length > 40 || raw.startsWith("/.vol/")) return [nowhere(raw)];
+      return raw === "two/*" ? [...miniature(raw), ...miniature("src/*")] : miniature(raw);
+    };
+    const read = (pattern: string) => operativeValuesFor(list, { pattern }, { canonicalizePath });
+    const names = `{a,${"b".repeat(40)}}/*.ts`;
+    const inside = { kind: "path" as const, globPattern: true };
+    for (const [pattern, values] of [
+      [
+        `src/${names}`,
+        [
+          {
+            ...inside,
+            canonical: [`src/${names}`, `/w/ws/src/${names}`],
+            spellings: [`src/${names}`],
+          },
+        ],
+      ],
+      [
+        `./src//${names}`,
+        [
+          {
+            ...inside,
+            canonical: [`src/${names}`, `/w/ws/src/${names}`],
+            spellings: [`./src//${names}`, `src/${names}`],
+          },
+        ],
+      ],
+      // The rest as a canonicaliser folds it.
+      [
+        `src/${names}//x/./y`,
+        [
+          {
+            ...inside,
+            canonical: [`src/${names}/x/y`, `/w/ws/src/${names}/x/y`],
+            spellings: [`src/${names}//x/./y`, `src/${names}/x/y`],
+          },
+        ],
+      ],
+      // A start with two places is two patterns; a pattern that is a path is read whole.
+      [
+        `two/${names}`,
+        [
+          {
+            ...inside,
+            canonical: [`two/${names}`, `/w/ws/two/${names}`],
+            spellings: [`two/${names}`],
+          },
+          {
+            ...inside,
+            canonical: [`src/${names}`, `/w/ws/src/${names}`],
+            spellings: [`two/${names}`, `src/${names}`],
+          },
+        ],
+      ],
+      [
+        "two/*",
+        [
+          { ...inside, canonical: ["two/*", "/w/ws/two/*"], spellings: ["two/*"] },
+          { ...inside, canonical: ["src/*", "/w/ws/src/*"], spellings: ["src/*"] },
+        ],
+      ],
+      // Read as another library reads it, a long one stays where it is written too.
+      [
+        `src/\\[id\\]/${names}`,
+        [
+          expect.objectContaining({
+            ...inside,
+            spellings: expect.arrayContaining([`src/[id]/${names}`, `/w/ws/src/[id]/${names}`]),
+          }),
+        ],
+      ],
+      [
+        names,
+        [
+          {
+            ...inside,
+            canonical: [names, `/w/ws/${names}`],
+            spellings: [names],
+          },
+        ],
+      ],
+      // Out of the workspace, by itself and through a link.
+      [
+        `../y/${names}`,
+        [
+          {
+            kind: "path",
+            canonical: [],
+            spellings: [`../y/${names}`, `/w/y/${names}`, "/w/y"],
+            outsideWorkspace: true,
+            beneath: ["/w/y/"],
+          },
+        ],
+      ],
+      [
+        `link/${names}`,
+        [
+          {
+            kind: "path",
+            canonical: [],
+            spellings: [`link/${names}`, `/w/inner/${names}`, "/w/inner"],
+            outsideWorkspace: true,
+            beneath: ["/w/inner/"],
+          },
+        ],
+      ],
+    ] as const) {
+      expect({ pattern, values: read(pattern) }).toEqual({ pattern, values: [...values] });
+    }
+    // A path with no place is read as it is.
+    expect(read("/.vol/1/2/x")).toEqual([
+      {
+        kind: "path",
+        canonical: [],
+        spellings: ["/.vol/1/2/x"],
+        outsideWorkspace: true,
+        anywhere: true,
+        beneath: ["/.vol/1/2/x/"],
+      },
+    ]);
+    // A directory that may lie anywhere: so may the pattern.
+    for (const pattern of ["/.vol/1/2/*", `/.vol/1/2/${names}`]) {
+      const values = read(pattern) ?? [];
+      expect({ pattern, anywhere: values.map((v) => v.anywhere) }).toEqual({
+        pattern,
+        anywhere: [true],
+      });
+      expect(values[0]?.canonical).toEqual([]);
+      expect(values[0]?.beneath).toEqual(["/.vol/1/2/"]);
+    }
+  });
+
+  test("a pattern is placed from an entry with the very name it writes as well, where that lies elsewhere", () => {
+    const list = buildTool({
+      name: "List",
+      description: "d",
+      inputSchema: z.object({ pattern: z.string() }),
+      operativeArgs: [{ field: "pattern", kind: "path", glob: true }],
+      execute: async () => "ok",
+    });
+    // Beside the directory `app/(shop)`: one link that leads out, and one that stays inside.
+    const links = { "/w/ws/app/(out)": "/w/inner", "/w/ws/app/(in)": "/w/ws/src" };
+    const long = `{a,${"b".repeat(60)}}`;
+    const asked: string[] = [];
+    const canonicalizePath: PathCanonicalizer = Object.assign(
+      (raw: string): OperativeValue[] => {
+        asked.push(raw);
+        if (raw.length > 60) {
+          return [
+            {
+              kind: "path",
+              canonical: [],
+              spellings: [raw],
+              outsideWorkspace: true,
+              anywhere: true,
+            },
+          ];
+        }
+        const abs = normalizePathLexically(raw.startsWith("/") ? raw : `/w/ws/${raw}`).path;
+        const link = Object.entries(links).find(([at]) => abs === at || abs.startsWith(`${at}/`));
+        const landed = link === undefined ? raw : `${link[1]}${abs.slice(link[0].length)}`;
+        return miniature(landed).map((v) => ({
+          ...v,
+          spellings: [...new Set([raw, ...(v.spellings ?? []).slice(1)])],
+        }));
+      },
+      { isThere: (raw: string) => /^app\/\((?:shop|out|in)\)$/.test(raw) },
+    );
+    const read = (pattern: string) => {
+      asked.length = 0;
+      return operativeValuesFor(list, { pattern }, { canonicalizePath });
+    };
+    const inside = (path: string, pattern: string) => ({
+      kind: "path" as const,
+      canonical: [path, `/w/ws/${path}`],
+      spellings: [pattern],
+      globPattern: true,
+    });
+    // In a directory it is the pattern alone, and nothing more is asked.
+    expect(read("app/(shop)/*")).toEqual([inside("app/(shop)/*", "app/(shop)/*")]);
+    expect(asked).toEqual(["app/(shop)/*"]);
+    // Through a link, a library that matches the name lists from the directory that holds it.
+    for (const rest of ["*", long]) {
+      const pattern = `app/(in)/${rest}`;
+      const values = read(pattern) ?? [];
+      expect(values).toHaveLength(2);
+      expect(values).toContainEqual(inside(`src/${rest}`, pattern));
+      expect(values).toContainEqual(inside(pattern, pattern));
+    }
+    for (const rest of ["*", long]) {
+      const pattern = `app/(out)/${rest}`;
+      const values = read(pattern) ?? [];
+      expect(values).toHaveLength(2);
+      expect(values).toContainEqual(inside(pattern, pattern));
+      // Outside, a walk of each directory the pattern may be listed from.
+      expect(values.find((v) => v.outsideWorkspace === true)).toEqual({
+        kind: "path",
+        canonical: [],
+        spellings: [pattern, `/w/inner/${rest}`, "/w/ws/app", "/w/inner"],
+        outsideWorkspace: true,
+        beneath: ["/w/ws/app/", "/w/inner/"],
+      });
+    }
+    // One that is there under its whole text is that path too.
+    expect(read("app/(out)")).toContainEqual(
+      expect.objectContaining({ outsideWorkspace: true, beneath: ["/w/ws/app/", "/w/inner/"] }),
+    );
+    // A name that no entry has is matched, and nothing is opened for it.
+    expect(read(`app/(none)/${long}`)).toEqual([
+      inside(`app/(none)/${long}`, `app/(none)/${long}`),
+    ]);
+    expect(asked).toEqual([`app/(none)/${long}`, "app/*"]);
+  });
+
+  test("a pattern with more such names than are read may lie anywhere", () => {
+    const list = buildTool({
+      name: "List",
+      description: "d",
+      inputSchema: z.object({ pattern: z.string() }),
+      operativeArgs: [{ field: "pattern", kind: "path", glob: true }],
+      execute: async () => "ok",
+    });
+    // Every path under `link` lies outside the workspace.
+    const canonicalizePath: PathCanonicalizer = Object.assign(
+      (raw: string) => miniature(raw.replace(/^link\/(?=.)/, "/w/inner/")),
+      { isThere: () => true },
+    );
+    const anywhere = (pattern: string) =>
+      (operativeValuesFor(list, { pattern }, { canonicalizePath }) ?? []).map((v) => v.anywhere);
+    const names = "(a)/".repeat(MOST_GLOB_STARTS);
+    // It leads out, so each start is read.
+    expect(anywhere(`link/${names}x`)).toContain(true);
+    expect(anywhere(`link/${names.slice(4)}x`)).not.toContain(true);
+    // A pattern that lies as it is written needs none of them.
+    expect(anywhere(`src/${names}x`)).toEqual([undefined]);
+  });
+
+  /** A tool that lists by its patterns, in a workspace with these links and directories. */
+  const inWorkspace = (
+    links: Record<string, string | string[]>,
+    directories: Record<string, string[]>,
+  ) => {
+    const list = buildTool({
+      name: "List",
+      description: "d",
+      inputSchema: z.object({ patterns: z.array(z.string()) }),
+      operativeArgs: [{ field: "patterns", kind: "path", glob: true }],
+      execute: async () => "ok",
+    });
+    const asked = { places: [] as string[], entries: [] as string[], names: [] as string[] };
+    const dirOf = (raw: string) => (raw === "." ? "" : raw.replace(/\/$/, ""));
+    const canonicalizePath: PathCanonicalizer = Object.assign(
+      (raw: string): OperativeValue[] => {
+        asked.places.push(raw);
+        const link = Object.keys(links).find((at) => raw === at || raw.startsWith(`${at}/`));
+        const landed =
+          link === undefined
+            ? [raw]
+            : [links[link] ?? []].flat().map((to) => `${to}${raw.slice(link.length)}`);
+        return landed.flatMap(miniaturePosix).map((v) => ({
+          ...v,
+          spellings: [...new Set([raw, ...(v.spellings ?? []).slice(1)])],
+        }));
+      },
+      {
+        isThere: (raw: string) => {
+          asked.entries.push(raw);
+          const cut = raw.lastIndexOf("/");
+          return directories[raw.slice(0, Math.max(0, cut))]?.includes(raw.slice(cut + 1)) === true;
+        },
+        namesIn: (raw: string) => {
+          asked.names.push(raw);
+          return raw === "shut/" ? undefined : (directories[dirOf(raw)] ?? []);
+        },
+      },
+    );
+    const values = (...patterns: string[]) =>
+      operativeValuesFor(list, { patterns }, { canonicalizePath }) ?? [];
+    const allows = (rule: string, ...patterns: string[]) =>
+      matchesPattern(
+        compilePattern(`List(${rule})`),
+        "List",
+        { patterns },
+        { polarity: "allow", operativeValues: values(...patterns) },
+      );
+    const denies = (rule: string, ...patterns: string[]) =>
+      matchesPattern(
+        compilePattern(`List(${rule})`),
+        "List",
+        { patterns },
+        { polarity: "restrict", operativeValues: values(...patterns) },
+      );
+    return { values, allows, denies, asked };
+  };
+
+  test("a pattern is placed from every entry one of its names may stand for", () => {
+    const { values, allows, denies, asked } = inWorkspace(
+      { "docs/it's": "/w/inner", "docs/its": "/w/ws/src", "docs/[id]": "/w/ws/src/deep" },
+      { "": ["docs", "src", "shut"], docs: ["it's", "its", "[id]", "a b", "plain", "'x'", "q's"] },
+    );
+    const places = (pattern: string) => [
+      ...new Set(
+        values(pattern).map((v) => (v.outsideWorkspace === true ? "outside" : v.canonical[0])),
+      ),
+    ];
+    // The name as it is written, then each entry: one that leads out, and one that stays inside.
+    expect(places("docs/'it's'/*")).toEqual(["docs/'it's'/*", "outside", "src/*"]);
+    expect(places("docs/\\[id\\]/*").slice(1)).toEqual(["src/deep/*"]);
+    expect(places("docs/\\[id\\]").slice(1)).toEqual(["src/deep"]);
+    // An allow has to cover each of them, and a deny fires on any.
+    for (const written of ["docs/'it's'/*", "docs/it\\'s/*", "docs/'it's/*", '"docs/it\'s"/*']) {
+      expect({ written, allows: allows("**", written) }).toEqual({ written, allows: false });
+      expect({ written, denies: denies("src/**", written) }).toEqual({ written, denies: true });
+      expect({ written, denies: denies("lib/**", written) }).toEqual({ written, denies: true });
+    }
+    expect(allows("docs/**", "docs/\\[id\\]/*")).toBe(false);
+    expect(allows("**", "docs/\\[id\\]/*")).toBe(true);
+    expect(denies("src/deep/**", "docs/\\[id\\]/*")).toBe(true);
+    // What the rest of it lists cannot be told where that holds a quote: it is every path below.
+    expect(places("docs/\\[id\\]/'x'*")).toContain("src/deep/{**,.*}");
+    expect(denies("src/deep/y/**", "docs/\\[id\\]/'x'*")).toBe(true);
+    expect(allows("docs/**", "docs/\\[none\\]/'x'*")).toBe(true);
+    // An entry that no link or `..` leads to is one more spelling, which only a deny reads.
+    expect(places('docs/"q\'s"/*')).toEqual(['docs/"q\'s"/*']);
+    expect(denies("docs/q's/**", 'docs/"q\'s"/*')).toBe(true);
+    expect(allows("docs/q's/**", 'docs/"q\'s"/*')).toBe(false);
+    expect(places("docs/'plain'/*")).toEqual(["docs/'plain'/*"]);
+    expect(allows("docs/'plain'/**", "docs/'plain'/*")).toBe(true);
+    expect(denies("docs/plain/**", "docs/'plain'/*")).toBe(true);
+    expect(denies("docs/a b/**", "docs/'a\\ b'/*")).toBe(true);
+    expect(allows("docs/**", "docs/'a\\ b'/*")).toBe(true);
+    // A name with none of this is looked for as it is, and no directory is listed for it.
+    asked.names.length = 0;
+    expect(places("docs/plain/*")).toEqual(["docs/plain/*"]);
+    expect(places("docs/a b/*")).toEqual(["docs/a b/*"]);
+    expect(asked.names).toEqual([]);
+    expect(allows("docs/a b/**", "docs/a b/*")).toBe(true);
+    // Nor is a place looked for again from the directories of one that lies where its text says.
+    for (const [written, directory] of [
+      ["docs/'x'/a*", "docs/'x'/*"],
+      ["\\(y\\)/a*", "*"],
+    ] as const) {
+      asked.places.length = 0;
+      values(written);
+      expect(asked.places).toContain(written);
+      expect(asked.places).not.toContain(directory);
+    }
+    // With the names in a directory unknown, the pattern may lie anywhere.
+    expect(values("shut/'a'/*").map((v) => v.anywhere)).toEqual([true]);
+    expect(allows("**", "shut/'a'/*")).toBe(false);
+    expect(allows("shut/**", "shut/a/*")).toBe(true);
+  });
+
+  test("an allow of the place a link leads to covers no other place its pattern may be read from", () => {
+    const { allows } = inWorkspace(
+      { " a": "/w/ws/src", "(up)": "/w/ws/src", b: "/w/inner" },
+      { "": [" a", "a", "(up)", "b", "src"] },
+    );
+    // One library leaves the space out, and lists the directory beside the link.
+    expect(allows("src/**", " a/*")).toBe(false);
+    expect(allows("**", " a/*")).toBe(true);
+    // Another matches the first name, with whatever is there.
+    for (const written of ["(up)/x*", "(up)/'x'*", "(up)/x* "]) {
+      expect({ written, allows: allows("src/**", written) }).toEqual({ written, allows: false });
+      expect({ written, allows: allows("**", written) }).toEqual({ written, allows: true });
+    }
+    // Whether the names after it are there or not.
+    for (const written of ["(up)/'none'/x", "(up)/ b/x", "(up)/ b/*", "(up)/no\\ne/x"]) {
+      expect({ written, allows: allows("src/**", written) }).toEqual({ written, allows: false });
+      expect({ written, allows: allows("**", written) }).toEqual({ written, allows: true });
+    }
+    // A space is at the start of the pattern behind a `./` too, and at its end before a `/.`.
+    for (const written of [" b/*", "./ b/*", ".// b/*", "b /.", "./b /./"]) {
+      expect({ written, allows: allows("**", written) }).toEqual({ written, allows: false });
+    }
+  });
+
+  test("each place a pattern may be read from is told, outside the workspace and by each name", () => {
+    const { values, denies } = inWorkspace(
+      {
+        "(up)/[l]": "/w/far",
+        "(up)": "/w/inner",
+        "'a'": "/w/ws/src",
+        a: "/w/ws/src",
+        "'two'": ["'two'", "/w/ws/src"],
+      },
+      {
+        "": ["(up)", "'a'", "a", "'two'", "two", "src"],
+        "(up)": ["[l]"],
+        "'a'": ["'b'"],
+        a: ["'b'"],
+      },
+    );
+    // Each name may be matched in the directory that holds the entry named so.
+    const outside = values("(up)/[l]/*").filter((v) => v.outsideWorkspace === true);
+    expect(outside).toHaveLength(1);
+    expect(outside[0]?.beneath).toEqual(expect.arrayContaining(["/w/ws/", "/w/inner/", "/w/far/"]));
+    // Two links to one place, the second by a name that no reading of the whole text gives.
+    expect(denies("'a'/'b'/**", "'a'/'b'/*")).toBe(true);
+    expect(denies("a/'b'/**", "'a'/'b'/*")).toBe(true);
+    // A pattern with two places, one of them where its text says, lies there: a plain directory
+    // of another name is one more spelling.
+    expect(values("'two'/*").map((v) => v.canonical[0])).toEqual(["'two'/*", "src/*"]);
+    expect(denies("two/**", "'two'/*")).toBe(true);
+  });
+
+  test("a `\\` in a pattern ends a name as well where an entry of another name takes it", () => {
+    const { allows, denies } = inWorkspace(
+      { "a*b/out": "/w/inner", "a*b/src": "/w/ws/src", "it's/out": "/w/inner" },
+      { "": ["a*b", "it's", "src"], "a*b": ["out", "src"], "it's": ["out"] },
+    );
+    // One library reads the first `\` as an escape, and the second as a separator.
+    expect(allows("**", "a\\*b\\out/*")).toBe(false);
+    expect(denies("src/**", "a\\*b\\src/*")).toBe(true);
+    // Each of them as a separator, from an entry whose name is written with a quote.
+    expect(allows("**", '"it\'s"\\out\\*')).toBe(false);
+    expect(allows("**", '"it\'s"\\in\\*')).toBe(true);
+  });
+
+  test("the patterns of one call ask for each place, entry and directory once", () => {
+    const { values, asked } = inWorkspace(
+      { linked: "/w/ws/src" },
+      { "": ["linked", "src"], linked: ["(a)", "it's"], "linked/(a)": ["(b)"] },
+    );
+    const patterns = Array.from({ length: 50 }, (_, i) => [
+      `linked/(a)/(b)/${i}*`,
+      `linked/'it's'/${i}*`,
+      `linked/\\(a\\)/${i}*`,
+    ]).flat();
+    values(...patterns);
+    for (const [what, texts] of Object.entries(asked)) {
+      expect({ what, twice: texts.length - new Set(texts).size }).toEqual({ what, twice: 0 });
+    }
+    // Each pattern is a place of its own, and what they share is not asked for again.
+    const shared = asked.places.filter((raw) => !/\d/.test(raw));
+    expect(shared.length).toBeLessThan(20);
+    expect(asked.entries.filter((raw) => !/\d/.test(raw)).length).toBeLessThan(20);
+    expect(asked.names.length).toBeLessThan(10);
+  });
+
+  test("a call whose patterns are read from more directories than are counted may lie anywhere", () => {
+    // Every one of these is there, so a pattern through the link is read from sixteen directories.
+    const deep = Array(MOST_GLOB_STARTS - 1).fill("(a)");
+    const through = (to: string) =>
+      inWorkspace(
+        { linked: to },
+        Object.fromEntries([
+          ["", ["linked", "src"]],
+          ...deep.map((_, i) => [["linked", ...deep.slice(0, i)].join("/"), ["(a)"]]),
+        ]),
+      ).values;
+    const each = Array.from({ length: 100 }, (_, i) => `linked/${deep.join("/")}/${i}*`);
+    const anywhere = (patterns: string[], values = through("/w/ws/src")) => {
+      const read = values(...patterns);
+      return read
+        .filter((v) => v.anywhere === true)
+        .flatMap((v) => (v.spellings ?? []).slice(0, 1));
+    };
+    // Fifteen beyond the first for each, 1,024 in all.
+    expect(anywhere(each.slice(0, 68))).toEqual([]);
+    expect(anywhere(each)).toEqual(each.slice(68));
+    const two = Array.from({ length: 1_030 }, (_, i) => `linked/(a)/${i}*`);
+    expect(anywhere(two)).toEqual(two.slice(1_024));
+    // Outside the workspace as well, where each directory is walked besides.
+    expect(anywhere(each, through("/w/inner"))).toEqual(each.slice(68));
+    // One that is read from a single directory is no part of the count.
+    const plain = Array.from({ length: 2_000 }, (_, i) => `linked/${i}*`);
+    expect(anywhere(plain)).toEqual([]);
+    expect(anywhere([...each, ...plain])).toEqual(each.slice(68));
+    // Nor does one that is read from none give any back.
+    const untold = Array.from({ length: 50 }, (_, i) => `shut/'a'/${i}*`);
+    expect(anywhere([...untold, ...each])).toEqual([...untold, ...each.slice(68)]);
+  });
+
+  test("a link as the last name leads anywhere once not each directory in front of it is told", () => {
+    const nest = (depth: number) => {
+      const names = Array(depth).fill("(a)");
+      const up = [...names, "(up)"].join("/");
+      const { values } = inWorkspace(
+        { [up]: [up, "/w/inner"], linked: "/w/ws/src" },
+        Object.fromEntries([
+          ["", ["(a)", "(up)", "linked"]],
+          ...names.map((_, i) => [names.slice(0, i + 1).join("/"), ["(a)", "(up)"]]),
+        ]),
+      );
+      return { up, values };
+    };
+    // The value outside is a walk of the link's own target, or of any place.
+    const outside = (values: OperativeValue[]) =>
+      values
+        .filter((v) => v.outsideWorkspace === true)
+        .map((v) => (v.anywhere === true ? "anywhere" : (v.beneath ?? []).at(-1)));
+    for (const depth of [MOST_GLOB_STARTS - 2, MOST_GLOB_STARTS - 1, MOST_GLOB_STARTS]) {
+      const { up, values } = nest(depth);
+      const told = depth + 1 < MOST_GLOB_STARTS;
+      expect({ depth, outside: outside(values(up)) }).toEqual({
+        depth,
+        outside: [told ? "/w/inner/" : "anywhere"],
+      });
+    }
+    // The same once the patterns before it are read from as many as are counted for one call.
+    const before = (count: number) => Array.from({ length: count }, (_, i) => `linked/(x)/${i}*`);
+    for (const count of [1_023, 1_024]) {
+      const { values: among } = inWorkspace(
+        { "d/(up)": ["d/(up)", "/w/inner"], linked: "/w/ws/src" },
+        { "": ["d", "linked"], d: ["(up)"], linked: ["(x)"] },
+      );
+      expect(outside(among(...before(count), "d/(up)"))).toEqual([
+        count < 1_024 ? "/w/inner/" : "anywhere",
+      ]);
+    }
+  });
+
+  // Slow by construction: each call reads thousands of patterns, up to the limit.
+  test("the patterns of one call look up so many names, and those after them may lie anywhere", () => {
+    const anywhere = (values: OperativeValue[]) => values.filter((v) => v.anywhere === true).length;
+    expect([MOST_NAMES_OF_A_CALL, NAMES_OF_A_LOOKUP]).toEqual([524_288, 64]);
+    const paths = MOST_NAMES_OF_A_CALL / NAMES_OF_A_LOOKUP;
+    // Each of these is one path that is looked up: the name with the wildcard.
+    const plain = (count: number) => Array.from({ length: count }, (_, i) => `linked/${i}*`);
+    for (const [count, more] of [
+      [paths - 1, 0],
+      [paths, 0],
+      [paths + 1, 1],
+      [paths + 50, 50],
+    ] as const) {
+      const { values, asked } = inWorkspace({ linked: "/w/ws/src" }, { "": ["linked"] });
+      expect({ count, anywhere: anywhere(values(...plain(count))) }).toEqual({
+        count,
+        anywhere: more,
+      });
+      // Past the limit no more is asked of the disk.
+      expect(asked.entries).toHaveLength(Math.min(count, paths));
+    }
+    // A name with many escapes is looked up up to each of them, so few of these are as much.
+    const escaped = Array.from({ length: 500 }, (_, i) => `linked/x${i}${"\\a".repeat(60)}/*`);
+    const { values, asked } = inWorkspace({ linked: "/w/ws/src" }, { "": ["linked"] });
+    expect(anywhere(values(...escaped))).toBeGreaterThan(300);
+    expect(asked.entries.length).toBeLessThanOrEqual(paths);
+    // A directory with more names than that is listed once, and no other after it.
+    const crowd = Array.from({ length: MOST_NAMES_OF_A_CALL / 2 }, (_, i) => `n${i}`);
+    const listing = inWorkspace(
+      { linked: "/w/ws/src" },
+      { "": ["linked"], linked: ["a", "b", "c"], "linked/a": crowd, "linked/b": crowd },
+    );
+    const among = listing.values(...["a", "b", "c"].map((n) => `linked/${n}/'x'/*`));
+    const untold = among.filter((v) => v.anywhere === true).map((v) => v.spellings?.[0]);
+    expect(untold).toEqual(["linked/b/'x'/*", "linked/b/x/*", "linked/c/'x'/*", "linked/c/x/*"]);
+    expect(listing.asked.names).toEqual(["linked/a/", "linked/b/"]);
+    // Each look counts, one into a directory with no names too.
+    const bare = inWorkspace({ linked: "/w/ws/src" }, { "": ["linked"] });
+    bare.values(...Array.from({ length: 4_000 }, (_, i) => `linked/d${i}/'x'/*`));
+    expect(bare.asked.names.length).toBeGreaterThan(1_000);
+    expect(bare.asked.entries.length + bare.asked.names.length).toBe(paths);
+    // What lies where its text says is decided as ever.
+    const all = values(...escaped, "src/a.ts", "src/*.ts");
+    expect(all.slice(-2).map((v) => v.canonical[0])).toEqual(["src/a.ts", "src/*.ts"]);
+  }, 60_000);
+
+  test("a pattern that may lead anywhere for want of a directory is told to who records places", () => {
+    const list = buildTool({
+      name: "List",
+      description: "d",
+      inputSchema: z.object({ pattern: z.string() }),
+      operativeArgs: [{ field: "pattern", kind: "path", glob: true }],
+      execute: async () => "ok",
+    });
+    const told: string[] = [];
+    const canonicalizePath: PathCanonicalizer = Object.assign((raw: string) => miniature(raw), {
+      isThere: () => false,
+      namesIn: (raw: string) => (raw === "shut/" ? undefined : []),
+      leadsAnywhere: (pattern: string) => void told.push(pattern),
+    });
+    for (const pattern of ["shut/'a'/*", "open/'a'/*", "shut/a/*", "open/{..,a}/*"]) {
+      operativeValuesFor(list, { pattern }, { canonicalizePath });
+    }
+    expect(told).toEqual(["shut/'a'/*"]);
+  });
+
+  test("nothing is read below a directory that may lie anywhere", () => {
+    const list = buildTool({
+      name: "List",
+      description: "d",
+      inputSchema: z.object({ pattern: z.string() }),
+      operativeArgs: [{ field: "pattern", kind: "path", glob: true }],
+      execute: async () => "ok",
+    });
+    const asked = new Set<string>();
+    const canonicalizePath: PathCanonicalizer = Object.assign(
+      (raw: string): OperativeValue[] => {
+        asked.add(raw);
+        if (!raw.includes("deep/")) return miniature(raw);
+        return [
+          { kind: "path", canonical: [], spellings: [raw], outsideWorkspace: true, anywhere: true },
+        ];
+      },
+      { isThere: () => true },
+    );
+    for (const [pattern, ...directories] of [
+      ["src/(a)/deep/(b)/(c)/*", "src/*", "src/(a)/deep/*", "src/", "src/(a)/deep/"],
+      // One with more names than are read.
+      [`deep/${"(a)/".repeat(MOST_GLOB_STARTS + 1)}*`, "deep/"],
+    ] as const) {
+      asked.clear();
+      const values = operativeValuesFor(list, { pattern }, { canonicalizePath }) ?? [];
+      expect(values.map((v) => v.anywhere)).toContain(true);
+      expect(asked).toEqual(new Set([pattern, ...directories]));
+    }
+  });
+
+  /** A tool that lists by one pattern or several, its call held against one rule. */
+  const lists = (() => {
+    const list = buildTool({
+      name: "List",
+      description: "d",
+      inputSchema: z.object({ patterns: z.union([z.string(), z.array(z.string())]) }),
+      operativeArgs: [{ field: "patterns", kind: "path", glob: true }],
+      execute: async () => "ok",
+    });
+    const values = (patterns: string | string[]) =>
+      operativeValuesFor(list, { patterns }, { canonicalizePath: miniature }) ?? [];
+    const on = (rule: string, polarity: "allow" | "restrict", patterns: string | string[]) =>
+      matchesPattern(
+        compilePattern(rule),
+        "List",
+        { patterns },
+        {
+          polarity,
+          operativeValues: values(patterns),
+        },
+      );
+    return { values, on };
+  })();
+
+  test("a deny reads each pattern a library may read this one as; an allow reads the pattern and its groups", () => {
+    for (const written of [
+      " secrets/*",
+      "'secrets'/*",
+      '"secrets/"*',
+      "\u200bsecrets/*",
+      "secrets\\*",
+      "sec\\rets/*",
+    ]) {
+      for (const rule of ["List(secrets/**)", "List(/w/ws/secrets/**)"]) {
+        expect({ written, rule, fires: lists.on(rule, "restrict", written) }).toEqual({
+          written,
+          rule,
+          fires: true,
+        });
+      }
+      expect({ written, fires: lists.on("List(src/**)", "restrict", written) }).toEqual({
+        written,
+        fires: written.includes("\\"),
+      });
+    }
+    expect(lists.on("List(src/**)", "allow", "src/'a'/*")).toBe(true);
+    expect(lists.on("List(src/**)", "allow", "'src'/*")).toBe(false);
+    // A group of names is a list to an allow as well.
+    expect(lists.on("List(src/@*/**)", "allow", "src/@(a|b)/*")).toBe(false);
+    expect(lists.on("List(src/**)", "allow", "src/@(a|b)/*")).toBe(true);
+  });
+
+  test("beside a pattern that starts outside, one that does not tell its first name may lead anywhere", () => {
+    const anywhere = (...patterns: string[]) =>
+      lists.values(patterns).filter((v) => v.anywhere === true);
+    for (const written of ["??/x/*", "(*)", "!(x)/*", "{a,*}/x", "[!a][!b]/*"]) {
+      expect(anywhere("../y/**", written)).toEqual([
+        {
+          kind: "path",
+          canonical: [],
+          spellings: [written, "/w/ws"],
+          outsideWorkspace: true,
+          anywhere: true,
+          beneath: ["/w/ws/"],
+        },
+      ]);
+      expect(anywhere(written, "../y/**")).toHaveLength(1);
+      // Alone, or beside patterns inside the workspace, it stays there.
+      expect(anywhere(written)).toEqual([]);
+      expect(anywhere("src/**", written)).toEqual([]);
+    }
+    expect(anywhere("../y/**", "src/*", "**/*.ts", "!dist/**", "{src,lib}/*")).toEqual([]);
+    // One that leads out by itself is read so once.
+    expect(anywhere("../y/**", "{a,..}/*")).toHaveLength(1);
+    // A place outside that another field names is no start of a pattern.
+    const copy = buildTool({
+      name: "Copy",
+      description: "d",
+      inputSchema: z.object({ to: z.string(), patterns: z.array(z.string()) }),
+      operativeArgs: [
+        { field: "to", kind: "path" },
+        { field: "patterns", kind: "path", glob: true },
+      ],
+      execute: async () => "ok",
+    });
+    const read = operativeValuesFor(
+      copy,
+      { to: "../y", patterns: ["??/*", "src/*"] },
+      { canonicalizePath: miniature },
+    );
+    expect(read?.map((v) => v.anywhere)).toEqual([undefined, undefined, undefined]);
   });
 
   // C033 — the same argv is another program in another directory
@@ -1983,6 +2908,59 @@ describe("a command word that names a file is read where the kernel finds it", (
       return { ...got, asWritten, writtenInWorkspace: asWritten.startsWith(`${ws}/`) };
     };
 
+  test("where a word, or the directory it is looked up in, may lie anywhere, no scoped allow covers it and every deny fires", () => {
+    const anywhere: ProgramPathReader = (word, runsIn, opts) => {
+      const asWritten = `/ws/${[runsIn, opts?.prefix, word].filter((p) => p !== undefined).join("/")}`;
+      return {
+        at: asWritten,
+        asWritten,
+        writtenInWorkspace: false,
+        ...(asWritten.includes("odd") ? { anywhere: true as const } : {}),
+      };
+    };
+    const at = decide(anywhere);
+    for (const input of [
+      { argv: ["./odd/run.sh"] },
+      { argv: ["sh", "odd/run.sh"] },
+      { argv: ["env", "-C", "odd", "./run.sh"] },
+      { argv: ["run.sh"], envSet: { PATH: "odd" } },
+      { argv: ["env", "PATH=odd", "run.sh"] },
+      { command: "./odd/run.sh" },
+      { command: "cd odd && ./run.sh" },
+      { command: "PATH=odd run.sh" },
+    ]) {
+      const head = "argv" in input ? "Run" : "Sh";
+      expect({
+        input,
+        every: at("restrict", `${head}(nothing-like-it)`, input),
+        scoped: at("allow", `${head}(*run.sh)`, input),
+      }).toEqual({ input, every: true, scoped: false });
+      const plain = JSON.parse(JSON.stringify(input).replaceAll("odd", "bin"));
+      expect({ plain, every: at("restrict", `${head}(nothing-like-it)`, plain) }).toEqual({
+        plain,
+        every: false,
+      });
+    }
+    // The directory the call names, read like any path.
+    const values = operativeValuesFor(
+      run,
+      { argv: ["ls"], cwd: "odd" },
+      {
+        canonicalizePath: (raw) => [
+          {
+            kind: "path",
+            canonical: [],
+            spellings: [raw],
+            outsideWorkspace: true,
+            anywhere: true,
+          },
+        ],
+        readProgramPath: anywhere,
+      },
+    );
+    expect(values?.some((v) => v.kind === "command" && v.outsideWorkspace === true)).toBe(true);
+  });
+
   test("a word that lands elsewhere than it reads is put in its place for an allow", () => {
     const ws = "/ws";
     const at = decide(
@@ -2540,6 +3518,20 @@ describe("the fixed places a tool opens inside its directory (opens)", () => {
         },
       ),
     ).toBe(true);
+  });
+
+  test("each is read where the directory leaves the one it is declared within, too", () => {
+    const args: OperativeArg[] = [
+      { field: "base", kind: "path" },
+      { field: "dir", kind: "path", within: "base", opens: [{ path: ".crewhaus/settings.json" }] },
+    ];
+    for (const [input, at] of [
+      [{ base: "src", dir: "../h" }, "h/.crewhaus/settings.json"],
+      [{ base: "src", dir: "h" }, "src/h/.crewhaus/settings.json"],
+    ] as const) {
+      const opened = (operativeValuesOf(args, input, {}) ?? []).filter((v) => v.restrictOnly);
+      expect({ input, opened: opened.map((v) => v.canonical[0]) }).toEqual({ input, opened: [at] });
+    }
   });
 
   test("buildTool refuses an opening that is not a place below a path's directory", () => {

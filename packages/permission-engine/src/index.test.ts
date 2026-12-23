@@ -2514,4 +2514,277 @@ describe("the floor: a directory outside the workspace that a call acts beneath"
       }).decision,
     ).toBe("deny");
   });
+
+  const ws = { workspaceRoots: ["/w/ws"] };
+  /** The three checks, each with roots beneath `.crewhaus`, spelled both ways as the runtime spells them. */
+  const CHECKS = [
+    {
+      name: "runtime state",
+      readOnly: false,
+      opts: { ...ws, protectedRoots: [".crewhaus/run", "/w/ws/.crewhaus/run"] },
+      says: ["acts on everything beneath `.crewhaus`", "no rule can allow that"],
+    },
+    {
+      name: "store file",
+      readOnly: false,
+      opts: {
+        ...ws,
+        protectedFiles: [".crewhaus/state/a/focus.md", "/w/ws/.crewhaus/state/a/focus.md"],
+      },
+      says: ["acts on everything beneath `.crewhaus`", "no rule can allow that"],
+    },
+    {
+      name: "credential",
+      readOnly: true,
+      opts: { ...ws, credentialRoots: [".crewhaus/secrets", "/w/ws/.crewhaus/secrets"] },
+      says: ["names a credential file", "no rule can allow that"],
+    },
+  ] as const;
+  const RULES = [emptyRuleSet, allowAll];
+  const seed = (
+    value: NonNullable<ToolCallContext["operativeValues"]>[number],
+    readOnly: boolean,
+  ): ToolCallContext => ({
+    toolName: "TreeSeed",
+    input: {},
+    operativeValues: [value],
+    readOnly,
+    destructive: false,
+  });
+
+  test("a path that leaves its directory and lands inside the workspace meets the roots inside it", () => {
+    const landing = (place: string) => ({
+      kind: "path" as const,
+      canonical: [],
+      spellings: ["../x", place],
+      outsideWorkspace: true,
+      beneath: [`${place}/`],
+    });
+    for (const { name, readOnly, opts, says } of CHECKS) {
+      for (const rules of RULES) {
+        const verdict = evaluateWithReason(
+          seed(landing("/w/ws/.crewhaus"), readOnly),
+          "auto",
+          rules,
+          opts,
+        );
+        expect({ name, decision: verdict.decision }).toEqual({ name, decision: "deny" });
+        for (const said of says) expect(verdict.reason).toContain(said);
+      }
+      // The workspace root, and a directory in it that holds no root, are the rules' to decide.
+      for (const place of ["/w/ws", "/w/ws/src"]) {
+        expect({
+          name,
+          place,
+          decision: evaluateWithReason(seed(landing(place), readOnly), "auto", allowAll, opts)
+            .decision,
+        }).toEqual({ name, place, decision: "allow" });
+      }
+    }
+  });
+
+  /** A pattern inside the workspace, as the runtime reads a `glob` field. */
+  const pattern = (written: string) => ({
+    kind: "path" as const,
+    canonical: [written, `./${written}`, `/w/ws/${written}`],
+    spellings: [written],
+    globPattern: true,
+  });
+
+  test("a pattern is read from its fixed start", () => {
+    for (const { name, opts, says } of CHECKS) {
+      for (const rules of RULES) {
+        const verdict = evaluateWithReason(
+          seed(pattern(".crewhaus/**"), false),
+          "auto",
+          rules,
+          opts,
+        );
+        expect({ name, decision: verdict.decision }).toEqual({ name, decision: "deny" });
+        for (const said of says) expect(verdict.reason).toContain(said);
+        // As a separator or as an escape, a `\\` hides no root.
+        for (const written of [".crewhaus\\**", ".crew\\haus/**"]) {
+          const read = evaluateWithReason(seed(pattern(written), false), "auto", rules, opts);
+          expect({ name, written, decision: read.decision }).toEqual({
+            name,
+            written,
+            decision: "deny",
+          });
+          for (const said of says) expect(read.reason).toContain(said);
+        }
+      }
+      // A start that holds no root, and the workspace root, are the rules' to decide.
+      for (const written of ["src/**", "**/*.ts"]) {
+        expect({
+          name,
+          written,
+          decision: evaluateWithReason(seed(pattern(written), false), "auto", allowAll, opts)
+            .decision,
+        }).toEqual({ name, written, decision: "allow" });
+      }
+    }
+  });
+
+  test("a pattern is read as written too: one that lists inside a root, or names a kept file, names it", () => {
+    for (const rules of RULES) {
+      const verdict = evaluateWithReason(
+        seed(pattern(".crewhaus/run/**"), false),
+        "auto",
+        rules,
+        CHECKS[0].opts,
+      );
+      expect(verdict.decision).toBe("deny");
+      expect(verdict.reason).toContain("names a path where");
+      expect(verdict.reason).toContain("no rule can allow that");
+      const kept = evaluateWithReason(
+        seed(pattern("**/.env"), false),
+        "auto",
+        rules,
+        CHECKS[2].opts,
+      );
+      expect(kept.decision).toBe("deny");
+      expect(kept.reason).toContain("names a credential file");
+      const git = evaluateWithReason(
+        seed(pattern(".git/**"), false),
+        "auto",
+        rules,
+        CHECKS[0].opts,
+      );
+      expect(git.decision).toBe("deny");
+      expect(git.reason).toContain("inside a repository's git directory");
+    }
+  });
+
+  test("a path that may lie anywhere is a walk of every root, inside the workspace alone included", () => {
+    const anywhere = {
+      kind: "path" as const,
+      canonical: [],
+      spellings: ["src/**/../x"],
+      outsideWorkspace: true,
+      anywhere: true,
+    };
+    for (const { name, readOnly, opts, says } of CHECKS) {
+      for (const rules of RULES) {
+        const verdict = evaluateWithReason(seed(anywhere, readOnly), "auto", rules, opts);
+        expect({ name, decision: verdict.decision }).toEqual({ name, decision: "deny" });
+        for (const said of says) {
+          expect(verdict.reason).toContain(said.replace("`.crewhaus`", "`/`"));
+        }
+        // It says why, and what to write instead.
+        expect(verdict.reason).toStartWith(
+          readOnly ? "`TreeSeed`: " : "`TreeSeed` is not read-only",
+        );
+        for (const said of [
+          "where a path in the call leads cannot be told, so it counts as a call that ",
+          "Use the file's ordinary path, or a shorter one, and write a pattern from the directory it lists",
+        ]) {
+          expect(verdict.reason).toContain(said);
+        }
+      }
+      // A root the call names, or holds in a directory it names, is the reason where there is one.
+      const beside = { ...anywhere, spellings: ["/w/ws/.crewhaus"], beneath: ["/w/ws/.crewhaus/"] };
+      const { reason } = evaluateWithReason(seed(beside, readOnly), "auto", allowAll, opts);
+      for (const said of says) expect(reason).toContain(said);
+      expect(reason).not.toContain("cannot be told");
+      // With no root to hold, the rules decide; a plain walk of `/` meets no root inside.
+      const none = { ...ws, protectedRoots: [], protectedFiles: [" "], credentialRoots: [] };
+      expect(evaluateWithReason(seed(anywhere, readOnly), "auto", allowAll, none).decision).toBe(
+        "allow",
+      );
+      const { anywhere: _, ...plain } = anywhere;
+      expect(
+        evaluateWithReason(seed({ ...plain, beneath: ["/"] }, readOnly), "auto", allowAll, opts)
+          .decision,
+      ).toBe("allow");
+    }
+  });
+
+  test("a pattern names the directory it fixes before its first wildcard, spelled relative or absolute", () => {
+    for (const written of [
+      ".crewhaus/run/{a/../../../zz,b}/**",
+      "/w/ws/.crewhaus/run/{a/../../../zz,b}/**",
+    ]) {
+      const value = { ...pattern("zz,b}/**"), spellings: [written] };
+      for (const rules of RULES) {
+        const verdict = evaluateWithReason(seed(value, false), "auto", rules, CHECKS[0].opts);
+        expect({ written, decision: verdict.decision }).toEqual({ written, decision: "deny" });
+        expect(verdict.reason).toContain("names a path where");
+        expect(verdict.reason).toContain("no rule can allow that");
+      }
+    }
+    // One that holds a root is a walk of it, spelled absolute too.
+    const value = {
+      ...pattern("zz}/**"),
+      spellings: ["/w/ws/.crewhaus/{b,a/../../zz}/**"],
+    };
+    const { reason } = evaluateWithReason(seed(value, false), "auto", allowAll, CHECKS[0].opts);
+    expect(reason).toContain("acts on everything beneath `.crewhaus`");
+    expect(reason).toContain("no rule can allow that");
+  });
+
+  test("a root below a name with a bracket in it is met by a pattern that writes that name", () => {
+    const { workspaceRoots } = ws;
+    for (const at of ["(state)", "[b]", "{x}", "y!", "p|q"]) {
+      const opts = { workspaceRoots, protectedRoots: [`${at}/run`, `/w/ws/${at}/run`] };
+      const said = (written: string) => {
+        const { decision, reason } = evaluateWithReason(
+          seed(pattern(written), false),
+          "auto",
+          allowAll,
+          opts,
+        );
+        return { written, decision, reason };
+      };
+      for (const [rest, why] of [
+        ["*", `acts on everything beneath \`${at}\``],
+        ["*/(x)/*", `acts on everything beneath \`${at}\``],
+        ["run/*", "names a path where"],
+        ["run/(x)/*", "names a path where"],
+      ] as const) {
+        for (const written of [`${at}/${rest}`, `/w/ws/${at}/${rest}`, `"${at}"/${rest}`]) {
+          expect(said(written)).toEqual({
+            written,
+            decision: "deny",
+            reason: expect.stringContaining(why),
+          });
+        }
+      }
+      for (const written of [`${at}/other/*`, `${at}s/*`, "other/*", "*/other"]) {
+        expect(said(written).decision).toBe("allow");
+      }
+    }
+  });
+
+  test("a place inside the workspace is checked for git's own directory wherever it is named from", () => {
+    const landing = (place: string, beneath: boolean, relocates = false) => ({
+      kind: "path" as const,
+      canonical: [],
+      spellings: ["../x", place],
+      outsideWorkspace: true,
+      ...(beneath ? { beneath: [`${place}/`] } : {}),
+      ...(relocates ? { relocates: true } : {}),
+    });
+    const { opts } = CHECKS[0];
+    for (const rules of RULES) {
+      for (const beneath of [true, false]) {
+        const verdict = evaluateWithReason(
+          seed(landing("/w/ws/.git/hooks", beneath), false),
+          "auto",
+          rules,
+          opts,
+        );
+        expect(verdict.decision).toBe("deny");
+        expect(verdict.reason).toContain("inside a repository's git directory");
+      }
+    }
+    // A directory that is another repository's, outside the workspace, and a store a command
+    // is told to use, are the rules'.
+    for (const value of [
+      landing("/w/other/.git/hooks", true),
+      landing("/w/ws/.git/hooks", false, true),
+      landing("/w/ws/src", true),
+    ]) {
+      expect(evaluateWithReason(seed(value, false), "auto", allowAll, opts).decision).toBe("allow");
+    }
+  });
 });

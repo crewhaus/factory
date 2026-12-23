@@ -12,6 +12,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -625,6 +626,62 @@ describe("runtimeRecordRoots and the store a relocating field names", () => {
     expect(out(LOG, "not an object")).toBe(true);
     expect(out(LOG, { dir: "" })).toBe(false);
     expect(out(LOG, { dir: ["a"] })).toBe(false);
+  });
+
+  test("a store with a `..` after a name is left out only where every place it names is the field's own", () => {
+    const base = tempDir("crewhaus-state-roots-");
+    const cwd = join(base, "ws");
+    const hangar = join(base, "hangar");
+    mkdirSync(join(cwd, ".crewhaus", "datasets", "a"), { recursive: true });
+    mkdirSync(join(hangar, "in"), { recursive: true });
+    symlinkSync(join(hangar, "in"), join(cwd, "out"));
+    symlinkSync("loop", join(cwd, "loop"));
+    const record = runtimeRecordRoots(undefined, undefined, cwd);
+    const all = runtimeStateRoots(undefined, undefined, cwd, { CREWHAUS_HANGAR_ROOT: hangar });
+    const datasets = { field: "dir", kind: "path", default: ".crewhaus/datasets" };
+    for (const [arg, dir, out] of [
+      [datasets, "out/../.crewhaus/datasets", false],
+      [LOG, "out/../.crewhaus/sessions", false],
+      [datasets, "loop/../.crewhaus/datasets", false],
+      [datasets, "src/../.crewhaus/datasets", true],
+      [datasets, ".crewhaus/datasets/a/../b", true],
+      [LOG, ".crewhaus/run/../sessions", true],
+    ] as const) {
+      expect({ dir, out: relocatingFieldLeftOut(arg, { dir }, record, all, cwd) }).toEqual({
+        dir,
+        out,
+      });
+    }
+  });
+
+  test("a store under a dotted name of macOS's root is in no store", () => {
+    const cwd = tempDir("crewhaus-state-roots-");
+    const record = runtimeRecordRoots(undefined, undefined, cwd);
+    const all = runtimeStateRoots(undefined, undefined, cwd, {});
+    symlinkSync("/.vol/1/2", join(cwd, "logs"));
+    // The number of a link: its text is read from where the link is, not from `/.vol/<device>`.
+    mkdirSync(join(cwd, "x", "y"), { recursive: true });
+    symlinkSync(`../..${cwd}/.crewhaus/sessions`, join(cwd, "x", "y", "link"));
+    const { dev, ino } = lstatSync(join(cwd, "x", "y", "link"));
+    const own = Object.getOwnPropertyDescriptor(process, "platform") as PropertyDescriptor;
+    Object.defineProperty(process, "platform", { ...own, value: "darwin" });
+    try {
+      for (const [dir, out] of [
+        [join(cwd, ".crewhaus", "sessions"), true],
+        [`/.nofollow${cwd}/.crewhaus/sessions`, false],
+        [`/.nofollow/..${cwd}/.crewhaus/sessions`, false],
+        [`.crewhaus/${"../".repeat(cwd.split("/").length)}.vol/..${cwd}/.crewhaus/sessions`, false],
+        ["logs/../.crewhaus/sessions", false],
+        [`/.vol/${dev}/${ino}`, false],
+      ] as const) {
+        expect({ dir, out: relocatingFieldLeftOut(LOG, { dir }, record, all, cwd) }).toEqual({
+          dir,
+          out,
+        });
+      }
+    } finally {
+      Object.defineProperty(process, "platform", own);
+    }
   });
 
   test("a log's field keeps its place when the run has moved the session directory", () => {
