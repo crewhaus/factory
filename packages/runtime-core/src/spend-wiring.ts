@@ -25,7 +25,9 @@
  *   harness's period ledger (`@crewhaus/control-records/budget`), rooted where
  *   loop admission roots (the control plane's harness), else the harness
  *   directory the caller names (`crewhaus run`: the spec's directory), else
- *   the working directory. No period, no ledger, no file.
+ *   the working directory. No period, no ledger, no file. The period the loop's
+ *   meter spends from, given, shared or new, is noted on the loop's context
+ *   (`noteBudgetPeriod`), so a tool it calls names the same period.
  * - Unknown cost is never $0: a model with no price reserves nothing, its
  *   settle counts an unknown call, and a budgeted run publishes one
  *   `budget_unpriced` per wire model ({@link settleModelCall}, the one site).
@@ -49,7 +51,7 @@ import {
 
 /** The stream reporter the loop wraps each call's stream in (`@crewhaus/cost-tracker/spend`). */
 export { type StreamReport, failedCallSpend, notingUsage } from "@crewhaus/cost-tracker/spend";
-import type { RunContext } from "@crewhaus/run-context";
+import { type RunContext, noteBudgetPeriod } from "@crewhaus/run-context";
 import type { ModelRole, ProviderId, TraceEventBus } from "@crewhaus/trace-event-bus";
 
 /**
@@ -100,16 +102,15 @@ export function attachSpendMeter(args: {
   readonly ledgerRoot?: string;
 }): SpendMeter | undefined {
   const inFlight = args.inFlight ?? (() => undefined);
-  if (args.given !== undefined) {
-    meters.set(args.runContext, { meter: args.given, inFlight });
-    return args.given;
-  }
+  const attach = (meter: SpendMeter): SpendMeter => {
+    meters.set(args.runContext, { meter, inFlight });
+    noteBudgetPeriod(args.runContext, meter.period);
+    return meter;
+  };
+  if (args.given !== undefined) return attach(args.given);
   if (args.budget === undefined) return undefined;
   const existing = args.sharedWith !== undefined ? shared.get(args.sharedWith) : undefined;
-  if (existing !== undefined) {
-    meters.set(args.runContext, { meter: existing, inFlight });
-    return existing;
-  }
+  if (existing !== undefined) return attach(existing);
   const period = args.budget.period;
   const meter = createSpendMeter({
     ...(args.budget.onExceed.kind === "stop" ? { capMicros: args.budget.usdMicros } : {}),
@@ -120,8 +121,7 @@ export function attachSpendMeter(args: {
       : {}),
   });
   if (args.sharedWith !== undefined) shared.set(args.sharedWith, meter);
-  meters.set(args.runContext, { meter, inFlight });
-  return meter;
+  return attach(meter);
 }
 
 /**

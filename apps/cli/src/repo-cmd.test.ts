@@ -865,7 +865,7 @@ describe("crewhaus project", () => {
     writeFileSync(join(folder, "docs", "clear\u001b[2Jscreen.md"), "A doc.\n");
     const con = conOf((await w.repo(["add", folder])).lines);
     expect((await w.repo(["bind", "notes", con, "--harness", w.harness])).exitCode).toBe(0);
-    expect((await w.project(["sources"])).lines[0]).toContain("Not discovered yet");
+    expect((await w.project(["sources"])).lines[0]).toContain("The project has not been read yet");
     const discovered = await w.project(["discover"]);
     expect(discovered.exitCode).toBe(0);
     expect(discovered.lines[0]).toContain("read");

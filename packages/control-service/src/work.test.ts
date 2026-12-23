@@ -252,6 +252,84 @@ describe("each work command writes one receipt and one line naming it", () => {
     });
   });
 
+  test("why a pull request was declined: one answer, from a person, by one receipt and one line", async () => {
+    const r = rig();
+    const work = workCommands();
+    const head = headOf(r);
+    const wi = await opened(r);
+    const target = workRefOf(HRN, wi);
+    const closed = async () => {
+      const done = await openWorkStore(r.harness).transition(
+        wi,
+        "closed",
+        { outcome: "declined", reasonCode: "pr-closed" },
+        { by: "sys:outcomes", via: "system", role: "system" },
+        "work.outcomes",
+      );
+      if (!done.ok) throw new Error(done.message);
+    };
+    const refused = async (plan: WorkPlan, expected: string, current?: string) => {
+      const before = [receiptsOf(r.harness).length, workLines(r.harness).length];
+      const done = await submit(r, "work.declineReason", target, plan);
+      expect(done.refusal).toBe(expected);
+      if (current !== undefined) expect(done.current).toBe(current);
+      expect([receiptsOf(r.harness).length, workLines(r.harness).length]).toEqual(before);
+    };
+    await refused(
+      work.declineReason(head, PERSON, wi, { reason: "wont-fix" }),
+      "conflict nothing_to_answer",
+      "open",
+    );
+    await closed();
+    await refused(
+      work.declineReason(head, SERVICE, wi, { reason: "wont-fix" }),
+      "forbidden human_only",
+    );
+    await refused(
+      work.declineReason(head, PERSON, wi, { reason: "because" as never }),
+      "invalid invalid_field",
+    );
+    await refused(
+      work.declineReason(head, PERSON, wi, { reason: "skipped", note: "Later." }),
+      "invalid invalid_field",
+    );
+    await refused(
+      work.declineReason(head, PERSON, wi, { reason: "other", note: "x".repeat(100_000) }),
+      "invalid invalid_field",
+    );
+    await refused(
+      work.declineReason(head, PERSON, mintId("wi"), { reason: "other" }),
+      "not_found work_unknown",
+    );
+    // Planned together, so each passes its own checks: the store lets one through.
+    const [first, second] = [
+      work.declineReason(head, PERSON, wi, { reason: "wont-fix", note: "Replaced soon." }),
+      work.declineReason(head, PERSON, wi, { reason: "other" }),
+    ];
+    const lines = workLines(r.harness).length;
+    const done = await submit(r, "work.declineReason", target, first);
+    expect(done.receipt?.state).toBe("succeeded");
+    const written = workLines(r.harness).slice(lines);
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({
+      event: "updated",
+      state: "closed",
+      reasonCode: "wont-fix",
+      cmd: done.receipt?.id,
+    });
+    const late = await submit(r, "work.declineReason", target, second);
+    expect(late.receipt?.state).toBe("rejected");
+    expect(workLines(r.harness)).toHaveLength(lines + 1);
+    await refused(
+      work.declineReason(head, PERSON, wi, { reason: "skipped" }),
+      "conflict already_answered",
+      "wont-fix",
+    );
+    expect(openWorkStore(r.harness).get(wi)).toMatchObject({
+      item: { state: "closed", outcome: "declined", reasonCode: "pr-closed" },
+    });
+  });
+
   test("a reopen names the revision the person was shown", async () => {
     const r = rig();
     const work = workCommands();
@@ -358,6 +436,7 @@ describe("each work command writes one receipt and one line naming it", () => {
         "work.cancel",
         "work.create",
         "work.decline",
+        "work.declineReason",
         "work.merge",
         "work.publish",
         "work.rank",

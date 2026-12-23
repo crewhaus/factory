@@ -46,6 +46,7 @@ export const EXAMPLES = {
   workAssessment: ASSESSMENT,
   workCreateRequest: { title: "Add CSV export", kind: "feature", assessment: ASSESSMENT },
   workCreateSpec: { title: "Fix the import", kind: "fix" },
+  workDeclineReasonRequest: { reason: "not-now", note: "We ship that next quarter." },
   workDeclineRequest: { reason: "not-now" },
   workEvidence: ASSESSMENT.evidence[0],
   workFeed: {
@@ -71,7 +72,11 @@ export const EXAMPLES = {
     tools: true,
   },
   workItem: ITEM,
-  workItemDetail: { item: ITEM, history: [{ at: AT, event: "opened", by: "sys:runtime" }] },
+  workItemDetail: {
+    item: ITEM,
+    history: [{ at: AT, event: "opened", by: "sys:runtime" }],
+    declineReason: { state: "ask" },
+  },
   workList: { items: [ITEM], snapshotAt: CURSOR },
   workRankRequest: { below: mintId("wi"), scope: "similar" },
   workUpdateRequest: { expect: 1, note: "Moved up after the outage." },

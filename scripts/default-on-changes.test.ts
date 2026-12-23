@@ -8137,6 +8137,47 @@ describe("the release notes name what a delegated merge protects", () => {
   });
 });
 
+describe("the release notes name what a reader of logs and arguments sees in a secret's place", () => {
+  const bullet = (
+    defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+      b.includes("secrets are shown as their names even with invisible"),
+    ) ?? ""
+  ).replace(/\s+/g, " ");
+
+  test("a harness's value with an invisible character inside it is its name, and a bullet says so", async () => {
+    const { createEnvScrubber } = await import("../packages/harness-supervisor/src/scrub");
+    const value = ["default", "on", "fixture", "2c9d"].join("-");
+    const scrub = createEnvScrubber({ SERVICE_PASSWORD: value });
+    expect(scrub(`value=${value.slice(0, 6)}\u200b${value.slice(6)} end`)).toBe(
+      "value=«SERVICE_PASSWORD» end",
+    );
+    const emoji = "\u{1f468}\u200d\u{1f469} \u2764\ufe0f";
+    expect(scrub(emoji)).toBe(emoji);
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("`crewhaus daemon logs`");
+    expect(bullet).toContain("`«NAME»`");
+    expect(bullet).toContain("the characters of any other line are left alone by this");
+  });
+
+  test("the value after a credential flag in a list of arguments is hidden, and a bullet says so", async () => {
+    const { beforeMask } = await import("../packages/run-inspect/src/index");
+    const { REDACTED_VALUE, isCredentialKey } = await import("../packages/spec-patch/src/index");
+    const value = ["plain", "Zq7w"].join("-");
+    expect(
+      beforeMask(["--api-key", value, "--port", "3000"], {
+        isSecretName: isCredentialKey,
+        redacted: REDACTED_VALUE,
+        mask: (text) => text,
+      }),
+    ).toEqual(["--api-key", REDACTED_VALUE, "--port", "3000"]);
+    expect(bullet).not.toBe("");
+    expect(bullet).toContain("Where a tool call's input or an event that Home or");
+    expect(bullet).toContain("shows as a record has a list of arguments as one of its fields");
+    expect(bullet).toContain("the string after a credential flag such as `--api-key` is hidden");
+    expect(bullet).toContain("`crewhaus runs inspect`");
+  });
+});
+
 describe("the release notes name what Home reads from Thredz", () => {
   test("names are read on a timer unless it is turned off, with the harness's own key, and a bullet says so", async () => {
     const { HOME_KNOWLEDGE } = await import("../packages/hangar-server/src/v1/knowledge");

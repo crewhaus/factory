@@ -6,17 +6,21 @@
  * reads the harness's run ledger, the session log and the decision log through
  * `@crewhaus/run-inspect`, and writes nothing: no identity, no lease, no lock.
  *
- * Everything printed is masked first, as `crewhaus daemon logs` masks: control and format
- * characters are taken out of every string and a JSON text's credential-named values are
- * replaced (`beforeMask`), so a secret split by one is whole when it is matched; then the
- * harness's own env values are scrubbed, credential-shaped tokens are masked, and a value
- * under a credential's key name is replaced. Only then is long content cut short, so a
- * cut never leaves part of a secret unmasked. Text output then has its terminal control
- * characters removed, and `--json` escapes the ones JSON leaves raw, so a tool's output
- * cannot drive the terminal it is read in.
+ * Everything printed is masked first. Invisible characters are taken out of every string,
+ * so a secret split by one is whole when it is matched, and a JSON text's credential-named
+ * values and the value after a credential flag in an argument list are replaced
+ * (`beforeMask`); then the harness's own env values are scrubbed, credential-shaped tokens
+ * are masked, and a value under a credential's key name is replaced. Only then is long
+ * content cut short, so a cut never leaves part of a secret unmasked. Text output then has
+ * its terminal control characters removed, and `--json` escapes the ones JSON leaves raw, so
+ * a tool's output cannot drive the terminal it is read in.
+ *
+ * `crewhaus daemon logs` prints captured lines, not records: it replaces the harness's own
+ * env values, also one with invisible characters inside it, and then prints display
+ * controls as escapes.
  */
 import { EXIT_FOR_ERROR } from "@crewhaus/control-contract";
-import { harnessScrubber, readHarnessEnvFiles, scrubDeep } from "@crewhaus/harness-supervisor";
+import { harnessScrubber, readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import {
   type CheckView,
   type ContextList,
@@ -69,16 +73,22 @@ function refused(answer: InspectRefusal): RunsOutput {
 }
 
 /**
- * A view as it may leave this process: made ready for the masker (controls and format
- * characters out, a JSON text's credential-named values replaced), then the harness's env
- * values scrubbed, token shapes masked in every string, and every value under a
+ * A view as it may leave this process: made ready for the masker (invisible characters out;
+ * a JSON text's credential-named values, the value after a credential flag in an argument
+ * list, and what the masker finds in the text only without its layout replaced), then the
+ * harness's env values scrubbed, token shapes masked in every string, and every value under a
  * credential's key name replaced.
  */
 export function maskedView(view: unknown, harnessDir: string): unknown {
-  const ready = beforeMask(view, { isSecretName: isCredentialKey, redacted: REDACTED_VALUE });
-  const scrubbed = scrubDeep(ready, harnessScrubber(harnessDir));
+  const scrub = harnessScrubber(harnessDir);
+  const mask = (text: string): string => maskCredentialTokens(scrub(text));
+  const ready = beforeMask(view, {
+    isSecretName: isCredentialKey,
+    redacted: REDACTED_VALUE,
+    mask,
+  });
   const walk = (value: unknown, underKey: boolean): unknown => {
-    if (typeof value === "string") return underKey ? REDACTED_VALUE : maskCredentialTokens(value);
+    if (typeof value === "string") return underKey ? REDACTED_VALUE : mask(value);
     if (Array.isArray(value)) return value.map((item) => walk(item, underKey));
     if (typeof value === "object" && value !== null) {
       return Object.fromEntries(
@@ -90,7 +100,7 @@ export function maskedView(view: unknown, harnessDir: string): unknown {
     }
     return underKey && value !== null && value !== undefined ? REDACTED_VALUE : value;
   };
-  return walk(scrubbed, false);
+  return walk(ready, false);
 }
 
 /** The longest piece of content a view prints, in characters. */

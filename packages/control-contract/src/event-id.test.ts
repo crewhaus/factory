@@ -125,7 +125,10 @@ describe("sensitivity per event type and per trace kind", () => {
     expect(moreSensitive("restricted", "internal")).toBe("restricted");
   });
 
-  test("the plugin family is for home.read holders; the run family needs no more", () => {
+  test("the plugin and connection families are for home.read holders; the run and project families need no more", () => {
+    expect(audienceOf("connection.added")).toBe("home.read");
+    expect(audienceOf("connection.synced")).toBe("home.read");
+    expect(audienceOf("project.discovered")).toBeUndefined();
     expect(audienceOf("plugin.granted")).toBe("home.read");
     expect(audienceOf("plugin.installed")).toBe("home.read");
     expect(audienceOf("run.started")).toBeUndefined();

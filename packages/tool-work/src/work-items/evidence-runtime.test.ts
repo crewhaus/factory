@@ -145,7 +145,7 @@ test("a loop's own seed in a job a person started never counts as a person's wor
         harnessDir: dir,
         proposer: { run: proposer, sessionRoot: sessions },
       }),
-    ).toBe(false);
+    ).toBeUndefined();
   }
   // The second loop's seed was found and cited: the check above ran.
   expect(cited.length).toBe(1);
@@ -228,11 +228,11 @@ test("a retry on the job's own context, seeded with its input and a judge's feed
       { harnessDir: dir, proposer: { run: proposer, sessionRoot: sessions } },
     );
   // The person's own words still count.
-  expect(counts(first?.i ?? -1, "summarise yesterday's support tickets")).toBe(true);
+  expect(counts(first?.i ?? -1, "summarise yesterday's support tickets")).toBe(0);
   // The retry's line is there, with no door source.
   expect(retry?.i ?? -1).toBeGreaterThan(-1);
   expect("source" in JSON.parse(retry?.l ?? "{}").payload).toBe(false);
   const at = retry?.i ?? -1;
-  expect(counts(at, "add a dark-mode toggle to the settings page")).toBe(false);
-  expect(counts(at, "[judge feedback — the previous attempt failed")).toBe(false);
+  expect(counts(at, "add a dark-mode toggle to the settings page")).toBeUndefined();
+  expect(counts(at, "[judge feedback — the previous attempt failed")).toBeUndefined();
 }, 20_000);

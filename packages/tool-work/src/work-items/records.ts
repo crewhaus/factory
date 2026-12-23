@@ -123,6 +123,8 @@ export type WorkLogLine = {
   readonly delivered?: { readonly kind: WorkDeliveryKind };
   readonly claim?: string;
   readonly repaired?: true;
+  /** The entry of the assessment's evidence an accept under the owner's rule checked. */
+  readonly evidence?: number;
 };
 
 const KEYS: ReadonlySet<string> = new Set(WORK_LOG_KEYS);

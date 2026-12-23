@@ -49,6 +49,7 @@ describe("the runtime area's work half", () => {
       "work.update",
       "work.accept",
       "work.decline",
+      "work.declineReason",
       "work.reopen",
       "work.cancel",
       "work.rank",
@@ -104,7 +105,13 @@ describe("the runtime area's work half", () => {
     const perm = Object.fromEntries(WORK_ROWS.map((op) => [op.id, op.permission]));
     expect(perm["work.cancel"]).toBe("h.control");
     expect(perm["work.list"]).toBe("h.read");
-    for (const id of ["work.accept", "work.decline", "work.reopen", "work.rank"]) {
+    for (const id of [
+      "work.accept",
+      "work.decline",
+      "work.declineReason",
+      "work.reopen",
+      "work.rank",
+    ]) {
       expect(WORK_ROWS.find((op) => op.id === id)?.qualifiers).toContain("human-only");
     }
     expect(CLI_VERBS.work).toContain("rank");
@@ -128,6 +135,7 @@ describe("the runtime area's work half", () => {
       `work.update.assessment ${write}`,
       `work.update.note ${write}`,
       `work.decline.note ${write}`,
+      `work.declineReason.note ${write}`,
     ]);
     const create = OPERATIONS.find((op) => op.id === "runs.create");
     expect(create?.modelBound?.["work"]).toEqual({ origin: "api", at: "write" });
@@ -166,7 +174,7 @@ describe("the work twins", () => {
       }
       checked++;
     }
-    expect(checked).toBe(11);
+    expect(checked).toBe(12);
     for (const token of [
       "{wi}",
       "{belowWi}",

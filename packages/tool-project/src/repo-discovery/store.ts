@@ -9,19 +9,37 @@
  * - `bodies/<src>.json` (`0600`, rewritten, erased when a person excludes the source): its
  *   title, its reference and its stored chunks, each with the check's verdict.
  * - `manifest.json`: what the newest collection read and left out, with the reasons.
- * - `map.json`, `picks.json` (the issues a person picked) and `reports/<week>.md`.
+ * - `map.json`, `picks.json` (the issues a person picked), and for each week a report was
+ *   written `reports/<week>.json` (its sections, each claim with what it links to),
+ *   `reports/<week>.md` (the same as text) and, when the harness wrote one,
+ *   `reports/<week>.summary.json`.
+ *
+ * Both digests of a source's line are keyed with the harness's dedupe key, which stays the
+ * same for the harness's life. The reference digest says which source an entry is: a source
+ * keeps its id, and a person's exclusion holds, for as long as the record does. The content
+ * digest says whether its text changed, and which sources hold the same text: compared
+ * across the record's whole life, it must mean the same text at every point in it.
  */
 import { rmSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import {
   ISO_WEEK_RE,
+  PROJECT_OMISSION_REASONS,
+  PROJECT_REPORT_SECTIONS,
+  PROJECT_UNREAD_PARTS,
   type ProjectOmissionReason,
+  type ProjectReportRef,
+  type ProjectReportSection,
+  type ProjectReportSectionId,
   type ProjectSourceKind,
   type ProjectSourceState,
+  type ProjectUnreadView,
   isId,
+  isProjectReportTarget,
   mintId,
 } from "@crewhaus/control-contract";
 import {
+  controlPaths,
   ensureDigestKey,
   foldStates,
   keyedDigest,
@@ -40,6 +58,9 @@ import type { Collected, Excerpt, ManifestEntry, ProjectMapData, StoredChunk } f
 
 const BODY_MAX_BYTES = 2 * 1024 * 1024;
 const FILE_MAX_BYTES = 4 * 1024 * 1024;
+/** The most of a stored report's sections a reader takes. */
+export const REPORT_MODEL_MAX_BYTES = 512 * 1024;
+const SUMMARY_MAX_BYTES = 64 * 1024;
 const REF_LABEL = "project-source";
 const CONTENT_LABEL = "project-content";
 
@@ -99,6 +120,22 @@ export type ManifestFile = {
 };
 
 export type Picks = { readonly v: 1; readonly issues: Readonly<Record<string, readonly number[]>> };
+
+/** A week's report: its sections, and each claim's links. What Home draws. */
+export type ReportModel = {
+  readonly v: 1;
+  readonly week: string;
+  readonly sections: readonly ProjectReportSection[];
+};
+
+/** What a harness wrote about its own week, kept as its words. */
+export type ReportSummary = {
+  readonly v: 1;
+  readonly at: string;
+  /** The run that wrote it. */
+  readonly run?: string;
+  readonly text: string;
+};
 
 export type SourcesRead = {
   /** Newest first, at most `cap`. */
@@ -182,7 +219,9 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
   }
 
   async function digests(entry: Pick<SourceEntry, "kind" | "binding" | "ref" | "digestText">) {
-    const key = await ensureDigestKey(harnessDir);
+    const key = await ensureDigestKey(harnessDir, {
+      file: controlPaths(harnessDir).dedupeKeyFile,
+    });
     if (key.state !== "present") throw new Error(key.reason);
     return {
       refDigest: await keyedDigest(key.hmac, REF_LABEL, [
@@ -325,7 +364,11 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
       return recordAll([entry], actor);
     },
 
-    /** The sources, newest first, at most `cap`; filtered by kind and state. Reads only. */
+    /**
+     * The sources, at most `cap`, filtered by kind and state: those kept first, then those
+     * left out, each newest first. So a cap leaves out what was left out before it hides
+     * anything that was kept. Reads only.
+     */
     sources(
       opts: {
         readonly cap?: number;
@@ -340,7 +383,11 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
             (opts.kind === undefined || l.kind === opts.kind) &&
             (opts.state === undefined || l.state === opts.state),
         )
-        .sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+        .sort(
+          (a, b) =>
+            Number(b.state === "included") - Number(a.state === "included") ||
+            (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+        );
       const cap = opts.cap ?? 50;
       return {
         rows: all.slice(0, cap),
@@ -349,6 +396,24 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
         gaps,
         ...(problem !== undefined ? { problem } : {}),
       };
+    },
+
+    /**
+     * Each source whose stored text is the same as an earlier one's, with the earliest
+     * source that holds it. Over every source, so a page of a list never hides one. Only a
+     * source that was read and has text counts, and never a commit: a subject two commits
+     * share is no copy.
+     */
+    duplicates(): ReadonlyMap<string, string> {
+      const first = new Map<string, string>();
+      const out = new Map<string, string>();
+      for (const line of fold().byId.values()) {
+        if (line.state !== "included" || line.chunks < 1 || line.kind === "commit") continue;
+        const earliest = first.get(line.contentDigest);
+        if (earliest === undefined) first.set(line.contentDigest, line.id);
+        else out.set(line.id, earliest);
+      }
+      return out;
     },
 
     /** One source's newest line. */
@@ -456,6 +521,27 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
         : undefined;
     },
 
+    /**
+     * What the last discovery did not read of each binding as a whole: the rest of a tree past
+     * a cap, a folder that was not there or did not open. These are lines of the manifest and no source, so
+     * the list of sources does not hold them. The usage file's are on its own read.
+     */
+    unread(): readonly ProjectUnreadView[] {
+      const out: ProjectUnreadView[] = [];
+      for (const line of this.manifest()?.omitted ?? []) {
+        const part = PROJECT_UNREAD_PARTS.find((p) => line.ref === `(${p})`);
+        const reason = PROJECT_OMISSION_REASONS.find((r) => line.reason === r);
+        if (part === undefined || reason === undefined) continue;
+        out.push({
+          ...(typeof line.binding === "string" ? { binding: line.binding } : {}),
+          part,
+          reason,
+          ...(Number.isSafeInteger(line.count) ? { count: line.count as number } : {}),
+        });
+      }
+      return out;
+    },
+
     /** The map of each bound repository, by binding name. */
     writeMap(maps: Readonly<Record<string, ProjectMapData>>): StoreWrite {
       return writeJson(rel(harnessDir, "map.json"), { v: 1, at: stamp(), maps });
@@ -494,11 +580,13 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
       });
     },
 
-    writeReport(week: string, text: string): StoreWrite {
+    /** Store a week's report: its sections first, then the same report as text. */
+    writeReport(model: ReportModel, text: string): StoreWrite {
+      const { week } = model;
       if (!ISO_WEEK_RE.test(week))
         return { ok: false, code: "not_found", reason: "a week is 2026-W48" };
-      const dir = ensureDirContained(harnessDir, rel(harnessDir, "reports"), { mode: 0o700 });
-      if (!dir.ok) return { ok: false, code: "unavailable", reason: dir.reason };
+      const modelled = writeJson(rel(harnessDir, "reports", `${week}.json`), model);
+      if (!modelled.ok) return modelled;
       const written = writeFileSafe(harnessDir, rel(harnessDir, "reports", `${week}.md`), text, {
         overwrite: true,
         mode: 0o600,
@@ -514,6 +602,35 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
       });
       return read.ok && !read.truncated ? read.text : undefined;
     },
+
+    /**
+     * A week's stored sections, or `undefined` when the report holds none a reader can use:
+     * it was stored as text only, or its file is too large or not a report's. A link that is
+     * not one Home resolves is left out, and its claim stays.
+     */
+    reportModel(week: string): ReportModel | undefined {
+      if (!ISO_WEEK_RE.test(week)) return undefined;
+      const raw = readJson(rel(harnessDir, "reports", `${week}.json`), REPORT_MODEL_MAX_BYTES);
+      return reportModelOf(raw, week);
+    },
+
+    /** Keep what the harness wrote about a week, in place of any before it. */
+    writeSummary(week: string, summary: Omit<ReportSummary, "v">): StoreWrite {
+      if (!ISO_WEEK_RE.test(week))
+        return { ok: false, code: "not_found", reason: "a week is 2026-W48" };
+      return writeJson(rel(harnessDir, "reports", `${week}.summary.json`), { v: 1, ...summary });
+    },
+
+    /** What the harness wrote about a week, if it wrote anything. */
+    summary(week: string): ReportSummary | undefined {
+      if (!ISO_WEEK_RE.test(week)) return undefined;
+      const raw = readJson(rel(harnessDir, "reports", `${week}.summary.json`), SUMMARY_MAX_BYTES) as
+        | ReportSummary
+        | undefined;
+      return raw?.v === 1 && typeof raw.at === "string" && typeof raw.text === "string"
+        ? raw
+        : undefined;
+    },
   };
 
   function linesOf(): SourceLine[] {
@@ -522,6 +639,48 @@ export function projectStore(harnessDir: string, options: { readonly now?: () =>
 }
 
 export type ProjectStore = ReturnType<typeof projectStore>;
+
+function refsOf(raw: unknown): ProjectReportRef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ProjectReportRef[] = [];
+  for (const given of raw) {
+    const ref = given as ProjectReportRef | null;
+    if (typeof ref !== "object" || ref === null || !isProjectReportTarget(ref)) continue;
+    const { scope, kind, id, label } = ref;
+    if (typeof label !== "string" || label === "" || label.length > 80) continue;
+    out.push({ scope, kind, id, label });
+  }
+  return out;
+}
+
+/** A stored report's sections, checked field by field, or `undefined` when it is not one. */
+function reportModelOf(raw: unknown, week: string): ReportModel | undefined {
+  const file = raw as { v?: unknown; week?: unknown; sections?: unknown } | undefined;
+  if (file?.v !== 1 || file.week !== week || !Array.isArray(file.sections)) return undefined;
+  const sections: ProjectReportSection[] = [];
+  for (const given of file.sections as unknown[]) {
+    const s = given as Record<string, unknown> | null;
+    if (typeof s !== "object" || s === null || !Array.isArray(s["lines"])) return undefined;
+    const { id, heading } = s;
+    if (!(PROJECT_REPORT_SECTIONS as readonly unknown[]).includes(id)) continue;
+    if (typeof heading !== "string") return undefined;
+    // Who wrote a section follows from which one it is, never from what the file says.
+    const by = id === "summary" ? ("harness" as const) : ("records" as const);
+    const lines: ProjectReportSection["lines"][number][] = [];
+    for (const line of s["lines"] as unknown[]) {
+      const l = line as Record<string, unknown> | null;
+      if (typeof l !== "object" || l === null || typeof l["text"] !== "string") return undefined;
+      const attempt = l["attempt"];
+      lines.push({
+        text: l["text"],
+        refs: refsOf(l["refs"]),
+        ...(typeof attempt === "string" ? { attempt } : {}),
+      });
+    }
+    sections.push({ id: id as ProjectReportSectionId, heading, by, lines });
+  }
+  return { v: 1, week, sections };
+}
 
 /** Every line of a ledger, oldest first. Reads only. */
 function readAllLines(

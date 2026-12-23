@@ -13,10 +13,18 @@
  *   source side by side, as the one contiguous text they cut: a malicious one makes the whole source the redaction notice, left
  *   out as `instructions`; a suspicious one is kept and marked. No run exists here, so there
  *   is no lineage to tag; the read tools tag what they hand a model.
+ * - **A folder is read where it was added**, by the real path recorded then: every listing,
+ *   file and commit is read inside that path, and a folder that is not there is not read.
+ * - **Bounded as a whole.** One cap counts every directory entry a folder's walk visits, a
+ *   directory its own record says is far wider than that is not listed, and one signal ends a
+ *   collection between any two directories, files, commits and issues: what was read by then
+ *   is kept, and what was not reached is one line of the manifest, never a source. So is
+ *   what could not be opened: a folder nobody could list is never answered as an empty one.
  * - **Secrets stay out.** A file named like a credential or a key is never read; a chunk
  *   holding a credential's shape, or a value this harness holds, leaves its source out.
  */
-import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import { type Stats, lstatSync, realpathSync } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import {
   type BoundaryResult,
@@ -29,8 +37,10 @@ import { PdfEncryptedError } from "@crewhaus/tool-docs/readers";
 import { readDocument } from "@crewhaus/tool-document-ingest";
 import { alternateLeadingOut, linkLeadingOut, runGit } from "@crewhaus/tool-git/run";
 import { isCredentialFileName, openForReadSync } from "@crewhaus/tool-safety/fs";
-import type { CloneReader, CommitSubject } from "@crewhaus/tool-work/workspace";
+import type { CloneReader, CommitSubject, GitPort } from "@crewhaus/tool-work/workspace";
 import { secretIn } from "@crewhaus/tool-work/workspace";
+import { turn, withinSignal } from "./deadline";
+import { folderAt, isGone } from "./identity";
 import { PROJECT_PARSERS } from "./parsers";
 import {
   DOCUMENT_CAPS,
@@ -62,7 +72,16 @@ export type CollectPolicy = {
   readonly classify?: Classify;
   /** Credential values this harness holds: a chunk holding one is left out. */
   readonly values?: readonly string[];
+  /** Ends the collection: what was not read by then is left out as `timed-out`. */
+  readonly signal?: AbortSignal;
+  /** Lists one directory, whole, for a test; `readdir` by default. */
+  readonly readDir?: ReadDir;
+  /** Runs git over a folder's own history, for a test; tool-git's `runGit` by default. */
+  readonly git?: GitPort;
 };
+
+/** One directory's names, all of them. */
+export type ReadDir = (path: string) => Promise<readonly string[]>;
 
 /** One stored excerpt: where it sits in its source, its text, and the check's verdict. */
 export type StoredChunk = {
@@ -141,8 +160,12 @@ export function chunksOf(text: string, max: number): { span: [number, number]; t
   return out;
 }
 
-/** Whether any line of `text` holds a credential's shape or a value held. */
-function holdsSecret(text: string, values: readonly string[]): boolean {
+/**
+ * Whether any line of `text` holds a credential's shape or a value held: such text is not stored.
+ *
+ * First consumers: the collectors here, and the summary a harness writes.
+ */
+export function holdsSecret(text: string, values: readonly string[]): boolean {
   for (const line of text.split("\n")) if (secretIn(line, values) !== undefined) return true;
   return false;
 }
@@ -202,8 +225,11 @@ async function screen(
   return { title, chunks, redacted: false, suspicious };
 }
 
-/** A source's manifest line and excerpt, from its text. */
-async function sourceOf(
+/**
+ * A source's manifest line and excerpt, from its text: every collector in this package goes
+ * through it, so every text is checked for a secret and classified before it is kept.
+ */
+export async function sourceOf(
   base: {
     readonly kind: ProjectSourceKind;
     readonly binding?: string;
@@ -272,7 +298,7 @@ export function collectText(
   );
 }
 
-function omission(
+export function omission(
   where: Pick<ManifestEntry, "kind" | "binding" | "ref">,
   reason: ProjectOmissionReason,
   count?: number,
@@ -294,39 +320,149 @@ type Entry = {
 
 const SKIPPED_DIRS: ReadonlySet<string> = new Set([".git"]);
 
-/** A folder's entries, never following a link, at most `cap`. */
-function walkFolder(root: string, cap: number): { entries: Entry[]; truncated: boolean } {
+/** Entries looked at side by side: each look is one wait on the disk. */
+const LOOKS = 32;
+/** A directory of at most this many entries, or bytes, is listed whatever is left of a cap. */
+const ALWAYS_LISTED = Object.freeze({ entries: 1_000, bytes: 64 * 1024 });
+/** How far past what is left of a cap a directory may be and still be listed. */
+const FAR = Object.freeze({ entries: 4, bytesPerEntry: 512 });
+
+/**
+ * Whether a directory holds far more than the `left` entries a cap still allows, from what
+ * its own record says: its size, which grows with its entries, and on macOS its link count,
+ * which counts them. A directory is listed whole or not at all, so one that is far too wide
+ * is not listed.
+ */
+function farPast(st: Stats, left: number): boolean {
+  if (
+    process.platform === "darwin" &&
+    st.nlink - 2 > Math.max(ALWAYS_LISTED.entries, left * FAR.entries)
+  ) {
+    return true;
+  }
+  return st.size > Math.max(ALWAYS_LISTED.bytes, left * FAR.bytesPerEntry);
+}
+
+type Walked = {
+  readonly entries: Entry[];
+  readonly truncated: boolean;
+  readonly timedOut: boolean;
+  /** Something above an entry led elsewhere: this is not the folder it was asked for. */
+  readonly elsewhere: boolean;
+  /** The folder itself could not be listed, so nothing of it is known. */
+  readonly unreadable: boolean;
+  /** How many folders inside it could not be opened, or what is in them not looked at. */
+  readonly closed: number;
+};
+
+/**
+ * A folder's entries, in name order, never following a link. `root` is a real path, and what
+ * is read is read there: a directory whose path has come to lead elsewhere ends the walk.
+ *
+ * `cap` bounds every directory entry the walk visits: files, directories and the names it
+ * skips alike. A directory whose own record says it holds far more than is left of the cap
+ * is not listed ({@link farPast}); a file system that does not say is listed to its end, off
+ * the event loop, and the walk's signal still ends the wait for it. `enter` says which
+ * directories are walked into. A directory that is there and does not open is counted, never
+ * passed over; one that is gone by the time it is asked for is simply not part of the folder.
+ */
+async function walkFolder(
+  root: string,
+  cap: number,
+  opts: {
+    readonly readDir?: ReadDir;
+    readonly signal?: AbortSignal;
+    readonly enter: (path: string) => boolean;
+  },
+): Promise<Walked> {
+  const list: ReadDir = opts.readDir ?? ((path) => readdir(path));
   const entries: Entry[] = [];
+  let visited = 0;
   let truncated = false;
-  const walk = (rel: string): void => {
-    if (truncated) return;
-    let names: string[];
+  let full = false;
+  let timedOut = false;
+  let elsewhere = false;
+  let unreadable = false;
+  let closed = 0;
+  const ended = (): boolean => {
+    if (opts.signal?.aborted === true) timedOut = true;
+    return timedOut || elsewhere;
+  };
+  const look = async (path: string): Promise<Entry | "directory" | "refused" | undefined> => {
     try {
-      names = readdirSync(join(root, rel)).sort();
-    } catch {
-      return;
+      const st = await lstat(join(root, path));
+      if (st.isSymbolicLink()) return { path, kind: "link" };
+      if (st.isDirectory()) return "directory";
+      return st.isFile() ? { path, kind: "file", size: st.size } : { path, kind: "other" };
+    } catch (err) {
+      return isGone(err) ? undefined : "refused";
     }
-    for (const name of names) {
-      if (entries.length >= cap) {
+  };
+  const moved = (at: string): boolean => {
+    try {
+      return realpathSync(at) !== at;
+    } catch {
+      // Gone, not elsewhere: what is missing is simply not read.
+      return false;
+    }
+  };
+  const walk = async (rel: string): Promise<void> => {
+    if (full || ended()) return;
+    const at = join(root, rel);
+    let names: string[];
+    const left = cap - visited;
+    try {
+      const st = await lstat(at);
+      if (!st.isDirectory()) {
+        // It was a directory when its parent was read; the root always is one.
+        if (rel === "") elsewhere = true;
+        return;
+      }
+      if (farPast(st, left)) {
         truncated = true;
         return;
       }
-      const path = rel === "" ? name : `${rel}/${name}`;
-      let st: ReturnType<typeof lstatSync>;
-      try {
-        st = lstatSync(join(root, path));
-      } catch {
-        continue;
-      }
-      if (st.isSymbolicLink()) entries.push({ path, kind: "link" });
-      else if (st.isDirectory()) {
-        if (!SKIPPED_DIRS.has(name)) walk(path);
-      } else if (st.isFile()) entries.push({ path, kind: "file", size: st.size });
-      else entries.push({ path, kind: "other" });
+      names = [...(await list(at))].sort();
+    } catch (err) {
+      if (moved(at)) elsewhere = true;
+      else if (rel === "") unreadable = true;
+      else if (!isGone(err)) closed += 1;
+      return;
     }
+    if (ended()) return;
+    if (names.length > left) {
+      truncated = true;
+      full = true;
+      names.length = left;
+    }
+    visited += names.length;
+    let refused = 0;
+    for (let i = 0; i < names.length; i += LOOKS) {
+      if (ended()) return;
+      const paths = names.slice(i, i + LOOKS).map((name) => (rel === "" ? name : `${rel}/${name}`));
+      const looked = await Promise.all(paths.map(look));
+      if (moved(at)) {
+        elsewhere = true;
+        return;
+      }
+      for (const [n, entry] of looked.entries()) {
+        if (entry === undefined) continue;
+        if (entry === "refused") {
+          refused += 1;
+          continue;
+        }
+        const path = paths[n] as string;
+        if (entry !== "directory") entries.push(entry);
+        else if (opts.enter(path)) await walk(path);
+      }
+    }
+    // A directory can give its names and refuse every look at what they name.
+    if (refused === 0) return;
+    if (rel === "" && refused === names.length) unreadable = true;
+    else closed += 1;
   };
-  walk("");
-  return { entries, truncated };
+  await walk("");
+  return { entries, truncated, timedOut, elsewhere, unreadable, closed };
 }
 
 /** An extension the map counts as a language: a dot and up to 16 plain characters. */
@@ -389,53 +525,128 @@ function inside(root: string, path: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+/** What git reads of a git directory by name, and so what is looked through for links. */
+const GIT_LISTED: ReadonlySet<string> = new Set([
+  "refs",
+  "objects",
+  "info",
+  "logs",
+  "worktrees",
+  "modules",
+]);
+const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const REF_RE = /^ref: (refs\/[^\0\s]{1,1024})$/;
+/** The most of a `packed-refs` file that is read. */
+const PACKED_REFS_BYTES = 8 * 1024 * 1024;
+/** How many refs may name one another before HEAD is given up on. */
+const REF_DEPTH = 5;
+
+/** Why a folder's commit subjects are not read. */
+type NoHistory = { readonly why: "outside-root" | "cap-reached" | "timed-out" | "unreadable" };
+
 /**
- * A folder's own git directory, or why its commit subjects are not read. Only a `.git` that
- * is a real directory of the folder counts, with no `commondir`, no link leading out of the
- * folder and no object store borrowed from outside it: a `.git` file or link, which can name
- * any repository on the machine, is left out.
+ * A folder's own git directory; `undefined` when it has none, or why its commit subjects are
+ * not read. Only a `.git` that is a real directory of the folder counts, with no
+ * `commondir`, no link leading out of the folder and no object store borrowed from outside
+ * it: a `.git` file or link is left out. What the search for links goes through is counted
+ * first, under the same cap as a folder's walk.
  */
-function folderGitDir(root: string): { readonly gitDir?: string; readonly outside: boolean } {
+async function folderGitDir(
+  root: string,
+  cap: number,
+  policy: CollectPolicy,
+): Promise<{ readonly gitDir: string } | NoHistory | undefined> {
   const gitDir = join(root, ".git");
-  let st: ReturnType<typeof lstatSync>;
+  let st: Stats;
   try {
-    st = lstatSync(gitDir);
-  } catch {
-    return { outside: false };
+    st = await lstat(gitDir);
+  } catch (err) {
+    return isGone(err) ? undefined : { why: "unreadable" };
   }
-  if (!st.isDirectory()) return { outside: true };
+  if (!st.isDirectory()) return { why: "outside-root" };
   try {
     lstatSync(join(gitDir, "commondir"));
-    return { outside: true };
+    return { why: "outside-root" };
   } catch {
     // No commondir: the history is this directory's own.
   }
-  let real: string;
   try {
-    real = realpathSync(gitDir);
-  } catch {
-    return { outside: true };
+    if (realpathSync(gitDir) !== gitDir) return { why: "outside-root" };
+  } catch (err) {
+    return { why: isGone(err) ? "outside-root" : "unreadable" };
   }
-  if (!inside(root, real)) return { outside: true };
-  if (linkLeadingOut(real, root) !== undefined || alternateLeadingOut(real, root) !== undefined) {
-    return { outside: true };
+  const counted = await walkFolder(gitDir, cap, {
+    ...(policy.readDir !== undefined ? { readDir: policy.readDir } : {}),
+    ...(policy.signal !== undefined ? { signal: policy.signal } : {}),
+    enter: (path) =>
+      GIT_LISTED.has(path) || path.startsWith("refs/") || path.startsWith("objects/"),
+  });
+  if (counted.elsewhere) return { why: "outside-root" };
+  if (counted.timedOut) return { why: "timed-out" };
+  if (counted.truncated) return { why: "cap-reached" };
+  // A link in a part nobody could look through is not ruled out.
+  if (counted.unreadable || counted.closed > 0) return { why: "unreadable" };
+  if (
+    linkLeadingOut(gitDir, root) !== undefined ||
+    alternateLeadingOut(gitDir, root) !== undefined
+  ) {
+    return { why: "outside-root" };
   }
-  return { gitDir: real, outside: false };
+  return { gitDir };
+}
+
+/**
+ * The commit a folder's HEAD names, read from the folder's own files and nowhere else;
+ * `undefined` before its first commit, and `unreadable` when HEAD is kept some other way.
+ */
+function headOf(root: string, gitDir: string): { readonly sha: string } | NoHistory | undefined {
+  const unreadable = { why: "unreadable" } as const;
+  const own = (path: string, maxBytes: number): string | "absent" | NoHistory => {
+    const read = openForReadSync(root, join(".git", path), { maxBytes, followLeafSymlink: false });
+    if (!read.ok) return read.code === "not-found" ? "absent" : unreadable;
+    return read.truncated || !inside(gitDir, read.real) ? unreadable : read.text;
+  };
+  let text = own("HEAD", 4096);
+  for (let depth = 0; depth < REF_DEPTH; depth += 1) {
+    if (typeof text !== "string" || text === "absent") return unreadable;
+    const line = text.trim();
+    if (SHA_RE.test(line)) return { sha: line };
+    const ref = REF_RE.exec(line)?.[1];
+    // A reftable repository keeps its refs elsewhere, and its HEAD says so with this name.
+    if (ref === undefined || ref.split("/").includes("..") || ref === "refs/heads/.invalid") {
+      return unreadable;
+    }
+    text = own(ref, 4096);
+    if (text !== "absent") continue;
+    const packed = own("packed-refs", PACKED_REFS_BYTES);
+    if (packed === "absent") return undefined;
+    if (typeof packed !== "string") return unreadable;
+    const found = packed.split("\n").find((row) => row.slice(row.indexOf(" ") + 1) === ref);
+    const sha = found?.slice(0, found.indexOf(" "));
+    if (sha === undefined) return undefined;
+    return SHA_RE.test(sha) ? { sha } : unreadable;
+  }
+  return unreadable;
 }
 
 /**
  * A folder's commit subjects, through tool-git's read hardening, from the folder's own git
- * directory named explicitly; none when it is no repository, `outside` when its `.git` is
- * not the folder's own.
+ * directory named explicitly. git is asked for the commit the folder's HEAD was read to
+ * name, so a repository that is not this one has no answer.
  */
 async function folderCommits(
   root: string,
-  n: number,
-): Promise<{ readonly commits: CommitSubject[]; readonly outside: boolean }> {
-  const own = folderGitDir(root);
-  if (own.outside) return { commits: [], outside: true };
-  if (own.gitDir === undefined || n <= 0) return { commits: [], outside: false };
-  const done = await runGit(
+  caps: RepositoryCaps,
+  policy: CollectPolicy,
+): Promise<{ readonly commits: readonly CommitSubject[]; readonly why?: NoHistory["why"] }> {
+  const { signal } = policy;
+  const own = caps.commits <= 0 ? undefined : await folderGitDir(root, caps.treeEntries, policy);
+  if (own === undefined) return { commits: [] };
+  if ("why" in own) return { commits: [], why: own.why };
+  const head = headOf(root, own.gitDir);
+  if (head === undefined) return { commits: [] };
+  if ("why" in head) return { commits: [], why: head.why };
+  const done = await (policy.git ?? runGit)(
     [
       "log",
       "--no-notes",
@@ -443,12 +654,14 @@ async function folderCommits(
       "--no-decorate",
       "--format=%H%x00%ct%x00%s%x00",
       "-n",
-      String(n),
+      String(caps.commits),
+      head.sha,
     ],
     {
       cwd: root,
       timeoutMs: 30_000,
       readOnly: true,
+      ...(signal !== undefined ? { signal } : {}),
       env: {
         GIT_DIR: own.gitDir,
         GIT_WORK_TREE: root,
@@ -456,27 +669,36 @@ async function folderCommits(
       },
     },
   );
-  if (done.code !== 0) return { commits: [], outside: false };
+  if (done.code !== 0) return { commits: [], why: "unreadable" };
   const parts = done.stdout.split("\0");
   const out: CommitSubject[] = [];
   for (let i = 0; i + 2 < parts.length; i += 3) {
     const sha = (parts[i] ?? "").trim();
     const time = Number(parts[i + 1]);
-    if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(sha) || !Number.isSafeInteger(time)) continue;
+    if (!SHA_RE.test(sha) || !Number.isSafeInteger(time)) continue;
     out.push({ sha, at: new Date(time * 1000).toISOString(), subject: parts[i + 2] ?? "" });
   }
-  return { commits: out, outside: false };
+  return { commits: out };
 }
 
 /**
  * Read one repository: the files the inclusion rules name (in their order, within the
  * caps), its commit subjects, and the map. Every other file is counted for the map only;
- * a link, a submodule and a file named like a secret are listed as left out.
+ * a link, a submodule and a file named like a secret are listed as left out. A folder is
+ * named by its real path; `elsewhere` says that path leads somewhere else, and `unreadable`
+ * that its files, or the clone's, could not be listed: then nothing of it is answered.
  */
 export async function collectRepository(
   tree: CollectTree,
   policy: CollectPolicy = {},
-): Promise<RepositoryCollected> {
+): Promise<
+  RepositoryCollected & {
+    readonly timedOut: boolean;
+    readonly elsewhere: boolean;
+    readonly unreadable: boolean;
+  }
+> {
+  const { signal } = policy;
   const caps = lowered(REPOSITORY_CAPS, policy.caps);
   const binding = policy.binding;
   const where = (ref: string, kind: ProjectSourceKind = "file") => ({
@@ -489,12 +711,27 @@ export async function collectRepository(
   const excerpts: Excerpt[] = [];
   let entries: Entry[];
   let truncated: boolean;
+  let closed = 0;
   let root: string | undefined;
+  /** An answer with one line and nothing else: no half of a tree is a map of it. */
+  const only = (ref: string, reason: ProjectOmissionReason) => ({
+    included: [],
+    omitted: [omission(where(ref), reason)],
+    excerpts: [],
+    map: mapOf([], false),
+    timedOut: reason === "timed-out",
+    elsewhere: reason === "outside-root",
+    unreadable: reason === "unreadable",
+  });
   if (tree.kind === "clone") {
-    const listed = await tree.reader.listTree(tree.sha, { cap: caps.treeEntries });
-    if (!listed.ok) {
-      omitted.push(omission(where("(the repository)"), "unreadable"));
-      return { included, omitted, excerpts, map: mapOf([], false) };
+    const { reader, sha } = tree;
+    const listed = await withinSignal(
+      signal,
+      () => reader.listTree(sha, { cap: caps.treeEntries }),
+      () => undefined,
+    );
+    if (listed?.ok !== true) {
+      return only("(the repository)", listed === undefined ? "timed-out" : "unreadable");
     }
     entries = listed.entries
       .filter((e) => e.type !== "tree")
@@ -510,17 +747,34 @@ export async function collectRepository(
       }));
     truncated = listed.truncated;
   } else {
-    try {
-      root = realpathSync(tree.root);
-    } catch {
-      omitted.push(omission(where("(the folder)"), "unreadable"));
-      return { included, omitted, excerpts, map: mapOf([], false) };
+    const folder = tree.root;
+    root = folder;
+    // The whole walk is raced too: one listing that never answers cannot hold it.
+    const walked = await withinSignal(
+      signal,
+      async () => {
+        await lstat(folder);
+        if (realpathSync(folder) !== folder) return "elsewhere" as const;
+        return walkFolder(folder, caps.treeEntries, {
+          ...(policy.readDir !== undefined ? { readDir: policy.readDir } : {}),
+          ...(signal !== undefined ? { signal } : {}),
+          enter: (path) => !SKIPPED_DIRS.has(path.split("/").at(-1) ?? ""),
+        });
+      },
+      () => undefined,
+    ).catch(() => "unreadable" as const);
+    if (walked === "unreadable") return only("(the folder)", "unreadable");
+    if (walked === undefined || (walked !== "elsewhere" && walked.timedOut)) {
+      return only("(the folder)", "timed-out");
     }
-    const walked = walkFolder(root, caps.treeEntries);
+    if (walked === "elsewhere" || walked.elsewhere) return only("(the folder)", "outside-root");
+    if (walked.unreadable) return only("(the folder)", "unreadable");
     entries = walked.entries;
     truncated = walked.truncated;
+    closed = walked.closed;
   }
   if (truncated) omitted.push(omission(where("(the rest of the tree)"), "cap-reached"));
+  if (closed > 0) omitted.push(omission(where("(some folders)"), "unreadable", closed));
 
   const candidates: { entry: Entry; rule: string; order: number }[] = [];
   for (const entry of entries) {
@@ -545,8 +799,23 @@ export async function collectRepository(
 
   let files = 0;
   let bytes = 0;
-  for (const { entry, rule } of candidates) {
+  let timedOut = false;
+  for (const [i, { entry, rule }] of candidates.entries()) {
     const at = where(entry.path);
+    if (root !== undefined) {
+      // A turn for the deadline's timer, and for a disk that no longer answers.
+      const path = join(root, entry.path);
+      await withinSignal(
+        signal,
+        () => lstat(path).catch(() => undefined),
+        () => undefined,
+      );
+    }
+    if (signal?.aborted === true) {
+      timedOut = true;
+      omitted.push(omission(where("(the rest of the files)"), "timed-out", candidates.length - i));
+      break;
+    }
     if ((await policy.excluded?.("file", entry.path)) === true) {
       omitted.push(omission(at, "excluded"));
       continue;
@@ -562,7 +831,19 @@ export async function collectRepository(
     }
     let text: string;
     if (tree.kind === "clone") {
-      const read = await tree.reader.readBlob(tree.sha, entry.path, caps.fileBytes);
+      const { reader, sha } = tree;
+      const read = await withinSignal(
+        signal,
+        () => reader.readBlob(sha, entry.path, caps.fileBytes),
+        () => undefined,
+      );
+      if (read === undefined) {
+        timedOut = true;
+        omitted.push(
+          omission(where("(the rest of the files)"), "timed-out", candidates.length - i),
+        );
+        break;
+      }
       if (!read.ok) {
         omitted.push(omission(at, read.code === "too_large" ? "too-large" : "unreadable"));
         continue;
@@ -573,12 +854,13 @@ export async function collectRepository(
         maxBytes: caps.fileBytes,
         followLeafSymlink: false,
       });
-      if (!read.ok) {
-        omitted.push(omission(at, read.code === "escapes-root" ? "outside-root" : "unreadable"));
-        continue;
-      }
-      if (!inside(root as string, read.real)) {
-        omitted.push(omission(at, "outside-root"));
+      if (!read.ok || !inside(root as string, read.real)) {
+        // The folder itself led elsewhere, or only this file did.
+        const place = folderAt(root as string);
+        if (place === "other") return only("(the folder)", "outside-root");
+        if (place === "closed") return only("(the folder)", "unreadable");
+        const outside = read.ok || read.code === "escapes-root";
+        omitted.push(omission(at, outside ? "outside-root" : "unreadable"));
         continue;
       }
       if (read.truncated) {
@@ -593,36 +875,65 @@ export async function collectRepository(
       omitted.push(omission(at, "binary"));
       continue;
     }
-    const made = await sourceOf({ ...at, title: entry.path, rule }, text, caps, policy);
+    const made = await withinSignal(
+      signal,
+      () => sourceOf({ ...at, title: entry.path, rule }, text, caps, policy),
+      () => undefined,
+    );
+    if (made === undefined) {
+      timedOut = true;
+      omitted.push(omission(where("(the rest of the files)"), "timed-out", candidates.length - i));
+      break;
+    }
     (made.entry.reason === undefined ? included : omitted).push(made.entry);
     if (made.excerpt !== undefined) excerpts.push(made.excerpt);
   }
 
-  let commits: Awaited<ReturnType<CloneReader["commitSubjects"]>>;
-  if (tree.kind === "clone") commits = await tree.reader.commitSubjects(tree.sha, caps.commits);
-  else {
-    const local = await folderCommits(root as string, caps.commits);
-    if (local.outside) omitted.push(omission(where("(the history)", "commit"), "outside-root"));
-    commits = { ok: true as const, commits: local.commits };
-  }
-  if (commits.ok) {
-    for (const commit of commits.commits.slice(0, caps.commits)) {
+  const readCommits = async (): ReturnType<typeof folderCommits> => {
+    if (tree.kind === "folder") return folderCommits(tree.root, caps, policy);
+    const read = await tree.reader.commitSubjects(tree.sha, caps.commits);
+    return read.ok ? read : { commits: [], why: "unreadable" };
+  };
+  const history = timedOut ? undefined : await withinSignal(signal, readCommits, () => undefined);
+  if (history === undefined || history.why === "timed-out") {
+    timedOut = true;
+    omitted.push(omission(where("(the history)", "commit"), "timed-out"));
+  } else {
+    if (history.why !== undefined) {
+      omitted.push(omission(where("(the history)", "commit"), history.why));
+    }
+    const subjects = history.commits.slice(0, caps.commits);
+    for (const [i, commit] of subjects.entries()) {
+      await turn();
       const at = where(commit.sha, "commit");
       if ((await policy.excluded?.("commit", commit.sha)) === true) {
         omitted.push(omission(at, "excluded"));
         continue;
       }
-      const made = await sourceOf(
-        { ...at, title: commit.subject, happenedAt: commit.at, rule: "commit subject" },
-        commit.subject,
-        caps,
-        policy,
+      const made = await withinSignal(
+        signal,
+        () =>
+          sourceOf(
+            { ...at, title: commit.subject, happenedAt: commit.at, rule: "commit subject" },
+            commit.subject,
+            caps,
+            policy,
+          ),
+        () => undefined,
       );
+      if (made === undefined) {
+        timedOut = true;
+        omitted.push(
+          omission(where("(the rest of the commits)", "commit"), "timed-out", subjects.length - i),
+        );
+        break;
+      }
       (made.entry.reason === undefined ? included : omitted).push(made.entry);
       if (made.excerpt !== undefined) excerpts.push(made.excerpt);
     }
   }
-  return { included, omitted, excerpts, map: mapOf(entries, truncated) };
+  const map = mapOf(entries, truncated);
+  return { included, omitted, excerpts, map, timedOut, elsewhere: false, unreadable: false };
 }
 
 /** One issue as a reader answers it. */
@@ -646,7 +957,8 @@ export async function collectIssues(
   deps: CollectPolicy & {
     readonly read: (number: number) => Promise<IssueRead | { readonly problem: string }>;
   },
-): Promise<Collected> {
+): Promise<Collected & { readonly timedOut: boolean }> {
+  const { signal } = deps;
   const caps = lowered(REPOSITORY_CAPS, deps.caps);
   const included: ManifestEntry[] = [];
   const omitted: ManifestEntry[] = [];
@@ -655,8 +967,14 @@ export async function collectIssues(
   // Only an issue this collection asks the code host for takes a place under the cap: one a
   // person excluded takes none.
   let reads = 0;
-  for (const number of unique) {
+  let timedOut = false;
+  for (const [i, number] of unique.entries()) {
     const at = { kind: "issue" as const, binding, ref: `#${number}` };
+    const late = (): void => {
+      timedOut = true;
+      const rest = { kind: "issue" as const, binding, ref: "(the rest of the issues)" };
+      omitted.push(omission(rest, "timed-out", unique.length - i));
+    };
     if ((await deps.excluded?.("issue", at.ref)) === true) {
       omitted.push(omission(at, "excluded"));
       continue;
@@ -666,7 +984,15 @@ export async function collectIssues(
       continue;
     }
     reads += 1;
-    const read = await deps.read(number);
+    const read = await withinSignal(
+      signal,
+      () => deps.read(number),
+      () => undefined,
+    );
+    if (read === undefined) {
+      late();
+      break;
+    }
     if ("problem" in read) {
       omitted.push(omission(at, "unreadable"));
       continue;
@@ -675,23 +1001,32 @@ export async function collectIssues(
     if (Buffer.byteLength(text) > caps.issueBytes) {
       text = Buffer.from(text).subarray(0, caps.issueBytes).toString("utf8").replace(/�+$/, "");
     }
-    const made = await sourceOf(
-      {
-        ...at,
-        title: read.title,
-        ...((read.updatedAt ?? read.createdAt) !== undefined
-          ? { happenedAt: (read.updatedAt ?? read.createdAt) as string }
-          : {}),
-        rule: "picked issue",
-      },
-      text,
-      caps,
-      deps,
+    const made = await withinSignal(
+      signal,
+      () =>
+        sourceOf(
+          {
+            ...at,
+            title: read.title,
+            ...((read.updatedAt ?? read.createdAt) !== undefined
+              ? { happenedAt: (read.updatedAt ?? read.createdAt) as string }
+              : {}),
+            rule: "picked issue",
+          },
+          text,
+          caps,
+          deps,
+        ),
+      () => undefined,
     );
+    if (made === undefined) {
+      late();
+      break;
+    }
     (made.entry.reason === undefined ? included : omitted).push(made.entry);
     if (made.excerpt !== undefined) excerpts.push(made.excerpt);
   }
-  return { included, omitted, excerpts };
+  return { included, omitted, excerpts, timedOut };
 }
 
 /**

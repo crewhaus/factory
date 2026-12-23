@@ -23,6 +23,7 @@ describe("purity", () => {
       (name) => name.endsWith(".ts") && !name.endsWith(".test.ts"),
     );
     expect(files.sort()).toEqual([
+      "before-mask.ts",
       "exec.ts",
       "fold-context.ts",
       "fold-spans.ts",

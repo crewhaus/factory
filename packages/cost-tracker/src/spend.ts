@@ -88,12 +88,22 @@ export type SpendAdmission =
 /** Which cap refused, when one did. */
 export type SpendScope = "run" | "share" | "period";
 
+/** The declared period a ledger counts: what a reader needs to name it and its limit. */
+export type SpendPeriod = {
+  readonly every: "day" | "week" | "month";
+  readonly usdMicros: number;
+  readonly starts?: string;
+  readonly timezone?: string;
+};
+
 /**
  * The harness-wide period ledger, as the meter sees it. A type only: the
  * implementation lives where files may be written
  * (`@crewhaus/control-records/budget`), and matches it structurally.
  */
 export type SpendLedgerPort = {
+  /** The declared period this ledger counts, when the port says. */
+  readonly period?: SpendPeriod;
   /**
    * Reserve `usdMicros` against the period under the same admission rule as
    * the meter's own scopes, with the period's cap plus its top-ups.
@@ -171,6 +181,8 @@ export type SpendMeter = {
   snapshot(): SpendSnapshot;
   /** The table this meter prices with. */
   readonly pricing: PricingTable;
+  /** The harness-wide period this meter, its children and its views spend from, if any. */
+  readonly period?: SpendPeriod;
 };
 
 export type CreateSpendMeterOptions = {
@@ -284,6 +296,7 @@ function meterFor(
 
   return {
     pricing,
+    ...(ledger?.period !== undefined ? { period: ledger.period } : {}),
     async reserve(id, estimateMicros, meta) {
       if (estimateMicros === undefined) return { admit: true };
       const local = check(id);

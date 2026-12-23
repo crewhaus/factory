@@ -1047,6 +1047,40 @@ describe("crewhaus daemon", () => {
     }
   });
 
+  test("a credential with an invisible character inside it prints as its name, in tail and in follow", async () => {
+    const f = fixture();
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    try {
+      const secret = ["daemon", "fixture", "value", "8b3f"].join("-");
+      const [head, rest] = [secret.slice(0, 9), secret.slice(9)];
+      writeFileSync(join(f.dir, ".env"), `SERVICE_PASSWORD=${secret}\n`, { mode: 0o600 });
+      await runDaemonCommand(["start", "--no-preflight"], f.opts);
+      const child = f.ops.last();
+      for (const mark of ["\u034f", "\ufe0f"]) child?.writeLog(`value=${head}${mark}${rest} end\n`);
+
+      const tail = (await runDaemonCommand(["logs", "--tail", "10"], f.opts)).lines;
+      timers.push(setTimeout(() => child?.exit(0), 20));
+      const seen: string[] = [];
+      await runDaemonCommand(["logs", "--follow", "--tail", "10"], {
+        ...f.opts,
+        followPollMs: 5,
+        write: (line) => seen.push(line),
+      });
+      for (const lines of [tail, seen]) {
+        expect(lines.filter((l) => l.startsWith("value="))).toEqual([
+          "value=«SERVICE_PASSWORD» end",
+          "value=«SERVICE_PASSWORD» end",
+        ]);
+        const text = lines.join("\n");
+        expect(text).not.toContain(head);
+        expect(text).not.toContain(rest);
+      }
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      f.cleanup();
+    }
+  });
+
   test("logs with no runs says so instead of failing", async () => {
     const f = fixture();
     try {

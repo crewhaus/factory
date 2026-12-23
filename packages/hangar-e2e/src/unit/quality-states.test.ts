@@ -17,6 +17,8 @@ const base = {
   sessionIds: ["sess_0123456789abcdef"],
   wikiSlug: "getting-started",
   workItem: "wi_01KXQ0000000000000000000AB",
+  source: "src_01KXQ0000000000000000000AB",
+  week: "2026-W48",
 };
 const harness = { ...base, inspect: { eval: EVAL_RUN } as unknown as InspectSeed };
 

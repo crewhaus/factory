@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   MIN_SCRUBBED_VALUE_LENGTH,
   composeScrubbers,
@@ -71,6 +71,185 @@ describe("createEnvScrubber", () => {
   test("no eligible variables produces a pass-through scrubber", () => {
     const scrub = createEnvScrubber({ PORT: "3000" });
     expect(scrub("nothing to do")).toBe("nothing to do");
+  });
+});
+
+describe("createEnvScrubber, a value with invisible characters inside it", () => {
+  const PASSWORD = ["scrub", "fixture", "value", "7c1e"].join("-");
+  const ACCOUNT = ["acct", "000111222"].join("");
+  const TOKEN = `${ACCOUNT}-secret-tail`;
+  const PEM = ["-----BEGIN FIXTURE-----", "bm90LWEta2V5", "-----END FIXTURE-----"].join("\n");
+  const scrub = createEnvScrubber({ SERVICE_PASSWORD: PASSWORD, ACCOUNT, TOKEN, PEM });
+  const FAMILY = "\u{1f468}\u200d\u{1f469}\u200d\u{1f467}";
+  const splitAt = (value: string, at: number, mark: string): string =>
+    `${value.slice(0, at)}${mark}${value.slice(at)}`;
+
+  test("a split value is replaced by its name, and its line has no invisible character left", () => {
+    for (const mark of [
+      "\u034f",
+      "\u200b",
+      "\ufe0f",
+      "\ufe00",
+      "\r",
+      "\u{e0041}",
+      "\udb40\u0007\udc41",
+      "\udb40\udb40\u0007\udc41\udc41",
+    ]) {
+      const text = `value=${splitAt(PASSWORD, 9, mark)} end`;
+      expect([mark, scrub(text)]).toEqual([mark, "value=«SERVICE_PASSWORD» end"]);
+    }
+    expect(scrub(`value=${[...PASSWORD].join("\u200b")} \u200fend`)).toBe(
+      "value=«SERVICE_PASSWORD» end",
+    );
+  });
+
+  test("a text with no value comes back exactly as it went in", () => {
+    for (const text of [
+      FAMILY,
+      "\u2764\ufe0f",
+      "\u{1f6e0}\ufe0f\u200d ok",
+      "\u200f\u05e9\u05dc",
+      "one\r\ntwo\r",
+      "ok\ufe0f",
+    ]) {
+      expect(scrub(text)).toBe(text);
+    }
+  });
+
+  test("a value found as written leaves the rest of its line as it was", () => {
+    expect(scrub(`${FAMILY} \u2764\ufe0f ${PASSWORD} ok\ufe0f\r`)).toBe(
+      `${FAMILY} \u2764\ufe0f «SERVICE_PASSWORD» ok\ufe0f\r`,
+    );
+  });
+
+  test("only the line that holds the split value loses its invisible characters", () => {
+    const text = [
+      `first ${FAMILY}\r`,
+      `\u2764\ufe0f ${FAMILY} ${splitAt(PASSWORD, 4, "\u200b")}`,
+      `last ${FAMILY}`,
+    ].join("\n");
+    expect(scrub(text)).toBe(
+      [
+        `first ${FAMILY}\r`,
+        "\u2764\ufe0f \u{1f468}\u{1f469}\u{1f467} «SERVICE_PASSWORD»",
+        `last ${FAMILY}`,
+      ].join("\n"),
+    );
+  });
+
+  test("the longest value wins when the split is past a shorter value it holds", () => {
+    const out = scrub(`token=${splitAt(TOKEN, TOKEN.length - 3, "\u200b")}`);
+    expect(out).toBe("token=«TOKEN»");
+  });
+
+  test("the longest value wins by what a reader sees of it, not by its invisible characters", () => {
+    const shorter = `${ACCOUNT.slice(0, 4)}${"\u200b".repeat(20)}${ACCOUNT.slice(4)}`;
+    const own = createEnvScrubber({ SHORTER: shorter, TOKEN });
+    expect(own(`token=${splitAt(TOKEN, 6, "\u034f")}`)).toBe("token=«TOKEN»");
+  });
+
+  test("one value as written and one split, on one line, are both named", () => {
+    expect(scrub(`${TOKEN} then ${splitAt(PASSWORD, 5, "\u034f")}`)).toBe(
+      "«TOKEN» then «SERVICE_PASSWORD»",
+    );
+  });
+
+  test("a value that spans lines is replaced in a text that holds invisible characters", () => {
+    expect(scrub(`key \u200b here:\n${PEM}\nand ${splitAt(PASSWORD, 5, "\u200b")}`)).toBe(
+      "key \u200b here:\n«PEM»\nand «SERVICE_PASSWORD»",
+    );
+  });
+
+  test("a value that itself holds an invisible character is found as written, without it, and split elsewhere", () => {
+    const held = "held\u200bfixture-5e";
+    const own = createEnvScrubber({ HELD: held });
+    expect(own(`\u200f${held}`)).toBe("\u200f«HELD»");
+    expect(own(`is ${held.replace("\u200b", "")}`)).toBe("is «HELD»");
+    expect(own(`is ${splitAt(held, 9, "\u034f")}`)).toBe("is «HELD»");
+    expect(own("held by none")).toBe("held by none");
+  });
+
+  test("a value too short to look for without its invisible characters is still replaced as written", () => {
+    const short = "ab\u200bcd\u200bef\u200b1";
+    const longer = `${short}-and-a-tail`;
+    const own = createEnvScrubber({
+      SHORT: short,
+      LONGER: longer,
+      SERVICE_PASSWORD: PASSWORD,
+    });
+    expect(own(`${short} ${splitAt(PASSWORD, 5, "\u200b")}`)).toBe("«SHORT» «SERVICE_PASSWORD»");
+    // The longer value that begins with it is named whole.
+    expect(own(`${longer} ${splitAt(PASSWORD, 5, "\u200b")}`)).toBe("«LONGER» «SERVICE_PASSWORD»");
+    // What is left of it alone is too short to look for.
+    expect(own("is abcdef1")).toBe("is abcdef1");
+  });
+
+  test("a value that is only a number without its invisible characters is not looked for as that number", () => {
+    const own = createEnvScrubber({ SPLIT: "1234\u200b5678", SERVICE_PASSWORD: PASSWORD });
+    expect(own("size 12345678")).toBe("size 12345678");
+    expect(own(`size 12345678 ${splitAt(PASSWORD, 5, "\u200b")}`)).toBe(
+      "size 12345678 «SERVICE_PASSWORD»",
+    );
+    expect(own("it is 1234\u200b5678")).toBe("it is «SPLIT»");
+  });
+});
+
+describe("createEnvScrubber, the work a text costs", () => {
+  test("a text that holds no value is searched once for each value, whatever characters it has", () => {
+    const vars = Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => [`V${i}`, `work-fixture-${1000 + i}`]),
+    );
+    const scrub = createEnvScrubber(vars);
+    for (const text of [
+      "plain",
+      "caf\u00e9 \u2764\ufe0f \u{1f6e0}\ufe0f",
+      "a\u200bb",
+      "one\r\ntwo\r\n",
+    ]) {
+      const includes = spyOn(String.prototype, "includes");
+      try {
+        const out = scrub(text);
+        const calls = includes.mock.calls.length;
+        expect([text, out, calls]).toEqual([text, text, 20]);
+      } finally {
+        includes.mockRestore();
+      }
+    }
+  });
+
+  test("the number of searches does not grow with the number of lines", () => {
+    const value = (i: number): string => ["work", "fixture", String(1000 + i)].join("-");
+    const vars = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`V${i}`, value(i)]));
+    const scrub = createEnvScrubber(vars);
+    const split = `${value(3).slice(0, 6)}\u200b${value(3).slice(6)}`;
+    const work = (lines: number, line: string): number => {
+      const text = `${split}\n${`${line}\n`.repeat(lines)}`;
+      const spies = [
+        spyOn(String.prototype, "includes"),
+        spyOn(String.prototype, "split"),
+        spyOn(String.prototype, "replace"),
+      ];
+      try {
+        const out = scrub(text);
+        const calls = spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+        expect(out).toBe(`«V3»\n${`${line}\n`.repeat(lines)}`);
+        return calls;
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
+    };
+    for (const line of ["ab", "a\u200b"]) {
+      const few = work(2, line);
+      expect(few).toBeGreaterThan(20);
+      expect(work(2_000, line)).toBe(few);
+    }
+  });
+
+  test("a placeholder that holds a newline never leaves a value in the text", () => {
+    const value = ["work", "fixture", "lines"].join("-");
+    const scrub = createEnvScrubber({ V: value }, { placeholder: (name) => `<\n${name}>` });
+    const out = scrub(`a ${value}\nb ${value.slice(0, 6)}\u200b${value.slice(6)}\nc`);
+    expect(out).toBe("a <\nV>\nb <\nV>\nc");
   });
 });
 

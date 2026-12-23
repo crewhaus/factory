@@ -32,6 +32,7 @@ export const CURSOR_SOURCES = deepFreeze([
   "budget",
   "delegations",
   "delegation-log",
+  "project",
 ] as const);
 
 export type CursorSource = (typeof CURSOR_SOURCES)[number];

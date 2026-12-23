@@ -153,6 +153,245 @@ describe("credential hygiene (unit)", () => {
     expect(named).toEqual({ ["pass\u200Bword"]: "[redacted]", password: "pw-2" });
   });
 
+  const SPLIT_FLAGS = [
+    "--api-key",
+    "--api\u200b-key",
+    "--pass\u00adword",
+    "--api\u034f-key",
+    "--api\ufe0f-key",
+    "--api\udb40\u0007\udc41-key",
+  ];
+  // Hidden by its place in the list or under its name: the value itself has no token shape.
+  const PLAIN = ["plain", "Zq7w"].join("-");
+
+  test("the value after a credential flag is hidden, also when the flag is split or the list is JSON text", () => {
+    for (const flag of SPLIT_FLAGS) {
+      const list = { args: [flag, PLAIN] };
+      expect([flag, maskDeep(readyForMask(list))]).toEqual([
+        flag,
+        { args: [expect.any(String), "[redacted]"] },
+      ]);
+      // `maskDeep` alone holds the same rule, and serves the flag as it came.
+      expect([flag, maskDeep(list)]).toEqual([flag, { args: [flag, "[redacted]"] }]);
+      for (const value of [PLAIN, "q7w"]) {
+        const text = JSON.stringify({ args: [flag, value] });
+        const masked = maskDeep(readyForMask({ text })) as { text: string };
+        expect([flag, (JSON.parse(masked.text) as { args: string[] }).args[1]]).toEqual([
+          flag,
+          "[redacted]",
+        ]);
+      }
+    }
+  });
+
+  test("a value maskDeep knows by the name in front of it is hidden in a field's JSON text of any layout", () => {
+    const [flagged, opaque] = [["2abcDEFghi", "Zq7wKLmno"].join(""), FAKE_OPAQUE];
+    const config = {
+      mcpServers: { tunnel: { command: "ngrok", args: ["http", "--authtoken", flagged] } },
+      tokens: opaque,
+    };
+    // Nothing else in it to replace, and something.
+    for (const extra of [{}, { env: { REGION: "eu" } }]) {
+      for (const space of [undefined, 1, 2, "\t", 10]) {
+        const laidOut = JSON.stringify({ ...config, ...extra }, null, space);
+        for (const text of [
+          laidOut,
+          laidOut.replaceAll('": "', '":            "'),
+          laidOut.replace("Zq7w", "\\u005aq7w").replace("Yy8", "\\u0059y8"),
+          laidOut.replace("Zq7w", "\\u200bZq7w").replace("Yy8", "\\u200bYy8"),
+          laidOut.replace("Zq7w", "\\u0007Zq7w").replace("Yy8", "\\rYy8"),
+          laidOut.replace("--auth", "--a\\u001buth").replace("tokens", "to\\bkens"),
+          `${laidOut}\n${laidOut}`,
+        ]) {
+          // Nothing else in it changes.
+          const wanted = text
+            .replaceAll(/"(?:2abc|Zz9)[^"]*"/g, '"***"')
+            .replaceAll(/\{\s*"REGION":\s*"eu"\s*\}/g, '"[redacted]"');
+          expect(maskDeep(readyForMask({ result: text }))).toEqual({ result: wanted });
+        }
+      }
+    }
+    // A variable's value with space of its own is found beside one that is not.
+    const own = `{ "bob": "${PLANTED}" }`;
+    const scrub = (text: string): string => text.replaceAll(own, PLANTED_MARK);
+    for (const value of [flagged, flagged.replace("Zq7w", "\\u200bZq7w")]) {
+      const both = `{ "accounts": ${own},\n "args": [ "--authtoken",\n     "${value}" ] }`;
+      expect(maskDeep(readyForMask({ result: both }, scrub), scrub)).toEqual({
+        result: `{ "accounts": ${PLANTED_MARK},\n "args": [ "--authtoken",\n     "***" ] }`,
+      });
+    }
+    // A comment in front of its flag changes nothing.
+    const noted = `["--api-key","k1k1k1k1" /* prod */,"--authtoken","${flagged}"]`;
+    expect(maskDeep(readyForMask({ result: noted }))).toEqual({
+      result: '["--api-key","[redacted]","***"]',
+    });
+    // A slash in a value may come with an escape it does not need.
+    const slashed = `{"password":"x","tokens":"AbCdEfGhIj\\/${opaque}"}`;
+    expect(JSON.stringify(maskDeep(readyForMask({ result: slashed })))).not.toContain("Yy8");
+    const plain = JSON.stringify({ args: ["http", "--region", "eu"], url: "a" }, null, 2);
+    expect(maskDeep(readyForMask({ result: plain }))).toEqual({ result: plain });
+  });
+
+  test("a value is hidden by its own name or flag, whatever stands in front of it", () => {
+    const value = ["2abcDEFghi", "Zq7wKLmno"].join("");
+    const own = ["pl!in", "Zq7w"].join("@");
+    for (const flag of ["--no-auth", "--require-auth", "--basic-auth", "--authtoken"]) {
+      // Each value is hidden by its own flag, in any layout.
+      for (const space of [2, 4, "\t\t\t"]) {
+        for (const [given, wanted] of [
+          [[`--api-key=${value}`], ["***=***"]],
+          [[`--password ${value}`], ["*** ***"]],
+          [
+            ["--api-key", value],
+            ["***", "[redacted]"],
+          ],
+        ] as const) {
+          const say = (rest: readonly string[]): string =>
+            JSON.stringify({ args: ["mcp-remote", flag, ...rest] }, null, space);
+          expect(maskDeep(readyForMask({ result: say(given) }))).toEqual({ result: say(wanted) });
+        }
+      }
+      // It ends a string, and a credential's name comes next. Beside it a text may have a quote
+      // too many, and a value that is cut short.
+      for (const name of ["password", "client_secret", "authorization", "credentials"]) {
+        for (const rest of [
+          '"n":1',
+          '"note":"say "hi" now"',
+          '"note":"a "b","log":"{\\"token\\":\\"cut"',
+        ]) {
+          for (const under of [`"${own}"`, `{"DB":"${own}"}`, `["x","${own}"]`]) {
+            const text = `{"cmd":"mcp-remote ${flag}","${name}":${under},${rest}}`;
+            const out = JSON.stringify(maskDeep(readyForMask({ result: text })));
+            expect([text, out.includes("Zq7w")]).toEqual([text, false]);
+          }
+        }
+      }
+    }
+    // The value before it is hidden too: in a log line, a response's body, a text cut short, a list
+    // in a line, and each of them as a string of a JSON text.
+    for (const before of ["dev-secret", "test-api-key", "local-token", "my-auth"]) {
+      for (const next of [
+        `--api-key=${value}`,
+        `--password ${value}`,
+        `"x-amz-credential":"${value}"`,
+        `"x-vault-auth":"${value}"`,
+        `"--authtoken","${value}"`,
+      ]) {
+        for (const text of [
+          `run mcp "password":"${before}" ${next} now`,
+          `HTTP/1.1 200 OK\r\n\r\n{"password":"${before}",${next}}`,
+          `{"password":"${before}",${next},"items":[1,2`,
+          `spawn ["mcp","--env","${before}",${next}] failed`,
+        ]) {
+          for (const given of [text, JSON.stringify({ log: text }), JSON.stringify([[text]])]) {
+            const out = JSON.stringify(maskDeep(readyForMask({ result: given })));
+            expect([given, out.includes("Zq7w"), out.includes(before)]).toEqual([
+              given,
+              false,
+              false,
+            ]);
+          }
+        }
+      }
+    }
+    // An unseen character is no end of a value, and no word in front of one.
+    for (const unseen of ["\ufe0f", "\u200b", "\u0007"]) {
+      const token = [value, unseen, value].join("");
+      for (const say of [`Bearer ${token}`, `--api-key ${token}`, `tokens: ${token}${value}`]) {
+        const out = JSON.stringify(maskDeep(readyForMask({ result: `run ${say} now` })));
+        expect([say, /2abc|Zq7w/.test(out)]).toEqual([say, false]);
+      }
+      const text = `mcp --no-auth ${unseen}--api-key=${value}`;
+      expect(maskDeep(readyForMask({ result: text }))).toEqual({
+        result: "mcp --no-auth ***=***",
+      });
+    }
+  });
+
+  test("a token split by an escaped invisible character is hidden whole, also beside a quote too many", () => {
+    const rest = ["S3cret", "Zq7wKLm9"].join("");
+    for (const unseen of ["u200b", "u0007", "u00ad", "b", "ufe0f"]) {
+      for (const say of [
+        (token: string) => ({ h: `Bearer ${token}` }),
+        (token: string) => ({ h: ["sk", token].join("-") }),
+        (token: string) => ({ h: ["ngrok", "--authtoken", token] }),
+        (token: string) => ({ h: `run --api-key=${token} now` }),
+      ]) {
+        const inner = JSON.stringify(say("partOneXyz@@")).replace("@@", `\\${unseen}${rest}`);
+        for (const text of [
+          inner,
+          JSON.stringify({ inner }),
+          JSON.stringify([{ inner }], null, 2),
+        ]) {
+          for (const note of ['"note":"kept"', '"note":"say "hi" now"']) {
+            const given = `{${note},"in":${text}}`;
+            const out = JSON.stringify(maskDeep(readyForMask({ result: given })));
+            expect([given, out.includes("partOne"), out.includes(rest)]).toEqual([
+              given,
+              false,
+              false,
+            ]);
+          }
+        }
+      }
+    }
+  });
+
+  test("maskDeep alone hides the value under a credential's split name, and serves the name as it came", () => {
+    expect(maskDeep({ ["pass\u200bword"]: PLAIN, ["no\u200bte"]: "kept" })).toEqual({
+      ["pass\u200bword"]: "[redacted]",
+      ["no\u200bte"]: "kept",
+    });
+    // Two lone surrogate halves around a control, in either reading of the payload.
+    const row = { ["pass\udb40\u0007\udc41word"]: PLAIN };
+    expect(Object.values(maskDeep(row) as object)).toEqual(["[redacted]"]);
+    const ready = JSON.stringify(maskDeep(readyForMask({ row, text: JSON.stringify(row) })));
+    expect(ready.split("[redacted]").length - 1).toBe(2);
+    expect(ready).not.toContain(PLAIN);
+  });
+
+  test("getting a list of arguments ready does not change what maskDeep answers for it", () => {
+    for (const list of [
+      ["--api-key", PLAIN, "kept"],
+      ["--api-key", 7, "kept"],
+      ["--api-key", [PLAIN, ["x", 1]], "kept"],
+      ["--api-key", { a: PLAIN, b: [true, null, "y"] }, "kept"],
+      ["--api-key", "--token", { a: PLAIN }, "kept"],
+      ["--port", "3000", "--token"],
+    ]) {
+      expect(maskDeep(readyForMask({ list }))).toEqual(maskDeep({ list }));
+    }
+  });
+
+  test("a harness's env value with an invisible character inside it is served as its name", () => {
+    const root = mkdtempSync(join(tmpdir(), "masking-split-"));
+    try {
+      const dir = makeFixtureHarness(join(root, "split"), {
+        specName: "split",
+        envLines: [`PLANTED_SECRET=${PLANTED}`],
+      });
+      const scrub = safeSpawnEnvScrubber(dir, {});
+      for (const mark of ["\u034f", "\u200b", "\ufe0f", "\udb40\u0007\udc41"]) {
+        const body = `x ${PLANTED.slice(0, 6)}${mark}${PLANTED.slice(6)} y`;
+        expect([mark, maskDeep({ body }, scrub)]).toEqual([mark, { body: `x ${PLANTED_MARK} y` }]);
+        // The mark as an escape in a JSON text, near its top and deep in it.
+        for (const depth of [3, 70]) {
+          let nested: unknown = { body };
+          for (let i = 0; i < depth; i += 1) nested = { a: nested };
+          const text = JSON.stringify(nested).replace(
+            /[^\x20-\x7e]/g,
+            (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+          );
+          const served = JSON.stringify(maskDeep(readyForMask({ text }, scrub), scrub));
+          expect([mark, depth, served.includes(PLANTED.slice(6))]).toEqual([mark, depth, false]);
+          expect(served).toContain(PLANTED_MARK);
+        }
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("maskDeep redacts values under credential keys and token shapes in strings", () => {
     const masked = maskDeep({
       api_key: FAKE_KEY,
@@ -852,8 +1091,75 @@ describe("credentials the manager can identify from the SPEC, not just .env", ()
     // spec text, where the `", "` separator's COMMA defeated every keyed rule.
     expect(maskText(`args: ["-y", "@acme/mcp", "--api-key", "${key}"]`)).not.toContain(key);
     expect(maskText(`--secret=${key}`)).not.toContain(key);
+    // A credential flag right after another one is read like any other flag.
+    for (const [say, wanted] of [
+      [`npx mcp-remote --no-auth --api-key=${key} -v`, "npx mcp-remote --no-auth ***=*** -v"],
+      [`--with-token --basic-auth --secret ${key}`, "--with-token *** *** ***"],
+      [`-key "x-amz-credential": "${key}", "n": 1`, '-key "***": "***", "n": 1'],
+      [`"--no-auth", "--api-key", "${key}", "kept"`, '"--no-auth", "***", "***", "kept"'],
+      [`--token ${key} ${key.slice(0, 8)}`, `--token *** ${key.slice(0, 8)}`],
+    ] as const) {
+      expect(maskText(say)).toBe(wanted);
+      expect(maskText(wanted)).toBe(wanted);
+    }
     // Benign flags must survive, or the console redacts its own output.
     expect(maskText("bun run dev --port 3000")).toContain("3000");
     expect(maskText("a --keyboard shortcut")).toContain("--keyboard");
+  });
+
+  test("a flag is found by the word that ends its name, with its dash at most 33 characters in front", () => {
+    // The name may have 32 characters in front of that word, dashes included.
+    for (const [name, isFlag] of [
+      ["-key", true],
+      [`-${"n".repeat(32)}key`, true],
+      [`-${"n".repeat(33)}key`, false],
+      [`${"-".repeat(33)}token`, true],
+      [`-.${"n".repeat(3)}key`, false],
+      ["key", false],
+    ] as const) {
+      expect(maskText(`run ${name}=abcdefgh1 on`)).toBe(
+        `run ${name}=${isFlag ? "***" : "abcdefgh1"} on`,
+      );
+    }
+    // The flag and the space in front of its value as one pattern, against `maskText`.
+    const whole =
+      /--?[A-Za-z0-9_-]{0,32}(?:key|token|secret|password|credential|auth)["']?[,:=\s]{1,4}["']?(?=([A-Za-z0-9+/_.-]{8,}))/gi;
+    const fromTheDash = (text: string): string => {
+      let out = "";
+      let from = 0;
+      for (const match of text.matchAll(whole)) {
+        const at = match.index + match[0].length;
+        out += `${text.slice(from, at)}***`;
+        from = at + (match[1] as string).length;
+      }
+      return out + text.slice(from);
+    };
+    // Long values after a credential's word are another pattern's.
+    const others = /(?:key|token|secret|password|credential)s?["'\s:=-]{0,5}[A-Za-z0-9+/_-]{32,}/i;
+    const names = ["-", "--", "-----", "_", "x", "no", "api", "mon", "abcdefgh", "n".repeat(31)];
+    const words = "key token secret password credential auth KEY keys run".split(" ");
+    const spaces = [" ", " ", "=", "=", ":", ",", "\n", "'", '"', '", "', '": "', ".", ",,,,,"];
+    const values = ["abcdefgh", "abcdefgh1", "Zq7+/_.-w", "-------", "--api-key", "x", "!"];
+    let seed = 64;
+    const some = (parts: readonly string[], least: number, more: number): string => {
+      const next = (below: number): number => {
+        seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0;
+        return Math.floor((seed / 2 ** 32) * below);
+      };
+      return Array.from({ length: least + next(more) }, () => parts[next(parts.length)]).join("");
+    };
+    const differ: string[] = [];
+    let masked = 0;
+    for (let i = 0; i < 10_000; i += 1) {
+      const pair = (): string =>
+        some(names, 0, 5) + some(words, 1, 2) + some(spaces, 1, 3) + some(values, 1, 2);
+      const line = pair() + some(spaces, 0, 2) + pair();
+      if (others.test(line)) continue;
+      const wanted = fromTheDash(line);
+      if (wanted !== line) masked += 1;
+      if (maskText(line) !== wanted) differ.push(line);
+    }
+    expect(differ).toEqual([]);
+    expect(masked).toBeGreaterThan(1_000);
   });
 });

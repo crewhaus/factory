@@ -171,6 +171,32 @@ describe("the pull request tracker", () => {
   );
 
   test(
+    "a person's reason for the decline moves nothing the tracker reads, and a reopened pull request still reopens the item",
+    async () => {
+      const t = await delivered();
+      await t.sync();
+      t.later();
+      t.b.fake.closePull(REPO, t.pr);
+      expect(await t.sync()).toMatchObject({ moved: 1 });
+      t.later();
+      const answered = await t.store.declineReason(t.wi, { reason: "wont-fix" }, PERSON);
+      expect(answered.ok).toBe(true);
+      const after = t.item();
+      const lines = t.lines().length;
+      t.later();
+      expect(await t.sync()).toMatchObject({ wrote: 0, moved: 0 });
+      expect(t.item()).toEqual(after);
+      expect(t.lines().length).toBe(lines);
+      expect(t.status()).toBe("closed-unmerged");
+      t.later();
+      t.b.fake.reopenPull(REPO, t.pr);
+      expect(await t.sync()).toMatchObject({ wrote: 1, moved: 1 });
+      expect(t.item().state).toBe("open");
+    },
+    SLOW,
+  );
+
+  test(
     "an item a person already closed is left closed, and only the pull request's line is written",
     async () => {
       const t = await delivered();

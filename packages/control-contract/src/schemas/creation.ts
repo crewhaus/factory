@@ -23,10 +23,16 @@ import {
   ISO_WEEK_RE,
   PROJECT_OMISSION_REASONS,
   PROJECT_OUTCOMES,
+  PROJECT_REPORT_REF_KINDS,
+  PROJECT_REPORT_SECTIONS,
   PROJECT_SOURCE_KINDS,
   PROJECT_SOURCE_STATES,
+  PROJECT_UNREAD_PARTS,
+  PROJECT_USAGE_FORMATS,
+  PROJECT_USAGE_PARTS,
   REPO_SLUG_RE,
   SPEC_DRAFT_ID_RE,
+  isProjectReportTarget,
 } from "../areas/creation.js";
 import { commandReceipt, harnessId, listEnvelope, storedActor } from "./core.js";
 
@@ -176,6 +182,8 @@ export const connectionBindRequest = z
   })
   .strict();
 
+const projectNextStep = z.object({ text: z.string(), commands: z.array(z.string()) }).passthrough();
+
 export const repositoryBindingView = z
   .object({
     name: z.string(),
@@ -186,9 +194,11 @@ export const repositoryBindingView = z
     base: z.string().optional(),
     boundAt: timestamp,
     syncedAt: timestamp.optional(),
+    lastOkAt: timestamp.nullable(),
     headSha: z.string().optional(),
     sync: z.enum(["ok", "failed"]).optional(),
     why: z.string().optional(),
+    nextStep: projectNextStep.optional(),
   })
   .passthrough();
 
@@ -216,9 +226,53 @@ export const projectSourceView = z
     suspicious: count,
     title: z.string().optional(),
     ref: z.string().optional(),
+    sameAs: ulidOf("src").nullable(),
     hidden: z.array(z.literal("content")).optional(),
   })
   .passthrough();
+
+const usageNote = z.object({ present: z.boolean(), note: nullableText }).passthrough();
+
+const projectUsageRead = z
+  .object({
+    at: timestamp,
+    okAt: timestamp.nullable(),
+    state: z.enum(["ok", "failed"]),
+    why: z.string().optional(),
+    events: count,
+    newest: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .nullable(),
+    omitted: z.array(
+      z
+        .object({
+          of: oneOf(PROJECT_USAGE_PARTS),
+          reason: oneOf(PROJECT_OMISSION_REASONS),
+          name: z.string().optional(),
+          count: count.optional(),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
+
+export const projectUsageAnswer = z
+  .object({
+    harness: harnessId,
+    present: z.boolean(),
+    note: nullableText,
+    verb: nullableText,
+    format: oneOf(PROJECT_USAGE_FORMATS).optional(),
+    boundAt: timestamp.optional(),
+    path: z.string().optional(),
+    read: projectUsageRead.optional(),
+    nextStep: projectNextStep.optional(),
+    hidden: z.array(z.literal("path")).optional(),
+  })
+  .passthrough();
+
+export const projectUsageConnectRequest = z.object({ path: folderPath }).strict();
 
 export const projectChunkView = z
   .object({
@@ -228,9 +282,21 @@ export const projectChunkView = z
   })
   .passthrough();
 
+const projectUnreadView = z
+  .object({
+    binding: z.string().optional(),
+    part: oneOf(PROJECT_UNREAD_PARTS),
+    reason: oneOf(PROJECT_OMISSION_REASONS),
+    count: count.optional(),
+  })
+  .passthrough();
+
 export const projectSourceList = listEnvelope.extend({
   items: z.array(projectSourceView),
   bindings: z.array(repositoryBindingView),
+  unread: z.array(projectUnreadView),
+  usage: usageNote,
+  readAt: timestamp.nullable(),
   present: z.boolean(),
   note: nullableText,
   verb: nullableText,
@@ -283,6 +349,33 @@ export const projectReportsAnswer = z
   })
   .passthrough();
 
+export const projectReportRef = z
+  .object({
+    scope: z.enum(["harness", "home"]),
+    kind: oneOf(PROJECT_REPORT_REF_KINDS),
+    id: z.string(),
+    label: z.string().min(1).max(80),
+  })
+  .passthrough()
+  .refine(isProjectReportTarget, "not a ref Home resolves");
+
+export const projectReportSection = z
+  .object({
+    id: oneOf(PROJECT_REPORT_SECTIONS),
+    heading: z.string(),
+    by: z.enum(["records", "harness"]),
+    lines: z.array(
+      z
+        .object({
+          text: z.string(),
+          attempt: z.string().min(1).optional(),
+          refs: z.array(projectReportRef),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
+
 export const projectReportAnswer = z
   .object({
     harness: harnessId,
@@ -291,7 +384,8 @@ export const projectReportAnswer = z
     note: nullableText,
     verb: nullableText,
     text: z.string().optional(),
-    usage: z.object({ present: z.boolean(), note: nullableText }).passthrough(),
+    sections: z.array(projectReportSection).nullable().optional(),
+    usage: usageNote,
     hidden: z.array(z.literal("content")).optional(),
   })
   .passthrough();
@@ -681,7 +775,11 @@ export const CREATION_SCHEMAS = {
   projectSourceAnswer,
   projectOutcomesAnswer,
   projectReportsAnswer,
+  projectReportRef,
+  projectReportSection,
   projectReportAnswer,
+  projectUsageAnswer,
+  projectUsageConnectRequest,
   projectCommandAnswer,
   creationCatalogAnswer,
   creationSummary,

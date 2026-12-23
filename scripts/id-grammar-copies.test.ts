@@ -34,6 +34,8 @@ const KNOWN_COPIES: Readonly<Record<string, number>> = {
   "packages/feedback-distill/src/feedback.ts": 1,
   "packages/gateway-protocol/src/index.ts": 1,
   "packages/grader-continuity/src/artifacts.ts": 2,
+  // Home's pages are served as they are written, so a view imports no package.
+  "packages/hangar-ui/assets/js/views/work.js": 1,
   "packages/harness-inventory/src/inventory.ts": 1,
   "packages/harness-supervisor/src/spawn-contracts.ts": 1,
   "packages/provability/src/evidence.ts": 1,

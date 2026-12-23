@@ -210,6 +210,26 @@ export {
   writeConnectionBindings,
   writeSubjects,
 } from "./connections";
+export {
+  type ProjectEvent,
+  type ProjectEventCounts,
+  type ProjectEventLine,
+  type ProjectEventType,
+  type ProjectEventsWrite,
+  type ProjectUsageFile,
+  type ProjectUsageFileCheck,
+  type ProjectUsageFileRead,
+  type ProjectUsageWrite,
+  appendProjectEvents,
+  connectProjectUsage,
+  disconnectProjectUsage,
+  projectEventOf,
+  projectEventsLedger,
+  projectUsageFileAt,
+  projectUsageFileOf,
+  readProjectUsage,
+  recordProjectUsageRead,
+} from "./project-records";
 export { type ApproverRead, createApproverReader, readApproverProjection } from "./approvers";
 export { type IntakeReason, type IntakeVerdict, intakeVerdict } from "./intake";
 export { intakeRoot, registerIntakeRoot, unregisterIntakeRoot } from "./intake-root";
