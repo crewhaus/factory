@@ -968,7 +968,7 @@ describe("whose key, and where it may go", () => {
       const workspace = stub({ "GET /tasks": { status: 200, body: { tasks: [] } } });
       const at = `http://127.0.0.1:${proxy.port}`;
       const named = workspace.base.replace("127.0.0.1", "localhost");
-      for (const [base, host, settings, direct] of [
+      for (const [base, host, settings, expected] of [
         [workspace.base, "127.0.0.1", {}, true],
         [workspace.base, "127.0.0.1", { HTTP_PROXY: at }, false],
         [workspace.base, "127.0.0.1", { http_proxy: at, NO_PROXY: "localhost, ::1" }, false],
@@ -978,12 +978,15 @@ describe("whose key, and where it may go", () => {
         [workspace.base, "127.0.0.1", { HTTP_PROXY: at, NO_PROXY: "\t127.0.0.1\v " }, true],
         [workspace.base, "127.0.0.1", { HTTP_PROXY: at, NO_PROXY: "\u00a0127.0.0.1" }, false],
         [workspace.base, "127.0.0.1", { HTTP_PROXY: at, NO_PROXY: "127.0.0.1\ufeff" }, false],
-        // The lower-case list is the one that counts, so both have to say it.
+        [workspace.base, "127.0.0.1", { HTTP_PROXY: at, no_proxy: "127.0.0.1" }, true],
+        [workspace.base, "127.0.0.1", { HTTP_PROXY: at, no_proxy: "x" }, false],
+        // The lower-case list is the one that counts, so both have to say it. On Windows the two
+        // names are one variable, and which of the two values it keeps is not for Home to choose.
         [
           workspace.base,
           "127.0.0.1",
           { HTTP_PROXY: at, no_proxy: "x", NO_PROXY: "127.0.0.1" },
-          false,
+          process.platform === "win32" ? "either" : false,
         ],
         [named, "localhost", { HTTP_PROXY: at, NO_PROXY: "127.0.0.1" }, false],
         [named, "localhost", { HTTP_PROXY: at, NO_PROXY: "LOCALHOST" }, true],
@@ -993,6 +996,8 @@ describe("whose key, and where it may go", () => {
         const before = workspace.calls.length;
         const got = await askBehindProxy(wiredHarness(base, { key: TEST_KEY }), settings);
         const arrived = workspace.calls.length - before;
+        // With "either", what the page says decides, and the calls have to agree with it.
+        const direct = expected === "either" ? got.page === null : expected;
         expect([base, settings, arrived, got.answered]).toEqual([
           base,
           settings,
