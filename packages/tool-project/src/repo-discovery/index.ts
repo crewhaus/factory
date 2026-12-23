@@ -22,6 +22,7 @@ export {
   collectDocuments,
   collectIssues,
   collectRepository,
+  collectText,
 } from "./collect";
 export {
   type BindingOutcome,
@@ -36,7 +37,7 @@ export {
   issueSource,
   syncBinding,
 } from "./discover";
-export { registerProjectReaders } from "./parsers";
+export { PROJECT_PARSERS } from "./parsers";
 export { type ReportOptions, isoWeekOf, renderReport, weekBounds } from "./report";
 export {
   DOCUMENT_CAPS,

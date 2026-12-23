@@ -15,6 +15,7 @@
  * state, or a prefix of its binding digest, first.
  */
 import {
+  type CommandReceipt,
   type ErrorCode,
   RECEIPT_VIA,
   effectiveDecisionState,
@@ -23,13 +24,17 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type ActionDecisionRow,
+  type AgreementApprovalRow,
   type DeployQuorumRow,
   actionDecisionState,
+  agreementApprovalState,
   deployQuorumState,
   readActionDecisions,
+  readAgreementApprovals,
   readDeployQuorums,
 } from "@crewhaus/control-records";
 import { type DecisionActor, outcomeOf } from "@crewhaus/control-service";
+import { approvalSettings } from "@crewhaus/creation-engine";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import {
@@ -42,13 +47,17 @@ import { foldApprovals } from "../approvals";
 import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
 import { maskDeep } from "../mask";
 import type { V1Context, V1Handler } from "./context";
+import { creationRootOf } from "./creation-sessions";
 import { type DecidedByReader, decidedByReader } from "./decided-by";
 import { V1Error } from "./errors";
 import { fleetSnapshot } from "./lists";
 import { entryOf, liveDirOf, visibleHarnesses } from "./resolve";
-import { acceptedAnswer, submitCommand } from "./submit";
+import { acceptedAnswer, notWritten, refusedRepeat, submitCommand } from "./submit";
 
 const MAX_TTL = Number.MAX_SAFE_INTEGER;
+
+/** The permission `decisions.resolve` asks for, on the harness the decision lives in. */
+const RESOLVE_PERMISSION = "h.decision.resolve";
 
 /** The door a decision came through, as a closed word: `unknown` for any other value. */
 function viaOf(value: unknown): Record<string, string> {
@@ -188,12 +197,94 @@ export function quorumDecisionView(
   };
 }
 
+/**
+ * What an agreement approval asks for, to a caller who may decide it and to nobody else:
+ * each setting as it would be and as it is now, or why granting it would write nothing. The
+ * stored row holds ids and digests only, so the words are read from the frozen settings.
+ */
+function settingsAsked(
+  ctx: V1Context,
+  entry: HangarHarnessEntry,
+  dir: string,
+  row: AgreementApprovalRow,
+  now: number,
+): Record<string, unknown> {
+  const state = agreementApprovalState(row, now);
+  if (state !== "pending" && state !== "granted") return {};
+  if (
+    !ctx.access.authorize(RESOLVE_PERMISSION, { harness: entry.id }).allow ||
+    !ctx.deps.control.decisions.mayDecideAgreement(dir, actorOf(ctx))
+  ) {
+    return {};
+  }
+  // A new harness gets its list a moment after it is made: its owner is told, never left to
+  // read the card as someone who may not decide, and is offered no choice that is refused.
+  if (!homeListInPlace(ctx.deps, entry, dir)) {
+    return {
+      settingsUnavailable: `${APPROVERS_UNSYNCED.message} ${APPROVERS_UNSYNCED.remedy}`,
+      undecidable: true,
+    };
+  }
+  const read = approvalSettings(creationRootOf(ctx.deps.hangarRoot), row.subject, dir);
+  if (read.state === "ready") return { settings: maskDeep(read.settings) };
+  return read.state === "stale" ? { outOfDate: read.reason } : { settingsUnavailable: read.reason };
+}
+
+/**
+ * A creator's settings that wait for the harness's owner: the session, which settings, and
+ * the state. `asked` is what they say, given only for a caller who may decide the request
+ * ({@link settingsAsked}); everyone else sees the ids.
+ */
+export function agreementDecisionView(
+  row: AgreementApprovalRow,
+  harness: string,
+  now: number,
+  ids: boolean,
+  decidedByText?: string,
+  asked: Readonly<Record<string, unknown>> = {},
+): Record<string, unknown> {
+  const fields = row as unknown as Readonly<Record<string, unknown>>;
+  return {
+    id: row.id,
+    kind: row.kind,
+    createdAt: row.createdAt,
+    requiredClass: row.requiredClass,
+    subject: { crs: row.subject.crs, rows: [...row.subject.rows], ...asked },
+    bindingDigest: row.bindingDigest,
+    expiresAt: row.expiresAt,
+    ...actorField(fields, "proposedBy", ids),
+    ...(row.decision !== undefined ? { decision: row.decision } : {}),
+    ...(row.decidedAt !== undefined ? { decidedAt: row.decidedAt } : {}),
+    ...actorField(fields, "decidedByPrincipal", ids),
+    ...(row.consumedAt !== undefined ? { consumedAt: row.consumedAt } : {}),
+    ...(row.supersededReason !== undefined ? { supersededReason: row.supersededReason } : {}),
+    state: agreementApprovalState(row, now),
+    ...(decidedByText !== undefined ? { decidedByText } : {}),
+    harness,
+    ref: `${harness}/decision/${row.id}`,
+  };
+}
+
+/** One located decision: exactly one of its kinds is set. */
 type Located = {
   readonly entry: HangarHarnessEntry;
   readonly dir: string;
 } & (
-  | { readonly record: PendingApproval; readonly action?: undefined }
-  | { readonly record?: undefined; readonly action: ActionDecisionRow }
+  | {
+      readonly record: PendingApproval;
+      readonly action?: undefined;
+      readonly agreement?: undefined;
+    }
+  | {
+      readonly record?: undefined;
+      readonly action: ActionDecisionRow;
+      readonly agreement?: undefined;
+    }
+  | {
+      readonly record?: undefined;
+      readonly action?: undefined;
+      readonly agreement: AgreementApprovalRow;
+    }
 );
 
 /** A protected environment's quorum, found by id: served read-only, voted on in the inbox. */
@@ -204,8 +295,43 @@ type QuorumLocated = {
 };
 
 /** The decision's id, whichever kind it is. */
-const idOf = (located: Located): string =>
-  located.record !== undefined ? located.record.id : located.action.id;
+const idOf = (located: Located): string => {
+  if (located.record !== undefined) return located.record.id;
+  return located.action !== undefined ? located.action.id : located.agreement.id;
+};
+
+/** A harness's agreement approvals, newest first; empty when none or unreadable. */
+function agreementsIn(dir: string): readonly AgreementApprovalRow[] {
+  const read = readAgreementApprovals(dir);
+  return read.state === "present" ? read.rows : [];
+}
+
+/**
+ * A harness's decision that is no tool approval, by id, in the words and the revision
+ * `refs.resolve` answers: a link opens every decision `decisions.get` serves.
+ */
+export function decisionRefIn(
+  dir: string,
+  id: string,
+  now: number,
+): { readonly rev: string; readonly summary: string } | undefined {
+  const found = isId("dec", id) ? findIn(dir, id) : undefined;
+  if (found === undefined || "record" in found) return undefined;
+  if ("action" in found) {
+    const { kind, subject } = found.action;
+    const state = actionDecisionState(found.action, now);
+    return { rev: `${state}:${subject.revision}`, summary: `A ${state} ${kind} decision` };
+  }
+  if ("agreement" in found) {
+    const state = agreementApprovalState(found.agreement, now);
+    return {
+      rev: `${state}:${found.agreement.bindingDigest.slice(0, 19)}`,
+      summary: `A ${state} request for a new harness's settings`,
+    };
+  }
+  const state = deployQuorumState(found.quorum, now);
+  return { rev: state, summary: `A ${state} vote on a deployment` };
+}
 
 /** A tool approval, a merge or rollout decision, or a quorum of one harness, by id. */
 function findIn(
@@ -214,12 +340,15 @@ function findIn(
 ):
   | { record: PendingApproval }
   | { action: ActionDecisionRow }
+  | { agreement: AgreementApprovalRow }
   | { quorum: DeployQuorumRow }
   | undefined {
   if (isId("dec", id)) {
     const read = readActionDecisions(dir);
     const action = read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
     if (action !== undefined) return { action };
+    const agreement = agreementsIn(dir).find((r) => r.id === id);
+    if (agreement !== undefined) return { agreement };
     const quorums = readDeployQuorums(dir);
     const quorum = quorums.state === "present" ? quorums.rows.find((r) => r.id === id) : undefined;
     return quorum === undefined ? undefined : { quorum };
@@ -298,6 +427,7 @@ function locateAny(ctx: V1Context): Located | QuorumLocated {
       return { entry, dir, record: found.record };
     }
     if ("quorum" in found) return { entry, dir, quorum: found.quorum };
+    if ("agreement" in found) return { entry, dir, agreement: found.agreement };
     return { entry, dir, action: found.action };
   };
   if (!("error" in parsed)) {
@@ -335,11 +465,16 @@ function viewOf(
   ctx: V1Context,
   located: Located,
   who: DecidedByReader,
-  record?: PendingApproval | ActionDecisionRow,
+  record?: PendingApproval | ActionDecisionRow | AgreementApprovalRow,
 ): Record<string, unknown> {
   const now = ctx.deps.now();
   const { entry, dir } = located;
   const ids = idsShownTo(ctx);
+  if (located.agreement !== undefined) {
+    const row = (record as AgreementApprovalRow | undefined) ?? located.agreement;
+    const asked = settingsAsked(ctx, entry, dir, row, now);
+    return agreementDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row), asked);
+  }
   if (located.action !== undefined) {
     const row = (record as ActionDecisionRow | undefined) ?? located.action;
     return actionDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row));
@@ -436,6 +571,15 @@ const list: V1Handler = async (ctx) => {
       for (const row of newest.slice(0, ACTION_DECISIONS_CAP)) {
         rows.push(actionDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row)));
       }
+    }
+    // So is a request to the owner for settings a creator chose.
+    const agreements = readAgreementApprovals(dir);
+    if (agreements.state === "unreadable" && !unreadable.includes(entry.id)) {
+      unreadable.push(entry.id);
+    }
+    for (const row of agreementsIn(dir)) {
+      const asked = settingsAsked(ctx, entry, dir, row, now);
+      rows.push(agreementDecisionView(row, entry.id, now, ids, who.textOf(entry, dir, row), asked));
     }
     // A protected environment's quorum that waits for a vote is a decision that waits too.
     const quorums = readDeployQuorums(dir);
@@ -535,6 +679,8 @@ function settleOf(outcome: string) {
     case "stale":
     case "unsynced":
       return rejected("conflict");
+    case "unavailable":
+      return { state: "failed" as const, outcome: outcomeOf("unavailable") };
     default:
       return rejected("already_decided");
   }
@@ -545,7 +691,7 @@ function refusalOf(
   outcome: string,
   located: Located,
   answer: Settled,
-  receipt: unknown,
+  receipt: CommandReceipt,
   who: DecidedByReader,
 ): V1Error {
   const details = { receipt };
@@ -583,6 +729,16 @@ function refusalOf(
         message: answer.reason ?? "Not valid.",
         details,
       });
+    case "unavailable":
+      return notWritten(answer.reason ?? "This could not be written now.", receipt);
+    case "stale":
+      return new V1Error({
+        status: 409,
+        code: "conflict",
+        reason: "out_of_date",
+        message: answer.reason ?? "This changed meanwhile. Read it again.",
+        details,
+      });
     case "expired":
       return new V1Error({
         status: 412,
@@ -593,10 +749,12 @@ function refusalOf(
         details,
       });
     default: {
-      const winner: PendingApproval | ActionDecisionRow | undefined =
-        located.action !== undefined
-          ? (answer.actionDecision ?? located.action)
-          : (answer.winner ?? answer.record ?? located.record);
+      const winner: PendingApproval | ActionDecisionRow | AgreementApprovalRow | undefined =
+        located.agreement !== undefined
+          ? (answer.agreement ?? located.agreement)
+          : located.action !== undefined
+            ? (answer.actionDecision ?? located.action)
+            : (answer.winner ?? answer.record ?? located.record);
       const fields = winner as unknown as Readonly<Record<string, unknown>>;
       const text = who.textOf(located.entry, located.dir, winner as never);
       return new V1Error({
@@ -606,9 +764,11 @@ function refusalOf(
         message: "This request was already settled.",
         current: {
           state:
-            located.action !== undefined
-              ? actionDecisionState(winner as ActionDecisionRow, Date.now())
-              : effectiveDecisionState(winner as never, null, Date.now()).state,
+            located.agreement !== undefined
+              ? agreementApprovalState(winner as AgreementApprovalRow, Date.now())
+              : located.action !== undefined
+                ? actionDecisionState(winner as ActionDecisionRow, Date.now())
+                : effectiveDecisionState(winner as never, null, Date.now()).state,
           ...(fields["decision"] !== undefined ? { decision: fields["decision"] } : {}),
           ...(fields["decidedAt"] !== undefined ? { decidedAt: fields["decidedAt"] } : {}),
           ...(fields["decidedVia"] !== undefined
@@ -633,6 +793,8 @@ type Settled = {
   readonly winner?: PendingApproval;
   /** The merge or rollout decision as it now stands. */
   readonly actionDecision?: ActionDecisionRow;
+  /** The agreement approval as it now stands. */
+  readonly agreement?: AgreementApprovalRow;
 };
 
 function decisionCommand(
@@ -664,15 +826,19 @@ function decisionCommand(
         return { settle: settleOf(answer.outcome), value: answer };
       },
     });
+    const repeat = submitted.replayed ? refusedRepeat(submitted.receipt) : undefined;
+    if (repeat !== undefined) throw repeat;
     const answer = submitted.value;
     const who = decidedByReader(ctx);
     if (answer !== undefined && settleOf(answer.outcome).state !== "succeeded") {
       throw refusalOf(answer.outcome, located, answer, submitted.receipt, who);
     }
     const now =
-      located.action !== undefined
-        ? (answer?.actionDecision ?? located.action)
-        : (answer?.record ?? located.record);
+      located.agreement !== undefined
+        ? (answer?.agreement ?? located.agreement)
+        : located.action !== undefined
+          ? (answer?.actionDecision ?? located.action)
+          : (answer?.record ?? located.record);
     return acceptedAnswer(
       submitted,
       {
@@ -699,10 +865,12 @@ function checkExpect(ctx: V1Context, located: Located): void {
   const expect = ctx.body["expect"];
   if (typeof expect !== "string") return;
   const state =
-    located.action !== undefined
-      ? actionDecisionState(located.action, ctx.deps.now())
-      : effectiveDecisionState(located.record as never, null, ctx.deps.now()).state;
-  const digest = located.record?.bindingDigest;
+    located.agreement !== undefined
+      ? agreementApprovalState(located.agreement, ctx.deps.now())
+      : located.action !== undefined
+        ? actionDecisionState(located.action, ctx.deps.now())
+        : effectiveDecisionState(located.record as never, null, ctx.deps.now()).state;
+  const digest = located.agreement?.bindingDigest ?? located.record?.bindingDigest;
   const holds = expect === state || (typeof digest === "string" && digest.startsWith(expect));
   if (!holds) {
     throw new V1Error({
@@ -719,9 +887,9 @@ function checkExpect(ctx: V1Context, located: Located): void {
 }
 
 const resolve = decisionCommand(async (ctx, located) => {
-  // A merge or rollout decision is kept in the harness's own records, not beside its sessions.
+  // Only a tool approval is kept beside the harness's sessions.
   const rootDir =
-    sessionRootOf(located.dir) ?? (located.action !== undefined ? located.dir : undefined);
+    sessionRootOf(located.dir) ?? (located.record === undefined ? located.dir : undefined);
   if (rootDir === undefined) return UNREACHABLE;
   return ctx.deps.control.decisions.resolve({
     harnessDir: located.dir,
@@ -734,14 +902,17 @@ const resolve = decisionCommand(async (ctx, located) => {
   });
 }, checkExpect);
 
-/** A merge or rollout decision is granted or denied: refused before a receipt is written. */
+/** Only a tool approval is deferred or superseded: refused before a receipt is written. */
 function grantOrDenyOnly(_ctx: V1Context, located: Located): void {
-  if (located.action === undefined) return;
+  if (located.record !== undefined) return;
   throw new V1Error({
     status: 422,
     code: "invalid",
     reason: "grant_or_deny",
-    message: "A merge or rollout decision is granted or denied; it is not deferred or superseded.",
+    message:
+      located.agreement !== undefined
+        ? "This request is granted or denied; it is not deferred or superseded."
+        : "A merge or rollout decision is granted or denied; it is not deferred or superseded.",
   });
 }
 

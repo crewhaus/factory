@@ -12,11 +12,13 @@ import {
   RULE_ORDER_LIMITS,
   compilePattern,
   globIncludedIn,
+  legacyMcpToolName,
   matchesPattern,
+  matchesToolName,
   shadowedPermissionRules,
   specPermissionRuleLists,
 } from "./index";
-import { ORDER_COMPARE_STEPS } from "./rule-problems";
+import { ORDER_COMPARE_STEPS, type StartNode, orderIndex } from "./rule-problems";
 
 type Rule = { readonly type: string; readonly pattern: string };
 const allow = (pattern: string): Rule => ({ type: "alwaysAllow", pattern });
@@ -180,6 +182,18 @@ const MCP_SHARED_LISTS: PermissionRuleList[] = [
     ],
   },
 ];
+/**
+ * 1,031 rules: 30 allows that start with a wildcard (`*get*issue*`, for ten
+ * verbs and three nouns) above 1,000 tools asked for by name, then a deny the
+ * first allow beats. Each ask is compared with all 30.
+ */
+const MCP_ANYWHERE_LIST: Rule[] = [
+  ...MCP_TEN_VERBS.flatMap((v) => ["issue", "repo", "page"].map((n) => allow(`*${v}*${n}*`))),
+  ...Array.from({ length: 1000 }, (_, i) =>
+    ask(`mcp__${MCP_SERVERS[i % MCP_SERVERS.length]}_workspace__update_record_${i}`),
+  ),
+  deny("mcp__github__get_issue"),
+];
 /** `n` distinct characters no glob reads specially (CJK ideographs). */
 const distinctChars = (n: number, from = 0x4e00): string =>
   Array.from({ length: n }, (_, i) => String.fromCharCode(from + i)).join("");
@@ -257,8 +271,6 @@ describe("shadowedPermissionRules", () => {
       [allow("Bash"), deny("*(rm **)")],
       // Tool names hold no `/`, but inclusion is not proven, so nothing is said.
       [allow("*"), deny("**")],
-      // The pre-0.7.1 MCP spelling matches through the alias, not the glob.
-      [allow("github__*"), deny("mcp__github__x")],
       // A malformed allow grants nothing.
       [allow("Bash("), deny("Bash(rm **)")],
       // An ask is not an allow.
@@ -266,6 +278,207 @@ describe("shadowedPermissionRules", () => {
     ]) {
       expect({ rules, found: shadowed(rules) }).toEqual({ rules, found: [] });
     }
+  });
+
+  /** Each way an allow above a deny or ask covers it on an MCP tool, or does not. */
+  const SPELLINGS: ReadonlyArray<{
+    readonly rules: readonly Rule[];
+    readonly by?: string;
+    /** The hit is made through the rule's other MCP spelling. */
+    readonly other?: true;
+  }> = [
+    { rules: [allow("github__*"), deny("mcp__github__delete_repo")], by: "github__*", other: true },
+    {
+      rules: [allow("mcp__github__*"), deny("github__delete_repo")],
+      by: "mcp__github__*",
+      other: true,
+    },
+    { rules: [allow("mcp__github__*"), deny("mcp__github__delete_repo")], by: "mcp__github__*" },
+    { rules: [allow("github__*"), deny("github__delete_repo")], by: "github__*" },
+    {
+      rules: [allow("github__delete_repo"), deny("mcp__github__delete_repo")],
+      by: "github__delete_repo",
+      other: true,
+    },
+    {
+      rules: [allow("mcp__github__delete_repo"), ask("github__delete_repo")],
+      by: "mcp__github__delete_repo",
+      other: true,
+    },
+    { rules: [allow("github__*"), deny("mcp__github__drop_*")], by: "github__*", other: true },
+    { rules: [allow("mcp__github__*"), ask("github__drop_*")], by: "mcp__github__*", other: true },
+    { rules: [allow("mcp*"), deny("github__x")], by: "mcp*", other: true },
+    { rules: [allow("**/github__x"), deny("mcp__github__x")], by: "**/github__x", other: true },
+    // Of the allows that cover the other spelling, the first in the list is named.
+    {
+      rules: [allow("x__a*"), allow("x__*"), allow("x__ab"), deny("mcp__x__ab")],
+      by: "x__a*",
+      other: true,
+    },
+    {
+      rules: [allow("x__ab"), allow("x__*"), deny("mcp__x__ab")],
+      by: "x__ab",
+      other: true,
+    },
+    // An allow that covers the rule as written is the one named, wherever it sits.
+    { rules: [allow("mcp__x__*"), allow("x__*"), deny("x__a")], by: "x__*" },
+    { rules: [allow("gitlab__*"), deny("mcp__github__x")] },
+    { rules: [allow("mcp__gitlab__*"), deny("github__x")] },
+    { rules: [allow("github__list_*"), deny("mcp__github__*")] },
+    { rules: [allow("mcp__*"), deny("Bash")] },
+    { rules: [allow("mcp__*"), deny("Read*")] },
+    { rules: [allow("mcp__*"), deny("github_x")] },
+    { rules: [allow("git*"), deny("mcp__git*")] },
+    { rules: [allow("git*"), deny("mcp__*")] },
+    // No tool follows the server, so it is the name of no MCP tool.
+    { rules: [allow("mcp__*"), deny("github__")] },
+    // Written first, the deny decides.
+    { rules: [deny("mcp__github__x"), allow("github__*")] },
+  ];
+
+  test("a deny or ask on an MCP tool is compared in both spellings", () => {
+    const toHit = (rules: readonly Rule[]) => rules.find((r) => r.type !== "alwaysAllow") as Rule;
+    for (const { rules, by, other } of SPELLINGS) {
+      const rule = toHit(rules);
+      const found = shadowedPermissionRules([{ path: "permissions.rules", rules }]);
+      const on = other === true ? " on an MCP tool it names" : "";
+      const matches =
+        other === true
+          ? "matches that tool in its other spelling"
+          : "matches every call it matches";
+      expect({ rules, found }).toEqual({
+        rules,
+        found:
+          by === undefined
+            ? []
+            : [
+                {
+                  type: rule.type,
+                  pattern: rule.pattern,
+                  code: "shadowed-by-allow",
+                  message: `rule "${rule.type} ${rule.pattern}" never fires outside plan mode${on}: "alwaysAllow ${by}", above it in the same list, ${matches}, and the first rule that matches a call decides it. Move it above "alwaysAllow ${by}".`,
+                  list: "permissions.rules",
+                  shadowedBy: by,
+                },
+              ],
+      });
+    }
+    expect(SPELLINGS.filter((s) => s.other === true).length).toBeGreaterThanOrEqual(10);
+  });
+
+  test("both spellings are read in plan mode, in a sub-agent's lists, and whatever the deny's argument", () => {
+    for (const { rules } of SPELLINGS.slice(0, 2)) {
+      const [above, below] = rules as [Rule, Rule];
+      const list = [{ path: "permissions.rules", rules }];
+      const plan = shadowedPermissionRules(list, { mode: "plan" });
+      expect(plan.map((p) => [p.code, p.pattern, p.shadowedBy, p.message])).toEqual([
+        [
+          "shadowed-outside-plan",
+          below.pattern,
+          above.pattern,
+          `rule "${below.type} ${below.pattern}" fires in this spec's plan mode, which reads no allow, and in no other mode on an MCP tool it names (\`--permission-mode\` sets one): "alwaysAllow ${above.pattern}", above it in the same list, matches that tool in its other spelling, and the first rule that matches a call decides it. Move it above "alwaysAllow ${above.pattern}".`,
+        ],
+      ]);
+      const sub = shadowedPermissionRules([
+        { path: "agent.sub_agents.a.permissions.allow", rules: [above] },
+        { path: "agent.sub_agents.a.permissions.deny", rules: [below] },
+      ]);
+      expect(sub.map((p) => [p.code, p.list, p.pattern, p.shadowedBy, p.message])).toEqual([
+        [
+          "shadowed-by-allow",
+          "agent.sub_agents.a.permissions.deny",
+          below.pattern,
+          above.pattern,
+          `rule "${below.type} ${below.pattern}" never fires outside plan mode on an MCP tool it names: a sub-agent's allow list is read before its deny list, and "alwaysAllow ${above.pattern}" in agent.sub_agents.a.permissions.allow matches that tool in its other spelling. Narrow that allow to what the sub-agent should run, so the deny is reached.`,
+        ],
+      ]);
+      expect(shadowed([above, deny(`${below.pattern}(**/secret/**)`)])).toEqual([
+        [`alwaysDeny ${below.pattern}(**/secret/**)`, above.pattern],
+      ]);
+      // An allow scoped to an argument covers no deny in either spelling.
+      expect(shadowed([allow(`${above.pattern}(**)`), below])).toEqual([]);
+    }
+  });
+
+  test("a rule on an MCP tool is reported exactly when the engine lets the allow above it decide that tool", () => {
+    const allows = [
+      "*",
+      "**",
+      "*__a",
+      "**a",
+      "*h__a",
+      "?h__a",
+      "??h__a",
+      "**/gh__a",
+      "**/mcp__gh__a",
+      "***/gh__a",
+      "*/gh__a",
+      "g*",
+      "gh__*",
+      "gh__?",
+      "gh__a",
+      "gh*a",
+      "m*",
+      "mcp*",
+      "mcp__*",
+      "mcp__gh__*",
+      "mcp__gh__a",
+      "mcp__gh*",
+      "mcp__g?__a",
+      "*__gh__*",
+      "*__*__*",
+      "\\*gh__a",
+      "gl__*",
+      "mcp__gl__*",
+      "Bash",
+    ];
+    let onlyOther = 0;
+    // Each deny, and the MCP tool its finding is about.
+    for (const [name, tool] of [
+      ["mcp__gh__a", "mcp__gh__a"],
+      ["gh__a", "mcp__gh__a"],
+      ["mcp__gh__a__b", "mcp__gh__a__b"],
+      ["gh__a__b", "mcp__gh__a__b"],
+      ["mcp___x__a", "mcp___x__a"],
+      ["_x__a", "mcp___x__a"],
+    ] as const) {
+      for (const a of allows) {
+        const compiled = compilePattern(a);
+        const found = shadowedPermissionRules([
+          { path: "permissions.rules", rules: [allow(a), deny(name)] },
+        ]);
+        const asWritten = compiled._toolRe.test(name);
+        expect({ a, name, found: found.length }).toEqual({
+          a,
+          name,
+          found: matchesToolName(compiled, tool) ? 1 : 0,
+        });
+        // As written wins: only a hit the other spelling alone makes says so.
+        expect(found.some((p) => p.message.includes("MCP tool"))).toBe(
+          found.length === 1 && !asWritten,
+        );
+        if (found.length === 1 && !asWritten) onlyOther++;
+      }
+    }
+    expect(onlyOther).toBeGreaterThanOrEqual(15);
+    // A wildcard deny: its language in either spelling, by inclusion.
+    let wildcardOther = 0;
+    for (const [d, other] of [
+      ["mcp__gh__*", "gh__*"],
+      ["gh__*", "mcp__gh__*"],
+      ["mcp__gh__a*", "gh__a*"],
+      ["gh__?", "mcp__gh__?"],
+      ["mcp__gh__a/**", "gh__a/**"],
+    ] as const) {
+      for (const a of allows) {
+        const asWritten = globIncludedIn(d, a);
+        const inOther = globIncludedIn(other, a);
+        const found = shadowed([allow(a), deny(d)]).length;
+        expect({ a, d, found }).toEqual({ a, d, found: asWritten || inOther ? 1 : 0 });
+        if (inOther && !asWritten) wildcardOther++;
+      }
+    }
+    expect(wildcardOther).toBeGreaterThanOrEqual(8);
   });
 
   test("an allow scoped to an argument is never reported, however wide", () => {
@@ -362,15 +575,21 @@ describe("shadowedPermissionRules", () => {
     const args = ["", "(rm **)", "(git *)", "(**)"];
     const values = ["rm -rf x", "git status && rm -rf x", "ls", "../x"];
     let reported = 0;
+    let mcpOnlyReported = 0;
     for (const a of toolGlobs) {
       for (const d of toolGlobs) {
         for (const arg of args) {
           const rules = [allow(a), deny(`${d}${arg}`)];
-          if (shadowed(rules).length === 0) continue;
+          const found = shadowedPermissionRules([{ path: "permissions.rules", rules }]);
+          if (found.length === 0) continue;
           reported++;
+          // A finding made through the other spelling is about MCP tools.
+          const mcpOnly = found[0]?.message.includes("on an MCP tool it names") === true;
+          if (mcpOnly) mcpOnlyReported++;
           const pa = compilePattern(a);
           const pd = compilePattern(`${d}${arg}`);
           for (const name of names) {
+            if (mcpOnly && legacyMcpToolName(name) === undefined) continue;
             for (const v of values) {
               const operativeValues = [{ kind: "command" as const, canonical: [v], shell: true }];
               const fires = matchesPattern(pd, name, {}, { polarity: "restrict", operativeValues });
@@ -394,6 +613,7 @@ describe("shadowedPermissionRules", () => {
       }
     }
     expect(reported).toBeGreaterThanOrEqual(60);
+    expect(mcpOnlyReported).toBeGreaterThanOrEqual(8);
   });
 
   test("globIncludedIn is inclusion, and false when unproven", () => {
@@ -433,6 +653,9 @@ describe("the rule-order check does a bounded amount of work", () => {
   };
   const notes = (found: ReturnType<typeof shadowedPermissionRules>) =>
     found.filter((p) => p.code === "order-not-checked");
+  /** The characters the findings hold: each message, and the path of its list. */
+  const findingText = (found: ReturnType<typeof shadowedPermissionRules>): number =>
+    found.reduce((n, p) => n + p.message.length + p.list.length, 0);
 
   test("the rule-order check compares a bounded number of rule pairs and names the list where it stopped", () => {
     const rules = alternating(600);
@@ -597,6 +820,8 @@ describe("the rule-order check does a bounded amount of work", () => {
       // verb wildcards above a thousand named asks.
       [{ path: "permissions.rules", rules: MCP_PREFIXED_LIST }],
       [{ path: "permissions.rules", rules: MCP_ONE_SERVER_LIST }],
+      // Allows that start with a wildcard above a thousand named asks.
+      [{ path: "permissions.rules", rules: MCP_ANYWHERE_LIST }],
       // The compiler's edge-reading fixture, as a plain spec object.
       specPermissionRuleLists({
         agent: {
@@ -767,7 +992,7 @@ describe("the rule-order check does a bounded amount of work", () => {
     expect(calls).toHaveBeenCalledTimes(0);
   });
 
-  test("a literal allow covers a deny exactly when automaton inclusion says it does", () => {
+  test("a literal allow covers a deny exactly when automaton inclusion says it does, in either MCP spelling", () => {
     const globs = [
       "Read",
       "R\\ead",
@@ -788,12 +1013,20 @@ describe("the rule-order check does a bounded amount of work", () => {
       "gh__a",
       "gh__*",
     ];
+    // The globs above that name an MCP tool, each with its other spelling.
+    const otherOf = new Map([
+      ["mcp__gh__a", "gh__a"],
+      ["gh__a", "mcp__gh__a"],
+      ["mcp__gh__*", "gh__*"],
+      ["gh__*", "mcp__gh__*"],
+    ]);
     let literalHits = 0;
     let hits = 0;
     for (const a of globs) {
       for (const d of globs) {
         const found = shadowed([allow(a), deny(d)]).length > 0;
-        expect({ a, d, found }).toEqual({ a, d, found: globIncludedIn(d, a) });
+        const covered = globIncludedIn(d, a) || globIncludedIn(otherOf.get(d) ?? d, a);
+        expect({ a, d, found }).toEqual({ a, d, found: covered });
         if (found) {
           hits++;
           if (compilePattern(a)._toolRe.isLiteral) literalHits++;
@@ -936,7 +1169,8 @@ describe("the rule-order check does a bounded amount of work", () => {
   /**
    * Runs the order check over one list with no real bound, counting what its
    * comparisons spent on their own (the calls' automaton work), apart from
-   * what the check charged around them.
+   * what the check charged around them. `text` is the rules' text and what
+   * the findings say, which every list is charged.
    */
   const orderWork = (rules: Rule[]) => {
     const steps = 1e12;
@@ -945,9 +1179,9 @@ describe("the rule-order check does a bounded amount of work", () => {
     let inner = 0;
     const outers: string[] = [];
     const calls = countComparisons().mockImplementation(
-      (a: string, b: string, budget?: InclusionBudget) => {
+      (a: string, b: string, budget?: InclusionBudget, innerFor?: object) => {
         const before = budget?.steps ?? 0;
-        const covered = real(a, b, budget);
+        const covered = real(a, b, budget, innerFor);
         inner += before - (budget?.steps ?? 0);
         outers.push(b);
         return covered;
@@ -957,7 +1191,7 @@ describe("the rule-order check does a bounded amount of work", () => {
       limits: { steps },
     });
     // Each rule's text: ORDER_TEXT_STEPS (2) a character, and one.
-    const text = rules.reduce((n, r) => n + 2 * r.pattern.length + 1, 0);
+    const text = rules.reduce((n, r) => n + 2 * r.pattern.length + 1, findingText(found));
     return { found, outers, inner, text, charged: chargedBy(calls, steps) };
   };
 
@@ -977,14 +1211,14 @@ describe("the rule-order check does a bounded amount of work", () => {
       ["alwaysDeny Read", "Read/**"],
     ]);
     expect(outers).toEqual(["*x", "Read/**"]);
-    // Looking `Read` up reads five nodes (the root and one per character),
+    // Looking `Read` up costs a step and one for each of its four characters,
     // finds three allows at three lengths and puts them back in order
     // (3 × ceil(log2 4)); each of the two comparisons pays ORDER_COMPARE_STEPS.
     expect(charged).toBe(text + 5 + 3 + 3 * 2 + 2 * ORDER_COMPARE_STEPS + inner);
     // An allow written below the first literal allow that names the tool is
     // not taken from the lookup: `Re*` is passed over, and only `*q` is
-    // compared. The lookup reads three nodes (the root, `R` and `e`: no
-    // fixed start goes further) and takes one allow.
+    // compared. The lookup costs a step and one for each of `R` and `e` (no
+    // fixed start carries the name further) and takes one allow.
     const below = orderWork([allow("*q"), allow("Rx*"), allow("Read"), allow("Re*"), deny("Read")]);
     expect(below.found.map((p) => [`${p.type} ${p.pattern}`, p.shadowedBy])).toEqual([
       ["alwaysDeny Read", "Read"],
@@ -1024,15 +1258,250 @@ describe("the rule-order check does a bounded amount of work", () => {
   });
 
   test("each comparison of a deny that names one tool is charged a fixed cost besides its read", () => {
-    // 50 allows with no fixed start, none of which matches `b`: the name is
-    // looked up at the root (one step) and the next character (none), finds
-    // the 50 allows, and each comparison settles at its first character.
+    // 50 allows with no fixed start, none of which matches `b`: looking the
+    // name up costs one step and finds the 50 allows, and each comparison
+    // settles at its first character.
     const n = 50;
     const rules = [...Array.from({ length: n }, (_, i) => allow(`*x${i}`)), deny("b")];
     const { found, outers, inner, text, charged } = orderWork(rules);
     expect(found).toEqual([]);
     expect(outers.length).toBe(n);
     expect(charged).toBe(text + 1 + n + n * ORDER_COMPARE_STEPS + inner);
+  });
+
+  test("a rule that names no MCP tool is compared as written alone", () => {
+    const rules = [
+      allow("*x"),
+      allow("R*x"),
+      deny("Read*"),
+      deny("mcp__*"),
+      deny("mcp__git*"),
+      deny("github_x"),
+    ];
+    const { found, outers, inner, text, charged } = orderWork(rules);
+    expect(found.map((p) => [p.pattern, p.shadowedBy])).toEqual([["github_x", "*x"]]);
+    // Each wildcard deny meets both allows, at a pair each. `github_x` is
+    // looked up (one step, one allow found) and compared once.
+    expect(outers).toEqual(["*x", "R*x", "*x", "R*x", "*x", "R*x", "*x"]);
+    expect(charged).toBe(text + 1 + 1 + ORDER_COMPARE_STEPS + inner);
+  });
+
+  test("reading a rule in its other MCP spelling spends no pair, and each comparison's steps are charged", () => {
+    // `mcp__github__drop` carries no allow's fixed start but the empty one of
+    // `?x*`; `github__drop` carries the 8 characters of `github__`.
+    const named = orderWork([allow("?x*"), allow("github__*"), deny("mcp__github__drop")]);
+    expect(named.found.map((p) => [p.pattern, p.shadowedBy])).toEqual([
+      ["mcp__github__drop", "github__*"],
+    ]);
+    expect(named.outers).toEqual(["?x*", "?x*", "github__*"]);
+    const asWritten = 1 + 1 + ORDER_COMPARE_STEPS;
+    // Both allows are found, at two lengths: 2 × ceil(log2 3) to order them.
+    const inOther = 1 + 8 + 2 + 2 * 2 + 2 * ORDER_COMPARE_STEPS;
+    expect(named.charged).toBe(named.text + asWritten + inOther + named.inner);
+    // A wildcard deny spends a pair for each allow it meets as written, and
+    // is then looked up by its own fixed start.
+    const rules = [allow("github__*"), allow("gitlab__*"), deny("mcp__github__drop_*")];
+    const wild = orderWork(rules);
+    expect(wild.found.map((p) => [p.pattern, p.shadowedBy])).toEqual([
+      ["mcp__github__drop_*", "github__*"],
+    ]);
+    expect(wild.outers).toEqual(["github__*", "gitlab__*", "github__*"]);
+    expect(wild.charged).toBe(wild.text + 1 + 8 + 1 + ORDER_COMPARE_STEPS + wild.inner);
+    const list = [{ path: "permissions.rules", rules }];
+    expect(shadowedPermissionRules(list, { limits: { pairs: 2 } })).toEqual(wild.found);
+    // So the next wildcard rule still has the pairs its own comparisons need.
+    const next = [{ path: "permissions.rules", rules: [...rules, ask("zz*")] }];
+    expect(shadowedPermissionRules(next, { limits: { pairs: 4 } })).toEqual(wild.found);
+    expect(shadowedPermissionRules(next, { limits: { pairs: 3 } }).map((p) => p.code)).toEqual([
+      "shadowed-by-allow",
+      "order-not-checked",
+    ]);
+    // An allow that starts with a run of any characters was compared already.
+    const skipped = orderWork([allow("*x"), allow("**y"), deny("mcp__github__drop")]);
+    expect(skipped.found).toEqual([]);
+    expect(skipped.outers).toEqual(["*x", "**y"]);
+  });
+
+  test("the step bound stops the check inside a rule's other spelling, at that rule", () => {
+    const rules = [allow("github__*"), deny("mcp__github__drop")];
+    const list = [{ path: "permissions.rules", rules }];
+    const { charged, found: whole } = orderWork(rules);
+    // Spent by the comparison itself, or by what its finding says, the rule
+    // is not checked; with one step more than the whole check spends, it is.
+    for (const [steps, code] of [
+      [charged - findingText(whole), "order-not-checked"],
+      [charged, "order-not-checked"],
+      [charged + 1, "shadowed-by-allow"],
+    ] as const) {
+      const found = shadowedPermissionRules(list, { limits: { steps } });
+      expect({ steps, found: found.map((p) => [p.code, p.pattern]) }).toEqual({
+        steps,
+        found: [[code, "mcp__github__drop"]],
+      });
+    }
+  });
+
+  test("what a rule's other spelling is read with is kept for that rule, and no longer", () => {
+    // A glob of L literals and a `*` built for an object is built, and
+    // charged, once for that object, and again for the next.
+    const inner = `${distinctChars(200)}*`;
+    const budget: InclusionBudget = { steps: 1e12 };
+    const spent = (innerFor?: object): number => {
+      const before = budget.steps;
+      expect(globIncludedIn(inner, "?zz*", budget, innerFor)).toBe(false);
+      return before - budget.steps;
+    };
+    const first = {};
+    spent(first);
+    const again = spent(first);
+    const anew = spent({});
+    expect(anew - again).toBeGreaterThan(200);
+    expect([spent(first), spent({})]).toEqual([again, anew]);
+    // The order check names one such object for each rule it reads that way,
+    // and none for a rule's own text, which the budget's cache holds.
+    const real = matcher.globIncludedIn;
+    const readFor = new Map<string, Array<object | undefined>>();
+    spies.push(
+      spyOn(matcher, "globIncludedIn").mockImplementation((a, b, steps, innerFor) => {
+        readFor.set(a, [...(readFor.get(a) ?? []), innerFor]);
+        return real(a, b, steps, innerFor);
+      }),
+    );
+    const rules = [allow("?zz*"), allow("?yy*"), deny("mcp__s__a"), deny("mcp__s__b*")];
+    expect(shadowedPermissionRules([{ path: "permissions.rules", rules }])).toEqual([]);
+    expect(readFor.get("mcp__s__a")).toEqual([undefined, undefined]);
+    expect(readFor.get("mcp__s__b*")).toEqual([undefined, undefined]);
+    const [a, b] = [readFor.get("s__a") ?? [], readFor.get("s__b*") ?? []];
+    expect([a.length, b.length]).toEqual([2, 2]);
+    expect(a[0]).toBeDefined();
+    expect(a[1]).toBe(a[0]);
+    expect(b[1]).toBe(b[0]);
+    expect(b[0]).toBeDefined();
+    expect(b[0]).not.toBe(a[0]);
+  });
+
+  /** Runs `body` with each index node made handed to `seen`. */
+  const withNodes = <T>(seen: (node: StartNode) => void, body: () => T): T => {
+    // Assigned, not spied on: a spy keeps every node it returned.
+    const real = orderIndex.node;
+    orderIndex.node = (label) => {
+      const node = real(label);
+      seen(node);
+      return node;
+    };
+    try {
+      return body();
+    } finally {
+      orderIndex.node = real;
+    }
+  };
+  /** 100 wildcard allows whose fixed starts are 2,480 characters each, parting in the last few. */
+  const LONG_STARTS: Rule[] = Array.from({ length: 100 }, (_, i) =>
+    allow(`${"w".repeat(2477)}${String(i).padStart(3, "0")}*`),
+  );
+
+  test("the index of the allows' fixed starts has at most two nodes an allow, and none when nothing is looked up", () => {
+    const nodesFor = (rules: Rule[]) => {
+      let made = 0;
+      const found = withNodes(
+        () => {
+          made++;
+        },
+        () => shadowed(rules),
+      );
+      return { made, found };
+    };
+    const { made, found } = nodesFor([...LONG_STARTS, deny("Read")]);
+    expect(found).toEqual([]);
+    expect(made).toBeGreaterThan(LONG_STARTS.length);
+    expect(made).toBeLessThanOrEqual(2 * LONG_STARTS.length + 1);
+    // Several lookups share one index.
+    expect(nodesFor([...LONG_STARTS, deny("Read"), ask("Bash"), deny("mcp__x__y")]).made).toBe(
+      made,
+    );
+    // A start that ends inside another, or parts from it there: two nodes each.
+    const nested = Array.from({ length: 50 }, (_, i) => allow(`${"a".repeat(100 - i)}b*`));
+    const apart = nodesFor([...nested, deny("Read")]).made;
+    expect(apart).toBeGreaterThan(nested.length);
+    expect(apart).toBeLessThanOrEqual(2 * nested.length + 1);
+    expect(nodesFor(LONG_STARTS).made).toBe(0);
+    expect(nodesFor([...LONG_STARTS, deny("w*x")]).made).toBe(0);
+  });
+
+  test("the index is let go with the check that made it", async () => {
+    // As many nodes as the long starts above make, over short text.
+    const starts = LONG_STARTS.map((rule) => allow(rule.pattern.slice(-10)));
+    const made: WeakRef<StartNode>[] = [];
+    const run = async () => {
+      for (let i = 0; i < 20; i++) {
+        withNodes(
+          (node) => made.push(new WeakRef(node)),
+          () => shadowed([...starts, deny("Read")]),
+        );
+      }
+    };
+    await run();
+    await Bun.sleep(0);
+    Bun.gc(true);
+    expect(made.length).toBeGreaterThan(2000);
+    // A stale stack slot can hold the last call's index, so two calls' worth
+    // is allowed for.
+    const survivors = made.filter((ref) => ref.deref() !== undefined).length;
+    expect(survivors).toBeLessThanOrEqual(2 * (2 * starts.length + 1));
+  });
+
+  test("a name is looked up among the allows written above it, however their fixed starts overlap", () => {
+    // Starts that part inside one another, end inside one, repeat, are empty,
+    // hold an escape or end in `/`.
+    const allows = [
+      "abcd*q",
+      "ab*z",
+      "abce*",
+      "abcd*",
+      "*yz",
+      "abc/**",
+      "abcdef?",
+      "a/**",
+      "x\\*y*",
+      "abcdxy*",
+      "b*",
+      "x/**",
+      "abcd*",
+      "**/ab",
+    ];
+    const names = [
+      ...["a", "ab", "abc", "abcd", "abce", "abcdq", "abcdefg", "abcdxyz", "abz", "ayz"],
+      ...["b", "x", "x\\*yy", "x/y", "a/b/ab", "c", "q"],
+    ];
+    // Deterministic shuffles: a linear congruential generator per seed.
+    const shuffled = (seed: number): string[] => {
+      const order = [...allows];
+      let state = seed;
+      for (let i = order.length - 1; i > 0; i--) {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        const j = state % (i + 1);
+        [order[i], order[j]] = [order[j] as string, order[i] as string];
+      }
+      return order;
+    };
+    let hits = 0;
+    for (let seed = 1; seed <= 12; seed++) {
+      const order = shuffled(seed);
+      // Every name is denied after each allow, so each lookup files one more.
+      const rules: Rule[] = [];
+      const expected: Array<[string, string]> = [];
+      for (const [at, a] of order.entries()) {
+        rules.push(allow(a));
+        for (const name of names) {
+          rules.push(deny(name));
+          const by = order.slice(0, at + 1).find((b) => globIncludedIn(name, b));
+          if (by !== undefined) expected.push([`alwaysDeny ${name}`, by]);
+        }
+      }
+      expect({ order, found: shadowed(rules) }).toEqual({ order, found: expected });
+      hits += expected.length;
+    }
+    expect(hits).toBeGreaterThanOrEqual(500);
   });
 
   test("a literal read is charged a step and each state in its set, for each character", () => {
@@ -1119,6 +1588,106 @@ describe("the rule-order check does a bounded amount of work", () => {
       notes(shadowedPermissionRules([{ path: "permissions.rules", rules: ordinary }])),
     ).toEqual([]);
   }, 20_000); // 200 rules of 100,000 characters compiled: slow on CI runners
+
+  test("what the findings say is charged before they are kept, so the findings' text is bounded", () => {
+    // Each list: an allow quoted in every finding below it, as written, and
+    // denies that cost a few steps each. The last one's list path is long.
+    const steps = 100_000;
+    const denies = (tool: (i: number) => string) =>
+      Array.from({ length: 500 }, (_, i) => deny(tool(i)));
+    const padded = (glob: string) => `${glob}${" ".repeat(4000)}`;
+    const owner = `agent.sub_agents.${"n".repeat(4000)}.permissions`;
+    const top = (rules: Rule[]): PermissionRuleList[] => [{ path: "permissions.rules", rules }];
+    const table: ReadonlyArray<readonly [string, PermissionRuleList[]]> = [
+      ["a literal allow", top([allow(padded("Read")), ...denies((i) => `Read(x${i})`)])],
+      ["a wildcard allow", top([allow(padded("*")), ...denies((i) => `Tool${i}`)])],
+      ["wildcard denies", top([allow(padded("*")), ...denies((i) => `Tool${i}*`)])],
+      [
+        "the other MCP spelling",
+        top([allow(padded("gh__*")), ...denies((i) => `mcp__gh__drop_${i}`)]),
+      ],
+      [
+        "a sub-agent's lists",
+        [
+          { path: `${owner}.allow`, rules: [allow("Read")] },
+          { path: `${owner}.deny`, rules: denies((i) => `Read(x${i})`) },
+        ],
+      ],
+    ];
+    for (const [name, lists] of table) {
+      const found = shadowedPermissionRules(lists, { limits: { steps } });
+      const shown = found.slice(0, -1);
+      expect({ name, codes: new Set(shown.map((p) => p.code)) }).toEqual({
+        name,
+        codes: new Set(["shadowed-by-allow"]),
+      });
+      expect({ name, last: found.at(-1)?.code }).toEqual({ name, last: "order-not-checked" });
+      // More than one is shown, each quoting 4,000 characters or more, and
+      // together they hold no more text than the steps.
+      expect(shown.length).toBeGreaterThan(1);
+      expect(findingText(shown)).toBeGreaterThan(4000 * shown.length);
+      expect(findingText(shown)).toBeLessThan(steps);
+      // The note names the first rule with no finding.
+      const rules = lists.at(-1)?.rules.filter((r) => r.type === "alwaysDeny") ?? [];
+      expect({ name, at: found.at(-1)?.pattern }).toEqual({
+        name,
+        at: rules[shown.length]?.pattern,
+      });
+    }
+  });
+
+  test("a list's path is charged before it is read, whatever the lists hold", () => {
+    // Many sub-agents under one long name, each with an allow that covers no
+    // deny below it: no finding, so only the lists' paths are long.
+    const listsUnder = (name: string, agents: number): PermissionRuleList[] =>
+      Array.from({ length: agents }, (_, i) => {
+        const owner = `roles.${name}.sub_agents.s${i}.permissions`;
+        return [
+          { path: `${owner}.allow`, rules: [allow("Read")] },
+          { path: `${owner}.deny`, rules: [deny("Bash")] },
+        ];
+      }).flat();
+    /** What the check finds, and the characters of the paths it read. */
+    const reading = (lists: PermissionRuleList[], steps?: number) => {
+      const read = new Set<string>();
+      const real = String.prototype.endsWith;
+      const paths = new Set(lists.map((l) => l.path));
+      String.prototype.endsWith = function (this: string, ...args) {
+        if (paths.has(String(this))) read.add(String(this));
+        return real.apply(this, args);
+      };
+      try {
+        const found = shadowedPermissionRules(
+          lists,
+          steps !== undefined ? { limits: { steps } } : {},
+        );
+        return { found, characters: [...read].reduce((n, path) => n + path.length, 0) };
+      } finally {
+        String.prototype.endsWith = real;
+      }
+    };
+    const lists = listsUnder("r".repeat(5000), 20);
+    const total = lists.reduce((n, l) => n + l.path.length, 0);
+    // Checked in full, it reads every path; with no more steps than their
+    // characters it stops, having read no more than that.
+    expect(reading(lists)).toEqual({ found: [], characters: total });
+    const short = reading(lists, total);
+    expect(short.characters).toBeGreaterThan(0);
+    expect(short.characters).toBeLessThan(total);
+    // No deny list was compared with its allow list, so the note names the first list.
+    expect(short.found.map((p) => [p.code, p.list, p.pattern])).toEqual([
+      ["order-not-checked", lists[0]?.path, "Read"],
+    ]);
+    // The same under the default bound, once the paths pass it.
+    const many = reading(listsUnder("r".repeat(100_000), 50));
+    expect(many.found.map((p) => p.code)).toEqual(["order-not-checked"]);
+    expect(many.characters).toBeLessThan(RULE_ORDER_LIMITS.steps);
+    // The shape's own list is no sub-agent's: its path is neither read nor charged.
+    expect(reading([{ path: "permissions.rules", rules: [deny("Bash")] }], 11)).toEqual({
+      found: [],
+      characters: 0,
+    });
+  });
 
   test("globIncludedIn with a budget: the same answer while it lasts, false once it is spent", () => {
     expect(globIncludedIn("mcp__gh__a", "mcp__gh__*")).toBe(true);

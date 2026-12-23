@@ -41,13 +41,13 @@ export const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 /**
  * Names CrewHaus sets for the commands it starts, never written to an env file. A
  * literal copy of `RESERVED_ENV_NAMES` (`@crewhaus/harness-supervisor/job-kinds`), since
- * this package depends on neither the supervisor nor the server; the CLI's tests check
- * that this writer refuses every name in that set.
+ * this package depends on neither the supervisor nor the server; a test holds the two equal.
  */
-const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
+export const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
   "CREWHAUS_HOME_JOB",
   "CREWHAUS_HOME_JOB_OWNER",
   "CREWHAUS_HOME_JOB_DECIDER",
+  "CREWHAUS_HOME_JOB_COMMAND",
   "CREWHAUS_AGENT_TOOL",
   "CREWHAUS_LEASE_REF",
   "CREWHAUS_INTAKE_PAUSE_IGNORED",

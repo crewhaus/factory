@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  AGREEMENT_APPROVAL_KIND,
   APPROVAL_ID_RE,
   CANONICAL_RUN_ID_RE,
   CAPABILITY_NAMES,
@@ -531,6 +532,7 @@ export const decision = z
         "change-adoption",
         ...DELEGABLE_DECISION_KINDS,
         DEPLOY_QUORUM_KIND,
+        AGREEMENT_APPROVAL_KIND,
       ])
       .optional(),
     decidedByPrincipal: storedActor.optional(),
@@ -589,6 +591,33 @@ export const decision = z
             environment: z.string().regex(ENVIRONMENT_NAME_RE),
             version: z.string().regex(SPEC_VERSION_RE),
             specHash: z.string().regex(SPEC_REVISION_RE),
+          })
+          .passthrough(),
+        z
+          .object({
+            crs: z.string().regex(/^crs_[0-9a-hjkmnp-tv-z]{26}$/),
+            rows: z.array(z.string().min(1)),
+            // For a caller who may decide it: what each setting would be and is now, or why
+            // granting it would write nothing.
+            settings: z
+              .array(
+                z
+                  .object({
+                    id: z.string().min(1),
+                    label: z.string(),
+                    before: z.unknown(),
+                    beforeConsequence: z.string(),
+                    beforeDetails: z.array(z.string()),
+                    value: z.unknown(),
+                    consequence: z.string(),
+                    details: z.array(z.string()),
+                  })
+                  .passthrough(),
+              )
+              .optional(),
+            outOfDate: z.string().optional(),
+            settingsUnavailable: z.string().optional(),
+            undecidable: z.literal(true).optional(),
           })
           .passthrough(),
       ])

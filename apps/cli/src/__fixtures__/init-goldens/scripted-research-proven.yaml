@@ -1,0 +1,11 @@
+name: res
+target: research
+agent:
+  model: claude-opus-5
+  instructions: |
+    investigate
+goal: find the best framework
+
+# The proof gate: off | cited | grounded | checked | proven.
+# proven — a proof checker accepted a proof of the claim.
+provability: proven

@@ -89,8 +89,9 @@ function read(
   path: string,
   permission: string,
   qualifiers: readonly Qualifier[] = [],
+  cliTwin: RouteRow["cliTwin"] = null,
 ): RouteRow {
-  return { key, method: "GET", path, permission, qualifiers, receipt: "none", cliTwin: null };
+  return { key, method: "GET", path, permission, qualifiers, receipt: "none", cliTwin };
 }
 
 /** A read a scoped token may make: the act it needs, and the run it reads, by `:runId`. */
@@ -379,7 +380,9 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
   write("specPropose", "harness", "POST", "/api/h/:id/spec/propose", "h.spec.edit", {
     dispatch: "job",
   }),
-  read("specDraft", "/api/h/:id/spec/drafts/:draft", "h.read.content"),
+  read("specDraft", "/api/h/:id/spec/drafts/:draft", "h.read.content", [], {
+    argv: ["spec", "drafts", "{draft}", "--harness", "{hrn}"],
+  }),
   read("wizardTemplates", "/api/builders/templates", "h.read"),
   write("wizardCreate", "workspace", "POST", "/api/builders/spec", "home.registry.manage"),
   read("mcpCatalog", "/api/builders/mcp-catalog", "h.read"),

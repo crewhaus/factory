@@ -709,7 +709,9 @@ export const securityCorpus: M3Handler = (ctx) => {
   }
   const last = ctx.jobs
     .recent(50)
-    .find((job) => job.kind === "security corpus check" && job.harnessDir === ctx.harnessDir);
+    .find(
+      (job) => job.kind === "security corpus check" && job.harnessDir === (ctx.harnessDir ?? ""),
+    );
   return {
     ...m3Base(
       corpus !== undefined,

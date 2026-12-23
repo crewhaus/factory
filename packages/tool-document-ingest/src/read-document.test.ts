@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DocumentTooLargeError,
   clearDocumentParsers,
   hasDocumentParser,
   readDocument,
@@ -109,5 +110,36 @@ describe("readDocument", () => {
       content: "abcd",
       truncated: true,
     });
+  });
+});
+
+describe("a caller's parser table", () => {
+  test("reads its formats for that call only, ahead of a registered parser", async () => {
+    const root = folder();
+    writeFileSync(join(root, "a.pdf"), "%PDF");
+    registerDocumentParser(".pdf", () => ({ content: "registered" }));
+    const parsers = new Map([[".pdf", () => ({ content: "the caller's" })]]);
+    const got = await readDocument(root, "a.pdf", { maxBytes: 100, parsers });
+    expect(got).toEqual(expect.objectContaining({ ok: true, content: "the caller's" }));
+    const plain = await readDocument(root, "a.pdf", { maxBytes: 100 });
+    expect(plain).toEqual(expect.objectContaining({ ok: true, content: "registered" }));
+  });
+
+  test("is told the real folder, and a file it finds over the cap is too large", async () => {
+    const root = folder();
+    writeFileSync(join(root, "a.pdf"), "%PDF");
+    const roots: (string | undefined)[] = [];
+    const parsers = new Map([
+      [
+        ".pdf",
+        (_path: string, options: { readonly maxBytes: number; readonly root?: string }) => {
+          roots.push(options.root);
+          throw new DocumentTooLargeError(options.maxBytes);
+        },
+      ],
+    ]);
+    const got = await readDocument(root, "a.pdf", { maxBytes: 100, parsers });
+    expect(got).toEqual(expect.objectContaining({ ok: false, code: "too_large" }));
+    expect(roots).toEqual([root]);
   });
 });

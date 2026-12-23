@@ -641,6 +641,18 @@ describe("project source boundary sites", () => {
     expect(auditBoundarySite(collector, source).map((f) => f.pass)).toEqual([false]);
   });
 
+  test("the creation engine's rows hold against this tree, and fail without the classification", () => {
+    for (const name of ["creation-engine", "creation-engine-interview"]) {
+      const row = site(name);
+      const source = readFileSync(join(repoRoot, row.path), "utf8");
+      expect(auditBoundarySite(row, source).map((f) => f.pass)).toEqual([true]);
+      const unclassified = source
+        .replaceAll("classifyBoundary", "screenNothing")
+        .replaceAll("@crewhaus/boundary-classifier", "./nothing");
+      expect(auditBoundarySite(row, unclassified).map((f) => f.pass)).toEqual([false]);
+    }
+  });
+
   test("the read tools' row fails without the classification, and its lineage row without the tag", () => {
     const tools = site("tool-project");
     const source = readFileSync(join(repoRoot, tools.path), "utf8");

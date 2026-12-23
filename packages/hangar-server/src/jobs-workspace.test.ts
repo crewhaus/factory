@@ -12,12 +12,13 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import { openSession, sessionPaths } from "@crewhaus/creation-engine/session";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { makeFixtureHarness } from "./fixture";
-import { JobRefusedError, createProcessLayer } from "./process";
-import { type TestServer, bootTestServer } from "./testkit";
+import { CANCEL_WAIT_MS, JobRefusedError, createProcessLayer } from "./process";
+import { type FakeChild, type TestServer, bootTestServer, createTestProcessOps } from "./testkit";
 
 const NOW = Date.parse("2026-08-03T00:00:00.000Z");
 const post = (body: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(body) });
@@ -159,6 +160,100 @@ describe("a job with no harness runs in the server's directory, and is checked t
     } finally {
       layer.close();
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a cancelled setup whose job an earlier Home left running", () => {
+  /** A layer that runs nothing, and a session held by one process the test plants. */
+  const left = (lease: Record<string, unknown>, { deaf = false } = {}) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "hangar-left-job-")));
+    const hangarRoot = join(root, "hangar");
+    const { crs } = openSession({
+      root: join(hangarRoot, "creation"),
+      outcome: "something-else",
+      createdBy: null,
+      from: "home",
+    });
+    const ops = createTestProcessOps(() => NOW);
+    const { pid } = ops.spawn({
+      argv: ["crewhaus", "create", "discover", crs],
+      cwd: root,
+      env: {},
+      stdio: { mode: "ignore" },
+    } as never);
+    const child = ops.last() as FakeChild;
+    const waits: number[] = [];
+    writeFileSync(
+      sessionPaths(join(hangarRoot, "creation"), crs).lease,
+      JSON.stringify({
+        pid,
+        startedAtMs: NOW,
+        host: hostname(),
+        homeJob: true,
+        what: "reading your sources",
+        at: "",
+        token: "t",
+        ...lease,
+      }),
+    );
+    const layer = createProcessLayer({
+      registry: openHangarRegistry({ root: join(root, "registry"), env: {} }),
+      env: {},
+      now: () => NOW,
+      onWarn: () => {},
+      hangarRoot,
+      managerVersion: "test",
+      ops: deaf ? { ...ops, terminate: () => child.signals.push("SIGTERM") } : ops,
+      // Every wait is over at once, and counted.
+      clock: {
+        now: () => NOW,
+        setTimeout: (fn, ms) => {
+          waits.push(ms);
+          queueMicrotask(fn);
+          return 0;
+        },
+        clearTimeout: () => {},
+      },
+      noPreflight: true,
+    });
+    const end = () => {
+      layer.close();
+      rmSync(root, { recursive: true, force: true });
+    };
+    return { crs, child, layer, waits, end };
+  };
+
+  test("stops it as it stops its own, and forces one that ignores the signal", async () => {
+    for (const deaf of [false, true]) {
+      const { crs, child, layer, waits, end } = left({}, { deaf });
+      try {
+        await layer.jobs.cancelWorkspace(crs);
+        expect(child.signals).toEqual(deaf ? ["SIGTERM", "SIGKILL"] : ["SIGTERM"]);
+        expect(child.alive).toBe(false);
+        const waited = waits.slice(1).reduce((sum, ms) => sum + ms, 0);
+        expect(waited < CANCEL_WAIT_MS).toBe(true);
+      } finally {
+        end();
+      }
+    }
+  });
+
+  test("signals nothing it cannot tell for that job", async () => {
+    for (const [what, lease] of Object.entries({
+      "a command in a terminal": { homeJob: undefined },
+      "another computer's": { host: "another-computer" },
+      "a process that started at another time": { startedAtMs: NOW - 60_000 },
+      "one whose start was not recorded": { startedAtMs: undefined },
+      "this process": { pid: process.pid },
+    })) {
+      const { crs, child, layer, end } = left(lease);
+      try {
+        await layer.jobs.cancelWorkspace(crs);
+        expect([what, child.signals]).toEqual([what, []]);
+      } finally {
+        end();
+      }
     }
   });
 });

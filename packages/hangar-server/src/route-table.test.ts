@@ -6,6 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   COMMAND_KINDS,
+  OPERATIONS,
   PERMISSIONS,
   PERMISSION_DECLS,
   SCOPED_ACTS,
@@ -189,13 +190,17 @@ describe("the route table", () => {
     expect(legacy.length).toBeGreaterThanOrEqual(100);
   });
 
-  test("a CLI twin is a core kind's own, and nothing else has one", () => {
+  test("a CLI twin is a core kind's own, or a read the terminal has too", () => {
     const kinds = COMMAND_KINDS as Readonly<Record<string, { cliTwin: unknown }>>;
     for (const row of ROUTE_TABLE) {
       if (row.kind !== undefined && !row.kind.startsWith("legacy.")) {
         expect(row.cliTwin).toEqual(kinds[row.kind]?.cliTwin as never);
         // Joining from an invite has no command: only an API client calls it.
         if (row.kind !== "auth.acceptInvite") expect(row.cliTwin).not.toBeNull();
+      } else if (row.key === "specDraft") {
+        // The same read the versioned API serves, so the same command.
+        const same = OPERATIONS.find((op) => op.id === "specs.drafts.get");
+        expect(row.cliTwin).toEqual(same?.cliTwin as never);
       } else {
         expect(row.cliTwin).toBeNull();
       }

@@ -4,7 +4,7 @@
  * handler answers a body and a status; the router masks every answer at its one exit.
  */
 import type { DeviceRequests } from "@crewhaus/access-control";
-import type { OperationRow, ReceiptVia } from "@crewhaus/control-contract";
+import type { CreationCatalogAnswer, OperationRow, ReceiptVia } from "@crewhaus/control-contract";
 import type { LeaseProbe } from "@crewhaus/control-records";
 import type { ApiRunCapacity, ControlService, Projection } from "@crewhaus/control-service";
 import type { ControlClient, ControlTarget } from "@crewhaus/gateway-protocol/control-client";
@@ -14,6 +14,7 @@ import type { ThredzSource } from "@crewhaus/knowledge-index";
 import type { Caller, HomeAccess, RequestAccess } from "../access";
 import type { TextScrubber } from "../mask";
 import type { HomeNotificationsService } from "../notification-ports";
+import type { DemoAvailability } from "../onboarding";
 import type { ThredzTasksRead } from "../thredz";
 import type { ThredzPort } from "../thredz-index";
 import type { StreamSourceDecl } from "./event-map";
@@ -99,6 +100,39 @@ export type V1Deps = {
     },
     command: { readonly commandId: string; readonly by: string },
   ) => JobRecord;
+  /**
+   * Queue one of a creation session's jobs: its command line comes from its kind and session
+   * alone. Absent: Home starts no jobs, and the session says which command to run instead.
+   */
+  readonly submitCreationJob?: (
+    job: {
+      readonly kind: "creation-discover" | "creation-fetch" | "creation-reflect";
+      readonly crs: string;
+      readonly needs: readonly string[];
+    },
+    command: { readonly commandId: string; readonly by: string },
+  ) => JobRecord;
+  /**
+   * Stop a creation session's jobs: a queued one never starts, a running one is ended. It
+   * resolves once each has ended and its receipt says so, or after a bounded wait. Absent:
+   * Home starts no jobs.
+   */
+  readonly cancelWorkspaceJobs?: (crs: string) => Promise<void>;
+  /**
+   * Places on Home's computer a new harness involves. Each is read only for a caller who
+   * manages Home's harnesses. Absent: none is offered.
+   */
+  readonly creationPlaces?: {
+    readonly scanRootCount: () => number;
+    readonly demo: () => DemoAvailability;
+    /** The folder new harnesses go in when nobody names one. */
+    readonly harnessParent?: string;
+    /** The signed templates Home may offer, and why a registry it is told of offers none. */
+    readonly templates?: () => Promise<{
+      readonly templates: CreationCatalogAnswer["registry"];
+      readonly reason: string | null;
+    }>;
+  };
   /** Stop the job a run Home started is running in; `false` when Home holds none for it. */
   readonly stopRunJob?: (entry: HangarHarnessEntry, runId: string) => Promise<boolean>;
   /** Whether Home has room for one more API job run on a harness. Absent: no cap is asked. */
@@ -168,6 +202,8 @@ export type V1Context = {
   readonly query: Readonly<Record<string, string>>;
   /** The request body, checked against the operation's request schema. */
   readonly body: Readonly<Record<string, unknown>>;
+  /** The file the request carried, for an operation whose body is one (`rawBody`). */
+  readonly raw?: Uint8Array;
   readonly access: RequestAccess;
   readonly deps: V1Deps;
   /** The `Idempotency-Key` the caller sent, checked. */

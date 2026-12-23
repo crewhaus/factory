@@ -20,7 +20,7 @@ import { scheduleBlockFrom } from "./blocks/schedule";
 
 export { DELTA_090_ISSUES, type SpecAddIssue };
 export { PLUGIN_ENTRY_TOOL_NAME_PATTERN } from "./blocks/plugins";
-export { REPOSITORY_DEFAULTS } from "./blocks/repositories";
+export { REPOSITORY_DEFAULTS, isCheckCommand } from "./blocks/repositories";
 export {
   AUTHORITY_CLASSES,
   AUTHORITY_PRESETS,
@@ -39,11 +39,14 @@ export {
 // build/run, dependency injection, path traversal). The emitters escape per-site
 // as defense-in-depth, but this is the systemic floor: restrict names to a
 // single-line safe charset so the breakout characters can never enter the IR.
+/** What a harness, a role or a step may be named. One place, so a form asks for what a spec takes. */
+export const SPEC_NAME_RE = /^[\w .:-]+$/;
+
 const safeName = z
   .string()
   .min(1)
   .regex(
-    /^[\w .:-]+$/,
+    SPEC_NAME_RE,
     "name may contain only letters, digits, spaces, and '_ . - :' (no newlines, quotes, slashes, or comment/template delimiters)",
   );
 

@@ -19,7 +19,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ENV_KEY_RE, readEnvFile, upsertEnvVar } from "./env-file";
+import { ENV_KEY_RE, RESERVED_ENV_NAMES, readEnvFile, upsertEnvVar } from "./env-file";
 import { ServiceSetupError } from "./types";
 
 let dir: string;
@@ -351,14 +351,15 @@ describe("upsertEnvVar — file mode", () => {
 });
 
 describe("a name CrewHaus sets for the commands it starts is never written", () => {
-  const names = [
-    "CREWHAUS_HOME_JOB",
-    "CREWHAUS_HOME_JOB_OWNER",
-    "CREWHAUS_HOME_JOB_DECIDER",
-    "CREWHAUS_AGENT_TOOL",
-    "CREWHAUS_LEASE_REF",
-    "CREWHAUS_INTAKE_PAUSE_IGNORED",
-  ];
+  test("the names are exactly the ones the supervisor sets", async () => {
+    const supervisor = (await import(
+      join(import.meta.dir, "..", "..", "harness-supervisor", "src", "job-kinds.ts")
+    )) as { RESERVED_ENV_NAMES: ReadonlySet<string> };
+    expect([...RESERVED_ENV_NAMES].sort()).toEqual([...supervisor.RESERVED_ENV_NAMES].sort());
+    expect(RESERVED_ENV_NAMES.has("CREWHAUS_HOME_JOB_COMMAND")).toBe(true);
+  });
+
+  const names = [...RESERVED_ENV_NAMES];
   for (const name of names) {
     for (const spelling of [
       name,

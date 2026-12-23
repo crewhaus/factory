@@ -9,6 +9,8 @@ import { join } from "node:path";
 import {
   SETTINGS_FILENAME,
   homeAddressOf,
+  modelConnectionOf,
+  readModelConnection,
   readOwnerSettings,
   writeOwnerBlock,
 } from "./owner-settings";
@@ -175,4 +177,39 @@ test("Home's own address is https, or http on this computer, as an origin", () =
   for (const other of ["http://home.example.test", "null", null, 7, userinfo]) {
     expect(homeAddressOf(other)).toBeUndefined();
   }
+});
+
+describe("the model Home itself asks", () => {
+  test("a connection names where its key is, and takes the provider's own name by default", () => {
+    expect(modelConnectionOf({ provider: "anthropic", model: "claude-opus-5" })).toEqual({
+      state: "set",
+      connection: {
+        provider: "anthropic",
+        model: "claude-opus-5",
+        keyVariable: "ANTHROPIC_API_KEY",
+      },
+    });
+    const root = withSettings({
+      ...OWNER,
+      model: { provider: "openai", model: "gpt-5.4", keyVariable: "HOME_MODEL_KEY" },
+    });
+    const read = readModelConnection(root);
+    expect(read.state === "set" && read.connection.keyVariable).toBe("HOME_MODEL_KEY");
+    expect(readModelConnection(tempDir())).toEqual({ state: "absent" });
+  });
+
+  test("a key, an unknown provider and an unknown field are refused", () => {
+    const secretShaped = ["sk", "live", "0123456789abcdef"].join("-");
+    for (const bad of [
+      { provider: "anthropic", model: "m", keyVariable: secretShaped },
+      { provider: "anthropic", model: "m", apiKey: "x" },
+      { provider: "toString", model: "m" },
+      { provider: "anthropic", model: "--model" },
+      "anthropic/m",
+    ]) {
+      const read = modelConnectionOf(bad);
+      expect(read.state).toBe("invalid");
+      expect(JSON.stringify(read)).not.toContain(secretShaped);
+    }
+  });
 });

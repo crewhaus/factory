@@ -58,7 +58,7 @@
  * only be about their own subject. Each handler's docblock carries the write
  * covenant it honours.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname as osHostname, uptime, userInfo } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import {
@@ -97,6 +97,7 @@ import {
   wireControl,
   withOwnStartTime,
 } from "@crewhaus/control-service";
+import { agreementCommitPort, registerAgreementRevisionsHook } from "@crewhaus/creation-engine";
 import { readRunIndex } from "@crewhaus/eval-report";
 import type { GithubPorts, GithubServer } from "@crewhaus/github-app";
 import {
@@ -119,6 +120,7 @@ import {
   type ApiRunInput,
   type GateDecision,
   type HostFacts,
+  type JobRecord,
   type RunfileObservation,
   SpawnPlanError,
   type StartResult,
@@ -126,6 +128,7 @@ import {
   cliTwin,
   createProcessOps,
   isUnforceable,
+  isWorkspaceJob,
   observeRunfile,
   readHarnessEnvFiles,
   readHostFacts,
@@ -270,6 +273,7 @@ import {
   gateOnboarding,
   gateScanRoots,
   installStarter,
+  recordStarter,
   suggestScanRoots,
 } from "./onboarding";
 import {
@@ -349,7 +353,7 @@ import {
   readOnlyRefusal,
 } from "./settings";
 import { SIGN_IN_ROUTES, isSignInPath, serveSignIn } from "./sign-in-routes";
-import { SPEC_SECURITY_PERMISSION } from "./spec-edit";
+import { SPEC_SECURITY_PERMISSION, placeholderIssues } from "./spec-edit";
 import { readSpecFile } from "./spec-read";
 import {
   BADGE_KEYS,
@@ -374,6 +378,8 @@ import {
   sweepsOf,
 } from "./v1/areas";
 import { harnessAttentionOf } from "./v1/attention";
+import type { V1Deps } from "./v1/context";
+import { sessionVisibleToRequest } from "./v1/creation-sessions";
 import { scopedNamer } from "./v1/decided-by";
 import { decisionView } from "./v1/decisions";
 import { indexedNow } from "./v1/knowledge-index-sweep";
@@ -451,6 +457,13 @@ export type HangarServerOptions = {
   /** M4 (HM-12): the demos checkout demo mode copies starters from.
    *  Defaults to `CREWHAUS_DEMOS_DIR` in `env`. */
   readonly demosDir?: string;
+  /** The folder a new harness goes in when nobody names one. Defaults to `~/harnesses`. */
+  readonly harnessParent?: string;
+  /**
+   * The signed templates a new harness can start from. The CLI passes it, since it holds the
+   * publisher keys and the registry's address. Absent: none is offered.
+   */
+  readonly signedTemplates?: NonNullable<V1Deps["creationPlaces"]>["templates"];
   /** M4 (HM-12): the directory shown as "where you started the manager" in
    *  the scan-root picker. Defaults to `process.cwd()`. */
   readonly cwd?: string;
@@ -635,6 +648,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   // anyone else. Decided before anything is read, written or bound.
   const noAuthRefused = noAuth ? noAuthRefusal(hangarRoot) : undefined;
   if (noAuthRefused !== undefined) throw new Error(`hangar-server: ${noAuthRefused}`);
+  // Every change to what a harness may do leaves a row of which settings moved, never of what
+  // they say.
+  registerAgreementRevisionsHook();
   const hostname = opts.hostname ?? "127.0.0.1";
   // Sign-in off answers on this computer only: never on another address, nor beside a LAN one.
   if (noAuth && (!isLoopbackHostname(hostname) || opts.lanHost !== undefined)) {
@@ -873,6 +889,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           .filter((e) => e.missingSince === null && existsSync(e.dir))
           .map((e) => ({ id: e.id, dir: e.dir, groups: e.groups, target: e.target })),
       domains: homeAccess.domains,
+      // An owner's approval of a creator's settings is one commit to the harness's spec.
+      agreements: agreementCommitPort({
+        hangarRoot,
+        writer: "home.creation",
+        check: placeholderIssues,
+      }),
     },
     { mode: homeMode === "resident" ? "resident" : "server" },
   );
@@ -2269,6 +2291,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       warn: onWarn,
       hangarRoot,
       pluginsDir,
+      registry,
     };
     let result: unknown;
     try {
@@ -3246,6 +3269,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       }
       const starter = requireString(body, "starter");
       const destDir = requireAbsoluteDir(body["dir"], "dir");
+      const madeDir = !existsSync(destDir);
       let install: ReturnType<typeof installStarter>;
       try {
         install = installStarter({ demosDir: availability.source, starter, destDir });
@@ -3259,15 +3283,35 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         throw err;
       }
       const header = readHeaderSafe(install.dir);
+      // A folder can be registered while it is empty: that entry is not this install's. A new
+      // one names the real folder, as a generated harness's does, so a cleanup finds it.
+      const real = realpathSync(install.dir);
+      const known = registry.get(install.dir) ?? registry.get(real);
       const entry = registry.upsert({
-        dir: install.dir,
+        dir: known?.dir ?? real,
         ...(header.name !== undefined ? { specName: header.name } : {}),
         ...(header.target !== undefined ? { target: header.target } : {}),
         origin: "manual",
         originDetail: "demo",
       });
       settings.update({ onboarding: { completedAt: new Date(now()).toISOString() } });
-      return json({ ok: true, entry, install }, 201);
+      let crs: string | undefined;
+      try {
+        const command = currentCommand();
+        crs = recordStarter(hangarRoot, install, {
+          id: entry.id,
+          newEntry: known === undefined,
+          madeDir,
+          createdBy: command?.by ?? null,
+          ...(command !== undefined ? { cmd: command.commandId } : {}),
+          now: () => new Date(now()),
+        });
+      } catch (err) {
+        onWarn(
+          `hangar-server: the demo install was not recorded: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return json({ ok: true, entry, install, ...(crs !== undefined ? { crs } : {}) }, 201);
     }
 
     if (head === "search" && rest.length === 0) {
@@ -3466,9 +3510,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       // visible to the operator it exists to inform.
       const limitRaw = url.searchParams.get("recent");
       const limit = limitRaw === null ? undefined : Number.parseInt(limitRaw, 10);
-      // Only the jobs of harnesses this caller may read.
-      const mine = <T extends { readonly harnessId?: string }>(jobs: readonly T[]): T[] =>
-        jobs.filter((job) => job.harnessId === undefined || visibleToRequest(job.harnessId));
+      // Only the jobs of harnesses this caller may read, and a creation session's jobs only
+      // for who may see that session.
+      const mine = (jobs: readonly JobRecord[]): JobRecord[] =>
+        jobs.filter((job) =>
+          isWorkspaceJob(job)
+            ? sessionVisibleToRequest(hangarRoot, job.crs, signIn.snapshot())
+            : job.harnessId === undefined || visibleToRequest(job.harnessId),
+        );
       return json({
         pending: mine(processes.jobs.pending()),
         running: mine(processes.jobs.running()),
@@ -3729,6 +3778,25 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         commandId: command.commandId,
         by: command.by,
       }),
+    // What a creation session's step starts: its own closed command, in its own folder.
+    submitCreationJob: (job, command) =>
+      processes.jobs.submitWorkspace({
+        kind: job.kind,
+        crs: job.crs,
+        commandId: command.commandId,
+        by: command.by,
+        needs: [...job.needs],
+      }),
+    cancelWorkspaceJobs: async (crs) => {
+      await processes.jobs.cancelWorkspace(crs);
+      await controlService.jobs.idle();
+    },
+    creationPlaces: {
+      scanRootCount: () => registry.listScanRoots().length,
+      demo: () => demoAvailability(env, demosDir),
+      harnessParent: opts.harnessParent ?? join(homedir(), "harnesses"),
+      ...(opts.signedTemplates !== undefined ? { templates: opts.signedTemplates } : {}),
+    },
     // What an inbox item's choice starts: a closed command in the harness folder.
     submitItemJob: (entry, job, command) =>
       processes.jobs.submit({
