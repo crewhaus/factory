@@ -560,6 +560,11 @@ describe("the clone reader", () => {
       // One that has aborted ends each read; with none, the calls have only their own limit.
       const ended = await readAll(AbortSignal.abort());
       expect(ended.answers.map((a) => a.ok)).toEqual([false, false, false]);
+      // A read that was stopped is not a file that is missing.
+      expect(ended.answers[1]).toMatchObject({ code: "unreadable" });
+      expect(await cloneReader(b.dir, "app").readBlob(synced.baseSha, "NONE.md", 9)).toMatchObject({
+        code: "missing",
+      });
       const without = await readAll();
       expect(without.answers.map((a) => a.ok)).toEqual([true, true, true]);
       expect(without.calls.every((c) => c.signal?.aborted !== true)).toBe(true);

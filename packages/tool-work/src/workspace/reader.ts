@@ -286,8 +286,11 @@ export function cloneReader(
         ...until,
         args: ["ls-tree", "-l", "-z", "--full-tree", sha, "--", path],
       });
-      const entry =
-        listed.code === 0 ? parseTree(listed.stdout).find((e) => e.path === path) : undefined;
+      // A listing that failed or was stopped says nothing about whether the file is there.
+      if (listed.code !== 0) {
+        return { ok: false, code: "unreadable", reason: `${path} could not be read` };
+      }
+      const entry = parseTree(listed.stdout).find((e) => e.path === path);
       if (entry === undefined || entry.type !== "blob") {
         return { ok: false, code: "missing", reason: `${path} is not a file at that commit` };
       }
