@@ -89,8 +89,13 @@ describe("a repository", () => {
     try {
       const server = { api: host.url.origin, git: host.url.origin };
       for (const [i, credentialOf] of [
-        // The connection names a variable that nothing here sets.
-        () => ({ ok: true, credentialRef: { kind: "env", name: "PROJECT_HOST" } }) as const,
+        // The connection is for this host, and names a variable that nothing here sets.
+        () =>
+          ({
+            ok: true,
+            credentialRef: { kind: "env", name: "PROJECT_HOST" },
+            apiOrigin: host.url.origin,
+          }) as const,
         // The connection is not one this session may use.
         () => ({ ok: false, remedy: "connect-github" }) as const,
       ].entries()) {
