@@ -27,6 +27,7 @@ import {
   normalizePathLexically,
   normalizePhoneNumber,
 } from "./index";
+import { plainNames } from "./plain-names";
 
 // ---------------------------------------------------------------------------
 // The 0.7.0 compiler, kept verbatim as the ORACLE for the language the new
@@ -861,6 +862,138 @@ describe("declared operative values", () => {
     expect(fires("Read(acme/**)", folded)).toBe(true);
     // Folding widens only what a deny catches, never which file it names.
     expect(fires("Read(acme/y)", folded)).toBe(false);
+  });
+
+  test("where the filesystem ignores case, a deny or ask on a path also reads each name's plain form", () => {
+    const fires = (pattern: string, value: Partial<OperativeValue> & { canonical: string[] }) =>
+      matchesPattern(
+        compilePattern(pattern),
+        pattern.slice(0, pattern.indexOf("(")),
+        {},
+        { ...restrict, operativeValues: [{ kind: "path", ...value }] },
+      );
+    const grants = (pattern: string, value: string, caseInsensitive: boolean) =>
+      matchesPattern(
+        compilePattern(pattern),
+        "Write",
+        {},
+        {
+          ...allow,
+          operativeValues: [
+            { kind: "path", canonical: [value], ...(caseInsensitive ? { caseInsensitive } : {}) },
+          ],
+        },
+      );
+    for (const [pattern, value] of [
+      ["Write(AGENTS.md)", "AGENTS.md::$DATA"],
+      ["Write(AGENTS.md)", "AGENTS.md."],
+      ["Write(AGENTS.md)", "AGENTS.md . "],
+      ["Write(AGENTS.md)", "agents.MD:x"],
+      ["Write(secrets/*.pem)", "secrets/k.pem."],
+      ["Write(secrets/*.pem)", "secrets/k.pem:x"],
+      ["Write(secrets/*.pem)", "secrets./k.pem"],
+      ["Write(secrets/*.pem)", "secrets::$INDEX_ALLOCATION/k.pem"],
+      ["Write(C:/ws/AGENTS.md)", "C:/ws/AGENTS.md::$DATA"],
+      ["Write(/ws/AGENTS.md)", "/ws./AGENTS.md "],
+    ] as const) {
+      const marked = { canonical: [value], caseInsensitive: true };
+      expect({ pattern, value, fires: fires(pattern, marked) }).toEqual({
+        pattern,
+        value,
+        fires: true,
+      });
+      // A spelling the call was written with is read the same way.
+      expect(fires(pattern, { ...marked, canonical: ["other"], spellings: [value] })).toBe(true);
+      // Where names are told apart by case, each of these names its own file.
+      expect({ pattern, value, fires: fires(pattern, { canonical: [value] }) }).toEqual({
+        pattern,
+        value,
+        fires: false,
+      });
+      // An allow grants the name it writes and no other spelling.
+      for (const caseInsensitive of [true, false]) {
+        expect({ pattern, value, grants: grants(pattern, value, caseInsensitive) }).toEqual({
+          pattern,
+          value,
+          grants: false,
+        });
+      }
+    }
+    // Another name is another file, and the glob is read as written: one
+    // that writes such a spelling fires on it and not on the plain name.
+    const marked = (value: string) => ({ canonical: [value], caseInsensitive: true });
+    expect(fires("Write(AGENTS.md)", marked("AGENTS.mdx"))).toBe(false);
+    expect(fires("Write(AGENTS.md)", marked("AGENTS.md.x"))).toBe(false);
+    expect(fires("Write(AGENTS.md.)", marked("AGENTS.md."))).toBe(true);
+    expect(fires("Write(AGENTS.md.)", marked("AGENTS.md"))).toBe(false);
+  });
+
+  test("a deny beneath a directory fires on a walk of its plain name, where the filesystem ignores case", () => {
+    const walk = (prefix: string, caseInsensitive: boolean) =>
+      matchesPattern(
+        compilePattern("RemovePath(secrets/prod/**)"),
+        "RemovePath",
+        {},
+        {
+          ...restrict,
+          operativeValues: [
+            {
+              kind: "path",
+              canonical: [prefix.slice(0, -1)],
+              beneath: [prefix],
+              ...(caseInsensitive ? { caseInsensitive } : {}),
+            },
+          ],
+        },
+      );
+    expect(walk("secrets/", true)).toBe(true);
+    for (const prefix of ["secrets./", "secrets::$DATA/", "SECRETS /"]) {
+      expect({ prefix, fires: walk(prefix, true) }).toEqual({ prefix, fires: true });
+      expect({ prefix, fires: walk(prefix, false) }).toEqual({ prefix, fires: false });
+    }
+    expect(walk("secretsx./", true)).toBe(false);
+  });
+
+  test("a path's plain names: the cut, the trim, and what stays as written", () => {
+    for (const [path, plain] of [
+      ["AGENTS.md::$DATA", "AGENTS.md"],
+      ["AGENTS.md . ", "AGENTS.md"],
+      ["a./b:c/d ", "a/b/d"],
+      ["a.\\b:c\\d ", "a\\b\\d"],
+      ["C:/ws/x:y", "C:/ws/x"],
+      ["C:\\ws.\\x", "C:\\ws\\x"],
+      ["a/C:/x", "a/C/x"],
+      ["a .:b", "a"],
+    ] as const) {
+      expect({ path, plain: plainNames(path) }).toEqual({ path, plain });
+    }
+    // Nothing to cut or trim, or nothing that would be left.
+    for (const path of [
+      ...["", ".", "..", "...", " ", "/", "//", "./", "../", "../..", ":x", "::", "..:x", " :x"],
+      ...["C:", "C:/", "c:\\", "/a/b", "a b/.c", ".env", "a..b", "src/.../x"],
+    ]) {
+      expect({ path, plain: plainNames(path) }).toEqual({ path, plain: path });
+    }
+  });
+
+  test("a plain name is cut and trimmed as tool-safety's foldedName cuts and trims one", async () => {
+    const { foldedName } = await import("../../tool-safety/src/fs/protected");
+    // Every name of up to five of these characters that holds no separator.
+    const chars = ["a", ".", ":", " ", "b"];
+    let names = [""];
+    let compared = 0;
+    for (let length = 1; length <= 5; length++) {
+      names = names.flatMap((name) => chars.map((c) => name + c));
+      for (const name of names) {
+        // A drive on its own is a path's, not a name's.
+        if (/^[a-z]:$/.test(name)) continue;
+        if (plainNames(name) !== foldedName(name)) {
+          expect({ name, plain: plainNames(name) }).toEqual({ name, plain: foldedName(name) });
+        }
+        compared++;
+      }
+    }
+    expect(compared).toBeGreaterThan(3000);
   });
 
   test("a value whose qualifier was left out too stands for every <qualifier>/<value>", () => {

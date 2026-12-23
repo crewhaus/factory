@@ -56,6 +56,20 @@ describe("permissionRuleFindings — what each finding says, and where", () => {
     ]);
   });
 
+  test("a list's path is charged beside each of its findings, so a long one reaches the bound", () => {
+    const name = "n".repeat(100_000);
+    const denies = Array.from({ length: 1000 }, (_, i) => `mcp__nope__x${i}`).join(", ");
+    const yaml = `${CLI}  sub_agents:\n    ? ${name}\n    : description: d\n      instructions: i\n      permissions: { allow: [], deny: [${denies}] }\n`;
+    const spec = parseSpec(yaml);
+    const problems = permissionRuleProblemsOf(spec, lower(spec));
+    expect(problems.at(-1)?.code).toBe("rule-not-checked");
+    expect(problems.at(-1)?.list).toBe(`agent.sub_agents.${name}.permissions.deny`);
+    expect(problems.length).toBeGreaterThan(100);
+    expect(problems.reduce((n, p) => n + p.list.length, 0)).toBeLessThan(
+      matcher.RULE_PROBLEM_LIMITS.steps + 2 * name.length,
+    );
+  });
+
   test("a note is never escalated: its code is permission-rule-note", () => {
     const yaml = `${CLI}tools: [read]\npermissions:\n  rules:\n    - { type: alwaysAllow, pattern: "NoSuchTool(**)" }\n`;
     expect(findings(yaml).map((w) => w.code)).toEqual(["permission-rule-note"]);

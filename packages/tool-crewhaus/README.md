@@ -106,6 +106,9 @@ A rule that compiles but can never fire as written — a spec key where the tool
 name belongs (`removePath(src/**)` for `RemovePath(src/**)`), or an argument
 pattern the tool's operative field cannot match — is listed under
 `ruleProblems` with its fix and counted as covering nothing.
+Checking the rules and matching them against tools each do a bounded amount of
+work: on a very large spec, where either stops, a finding says so and each
+decision it could not verify is marked `unverified`.
 Builtins are reported with their own flags from the builtin manifest, rules
 are matched against the name the engine sees (`JavaScript`, not a guess from
 the key `javascript`), and an `all-<category>` selector is audited as the

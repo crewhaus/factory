@@ -37,6 +37,7 @@
 import {
   type CompiledPattern,
   type InclusionBudget,
+  MCP_TOOL_NAME_PREFIX,
   PatternParseError,
   compilePattern,
   globIncludedIn,
@@ -91,7 +92,8 @@ export type PermissionRuleProblemCode =
   /**
    * A deny or ask below an allow, in the same layer, that matches every call
    * it would: the first matching rule decides, so it never fires (except in
-   * plan mode, which reads no allow). See {@link shadowedPermissionRules}.
+   * plan mode, which reads no allow). For a rule on an MCP tool, in either
+   * spelling of the tool's name. See {@link shadowedPermissionRules}.
    */
   | "shadowed-by-allow"
   /**
@@ -129,6 +131,11 @@ export type PermissionRuleProblem = {
 
 export type PermissionRuleProblemsInput = {
   readonly rules: ReadonlyArray<{ readonly type: string; readonly pattern: string }>;
+  /**
+   * Where the rules sit in the spec, for a caller that names it beside each
+   * finding: its length is then charged with the finding's text.
+   */
+  readonly path?: string;
   /** The tools the spec grants. */
   readonly granted: ReadonlyArray<RuleToolDescriptor>;
   /** Every tool the caller knows exists (the builtins), granted or not. */
@@ -149,14 +156,18 @@ export type PermissionRuleProblemsInput = {
  * How much work the checks of one {@link permissionRuleProblems} call (or of
  * every call sharing its `budget`) do at most. One step is one automaton
  * state visited while a tool glob is matched against a name, one element of
- * the working array each such match fills, one cell of a near-miss
- * comparison, one known or granted tool, one name looked up, one declared
- * MCP server read (with its name's length), or a few for each character of
- * a rule's text read or compiled. A tool glob that is a literal name is
- * looked up, not matched against each tool; a wildcard one is matched only
- * against the tools that start with its fixed start, hold its letters and
- * are no shorter than its shortest match, and once per budget for each
- * distinct glob, however many rules or lists repeat it.
+ * the working array each such match fills, one character of an MCP tool's
+ * name read for its older spelling, one cell of a near-miss comparison, one
+ * known or granted tool, one name looked up, one declared MCP server read
+ * (with its name's length), one character of a finding's text (its message,
+ * its fix, and the path of its list where the caller gives one), or a few for
+ * each character of a rule's text read or compiled. A finding's text is
+ * charged before the finding is kept, so what the findings hold is bounded
+ * too. A tool glob that is a literal name is looked up, not matched against
+ * each tool; a wildcard one is matched only against the tools that start with
+ * its fixed start, hold its letters and are no shorter than its shortest
+ * match, and once per budget for each distinct glob, however many rules or
+ * lists repeat it.
  */
 export const RULE_PROBLEM_LIMITS = { steps: 1 << 24 } as const;
 
@@ -582,11 +593,13 @@ class RuleWork {
 
   /**
    * {@link matchesToolName}, with the states it visits and the array it
-   * fills charged. The budget is read first: a spent one answers nothing.
+   * fills charged. The budget is read first: a spent one answers nothing. It
+   * is the match's limit too, so a match that would pass it stops there, and
+   * the charge below then throws.
    */
   matches(compiled: CompiledPattern, value: string): boolean {
     if (this.budget.steps <= 0) throw new RuleChecksSpent();
-    const work = { steps: 0 };
+    const work = { steps: 0, limit: this.budget.steps };
     const answer = matchesToolName(compiled, value, work);
     const tests = legacyMcpToolName(value) === undefined ? 1 : 2;
     this.spend(work.steps + tests * automatonSizeBound(compiled));
@@ -932,7 +945,10 @@ function checkRule(
     throw err;
   }
   const { tool: toolGlob, arg } = split(rule.pattern);
-  const report = (code: PermissionRuleProblemCode, message: string, suggestion?: string) =>
+  // A finding quotes the rule, and the tools or servers it is about, whose
+  // names may have been read for an earlier rule: its text is charged here.
+  const report = (code: PermissionRuleProblemCode, message: string, suggestion?: string) => {
+    work.spend(message.length + (suggestion?.length ?? 0) + (input.path?.length ?? 0));
     problems.push({
       type: rule.type,
       pattern: rule.pattern,
@@ -940,6 +956,7 @@ function checkRule(
       message,
       ...(suggestion !== undefined ? { suggestion } : {}),
     });
+  };
 
   const matched = work
     .reaching(compiled, input.granted, "name")
@@ -1312,15 +1329,29 @@ export type ShadowedRuleProblem = PermissionRuleProblem & {
  * allows whose fixed start (the text before their first wildcard) its name
  * starts with, because every name such an allow matches starts that way;
  * each of those comparisons reads the name through the allow's automaton, a
- * character at a time, and is charged to `steps`.
+ * character at a time, and is charged to `steps`. A comparison of a deny or
+ * ask on an MCP tool in its other spelling spends no pair either, wildcard or
+ * not: it is charged to `steps` the same way.
  *
  * `steps`: everything else, counted as {@link InclusionBudget} counts it:
  * the automaton work of every comparison, literal reads included; a fixed
- * {@link ORDER_COMPARE_STEPS} for each comparison of a name; one step for
- * each character of a name looked up among the allows' fixed starts, and
- * one for each allow that lookup finds; plus a few steps for each character
- * of each rule's text, which is compiled and read once, so a few very long
- * patterns are bounded as well as many short ones.
+ * {@link ORDER_COMPARE_STEPS} for each comparison of a name, or of an MCP
+ * tool's other spelling; one step for each character of a name looked up
+ * among the allows' fixed starts, and one for each allow that lookup finds;
+ * one for each character of a finding's message, which quotes the rule and
+ * the allow, and of the path of its list; one for each character of the path
+ * of every list but `permissions.rules`, which is read to find the two lists
+ * of one sub-agent; plus a few steps for each character of each rule's text,
+ * which is compiled and read once, so a few very long patterns are bounded as
+ * well as many short ones.
+ *
+ * What the check holds and returns is bounded too. Each list's path is
+ * charged before it is read, and each finding's text before the finding is
+ * kept. The index of the allows' fixed starts has at most two nodes for each
+ * wildcard allow, however long its text, and a list with nothing to look up
+ * has none. Of the automata it builds, the check keeps one for each distinct
+ * text as written, while the one for a rule's other spelling goes with the
+ * rule.
  *
  * Neither bound is reached on the lists the tests measure: ordinary rules;
  * MCP tool names allowed by server or verb wildcards, hundreds of them,
@@ -1339,8 +1370,9 @@ const ORDER_TEXT_STEPS = 2;
 
 /**
  * Steps of {@link RULE_ORDER_LIMITS} charged for each comparison of a deny or
- * ask that names one tool with a wildcard allow, before the comparison's own
- * automaton work: what a call costs however soon its read settles.
+ * ask that names one tool, or of one read in its other MCP spelling, with a
+ * wildcard allow, before the comparison's own automaton work: what a call
+ * costs however soon its read settles.
  */
 export const ORDER_COMPARE_STEPS = 4;
 
@@ -1374,6 +1406,14 @@ export type ShadowedRuleOptions = {
  * none of which a scoped allow grants. So a scoped allow is never reported,
  * however wide.
  *
+ * A rule on an MCP tool is read in both of its spellings,
+ * `mcp__<server>__<tool>` and `<server>__<tool>`, as the engine reads it
+ * ({@link matchesToolName}). So `alwaysAllow github__*` above `alwaysDeny
+ * mcp__github__delete_repo` is reported, and so is the reverse. A hit found
+ * through the other spelling holds for the MCP tool the rule names, and its
+ * message says so: the rule may still fire on a tool registered under exactly
+ * the name it is written with.
+ *
  * Plan mode reads no allow rule, so a shadowed deny still acts there. In a
  * spec whose mode is `plan` (see {@link ShadowedRuleOptions}), every list
  * runs in plan mode — a sub-agent inherits its parent's mode — so each hit
@@ -1388,9 +1428,9 @@ export type ShadowedRuleOptions = {
  * with a wildcard allow above it, and at most `steps` of work across every
  * comparison and the reading of each rule's text. An allow that names one
  * tool is compared by that name, at no pair, and a deny or ask that names
- * one tool is read through each wildcard allow above it whose fixed start
- * its name carries, charged to `steps` alone; so on the lists
- * {@link RULE_ORDER_LIMITS} names, the findings are
+ * one tool, or is read in its other MCP spelling, is read through each
+ * wildcard allow above it whose fixed start it carries, charged to `steps`
+ * alone; so on the lists {@link RULE_ORDER_LIMITS} names, the findings are
  * those of a check with no bound. When a bound is reached, the check stops
  * there: the findings already shown are kept, and one `order-not-checked`
  * note names the rule and the list where it stopped. Nothing after that rule
@@ -1402,11 +1442,16 @@ export function shadowedPermissionRules(
 ): ShadowedRuleProblem[] {
   const plan = opts.mode === "plan";
   const code: PermissionRuleProblemCode = plan ? "shadowed-outside-plan" : "shadowed-by-allow";
-  // Under plan mode the rule is live: say when it would stop firing.
-  const lead = (rule: { readonly type: string; readonly pattern: string }): string =>
-    plan
-      ? `rule "${rule.type} ${rule.pattern}" fires in this spec's plan mode, which reads no allow, and in no other mode (\`--permission-mode\` sets one):`
-      : `rule "${rule.type} ${rule.pattern}" never fires outside plan mode:`;
+  // Under plan mode the rule is live: say when it would stop firing. A hit
+  // found through the other MCP spelling holds for the MCP tool alone.
+  const lead = ({ rule, otherSpelling }: ShadowHit): string => {
+    const on = otherSpelling ? " on an MCP tool it names" : "";
+    return plan
+      ? `rule "${rule.type} ${rule.pattern}" fires in this spec's plan mode, which reads no allow, and in no other mode${on} (\`--permission-mode\` sets one):`
+      : `rule "${rule.type} ${rule.pattern}" never fires outside plan mode${on}:`;
+  };
+  const matches = (hit: ShadowHit): string =>
+    hit.otherSpelling ? "matches that tool in its other spelling" : "matches every call it matches";
   const budget: OrderBudget = {
     pairs: opts.limits?.pairs ?? RULE_ORDER_LIMITS.pairs,
     inclusion: { steps: opts.limits?.steps ?? RULE_ORDER_LIMITS.steps },
@@ -1425,42 +1470,64 @@ export function shadowedPermissionRules(
     });
     return out;
   };
-  for (const list of lists) {
-    const found = shadowsIn(list.rules, budget);
-    for (const hit of found.hits) {
+  const show = (hits: ReadonlyArray<ToldHit>, list: string): void => {
+    for (const { hit, message } of hits) {
       out.push({
         type: hit.rule.type,
         pattern: hit.rule.pattern,
         code,
-        message: `${lead(hit.rule)} "alwaysAllow ${hit.allow}", above it in the same list, matches every call it matches, and the first rule that matches a call decides it. Move it above "alwaysAllow ${hit.allow}".`,
-        list: list.path,
+        message,
+        list,
         shadowedBy: hit.allow,
       });
     }
+  };
+  for (const list of lists) {
+    const found = shadowsIn(
+      list.rules,
+      list.path,
+      (hit) =>
+        `${lead(hit)} "alwaysAllow ${hit.allow}", above it in the same list, ${matches(hit)}, and the first rule that matches a call decides it. Move it above "alwaysAllow ${hit.allow}".`,
+      budget,
+    );
+    show(found.hits, list.path);
     if (found.stoppedAt !== undefined) return stopAt(found.stoppedAt, list.path);
   }
+  // A sub-agent's two lists are told by their paths. A path repeats every
+  // name above its list, and reading one may copy it whole, so each is charged
+  // its length first. `permissions.rules` is no sub-agent's, and a list with no
+  // rule has nothing to compare.
   const allowLists = new Map<string, PermissionRuleList>();
+  const denyLists: Array<{ readonly owner: string; readonly list: PermissionRuleList }> = [];
+  let firstRead:
+    | { readonly rule: PermissionRuleList["rules"][number]; readonly path: string }
+    | undefined;
   for (const list of lists) {
+    const rule = list.rules[0];
+    if (rule === undefined || list.path === "permissions.rules") continue;
+    firstRead ??= { rule, path: list.path };
+    budget.inclusion.steps -= list.path.length;
+    // No deny list has been compared with its allow list yet, so the check
+    // says it stopped at the first list that may be one of the two.
+    if (budget.inclusion.steps <= 0) return stopAt(firstRead.rule, firstRead.path);
     if (list.path.endsWith(".permissions.allow")) {
       allowLists.set(list.path.slice(0, -".allow".length), list);
+    } else if (list.path.endsWith(".permissions.deny")) {
+      denyLists.push({ owner: list.path.slice(0, -".deny".length), list });
     }
   }
-  for (const list of lists) {
-    if (!list.path.endsWith(".permissions.deny")) continue;
-    const allow = allowLists.get(list.path.slice(0, -".deny".length));
+  for (const { owner, list } of denyLists) {
+    const allow = allowLists.get(owner);
     if (allow === undefined) continue;
     const combined = [...allow.rules, ...list.rules];
-    const found = shadowsIn(combined, budget);
-    for (const hit of found.hits) {
-      out.push({
-        type: hit.rule.type,
-        pattern: hit.rule.pattern,
-        code,
-        message: `${lead(hit.rule)} a sub-agent's allow list is read before its deny list, and "alwaysAllow ${hit.allow}" in ${allow.path} matches every call it matches. Narrow that allow to what the sub-agent should run, so the deny is reached.`,
-        list: list.path,
-        shadowedBy: hit.allow,
-      });
-    }
+    const found = shadowsIn(
+      combined,
+      list.path,
+      (hit) =>
+        `${lead(hit)} a sub-agent's allow list is read before its deny list, and "alwaysAllow ${hit.allow}" in ${allow.path} ${matches(hit)}. Narrow that allow to what the sub-agent should run, so the deny is reached.`,
+      budget,
+    );
+    show(found.hits, list.path);
     if (found.stoppedAt !== undefined) return stopAt(found.stoppedAt, list.path);
   }
   return out;
@@ -1474,6 +1541,20 @@ type OrderBudget = {
   readonly inclusion: InclusionBudget;
 };
 
+/** A rule an earlier bare allow always beats, and the first such allow. */
+type ShadowHit = {
+  readonly rule: { readonly type: string; readonly pattern: string };
+  readonly allow: string;
+  /**
+   * The allow covers the rule read in its other MCP spelling, and no allow
+   * covers it as written: it holds for the MCP tool the rule names.
+   */
+  readonly otherSpelling: boolean;
+};
+
+/** A hit, and what its finding says. */
+type ToldHit = { readonly hit: ShadowHit; readonly message: string };
+
 /**
  * The deny and ask rules an earlier bare allow shadows, with the first such
  * allow. An allow whose tool pattern is a literal covers exactly the deny
@@ -1485,34 +1566,48 @@ type OrderBudget = {
  * one pair of `budget`. A deny that names one tool is compared only with
  * those whose fixed start its name starts with: every name a glob matches
  * starts with the text before its first wildcard, so no other allow matches
- * it. Its name is looked up among the fixed starts a character at a time,
+ * it. Its name is looked up among the fixed starts ({@link AllowsByStart}),
  * and each comparison is a read of that name; it spends no pair, but a fixed
- * {@link ORDER_COMPARE_STEPS} of `budget.inclusion` besides the read. Every
- * comparison's automaton work spends `budget.inclusion`, as does each rule's
- * text before it is read. When either bound is reached,
- * `stoppedAt` is the rule being checked: it and every rule after it are
- * unchecked, and `hits` holds what was shown before it.
+ * {@link ORDER_COMPARE_STEPS} of `budget.inclusion` besides the read.
+ *
+ * A deny no allow covers as written, whose tool pattern names an MCP tool in
+ * one of its two spellings, is then read in the other
+ * ({@link otherMcpSpelling}): looked up among the literal allows and among
+ * the fixed starts by its own fixed start, wildcard or not, and each
+ * comparison is charged as a read of a name is. The first allow in the list
+ * that covers it is the one named.
+ *
+ * Every comparison's automaton work spends `budget.inclusion`, as does each
+ * rule's text before it is read. So does the text of each hit's finding, a
+ * step a character, before the hit is kept: what `tell` says of it, which
+ * quotes the allow once or twice, and `path`, the list the finding names.
+ * When either bound is reached, `stoppedAt` is the rule being checked: it and
+ * every rule after it are unchecked, and `hits` holds what was shown before
+ * it.
  */
 function shadowsIn(
   rules: ReadonlyArray<{ readonly type: string; readonly pattern: string }>,
+  path: string,
+  tell: (hit: ShadowHit) => string,
   budget: OrderBudget,
 ): {
-  readonly hits: ReadonlyArray<{
-    readonly rule: { readonly type: string; readonly pattern: string };
-    readonly allow: string;
-  }>;
+  readonly hits: ReadonlyArray<ToldHit>;
   readonly stoppedAt?: { readonly type: string; readonly pattern: string };
 } {
-  const hits: Array<{
-    readonly rule: { readonly type: string; readonly pattern: string };
-    readonly allow: string;
-  }> = [];
+  const hits: ToldHit[] = [];
+  /** Keep a hit, its finding's text charged first; `false` once the budget is spent. */
+  const keep = (hit: ShadowHit): boolean => {
+    const message = tell(hit);
+    budget.inclusion.steps -= message.length + path.length;
+    if (budget.inclusion.steps <= 0) return false;
+    hits.push({ hit, message });
+    return true;
+  };
   // The bare allows with a wildcard in their tool pattern, in order, each
   // with its position among all the rules; and each literal one's tool name,
   // with the first allow that names it.
   const wildcardAllows: WildcardAllow[] = [];
-  // The same allows filed by their fixed start, one character per level.
-  const starts: StartNode = { next: new Map(), allows: [] };
+  const byStart = new AllowsByStart(wildcardAllows);
   const literalAllows = new Map<string, { readonly pattern: string; readonly at: number }>();
   for (const [at, rule] of rules.entries()) {
     // Each rule's text is compiled and read once, charged by its length.
@@ -1526,12 +1621,11 @@ function shadowsIn(
       // malformed elsewhere, and the engine treats it as matching everything.
       continue;
     }
+    const literal = compiled._toolRe.isLiteral;
     if (rule.type === "alwaysAllow") {
       if (compiled.argGlob === null) {
-        if (!compiled._toolRe.isLiteral) {
-          const wildcard = { pattern: rule.pattern, toolGlob: compiled.toolGlob, at };
-          wildcardAllows.push(wildcard);
-          fileByStart(starts, fixedStart(compiled.toolGlob), wildcard);
+        if (!literal) {
+          wildcardAllows.push({ pattern: rule.pattern, toolGlob: compiled.toolGlob, at });
         } else {
           const name = literalPrefix(compiled.toolGlob);
           if (!literalAllows.has(name)) literalAllows.set(name, { pattern: rule.pattern, at });
@@ -1540,19 +1634,17 @@ function shadowsIn(
       continue;
     }
     if (rule.type !== "alwaysDeny" && rule.type !== "alwaysAsk") continue;
-    const named = compiled._toolRe.isLiteral
-      ? literalAllows.get(literalPrefix(compiled.toolGlob))
-      : undefined;
+    const start = literalPrefix(compiled.toolGlob);
+    const named = literal ? literalAllows.get(start) : undefined;
     let covering = named?.pattern;
     // An allow below the first literal one that names this tool is never
     // the first that covers it.
     const before = named?.at ?? Number.POSITIVE_INFINITY;
-    const literal = compiled._toolRe.isLiteral;
     // A deny or ask that names one tool is compared only with the allows
     // whose fixed start its name carries, each read of the name charged to
     // `budget.inclusion` with a fixed cost besides: it spends no pair.
     const candidates = literal
-      ? allowsStartingIn(starts, literalPrefix(compiled.toolGlob), before, budget.inclusion)
+      ? byStart.startingIn(start, before, budget.inclusion)
       : wildcardAllows;
     if (candidates === undefined) return { hits, stoppedAt: rule };
     for (const allow of candidates) {
@@ -1572,20 +1664,92 @@ function shadowsIn(
         break;
       }
     }
-    if (covering !== undefined) hits.push({ rule, allow: covering });
+    if (covering !== undefined) {
+      if (!keep({ rule, allow: covering, otherSpelling: false })) return { hits, stoppedAt: rule };
+      continue;
+    }
+    const other = otherMcpSpelling(compiled.toolGlob, start, literal);
+    if (other === undefined) continue;
+    const otherStart = literalPrefix(other);
+    const otherNamed = literal ? literalAllows.get(otherStart) : undefined;
+    const otherBefore = otherNamed?.at ?? Number.POSITIVE_INFINITY;
+    // Every name the other spelling matches starts with its fixed start, so
+    // an allow that covers it has a fixed start that one carries.
+    const others = byStart.startingIn(otherStart, otherBefore, budget.inclusion);
+    if (others === undefined) return { hits, stoppedAt: rule };
+    const shortened = other.length < compiled.toolGlob.length;
+    let otherCovering = otherNamed?.pattern;
+    // This spelling is read for this rule alone, so its automaton is let go
+    // with the rule: the check keeps one for each rule's text as written.
+    const reading = {};
+    for (const allow of others) {
+      // An allow that starts with a run of any characters matches
+      // `mcp__<name>` whenever it matches `<name>`: it was compared above.
+      if (shortened && allow.toolGlob.startsWith("*") && !allow.toolGlob.startsWith("**/")) {
+        continue;
+      }
+      budget.inclusion.steps -= ORDER_COMPARE_STEPS;
+      if (budget.inclusion.steps <= 0) return { hits, stoppedAt: rule };
+      const covered = globIncludedIn(other, allow.toolGlob, budget.inclusion, reading);
+      if (budget.inclusion.steps <= 0) return { hits, stoppedAt: rule };
+      if (covered) {
+        otherCovering = allow.pattern;
+        break;
+      }
+    }
+    if (otherCovering !== undefined && !keep({ rule, allow: otherCovering, otherSpelling: true })) {
+      return { hits, stoppedAt: rule };
+    }
   }
   return { hits };
+}
+
+/**
+ * A deny or ask's tool pattern in the other spelling of the MCP tools it
+ * names: without `mcp__` when it is written with it, with `mcp__` when it is
+ * not, as {@link legacyMcpToolName} relates the two. `start` is the pattern's
+ * text before its first wildcard. Only a pattern whose whole `<server>__`
+ * comes before any wildcard, and is followed by a tool or a wildcard, has
+ * one: `Bash`, `Read*`, `github_x`, `mcp__*` and `mcp__git*` have none, and
+ * nor has one whose `mcp__` is written with escapes. Since `<server>__` is
+ * fixed text, adding or taking away the prefix changes no wildcard's meaning.
+ */
+function otherMcpSpelling(toolGlob: string, start: string, literal: boolean): string | undefined {
+  // One letter stands for what a wildcard after the fixed start matches.
+  const named = literal ? start : `${start}x`;
+  if (toolGlob.startsWith(MCP_TOOL_NAME_PREFIX)) {
+    return legacyMcpToolName(named) === undefined
+      ? undefined
+      : toolGlob.slice(MCP_TOOL_NAME_PREFIX.length);
+  }
+  if (named.startsWith(MCP_TOOL_NAME_PREFIX)) return undefined;
+  return legacyMcpToolName(`${MCP_TOOL_NAME_PREFIX}${named}`) === undefined
+    ? undefined
+    : `${MCP_TOOL_NAME_PREFIX}${toolGlob}`;
 }
 
 /** A bare allow whose tool pattern holds a wildcard, with its position among all the rules. */
 type WildcardAllow = { readonly pattern: string; readonly toolGlob: string; readonly at: number };
 
 /**
- * The wildcard allows filed by their fixed start: a node per character, each
- * holding the allows whose fixed start ends there, in the order they are
- * written.
+ * One node of {@link AllowsByStart}: the text between it and the node above
+ * it, the nodes below it by the first character of theirs (absent until it
+ * has one), and the allows whose fixed start ends at it, in the order they
+ * are written.
  */
-type StartNode = { readonly next: Map<number, StartNode>; readonly allows: WildcardAllow[] };
+export type StartNode = {
+  label: string;
+  next: Map<number, StartNode> | undefined;
+  readonly allows: WildcardAllow[];
+};
+
+/**
+ * Where {@link AllowsByStart} makes each of its nodes, so a test can count
+ * them and see that they are let go.
+ */
+export const orderIndex = {
+  node: (label: string): StartNode => ({ label, next: undefined, allows: [] }),
+};
 
 /**
  * The text every name a tool glob with a wildcard matches starts with: what
@@ -1597,52 +1761,123 @@ function fixedStart(toolGlob: string): string {
   return start.endsWith("/") ? start.slice(0, -1) : start;
 }
 
-function fileByStart(root: StartNode, start: string, allow: WildcardAllow): void {
-  let node = root;
-  for (let i = 0; i < start.length; i++) {
-    const c = start.charCodeAt(i);
-    let next = node.next.get(c);
-    if (next === undefined) {
-      next = { next: new Map(), allows: [] };
-      node.next.set(c, next);
+/**
+ * The wildcard allows of one list filed by their fixed start, in a
+ * path-compressed trie: text that no two starts part within is one node's
+ * label, so filing an allow makes at most two nodes (one where its start
+ * parts from another, one where it ends), however long the start is. The
+ * trie is made when a name is first looked up, from the allows read by then;
+ * a list with nothing to look up has none.
+ */
+class AllowsByStart {
+  private root: StartNode | undefined;
+  /** How many of `allows` are filed. */
+  private filed = 0;
+
+  /** `allows` is the list's own array, which grows as its rules are read. */
+  constructor(private readonly allows: ReadonlyArray<WildcardAllow>) {}
+
+  /**
+   * The wildcard allows written before position `before` whose fixed start
+   * `name` starts with, in the order they are written. Looking `name` up
+   * spends one step of `budget` per character of it that a fixed start
+   * carries, and one more; each allow found spends one, and putting allows
+   * found at several lengths back in order spends one per allow per halving.
+   * Undefined once `budget` is spent.
+   */
+  startingIn(
+    name: string,
+    before: number,
+    budget: InclusionBudget,
+  ): ReadonlyArray<WildcardAllow> | undefined {
+    const found: WildcardAllow[] = [];
+    let lists = 0;
+    let at = 0;
+    let node: StartNode = this.filedRoot();
+    budget.steps -= 1;
+    while (true) {
+      const size = found.length;
+      for (const allow of node.allows) {
+        if (allow.at > before) break;
+        found.push(allow);
+      }
+      if (found.length > size) lists++;
+      budget.steps -= found.length - size;
+      if (budget.steps <= 0) return undefined;
+      // `at === name.length` reads NaN, the first character of no label.
+      const below: StartNode | undefined = node.next?.get(name.charCodeAt(at));
+      if (below === undefined) break;
+      const read = commonLength(below.label, name, at, budget);
+      if (budget.steps <= 0) return undefined;
+      if (read < below.label.length) break;
+      at += read;
+      node = below;
     }
-    node = next;
+    if (lists > 1) {
+      budget.steps -= found.length * Math.ceil(Math.log2(found.length + 1));
+      if (budget.steps <= 0) return undefined;
+      found.sort((a, b) => a.at - b.at);
+    }
+    return found;
   }
-  node.allows.push(allow);
+
+  /** The trie's root, with every allow read so far filed under it. */
+  private filedRoot(): StartNode {
+    this.root ??= orderIndex.node("");
+    for (; this.filed < this.allows.length; this.filed++) {
+      this.file(this.root, this.allows[this.filed] as WildcardAllow);
+    }
+    return this.root;
+  }
+
+  private file(root: StartNode, allow: WildcardAllow): void {
+    const start = fixedStart(allow.toolGlob);
+    let node = root;
+    let at = 0;
+    while (at < start.length) {
+      const first = start.charCodeAt(at);
+      node.next ??= new Map();
+      const below = node.next.get(first);
+      if (below === undefined) {
+        const leaf = orderIndex.node(start.slice(at));
+        node.next.set(first, leaf);
+        node = leaf;
+        break;
+      }
+      const shared = commonLength(below.label, start, at);
+      at += shared;
+      if (shared === below.label.length) {
+        node = below;
+        continue;
+      }
+      // The start parts from `below`'s inside its label: a node there takes
+      // the shared text, with `below` under it.
+      const parting = orderIndex.node(below.label.slice(0, shared));
+      below.label = below.label.slice(shared);
+      parting.next = new Map([[below.label.charCodeAt(0), below]]);
+      node.next.set(first, parting);
+      node = parting;
+    }
+    node.allows.push(allow);
+  }
 }
 
 /**
- * The wildcard allows written before position `before` whose fixed start
- * `name` starts with, in the order they are written. Looking `name` up
- * spends one step of `budget` per character read, and one more; each allow
- * found spends one, and putting allows found at several lengths back in
- * order spends one per allow per halving. Undefined once `budget` is spent.
+ * How many characters `label` shares with `text` read from `at`. With a
+ * `budget`, each one spends a step, and reading stops once it is spent.
  */
-function allowsStartingIn(
-  root: StartNode,
-  name: string,
-  before: number,
-  budget: InclusionBudget,
-): ReadonlyArray<WildcardAllow> | undefined {
-  const found: WildcardAllow[] = [];
-  let lists = 0;
-  let node: StartNode | undefined = root;
-  for (let i = 0; node !== undefined; i++) {
-    budget.steps -= 1;
-    const size = found.length;
-    for (const allow of node.allows) {
-      if (allow.at > before) break;
-      found.push(allow);
+function commonLength(label: string, text: string, at: number, budget?: InclusionBudget): number {
+  let shared = 0;
+  while (
+    shared < label.length &&
+    at + shared < text.length &&
+    label.charCodeAt(shared) === text.charCodeAt(at + shared)
+  ) {
+    shared++;
+    if (budget !== undefined) {
+      budget.steps -= 1;
+      if (budget.steps <= 0) break;
     }
-    if (found.length > size) lists++;
-    budget.steps -= found.length - size;
-    if (budget.steps <= 0) return undefined;
-    node = i < name.length ? node.next.get(name.charCodeAt(i)) : undefined;
   }
-  if (lists > 1) {
-    budget.steps -= found.length * Math.ceil(Math.log2(found.length + 1));
-    if (budget.steps <= 0) return undefined;
-    found.sort((a, b) => a.at - b.at);
-  }
-  return found;
+  return shared;
 }

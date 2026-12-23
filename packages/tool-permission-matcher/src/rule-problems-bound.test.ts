@@ -13,6 +13,8 @@ import {
   type PermissionRuleProblemsInput,
   RULE_PROBLEM_LIMITS,
   type RuleToolDescriptor,
+  compilePattern,
+  matchesToolName,
   permissionRuleProblems,
 } from "./index";
 
@@ -40,6 +42,10 @@ const LONGEST_KNOWN = Math.max(...KNOWN.map((t) => t.name.length));
 /** The total length of the tools' names and keys, plus one a tool: what a read of their strings is charged. */
 const charsOf = (tools: ReadonlyArray<RuleToolDescriptor>): number =>
   tools.reduce((n, t) => n + 1 + t.name.length + (t.key?.length ?? 0), 1);
+
+/** The characters the findings say: each message, and each fix. */
+const findingText = (found: ReadonlyArray<PermissionRuleProblem>): number =>
+  found.reduce((n, p) => n + p.message.length + (p.suggestion?.length ?? 0), 0);
 
 /** The findings and the steps charged, with the budget `steps`. */
 function checked(
@@ -88,6 +94,70 @@ describe("the per-rule checks do a bounded amount of work", () => {
     expect(charged).toBeGreaterThanOrEqual(RULE_PROBLEM_LIMITS.steps);
     expect(charged).toBeLessThanOrEqual(RULE_PROBLEM_LIMITS.steps + oneMatch);
   }, 20_000); // the whole bound's matching: slow on CI runners
+
+  test("a match that would pass the bound stops inside itself", () => {
+    // One rule, and one tool whose name it reads to the end and does not
+    // match: the whole match is over 100 times the budget.
+    const glob = `${"*a".repeat(1000)}*b`;
+    const name = `${"a".repeat(2000)}bc`;
+    const whole = { steps: 0 };
+    expect(matchesToolName(compilePattern(glob), name, whole)).toBe(false);
+    const steps = 25_000;
+    expect(whole.steps).toBeGreaterThan(100 * steps);
+    const { found, charged } = checked([deny(glob)], steps, { known: [{ name }] });
+    expect(found.map((p) => [p.code, p.pattern])).toEqual([["rule-not-checked", glob]]);
+    // Past the budget by at most the states one character is read against
+    // and the one array the match fills, each at most 2 states a character
+    // of the glob and one.
+    expect(charged).toBeGreaterThanOrEqual(steps);
+    expect(charged).toBeLessThanOrEqual(steps + 2 * (2 * glob.length + 1));
+  });
+
+  test("a match given a limit it does not reach answers and counts as one with none", () => {
+    const names = ["Read", "mcp__gh__read_file", "mcp__gh", "gh__read_file", "a".repeat(50), ""];
+    const globs = ["Read", "gh__*", "mcp__gh__*", "*a*a*a", "**", "gh__read_file", "R?ad"];
+    let matched = 0;
+    for (const glob of globs) {
+      const compiled = compilePattern(glob);
+      for (const name of names) {
+        for (const match of [
+          (work: { steps: number }) => compiled._toolRe.test(name, work),
+          (work: { steps: number }) => matchesToolName(compiled, name, work),
+        ]) {
+          const free = { steps: 7 };
+          const answer = match(free);
+          const limited = { steps: 7, limit: free.steps + 1 };
+          expect({ glob, name, answer: match(limited), steps: limited.steps }).toEqual({
+            glob,
+            name,
+            answer,
+            steps: free.steps,
+          });
+          if (answer) matched++;
+          // At the limit it answers `false`, which its count says proves
+          // nothing. (An empty name visits no state, so it has no limit.)
+          if (free.steps === 7) continue;
+          const stopped = { steps: 7, limit: free.steps };
+          expect({ glob, name, answer: match(stopped) }).toEqual({ glob, name, answer: false });
+          expect(stopped.steps).toBeGreaterThanOrEqual(stopped.limit);
+        }
+      }
+    }
+    expect(matched).toBeGreaterThanOrEqual(15);
+  });
+
+  test("reading an MCP tool's older spelling is charged its name's length", () => {
+    // The glob settles at the first character, so the name's length is the
+    // rest of what the match costs.
+    const name = `mcp__${"a".repeat(1000)}`;
+    const work = { steps: 0 };
+    expect(matchesToolName(compilePattern("z*"), name, work)).toBe(false);
+    expect(work.steps).toBeGreaterThanOrEqual(name.length);
+    // No other name has one.
+    const other = { steps: 0 };
+    expect(matchesToolName(compilePattern("z*"), "a".repeat(1000), other)).toBe(false);
+    expect(other.steps).toBeLessThan(10);
+  });
 
   test("each match's working array is paid for by the steps it is charged", () => {
     // Each glob fails at the second character of each name, so its matches
@@ -266,9 +336,12 @@ describe("the per-rule checks do a bounded amount of work", () => {
     const { found, charged } = checked(rules, 1e12);
     expect(found.map((p) => p.code)).toEqual(Array(100).fill("unknown-mcp-server"));
     // Past the strings read once, each more rule costs its text (compiled
-    // twice, as written and capitalised) and under 100 steps more.
+    // twice, as written and capitalised), what its finding says, and under
+    // 100 steps more.
     const one = checked(rules.slice(0, 1), 1e12);
-    const text = rules.slice(1).reduce((n, r) => n + 16 * r.pattern.length, 0);
+    const text = rules
+      .slice(1)
+      .reduce((n, r) => n + 16 * r.pattern.length, findingText(found.slice(1)));
     expect(charged - one.charged).toBeLessThan(text + 99 * 100);
     // A tool's old MCP spelling starts where the glob does too: `fs__read*`
     // reaches mcp__fs__read_file, whose argument it then checks.
@@ -586,7 +659,9 @@ describe("every charge of the per-rule checks is counted", () => {
     );
     expect(onDeclared.found).toEqual([]);
     expect(onUndeclared.found.map((p) => p.code)).toEqual(Array(n).fill("unknown-mcp-server"));
-    expect(onUndeclared.charged - onDeclared.charged).toBe(n * charge.isServer);
+    expect(onUndeclared.charged - onDeclared.charged).toBe(
+      n * charge.isServer + findingText(onUndeclared.found),
+    );
   });
 
   test("a literal name no tool has is looked up among the known names, and the lengths within reach are read", () => {
@@ -600,7 +675,8 @@ describe("every charge of the per-rule checks is counted", () => {
     expect(all.found.map((p) => p.code)).toEqual(Array(rules.length).fill("tool-not-known"));
     // Past the builds the first rule pays, each rule reads its text, is
     // compiled with its fold, is looked up in six tables, reads the declared
-    // servers, then the known names and the lengths within reach.
+    // servers, then the known names and the lengths within reach. Its
+    // finding's text is charged too.
     const each = (pattern: string): number =>
       charge.text(pattern) +
       2 * charge.compile(pattern) +
@@ -610,7 +686,9 @@ describe("every charge of the per-rule checks is counted", () => {
       charge.serversRead([]) +
       charge.isKnownName +
       charge.lengthWindow(2);
-    const later = rules.slice(1).reduce((n, r) => n + each(r.pattern), 0);
+    const later = rules
+      .slice(1)
+      .reduce((n, r) => n + each(r.pattern), findingText(all.found.slice(1)));
     expect(all.charged - first.charged).toBe(later);
   });
 
@@ -669,8 +747,49 @@ describe("every charge of the per-rule checks is counted", () => {
     // A tool that declares nothing ends the argument check at once.
     expect(without.found).toEqual([]);
     expect(withNames.charged - without.charged).toBe(
-      names.length * charge.argumentsOf(0) + charge.joinedNames(names),
+      names.length * charge.argumentsOf(0) +
+        charge.joinedNames(names) +
+        findingText(withNames.found),
     );
+  });
+
+  test("what the findings say is charged before they are kept, so their text is bounded", () => {
+    // A long tool name each finding quotes, though the rules share one tool
+    // glob, which is matched once; then a long path the caller names beside
+    // each finding.
+    const long = "a".repeat(20_000);
+    const steps = 300_000;
+    const rules = (tool: string) => Array.from({ length: 1000 }, (_, i) => deny(`${tool}(${i})`));
+    const path = `models.${long}.permissions.deny`;
+    const table: ReadonlyArray<
+      readonly [PermissionRuleProblem["code"], Rule[], Partial<PermissionRuleProblemsInput>]
+    > = [
+      ["tool-key-not-name", rules("aa*"), { granted: [{ name: `A${long}`, key: long }] }],
+      ["unknown-tool", rules("ab*"), { granted: [{ name: `a_b${long}` }] }],
+      ["argument-not-scoped", rules("a*"), { granted: [{ name: long, operativeArgs: [] }] }],
+      [
+        "builtin-not-reached",
+        rules("webf*"),
+        { granted: [{ name: `WebF${long}` }], mcpServers: ["webfs"] },
+      ],
+      ["unknown-mcp-server", rules("mcp__nope__x"), { path }],
+    ];
+    for (const [code, list, input] of table) {
+      const { found } = checked(list, steps, { known: [], ...input });
+      const shown = found.slice(0, -1);
+      expect({ code, shown: new Set(shown.map((p) => p.code)) }).toEqual({
+        code,
+        shown: new Set([code]),
+      });
+      expect({ code, last: found.at(-1)?.code }).toEqual({ code, last: "rule-not-checked" });
+      expect(found.at(-1)?.pattern).toBe(list[shown.length]?.pattern as string);
+      // Several are shown, each with the long text beside it, and together
+      // they hold no more of it than the steps.
+      const said = findingText(shown) + shown.length * (input.path?.length ?? 0);
+      expect(shown.length).toBeGreaterThan(1);
+      expect(said).toBeGreaterThan(long.length * shown.length);
+      expect(said).toBeLessThan(steps);
+    }
   });
 
   test("each table and index is built once for the calls that share a budget, and again for a new budget", () => {
