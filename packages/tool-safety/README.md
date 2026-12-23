@@ -185,9 +185,12 @@ Every refusal is a `SafeFsFailure`: `{ ok: false, code, reason, path }`. The `re
 
 The path is resolved one component at a time. After a link, `..` climbs from the link's TARGET: `a/b/y/..` with `y -> ../..` lands two levels above `a/b`, not at `a/b`, which is where folding the text would put it (security-11#5). A dangling link is followed too, because `open(O_CREAT)` through it creates its target. A missing tail is allowed, so a destination can be checked before it exists. Do I/O on the returned `real`.
 
-### Reading: `openForRead(root, path, { maxBytes, position?, followLeafSymlink? })`, `openForReadSync` and `openForReadFd`
+### Reading: `openForRead(root, path, { maxBytes, position?, followLeafSymlink?, hardLinks? })`, `openForReadSync` and `openForReadFd`
 
 This returns at most `maxBytes` of a regular file whose physical location is inside the root. A leaf linked out of the root is refused, whatever directory it was joined onto (security-9#2, security-7#1, security-7#12, security-5#2, flag-truth-3#6). The open refuses a FIFO or device before opening it, as `readFileBounded` does. An in-root link at the leaf is followed unless `followLeafSymlink: false`.
+
+- `hardLinks: "refuse"` refuses a file with more than one name, as `escapes-root`: its other names need not be inside the root. The default is `"allow"`.
+- `root` in the answer is which directory the root was when the path was resolved: its physical path, device and inode (as `bigint`). A caller that means one directory, and not whatever has its name later, compares all three.
 
 A leaf joined onto a contained directory is spelled with `joinRel(dir.rel, "package.json")`. A template string gives `/package.json` when the directory is the root itself (`rel` is ""), and that absolute path is refused as outside the workspace, with a reason that says so.
 
@@ -250,7 +253,7 @@ Node has no `openat` or `mkdirat`. What this module does instead:
 - **Reads** are checked on the open descriptor, which closes the directory-swap race on macOS and Linux (see Reading).
 - **Files it creates** are found through their descriptor, and removed where they really are when a swap put them outside.
 - **The rename or link that puts a temp in place**, and `mkdir`, are still checked after the call by comparing the directory's identity (`dev`/`ino`). What they created through the swap is then removed while the name still leads to it; they are not prevented. Identity rather than spelling is compared because a case-insensitive volume makes `Docs` and `docs` one directory.
-- **A hard link** inside the root to a file outside it is that file under an inside name. No containment by path can tell it apart.
+- **A hard link** inside the root to a file outside it is that file under an inside name. No containment by path can tell it apart. `openForRead` and `appendContained` refuse any file with more than one name when they are asked to (`hardLinks: "refuse"`).
 
 ## `./env`: credentials and the environment
 

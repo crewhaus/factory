@@ -37,9 +37,11 @@ import {
   DELETED_STATUS,
   RESTORE_FIELD,
   type ThredzIdentity,
+  type ThredzSession,
   type UpstreamResult,
   callThredz,
   classifyThredzFailure,
+  redirectRemedy,
   resolveThredzIdentity,
   stringField,
   thredzIdentities,
@@ -51,6 +53,7 @@ import {
   type ThredzPlace,
   articleIn,
   fieldDigest,
+  keylessNote,
   oneOf,
   placeIn,
   placeOf,
@@ -124,13 +127,9 @@ function portOf(ctx: V1Context): ThredzPort {
 
 const harnessOf = (at: KnowledgeAt) => ({ id: at.entry.id, dir: at.dir });
 
-function noCredential(): V1Error {
-  return refusal(
-    409,
-    "conflict",
-    "no_thredz_access",
-    "Home has no Thredz key for this harness. Add it to the harness's .env.",
-  );
+/** No key to use: `why` says what is in the way, and what to do. */
+function noCredential(why: string): V1Error {
+  return refusal(409, "conflict", "no_thredz_access", why);
 }
 
 /** Where the item the path names is in Thredz, or 404. */
@@ -149,12 +148,26 @@ function thereOf(
   }
   const place = placeOf(portOf(ctx).contextOf(harnessOf(at)), parts);
   if (place === "no-such-item") throw itemNotFound();
-  if (place === "no-credential") throw noCredential();
+  if ("keyless" in place) throw noCredential(place.keyless);
   return place;
 }
 
+/**
+ * What to do about a redirect, as the pages say it, or `undefined` when there was none. The
+ * setting it names is the one this session's address is from: the crew's, or the role's own.
+ */
+function redirectSentence(
+  result: Pick<UpstreamResult, "status">,
+  { addressIn }: ThredzSession,
+): string | undefined {
+  const remedy = redirectRemedy(result, addressIn);
+  return remedy && `${remedy.charAt(0).toUpperCase()}${remedy.slice(1)}.`;
+}
+
 /** Thredz's refusal, in this module's own words: what it said may quote a request. */
-function refusedBy(result: UpstreamResult): V1Error {
+function refusedBy(result: UpstreamResult, session: ThredzSession): V1Error {
+  const redirected = redirectSentence(result, session);
+  if (redirected !== undefined) return refusal(409, "conflict", "thredz_redirected", redirected);
   const { failureClass } = classifyThredzFailure(result);
   switch (failureClass) {
     case "not-found":
@@ -209,10 +222,10 @@ function refusedBy(result: UpstreamResult): V1Error {
 }
 
 /** Whether a write landed. `false` when nobody can tell; a refusal is thrown. */
-function landed(result: UpstreamResult): boolean {
+function landed(result: UpstreamResult, session: ThredzSession): boolean {
   if (result.ok) return true;
   if (result.status === 0 || result.status >= 500) return false;
-  throw refusedBy(result);
+  throw refusedBy(result, session);
 }
 
 /** The edit message a new version carries: what an observer looks for. */
@@ -261,7 +274,7 @@ const unseen = async (
 
 async function articleAt(place: ThredzPlace): Promise<ThredzArticle> {
   const read = await readArticle(place);
-  if ("refused" in read) throw refusedBy(read.refused);
+  if ("refused" in read) throw refusedBy(read.refused, place.session);
   if (read.article === undefined) throw itemNotFound();
   return read.article;
 }
@@ -292,7 +305,7 @@ async function write(
     const now = await readArticle(place);
     throw staleArticle("article" in now ? now.article?.version : undefined);
   }
-  if (!landed(result)) return unseen(ctx, at);
+  if (!landed(result, place.session)) return unseen(ctx, at);
   const article = articleIn(result.data);
   return {
     effects: [DONE, await indexedAfter(ctx, at, place, article?.raw)],
@@ -362,7 +375,7 @@ const rollback = articleChange(async (ctx, place, current) => {
   const read = await callThredz(place.session, "GET", `${place.path}/versions/${to}`, {
     query: place.query,
   });
-  if (!read.ok && read.status !== 404) throw refusedBy(read);
+  if (!read.ok && read.status !== 404) throw refusedBy(read, place.session);
   const older = read.ok ? articleIn(read.data) : undefined;
   if (older === undefined) {
     throw refusal(
@@ -404,7 +417,7 @@ const signals: V1Handler = async (ctx) => {
             ...(confidence !== undefined ? { confidenceScore: confidence } : {}),
           },
         });
-        if (!landed(result)) return unseen(ctx, at);
+        if (!landed(result, place.session)) return unseen(ctx, at);
         // A checked mark is no part of a name, so there is nothing for search to learn.
         return {
           effects: [DONE, await indexedAfter(ctx, at, place, current.raw)],
@@ -427,7 +440,7 @@ const trashing =
       plan: async () => {
         const place = thereOf(ctx, at, "wiki", "an article");
         const read = await readArticle(place);
-        if ("refused" in read) throw refusedBy(read.refused);
+        if ("refused" in read) throw refusedBy(read.refused, place.session);
         if (!out && read.article === undefined) throw itemNotFound();
         if (out && read.article !== undefined) {
           throw refusal(409, "conflict", "not_in_trash", "This article is not in the trash.");
@@ -439,7 +452,7 @@ const trashing =
             out ? `${place.path}/restore` : place.path,
             { query: place.query },
           );
-          if (!landed(result)) return unseen(ctx, at);
+          if (!landed(result, place.session)) return unseen(ctx, at);
           const back = out ? articleIn(result.data)?.raw : undefined;
           return {
             effects: [DONE, await indexedAfter(ctx, at, place, back)],
@@ -509,11 +522,12 @@ const save: V1Handler = async (ctx) => {
         );
       }
       const identity = resolveThredzIdentity(portOf(ctx).contextOf(harnessOf(at)));
-      if (identity === undefined || identity.session === null) throw noCredential();
+      if (identity === undefined || identity.session === null)
+        throw noCredential(keylessNote(identity));
       const { session } = identity;
       const place = placeIn({ ...identity, session }, "wiki", local.slug);
       const read = await readArticle(place);
-      if ("refused" in read) throw refusedBy(read.refused);
+      if ("refused" in read) throw refusedBy(read.refused, place.session);
       const there = read.article?.version ?? null;
       if (there !== (expectThredzVersion ?? null)) throw thereAlready(there);
       const landing = (sent: ThredzArticle | undefined): string => {
@@ -575,7 +589,7 @@ const reviseRecord: V1Handler = async (ctx) => {
         throw refusal(400, "invalid", "empty_text", "A record needs a title.");
       }
       const read = await callThredz(place.session, "GET", place.path);
-      if (!read.ok) throw refusedBy(read);
+      if (!read.ok) throw refusedBy(read, place.session);
       const record = oneOf(read.data, "record");
       if (record["status"] === DELETED_STATUS) throw itemNotFound();
       const updatedAt = stringField(record["updatedAt"]);
@@ -610,7 +624,7 @@ const reviseRecord: V1Handler = async (ctx) => {
               : {}),
           },
         });
-        if (!landed(result)) {
+        if (!landed(result, place.session)) {
           return unseen(ctx, at, [NOT_SEEN, ...(await digestsOf(at.dir, named))]);
         }
         const now = oneOf(result.data, "record");
@@ -662,17 +676,42 @@ const KEY_FROM: Readonly<Record<string, string>> = {
   "spec-literal": "The spec",
 };
 
-async function probe({ session }: ThredzIdentity): Promise<ThredzProbe | undefined> {
+/** What asking about one key answered, before it is said of the identities that use it. */
+type Asked = {
+  readonly can: ThredzProbe;
+  readonly wiki: Pick<UpstreamResult, "status">;
+  readonly admin: Pick<UpstreamResult, "status">;
+};
+
+async function askAbout({ session }: ThredzIdentity): Promise<Asked | undefined> {
   if (session === null) return undefined;
   const ask = (path: string) =>
     callThredz(session, "GET", path, { timeoutMs: PROBE_MS, maxBytes: PROBE_MAX_BYTES });
   const [wiki, admin] = await Promise.all([ask("/wiki/stats"), ask("/keys")]);
   const { failureClass } = wiki.ok ? { failureClass: undefined } : classifyThredzFailure(wiki);
   return {
-    reachable: wiki.status !== 0,
-    accepted: failureClass !== "auth" && failureClass !== "billing",
-    wiki: wiki.ok,
-    admin: admin.ok,
+    can: {
+      reachable: wiki.status !== 0,
+      accepted: failureClass !== "auth" && failureClass !== "billing",
+      wiki: wiki.ok,
+      admin: admin.ok,
+    },
+    wiki: { status: wiki.status },
+    admin: { status: admin.status },
+  };
+}
+
+/** What a key can do, said of one identity that uses it: its own setting is the one to change. */
+function probeOf({ session }: ThredzIdentity, asked: Asked | undefined): ThredzProbe | undefined {
+  if (session === null || asked === undefined) return undefined;
+  const noWiki = redirectSentence(asked.wiki, session);
+  const noAdmin = redirectSentence(asked.admin, session);
+  return {
+    ...asked.can,
+    redirected: {
+      ...(noWiki !== undefined ? { wiki: noWiki } : {}),
+      ...(noAdmin !== undefined ? { admin: noAdmin } : {}),
+    },
   };
 }
 
@@ -686,14 +725,14 @@ async function probesOf(
   const keyOf = ({ session }: ThredzIdentity): string =>
     session === null ? "" : `${session.baseUrl}\n${session.key}`;
   const distinct = [...new Map(identities.map((each) => [keyOf(each), each]))];
-  const found = new Map<string, ThredzProbe | undefined>();
+  const found = new Map<string, Asked | undefined>();
   const next = async (): Promise<void> => {
     for (let one = distinct.pop(); one !== undefined; one = distinct.pop()) {
-      found.set(one[0], await probe(one[1]));
+      found.set(one[0], await askAbout(one[1]));
     }
   };
   await Promise.all(Array.from({ length: PROBES_AT_ONCE }, next));
-  return identities.map((each) => found.get(keyOf(each)));
+  return identities.map((each) => probeOf(each, found.get(keyOf(each))));
 }
 
 const status: V1Handler = async (ctx) => {
@@ -714,12 +753,13 @@ const status: V1Handler = async (ctx) => {
     identities: identities.map(({ role, space, keySource, note }, i) => {
       const can = probes[i];
       const from = keySource === null ? undefined : KEY_FROM[keySource];
+      const why = note ?? can?.redirected?.wiki;
       return {
         identity: role !== undefined ? `role:${role}` : "crew",
         ...(space !== undefined ? { space } : {}),
         ...(from !== undefined ? { source: from } : {}),
         reachable: can?.reachable === true,
-        ...(note !== null ? { note } : {}),
+        ...(why !== undefined ? { note: why } : {}),
         objects: capabilitiesOf(can),
       };
     }),
