@@ -7786,6 +7786,62 @@ describe("the release notes name the agreement's default-on changes", () => {
         above: true,
         floor: true,
       });
+      // A walked path is read where the system lands it: `deep/..` is the directory above
+      // the one the link leads to, which holds Hangar's root.
+      mkdirSync(join(base, "state", "inner"));
+      symlinkSync(join(base, "state", "inner"), join(ws, "deep"));
+      const landed = evaluateWithReason(
+        {
+          toolName: "StoreMigrate",
+          input: { to: "deep/.." },
+          operativeValues: operativeValuesOf(
+            migrate?.operativeArgs as never,
+            { to: "deep/.." },
+            {
+              canonicalizePath: workspacePathCanonicalizer(ws),
+            },
+          ),
+          readOnly: false,
+          destructive: true,
+        },
+        "auto",
+        {
+          ...emptyRuleSet,
+          yaml: [{ type: "alwaysAllow", pattern: "StoreMigrate", source: "yaml" }],
+        },
+        { protectedRoots: roots, workspaceRoots: [ws] },
+      );
+      expect({
+        decision: landed.decision,
+        above: landed.reason?.includes("acts on everything beneath"),
+        floor: landed.reason?.includes("no rule can allow that"),
+      }).toEqual({
+        decision: "deny",
+        above: true,
+        floor: true,
+      });
+      // A rule reads that place too: an allow for the workspace covers a write in it, and
+      // not one that lands outside.
+      const writes = (raw: string) =>
+        evaluateWithReason(
+          {
+            toolName: "Write",
+            input: { path: raw },
+            operativeValues: canonicalWorkspacePath(raw, ws),
+            readOnly: false,
+            destructive: true,
+          },
+          "auto",
+          {
+            ...emptyRuleSet,
+            yaml: [{ type: "alwaysAllow", pattern: "Write(**)", source: "yaml" }],
+          },
+          { protectedRoots: roots, workspaceRoots: [ws] },
+        ).decision;
+      expect({ inside: writes("x.txt"), landsOutside: writes("deep/../x.txt") }).toEqual({
+        inside: "allow",
+        landsOutside: "ask",
+      });
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -7794,7 +7850,10 @@ describe("the release notes name the agreement's default-on changes", () => {
       "An agent tool call through a workspace link that leads to a runtime-state floor root outside the workspace (the user-level hooks file, Hangar's directory, the idempotency store, the tenants root) is refused by the floor",
     );
     expect(floor).toContain(
-      "A tool that acts on everything beneath a directory outside the workspace, such as `..`, an ancestor like the home directory, or a workspace link to one, is refused by the floor when one of these roots lies beneath it",
+      "A path a tool walks is read where the system lands it, with every link along it followed, and compared there with these roots, and on a `channel` or `managed` run with the credential files the run keeps.",
+    );
+    expect(floor).toContain(
+      "Rules and approvals read that place too: an allow covers the call only when it covers that place.",
     );
   });
 

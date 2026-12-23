@@ -1878,6 +1878,109 @@ describe("a Glob pattern stands for every path it can list", () => {
     expect(fires("secrets/**", "{secrets,x}/**")).toBe(true);
     expect(fires("secrets/**", "[s]ecrets/*")).toBe(true);
     expect(fires("secrets/**", "src/{a,b}/*.ts")).toBe(false);
+    // A group of names, or one with a mark, is one more way to write a list; a hidden name in it
+    // is listed. A plain name in parentheses is read with them and without.
+    for (const p of [
+      "@(secrets)/*",
+      "+(secrets)/*",
+      "*(secrets)/*",
+      "?(x)secrets/*",
+      "(secrets|x)/*",
+      "x|secrets/*",
+      "secret(s)?/*",
+      "secret(s)+/*",
+      "(?:secrets)/*",
+      "(secrets)/*",
+      "se(cret)s/*",
+      "@(x|secrets)/.env",
+    ]) {
+      expect({ p, fires: fires("secrets/**", p) }).toEqual({ p, fires: true });
+    }
+    // One that is nothing but a parenthesis is no name at all: what follows it stays relative.
+    for (const p of [
+      "(/[s]ecrets/*",
+      "(/secrets/*",
+      "()/secrets/*",
+      "((/s*/x",
+      ")/secrets/x",
+      "secrets/(/x",
+      "(/()/[s]ecrets/x",
+    ]) {
+      expect({ p, fires: fires("secrets/**", p) }).toEqual({ p, fires: true });
+      // With a class in it, a pattern is read as every path beneath what is written before it.
+      expect({ p, fires: fires("app/**", p) }).toEqual({ p, fires: p.includes("[") });
+    }
+    // Beside a class or a `**`, one that never closes may hide any part of what is written with it.
+    for (const p of [
+      "(./[s]ecrets/*",
+      "( /[s]ecrets/*",
+      "(x/[s]ecrets/x",
+      "(x/y/[a]",
+      "x(x/**/a",
+      "(a)(x/**/a",
+      "((a)/**/a",
+      // One that is escaped or stands in a class closes nothing, and one in front does not either.
+      "(x\\)/[s]ecrets/x",
+      "(x/[)s]ecrets/x",
+      "(x/[^)]ecrets/x",
+      "(x/[])s]ecrets/x",
+      "(x/[!])x]ecrets/x",
+      "(x/[^])x]ecrets/x",
+      "(x/[s\\])]ecrets/x",
+      ")(x/**/a",
+      // A class that never ends is none.
+      "(x)/[(x/**/a",
+    ]) {
+      expect({ p, fires: fires("secrets/**", `src/${p}`) }).toEqual({ p, fires: false });
+      expect({ p, fires: fires("src/lib/**", `src/${p}`) }).toEqual({ p, fires: true });
+      // A hidden name only where one may be written: a `.` after a parenthesis may be one.
+      const mayBe = p.startsWith("(.");
+      expect({ p, fires: fires("src/lib/.env", `src/${p}`) }).toEqual({ p, fires: mayBe });
+      expect({ p, fires: fires("src/lib/.env", `src/${p}/.env`) }).toEqual({ p, fires: true });
+    }
+    for (const p of [
+      "(x)/**/a",
+      "x(x/s*/a",
+      "(x/?/a",
+      "x(x/{a,b}",
+      "x)/**/a",
+      "x)/[a]",
+      "x/[(]x[)]/**/a",
+      "x/\\(x\\)/**/a",
+      "x/\\(x/**/a",
+      "x/[(]x/**/a",
+      "x/(x)/[[]/(y)/a",
+      "(x)/[(]x/**/a",
+    ]) {
+      expect({ p, fires: fires("src/lib/**", `src/${p}`) }).toEqual({ p, fires: false });
+    }
+    for (const p of ["src/(/lib/*", "src/()/l*/x", "(src)/)/lib/x"]) {
+      expect({ p, fires: fires("src/lib/**", p) }).toEqual({ p, fires: true });
+      expect({ p, fires: fires("src/admin/**", p) }).toEqual({ p, fires: false });
+    }
+    expect(fires("/secrets/**", "/(/secrets/*")).toBe(true);
+    expect(fires("**/.env", "(a|b)/(.env|x)")).toBe(true);
+    expect(fires("**/.env", "(a|b)/*")).toBe(false);
+    expect(fires("app/(shop)/**", "app/(shop)/page.tsx")).toBe(true);
+    for (const p of ["app/(shop)/page.tsx", "app/@(a|b)/*", "app/(.)photo/*", "app/(a)b/*"]) {
+      expect({ p, fires: fires("secrets/**", p) }).toEqual({ p, fires: false });
+      expect({ p, fires: fires("app/admin/**", p) }).toEqual({ p, fires: p.includes("|") });
+    }
+    // A brace list or a class below such a name lists what is under it, or under the name bare.
+    for (const p of ["app/(shop)/[id]/page.tsx", "app/(shop)/{page,layout}.tsx"]) {
+      for (const [rule, meets] of [
+        ["app/(shop)/**", true],
+        ["app/shop/**", true],
+        ["app/admin/**", false],
+        ["app/api/**", false],
+        ["secrets/**", false],
+      ] as const) {
+        expect({ p, rule, fires: fires(rule, p) }).toEqual({ p, rule, fires: meets });
+      }
+    }
+    // Beside a group of names it is read from before the group.
+    expect(fires("app/admin/**", "app/@(admin|x)/{a,b}")).toBe(true);
+    expect(fires("app/@(admin|x)/**", "app/@(admin|x)/{a,b}")).toBe(true);
     // Letter case, where the filesystem ignores it.
     expect(fires("secrets/**", "SECRETS/*")).toBe(false);
     expect(fires("secrets/**", "SECRETS/*", { caseInsensitive: true })).toBe(true);
@@ -1898,11 +2001,19 @@ describe("a Glob pattern stands for every path it can list", () => {
       ["secrets/**", "secrets/.deploy-key"],
       // A pattern written from `./` lists what is under the root.
       ["./src/**", "./src/*.ts"],
+      ["app/(shop)/**", "app/(shop)/page.tsx"],
+      ["app/(shop)/**", "app/(shop)/[id]/page.tsx"],
+      ["app/(shop)/**", "app/(shop)/{page,layout}.tsx"],
+      ["src/**", "src/@(a|b)/*.ts"],
+      ["src/**", "src/(x/**/a"],
+      ["src/(x/**", "src/(x/*"],
     ] as const) {
       expect({ rule, p, grants: grants(rule, p) }).toEqual({ rule, p, grants: true });
     }
     for (const [rule, p] of [
       ["src/*", "src/**"],
+      ["src/(x/**", "src/(x/**/a"],
+      ["src/(x/**", "src/(x/[a]"],
       ["src/**", "**/*.ts"],
       ["src/*.ts", "src/*"],
       ["src/**", "{src,secrets}/*"],
@@ -1913,6 +2024,12 @@ describe("a Glob pattern stands for every path it can list", () => {
       ["src/*", "*/.deploy-key"],
       ["src/**", "*/.deploy-key"],
       ["**/*.ts", ".env"],
+      // A group of names lists each name in it, and an allow that names the text does not.
+      ["node_modules/@*/**", "node_modules/@(a|b)/*.{ts,js}"],
+      ["node_modules/@*/**", "node_modules/@(a|b)/*.ts"],
+      ["src/(a|b)/**", "src/(a|b)/*.ts"],
+      ["src/lib(s)?/**", "src/lib(s)?/*.ts"],
+      ["src/@(a)/**", "src/@(a)/x.ts"],
     ] as const) {
       expect({ rule, p, grants: grants(rule, p) }).toEqual({ rule, p, grants: false });
     }

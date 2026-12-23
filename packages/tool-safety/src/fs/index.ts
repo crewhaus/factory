@@ -67,8 +67,10 @@ export { homeHeldBy } from "./home";
 export { type KindProbe, assertRegularFile, probeKind } from "./kind";
 export {
   type Contained,
+  PATH_MAX,
   type ResolveOptions,
   joinRel,
+  lstatEntry,
   physicalPath,
   resolveContained,
 } from "./resolve";
