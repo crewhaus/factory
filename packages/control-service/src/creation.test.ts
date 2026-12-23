@@ -3,10 +3,11 @@
  * the build check on a binding, and what a retire ends.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type CommandReceipt, mintId } from "@crewhaus/control-contract";
+import { type ModelConnection, writeOwnerBlock } from "@crewhaus/access-control";
+import { CREATION_COMMAND_KINDS, type CommandReceipt, mintId } from "@crewhaus/control-contract";
 import {
   connectionBindingsFileOf,
   foldConnections,
@@ -19,8 +20,11 @@ import {
   CREATION_RUNTIME,
   type ConnectionCaller,
   type ConnectionHome,
+  MODEL_SETTINGS_REF,
+  MODEL_SET_KIND,
   type ProjectPlan,
   REPOSITORY_BINDINGS_REVOKER,
+  modelSetBody,
   projectCommands,
 } from "./areas/creation";
 import { NOW, type Rig, removeTempDirs, rig } from "./test-helpers";
@@ -275,6 +279,112 @@ describe("the creation area's runtime", () => {
     expect(Object.keys(CREATION_RUNTIME.reconcilers ?? {})).toEqual(
       expect.arrayContaining(["connections.sync", "project.discover"]),
     );
+  });
+
+  test("every command that changes a session has its recovery, in Home's own ledger", () => {
+    const kinds = CREATION_COMMAND_KINDS.map((row) => row.id).filter((kind) =>
+      kind.startsWith("creation."),
+    );
+    expect(kinds.length).toBeGreaterThan(10);
+    for (const kind of kinds) {
+      expect(`${kind} ${Object.hasOwn(CREATION_RUNTIME.executors ?? {}, kind)}`).toBe(
+        `${kind} true`,
+      );
+      expect(`${kind} ${Object.hasOwn(CREATION_RUNTIME.reconcilers ?? {}, kind)}`).toBe(
+        `${kind} true`,
+      );
+      expect(CREATION_RUNTIME.workspace ?? []).toContain(kind);
+    }
+  });
+
+  test("a session command is done when the session says it finished, and asks a person when it does not", async () => {
+    const r = rig();
+    const crs = mintId("crs");
+    const session = join(r.hangarRoot, "creation", crs);
+    mkdirSync(join(session, "steps"), { recursive: true });
+    const [known, started, torn] = [mintId("cmd"), mintId("cmd"), mintId("cmd")];
+    // A step is marked before its work starts, so its row says nothing about how it ended.
+    writeFileSync(
+      join(session, "steps", "000001.jsonl"),
+      ["working", "succeeded"]
+        .map((to) => `${JSON.stringify({ step: "generate", to, cmd: started })}\n`)
+        .join(""),
+    );
+    const row = (cmd: string, kind: string) => JSON.stringify({ at: "", cmd, kind });
+    writeFileSync(
+      join(session, "commands.jsonl"),
+      `${row(known, "creation.generate")}\n${row(known, "creation.start")}\n${row(torn, "creation.generate").slice(0, -1)}`,
+    );
+    const look = (kind: string, id: string, target?: string) =>
+      CREATION_RUNTIME.reconcilers?.[kind]?.(
+        { id, kind, ...(target !== undefined ? { target } : {}) } as CommandReceipt,
+        { hangarRoot: r.hangarRoot, now: NOW } as never,
+      );
+    const at = `home/creation/${crs}`;
+    expect(await look("creation.generate", known, at)).toBe("done");
+    expect(await look("creation.generate", started, at)).toBe("unknown");
+    expect(await look("creation.generate", torn, at)).toBe("unknown");
+    // The same receipt under another kind is not this command.
+    expect(await look("creation.cancel", known, at)).toBe("unknown");
+    const run = CREATION_RUNTIME.executors?.["creation.generate"];
+    const asked = (id: string) =>
+      run?.({
+        receipt: { id, kind: "creation.generate", target: at } as CommandReceipt,
+        harnessDir: r.hangarRoot,
+      } as never);
+    expect((await asked(known))?.state).toBe("succeeded");
+    expect((await asked(started))?.state).toBe("unknown");
+    // A start names no session: each one is asked.
+    expect(await look("creation.start", known)).toBe("done");
+    expect(await look("creation.generate", known, "home/creation/../../x")).toBe("unknown");
+  });
+
+  test("setting Home's model is done while the settings hold exactly that, and asked about once they changed", async () => {
+    const r = rig();
+    const CONNECTION = {
+      provider: "anthropic",
+      model: "claude-sonnet-5",
+      keyVariable: "HOME_MODEL",
+    } as const;
+    const submitted = async (connection?: ModelConnection) => {
+      const answer = await r.service.commands.submit(
+        {
+          kind: MODEL_SET_KIND,
+          target: MODEL_SETTINGS_REF,
+          ledger: "workspace",
+          via: "cli",
+          body: modelSetBody(connection),
+        },
+        async () => {
+          writeOwnerBlock(r.hangarRoot, "model", connection);
+          return { settle: { state: "succeeded" }, value: undefined };
+        },
+      );
+      if (!answer.ok) throw new Error(answer.refusal.message);
+      return answer.receipt;
+    };
+    const look = async (receipt: CommandReceipt) => {
+      const seen = await CREATION_RUNTIME.reconcilers?.[MODEL_SET_KIND]?.(receipt, {
+        hangarRoot: r.hangarRoot,
+        now: NOW,
+      } as never);
+      const ran = await CREATION_RUNTIME.executors?.[MODEL_SET_KIND]?.({
+        receipt,
+        harnessDir: r.hangarRoot,
+      } as never);
+      return [seen, ran?.state];
+    };
+    const set = await submitted(CONNECTION);
+    expect(set.target).toBe("home/settings/model");
+    expect(await look(set)).toEqual(["done", "succeeded"]);
+    writeOwnerBlock(r.hangarRoot, "model", { ...CONNECTION, keyVariable: "OTHER_MODEL" });
+    expect(await look(set)).toEqual(["unknown", "unknown"]);
+    const cleared = await submitted();
+    expect(await look(cleared)).toEqual(["done", "succeeded"]);
+    expect(await look(set)).toEqual(["unknown", "unknown"]);
+    // Settings that cannot be read as a connection are not the ones anyone set.
+    writeOwnerBlock(r.hangarRoot, "model", { provider: "nobody" });
+    expect(await look(cleared)).toEqual(["unknown", "unknown"]);
   });
 
   test("retire: plan lists one item per binding and writes nothing; revoke empties the bindings, one effect each", async () => {

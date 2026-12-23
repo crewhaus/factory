@@ -91,18 +91,23 @@ export type BodyRefusal =
   /** The body stream failed before it ended. */
   | "unreadable";
 
+/** A body that was not read whole. */
+export type RefusedBody = {
+  readonly ok: false;
+  readonly reason: BodyRefusal;
+  /** Bytes taken from the stream before it was refused (0 when nothing was read). */
+  readonly bytesRead: number;
+  /** The answer to send: 413 for a body over the limit, 400 otherwise. */
+  readonly response: Response;
+};
+
 export type CappedBody =
   | { readonly ok: true; readonly text: string; readonly bytesRead: number }
-  | {
-      readonly ok: false;
-      readonly reason: BodyRefusal;
-      /** Bytes taken from the stream before it was refused (0 when nothing was read). */
-      readonly bytesRead: number;
-      /** The answer to send: 413 for a body over the limit, 400 otherwise. */
-      readonly response: Response;
-    };
+  | RefusedBody;
 
-function refusal(reason: BodyRefusal, bytesRead: number, maxBytes: number): CappedBody {
+export type CappedBytes = { readonly ok: true; readonly bytes: Uint8Array } | RefusedBody;
+
+function refusal(reason: BodyRefusal, bytesRead: number, maxBytes: number): RefusedBody {
   const tooLarge = reason === "declared_too_large" || reason === "too_large";
   const message = tooLarge
     ? `payload too large: the limit is ${maxBytes} bytes`
@@ -132,6 +137,17 @@ async function cancelQuietly(stream: ReadableStream<Uint8Array> | null): Promise
  * `RangeError` rather than reading without a limit.
  */
 export async function readRequestBodyCapped(req: Request, maxBytes: number): Promise<CappedBody> {
+  const read = await readRequestBytesCapped(req, maxBytes);
+  return read.ok
+    ? { ok: true, text: new TextDecoder().decode(read.bytes), bytesRead: read.bytes.byteLength }
+    : read;
+}
+
+/**
+ * {@link readRequestBodyCapped} for a body that is a file: the bytes as they came, since
+ * decoding them to text would change them.
+ */
+export async function readRequestBytesCapped(req: Request, maxBytes: number): Promise<CappedBytes> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
     throw new RangeError(`maxBytes must be a non-negative integer, got ${String(maxBytes)}`);
   }
@@ -148,7 +164,7 @@ export async function readRequestBodyCapped(req: Request, maxBytes: number): Pro
     }
   }
   const stream = req.body;
-  if (stream === null) return { ok: true, text: "", bytesRead: 0 };
+  if (stream === null) return { ok: true, bytes: new Uint8Array(0) };
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -176,5 +192,5 @@ export async function readRequestBodyCapped(req: Request, maxBytes: number): Pro
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return { ok: true, text: new TextDecoder().decode(bytes), bytesRead: total };
+  return { ok: true, bytes };
 }

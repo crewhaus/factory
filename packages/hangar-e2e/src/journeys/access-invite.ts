@@ -13,7 +13,8 @@ export type InviteRole = "viewer" | "operator" | "maintainer" | "owner";
 const INVITE_ANSWER_MS = 30_000;
 
 /**
- * Make an invite for `role` on one harness from the owner's Access page, and read its link.
+ * Make an invite for `role` from the owner's Access page, and read its link. `harness` names
+ * the one it is for; `"home"` is all of them.
  * The link is the one this call's own click made: the form is drawn afresh with no result
  * beside it, and Home's answer to the click names this role and harness. So a journey may
  * make several in a row. No error here prints an answer's body or a link Home sealed.
@@ -23,13 +24,16 @@ export async function inviteLink(
   role: InviteRole,
   harness: string,
 ): Promise<string> {
-  const route = `#/settings/access?harness=${encodeURIComponent(harness)}`;
+  const everywhere = harness === "home";
+  const route = everywhere
+    ? "#/settings/access"
+    : `#/settings/access?harness=${encodeURIComponent(harness)}`;
   await freshVisit(owner, route);
   const page = owner.page;
   await page.getByLabel("Role", { exact: true }).selectOption(role);
-  await page.getByLabel("Where", { exact: true }).selectOption("harness");
+  await page.getByLabel("Where", { exact: true }).selectOption(everywhere ? "home" : "harness");
   const target = page.getByLabel("Group or harness (when not all)");
-  if ((await target.inputValue()) !== harness) {
+  if (!everywhere && (await target.inputValue()) !== harness) {
     throw new Error(`the invite form names ${await target.inputValue()}, not ${harness}`);
   }
   const twin = await page
@@ -37,7 +41,8 @@ export async function inviteLink(
     .filter({ hasText: "crewhaus access invite" })
     .first()
     .textContent();
-  if (twin !== `crewhaus access invite --role ${role} --harness ${harness}`) {
+  const where = everywhere ? " --home" : ` --harness ${harness}`;
+  if (twin !== `crewhaus access invite --role ${role}${where}`) {
     throw new Error(`the invite's command-line twin reads "${twin}"`);
   }
   const result = page.locator(".invite-result");
@@ -70,7 +75,7 @@ export async function inviteLink(
   if (invite === undefined) {
     throw new Error("the invite: access/invites answered 200 and named no invite");
   }
-  const scope = `harness:${harness}`;
+  const scope = everywhere ? "home" : `harness:${harness}`;
   if (invite.role !== role || invite.scope !== scope) {
     throw new Error(
       `the invite: asked for ${role} on ${scope}, and Home made ${invite.role} on ${invite.scope}`,

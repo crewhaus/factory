@@ -48,7 +48,7 @@ export type OpenSessionOptions = {
   readonly onStreamFrames?: (path: string, text: string, stream: string) => void;
   /**
    * Statuses this journey answers itself with `page.route` (a refusal, a
-   * conflict), each for one exact path. The browser logs "Failed to load
+   * conflict), or has Home answer by what it types, each for one exact path. The browser logs "Failed to load
    * resource" for them, and that line is the journey's own doing, so it is
    * excused for that path and that status only. A 4xx only: a 5xx is always
    * a failure, whoever produced it.

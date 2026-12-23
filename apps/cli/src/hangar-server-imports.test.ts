@@ -22,7 +22,11 @@
  *     `crewhaus plugins grants|grant|revoke` reads and writes as Home does;
  *   - from `./notifications`: Home's notification service, which
  *     `crewhaus notify status|test|digest` opens over the same records, with
- *     the same people and the same delivery ledger, as Home's tick does.
+ *     the same people and the same delivery ledger, as Home's tick does;
+ *   - from `./onboarding`: the example harnesses a demos checkout holds, which
+ *     `crewhaus create catalog` lists as Home does;
+ *   - from `./spec-commit`: the one guarded way Home changes a spec, which `crewhaus spec`,
+ *     `crewhaus create generate` and an approval granted here write through;
  *   - from `./knowledge-conflicts`: what two things a harness knows say that disagree,
  *     and the writer that keeps one of them, which `crewhaus inbox show|decide` uses over
  *     the same stores as Home.
@@ -77,6 +81,22 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     "lastDay",
     "mineOf",
     "openLocalNotifications",
+  ],
+  // The example harnesses Home offers: `crewhaus create catalog` lists the same ones.
+  "@crewhaus/hangar-server/onboarding": ["demoAvailability"],
+  // The guarded commit Home's editor makes: a spec changed from a terminal meets the same
+  // revision check, hidden-value check and authority, and keeps a conflict as the same draft.
+  "@crewhaus/hangar-server/spec-commit": [
+    "HttpError",
+    "SPEC_SECURITY_PERMISSION",
+    "UNREADABLE_SPEC_REFUSAL",
+    "commitSpecBatch",
+    "commitSpecText",
+    "harnessPathOf",
+    "placeholderIssues",
+    "readSpecFile",
+    "specDraftRows",
+    "specDraftView",
   ],
   // Two things a harness knows that disagree: `crewhaus inbox` shows what each says and
   // keeps the one a person chose, through the same code Home does.
@@ -225,11 +245,14 @@ describe("what the CLI takes from @crewhaus/hangar-server", () => {
     expect(scanned.some((name) => name.endsWith(".test.ts"))).toBe(false);
   });
 
-  test("it finds exactly the eight statements that may import the server", () => {
+  test("it finds exactly the twelve statements that may import the server", () => {
     // Its own hit count: a grammar that silently stopped matching would
     // otherwise pass every test below by finding nothing.
     expect(hits.map((hit) => `${hit.file} ← ${hit.specifier}`).sort()).toEqual([
+      "agreement-commit.ts ← @crewhaus/hangar-server/spec-commit",
       "ci-scaffold.ts ← @crewhaus/hangar-server/scaffolded-workflows",
+      "create-cmd.ts ← @crewhaus/hangar-server/onboarding",
+      "create-cmd.ts ← @crewhaus/hangar-server/spec-commit",
       "flywheel.ts ← @crewhaus/hangar-server/scaffolded-workflows",
       "hangar-cmd.ts ← @crewhaus/hangar-server",
       "inbox-acts.ts ← @crewhaus/hangar-server/knowledge-conflicts",
@@ -237,6 +260,7 @@ describe("what the CLI takes from @crewhaus/hangar-server", () => {
       "notify-cmd.ts ← @crewhaus/hangar-server",
       "notify-cmd.ts ← @crewhaus/hangar-server/notifications",
       "plugins-grant-cmd.ts ← @crewhaus/hangar-server/plugin-grants",
+      "spec-cmd.ts ← @crewhaus/hangar-server/spec-commit",
     ]);
   });
 

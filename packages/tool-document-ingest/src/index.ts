@@ -48,12 +48,27 @@ export type DocumentParserResult = {
  * An operator-registered parser. It reads `path` itself, so it owns the
  * memory it uses: `options.maxBytes` is the caller's budget, and a parser
  * that can stop early (a PDF page limit, a streamed reader) should. Its
- * output is cut to `maxBytes` either way.
+ * output is cut to `maxBytes` either way. `options.root`, when given, is the
+ * real folder `path` sits in, for a parser that reads through a contained,
+ * bounded open.
  */
 export type DocumentParser = (
   path: string,
-  options: { readonly maxBytes: number },
+  options: { readonly maxBytes: number; readonly root?: string },
 ) => Promise<DocumentParserResult> | DocumentParserResult;
+
+/**
+ * What a parser throws when the file holds more than its `maxBytes`: the
+ * read is refused `too_large`, the same as a file over the cap at stat time.
+ */
+export class DocumentTooLargeError extends CrewhausError {
+  override readonly name = "DocumentTooLargeError";
+  readonly maxBytes: number;
+  constructor(maxBytes: number) {
+    super("tool", `the file is over the ${maxBytes} byte cap`);
+    this.maxBytes = maxBytes;
+  }
+}
 
 export class DocumentIngestError extends CrewhausError {
   override readonly name = "DocumentIngestError";
@@ -185,14 +200,20 @@ function inside(root: string, path: string): boolean {
 /**
  * Read one document under `root`, not the process's directory: contained by realpath and
  * `relative()`, lexically and through any in-root link; refused `too_large` from its size
- * before any parser runs; through a registered parser first (handed the contained absolute
- * path, as `IngestDocument` hands it), else the inline text formats; and cut like
- * `IngestDocument`'s output. A format with neither is `unsupported`.
+ * before any parser runs, or when a parser finds more than `maxBytes`
+ * ({@link DocumentTooLargeError}); through the caller's `parsers` table first, then a
+ * registered parser (each handed the contained absolute path, as `IngestDocument` hands it,
+ * and the real root), else the inline text formats; and cut like `IngestDocument`'s output.
+ * A format with none of these is `unsupported`. A `parsers` table is the caller's alone:
+ * it never changes which formats another reader in the process can read.
  */
 export async function readDocument(
   root: string,
   rel: string,
-  options: { readonly maxBytes: number },
+  options: {
+    readonly maxBytes: number;
+    readonly parsers?: ReadonlyMap<string, DocumentParser>;
+  },
 ): Promise<DocumentRead> {
   let realRoot: string;
   try {
@@ -235,10 +256,10 @@ export async function readDocument(
     };
   }
   const ext = extname(real).toLowerCase();
-  const parser = customParsers.get(ext);
+  const parser = options.parsers?.get(ext) ?? customParsers.get(ext);
   if (parser !== undefined) {
     try {
-      const result = await parser(real, { maxBytes: options.maxBytes });
+      const result = await parser(real, { maxBytes: options.maxBytes, root: realRoot });
       const cut = cutToBytes(result.content, options.maxBytes);
       return {
         ok: true,
@@ -247,6 +268,13 @@ export async function readDocument(
         ...(result.metadata !== undefined ? { metadata: result.metadata } : {}),
       };
     } catch (err) {
+      if (err instanceof DocumentTooLargeError) {
+        return {
+          ok: false,
+          code: "too_large",
+          reason: `the file is over the ${options.maxBytes} byte cap`,
+        };
+      }
       return {
         ok: false,
         code: "unreadable",

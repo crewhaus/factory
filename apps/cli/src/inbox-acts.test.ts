@@ -28,21 +28,25 @@ import {
   ATTENTION_MESSAGE_MAX_BYTES,
   EXIT_FOR_ERROR,
   OPERATIONS,
+  mintId,
   mintRunId,
 } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import {
   append,
   attentionActionsLedger,
+  readAgreementApprovals,
   readPage,
   runsLedger,
   takeNudgeMarkers,
   writeIndexRecord,
 } from "@crewhaus/control-records";
+import { fileAgreementApproval } from "@crewhaus/control-service";
 import { conflictsOf } from "@crewhaus/hangar-server/knowledge-conflicts";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { ApiRunInput } from "@crewhaus/harness-supervisor";
 import { systemClock } from "@crewhaus/harness-supervisor";
+import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { INDEX_PENDING, KNOWLEDGE_PROJECTION } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import {
@@ -354,6 +358,46 @@ describe("inbox decide", () => {
     expect(unoffered.lines[0]).toBe("inbox decide: This item does not offer that choice.");
     expect(receipts(b)).toEqual([]);
     expect(actions(b)).toEqual([]);
+  });
+
+  test("the settings someone asked the owner for are opened, not granted, from the inbox", async () => {
+    const a = harness("alpha");
+    const digest = `sha256:${"a".repeat(64)}`;
+    const dec = await fileAgreementApproval(a.dir, {
+      subject: { crs: mintId("crs"), specRev: digest, rows: ["publish"], rowsDigest: digest },
+      bindingDigest: digest,
+      proposedBy: mintId("prn"),
+      now: NOW - 60_000,
+      applied: false,
+    });
+    const [item] = await items();
+    expect(item?.choices.map((c) => c.id)).toEqual(["review", "deny"]);
+    const shown = (await run(["show", idOf(item as Listed)])).lines.join("\n");
+    expect(shown).toContain(`crewhaus approvals show ${dec}`);
+    const before = treeOf(base);
+    for (const choice of ["grant", "review"]) {
+      const refused = await run(["decide", idOf(item as Listed), choice]);
+      expect([choice, refused.exitCode, refused.lines[0]]).toEqual([
+        choice,
+        EXIT_FOR_ERROR.conflict,
+        "inbox decide: This item does not offer that choice.",
+      ]);
+    }
+    expect(treeOf(base)).toEqual(before);
+    const spec = readFileSync(join(a.dir, "crewhaus.yaml"), "utf8");
+    // A job of Home's runs as this user, whoever asked Home for it.
+    const job = await run(["decide", idOf(item as Listed), "deny"], {
+      env: { [HOME_JOB_ENV]: "1" },
+    });
+    expect([job.exitCode, job.lines[0]]).toEqual([
+      EXIT_FOR_ERROR.forbidden,
+      "inbox decide: this command was run by Home for someone it did not decide is the owner; the owner makes this change",
+    ]);
+    expect(treeOf(base)).toEqual(before);
+    expect((await run(["decide", idOf(item as Listed), "deny"])).exitCode).toBe(0);
+    expect(readFileSync(join(a.dir, "crewhaus.yaml"), "utf8")).toBe(spec);
+    const rows = readAgreementApprovals(a.dir);
+    expect(rows.state === "present" && rows.rows.map((r) => r.state)).toEqual(["denied"]);
   });
 
   test("an item it is not about names no harness to act in", async () => {

@@ -69,6 +69,8 @@ export const WRITER_IDS = Object.freeze([
   "home.watchme",
   "home.builder",
   "home.wizard",
+  "home.creation",
+  "cli.create",
   "cli.lint",
   "cli.optimize",
   "cli.flywheel",
@@ -77,6 +79,7 @@ export const WRITER_IDS = Object.freeze([
   "cli.upgrade",
   "cli.doctor",
   "cli.init",
+  "cli.spec",
   "optimizer",
   "tool.SpecPatchApply",
   "tool.DoctorFix",
@@ -198,6 +201,13 @@ export type PostCommitEvent = {
   readonly fromRev: string;
   readonly toRev: string;
   readonly paths: ReadonlyArray<string>;
+  /**
+   * The settings that changed, dotted, down to the first one that is not a mapping on both
+   * sides (`agent.tools`, `permissions.authority.classes.publish.policy`). A block added or
+   * removed whole lists what it holds. Names only, never a value; handed to hooks, never
+   * written.
+   */
+  readonly fields?: ReadonlyArray<string>;
   readonly writer: WriterId;
   readonly actor: ActorRef;
 };
@@ -459,6 +469,37 @@ function rawParse(text: string | undefined): unknown {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** How deep {@link touchedFields} names a setting. */
+const MAX_FIELD_DEPTH = 6;
+
+/** The settings whose values differ between two texts, dotted; see `PostCommitEvent.fields`. */
+function touchedFields(before: string | undefined, after: string): string[] {
+  const out: string[] = [];
+  const walk = (left: unknown, right: unknown, path: readonly string[]): void => {
+    if (Bun.deepEquals(left, right, true)) return;
+    const mapping = (v: unknown) => v === undefined || isPlainObject(v);
+    const keys = new Set([
+      ...(isPlainObject(left) ? Object.keys(left) : []),
+      ...(isPlainObject(right) ? Object.keys(right) : []),
+    ]);
+    if (!mapping(left) || !mapping(right) || keys.size === 0 || path.length >= MAX_FIELD_DEPTH) {
+      if (path.length > 0) out.push(path.join("."));
+      return;
+    }
+    for (const key of keys) {
+      walk(
+        isPlainObject(left) ? left[key] : undefined,
+        isPlainObject(right) ? right[key] : undefined,
+        [...path, key],
+      );
+    }
+  };
+  const a = rawParse(before);
+  const b = rawParse(after);
+  walk(isPlainObject(a) ? a : {}, isPlainObject(b) ? b : {}, []);
+  return out.sort();
 }
 
 /** The top-level keys whose values differ between two texts. */
@@ -807,6 +848,7 @@ export async function commitSpec(
           fromRev: currentRev,
           toRev,
           paths,
+          fields: touchedFields(currentText, ready.yaml),
           writer: opts.writer,
           actor,
         },

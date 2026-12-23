@@ -116,6 +116,34 @@ export const OPENAI_COMPAT_HOSTS: Readonly<
   cerebras: { baseUrl: "https://api.cerebras.ai/v1", apiKeyEnv: "CEREBRAS_API_KEY" },
 };
 
+/**
+ * The environment names an adapter, or the SDK or credential chain behind it, takes a
+ * credential from. A process that must not ask a model is started with every one blank.
+ *
+ * First consumer: Home's creation jobs, whose own copy of this list a test holds equal to it.
+ */
+export const MODEL_CREDENTIAL_VARIABLES: readonly string[] = Object.freeze([
+  ...Object.values(OPENAI_COMPAT_HOSTS).map((host) => host.apiKeyEnv),
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "OPENAI_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+  "CREWHAUS_LOCAL_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  // The AWS default chain: static keys, a bearer token, a profile, or a role's own endpoint.
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_PROFILE",
+  "AWS_WEB_IDENTITY_TOKEN_FILE",
+  "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+  "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+  "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+]);
+
 /** Default baseURL for `local/<model>` without an explicit `@<url>` (Ollama). */
 export const LOCAL_DEFAULT_BASE_URL = "http://localhost:11434/v1";
 

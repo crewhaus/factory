@@ -564,20 +564,33 @@ export function pageTitle(route, names = {}) {
 }
 
 /**
+ * Whether a navigation left the page it was on, beside opening or closing the inspector.
+ * `oldUrl` is the address before it, as the browser's event gives it: a page that named what
+ * it shows in its own address is left by the plain one. Pure.
+ */
+export function leavesPage(oldUrl, hash) {
+  if (typeof oldUrl !== "string") return false;
+  const at = oldUrl.indexOf("#");
+  const before = at === -1 ? "#/" : oldUrl.slice(at);
+  return withoutInspect(before) !== withoutInspect(hash || "#/");
+}
+
+/**
  * Wire hashchange → handler and fire once for the current address. An old
  * address is replaced in place first (no history entry, no second
- * hashchange), so the handler sees one navigation to the new route.
+ * hashchange), so the handler sees one navigation to the new route, and
+ * whether it left the page ({@link leavesPage}).
  */
 export function startRouter(onChange) {
-  const go = () => {
+  const go = (event) => {
     const hash = window.location.hash;
     const target = redirectFor(hash);
     if (target !== null) {
       window.history.replaceState(window.history.state, "", target);
-      onChange(parseRoute(target));
+      onChange(parseRoute(target), leavesPage(event?.oldURL, target));
       return;
     }
-    onChange(parseRoute(hash));
+    onChange(parseRoute(hash), leavesPage(event?.oldURL, hash));
   };
   window.addEventListener("hashchange", go);
   go();

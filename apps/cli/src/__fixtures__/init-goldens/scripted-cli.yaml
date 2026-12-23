@@ -1,0 +1,6 @@
+name: bot
+target: cli
+agent:
+  model: claude-opus-5
+  instructions: |
+    help users

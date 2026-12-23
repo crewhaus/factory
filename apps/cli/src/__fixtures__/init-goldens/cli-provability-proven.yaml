@@ -1,0 +1,11 @@
+name: bot
+target: cli
+agent:
+  model: claude-opus-5
+  instructions: |
+    You are a helpful assistant. Replace these instructions with your
+    agent's actual behavior, persona, and constraints.
+
+# The proof gate: off | cited | grounded | checked | proven.
+# proven — a proof checker accepted a proof of the claim.
+provability: proven

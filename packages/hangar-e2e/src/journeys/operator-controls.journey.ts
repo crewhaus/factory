@@ -53,7 +53,7 @@ export const operatorControls: Journey = {
       { timeout: 10_000 },
     );
     const answered = (await status.textContent()) ?? "";
-    if (answered !== "Grant: sent.") throw new Error(`the grant answered "${answered}"`);
+    if (answered !== "Granted.") throw new Error(`the grant answered "${answered}"`);
     const wide = await phone.page.evaluate(() => document.documentElement.scrollWidth);
     if (wide > 320) throw new Error(`the page is ${wide} px wide on a 320 px screen`);
 

@@ -175,6 +175,8 @@ describe("what waits, as Home's reads say it", () => {
         expect([item.ref, got.status]).toEqual([item.ref, 200]);
         expect(got.body).toMatchObject({ kind: "deploy-quorum", state: "pending" });
         expect(String(got.body["voteAt"])).toContain("kind=deploy-approval");
+        const link = await home.call("GET", `/api/v1/refs/${item.ref}`);
+        expect(link.body).toMatchObject({ summary: "A pending vote on a deployment" });
         const resolved = await home.call("POST", `/api/v1/decisions/${item.ref}/resolve`, {
           body: { choice: "grant" },
           headers: { [IDEMPOTENCY_HEADER]: mintId("cmd") },

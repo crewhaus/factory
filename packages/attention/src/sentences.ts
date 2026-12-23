@@ -56,6 +56,7 @@ export const ATTENTION_SENTENCES: Readonly<Record<string, (p: Params) => string>
   "quality-adoption.pending": () => "A change is ready to adopt",
   "decision.pending": (p) => {
     const kind = word(p["decisionKind"], "other");
+    if (kind === "agreement-approval") return "What a new harness may do needs its owner";
     return kind === "other" ? "A decision is waiting" : `A ${kind} decision is waiting`;
   },
   "checkpoint.waiting": (p) =>
@@ -172,6 +173,7 @@ export const CHOICE_EFFECTS: Readonly<Record<string, string>> = {
   "quality-adoption.adopt": "Opens the change, to review and adopt it.",
   "decision.grant": "Allows it to go ahead.",
   "decision.deny": "Refuses it. It does not go ahead.",
+  "decision.review": "Opens the settings it asks for, to grant them there.",
   "checkpoint.approve": "Lets the paused run go on.",
   "checkpoint.reject": "Skips the paused step, and the run goes on without it.",
   "deploy-approval.approve": "Adds your approval. Once enough people approve, it can be put there.",

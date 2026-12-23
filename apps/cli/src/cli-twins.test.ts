@@ -214,8 +214,8 @@ describe("the checker", () => {
         pins++;
       }
     }
-    expect(Object.keys(REQUIRED).length).toBe(75);
-    expect(pins).toBe(118);
+    expect(Object.keys(REQUIRED).length).toBe(90);
+    expect(pins).toBe(139);
   });
 
   test("a requirement it is given is applied, and a key it is not given is not", () => {
@@ -323,6 +323,7 @@ describe("the server's twins, by import", () => {
         const args = [
           " <arg>".repeat(need?.positionals?.min ?? 0),
           ...(need?.flags ?? []).map((flag) => ` --${flag} <arg>`),
+          ...(need?.oneOf ?? []).map(([flag]) => ` --${flag} <arg>`),
         ].join("");
         expectRunnable(`CLI_VERBS ${noun}`, `crewhaus ${noun} ${verb}${args}`);
         pairs++;
@@ -378,6 +379,16 @@ describe("the server's twins, by import", () => {
       repoSlug: "acme/widgets",
       week: "2026-W48",
     };
+    const CREATE = {
+      crs: mintId("crs"),
+      csrc: mintId("csrc"),
+      outcome: "maintain-project",
+      question: "result",
+      answer: "yes",
+      folderName: "steward",
+      preset: "prepare",
+      draft: "20261201T101112Z-0123abcd",
+    };
     const KNOWN = {
       item: "facts~support~-~mem_0123456789abcdef",
       fact: "mem_0123456789abcdef",
@@ -409,6 +420,7 @@ describe("the server's twins, by import", () => {
         graphDecision: "approve",
         ...WORK,
         ...PROJECT,
+        ...CREATE,
         ...KNOWN,
         declineReason: "not-now",
         correctionScope: "item",
@@ -444,6 +456,11 @@ describe("the server's twins, by import", () => {
         graphDecision: "reject",
         ...WORK,
         ...PROJECT,
+        ...CREATE,
+        outcome: "recurring-work",
+        answer: "every-weekday",
+        folderName: "my-harness",
+        preset: "observe",
         ...KNOWN,
         scope: "propose",
         declineReason: "needs-evidence",
@@ -952,6 +969,14 @@ const BUILT: ReadonlyArray<{
     values: [
       ["list", "fabric"],
       ["sweep", "fabric"],
+    ],
+  },
+  {
+    file: "v1/creation-sessions.ts",
+    command: `crewhaus create ${VALUE} ${VALUE}`,
+    values: [
+      ["discover", "crs_01m76e6f05hp514w9j4v3qymka"],
+      ["reflect", "crs_01m76e6f05hp514w9j4v3qymka"],
     ],
   },
   // A lease holder's kind is the CLI verb that took the lease.
