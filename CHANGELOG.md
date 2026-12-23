@@ -1147,6 +1147,13 @@ these on: they reach every harness that uses what each one names.
   minutes. Names stay on this machine and no article's text is read. An owner
   turns it off with `knowledge.thredz.index`
   (`POST /api/v1/knowledge/thredz-index` with `enabled: false`).
+- **A harness's own secrets are shown as their names even with invisible
+  characters inside them.** `crewhaus daemon logs` and Home's log views print a
+  line that holds such a value without its invisible characters, with the value
+  shown as `«NAME»`; the characters of any other line are left alone by this.
+  Where a tool call's input or an event that Home or `crewhaus runs inspect`
+  shows as a record has a list of arguments as one of its fields, the string
+  after a credential flag such as `--api-key` is hidden.
 
 - **A harness's Thredz pages in Home use the key in that harness's own `.env`
   file, and send it only over https or to this computer.** The same holds for

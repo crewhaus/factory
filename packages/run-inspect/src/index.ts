@@ -47,9 +47,15 @@ export {
   type SessionLine,
   WAKE_LOOK_BEHIND_BYTES,
 } from "./lines";
+export { withoutUnseen } from "@crewhaus/harness-supervisor/unseen";
+export {
+  type BeforeMaskOptions,
+  TOO_DEEP_MARKER,
+  beforeMask,
+  isSecretFlag,
+} from "./before-mask";
 export {
   type ApprovalLater,
-  type BeforeMaskOptions,
   COST_NOT_RECORDED_WORDS,
   COST_NOT_TRACKED_WORDS,
   COST_UNKNOWN_WORDS,
@@ -91,8 +97,6 @@ export {
   WHY_NOTE,
   type WhyAction,
   type WhyRecord,
-  TOO_DEEP_MARKER,
-  beforeMask,
   flatText,
   ownValue,
   statusWord,

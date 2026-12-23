@@ -11,11 +11,14 @@
  * The rule is deliberately narrow and explainable: a value that the
  * harness's own `.env` chain (or the merged spawn env) defines is replaced
  * by `«NAME»`, so the operator still learns WHICH variable the log was
- * talking about. Shape-based masking (`sk-…`-looking strings that are in no
- * env file) is a separate concern owned by the serving layer;
- * {@link composeScrubbers} chains the two without either knowing about the
- * other.
+ * talking about. A value with invisible characters inside it (the set
+ * `./unseen` names) is the same value, and is replaced the same way.
+ *
+ * Shape-based masking (`sk-…`-looking strings that are in no env file) is a
+ * separate concern owned by the serving layer; {@link composeScrubbers}
+ * chains the two without either knowing about the other.
  */
+import { holdsUnseen, withoutUnseen } from "./unseen";
 
 /** Rewrites one chunk of captured output. */
 export type Scrubber = (text: string) => string;
@@ -68,6 +71,19 @@ export type EnvScrubberOptions = {
   readonly placeholder?: (name: string) => string;
 };
 
+type ScrubPair = { readonly value: string; readonly token: string };
+
+const longestFirst = (a: ScrubPair, b: ScrubPair): number => b.value.length - a.value.length;
+
+/** `text` with each pair's value replaced by its token, in the order given. */
+function replaceValues(text: string, pairs: readonly ScrubPair[]): string {
+  let out = text;
+  for (const { value, token } of pairs) {
+    if (out.includes(value)) out = out.split(value).join(token);
+  }
+  return out;
+}
+
 /**
  * Build a scrubber over a set of environment variables — pass the MERGED
  * spawn env so a key exported by the manager is caught as surely as one from
@@ -76,6 +92,14 @@ export type EnvScrubberOptions = {
  * Values are replaced longest-first: when two variables share a prefix (an
  * account id embedded in a token, say), the longer match must win or the
  * remainder of the longer value would survive in the output.
+ *
+ * A value is also found with invisible characters inside it. That is decided
+ * per line: a line that holds a value only once those characters are out is
+ * returned without them, the value as its placeholder, and every other line
+ * keeps every character it came with. A value that spans lines is matched as
+ * it is written, over the whole text. The values are looked for in the whole
+ * text, never once per line, so a text of many short lines costs no more
+ * searches than one long line.
  */
 export function createEnvScrubber(
   vars: Readonly<Record<string, string | undefined>>,
@@ -86,7 +110,7 @@ export function createEnvScrubber(
   const allow = new Set<string>(NON_SECRET_ENV_KEYS);
   for (const k of options.allowKeys ?? []) allow.add(k);
 
-  const pairs: Array<{ value: string; token: string }> = [];
+  const pairs: ScrubPair[] = [];
   const seen = new Set<string>();
   for (const [name, value] of Object.entries(vars)) {
     if (typeof value !== "string") continue;
@@ -98,15 +122,57 @@ export function createEnvScrubber(
     seen.add(trimmed);
     pairs.push({ value: trimmed, token: placeholder(name) });
   }
-  pairs.sort((a, b) => b.value.length - a.value.length);
+  pairs.sort(longestFirst);
   if (pairs.length === 0) return (text) => text;
 
+  // Each value as it reads without invisible characters, held to the rules the value met:
+  // what is left of one that is mostly invisible is too short to look for.
+  const bare: ScrubPair[] = [];
+  const unread: string[] = [];
+  for (const { value, token } of pairs) {
+    const read = withoutUnseen(value);
+    if (read.length < minLength || NON_SECRET_VALUE_RE.test(read)) unread.push(value);
+    else bare.push({ value: read, token });
+  }
+  bare.sort(longestFirst);
+  const allAsWritten = !pairs.some(({ value }) => holdsUnseen(value));
+  // What a line read without invisible characters cannot show: a value that spans lines, and
+  // one with no reading of its own. Each is replaced first, in the whole text, after any
+  // longer value that holds it.
+  const acrossLines = pairs.filter(
+    ({ value }) => value.includes("\n") || unread.some((u) => value.includes(u)),
+  );
+  const inLine = pairs.filter(({ value }) => !value.includes("\n"));
+  const bareInLine = bare.filter(({ value }) => !value.includes("\n"));
+
   return (text: string): string => {
-    let out = text;
-    for (const { value, token } of pairs) {
-      if (out.includes(value)) out = out.split(value).join(token);
+    const bareText = withoutUnseen(text);
+    if (allAsWritten && bareText === text) return replaceValues(text, pairs);
+    const first = replaceValues(text, acrossLines);
+    const read = first === text ? bareText : withoutUnseen(first);
+    const whole = replaceValues(read, bareInLine);
+    // A value found as written is also found in that reading, so there is none here.
+    if (whole === read) return first;
+    const plain = replaceValues(first, inLine);
+    // The set holds no newline and neither does a value looked for here, so line `i` is the
+    // same line in all four.
+    const readLines = read.split("\n");
+    const wholeLines = whole.split("\n");
+    const plainLines = plain.split("\n");
+    const plainRead = withoutUnseen(plain).split("\n");
+    // Only a placeholder that holds a newline breaks that: every value is out of `whole`.
+    if (wholeLines.length !== readLines.length || plainLines.length !== readLines.length) {
+      return whole;
     }
-    return out;
+    return plainLines
+      .map((line, i) => {
+        const masked = wholeLines[i] as string;
+        // The line stays as written when it holds no value, or when every value in it was
+        // found as written. Comparing the two results, rather than asking whether `plain`
+        // changed, also catches a shorter value found inside a longer one that was not.
+        return masked === readLines[i] || plainRead[i] === masked ? line : masked;
+      })
+      .join("\n");
   };
 }
 
